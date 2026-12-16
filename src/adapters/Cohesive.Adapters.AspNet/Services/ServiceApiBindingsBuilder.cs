@@ -481,7 +481,7 @@ public sealed class ServiceApiImplementation<TApi>
             model.Plan.RequireQueries(service.Dependencies);
             model.Plan.ImplementProcess(definition, pair);
             var policies = authorizationPolicyResolver;
-            model.ConfigureServices(services => policies ??= ServiceProcessHttpAuthorization.Register(services, pair, authorization));
+            model.ConfigureServices(services => policies ??= services.AddAcceptedProcessAuthorization(pair, authorization));
             model.Add((lifetime, persistence) =>
             {
                 var prepared = service.PrepareProcess(process.Definition, persistence.Repository, persistence: persistence);

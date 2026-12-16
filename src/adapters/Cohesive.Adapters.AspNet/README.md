@@ -2,6 +2,44 @@
 
 ASP.NET Core endpoint and request-binding adapters for Cohesive APIs, entities, relations, processes, and identity context.
 
+## Accepted processes with a trusted request context
+
+For direct mapping, reuse the service authorization for both HTTP policies. With
+`using Cohesive.Adapters.AspNet.Services;` register before building the host.
+
+```csharp
+var policies = builder.Services.AddAcceptedProcessAuthorization(api, authorization);
+// After Build, run authentication and trusted request enrichment before authorization.
+app.UseAuthentication();
+app.UseRequestOperationContext();
+app.UseAuthorization();
+app.MapServiceAcceptedProcess(api, runtime, bind, project, policies);
+```
+
+Use the same authorization when binding the runtime. Register AddRequestOperationContext
+and configure the host's authentication and denial handling. The final request context
+supplies actor, scope and grants. Keep the original authenticated principal unchanged.
+A fixed local identity is for isolated demos only. Do not issue local permission claims
+to incoming callers. Admission and polling check their own declared requirements.
+
+## Secure service operations
+
+For service operations declared with `.Require(new("notes.write"))` and
+`.Require(new("notes.read"))`, register matching ASP.NET policies once before building the host.
+
+```csharp
+using Cohesive.Adapters.AspNet;
+
+builder.Services.AddCohesiveAuthorization()
+    .AddPolicy("notes.write", policy => policy.RequireClaim("permission", "notes.write"))
+    .AddPolicy("notes.read", policy => policy.RequireClaim("permission", "notes.read"));
+```
+
+Configure authentication and the trusted Cohesive operation context separately.
+`MapServiceAcceptedProcess` maps admission and result requirements independently.
+Missing names fail at mapping time. An explicit `authorizationPolicyResolver` overrides
+this convention, including for dynamic policies. Service grants still apply.
+
 ## Install
 
 ```bash
@@ -94,7 +132,7 @@ app.MapApiDefinition(
     });
 ```
 
-For secured operations, supply an `AspNetAuthorizationPolicyResolver`. Mapping fails closed before registering any
+For secured operations without the host convention, supply an `AspNetAuthorizationPolicyResolver`. Mapping fails closed before registering any
 route when a definition contains an authorization requirement without a valid ASP.NET policy projection.
 
 This surface previously lived in the `Cohesive.Api` assembly and namespace. Existing ASP.NET hosts must reference
