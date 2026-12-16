@@ -1,4 +1,5 @@
 import Examples.Benchmark
+import Cohesive.Infra
 
 /-! Compensation for the actual transitions interpreted by the worker. -/
 open Cohesive
@@ -79,5 +80,22 @@ theorem compensation (sku part : String) (n q : Int) (capacity : n ≤ maxUnits)
   rw [take_exact sku part n q pos enough]
   simp [Except.toOption, release_exact sku part (n - q) q pos (by omega)]
   rfl
+
+-- Exercise the actual linked catalog. Loss of receipt logging blocks durability
+-- while leaving conditional creation and host-lifetime receipts available.
+open Infra in
+#guard (do
+  let model ← service.lower.toOption
+  let needs := model.requirements.filter fun need => (assess (fun _ => true) need).isSome
+  let observed := fun check => check != Check.loggedReceipts
+  let decisions ← needs.mapM (assess observed)
+  return (decisions.map (·.rule.requirement), decisions.map (·.missing))) ==
+    some ([.«create-if-absent», .«durable-receipts»], [[], [.loggedReceipts]])
+
+open Infra in
+#guard (assess (· != .loggedReceipts) .«atomic-receipts»).map (·.missing) == some []
+
+open Infra in
+#guard (assess (fun _ => true) .«durable-atomic-entity»).isNone
 
 end Benchmark

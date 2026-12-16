@@ -2651,3 +2651,52 @@ pub(crate) mod runtime {
         }
     }
 }
+
+#[cfg(feature = "databases")]
+pub(crate) mod infra {
+    use super::Capability;
+    use serde::{Deserialize, Serialize};
+    pub(crate) const PROFILE: &str = "postgres-receipts/1";
+    pub(crate) const RULES: &str = "[{\"adapter\":[\"Validate the observed subject version and publish the decision and receipt in one transaction.\",\"Match retries by occurrence and compare the original intent.\"],\"assumptions\":[\"All writers use this protocol on one authoritative database with a stable dedicated schema.\",\"Retain invocation records and receipts throughout the retry horizon.\"],\"checks\":[\"deploymentPin\",\"writable\",\"entityKey\",\"receiptKey\",\"invocationKey\"],\"requirement\":\"atomic-receipts\"},{\"adapter\":[\"Validate the observed subject version and publish the decision and receipt in one transaction.\",\"Match retries by occurrence and compare the original intent.\"],\"assumptions\":[\"All writers use this protocol on one authoritative database with a stable dedicated schema.\",\"Retain invocation records and receipts throughout the retry horizon.\",\"The storage stack honors PostgreSQL WAL flushes across restart.\"],\"checks\":[\"deploymentPin\",\"writable\",\"entityKey\",\"receiptKey\",\"invocationKey\",\"loggedDeployment\",\"loggedEntities\",\"loggedReceipts\",\"loggedInvocations\",\"fsync\",\"synchronousCommit\"],\"requirement\":\"durable-receipts\"},{\"adapter\":[\"Insert on the subject key and roll back on conflict.\"],\"assumptions\":[],\"checks\":[\"entityKey\"],\"requirement\":\"create-if-absent\"}]";
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+    pub(crate) enum Check {
+        #[serde(rename = "deploymentPin")]
+        DeploymentPin,
+        #[serde(rename = "entityKey")]
+        EntityKey,
+        #[serde(rename = "fsync")]
+        Fsync,
+        #[serde(rename = "invocationKey")]
+        InvocationKey,
+        #[serde(rename = "loggedDeployment")]
+        LoggedDeployment,
+        #[serde(rename = "loggedEntities")]
+        LoggedEntities,
+        #[serde(rename = "loggedInvocations")]
+        LoggedInvocations,
+        #[serde(rename = "loggedReceipts")]
+        LoggedReceipts,
+        #[serde(rename = "receiptKey")]
+        ReceiptKey,
+        #[serde(rename = "synchronousCommit")]
+        SynchronousCommit,
+        #[serde(rename = "writable")]
+        Writable,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
+    pub(crate) struct Rule {
+        pub(crate) requirement: Capability,
+        pub(crate) checks: Vec<Check>,
+        pub(crate) adapter: Vec<String>,
+        pub(crate) assumptions: Vec<String>,
+    }
+
+    #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
+    pub(crate) struct Decision {
+        pub(crate) rule: Rule,
+        pub(crate) missing: Vec<Check>,
+    }
+}

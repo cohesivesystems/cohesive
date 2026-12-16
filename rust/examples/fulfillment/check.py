@@ -140,6 +140,26 @@ def main():
                 assert result.returncode != 0, options
                 return result.stderr
 
+            def inspect(durable=(), creation=()):
+                result = subprocess.run([args.host, args.artifact, "--inspect-infra"],
+                                        env=env, timeout=10, capture_output=True, text=True)
+                assert url not in result.stdout + result.stderr
+                assert result.returncode == (1 if durable or creation else 0), result.stderr
+                report = json.loads(result.stdout)
+                assert report["profile"] == "postgres-receipts/1"
+                assert report["model"] and report["partition"] == "local"
+                demands = {d["rule"]["requirement"]: d for d in report["decisions"]}
+                assert set(demands) == {"create-if-absent", "durable-receipts"}
+                receipt = demands["durable-receipts"]
+                assert receipt["rule"]["assumptions"] and receipt["rule"]["adapter"]
+                assert receipt["missing"] == list(durable), receipt
+                assert demands["create-if-absent"]["missing"] == list(creation)
+                return report
+
+            # Inspection must not bootstrap an empty database or start HTTP.
+            inspect(["deploymentPin", "entityKey", "receiptKey", "invocationKey",
+                     "loggedDeployment", "loggedEntities", "loggedReceipts", "loggedInvocations"],
+                    ["entityKey"])
             file = tmp / "seed.json"
             file.write_text(json.dumps(seed))
             assert b"FULFILLMENT_SETUP" in refuse("--seed", file)
@@ -150,12 +170,30 @@ def main():
             if args.storage:
                 qualify("live_workflow_replay", url)
             refuse("--seed", file, setup=True)
+            report = inspect()
+            assert report == inspect()
+            pin = json.loads(sql("SELECT pin FROM cohesive.deployment;"))
+            assert report["model"] == pin["model"]
+            sql("ALTER DATABASE postgres SET default_transaction_read_only = on;")
+            inspect(["writable"])
+            assert b"writable" in refuse()
+            sql("SET default_transaction_read_only = off;\n"
+                "ALTER DATABASE postgres RESET default_transaction_read_only;")
             sql("ALTER TABLE cohesive.receipts SET UNLOGGED;")
+            inspect(["loggedReceipts"])
             assert b"required receipt and subject guarantees" in refuse()
             sql("ALTER TABLE cohesive.receipts SET LOGGED; ALTER TABLE cohesive.entities DROP CONSTRAINT entities_pkey;")
             assert b"required receipt and subject guarantees" in refuse()
+            inspect(["entityKey"], ["entityKey"])
             sql("UPDATE cohesive.deployment SET pin = '{}'::jsonb;")
+            inspect(["deploymentPin", "entityKey"], ["entityKey"])
             assert b"deployment mismatch" in refuse()
+            sql("ALTER TABLE cohesive.receipts DROP CONSTRAINT receipts_pkey; "
+                "ALTER TABLE cohesive.receipts ADD PRIMARY KEY(step, instance); "
+                "DROP TABLE cohesive.invocations;")
+            inspect(["deploymentPin", "entityKey", "receiptKey", "invocationKey",
+                     "loggedInvocations"], ["entityKey"])
+            print("Live infrastructure qualification and drift checks passed")
         if args.evals:
             run = visible(args.evals, tmp)
             with temporary_postgres("postgres:17-alpine") as (url, _):

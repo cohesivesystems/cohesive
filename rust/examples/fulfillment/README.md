@@ -63,6 +63,7 @@ TLS except for explicit `sslmode=disable` with a loopback IP.
 ```sh
 echo '{"orders":[],"inventory":[{"sku":"widget","available":5}],"reservations":[]}' > seed.json
 FULFILLMENT_SETUP=1 ./fulfillment benchmark.cohesive --seed seed.json
+./fulfillment benchmark.cohesive --inspect-infra
 COHESIVE_ADDR=127.0.0.1:8080 ./fulfillment benchmark.cohesive
 ```
 
@@ -114,6 +115,38 @@ curl -sS "$base/orders/$ORDER_ID/details"
   A conflicting reuse returns 409. Physical failures surface as execution
   failures and can leave earlier steps committed. No automatic retry, crash
   recovery or isolation across independent intents is promised.
+
+## Inspect the storage binding
+
+`--inspect-infra` opens the same database as the serving host. It issues only
+inspection queries, starts no workers and exits before binding a port. It prints
+a JSON report with the expected model digest, partition, profile revision and
+one decision per storage requirement. A missing check produces a nonzero exit
+status. Connection and query failures can prevent a report and also fail closed.
+
+The [Lean rules](../../../lean/Cohesive/Infra.lean) connect semantic demands
+from the linked catalog to PostgreSQL. Each decision lists the required
+observations in `rule.checks`, the protocol in `rule.adapter`, and external
+conditions in `rule.assumptions`. The `missing` array lists every check that
+failed. An empty array qualifies that rule under its stated assumptions.
+
+| Requirement | Example gap | Operator response |
+| --- | --- | --- |
+| `create-if-absent` and both receipt profiles | `entityKey` | Restore the immediate primary key on `(root, key)` after reconciling duplicates. |
+| Both receipt profiles | `deploymentPin` or `writable` | Select the matching initialized database and a read-write session. |
+| `durable-receipts` | `loggedReceipts`, `fsync` or `synchronousCommit` | Check for lost decisions before restoring logged storage and synchronous local commits. |
+
+A failed durability check blocks this benchmark. Switching the application to
+`atomicReceipts` changes the semantic contract and the model digest. An operator
+cannot waive a failed check by editing a saved report. Normal startup always
+[checks again](../../src/host/postgres/qualification.rs) on one transaction
+snapshot. The checks do not run on every order. They cover neither subsequent
+drift nor every table permission, trigger, writer or provider failure mode.
+
+The construction covers committed steps. Concurrent attempts can evaluate
+the same subject. A version check controls publication. Exclusive turns,
+durable HTTP admission, automatic workflow recovery, external delivery and
+replica failover each need their own evidence.
 
 ## Storage and retries
 

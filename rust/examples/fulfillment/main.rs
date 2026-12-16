@@ -80,16 +80,17 @@ async fn admit(State(h): State<Host>, body: Bytes) -> Response {
 #[tokio::main]
 async fn main() -> Result<(), String> {
     let args = env::args().skip(1).collect::<Vec<_>>();
-    let (artifact, seed) =
+    let (artifact, seed, inspect) =
         match args.as_slice() {
-            [artifact] => (artifact, None),
+            [artifact] => (artifact, None, false),
+            [artifact, flag] if flag == "--inspect-infra" => (artifact, None, true),
             [artifact, flag, file]
                 if flag == "--seed" && env::var("FULFILLMENT_SETUP").as_deref() == Ok("1") =>
             {
-                (artifact, Some(file))
+                (artifact, Some(file), false)
             }
             _ => return Err(
-                "usage: fulfillment ARTIFACT [--seed FILE] (setup requires FULFILLMENT_SETUP=1)"
+                "usage: fulfillment ARTIFACT [--seed FILE | --inspect-infra] (setup requires FULFILLMENT_SETUP=1)"
                     .into(),
             ),
         };
@@ -98,6 +99,11 @@ async fn main() -> Result<(), String> {
     let pg = Arc::new(PostgresApplication::prepare(&bytes, &url)?);
     if let Some(file) = seed {
         return seed::initialize(&pg, file).await;
+    }
+    if inspect {
+        let report = pg.inspect_infra().await?;
+        println!("{}", json!(report));
+        return report.verify();
     }
     pg.verify().await?;
     let queue = queue::Queue::start(pg.clone(), pg.identity().await?);

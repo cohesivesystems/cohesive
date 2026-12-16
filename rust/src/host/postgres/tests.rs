@@ -45,6 +45,12 @@ async fn live_storage_contract() {
     database.pool.close().await;
     drop(database);
     let fresh = PostgresApplication::prepare(bytes.as_bytes(), &url).unwrap();
+    // This catalog only requires host-lifetime receipts. The durability probe
+    // must not turn the benchmark's stronger demand into an adapter default.
+    sqlx::query("ALTER TABLE cohesive.receipts SET UNLOGGED")
+        .execute(&fresh.pool)
+        .await
+        .unwrap();
     fresh.verify().await.unwrap();
     let replay = fresh
         .command_once("lost", "take", "sku", take)

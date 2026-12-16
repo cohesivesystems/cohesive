@@ -6,8 +6,9 @@ use super::storage::{Candidate, Occurrence, Receipt, Request, Result, Store, obj
 use crate::{
     Application, Plan,
     plan::{
-        Capability, Row,
+        Row,
         application::{Action, StepExecutor},
+        infra,
         query::live::postgres_options,
     },
 };
@@ -25,6 +26,8 @@ fn database(error: sqlx::Error) -> String {
     )
 }
 
+mod qualification;
+pub use qualification::StorageQualification;
 #[cfg(test)]
 mod tests;
 
@@ -33,23 +36,17 @@ mod tests;
 pub struct PostgresApplication {
     app: Application,
     pool: PgPool,
+    rules: Vec<infra::Rule>,
     sources: BTreeMap<usize, Vec<usize>>,
 }
 
 impl PostgresApplication {
     /// Resolve all command subject conditions and require one pinned storage
-    /// scope. Use inside Tokio, then initialize or verify before serving.
+    /// scope. Use inside Tokio. Initialize a new database offline, then verify before serving.
     /// # Errors
     /// Rejects an invalid model, unsupported execution profile or invalid URL.
     pub fn prepare(bytes: &[u8], url: &str) -> Result<Self> {
-        let app = Application::for_storage(
-            bytes,
-            &[
-                Capability::AtomicReceipts,
-                Capability::DurableReceipts,
-                Capability::CreateIfAbsent,
-            ],
-        )?;
+        let (app, rules) = qualification::bind(bytes)?;
         for op in &app.ops {
             if let Action::Workflow(w) = &op.action {
                 w.check_serial()?;
@@ -67,7 +64,12 @@ impl PostgresApplication {
         let pool = PgPoolOptions::new()
             .max_connections(6)
             .connect_lazy_with(options);
-        Ok(Self { app, pool, sources })
+        Ok(Self {
+            app,
+            pool,
+            sources,
+            rules,
+        })
     }
 
     /// Application-owned partition for trusted offline provisioning.
@@ -122,46 +124,6 @@ impl PostgresApplication {
         .await
         .map_err(database)?;
         tx.commit().await.map_err(database)
-    }
-
-    /// Verify the exact deployment and the physical fences relied on by the
-    /// provisioned schema. A durable profile also needs logged tables and
-    /// synchronization enabled. The dedicated schema is trusted after startup.
-    pub async fn verify(&self) -> Result<()> {
-        let pin: Vec<Json> = sqlx::query_scalar("SELECT pin FROM cohesive.deployment LIMIT 2")
-            .fetch_all(&self.pool)
-            .await
-            .map_err(database)?;
-        if pin != [self.pin()] {
-            return Err("database deployment mismatch".into());
-        }
-        // A matching pin alone cannot detect a dropped primary key or a
-        // receipt table replaced with an unlogged one.
-        let durable = self.app.receipts.as_ref().is_some_and(|r| r.durable);
-        let qualified: bool = sqlx::query_scalar(
-            "WITH required(name, keys) AS (VALUES
-                ('entities', ARRAY['root','key']), ('receipts', ARRAY['instance','step']),
-                ('invocations', ARRAY['instance']), ('deployment', ARRAY[]::text[]))
-             SELECT count(*) = 4 AND (NOT $1 OR current_setting('fsync') = 'on')
-             FROM required r JOIN pg_catalog.pg_class c ON c.relname = r.name
-             WHERE c.relnamespace = 'cohesive'::regnamespace AND c.relkind = 'r'
-               AND (NOT $1 OR c.relpersistence = 'p')
-               AND (cardinality(r.keys) = 0 OR EXISTS (
-                 SELECT FROM pg_catalog.pg_index i
-                 WHERE i.indrelid = c.oid AND i.indisprimary AND i.indisvalid AND i.indimmediate
-                   AND r.keys = ARRAY(
-                     SELECT a.attname::text FROM unnest(i.indkey) WITH ORDINALITY AS k(num,pos)
-                     JOIN pg_catalog.pg_attribute a ON a.attrelid=c.oid AND a.attnum=k.num
-                     ORDER BY k.pos)))",
-        )
-        .bind(durable)
-        .fetch_one(&self.pool)
-        .await
-        .map_err(database)?;
-        if !qualified {
-            return Err("database cannot provide required receipt and subject guarantees".into());
-        }
-        Ok(())
     }
 
     /// Allocate an opaque occurrence key, independent of the caller's retry identity.

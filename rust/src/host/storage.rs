@@ -28,6 +28,22 @@ pub(super) fn opaque(key: &str) -> bool {
 }
 
 impl Application {
+    // Both admission and deployment qualification consume the linked catalog,
+    // including private commands that can only be reached through workflows.
+    pub(super) fn storage_demands(&self) -> Result<impl Iterator<Item = Capability>> {
+        let receipts = self
+            .receipts
+            .as_ref()
+            .ok_or("expected a state and receipt repository")?;
+        let publication = if receipts.durable {
+            Capability::DurableReceipts
+        } else {
+            Capability::AtomicReceipts
+        };
+        let creation = (!receipts.creates.is_empty()).then_some(Capability::CreateIfAbsent);
+        Ok(creation.into_iter().chain([publication]))
+    }
+
     // Validate the actual combination before constructing an adapter or
     // accepting traffic. One store owns every row and receipt in this scope.
     pub(super) fn for_storage(bytes: &[u8], capabilities: &[Capability]) -> Result<Self> {
@@ -35,20 +51,13 @@ impl Application {
         if !app.routes.is_empty() {
             return Err("receipt adapter requires named methods with occurrence identity".into());
         }
-        let requirements = app
-            .receipts
-            .as_ref()
-            .ok_or("expected a state and receipt repository")?;
-        let required = if requirements.durable {
-            Capability::DurableReceipts
-        } else {
-            Capability::AtomicReceipts
-        };
-        if !capabilities.contains(&required) {
-            return Err(format!("storage cannot provide {required:?}"));
-        }
-        if !requirements.creates.is_empty() && !capabilities.contains(&Capability::CreateIfAbsent) {
-            return Err("storage cannot guarantee atomic absence".into());
+        for need in app.storage_demands()? {
+            if !capabilities.contains(&need) {
+                return Err(match need {
+                    Capability::CreateIfAbsent => "storage cannot guarantee atomic absence".into(),
+                    _ => format!("storage cannot provide {need:?}"),
+                });
+            }
         }
         for op in &mut app.ops {
             if let Action::Command(plan) = &mut op.action {

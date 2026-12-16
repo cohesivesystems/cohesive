@@ -38,7 +38,7 @@ pub use plan::{
 #[cfg(feature = "host")]
 mod host;
 #[cfg(feature = "databases")]
-pub use host::postgres::PostgresApplication;
+pub use host::postgres::{PostgresApplication, StorageQualification};
 #[cfg(feature = "host")]
 pub use host::{Runtime, storage::MemoryCommands};
 #[cfg(feature = "host")]
