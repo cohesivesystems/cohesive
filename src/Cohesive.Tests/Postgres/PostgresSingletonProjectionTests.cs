@@ -529,6 +529,9 @@ public sealed class PostgresSingletonProjectionTests
     [Theory]
     [InlineData("key", true)]
     [InlineData("schema", true)]
+    [InlineData("indexed", true)]
+    [InlineData("ordinalIndex", true)]
+    [InlineData("included", true)]
     [InlineData("reverse", false)]
     [InlineData("missingPartition", false)]
     [InlineData("wrongColumn", false)]
@@ -544,6 +547,10 @@ public sealed class PostgresSingletonProjectionTests
         var bindings = PostgresPersistenceBindings.Define(new("db"), b =>
         {
             if (variant is "schema" or "reverse") b.Schema();
+            if (variant == "indexed") b.Schema(configure: s => s.Index(children, c => c.ParentId, "by_parent"));
+            if (variant == "ordinalIndex") b.Schema(configure: s => s.Collation(children, c => c.ParentId, "C")
+                .Index(children, c => c.ParentId, "by_parent"));
+            if (variant == "included") b.Schema(configure: s => s.Index(children, c => c.Id, "by_id", c => c.ParentId));
             b.Entity(parents, PostgresEntityRepositoryMapping.For(parents).Table("public", "parents")
                 .Identity(p => p.Id, "parent_id").Partition(p => p.Partition, "tenant").Column(p => p.Note, "note").Build());
             b.Entity(children, PostgresEntityRepositoryMapping.For(children).Table("public", "children")
@@ -595,14 +602,15 @@ public sealed class PostgresSingletonProjectionTests
                 PostgresQueryRowsReader.PrepareCommandText(restored, 8));
             Assert.Equal(sql, bindings.Prepare(query.CompilationRequest).Statement.Text);
         }
-        if (variant is "key" or "schema" or "reverse")
+        if (variant is "key" or "schema" or "reverse" or "indexed" or "ordinalIndex" or "included")
         {
             // Only the schema-backed lookup can rely on the column for both the
             // runtime id and the literal tenant. A join needs a common collation.
             var sql = artifact.Statement.Text;
             Assert.Equal(variant == "key", sql.Contains("$1 COLLATE"));
             Assert.Equal(variant == "key", sql.Contains("$2 COLLATE"));
-            Assert.Contains("COLLATE", sql);
+            var collation = variant == "indexed" ? "default" : "C";
+            Assert.Contains($"COLLATE \"{collation}\"", sql);
             Assert.Equal(artifact.Fingerprint, PostgresRelationQueryArtifactJsonSerializer.DeserializeTrusted(
                 PostgresRelationQueryArtifactJsonSerializer.Serialize(artifact)).Fingerprint);
         }
