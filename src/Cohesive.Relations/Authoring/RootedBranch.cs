@@ -23,6 +23,19 @@ public class RootedBinding<TRoot, T> : RelationQueryExpressionBoundNode<T>, IRoo
     /// <summary>Reference a joined row inside a rooted projection expression only.</summary>
     public T Row => throw new InvalidOperationException("Row is a projection marker.");
 
+    /// <summary>Project children inline inside Project, grouping by the source's string identity.</summary>
+    public IReadOnlyList<TItem> Select<TItem>(Expression<Func<T, TItem>> select) where TItem : class
+        => throw new InvalidOperationException("Select is a rooted projection marker. Use ProjectMany for a fragment.");
+
+    /// <summary>Project children inline using an explicit direct string property as the grouping key.</summary>
+    public IReadOnlyList<TItem> Select<TItem>(Expression<Func<T, string>> key,
+        Expression<Func<T, TItem>> select) where TItem : class
+        => throw new InvalidOperationException("Select is a rooted projection marker. Use ProjectMany for a fragment.");
+
+    /// <summary>Describe a reusable collection grouped by the source's string identity.</summary>
+    public RootedCollection<TItem> ProjectMany<TItem>(Expression<Func<T, TItem>> select) where TItem : class
+        => new(Binding, ProjectionBindings.ChildIdentity(Binding), select);
+
     /// <summary>Describe a distinct child collection with a direct string identity.</summary>
     public RootedCollection<TItem> ProjectMany<TItem>(Expression<Func<T, string>> key,
         Expression<Func<T, TItem>> select) where TItem : class => new(Binding, key, select);

@@ -2,6 +2,7 @@ using System.Linq.Expressions;
 using System.Reflection;
 using Cohesive.Authoring;
 using Cohesive.Relations.IR;
+using Cohesive.Relations.Execution;
 
 namespace Cohesive.Relations.Authoring;
 
@@ -62,6 +63,42 @@ internal sealed class ProjectionBindings : ExpressionVisitor
     readonly List<RelationQueryExpressionValueBinding> bindings = [];
     internal IReadOnlyList<RelationQueryExpressionValueBinding> Sources => bindings;
 
+    // Use the same semantic identity as page admission, even if the result renames or omits it.
+    internal static LambdaExpression ChildIdentity(RelationQueryExpressionValueBinding source)
+    {
+        var type = source.ClrType;
+        if (source.Shape is { } id)
+        {
+            var shape = source.Owner.Clr.GetShapeDocument(id).Graph.GetShape(id.ShapeId);
+            if (RelationQueryInMemorySources.DefaultStringIdentity(shape) is { } name)
+            {
+                var path = FieldPath.FromField(name);
+                var members = type.GetProperties(BindingFlags.Instance | BindingFlags.Public)
+                    .Where(p => p.PropertyType == typeof(string) && p.CanRead && p.GetIndexParameters().Length == 0
+                        && source.Owner.ResolveMemberPath(type, [p]) == path).ToArray();
+                if (members is [var property])
+                {
+                    var row = Expression.Parameter(type, "child");
+                    return Expression.Lambda(Expression.Property(row, property), row);
+                }
+            }
+        }
+        throw new ArgumentException($"Cannot infer a unique string identity for {type.Name}. " +
+            "Pass a direct key selector as the first argument to Select or ProjectMany.");
+    }
+
+    internal static bool IsInline(Expression value) =>
+        value is MethodCallExpression { Method.Name: "Select", Method.DeclaringType: { IsGenericType: true } type }
+        && type.GetGenericTypeDefinition() == typeof(RootedBinding<,>);
+
+    internal static RelationQueryExpressionValueBinding InlineSource(MethodCallExpression call) =>
+        ClosureField(call.Object) is IRootedRow row ? row.Source
+            : throw new ArgumentException("Capture the child binding in a local before calling Select.");
+
+    internal static LambdaExpression Selector(Expression argument) =>
+        argument is UnaryExpression { NodeType: ExpressionType.Quote, Operand: LambdaExpression selector }
+            ? selector : throw new ArgumentException("Supply a lambda directly to the inline Select marker.");
+
     internal static PropertyInfo DirectProperty(LambdaExpression selector)
     {
         ArgumentNullException.ThrowIfNull(selector);
@@ -116,6 +153,24 @@ public sealed partial class NestedQueryResultBuilder<TResult>
     internal void MapRoot(RelationQueryExpressionValueBinding source, LambdaExpression key, LambdaExpression select)
         => MapObject(shape, source, key, select, identity, fields, true);
 
+    delegate void CollectionMapper(FieldPath target, RelationQueryExpressionValueBinding source,
+        LambdaExpression key, LambdaExpression select, PropertyInfo? order);
+
+    void MapInline(FieldPath target, MethodCallExpression call)
+    {
+        var source = ProjectionBindings.InlineSource(call);
+        author.RequireBindingVisible(input!.Value, source, nameof(source));
+        var key = call.Arguments.Count == 2 ? ProjectionBindings.Selector(call.Arguments[0])
+            : ProjectionBindings.ChildIdentity(source);
+        var select = ProjectionBindings.Selector(call.Arguments[^1]);
+        // Recover the marker's result type only during authoring. Both syntaxes use the
+        // same typed shape registration, scalar lowering and collection assembly.
+        CollectionMapper template = MapCollection<object>;
+        var map = template.Method.GetGenericMethodDefinition().MakeGenericMethod(call.Method.GetGenericArguments())
+            .CreateDelegate<CollectionMapper>(this);
+        map(target, source, key, select, null);
+    }
+
     internal void MapCollection<TItem>(FieldPath target, RelationQueryExpressionValueBinding source,
         LambdaExpression key, LambdaExpression select, PropertyInfo? order) where TItem : class
     {
@@ -147,6 +202,12 @@ public sealed partial class NestedQueryResultBuilder<TResult>
                     Identity(Expression.Lambda<Func<TResult, string>>(Expression.Property(result, member), result));
                 }
                 else mappings.Add(new(keySlot, path));
+                continue;
+            }
+            if (ProjectionBindings.IsInline(value))
+            {
+                if (!rootObject) throw new ArgumentException("Only root results support collections.");
+                MapInline(path, (MethodCallExpression)value);
                 continue;
             }
             if (ProjectionBindings.Marker<IRootedFragment>(value, "Items") is { } collection)

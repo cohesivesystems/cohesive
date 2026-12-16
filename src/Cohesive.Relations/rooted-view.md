@@ -31,6 +31,26 @@ for interrupted builds and retries. For asynchronous row projections see `materi
 
 ## Project a record or initialize a DTO
 
+For a simple collection, capture the child binding and put its projection
+directly in a result constructor or initializer.
+
+```csharp
+var jobs = RelationQuery.Expression().Rooted<Job>(j => j.Id);
+var parts = jobs.Children<Part>(p => p.JobId);
+var notes = parts.Children<Note>(n => n.PartId);
+var plan = jobs.Project(j => new Summary(j.Id,
+    parts.Select(p => new Item(p.Id)),
+    notes.Select(n => new Item(n.Id)))).BuildRelation(new("Notes"));
+```
+
+`Select` is an expression marker. Use a local binding and pass the lambda directly.
+It groups and sorts by the source identity even when the result renames or omits
+it. Both `Select` and `ProjectMany` use the source shape's declared string identity,
+falling back to a unique `Id` or `id` only when there is no declared identity.
+If inference fails or the collection needs a different grouping key, use
+`parts.Select(p => p.Code, p => new Item(p.Code))`. An explicit collection key
+does not change the provider's source identity or lookup requirements.
+
 Declare a collection once in a helper, then call it on each view's own branch.
 For example, a shipping summary and an invoice can share line ordering and the
 fallback when a product is missing.
@@ -40,7 +60,7 @@ static RootedCollection<Entry> Entries(RootedBranch<Order> orders)
 {
     var lines = orders.Children<Line>(l => l.Owner);
     var product = lines.Optional<Product>(l => l.Product);
-    return lines.ProjectMany(l => l.Id, l => new Entry(l.Id, l.Rank, product.Row.Name ?? l.Product))
+    return lines.ProjectMany(l => new Entry(l.Id, l.Rank, product.Row.Name ?? l.Product))
         .OrderBy(i => i.Rank);
 }
 
