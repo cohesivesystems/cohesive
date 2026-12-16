@@ -87,7 +87,7 @@ public sealed class KeyedAsyncLock<TKey>
         }
     }
 
-    void ReleaseReference(TKey key, Entry entry, bool ownsLease)
+    void ReleaseReference(TKey key, Entry entry, bool ownsLease, object? handoff = null)
     {
         lock (entry)
         {
@@ -98,7 +98,12 @@ public sealed class KeyedAsyncLock<TKey>
                 // Hand off under the registration lock so the last cancelled
                 // waiter cannot retire the semaphore while we release it.
                 if (ownsLease)
+                {
+                    // Only the releasing owner can publish to the next successful
+                    // acquisition. Cancellation never consumes or replaces a value.
+                    entry.Handoff = handoff;
                     entry.Waiters!.Release();
+                }
                 return;
             }
 
@@ -116,6 +121,7 @@ public sealed class KeyedAsyncLock<TKey>
     internal sealed class Entry
     {
         internal SemaphoreSlim? Waiters;
+        internal object? Handoff;
 
         internal int ReferenceCount;
 
@@ -129,11 +135,22 @@ public sealed class KeyedAsyncLock<TKey>
         readonly TKey key;
         readonly Entry entry;
 
+        internal object? Previous { get; }
+
         internal Lease(KeyedAsyncLock<TKey> owner, TKey key, Entry entry)
         {
             this.owner = owner;
             this.key = key;
             this.entry = entry;
+            Previous = entry.Handoff;
+            entry.Handoff = null;
+        }
+
+        internal void ReleaseWith<T>(T value) where T : struct
+        {
+            var currentOwner = Interlocked.Exchange(ref owner, null)
+                ?? throw new ObjectDisposedException(nameof(Lease));
+            currentOwner.ReleaseReference(key, entry, ownsLease: true, handoff: value);
         }
 
         /// <summary>Releases the exclusion and its retained key reference exactly once.</summary>
