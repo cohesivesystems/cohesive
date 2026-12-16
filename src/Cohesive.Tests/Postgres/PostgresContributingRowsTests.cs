@@ -74,7 +74,7 @@ public sealed class PostgresContributingRowsTests
         var canonical = await fixture.Reader.ReadRowsCoreAsync(new Dictionary<QueryParameterId, ObservationValue>(), ordinalStorage: false);
         Assert.Equal(actual.OrderBy(Key).Select(Key), canonical.OrderBy(Key).Select(Key));
         var bounded = new PostgresQueryRowsReader(fixture.Artifact, fixture.Runtime, fixture.Plan, maximumRows: 1, maximumBytes: 32_000_000);
-        if (actual.Length > 1) await Assert.ThrowsAsync<InvalidOperationException>(() => bounded.ReadRowsAsync(new Dictionary<QueryParameterId, ObservationValue>()));
+        if (actual.Length > 1) await Assert.ThrowsAsync<PostgresNpgsqlResultRowLimitExceededException>(() => bounded.ReadRowsAsync(new Dictionary<QueryParameterId, ObservationValue>()));
         var bytes = new PostgresQueryRowsReader(fixture.Artifact, fixture.Runtime, fixture.Plan, maximumRows: 32, maximumBytes: 9);
         await Assert.ThrowsAsync<PostgresNpgsqlResultByteLimitExceededException>(() => bytes.ReadRowsAsync(new Dictionary<QueryParameterId, ObservationValue>()));
         using var cancellation = new CancellationTokenSource(); cancellation.Cancel();

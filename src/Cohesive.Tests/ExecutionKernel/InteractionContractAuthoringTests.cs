@@ -68,6 +68,10 @@ public sealed class InteractionContractAuthoringTests
     public void CreateDomainEvent_RetainsUnsupportedClrShapeDiagnostics()
     {
         var authored = Create<RecursiveEvent>();
+        var conventional = InteractionContractAuthoring.CreateDomainEvent<RecursiveEvent>(new("recursive"), new("1"));
+        Assert.False(conventional.IsValid);
+        Assert.Equal(InteractionContractDiagnosticCodes.ValueSchemaInvalid,
+            Assert.Single(conventional.Document.Metadata.Diagnostics).Code);
 
         Assert.False(authored.IsValid);
         Assert.Equivalent(

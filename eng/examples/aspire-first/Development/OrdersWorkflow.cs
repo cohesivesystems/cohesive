@@ -57,7 +57,7 @@ internal static class OrdersWorkflow
                 Arguments = [typeof(OrdersWorkspace).Assembly.Location, "serve", scratch]
             }), cancellationToken: token);
             var tools = await client.ListToolsAsync(cancellationToken: token);
-            string[] expected = ["check", "compare", "compatibility", "impact", "inspect", "learn", "lookup", "references", "resolve", "workspace"];
+            string[] expected = ["check", "compare", "compatibility", "impact", "inspect", "learn", "lookup", "references", "resolve", "trace_post", "workspace"];
             var discovered = tools.Select(t => t.Name).Order(StringComparer.Ordinal).ToArray();
             Require(discovered.SequenceEqual(expected), $"Unexpected tool inventory: {string.Join(", ", discovered)}.");
             var guide = await Call("learn");

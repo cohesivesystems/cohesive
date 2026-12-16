@@ -159,7 +159,9 @@ public sealed class CancellationIntegrationTests
             setup.Parameters.AddWithValue(CancellationProcess.MaximumReservations);
             await setup.ExecuteNonQueryAsync();
         }
-        var error = await Assert.ThrowsAsync<InvalidOperationException>(() => fixture.Execute(new(new(fixture.OrderId), new("attempt/1"))));
+        var error = await Assert.ThrowsAsync<PostgresNpgsqlResultRowLimitExceededException>(() =>
+            fixture.Execute(new(new(fixture.OrderId), new("attempt/1"))));
+        Assert.Equal(CancellationProcess.MaximumReservations, error.MaximumRows);
         Assert.Contains("complete-result row bound", error.Message);
         Assert.Equal(OrderStatus.Submitted, (await fixture.Order()).Status);
         Assert.Equal(3, (await fixture.Inventory()).Available);

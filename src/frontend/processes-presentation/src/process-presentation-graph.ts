@@ -49,6 +49,7 @@ export type ProcessPresentationElementCategory =
   | 'unresolved-node'
 
 export type ProcessPresentationEdgeKind =
+  | 'compensation'
   | 'contains'
   | 'control'
   | 'definition-reference'
@@ -493,6 +494,11 @@ const processNodeDispositions: ProcessNodeDispositionLedger = {
     project(node, owner, path, context) {
       addContractReference(owner, 'request-contract', node.contract, [...path, 'contract'], context)
       projectRequestOutcomes(owner, node.outcomes, [...path, 'outcomes'], context)
+      const effect = isRecord(node.compensation) && readString(node.compensation.corrects)
+      if (effect) {
+        addDerivedEdge(owner, processPresentationElementId('process-node', effect), 'compensation',
+          'corrects', [...path, 'compensation', 'corrects'], context)
+      }
     },
   },
   emitEvent: {
@@ -546,6 +552,9 @@ const processNodeDispositions: ProcessNodeDispositionLedger = {
     label: 'Join',
     project(node, owner, path, context) {
       addControlEdge(owner, node.next, 'next', [...path, 'next'], context)
+      if (isRecord(node.onCancellation)) {
+        addControlEdge(owner, node.onCancellation.edge, 'on cancellation', [...path, 'onCancellation', 'edge'], context)
+      }
       projectJoinResults(owner, node.fork, node.result, [...path, 'result'], context)
     },
   },
@@ -674,6 +683,9 @@ function projectRequestOutcomes(
 
     addContainmentEdge(owner, outcome, 'outcome', outcomePath, context)
     addContinuation(outcome, rawOutcome.continuation, role, [...outcomePath, 'continuation'], context)
+    if (rawOutcome.onCancellation) {
+      addContinuation(outcome, rawOutcome.onCancellation, 'on cancellation', [...outcomePath, 'onCancellation'], context)
+    }
   })
 }
 

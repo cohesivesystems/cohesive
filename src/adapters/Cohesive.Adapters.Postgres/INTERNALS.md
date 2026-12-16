@@ -496,6 +496,11 @@ created the slot, inspect the named slot and either adopt or remove it before re
 the physical slot is recreated, even when its name is unchanged. This bootstrap path is for a new slot; the ordinary
 `PostgresMaterializationSource` remains available for reconciliation rebuilds that do not require one MVCC snapshot.
 
+For a whole table with a string identity, `PostgresLogicalReplicationMaterializationChangeSource.CreateTableAsync<T>`
+compiles the typed row, placement and column mapping and runs the same preflight as `CreateAsync`.
+Give each table a stable runtime authority. Keep the data source alive for the feed lifetime.
+The provider disposes replication sessions after individual operations. The operator owns the slot.
+
 ### Delivery, durability, and settlement semantics
 
 The source captures opaque, authenticated WAL positions and returns complete committed PostgreSQL transactions in
@@ -523,7 +528,10 @@ covering the page's exact position and delivery identities, and only then call `
 with that checkpoint evidence. Settlement advances and confirms the dedicated slot position; replaying the same
 settlement identity is idempotent, while reusing it for different evidence is rejected. Use
 `PostgresLogicalReplicationMaterializationChangeSource.CreateSettlementId` for the conventional deterministic
-identity derived from the already-durable checkpoint and exact authenticated position. The required order remains:
+identity derived from the already-durable checkpoint and exact authenticated position. By default the feed caches receipts
+for its lifetime. A positive `MaximumCachedSettlements` limits that cache to the most recent settlements
+in insertion order and requires deterministic IDs from `CreateSettlementId`. After eviction, a retry
+rechecks confirmed slot progress and can return a fresh receipt timestamp. The required order remains:
 
 ```text
 apply effects -> commit application checkpoint -> settle PostgreSQL slot -> record settlement receipt
@@ -726,7 +734,10 @@ sealed class LoadSearchDto
 Compiler-generated aliases are deterministic readability aids derived from semantic shape names, bindings, field
 paths, and operation roles. Final result aliases retain canonical output paths (`customerName`), while intermediate
 values preserve their context (`Customer__name`) and derived rowsets describe their role (`LoadSearchDto_result`).
-Punctuation is normalized safely. Repeated names receive stable suffixes, and names longer than PostgreSQL's standard
+Intermediate columns use the local shape name once. For example, `sales/order` yields `order__Id`.
+The full shape and path still distinguish competing names. Result bindings and hidden presence aliases retain
+their original names. Recompiling can change SQL text and the artifact fingerprint. Persisted statements
+keep their original SQL. Punctuation is normalized safely. Repeated names receive stable suffixes, and names longer than PostgreSQL's standard
 63-byte identifier limit are shortened at a Unicode scalar boundary with a semantic digest. Alias text is derived
 artifact metadata rather than a semantic identifier; reconstruction continues to use the explicit result bindings in
 the persisted artifact.

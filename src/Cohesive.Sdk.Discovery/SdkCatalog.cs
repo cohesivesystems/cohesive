@@ -1,0 +1,240 @@
+using System.Reflection;
+
+namespace Cohesive.Sdk.Discovery;
+
+// Each entry points to a package and a decision an author needs to make.
+// Examples are embedded from their tested sources, never read from user paths.
+internal sealed record Capability(string Topic, string Package, string Summary, string Terms,
+    string Details, string? Source = null, string? Setup = null)
+{
+    internal string Card => $"{Topic} ({Package}) — {Summary}";
+
+    internal string Guide()
+    {
+        var text = SdkCatalog.ServiceContext(Topic) is { } context
+            ? $"{Card}\n\n{context}\n\n{SdkCatalog.ServiceExample(Topic)}\n\n## {Topic}\n\n{Details}"
+            : Card + "\n\n" + Details;
+        if (Setup is not null) text += "\n\n```sql\n" + SdkCatalog.Read(Setup) + "\n```";
+        if (Source is not null) text += "\n\n```csharp\n" + SdkCatalog.Read(Source) + "\n```";
+        return text;
+    }
+}
+
+internal static class SdkCatalog
+{
+    internal const string ExternalPostgres = "external-postgres";
+    internal const string ProviderRequests = "provider-requests";
+    internal const string RootedView = "rooted-view";
+    internal const string DurableExecution = "durable-execution";
+    internal const string TransitionAdmission = "transition-admission";
+    internal const string AtomicPost = "atomic-post";
+    internal const string AtomicService = "atomic-service";
+    internal const string Delivery = "entity-delivery";
+
+    internal static readonly string Version = typeof(SdkCatalog).Assembly
+        .GetCustomAttribute<AssemblyInformationalVersionAttribute>()!.InformationalVersion;
+
+    internal static readonly IReadOnlyList<Capability> Topics = Array.AsReadOnly<Capability>(
+    [
+        new(Delivery, "Cohesive.Adapters.Postgres.Integrations",
+            "Deliver durable HTTP requests from persisted entity state with RequestEffect and DeliverFrom.",
+            "recover recovery lost replies reply retry retries worker external provider idempotent background scheduling",
+            "Keep each returned RequestEffect handle. Its receipt guards determine eligibility. Bind each handle to a transport inside DeliverFrom and register the returned worker with services.AddHostedService. Calling RequestEffect alone schedules nothing. " +
+            "The host admits immutable input and stable keys. The provider must deduplicate requests and retain results. For a separate immutable intent use PersistInPostgres.\n\n" +
+            "Use a .NET 10 console project with a Microsoft.AspNetCore.App framework reference and the listed package. Set STUDIO_DB to a disposable PostgreSQL database. This studio demo drives the worker manually and simulates a lost reply before a dependent request.",
+            "EntityDelivery.cs"),
+        new(ProviderRequests, "Cohesive.Integrations",
+            "Call an external HTTP provider with typed rejection and keyed recovery using BindIdempotentJson.",
+            "API JSON command requests idempotent client duplicate retries",
+            "Check the original key before submitting. Declare Failure<T> for terminal rejection on both lookup and submit. Reuse the key and payload after transport errors or unreadable replies. For durable scheduling see entity-delivery.\n\n" +
+            "Run in a .NET 10 console app with the listed package. It prints Unsupported format twice with one POST.",
+            "ProviderRequests.cs"),
+        new(ExternalPostgres, "Cohesive.Adapters.Postgres",
+            "Query external PostgreSQL tables with ReadTable, composite keys, LeftJoin, GroupBy, Sum and All.",
+            "aggregation SQL filter missing rows LINQ relation sort joins grouping",
+            "The writer owns the schema. ReadTable binds existing rows without migrating tables. Set bounds for the workload. " +
+            "Run the SQL on disposable PostgreSQL. Use the C# in a .NET 10 console app referencing the listed package. Set METER_DATABASE to its connection string and run dotnet run -- 7. Expect [{\"MeterId\":1}].",
+            "ExternalPostgres.cs", "writer.sql"),
+        new(RootedView, "Cohesive.Adapters.Postgres",
+            "Maintain a nested document index with PostgresRootedView and order children by sequence.",
+            "collection OrderBy child move parent roots backfill", Read("rooted-view.md")),
+        new(TransitionAdmission, "Cohesive.Transitions",
+            "Reject a command without changing state using Requires for transition admission.",
+            "precondition guard rejected business rule", Read("transition-admission.md")),
+        new("caller-authorization", "Cohesive.Adapters.AspNet",
+            "Authorize a caller at the HTTP boundary and enforce service grants.",
+            "permission actor scope policy ASP.NET forbidden", Read("caller-authorization.md")),
+        new(AtomicPost, "Cohesive.Adapters.Postgres.Services",
+            "Process.Atomic with ProcessQuery.Match, PrepareAtomic and MapAtomicPost.",
+            "single endpoint lambda HTTP command query rollback response",
+            "Use a .NET 10 Web project with Cohesive.Adapters.Postgres.Services, Cohesive.Adapters.AspNet and " +
+            "Cohesive.Analyzers (OutputItemType=Analyzer, ReferenceOutputAssembly=false) at the same version. " +
+            "Run the SQL once on disposable PostgreSQL. Set PASS_DATABASE to its connection string. " +
+            "Save cohesive example atomic-post as Program.cs and run dotnet run. " +
+            "POST http://127.0.0.1:5087/passes/blue/check-in returns 200 then 409 on reuse. Code red is ambiguous (409). " +
+            "An unknown code returns 404. Demo only. Fixed actor and stable codes. " +
+            "Admission denial returns an empty 403. Customize with a host filter. " +
+            "OnSuccess reads after commit.",
+            "AtomicPost.cs", "passes.sql"),
+        new(AtomicService, "Cohesive.Adapters.Postgres.Services",
+            "Bind atomic commands and protected entity reads with Subjects, CreatesFrom, Storage.Postgres, TryTransition and GetMany.",
+            "service composition group routes existing endpoints transactional creation create insert repository repositories mapping persistence process BindAtomic existing host incremental adoption ForServices AddCohesiveServices endpoint endpoints status GET POST authorization grants " +
+            "handle rejected transition rejection outcome refusal continue idempotent collection collections list results array query",
+            "Existing ASP.NET host? Reuse the data source and group participating mappings under one transaction owner. " +
+            "Pass the API binding and persistence.ForServices() to AddCohesiveServices, then call MapServicesAsync<CardApi>(). No root ApplicationModel is required. " +
+            "Every resource needs the exact logical string field named by the identity policy, including JSON aliases. The database column can differ.\n\n" +
+            "Issue a library card and spend one credit in the same PostgreSQL transaction. Lock the existing member before checking for a card so retries can reuse it. " +
+            "Use Transition when rejection must abort. In an atomic Process, assign the result of TryTransition to a local even when both outcomes share a response. A rejection requiring a commit still aborts. " +
+            "Suspend returns false for an inactive card. A repeat still succeeds without a second write. Missing subjects and storage errors still abort, so check existence separately.\n\n" +
+            "GetMany binds an entity filter and projection or a typed collection query. Pass the binding policy for automatic scope filtering. " +
+            "Results inherit the service revision and limits (10,000 rows and 16 MiB by default). Override maximumRows or maximumBytes per operation. Exceeding a limit returns HTTP 422 without partial results.\n\n" +
+            "For external work after commit see entity-delivery. For individual existing-row updates see postgres-transactions.\n\n" +
+            "Use a .NET 10 Web project with Cohesive.Adapters.Postgres.Services, Cohesive.Adapters.AspNet and Cohesive.Analyzers (process generator) at matching versions. " +
+            "Replace Program.cs with this source. Set LIBRARY_DB to a disposable database with schema creation rights and run dotnet run. " +
+            "Run dotnet run -- --existing-host to exercise incremental registration with the same checks. " +
+            "Two loopback hosts use fixed demo identities. Expect Library checks passed.",
+            "AtomicService.cs"),
+        new("postgres-transactions", "Cohesive.Adapters.Postgres",
+            "Apply transitions atomically with InTransactionAsync and PrepareTransition.",
+            "database PostgreSQL transaction rollback commit multiple rows locks receipt PrepareStateOnlyTransition", Read("postgres-transactions.md")),
+        new("machine-replay", "Cohesive.Transitions",
+            "Handle repeated actions in a state machine using NoChange.",
+            "status lifecycle retry duplicate edge transition", Read("machine-replay.md")),
+        new("query-export", "Cohesive.Relations",
+            "Export registered relations with QueryModel.Definition.",
+            "catalog query metadata inspection", Read("query-export.md")),
+        new("assurance", "Cohesive.Transitions.Assurance",
+            "Test transitions offline and generate cases with TransitionAssurance.",
+            "testing tests verification invariants property boundaries machine sequences",
+            "Prepare the transition once with TransitionAssurance.Prepare. Use Execute with an explicit starting state and activation identity. Check result.IsAccepted and result.Kind separately from result.State and result.Outcome. An accepted command can return false. See the runnable example in the Assurance package README. Call EnsureGenerationSupported before GenerateCases. For command sequences see ForSequences and SelectSequences."),
+        new(DurableExecution, "Cohesive.Adapters.DurableTask",
+            "Resume a workflow after a crash with durable execution on Azure Durable Task.",
+            "restart recovery replay scheduler process checkpoint orchestration", Read("durable-execution.md")),
+        new("processes", "Cohesive.Processes",
+            "Compensate a failed payment or cancel a shipment with confirmed receipts using process.Scope.",
+            "saga effects compensation failure cancellation reverse unwind", Read("processes.md")),
+        new("validation", "Cohesive",
+            "Validate typed inputs with InputValidator.",
+            "request body DTO constraints attributes required length validation",
+            "Use InputValidator.Create() for reusable type-level constraints before invoking domain behavior. Keep business rejection on transitions. Use a prepared validator for repeated calls and check validation diagnostics."),
+        new("http-api", "Cohesive.Adapters.AspNet",
+            "Bind an HTTP endpoint to an entity transition with FromBody.",
+            "API route JSON DTO validation rejection ASP.NET",
+            "Use FromBody() when the DTO already matches the transition input. Use FromBody<TBody>((ctx, body) => input) when the route supplies additional data. Classify invalid input separately from a domain conflict. For commands and reads on the same service see atomic-service."),
+        new("materialization", "Cohesive.Adapters.Postgres",
+            "Maintain a persisted view asynchronously with MaterializeAsyncRows.",
+            "materialized projection async incremental worker checkpoint backfill PostgreSQL",
+            "Define the typed relation and its output key first. Bind its source tables and partition, then select PostgreSQL maintenance. Verify the initial publication and updates to affected keys, including deletes.")
+    ]);
+
+    // Only expand a related guide when the author asks for the topic. Indexes and metadata stay small.
+    internal static string? ServiceContext(string topic) => topic switch
+    {
+        TransitionAdmission => "Requires guards one transition. Use TryTransition to handle a rejection in an atomic Process. When a command must read another entity or create a record, put those steps in an atomic Process and bind it to the API.",
+        "postgres-transactions" => "HTTP commands can use an atomic Process.",
+        ProviderRequests or Delivery => "For asynchronous work, commit intent and a stable key in the command. Deliver after commit with entity-delivery.",
+        _ => null
+    };
+
+    internal const string ServiceHint = "For atomic commands and protected reads see atomic-service (Subjects, BindAtomic, ForServices, TryTransition, GetMany).";
+
+    // Region names come from the compiled examples. Resolve only this catalog, never a user path.
+    internal sealed record Example(string Topic, string Name, string Guidance)
+    {
+        internal string Snippet => $"{Get(Topic).Card}\n{Guidance}\n{Code}";
+        internal string Code => Excerpt(Read(Get(Topic).Source
+            ?? throw new InvalidOperationException($"No example source for {Topic}.")), Name);
+    }
+
+    internal static readonly IReadOnlyList<Example> Examples = Array.AsReadOnly<Example>(
+    [
+        new(AtomicService, "Subjects", "BindAtomic serves two commands and protected reads."),
+        new(AtomicService, "TryTransition", "Assign the result to a local in an atomic Process. Suspend returns false on replay. Transition would abort on rejection. Earlier writes can commit when the Process succeeds."),
+        new(AtomicService, "GetMany", "List entities with a read grant. GetMany adds the scope filter from the same access policy passed to BindAtomic. Supply the business filter and projection."),
+        new(AtomicPost, "Process.Atomic", "Strict refusal rolls back."),
+        new(AtomicPost, "PrepareAtomic", "Scope and grants."),
+        new(AtomicPost, "MapAtomicPost", "Read after commit."),
+        new(AtomicService, "AddCohesiveServices", "Register the persistence owner first. After building the host, await app.MapServicesAsync<CardApi>()."),
+        new(AtomicService, "PointRead", "An atomic Process locks the existing parent before checking for a previously issued card."),
+        new(AtomicService, "CreatesFrom", "Create the card from a member. The Issue transition returns a bool."),
+        new(AtomicService, "Storage.Postgres", "Group participating mappings under one transaction owner."),
+        new(Delivery, "Requires", "State guards drive eligibility. Receipt checks run when applying a reply."),
+        new(Delivery, "RequestEffect", "Keep both handles for DeliverFrom. The second request consumes the first receipt."),
+        new(Delivery, "DeliverFrom", "Bind the RequestEffect handles. In a host register the worker as a hosted service instead of disposing it here."),
+        new(Delivery, "PostgresEntityRepositoryMapping", "Bind the job entity to its existing PostgreSQL table."),
+        new(ProviderRequests, "Request", "Declare typed success, terminal rejection and keyed recovery."),
+        new(ProviderRequests, "BindIdempotentJson", "Bind submission and lookup to the same contract, including its rejection code."),
+        new(ProviderRequests, "ExecuteAsync", "Reuse the key and immutable input on retry."),
+        new(ExternalPostgres, "GroupBy", "Group twice and test all members of a left join."),
+        new(ExternalPostgres, "ReadTable", "Map externally owned tables with explicit keys and scalar guarantees."),
+        new(ExternalPostgres, "ReadAsync", "Bind the query once and pass a typed parameter to the reader.")
+    ]);
+
+    internal static Example FindExample(string name, string? topic = null) =>
+        Examples.SingleOrDefault(e => e.Name.Equals(name, StringComparison.OrdinalIgnoreCase)
+            && (topic is null || topic == e.Topic))
+        ?? throw new ArgumentException($"No matching example. Available: {string.Join(", ", Examples.Select(e => e.Name))}.");
+
+    static readonly Lazy<string> Declaration = new(() => FindExample("Subjects").Code);
+    static readonly Lazy<string> Registration = new(() => FindExample("AddCohesiveServices").Code);
+
+    internal static string ServiceExample(string topic) =>
+        topic is Delivery or "postgres-transactions"
+            ? $"CardApi uses Subjects and BindAtomic for commands and protected reads.\n\n{Registration.Value}\n\n" +
+              "MapServicesAsync<CardApi>() maps the routes. See `atomic-service` with `--existing-host`."
+            : $"Library example. Each POST has its own transaction. Both GETs require a read grant.\n\n{Declaration.Value}\n\n" +
+              "Register with AddCohesiveServices and persistence.ForServices(), then MapServicesAsync<CardApi>(). " +
+              "For runnable source, use `cohesive learn atomic-service` or MCP learn(topic=\"atomic-service\", full=true) and run with `--existing-host`.";
+
+    internal static string Excerpt(string source, string region)
+    {
+        var lines = source.ReplaceLineEndings("\n").Split('\n');
+        var open = $"#region {region}";
+        var close = $"#endregion {region}";
+        var start = Array.FindIndex(lines, line => line.Trim() == open);
+        var end = Array.FindIndex(lines, line => line.Trim() == close);
+        if (start < 0 || end <= start + 1 ||
+            Array.FindLastIndex(lines, line => line.Trim() == open) != start ||
+            Array.FindLastIndex(lines, line => line.Trim() == close) != end)
+            throw new InvalidOperationException($"Expected one nonempty {region} region in the example.");
+        return "```csharp\n" + string.Join('\n', lines[(start + 1)..end]) + "\n```";
+    }
+
+    internal static string Read(string name)
+    {
+        using var reader = new StreamReader(typeof(SdkCatalog).Assembly.GetManifestResourceStream(name)
+            ?? throw new InvalidOperationException($"Missing SDK guide resource '{name}'."));
+        return reader.ReadToEnd().TrimEnd();
+    }
+
+    internal static Capability Get(string topic) => Topics.SingleOrDefault(entry => entry.Topic == topic)
+        ?? throw new ArgumentException($"Unknown topic '{topic}'. Available: capabilities, {string.Join(", ", Topics.Select(t => t.Topic))}.");
+
+    internal static string Learn(string topic, string? query = null)
+    {
+        if (topic == "capabilities") return Index(query);
+        if (query is not null) throw new ArgumentException("A search query requires topic=capabilities.");
+        return Get(topic).Guide();
+    }
+
+    internal static string Index(string? query = null, bool examples = false)
+    {
+        var entries = Topics.Where(t => !examples || t.Source is not null);
+        if (query is not null)
+        {
+            ArgumentException.ThrowIfNullOrWhiteSpace(query);
+            if (query.Length > 180) throw new ArgumentException("Search with at most 180 characters.");
+            var terms = Words(query);
+            entries = entries.Select(entry => (entry, score: Words(entry.Card + " " + entry.Terms).Count(terms.Contains)))
+                .Where(hit => hit.score > 0).OrderByDescending(hit => hit.score)
+                .ThenBy(hit => hit.entry.Topic, StringComparer.Ordinal).Take(5).Select(hit => hit.entry);
+        }
+        var cards = string.Join("\n", entries.Select(entry => entry.Card));
+        return cards.Length == 0 ? "No topic matched. List capabilities to see all topics." : cards;
+    }
+
+    static HashSet<string> Words(string text) => text.ToLowerInvariant().Split([' ', '.', ',', '-', '/', '(', ')', '?', ':'],
+        StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+        .Where(word => word.Length > 1 && word is not ("and" or "the" or "to" or "with" or "for" or "an" or "in"))
+        .ToHashSet(StringComparer.OrdinalIgnoreCase);
+}

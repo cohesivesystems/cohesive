@@ -28,7 +28,12 @@ public sealed record ProcessTransitionInvocation(
     ExecutionNodeId Node,
     long Occurrence,
     DateTimeOffset ObservedAtUtc,
-    ProcessActivationContext Context);
+    ProcessActivationContext Context)
+{
+    /// <summary>True only at an invocation that accepts its declared rejection outcome.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public bool ReturnRejection { get; init; }
+}
 
 /// <summary>Complete context of one canonical Process Relation or Query evaluation.</summary>
 /// <param name="Definition">Exact Relation or Query definition reference.</param>

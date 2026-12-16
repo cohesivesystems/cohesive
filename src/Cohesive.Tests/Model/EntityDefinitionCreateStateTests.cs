@@ -110,6 +110,123 @@ public sealed class EntityDefinitionCreateStateTests
         Assert.Contains("unknown field 'Unexpected'", error.Message, StringComparison.OrdinalIgnoreCase);
     }
 
+    sealed class Shipment
+    {
+        public int Quantity { get; set; }
+
+        [System.Text.Json.Serialization.JsonPropertyName("tenant")]
+        public string? Tenant { get; set; }
+
+        public string Id { get; set; } = "first";
+    }
+
+    [Fact]
+    public void CompleteScalarObjectOwnsItsSlotsAndMatchesCanonicalState()
+    {
+        var definition = new EntityDefinition(new("shipment"),
+        [
+            new(new("tenant"), new ScalarTypeRef(ScalarTypeKind.String), nullability: FieldNullability.Nullable),
+            new(new("Id"), new ScalarTypeRef(ScalarTypeKind.String)),
+            new(new("Quantity"), new ScalarTypeRef(ScalarTypeKind.Int32))
+        ]);
+        var shipment = new Shipment { Quantity = int.MinValue };
+        var first = definition.CreateState("first", shipment, 7);
+        var canonical = definition.CreateState("first", ObservationValue.FromObject(shipment).Fields!, 7);
+        Assert.Equal(canonical.Snapshot, first.Snapshot);
+        Assert.Equal(canonical.Observation.ComputeFingerprint(), first.Observation.ComputeFingerprint());
+        if (System.Runtime.CompilerServices.RuntimeFeature.IsDynamicCodeSupported)
+            Assert.IsType<OrdinalObservationFields>(first.Fields);
+
+        shipment.Id = "second";
+        shipment.Quantity = int.MaxValue;
+        shipment.Tenant = "west";
+        var second = definition.CreateState("second", shipment, 8);
+        Assert.Equal(ObservationValue.FromInt64(int.MaxValue), second.Fields["Quantity"]);
+        Assert.Equal(ObservationValue.FromString("west"), second.Fields["tenant"]);
+        Assert.Equal(ObservationValue.Null, first.Fields["tenant"]);
+        Assert.Equal(ObservationValue.FromInt64(int.MinValue), first.Fields["Quantity"]);
+        Assert.Equal("first", first.Fields["Id"].GetRequiredString());
+        Assert.Throws<ArgumentOutOfRangeException>(() => definition.CreateState("second", shipment, -1));
+    }
+
+    [Fact]
+    public void SnapshotOnlyMappingOwnsValuesAndValidatesFallbackState()
+    {
+        var definition = new EntityDefinition(new("shipment"),
+        [
+            new(new("Id"), new ScalarTypeRef(ScalarTypeKind.String)),
+            new(new("tenant"), new ScalarTypeRef(ScalarTypeKind.String), presence: FieldPresence.Optional,
+                nullability: FieldNullability.Nullable),
+            new(new("Quantity"), new ScalarTypeRef(ScalarTypeKind.Int32))
+        ]);
+        var shipment = new Shipment { Quantity = 7 };
+        var snapshot = definition.CreateSnapshot("first", shipment, 9);
+        var explicitFields = ObservationValue.FromObject(shipment).Fields!;
+        shipment.Quantity = 99;
+        Assert.Equal(definition.CreateState("first", explicitFields, 9).Snapshot, snapshot);
+        definition.ValidateObservation(snapshot.Observation);
+
+        var sparse = definition.CreateSnapshot("first", new { Id = "first", Quantity = 7 }, 9);
+        Assert.False(sparse.Observation.TryGetField("tenant", out _));
+        Assert.True(snapshot.Observation.TryGetField("tenant", out var tenant));
+        Assert.Equal(ObservationValue.Null, tenant);
+        Assert.Throws<ArgumentOutOfRangeException>(() => definition.CreateSnapshot("first", shipment, -1));
+        Assert.Throws<SemanticRuleViolationException>(() => definition.CreateSnapshot("first", new { Id = "first" }));
+    }
+
+    [Fact]
+    public void OrdinalValidationUsesReceivingFieldsEvenWhenGraphIdsMatch()
+    {
+        var definition = new EntityDefinition(new("customer"), EntityShape("customer", ScalarTypeKind.String));
+        var shape = EntityShape("customer", ScalarTypeKind.Int64);
+        ShapeGraph graph = new(definition.StateShape.Graph.Id, [shape]);
+        GraphShapeId foreign = new(graph, shape.Id);
+        var layout = ObservationLayout.Create(foreign);
+        var observation = Cohesive.Model.Observation.Create(foreign, layout,
+            System.Collections.Immutable.ImmutableArray.Create(ObservationValue.FromInt64(42)));
+        Assert.Equal(definition.StateShape.QualifiedId, observation.ShapeId);
+        var error = Assert.Throws<SemanticRuleViolationException>(() => definition.ValidateObservation(observation));
+        Assert.Contains("field 'Value'", error.Message);
+    }
+
+    [Fact]
+    public void ProjectionUsesEachDefinitionAndPreservesFirstInvalidField()
+    {
+        var definition = new CustomerEntity().Definition;
+        var row = new { Name = "Acme", Id = "42" };
+        var other = new EntityDefinition(new("other"),
+        [
+            new(new("Name"), new ScalarTypeRef(ScalarTypeKind.Int64)),
+            new(new("Id"), new ScalarTypeRef(ScalarTypeKind.Int64))
+        ]);
+        var invalid = row with { Id = "invalid" };
+        var reference = Assert.Throws<SemanticRuleViolationException>(() =>
+            other.CreateState("a", ObservationValue.FromObject(invalid).Fields!));
+        Assert.Equal("42", definition.CreateState("a", row).Fields["Id"].GetRequiredString());
+        var projected = Assert.Throws<SemanticRuleViolationException>(() => other.CreateState("a", invalid));
+        Assert.Equal(reference.Message, projected.Message);
+        Assert.Contains("'Id'", projected.Message);
+        Assert.Throws<SemanticRuleViolationException>(() =>
+            definition.CreateState("a", new { Id = "42", Name = "Acme", Extra = 1 }));
+    }
+
+    [Fact]
+    public void ScalarObjectRejectsNullWithoutReadingItsGetterAgain()
+    {
+        var definition = new EntityDefinition(new("required"),
+            [new(new("Value"), new ScalarTypeRef(ScalarTypeKind.String), nullability: FieldNullability.NonNullable)]);
+        var source = new CountedNull();
+        var error = Assert.Throws<SemanticRuleViolationException>(() => definition.CreateState("id", source));
+        Assert.Contains("null for non-nullable field 'Value'", error.Message);
+        Assert.Equal(1, source.Calls);
+    }
+
+    sealed class CountedNull
+    {
+        internal int Calls;
+        public string? Value { get { Calls++; return null; } }
+    }
+
     sealed class CustomerEntity : Entity<CustomerEntity>
     {
         public CustomerEntity()

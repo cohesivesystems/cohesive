@@ -1,6 +1,8 @@
+extern alias analyzers;
+
 using System.Collections.Immutable;
 using System.Reflection;
-using Cohesive.Analyzers;
+using analyzers::Cohesive.Analyzers;
 using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.CSharp;
 using Microsoft.CodeAnalysis.Diagnostics;

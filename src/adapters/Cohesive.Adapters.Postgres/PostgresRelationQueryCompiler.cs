@@ -27,9 +27,14 @@ public sealed partial class PostgresRelationQueryCompiler
     public const string CompilerProfile = "cohesive.adapters.postgres.sql/compiler-v3";
 
     readonly Func<PostgresRelationQueryTableBinding, string, SqlExpression>? scanPredicate;
+    readonly PostgresEntitySchema? schema;
 
-    internal PostgresRelationQueryCompiler(Func<PostgresRelationQueryTableBinding, string, SqlExpression> scanPredicate) =>
+    internal PostgresRelationQueryCompiler(PostgresEntitySchema? schema,
+        Func<PostgresRelationQueryTableBinding, string, SqlExpression>? scanPredicate = null)
+    {
+        this.schema = schema;
         this.scanPredicate = scanPredicate;
+    }
 
     /// <summary>Creates a canonical PostgreSQL relation/query compiler.</summary>
     public PostgresRelationQueryCompiler()
@@ -183,7 +188,7 @@ public sealed partial class PostgresRelationQueryCompiler
         {
             try
             {
-                artifacts.Add(new BranchCompiler(context, storageBinding, branch, scanPredicate).Compile(request));
+                artifacts.Add(new BranchCompiler(context, storageBinding, branch, this).Compile(request));
             }
             catch (BranchCompilationException exception)
             {
@@ -288,7 +293,7 @@ public sealed partial class PostgresRelationQueryCompiler
             {
                 try
                 {
-                    new BranchCompiler(context, storageBinding, branch, scanPredicate).Validate();
+                    new BranchCompiler(context, storageBinding, branch, this).Validate();
                 }
                 catch (BranchCompilationException exception)
                 {
@@ -831,14 +836,14 @@ public sealed partial class PostgresRelationQueryCompiler
         readonly SqlAliasAllocator resultAliases = new(PostgresSqlDialect.StandardMaxUtf8ByteLength, StringComparer.Ordinal);
         PostgresRelationQueryPagingContract? paging;
 
-        readonly Func<PostgresRelationQueryTableBinding, string, SqlExpression>? scanPredicate;
+        readonly PostgresRelationQueryCompiler compiler;
 
         public BranchCompiler(
             CompilationContext request,
             PostgresRelationQueryStorageBinding storageBinding,
-            RelationQueryNativeResultBranch branch, Func<PostgresRelationQueryTableBinding, string, SqlExpression>? scanPredicate)
+            RelationQueryNativeResultBranch branch, PostgresRelationQueryCompiler compiler)
         {
-            this.scanPredicate = scanPredicate;
+            this.compiler = compiler;
             this.request = request;
             this.storageBinding = storageBinding;
             this.branch = branch;
@@ -927,8 +932,15 @@ public sealed partial class PostgresRelationQueryCompiler
                 prepared.Terminal.Invariants,
                 [.. decisions],
                 provenance,
-                fingerprint, prepared.Terminal.Contributors);
+                fingerprint, prepared.Terminal.Contributors)
+            {
+                LookupQuery = IsLookup(prepared.Terminal) ? prepared.Terminal.Query : null
+            };
         }
+
+        bool IsLookup(TerminalResult terminal) =>
+            paging is null && !terminal.Presence.IsEmpty && terminal.Contributors.IsEmpty
+                && branch.Kind == RelationQueryNativeResultKind.QueryRows;
 
         bool ExactContributors => request.ProfileFeasibility.Observability.OccurrenceProvenance
             == RelationQueryOccurrenceProvenanceMode.ExactContributors;
@@ -965,7 +977,10 @@ public sealed partial class PostgresRelationQueryCompiler
 
             var scope = CompileNode(branch.Node);
             var terminal = CompileTerminal(scope);
-            var statement = terminal.Query.ToCommandTemplate(PostgresSqlDialect.Instance);
+            var query = terminal.Query.FoldResultProjections();
+            if (IsLookup(terminal))
+                query = query.FoldLookupJoins();
+            var statement = query.ToCommandTemplate(PostgresSqlDialect.Instance);
             var supplied = CreateSuppliedBindings(statement);
             var parameterBindings = CreateParameterBindings(statement);
             var selected = CreateSelectedFields();
@@ -1084,7 +1099,7 @@ public sealed partial class PostgresRelationQueryCompiler
             foreach (var field in fields)
             {
                 var valueContract = RequireValueContract(field.Input);
-                var alias = BoundValueAlias(field.Input.Binding, field.Input.Field.Shape, field.Input.Field.Path);
+                var alias = ValueAlias(field.Input.Field.Shape, field.Input.Field.Path);
                 ScopedValue value;
                 if (table is null)
                 {
@@ -1167,8 +1182,8 @@ public sealed partial class PostgresRelationQueryCompiler
                 right = EnsureOuterPresenceMarkers(right, traversal.Id);
             }
 
-            var leftAlias = RelationAlias($"{ShapeAlias(contract.FromShape)}_rows");
-            var rightAlias = RelationAlias($"{ShapeAlias(contract.ResultShape)}_rows");
+            var leftAlias = RelationAlias($"{LocalShapeAlias(contract.FromShape)}_rows");
+            var rightAlias = RelationAlias($"{LocalShapeAlias(contract.ResultShape)}_rows");
             var leftEnvironment = CreateEnvironment(left, leftAlias);
             var rightEnvironment = CreateEnvironment(right, rightAlias);
 
@@ -1184,7 +1199,9 @@ public sealed partial class PostgresRelationQueryCompiler
                 leftKey = ResolveIdentity(left, leftEnvironment, contract.From, contract.Input.Id, traversal.Id);
                 rightKey = ResolveReference(right, rightEnvironment, contract.Result, contract.Input.Id, traversal.Id);
             }
-            var predicate = CompileEquality(leftKey, rightKey, traversal.Id, nullSafe: false);
+            var defaultIndex = contract.Input.Direction == RelationshipTraversalDirection.Inverse
+                && compiler.schema?.HasDefaultIndex(table.Shape, contract.Definition.SourceReference) == true;
+            var predicate = CompileEquality(leftKey, rightKey, traversal.Id, defaultIndex);
             var builder = new SqlSelectBuilder(left.Query, leftAlias);
             builder.Join(right.Query, rightAlias, ConvertJoin(contract.JoinKind, traversal.Id), predicate.Expression);
             var combined = ProjectCombined(builder, left, leftEnvironment, right, rightEnvironment);
@@ -1217,7 +1234,7 @@ public sealed partial class PostgresRelationQueryCompiler
                 var physical = ResolveField(table, field.Input.Id, contract.Input.Traversal);
                 var valueContract = RequireValueContract(field.Input);
                 ValidatePhysicalValue(valueContract, physical, contract.Input.Traversal, field.Input.Id);
-                var alias = BoundValueAlias(field.Input.Binding, field.Input.Field.Shape, field.Input.Field.Path);
+                var alias = ValueAlias(field.Input.Field.Shape, field.Input.Field.Path);
                 builder.Select(SqlExpression.Column(tableAlias, physical.ColumnName), alias);
                 values.Add(new(field.Input.Binding, field.Input.Field.Path), new(
                     alias,
@@ -1254,7 +1271,7 @@ public sealed partial class PostgresRelationQueryCompiler
         Scope CompileProject(RelationQueryExecutionNode execution, ProjectQueryNode project)
         {
             var input = CompileUnaryInput(execution);
-            var alias = RelationAlias($"{ShapeAlias(project.ResultShape)}_input");
+            var alias = RelationAlias($"{LocalShapeAlias(project.ResultShape)}_input");
             var environment = CreateEnvironment(input, alias);
             var builder = new SqlSelectBuilder(input.Query, alias);
             Dictionary<FieldKey, ScopedValue> values = [];
@@ -1266,7 +1283,7 @@ public sealed partial class PostgresRelationQueryCompiler
                     assignment.ValueSite,
                     environment,
                     requireNonNull: false);
-                var resultAlias = BoundValueAlias(project.ResultBinding, project.ResultShape, assignment.Definition.Target);
+                var resultAlias = ValueAlias(project.ResultShape, assignment.Definition.Target);
                 builder.Select(compiled.Expression, resultAlias);
                 values.Add(new(project.ResultBinding, assignment.Definition.Target), compiled.ToScoped(resultAlias,
                     assignment.Definition.Id));
@@ -1430,7 +1447,7 @@ public sealed partial class PostgresRelationQueryCompiler
             if (ExactContributors) throw Fail(PostgresRelationQueryCompilationDiagnosticCodes.ResultObservabilityUnsupported,
                 "Aggregation requires contributor-set aggregation, which this native target does not yet realize.", aggregate.Id);
             var input = CompileUnaryInput(execution);
-            var alias = RelationAlias($"{ShapeAlias(aggregate.ResultShape)}_input");
+            var alias = RelationAlias($"{LocalShapeAlias(aggregate.ResultShape)}_input");
             var environment = CreateEnvironment(input, alias);
             var builder = new SqlSelectBuilder(input.Query, alias);
             Dictionary<FieldKey, ScopedValue> values = [];
@@ -1497,18 +1514,19 @@ public sealed partial class PostgresRelationQueryCompiler
                 var direction = definition.Direction == QuerySortDirection.Ascending
                     ? SqlSortDirection.Ascending
                     : SqlSortDirection.Descending;
-                var nulls = definition.NullPlacement == QueryNullPlacement.First
+                var boundaryNulls = definition.NullPlacement == QueryNullPlacement.First
                     ? SqlNullPlacement.First
                     : SqlNullPlacement.Last;
-                // A non-null key has no observable null placement. PostgreSQL's default
-                // B-tree ordering is ASC NULLS LAST / DESC NULLS FIRST.
-                if (ranked is not null && IsRequiredNonNull(compiled.Contract) && compiled.PresenceDependencies.IsDefaultOrEmpty)
-                    nulls = direction == SqlSortDirection.Ascending ? SqlNullPlacement.Last : SqlNullPlacement.First;
+                // Only the physical sort may ignore null placement on a proven
+                // non-null key. A keyset continuation can itself be null.
+                var sortNulls = boundaryNulls;
+                if (IsRequiredNonNull(compiled.Contract) && compiled.PresenceDependencies.IsDefaultOrEmpty)
+                    sortNulls = direction == SqlSortDirection.Ascending ? SqlNullPlacement.Last : SqlNullPlacement.First;
                 // The immediate Page orders by these same projected keys. Sorting here
                 // too can make PostgreSQL cost the entire candidate set before the limit.
                 if (ranked is null)
-                    builder.OrderBy(compiled.Expression, direction, nulls);
-                orderings.Add(new(keyAlias, direction, nulls, compiled));
+                    builder.OrderBy(compiled.Expression, direction, sortNulls);
+                orderings.Add(new(keyAlias, direction, sortNulls, boundaryNulls, compiled));
             }
             RequireStableOrdering(orderings, order.Id);
             decisions.Add(Decision(PostgresRelationQueryLoweringDecisionKind.Ordering,
@@ -1539,7 +1557,7 @@ public sealed partial class PostgresRelationQueryCompiler
             PassThrough(builder, input, environment);
             foreach (var ordering in input.Orderings)
             {
-                builder.OrderBy(SqlExpression.Column(alias, ordering.Alias), ordering.Direction, ordering.NullPlacement);
+                builder.OrderBy(SqlExpression.Column(alias, ordering.Alias), ordering.Direction, ordering.SortNulls);
             }
             switch (page.Page)
             {
@@ -1592,7 +1610,7 @@ public sealed partial class PostgresRelationQueryCompiler
                             RuntimeTextBinding: ordering.Expression.RuntimeTextBinding,
                             ConstantText: ordering.Expression.ConstantText);
                         (key, continuation) = PrepareComparison(key, continuation, page.Id, ordering: true);
-                        terms.Add(new(key.Expression, continuation.Expression, ordering.Direction, ordering.NullPlacement));
+                        terms.Add(new(key.Expression, continuation.Expression, ordering.Direction, ordering.BoundaryNulls));
                     }
                     builder.Where(SqlExpression.KeysetAfter(terms.MoveToImmutable()));
                     builder.Limit(keyset.Limit);
@@ -1648,7 +1666,7 @@ public sealed partial class PostgresRelationQueryCompiler
 
         TerminalResult CompileTerminal(Scope scope)
         {
-            var alias = RelationAlias($"{ShapeAlias(branch.Shape)}_result");
+            var alias = RelationAlias($"{LocalShapeAlias(branch.Shape)}_result");
             var environment = CreateEnvironment(scope, alias);
             var builder = new SqlSelectBuilder(scope.Query, alias);
             var resultFields = ImmutableArray.CreateBuilder<PostgresRelationQueryResultFieldBinding>();
@@ -2487,7 +2505,10 @@ public sealed partial class PostgresRelationQueryCompiler
             var converted = value.Kind == ObservationValueKind.Null
                 ? null
                 : PostgresRelationQueryValueConverter.Convert(value, encoding, site.Analysis.Site.Id.Value);
-            return new(SqlExpression.Constant(converted), contract, encoding, null,
+            // The ordinal filter and index prefilter can reference the same text operand.
+            // Keep independently authored literals distinct, even when their values match.
+            var operand = converted is string ? SqlExpression.SharedConstant(converted) : SqlExpression.Constant(converted);
+            return new(operand, contract, encoding, null,
                 PostgresRelationQueryOrderingCapability.None, null, null, null,
                 ConstantText: encoding == PostgresRelationQueryValueEncoding.Text
                               && value.Kind == ObservationValueKind.String
@@ -2532,6 +2553,9 @@ public sealed partial class PostgresRelationQueryCompiler
                 operand.PresenceDependencies);
         }
 
+        static bool IsDirectOperand(Expr expression) =>
+            expression is FieldExpr or FieldRefExpr or ParameterExpr or ConstantExpr or LiteralExpr;
+
         CompiledExpression CompileBinary(
             BinaryExpr binary,
             RelationQueryExpressionSiteAnalysis site,
@@ -2552,17 +2576,36 @@ public sealed partial class PostgresRelationQueryCompiler
                 var equalityLeft = CompileExpression(binary.Left, site, environment, requireNonNull: false);
                 var equalityRight = CompileExpression(binary.Right, site, environment, requireNonNull: false);
                 RequireCompatibleNullEquality(equalityLeft, equalityRight, node);
-                var nonNull = compilingRankedEligibility && IsRequiredNonNull(leftContract) && IsRequiredNonNull(rightContract)
+                // Outer joins can introduce SQL NULL even for required fields. Check both
+                // the semantic site and the physical expression before using strict equality.
+                var nonNull = IsRequiredNonNull(leftContract) && IsRequiredNonNull(rightContract)
+                    && (compilingRankedEligibility || (IsRequiredNonNull(equalityLeft.Contract) && IsRequiredNonNull(equalityRight.Contract)
+                        && IsDirectOperand(binary.Left) && IsDirectOperand(binary.Right)))
                     && equalityLeft.PresenceDependencies.IsDefaultOrEmpty && equalityRight.PresenceDependencies.IsDefaultOrEmpty;
-                var (leftKey, rightKey) = PrepareComparison(equalityLeft, equalityRight, node, ordering: false);
                 var op = binary.Operator == BinaryOperator.Eq
                     ? (nonNull ? SqlBinaryOperator.Equal : SqlBinaryOperator.IsNotDistinctFrom)
                     : (nonNull ? SqlBinaryOperator.NotEqual : SqlBinaryOperator.IsDistinctFrom);
+                var lookup = equalityLeft.Encoding == PostgresRelationQueryValueEncoding.Text
+                    ? LookupTable(binary.Left, equalityLeft, binary.Right)
+                        ?? LookupTable(binary.Right, equalityRight, binary.Left)
+                    : null;
+                var columnEquality = lookup is not null && compiler.schema?.Covers(lookup.Shape) == true;
+                var (leftKey, rightKey) = PrepareComparison(equalityLeft, equalityRight, node,
+                    ordering: false, columnEquality: columnEquality);
                 var comparison = SqlExpression.Binary(op, leftKey.Expression, rightKey.Expression);
+                // Without schema admission the column may equate distinct strings. Byte-equal
+                // strings always match, so the native equality can narrow the index scan while
+                // the original predicate filters false positives. This implication is one-way.
+                if (lookup is not null && !columnEquality && !compilingRankedEligibility
+                    && op == SqlBinaryOperator.Equal && leftKey.Text?.Equality == PostgresRelationQueryTextEqualitySemantics.Ordinal)
+                {
+                    var candidate = SqlExpression.Binary(op, equalityLeft.Expression, equalityRight.Expression);
+                    comparison = SqlExpression.Binary(SqlBinaryOperator.And, comparison, candidate);
+                }
                 // PostgreSQL's built-in default collation is deterministic: text equality
                 // compares bytes. Ordinary indexes can serve these predicates. For joins
                 // expose both collations so either side can use its bound index.
-                if (op == SqlBinaryOperator.Equal && leftKey.Text?.Equality == PostgresRelationQueryTextEqualitySemantics.Ordinal
+                if (!columnEquality && compilingRankedEligibility && op == SqlBinaryOperator.Equal && leftKey.Text?.Equality == PostgresRelationQueryTextEqualitySemantics.Ordinal
                     && binary.Left is FieldExpr && binary.Right is FieldExpr or ParameterExpr or LiteralExpr)
                 {
                     var databaseEquality = SqlExpression.Binary(SqlBinaryOperator.Equal,
@@ -2619,6 +2662,11 @@ public sealed partial class PostgresRelationQueryCompiler
             throw Fail(PostgresRelationQueryCompilationDiagnosticCodes.UnsupportedExpression,
                 $"Binary operator '{binary.Operator}' is outside the exact current PostgreSQL compiler closure.", node);
         }
+
+        PostgresRelationQueryTableBinding? LookupTable(Expr field, CompiledExpression column, Expr value) =>
+            field is FieldExpr or FieldRefExpr && value is ParameterExpr or ConstantExpr or LiteralExpr
+            && column.Placement is { } placement && column.Assignment is null
+                ? storageBinding.ResolveTable(placement) : null;
 
         static void RequireCompatibleNullEquality(
             CompiledExpression left,
@@ -2833,7 +2881,9 @@ public sealed partial class PostgresRelationQueryCompiler
             CompiledExpression left,
             CompiledExpression right,
             QueryNodeId node,
-            bool ordering)
+            bool ordering,
+            bool columnEquality = false,
+            bool defaultIndex = false)
         {
             if (left.Encoding != right.Encoding && !(ExactNumber(left.Encoding) && ExactNumber(right.Encoding)))
             {
@@ -2853,9 +2903,16 @@ public sealed partial class PostgresRelationQueryCompiler
                 RequireOrderingDomain(left, orderingDomain, node);
                 RequireOrderingDomain(right, orderingDomain, node);
             }
+            else if (columnEquality)
+            {
+                return (left, right);
+            }
+            // Use one deterministic collation on both join operands, even if their
+            // physical collations differ. Only equality can use this index hint.
+            var collation = defaultIndex && !ordering ? "default" : evidence.Collation;
             return (
-                left with { Expression = SqlExpression.Collate(left.Expression, evidence.Collation), Text = evidence },
-                right with { Expression = SqlExpression.Collate(right.Expression, evidence.Collation), Text = evidence });
+                left with { Expression = SqlExpression.Collate(left.Expression, collation), Text = evidence },
+                right with { Expression = SqlExpression.Collate(right.Expression, collation), Text = evidence });
         }
 
         static PostgresRelationQueryTextSemantics ChooseTextEvidence(
@@ -2941,11 +2998,11 @@ public sealed partial class PostgresRelationQueryCompiler
             CompiledExpression left,
             CompiledExpression right,
             QueryNodeId node,
-            bool nullSafe)
+            bool defaultIndex)
         {
-            (left, right) = PrepareComparison(left, right, node, ordering: false);
+            (left, right) = PrepareComparison(left, right, node, ordering: false, defaultIndex: defaultIndex);
             return new(SqlExpression.Binary(
-                nullSafe ? SqlBinaryOperator.IsNotDistinctFrom : SqlBinaryOperator.Equal,
+                SqlBinaryOperator.Equal,
                 left.Expression,
                 right.Expression),
                 BooleanContract,
@@ -3172,7 +3229,7 @@ public sealed partial class PostgresRelationQueryCompiler
                         node);
                 }
                 var markerAlias = ValueAlias("__presence", BindingAlias(binding));
-                builder.Select(SqlExpression.Constant(true), markerAlias);
+                builder.Select(SqlExpression.JoinPresence, markerAlias);
                 markers.Add(binding, new(markerAlias, placements[0]));
             }
             ApplyOrder(builder, scope, sourceAlias);
@@ -3266,7 +3323,7 @@ public sealed partial class PostgresRelationQueryCompiler
                 var key = new FieldKey(binding, identity.SemanticPath);
                 var alias = values.TryGetValue(key, out var selectedIdentity)
                     ? selectedIdentity.Alias
-                    : BoundValueAlias(binding, table.Shape, identity.SemanticPath);
+                    : ValueAlias(table.Shape, identity.SemanticPath);
                 if (selectedIdentity.Alias is null)
                 {
                     builder.Select(SqlExpression.Column(tableAlias, identity.ColumnName), alias);
@@ -3283,7 +3340,7 @@ public sealed partial class PostgresRelationQueryCompiler
                 var key = new FieldKey(binding, reference.SemanticPath);
                 var alias = values.TryGetValue(key, out var selectedReference)
                     ? selectedReference.Alias
-                    : BoundValueAlias(binding, table.Shape, reference.SemanticPath);
+                    : ValueAlias(table.Shape, reference.SemanticPath);
                 if (selectedReference.Alias is null)
                 {
                     builder.Select(SqlExpression.Column(tableAlias, reference.ColumnName), alias);
@@ -3382,7 +3439,7 @@ public sealed partial class PostgresRelationQueryCompiler
             foreach (var ordering in scope.Orderings)
             {
                 builder.OrderBy(SqlExpression.Column(sourceAlias, ordering.Alias),
-                    ordering.Direction, ordering.NullPlacement);
+                    ordering.Direction, ordering.SortNulls);
             }
         }
 
@@ -3392,7 +3449,7 @@ public sealed partial class PostgresRelationQueryCompiler
         {
             alias = RelationAlias(table.TableName);
             var builder = new SqlSelectBuilder(new SqlQualifiedTable(table.SchemaName, table.TableName), alias);
-            if (scanPredicate is not null) builder.Where(scanPredicate(table, alias));
+            if (compiler.scanPredicate is { } predicate) builder.Where(predicate(table, alias));
             return builder;
         }
 
@@ -3641,16 +3698,13 @@ public sealed partial class PostgresRelationQueryCompiler
 
         string RelationAlias(string hint) => relationAliases.Allocate(hint, hint, fallback: "rows");
 
-        string BoundValueAlias(ValueBindingId binding, QualifiedShapeId shape, FieldPath path) =>
-            ValueAlias(BindingAlias(binding), ValueAlias(shape, path));
-
         string ValueAlias(QualifiedShapeId shape, FieldPath path)
         {
             var graph = shape.GraphId.Value;
             var semanticShape = shape.ShapeId.Value;
             var semanticPath = PathKey(path);
             return valueAliases.Allocate(
-                $"{ShapeAlias(shape)}__{PathAlias(path)}",
+                $"{LocalShapeAlias(shape)}__{PathAlias(path)}",
                 $"{graph.Length}:{graph}|{semanticShape.Length}:{semanticShape}|{semanticPath.Length}:{semanticPath}",
                 fallback: "value");
         }
@@ -3680,6 +3734,15 @@ public sealed partial class PostgresRelationQueryCompiler
 
         string BindingAlias(ValueBindingId binding) =>
             bindingAliases.GetValueOrDefault(binding, "binding");
+
+        // Intermediate names recur at every SQL scope. Keep the local label once,
+        // and let the allocator distinguish collisions using the full shape and path.
+        static string LocalShapeAlias(QualifiedShapeId shape)
+        {
+            var name = ShapeAlias(shape);
+            var separator = name.LastIndexOfAny(['.', '/']);
+            return separator >= 0 && separator + 1 < name.Length ? name[(separator + 1)..] : name;
+        }
 
         static string ShapeAlias(QualifiedShapeId shape)
         {
@@ -3883,7 +3946,8 @@ public sealed partial class PostgresRelationQueryCompiler
     readonly record struct ScopedOrder(
         string Alias,
         SqlSortDirection Direction,
-        SqlNullPlacement NullPlacement,
+        SqlNullPlacement SortNulls,
+        SqlNullPlacement BoundaryNulls,
         CompiledExpression Expression);
 
     sealed class Scope(

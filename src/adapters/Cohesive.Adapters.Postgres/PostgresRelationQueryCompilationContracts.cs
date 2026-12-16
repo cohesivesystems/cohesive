@@ -646,6 +646,11 @@ public sealed record PostgresRelationQueryLoweringDecision
 /// <summary>One exact canonical result branch compiled to reusable parameterized PostgreSQL SQL.</summary>
 public sealed class PostgresRelationQueryCompiledArtifact
 {
+    // Optional in-memory syntax for reader specialization. Rehydrated artifacts
+    // always use the fingerprinted command without this optimization.
+    [JsonIgnore]
+    internal SqlSelectQuery? LookupQuery { get; init; }
+
     /// <summary>Current persisted PostgreSQL native-artifact schema version.</summary>
     public const string CurrentSchemaVersion = "cohesive.relations.postgres-artifact/v5";
 
@@ -904,41 +909,33 @@ public sealed class PostgresRelationQueryCompiledArtifact
         }
 
         foreach (var binding in Parameters)
-        {
-            ObservationValue value;
-            if (parameters.TryGetValue(binding.Parameter, out var supplied)
-                && supplied.Kind != ObservationValueKind.Undefined)
-            {
-                value = supplied;
-            }
-            else if (binding.Definition.DefaultKind == QueryParameterDefaultKind.Value)
-            {
-                value = binding.Definition.DefaultValue ?? ObservationValue.Null;
-            }
-            else
-            {
-                throw new ArgumentException(
-                    $"Canonical query parameter '{binding.Parameter.Value}' is required by this artifact.",
-                    nameof(parameters));
-            }
-
-            if (!binding.ValueContract.IsSatisfiedByConstant(value))
-            {
-                throw new ArgumentException(
-                    $"Canonical query parameter '{binding.Parameter.Value}' does not satisfy its compiled value contract.",
-                    nameof(parameters));
-            }
-            ValidateRuntimeOrderingDomain(
-                value,
-                binding.OrderingDomain,
-                binding.Parameter.Value,
-                nameof(parameters));
-            values.Add(
-                binding.RuntimeBinding,
-                PostgresRelationQueryValueConverter.Convert(value, binding.Encoding, binding.Parameter.Value));
-        }
+            values.Add(binding.RuntimeBinding, BindParameter(binding,
+                parameters.TryGetValue(binding.Parameter, out var supplied) ? supplied : ObservationValue.Undefined));
 
         return Statement.Bind(PostgresSqlDialect.Instance, values);
+    }
+
+    // The artifact and the prepared native reader share defaulting, validation and
+    // conversion. Callers establish the exact set of allowed keys before binding.
+    internal static object? BindParameter(PostgresRelationQueryParameterBinding binding,
+        in ObservationValue supplied)
+    {
+        ObservationValue value;
+        if (supplied.Kind != ObservationValueKind.Undefined)
+            value = supplied;
+        else if (binding.Definition.DefaultKind == QueryParameterDefaultKind.Value)
+            value = binding.Definition.DefaultValue ?? ObservationValue.Null;
+        else
+            throw new ArgumentException(
+                $"Canonical query parameter '{binding.Parameter.Value}' is required by this artifact.",
+                "parameters");
+
+        if (!binding.ValueContract.IsSatisfiedByConstant(value))
+            throw new ArgumentException(
+                $"Canonical query parameter '{binding.Parameter.Value}' does not satisfy its compiled value contract.",
+                "parameters");
+        ValidateRuntimeOrderingDomain(value, binding.OrderingDomain, binding.Parameter.Value, "parameters");
+        return PostgresRelationQueryValueConverter.Convert(value, binding.Encoding, binding.Parameter.Value);
     }
 
     static void ValidateRuntimeOrderingDomain(

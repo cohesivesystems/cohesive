@@ -1,5 +1,11 @@
 # Cohesive.Transitions
 
+[Authorize callers at the host boundary](caller-authorization.md)
+
+[Reject a command without changing state](transition-admission.md)
+
+[Machine-bound transitions and retries](machine-replay.md)
+
 ## Instance composition
 
 `DomainModel` offers optional instance authoring over `DomainModelBuilder`: declare entities in the derived constructor and use inherited `Definition`. First access freezes the builder and caches the exact immutable entity catalog; late additions fail. Explicit authoring uses no reflection discovery or virtual construction hook. Optional scoped discovery uses the same POCO shape projection.
@@ -19,16 +25,19 @@ dotnet add package Cohesive.Transitions
 
 ## Start with an immutable record
 
-Transition expressions can use ordinary POCO properties without inheriting from `Entity<T>`:
+In a .NET 10 console project with `Cohesive.Transitions` installed, replace `Program.cs` with
+the following code and run `dotnet run`. It prints `True` for a valid definition. This
+step checks authoring without executing a command or connecting to a database.
+The transition reads ordinary record properties without requiring an `Entity<T>` base class.
 
 ```csharp
-public sealed record RunControl(bool Eligible, string Status);
-public sealed record ApproveRun(bool Approved);
-```
+using System;
+using Cohesive.Execution;
+using Cohesive.Model;
+using Cohesive.Model.Serialization;
+using Cohesive.Transitions.Authoring;
+using Cohesive.Transitions.IR;
 
-At application startup, resolve the entity shape and author the transition:
-
-```csharp
 var entity = ObjectEntityDefinition.For<RunControl>(new("run-control"));
 var metadata = new TransitionAuthoringMetadata(
     new("run-control/approve"), new("revision/1"), new("body"),
@@ -43,6 +52,10 @@ var approve = TransitionAuthoring.Create<RunControl, ApproveRun, string>(
             (state, input) => "rejected")
         .Set(new("approve"), state => state.Status, "approved")
         .Return(new("result"), TransitionOutcomeDisposition.Applied, "approved"));
+Console.WriteLine(approve.IsValid);
+
+public sealed record RunControl(bool Eligible, string Status);
+public sealed record ApproveRun(bool Approved);
 ```
 
 The shape and the restricted expressions produce the same canonical Transition IR as explicit entities and direct IR
@@ -175,6 +188,55 @@ Domain entity handles expose `entity.Transition<TInput, TOutcome>(id, revision, 
 with the entity's exact declared shape and caller attribution; no parallel model or invocation-time
 compilation is introduced. Instance methods retain the entity type without repeating it as a method
 argument; generic extension receivers cannot partially infer explicit method type arguments here.
+
+## Optional transition node IDs
+
+Import `Cohesive.Transitions.Authoring` to omit node IDs, including on nested choices,
+matches, cases, fallbacks, locals, collection edits and invariants. For example, an order
+can reject a shipment above its remaining quantity without naming the branch nodes.
+
+```csharp
+t.Choose(choice => choice
+    .Case((o, c) => c.Quantity > o.Remaining,
+        branch => branch.Return(TransitionOutcomeDisposition.DomainRejected, "too many"))
+    .Fallback(branch => branch.Return("ok")));
+```
+
+The authoring builder assigns IDs before lowering. Order-based IDs use the body ID,
+step kind and a shared ordinal across nested branches. Inserting an implicit step can
+renumber later implicit nodes. Keep an explicit ID for any step referenced across edits.
+Existing field-based conventions stay in effect. Definition IDs, revisions, event contracts
+and referenced machine edges still identify the domain concepts the steps use.
+
+## Typed domain events
+
+An event with the same revision for its contract and payload needs two stable identifiers.
+The shipment command and its event can have different payloads.
+
+```csharp
+using Cohesive.Execution;
+using Cohesive.Transitions.Authoring;
+
+var orders = new DomainModelBuilder().Version("1").Entity<Order>("orders");
+var shipped = InteractionContractAuthoring.CreateDomainEvent<Shipped>(new("orders/shipped"), new("1"));
+var ship = orders.Transition<Ship, string>(new("orders/ship"), new("1"), t => t
+    .Requires((o, c) => c.Quantity > 0 && c.Quantity <= o.Remaining, (_, _) => "denied")
+    .Set(o => o.Remaining, (o, c) => o.Remaining - c.Quantity)
+    .Emit(shipped, (_, c) => new Shipped(c.Quantity, "each"))
+    .Return("ok"));
+
+record Order(string Id, long Remaining);
+record Ship(long Quantity);
+record Shipped(long Quantity, string Unit);
+```
+
+The event factory in `Cohesive.Execution` generates provenance from the definition ID.
+Use its full overload for independent schema revisions or custom provenance.
+Check `shipped.Validation` and include `shipped.Document` in the interaction catalog.
+The typed emission lowers to the same exact contract reference and portable expression as
+`Emit(new("shipped"), shipped.Document.Reference, (_, c) => new Shipped(c.Quantity, "each"))`, with an order-derived node ID.
+Use an explicit ID when edits must preserve node identity. The host still owns authority,
+durability, publication and subscriber delivery.
 
 ## Scoped entity discovery and explicit-model verification
 

@@ -1,0 +1,54 @@
+//! Execute a portable application authored in Lean.
+//!
+//! [`Application::load`] checks an artifact and resolves field names, references
+//! and routes once. [`Application::typescript`] generates a revision-pinned client.
+//! The native Runtime owns mutable repositories. Wasm selects a decision from
+//! the same catalog for previews on caller-supplied snapshots.
+//!
+//! # Inspect a compiled artifact
+//!
+//! ```no_run
+//! use cohesive_host::Application;
+//!
+//! # fn main() -> Result<(), String> {
+//! let bytes = std::fs::read("inventory.cohesive").map_err(|e| e.to_string())?;
+//! let plan = Application::load(&bytes)?;
+//! let client = plan.typescript()?;
+//! std::fs::write("application.ts", client).map_err(|e| e.to_string())?;
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! Distribute the generated module alongside the matching `runtime.ts`.
+//! A local preview also requires the Wasm binary and the entire artifact,
+//! including seeds and rules. Only send artifacts safe for client inspection.
+mod plan;
+use plan::Plan;
+pub use plan::{
+    application::Application,
+    package,
+    query::{PhysicalPlan, QueryPlan},
+};
+
+#[cfg(feature = "host")]
+pub use plan::{
+    QueryPins,
+    frame::{APPLICATION_PROFILE, package_application},
+};
+#[cfg(feature = "host")]
+mod host;
+#[cfg(feature = "host")]
+pub use host::Runtime;
+#[cfg(feature = "databases")]
+pub use host::postgres::PostgresApplication;
+#[cfg(feature = "databases")]
+pub use plan::query::live::SqlxDriver;
+#[cfg(feature = "host")]
+pub use plan::query::live::{
+    LiveQuery, QueryCommand, QueryDialect, QueryDriver, QueryLimits, QueryParameter,
+};
+#[cfg(feature = "host")]
+pub use plan::schedule::Schedule;
+
+#[cfg(any(test, not(feature = "host")))]
+mod wasm;

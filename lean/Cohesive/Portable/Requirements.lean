@@ -1,0 +1,84 @@
+import Cohesive.Portable.ApplicationIR
+
+/-!
+# Application interpreter requirements
+
+Requirements cover the whole linked catalog, including private commands.
+These are semantic capabilities. Database placement and limits are separate
+decisions made when binding a deployment.
+-/
+namespace Cohesive.Portable.IR
+
+/-- The application/1 vocabulary. Constructor names are the wire tokens.
+Keep them in ASCII order so derived ordering agrees with the manifest.
+The Rust generator checks this order before emitting the codec. -/
+inductive Capability where
+  /-- One entity commit is atomic. -/
+  | «atomic-entity»
+  /-- Queries can resolve named source catalogs. -/
+  | «catalog-query»
+  /-- Integer operations check the signed 64-bit range. -/
+  | «checked-i64»
+  /-- Command bindings can return a decision or a point projection. -/
+  | decision
+  /-- An atomic entity decision survives host recovery. -/
+  | «durable-atomic-entity»
+  /-- Closed case identities map to stable wire tokens. -/
+  | enums
+  /-- HTTP request and response bindings. -/
+  | http
+  /-- Entity creation from a declared template. -/
+  | initializers
+  /-- Line-delimited request bindings. -/
+  | «json-lines»
+  /-- Query results preserve encounter order and multiplicity. -/
+  | «ordered-bags»
+  /-- Point projections over an entity row. -/
+  | «point-reads»
+  /-- Reusable validation contracts. -/
+  | refinements
+  /-- Entity state, command validation and transition execution. -/
+  | transitions
+  /-- Linked processes including private calls. -/
+  | workflows
+  deriving BEq, Ord, Lean.ToJson, Lean.FromJson
+
+/-- The ordered logical query profile shared by standalone and embedded queries. -/
+def Query.requirements : List Capability := [.«catalog-query», .«ordered-bags», .«checked-i64»]
+
+/-- Derive the minimal set of application profile features in stable tag order.
+Each feature denotes the complete corresponding language fragment at revision 1. -/
+def Application.Definition.requirements (d : Application.Definition) : List Capability := Id.run do
+  let mut tags : Std.TreeSet Capability := {}
+  if !d.entities.isEmpty then
+    tags := tags.insert .transitions
+    tags := tags.insert (match d.repository with
+      | .atomicEntity => .«atomic-entity»
+      | .durableAtomicEntity => .«durable-atomic-entity»)
+  for group in d.entities do
+    if !group.state.queries.isEmpty then tags := tags.insert .«point-reads»
+    if !group.state.creates.isEmpty then tags := tags.insert .initializers
+    for op in group.transitions do
+      if op.requiresArithmetic then tags := tags.insert .«checked-i64»
+      if !op.enums.isEmpty then tags := tags.insert .enums
+      let t := op.document.definition
+      if !t.observation.fields.isEmpty || !t.input.fields.isEmpty then
+        tags := tags.insert .refinements
+  for q in d.queries do
+    for tag in Query.requirements do tags := tags.insert tag
+    if !q.definition.enums.isEmpty then tags := tags.insert .enums
+  for w in d.workflows do
+    tags := (tags.insert .workflows).insert .enums
+    if !w.definition.input.fields.isEmpty then tags := tags.insert .refinements
+  for endpoint in d.endpoints do
+    match endpoint with
+    | .jsonLines .. => tags := tags.insert .«json-lines»
+    | .http route =>
+      tags := tags.insert .http
+      if let .command _ options := route.operation then
+        match options.reply with
+        | .standard => pure ()
+        | _ => tags := tags.insert .decision
+  return tags.toList
+
+end Cohesive.Portable.IR

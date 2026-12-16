@@ -11,6 +11,12 @@ namespace Cohesive.Processes.Execution;
 /// <summary>Stable diagnostics emitted by canonical Process reference interpretation.</summary>
 public static class ProcessExecutionDiagnosticCodes
 {
+    /// <summary>An atomic command aborted on an unhandled transition refusal.</summary>
+    public const string AtomicTransitionRejected = "processes.atomic.transitionRejected";
+
+    /// <summary>An atomic read requiring one row observed zero or multiple rows.</summary>
+    public const string AtomicCardinalityMismatch = "processes.atomic.cardinalityMismatch";
+
     /// <summary>Plan, continuation, or activation evidence is incompatible.</summary>
     public const string ActivationInvalid = "processes.execution.activation.invalid";
 
@@ -419,9 +425,13 @@ public static partial class ProcessReferenceInterpreter
             }
 
             AdmitInputs();
-            if (cancellationFinalization is not null)
+            if (cancellationFinalization is { } pending)
             {
-                return ContinueCancellationFinalization();
+                if (activation.Cancellation is { } repeated && repeated != pending.Intent)
+                    return Rejected(Diagnostic(ProcessExecutionDiagnosticCodes.ActivationInvalid,
+                        "Cancellation conflicts with the retained cancellation command.", cancellationFinalizer?.Id));
+                if (cancellationFinalizer is not null)
+                    return ContinueCancellationFinalization();
             }
             if (!activation.ChildCancellationClosures.IsEmpty)
             {
@@ -430,9 +440,10 @@ public static partial class ProcessReferenceInterpreter
                     "Child cancellation-closure evidence requires an active authored cancellation-finalization occurrence.",
                     node: null));
             }
-            if (activation.Cancellation is not null)
+            if (activation.Cancellation is { } intent && cancellationFinalization is null)
             {
-                return ApplyCancellation();
+                if (!plan.HasReceiptCancellation) return ApplyCancellation();
+                if (BeginReceiptCancellation(intent) is { } decision) return decision;
             }
 
             if (terminal.Kind != ExecutionTerminalOutcomeKind.None)
@@ -535,6 +546,42 @@ public static partial class ProcessReferenceInterpreter
             return null;
         }
 
+        // A pending receipt resumes through the ordinary Request loop, including a reply
+        // admitted in this activation. Child finalizers have their own execution path.
+        ProcessActivationDecision? BeginReceiptCancellation(ProcessCancellationIntent intent)
+        {
+            if (intent.CommandId is null)
+                return Rejected(Diagnostic(ProcessExecutionDiagnosticCodes.ActivationInvalid,
+                    "Receipt cancellation requires the causal command identity.", node: null));
+            if (requests.Count == 0 || !plan.HasCancellationRoute(requests[0].Node))
+            {
+                // Outside the authored scope, retain normal immediate cancellation semantics.
+                cancellationFinalization = new(intent, ProcessCancellationFinalizationPhase.Acknowledged,
+                    activation.ObservedAtUtc);
+                return ApplyCancellation();
+            }
+
+            // Keep every emitted obligation, even when cancellation races a terminal
+            // reply. A validated group always converges at a single settlement barrier.
+            cancellationFinalization = new(intent, ProcessCancellationFinalizationPhase.Compensating,
+                activation.ObservedAtUtc);
+            foreach (var request in requests)
+                AddTrace(ProcessTraceEventKind.CancellationApplied, GetToken(request.Token),
+                    request.Node, detail: "settle-scoped-request");
+            return null;
+        }
+
+        void ResolveReceiptCancellation(ProcessCancellationFinalizationState pending,
+            ProcessTokenState token, DocumentValidationDiagnostic? failure)
+        {
+            cancellationFinalization = new(pending.Intent,
+                failure == null ? ProcessCancellationFinalizationPhase.Acknowledged : ProcessCancellationFinalizationPhase.Failed,
+                pending.RequestedAtUtc, failure);
+            safePointNode = token.Node;
+            AddTrace(ProcessTraceEventKind.CancellationFinalizerResolved, token, token.Node,
+                detail: failure == null ? "compensated" : "intervention");
+        }
+
         ProcessActivationDecision ApplyCancellation()
         {
             if (cancellationFinalizer is null)
@@ -581,13 +628,6 @@ public static partial class ProcessReferenceInterpreter
         {
             var finalization = cancellationFinalization
                 ?? throw new InvalidOperationException("Cancellation-finalization state is unavailable.");
-            if (activation.Cancellation is { } repeated && repeated != finalization.Intent)
-            {
-                return Rejected(Diagnostic(
-                    ProcessExecutionDiagnosticCodes.ActivationInvalid,
-                    "Cancellation intent conflicts with the retained authored finalization occurrence.",
-                    cancellationFinalizer?.Id));
-            }
             if (cancellationFinalizer is null)
             {
                 return Rejected(Diagnostic(
@@ -1297,7 +1337,23 @@ public static partial class ProcessReferenceInterpreter
                     reply.Context.EmissionId,
                     "request-reply",
                     requestOutcome: reply.Outcome.Id);
-                Resume(token, branch.Continuation, reply.Outcome.Value);
+                var continuation = cancellationFinalization?.Phase == ProcessCancellationFinalizationPhase.Compensating
+                    && plan.RecoveryJoin(node.Id) == null
+                    ? branch.OnCancellation ?? throw new InvalidOperationException("Missing cancellation route.")
+                    : branch.Continuation;
+                if (node is RequestProcessNode { SettledResult: { } settled })
+                {
+                    // Only an admitted terminal reply can settle this binding. An ambiguous
+                    // call remains outstanding and cannot reach the join as a refusal.
+                    var value = reply.Outcome switch
+                    {
+                        RequestResultOutcome { Value.Value: { } receipt } => PortableValue.Concrete(settled.Contract, receipt),
+                        RequestFailureOutcome => PortableValue.Null(settled.Contract),
+                        _ => throw new InvalidOperationException("A settled request needs a concrete receipt or definitive refusal.")
+                    };
+                    token = Bind(token, settled, value);
+                }
+                Resume(token, continuation, reply.Outcome.Value);
                 DispositionOtherRequestResults(
                     token.Id,
                     outstanding.Emission,
@@ -1713,7 +1769,7 @@ public static partial class ProcessReferenceInterpreter
                 node.Id,
                 token.Step,
                 activation.ObservedAtUtc,
-                activation.Context));
+                activation.Context) { ReturnRejection = node.ReturnRejection });
             CompleteOperation(token, node.Id, node.Continuation, link.Result, result, node.Receipt);
         }
 
@@ -1833,6 +1889,17 @@ public static partial class ProcessReferenceInterpreter
 
         void ExecuteRequest(ProcessTokenState token, CanonicalProcessNode node)
         {
+            // An execution cut can leave a sibling ready but not emitted. There is
+            // nothing to reconcile for that forward operation. Corrections still run.
+            if (cancellationFinalization?.Phase == ProcessCancellationFinalizationPhase.Compensating
+                && node is RequestProcessNode { SettledResult: { } binding } member
+                && plan.RecoveryJoin(node.Id) is { OnCancellation.Role: ProcessGroupRole.Forward })
+            {
+                AddTrace(ProcessTraceEventKind.CancellationApplied, token, node.Id, detail: "skip-unissued-member");
+                Advance(Bind(token, binding, PortableValue.Null(binding.Contract)), member.Outcomes[0].Continuation.Edge);
+                return;
+            }
+
             if (!ProcessRequestSemantics.TryProject(node, out var semantics))
             {
                 throw new InvalidOperationException(
@@ -2857,6 +2924,12 @@ public static partial class ProcessReferenceInterpreter
             });
             CancelLiveTokens(token.Id);
             CloseAllTokenWork();
+            if (cancellationFinalization is { Phase: ProcessCancellationFinalizationPhase.Compensating } retained)
+            {
+                if (kind == ExecutionTerminalOutcomeKind.Completed)
+                    kind = ExecutionTerminalOutcomeKind.Cancelled;
+                ResolveReceiptCancellation(retained, token, failure);
+            }
             terminal = new(kind, activation.ObservedAtUtc, ExecutionStatusValue.Disclose(value));
             AddTrace(ProcessTraceEventKind.TerminalReached, token, node, detail: kind.ToString());
         }
@@ -2882,7 +2955,11 @@ public static partial class ProcessReferenceInterpreter
                 activation.ObservedAtUtc,
                 timers,
                 active: true,
-                obligationEmission: obligationEmission);
+                obligationEmission: obligationEmission)
+            {
+                IssuedDuringCancellation = cancellationFinalization?.Phase == ProcessCancellationFinalizationPhase.Compensating
+                    && plan.GetNode(node) is RequestProcessNode { Compensation.Corrects: not null }
+            };
             waits.Add(wait);
             ReplaceToken(token with
             {
@@ -3122,7 +3199,8 @@ public static partial class ProcessReferenceInterpreter
                     : fork.ParentRequestObligations;
                 var resolvedOwner = owner with
                 {
-                    Node = join.Next.Target,
+                    Node = cancellationFinalization?.Phase == ProcessCancellationFinalizationPhase.Compensating
+                        && join.OnCancellation is { } recovery ? recovery.Edge.Target : join.Next.Target,
                     Disposition = ExecutionTokenDisposition.Ready,
                     Bindings = bindings,
                     RequestObligations = requestObligations
@@ -3297,6 +3375,8 @@ public static partial class ProcessReferenceInterpreter
                 return;
             }
 
+            if (cancellationFinalization is { Phase: ProcessCancellationFinalizationPhase.Compensating } pending)
+                ResolveReceiptCancellation(pending, token, diagnostic);
             terminal = new(ExecutionTerminalOutcomeKind.Failed, activation.ObservedAtUtc);
             CancelLiveTokens(token.Id);
             CloseAllTokenWork();
