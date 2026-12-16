@@ -147,7 +147,7 @@ internal static class SdkCatalog
             "ParticipantGrant", "IActorCommand", "PostgresMembershipDirectory"),
         new(AtomicService, "ApproveCard", "Process for PostAs. Returning before the guarded transition skips the participant check. This library permits any authorized approver to replay."),
         new(AtomicService, "Subjects", "BindAtomic serves two commands and protected reads."),
-        new(AtomicService, "TryTransition", "Transition aborts on rejection. In an atomic Process use TryTransition for a non-writing refusal you need to handle. The local is the declared outcome itself. For a Boolean, test if (!changed) directly. Earlier writes can commit on success.", "Transition", "ProcessContext.Transition", "ProcessContext.TryTransition"),
+        new(AtomicService, "TryTransition", "Transition aborts on rejection. To handle a non-writing refusal in an atomic Process use TryTransition or pass onRejection: TransitionRejection.ReturnOutcome to Transition. The local is the declared outcome itself. For a Boolean, test if (!changed) directly. Earlier writes can commit on success.", "Transition", "ProcessContext.Transition", "ProcessContext.TryTransition"),
         new(AtomicService, "GetMany", "List entities with a read grant. GetMany adds the scope filter from the same access policy passed to BindAtomic. Supply the business filter and projection."),
         new(AtomicService, "AddCohesiveServices", "Register the persistence owner first. After building the host, await app.MapServicesAsync<CardApi>()."),
         new(AtomicService, "PointRead", "PointRead may find no entity. Handle absence first. Even after a null check, compare an optional flag explicitly, e.g. if (card.Entity.Active == true).", "ProcessContext.PointRead"),

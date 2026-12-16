@@ -5590,10 +5590,21 @@ public sealed class ProcessComputationSourceGenerator : IIncrementalGenerator
 
             transitionReference = AttachTransition(transition.Parameter?.Type, transitionReference);
 
+            var returnRejection = awaited.Kind == AwaitKind.TryTransition;
+            if (Argument(awaited.Invocation, "onRejection") is { } policy)
+            {
+                var mode = policy.Value.ConstantValue;
+                var name = mode.HasValue ? policy.Parameter?.Type.GetMembers().OfType<IFieldSymbol>()
+                    .FirstOrDefault(field => field.HasConstantValue && Equals(field.ConstantValue, mode.Value))?.Name : null;
+                if (name is not ("Abort" or "ReturnOutcome"))
+                    return StatementFailure(policy.Syntax, "onRejection must be a constant TransitionRejection.Abort or TransitionRejection.ReturnOutcome");
+                returnRejection = name == "ReturnOutcome";
+            }
+
             var withReceipt = awaited.Kind == AwaitKind.TransitionWithReceipt;
             var invocationMethod = withReceipt ? "InvokeTransitionWithReceipt" : "InvokeTransition";
             var receiptArgument = withReceipt ? $"receipt: {awaited.OutputVariable}_receipt, "
-                : awaited.Kind == AwaitKind.TryTransition ? "returnRejection: true, " : string.Empty;
+                : returnRejection ? "returnRejection: true, " : string.Empty;
             builderStatements.Add(
                 $"__builder.{invocationMethod}(id: {awaited.Identity.Variable}, transition: {transitionReference}, subject: {subjectValue}, input: {inputValue}, continuation: __builder.Continuation(edge: __builder.Edge(owner: {awaited.Identity.Variable}, role: {nextRole}, target: {successor}, {SourceArguments(awaited.Source, method.Name)}), output: {awaited.OutputVariable}, {SourceArguments(awaited.Source, method.Name)}), {receiptArgument}{SourceArguments(awaited.Source, method.Name)});");
             return true;
@@ -5851,9 +5862,11 @@ public sealed class ProcessComputationSourceGenerator : IIncrementalGenerator
                 return TryEmit(tupleElement, out expression, out failure);
             }
 
-            if (operation is IInvocationOperation required
-                && required.TargetMethod.Name == "RequireValue"
-                && required.TargetMethod.ContainingType.ToDisplayString() == "Cohesive.Processes.Authoring.ProcessContext")
+            static bool IsRequireValue(IInvocationOperation call) =>
+                call.TargetMethod.Name == "RequireValue"
+                && call.TargetMethod.ContainingType.ToDisplayString() == "Cohesive.Processes.Authoring.ProcessContext";
+
+            if (operation is IInvocationOperation required && IsRequireValue(required))
             {
                 if (!TryEmit(required.Arguments[0].Value, out var value, out failure))
                 {
@@ -5877,29 +5890,45 @@ public sealed class ProcessComputationSourceGenerator : IIncrementalGenerator
                     out failure);
             }
 
-            // Indexed projections use the canonical scoped selector, evaluating only the selected element.
-            var indexed = operation;
-            List<string> indexedPath = [];
+            // Resolve immutable aliases before selecting serialized fields on the receiver.
+            var receiver = operation;
+            List<string> pathParts = [];
             while (true)
             {
-                if (TryResolvePureAlias(indexed, out var indexedAlias))
+                if (TryResolvePureAlias(receiver, out var receiverAlias))
                 {
-                    indexed = Strip(indexedAlias);
+                    receiver = Strip(receiverAlias);
                     continue;
                 }
-                if (indexed is not IPropertyReferenceOperation { Instance: not null } member) break;
-                indexedPath.Add(SerializedName(member.Property) ?? member.Property.Name);
-                indexed = Strip(member.Instance);
+                if (receiver is not IPropertyReferenceOperation { Instance: not null } member) break;
+                pathParts.Add(SerializedName(member.Property) ?? member.Property.Name);
+                receiver = Strip(member.Instance);
             }
-            if (indexed is IArrayElementReferenceOperation { Indices.Length: 1 } element)
+            string Selector()
+            {
+                pathParts.Reverse();
+                return pathParts.Count == 0 ? "new global::Cohesive.Model.CurrentItemExpr()"
+                    : "global::Cohesive.Model.Expr.Field(new global::Cohesive.Model.FieldPath([global::Cohesive.Model.FieldPathSegment.ForField(\"item\"), " + string.Join(", ", pathParts.Select(part => $"global::Cohesive.Model.FieldPathSegment.ForField({Literal(part)})")) + "]))";
+            }
+
+            if (pathParts.Count > 0 && receiver is IInvocationOperation call && IsRequireValue(call))
+            {
+                // Requiring the full path instead would incorrectly reject a nullable leaf.
+                if (!TryEmit(call, out var source, out failure))
+                {
+                    expression = string.Empty;
+                    return false;
+                }
+                expression = $"new global::Cohesive.Model.CallExpr(global::Cohesive.Model.ExprFunctionNames.SelectMember, [{source}, {Selector()}], {ReturnType(operation.Type)})";
+                return true;
+            }
+
+            if (receiver is IArrayElementReferenceOperation { Indices.Length: 1 } element)
             {
                 if (!TryEmit(element.ArrayReference, out var array, out failure)
                     || !TryEmit(element.Indices[0], out var index, out failure))
                 { expression = string.Empty; return false; }
-                indexedPath.Reverse();
-                var selector = indexedPath.Count == 0 ? "new global::Cohesive.Model.CurrentItemExpr()"
-                    : "global::Cohesive.Model.Expr.Field(new global::Cohesive.Model.FieldPath([global::Cohesive.Model.FieldPathSegment.ForField(\"item\"), " + string.Join(", ", indexedPath.Select(part => $"global::Cohesive.Model.FieldPathSegment.ForField({Literal(part)})")) + "]))";
-                expression = $"new global::Cohesive.Model.CallExpr(global::Cohesive.Model.ExprFunctionNames.ElementAt, [{array}, {index}, {selector}], {ReturnType(operation.Type)})";
+                expression = $"new global::Cohesive.Model.CallExpr(global::Cohesive.Model.ExprFunctionNames.ElementAt, [{array}, {index}, {Selector()}], {ReturnType(operation.Type)})";
                 failure = string.Empty;
                 return true;
             }

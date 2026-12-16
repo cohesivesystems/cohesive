@@ -2643,6 +2643,72 @@ public sealed class ProcessComputationGeneratorCompileTimeTests
                 || diagnostic.Id == "CS1503");
     }
 
+    [Theory]
+    [InlineData("(TransitionRejection)99")]
+    [InlineData("Mode")]
+    public void RejectionPolicyMustBeKnownAtBuildTime(string policy)
+    {
+        var source = $$"""
+            using Cohesive.Processes.Authoring;
+            using Cohesive.Transitions.Authoring;
+            using Cohesive.Processes.IR;
+
+            [Process("test/decision", "1", AtomicIsolation = ProcessIsolation.ReadCommitted)]
+            public sealed partial class Decision : ProcessModel<string, bool>
+            {
+                static Transition<Item, string, bool> Approve => null!;
+                static TransitionRejection Mode => TransitionRejection.Abort;
+                protected override async ProcessTask<bool> Execute(ProcessContext process, string input)
+                {
+                    var approved = await process.Transition(Approve, input, input, onRejection: {{policy}});
+                    return approved;
+                }
+            }
+            public sealed record Item(string Id);
+            """;
+        var result = RunGenerator(CreateCompilation(source), out _);
+        Assert.Contains("onRejection must be a constant", Assert.Single(result.Diagnostics).GetMessage());
+    }
+
+    [Fact]
+    public void RequiredLocalPreservesNestedWirePathAndExplicitTypedRefusal()
+    {
+        var source = """
+            using Cohesive.Processes.Authoring;
+            using Cohesive.Transitions.Authoring;
+            using Cohesive.Processes.IR;
+            using System.Text.Json.Serialization;
+
+            [Process("test/decision", "1", AtomicIsolation = ProcessIsolation.ReadCommitted)]
+            public sealed partial class Decision : ProcessModel<Request, bool>
+            {
+                static Transition<Item, bool, bool> Approve => null!;
+                protected override async ProcessTask<bool> Execute(ProcessContext process, Request input)
+                {
+                    var policy = process.RequireValue(input.Policy);
+                    var approved = await process.Transition(Approve, input.Id, policy.Rules.Paused,
+                        onRejection: TransitionRejection.ReturnOutcome);
+                    return approved;
+                }
+            }
+            public sealed record Request(string Id, Policy? Policy);
+            public sealed record Policy(Rules Rules);
+            public sealed record Rules([property: JsonPropertyName("paused_flag")] bool Paused);
+            public sealed record Item(string Id);
+            """;
+        var compilation = CreateCompilation(source).AddReferences(
+            MetadataReference.CreateFromFile(typeof(System.Text.Json.Serialization.JsonPropertyNameAttribute).Assembly.Location));
+        var result = RunGenerator(compilation, out var compiled);
+        Assert.Empty(result.Diagnostics);
+        Assert.DoesNotContain(compiled.GetDiagnostics(), d => d.Severity == Microsoft.CodeAnalysis.DiagnosticSeverity.Error);
+        var code = Assert.Single(result.Results.SelectMany(r => r.GeneratedSources)).SourceText.ToString();
+        Assert.Contains("ExprFunctionNames.SelectMember", code);
+        Assert.Contains("ExprFunctionNames.RequireValue", code);
+        Assert.Contains("ForField(\"Rules\")", code);
+        Assert.Contains("ForField(\"paused_flag\")", code);
+        Assert.Contains("returnRejection: true", code);
+    }
+
     [Fact]
     public void BooleanTransitionResultDoesNotHaveAnOutcomeWrapper()
     {
