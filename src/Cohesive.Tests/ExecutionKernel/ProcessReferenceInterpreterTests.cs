@@ -604,6 +604,47 @@ public sealed class ProcessReferenceInterpreterTests
     }
 
     [Fact]
+    public void RepeatedSubjectSharesOnlyTheWrapperWithinOneActivation()
+    {
+        var transition = DefinitionReference("transition/apply", '1');
+        var input = Expr.BoundValue(ProcessBindingIds.Input);
+        InvokeTransitionProcessNode Call(string id, Expr subject, string next) =>
+            new(new(id), transition, subject, input, new(Edge("edge/" + id, next)));
+        var plan = Compile(Definition("first",
+            Call("first", input, "second"),
+            Call("second", input, "other"),
+            Call("other", Expr.Const("account/1"), "number"),
+            Call("number", Expr.Const(1L), "last"),
+            Call("last", input, "return"),
+            new ReturnProcessNode(new("return"), input)),
+            definitions: [new(transition, ProcessDefinitionLinkKind.Transition, StringContract, StringContract)]);
+
+        // A distinct string with the same text must not replace the exact input object.
+        var text = new string("account/1".ToCharArray());
+        var initial = ProcessReferenceInterpreter.Create(plan, Continuation(), StringValue(text));
+        PortableValue Run(string id)
+        {
+            var host = new RecordingHost();
+            var decision = ProcessReferenceInterpreter.Activate(
+                plan, initial, Activation(id, ProcessActivationCause.Start), host);
+            Assert.Equal(ProcessActivationDisposition.Completed, decision.Disposition);
+            Assert.Equal([0L, 1L, 2L, 3L, 4L], host.Transitions.Select(call => call.Occurrence));
+            Assert.Equal(5, decision.Evidence.Trace.Count(item => item.Kind == ProcessTraceEventKind.OperationCompleted));
+            var subjects = host.Transitions.Select(call => call.Subject).ToArray();
+            Assert.Same(text, subjects[0].Value?.String);
+            Assert.NotEqual(StringContract, subjects[0].Contract);
+            Assert.Same(subjects[0], subjects[1]);
+            Assert.Equal(subjects[0], subjects[2]);
+            Assert.NotSame(subjects[0], subjects[2]);
+            Assert.Equal(ObservationValue.FromInt64(1), subjects[3].Value);
+            Assert.Same(text, subjects[4].Value?.String);
+            return subjects[0];
+        }
+
+        Assert.NotSame(Run("first-activation"), Run("second-activation"));
+    }
+
+    [Fact]
     public void HostResultContractViolationProducesTheDedicatedStructuredDiagnostic()
     {
         var relation = DefinitionReference("relation/invalid-result", '5');

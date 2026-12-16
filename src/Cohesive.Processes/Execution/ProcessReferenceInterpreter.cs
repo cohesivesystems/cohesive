@@ -389,6 +389,7 @@ public static partial class ProcessReferenceInterpreter
         readonly ProcessContinuationState original;
         readonly ProcessActivation activation;
         ProcessExpressionReferenceEvaluation? expressions;
+        PortableValue? lastStringSubject;
         static readonly PortableExpressionReferenceEvaluator evaluator = new(
             ProcessExpressionLanguage.Capabilities,
             "Process reference interpreter");
@@ -1816,7 +1817,7 @@ public static partial class ProcessReferenceInterpreter
                     node.Id));
                 return default;
             }
-            var subject = EvaluateUntyped(node.Subject, token);
+            var subject = EvaluateSubject(node.Subject, token);
             var input = EvaluateTyped(node.Input, link.Input, token);
             return Invoke(new(
                 plan.DefinitionReference,
@@ -3543,6 +3544,23 @@ public static partial class ProcessReferenceInterpreter
         {
             var result = (expressions ??= new()).Evaluate(evaluator, expression, token.Bindings, out var direct);
             return ValidateRuntimeValue(result, contract, token.Node, direct);
+        }
+
+        PortableValue EvaluateSubject(Expr expression, ProcessTokenState token)
+        {
+            // Always evaluate against the current token. Only this activation owns the
+            // previous immutable wrapper, and every subject uses the same untyped contract.
+            var value = Evaluate(expression, token);
+            if (value.State != PortableValueState.Concrete || value.Observation.Kind != ObservationValueKind.String)
+            {
+                lastStringSubject = null;
+                return value.ToPortable(UntypedValueContract);
+            }
+
+            if (lastStringSubject is { } previous && ReferenceEquals(previous.Value?.String, value.Observation.String))
+                return previous;
+
+            return lastStringSubject = value.ToPortable(UntypedValueContract);
         }
 
         PortableValue EvaluateUntyped(Expr expression, ProcessTokenState token) =>
