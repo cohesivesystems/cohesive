@@ -28,6 +28,8 @@
     <EmbeddedResource Include="../../eng/examples/entity-delivery/Program.cs" LogicalName="EntityDelivery.cs" />
     <EmbeddedResource Include="../Cohesive.Tests/Postgres/AtomicLambdaTests.cs" LogicalName="AtomicMatch.cs" />
     <EmbeddedResource Include="../Cohesive.Tests/Postgres/AtomicRollbackTests.cs" LogicalName="AtomicRollback.cs" />
+    <EmbeddedResource Include="../../eng/examples/atomic-post/Program.cs" LogicalName="AtomicPost.cs" />
+    <EmbeddedResource Include="../../eng/examples/atomic-post/setup.sql" LogicalName="passes.sql" />
     <EmbeddedResource Include="../../eng/examples/atomic-service/Program.cs" LogicalName="AtomicService.cs" />
   </ItemGroup>
 </Project>
