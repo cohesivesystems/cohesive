@@ -11,7 +11,6 @@ using Cohesive.Model;
 using Cohesive.Prelude;
 using Cohesive.Processes.Authoring;
 using Cohesive.Processes.IR;
-using Cohesive.Relations.Authoring;
 using Cohesive.Storage;
 using Cohesive.Transitions.Authoring;
 using Npgsql;
@@ -91,21 +90,18 @@ sealed class CardApi : ApiBindingModel
     {
         var issue = new IssueCard();
         #region GetMany
-        var suspended = new QueryModelBuilder().WithInput<string>("campus")
-            .Array("library/suspended", (q, campus) => q.Source(Cards)
-                .Where(c => c.Campus == campus.Value && !c.Active)
-                .Select(c => new SuspendedCard(c.Id)));
+        var access = new IdentityServiceInvocationAuthorization("campus", new("Campus"));
         var service = Service.Define(new("library/cards"), new("1"), issue.Provenance)
             .Subjects<Admission>(new("cards.write"), TimeSpan.FromSeconds(5),
                 r => r.Accepted(Admission.Accepted).NotFound(Admission.Missing).Conflict(Admission.Conflict))
             .Post("issue", "/cards/{id}/issue", issue)
             .Post("suspend", "/cards/{id}/suspend", new SuspendCard())
             .Get("status", "/cards/{id}", Cards, new("cards.read"), c => new CardStatus(c.Active))
-            .GetMany("suspended", "/suspended-cards", suspended, new("cards.read"))
+            .GetMany("suspended", "/suspended-cards", Cards, new("cards.read"), access,
+                where: c => !c.Active, select: c => new SuspendedCard(c.Id))
             .Build();
         #endregion GetMany
-        Bindings.BindAtomic(new("library", "north"),
-            new IdentityServiceInvocationAuthorization("campus", new("Campus")), service);
+        Bindings.BindAtomic(new("library", "north"), access, service);
     }
 }
 #endregion Subjects

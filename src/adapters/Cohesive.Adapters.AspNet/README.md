@@ -592,6 +592,21 @@ control of authentication challenges.
 
 ### A protected collection
 
+For an entity list, pass the same identity policy to the operation and to `Bindings.BindAtomic`.
+Only write the business predicate and projection. For example, with
+`var access = new IdentityServiceInvocationAuthorization("tenant", new("Tenant"));`
+add this next to the status GET before building the group.
+
+```csharp
+.GetMany("reserved", "/reserved", domain.Orders, new("orders.read"), access,
+    where: o => o.Reserved, select: o => new OrderRow(o.Id))
+```
+
+The generated relation first requires the logical owner field to equal the admitted scope.
+A business predicate containing OR cannot widen that scope. Registration still verifies the
+query against the binding policy. The query ID is `{serviceId}/collections/{operationId}`.
+Keep an explicitly named query when sharing its definition across multiple consumers.
+
 In a `QueryModel`, declare a direct array of projected rows. The owner comparison must be a mandatory
 predicate on the single source. It can be combined with further filters using `&&`.
 
