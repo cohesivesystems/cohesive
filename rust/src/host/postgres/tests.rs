@@ -1,6 +1,39 @@
-//! Runs only against the disposable database created by check.py.
+//! Static deployment checks and operation tests against the disposable database in check.py.
 use super::*;
 use crate::host::storage::tests::{artifact, exercise, stock};
+
+#[test]
+fn deployment_admission_checks_the_exact_composition() {
+    // The command fixture requests host-lifetime receipts. Unlike the durable
+    // benchmark it permits asynchronous acknowledgment.
+    let payload: Json =
+        serde_json::from_str(include_str!("../../plan/storage_vectors.json")).unwrap();
+    let mut spec = json!({
+        "profile": infra::DEPLOYMENT,
+        "program": payload["model"],
+        "infrastructure": {
+            "id": "local/test", "revision": 1,
+            "storage": {"version": 17, "isolation": "readCommitted", "durability": "asynchronous"},
+            "entities": "optimistic", "processes": "serialReplay",
+            "admission": {"capacity": 2, "acceptLoss": {"owner": "test", "reason": "disposable"}}
+        }
+    });
+    let load = |value: &Json| {
+        let bytes = crate::package(&value.to_string()).unwrap();
+        PostgresDeployment::load(bytes.as_bytes())
+    };
+    assert_eq!(load(&spec).unwrap().admission_capacity(), 2);
+    let mut changed = spec.clone();
+    changed["infrastructure"]["storage"]["isolation"] = json!("serializable");
+    changed["infrastructure"]["admission"]["capacity"] = json!(infra::ADMISSION_LIMIT + 1);
+    assert_eq!(
+        load(&changed).err().unwrap(),
+        r#"deployment blocked ["unsupportedIsolation","invalidCapacity"]"#
+    );
+    spec["infrastructure"]["extra"] = json!(true);
+    assert!(load(&spec).is_err());
+    assert!(PostgresDeployment::load(artifact().as_bytes()).is_err());
+}
 
 #[tokio::test]
 #[ignore = "requires the isolated PostgreSQL fixture in examples/fulfillment/check.py"]
@@ -100,7 +133,10 @@ async fn live_storage_contract() {
 async fn live_workflow_replay() {
     let url = std::env::var("COHESIVE_STORAGE_TEST_URL").unwrap();
     let bytes = std::fs::read(std::env::var("COHESIVE_STORAGE_TEST_MODEL").unwrap()).unwrap();
-    let pg = PostgresApplication::prepare(&bytes, &url).unwrap();
+    let pg = PostgresDeployment::load(&bytes)
+        .unwrap()
+        .connect(&url)
+        .unwrap();
     pg.verify().await.unwrap();
     let rows: Vec<(String, Json, Option<String>)> =
         sqlx::query_as("SELECT instance,input,outcome FROM cohesive.invocations")

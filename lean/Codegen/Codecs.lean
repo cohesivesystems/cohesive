@@ -1,5 +1,5 @@
 import Lean
-import Cohesive.Infra
+import Cohesive.Deployment
 import Cohesive.Portable.FrameWire
 import Cohesive.Portable.RuntimeWire
 import Cohesive.Portable.RuntimeStatus
@@ -88,7 +88,11 @@ private def runtimeNames : List Name := dispatchNames ++ browserNames ++
    ``Wire.Runtime.QueryFailure, ``Wire.Runtime.QueryResult, ``Wire.Runtime.Observed, ``Wire.Runtime.Simulation]
 
 private def infraNames : List Name :=
-  [``Cohesive.Infra.Check, ``Cohesive.Infra.Rule, ``Cohesive.Infra.Decision]
+  [``Cohesive.Infra.Check, ``Cohesive.Infra.Rule, ``Cohesive.Infra.Decision,
+   ``Cohesive.Infra.Durability, ``Cohesive.Infra.Isolation, ``Cohesive.Infra.Postgres,
+   ``Cohesive.Infra.EntityExecution, ``Cohesive.Infra.ProcessExecution,
+   ``Cohesive.Infra.AcceptAdmissionLoss, ``Cohesive.Infra.LocalAdmission,
+   ``Cohesive.Infra.Infrastructure, ``Cohesive.Infra.DeploymentSpec, ``Cohesive.Infra.Gap]
 
 private def nativeName (n : Name) := processNames.contains n || journalNames.contains n
 
@@ -143,7 +147,7 @@ private def derives (n : Name) : String :=
         ``Wire.Placement.Limits, ``Wire.Placement.Decision].contains n then "Clone, Copy, "
     else if [``Wire.Journal.Wait, ``Process.WaitObservation, ``Wire.Journal.Start, ``Wire.Journal.Ticket,
         ``Wire.Journal.ChildRequest, ``Wire.Journal.ChildStep, ``Wire.Journal.Delivery].contains n then "Clone, "
-    else if [``Cohesive.Infra.Rule, ``Wire.Kind, ``Wire.Layout, ``Wire.SharedState, ``Wire.Domain,
+    else if infraNames.contains n || [``Wire.Kind, ``Wire.Layout, ``Wire.SharedState, ``Wire.Domain,
         ``Wire.Entity, ``Wire.Reference, ``Wire.Expr].contains n then "Clone, "
     else ""
   "#[derive(" ++ extra ++ "Debug, PartialEq, Eq, Deserialize, Serialize)]\n"
@@ -439,6 +443,8 @@ private def infraModule : MetaM String := do
   let decls ← infraNames.mapM declaration
   return "#[cfg(feature = \"databases\")]\npub(crate) mod infra {\n" ++
     "use super::Capability;\nuse serde::{Deserialize, Serialize};\n" ++
+    "pub(crate) const DEPLOYMENT: &str = " ++ reprStr Cohesive.Infra.deploymentProfile ++ ";\n" ++
+    "pub(crate) const ADMISSION_LIMIT: u64 = " ++ toString Cohesive.Infra.admissionLimit ++ ";\n" ++
     "pub(crate) const PROFILE: &str = " ++ reprStr Cohesive.Infra.postgresProfile ++ ";\n" ++
     "pub(crate) const RULES: &str = " ++ reprStr (toJson Cohesive.Infra.postgres).compress ++ ";\n" ++
     String.intercalate "\n" decls ++ "}\n"

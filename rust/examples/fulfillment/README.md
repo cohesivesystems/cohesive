@@ -51,6 +51,48 @@ and its HTTP client and error module from commit
 its own seed on a separate database. The baseline produces 52 observations.
 The evaluator working tree is unused. No grader or task is packaged.
 
+## Declare and build the deployment
+
+[BenchmarkDeployment.lean](../../../lean/Examples/BenchmarkDeployment.lean)
+binds the [application](../../../lean/Examples/Benchmark.lean) to a versioned
+PostgreSQL resource, an entity publication protocol, a process executor and
+an admission queue. Evaluate `deployment.diagnostics` in Lean to see all
+static policy gaps together. Export also checks application linking and
+transition obligations. The Rust driver checks the entire nested application,
+including whether every workflow can run on the serial executor.
+
+From `lean/` with the packaged SDK on PATH, build the two projections independently.
+
+```sh
+cohesive build Examples/BenchmarkApplication.lean application.cohesive
+cohesive deployment Examples/BenchmarkDeployment.lean benchmark.cohesive
+```
+
+The fulfillment binary now requires the deployment artifact. Rebuild old
+bundles with `rust/package.sh`. The application entry point moved from
+`Benchmark.lean` to `BenchmarkApplication.lean` so multiple declarations can
+import the same model. The database pin still covers the application and
+partition. A capacity change produces a new deployment digest and leaves
+existing receipts usable. Bump the infrastructure revision when changing
+the declaration. Deploy reviewed artifacts through a trusted channel.
+Checksums detect changes but cannot authenticate approvals.
+
+The local profile requires PostgreSQL 17 with a read committed session
+default and synchronous acknowledgment. Setup checks settings before DDL.
+Inspection reports the declaration and its digest under `deployment`, the
+observed session under `settings`, and mismatches under `drift`. The database
+URL stays outside the declaration. The adapter assumes homogeneous sessions
+across its pool. It does not provision PostgreSQL or change cluster defaults.
+
+`admission.acceptLoss?` records who accepts losing pending requests, polling
+handles and duplicate suppression on restart, and why. It applies only to the
+local queue in this composition. Its lifetime capacity must be between 1 and
+100,000. A missing owner or rationale blocks deployment. Queue acceptance
+cannot waive a storage requirement, request exclusive turns or supply a
+recovery scheduler. The [Lean proof](../../../lean/Examples/Proofs/Benchmark.lean)
+covers the durability diagnostic. Live checks and adapter tests cover separate
+premises. Approval authentication, expiry and revocation remain external.
+
 ## Run the service
 
 Extract `rust/target/cohesive-fulfillment.tar.gz` on the build platform.
@@ -109,7 +151,7 @@ curl -sS "$base/orders/$ORDER_ID/details"
   to named application methods. JSON Lines names serve as local handles.
   There is no public JSON Lines listener. [views.rs](views.rs) sorts by UTF-16
   ordinal ID and encodes each response for its own size check.
-* [queue.rs](queue.rs) retains the first 1,000 admitted request identities and
+* [queue.rs](queue.rs) uses the declared capacity of 1,000 admitted request identities and
   results for this host lifetime. A single worker survives caller disconnects.
   Duplicate input returns the same operation even after failure or at capacity.
   A conflicting reuse returns 409. Physical failures surface as execution

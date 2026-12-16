@@ -1,6 +1,7 @@
 """Run the local PostgreSQL checks and optionally the pinned public G0 suite."""
 from contextlib import contextmanager
 import argparse
+import hashlib
 import http.client
 import json
 import os
@@ -33,10 +34,10 @@ def visible(repo, tmp):
 
 
 @contextmanager
-def serve(args, tmp, url, seed):
+def serve(args, tmp, url, seed, artifact=None):
     file = tmp / "seed.json"
     file.write_text(json.dumps(seed))
-    command = [args.host, args.artifact]
+    command = [args.host, artifact or args.artifact]
     env = dict(os.environ, COHESIVE_ADDR="127.0.0.1:0", COHESIVE_POSTGRES_URL=url)
     env.pop("FULFILLMENT_SETUP", None)
     subprocess.run([*command, "--seed", file], env=dict(env, FULFILLMENT_SETUP="1"),
@@ -101,7 +102,10 @@ def check(url, sql):
     instance = sql("SELECT instance FROM cohesive.invocations WHERE input->>'orderId'='fault';").strip()
     receipts = sql("SELECT instance FROM cohesive.receipts ORDER BY step;").splitlines()
     assert instance and instance != op and receipts.count(instance) == 2 and op not in receipts
-    print("PostgreSQL compensation, success, replay and receipt rollback passed")
+    # Four distinct requests exhausted this deployment's lifetime limit.
+    request("POST", "/fulfillment", 503,
+            dict(requestId="fifth", orderId="fault", sku="widget", quantity=2))
+    print("PostgreSQL compensation, success, replay, admission limit and receipt rollback passed")
 
 
 def main():
@@ -133,20 +137,37 @@ def main():
             env = dict(os.environ, COHESIVE_POSTGRES_URL=url, COHESIVE_ADDR="127.0.0.1:0")
             env.pop("FULFILLMENT_SETUP", None)
 
-            def refuse(*options, setup=False):
-                result = subprocess.run([args.host, args.artifact, *options], timeout=10,
+            original = json.loads(args.artifact.read_bytes())
+
+            def variant(name, edit):
+                # Recompute the test fixture's checksum to exercise semantic admission.
+                model = json.loads(args.artifact.read_bytes())["model"]
+                edit(model["infrastructure"])
+                raw = json.dumps(model, ensure_ascii=False, separators=(",", ":"))
+                digest = hashlib.sha256(raw.encode()).hexdigest()
+                out = tmp / name
+                out.write_text('{"sha256":"' + digest + '","model":' + raw + '}')
+                return out
+
+            def refuse(*options, setup=False, artifact=args.artifact):
+                result = subprocess.run([args.host, artifact, *options], timeout=10,
                                         env=dict(env, FULFILLMENT_SETUP="1") if setup else env,
                                         capture_output=True)
                 assert result.returncode != 0, options
                 return result.stderr
 
-            def inspect(durable=(), creation=()):
-                result = subprocess.run([args.host, args.artifact, "--inspect-infra"],
+            def inspect(durable=(), creation=(), drift=(), artifact=args.artifact):
+                result = subprocess.run([args.host, artifact, "--inspect-infra"],
                                         env=env, timeout=10, capture_output=True, text=True)
                 assert url not in result.stdout + result.stderr
-                assert result.returncode == (1 if durable or creation else 0), result.stderr
+                assert result.returncode == (1 if durable or creation or drift else 0), result.stderr
                 report = json.loads(result.stdout)
                 assert report["profile"] == "postgres-receipts/1"
+                expected = json.loads(artifact.read_bytes())
+                assert report["deployment"]["fingerprint"] == expected["sha256"]
+                assert report["deployment"]["infrastructure"] == expected["model"]["infrastructure"]
+                assert report["drift"] == list(drift), report["drift"]
+                assert report["settings"]["version"] == 17
                 assert report["model"] and report["partition"] == "local"
                 demands = {d["rule"]["requirement"]: d for d in report["decisions"]}
                 assert set(demands) == {"create-if-absent", "durable-receipts"}
@@ -163,15 +184,45 @@ def main():
             file = tmp / "seed.json"
             file.write_text(json.dumps(seed))
             assert b"FULFILLMENT_SETUP" in refuse("--seed", file)
+
+            def unsupported(i):
+                i["storage"]["durability"] = "asynchronous"
+                i.update(entities="exclusiveTurns", processes="automaticRecovery",
+                         admission=dict(capacity=0))
+
+            # Same combination and diagnostics as BenchmarkDeployment.lean.
+            bad = variant("blocked", unsupported)
+            error = refuse("--inspect-infra", artifact=bad)
+            for code in [b"durabilityConflict", b"exclusiveTurnsUnavailable", b"schedulerUnavailable", b"invalidCapacity",
+                         b"admissionLossUnaccepted"]:
+                assert code in error, error
+            blank = variant("blank", lambda i: i["admission"]["acceptLoss"].update(owner=" "))
+            assert b"admissionLossUnaccepted" in refuse("--inspect-infra", artifact=blank)
+            wrong = variant("wrong", lambda i: i["storage"].update(version=16))
+            assert b"serverVersion" in refuse("--seed", file, setup=True, artifact=wrong)
+            assert sql("SELECT to_regnamespace('cohesive') IS NULL;") == "t"
+            stale = tmp / "stale"
+            stale.write_bytes(args.artifact.read_bytes().replace(b'"capacity":1000', b'"capacity":1'))
+            assert b"SHA-256 mismatch" in refuse("--inspect-infra", artifact=stale)
             file.write_text(json.dumps(dict(seed, inventory=[dict(sku="widget", available=-1)])))
             assert b"invalid stored" in refuse("--seed", file, setup=True)
-            with serve(args, tmp, url, seed) as base:
+            small = variant("small", lambda i: i["admission"].update(capacity=4))
+            with serve(args, tmp, url, seed, small) as base:
                 check(base, sql)
             if args.storage:
                 qualify("live_workflow_replay", url)
             refuse("--seed", file, setup=True)
             report = inspect()
             assert report == inspect()
+            smaller = inspect(artifact=small)
+            assert report["model"] == smaller["model"]
+            assert smaller["deployment"]["fingerprint"] != original["sha256"]
+            inspect(drift=["serverVersion"], artifact=wrong)
+            assert b"serverVersion" in refuse(artifact=wrong)
+            sql("ALTER DATABASE postgres SET default_transaction_isolation = 'serializable';")
+            inspect(drift=["transactionIsolation"])
+            assert b"transactionIsolation" in refuse()
+            sql("ALTER DATABASE postgres RESET default_transaction_isolation;")
             pin = json.loads(sql("SELECT pin FROM cohesive.deployment;"))
             assert report["model"] == pin["model"]
             sql("ALTER DATABASE postgres SET default_transaction_read_only = on;")

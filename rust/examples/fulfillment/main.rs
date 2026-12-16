@@ -12,7 +12,7 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{get, post},
 };
-use cohesive_host::PostgresApplication;
+use cohesive_host::{PostgresApplication, PostgresDeployment};
 use serde_json::{Value as Json, json};
 use std::{env, sync::Arc};
 use views::View;
@@ -96,7 +96,9 @@ async fn main() -> Result<(), String> {
         };
     let bytes = std::fs::read(artifact).map_err(|e| e.to_string())?;
     let url = env::var("COHESIVE_POSTGRES_URL").map_err(|_| "missing COHESIVE_POSTGRES_URL")?;
-    let pg = Arc::new(PostgresApplication::prepare(&bytes, &url)?);
+    let deployment = PostgresDeployment::load(&bytes)?;
+    let capacity = deployment.admission_capacity();
+    let pg = Arc::new(deployment.connect(&url)?);
     if let Some(file) = seed {
         return seed::initialize(&pg, file).await;
     }
@@ -106,7 +108,7 @@ async fn main() -> Result<(), String> {
         return report.verify();
     }
     pg.verify().await?;
-    let queue = queue::Queue::start(pg.clone(), pg.identity().await?);
+    let queue = queue::Queue::start(pg.clone(), pg.identity().await?, capacity);
     let router = Router::new()
         .route("/orders", post(draft))
         .route(

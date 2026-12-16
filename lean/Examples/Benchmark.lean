@@ -131,5 +131,3 @@ def service : Application where
 #guard service.checkLinks.isOk
 
 end Benchmark
-
-def main : IO Unit := Benchmark.service.exportVerified

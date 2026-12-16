@@ -13,7 +13,9 @@ export PATH="$out/release:$PATH"
     case "$name" in
       freight) continue ;; # Single-request profile consumed by the freight example.
       availability|demand) continue ;; # Shared query definitions, no main.
-      orderqueries|durablepacking|benchmark) cohesive build "$entry" "$out/$name.cohesive" ;;
+      benchmark) continue ;; # Shared application. Two entry points below.
+      benchmarkdeployment) cohesive deployment "$entry" "$out/benchmark.cohesive" ;;
+      orderqueries|durablepacking|benchmarkapplication) cohesive build "$entry" "$out/$name.cohesive" ;;
       queries|reservationavailability|activedemand) cohesive query "$entry" "$out/$name.cohesive" ;;
       *) cohesive build --browser "$entry" "$out/$name.cohesive" ;;
     esac

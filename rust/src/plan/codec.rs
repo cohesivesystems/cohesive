@@ -2656,6 +2656,8 @@ pub(crate) mod runtime {
 pub(crate) mod infra {
     use super::Capability;
     use serde::{Deserialize, Serialize};
+    pub(crate) const DEPLOYMENT: &str = "postgres-serial/1";
+    pub(crate) const ADMISSION_LIMIT: u64 = 100000;
     pub(crate) const PROFILE: &str = "postgres-receipts/1";
     pub(crate) const RULES: &str = "[{\"adapter\":[\"Validate the observed subject version and publish the decision and receipt in one transaction.\",\"Match retries by occurrence and compare the original intent.\"],\"assumptions\":[\"All writers use this protocol on one authoritative database with a stable dedicated schema.\",\"Retain invocation records and receipts throughout the retry horizon.\"],\"checks\":[\"deploymentPin\",\"writable\",\"entityKey\",\"receiptKey\",\"invocationKey\"],\"requirement\":\"atomic-receipts\"},{\"adapter\":[\"Validate the observed subject version and publish the decision and receipt in one transaction.\",\"Match retries by occurrence and compare the original intent.\"],\"assumptions\":[\"All writers use this protocol on one authoritative database with a stable dedicated schema.\",\"Retain invocation records and receipts throughout the retry horizon.\",\"The storage stack honors PostgreSQL WAL flushes across restart.\"],\"checks\":[\"deploymentPin\",\"writable\",\"entityKey\",\"receiptKey\",\"invocationKey\",\"loggedDeployment\",\"loggedEntities\",\"loggedReceipts\",\"loggedInvocations\",\"fsync\",\"synchronousCommit\"],\"requirement\":\"durable-receipts\"},{\"adapter\":[\"Insert on the subject key and roll back on conflict.\"],\"assumptions\":[],\"checks\":[\"entityKey\"],\"requirement\":\"create-if-absent\"}]";
     #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -2693,10 +2695,118 @@ pub(crate) mod infra {
         pub(crate) assumptions: Vec<String>,
     }
 
-    #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
     #[serde(deny_unknown_fields)]
     pub(crate) struct Decision {
         pub(crate) rule: Rule,
         pub(crate) missing: Vec<Check>,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+    pub(crate) enum Durability {
+        #[serde(rename = "asynchronous")]
+        Asynchronous,
+        #[serde(rename = "synchronous")]
+        Synchronous,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+    pub(crate) enum Isolation {
+        #[serde(rename = "readCommitted")]
+        ReadCommitted,
+        #[serde(rename = "serializable")]
+        Serializable,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
+    pub(crate) struct Postgres {
+        pub(crate) version: u64,
+        pub(crate) durability: Durability,
+        pub(crate) isolation: Isolation,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+    pub(crate) enum EntityExecution {
+        #[serde(rename = "exclusiveTurns")]
+        ExclusiveTurns,
+        #[serde(rename = "optimistic")]
+        Optimistic,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+    pub(crate) enum ProcessExecution {
+        #[serde(rename = "automaticRecovery")]
+        AutomaticRecovery,
+        #[serde(rename = "serialReplay")]
+        SerialReplay,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
+    pub(crate) struct AcceptAdmissionLoss {
+        pub(crate) owner: String,
+        pub(crate) reason: String,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
+    pub(crate) struct LocalAdmission {
+        pub(crate) capacity: u64,
+        #[serde(rename = "acceptLoss")]
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::plan::model::present"
+        )]
+        pub(crate) accept_loss: Option<AcceptAdmissionLoss>,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
+    pub(crate) struct Infrastructure {
+        pub(crate) id: String,
+        pub(crate) revision: u64,
+        pub(crate) storage: Postgres,
+        pub(crate) entities: EntityExecution,
+        pub(crate) processes: ProcessExecution,
+        pub(crate) admission: LocalAdmission,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(bound(deserialize = "F: Deserialize<'de>"))]
+    #[serde(deny_unknown_fields)]
+    pub(crate) struct DeploymentSpec<F> {
+        pub(crate) profile: String,
+        pub(crate) infrastructure: Infrastructure,
+        pub(crate) program: F,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+    pub(crate) enum Gap {
+        #[serde(rename = "admissionLossUnaccepted")]
+        AdmissionLossUnaccepted,
+        #[serde(rename = "commitMode")]
+        CommitMode,
+        #[serde(rename = "durabilityConflict")]
+        DurabilityConflict,
+        #[serde(rename = "exclusiveTurnsUnavailable")]
+        ExclusiveTurnsUnavailable,
+        #[serde(rename = "invalidCapacity")]
+        InvalidCapacity,
+        #[serde(rename = "invalidIdentity")]
+        InvalidIdentity,
+        #[serde(rename = "invalidVersion")]
+        InvalidVersion,
+        #[serde(rename = "receiptsRequired")]
+        ReceiptsRequired,
+        #[serde(rename = "schedulerUnavailable")]
+        SchedulerUnavailable,
+        #[serde(rename = "serverVersion")]
+        ServerVersion,
+        #[serde(rename = "transactionIsolation")]
+        TransactionIsolation,
+        #[serde(rename = "unsupportedIsolation")]
+        UnsupportedIsolation,
     }
 }

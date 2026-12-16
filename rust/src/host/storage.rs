@@ -47,7 +47,11 @@ impl Application {
     // Validate the actual combination before constructing an adapter or
     // accepting traffic. One store owns every row and receipt in this scope.
     pub(super) fn for_storage(bytes: &[u8], capabilities: &[Capability]) -> Result<Self> {
-        let mut app = Self::load(bytes)?;
+        Self::load(bytes)?.bind_storage(capabilities)
+    }
+
+    pub(super) fn bind_storage(self, capabilities: &[Capability]) -> Result<Self> {
+        let mut app = self;
         if !app.routes.is_empty() {
             return Err("receipt adapter requires named methods with occurrence identity".into());
         }

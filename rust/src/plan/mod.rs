@@ -100,6 +100,15 @@ pub(crate) fn package_raw(model: &RawValue) -> Check<String> {
 }
 
 impl<'a> Artifact<'a> {
+    #[cfg(feature = "databases")]
+    pub(crate) fn verified_parts(bytes: &'a [u8]) -> Check<(String, &'a str)> {
+        if bytes.len() > codec::FRAME_LIMIT {
+            return Err("artifact too large".into());
+        }
+        let artifact = Self::decode(bytes)?;
+        Ok((artifact.sha256, artifact.model.get()))
+    }
+
     /// Only expose verified inner bytes to the journal reader.
     #[cfg(feature = "host")]
     pub(crate) fn verified_model(bytes: &'a [u8]) -> Check<&'a str> {

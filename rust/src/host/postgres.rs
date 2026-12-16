@@ -26,7 +26,11 @@ fn database(error: sqlx::Error) -> String {
     )
 }
 
+mod deployment;
+pub use deployment::PostgresDeployment;
+use deployment::{Binding, Settings};
 mod qualification;
+type Sources = BTreeMap<usize, Vec<usize>>;
 pub use qualification::StorageQualification;
 #[cfg(test)]
 mod tests;
@@ -37,7 +41,8 @@ pub struct PostgresApplication {
     app: Application,
     pool: PgPool,
     rules: Vec<infra::Rule>,
-    sources: BTreeMap<usize, Vec<usize>>,
+    sources: Sources,
+    deployment: Option<Binding>,
 }
 
 impl PostgresApplication {
@@ -46,20 +51,34 @@ impl PostgresApplication {
     /// # Errors
     /// Rejects an invalid model, unsupported execution profile or invalid URL.
     pub fn prepare(bytes: &[u8], url: &str) -> Result<Self> {
-        let (app, rules) = qualification::bind(bytes)?;
+        let (app, rules) = qualification::bind(Application::load(bytes)?)?;
+        let sources = Self::sources(&app)?;
+        Self::connect(url, app, rules, sources, None)
+    }
+
+    fn sources(app: &Application) -> Result<Sources> {
         for op in &app.ops {
             if let Action::Workflow(w) = &op.action {
                 w.check_serial()?;
             }
         }
-        let sources = app
-            .queries()
-            .map(|(i, q)| Ok((i, q.storage_sources(&app)?)))
-            .collect::<Result<_>>()?;
+        app.queries()
+            .map(|(i, q)| Ok((i, q.storage_sources(app)?)))
+            .collect()
+    }
+
+    fn connect(
+        url: &str,
+        app: Application,
+        rules: Vec<infra::Rule>,
+        sources: Sources,
+        deployment: Option<Binding>,
+    ) -> Result<Self> {
+        let commit = deployment.as_ref().map_or("on", Binding::commit);
         let options = postgres_options(url)?.disable_statement_logging().options([
             ("search_path", "pg_catalog"),
             ("statement_timeout", "15000"),
-            ("synchronous_commit", "on"),
+            ("synchronous_commit", commit),
         ]);
         let pool = PgPoolOptions::new()
             .max_connections(6)
@@ -69,6 +88,7 @@ impl PostgresApplication {
             pool,
             sources,
             rules,
+            deployment,
         })
     }
 
@@ -91,6 +111,24 @@ impl PostgresApplication {
             values.push(json!({"root":root,"key":id,"body":body}));
         }
         let mut tx = self.pool.begin().await.map_err(database)?;
+        // Refuse a mismatched target before creating the first object.
+        if let Some(binding) = &self.deployment {
+            let settings = Settings::read(&mut tx).await?;
+            let gaps = settings.gaps(binding);
+            let mut missing = Vec::new();
+            if !settings.writable {
+                missing.push(infra::Check::Writable);
+            }
+            if self.app.receipts.as_ref().is_some_and(|r| r.durable) && !settings.fsync {
+                missing.push(infra::Check::Fsync);
+            }
+            if !gaps.is_empty() || !missing.is_empty() {
+                return Err(format!(
+                    "incompatible initialization settings {}",
+                    json!({"drift": gaps, "missing": missing})
+                ));
+            }
+        }
         sqlx::raw_sql(
             "
           CREATE SCHEMA cohesive;

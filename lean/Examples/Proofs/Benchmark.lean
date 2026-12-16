@@ -1,5 +1,5 @@
 import Examples.Benchmark
-import Cohesive.Infra
+import Cohesive.Deployment
 
 /-! Compensation for the actual transitions interpreted by the worker. -/
 open Cohesive
@@ -97,5 +97,15 @@ open Infra in
 
 open Infra in
 #guard (assess (fun _ => true) .«durable-atomic-entity»).isNone
+
+/-- No acceptance of queue loss can make an asynchronous commit satisfy
+a durable application. This theorem concerns compiler diagnostics only. -/
+theorem admission_cannot_waive_durability (d : Infra.Deployment)
+    (requiresFlush : d.application.repository = .durableReceipts)
+    (unsafeMode : d.infrastructure.storage.durability = .asynchronous) :
+    .durabilityConflict ∈ d.diagnostics := by
+  apply List.mem_map.mpr
+  exact ⟨(.durabilityConflict, true), List.mem_filter.mpr
+    ⟨by simp [requiresFlush, unsafeMode]; rfl, rfl⟩, rfl⟩
 
 end Benchmark

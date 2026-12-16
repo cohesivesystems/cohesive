@@ -1,14 +1,14 @@
 //! Bind one Lean profile to the same database, partition and session settings
 //! used by the command adapter. No provider assertions come from the artifact.
-use super::{Application, Json, PostgresApplication, Result, database, infra};
+use super::{Application, Binding, Json, PostgresApplication, Result, Settings, database, infra};
 use infra::{Check, Decision, Rule};
 use serde::Serialize;
 
-pub(super) fn bind(bytes: &[u8]) -> Result<(Application, Vec<Rule>)> {
+pub(super) fn bind(app: Application) -> Result<(Application, Vec<Rule>)> {
     let profile: Vec<Rule> =
         serde_json::from_str(infra::RULES).map_err(|_| "invalid generated PostgreSQL profile")?;
     let capabilities: Vec<_> = profile.iter().map(|r| r.requirement).collect();
-    let app = Application::for_storage(bytes, &capabilities)?;
+    let app = app.bind_storage(&capabilities)?;
     let mut rules = Vec::new();
     for need in app.storage_demands()? {
         let mut candidates = profile.iter().filter(|r| r.requirement == need);
@@ -29,6 +29,10 @@ pub struct StorageQualification {
     model: String,
     partition: String,
     decisions: Vec<Decision>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    deployment: Option<Binding>,
+    settings: Settings,
+    drift: Vec<infra::Gap>,
 }
 
 impl StorageQualification {
@@ -45,6 +49,9 @@ impl StorageQualification {
                     "requirement": decision.rule.requirement, "missing": decision.missing
                 }));
             }
+        }
+        if !self.drift.is_empty() {
+            gaps.push(serde_json::json!({"deployment": self.drift}));
         }
         if gaps.is_empty() {
             return Ok(());
@@ -94,13 +101,11 @@ impl PostgresApplication {
             .execute(&mut *tx)
             .await
             .map_err(database)?;
-        let (writable, fsync, synchronous): (bool, bool, bool) = sqlx::query_as(
-            "SELECT current_setting('transaction_read_only') = 'off',
-                    current_setting('fsync') = 'on', current_setting('synchronous_commit') = 'on'",
-        )
-        .fetch_one(&mut *tx)
-        .await
-        .map_err(database)?;
+        let settings = Settings::read(&mut tx).await?;
+        let drift = self
+            .deployment
+            .as_ref()
+            .map_or_else(Vec::new, |binding| settings.gaps(binding));
         let tables: Vec<(String, bool, bool)> = sqlx::query_as(TABLES)
             .fetch_all(&mut *tx)
             .await
@@ -128,7 +133,7 @@ impl PostgresApplication {
 
         let observed = |check: &Check| match check {
             Check::DeploymentPin => pinned,
-            Check::Writable => writable,
+            Check::Writable => settings.writable,
             Check::EntityKey => keyed("entities"),
             Check::ReceiptKey => keyed("receipts"),
             Check::InvocationKey => keyed("invocations"),
@@ -136,8 +141,8 @@ impl PostgresApplication {
             Check::LoggedEntities => logged("entities"),
             Check::LoggedReceipts => logged("receipts"),
             Check::LoggedInvocations => logged("invocations"),
-            Check::Fsync => fsync,
-            Check::SynchronousCommit => synchronous,
+            Check::Fsync => settings.fsync,
+            Check::SynchronousCommit => settings.synchronous_commit == "on",
         };
         let decisions = self
             .rules
@@ -157,6 +162,9 @@ impl PostgresApplication {
             model: self.app.revision.clone(),
             partition: self.app.partition.clone(),
             decisions,
+            deployment: self.deployment.clone(),
+            settings,
+            drift,
         })
     }
 }

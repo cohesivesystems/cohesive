@@ -13,8 +13,6 @@ use std::{
 };
 use tokio::sync::mpsc;
 
-const LIMIT: usize = 1_000;
-
 #[derive(Deserialize, Clone, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct Request {
@@ -45,8 +43,8 @@ pub struct Queue {
 }
 
 impl Queue {
-    fn channel(prefix: String) -> (Self, mpsc::Receiver<usize>) {
-        let (sender, receiver) = mpsc::channel(LIMIT);
+    fn channel(prefix: String, capacity: usize) -> (Self, mpsc::Receiver<usize>) {
+        let (sender, receiver) = mpsc::channel(capacity);
         (
             Self {
                 prefix,
@@ -57,8 +55,8 @@ impl Queue {
         )
     }
 
-    pub fn start(pg: Pg, prefix: String) -> Self {
-        let (queue, mut receiver) = Self::channel(prefix);
+    pub fn start(pg: Pg, prefix: String, capacity: usize) -> Self {
+        let (queue, mut receiver) = Self::channel(prefix, capacity);
         let book = queue.book.clone();
         tokio::spawn(async move {
             while let Some(slot) = receiver.recv().await {
@@ -103,7 +101,7 @@ impl Queue {
         } else {
             // Reserve capacity before publishing either index. Duplicates
             // above stay readable even after the final slot is occupied.
-            if data.entries.len() >= LIMIT {
+            if data.entries.len() >= self.sender.max_capacity() {
                 return Code::SERVICE_UNAVAILABLE.into_response();
             }
             let Ok(permit) = self.sender.try_reserve() else {
@@ -152,7 +150,8 @@ mod tests {
     use super::*;
     #[test]
     fn capacity_preserves_identity_and_never_enqueues_a_retry() {
-        let (queue, mut rx) = Queue::channel("host".into());
+        const LIMIT: usize = 3;
+        let (queue, mut rx) = Queue::channel("host".into(), LIMIT);
         let req = |n: usize| Request {
             request_id: n.to_string(),
             order_id: "order".into(),
