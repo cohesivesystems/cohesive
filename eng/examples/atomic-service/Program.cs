@@ -128,6 +128,53 @@ sealed class LibraryApp : ApplicationModel
     public required CardApi Api { get; init; }
 }
 
+// Separate binding example. Map Requests on the same primary as the membership directory.
+record CardRequest(string Id, string Campus, string RequestedBy, string ApprovedBy);
+
+[Process("library/approve", "1", AtomicIsolation = ProcessIsolation.ReadCommitted)]
+sealed partial class ApproveCard : ProcessModel<Approval, Admission>
+{
+    public static readonly DomainEntity<CardRequest> Requests =
+        new DomainModelBuilder().Entity<CardRequest>("library/request");
+    public static readonly Transition<CardRequest, Approval, bool> Approve =
+        Requests.Transition<Approval, bool>(new("library/approve-request"), new("1"), t => t
+            .Requires((r, _) => r.ApprovedBy == "", (_, _) => false)
+            .Set(new("approver"), r => r.ApprovedBy, (_, input) => input.Actor).Return(true));
+
+    protected override async ProcessTask<Admission> Execute(ProcessContext process, Approval input)
+    {
+        var row = await process.PointRead(Requests, input.Id);
+        if (row.Entity == null) return Admission.Missing;
+        if (row.Entity.ApprovedBy != "") return Admission.Accepted;
+        var approved = await process.Transition(Approve, input.Id, input);
+        return Admission.Accepted;
+    }
+}
+
+#region PostAs
+record Approval(string Id, string Actor) : IActorCommand;
+
+sealed class ApprovalApi : ApiBindingModel
+{
+    public ApprovalApi(NpgsqlDataSource db)
+    {
+        var access = new IdentityServiceInvocationAuthorization("campus", new("Campus"),
+            new PostgresMembershipDirectory(db));
+        var approve = new ApproveCard();
+        var service = Service.Define(new("library/approvals"), new("1"), approve.Provenance)
+            .Subjects<Admission>(new("cards.approve"), TimeSpan.FromSeconds(5),
+                r => r.Accepted(Admission.Accepted).NotFound(Admission.Missing)
+                    .Conflict(Admission.Conflict), access: access)
+            .PostAs("approve", "/requests/{id}/approve", approve, ["id"],
+                (route, caller) => new Approval(route["id"], caller.Id),
+                participant: ParticipantGrant.On(ApproveCard.Requests, ApproveCard.Approve,
+                    r => r.RequestedBy, new("cards.request")))
+            .Build();
+        Bindings.BindAtomic(new("library", "north"), access, service);
+    }
+}
+#endregion PostAs
+
 static class Program
 {
     // Give each loopback host one fixed test identity. Use authenticated callers in production.
@@ -180,6 +227,7 @@ static class Program
         var existingHost = args.Contains("--existing-host");
         await using var db = NpgsqlDataSource.Create(Environment.GetEnvironmentVariable("LIBRARY_DB")
             ?? throw new InvalidOperationException("Set LIBRARY_DB to a disposable PostgreSQL database."));
+        _ = new ApprovalApi(db); // Validate the separate approval binding without mounting its routes.
         var schema = "library_" + Guid.NewGuid().ToString("N");
         await using var setup = db.CreateCommand($"""
             CREATE SCHEMA {schema};

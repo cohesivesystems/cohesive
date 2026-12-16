@@ -88,7 +88,9 @@ internal sealed class SdkLookup
         ("Cohesive.Adapters.Postgres.Integrations", "DeliverFrom") => true,
         ("Cohesive.Transitions", "Requires" or "CreatesFrom") => true,
         ("Cohesive.Processes", "Transition" or "TryTransition") => member.ContainingType?.Name == "ProcessContext",
-        ("Cohesive.Api.Execution", "Get" or "GetMany") => member.ContainingType?.Name == "ServiceSubjectBuilder",
+        ("Cohesive.Adapters.Postgres.Services", "PostgresMembershipDirectory") => true,
+        ("Cohesive.Api.Execution", "ParticipantGrant" or "IActorCommand" or "IdentityServiceInvocationAuthorization") => true,
+        ("Cohesive.Api.Execution", "Get" or "GetMany" or "Post" or "PostAs") => member.ContainingType?.Name == "ServiceSubjectBuilder",
         ("Cohesive.Adapters.Postgres", "InTransactionAsync" or "PrepareTransition" or "PostgresLocalTransaction") => true,
         ("Cohesive.Adapters.Postgres", "ApplyAsync") => member.ContainingType?.Name == "PostgresLocalTransition",
         _ => false

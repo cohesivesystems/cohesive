@@ -5,7 +5,9 @@ using Npgsql;
 
 namespace Cohesive.Adapters.Postgres.Services;
 
-/// <summary>Current user memberships owned by the same primary database as atomic service commands.</summary>
+/// <summary>Current user memberships owned by the same primary database as atomic service commands.
+/// For a second user's membership at a transition, use PostAs with ParticipantGrant.On.
+/// Run cohesive snippet PostAs for the binding.</summary>
 /// <remarks>One effective row per user and logical scope. The host owns administration. All edits,
 /// including changes to effective principal or site activity, must commit here before taking effect.
 /// Install SchemaSql once as a migration. Never reset the revision sequence under a running host.</remarks>

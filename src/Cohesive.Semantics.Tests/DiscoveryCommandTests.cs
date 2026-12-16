@@ -99,6 +99,9 @@ public sealed class DiscoveryCommandTests
 
     [Theory]
     [InlineData("durable external HTTP requests", "entity-delivery")]
+    [InlineData("second approval membership", "atomic-service")]
+    [InlineData("PostAs", "atomic-service")]
+    [InlineData("ParticipantGrant", "atomic-service")]
     [InlineData("TryTransition", "atomic-service")]
     [InlineData("GetMany", "atomic-service")]
     [InlineData("handle a rejected transition", "atomic-service")]
@@ -199,6 +202,7 @@ public sealed class DiscoveryCommandTests
 
     [Theory]
     [InlineData(typeof(Cohesive.Processes.Authoring.ProcessContext), "ProcessContext.Transition", "TryTransition")]
+    [InlineData(typeof(Cohesive.Api.Execution.Services.ServiceSubjectBuilder<>), "ServiceSubjectBuilder.Post", "PostAs")]
     [InlineData(typeof(Cohesive.Api.Execution.Services.ServiceSubjectBuilder<>), "ServiceSubjectBuilder.Get", "GetMany")]
     public void ServiceLookupsSuggestRelatedMethods(Type type, string symbol, string related)
     {
@@ -208,6 +212,18 @@ public sealed class DiscoveryCommandTests
         Assert.Contains(result.Related, hit => hit.Signature.Contains("." + related, StringComparison.Ordinal));
         Assert.Contains(related, result.Guidance);
         Assert.Contains("atomic-service", lookup(related, 0).Guidance);
+    }
+
+    [Fact]
+    public void ApprovalLookupsLeadToOneBindingAndDistinguishCallerFromParticipant()
+    {
+        var lookup = PackageLookup(typeof(Cohesive.Api.Execution.Services.ParticipantGrant));
+        Assert.Contains("PostAs", lookup("ParticipantGrant", 0).Guidance);
+        var example = SdkCatalog.FindExample("PostAs").Snippet;
+        Assert.Contains("caller.Id", example);
+        Assert.Contains("r => r.RequestedBy", example);
+        foreach (var name in new[] { "ParticipantGrant", "IActorCommand", "PostgresMembershipDirectory" })
+            Assert.Equal(example, SdkCatalog.FindExample(name).Snippet);
     }
 
     [Fact]
