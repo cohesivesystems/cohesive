@@ -395,7 +395,6 @@ public static partial class ProcessReferenceInterpreter
         readonly List<ProcessTraceEvent> trace = [];
         readonly Dictionary<string, int> partitionStarts = new(StringComparer.Ordinal);
         readonly Dictionary<string, int> forkStarts = new(StringComparer.Ordinal);
-        readonly Dictionary<ExecutionNodeId, int> nodeIndexes;
         readonly CancellationFinalizerProcessNode? cancellationFinalizer;
         ExecutionTerminalOutcome terminal;
         ProcessCancellationFinalizationState? cancellationFinalization;
@@ -424,9 +423,6 @@ public static partial class ProcessReferenceInterpreter
             cancellationFinalizer = plan.Definition.Nodes
                 .OfType<CancellationFinalizerProcessNode>()
                 .SingleOrDefault();
-            nodeIndexes = plan.Definition.Nodes
-                .Select(static (node, index) => (node.Id, index))
-                .ToDictionary(static pair => pair.Id, static pair => pair.index);
         }
 
         public async ValueTask<ProcessActivationDecision> RunAsync()
@@ -476,36 +472,45 @@ public static partial class ProcessReferenceInterpreter
             _ = AdmitForkBranches();
             while (!stopAtDurableCut && terminal.Kind == ExecutionTerminalOutcomeKind.None)
             {
-                var ready = tokens
-                    .Where(static token => token.Disposition == ExecutionTokenDisposition.Ready)
-                    .OrderBy(static token => token.Id.Value, StringComparer.Ordinal)
-                    .Select(static token => token.Id)
-                    .ToArray();
-                if (ready.Length == 0)
+                // A single ready token already is the ordered snapshot. Its operation can create
+                // branches, so still run the ordinary post-round coordination below.
+                if (tokens is [{ Disposition: ExecutionTokenDisposition.Ready } only])
                 {
-                    var progressed = ResolveJoins();
-                    progressed |= AdmitForkBranches();
-                    progressed |= ResolvePartitions();
-                    if (!progressed)
-                    {
-                        _ = CutForDeferredForkAdmission();
-                        break;
-                    }
-
-                    continue;
+                    await ExecuteToken(only).ConfigureAwait(false);
                 }
-
-                foreach (var tokenId in ready)
+                else
                 {
-                    if (stopAtDurableCut || terminal.Kind != ExecutionTerminalOutcomeKind.None)
+                    var ready = tokens
+                        .Where(static token => token.Disposition == ExecutionTokenDisposition.Ready)
+                        .OrderBy(static token => token.Id.Value, StringComparer.Ordinal)
+                        .Select(static token => token.Id)
+                        .ToArray();
+                    if (ready.Length == 0)
                     {
-                        break;
+                        var progressed = ResolveJoins();
+                        progressed |= AdmitForkBranches();
+                        progressed |= ResolvePartitions();
+                        if (!progressed)
+                        {
+                            _ = CutForDeferredForkAdmission();
+                            break;
+                        }
+
+                        continue;
                     }
 
-                    var token = GetToken(tokenId);
-                    if (token.Disposition == ExecutionTokenDisposition.Ready)
+                    foreach (var tokenId in ready)
                     {
-                        await ExecuteToken(token).ConfigureAwait(false);
+                        if (stopAtDurableCut || terminal.Kind != ExecutionTerminalOutcomeKind.None)
+                        {
+                            break;
+                        }
+
+                        var token = GetToken(tokenId);
+                        if (token.Disposition == ExecutionTokenDisposition.Ready)
+                        {
+                            await ExecuteToken(token).ConfigureAwait(false);
+                        }
                     }
                 }
 
@@ -2167,6 +2172,7 @@ public static partial class ProcessReferenceInterpreter
 
         bool ResolvePartitions()
         {
+            if (partitions.Count == 0) return false;
             var progressed = false;
             foreach (var registration in partitions
                          .Where(static partition => !partition.Resolved)
@@ -2683,6 +2689,7 @@ public static partial class ProcessReferenceInterpreter
 
         bool AdmitForkBranches()
         {
+            if (forks.Count == 0) return false;
             var progressed = false;
             foreach (var registrationId in forks
                          .Where(ForkMayAdmit)
@@ -2776,6 +2783,7 @@ public static partial class ProcessReferenceInterpreter
 
         bool CutForDeferredForkAdmission()
         {
+            if (forks.Count == 0) return false;
             foreach (var fork in forks
                          .Where(ForkMayAdmit)
                          .Where(static candidate => candidate.Branches.Any(branch =>
@@ -3124,6 +3132,7 @@ public static partial class ProcessReferenceInterpreter
 
         bool ResolveJoins()
         {
+            if (forks.Count == 0) return false;
             var progressed = false;
             foreach (var registrationId in forks
                          .Where(static fork => !fork.Resolved)
@@ -4097,8 +4106,10 @@ public static partial class ProcessReferenceInterpreter
 
         void ReplaceToken(ProcessTokenState value)
         {
-            var index = tokens.FindIndex(candidate => candidate.Id == value.Id);
-            if (index < 0)
+            var index = 0;
+            while (index < tokens.Count && tokens[index].Id != value.Id)
+                index++;
+            if (index == tokens.Count)
             {
                 tokens.Add(value);
             }
@@ -4240,7 +4251,6 @@ public static partial class ProcessReferenceInterpreter
             RequestTerminalOutcomeId? requestOutcome = null,
             PortableValue? receiptReference = null)
         {
-            var location = nodeIndexes.TryGetValue(node, out var index) ? $"/nodes/{index}" : null;
             trace.Add(new(
                 trace.Count,
                 kind,
@@ -4252,9 +4262,7 @@ public static partial class ProcessReferenceInterpreter
                 branchOrClause,
                 emission,
                 detail,
-                plan.Document.Metadata.SourceMap.ResolveReferences(
-                    location,
-                    plan.Document.Metadata.Provenance.Source.Reference),
+                plan.SourceReferences(node),
                 emissionFingerprint,
                 operationOccurrence,
                 inputDisposition,
@@ -4298,17 +4306,11 @@ public static partial class ProcessReferenceInterpreter
             code,
             DiagnosticSeverity.Error,
             message,
-            node is { } nodeId && nodeIndexes.TryGetValue(nodeId, out var index)
-                ? $"/definition/nodes/{index}"
-                : "/activation",
+            plan.DiagnosticLocation(node),
             Evidence: new(
                 stage: "processReferenceInterpretation",
                 subject: node?.Value,
-                sourceReferences: node is { } sourceNode && nodeIndexes.TryGetValue(sourceNode, out var sourceIndex)
-                    ? plan.Document.Metadata.SourceMap.ResolveReferences(
-                        $"/nodes/{sourceIndex}",
-                        plan.Document.Metadata.Provenance.Source.Reference)
-                    : [plan.Document.Metadata.Provenance.Source.Reference]));
+                sourceReferences: plan.SourceReferences(node)));
 
         ProcessActivationDecision Rejected(DocumentValidationDiagnostic diagnostic)
         {

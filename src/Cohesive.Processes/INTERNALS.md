@@ -414,6 +414,13 @@ once instead of rebuilding it N times. Read policies remain scoped to the read o
 suspended reducer nor its callbacks enter canonical state. Physical
 cancellation returns no partial Process decision and is distinct from authored semantic cancellation.
 
+For a single ready token the scheduler uses that token directly, then checks for newly created work.
+Multiple tokens still execute from an ordinal snapshot. The compiled plan indexes canonical node positions
+once. It lazily retains immutable source references for reached nodes so trace events and diagnostics
+share the document's attribution. Two documents with the same semantic fingerprint may have different
+source maps, so this data stays with the exact plan. Concurrent first use may resolve a node more than
+once before publishing one result. No activation data or host outcomes are cached.
+
 Canonical Relations and hosted Queries bind their runtime handlers separately from their canonical documents:
 
 ```csharp

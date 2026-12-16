@@ -153,6 +153,40 @@ public sealed class EphemeralProcessExecutorTests
     }
 
     [Fact]
+    public async Task EqualDefinitionsKeepTheirOwnTraceAndFailureSources()
+    {
+        // Canonical node order is return, write. The scheduler enters write first.
+        var mapped = Plan(mutation: true, sourceMap: new([
+            new("common", new(["nodes"])),
+            new("write-b", new(["nodes", "1"])),
+            new("write-a", new(["nodes", "1"]))
+        ]));
+        var plain = Plan(mutation: true);
+        Assert.Equal(mapped.DefinitionReference, plain.DefinitionReference);
+        var executor = new EphemeralProcessExecutor(mapped);
+        var success = await Execute(executor, new Host());
+        var trace = success.Decision.Evidence.Trace;
+        var entered = trace.Where(e => e.Kind == ProcessTraceEventKind.NodeEntered).ToArray();
+        Assert.Equal(["write", "return"], entered.Select(e => e.Node.Value));
+        Assert.Equal<string>(["write-a", "write-b"], entered[0].SourceReferences);
+        Assert.Equal<string>(["common"], entered[1].SourceReferences);
+
+        var fallback = await Execute(new(plain), new Host());
+        Assert.All(fallback.Decision.Evidence.Trace, e =>
+            Assert.Equal<string>([Provenance.Source.Reference], e.SourceReferences));
+
+        var failure = await Execute(executor, new Host
+        {
+            Output = PortableValue.Concrete(new(new ScalarTypeRef(ScalarTypeKind.Bool)), ObservationValue.FromObject(true))
+        });
+        Assert.Equal(ProcessActivationDisposition.Failed, failure.Decision.Disposition);
+        var diagnostic = Assert.Single(failure.Decision.Diagnostics);
+        Assert.Equal(ProcessExecutionDiagnosticCodes.ResultContractViolated, diagnostic.Code);
+        Assert.Equal("/definition/nodes/1", diagnostic.Location);
+        Assert.Equal<string>(["write-a", "write-b"], diagnostic.Evidence!.SourceReferences);
+    }
+
+    [Fact]
     public async Task SequentialActivationDoesNotAllocateEveryPrefixAgain()
     {
         // This host completes inline, so the current-thread counter spans the whole invocation.
@@ -218,7 +252,8 @@ public sealed class EphemeralProcessExecutorTests
 
     static PortableValue Value(string value) => PortableValue.Concrete(Text, ObservationValue.FromString(value));
 
-    static CompiledProcessPlan Plan(bool mutation = false, bool cut = false, bool atomic = false)
+    static CompiledProcessPlan Plan(bool mutation = false, bool cut = false, bool atomic = false,
+        ExecutionSourceMap? sourceMap = null)
     {
         var nodes = new List<ProcessNode>();
         if (mutation)
@@ -227,13 +262,13 @@ public sealed class EphemeralProcessExecutorTests
         if (cut)
             nodes.Add(new DurableCutProcessNode(new("cut"), new(new("resume"), new("return"))));
         nodes.Add(new ReturnProcessNode(new("return"), Expr.Const("done")));
-        return Compile(nodes, atomic);
+        return Compile(nodes, atomic, sourceMap);
     }
 
-    static CompiledProcessPlan Compile(List<ProcessNode> nodes, bool atomic)
+    static CompiledProcessPlan Compile(List<ProcessNode> nodes, bool atomic, ExecutionSourceMap? sourceMap = null)
     {
         var document = ProcessDefinitionDocuments.Create(new("ephemeral-example"), new("1"),
-            new(Text, Text, nodes[0].Id, [.. nodes], ProcessRecoveryPolicy.ContinueAttempt), Provenance);
+            new(Text, Text, nodes[0].Id, [.. nodes], ProcessRecoveryPolicy.ContinueAttempt), Provenance, sourceMap: sourceMap);
         var compilation = ProcessStaticCompiler.Compile(document,
             new(definitions: [new(Transition, ProcessDefinitionLinkKind.Transition, Text, Text)]),
             new(atomic ? ProcessAtomicScopeDemand.WholeDefinition : ProcessAtomicScopeDemand.None));
@@ -269,6 +304,7 @@ public sealed class EphemeralProcessExecutorTests
         public int Writes { get; private set; }
         public Action? AfterWrite { get; init; }
         public PortableValue? Receipt { get; init; }
+        public PortableValue? Output { get; init; }
         public Exception? FailSecondWrite { get; init; }
         public bool WaitForCancellation { get; init; }
         public Action? OnEntered { get; init; }
@@ -287,7 +323,7 @@ public sealed class EphemeralProcessExecutorTests
                 }
                 Writes++;
                 AfterWrite?.Invoke();
-                var result = ProcessOperationResult.Completed(Value("approved"));
+                var result = ProcessOperationResult.Completed(Output ?? Value("approved"));
                 return Receipt is null ? result : result.WithReceiptReference(Receipt);
             }
             finally { Exited = true; }
