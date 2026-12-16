@@ -99,7 +99,40 @@ example : viewApi = [
     for line in order.reservations orderBy line.id =>
       reservationLine "reservationId" line ] := rfl
 
+-- An identical row contract does not imply the same operation or authority.
+private def withheld := { details with
+  id := "test/withheld", revision := 7, plan := .filter details.plan (.lit false) }
+
+private def withheldLines :=
+  view withheld fun o => for r in o.reservations orderBy r.id =>
+    reservationLine "reservationId" r
+
+example : availability.query = details := rfl
+example : withheldLines.query = withheld := rfl
+
+private def bound : Application :=
+  { service with endpoints := [
+    .view "public" "/public/{id}" availability readLimits,
+    .view "withheld" "/withheld/{id}" withheldLines readLimits ] }
+
+private def register (q : CatalogQuery Fulfillment.sources Benchmark.Key details.output) :=
+  { bound with queries := bound.queries ++ [CatalogQuery.Packed.pack q] }
+
+#guard (register withheld).lower.toOption.any fun app =>
+  app.endpoints.map (·.target) == #[⟨details.id, details.revision⟩, ⟨withheld.id, withheld.revision⟩]
+#guard (bound.checkLinks matches .error "unresolved target 'test/withheld'")
+#guard ((register { withheld with revision := 8 }).checkLinks matches
+  .error "stale target 'test/withheld@7'")
+#guard ((register { withheld with plan := details.plan }).checkLinks matches
+  .error "conflicting definition for 'test/withheld@7'")
+
 example : True := by
+  fail_if_success
+    let _ : OrderedView withheld := availability
+  fail_if_success
+    let _ := Endpoint.view (query := withheld) "bad" "/bad/{id}" availability readLimits
+  fail_if_success
+    let _ := Endpoint.view "old" "/old/{id}" details availability readLimits
   fail_if_success
     let _ : Navigation Item (.scalar .integer) := path% stock.quantity
   fail_if_success

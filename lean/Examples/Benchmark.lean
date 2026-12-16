@@ -146,8 +146,8 @@ def availability :=
 def readLimits : ViewLimits := { maxRows := 1000, maxBytes := 1_000_000 }
 
 def viewApi : List Endpoint := [
-  .view "details" "/orders/{id}/details" details orderDetails readLimits,
-  .view "availability" "/orders/{id}/availability" details availability readLimits ]
+  .view "details" "/orders/{id}/details" orderDetails readLimits,
+  .view "availability" "/orders/{id}/availability" availability readLimits ]
 
 /-- Public workflow replies never expose a failed compensation as a domain decision. -/
 def fulfillmentApi (process : Workflow Request Outcome) : Endpoint :=
@@ -188,9 +188,9 @@ def durableService := serviceFor 18 durableFulfill
 #guard service.checkLinks.isOk
 #guard service.lower.toOption.any (·.requirements.contains .«http-admission»)
 
-private def checkView (path : String) (v : OrderedView details.output)
+private def checkView (path : String) (v : OrderedView details)
     (limits := readLimits) :=
-  ({ service with endpoints := entityApi ++ [.view "test" path details v limits] } : Application).checkLinks
+  ({ service with endpoints := entityApi ++ [.view "test" path v limits] } : Application).checkLinks
 
 #guard !(checkView "/bad" orderDetails).isOk
 #guard !(checkView "/orders/{id}" orderDetails).isOk

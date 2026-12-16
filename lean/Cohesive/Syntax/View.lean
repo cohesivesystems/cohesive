@@ -47,7 +47,7 @@ private def projectionKeyword := Parser.nonReservedSymbol "projection" (includeI
 
 /-- Infer the row from a plan or query, or from an expected RecordProjection type. -/
 scoped syntax:lead atomic(projectionKeyword (ident)? "fun") ident "=>" "{" viewEntry+ "}" : term
-/-- Select an ordered array, optionally nested inside a record. -/
+/-- Capture a catalog query and select an ordered array, optionally inside a record. -/
 scoped syntax:lead atomic(viewKeyword ident "fun") ident "=>" viewBody : term
 /-- Bind an inline view to a keyed GET using the given response limits. -/
 scoped syntax:lead atomic("." &"getView") term:max term:max ident term:max "fun" ident "=>" viewBody : term
@@ -116,8 +116,8 @@ macro_rules
     let order ← scopedPath item key
     let columns ← itemProjection item result
     `(({ collection := path% $collection, orderBy := path% $order, columns := $columns,
-         parent := $parent } : OrderedView ($query).output))
+         parent := $parent } : OrderedView $query))
   | `(.getView $name:term $path:term $query:ident $limits:term fun $root:ident => $body:viewBody) =>
-    `(Endpoint.view $name $path $query (view $query fun $root => $body) $limits)
+    `(Endpoint.view $name $path (view $query fun $root => $body) $limits)
 
 end Cohesive.Portable

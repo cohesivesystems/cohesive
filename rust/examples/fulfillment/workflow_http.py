@@ -64,11 +64,11 @@ def api : Application :=
     endpoints := [
       job "start" "/jobs" "inspect" "/jobs/{id}/state",
       job "other" "/other" "observe" "/other/{id}",
-      .view "summary" "/jobs/{id}/summary" nested summary { limits with maxRows := 2 },
+      .view "summary" "/jobs/{id}/summary" summary { limits with maxRows := 2 },
       .getView "lines" "/items/{id}" details limits fun o =>
         for r in o.reservations orderBy r.id => itemFields r,
-      .view "small" "/small/{id}" details itemList { limits with maxBytes := 2 },
-      .view "limited" "/limited/{id}" nested summary limits,
+      .view "small" "/small/{id}" itemList { limits with maxBytes := 2 },
+      .view "limited" "/limited/{id}" summary limits,
       .jsonLines "order" orderSummary, .jsonLines "stock" stockSummary,
       .jsonLines "reservation" byId ] }
 

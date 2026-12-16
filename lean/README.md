@@ -297,9 +297,15 @@ def availability :=
 def readLimits : ViewLimits := { maxRows := 1000, maxBytes := 1_000_000 }
 
 def viewApi : List Endpoint := [
-  .view "details" "/orders/{id}/details" details orderDetails readLimits,
-  .view "availability" "/orders/{id}/availability" details availability readLimits ]
+  .view "details" "/orders/{id}/details" orderDetails readLimits,
+  .view "availability" "/orders/{id}/availability" availability readLimits ]
 ```
+
+The type of `orderDetails` is `OrderedView details`. Both named views
+capture the exact query. Inspect it with `orderDetails.query`. A second
+query returning the same columns cannot replace it at the endpoint.
+Register `details` in `Application.queries` as usual. Linking checks its
+identity, revision and definition before emitting the target.
 
 `projection lines` infers the input shape from the relation plan. It also
 accepts a named query. For a standalone shape, give the definition a
@@ -341,7 +347,8 @@ def inlineApi : List Endpoint := [
       reservationLine "reservationId" line ]
 ```
 
-**Migrating from the earlier syntax** — move the trailing `maxRows` and
+**Migrating from the earlier syntax** — remove the query argument from
+`.view` and keep it on the view definition. Move the trailing `maxRows` and
 `maxBytes` into a `ViewLimits` value. Supply it last to `.view` or before
 `fun` in `.getView`. To return the array alone, start the body with `for`.
 The current profile supports one ordered collection, optionally inside a

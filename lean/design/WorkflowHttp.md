@@ -92,8 +92,16 @@ the row shape, removes the lexical binder and specializes label parameters.
 The [linker](../Cohesive/Portable/Link.lean) checks final labels and combines
 the selections with the endpoint's explicit limits. The portable view
 policy, Rust slot resolution and TypeScript generator are unchanged.
-[Definitional equality](../Examples/Proofs/Navigation.lean) covers named
-and inline endpoint declarations before serialization.
+The C# [collection read](../../src/Cohesive.Api.Execution/Services/ServiceCollectionRead.cs)
+passes the same typed query to planning and execution. The [ASP.NET binding](../../src/adapters/Cohesive.Adapters.AspNet/Services/ServiceApiBindingsBuilder.cs)
+also uses one query for the operation reference and reader. In Lean the
+[ordered view](../Cohesive/Portable/Application.lean) takes the catalog query
+itself as a type parameter. Row projections remain reusable across queries.
+Only the HTTP binding requires a single text key. The application still
+registers each query explicitly, so missing, stale and conflicting targets
+fail during linking. [Lean tests](../Examples/Proofs/Navigation.lean) check
+these cases with two same-shaped queries and prove equality of named and
+inline endpoint declarations before serialization.
 
 This profile projects one already collected bag. C# groups repeated flat
 join rows by identity during assembly. Applying that step here would drop

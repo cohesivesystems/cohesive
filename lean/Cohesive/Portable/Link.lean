@@ -399,8 +399,8 @@ private def viewFields (name : String) (p : RecordProjection row) (reserved : Li
   return p.fields.map fun field => (field.label, IR.Selector.lower field.source)
 
 private def binding (table : Symbols) : Endpoint → Except String IR.Application.Endpoint
-  | .view name path query projection limits => do
-    let op ← handlerOperation table (.catalog query) ()
+  | .view name path projection limits => do
+    let op ← handlerOperation table (.catalog projection.query) ()
     unless Get.validPartition name && Get.validPath path && !path.contains "//" do
       throw s!"{name}: expected one view ID in '{path}'"
     if projection.columns.fields.isEmpty then throw s!"{name}: empty item projection"

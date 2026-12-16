@@ -798,6 +798,25 @@ structure HttpAdmission (result : EnumSchema) where
 /-- Result shape for reusable projections, derived from the query declaration. -/
 abbrev CatalogQuery.output (_ : CatalogQuery db params result) := result
 
+/-- A projection of one ordered collection, optionally nested in a record.
+The exact catalog query is a type index, so two queries with identical
+output shapes cannot be substituted at the endpoint. The collection is
+already present in the result. This introduces no additional read. -/
+structure OrderedView (query : CatalogQuery db params root) where
+  /-- Element shape inferred from the collection selector. -/
+  {item : Shape}
+  /-- Collection on the root, possibly under required objects. -/
+  collection : Path root (.collection item)
+  /-- Stable ascending UTF-16 ordinal order. Preserve bag multiplicity. -/
+  orderBy : Path item text
+  /-- Projection applied to each occurrence. -/
+  columns : RecordProjection item
+  /-- A named collection alongside root fields, or just the array if absent. -/
+  parent : Option (String × RecordProjection root) := none
+
+/-- Inspect the captured declaration before linking it to a versioned target. -/
+def OrderedView.query {q : CatalogQuery db params root} (_ : OrderedView q) := q
+
 /-- HTTP budgets apply to the complete projected response, independently
 of query acquisition limits. Exceeding either rejects the entire reply. -/
 structure ViewLimits where
@@ -828,12 +847,12 @@ inductive Endpoint where
   | asyncWorkflow {input : Schema} {result : EnumSchema}
       (name path : String) (process : Workflow input result)
       (policy : HttpAdmission result)
-  /-- GET a projection of a single-root catalog query. The path ID supplies
-  the sole text parameter, regardless of its declared name. Missing roots
-  return 404. Projected integers must fit the signed 32-bit HTTP profile. -/
-  | view {db : Catalog} {param : String} {result : Shape} (name path : String)
-      (query : CatalogQuery db (.field param text .nil) result) (projection : OrderedView result)
-      (limits : ViewLimits)
+  /-- GET the view's own single-root query. The path ID supplies its sole
+  text parameter. Missing roots return 404. Projected integers must fit
+  the signed 32-bit HTTP profile. -/
+  | view {db : Catalog} {param : String} {result : Shape}
+      {query : CatalogQuery db (.field param text .nil) result}
+      (name path : String) (projection : OrderedView query) (limits : ViewLimits)
   /-- HTTP derives the method from the definition. Prefer the checked get/post helpers. -/
   | http (name path : String) (handler : Handler) (responses : handler.Responses)
   /-- Standard input/output method name and the definition to execute. -/

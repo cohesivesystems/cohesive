@@ -96,18 +96,4 @@ where
 
 end RecordProjection
 
-/-- A projection of one ordered collection, optionally nested in a record.
-The source already contains the collection. This introduces no new query. -/
-structure OrderedView (root : Shape) where
-  /-- Element shape inferred from the collection selector. -/
-  {item : Shape}
-  /-- Collection on the root, possibly under required objects. -/
-  collection : Path root (.collection item)
-  /-- Stable ascending UTF-16 ordinal order. Preserve bag multiplicity. -/
-  orderBy : Path item text
-  /-- Projection applied to each occurrence. -/
-  columns : RecordProjection item
-  /-- A named collection alongside root fields, or just the array if absent. -/
-  parent : Option (String × RecordProjection root) := none
-
 end Cohesive
