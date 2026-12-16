@@ -799,3 +799,28 @@ enforce its own read policy. A failed projection cannot undo committed writes.
 These direct host callbacks are outside canonical Process IR and Service API
 export. AtomicProcessExecution now lives in Cohesive.Api.Execution.Services
 so the HTTP adapter can use the result independently of a database provider.
+
+### Inspectable atomic subject POST
+
+Pass the prepared command itself for a fingerprinted Service operation.
+
+```csharp
+app.MapAtomicPost("/orders/{id}/cancel-remainder", cancel,
+    operation: "orders/cancel", revision: "1", policy: "orders.cancel", admit: CanCancel,
+    missing: Outcome.Missing, conflict: Outcome.Conflict, conflictCode: "NotCancellable",
+    projection: "reservation-balance", read: GetBalance, statuses: [200, 404, 409],
+    projected: [Outcome.Applied, Outcome.Replay]);
+```
+
+Read `endpoint.Metadata.GetRequiredMetadata<AtomicPostDocuments>()` from the route.
+Use ServiceDefinitionDocuments.ValidateAndProject on Service and follow the
+ServiceAtomicPostOperation.Process reference to Process.Reference. Serialize
+each document with ExecutionDefinitionJsonSerializer. The service revision is
+independent of the process revision. Include these documents explicitly in any
+catalog. Registering a route alone does not publish them to an external server.
+
+This profile shares one JSON code and 409 across the conflict decision, singleton
+mismatch and transition refusal. Only the latter two are rollbacks. The named
+read runs after commit and must return an explicit declared status. Any other
+status raises a host error after commit. The policy and read names identify
+host bindings. Their code and response body schemas are outside the document.

@@ -1,3 +1,6 @@
+using Cohesive.Api.Services;
+using Cohesive.Execution;
+using Cohesive.Model;
 using Cohesive.Api.Execution.Services;
 using Cohesive.Identity;
 using Cohesive.Prelude;
@@ -8,6 +11,11 @@ using Microsoft.AspNetCore.Routing.Patterns;
 using Microsoft.Extensions.DependencyInjection;
 
 namespace Cohesive.Adapters.AspNet.Services;
+
+/// <summary>Endpoint metadata for inspection without executing the command.</summary>
+/// <param name="Service">Canonical Service declaration.</param>
+/// <param name="Process">Exact bound process.</param>
+public sealed record AtomicPostDocuments(ExecutionDefinitionDocument Service, ExecutionDefinitionDocument Process);
 
 /// <summary>Direct subject routes for prepared atomic commands owned by an ASP.NET host.</summary>
 public static class AtomicHttp
@@ -36,6 +44,75 @@ public static class AtomicHttp
         var rules = new AtomicHttpResponses<T>();
         respond(rules);
         var resolve = rules.Freeze();
+        return Map(endpoints, pattern, execute, admit, resolve, null);
+    }
+
+    /// <summary>Publish a fingerprinted Service and execute its response rules under request admission.</summary>
+    /// <typeparam name="T">Closed enum without aliases.</typeparam>
+    /// <param name="endpoints">Host routes.</param>
+    /// <param name="pattern">Absolute POST route with one id segment.</param>
+    /// <param name="command">Bound string-input process.</param>
+    /// <param name="operation">Stable service operation ID.</param>
+    /// <param name="revision">Service revision independent of the process.</param>
+    /// <param name="policy">Admission binding ID.</param>
+    /// <param name="admit">Request policy implementation.</param>
+    /// <param name="missing">Optional absent decision.</param>
+    /// <param name="conflict">Business refusal.</param>
+    /// <param name="conflictCode">Error code for refusal and recognized rollbacks.</param>
+    /// <param name="projection">Stable post-commit read name.</param>
+    /// <param name="read">Host implementation returning an explicit status.</param>
+    /// <param name="statuses">Possible read statuses.</param>
+    /// <param name="projected">Decisions requiring the read.</param>
+    /// <returns>Route with paired Service and Process metadata.</returns>
+    /// <exception cref="ArgumentException">Invalid or incomplete declaration.</exception>
+    public static IEndpointConventionBuilder MapAtomicPost<T>(this IEndpointRouteBuilder endpoints, string pattern,
+        IPreparedAtomicProcess<string, T> command, string operation, string revision, string policy,
+        Func<OperationContext, string, ValueTask<bool>> admit, T? missing, T conflict, string conflictCode,
+        string projection, Func<string, CancellationToken, Task<IResult>> read, int[] statuses, params T[] projected)
+        where T : struct, Enum
+    {
+        ArgumentNullException.ThrowIfNull(endpoints);
+        ArgumentNullException.ThrowIfNull(command);
+        ArgumentNullException.ThrowIfNull(admit);
+        ArgumentNullException.ThrowIfNull(read);
+        ArgumentNullException.ThrowIfNull(statuses);
+        ArgumentNullException.ThrowIfNull(projected);
+        var process = command.Document;
+        var post = new ServiceAtomicPostOperation(operation, process.Reference,
+            new(ProcessExecutionLifetime.Ephemeral, ServiceProcessCompletion.Terminal, command.Timeout),
+            pattern, missing?.ToString(), conflict.ToString(), conflictCode, projection,
+            [.. projected.Select(x => x.ToString())], [.. statuses], [new(policy)]);
+        var names = post.Projected.Append(post.Conflict).ToHashSet(StringComparer.Ordinal);
+        if (post.Missing != null) names.Add(post.Missing);
+        if (!names.SetEquals(Enum.GetNames<T>()))
+            throw new ArgumentException("Map every named enum value exactly once, without aliases.", nameof(projected));
+        var document = ServiceDefinitionDocuments.Create(new(operation), new(revision), new([post]),
+            process.Metadata.Provenance);
+        return Map(endpoints, post.Route, command.ExecuteAsync, admit, Resolve, post)
+            .WithMetadata(new AtomicPostDocuments(document, process));
+
+        async Task<IResult> Resolve(AtomicProcessExecution<T> execution, string id, CancellationToken token)
+        {
+            IResult Refuse(int status) => Results.Json(new { code = post.ConflictCode }, statusCode: status);
+            if (execution.IsTransitionRejected) return Refuse(post.TransitionRejectedStatus);
+            if (execution.IsCardinalityMismatch) return Refuse(post.CardinalityMismatchStatus);
+            var decision = execution.RequireResult().ToString();
+            if (decision == post.Missing) return Results.StatusCode(post.MissingStatus);
+            if (decision == post.Conflict) return Refuse(post.ConflictStatus);
+            if (!post.Projected.Contains(decision)) throw new InvalidOperationException("Unknown terminal result.");
+            var result = await read(id, token);
+            if (result is not IStatusCodeHttpResult { StatusCode: int status } || !post.ProjectionStatuses.Contains(status))
+                throw new InvalidOperationException($"Undeclared HTTP response from '{post.Projection}' after commit.");
+            return result;
+        }
+    }
+
+    static IEndpointConventionBuilder Map<T>(IEndpointRouteBuilder endpoints, string pattern,
+        Func<OperationContext, string, ValueTask<AtomicProcessExecution<T>>> execute,
+        Func<OperationContext, string, ValueTask<bool>> admit,
+        Func<AtomicProcessExecution<T>, string, CancellationToken, Task<IResult>> resolve, ServiceAtomicPostOperation? post)
+        where T : struct, Enum
+    {
         return endpoints.MapPost(pattern, (RequestDelegate)Invoke);
 
         async Task Invoke(HttpContext http)
@@ -43,17 +120,17 @@ public static class AtomicHttp
             var context = http.RequestServices.GetRequiredService<OperationContext>();
             if (!context.TryGetIdentityContext(out var identity) || identity is null)
             {
-                http.Response.StatusCode = StatusCodes.Status401Unauthorized;
+                http.Response.StatusCode = post?.UnauthenticatedStatus ?? StatusCodes.Status401Unauthorized;
                 return;
             }
             if (http.Request.RouteValues["id"] is not string id || string.IsNullOrWhiteSpace(id))
             {
-                http.Response.StatusCode = StatusCodes.Status400BadRequest;
+                http.Response.StatusCode = post?.InvalidSubjectStatus ?? StatusCodes.Status400BadRequest;
                 return;
             }
             if (!await admit(context, id))
             {
-                http.Response.StatusCode = StatusCodes.Status403Forbidden;
+                http.Response.StatusCode = post?.ForbiddenStatus ?? StatusCodes.Status403Forbidden;
                 return;
             }
             var execution = await execute(context, id);

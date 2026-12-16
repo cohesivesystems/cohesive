@@ -1,3 +1,8 @@
+using Cohesive.Adapters.AspNet.Services;
+using Cohesive.Api.Services;
+using Microsoft.AspNetCore.Builder;
+using Microsoft.AspNetCore.Http;
+using Microsoft.AspNetCore.Routing;
 using Cohesive.Adapters.Postgres;
 using Cohesive.Adapters.Postgres.Services;
 using Cohesive.Execution;
@@ -133,6 +138,21 @@ public sealed class AtomicLambdaTests
             (_, _) => ValueTask.FromResult(true), TimeSpan.Zero));
         var command = storage.PrepareAtomic(model, scope, (_, _) => ValueTask.FromResult(true), timeout,
             receipts: AtomicReceiptPolicy.StateOnly);
+        await using var app = WebApplication.CreateBuilder().Build();
+        void Map(params Admission[] outcomes) =>
+            app.MapAtomicPost("/orders/{id}", command, "cancel", "1", "orders.cancel",
+                (_, _) => ValueTask.FromResult(true), Admission.Missing, Admission.Conflict, "Conflict",
+                "balance", (_, _) => Task.FromResult(Results.Ok()), [200], outcomes);
+        Assert.Throws<ArgumentException>(() => Map());
+        Assert.Throws<ArgumentException>(() => Map(Admission.Accepted, Admission.Missing));
+        Assert.Throws<ArgumentException>(() => Map(Admission.Accepted, (Admission)999));
+        Map(Admission.Accepted);
+        var endpoint = ((IEndpointRouteBuilder)app).DataSources.SelectMany(x => x.Endpoints).Single();
+        var docs = endpoint.Metadata.GetRequiredMetadata<AtomicPostDocuments>();
+        Assert.True(ServiceDefinitionDocuments.ValidateAndProject(docs.Service, out var service).IsValid);
+        Assert.Equal(command.Document.Reference, docs.Process.Reference);
+        Assert.Equal(command.Document.Reference, Assert.Single(service!.GetDefinitionDependencies()));
+        Assert.Equal(timeout, Assert.IsType<ServiceAtomicPostOperation>(Assert.Single(service.Operations)).Execution.Timeout);
         var cancelled = OperationContext.Create(cancellationToken: new CancellationToken(canceled: true));
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => command.ExecuteAsync(cancelled, "one").AsTask());
         try

@@ -45,11 +45,16 @@ public static class AtomicProcessExtensions
 /// <summary>A typed activation-local command. Each invocation uses a fresh attempt with no automatic retry.</summary>
 /// <typeparam name="TInput">Process input.</typeparam>
 /// <typeparam name="TResult">Declared result.</typeparam>
-public sealed class PreparedAtomicProcess<TInput, TResult>
+public sealed class PreparedAtomicProcess<TInput, TResult> : IPreparedAtomicProcess<TInput, TResult>
 {
     readonly EphemeralProcessExecutor executor;
     readonly InteractionAuthorityScope scope;
     readonly TimeSpan timeout;
+
+    /// <inheritdoc/>
+    public ExecutionDefinitionDocument Document => executor.Plan.Document;
+    /// <inheritdoc/>
+    public TimeSpan Timeout => timeout;
 
     internal PreparedAtomicProcess(IAtomicProcessBinding binding, TimeSpan timeout)
     {
