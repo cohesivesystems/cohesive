@@ -1199,7 +1199,9 @@ public sealed partial class PostgresRelationQueryCompiler
                 leftKey = ResolveIdentity(left, leftEnvironment, contract.From, contract.Input.Id, traversal.Id);
                 rightKey = ResolveReference(right, rightEnvironment, contract.Result, contract.Input.Id, traversal.Id);
             }
-            var predicate = CompileEquality(leftKey, rightKey, traversal.Id, nullSafe: false);
+            var defaultIndex = contract.Input.Direction == RelationshipTraversalDirection.Inverse
+                && compiler.schema?.HasDefaultIndex(table.Shape, contract.Definition.SourceReference) == true;
+            var predicate = CompileEquality(leftKey, rightKey, traversal.Id, defaultIndex);
             var builder = new SqlSelectBuilder(left.Query, leftAlias);
             builder.Join(right.Query, rightAlias, ConvertJoin(contract.JoinKind, traversal.Id), predicate.Expression);
             var combined = ProjectCombined(builder, left, leftEnvironment, right, rightEnvironment);
@@ -2880,7 +2882,8 @@ public sealed partial class PostgresRelationQueryCompiler
             CompiledExpression right,
             QueryNodeId node,
             bool ordering,
-            bool columnEquality = false)
+            bool columnEquality = false,
+            bool defaultIndex = false)
         {
             if (left.Encoding != right.Encoding && !(ExactNumber(left.Encoding) && ExactNumber(right.Encoding)))
             {
@@ -2904,9 +2907,12 @@ public sealed partial class PostgresRelationQueryCompiler
             {
                 return (left, right);
             }
+            // Use one deterministic collation on both join operands, even if their
+            // physical collations differ. Only equality can use this index hint.
+            var collation = defaultIndex && !ordering ? "default" : evidence.Collation;
             return (
-                left with { Expression = SqlExpression.Collate(left.Expression, evidence.Collation), Text = evidence },
-                right with { Expression = SqlExpression.Collate(right.Expression, evidence.Collation), Text = evidence });
+                left with { Expression = SqlExpression.Collate(left.Expression, collation), Text = evidence },
+                right with { Expression = SqlExpression.Collate(right.Expression, collation), Text = evidence });
         }
 
         static PostgresRelationQueryTextSemantics ChooseTextEvidence(
@@ -2992,11 +2998,11 @@ public sealed partial class PostgresRelationQueryCompiler
             CompiledExpression left,
             CompiledExpression right,
             QueryNodeId node,
-            bool nullSafe)
+            bool defaultIndex)
         {
-            (left, right) = PrepareComparison(left, right, node, ordering: false);
+            (left, right) = PrepareComparison(left, right, node, ordering: false, defaultIndex: defaultIndex);
             return new(SqlExpression.Binary(
-                nullSafe ? SqlBinaryOperator.IsNotDistinctFrom : SqlBinaryOperator.Equal,
+                SqlBinaryOperator.Equal,
                 left.Expression,
                 right.Expression),
                 BooleanContract,

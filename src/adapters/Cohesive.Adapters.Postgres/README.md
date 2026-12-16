@@ -125,6 +125,13 @@ Schema preparation checks `pg_collation.collisdeterministic` on every mapped tex
 non-key fields. A case-insensitive nondeterministic collation fails with `ColumnMismatch`. Prepare
 the schema before serving queries. Offline compilation and synchronous `Bind` do no catalog IO.
 Joins and computed expressions keep an explicit common collation because their inputs may disagree.
+For an inverse traversal with an ordinary product-schema index on the reference field
+(e.g. `schema.Index(lines, l => l.OrderId, "line_ref")`), both text join operands use
+`COLLATE "default"`. PostgreSQL's deterministic database default compares equal strings by
+bytes and allows that B-tree to serve the join. Include columns do not count. For a
+pre-existing column with C collation, declare `schema.Collation(lines, l => l.OrderId, "C")`
+so the compiler retains the ordinal comparison. Without a matching declaration a different
+physical collation may prevent index use. No query-time catalog scan or migration is added.
 Ordering still requires independent collation and domain evidence.
 
 This projection does not assert ordinal ordering,

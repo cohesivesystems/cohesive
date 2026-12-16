@@ -173,6 +173,11 @@ public sealed class PostgresEntitySchema
     readonly ImmutableArray<Check> checks;
     readonly ImmutableArray<Table> tables;
     readonly ImmutableArray<Reference> references;
+    readonly HashSet<(QualifiedShapeId Shape, string Field)> defaultIndexKeys = [];
+
+    internal bool HasDefaultIndex(QualifiedShapeId shape, FieldPath path) =>
+        path.TryGetDirectFieldName(out var name) && defaultIndexKeys.Contains((shape, name));
+
     internal bool Covers(QualifiedShapeId shape) => tables.Any(table => table.Shape == shape);
 
     internal static PostgresCatalogSchema.Column MappedColumn(EntityDefinition entity,
@@ -292,6 +297,10 @@ public sealed class PostgresEntitySchema
                 : throw new ArgumentException($"Index {name} addresses an unmapped field: {selector}.");
             var index = new PostgresCatalogSchema.Index(name, ColumnName(field), [.. include.Select(ColumnName)]);
             indexes.Add((shape, index));
+            // A declaration with no collation generates an ordinary index. An existing
+            // table may use another locale, so this is a planning hint, never proof.
+            if (builder.Collations.GetValueOrDefault((shape, field)) is null or "default")
+                defaultIndexKeys.Add((shape, field));
             ddl.Append("CREATE INDEX IF NOT EXISTS ").Append(Quote(name)).Append(" ON ")
                 .Append(selected[shape].Sql).Append(" (").Append(Quote(index.Key)).Append(')');
             if (!include.IsEmpty)
