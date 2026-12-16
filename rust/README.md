@@ -4,7 +4,11 @@
 on the Lean semantics from #687. Start with the [examples](../lean/Examples/README.md)
 or [model roadmap](../lean/ROADMAP.md). The generic Rust host runs without .NET,
 Azure or application-specific Rust code. The [standalone G0 example](examples/fulfillment/)
-adds a custom HTTP adapter and PostgreSQL process-step receipts.
+uses Lean-defined imports, HTTP routes and PostgreSQL process-step receipts.
+With `--features databases`, both `cohesive` and `cohesive-runtime` accept
+`seed DEPLOYMENT FILE`, `inspect-infra DEPLOYMENT` and `serve DEPLOYMENT`.
+See the [fresh-store example](examples/fulfillment/README.md#run-the-service)
+for resource names and the offline setup gate.
 
 ## Runtime layout
 

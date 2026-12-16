@@ -5,6 +5,90 @@ use cohesive_host::Runtime;
 use std::env;
 use std::fs;
 
+/// Both the SDK and the standalone binary interpret the same verified deployment.
+/// Only the explicit offline seed command can provision a fresh store.
+pub(super) async fn deployment(args: &[String]) -> Result<bool, String> {
+    let Some(cmd) = args.first().map(String::as_str) else {
+        return Ok(false);
+    };
+    if !matches!(cmd, "seed" | "inspect-infra" | "serve") {
+        return Ok(false);
+    }
+    #[cfg(not(feature = "databases"))]
+    return Err(format!("{cmd} requires the databases feature"));
+    #[cfg(feature = "databases")]
+    {
+        let (path, seed) = match args {
+            [_, path, file] if cmd == "seed" => {
+                if env::var("COHESIVE_SETUP").as_deref() != Ok("1") {
+                    return Err("seed requires COHESIVE_SETUP=1".into());
+                }
+                (path, Some(file))
+            }
+            [_, path] if cmd != "seed" => (path, None),
+            _ => {
+                return Err(
+                    "usage: seed DEPLOYMENT FILE | inspect-infra DEPLOYMENT | serve DEPLOYMENT"
+                        .into(),
+                );
+            }
+        };
+        let deployment = cohesive_host::PostgresDeployment::load(&read_file(path)?)?;
+        let pg = std::sync::Arc::new(connect(deployment)?);
+        if let Some(file) = seed {
+            pg.initialize_json(&read_file(file)?).await?;
+        } else if cmd == "inspect-infra" {
+            let report = pg.inspect_infra().await?;
+            println!("{}", serde_json::json!(report));
+            report.verify()?;
+        } else {
+            pg.verify().await?;
+            let router = pg.http_router::<()>().await?;
+            let addr = env::var("COHESIVE_ADDR").unwrap_or_else(|_| "127.0.0.1:8080".into());
+            let listener = tokio::net::TcpListener::bind(addr)
+                .await
+                .map_err(|e| e.to_string())?;
+            println!(
+                "listening http://{}",
+                listener.local_addr().map_err(|e| e.to_string())?
+            );
+            axum::serve(listener, router)
+                .await
+                .map_err(|e| e.to_string())?;
+        }
+        Ok(true)
+    }
+}
+
+/// Match names exactly, preserving case and punctuation. The coordinator takes
+/// a PostgreSQL URL. Every other resource in this profile is a loopback port.
+#[cfg(feature = "databases")]
+fn connect(
+    deployment: cohesive_host::PostgresDeployment,
+) -> Result<cohesive_host::PostgresApplication, String> {
+    const PREFIX: &str = "COHESIVE_RESOURCE_";
+    let primary = deployment.coordinator_name().to_owned();
+    let url =
+        env::var(format!("{PREFIX}{primary}")).map_err(|_| format!("missing {PREFIX}{primary}"))?;
+    let names: Vec<_> = env::vars_os()
+        .filter_map(|(key, _)| {
+            let key = key.to_str()?.strip_prefix(PREFIX)?;
+            (key != primary).then(|| key.to_owned())
+        })
+        .collect();
+    let gateways = names
+        .iter()
+        .map(|name| {
+            let port = env::var(format!("{PREFIX}{name}"))
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .ok_or_else(|| format!("invalid port for {name}"))?;
+            Ok((name.as_str(), port))
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    deployment.connect_resources((&primary, &url), &gateways)
+}
+
 pub(super) fn read_file(path: &str) -> Result<Vec<u8>, String> {
     fs::read(path).map_err(|e| format!("{path}: {e}"))
 }

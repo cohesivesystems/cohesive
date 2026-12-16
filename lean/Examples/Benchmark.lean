@@ -167,7 +167,7 @@ def workflowApi (process : Workflow Request Outcome) : Api where
         else some "Rejected"
     } ]
 
-/-- JSON Lines methods for offline seeding and direct adapter tests.
+/-- JSON Lines methods for direct adapter tests.
 HTTP dispatch resolves typed targets independently of these names. -/
 def localApi (process : Workflow Request Outcome) : Api where
   name := "local"

@@ -246,7 +246,7 @@ cohesive build Examples/BenchmarkApplication.lean application.cohesive
 cohesive deployment Examples/BenchmarkDeployment.lean benchmark.cohesive
 ```
 
-The fulfillment binary requires a `postgres-serial/5` deployment. Rebuild
+The generic database host requires a `postgres-serial/6` deployment. Rebuild
 bundles with `bash rust/package.sh` and initialize fresh disposable stores.
 This profile carries [ordered partition components](../../../lean/design/Storage.md#executable-partitions).
 The durable example stores inventory by SKU and reservations by a tuple of
@@ -311,7 +311,7 @@ checks both deployments against the same public suite in separate databases.
 
 Look for two `serialized-commands` witnesses under `deployment.witnesses`
 and the `transactionLocks` permission check under `decisions` in
-`--inspect-infra`. An optimistic deployment produces
+`inspect-infra`. An optimistic deployment produces
 `serializedCommandsUnavailable`. The [Lean theorem](../../../lean/Cohesive/Assurance.lean)
 requires evidence on the named resource. A Cosmos conditional write cannot
 discharge this obligation.
@@ -336,10 +336,52 @@ There is no FIFO guarantee. Losing the session prevents a detached calculation
 from committing through it. The calculation itself can still run, so
 `.exclusiveTurns` across failover remains unsupported.
 
+## Declare the import
+
+[LocalInfra.lean](../../../lean/Examples/Shared/LocalInfra.lean) describes the input separately from storage placement.
+
+```lean
+imports := [
+  seedFrom "orders" Order,
+  seedFrom "inventory" InventoryItem,
+  seedFrom "reservations" Reservation [.set (path% released) false]]
+```
+
+Each collection is a required array. Use `[]` for an empty collection. Fields
+match by name unless a typed override supplies a value or reads another key.
+For example, `seedFrom "products" InventoryItem [.fromKey (path% sku) "code"]`
+reads the inventory identity from `code`. The fixture cannot override a constant
+or the application's scope. Omit the entire declaration to disable file import.
+
+[Lean](../../../lean/Cohesive/Storage.lean) checks the target contracts, keys
+and coverage and emits a complete mapping in root and field order.
+[Rust](../../src/plan/import.rs) checks the mapping at admission and validates
+every row against the admitted schema, refinements and invariant. Duplicate
+members, unexpected columns, duplicate identities and references outside the
+snapshot fail before storage writes. Forward references work. Reference
+existence here is a fresh-snapshot rule, independent of transition semantics.
+
+This follows the C# [seed service](../../../src/Cohesive.Storage/Seeding/GenericRepositorySeedDataService.cs)
+and [repository writer](../../../src/Cohesive.Storage/Seeding/RepositorySeedWriter.cs)
+for named targets and validation before writes. The current import reads the
+whole document into memory and supports only fresh stores. Versioned upserts,
+skipping existing keys and retries after an uncertain write are outside this
+profile. PostgreSQL creates its tables in a transaction. Cosmos writes can
+survive a later failure, including a failed PostgreSQL commit. Discard **all**
+partial stores before retrying. There is no distributed commit.
+
+The deployment digest covers the mapping. The storage pin tracks the running
+model and placement. Changing a fixture or mapping never rewrites a running store.
+Use the exact connection names from the deployment in `COHESIVE_RESOURCE_<name>`.
+Like the [Aspire First host](../../../eng/examples/aspire-first/PostgresCosmosWorker/Program.cs),
+the runner supplies connection values separately. The coordinator takes a
+PostgreSQL URL. Each Cosmos resource takes the port of its loopback gateway.
+The [mixed example](../REALIZATION.md#two-storage-authorities) uses both.
+
 ## Run the service
 
 Extract `rust/target/cohesive-fulfillment.tar.gz` on the build platform.
-Set `COHESIVE_POSTGRES_URL` to a dedicated empty UTF-8 PostgreSQL 17 database.
+Set `COHESIVE_RESOURCE_primary` to a dedicated empty UTF-8 PostgreSQL 17 database.
 The setup user needs permission to create the `cohesive` schema. The serving
 role needs schema usage, table reads, entity inserts and updates, receipt
 inserts, invocation inserts and outcome updates, and sequence access. The SQLx profile requires verified
@@ -347,9 +389,9 @@ TLS except for explicit `sslmode=disable` with a loopback IP.
 
 ```sh
 echo '{"orders":[],"inventory":[{"sku":"widget","available":5}],"reservations":[]}' > seed.json
-FULFILLMENT_SETUP=1 ./fulfillment benchmark.cohesive --seed seed.json
-./fulfillment benchmark.cohesive --inspect-infra
-COHESIVE_ADDR=127.0.0.1:8080 ./fulfillment benchmark.cohesive
+COHESIVE_SETUP=1 ./cohesive-runtime seed benchmark.cohesive seed.json
+./cohesive-runtime inspect-infra benchmark.cohesive
+COHESIVE_ADDR=127.0.0.1:8080 ./cohesive-runtime serve benchmark.cohesive
 ```
 
 Setup validates rows and reservation references before publication. Repeating
@@ -357,9 +399,8 @@ setup fails. The host verifies the artifact digest, partition and schema
 format, the required primary keys, and logged tables and synchronization for
 the durable profile. Use a fresh database for format 3 and the `postgres-receipts/2`
 qualification profile. There is no automatic migration of rows or receipts.
-The [local API](../../../lean/Examples/Benchmark.lean) supplies the `order`,
-`stock` and `reservation` method names used by the [seed importer](seed.rs).
-HTTP workflow dispatch is independent of these aliases. See the
+The [alternate HTTP test](workflow_http.py) seeds with renamed inputs and
+a renamed coordinator after removing all JSON Lines endpoints. See the
 [scope and storage design](../../../lean/design/WorkflowHttp.md#application-scope-and-storage-realization).
 
 There is no HTTP setup path. This local host supplies one fixed partition and
@@ -397,7 +438,7 @@ curl -sS "$base/orders/$ORDER_ID/details"
   of 1,000 reservations and 1,000,000 encoded bytes per view.
 * The [Lean application](../../../lean/Examples/Benchmark.lean) owns entity routes,
   workflow admission and polling, and both view projections.
-  [main.rs](main.rs) mounts the shared router. There is no public JSON Lines listener.
+  [The generic CLI](../../src/bin/shared/database.rs) mounts the shared router. There is no public JSON Lines listener.
 * In the default deployment [the dispatcher](../../src/host/postgres/admission.rs) uses the declared capacity of 1,000 admitted request identities and
   results for this host lifetime. A single worker survives caller disconnects.
   Duplicate input returns the same operation even after failure or at capacity.
@@ -407,7 +448,7 @@ curl -sS "$base/orders/$ORDER_ID/details"
 
 ## Inspect the storage binding
 
-`--inspect-infra` opens the same database as the serving host. It issues only
+`inspect-infra` opens the same database as the serving host. It issues only
 inspection queries, starts no workers and exits before binding a port. It prints
 a JSON report with the expected model digest, partition, profile revision and
 one decision per storage requirement. The [storage witnesses](../REALIZATION.md#inspect-the-storage-proof)

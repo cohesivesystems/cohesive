@@ -93,7 +93,8 @@ private def realizationNames : List Name :=
    ``Cohesive.Realization.Rejection, ``Cohesive.Realization.HttpSpec]
 
 private def infraNames : List Name :=
-  [``Cohesive.Storage.Component, ``Cohesive.Realization.Cosmos, ``Cohesive.Infra.Resource, ``Cohesive.Infra.Placement,
+  [``Cohesive.Storage.ImportSource, ``Cohesive.Storage.ImportPlan,
+   ``Cohesive.Storage.Component, ``Cohesive.Realization.Cosmos, ``Cohesive.Infra.Resource, ``Cohesive.Infra.Placement,
    ``Cohesive.Infra.Obligation, ``Cohesive.Infra.Strategy, ``Cohesive.Infra.Witness,
    ``Cohesive.Infra.ItemRule, ``Cohesive.Infra.Check, ``Cohesive.Infra.Rule, ``Cohesive.Infra.Decision,
    ``Cohesive.Infra.Durability, ``Cohesive.Infra.Isolation, ``Cohesive.Infra.Postgres,
@@ -129,7 +130,7 @@ private partial def rustType (e : Expr) (params : Array Expr := #[]) : MetaM Str
   if e.isConstOf ``Nat then return "u64"
   if e.isConstOf ``Int then return "i64"
   -- Value only deserializes the three scalar cases. Row-only variants are skipped.
-  if e.isConstOf ``Wire.Literal then return "super::model::Value"
+  if e.isConstOf ``Wire.Literal then return "crate::plan::model::Value"
   if e.isConstOf ``Wire.RowValue then return "super::model::Object"
   if e.isAppOfArity ``List 1 || e.isAppOfArity ``Array 1 then
     return "Vec<" ++ (← rustType e.appArg! params) ++ ">"

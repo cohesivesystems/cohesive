@@ -13,7 +13,7 @@ use sqlx::{Postgres, Transaction};
 pub(super) struct Binding {
     profile: &'static str,
     fingerprint: String,
-    pub(super) infrastructure: Infrastructure<infra::Placement>,
+    pub(super) infrastructure: Infrastructure<infra::Placement, infra::ImportPlan>,
     witnesses: Vec<infra::Witness>,
     // Reconstructed from the linked application for inspection, never supplied by the operator.
     #[serde(rename = "durableWorkflows")]
@@ -150,6 +150,7 @@ impl PostgresDeployment {
             infrastructure: spec.infrastructure,
         };
         binding.validate(&app)?;
+        app.check_imports(&binding.infrastructure.imports)?;
         let (app, rules) = qualification::bind(app)?;
         let (expected, remotes) =
             app.storage_plan(&binding.infrastructure, &binding.primary, &rules)?;
@@ -185,11 +186,17 @@ impl PostgresDeployment {
         self.binding.infrastructure.admission.capacity as usize
     }
 
+    /// Logical connection name of the sole PostgreSQL coordinator.
+    pub fn coordinator_name(&self) -> &str {
+        &self.binding.primary.connection
+    }
+
     /// Supply the operator secret at runtime. Initialize offline or verify before serving.
     /// # Errors
     /// Rejects unsupported connection settings.
     pub fn connect(self, url: &str) -> Result<PostgresApplication> {
-        self.connect_resources(("primary", url), &[])
+        let name = self.coordinator_name().to_owned();
+        self.connect_resources((&name, url), &[])
     }
 
     /// Bind the named coordinator and every declared item to a loopback gateway.

@@ -27,10 +27,6 @@ sqlx = { optional = true, version = "0.9.1", default-features = false, features 
 futures-util = { optional = true, version = "0.3", default-features = false, features = ["std"] }
 
 [[example]]
-name = "fulfillment"
-required-features = ["databases"]
-
-[[example]]
 name = "freight"
 required-features = ["host"]
 

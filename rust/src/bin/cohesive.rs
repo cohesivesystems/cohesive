@@ -146,6 +146,9 @@ async fn main() -> std::process::ExitCode {
 async fn drive() -> Result<(), String> {
     let started = Instant::now();
     let mut args: Vec<_> = env::args().skip(1).collect();
+    if database::deployment(&args).await? {
+        return Ok(());
+    }
     let mut browser = false;
     let mut framed = false;
     if args.first().is_some_and(|s| s == "build") {

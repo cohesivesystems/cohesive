@@ -12,6 +12,9 @@ use std::{env, time::Instant};
 async fn main() -> Result<(), String> {
     let start = Instant::now();
     let args: Vec<_> = env::args().skip(1).collect();
+    if database::deployment(&args).await? {
+        return Ok(());
+    }
     if let [cmd, path, rest @ ..] = args.as_slice()
         && (cmd == "explain" && rest.len() <= 1
             || matches!(cmd.as_str(), "simulate" | "live") && rest.len() == 3)

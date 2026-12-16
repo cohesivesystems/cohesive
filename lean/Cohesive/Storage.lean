@@ -1,4 +1,5 @@
 import Cohesive.Portable.EntityLower
+import Cohesive.Portable.TransitionWire
 
 /-!
 # Entity storage
@@ -194,5 +195,96 @@ def plan (app : Application) (bindings : List Binding) (fallback : String) :
   for b in bindings do
     unless decisions.any (·.subject == b.subject) do throw (.unknownSubject b.subject)
   return decisions.toList
+
+/-- Override one input column. Unmentioned fields use their own names.
+The logical partition always comes from the application. -/
+inductive Mapping (s : Shape) where
+  /-- Read a required member under a different name. -/
+  | fromKey {k : Contract} (path : Path s k) (key : String)
+  /-- Supply a typed scalar that input rows cannot override. -/
+  | set {k : Scalar} (path : Path s (.scalar k)) (value : k.Val)
+
+/-- One named array in a fresh-store import, retaining the exact target schema. -/
+structure Import where
+  /-- Index shared by the target and all overrides. -/
+  {schema : Schema}
+  /-- Top-level JSON member. -/
+  collection : String
+  /-- Root to initialize, independent of any public operation. -/
+  entity : Entity schema
+  /-- Typed overrides for the same-name convention. -/
+  mappings : List (Mapping schema.shape)
+
+/-- Declare one required collection, including when its initial contents are empty. -/
+def seedFrom (collection : String) (entity : Entity s)
+    (mappings : List (Mapping s.shape) := []) : Import :=
+  { collection, entity, mappings }
+
+/-- A resolved input for one non-scope column. -/
+inductive ImportSource where
+  /-- Exact member of the input row. -/
+  | field : String → ImportSource
+  /-- Deployment-owned scalar, encoded using the entity wire representation. -/
+  | constant : Wire.Literal → ImportSource
+  deriving Lean.ToJson
+
+/-- Portable complete mapping in entity field order, excluding trusted scope. -/
+structure ImportPlan where
+  /-- Required JSON array. -/
+  collection : String
+  /-- Exact root and revision. -/
+  subject : IR.Ref
+  /-- Target field and the sole source for its value. -/
+  fields : List (String × ImportSource)
+  deriving Lean.ToJson
+
+private def Import.lower (i : Import) : Except String ImportPlan := do
+  let some scope := i.entity.partition.directName | throw "expected direct partition"
+  let targets := i.schema.shape.names.erase scope
+  let mut overrides : List (String × ImportSource) := []
+  for mapping in i.mappings do
+    let (name, source) ← match mapping with
+      | .fromKey path key => pure (path.directName, ImportSource.field key)
+      | .set (k := k) path value => do
+        if path.directName == i.entity.identity.directName then throw "import requires input identity"
+        let lit : Wire.Literal := ⟨k, value⟩
+        if let ⟨.integer, n⟩ := lit then
+          unless -(2^63) ≤ n ∧ n < 2^63 do throw "import constant exceeds i64"
+        pure (path.directName, ImportSource.constant lit)
+    let some target := name | throw "expected direct import field"
+    unless targets.contains target && !(overrides.lookup target).isSome do
+      throw s!"{i.collection}: reserved or duplicate target '{target}'"
+    overrides := (target, source) :: overrides
+  let fields := targets.map fun t => (t, (overrides.lookup t).getD (.field t))
+  let mut keys : List String := []
+  for (_, source) in fields do
+    if let .field key := source then
+      if key.isEmpty || key == scope || keys.contains key then
+        throw s!"{i.collection}: invalid or duplicate input '{key}'"
+      keys := key :: keys
+  return ⟨i.collection, ⟨i.entity.id, i.entity.revision⟩, fields⟩
+
+/-- An import is optional. When enabled, require a bijection between named
+collections and declared roots so omitted data cannot mean an empty store. -/
+def planImports (app : Application) (imports : List Import) : Except String (List ImportPlan) := do
+  if imports.isEmpty then return []
+  unless imports.length == app.entities.length do throw "expected one import per entity"
+  let mut plans : Array ImportPlan := #[]
+  for m in app.entities do
+    let .declared entity refs := m.root | throw "expected declared import root"
+    for ref in refs do
+      unless imports.any (fun entry =>
+          entry.entity.id == ref.target.id && entry.entity.revision == ref.target.revision) do
+        throw s!"{entity.id}: missing import target '{ref.target.id}'"
+    let [i] := imports.filter (·.entity.id == entity.id)
+      | throw s!"{entity.id}: missing or duplicate import"
+    if i.collection.isEmpty || plans.any (·.collection == i.collection) then
+      throw s!"{entity.id}: empty or duplicate import collection"
+    let expected ← (contract entity).mapError (fun e => (Lean.toJson e).compress)
+    let actual ← (contract i.entity).mapError (fun e => (Lean.toJson e).compress)
+    unless expected == actual do
+      throw s!"{i.collection}: conflicting import contract"
+    plans := plans.push (← i.lower)
+  return plans.toList
 
 end Cohesive.Storage

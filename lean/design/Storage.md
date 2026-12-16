@@ -109,7 +109,7 @@ row check, lock identity and storage pin even for an identity-only route.
 A separate full decision route can carry a path partition. This model
 does not authenticate callers.
 
-The `postgres-serial/5` deployment carries the ordered components on each
+The `postgres-serial/6` deployment carries the ordered components on each
 explicit placement. A default coordinator scope route can be omitted.
 The [generated codec](../Codegen/Codecs.lean) projects the same closed
 component type and arity limit into Rust. The [host](../../rust/src/plan/realization.rs)

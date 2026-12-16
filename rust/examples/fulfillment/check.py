@@ -34,15 +34,16 @@ def visible(repo, tmp):
 
 
 @contextmanager
-def serve(args, tmp, url, seed, artifact=None, *, crash=False):
+def serve(args, tmp, url, seed, artifact=None, *, crash=False, coordinator="primary"):
     """Launch a verified deployment, optionally reopening the same store without setup."""
-    command = [args.host, artifact or args.artifact]
-    env = dict(os.environ, COHESIVE_ADDR="127.0.0.1:0", COHESIVE_POSTGRES_URL=url)
-    env.pop("FULFILLMENT_SETUP", None)
+    command = [args.host, "serve", artifact or args.artifact]
+    env = dict(os.environ, COHESIVE_ADDR="127.0.0.1:0")
+    env[f"COHESIVE_RESOURCE_{coordinator}"] = url
+    env.pop("COHESIVE_SETUP", None)
     if seed is not None:
         file = tmp / "seed.json"
         file.write_text(json.dumps(seed))
-        subprocess.run([*command, "--seed", file], env=dict(env, FULFILLMENT_SETUP="1"),
+        subprocess.run([args.host, "seed", artifact or args.artifact, file], env=dict(env, COHESIVE_SETUP="1"),
                        check=True, timeout=60)
     with subprocess.Popen(command, stdout=subprocess.PIPE, env=env, text=True) as process:
         try:
@@ -159,7 +160,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--storage", action="store_true", help="run the Rust operation conformance suite")
     parser.add_argument("--evals", type=Path, help="checkout containing the pinned G0 commit")
-    parser.add_argument("--host", type=Path, default=ROOT / "rust/target/release/examples/fulfillment")
+    parser.add_argument("--host", type=Path, default=ROOT / "rust/target/release/cohesive-runtime")
     parser.add_argument("--artifact", type=Path, default=ROOT / "rust/target/benchmark.cohesive")
     args = parser.parse_args()
     if args.storage:
@@ -173,8 +174,8 @@ def main():
     with tempfile.TemporaryDirectory() as directory:
         tmp = Path(directory)
         with temporary_postgres("postgres:17-alpine") as (url, sql):
-            env = dict(os.environ, COHESIVE_POSTGRES_URL=url, COHESIVE_ADDR="127.0.0.1:0")
-            env.pop("FULFILLMENT_SETUP", None)
+            env = dict(os.environ, COHESIVE_RESOURCE_primary=url, COHESIVE_ADDR="127.0.0.1:0")
+            env.pop("COHESIVE_SETUP", None)
 
             original = json.loads(args.artifact.read_bytes())
 
@@ -188,15 +189,15 @@ def main():
                 out.write_text('{"sha256":"' + digest + '","model":' + raw + '}')
                 return out
 
-            def refuse(*options, setup=False, artifact=args.artifact):
-                result = subprocess.run([args.host, artifact, *options], timeout=10,
-                                        env=dict(env, FULFILLMENT_SETUP="1") if setup else env,
+            def refuse(command="serve", *options, setup=False, artifact=args.artifact):
+                result = subprocess.run([args.host, command, artifact, *options], timeout=10,
+                                        env=dict(env, COHESIVE_SETUP="1") if setup else env,
                                         capture_output=True)
                 assert result.returncode != 0, options
                 return result.stderr
 
             def inspect(durable=(), creation=(), drift=(), artifact=args.artifact):
-                result = subprocess.run([args.host, artifact, "--inspect-infra"],
+                result = subprocess.run([args.host, "inspect-infra", artifact],
                                         env=env, timeout=10, capture_output=True, text=True)
                 assert url not in result.stdout + result.stderr
                 assert result.returncode == (1 if durable or creation or drift else 0), result.stderr
@@ -225,7 +226,22 @@ def main():
                     ["entityKey"])
             file = tmp / "seed.json"
             file.write_text(json.dumps(seed))
-            assert b"FULFILLMENT_SETUP" in refuse("--seed", file)
+            assert b"COHESIVE_SETUP" in refuse("seed", file)
+
+            # Re-hash forgeries to exercise Rust's independent admission checks.
+            for edit, reason in [
+                (lambda m: m.pop(), b"one import per entity"),
+                (lambda m: m[1].update(collection="orders"), b"duplicate import collection"),
+                (lambda m: m[0]["subject"].update(revision=99), b"incompatible import"),
+                (lambda m: m[0]["fields"].pop(), b"incompatible import"),
+                (lambda m: m[0]["fields"][0][1].update(field="status"), b"duplicate import key"),
+                (lambda m: m[0]["fields"][0].__setitem__(1, {"constant": "A"}), b"input identity"),
+                (lambda m: m[2]["fields"][-1][1].update(constant="false"), b"invalid import constant"),
+            ]:
+                forged = variant("forged", lambda i: edit(i["imports"]))
+                assert reason in refuse("inspect-infra", artifact=forged)
+            disabled = variant("disabled", lambda i: i.update(imports=[]))
+            assert b"declares no imports" in refuse("seed", file, setup=True, artifact=disabled)
 
             def unsupported(i):
                 i["resources"][0]["postgres"]["durability"] = "asynchronous"
@@ -234,25 +250,43 @@ def main():
 
             # Same combination and diagnostics as BenchmarkDeployment.lean.
             bad = variant("blocked", unsupported)
-            error = refuse("--inspect-infra", artifact=bad)
+            error = refuse("inspect-infra", artifact=bad)
             for code in [b"durabilityConflict", b"exclusiveTurnsUnavailable", b"schedulerUnavailable", b"invalidCapacity"]:
                 assert code in error, error
             blank = variant("blank", lambda i: i["admission"]["acceptLoss"].update(owner=" "))
-            assert b"admissionLossUnaccepted" in refuse("--inspect-infra", artifact=blank)
+            assert b"admissionLossUnaccepted" in refuse("inspect-infra", artifact=blank)
             wrong = variant("wrong", lambda i: i["resources"][0]["postgres"].update(version=16))
-            assert b"serverVersion" in refuse("--seed", file, setup=True, artifact=wrong)
+            assert b"serverVersion" in refuse("seed", file, setup=True, artifact=wrong)
             assert sql("SELECT to_regnamespace('cohesive') IS NULL;") == "t"
             stale = tmp / "stale"
             stale.write_bytes(args.artifact.read_bytes().replace(b'"capacity":1000', b'"capacity":1'))
-            assert b"SHA-256 mismatch" in refuse("--inspect-infra", artifact=stale)
+            assert b"SHA-256 mismatch" in refuse("inspect-infra", artifact=stale)
             file.write_text(json.dumps(dict(seed, inventory=[dict(sku="widget", available=-1)])))
-            assert b"invalid stored" in refuse("--seed", file, setup=True)
+            assert b"invalid stored" in refuse("seed", file, setup=True)
+            line = dict(id="line1", orderId="submitted", sku="widget", quantity=1)
+            for fixture, reason in [
+                (dict(seed, orders=seed["orders"] * 2), b"duplicate identity"),
+                (dict(seed, reservations=[dict(line, sku="missing")]), b"unresolved reference"),
+                (dict(seed, reservations=[dict(line, orderId="missing")]), b"unresolved reference"),
+                (dict(seed, reservations=[dict(line, released=True)]), b"unexpected field"),
+                (dict(seed, reservations=[dict(line, partition="other")]), b"unexpected field"),
+                (dict(seed, reservations=[dict(line, quantity=0)]), b"invalid stored"),
+                (dict(seed, reservations=[dict(line, quantity=1.0)]), b"floating point"),
+                (dict(seed, extra=[]), b"unexpected collection"),
+                (dict(orders=[], inventory=[]), b"reservations"),
+                (dict(seed, inventory=[dict(sku="widget")]), b"missing 'available'"),
+            ]:
+                file.write_text(json.dumps(fixture))
+                assert reason in refuse("seed", file, setup=True)
+            file.write_text('{"orders":[],"orders":[],"inventory":[],"reservations":[]}')
+            assert b"duplicate" in refuse("seed", file, setup=True)
+            assert sql("SELECT to_regnamespace('cohesive') IS NULL;") == "t"
             small = variant("small", lambda i: i["admission"].update(capacity=4))
             with serve(args, tmp, url, seed, small) as base:
                 check(base, sql)
             if args.storage:
                 qualify("live_workflow_replay", url, args.artifact)
-            refuse("--seed", file, setup=True)
+            refuse("seed", file, setup=True)
             report = inspect()
             assert report == inspect()
             smaller = inspect(artifact=small)
@@ -291,8 +325,8 @@ def main():
             with temporary_postgres("postgres:17-alpine") as (url, _):
                 run = visible(args.evals, tmp) if args.evals else None
                 with serve(args, tmp, url, run("--seed") if run else seed, ordered) as base:
-                    report = json.loads(subprocess.check_output([args.host, ordered, "--inspect-infra"],
-                        env=dict(os.environ, COHESIVE_POSTGRES_URL=url), timeout=10))
+                    report = json.loads(subprocess.check_output([args.host, "inspect-infra", ordered],
+                        env=dict(os.environ, COHESIVE_RESOURCE_primary=url), timeout=10))
                     witnesses = [w for w in report["deployment"]["witnesses"]
                                  if w["obligation"]["requirement"] == "serialized-commands"]
                     assert [w["obligation"]["subject"]["id"] for w in witnesses] == [
@@ -312,8 +346,8 @@ def main():
             run = visible(args.evals, tmp)
             with temporary_postgres("postgres:17-alpine") as (url, _):
                 with serve(args, tmp, url, run("--seed"), durable) as base:
-                    report = json.loads(subprocess.check_output([args.host, durable, "--inspect-infra"],
-                        env=dict(os.environ, COHESIVE_POSTGRES_URL=url), timeout=10))
+                    report = json.loads(subprocess.check_output([args.host, "inspect-infra", durable],
+                        env=dict(os.environ, COHESIVE_RESOURCE_primary=url), timeout=10))
                     target, workflow = json.loads(durable.read_bytes())["model"]["program"]["workflows"][0]
                     assert workflow["durability"] == "required" and workflow["recovery"] == "continueAttempt"
                     assert report["deployment"]["durableWorkflows"] == [target]

@@ -13,7 +13,7 @@ namespace Cohesive.Infra
 open Portable
 
 /-- Changes to the executable deployment contract require a new profile. -/
-def deploymentProfile := "postgres-serial/5"
+def deploymentProfile := "postgres-serial/6"
 
 /-- Bound the number of ordered inputs expanded for one physical address. -/
 def partitionLimit : Nat := 8
@@ -133,7 +133,7 @@ structure Admission where
 
 /-- One versioned composition. Source declarations retain typed storage bindings.
 Only a checked deployment projects them into host placements. -/
-structure Infrastructure (P : Type := Storage.Binding) where
+structure Infrastructure (P : Type := Storage.Binding) (I : Type := Storage.Import) where
   /-- Stable identity scoped by the operator. -/
   id : String
   /-- Positive exact revision of this composition. -/
@@ -142,6 +142,8 @@ structure Infrastructure (P : Type := Storage.Binding) where
   resources : List Resource
   /-- At most one placement per declared root. -/
   placements : List P := []
+  /-- Optional fresh-store data contract, independent of endpoint exposure. -/
+  imports : List I := []
   /-- How entity writes are serialized. -/
   entities : EntityExecution
   /-- How workflow progress is recovered. -/
@@ -199,7 +201,7 @@ structure Deployment where
 def realize (app : Application) (infra : Infrastructure) : Deployment := ⟨app, infra⟩
 
 /-- The coordinator also owns workflow identities when every entity is remote. -/
-def Infrastructure.coordinator? (i : Infrastructure P) : Option Postgres :=
+def Infrastructure.coordinator? (i : Infrastructure P I) : Option Postgres :=
   match i.resources.filterMap (fun | .postgres p => some p | _ => none) with
   | [p] => some p
   | _ => none
@@ -307,7 +309,7 @@ def Deployment.storagePlan (d : Deployment) : Except Storage.Error (List Storage
 
 /-- Project checked decisions into the existing host profile. Explicit and
 inherited coordinator placements share the same transaction and journal. -/
-private def Deployment.prepare (d : Deployment) : Except String (Infrastructure Placement × List Witness) := do
+private def Deployment.prepare (d : Deployment) : Except String (Infrastructure Placement Storage.ImportPlan × List Witness) := do
   unless d.diagnostics.isEmpty do throw s!"deployment blocked {(Lean.toJson d.diagnostics).compress}"
   let routes ← d.resolveStorage.mapError (fun e => s!"storage blocked {(Lean.toJson e).compress}")
   let ws ← (← obligations d.application).mapM fun need => do
@@ -319,7 +321,8 @@ private def Deployment.prepare (d : Deployment) : Except String (Infrastructure 
       let parts := if c.components == [.fixed c.scope] then [.scope] else c.components
       if (r matches .postgres _) && parts == [.scope] then none
       else some (Placement.mk c.subject c.resource parts c.independent)
-  return ({ d.infrastructure with placements }, ws)
+  let imports ← Storage.planImports d.application d.infrastructure.imports
+  return ({ d.infrastructure with placements, imports }, ws)
 
 /-- Compile the static part of the assurance report independently of live observations. -/
 def Deployment.assurance (d : Deployment) : Except String (List Witness) :=
@@ -338,7 +341,7 @@ structure DeploymentSpec (M : Type) where
   /-- Versioned deployment protocol. -/
   profile : String
   /-- Binding and scoped acceptance. -/
-  infrastructure : Infrastructure Placement
+  infrastructure : Infrastructure Placement Storage.ImportPlan
   /-- Checked resource and rule for every entity obligation, in application order. -/
   witnesses : List Witness
   /-- Verified application model. -/

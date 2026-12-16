@@ -157,14 +157,37 @@ impl PostgresApplication {
         pin
     }
 
+    /// Validate the complete declared JSON snapshot before any writes. The
+    /// target must be fresh. PostgreSQL and remote provisioning commit separately.
+    /// # Errors
+    /// Reject undeclared imports, invalid rows, duplicates, dangling references,
+    /// incompatible authorities and storage failures. Discard partial stores.
+    pub async fn initialize_json(&self, bytes: &[u8]) -> Result<()> {
+        let binding = self.deployment.as_ref().ok_or("expected deployment")?;
+        let rows = self
+            .app
+            .import_rows(&binding.infrastructure.imports, bytes)?;
+        self.install_rows(rows).await
+    }
+
     /// Install the PostgreSQL tables atomically. Remote provisioning is separate. Each tuple names a
     /// point read for the root, the local identity and its complete state.
     /// A second initialization fails without replacing any existing data.
     pub async fn initialize(&self, rows: Vec<(&str, String, Json)>) -> Result<()> {
+        let rows = rows
+            .into_iter()
+            .map(|(method, id, value)| {
+                let (root, body) = self.app.seed(method, &id, value)?;
+                Ok((root, id, body))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        self.install_rows(rows).await
+    }
+
+    async fn install_rows(&self, rows: Vec<(String, String, Json)>) -> Result<()> {
         let mut values = Vec::with_capacity(rows.len());
         let mut secondary = BTreeMap::<String, Vec<_>>::new();
-        for (method, id, value) in rows {
-            let (root, body) = self.app.seed(method, &id, value)?;
+        for (root, id, body) in rows {
             if self.remotes.contains_key(&root) {
                 secondary.entry(root).or_default().push((id, body));
             } else {

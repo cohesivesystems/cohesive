@@ -188,7 +188,7 @@ impl Application {
     // A placement can refine the default, never add a root or alter its demand.
     pub(crate) fn storage_plan(
         &self,
-        i: &infra::Infrastructure<infra::Placement>,
+        i: &infra::Infrastructure<infra::Placement, infra::ImportPlan>,
         pg: &infra::Postgres,
         rules: &[infra::Rule],
     ) -> Check<(Vec<infra::Witness>, Vec<RemotePlan>)> {
@@ -231,11 +231,7 @@ impl Application {
         for root in 0..self.roots.len() {
             let plan = self.root(root);
             let id = &plan.entity;
-            let entity = plan
-                .domain
-                .as_ref()
-                .and_then(|d| d.domain.entities.iter().find(|e| e.id == *id))
-                .ok_or("missing entity definition")?;
+            let entity = plan.root_entity()?;
             let subject = Target {
                 id: id.clone(),
                 revision: entity.revision,

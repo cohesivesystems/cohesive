@@ -3,7 +3,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 cargo build --manifest-path rust/Cargo.toml --release --locked --features databases
-cargo build --manifest-path rust/Cargo.toml --release --locked --features databases --example fulfillment --example freight_http
+cargo build --manifest-path rust/Cargo.toml --release --locked --features databases --example freight_http
 out="$PWD/rust/target"
 export PATH="$out/release:$PATH"
 (
@@ -25,7 +25,7 @@ export PATH="$out/release:$PATH"
   done
 )
 tar -czf "$out/cohesive-service.tar.gz" -C "$out" fleet.cohesive -C "$out/release" cohesive-runtime
-tar -czf "$out/cohesive-fulfillment.tar.gz" -C "$out" benchmark.cohesive -C "$out/release/examples" fulfillment
+tar -czf "$out/cohesive-fulfillment.tar.gz" -C "$out" benchmark.cohesive -C "$out/release" cohesive-runtime
 mkdir -p "$out/sdk/bin"
 cp "$out/release/cohesive" "$out/release/cohesive-runtime" "$out/sdk/bin/"
 tar -czf "$out/cohesive-sdk.tar.gz" \

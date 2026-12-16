@@ -11,7 +11,7 @@ import tempfile
 from check import ROOT, send, serve, temporary_postgres
 from recovery import interrupt, until
 
-# No JSON Lines alias for the workflow. A second binding for the same workflow
+# No JSON Lines aliases, even for imported roots. A second binding for the same workflow
 # tests that visibility is scoped to an admission, not just the operation type.
 SOURCE = """import Examples.Shared.LocalInfra
 open Cohesive Cohesive.Portable Cohesive.Infra Benchmark
@@ -74,13 +74,17 @@ def api : Application :=
       { name := "jobs", endpoints := [
         job "start" "/jobs" "inspect" "/jobs/{id}/state",
         job "other" "/other" "observe" "/other/{id}" ] },
-      reads,
-      { name := "local", endpoints := [
-        .jsonLines "order" orderSummary, .jsonLines "stock" stockSummary,
-        .jsonLines "reservation" byId ] } ] }
+      reads ] }
+
+def db := { database with connection := "jobsDb" }
 
 def main : IO Unit := (realize api { localInfra with
-  processes := .postgres database
+  resources := [.postgres db]
+  imports := [
+    Storage.seedFrom "lines" Reservation [.set (path% released) false],
+    Storage.seedFrom "products" InventoryItem [.fromKey (path% sku) "code"],
+    Storage.seedFrom "sales" Order ]
+  processes := .postgres db
   admission := { capacity := 1 } }).exportVerified
 """
 
@@ -221,14 +225,19 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--bin", type=Path, default=ROOT / "rust/target/release")
     args = parser.parse_args()
-    args.host = args.bin.resolve() / "examples/fulfillment"
+    args.host = args.bin.resolve() / "cohesive-runtime"
     with tempfile.TemporaryDirectory() as directory:
         tmp = Path(directory)
         artifact = compile_client(tmp, args.bin.resolve() / "cohesive")
-        seed = dict(orders=[dict(id="A", status="Draft"), dict(id="Café /?#", status="Draft")],
-                    inventory=[dict(sku="X", available=3)], reservations=[])
+        seed = dict(sales=[dict(id="A", status="Draft"), dict(id="Café /?#", status="Draft"),
+                           dict(id="B", status="Submitted")],
+                    products=[dict(code="X", available=3)],
+                    lines=[dict(id="seeded", orderId="B", sku="X", quantity=1)])
         with temporary_postgres("postgres:17-alpine") as (url, sql):
-            with serve(args, tmp, url, seed, artifact, crash=True) as base:
+            with serve(args, tmp, url, seed, artifact, crash=True, coordinator="jobsDb") as base:
+                assert send(base, "GET", "/jobs/B/summary", 200) == dict(
+                    state="Submitted", stocks=[3], lines=[dict(line="seeded", available=3)])
+                assert sql("SELECT body->>'released' FROM cohesive.entities WHERE key='seeded'") == "false"
                 interrupt(sql, "true")
                 send(base, "POST", "/fulfillment", 404, {})
                 send(base, "POST", "/jobs", 400, dict(requestId="r", orderId="A", sku="X", quantity=1))
@@ -241,7 +250,7 @@ def main():
                 send(base, "GET", path, 400, {})
                 until(lambda: sql("SELECT is_called FROM interrupted") == "t")
             sql("DROP TRIGGER interrupt ON cohesive.invocations;")
-            with serve(args, tmp, url, None, artifact) as base:
+            with serve(args, tmp, url, None, artifact, coordinator="jobsDb") as base:
                 until(lambda: send(base, "GET", path, (202, 200)))
                 assert client(tmp, base, False) == path
                 assert sql("SELECT count(*) FROM cohesive.invocations") == "1"

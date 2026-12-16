@@ -10,7 +10,8 @@ reservation views for the [standalone G0 service](../../rust/examples/fulfillmen
 [BenchmarkApplication](BenchmarkApplication.lean) exports the application alone.
 [BenchmarkDeployment](BenchmarkDeployment.lean) composes it with PostgreSQL,
 serial replay and a bounded local queue. Run `cohesive deployment Examples/BenchmarkDeployment.lean benchmark.cohesive`
-to build the standalone host's input.
+to build the standalone host's input. [LocalInfra](Shared/LocalInfra.lean) declares
+[fixture imports](../../rust/examples/fulfillment/README.md#declare-the-import) for the shared Rust runtime.
 [DurableFulfillment](DurableFulfillment.lean) retains the same application and
 selects [automatic recovery on PostgreSQL](../../rust/RECOVERY.md).
 [Serialized](Serialized.lean) requests per-key command serialization for inventory

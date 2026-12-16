@@ -33,9 +33,9 @@ can redeliver an activation. That journal has no automatic startup dispatcher.
 The serial profile accepts an explicit continuation policy only with required
 admission. Unsupported policies fail before dispatch.
 
-The `postgres-serial/5` deployment names the journal connection. Rust
+The `postgres-serial/6` deployment names the journal connection. Rust
 reconstructs `deployment.durableWorkflows` from the linked program for
-`--inspect-infra`. Selecting a different executor changes the deployment
+`inspect-infra`. Selecting a different executor changes the deployment
 digest. Changing a workflow's demand changes its definition fingerprint too.
 The required profile blocks standalone hosts, including direct PostgreSQL
 preparation without a deployment. A host-local admission loss waiver cannot
@@ -109,12 +109,12 @@ python3 -B rust/examples/fulfillment/check.py --storage --evals ../cohesive-eval
 ```
 
 Omit `--evals` for the local crash suite. To run manually, use
-`rust/target/release/examples/fulfillment` and
+`rust/target/release/cohesive-runtime` and
 `rust/target/durablefulfillment.cohesive` in the [service instructions](examples/fulfillment/README.md#run-the-service).
 Initialize a dedicated fresh database once. The serving role also needs
 permission to lock the deployment row with `SELECT FOR UPDATE` and to use the
 invocation identity sequence. Restart with the same database and artifact
-without `--seed`. Poll the previously returned URL before submitting again.
+using `serve`. Poll the previously returned URL before submitting again.
 The storage pin covers the application, authority, journal format and retained
 capacity. Inspection checks the required journal columns. There is no migration
 from the local queue, which has no durable record of the public IDs.

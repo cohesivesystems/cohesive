@@ -19,7 +19,7 @@ pub(super) fn storage_with_serialized_roots(roots: &[&str]) -> Json {
             "id": "local/test", "revision": 1,
             "resources": [{"postgres": {"connection":"primary","version": 17,
                     "isolation": "readCommitted", "durability": "asynchronous"}}],
-            "placements": [],
+            "placements": [], "imports": [],
             "entities": "optimistic", "processes": "hostLocal",
             "admission": {"capacity": 2, "acceptLoss": {"owner": "test", "reason": "disposable"}}
         }
@@ -363,7 +363,7 @@ async fn live_workflow_replay() {
 async fn live_mixed_replay() {
     let url = std::env::var("COHESIVE_STORAGE_TEST_URL").unwrap();
     let model = std::fs::read(std::env::var("COHESIVE_STORAGE_TEST_MODEL").unwrap()).unwrap();
-    let port = std::env::var("COHESIVE_INVENTORY_PORT")
+    let port = std::env::var("COHESIVE_RESOURCE_inventory")
         .unwrap()
         .parse()
         .unwrap();

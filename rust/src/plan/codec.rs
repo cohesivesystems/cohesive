@@ -274,7 +274,7 @@ pub(crate) enum Expr<F> {
     #[serde(rename = "le")]
     Le(Box<Self>, Box<Self>),
     #[serde(rename = "lit")]
-    Lit(super::model::Value),
+    Lit(crate::plan::model::Value),
     #[serde(rename = "sub")]
     Sub(Box<Self>, Box<Self>),
 }
@@ -329,7 +329,7 @@ pub(crate) enum Trigger {
 pub(crate) struct Substitution(
     pub(in crate::plan) String,
     pub(in crate::plan) Trigger,
-    pub(in crate::plan) super::model::Value,
+    pub(in crate::plan) crate::plan::model::Value,
 );
 
 #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -2896,11 +2896,27 @@ pub(crate) mod infra {
     };
     use serde::{Deserialize, Serialize};
     pub(crate) const ITEM_RULES: &str = "[{\"assumptions\":[\"Each partition has one conditional item with its receipts retained throughout the retry horizon. Seed membership is immutable and point reads observe current versions.\"],\"features\":[\"conditionalReceipt\",\"boundedRead\"],\"requirement\":\"atomic-receipts\"},{\"assumptions\":[\"Each partition has one conditional item with its receipts retained throughout the retry horizon. Seed membership is immutable and point reads observe current versions.\",\"The account preserves acknowledged state and receipts across restart.\"],\"features\":[\"conditionalReceipt\",\"boundedRead\",\"retainedReceipts\"],\"requirement\":\"durable-receipts\"}]";
-    pub(crate) const DEPLOYMENT: &str = "postgres-serial/5";
+    pub(crate) const DEPLOYMENT: &str = "postgres-serial/6";
     pub(crate) const PARTITION_LIMIT: usize = 8;
     pub(crate) const ADMISSION_LIMIT: u64 = 100000;
     pub(crate) const PROFILE: &str = "postgres-receipts/2";
     pub(crate) const RULES: &str = "[{\"adapter\":[\"Validate the observed subject version and publish the decision and receipt in one transaction.\",\"Match retries by occurrence and compare the original intent.\"],\"assumptions\":[\"All writers use this protocol on one authoritative database with a stable dedicated schema.\",\"Retain invocation records and receipts throughout the retry horizon.\"],\"checks\":[\"deploymentPin\",\"writable\",\"entityKey\",\"receiptKey\",\"invocationKey\"],\"requirement\":\"atomic-receipts\"},{\"adapter\":[\"Validate the observed subject version and publish the decision and receipt in one transaction.\",\"Match retries by occurrence and compare the original intent.\"],\"assumptions\":[\"All writers use this protocol on one authoritative database with a stable dedicated schema.\",\"Retain invocation records and receipts throughout the retry horizon.\",\"The storage stack honors PostgreSQL WAL flushes across restart.\"],\"checks\":[\"deploymentPin\",\"writable\",\"entityKey\",\"receiptKey\",\"invocationKey\",\"loggedDeployment\",\"loggedEntities\",\"loggedReceipts\",\"loggedInvocations\",\"fsync\",\"synchronousCommit\"],\"requirement\":\"durable-receipts\"},{\"adapter\":[\"Insert on the subject key and roll back on conflict.\"],\"assumptions\":[],\"checks\":[\"entityKey\"],\"requirement\":\"create-if-absent\"},{\"adapter\":[\"Lock the root, partition and key before reading the receipt or subject.\",\"Evaluate and publish on the same transaction, including absent subjects and rejections.\"],\"assumptions\":[\"Every writer uses the same key protocol on one authoritative PostgreSQL database.\",\"Session loss aborts the transaction. Detached calculations cannot publish through another session.\"],\"checks\":[\"deploymentPin\",\"writable\",\"transactionLocks\"],\"requirement\":\"serialized-commands\"}]";
+    #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+    pub(crate) enum ImportSource {
+        #[serde(rename = "constant")]
+        Constant(crate::plan::model::Value),
+        #[serde(rename = "field")]
+        Field(String),
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
+    pub(crate) struct ImportPlan {
+        pub(crate) collection: String,
+        pub(crate) subject: Target,
+        pub(crate) fields: Vec<(String, ImportSource)>,
+    }
+
     #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
     pub(crate) enum Component {
         #[serde(rename = "fixed")]
@@ -3079,13 +3095,14 @@ pub(crate) mod infra {
     }
 
     #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
-    #[serde(bound(deserialize = "F: Deserialize<'de>"))]
+    #[serde(bound(deserialize = "F: Deserialize<'de>, S: Deserialize<'de>"))]
     #[serde(deny_unknown_fields)]
-    pub(crate) struct Infrastructure<F> {
+    pub(crate) struct Infrastructure<F, S> {
         pub(crate) id: String,
         pub(crate) revision: u64,
         pub(crate) resources: Vec<Resource>,
         pub(crate) placements: Vec<F>,
+        pub(crate) imports: Vec<S>,
         pub(crate) entities: EntityExecution,
         pub(crate) processes: ProcessExecution,
         pub(crate) admission: Admission,
@@ -3096,7 +3113,7 @@ pub(crate) mod infra {
     #[serde(deny_unknown_fields)]
     pub(crate) struct DeploymentSpec<F> {
         pub(crate) profile: String,
-        pub(crate) infrastructure: Infrastructure<Placement>,
+        pub(crate) infrastructure: Infrastructure<Placement, ImportPlan>,
         pub(crate) witnesses: Vec<Witness>,
         pub(crate) program: F,
     }
