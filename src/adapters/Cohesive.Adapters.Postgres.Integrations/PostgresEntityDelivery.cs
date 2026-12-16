@@ -14,6 +14,8 @@ public sealed record PostgresDeliveryOptions
 {
     /// <summary>Physical retry timestamp, initialized by the application when admitting work.</summary>
     public string DueColumn { get; init; } = "next_attempt";
+    /// <summary>Store the failure code in unmapped nullable text column delivery_park_reason for inspection after restart.</summary>
+    public bool PersistParkReason { get; init; }
     /// <summary>Maximum rows claimed and delivered concurrently in one pass.</summary>
     public int Parallelism { get; init; } = 32;
     /// <summary>Time from claim until the same row can be claimed again.</summary>
@@ -42,6 +44,10 @@ public sealed record PostgresDeliveryOptions
             mapping.VersionColumn.Value is "delivery_key" or "delivery_attempts" ||
             mapping.Fields.Any(f => f.Column.Value is "delivery_key" or "delivery_attempts"))
             throw new ArgumentException("Reserve delivery_key and delivery_attempts for delivery metadata.", nameof(mapping));
+        if (PersistParkReason && (due.Value == "delivery_park_reason" ||
+            mapping.VersionColumn.Value == "delivery_park_reason" ||
+            mapping.Fields.Any(f => f.Column.Value == "delivery_park_reason")))
+            throw new ArgumentException("Reserve delivery_park_reason for delivery metadata.", nameof(mapping));
         if (mapping.VersionColumn.Value == due.Value || mapping.Fields.Any(f => f.Column.Value == due.Value))
             throw new ArgumentException("Delivery scheduling must not overwrite entity data or its version.", nameof(DueColumn));
     }
@@ -74,8 +80,29 @@ public static class PostgresEntityDelivery
     }
 }
 
-internal sealed class OutstandingKeyChangedException() : InvalidOperationException(
-    "Outstanding provider key changed. Reconcile before resuming delivery.");
+/// <summary>Stable categories for operator diagnostics. No request, key or exception text is persisted.</summary>
+public enum DeliveryParkReason
+{
+    /// <summary>The row could not be decoded.</summary>
+    InvalidSnapshot,
+    /// <summary>The selected key changed after the first claim.</summary>
+    OutstandingKeyChanged,
+    /// <summary>The completion changed a retained key or did not clear a consumed key.</summary>
+    CompletionKeyMismatch,
+    /// <summary>The completion did not retain the confirmed reference.</summary>
+    ReceiptMismatch,
+    /// <summary>The transition left a decision pending or its projection did not match.</summary>
+    DecisionMismatch,
+    /// <summary>A non-transient database error prevented delivery.</summary>
+    StorageFailure,
+    /// <summary>Other failure or a code from a newer worker.</summary>
+    Unknown
+}
+
+internal sealed class DeliveryFault(DeliveryParkReason reason) : InvalidOperationException(reason.ToString())
+{
+    internal DeliveryParkReason Reason { get; } = reason;
+}
 
 internal sealed record DeliveryRoute(string Predicate, string Key, Func<EntitySnapshot, string, CancellationToken, Task<bool>> Deliver);
 
@@ -132,7 +159,7 @@ public sealed class PostgresDeliveryRoutes<TEntity> where TEntity : class
             if (string.IsNullOrWhiteSpace(expected))
                 throw new JsonException("Missing provider receipt reference.");
             return (receipt, expected);
-        }, (state, key, _, expected) => effect.Retains(state, key, expected));
+        }, (state, key, _, expected) => effect.RetentionFailure(state, key, expected));
     }
 
     /// <summary>Bind a typed terminal success or refusal to one fenced completion transition.</summary>
@@ -163,7 +190,7 @@ public sealed class PostgresDeliveryRoutes<TEntity> where TEntity : class
             {
                 var value = project(providerKey, input, decision) ?? throw new JsonException("Missing provider disposition.");
                 return (value, value);
-            }, effect.Retains);
+            }, effect.RetentionFailure);
     }
 
     void BindCore<TInput,TResponse,TCompletion,TExpected,TOutcome>(string target, FieldPath identity,
@@ -171,7 +198,7 @@ public sealed class PostgresDeliveryRoutes<TEntity> where TEntity : class
         Transition<TEntity,TCompletion,TOutcome> record,
         Func<ObservationValue,(string Key, TInput Input)> prepare, IdempotentJsonRequest<TInput,TResponse> request,
         Func<string,TInput,TResponse,(TCompletion Input, TExpected Expected)> project,
-        Func<TEntity,string,TInput,TExpected,bool> retains)
+        Func<TEntity,string,TInput,TExpected,EffectRetentionFailure?> failure)
     {
         var key = Column(identity, PostgresRelationQueryScalarType.Text);
         foreach (var field in fields)
@@ -187,7 +214,7 @@ public sealed class PostgresDeliveryRoutes<TEntity> where TEntity : class
         {
             var (providerKey, payload) = prepare(claim.Entity.Observation.Value);
             if (!string.Equals(providerKey, pinnedKey, StringComparison.Ordinal))
-                throw new OutstandingKeyChangedException();
+                throw new DeliveryFault(DeliveryParkReason.OutstandingKeyChanged);
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
             timeout.CancelAfter(requestTimeout);
             var response = await request.ExecuteAsync(providerKey, payload, timeout.Token).ConfigureAwait(false);
@@ -198,8 +225,14 @@ public sealed class PostgresDeliveryRoutes<TEntity> where TEntity : class
                 var applied = await transition.ApplyIfCurrentAsync(tx, context(ct), claim.PartitionKey,
                     claim.Entity.EntityId.Value, result, new(providerKey), claim.ConcurrencyToken).ConfigureAwait(false);
                 if (applied == null) return false;
-                if (!retains(applied.State, providerKey, payload, expected))
-                    throw new InvalidOperationException($"Transition failed the completion or key check for {target}.");
+                if (failure(applied.State, providerKey, payload, expected) is { } mismatch)
+                    throw new DeliveryFault(mismatch switch
+                    {
+                        EffectRetentionFailure.KeyMismatch => DeliveryParkReason.CompletionKeyMismatch,
+                        EffectRetentionFailure.ReceiptMismatch => DeliveryParkReason.ReceiptMismatch,
+                        EffectRetentionFailure.DecisionMismatch => DeliveryParkReason.DecisionMismatch,
+                        _ => DeliveryParkReason.Unknown
+                    });
                 // We still hold the row lock. Make a dependent effect immediately eligible on commit.
                 var transaction = tx.Borrow(storage);
                 await using var clear = new NpgsqlCommand(release, transaction.Connection, transaction);

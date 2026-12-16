@@ -46,7 +46,7 @@ services.AddHostedService(_ => storage.DeliverFrom(jobs, "studio-a", logger, rou
 ```
 
 - Store non-null text keys and receipts, using the empty string for a missing receipt. Add the three unmapped columns below to the same table. Choose another column with `PostgresDeliveryOptions.DueColumn`. No extra intent table or admission call is needed.
-- Selectors name direct mapped fields. The first eligible request in declaration order wins for each due row. Bind each [portable request effect](../../Cohesive.Integrations/README.md#entity-request-effects) to its exact provider contract. The claim query uses the same field tests as offline inspection. The full transition runs under lock with the actual receipt. Supply a trusted worker identity through `context` when required.
+- Selectors name direct mapped fields. The first eligible request in declaration order wins for each due row. Bind each [portable request effect](../../Cohesive.Integrations/README.md#entity-request-effects) to its exact provider contract. The claim query uses the same field tests as offline inspection. Equality labels for enum or text fields must contain only ASCII letters, digits or underscores. The full transition runs under lock with the actual receipt. Supply a trusted worker identity through `context` when required.
 - Each pass claims up to `Parallelism` rows (default 32) in the specified partition, skipping locked rows. Startup and the first manual pass validate mapped columns, scheduling metadata and partition plus identity uniqueness. A partition can be empty.
 - The first claim pins the provider key before HTTP. A changed selector or stored key that disagrees with the pin parks the row before lookup. By default a successful transition must retain the exact receipt and key. A decision can explicitly consume its key as described below. That same transaction clears the pin and resets the schedule so the next step can run immediately.
 - Lookup precedes submission for providers with a lookup route. POST-only bindings repeat the original submission. The lease defaults to two seconds and must exceed the combined lookup and submission timeout (one second by default) by at least 250 ms. Allow additional time for database latency. The first two claims use the base lease. Further claims double it up to 32 times the base. Set `MaximumRetryDelay` to cap the delay further, or set it equal to `RetryAfter` for a fixed lease. A smaller cap fails registration. This limits time to eligibility, not end-to-end latency. Attempts persist across restarts.
@@ -54,6 +54,16 @@ services.AddHostedService(_ => storage.DeliverFrom(jobs, "studio-a", logger, rou
 - Keep input, obligation, provider and meaning stable. The pin starts at first claim and covers only the outstanding key. Retain pending rows. Providers must deduplicate concurrent attempts and retain results throughout recovery. A lease reduces overlap but cannot guarantee one HTTP request.
 
 Startup configuration and schema errors prevent admission. After startup, the hosted loop logs a failed scan and waits before trying again. An unexpected callback failure triggers a parking attempt for that row. If the parking write fails, the worker reports the claim as deferred and logs the failure. Inspect the database before intervening. The existing lease allows recovery if the write did not commit. Shutdown cancellation and fatal runtime errors propagate.
+
+### Diagnosing parked rows
+
+Workers log a structured `ParkReason` without provider keys or receipt contents. To keep that reason across restarts, add a nullable text column before setting `PostgresDeliveryOptions.PersistParkReason = true` on every worker for the table.
+
+```sql
+ALTER TABLE jobs ADD COLUMN IF NOT EXISTS delivery_park_reason text;
+```
+
+Read `(await worker.InspectAsync(id))?.ParkReason`. An `OutstandingKeyChanged` row disagreed with its pin before dispatch. A `CompletionKeyMismatch`, `ReceiptMismatch` or `DecisionMismatch` means the provider may have committed but the local transition failed its retention check. Reconcile before retrying. The fenced parking update writes the reason atomically. A fresh claim clears it. Inspection returns null for an unparked row, missing history or disabled persistence, and `Unknown` for an unfamiliar code. Existing tables need no change with the default options.
 
 ### Preparing storage
 

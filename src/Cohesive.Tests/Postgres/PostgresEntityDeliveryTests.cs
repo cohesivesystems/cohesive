@@ -10,6 +10,7 @@ using Cohesive.Transitions.Authoring;
 using Cohesive.Transitions.Execution;
 using Cohesive.Transitions.Compilation;
 using Cohesive.Transitions.IR;
+using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using Npgsql;
 
@@ -171,8 +172,8 @@ public sealed class PostgresEntityDeliveryTests
                 routes.Bind(PublishWithSource(), model.Publish.BindIdempotentJson(client, "publish", "publications")));
 
         internal PostgresDeliveryWorker Worker(HttpClient client, PostgresDeliveryOptions? options = null,
-            bool wrongTransition = false, bool wrongContract = false, bool changedKey = false) =>
-            storage.DeliverFrom(jobs, "one", NullLogger.Instance, routes =>
+            bool wrongTransition = false, bool wrongContract = false, bool changedKey = false, ILogger? log = null) =>
+            storage.DeliverFrom(jobs, "one", log ?? NullLogger.Instance, routes =>
             {
                 var rendering = jobs.RequestEffect(model.Render,
                     key: changedKey ? j => j.PublishKey : j => j.RenderKey, input: j => new(j.Id), record: wrongTransition
@@ -622,7 +623,7 @@ public sealed class PostgresEntityDeliveryTests
         var either = jobs.Transition<Receipt,bool>(new("either"), new("1"), t => t
             .Requires((j, r) => j.Publish || r.Reference != "", (_, _) => false).Return(true));
         var unsupported = jobs.Transition<Receipt,bool>(new("unsupported"), new("1"), t => t
-            .Requires((j, _) => j.Tenant == "one", (_, _) => false).Return(true));
+            .Requires((j, _) => j.Tenant != "one", (_, _) => false).Return(true));
         var conflict = jobs.Transition<Receipt,bool>(new("conflict"), new("1"), t => t
             .Requires((j, _) => j.Published != "", (_, _) => false).Return(true));
         EntityRequestEffect<Job,Input,Receipt,bool> Declare(Transition<Job,Receipt,bool> record) =>
@@ -870,19 +871,23 @@ public sealed class PostgresEntityDeliveryTests
     {
         await using var fixture = new Fixture();
         await fixture.Seed();
+        await fixture.Sql("ALTER TABLE #table ADD delivery_park_reason text");
+        var options = new PostgresDeliveryOptions { PersistParkReason = true };
         using var client = Client((_, _) => throw new Xunit.Sdk.XunitException("No provider calls expected"));
-        using var original = fixture.Worker(client);
-        using var changed = fixture.Worker(client, changedKey: true);
+        using var original = fixture.Worker(client, options);
+        using var changed = fixture.Worker(client, options, changedKey: true);
         Assert.NotEqual(original.KeyBackfillSql, changed.KeyBackfillSql);
         Assert.Equal((0L, 1L), await fixture.Backfill(original.KeyBackfillSql));
         Assert.Equal((0L, 0L), await fixture.Backfill(changed.KeyBackfillSql));
         Assert.Equal(new PostgresDeliveryState(0, false, true, true, false), await changed.InspectAsync("a"));
         Assert.Equal(new DeliveryBatch(0, 0, 1, 0), await changed.RunBatchAsync());
-        using var restart = fixture.Worker(client, changedKey: true);
+        using var restart = fixture.Worker(client, options, changedKey: true);
         var parked = await restart.InspectAsync("a");
-        Assert.Equal(new PostgresDeliveryState(1, true, true, true, false), parked);
+        Assert.Equal(new PostgresDeliveryState(1, true, true, true, false)
+            { ParkReason = DeliveryParkReason.OutstandingKeyChanged }, parked);
         Assert.DoesNotContain("existing-", JsonSerializer.Serialize(parked));
-        Assert.Equal(new PostgresDeliveryState(1, true, true, true, true), await original.InspectAsync("a"));
+        Assert.Equal(new PostgresDeliveryState(1, true, true, true, true)
+            { ParkReason = DeliveryParkReason.OutstandingKeyChanged }, await original.InspectAsync("a"));
         Assert.Equal(("existing-render", 1, true, true), await fixture.Claim());
         Assert.Equal("//7,//8", await fixture.Status());
     }
@@ -908,6 +913,139 @@ public sealed class PostgresEntityDeliveryTests
     public sealed record Review(string Id, string Tenant, string Key, DecisionState State, string Reference);
     public sealed record Refusal(string Code);
     public sealed record Disposition(DecisionState State, string Reference);
+
+    [Fact]
+    public void RetainedKeysRejectStaticOverwritesEvenInsideBranches()
+    {
+        var jobs = new DomainModelBuilder().Entity<Review>("studio/guarded");
+        var api = new Exports();
+        var clear = jobs.Transition<Receipt, bool>(new("studio/clear"), new("1"), t => t
+            .Set(j => j.Key, "").Return(true));
+        var error = Assert.Throws<ArgumentException>(() => jobs.RequestEffect(api.Render,
+            j => j.Key, j => new Input(j.Id), clear, j => j.Reference, r => r.Reference));
+        Assert.Contains("studio/clear", error.Message);
+        Assert.Contains("retained provider key 'Key'", error.Message);
+        var replace = jobs.Transition<Disposition, bool>(new("studio/change"), new("1"), t => t
+            .Requires((j, _) => j.State == DecisionState.Pending, (_, _) => false)
+            .Choose(new("branch"), choice => choice
+                .Case(new("yes"), (j, _) => j.Reference == "", b => b
+                    .Set(new("rotate"), j => j.Key, "sensitive").Return(true))
+                .Fallback(new("no"), b => b.Return(false))));
+        var nested = Assert.Throws<ArgumentException>(() => jobs.DecisionEffect(api.Render.Failure<Refusal>("refused"),
+            j => j.Key, j => new Input(j.Id), replace, retained: j => new Disposition(j.State, j.Reference)));
+        Assert.Contains("rotate", nested.Message);
+        Assert.DoesNotContain("sensitive", nested.Message);
+    }
+
+    [Fact]
+    public void RequestAndDecisionUseSameEnumAndTextGates()
+    {
+        var jobs = new DomainModelBuilder().Entity<Review>("studio/guards");
+        var api = new Exports();
+        var provider = new Exports().Render.Failure<Refusal>("refused");
+        var complete = jobs.Transition<Receipt, bool>(new("studio/record"), new("1"), t => t
+            .Requires((j, r) => DecisionState.Pending == j.State && j.Key != "" && j.Reference == "" &&
+                "one" == j.Tenant && r.Reference != "", (_, _) => false)
+            .Set(new("reference"), j => j.Reference, (_, r) => r.Reference).Return(true));
+        var request = jobs.RequestEffect(api.Render, j => j.Key, j => new Input(j.Id),
+            complete, j => j.Reference, r => r.Reference);
+        var decide = jobs.Transition<Disposition, bool>(new("studio/decide"), new("1"), t => t
+            .Requires((j, _) => j.State == DecisionState.Pending && j.Key != "" &&
+                j.Reference == "" && j.Tenant == "one", (_, _) => false)
+            .Set(new("state"), j => j.State, (_, r) => r.State).Return(true));
+        var decision = jobs.DecisionEffect(provider,
+            j => j.Key, j => new Input(j.Id), decide, retained: j => new Disposition(j.State, j.Reference));
+        var pending = new Review("a", "one", "k", DecisionState.Pending, "");
+        foreach (var row in new[] { pending, pending with { State = DecisionState.Refused },
+                     pending with { Tenant = "two" }, pending with { Key = "" }, pending with { Reference = "url" } })
+        {
+            var value = ObservationValue.FromObject(row);
+            Assert.Equal(row == pending, request.Definition.Inspect(value) == EntityRequestStatus.Ready);
+            Assert.Equal(row == pending, decision.IsPending(value));
+        }
+        var probe = OfflineTransition.Prepare(complete);
+        Assert.False(probe.Execute(pending, new(""), new("empty")).Outcome);
+        Assert.True(probe.Execute(pending, new("url"), new("ok")).Outcome);
+    }
+
+    sealed class ParkingLog : ILogger
+    {
+        public List<string> Entries { get; } = [];
+        public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
+        public bool IsEnabled(LogLevel logLevel) => true;
+        public void Log<TState>(LogLevel level, EventId id, TState state, Exception? error,
+            Func<TState, Exception?, string> format) => Entries.Add(format(state, error));
+    }
+
+    [PostgresRelationQueryCompilerTests.NativePostgresFact]
+    public async Task DurableReasonIsFencedWithParkingAndClearedOnRepair()
+    {
+        await using var fixture = new Fixture();
+        await fixture.Seed();
+        var options = new PostgresDeliveryOptions { PersistParkReason = true };
+        using var client = Client((_, _) => Task.FromResult(Accepted("secret-reference")));
+        var log = new ParkingLog();
+        using var wrong = fixture.Worker(client, options, wrongTransition: true, log: log);
+        await Assert.ThrowsAsync<PostgresSchemaValidationException>(() => wrong.StartAsync(default));
+        await fixture.Sql("ALTER TABLE #table ADD delivery_park_reason text");
+        Assert.Equal(new DeliveryBatch(0, 0, 1, 0), await wrong.RunBatchAsync());
+        var entry = Assert.Single(log.Entries);
+        Assert.Contains("ReceiptMismatch", entry);
+        Assert.DoesNotContain("secret-reference", entry);
+        Assert.DoesNotContain("existing-render", entry);
+        using var restarted = fixture.Worker(client, options);
+        Assert.Equal(DeliveryParkReason.ReceiptMismatch, (await restarted.InspectAsync("a"))!.ParkReason);
+        await fixture.Sql("UPDATE #table SET delivery_park_reason='future' WHERE tenant='one'");
+        Assert.Equal(DeliveryParkReason.Unknown, (await restarted.InspectAsync("a"))!.ParkReason);
+        await fixture.Due();
+        Assert.Null((await restarted.InspectAsync("a"))!.ParkReason);
+        Assert.Equal(new DeliveryBatch(1, 0, 0, 0), await restarted.RunBatchAsync());
+        await fixture.Sql("UPDATE #table SET next_attempt='infinity' WHERE tenant='one'");
+        Assert.Null((await restarted.InspectAsync("a"))!.ParkReason);
+    }
+
+    [PostgresRelationQueryCompilerTests.NativePostgresFact]
+    public async Task EnumGateLimitsDispatchAndComputedKeyMismatchParksAfterRollback()
+    {
+        await using var db = NpgsqlDataSource.Create(Environment.GetEnvironmentVariable("COHESIVE_POSTGRES_TEST_CONNECTION_STRING")!);
+        var table = $"guarded_{Guid.NewGuid():N}";
+        var jobs = new DomainModelBuilder().Entity<Review>("studio/guarded");
+        var storage = PostgresPersistenceBindings.Define(new("studio"), b =>
+            b.Entity(jobs, PostgresEntityRepositoryMapping.For(jobs).Table("public", table)
+                .Identity(j => j.Id, "id").Partition(j => j.Tenant, "tenant").Column(j => j.Key, "key")
+                .Column(j => j.State, "state").Column(j => j.Reference, "reference").Build())).Bind(db, "studio");
+        var complete = jobs.Transition<Receipt, bool>(new("studio/complete"), new("1"), t => t
+            .Requires((j, _) => j.State == DecisionState.Pending && j.Key != "" && j.Reference == "", (_, _) => false)
+            .Set(new("store"), j => j.Reference, (_, r) => r.Reference)
+            .Set(new("computed"), j => j.Key, (_, r) => r.Source).Return(true));
+        var request = new Exports().Render;
+        var effect = jobs.RequestEffect(request, j => j.Key, j => new Input(j.Id), complete, j => j.Reference, r => r.Reference);
+        using var client = Client((_, _) => Task.FromResult(Accepted("receipt")));
+        using var worker = storage.DeliverFrom(jobs, "one", NullLogger.Instance,
+            routes => routes.Bind(effect, request.BindIdempotentJson(client, "render", "renders")),
+            new() { PersistParkReason = true });
+        try
+        {
+            await using var setup = db.CreateCommand($"""
+                CREATE TABLE {table}(id text, tenant text, key text NOT NULL, state text NOT NULL,
+                    reference text NOT NULL, observation_version bigint NOT NULL, next_attempt timestamptz NOT NULL DEFAULT now(),
+                    delivery_key text, delivery_attempts integer NOT NULL DEFAULT 0, delivery_park_reason text, PRIMARY KEY(tenant,id));
+                INSERT INTO {table} VALUES ('a','one','k','Pending','',7), ('b','one','x','Refused','',9);
+                """);
+            await setup.ExecuteNonQueryAsync();
+            Assert.True((await worker.InspectAsync("a"))!.Eligible);
+            Assert.False((await worker.InspectAsync("b"))!.Eligible);
+            Assert.Equal(new DeliveryBatch(0, 0, 1, 0), await worker.RunBatchAsync());
+            Assert.Equal(DeliveryParkReason.CompletionKeyMismatch, (await worker.InspectAsync("a"))!.ParkReason);
+            await using var query = db.CreateCommand($"SELECT key || '/' || reference || '/' || observation_version FROM {table} WHERE id='a'");
+            Assert.Equal("k//7", await query.ExecuteScalarAsync());
+        }
+        finally
+        {
+            await using var drop = db.CreateCommand($"DROP TABLE IF EXISTS {table}");
+            await drop.ExecuteNonQueryAsync();
+        }
+    }
 
     [Fact]
     public void DecisionRequiresAPendingGuardAndADeclaredFailure()
