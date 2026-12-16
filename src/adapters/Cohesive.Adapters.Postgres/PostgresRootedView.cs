@@ -80,7 +80,23 @@ public sealed class PostgresRootedView<TRoot, TDocument> where TRoot : class whe
         }
     }
 
-    bool StoresDependencies => sourceQueries.Count == 0 || sourceQueries.Count < routes.Count;
+    bool StoresDependencies => composition != null || sourceQueries.Count == 0 || sourceQueries.Count < routes.Count;
+
+    readonly PostgresRootedTables<TRoot>.PagePlan? composition;
+    internal PostgresRootedTables<TRoot>.PagePlan? Composition
+    {
+        init
+        {
+            if (value == null) return;
+            composition = value;
+            var fingerprint = value.Fingerprint;
+            revision = IncludePlan(revision);
+            DependencyFingerprint = IncludePlan(DependencyFingerprint);
+
+            string IncludePlan(string original) => Convert.ToHexStringLower(SHA256.HashData(
+                JsonSerializer.SerializeToUtf8Bytes(new { Profile = "cohesive/rooted/page/v1", original, fingerprint })));
+        }
+    }
 
     readonly NpgsqlConnection sql;
     readonly Dictionary<string, RelationQueryTraversalInputContract> routes;
@@ -101,7 +117,7 @@ public sealed class PostgresRootedView<TRoot, TDocument> where TRoot : class whe
     /// field selection alone can change without invalidating a retained source position.</summary>
     /// <remarks>Callers must separately verify provider identity, retention and the behavior of
     /// application-supplied readers and key selectors. This does not identify a published revision.</remarks>
-    public string DependencyFingerprint { get; }
+    public string DependencyFingerprint { get; private init; }
     readonly NpgsqlDataSource? operatorDataSource;
     readonly string store;
     readonly string table;
@@ -144,6 +160,7 @@ public sealed class PostgresRootedView<TRoot, TDocument> where TRoot : class whe
             limits, schema, storageSchema, maxReplayRounds)
         {
             GroupDependenciesByRoot = GroupDependenciesByRoot,
+            Composition = composition,
             SourceStorage = (sourceQueries, sourceOnlyStore)
         };
         var plan = RelationQueryCompiledPlanReference.From(relation.Plan);
@@ -414,6 +431,7 @@ public sealed class PostgresRootedView<TRoot, TDocument> where TRoot : class whe
         // Register the candidate's lookup paths before scanning. A writer can then use both
         // source images to invalidate the new owner keys even when its own plan uses other keys.
         var lookupRoutes = routes.Values.ToDictionary(ShapeKey, LookupRoute.From);
+        if (composition != null) lookupRoutes.Add("page", new("page", null));
         await using var begin = Command($"""
             insert into {store}.cohesive_root_generations as g (id,name,revision,last_root,lookup_routes)
             values ($1,$2,$3,'',$4::jsonb)
@@ -560,9 +578,12 @@ public sealed class PostgresRootedView<TRoot, TDocument> where TRoot : class whe
             throw new ArgumentException("Use a read-committed transaction on the rooted view connection.", nameof(transaction));
         // Keep single deliveries allocation-free apart from the existing key extraction.
         // Validate every pair before deduplicating, even when a previous pair has the same owner.
-        var keys = batch is null ? relation.ChangeKeys(before, after) : BatchKeys(batch, null, ct);
+        PageRoute? pageRoute = null;
+        composition?.Routes.TryGetValue(typeof(T), out pageRoute);
+        var keys = pageRoute != null ? PageKeys(pageRoute, before, after, batch, ct)
+            : batch is null ? relation.ChangeKeys(before, after) : BatchKeys(batch, null, ct);
         RelationQueryTraversalInputContract? edge = null;
-        if (typeof(T) != typeof(TRoot))
+        if (pageRoute == null && typeof(T) != typeof(TRoot))
         {
             var input = relation.TraversalInput<T>();
             edge = relation.Plan.InputContract.Traversals.Single(t => t.Input.Id == input);
@@ -573,7 +594,7 @@ public sealed class PostgresRootedView<TRoot, TDocument> where TRoot : class whe
         Add(current, WriteGateSql, writeLock);
         Add(current, $"""
             select live.id, live.revision, build.id, build.lookup_routes is not null,
-                   build.lookup_routes ->> $2::text
+                   build.lookup_routes ->> $2::text, build.revision, build.lookup_routes ->> 'page'
             from {store}.cohesive_root_generations live
             left join {store}.cohesive_root_generations build on build.name=live.name and build.last_root is not null
             where live.name=$1 and live.last_root is null
@@ -592,7 +613,13 @@ public sealed class PostgresRootedView<TRoot, TDocument> where TRoot : class whe
             building = reader.IsDBNull(2) ? null : reader.GetGuid(2);
             // A resumed v2 build has no metadata until its first v3 registration. Retain
             // the old invalidation so optimistic replay can repair it outside the gate.
-            if (edge == null)
+            // Application-composed paths cannot be translated across revisions from
+            // persisted column metadata. Do not acknowledge an unreplayable delivery.
+            if (building != null && (composition != null || !reader.IsDBNull(6)) && reader.GetString(5) != revision)
+                throw new InvalidOperationException("Pause deliveries during a cross-revision composed rebuild and retry after cutover.");
+            if (pageRoute != null)
+                candidateRoute = new(pageRoute.Id, null);
+            else if (edge == null)
                 candidateRoute = new("", null);
             else if (!reader.GetBoolean(3))
                 candidateRoute = LookupRoute.From(edge);
@@ -616,6 +643,8 @@ public sealed class PostgresRootedView<TRoot, TDocument> where TRoot : class whe
                 """, target, candidateRoute.Id, pendingKeys);
             await log.ExecuteNonQueryAsync(ct);
         }
+        if (pageRoute != null)
+            return keys.Length == 0 ? 0 : await Refresh(generation, pageRoute.Id, keys, WriteMode.Atomic, ct);
         long count;
         if (edge is null)
         {
@@ -626,6 +655,22 @@ public sealed class PostgresRootedView<TRoot, TDocument> where TRoot : class whe
         else
             count = await Refresh(generation, edge.Input.Id.Value, keys, WriteMode.Atomic, ct);
         return count;
+    }
+
+    static string[] PageKeys<T>(PageRoute route, T? before, T? after,
+        (T? Before, T? After)[]? batch, CancellationToken ct) where T : class
+    {
+        var keys = new HashSet<string>(StringComparer.Ordinal);
+        void Collect(T? oldRow, T? newRow)
+        {
+            ct.ThrowIfCancellationRequested();
+            if (oldRow == null && newRow == null) throw new ArgumentException("Supply a change image.");
+            if (oldRow != null && route.ChangeKey(oldRow) is { } oldKey) keys.Add(oldKey);
+            if (newRow != null && route.ChangeKey(newRow) is { } newKey) keys.Add(newKey);
+        }
+        if (batch == null) Collect(before, after);
+        else foreach (var change in batch) Collect(change.Before, change.After);
+        return [.. keys];
     }
 
     string[] BatchKeys<T>((T? Before, T? After)[] batch, LookupRoute? candidate, CancellationToken ct)
@@ -655,7 +700,7 @@ public sealed class PostgresRootedView<TRoot, TDocument> where TRoot : class whe
         // An owner key from a changed relationship may have no meaning in the new plan.
         // One scan covers all such invalidations. Root changes still need individual replay
         // because a scan of current rows cannot remove a deleted root.
-        string[] known = ["", .. routes.Keys];
+        string[] known = ["", .. routes.Keys, .. composition?.Routes.Values.Select(r => r.Id) ?? []];
         var unmatched = $"from {store}.cohesive_root_pending where scope=$1 and receipt <= $2 and route <> all($3)";
         await using var check = Command($"select 1 {unmatched} limit 1", generation, through, known);
         if (await check.ExecuteScalarAsync(ct) != null)
@@ -688,6 +733,8 @@ public sealed class PostgresRootedView<TRoot, TDocument> where TRoot : class whe
         }
         if (route.Length == 0)
             await Replace(generation, [lookup], mode, ct);
+        else if (composition?.Routes.Values.Any(r => r.Id == route) == true)
+            await Refresh(generation, route, [lookup], mode, ct);
         else
         {
             var edge = routes[route];
@@ -842,7 +889,11 @@ public sealed class PostgresRootedView<TRoot, TDocument> where TRoot : class whe
 
     async Task ReplacePage(Guid generation, List<string> ids, List<TRoot> roots, WriteMode mode, CancellationToken ct)
     {
-        var page = await relation.ReadPageAsync(roots, sources, limits, retainDependency, ct);
+        var prepared = composition == null ? null : await composition.Prepare(sql, roots.AsReadOnly(), sources, ct);
+        var remaining = limits.Dependencies - (prepared?.Dependencies.Count ?? 0);
+        if (prepared != null && remaining <= 0) throw new InvalidOperationException("Page dependency limit exceeded.");
+        var page = await relation.ReadPageAsync(roots, prepared?.Sources ?? sources,
+            prepared == null ? limits : limits with { Dependencies = remaining }, retainDependency, ct);
         var present = page.RootIds.ToHashSet(StringComparer.Ordinal);
         if (!present.IsSubsetOf(ids.ToHashSet(StringComparer.Ordinal)))
             throw new InvalidOperationException("Root reader returned unrelated identities.");
@@ -850,7 +901,8 @@ public sealed class PostgresRootedView<TRoot, TDocument> where TRoot : class whe
         if (bodies.Keys.Any(id => !present.Contains(id)))
             throw new InvalidOperationException("A document identity must be its root key.");
 
-        await Persist(generation, ids, mode, present, bodies, page.Dependencies, ct);
+        prepared?.Dependencies.UnionWith(page.Dependencies);
+        await Persist(generation, ids, mode, present, bodies, prepared?.Dependencies ?? page.Dependencies, ct);
     }
 
     // One idle buffer per view. Active commands own their memory until Npgsql finishes

@@ -1114,3 +1114,53 @@ The parameterless call retains existing storage. To switch, run
 `BackfillAsync`. Keep serving the published revision until cutover and rebind
 readers and writers on publication. The first switch still retires the old
 table's rows. Switching back also requires a rebuild.
+
+### Composing inputs on a rooted page
+
+Use a normal table binding for a single edge. Use `Compose` when the keys for one
+read depend on several other rows or more than one path reaches the same table.
+For example, this page reads the primary and additional units together. The
+relation projects `UnitLabel` children keyed by assignment ID.
+
+```csharp
+var tables = PostgresRootedView.For<Order>(sql, "orders", r => r.Id, limits);
+var plan = tables.Compose("unit-labels-v1");
+var links = plan.Table<Assignment>("assignments", a => a.OrderId, exclude: a => a.Cancelled);
+var units = plan.Table<Unit>("units", u => u.Id);
+plan.Read(async page =>
+{
+    var assignments = await page.Children(links, r => [r.Id]);
+    var byId = await page.Lookup(units, r =>
+        assignments[r.Id].Select(a => a.UnitId).Append(r.PrimaryUnitId));
+    page.Bind(page.Roots.SelectMany(r => assignments[r.Id].Select(a =>
+        new UnitLabel(a.Id, r.Id, byId.GetValueOrDefault(a.UnitId)?.Name))));
+    page.Bind(page.Roots.Select(r =>
+        new PrimaryLabel(r.Id, r.PrimaryUnitId is { } key ? byId.GetValueOrDefault(key)?.Name : null)));
+});
+var view = tables.Open("orders", relation, d => d.Id, operators);
+```
+
+Declare one physical input per change type. For an external provider use
+`plan.External<T>(stableName, key, read)` and honor the supplied take including
+the overflow probe. For a pair use `plan.Pairs<T>("labels", t => t.AccountId, t => t.SiteId)`
+and request exact tuples. Passing no tuples for an owner expresses a condition.
+SQL filters the exclusion flag before the limit. The same predicate filters
+each change image, so cancellation still reaches the old owner.
+
+Await each registered input exactly once per page, in dependency order.
+Request all distinct paths together. Empty sets skip I/O. The SDK keeps an
+owner for each requested key, even on a miss, and replaces those memberships
+in the document transaction. For nested children request the intermediate
+IDs under their current root. Reparenting the intermediate then moves the
+dependencies on the next refresh. Deliver the original physical changes via
+`ApplyAsync` or `ApplyBatchAsync`. No hand-authored reverse queries are needed.
+
+Use immutable records and keep the page function local to its invocation.
+The SDK enforces source bounds per physical input and per supplied traversal.
+Allow for both physical and traversal keys in the dependency budget.
+Composed inputs use stored dependencies alongside ordinary source lookups.
+Change the composition version for changes in application logic or external
+provider semantics. Same-revision rebuilds replay live changes. Quiesce
+deliveries for a cross-revision rebuild with composition, then rebind and
+retry after cutover. Arbitrary application selectors cannot be translated
+between revisions. Older writers must also be stopped for this transition.
