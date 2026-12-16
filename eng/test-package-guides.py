@@ -86,7 +86,7 @@ def run_sample(package, name, version, feed):
 
 
 def check(feed, version):
-    """Verify the three built nupkgs without referencing any checkout projects in the consumer."""
+    """Verify the built nupkgs without referencing any checkout projects in the consumer."""
     for area in ("Relations", "Transitions", "Processes"):
         name = "Cohesive." + area
         with ZipFile(feed / f"{name}.{version}.nupkg") as package:
@@ -97,6 +97,12 @@ def check(feed, version):
             count = verify_guides(package, Path(__file__).resolve().parents[1] / "src" / name, revision)
             run_sample(package, name, version, feed)
             print(f"{name} passed {count} guide checks and its console example", flush=True)
+
+    # Exercise the offline decision example through its actual package dependencies.
+    name = "Cohesive.Transitions.Assurance"
+    with ZipFile(feed / f"{name}.{version}.nupkg") as package:
+        run_sample(package, name, version, feed)
+        print(f"{name} passed its console example", flush=True)
 
 
 if __name__ == "__main__":

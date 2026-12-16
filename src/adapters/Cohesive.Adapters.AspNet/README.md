@@ -786,3 +786,56 @@ orders.Command("Submit", "submit", transitions.Submit, outcome => ConflictCode(o
 
 Use `group.Transition(...)` for an individual input binding or a different success or rejection projection.
 Both forms use the ordinary transition declarations, preparation, route filters and repository concurrency handling.
+
+## Direct atomic POST responses
+
+After registering AddRequestOperationContext and identity enrichment, install
+UseRequestOperationContext before invoking endpoints. Prepare the command
+once. MapAtomicPost obtains the current request context, requires identity
+and calls the host's admission policy before invoking the command.
+
+```csharp
+app.MapAtomicPost("/orders/{id}/cancel-remainder", cancel.ExecuteAsync,
+    admit: CanCancel, respond: r => r
+        .NotFound(Outcome.Missing)
+        .On(Outcome.Conflict, Conflict)
+        .OnCardinalityMismatch(Conflict)
+        .OnTransitionRejected(Conflict)
+        .OnSuccess(GetBalance, Outcome.Applied, Outcome.Replay));
+```
+
+CanCancel receives OperationContext and the route ID and returns ValueTask&lt;bool&gt;.
+Keep the binding's row and projection grants. Admission alone cannot authorize
+the transaction or guarantee current membership at commit. A missing identity
+returns 401 and failed admission returns 403. Registration requires a mapping
+for every enum value. Unmapped rollback causes and execution faults propagate.
+GetBalance receives the subject and cancellation token after commit. It must
+enforce its own read policy. A failed projection cannot undo committed writes.
+These direct host callbacks are outside canonical Process IR and Service API
+export. AtomicProcessExecution now lives in Cohesive.Api.Execution.Services
+so the HTTP adapter can use the result independently of a database provider.
+
+### Inspectable atomic subject POST
+
+Pass the prepared command itself for a fingerprinted Service operation.
+
+```csharp
+app.MapAtomicPost("/orders/{id}/cancel-remainder", cancel,
+    operation: "orders/cancel", revision: "1", policy: "orders.cancel", admit: CanCancel,
+    missing: Outcome.Missing, conflict: Outcome.Conflict, conflictCode: "NotCancellable",
+    projection: "reservation-balance", read: GetBalance, statuses: [200, 404, 409],
+    projected: [Outcome.Applied, Outcome.Replay]);
+```
+
+Read `endpoint.Metadata.GetRequiredMetadata<AtomicPostDocuments>()` from the route.
+Use ServiceDefinitionDocuments.ValidateAndProject on Service and follow the
+ServiceAtomicPostOperation.Process reference to Process.Reference. Serialize
+each document with ExecutionDefinitionJsonSerializer. The service revision is
+independent of the process revision. Include these documents explicitly in any
+catalog. Registering a route alone does not publish them to an external server.
+
+This profile shares one JSON code and 409 across the conflict decision, singleton
+mismatch and transition refusal. Only the latter two are rollbacks. The named
+read runs after commit and must return an explicit declared status. Any other
+status raises a host error after commit. The policy and read names identify
+host bindings. Their code and response body schemas are outside the document.

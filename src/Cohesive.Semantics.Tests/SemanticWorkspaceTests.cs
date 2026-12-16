@@ -1,3 +1,8 @@
+using Cohesive.Api.Services;
+using Cohesive.Adapters.AspNet.Services;
+using Cohesive.Model;
+using Cohesive.Processes.IR;
+using Cohesive.Sdk.Discovery;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using Cohesive.Execution;
@@ -19,6 +24,38 @@ public sealed class SemanticWorkspaceTests : IDisposable
     {
         Directory.CreateDirectory(root);
         File.WriteAllText(Path.Combine(root, "source.cs"), "authoring input");
+    }
+
+    [Fact]
+    public void AtomicTraceRequiresOneRouteAndItsExactProcessInOneSnapshot()
+    {
+        const string route = "/items/{id}";
+        ValueContract contract = new(new ScalarTypeRef(ScalarTypeKind.String));
+        ExecutionProvenance source = new(new("tests", "1"), new("tests/atomic"), DocumentOrigin.Generated);
+        ExecutionDefinitionDocument Process(string revision) => ProcessDefinitionDocuments.Create(new("change"), new(revision),
+            new(contract, contract, new("return"), [new ReturnProcessNode(new("return"), Expr.Const("Done"))],
+                ProcessRecoveryPolicy.ContinueAttempt, ProcessIsolation.ReadCommitted), source);
+        var process = Process("1");
+        ExecutionDefinitionDocument Service(string id) => ServiceDefinitionDocuments.Create(new(id), new("1"),
+            new([new ServiceAtomicPostOperation("post", process.Reference,
+                new(ProcessExecutionLifetime.Ephemeral, ServiceProcessCompletion.Terminal, TimeSpan.FromSeconds(3)),
+                route, null, "Conflict", "Blocked", "read", ["Done"], [200], [new("write")])]), source);
+        var service = Service("orders");
+        Export(SemanticWorkspaceExport.ExecutionCatalog(new object(), [], [new AtomicPostDocuments(service, process)]));
+        var workspace = DevelopmentMcpServer.CreateDefaultWorkspace(root, Bundle);
+        var tools = new DevelopmentTools(workspace, new("test", "test"));
+        var snapshot = workspace.Describe().SnapshotId;
+        var trace = tools.TracePost(route, snapshot);
+        Assert.Equal("ReadCommitted", trace.Result.GetProperty("isolation").GetString());
+        Assert.Equal(0, trace.Result.GetProperty("entry").GetInt32());
+        Assert.Throws<InvalidOperationException>(() => AtomicPostTrace.Read(workspace, "/other", null));
+        Export([service, process, Service("duplicate")]);
+        Assert.Throws<InvalidOperationException>(() => AtomicPostTrace.Read(workspace, route, snapshot));
+        Assert.Throws<InvalidOperationException>(() => AtomicPostTrace.Read(workspace, route, null));
+        Export([service, Process("2")]);
+        Assert.Throws<InvalidOperationException>(() => AtomicPostTrace.Read(workspace, route, null));
+        Export([service]);
+        Assert.Throws<InvalidOperationException>(() => AtomicPostTrace.Read(workspace, route, null));
     }
 
     sealed record Declaration(ExecutionDefinitionDocument Document) : IExecutionDefinitionModel;
@@ -556,7 +593,7 @@ public sealed class SemanticWorkspaceTests : IDisposable
         Assert.Contains("Identity(r => new { r.Site, r.Channel })", example.Content);
         Assert.Contains("rule == null ? -1m : rule.Maximum", example.Content);
         Assert.Contains("external-postgres", Assert.Throws<ModelContextProtocol.McpException>(() => tools.Learn("typo")).Message);
-        Assert.Equal(10, DevelopmentMcpServer.CreateOptions(workspace, guide).ToolCollection!.Count);
+        Assert.Equal(11, DevelopmentMcpServer.CreateOptions(workspace, guide).ToolCollection!.Count);
         Export();
         var result = tools.Check(workspace.Describe().SnapshotId).Result.Items[0];
         Assert.False(result.GetProperty("isValid").GetBoolean());
@@ -652,7 +689,7 @@ public sealed class SemanticWorkspaceTests : IDisposable
                 Path.Combine(basePath, "Cohesive.Adapters.Mcp.Development.dll"), root, Bundle]
         }), cancellationToken: timeout.Token);
         var tools = await client.ListToolsAsync(cancellationToken: timeout.Token);
-        Assert.Equal(["check", "compare", "compatibility", "impact", "inspect", "learn", "lookup", "references", "resolve", "workspace"], tools.Select(t => t.Name).Order());
+        Assert.Equal(["check", "compare", "compatibility", "impact", "inspect", "learn", "lookup", "references", "resolve", "trace_post", "workspace"], tools.Select(t => t.Name).Order());
         void ValidateOutput(string name, JsonElement output)
         {
             var schema = tools.Single(tool => tool.Name == name).ProtocolTool.OutputSchema!.Value;
@@ -732,6 +769,15 @@ public sealed class SemanticWorkspaceTests : IDisposable
             Assert.False(lesson.IsError ?? false);
             var text = lesson.StructuredContent!.Value.GetProperty("content").GetString()!;
             Assert.Contains(fragment, text);
+            Assert.Equal(SdkCatalog.Learn(guideTopic), text);
+            if (guideTopic == "postgres-transactions")
+            {
+                // The full guide includes the runnable receipt-backed host. Bound its preview separately.
+                Assert.Contains("COHESIVE_POSTGRES_TEST_CONNECTION_STRING", text);
+                var shortGuide = await client.CallToolAsync("learn", new Dictionary<string, object?>
+                    { ["topic"] = guideTopic }, cancellationToken: timeout.Token);
+                text = shortGuide.StructuredContent!.Value.GetProperty("content").GetString()!;
+            }
             Assert.InRange(text.Length, 1, 2400);
         }
         var search = await client.CallToolAsync("learn", new Dictionary<string, object?>

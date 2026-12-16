@@ -27,6 +27,7 @@ internal static class SdkCatalog
     internal const string RootedView = "rooted-view";
     internal const string DurableExecution = "durable-execution";
     internal const string TransitionAdmission = "transition-admission";
+    internal const string AtomicPost = "atomic-post";
     internal const string AtomicService = "atomic-service";
     internal const string Delivery = "entity-delivery";
 
@@ -63,6 +64,18 @@ internal static class SdkCatalog
         new("caller-authorization", "Cohesive.Adapters.AspNet",
             "Authorize a caller at the HTTP boundary and enforce service grants.",
             "permission actor scope policy ASP.NET forbidden", Read("caller-authorization.md")),
+        new(AtomicPost, "Cohesive.Adapters.Postgres.Services",
+            "Process.Atomic with ProcessQuery.Match, PrepareAtomic and MapAtomicPost.",
+            "single endpoint lambda HTTP command query rollback response",
+            "Use a .NET 10 Web project with Cohesive.Adapters.Postgres.Services, Cohesive.Adapters.AspNet and " +
+            "Cohesive.Analyzers (OutputItemType=Analyzer, ReferenceOutputAssembly=false) at the same version. " +
+            "Run the SQL once on disposable PostgreSQL. Set PASS_DATABASE to its connection string. " +
+            "Save cohesive example atomic-post as Program.cs and run dotnet run. " +
+            "POST http://127.0.0.1:5087/passes/blue/check-in returns 200 then 409 on reuse. Code red is ambiguous (409). " +
+            "An unknown code returns 404. Demo only. Fixed actor and stable codes. " +
+            "Admission denial returns an empty 403. Customize with a host filter. " +
+            "OnSuccess reads after commit.",
+            "AtomicPost.cs", "passes.sql"),
         new(AtomicService, "Cohesive.Adapters.Postgres.Services",
             "Bind atomic commands and protected entity reads with Subjects, CreatesFrom, Storage.Postgres, TryTransition and GetMany.",
             "service composition group routes existing endpoints transactional creation create insert repository repositories mapping persistence process BindAtomic existing host incremental adoption ForServices AddCohesiveServices endpoint endpoints status GET POST authorization grants " +
@@ -83,7 +96,7 @@ internal static class SdkCatalog
             "AtomicService.cs"),
         new("postgres-transactions", "Cohesive.Adapters.Postgres",
             "Apply transitions atomically with InTransactionAsync and PrepareTransition.",
-            "database PostgreSQL transaction rollback commit multiple rows locks", Read("postgres-transactions.md")),
+            "database PostgreSQL transaction rollback commit multiple rows locks receipt PrepareStateOnlyTransition", Read("postgres-transactions.md")),
         new("machine-replay", "Cohesive.Transitions",
             "Handle repeated actions in a state machine using NoChange.",
             "status lifecycle retry duplicate edge transition", Read("machine-replay.md")),
@@ -93,7 +106,7 @@ internal static class SdkCatalog
         new("assurance", "Cohesive.Transitions.Assurance",
             "Test transitions offline and generate cases with TransitionAssurance.",
             "testing tests verification invariants property boundaries machine sequences",
-            "Prepare the transition once with TransitionAssurance.Prepare. Use Execute with an explicit starting state and activation identity. Check independent expectations on the decision, new state and outcome. Call EnsureGenerationSupported before GenerateCases. For command sequences see ForSequences and SelectSequences."),
+            "Prepare the transition once with TransitionAssurance.Prepare. Use Execute with an explicit starting state and activation identity. Check result.IsAccepted and result.Kind separately from result.State and result.Outcome. An accepted command can return false. See the runnable example in the Assurance package README. Call EnsureGenerationSupported before GenerateCases. For command sequences see ForSequences and SelectSequences."),
         new(DurableExecution, "Cohesive.Adapters.DurableTask",
             "Resume a workflow after a crash with durable execution on Azure Durable Task.",
             "restart recovery replay scheduler process checkpoint orchestration", Read("durable-execution.md")),
@@ -138,6 +151,9 @@ internal static class SdkCatalog
         new(AtomicService, "Subjects", "BindAtomic serves two commands and protected reads."),
         new(AtomicService, "TryTransition", "Assign the result to a local in an atomic Process. Suspend returns false on replay. Transition would abort on rejection. Earlier writes can commit when the Process succeeds."),
         new(AtomicService, "GetMany", "List entities with a read grant. GetMany adds the scope filter from the same access policy passed to BindAtomic. Supply the business filter and projection."),
+        new(AtomicPost, "Process.Atomic", "Strict refusal rolls back."),
+        new(AtomicPost, "PrepareAtomic", "Scope and grants."),
+        new(AtomicPost, "MapAtomicPost", "Read after commit."),
         new(AtomicService, "AddCohesiveServices", "Register the persistence owner first. After building the host, await app.MapServicesAsync<CardApi>()."),
         new(AtomicService, "PointRead", "An atomic Process locks the existing parent before checking for a previously issued card."),
         new(AtomicService, "CreatesFrom", "Create the card from a member. The Issue transition returns a bool."),

@@ -15,22 +15,50 @@ using Npgsql;
 
 namespace Cohesive.Adapters.Postgres;
 
+/// <summary>Policy for local commands on a registration shared with receipt-backed operations.</summary>
+public enum AtomicReceiptPolicy
+{
+    /// <summary>Reject receipt-enabled registrations.</summary>
+    Reject,
+    /// <summary>Existing-row state changes only. This process neither records nor replays receipts.</summary>
+    StateOnly
+}
+
 public sealed partial class PostgresPersistenceRegistration
 {
     /// <summary>Prepare an atomic Process over mapped entities in one trusted tenant partition.</summary>
-    /// <remarks>Only registered point reads and non-emitting transitions participate. No connection is opened
+    /// <remarks>Bounded ProcessQuery reads require a separate explicit grant for the whole projection.
+    /// A query observes the transaction without locking its rows. It must enforce partition filtering
+    /// in its declaration. Resource checks on point reads do not authorize projected query results. No connection is opened
     /// during preparation. Authorization runs against each locked snapshot before use and each validated
     /// creation candidate before insert (with a default concurrency token). Creation requires absence.</remarks>
+    /// <param name="process">Compiled authoring declaration with atomic isolation.</param>
+    /// <param name="scope">Trusted authority and tenant.</param>
+    /// <param name="dependencies">Exact typed attachments.</param>
+    /// <param name="authorizeResource">Checks each locked or created entity.</param>
+    /// <param name="shapeGraph">Optional shape definitions for compilation.</param>
+    /// <param name="validateResource">Optional mapping validation for attached entities.</param>
+    /// <param name="authorizeQuery">Grant access to the complete result for an exact query and input before acquisition.
+    /// Omission rejects native query dependencies at binding.</param>
+    /// <param name="receipts">Explicit policy when sharing a receipt-enabled registration.</param>
+    /// <returns>A prepared binding that borrows one transaction per execution.</returns>
+    /// <exception cref="ArgumentException">A participant or scope is invalid or lacks required authorization.</exception>
+    /// <exception cref="PostgresAtomicProcessException">The process cannot be compiled.</exception>
     public IAtomicProcessBinding BindAtomic<TInput, TResult>(Process<TInput, TResult> process,
         InteractionAuthorityScope scope, IEnumerable<ProcessDependency> dependencies,
         Func<OperationContext, EntitySnapshot, ValueTask<bool>> authorizeResource, ShapeGraph? shapeGraph = null,
-        Action<EntityDefinition>? validateResource = null) =>
-        BindAtomicCore(process, scope, dependencies, authorizeResource, shapeGraph, validateResource, null);
+        Action<EntityDefinition>? validateResource = null,
+        Func<OperationContext, ExecutionDefinitionReference, PortableValue, ValueTask<bool>>? authorizeQuery = null,
+        AtomicReceiptPolicy receipts = AtomicReceiptPolicy.Reject) =>
+        BindAtomicCore(process, scope, dependencies, authorizeResource, shapeGraph, validateResource,
+            admit: null, authorizeQuery, receipts);
 
     internal IAtomicProcessBinding BindAtomicCore<TInput, TResult>(Process<TInput, TResult> process,
         InteractionAuthorityScope scope, IEnumerable<ProcessDependency> dependencies,
         Func<OperationContext, EntitySnapshot, ValueTask<bool>> authorizeResource, ShapeGraph? shapeGraph,
-        Action<EntityDefinition>? validateResource, Func<OperationContext, NpgsqlTransaction, ValueTask>? admit)
+        Action<EntityDefinition>? validateResource, Func<OperationContext, NpgsqlTransaction, ValueTask>? admit,
+        Func<OperationContext, ExecutionDefinitionReference, PortableValue, ValueTask<bool>>? authorizeQuery = null,
+        AtomicReceiptPolicy receipts = AtomicReceiptPolicy.Reject)
     {
         ArgumentNullException.ThrowIfNull(process);
         ArgumentNullException.ThrowIfNull(scope);
@@ -39,7 +67,8 @@ public sealed partial class PostgresPersistenceRegistration
         ArgumentException.ThrowIfNullOrWhiteSpace(scope.Tenant);
         if (process.Definition.AtomicIsolation is null)
             throw new ArgumentException("Require atomicity on the Process before binding.", nameof(process));
-        var operations = new Participants(this, scope.Tenant, authorizeResource, validateResource);
+        if (!Enum.IsDefined(receipts)) throw new ArgumentOutOfRangeException(nameof(receipts));
+        var operations = new Participants(this, scope.Tenant, authorizeResource, validateResource, authorizeQuery, receipts);
         var participants = new HashSet<ExecutionDefinitionReference>();
         foreach (var dependency in dependencies)
         {
@@ -58,6 +87,9 @@ public sealed partial class PostgresPersistenceRegistration
         return binding;
     }
 
+    /// <summary>Failure code for an unhandled transition refusal in an atomic attempt.</summary>
+    public const string TransitionRejectedCode = ProcessExecutionDiagnosticCodes.AtomicTransitionRejected;
+
     // A rejection retaining effects cannot be acknowledged as a non-writing outcome.
     internal static ProcessOperationResult ProjectAtomicTransition(TransitionDecision decision, bool creates,
         bool returnRejection, string node)
@@ -71,7 +103,7 @@ public sealed partial class PostgresPersistenceRegistration
                     ? Failure("processes.atomic.rejectionRequiresCommit", "TryTransition cannot return a rejection that requires a commit.")
                     : Completed(),
             TransitionDecisionKind.AdmissionRejected or TransitionDecisionKind.DomainRejected =>
-                Failure("processes.atomic.transitionRejected", "The transition rejected the command."),
+                Failure(TransitionRejectedCode, "The transition rejected the command."),
             TransitionDecisionKind.Conflict => Failure("processes.atomic.conflict", "The observation is stale."),
             _ => throw new InvalidOperationException($"Invalid transition decision {decision.Kind}.")
         };
@@ -84,7 +116,9 @@ public sealed partial class PostgresPersistenceRegistration
     }
 
     sealed class Participants(PostgresPersistenceRegistration storage, string partition,
-        Func<OperationContext, EntitySnapshot, ValueTask<bool>> authorize, Action<EntityDefinition>? validateResource) : IProcessDependencyReceiver
+        Func<OperationContext, EntitySnapshot, ValueTask<bool>> authorize, Action<EntityDefinition>? validateResource,
+        Func<OperationContext, ExecutionDefinitionReference, PortableValue, ValueTask<bool>>? authorizeQuery,
+        AtomicReceiptPolicy receipts) : IProcessDependencyReceiver
     {
         internal readonly List<ProcessDefinitionLink> Links = [];
         internal readonly Dictionary<ExecutionDefinitionReference,
@@ -95,7 +129,10 @@ public sealed partial class PostgresPersistenceRegistration
         public void Transition<TEntity, TInput, TResult>(Transition<TEntity, TInput, TResult> transition) where TEntity : notnull
         {
             var repository = storage.ResolveRepository(transition.Definition.Observation);
-            var plan = storage.PrepareLocalPlan(repository.EntityDefinition, transition);
+            var plan = storage.PrepareLocalPlan(repository.EntityDefinition, transition,
+                allowReceiptRegistration: receipts == AtomicReceiptPolicy.StateOnly);
+            if (receipts == AtomicReceiptPolicy.StateOnly && plan.Definition.SubjectCreation is not null)
+                throw new NotSupportedException("State-only atomic commands require existing subjects.");
             validateResource?.Invoke(repository.EntityDefinition);
             var creates = plan.Definition.SubjectCreation is not null;
             if (creates)
@@ -125,6 +162,35 @@ public sealed partial class PostgresPersistenceRegistration
 
                 ProcessOperationResult Failure(string code, string message) =>
                     ProcessOperationResult.Failed(new(code, DiagnosticSeverity.Error, message, invocation.Node.Value));
+            });
+        }
+
+        public void Query<TInput, TResult>(ProcessQuery<TInput, TResult> query)
+            where TInput : notnull where TResult : notnull
+        {
+            if (authorizeQuery is null)
+                throw new ArgumentException("An atomic relation query requires explicit projection authorization.", nameof(authorizeQuery));
+            var reader = storage.Query(query.Query, query.MaximumRows, query.MaximumBytes);
+            Links.Add(query.Contract.CreateProcessDefinitionLink());
+            Reads.Add(query.Reference, async (tx, context, evaluation) =>
+            {
+                if (!await authorizeQuery(context, query.Reference, evaluation.Input).ConfigureAwait(false))
+                    throw new UnauthorizedAccessException("Access to the atomic relation query was denied.");
+                var value = evaluation.Input.Value ?? throw new InvalidOperationException("Missing query input.");
+                var input = value.Deserialize<TInput>() ?? throw new InvalidOperationException("Null query input.");
+                TResult result;
+                try
+                {
+                    result = await reader.ReadAsync(tx, input, context.CancellationToken).ConfigureAwait(false);
+                }
+                catch (Exception error) when (query.Query.RequiresExactlyOne &&
+                    error is Cohesive.Relations.Authoring.QueryCardinalityException or PostgresNpgsqlResultRowLimitExceededException)
+                {
+                    return ProcessOperationResult.Failed(new(ProcessExecutionDiagnosticCodes.AtomicCardinalityMismatch,
+                        DiagnosticSeverity.Error, "The query requires exactly one matching row.", evaluation.Node.Value));
+                }
+                return ProcessOperationResult.Completed(PortableValue.Concrete(query.Contract.ResultContract,
+                    ObservationValue.FromObject(result)));
             });
         }
 

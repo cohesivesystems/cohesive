@@ -57,12 +57,17 @@ public sealed class PostgresQueryRowsReader : IRelationQueryRowsReader
     /// <summary>Prepare a typed row reader using the caller's exact PostgreSQL temporal policy.</summary>
     public PostgresQueryRowsReader(PostgresRelationQueryCompiledArtifact artifact, PostgresNpgsqlRuntimeBinding runtime,
         int maximumRows, long maximumBytes, PostgresNpgsqlTemporalSemantics temporalSemantics)
+        : this(artifact, runtime, maximumRows, maximumBytes, temporalSemantics, classifyMatches: false) { }
+
+    internal PostgresQueryRowsReader(PostgresRelationQueryCompiledArtifact artifact, PostgresNpgsqlRuntimeBinding runtime,
+        int maximumRows, long maximumBytes, PostgresNpgsqlTemporalSemantics temporalSemantics, bool classifyMatches)
         : this(artifact, runtime, maximumRows, maximumBytes,
-            (command, token) => PostgresNpgsqlExecution.ExecuteAsync(runtime.DataSource, command, token), temporalSemantics) => nativeExecution = true;
+            (command, token) => PostgresNpgsqlExecution.ExecuteAsync(runtime.DataSource, command, token), temporalSemantics,
+            classifyMatches) => nativeExecution = true;
 
     internal PostgresQueryRowsReader(PostgresRelationQueryCompiledArtifact artifact, PostgresNpgsqlRuntimeBinding runtime,
         int maximumRows, long maximumBytes, PostgresNpgsqlCommandExecutor executeCommand,
-        PostgresNpgsqlTemporalSemantics temporalSemantics = PostgresNpgsqlTemporalSemantics.Unsupported)
+        PostgresNpgsqlTemporalSemantics temporalSemantics = PostgresNpgsqlTemporalSemantics.Unsupported, bool classifyMatches = false)
     {
         ArgumentNullException.ThrowIfNull(artifact);
         ArgumentNullException.ThrowIfNull(runtime);
@@ -105,18 +110,21 @@ public sealed class PostgresQueryRowsReader : IRelationQueryRowsReader
         resultTypes = artifact.Contributors.IsEmpty
             ? [.. scalarTypes, .. presenceTypes]
             : [.. presenceTypes, .. contributorTypes, .. scalarTypes];
-        commandText = PrepareCommandText(artifact, maximumRows);
+        if (classifyMatches && (maximumRows < 2 || artifact.Paging is not null))
+            throw new ArgumentException("Match requires an unpaged query and room for two rows.");
+        // A second match proves ambiguity. No overflow sentinel or canonical order is needed.
+        commandText = PrepareCommandText(artifact, maximumRows, classifyMatches: classifyMatches);
         scalarTemplate = PrepareScalarTemplate();
-        reducedTemplate = PrepareReducedTemplate();
+        reducedTemplate = classifyMatches ? null : PrepareReducedTemplate();
     }
 
-    internal static string PrepareCommandText(PostgresRelationQueryCompiledArtifact artifact, int maximumRows, bool omitPresence = false)
+    internal static string PrepareCommandText(PostgresRelationQueryCompiledArtifact artifact, int maximumRows, bool omitPresence = false, bool classifyMatches = false)
     {
         // Paging already has its own final LIMIT and ORDER BY.
         if (artifact.Paging is not null) return artifact.Statement.Text;
         // The validated reader bound is fixed for the entire lifetime of this SQL.
         // Expose it to generic plans and retain the extra row for overflow detection.
-        var limit = checked(maximumRows + 1).ToString(CultureInfo.InvariantCulture);
+        var limit = classifyMatches ? "2" : checked(maximumRows + 1).ToString(CultureInfo.InvariantCulture);
         // The compiler emits lookup fields followed by all presence markers,
         // exactly the unmodified reader order. Rehydrated artifacts have no
         // lookup tree, so they still select the declared aliases explicitly.
