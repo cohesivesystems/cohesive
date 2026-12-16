@@ -3,10 +3,13 @@ using System.Net.Http.Json;
 using Cohesive.Integrations.Authoring;
 using Decision = Cohesive.Integrations.Authoring.ProviderDecision<ExportReceipt, RenderError>;
 
+#region BindIdempotentJson
 using var client = new HttpClient(new Renderer()) { BaseAddress = new("https://render.example/") };
 var render = new Studio().Render.BindIdempotentJson<RenderError>(
     client, "exports", "exports/by-key", "unsupported", HttpStatusCode.UnprocessableEntity);
+#endregion BindIdempotentJson
 
+#region ExecuteAsync
 // In production, durably bind the key to immutable input before calling the provider.
 var input = new Render("poster", "tiff");
 foreach (var attempt in new[] { 1, 2 })
@@ -19,11 +22,13 @@ foreach (var attempt in new[] { 1, 2 })
         _ => throw new InvalidDataException("Unrecognized provider decision")
     });
 }
+#endregion ExecuteAsync
 
 public sealed record Render(string Asset, string Format);
 public sealed record ExportReceipt(string Url);
 public sealed record RenderError(string Code);
 
+#region Request
 sealed class Studio : IntegrationModel<Render>
 {
     public RequestHandle<Render, ExportReceipt> Render { get; }
@@ -36,6 +41,7 @@ sealed class Studio : IntegrationModel<Render>
                 .ReusePriorDisposition().RetainEvidenceFor(TimeSpan.FromDays(1)));
     }
 }
+#endregion Request
 
 // Offline demo of a provider that retains a terminal rejection for the original key.
 sealed class Renderer : HttpMessageHandler

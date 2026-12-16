@@ -1,0 +1,31 @@
+[package]
+name = "cohesive-host"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[features]
+default = ["host"]
+host = ["dep:axum", "dep:tokio", "dep:futures-util"]
+databases = ["host", "dep:sqlx"]
+
+[[bin]]
+name = "cohesive"
+required-features = ["host"]
+
+[[bin]]
+name = "cohesive-runtime"
+required-features = ["host"]
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["raw_value"] }
+sha2 = "0.10"
+axum = { optional = true, version = "0.8", default-features = false, features = ["http1", "tokio"] }
+tokio = { optional = true, version = "1", features = ["macros", "rt-multi-thread", "time", "sync"] }
+sqlx = { optional = true, version = "0.9.1", default-features = false, features = ["runtime-tokio", "tls-rustls-ring-native-roots", "postgres", "sqlite-bundled", "json"] }
+futures-util = { optional = true, version = "0.3", default-features = false, features = ["std"] }
+
+[[example]]
+name = "fulfillment"
+required-features = ["databases"]

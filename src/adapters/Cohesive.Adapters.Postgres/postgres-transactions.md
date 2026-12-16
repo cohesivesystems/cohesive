@@ -1,0 +1,114 @@
+# Atomic changes across mapped PostgreSQL rows
+
+Prepare existing-row changes once at startup. For a registration with transition receipts,
+use PrepareStateOnlyTransition only for operations that require no receipt or replay.
+Keep receipt-backed operations on their repository. History, outbox attachments and
+emitted interactions require a different binding. Name both partition and id at the call site.
+For transactional creation, repository binding and protected reads, use the `atomic-service` example.
+This example moves units between distinct accounts using an adjustment transition with a signed Delta input.
+
+```csharp
+using Cohesive.Adapters.Postgres;
+using Cohesive.Transitions.IR;
+
+var adjust = storage.PrepareTransition(account, move);
+var transferred = await storage.InTransactionAsync(async tx =>
+{
+    var debit = await adjust.ApplyAsync(tx, ctx, partition: "scope", id: "a", input: new Delta(-2), invocation: new("debit"));
+    if (debit is not { Kind: TransitionDecisionKind.Applied }) return false;
+
+    var credit = await adjust.ApplyAsync(tx, ctx, partition: "scope", id: "b", input: new Delta(2), invocation: new("credit"));
+    if (credit is not { Kind: TransitionDecisionKind.Applied })
+        throw new InvalidOperationException("Credit failed");
+    return true;
+});
+```
+
+ApplyAsync locks the current row by partition and ID. Missing returns null. Read result.Kind,
+.State and .Outcome directly. A typed reader from storage.Query can share tx via ReadAsync(tx, input).
+For a decision based on mutable fields, use the locked transition state, even if you queried earlier.
+Run operations sequentially. Returning normally commits, including returning a rejection. Throw to
+undo prior writes. For competing transfers use a consistent lock order or handle deadlock retries.
+
+The host owns authorization, operation context, unique activation IDs and retry semantics.
+The labels above are for a single invocation. IDs alone do not deduplicate requests.
+For machine-bound retries see machine-replay.md in Cohesive.Transitions.
+
+## Run with a receipt-backed registration
+
+Use a .NET 10 console project referencing Cohesive.Adapters.Postgres. Set
+COHESIVE_POSTGRES_TEST_CONNECTION_STRING to a disposable PostgreSQL database.
+This example creates a receipt table and a uniquely named product table and
+drops both afterwards. The keyed read has explicit row and byte limits.
+The debit guards available units under lock. The credit can fail after the
+first change, so it throws to abort the transaction. Repeating a successful
+transfer requires an application-level idempotency policy.
+
+```csharp
+using Cohesive.Adapters.Postgres;
+using Cohesive.Prelude;
+using Cohesive.Relations.Authoring;
+using Cohesive.Transitions.Authoring;
+using Cohesive.Transitions.IR;
+using Npgsql;
+
+await using var db = NpgsqlDataSource.Create(
+    Environment.GetEnvironmentVariable("COHESIVE_POSTGRES_TEST_CONNECTION_STRING")!);
+var table = "demo_" + Guid.NewGuid().ToString("N");
+var accounts = new DomainModelBuilder().Entity<Account>("demo/account");
+var move = accounts.Transition<Delta, bool>(new("demo/adjust"), new("1"), t => t
+    .Requires((s, d) => s.Units + d.Units >= 0, (_, _) => false)
+    .Set(s => s.Units, (s, d) => s.Units + d.Units).Return(true));
+var mappings = PostgresPersistenceBindings.Define(new("demo"), b => b
+    .Entity(accounts, PostgresEntityRepositoryMapping.For(accounts).Table("public", table)
+        .Identity(a => a.Id, "id").Partition(a => a.Tenant, "tenant").Column(a => a.Units, "units").Build())
+    .TransitionReceipts(new("public", table + "_receipts", "scope"),
+        PostgresSchemaInitialization.CreateIfMissing));
+try
+{
+    await using var setup = db.CreateCommand($"""
+        CREATE TABLE {table}(id text, tenant text, units integer, observation_version bigint NOT NULL,
+            PRIMARY KEY(tenant,id));
+        INSERT INTO {table} VALUES ('a','scope',2,0),('b','scope',0,0);
+        """);
+    await setup.ExecuteNonQueryAsync();
+    var storage = mappings.Bind(db, "demo");
+    var receipts = await mappings.PrepareReceiptsAsync(db);
+    var repository = storage.Repository(accounts, transitionReceipts: receipts);
+    var adjust = storage.PrepareStateOnlyTransition(accounts, move);
+    var read = storage.Query(new Balances(accounts).ById, maximumRows: 2, maximumBytes: 4096);
+    var context = OperationContext.Create();
+    var ok = await storage.InTransactionAsync(async tx =>
+    {
+        var balance = await read.ReadAsync(tx, "a");
+        if (balance.Length != 1) return false;
+        var debit = await adjust.ApplyAsync(tx, context, partition: "scope", id: "a",
+            input: new(-2), invocation: new("debit"));
+        if (debit is not { Kind: TransitionDecisionKind.Applied }) return false;
+        var credit = await adjust.ApplyAsync(tx, context, partition: "scope", id: "b",
+            input: new(2), invocation: new("credit"));
+        if (credit is not { Kind: TransitionDecisionKind.Applied })
+            throw new InvalidOperationException("Credit rejected");
+        return true;
+    });
+    Console.WriteLine(ok && (await read.ReadAsync("b")).Single().Units == 2);
+}
+finally
+{
+    await using var drop = db.CreateCommand($"DROP TABLE IF EXISTS {table}, {table}_receipts");
+    await drop.ExecuteNonQueryAsync();
+}
+
+public sealed record Account(string Id, string Tenant, int Units);
+public sealed record Delta(int Units);
+public sealed class Balances : QueryModel
+{
+    public Balances(DomainEntity<Account> accounts)
+    {
+        ById = Queries.WithInput<string>("id").Array("demo/by-id", (q, id) =>
+            q.Source(accounts).Where(a => a.Id == id.Value && a.Tenant == "scope")
+                .Select(a => new Account(a.Id, a.Tenant, a.Units)));
+    }
+    public RelationQuery<string, Account[]> ById { get; }
+}
+```

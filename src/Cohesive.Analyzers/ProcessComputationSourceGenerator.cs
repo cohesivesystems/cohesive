@@ -11,7 +11,7 @@ namespace Cohesive.Analyzers;
 
 /// <summary>Lowers syntax-only C# Process computations into canonical Process builder calls.</summary>
 [Generator]
-public sealed class ProcessComputationSourceGenerator : IIncrementalGenerator
+public sealed partial class ProcessComputationSourceGenerator : IIncrementalGenerator
 {
     const string ProcessAttributeName = "Cohesive.Processes.Authoring.ProcessAttribute";
     const string AttributeName = "Cohesive.Processes.Authoring.GenerateProcessDefinitionAttribute";
@@ -94,6 +94,7 @@ public sealed class ProcessComputationSourceGenerator : IIncrementalGenerator
     /// <inheritdoc />
     public void Initialize(IncrementalGeneratorInitializationContext context)
     {
+        RegisterAtomicDeclarations(context);
         var candidates = context.SyntaxProvider.ForAttributeWithMetadataName(
                 fullyQualifiedMetadataName: AttributeName,
                 predicate: static (node, _) => node is ClassDeclarationSyntax,
@@ -232,22 +233,41 @@ public sealed class ProcessComputationSourceGenerator : IIncrementalGenerator
             return;
         }
 
-        var semanticModel = compilation.GetSemanticModel(methodSyntax.SyntaxTree);
+        if (!TryLower(productionContext, compilation.GetSemanticModel(methodSyntax.SyntaxTree), method,
+                inputParameter, resultType, methodSyntax.Body!, out var generatedBody))
+            return;
+
+        var source = EmitSource(candidate, methodSyntax, inputParameter.Type, resultType, generatedBody, compilation.Options.SourceReferenceResolver);
+        productionContext.AddSource(
+            hintName: $"{candidate.Symbol.Name}.Define.ProcessComputation.g.cs",
+            sourceText: SourceText.From(source, Encoding.UTF8));
+    }
+
+    static bool TryLower(SourceProductionContext productionContext, SemanticModel semanticModel,
+        IMethodSymbol method, IParameterSymbol inputParameter, ITypeSymbol resultType,
+        BlockSyntax block, out GeneratedDefinition definition)
+    {
+        definition = default!;
         var parser = new FlowParser(
             productionContext,
             semanticModel,
             method,
             method.Parameters[0],
             inputParameter);
-        if (!parser.TryParse(methodSyntax.Body!.Statements, out var body))
+        if (!parser.TryParse(block.Statements, out var body))
         {
-            return;
+            return false;
         }
 
+        // Anonymous functions have no member name. Attribute nodes to the declaring
+        // method while retaining the lambda parameters and statement locations.
+        var sourceMethod = method.MethodKind == MethodKind.AnonymousFunction
+            ? (IMethodSymbol)method.ContainingSymbol
+            : method;
         var emitter = new DefinitionEmitter(
             productionContext,
-            compilation,
-            method,
+            semanticModel.Compilation,
+            sourceMethod,
             inputParameter,
             resultType,
             parser.PureLocals,
@@ -256,15 +276,7 @@ public sealed class ProcessComputationSourceGenerator : IIncrementalGenerator
             parser.AuthoredOutputs,
             parser.PatternOutputs,
             parser.RequestObligations);
-        if (!emitter.TryEmit(body, out var generatedBody))
-        {
-            return;
-        }
-
-        var source = EmitSource(candidate, methodSyntax, inputParameter.Type, resultType, generatedBody, compilation.Options.SourceReferenceResolver);
-        productionContext.AddSource(
-            hintName: $"{candidate.Symbol.Name}.Define.ProcessComputation.g.cs",
-            sourceText: SourceText.From(source, Encoding.UTF8));
+        return emitter.TryEmit(body, out definition);
     }
 
     static bool TryValidateMethod(
@@ -373,6 +385,49 @@ public sealed class ProcessComputationSourceGenerator : IIncrementalGenerator
             .AppendLine("    {")
             .AppendLine("        global::System.ArgumentNullException.ThrowIfNull(metadata);");
 
+        EmitBody(builder, method, method.Identifier.ValueText, inputType, resultType, body, sourceResolver);
+        var modelAttribute = candidate.Symbol.GetAttributes().FirstOrDefault(item => item.AttributeClass?.ToDisplayString() == ProcessAttributeName);
+        if (modelAttribute is not null)
+        {
+            var id = (string)modelAttribute.ConstructorArguments[0].Value!;
+            var revision = (string)modelAttribute.ConstructorArguments[1].Value!;
+            var recovery = Convert.ToInt32(modelAttribute.ConstructorArguments[2].Value, CultureInfo.InvariantCulture);
+            var isolation = modelAttribute.NamedArguments.FirstOrDefault(pair => pair.Key == "AtomicIsolation").Value;
+            builder.Append("    private static readonly global::Cohesive.Processes.Authoring.ProcessAuthoringMetadata __processMetadata = ")
+                .Append(MetadataExpression(id, revision, recovery, isolation.Value as int?));
+            builder.AppendLine(";")
+                .AppendLine("    /// <inheritdoc />")
+                .AppendLine("    protected override global::Cohesive.Processes.Authoring.ProcessAuthoringMetadata Metadata => __processMetadata;")
+                .AppendLine("    /// <inheritdoc />")
+                .Append("    protected override global::Cohesive.Processes.Authoring.Process<")
+                .Append(FormatType(inputType)).Append(", ").Append(FormatType(resultType)).AppendLine("> CreateDefinition() => Define(Metadata);");
+        }
+        if (modelAttribute is not null)
+        {
+            builder.AppendLine("    /// <inheritdoc />")
+                .AppendLine("    protected override global::System.Collections.Immutable.ImmutableArray<global::Cohesive.Processes.Authoring.ProcessDependency> CreateDependencies() =>")
+                .AppendLine("    [");
+            foreach (var dependency in body.Dependencies)
+                builder.Append("        ").Append(dependency).AppendLine(",");
+            builder.AppendLine("    ];");
+        }
+        builder.AppendLine("}");
+        return builder.ToString();
+    }
+
+    static string MetadataExpression(string id, string revision, int recovery, int? isolation)
+    {
+        var expression = $"new global::Cohesive.Processes.Authoring.ProcessAuthoringMetadata(new({Literal(id)}), new({Literal(revision)}), "
+            + $"(global::Cohesive.Processes.IR.ProcessRecoveryPolicy){recovery}, "
+            + $"new(new(\"cohesive/csharp-process-model\", \"1\"), new({Literal(id)}), global::Cohesive.Model.Serialization.DocumentOrigin.Generated))";
+        return isolation is int level
+            ? $"{expression}.RequireAtomicity((global::Cohesive.Processes.IR.ProcessIsolation){level})"
+            : expression;
+    }
+
+    static void EmitBody(StringBuilder builder, SyntaxNode syntax, string member, ITypeSymbol inputType,
+        ITypeSymbol resultType, GeneratedDefinition body, SourceReferenceResolver? sourceResolver)
+    {
         foreach (var identity in body.IdentityDeclarations)
         {
             builder.Append("        ").AppendLine(identity);
@@ -402,7 +457,7 @@ public sealed class ProcessComputationSourceGenerator : IIncrementalGenerator
             builder.Append("            ").AppendLine(line);
         }
 
-        var location = SourceLocation(method, sourceResolver);
+        var location = SourceLocation(syntax, sourceResolver);
         builder.AppendLine("        };")
             .AppendLine()
             .AppendLine("        return inputContract is null")
@@ -412,7 +467,7 @@ public sealed class ProcessComputationSourceGenerator : IIncrementalGenerator
             .AppendLine("                configure: __configure,")
             .Append("                sourceFile: ").Append(Literal(location.File)).AppendLine(",")
             .Append("                sourceLine: ").Append(location.Line.ToString(CultureInfo.InvariantCulture)).AppendLine(",")
-            .Append("                sourceMember: ").Append(Literal(method.Identifier.ValueText)).AppendLine(")")
+            .Append("                sourceMember: ").Append(Literal(member)).AppendLine(")")
             .Append("            : global::Cohesive.Processes.Authoring.ProcessAuthoring.Create<")
             .Append(FormatType(inputType)).Append(", ").Append(FormatType(resultType)).AppendLine(">(")
             .AppendLine("                metadata: __metadata,")
@@ -421,41 +476,8 @@ public sealed class ProcessComputationSourceGenerator : IIncrementalGenerator
             .AppendLine("                configure: __configure,")
             .Append("                sourceFile: ").Append(Literal(location.File)).AppendLine(",")
             .Append("                sourceLine: ").Append(location.Line.ToString(CultureInfo.InvariantCulture)).AppendLine(",")
-            .Append("                sourceMember: ").Append(Literal(method.Identifier.ValueText)).AppendLine(");")
+            .Append("                sourceMember: ").Append(Literal(member)).AppendLine(");")
             .AppendLine("    }");
-        var modelAttribute = candidate.Symbol.GetAttributes().FirstOrDefault(item => item.AttributeClass?.ToDisplayString() == ProcessAttributeName);
-        if (modelAttribute is not null)
-        {
-            var id = (string)modelAttribute.ConstructorArguments[0].Value!;
-            var revision = (string)modelAttribute.ConstructorArguments[1].Value!;
-            var recovery = Convert.ToInt32(modelAttribute.ConstructorArguments[2].Value, CultureInfo.InvariantCulture);
-            var isolation = modelAttribute.NamedArguments.FirstOrDefault(pair => pair.Key == "AtomicIsolation").Value;
-            builder.AppendLine("    private static readonly global::Cohesive.Processes.Authoring.ProcessAuthoringMetadata __processMetadata = new global::Cohesive.Processes.Authoring.ProcessAuthoringMetadata(")
-                .Append("        new(").Append(Literal(id)).Append("), new(").Append(Literal(revision)).AppendLine("),")
-                .Append("        (global::Cohesive.Processes.IR.ProcessRecoveryPolicy)").Append(recovery).AppendLine(",")
-                .Append("        new(new(\"cohesive/csharp-process-model\", \"1\"), new(")
-                .Append(Literal(id))
-                .Append("), global::Cohesive.Model.Serialization.DocumentOrigin.Generated))");
-            if (isolation.Value is int level)
-                builder.Append(".RequireAtomicity((global::Cohesive.Processes.IR.ProcessIsolation)").Append(level).Append(")");
-            builder.AppendLine(";")
-                .AppendLine("    /// <inheritdoc />")
-                .AppendLine("    protected override global::Cohesive.Processes.Authoring.ProcessAuthoringMetadata Metadata => __processMetadata;")
-                .AppendLine("    /// <inheritdoc />")
-                .Append("    protected override global::Cohesive.Processes.Authoring.Process<")
-                .Append(FormatType(inputType)).Append(", ").Append(FormatType(resultType)).AppendLine("> CreateDefinition() => Define(Metadata);");
-        }
-        if (modelAttribute is not null)
-        {
-            builder.AppendLine("    /// <inheritdoc />")
-                .AppendLine("    protected override global::System.Collections.Immutable.ImmutableArray<global::Cohesive.Processes.Authoring.ProcessDependency> CreateDependencies() =>")
-                .AppendLine("    [");
-            foreach (var dependency in body.Dependencies)
-                builder.Append("        ").Append(dependency).AppendLine(",");
-            builder.AppendLine("    ];");
-        }
-        builder.AppendLine("}");
-        return builder.ToString();
     }
 
     static string FormatType(ITypeSymbol type) => type.ToDisplayString(FullyQualifiedNullableFormat);
@@ -513,13 +535,23 @@ public sealed class ProcessComputationSourceGenerator : IIncrementalGenerator
         readonly List<BranchObligation> requestObligations = [];
         readonly Dictionary<string, int> semanticRoleOrdinals = new(StringComparer.Ordinal);
         bool cancellationFinalizerDeclared;
-        ILocalSymbol? scopeLocal;
+        readonly Dictionary<ILocalSymbol, CompensationRegion> scopeLocals = new(SymbolEqualityComparer.Default);
+        readonly HashSet<string> childNames = new(StringComparer.Ordinal);
+        CompensationRegion? activeScope;
         int variableOrdinal;
 
-        bool IsScopeCall(IInvocationOperation call) =>
-            scopeLocal is not null && call.Instance is not null &&
-            Strip(call.Instance) is ILocalReferenceOperation receiver &&
-            SymbolEqualityComparer.Default.Equals(receiver.Local, scopeLocal);
+        CompensationRegion? ScopeReceiver(IInvocationOperation call) =>
+            call.Instance is not null && Strip(call.Instance) is ILocalReferenceOperation receiver &&
+            scopeLocals.TryGetValue(receiver.Local, out var region) ? region : null;
+
+        bool RequireActive(CompensationRegion region, SyntaxNode syntax)
+        {
+            if (region == activeScope) return true;
+            for (var child = activeScope; child != null; child = child.Parent)
+                if (child.Parent == region)
+                    return StatementFailure(syntax, $"scope '{region.Local.Name}' has active child '{child.Local.Name}'");
+            return StatementFailure(syntax, $"scope '{region.Local.Name}' is already complete");
+        }
 
         public FlowParser(
             SourceProductionContext productionContext,
@@ -900,21 +932,56 @@ public sealed class ProcessComputationSourceGenerator : IIncrementalGenerator
             operation = Strip(operation);
             if (operation is IInvocationOperation factory)
             {
-                if (IsScopeCall(factory))
-                    return StatementFailure(declaration, "scope actions must be awaited and policies declared on process.Scope");
-                var automatic = factory.TargetMethod.Name == "CompensateOnFailure";
-                var candidate = automatic ? factory.Instance as IInvocationOperation : factory;
+                if (ScopeReceiver(factory) is { } parent)
+                {
+                    if (!RequireActive(parent, declaration)) return false;
+                    if (factory.TargetMethod.Name != "Nested")
+                        return StatementFailure(declaration, "scope actions must be awaited and policies declared on process.Scope");
+                    if (!structuralPath.IsEmpty)
+                        return StatementFailure(declaration, "open a nested scope in the straight-line Process body");
+                    if (Argument(factory, "name")?.Value.ConstantValue is not { HasValue: true, Value: string name }
+                        || string.IsNullOrWhiteSpace(name) || !childNames.Add(name))
+                        return StatementFailure(declaration, "nested scopes require unique, nonempty constant names");
+                    activeScope = new(local, name, parent);
+                    scopeLocals.Add(local, activeScope);
+                    flow = new NestedScopeFlow(NextIdentity("nested", structuralPath), activeScope, SourceLocation(declaration), declaration);
+                    return true;
+                }
+                bool automatic = false;
+                IOperation? cancelled = null;
+                IInvocationOperation? candidate = factory;
+                while (candidate is { TargetMethod.Name: "CompensateOnFailure" or "CompensateOnCancellation" } policy
+                    && policy.TargetMethod.ContainingType.Name == "ProcessCompensationScope")
+                {
+                    if (policy.TargetMethod.Name == "CompensateOnFailure")
+                    {
+                        if (automatic) return StatementFailure(declaration, "duplicate failure policy");
+                        automatic = true;
+                    }
+                    else
+                    {
+                        if (cancelled != null) return StatementFailure(declaration, "duplicate cancellation policy");
+                        cancelled = Argument(policy, "cancelled")!.Value;
+                    }
+                    candidate = policy.Instance as IInvocationOperation;
+                }
+                if (candidate is { TargetMethod.Name: "Nested" } && ScopeReceiver(candidate) != null)
+                    return StatementFailure(declaration, "nested scopes inherit the root failure policy");
                 if (candidate is { TargetMethod.Name: "Scope", Instance: IParameterReferenceOperation receiver }
                     && SymbolEqualityComparer.Default.Equals(receiver.Parameter, contextParameter)
                     && SymbolEqualityComparer.Default.Equals(candidate.TargetMethod.ContainingType, contextParameter.Type))
                 {
-                    if (!structuralPath.IsEmpty || scopeLocal is not null)
+                    if (!structuralPath.IsEmpty || scopeLocals.Count != 0)
                         return StatementFailure(declaration, "only one compensation scope in the root Process body is supported");
                     var result = ((INamedTypeSymbol)method.ReturnType).TypeArguments[0];
                     if (!SymbolEqualityComparer.Default.Equals(candidate.TargetMethod.TypeArguments[0], result))
                         return StatementFailure(declaration, "the intervention result must match the Process result type");
-                    scopeLocal = local;
-                    flow = new ScopeFlow(NextIdentity("scope", structuralPath), candidate, automatic,
+                    if (Argument(candidate, "name")?.Value.ConstantValue is not { HasValue: true, Value: string rootName }
+                        || string.IsNullOrWhiteSpace(rootName))
+                        return StatementFailure(declaration, "a compensation scope requires a stable nonempty name");
+                    activeScope = new(local, rootName, null);
+                    scopeLocals.Add(local, activeScope);
+                    flow = new ScopeFlow(NextIdentity("scope", structuralPath), candidate, automatic, cancelled, activeScope,
                         SourceLocation(declaration), declaration);
                     return true;
                 }
@@ -929,11 +996,13 @@ public sealed class ProcessComputationSourceGenerator : IIncrementalGenerator
             }
 
             var awaitedOperation = Strip(awaited.Operation);
-            if (awaitedOperation is IInvocationOperation { TargetMethod.Name: "Effect" } scoped && IsScopeCall(scoped))
+            if (awaitedOperation is IInvocationOperation { TargetMethod.Name: "Effect" } scoped && ScopeReceiver(scoped) is { } region)
             {
+                if (!RequireActive(region, declaration)) return false;
                 if (!structuralPath.IsEmpty || Argument(scoped, "compensate") is null ||
                     !SymbolEqualityComparer.Default.Equals(local.Type, awaited.Type))
                     return StatementFailure(declaration, "bind a scoped effect receipt in the straight-line Process body");
+                region.HasEffects = true;
                 var effect = new AwaitFlow(NextIdentity("effect", structuralPath, local.Name), local,
                     AwaitKind.Compensable, scoped, SourceLocation(declaration), declaration,
                     $"__output_{awaits.Count.ToString(CultureInfo.InvariantCulture)}");
@@ -969,6 +1038,7 @@ public sealed class ProcessComputationSourceGenerator : IIncrementalGenerator
                 "Read" => AwaitKind.Read,
                 "PointRead" => AwaitKind.PointRead,
                 "Transition" => AwaitKind.Transition,
+                "TryTransition" => AwaitKind.TryTransition,
                 "TransitionWithReceipt" => AwaitKind.TransitionWithReceipt,
                 "Effect" => AwaitKind.Effect,
                 _ => AwaitKind.Unsupported
@@ -1053,12 +1123,53 @@ public sealed class ProcessComputationSourceGenerator : IIncrementalGenerator
             }
             if (statement.Expression is AwaitExpressionSyntax scopeAwait &&
                 semanticModel.GetOperation(scopeAwait) is IAwaitOperation operation &&
-                Strip(operation.Operation) is IInvocationOperation scoped && IsScopeCall(scoped))
+                Strip(operation.Operation) is IInvocationOperation scoped && ScopeReceiver(scoped) is { } region)
             {
+                if (!RequireActive(region, statement)) return false;
+                if (scoped.TargetMethod.Name == "Parallel")
+                {
+                    if (!structuralPath.IsEmpty)
+                        return StatementFailure(statement, "declare parallel effects in the straight-line Process body");
+                    var members = CollectionArguments(scoped, "branches");
+                    if (members.Length < 2)
+                        return StatementFailure(statement, "parallel effects require at least two inline branches");
+                    var branches = ImmutableArray.CreateBuilder<IInvocationOperation>();
+                    var names = new HashSet<string>(StringComparer.Ordinal);
+                    foreach (var member in members)
+                    {
+                        if (Strip(member) is not IInvocationOperation { TargetMethod.Name: "Branch" } branch ||
+                            ScopeReceiver(branch) != region)
+                            return StatementFailure(statement, "use inline Branch declarations from the active scope");
+                        if (Argument(branch, "name")?.Value.ConstantValue is not { HasValue: true, Value: string name }
+                            || string.IsNullOrWhiteSpace(name) || name.Trim() != name || name.Contains("/") || !names.Add(name))
+                            return StatementFailure(statement, "parallel branch names must be unique, constant, nonempty path segments");
+                        branches.Add(branch);
+                    }
+                    region.HasEffects = true;
+                    flow = new ParallelEffectsFlow(NextIdentity("parallel", structuralPath), scoped, branches.ToImmutable(),
+                        SourceLocation(statement), statement);
+                    return true;
+                }
+                if (region.Parent is { } parent)
+                {
+                    if (scoped.TargetMethod.Name is not ("Complete" or "Compensate"))
+                        return StatementFailure(statement, "every nested effect needs a receipt and a correction");
+                    if (!structuralPath.IsEmpty)
+                        return StatementFailure(statement, "close a nested scope in the straight-line Process body");
+                    if (!region.HasEffects)
+                        return StatementFailure(statement, $"nested scope '{region.Local.Name}' must own at least one committed effect");
+                    bool compensate = scoped.TargetMethod.Name == "Compensate";
+                    if (!compensate) parent.HasEffects = true;
+                    activeScope = parent;
+                    flow = new EndNestedScopeFlow(NextIdentity("nested-end", structuralPath),
+                        compensate, SourceLocation(statement), statement);
+                    return true;
+                }
                 if (scoped.TargetMethod.Name == "Complete")
                 {
                     if (!structuralPath.IsEmpty)
                         return StatementFailure(statement, "complete the scope in the straight-line Process body");
+                    activeScope = null;
                     flow = new CompleteScopeFlow(NextIdentity("scope-complete", structuralPath), SourceLocation(statement), statement);
                     return true;
                 }
@@ -3336,7 +3447,7 @@ public sealed class ProcessComputationSourceGenerator : IIncrementalGenerator
                 productionContext,
                 UnsupportedStatement,
                 syntax.GetLocation(),
-                method.Name,
+                method.MethodKind == MethodKind.AnonymousFunction ? method.ContainingSymbol.Name : method.Name,
                 reason);
             return false;
         }
@@ -3500,7 +3611,7 @@ public sealed class ProcessComputationSourceGenerator : IIncrementalGenerator
             var identities = new List<string>();
             foreach (var statement in body.Descendants())
             {
-                if (statement is ScopeFlow or CompleteScopeFlow or ActionFlow { Kind: ActionKind.ContinueAt })
+                if (statement is ScopeFlow or CompleteScopeFlow or NestedScopeFlow or EndNestedScopeFlow or ActionFlow { Kind: ActionKind.ContinueAt })
                 {
                     continue;
                 }
@@ -3510,6 +3621,7 @@ public sealed class ProcessComputationSourceGenerator : IIncrementalGenerator
                         {
                             AwaitFlow awaited => Argument(awaited.Invocation, "id"),
                             FinalEffectFlow final => Argument(final.Invocation, "id"),
+                            ParallelEffectsFlow group => Argument(group.Invocation, "id"),
                             ForkJoinFlow forkJoin => Argument(forkJoin.Invocation, "id"),
                             ActionFlow action => Argument(action.Invocation, "id"),
                             RequestFlow request => Argument(request.Invocation, "id"),
@@ -3839,8 +3951,28 @@ public sealed class ProcessComputationSourceGenerator : IIncrementalGenerator
             return diagnostics.Fail(DuplicateExactIdentity, explicitId.Syntax.GetLocation(), value);
         }
 
-        bool TryLowerBlock(FlowBlock block, string? successor, out string? entry)
+        // Generated nodes link backwards. Compute facts forwards first, retaining a proof
+        // after a choice only when the absent branch unconditionally returns.
+        ImmutableHashSet<ISymbol> present = ImmutableHashSet.Create<ISymbol>(SymbolEqualityComparer.Default);
+
+        static ILocalSymbol? Guard(IfFlow choice, bool whenTrue)
         {
+            if (Strip(choice.Condition) is not IBinaryOperation
+                { OperatorKind: BinaryOperatorKind.Equals or BinaryOperatorKind.NotEquals } test ||
+                whenTrue != (test.OperatorKind == BinaryOperatorKind.NotEquals))
+                return null;
+            var left = Strip(test.LeftOperand);
+            var right = Strip(test.RightOperand);
+            var checkedValue = left.ConstantValue is { HasValue: true, Value: null } ? right :
+                right.ConstantValue is { HasValue: true, Value: null } ? left : null;
+            return checkedValue is IPropertyReferenceOperation { Instance: ILocalReferenceOperation local } member &&
+                IsOptionalResult(member.Property) ? local.Local : null;
+        }
+
+        bool TryLowerBlock(FlowBlock block, string? successor, out string? entry, ILocalSymbol? guarded = null)
+        {
+            var outer = present;
+            if (guarded is not null) present = present.Add(guarded);
             var bindings = BindDirectOutputs(block);
             try
             {
@@ -3849,6 +3981,7 @@ public sealed class ProcessComputationSourceGenerator : IIncrementalGenerator
             }
             finally
             {
+                present = outer;
                 RestoreOutputs(bindings);
             }
         }
@@ -3861,74 +3994,130 @@ public sealed class ProcessComputationSourceGenerator : IIncrementalGenerator
         {
             var scope = block.Statements.OfType<ScopeFlow>().SingleOrDefault();
             if (scope is null) return true;
-            if (Argument(scope.Invocation, "name")?.Value.ConstantValue is not { HasValue: true, Value: string name }
-                || string.IsNullOrWhiteSpace(name))
-                return StatementFailure(scope.Syntax, "a compensation scope requires a stable nonempty name");
+            var region = scope.Region;
             if (!TryEmitExactArgument(Argument(scope.Invocation, "bindings")!, scope.Syntax, out var bindings)
                 || !TryEmitValue(Argument(scope.Invocation, "intervention")!.Value, resultType, scope.Source, out var intervention))
                 return false;
-            builderStatements.Add($"var __scope = __builder.CompensationScope({Literal(name)}, {bindings}, {intervention});");
+            string cancelArgument = "";
+            if (scope.Cancelled != null)
+            {
+                if (block.Descendants().Any(s => s is ActionFlow { Kind: ActionKind.CancellationFinalizer }))
+                    return StatementFailure(scope.Syntax, "choose either receipt cancellation or a Process cancellation finalizer");
+                if (!TryEmitValue(scope.Cancelled, resultType, scope.Source, out var cancelled)) return false;
+                cancelArgument = ", " + cancelled;
+            }
+            builderStatements.Add($"var __scope = __builder.CompensationScope({Literal(region.Name)}, {bindings}, {intervention}{cancelArgument});");
 
-            int registered = 0;
-            long correctionCount = 0;
-            bool completed = false;
+            var graph = new Cohesive.Processes.Authoring.CompensationGraph<FlowStatement>(scope.Cancelled != null);
+            bool hadEffect = false;
             foreach (var step in block.Descendants().SkipWhile(item => !ReferenceEquals(item, scope)).Skip(1))
             {
-                // Completion changes which exits own the receipts. It does not emit a
-                // node or start a new durable attempt.
-                if (completed)
+                if (step is CompleteScopeFlow)
                 {
-                    if (step is CompleteScopeFlow or FinalEffectFlow or AwaitFlow { Kind: AwaitKind.Compensable }
-                        or ReturnFlow { Compensate: true })
-                        return StatementFailure(step.Syntax, "the compensation scope is already complete");
-                    continue;
+                    if (!hadEffect)
+                        return StatementFailure(step.Syntax, "Complete requires a prior committed scope effect");
+                    break;
                 }
+
+                if (scope.Cancelled != null && step is FinalEffectFlow or AwaitMatchFlow
+                    or ActionFlow { Kind: ActionKind.Timer or ActionKind.DurableCut }
+                    or AwaitFlow { Kind: AwaitKind.PointRead or AwaitKind.Read or AwaitKind.Query })
+                    return StatementFailure(step.Syntax, "a cancellable scope supports only paired Request effects and local decisions");
 
                 switch (step)
                 {
-                    case CompleteScopeFlow:
-                        if (registered == 0)
-                            return StatementFailure(step.Syntax, "Complete requires a prior committed scope effect");
-                        completed = true;
+                    case NestedScopeFlow child:
+                        region = child.Region;
+                        graph.BeginNested(region.Name);
+                        builderStatements.Add($"__scope.BeginNested({Literal(region.Name)});");
                         break;
+                    case EndNestedScopeFlow end:
+                        if (end.Compensate)
+                        {
+                            graph.CompensateNested(region.Name);
+                            builderStatements.Add($"var {end.Identity.Variable}_undo = __scope.CompensateNested({Literal(region.Name)});");
+                        }
+                        else
+                        {
+                            graph.CompleteNested(region.Name);
+                            builderStatements.Add($"__scope.CompleteNested({Literal(region.Name)});");
+                        }
+                        region = region.Parent!;
+                        break;
+                    case ReturnFlow { Kind: TerminalAuthoringKind.Return } or ActionFlow { Kind: ActionKind.Succeed }
+                        when region.Parent != null:
+                        return StatementFailure(step.Syntax, "complete or compensate the nested scope before returning");
+                    case ReturnFlow { Kind: TerminalAuthoringKind.Fail } or ActionFlow { Kind: ActionKind.Terminate }
+                        when region.Parent != null && !scope.Automatic:
+                        return StatementFailure(step.Syntax, "close the nested scope or use CompensateOnFailure before failing");
                     case ForkJoinFlow or PartitionFlow or RecurrenceFlow or ActionFlow { Kind: ActionKind.ContinueAt }:
                         return StatementFailure(step.Syntax, "a compensation scope requires sequential control flow");
                     case AwaitFlow { Kind: AwaitKind.Effect } or RequestFlow { Kind: RequestAuthoringKind.Request }:
                         return StatementFailure(step.Syntax, "use scope.Effect inside a compensation scope so request refusals unwind committed effects");
                     case RequestFlow { Kind: RequestAuthoringKind.ChildProcess }:
                         return StatementFailure(step.Syntax, "child Process invocations inside a compensation scope have no scoped recovery policy");
-                    case AwaitFlow { Kind: AwaitKind.Transition or AwaitKind.TransitionWithReceipt }:
+                    case AwaitFlow { Kind: AwaitKind.Transition or AwaitKind.TryTransition or AwaitKind.TransitionWithReceipt }:
                     case ActionFlow { Kind: ActionKind.Transition or ActionKind.EmitEvent or ActionKind.SendSignal or ActionKind.Reply }:
                         return StatementFailure(step.Syntax,
                             "the scope cannot compensate transitions, events, signals or replies. Move this operation outside the scope or use a scoped request with a correction");
+                    case ParallelEffectsFlow group:
+                        if (!TryPrepareParallel(group)) return false;
+                        graph.Recover();
+                        graph.BeginParallel(group.Branches.Length);
+                        graph.RegisterParallel(group, group.Branches.Length);
+                        hadEffect = true;
+                        break;
                     case AwaitFlow { Kind: AwaitKind.Compensable } effect:
                         if (!TryPrepareEffect(effect, effect.Invocation, effect.OutputVariable)) return false;
                         // A refusal unwinds only the prefix already committed at this step.
-                        correctionCount += registered;
-                        registered++;
+                        graph.Recover();
+                        graph.BeginEffect();
+                        graph.Register(effect);
+                        hadEffect = true;
                         break;
                     case FinalEffectFlow final:
                         if (!TryPrepareEffect(final, final.Invocation, null)) return false;
-                        correctionCount += registered;
+                        graph.Recover();
                         break;
-                    case ReturnFlow { Compensate: true } when registered == 0:
+                    case ReturnFlow { Compensate: true } when graph.IsEmpty:
                         return StatementFailure(step.Syntax, "Compensate requires a prior committed scope effect");
                     case ReturnFlow { Compensate: true }:
                     case ReturnFlow { Kind: TerminalAuthoringKind.Fail } when scope.Automatic:
                     case ActionFlow { Kind: ActionKind.Terminate } when scope.Automatic:
-                        correctionCount += registered;
+                        graph.Recover();
                         recoveringExits.Add(step.Identity);
-                        builderStatements.Add($"var {step.Identity.Variable}_unwind = __scope.Recover({step.Identity.Variable});");
+                        var trigger = step is ReturnFlow { Compensate: true } ? "Explicit" : "Failure";
+                        builderStatements.Add($"var {step.Identity.Variable}_unwind = __scope.Recover({step.Identity.Variable}, global::Cohesive.Processes.IR.ProcessCompensationTrigger.{trigger});");
                         break;
                 }
             }
-            if (correctionCount > CompensationWarningThreshold)
-                Report(productionContext, LargeCompensationGraph, scope.Syntax.GetLocation(), name, correctionCount);
-            return registered > 0 || StatementFailure(scope.Syntax, "register at least one compensable effect in the scope");
+            if (graph.RequestCount > CompensationWarningThreshold)
+                Report(productionContext, LargeCompensationGraph, scope.Syntax.GetLocation(), scope.Region.Name, graph.RequestCount);
+            return hadEffect || StatementFailure(scope.Syntax, "register at least one compensable effect in the scope");
         }
 
         string TerminalEntry(FlowIdentity identity) =>
             recoveringExits.Contains(identity) ? identity.Variable + "_unwind" : identity.Variable;
+
+        bool TryPrepareParallel(ParallelEffectsFlow group)
+        {
+            if (!TryEmitValue(Argument(group.Invocation, "onRefused")!.Value, resultType, group.Source, out var refused))
+                return false;
+            var branches = new List<string>();
+            foreach (var branch in group.Branches)
+            {
+                var name = (string)Argument(branch, "name")!.Value.ConstantValue.Value!;
+                var input = Argument(branch, "input")!;
+                if (!TryEmitExactArgument(Argument(branch, "protocol")!, group.Syntax, out var protocol)
+                    || !TryEmitValue(input.Value, input.Parameter!.Type, group.Source, out var payload)
+                    || !TryEmitExactArgument(Argument(branch, "compensate")!, group.Syntax, out var undo))
+                    return false;
+                branches.Add($"__scope.Branch({Literal(name)}, {protocol}, {payload}, {undo})");
+            }
+            var id = group.Identity.Variable;
+            builderStatements.Add($"var {id}_effect = __scope.Parallel({id}, [{string.Join(", ", branches)}], {refused});");
+            return true;
+        }
 
         bool TryPrepareEffect(FlowStatement step, IInvocationOperation invocation, string? receipt)
         {
@@ -3951,17 +4140,36 @@ public sealed class ProcessComputationSourceGenerator : IIncrementalGenerator
         bool TryLowerBlockCore(FlowBlock block, string? successor, out string? entry)
         {
             entry = successor;
+            var before = new ImmutableHashSet<ISymbol>[block.Statements.Length];
+            for (var i = 0; i < before.Length; i++)
+            {
+                before[i] = present;
+                if (block.Statements[i] is not IfFlow choice) continue;
+                if (choice.WhenTrue.Statements.LastOrDefault() is ReturnFlow && Guard(choice, false) is { } afterTrue)
+                    present = present.Add(afterTrue);
+                if (choice.WhenFalse?.Statements.LastOrDefault() is ReturnFlow && Guard(choice, true) is { } afterFalse)
+                    present = present.Add(afterFalse);
+            }
             for (var index = block.Statements.Length - 1; index >= 0; index--)
             {
+                present = before[index];
                 var statement = block.Statements[index];
                 switch (statement)
                 {
-                    case ScopeFlow or CompleteScopeFlow:
+                    case ScopeFlow or CompleteScopeFlow or NestedScopeFlow:
                         break;
-                    case FinalEffectFlow final:
-                        if (entry is null) return StatementFailure(final.Syntax, "a final effect requires a return");
-                        builderStatements.Add($"{final.Identity.Variable}_effect({entry});");
-                        entry = final.Identity.Variable;
+                    case EndNestedScopeFlow end:
+                        if (end.Compensate)
+                        {
+                            if (entry is null) return StatementFailure(end.Syntax, "nested compensation requires a continuation");
+                            builderStatements.Add($"var {end.Identity.Variable}_entry = {end.Identity.Variable}_undo({entry});");
+                            entry = end.Identity.Variable + "_entry";
+                        }
+                        break;
+                    case ParallelEffectsFlow or FinalEffectFlow:
+                        if (entry is null) return StatementFailure(statement.Syntax, "a scope effect requires a continuation");
+                        builderStatements.Add($"{statement.Identity.Variable}_effect({entry});");
+                        entry = statement.Identity.Variable;
                         break;
                     case ReturnFlow returned:
                         if (!TryEmitValue(returned.Result, resultType, returned.Source, out var returnedValue))
@@ -4043,14 +4251,14 @@ public sealed class ProcessComputationSourceGenerator : IIncrementalGenerator
                         break;
 
                     case IfFlow conditional:
-                        if (!TryLowerBlock(conditional.WhenTrue, entry, out var trueEntry))
+                        if (!TryLowerBlock(conditional.WhenTrue, entry, out var trueEntry, Guard(conditional, true)))
                         {
                             return false;
                         }
 
                         string? falseEntry = entry;
                         if (conditional.WhenFalse is not null
-                            && !TryLowerBlock(conditional.WhenFalse, entry, out falseEntry))
+                            && !TryLowerBlock(conditional.WhenFalse, entry, out falseEntry, Guard(conditional, false)))
                         {
                             return false;
                         }
@@ -5330,6 +5538,7 @@ public sealed class ProcessComputationSourceGenerator : IIncrementalGenerator
                 case AwaitKind.PointRead:
                     return TryEmitRelation(awaited, successor);
                 case AwaitKind.Transition:
+                case AwaitKind.TryTransition:
                 case AwaitKind.TransitionWithReceipt:
                     return TryEmitTransition(awaited, successor);
                 case AwaitKind.Compensable:
@@ -5437,7 +5646,8 @@ public sealed class ProcessComputationSourceGenerator : IIncrementalGenerator
 
             var withReceipt = awaited.Kind == AwaitKind.TransitionWithReceipt;
             var invocationMethod = withReceipt ? "InvokeTransitionWithReceipt" : "InvokeTransition";
-            var receiptArgument = withReceipt ? $"receipt: {awaited.OutputVariable}_receipt, " : string.Empty;
+            var receiptArgument = withReceipt ? $"receipt: {awaited.OutputVariable}_receipt, "
+                : awaited.Kind == AwaitKind.TryTransition ? "returnRejection: true, " : string.Empty;
             builderStatements.Add(
                 $"__builder.{invocationMethod}(id: {awaited.Identity.Variable}, transition: {transitionReference}, subject: {subjectValue}, input: {inputValue}, continuation: __builder.Continuation(edge: __builder.Edge(owner: {awaited.Identity.Variable}, role: {nextRole}, target: {successor}, {SourceArguments(awaited.Source, method.Name)}), output: {awaited.OutputVariable}, {SourceArguments(awaited.Source, method.Name)}), {receiptArgument}{SourceArguments(awaited.Source, method.Name)});");
             return true;
@@ -5613,7 +5823,7 @@ public sealed class ProcessComputationSourceGenerator : IIncrementalGenerator
                 receiptOutputs,
                 patternOutputs,
                 resolvingPureLocals,
-                projectedParameters);
+                projectedParameters, present);
             if (!translator.TryEmit(operation, out var expression, out var failure))
             {
                 return diagnostics.Fail(UnsupportedPureExpression, operation.Syntax.GetLocation(), failure);
@@ -5650,6 +5860,11 @@ public sealed class ProcessComputationSourceGenerator : IIncrementalGenerator
 
     }
 
+    static bool IsOptionalResult(IPropertySymbol property) =>
+        (property.ContainingType.OriginalDefinition.ToDisplayString(), property.Name) is
+            ("Cohesive.Processes.Authoring.EntityPointReadResult<TEntity>", "Entity") or
+            ("Cohesive.Relations.Authoring.QueryMatch<TRow>", "Row");
+
     sealed class PureExpressionEmitter
     {
         readonly Compilation compilation;
@@ -5663,6 +5878,8 @@ public sealed class ProcessComputationSourceGenerator : IIncrementalGenerator
         readonly HashSet<ILocalSymbol> resolving;
         readonly IReadOnlyDictionary<IParameterSymbol, IOperation>? projectedParameters;
 
+        readonly ImmutableHashSet<ISymbol>? present;
+
         public PureExpressionEmitter(
             Compilation compilation,
             IMethodSymbol method,
@@ -5673,8 +5890,10 @@ public sealed class ProcessComputationSourceGenerator : IIncrementalGenerator
             IReadOnlyDictionary<ISymbol, string> receiptOutputs,
             IReadOnlyDictionary<ISymbol, PatternOutput> patternOutputs,
             HashSet<ILocalSymbol> resolving,
-            IReadOnlyDictionary<IParameterSymbol, IOperation>? projectedParameters = null)
+            IReadOnlyDictionary<IParameterSymbol, IOperation>? projectedParameters = null,
+            ImmutableHashSet<ISymbol>? present = null)
         {
+            this.present = present;
             this.compilation = compilation;
             this.method = method;
             this.inputParameter = inputParameter;
@@ -5687,7 +5906,7 @@ public sealed class ProcessComputationSourceGenerator : IIncrementalGenerator
             this.projectedParameters = projectedParameters;
         }
 
-        public bool TryEmit(IOperation operation, out string expression, out string failure)
+        public bool TryEmit(IOperation operation, out string expression, out string failure, bool explicitRequire = false)
         {
             operation = Strip(operation);
             if (TryResolveForkTupleElement(operation, out var tupleElement))
@@ -5699,7 +5918,7 @@ public sealed class ProcessComputationSourceGenerator : IIncrementalGenerator
                 && required.TargetMethod.Name == "RequireValue"
                 && required.TargetMethod.ContainingType.ToDisplayString() == "Cohesive.Processes.Authoring.ProcessContext")
             {
-                if (!TryEmit(required.Arguments[0].Value, out var value, out failure))
+                if (!TryEmit(required.Arguments[0].Value, out var value, out failure, explicitRequire: true))
                 {
                     expression = string.Empty;
                     return false;
@@ -5755,6 +5974,21 @@ public sealed class ProcessComputationSourceGenerator : IIncrementalGenerator
 
             if (TryEmitBindingPath(operation, out expression))
             {
+                // Reuse the portable runtime assertion, never change the binding's declared
+                // shape or promote optional child fields based on their parent's presence.
+                // Binding paths inline pure locals. Inspect the same projection even if the
+                // consumer named it first (var units = match.Row.Units).
+                var projection = operation;
+                if (operation is ILocalReferenceOperation)
+                    TryResolvePureAlias(operation, out projection);
+                if (!explicitRequire && projection is IPropertyReferenceOperation
+                    {
+                        Instance: IPropertyReferenceOperation { Instance: ILocalReferenceOperation localResult } parent,
+                        Property: { NullableAnnotation: NullableAnnotation.NotAnnotated } field
+                    } && present?.Contains(localResult.Local) == true && outputs.ContainsKey(localResult.Local)
+                    && IsOptionalResult(parent.Property)
+                    && field.Type.OriginalDefinition.SpecialType != SpecialType.System_Nullable_T)
+                    expression = $"new global::Cohesive.Model.CallExpr(global::Cohesive.Model.ExprFunctionNames.RequireValue, [{expression}], {ReturnType(operation.Type)})";
                 failure = string.Empty;
                 return true;
             }
@@ -6147,7 +6381,7 @@ public sealed class ProcessComputationSourceGenerator : IIncrementalGenerator
                 receiptOutputs,
                 patternOutputs,
                 resolving,
-                projections)
+                projections, present)
             .TryEmit(operation, out expression, out failure);
 
         static IPropertySymbol? SemanticProperty(
@@ -6636,13 +6870,32 @@ public sealed class ProcessComputationSourceGenerator : IIncrementalGenerator
         SourceReference Source,
         SyntaxNode Syntax);
 
-    sealed record ScopeFlow(FlowIdentity Identity, IInvocationOperation Invocation, bool Automatic,
+    // The parser links scopes once. HasEffects is used to diagnose empty scopes.
+    sealed class CompensationRegion(ILocalSymbol local, string name, CompensationRegion? parent)
+    {
+        public ILocalSymbol Local { get; } = local;
+        public string Name { get; } = name;
+        public CompensationRegion? Parent { get; } = parent;
+        public bool HasEffects { get; set; }
+    }
+
+    sealed record ScopeFlow(FlowIdentity Identity, IInvocationOperation Invocation, bool Automatic, IOperation? Cancelled, CompensationRegion Region,
         SourceReference Source, SyntaxNode Syntax) : FlowStatement(Identity, Source, Syntax);
+
+    sealed record NestedScopeFlow(FlowIdentity Identity, CompensationRegion Region, SourceReference Source, SyntaxNode Syntax)
+        : FlowStatement(Identity, Source, Syntax);
+
+    sealed record EndNestedScopeFlow(FlowIdentity Identity, bool Compensate, SourceReference Source, SyntaxNode Syntax)
+        : FlowStatement(Identity, Source, Syntax);
 
     sealed record CompleteScopeFlow(FlowIdentity Identity, SourceReference Source, SyntaxNode Syntax)
         : FlowStatement(Identity, Source, Syntax);
 
     sealed record UnwindFlow(FlowIdentity Identity, SourceReference Source, SyntaxNode Syntax)
+        : FlowStatement(Identity, Source, Syntax);
+
+    sealed record ParallelEffectsFlow(FlowIdentity Identity, IInvocationOperation Invocation,
+        ImmutableArray<IInvocationOperation> Branches, SourceReference Source, SyntaxNode Syntax)
         : FlowStatement(Identity, Source, Syntax);
 
     sealed record FinalEffectFlow(FlowIdentity Identity, IInvocationOperation Invocation, SourceReference Source,
@@ -7016,7 +7269,8 @@ public sealed class ProcessComputationSourceGenerator : IIncrementalGenerator
         Effect = 4,
         TransitionWithReceipt = 5,
         PointRead = 6,
-        Compensable = 7
+        Compensable = 7,
+        TryTransition = 8
     }
 
     enum RequestAuthoringKind

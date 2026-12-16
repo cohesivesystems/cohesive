@@ -60,6 +60,94 @@ public sealed class EntityIdentitySelectorTests
         Assert.Equal(1, inner.IdentityReads);
     }
 
+    [Fact]
+    public async Task Batch_selectors_and_fences_remain_local_to_each_invocation()
+    {
+        var sink = new BatchSink();
+        IEntityRepository repository = sink;
+        var context = OperationContext.Create();
+        var first = new Stock("one", "first");
+        var second = new Stock("two", "second");
+        EntityBatchWriteRequest<Stock> request = new(
+            [new(first, new EntityConcurrencyToken("v1")), new(second)], EntityBatchAtomicity.AllOrNothing);
+
+        await repository.UpsertBatch(context, request, row => row.Sku, row => row == first ? 11 : 22);
+        var batch = Assert.IsType<EntityBatchWriteRequest>(sink.Last);
+        Assert.Equal(EntityBatchAtomicity.AllOrNothing, batch.Atomicity);
+        Assert.Equal(new[] { "first", "second" }, batch.Writes.Select(w => w.Entity.EntityId.Value));
+        Assert.Equal(new long[] { 11, 22 }, batch.Writes.Select(w => w.Entity.Version));
+        Assert.Equal("v1", batch.Writes[0].ExpectedConcurrencyToken?.Value);
+        Assert.Null(batch.Writes[1].ExpectedConcurrencyToken);
+
+        await repository.UpsertBatch(context, new[] { first, second });
+        var next = Assert.IsType<EntityBatchWriteRequest>(sink.Last);
+        Assert.Equal(new[] { "one", "two" }, next.Writes.Select(w => w.Entity.EntityId.Value));
+        Assert.All(next.Writes, w => Assert.Null(w.ExpectedConcurrencyToken));
+        Assert.Equal("first", batch.Writes[0].Entity.EntityId.Value);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void Warm_batch_mapping_allocates_only_the_canonical_requests(bool fenced)
+    {
+        var sink = new BatchSink();
+        IEntityRepository repository = sink;
+        var context = OperationContext.Create();
+        Stock[] rows = [new("one", "first"), new("two", "second")];
+        EntityConcurrencyToken? token = fenced ? new EntityConcurrencyToken("v1") : null;
+        EntityBatchWriteRequest<Stock> request = new([new(rows[0], token), new(rows[1])]);
+        const int iterations = 4096;
+
+        long Measure(bool direct)
+        {
+            var before = GC.GetAllocatedBytesForCurrentThread();
+            for (var i = 0; i < iterations; i++)
+            {
+                if (direct)
+                {
+                    var writes = new EntityWriteRequest[]
+                    {
+                        new(sink.EntityDefinition.CreateSnapshot(rows[0].Id, rows[0]), token),
+                        new(sink.EntityDefinition.CreateSnapshot(rows[1].Id, rows[1]))
+                    };
+                    _ = repository.UpsertBatch(context, new EntityBatchWriteRequest(writes));
+                }
+                else if (fenced)
+                    _ = repository.UpsertBatch(context, request);
+                else
+                    _ = repository.UpsertBatch(context, rows);
+            }
+            return GC.GetAllocatedBytesForCurrentThread() - before;
+        }
+
+        // Compare like-for-like object construction in this runtime. Amortize
+        // bookkeeping across the loop, but reject a per-call closure or delegate.
+        _ = Measure(true);
+        _ = Measure(false);
+        var direct = Measure(true);
+        var mapped = Measure(false);
+        Assert.InRange(mapped, 0, direct + 16L * iterations);
+    }
+
+    sealed class BatchSink : IEntityRepository
+    {
+        readonly Task<EntityBatchWriteResult> completed = Task.FromResult(new EntityBatchWriteResult([], EntityBatchAtomicity.None));
+        public EntityDefinition EntityDefinition { get; } = ObjectEntityDefinition.For<Stock>(new("batch-test"));
+        public string IdentityField => nameof(Stock.Id);
+        public EntityBatchCapabilities BatchCapabilities { get; } = new(true, true, true);
+        public EntityBatchWriteRequest? Last { get; private set; }
+
+        public Task<EntityBatchWriteResult> UpsertBatch(OperationContext context, EntityBatchWriteRequest request)
+        {
+            Last = request;
+            return completed;
+        }
+
+        public Task<EntitySnapshot?> TryGet(OperationContext context, string id, EntityReadOptions? options = null) => throw new NotSupportedException();
+        public Task<EntitySnapshot> Upsert(OperationContext context, EntityWriteRequest write) => throw new NotSupportedException();
+    }
+
     sealed class ForwardingRepository(IEntityRepository inner) : IEntityRepository
     {
         public EntityDefinition EntityDefinition => inner.EntityDefinition;

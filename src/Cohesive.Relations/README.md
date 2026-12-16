@@ -1,5 +1,66 @@
 # Cohesive.Relations
 
+[Order nested children and move them between roots](rooted-view.md)
+
+[Discover and export typed queries](query-export.md)
+
+## Maintaining a nested document index
+
+Start with [the Load Search binding](../../eng/examples/load-search/LoadSearch.cs) for paginated backfill and incremental changes across stores. Declare a `RootedRelation<T>`, bind batched readers with `RootedPageSources`, and use the PostgreSQL adapter's `PostgresRootedView<TRoot, TDocument>`. Call `InitializeAsync` and `BackfillAsync` before `GetAsync` or `ApplyAsync(before, after)`. The [example and recovery guide](../../eng/examples/load-search/README.md) covers page limits, safe reader concurrency, recovery and plan changes.
+
+For a page with several independent child collections, `ReadPageAsync` can assemble each
+collection directly from admitted rows. For example, two stops and three notes require five
+child projections instead of six combinations with two projections each. This applies to
+optional left traversals with direct field mappings and one root-owned inverse per collection.
+Forward lookups can extend a branch. A missing forward target, a field that reads a sibling,
+a filter, tight execution bounds or active evaluation telemetry can require the general evaluator.
+Both paths use the same reads, dependency keys, identity checks and collection ordering.
+`EvaluateInMemoryAsync` continues to return the full flat result and evidence.
+
+## Try a projection locally
+
+In a .NET 10 console project with `Cohesive.Relations` installed, replace `Program.cs` with
+the first [DTO projection](docs/GETTING_STARTED.md#common-local-dto-projection) and run
+`dotnet run`. The guide ships in the package. It maps one load without a database
+and prints the summary for `load-42`.
+
+## Typed filters and constructor results
+
+Use a two-parameter predicate to declare a row and an invocation input. The second parameter
+supplies the input name and type. Give each query a stable ID. Each terminal owns a fresh
+authoring session and lowers through the same canonical builders as an explicit query.
+
+```csharp
+var page = RelationQuery.Where((Header o, int cursor) => o.Tenant == "local" && o.Number > cursor)
+    .Array("page", rows => rows.OrderBy(o => o.Number).Take(8));
+```
+
+For entity sources, import `Cohesive.Transitions.Authoring` and use the domain's existing
+references. For example, an order has lines and notes, each carrying an `OrderId`.
+The parent and child DTOs expose their string identities and the parent receives
+`IReadOnlyList<Item>` and `IReadOnlyList<Comment>` collections.
+
+```csharp
+var items = lines.References(l => l.OrderId, orders).Project(l => new Item(l.Id, l.Units));
+var comments = notes.References(n => n.OrderId, orders).Project(n => new Comment(n.Id));
+var byId = orders.Where((Header o, string id) => o.Id == id && o.Tenant == "local");
+
+var basket = byId.SingleOrDefault("basket", o => new Basket(o.Id, items.For(o)));
+var details = byId.SingleOrDefault("details", o => new Detail(o.Id, items.For(o), comments.For(o)));
+```
+
+Keep each child projection in a local variable. `For(o)` marks a left traversal from the
+current root inside a result constructor. All sibling collections share the same query.
+A missing parent yields null. Missing children yield an empty list. The assembler groups
+and orders each collection by ordinal identity. Declare tenant predicates explicitly.
+
+Use direct, value-preserving constructors. Include the source's single string identity
+exactly once per constructor. The existing identity convention prefers a declared identity,
+then an unambiguous `Id` or `id` field. Destination names can differ. Missing identities,
+captured property getters and unsupported expressions fail during authoring. Use the explicit
+builder for hidden keys, custom child order or more complex traversals. Register a completed
+query in a catalog with `QueryModelBuilder.Include`.
+
 ## Instance composition
 
 `QueryModel` optionally groups instance-owned typed queries. Its `Queries` property exposes the same
@@ -154,7 +215,9 @@ definition, and `author.Structural` exposes the core underneath an expression se
 resume over structural nodes. Both are source:
 they are what people and agents edit and review, and both lower to the same canonical document, which is never edited
 by hand. Constructing the document directly is reserved for the lowering pipeline, document serialization and
-persistence (`RelationQueryJsonSerializer`), and compiler tests. Importers and generators emit source through either
+persistence (`RelationQueryJsonSerializer`), and compiler tests.
+The COHIR001 analyzer reports direct construction of marked types outside their declaring assembly and
+explicitly declared producer assemblies. Importers and generators emit source through either
 API, so their output is reviewed like any other change. Draft producers, such as inference, author a draft through the
 structural core and finish with `BuildDraft`, which derives the draft's projection, slot, and candidate identities and
 returns a `RelationDraft` for review and later acceptance. `CanonicalEnrichedRelationConformanceTests` checks that

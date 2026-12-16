@@ -26,6 +26,10 @@ public interface IServiceInvocationAuthorization
     /// <exception cref="OperationCanceledException">Invocation cancellation was observed.</exception>
     ValueTask<ScopeRef?> AdmitAsync(OperationContext context, ServiceOperation operation);
 
+    /// <summary>Check policy prerequisites on a bound resource before any row is loaded.</summary>
+    /// <remarks>Policies with no structural requirements need no preparation. This does not grant access.</remarks>
+    void ValidateResource(ServiceOperation operation, EntityDefinition entity) { }
+
     /// <summary>Authorizes the exact runtime-loaded resource; false rejects without evaluating or committing.</summary>
     /// <exception cref="OperationCanceledException">Invocation cancellation was observed.</exception>
     ValueTask<bool> AuthorizeResourceAsync(OperationContext context, ServiceOperation operation, EntitySnapshot snapshot);
@@ -63,6 +67,9 @@ public static class ServiceBindingDiagnosticCodes
     /// <summary>The native binding cannot realize the selected acquisition consistency.</summary>
     public const string QueryPlacementUnsupported = "services.binding.queryPlacementUnsupported";
 
+    /// <summary>A protected resource cannot supply the declared logical owner.</summary>
+    public const string OwnershipFieldInvalid = "services.binding.ownershipFieldInvalid";
+
     /// <summary>A point lookup repository has no fixed trusted partition.</summary>
     public const string LookupPartitionMissing = "services.binding.lookupPartitionMissing";
 
@@ -82,7 +89,15 @@ public sealed class ServiceBindingValidationException : ArgumentException
 {
     /// <summary>Retains the existing document-validation result without flattening diagnostic evidence.</summary>
     public ServiceBindingValidationException(DocumentValidationResult validation)
-        : base(string.Join("; ", validation.Diagnostics.Select(d => $"{d.Code}: {d.Message}"))) => Validation = validation;
+        : base(string.Join("; ", validation.Diagnostics.Select(Describe))) => Validation = validation;
+    static string Describe(DocumentValidationDiagnostic diagnostic)
+    {
+        var reference = diagnostic.Evidence?.SourceReferences.FirstOrDefault() ?? diagnostic.Location;
+        return string.IsNullOrWhiteSpace(reference)
+            ? $"{diagnostic.Code}: {diagnostic.Message}"
+            : $"{diagnostic.Code} at {reference}: {diagnostic.Message}";
+    }
+
     /// <summary>Canonical diagnostics identifying the invalid declaration or unsupported binding guarantee.</summary>
     public DocumentValidationResult Validation { get; }
     internal static ServiceBindingValidationException Error(string code, string message, string location) =>
@@ -172,6 +187,9 @@ public sealed partial class ServiceRuntime
         internal ServiceBinding Binding => Resolution.Value;
     }
     readonly IServiceInvocationAuthorization authorization;
+
+    /// <summary>True when authorization denials must conceal results even after HTTP preflight.</summary>
+    public bool UsesCurrentMembership => authorization is IdentityServiceInvocationAuthorization { Directory: not null };
     readonly IServiceInvocationAuthorization discoveryAuthorization;
     readonly ExecutionDefinitionReference definitionReference;
 
@@ -260,6 +278,20 @@ public sealed partial class ServiceRuntime
                     throw ServiceBindingValidationException.Error("services.binding.inexact",
                         "A binding factory must return its declared operation.", "/bindings");
                 binding.Validate(operation);
+                switch (binding)
+                {
+                    case SubjectReadBinding read:
+                        authorization.ValidateResource(operation, read.Repository.EntityDefinition);
+                        break;
+                    case ServiceTransitionBinding transition:
+                        authorization.ValidateResource(operation, transition.Entity);
+                        if (!ReferenceEquals(authorization, this.discoveryAuthorization))
+                            this.discoveryAuthorization.ValidateResource(operation, transition.Entity);
+                        break;
+                    case ServiceProcessEntityResultBinding result:
+                        authorization.ValidateResource(operation, result.Entity.Entity);
+                        break;
+                }
                 return binding;
             });
             if (eager) _ = resolution.Value;

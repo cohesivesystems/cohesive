@@ -709,6 +709,16 @@ public sealed class ClrShapeGraphBuilder
                ?? NormalizeOptional(field.GetCustomAttribute<DescriptionAttribute>(inherit: false)?.Description);
     }
 
+    FieldPresence DefaultPresence(ClrPropertyShapeMetadata property)
+    {
+        // Public JSON can omit a non-nullable value. Keep execution/storage inference and
+        // explicit field metadata independent of the wire omission policy.
+        if (publicJsonContracts is not null
+            && property.Property.GetCustomAttribute<JsonIgnoreAttribute>()?.Condition == JsonIgnoreCondition.WhenWritingDefault)
+            return FieldPresence.Optional;
+        return property.IsOptional ? FieldPresence.Optional : FieldPresence.Required;
+    }
+
     StructuralField BuildStructuralField(
         ClrPropertyShapeMetadata propertyMetadata,
         Dictionary<Type, ClrTypeIdentity> identities,
@@ -741,8 +751,7 @@ public sealed class ClrShapeGraphBuilder
             name: fieldName,
             type: resolvedType,
             cardinality: cardinality,
-            presence: fieldMetadata.Presence
-                      ?? (propertyMetadata.IsOptional ? FieldPresence.Optional : FieldPresence.Required),
+            presence: fieldMetadata.Presence ?? DefaultPresence(propertyMetadata),
             nullability: fieldMetadata.Nullability
                          ?? (propertyMetadata.IsOptional ? FieldNullability.Nullable : FieldNullability.NonNullable),
             role: fieldMetadata.FieldRole ?? FieldRole.Data,
@@ -783,8 +792,7 @@ public sealed class ClrShapeGraphBuilder
             name: fieldName,
             type: resolvedType,
             cardinality: cardinality,
-            presence: fieldMetadata.Presence
-                      ?? (propertyMetadata.IsOptional ? FieldPresence.Optional : FieldPresence.Required),
+            presence: fieldMetadata.Presence ?? DefaultPresence(propertyMetadata),
             nullability: fieldMetadata.Nullability
                          ?? (propertyMetadata.IsOptional ? FieldNullability.Nullable : FieldNullability.NonNullable),
             role: fieldMetadata.FieldRole ?? FieldRole.Data,

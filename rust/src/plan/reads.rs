@@ -1,0 +1,64 @@
+//! Link a point query to an exact root and compile its disclosure list once.
+pub(super) use super::codec::Read as Query;
+use super::{Catalog, Check, Shape, entities};
+
+/// Output field names and types in projection order. Each native slot indexes
+/// the source row at the matching output position, including renamed fields.
+pub(crate) struct Prepared {
+    pub(super) result: Shape,
+    #[cfg(feature = "host")]
+    slots: Vec<usize>,
+}
+
+impl Query {
+    pub(super) fn prepare(
+        self,
+        root: &str,
+        domain: Option<&entities::Prepared>,
+        state: &Shape,
+        enums: &Catalog,
+    ) -> Check<Prepared> {
+        let q = self;
+        if q.id.is_empty() || !(1..=(1 << 53) - 1).contains(&q.revision) || q.columns.is_empty() {
+            return Err("point read requires an identity, revision and columns".into());
+        }
+        if q.target != root || domain.is_none_or(|d| !d.domain.contains(root, q.target_revision)) {
+            return Err(format!(
+                "{}: unresolved root '{}@{}'",
+                q.id, q.target, q.target_revision
+            ));
+        }
+        let mut result = Shape(Vec::with_capacity(q.columns.len()));
+        let mut slots = Vec::with_capacity(q.columns.len());
+        for (name, source) in q.columns {
+            let (index, kind) = state
+                .resolve(&source)
+                .map_err(|e| format!("{}: {e}", q.id))?;
+            result.0.push((name, kind));
+            slots.push(index);
+        }
+        result.validate(enums, false)?;
+        Ok(Prepared {
+            result,
+            #[cfg(feature = "host")]
+            slots,
+        })
+    }
+}
+
+#[cfg(feature = "host")]
+impl Prepared {
+    /// Borrow only the selected fields. The host keeps the read guard alive
+    /// until serialization finishes, so every field comes from one snapshot.
+    pub(crate) fn project<'a>(
+        &'a self,
+        row: &'a super::Row,
+    ) -> std::collections::BTreeMap<&'a str, &'a super::Value> {
+        self.result
+            .0
+            .iter()
+            .zip(&self.slots)
+            .map(|((name, _), slot)| (name.as_str(), &row[*slot]))
+            .collect()
+    }
+}

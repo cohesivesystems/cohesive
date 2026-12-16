@@ -107,6 +107,13 @@ decision and conditional commit. API CLR types are checked projections of the Tr
 
 `IdentityServiceInvocationAuthorization` interprets declared requirements as explicit capabilities in
 normalized identity grants and checks logical entity ownership independently of physical placement.
+When binding a protected read or PostgreSQL atomic command, each resource must expose the
+policy's exact logical field as a single string. For example, `Tenant` and `tenant` can map to
+the same database column yet fail binding with `services.binding.ownershipFieldInvalid`.
+Check JSON aliases on every loaded entity and creation target. Binding validates the shape.
+A missing value or a different owner still denies access at invocation.
+See `cohesive learn atomic-service` and run the sample with `--existing-host` to add a
+service to an existing ASP.NET host using `ForServices()`.
 It adds the existing `Cohesive.Identity` dependency to this optional composition package. Generic API
 consumers still do not acquire storage, identity or Process runtime dependencies through `Cohesive.Api`.
 
@@ -523,3 +530,53 @@ The host supplies the declared operation. The caller supplies the instance and a
 success. Cancellation propagates. A missing, redacted or nonterminal result raises an invalid operation
 error. Incompatible JSON raises a decoding error. Record constructor requirements and enum converters
 apply. Reusing an identity does not itself make ephemeral side effects durable.
+
+### Commands with a route subject and JSON body
+
+A subject group can mix route-only commands, commands with JSON input and protected reads.
+Supply a typed projection to declare the body and form the atomic Process input.
+
+```csharp
+.Post("renew", "/books/{id}/renew", renew,
+    (string id, Renewal body) => new RenewBook(id, body.Days))
+```
+
+The route supplies the subject. The shared HTTP reader rejects invalid JSON or a null body
+with 400 and unsupported media with 415 before calling the projection. Use the Process
+for business rules and the group's normal outcome mapping for its result.
+
+### Declare access and input rules once
+
+```csharp
+public sealed record Renewal([property: Required] string Copy, int Days);
+
+// Inside an ApiBindingModel constructor
+var group = Service.Define(new("library"), new("1"), renew.Provenance)
+    .Subjects<Decision>(new("books.write"), TimeSpan.FromSeconds(5),
+        r => r.Accepted(Decision.Accepted).NotFound(Decision.Missing),
+        read: new("books.read"),
+        access: new("branch", new("BranchId")),
+        inputs: InputValidator.Create(o => o.UseDataAnnotations()))
+    .Post("renew", "/books/{id}/renew", renew,
+        (string id, Renewal body) => new RenewBook(id, body.Copy, body.Days),
+        validate: body => body.Days > 0)
+    .Get("status", "/books/{id}", books, book => book.OnLoan)
+    .GetMany("loans", "/loans", books, where: b => b.OnLoan,
+        select: b => new Loan(b.Id), read: new("loans.review"))
+    .Build();
+Bindings.BindAtomic(new("library", "north"), group);
+```
+
+An explicit operation permission replaces the group default for that operation. A service-wide
+requirement set with `Require` still applies. Missing read permissions fail during authoring.
+The entity overload uses the same declared ownership field for the mandatory scope filter and
+runtime admission. Binding rejects substitution of a different identity policy. Defaults lower
+to the same operation requirements and query as their explicit equivalents.
+
+The optional `IInputValidator` prepares each declared HTTP body type during authoring.
+Typed CLR projection needs preserved metadata and dynamic code. The supported DataAnnotations subset
+covers required and length constraints. A further typed `validate` predicate runs only after the
+contract passes. A rejected decoded body yields the declared 400 problem with code
+`services.input.invalid` before projecting the Process input. Neither HTTP predicates nor claims
+mapping are part of the portable Process. Keep business invariants inside transitions or Processes
+for callers that bypass HTTP.

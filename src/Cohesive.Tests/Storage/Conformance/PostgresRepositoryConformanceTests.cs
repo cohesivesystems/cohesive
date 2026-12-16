@@ -24,6 +24,103 @@ public sealed partial class PostgresRepositoryConformanceTests(ITestOutputHelper
 {
     const string ConnectionVariable = "COHESIVE_POSTGRES_TEST_CONNECTION_STRING";
 
+    public sealed record WriteItem(string Id, string Tenant, int Units);
+
+    [PostgresFact]
+    public async Task MappedParametersRoundTripNullThenValueThenNullOnOnePreparedCommand()
+    {
+        var id = Guid.NewGuid();
+        var day = new DateOnly(2026, 1, 2);
+        var local = new DateTime(2026, 1, 2, 3, 4, 5, DateTimeKind.Unspecified);
+        var instant = new DateTimeOffset(2026, 1, 2, 3, 4, 5, TimeSpan.FromHours(2));
+        byte[] bytes = [0, 42, 255];
+        (PostgresRelationQueryScalarType Type, ObservationValue Input, object Expected)[] fields =
+        [
+            (PostgresRelationQueryScalarType.Boolean, ObservationValue.FromBool(true), true),
+            (PostgresRelationQueryScalarType.Int32, ObservationValue.FromInt64(-123), -123),
+            (PostgresRelationQueryScalarType.Int64, ObservationValue.FromInt64(long.MaxValue), long.MaxValue),
+            (PostgresRelationQueryScalarType.Numeric, ObservationValue.FromDecimal(1.25m), 1.25m),
+            (PostgresRelationQueryScalarType.Text, ObservationValue.FromString("café"), "café"),
+            (PostgresRelationQueryScalarType.Uuid, ObservationValue.FromString(id.ToString("D")), id),
+            (PostgresRelationQueryScalarType.Date, ObservationValue.FromDateOnly(day), day),
+            (PostgresRelationQueryScalarType.Timestamp, ObservationValue.FromString(local.ToString("O")), local),
+            (PostgresRelationQueryScalarType.TimestampWithTimeZone, ObservationValue.FromDateTimeOffset(instant), instant.UtcDateTime),
+            (PostgresRelationQueryScalarType.Bytea, ObservationValue.FromBytes(bytes), bytes)
+        ];
+        await using var db = NpgsqlDataSource.Create(Environment.GetEnvironmentVariable(ConnectionVariable)!);
+        await using var connection = await db.OpenConnectionAsync();
+        await using var command = connection.CreateCommand();
+        command.CommandText = "SELECT " + string.Join(", ", Enumerable.Range(1, fields.Length).Select(i => $"${i}"));
+        foreach (var present in new[] { false, true, false })
+        {
+            for (var i = 0; i < fields.Length; i++)
+                PostgresEntityRepository.BindField(command.Parameters, i,
+                    present ? fields[i].Input : ObservationValue.Null, new("Field", "field", fields[i].Type));
+            if (!command.IsPrepared)
+                await command.PrepareAsync();
+            await using (var reader = await command.ExecuteReaderAsync())
+            {
+                Assert.True(await reader.ReadAsync());
+                for (var i = 0; i < fields.Length; i++)
+                    Assert.Equal(present ? fields[i].Expected : DBNull.Value, reader.GetValue(i));
+            }
+            PostgresNpgsqlExecution.ClearInputs(command);
+            Assert.All(command.Parameters, parameter => Assert.Null(parameter.Value));
+        }
+    }
+
+    [PostgresFact]
+    public async Task OverlappingWritesRebindAcrossConnectorsAndRollback()
+    {
+        var settings = new NpgsqlConnectionStringBuilder(Environment.GetEnvironmentVariable(ConnectionVariable)!)
+        {
+            MaxPoolSize = 4, MaxAutoPrepare = 16, AutoPrepareMinUsages = 2
+        };
+        await using var db = NpgsqlDataSource.Create(settings.ConnectionString);
+        var table = $"items_{Guid.NewGuid():N}";
+        var item = new DomainModelBuilder().Entity<WriteItem>("write/item");
+        var mapping = PostgresEntityRepositoryMapping.For(item).Table("public", table)
+            .Identity(x => x.Id, "id").Partition(x => x.Tenant, "tenant").Column(x => x.Units, "units").Build();
+        var bindings = PostgresPersistenceBindings.Define(new("db"), b => b.Entity(item, mapping)
+            .Schema(PostgresSchemaInitialization.CreateIfMissing));
+        var context = OperationContext.Create();
+        try
+        {
+            await bindings.PrepareSchemaAsync(db);
+            var repository = bindings.Bind(db, "writes").Repository(item);
+            var items = Enumerable.Range(1, 32).Select(i => new WriteItem($"id-{i}", $"tenant-{i % 3}", i)).ToArray();
+            var writes = items.Select(row => repository.Upsert(context, row)).ToArray();
+            var original = await Task.WhenAll(writes);
+            var updated = items.Select(row => row with { Units = -row.Units }).ToArray();
+            var current = await Task.WhenAll(updated.Select((row, i) =>
+                repository.Upsert(context, row, original[i].ConcurrencyToken)));
+
+            var conflict = repository.Upsert(context, items[0], original[0].ConcurrencyToken);
+            await Assert.ThrowsAsync<ObservationConcurrencyConflictException>(() => conflict);
+
+            EntityBatchWriteRequest<WriteItem> stale = new(
+                [new(items[0]), new(items[1], original[1].ConcurrencyToken)], EntityBatchAtomicity.AllOrNothing);
+            await Assert.ThrowsAsync<ObservationConcurrencyConflictException>(() => repository.UpsertBatch(context, stale));
+            foreach (var row in updated)
+                Assert.Equal(row, await repository.TryGetEntity(context, row.Id));
+
+            await repository.Upsert(context, items[0], current[0].ConcurrencyToken);
+            await repository.Upsert(context, items[1]);
+            Assert.Equal(items[0], await repository.TryGetEntity(context, items[0].Id));
+            Assert.Equal(items[1], await repository.TryGetEntity(context, items[1].Id));
+
+            // A later successful write must leave earlier public tasks intact.
+            for (var i = 0; i < writes.Length; i++)
+                Assert.Same(original[i], await writes[i]);
+            await Assert.ThrowsAsync<ObservationConcurrencyConflictException>(() => conflict);
+        }
+        finally
+        {
+            await using var cleanup = db.CreateCommand($"DROP TABLE IF EXISTS public.{table}");
+            await cleanup.ExecuteNonQueryAsync();
+        }
+    }
+
     [PostgresTheory]
     [MemberData(nameof(EntityRepositoryConformance.BasicCases), MemberType = typeof(EntityRepositoryConformance))]
     public async Task Conforms(RepositoryProbe probe)
@@ -293,10 +390,15 @@ public sealed partial class PostgresRepositoryConformanceTests(ITestOutputHelper
 
     sealed class PostgresFactAttribute : FactAttribute
     {
-        public PostgresFactAttribute()
+        public PostgresFactAttribute(string? additionalConnection = null, bool requiresOwner = false)
         {
             if (string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable(ConnectionVariable)))
                 Skip = $"Set {ConnectionVariable} to run PostgreSQL repository conformance.";
+            else if (additionalConnection != null && string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable(additionalConnection)))
+                Skip = $"Set {additionalConnection} to test a second PostgreSQL instance.";
+            else if (requiresOwner && !string.Equals(Environment.GetEnvironmentVariable("COHESIVE_POSTGRES_TEST_OWNER"),
+                         "true", StringComparison.OrdinalIgnoreCase))
+                Skip = "Set COHESIVE_POSTGRES_TEST_OWNER=true with a PostgreSQL 14+ database owner login.";
         }
     }
 

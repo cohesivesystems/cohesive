@@ -1,0 +1,125 @@
+//! Standalone host and one-activation journal driver.
+//! Admit the packaged artifact before opening the listener. A fresh process
+//! starts from the artifact's seeds or replays a revision-pinned local journal.
+#[path = "shared/database.rs"]
+mod database;
+use cohesive_host::{QueryPlan, Runtime};
+use database::read_file;
+use std::io::BufRead;
+use std::{env, time::Instant};
+
+#[tokio::main]
+async fn main() -> Result<(), String> {
+    let start = Instant::now();
+    let args: Vec<_> = env::args().skip(1).collect();
+    if let [cmd, path, rest @ ..] = args.as_slice()
+        && (cmd == "explain" && rest.len() <= 1
+            || matches!(cmd.as_str(), "simulate" | "live") && rest.len() == 3)
+    {
+        let query = QueryPlan::load(&read_file(path)?)?;
+        let configuration = rest.first().map(|p| read_file(p)).transpose()?;
+        let plan = query.place(configuration.as_deref())?;
+        if cmd == "explain" {
+            println!("{}", plan.explain());
+            if !plan.available() {
+                return Err("query placement unavailable".into());
+            }
+        } else if cmd == "live" {
+            #[cfg(feature = "databases")]
+            return live(&plan, &rest[1], &rest[2]).await;
+            #[cfg(not(feature = "databases"))]
+            return Err("live execution requires the databases Cargo feature".into());
+        } else {
+            let simulate = plan.simulator(&rest[1])?;
+            for line in std::io::stdin().lock().lines() {
+                let line = line.map_err(|e| e.to_string())?;
+                println!("{}", simulate(&rest[2], line.as_bytes())?);
+            }
+        }
+        return Ok(());
+    }
+    if let [cmd, path, partition] = args.as_slice()
+        && cmd == "query"
+    {
+        let plan = QueryPlan::load(&read_file(path)?)?;
+        for line in std::io::stdin().lock().lines() {
+            let line = line.map_err(|e| e.to_string())?;
+            println!("{}", plan.execute(partition, line.as_bytes())?);
+        }
+        return Ok(());
+    }
+    #[cfg(unix)]
+    if let [cmd, path, dir, instance, files @ ..] = args.as_slice()
+        && cmd == "resume"
+        && files.len() == 2
+    {
+        use std::io::Read;
+        let runtime = database::bind(Runtime::load(&read_file(path)?)?, files)?;
+        let mut input = Vec::new();
+        const LIMIT: u64 = 2 * 1024 * 1024;
+        std::io::stdin()
+            .take(LIMIT + 1)
+            .read_to_end(&mut input)
+            .map_err(|e| e.to_string())?;
+        if input.len() as u64 > LIMIT {
+            return Err("oversize delivery".into());
+        }
+        println!(
+            "{}",
+            runtime
+                .resume(std::path::Path::new(dir), instance, &input)
+                .await?
+        );
+        return Ok(());
+    }
+    #[cfg(unix)]
+    if let [cmd, path, dir, instance] = args.as_slice()
+        && cmd == "resume"
+    {
+        let schedule = cohesive_host::Schedule::load(&read_file(path)?)?;
+        let input = std::io::read_to_string(std::io::stdin()).map_err(|e| e.to_string())?;
+        println!(
+            "{}",
+            schedule.resume(std::path::Path::new(dir), instance, input.as_bytes())?
+        );
+        return Ok(());
+    }
+    if let [cmd, path, deployment] = args.as_slice()
+        && cmd == "explain-queries"
+    {
+        let runtime = Runtime::load(&read_file(path)?)?;
+        println!("{}", runtime.explain_queries(&read_file(deployment)?)?);
+        return Ok(());
+    }
+    let [command, path, rest @ ..] = args.as_slice() else {
+        return Err("usage: cohesive-runtime run|stdio FILE [DEPLOYMENT PINS], explain-queries FILE DEPLOYMENT, query FILE PARTITION, explain FILE [DEPLOYMENT], simulate|live FILE DEPLOYMENT PIN PARTITION or resume FILE DIR INSTANCE [DEPLOYMENT PINS]".into());
+    };
+    if command != "run" && command != "stdio" {
+        return Err(format!("unknown command '{command}'"));
+    }
+    let bytes = read_file(path)?;
+    eprintln!("file_read={:?}", start.elapsed());
+    let runtime = Runtime::load(&bytes)?;
+    let runtime = database::bind(runtime, rest)?;
+    if command == "stdio" {
+        runtime.stdio().await
+    } else {
+        runtime.serve(start).await
+    }
+}
+
+#[cfg(feature = "databases")]
+async fn live(
+    plan: &cohesive_host::PhysicalPlan<'_>,
+    pin: &str,
+    partition: &str,
+) -> Result<(), String> {
+    let (driver, limits) = database::database(1)?;
+    let reader = plan.live(pin, &driver, limits)?;
+    for line in std::io::stdin().lock().lines() {
+        let line = line.map_err(|e| e.to_string())?;
+        println!("{}", reader.execute(partition, line.as_bytes()).await?);
+    }
+    driver.close().await;
+    Ok(())
+}
