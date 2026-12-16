@@ -177,10 +177,10 @@ impl Index {
             "entity":state["entity"], "external":state["state"],
             "references":state["domain"]["references"], "invariant":state["invariant"]
         });
-        // Changing command ordering invalidates mutations and their dependents.
+        // Changing command concurrency invalidates mutations and their dependents.
         // Point reads and the underlying entity schema are unaffected.
-        if let Some(turns) = group.get("turns") {
-            subject["turns"] = turns.clone();
+        if let Some(concurrency) = group.get("concurrency") {
+            subject["concurrency"] = concurrency.clone();
         }
         for create in list(&group["creates"])? {
             self.define(

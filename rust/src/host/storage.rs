@@ -64,7 +64,7 @@ impl Application {
             .then_some(Capability::CreateIfAbsent);
         let serialized = self
             .has_serialized_roots()
-            .then_some(Capability::SerializedTurns);
+            .then_some(Capability::SerializedCommands);
         Ok(creation.into_iter().chain([publication]).chain(serialized))
     }
 

@@ -256,7 +256,7 @@ impl Application {
             };
             for requirement in std::iter::once(receipt)
                 .chain(creates.then_some(Capability::CreateIfAbsent))
-                .chain(serialized.then_some(Capability::SerializedTurns))
+                .chain(serialized.then_some(Capability::SerializedCommands))
             {
                 if strategy == Strategy::Transaction
                     && !rules.iter().any(|r| r.requirement == requirement)

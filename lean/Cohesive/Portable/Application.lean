@@ -313,11 +313,11 @@ inductive Command.Packed (root : Binding s) where
 
 instance : CoeOut (Command root cmd event result) (Command.Packed root) := ⟨.pack⟩
 
-/-- Minimum ordering for cooperating commands on one root, partition and key.
+/-- Concurrency policy for cooperating commands on one root, partition and key.
 Neither case requires FIFO delivery or forbids detached computation after authority loss. -/
-inductive CommandOrder where
+inductive Concurrency where
   /-- Competing evaluations may observe the same version and race to publish. -/
-  | commitOnly
+  | optimistic
   /-- Serialize live command transactions from authoritative read through publication. -/
   | serialized
   deriving BEq, Lean.ToJson
@@ -339,8 +339,8 @@ structure EntityModule where
   queries : List root.Query := []
   /-- Optional server-generated identity initializers for this root. -/
   creates : List root.Create := []
-  /-- Minimum command ordering for this root, including workflow steps. -/
-  turns : CommandOrder := .commitOnly
+  /-- Command concurrency policy for this root, including workflow steps. -/
+  concurrency : Concurrency := .optimistic
 
 /-- Materialize the same model for export, bounded checks and reference fixtures. -/
 def EntityModule.model (group : EntityModule) (op : Command group.root.owner cmd event result)

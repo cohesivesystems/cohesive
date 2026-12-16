@@ -10,20 +10,21 @@ def orderedService : Application := { service with
   revision := 4
   entities := [
     orders,
-    { inventory with turns := .serialized },
-    { reservations with turns := .serialized }] }
+    { inventory with concurrency := .serialized },
+    { reservations with concurrency := .serialized }] }
 
 def orderedDeployment := realize orderedService { localInfra with
   id := "fulfillment/serialized"
   entities := .keyedTransactions }
 
-#guard (realize orderedService localInfra).diagnostics == [.serializedTurnsUnavailable]
+#guard orders.concurrency == .optimistic
+#guard (realize orderedService localInfra).diagnostics == [.serializedCommandsUnavailable]
 #guard orderedDeployment.assurance.toOption.any fun ws =>
-  (ws.filter (·.obligation.requirement == .«serialized-turns»)).map (·.obligation.subject.id) ==
+  (ws.filter (·.obligation.requirement == .«serialized-commands»)).map (·.obligation.subject.id) ==
     [InventoryItem.id, Reservation.id]
 
 -- Revoking advisory locks affects only the stronger guarantee.
-#guard (assess (· != .transactionLocks) .«serialized-turns»).map (·.missing) == some [.transactionLocks]
+#guard (assess (· != .transactionLocks) .«serialized-commands»).map (·.missing) == some [.transactionLocks]
 #guard (assess (· != .transactionLocks) .«durable-receipts»).map (·.missing) == some []
 
 end Benchmark

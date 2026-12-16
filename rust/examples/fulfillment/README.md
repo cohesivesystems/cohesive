@@ -97,7 +97,7 @@ premises. Approval authentication, expiry and revocation remain external.
 
 ## Serialize commands on selected keys
 
-The default `.commitOnly` lets commands evaluate concurrently and fences
+The default `concurrency := .optimistic` lets commands evaluate concurrently and fences
 publication with a version check. In [Serialized.lean](../../../lean/Examples/Serialized.lean),
 inventory and reservations also require successive commands for the same
 key to observe state under a live transaction lock. Orders keep the default.
@@ -107,8 +107,8 @@ def orderedService : Application := { service with
   revision := 4
   entities := [
     orders,
-    { inventory with turns := .serialized },
-    { reservations with turns := .serialized }] }
+    { inventory with concurrency := .serialized },
+    { reservations with concurrency := .serialized }] }
 
 def orderedDeployment := realize orderedService { localInfra with
   id := "fulfillment/serialized"
@@ -121,14 +121,14 @@ commands below, with a fresh database for the changed application pin.
 The standalone archive retains the default. With `--evals`, the runner
 checks both deployments against the same public suite in separate databases.
 
-Look for two `serialized-turns` witnesses under `deployment.witnesses`
+Look for two `serialized-commands` witnesses under `deployment.witnesses`
 and the `transactionLocks` permission check under `decisions` in
 `--inspect-infra`. An optimistic deployment produces
-`serializedTurnsUnavailable`. The [Lean theorem](../../../lean/Cohesive/Assurance.lean)
+`serializedCommandsUnavailable`. The [Lean theorem](../../../lean/Cohesive/Assurance.lean)
 requires evidence on the named resource. A Cosmos conditional write cannot
 discharge this obligation.
 
-The [adapter](../../src/host/postgres/turns.rs) takes a transaction-scoped
+The [adapter](../../src/host/postgres/concurrency.rs) takes a transaction-scoped
 advisory lock before reading the receipt or state, including for an absent
 key. At Read Committed, a separate read after waiting sees the preceding
 commit. For example, if a holder changes five units to three, the next
@@ -241,7 +241,7 @@ cannot waive a failed check by editing a saved report. Normal startup always
 snapshot. The checks do not run on every order. They cover neither subsequent
 drift nor every table permission, trigger, writer or provider failure mode.
 
-The construction covers committed steps. Concurrent attempts can evaluate
+Under the default optimistic policy, concurrent attempts can evaluate
 the same subject. A version check controls publication. Exclusive turns,
 durable HTTP admission, automatic workflow recovery, external delivery and
 replica failover each need their own evidence.

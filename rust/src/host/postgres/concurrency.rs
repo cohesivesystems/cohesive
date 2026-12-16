@@ -1,4 +1,4 @@
-//! One PostgreSQL step owns at most one command transaction. A live turn
+//! One PostgreSQL step owns at most one command transaction. A serialized command
 //! takes the subject lock *before* its first observation. Read committed
 //! gives the next statement a fresh snapshot after waiting. Never combine
 //! lock acquisition with the receipt lookup in one statement.
@@ -17,6 +17,7 @@ pub(super) async fn lock(
     key: &str,
 ) -> Result<()> {
     let mut hash = Sha256::new();
+    // Keep the lock namespace stable across authoring and wire renames.
     hash.update(b"cohesive/subject-turn/1\0");
     for part in [partition, root, key] {
         hash.update((part.len() as u64).to_be_bytes());

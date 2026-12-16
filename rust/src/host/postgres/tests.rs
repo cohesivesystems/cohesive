@@ -3,10 +3,10 @@ use super::*;
 use crate::host::storage::tests::{artifact, exercise, stock};
 
 fn storage_fixture() -> Json {
-    storage_with_turns(&[])
+    storage_with_serialized_roots(&[])
 }
 
-pub(super) fn storage_with_turns(roots: &[&str]) -> Json {
+pub(super) fn storage_with_serialized_roots(roots: &[&str]) -> Json {
     // The command fixture requests host-lifetime receipts. Unlike the durable
     // benchmark it permits asynchronous acknowledgment.
     let payload: Json =
@@ -52,9 +52,9 @@ pub(super) fn storage_with_turns(roots: &[&str]) -> Json {
             ws.push(witness.clone());
         }
         if roots.iter().any(|&name| state["entity"] == name) {
-            witness["obligation"]["requirement"] = json!("serialized-turns");
+            witness["obligation"]["requirement"] = json!("serialized-commands");
             ws.push(witness);
-            spec["program"]["entities"][index]["turns"] = json!("serialized");
+            spec["program"]["entities"][index]["concurrency"] = json!("serialized");
         }
     }
     spec
@@ -133,7 +133,7 @@ async fn two_item_authorities_are_qualified_and_bound_by_name() {
     );
     let mut unsupported = spec.clone();
     unsupported["infrastructure"]["entities"] = json!("keyedTransactions");
-    unsupported["program"]["entities"][1]["turns"] = json!("serialized");
+    unsupported["program"]["entities"][1]["concurrency"] = json!("serialized");
     assert!(
         load(&unsupported)
             .err()

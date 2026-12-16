@@ -36,7 +36,7 @@ private def moduleSpec (repository : Repository) (group : IR.Application.Module)
     return (⟨⟨fields, Wire.verification⟩, doc.target.revision, command.subject⟩ : Wire.OperationSpec)
   let queries ← group.state.queries.mapM Wire.readDefinition
   return ⟨state, transitions, queries, group.state.creates.map Wire.initializer,
-    if group.turns == .commitOnly then none else some group.turns⟩
+    if group.concurrency == .optimistic then none else some group.concurrency⟩
 
 -- This projection emits solver assertions. Keep it private so callers cannot
 -- replace a linked definition between verification and publication.

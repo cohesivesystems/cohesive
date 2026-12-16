@@ -1,6 +1,6 @@
 //! Deterministic contention on two independent pools. The fixture owns a fresh database.
 use super::{
-    tests::{load, storage_with_turns},
+    tests::{load, storage_with_serialized_roots},
     *,
 };
 use std::time::Duration;
@@ -11,7 +11,7 @@ const LINES: &str = "example/reservation";
 
 #[test]
 fn serialized_admission_requires_a_matching_construction() {
-    let mut spec = storage_with_turns(&[INVENTORY, LINES]);
+    let mut spec = storage_with_serialized_roots(&[INVENTORY, LINES]);
     assert!(load(&spec).is_ok());
     let raw = crate::package(&spec["program"].to_string()).unwrap();
     assert!(
@@ -25,7 +25,7 @@ fn serialized_admission_requires_a_matching_construction() {
         load(&spec)
             .err()
             .unwrap()
-            .contains("serializedTurnsUnavailable")
+            .contains("serializedCommandsUnavailable")
     );
     spec["infrastructure"]["entities"] = json!("exclusiveTurns");
     assert!(
@@ -39,9 +39,9 @@ fn serialized_admission_requires_a_matching_construction() {
     assert!(load(&spec).err().unwrap().contains("witness mismatch"));
 }
 
-const WAITING_FOR_TURN: &str =
+const WAITING_FOR_LOCK: &str =
     "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE locktype='advisory' AND NOT granted)";
-const HOLDING_TURN_AT_PUBLICATION: &str =
+const HOLDING_LOCK_AT_PUBLICATION: &str =
     "SELECT EXISTS (SELECT 1 FROM pg_locks a JOIN pg_locks r USING (pid)
      WHERE a.locktype='advisory' AND a.granted AND NOT r.granted
      AND r.relation='cohesive.receipts'::regclass)";
@@ -63,8 +63,8 @@ async fn blocked(pool: &PgPool, waiting: &'static str) {
 
 #[tokio::test]
 #[ignore = "uses disposable PostgreSQL in fulfillment/check.py"]
-async fn live_serialized_turns() {
-    let spec = storage_with_turns(&[INVENTORY, LINES]);
+async fn live_serialized_commands() {
+    let spec = storage_with_serialized_roots(&[INVENTORY, LINES]);
     let url = std::env::var("COHESIVE_STORAGE_TEST_URL").unwrap();
     let open = || load(&spec).unwrap().connect(&url).unwrap();
     let first = open();
@@ -89,9 +89,9 @@ async fn live_serialized_turns() {
     // Observe a role without EXECUTE, then roll back the entire fixture.
     let mut tx = first.pool.begin().await.unwrap();
     sqlx::raw_sql(
-        "CREATE ROLE turn_reader;
+        "CREATE ROLE lock_reader;
          REVOKE EXECUTE ON FUNCTION pg_catalog.pg_advisory_xact_lock(bigint) FROM PUBLIC;
-         SET LOCAL ROLE turn_reader;",
+         SET LOCAL ROLE lock_reader;",
     )
     .execute(&mut *tx)
     .await
@@ -103,11 +103,11 @@ async fn live_serialized_turns() {
         second.command_once(id, "take", key, json!({"quantity":1}))
     };
     let mut tx = first.pool.begin().await.unwrap();
-    turns::lock(&mut tx, first.partition(), INVENTORY, "sku")
+    concurrency::lock(&mut tx, first.partition(), INVENTORY, "sku")
         .await
         .unwrap();
     let release = async {
-        blocked(&first.pool, WAITING_FOR_TURN).await;
+        blocked(&first.pool, WAITING_FOR_LOCK).await;
         // The unrelated key progresses while sku is waiting.
         timeout(Duration::from_secs(3), take("other", "other"))
             .await
@@ -142,7 +142,7 @@ async fn live_serialized_turns() {
         .await
         .unwrap();
     let (published, ()) = tokio::join!(take("publish", "other"), async {
-        blocked(&first.pool, HOLDING_TURN_AT_PUBLICATION).await;
+        blocked(&first.pool, HOLDING_LOCK_AT_PUBLICATION).await;
         tx.rollback().await.unwrap();
     });
     assert_eq!(published.unwrap().unwrap()["after"]["available"], 3);
@@ -157,11 +157,11 @@ async fn live_serialized_turns() {
         )
     };
     let mut tx = first.pool.begin().await.unwrap();
-    turns::lock(&mut tx, first.partition(), LINES, "order")
+    concurrency::lock(&mut tx, first.partition(), LINES, "order")
         .await
         .unwrap();
     let (refusal, ()) = tokio::join!(record("invalid", 0), async {
-        blocked(&first.pool, WAITING_FOR_TURN).await;
+        blocked(&first.pool, WAITING_FOR_LOCK).await;
         tx.rollback().await.unwrap();
     });
     let refusal = refusal.unwrap().unwrap();

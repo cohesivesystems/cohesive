@@ -75,7 +75,7 @@ def postgres : List Rule := [
     checks := [.entityKey]
     adapter := ["Insert on the subject key and roll back on conflict."]
     assumptions := [] },
-  { requirement := .«serialized-turns»
+  { requirement := .«serialized-commands»
     checks := [.deploymentPin, .writable, .transactionLocks]
     adapter := ["Lock the root, partition and key before reading the receipt or subject.",
                 "Evaluate and publish on the same transaction, including absent subjects and rejections."]

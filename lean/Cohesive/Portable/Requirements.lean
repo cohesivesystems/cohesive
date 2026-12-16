@@ -46,7 +46,7 @@ inductive Capability where
   /-- Reusable validation contracts. -/
   | refinements
   /-- Cooperating commands hold authority from the subject read through receipt publication. -/
-  | «serialized-turns»
+  | «serialized-commands»
   /-- Entity state, command validation and transition execution. -/
   | transitions
   /-- Linked processes including private calls. -/
@@ -71,7 +71,7 @@ def Application.Definition.requirements (d : Application.Definition) : List Capa
     tags := tags.insert .transitions
     tags := tags.insert (repositoryCapability d.repository)
   for group in d.entities do
-    if group.turns == .serialized then tags := tags.insert .«serialized-turns»
+    if group.concurrency == .serialized then tags := tags.insert .«serialized-commands»
     if !group.state.queries.isEmpty then tags := tags.insert .«point-reads»
     if !group.state.creates.isEmpty then tags := tags.insert .initializers
     for op in group.transitions do

@@ -35,8 +35,8 @@ structure ModuleSpec where
   queries : List Read
   /-- Exact creation targets and initial rows. -/
   creates : List (IR.Ref × RowValue)
-  /-- Stronger command ordering. Omission preserves the original commit-only contract. -/
-  turns? : Option CommandOrder
+  /-- Omission selects optimistic concurrency and preserves the default wire format. -/
+  concurrency? : Option Concurrency
   deriving Lean.ToJson
 
 /-- The shared logical catalog. Q is the query document and W is the body

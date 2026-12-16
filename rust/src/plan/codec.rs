@@ -87,8 +87,8 @@ pub(crate) enum Capability {
     PointReads,
     #[serde(rename = "refinements")]
     Refinements,
-    #[serde(rename = "serialized-turns")]
-    SerializedTurns,
+    #[serde(rename = "serialized-commands")]
+    SerializedCommands,
     #[serde(rename = "transitions")]
     Transitions,
     #[serde(rename = "workflows")]
@@ -114,7 +114,7 @@ impl TryFrom<String> for Capability {
             "ordered-bags" => Ok(Self::OrderedBags),
             "point-reads" => Ok(Self::PointReads),
             "refinements" => Ok(Self::Refinements),
-            "serialized-turns" => Ok(Self::SerializedTurns),
+            "serialized-commands" => Ok(Self::SerializedCommands),
             "transitions" => Ok(Self::Transitions),
             "workflows" => Ok(Self::Workflows),
             _ => Err(format!("unsupported capability profile token '{token}'")),
@@ -425,19 +425,19 @@ pub(crate) struct QuerySpec {
 
 #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(try_from = "String")]
-pub(crate) enum CommandOrder {
-    #[serde(rename = "commitOnly")]
-    CommitOnly,
+pub(crate) enum Concurrency {
+    #[serde(rename = "optimistic")]
+    Optimistic,
     #[serde(rename = "serialized")]
     Serialized,
 }
-impl TryFrom<String> for CommandOrder {
+impl TryFrom<String> for Concurrency {
     type Error = String;
     fn try_from(token: String) -> Result<Self, String> {
         match token.as_str() {
-            "commitOnly" => Ok(Self::CommitOnly),
+            "optimistic" => Ok(Self::Optimistic),
             "serialized" => Ok(Self::Serialized),
-            _ => Err(format!("unsupported CommandOrder token '{token}'")),
+            _ => Err(format!("unsupported Concurrency token '{token}'")),
         }
     }
 }
@@ -558,7 +558,7 @@ pub(crate) struct ModuleSpec {
         skip_serializing_if = "Option::is_none",
         deserialize_with = "crate::plan::model::present"
     )]
-    pub(in crate::plan) turns: Option<CommandOrder>,
+    pub(in crate::plan) concurrency: Option<Concurrency>,
 }
 
 #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -2753,7 +2753,7 @@ pub(crate) mod infra {
     pub(crate) const DEPLOYMENT: &str = "postgres-serial/2";
     pub(crate) const ADMISSION_LIMIT: u64 = 100000;
     pub(crate) const PROFILE: &str = "postgres-receipts/1";
-    pub(crate) const RULES: &str = "[{\"adapter\":[\"Validate the observed subject version and publish the decision and receipt in one transaction.\",\"Match retries by occurrence and compare the original intent.\"],\"assumptions\":[\"All writers use this protocol on one authoritative database with a stable dedicated schema.\",\"Retain invocation records and receipts throughout the retry horizon.\"],\"checks\":[\"deploymentPin\",\"writable\",\"entityKey\",\"receiptKey\",\"invocationKey\"],\"requirement\":\"atomic-receipts\"},{\"adapter\":[\"Validate the observed subject version and publish the decision and receipt in one transaction.\",\"Match retries by occurrence and compare the original intent.\"],\"assumptions\":[\"All writers use this protocol on one authoritative database with a stable dedicated schema.\",\"Retain invocation records and receipts throughout the retry horizon.\",\"The storage stack honors PostgreSQL WAL flushes across restart.\"],\"checks\":[\"deploymentPin\",\"writable\",\"entityKey\",\"receiptKey\",\"invocationKey\",\"loggedDeployment\",\"loggedEntities\",\"loggedReceipts\",\"loggedInvocations\",\"fsync\",\"synchronousCommit\"],\"requirement\":\"durable-receipts\"},{\"adapter\":[\"Insert on the subject key and roll back on conflict.\"],\"assumptions\":[],\"checks\":[\"entityKey\"],\"requirement\":\"create-if-absent\"},{\"adapter\":[\"Lock the root, partition and key before reading the receipt or subject.\",\"Evaluate and publish on the same transaction, including absent subjects and rejections.\"],\"assumptions\":[\"Every writer uses the same key protocol on one authoritative PostgreSQL database.\",\"Session loss aborts the transaction. Detached calculations cannot publish through another session.\"],\"checks\":[\"deploymentPin\",\"writable\",\"transactionLocks\"],\"requirement\":\"serialized-turns\"}]";
+    pub(crate) const RULES: &str = "[{\"adapter\":[\"Validate the observed subject version and publish the decision and receipt in one transaction.\",\"Match retries by occurrence and compare the original intent.\"],\"assumptions\":[\"All writers use this protocol on one authoritative database with a stable dedicated schema.\",\"Retain invocation records and receipts throughout the retry horizon.\"],\"checks\":[\"deploymentPin\",\"writable\",\"entityKey\",\"receiptKey\",\"invocationKey\"],\"requirement\":\"atomic-receipts\"},{\"adapter\":[\"Validate the observed subject version and publish the decision and receipt in one transaction.\",\"Match retries by occurrence and compare the original intent.\"],\"assumptions\":[\"All writers use this protocol on one authoritative database with a stable dedicated schema.\",\"Retain invocation records and receipts throughout the retry horizon.\",\"The storage stack honors PostgreSQL WAL flushes across restart.\"],\"checks\":[\"deploymentPin\",\"writable\",\"entityKey\",\"receiptKey\",\"invocationKey\",\"loggedDeployment\",\"loggedEntities\",\"loggedReceipts\",\"loggedInvocations\",\"fsync\",\"synchronousCommit\"],\"requirement\":\"durable-receipts\"},{\"adapter\":[\"Insert on the subject key and roll back on conflict.\"],\"assumptions\":[],\"checks\":[\"entityKey\"],\"requirement\":\"create-if-absent\"},{\"adapter\":[\"Lock the root, partition and key before reading the receipt or subject.\",\"Evaluate and publish on the same transaction, including absent subjects and rejections.\"],\"assumptions\":[\"Every writer uses the same key protocol on one authoritative PostgreSQL database.\",\"Session loss aborts the transaction. Detached calculations cannot publish through another session.\"],\"checks\":[\"deploymentPin\",\"writable\",\"transactionLocks\"],\"requirement\":\"serialized-commands\"}]";
     #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
     #[serde(deny_unknown_fields)]
     pub(crate) struct Cosmos {
@@ -2962,8 +2962,8 @@ pub(crate) mod infra {
         ReceiptsRequired,
         #[serde(rename = "schedulerUnavailable")]
         SchedulerUnavailable,
-        #[serde(rename = "serializedTurnsUnavailable")]
-        SerializedTurnsUnavailable,
+        #[serde(rename = "serializedCommandsUnavailable")]
+        SerializedCommandsUnavailable,
         #[serde(rename = "serverVersion")]
         ServerVersion,
         #[serde(rename = "transactionIsolation")]

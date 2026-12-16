@@ -134,8 +134,8 @@ structure Module where
   state : EntityDefinition
   /-- Every declared command, including internal workflow steps. -/
   transitions : Array LinkedCommand
-  /-- Root-specific command ordering retained independently of placement. -/
-  turns : CommandOrder
+  /-- Root-specific command concurrency retained independently of placement. -/
+  concurrency : Concurrency
 
 /-- Complete offline application in declaration order. No authoring
 closures, live adapters, solver assertions or encoded documents are retained. -/

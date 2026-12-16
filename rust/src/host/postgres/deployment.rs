@@ -47,7 +47,7 @@ impl Binding {
             Some(_) => {}
         }
         if app.has_serialized_roots() && i.entities != EntityExecution::KeyedTransactions {
-            gaps.push(Gap::SerializedTurnsUnavailable);
+            gaps.push(Gap::SerializedCommandsUnavailable);
         }
         if i.entities == EntityExecution::ExclusiveTurns {
             gaps.push(Gap::ExclusiveTurnsUnavailable);

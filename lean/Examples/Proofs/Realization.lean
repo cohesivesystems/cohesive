@@ -41,6 +41,6 @@ theorem fulfillment_realizable (e : Evidence)
 #guard (realize service { mixed.infrastructure with entities := .exclusiveTurns }).assurance.toOption.isNone
 
 -- PostgreSQL cannot serialize a command whose state lives in a Cosmos item.
-#guard (stockAccount.discharge ⟨owner InventoryItem, .«serialized-turns»⟩).toOption.isNone
+#guard (stockAccount.discharge ⟨owner InventoryItem, .«serialized-commands»⟩).toOption.isNone
 
 end Benchmark

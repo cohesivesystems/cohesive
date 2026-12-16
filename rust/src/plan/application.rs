@@ -226,9 +226,9 @@ impl Application {
         let mut seen = BTreeSet::new();
         for module in spec.entities {
             let root = roots.len();
-            if let Some(order) = module.turns {
-                if !receipts || order != super::codec::CommandOrder::Serialized {
-                    return Err("serialized turns require a receipt repository".into());
+            if let Some(concurrency) = module.concurrency {
+                if !receipts || concurrency != super::codec::Concurrency::Serialized {
+                    return Err("serialized commands require a receipt repository".into());
                 }
                 #[cfg(feature = "host")]
                 serialized.insert(root);

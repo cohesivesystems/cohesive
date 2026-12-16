@@ -31,15 +31,15 @@ mod cosmos;
 mod deployment;
 pub use deployment::PostgresDeployment;
 use deployment::{Binding, Settings};
+mod concurrency;
 mod qualification;
-mod turns;
-use turns::Step;
+use concurrency::Step;
 type Sources = BTreeMap<usize, Vec<usize>>;
 pub use qualification::StorageQualification;
 #[cfg(test)]
-mod tests;
+mod concurrency_tests;
 #[cfg(test)]
-mod turn_tests;
+mod tests;
 
 /// Bound adapter for declared, partitioned roots and serial workflows.
 /// The embedding service controls the named methods exposed to callers.
@@ -60,7 +60,7 @@ impl PostgresApplication {
     pub fn prepare(bytes: &[u8], url: &str) -> Result<Self> {
         let (app, rules) = qualification::bind(Application::load(bytes)?)?;
         if app.has_serialized_roots() {
-            return Err("serialized turns require a keyed transaction deployment".into());
+            return Err("serialized commands require a keyed transaction deployment".into());
         }
         let sources = Self::sources(&app)?;
         Self::connect(url, app, rules, sources, None)
@@ -323,7 +323,7 @@ impl PostgresApplication {
         let key = self.identity().await?;
         let mut tx = self.pool.begin().await.map_err(database)?;
         if self.app.serialized_root(self.app.ops[i].root) {
-            turns::lock(&mut tx, self.partition(), &plan.entity, &key).await?;
+            concurrency::lock(&mut tx, self.partition(), &plan.entity, &key).await?;
         }
         let row = create.candidate(plan, &key).ok_or("unsafe initializer")?;
         let body = json!(plan.state.object(&row));

@@ -140,7 +140,7 @@ inductive Gap where
   /-- The application requires synchronous acknowledgments. -/
   | durabilityConflict
   /-- Select a keyed transaction construction for a serialized root. -/
-  | serializedTurnsUnavailable
+  | serializedCommandsUnavailable
   /-- Transaction locks cannot establish non-overlap across a failed session. -/
   | exclusiveTurnsUnavailable
   /-- This adapter has no background recovery scheduler. -/
@@ -187,8 +187,8 @@ def Deployment.diagnostics (d : Deployment) : List Gap :=
     (.unsupportedIsolation, i.coordinator?.any fun p => p.isolation != .readCommitted),
     (.receiptsRequired, !d.application.repository.receipts),
     (.durabilityConflict, needsFlush && i.coordinator?.any (·.durability != .synchronous)),
-    (.serializedTurnsUnavailable, i.entities != .keyedTransactions &&
-      d.application.entities.any (·.turns == .serialized)),
+    (.serializedCommandsUnavailable, i.entities != .keyedTransactions &&
+      d.application.entities.any (·.concurrency == .serialized)),
     (.exclusiveTurnsUnavailable, i.entities == .exclusiveTurns),
     (.schedulerUnavailable, i.processes != .serialReplay),
     (.invalidCapacity, i.admission.capacity == 0 || i.admission.capacity > admissionLimit),
@@ -207,7 +207,7 @@ def Resource.discharge (resource : Resource) (need : Obligation) : Except String
       throw (failFor "unsupported transaction")
     return ⟨need, resource.name, .transaction⟩
   | .cosmos c =>
-    if need.requirement == .«serialized-turns» then
+    if need.requirement == .«serialized-commands» then
       throw (failFor "serialized commands require the transaction to own the state and receipt")
     let [rule] := itemRules.filter (·.requirement == need.requirement)
       | throw (failFor "unsupported item requirement")
@@ -236,8 +236,8 @@ def Infrastructure.witnesses (i : Infrastructure) (needs : List Obligation) :
           0 < c.rows && c.rows ≤ 1000 && 0 < c.bytes && c.bytes ≤ 8388608 do
         throw s!"{r.name}: invalid secondary placement"
   needs.mapM fun n => do
-    if n.requirement == .«serialized-turns» && i.entities != .keyedTransactions then
-      throw s!"{n.subject.id}: serializedTurnsUnavailable"
+    if n.requirement == .«serialized-commands» && i.entities != .keyedTransactions then
+      throw s!"{n.subject.id}: serializedCommandsUnavailable"
     match i.placements.filter (·.subject == n.subject) with
     | [] => Resource.discharge (.postgres pg) n
     | [p] =>

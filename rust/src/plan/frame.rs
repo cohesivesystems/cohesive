@@ -90,16 +90,16 @@ fn normalize(model: &mut Value, results: &[(Target, EnumSchema)]) -> Check<BTree
             Repository::AtomicReceipts => Capability::AtomicReceipts,
             Repository::DurableReceipts => Capability::DurableReceipts,
         });
-        if let Some(turns) = group.get("turns") {
+        if let Some(concurrency) = group.get("concurrency") {
             if !matches!(
                 repository,
                 Repository::AtomicReceipts | Repository::DurableReceipts
-            ) || super::codec::CommandOrder::deserialize(turns).ok()
-                != Some(super::codec::CommandOrder::Serialized)
+            ) || super::codec::Concurrency::deserialize(concurrency).ok()
+                != Some(super::codec::Concurrency::Serialized)
             {
-                return Err("invalid serialized turn requirement".into());
+                return Err("invalid command concurrency requirement".into());
             }
-            tags.insert(Capability::SerializedTurns);
+            tags.insert(Capability::SerializedCommands);
         }
         catalog(&group["state"]["domain"]["entities"])?;
         if !array(group, "queries")?.is_empty() {

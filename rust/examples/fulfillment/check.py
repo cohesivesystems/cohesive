@@ -130,7 +130,7 @@ def main():
         with temporary_postgres("postgres:17-alpine") as (url, _):
             qualify("live_storage_contract", url, args.artifact)
         with temporary_postgres("postgres:17-alpine") as (url, _):
-            qualify("live_serialized_turns", url, args.artifact)
+            qualify("live_serialized_commands", url, args.artifact)
     seed = dict(orders=[dict(id="submitted", status="Submitted"),
                         dict(id="Café 1", status="Submitted"), dict(id="fault", status="Draft")],
                 inventory=[dict(sku="widget", available=5)], reservations=[])
@@ -258,11 +258,11 @@ def main():
                     report = json.loads(subprocess.check_output([args.host, ordered, "--inspect-infra"],
                         env=dict(os.environ, COHESIVE_POSTGRES_URL=url), timeout=10))
                     witnesses = [w for w in report["deployment"]["witnesses"]
-                                 if w["obligation"]["requirement"] == "serialized-turns"]
+                                 if w["obligation"]["requirement"] == "serialized-commands"]
                     assert [w["obligation"]["subject"]["id"] for w in witnesses] == [
                         "example/inventory", "example/reservation"]
                     decision, = [d for d in report["decisions"]
-                                 if d["rule"]["requirement"] == "serialized-turns"]
+                                 if d["rule"]["requirement"] == "serialized-commands"]
                     assert not decision["missing"] and "transactionLocks" in decision["rule"]["checks"]
                     if run:
                         print(f"Serialized G0 public suite passed ({len(run(base))} observations)")

@@ -168,9 +168,9 @@ fn reject_inconsistent_event_declarations_and_projections_before_execution() {
 }
 
 #[test]
-fn turn_requirement_is_pinned_and_cannot_be_silently_downgraded() {
+fn concurrency_requirement_is_pinned_and_cannot_be_silently_downgraded() {
     let mut payload = serde_json::from_str::<Json>(PAYLOAD).unwrap();
-    payload["model"]["entities"][1]["turns"] = json!("serialized");
+    payload["model"]["entities"][1]["concurrency"] = json!("serialized");
     assert!(
         package_application(&payload.to_string())
             .unwrap_err()
@@ -178,7 +178,7 @@ fn turn_requirement_is_pinned_and_cannot_be_silently_downgraded() {
     );
     let tags = payload["requires"].as_array_mut().unwrap();
     let slot = tags.iter().position(|t| t == "transitions").unwrap();
-    tags.insert(slot, json!("serialized-turns"));
+    tags.insert(slot, json!("serialized-commands"));
     let changed = payload.to_string();
     assert_ne!(
         pin(PAYLOAD, "fulfillment/reserve"),
@@ -193,10 +193,19 @@ fn turn_requirement_is_pinned_and_cannot_be_silently_downgraded() {
         MemoryCommands::prepare(frame.as_bytes(), stock())
             .err()
             .unwrap()
-            .contains("SerializedTurns")
+            .contains("SerializedCommands")
     );
-    for bad in [json!("commitOnly"), json!("mystery"), json!(null)] {
-        payload["model"]["entities"][1]["turns"] = bad;
+    // Even without a capability manifest, the typed loader must reject
+    // the previous field name instead of silently selecting optimistic mode.
+    let mut legacy = serde_json::from_str::<Json>(PAYLOAD).unwrap()["model"].take();
+    legacy["entities"][1]["turns"] = json!("serialized");
+    let bytes = package(&legacy.to_string()).unwrap();
+    let error = Application::load(bytes.as_bytes()).err().unwrap();
+    assert!(error.contains("unknown field `turns`"), "{error}");
+
+    // Explicit optimistic declarations lower to omission.
+    for bad in [json!("optimistic"), json!("mystery"), json!(null)] {
+        payload["model"]["entities"][1]["concurrency"] = bad;
         assert!(package_application(&payload.to_string()).is_err());
     }
 }
