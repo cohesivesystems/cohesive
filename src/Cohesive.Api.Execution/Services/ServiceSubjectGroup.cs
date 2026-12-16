@@ -96,6 +96,20 @@ public sealed class ServiceSubjectBuilder<T> where T : struct, Enum
         return AddPost(id, route, process, subject, input, write, check);
     }
 
+    sealed record EmptyCommandBody;
+
+    /// <summary>Accept a required JSON object but use only route values and trusted identity.
+    /// Extra fields cannot supply a command value. There are no body fields to validate.</summary>
+    public ServiceSubjectBuilder<T> PostAs<TInput>(string id, string route, ProcessModel<TInput, T> process,
+        string[] parameters, Func<SubjectRouteValues, PrincipalRef, TInput> input,
+        ApiAuthorizationRequirement? write = null, ParticipantGrant? participant = null)
+        where TInput : notnull, IActorCommand
+    {
+        ArgumentNullException.ThrowIfNull(input);
+        return PostAs<EmptyCommandBody, TInput>(id, route, process, parameters,
+            (path, actor, _) => input(path, actor), write, participant);
+    }
+
     /// <summary>Project route values and the authenticated actor into an atomic command.
     /// A participant grant applies only when the Process invokes its selected transition.</summary>
     public ServiceSubjectBuilder<T> PostAs<TBody, TInput>(string id, string route, ProcessModel<TInput, T> process,
@@ -107,7 +121,7 @@ public sealed class ServiceSubjectBuilder<T> where T : struct, Enum
         if (access?.Directory is null || process.Definition.Definition.AtomicIsolation is null)
             throw new ArgumentException("PostAs requires an atomic Process and a current membership directory.");
         var http = new HttpBinding("POST", route, Parameters(parameters), new(typeof(TBody)));
-        var validator = inputs?.For<TBody>();
+        var validator = typeof(TBody) == typeof(EmptyCommandBody) ? null : inputs?.For<TBody>();
         var next = service.Operation(id).Require(write ?? this.write).Run(process.Definition).ExecuteEphemerally(timeout);
         return new(this, next, commands.Add(document => ServiceSubjectApi<T>.Create(document, id, process,
             ServiceApiProjection.ProjectSubjectResponses<TBody, TInput, T>(document, id, process.Definition,

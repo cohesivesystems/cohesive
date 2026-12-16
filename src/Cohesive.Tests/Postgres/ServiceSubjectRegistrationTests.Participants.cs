@@ -44,6 +44,31 @@ public sealed partial class ServiceSubjectRegistrationTests
             .Build();
 
     [Fact]
+    public void RouteAndActorOnlyBindAnObjectWithoutProjectingAnEmptyValidationShape()
+    {
+        var access = new IdentityServiceInvocationAuthorization("tenant", new("Tenant"), new ChangingDirectory());
+        var group = Service.Define(new("shop/approval"), new("1"), Source)
+            .Subjects<Admission>(new("approve"), TimeSpan.FromSeconds(5),
+                r => r.Accepted(Admission.Accepted).NotFound(Admission.Missing).Forbidden(Admission.Conflict),
+                access: access, inputs: InputValidator.Create(o => o.UseDataAnnotations()))
+            .PostAs("approve", "/customers/{customer}/{id}", new ConfirmByUser(), ["customer", "id"],
+                (route, actor) => new ConfirmBy(route["id"], actor.Id))
+            .Build();
+        var response = Assert.Single(group.Commands).Responses;
+        var op = response.Endpoint.Operation;
+        Assert.Equal(typeof(void), Assert.Single(op.Results, result => result.Kind == ApiResultKind.Forbidden).BodyType);
+        var type = op.Http!.Body!.BodyType;
+        foreach (var json in new[] { "{}", """{"actor":"mallory"}""" })
+        {
+            var body = System.Text.Json.JsonSerializer.Deserialize(json, type);
+            Assert.True(response.TryBindActor(new(new Dictionary<string, object?> { ["id"] = "bob" }),
+                new("alice", PrincipalKind.User), body, out var input));
+            Assert.Equal(new ConfirmBy("bob", "alice"), input);
+        }
+        Assert.Throws<System.Text.Json.JsonException>(() => System.Text.Json.JsonSerializer.Deserialize("[]", type));
+    }
+
+    [Fact]
     public void ParticipantBindingRequiresExistingStateAndTheExactTransition()
     {
         var policy = new IdentityServiceInvocationAuthorization("tenant", new("Tenant"), new ChangingDirectory());

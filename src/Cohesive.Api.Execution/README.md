@@ -590,14 +590,15 @@ direct invocations. Use route values to identify the subject.
 ```csharp
 .PostAs("approve", "/orders/{id}/requests/{reference}", new Approve(domain),
     ["id", "reference"],
-    (SubjectRouteValues route, PrincipalRef caller, ApprovalBody _) =>
+    (route, caller) =>
         new Approval(route["id"], route["reference"], caller.Id),
     write: new("requests.approve"),
     participant: ParticipantGrant.On(domain.Requests, domain.Approve,
         row => row.ProposedBy, new("requests.write")))
 ```
 
-PostgreSQL checks the caller on every attempt. Immediately before applying the selected
+The two-argument mapping accepts a JSON object and ignores its fields. To use validated body fields,
+add a typed third argument to the mapping. PostgreSQL checks the caller on every attempt. Immediately before applying the selected
 transition it reads the other user from the locked entity and holds both local membership
 locks until commit. By default the users must differ. A replay path that returns before
 that transition rechecks only the caller. Route every first acceptance through the guarded
