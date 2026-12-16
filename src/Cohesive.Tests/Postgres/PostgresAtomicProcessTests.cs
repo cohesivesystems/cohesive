@@ -337,6 +337,61 @@ public sealed class PostgresAtomicProcessTests
     }
 
     [PostgresRelationQueryCompilerTests.NativePostgresFact]
+    public async Task CreatePreflightChecksOnlyWrittenTargetsAndPreservesScopedConflictKeys()
+    {
+        await using var db = NpgsqlDataSource.Create(Environment.GetEnvironmentVariable("COHESIVE_POSTGRES_TEST_CONNECTION_STRING")!);
+        var name = "legacy_" + Guid.NewGuid().ToString("N");
+        var storage = Storage(db, "absent_stock", name);
+        var command = storage.PrepareAtomic(new CreateOrder(), Scope, Allow, TimeSpan.FromSeconds(5));
+
+        async Task Execute(string sql)
+        {
+            await using var statement = db.CreateCommand(sql);
+            await statement.ExecuteNonQueryAsync();
+        }
+
+        async Task Reject(string code)
+        {
+            var error = await Assert.ThrowsAsync<PostgresSchemaValidationException>(() => command.ValidateCreateMappingsAsync());
+            Assert.Equal(code, error.Code);
+            Assert.Contains(name, error.Table);
+            if (code == PostgresSchemaDiagnosticCodes.KeyMismatch)
+                Assert.Contains("ON CONFLICT (tenant, id)", error.Message);
+        }
+
+        try
+        {
+            await Reject(PostgresSchemaDiagnosticCodes.TableMissing);
+            await Execute($"CREATE TABLE {name}(id text PRIMARY KEY, tenant text NOT NULL, reserved boolean, observation_version int)");
+            await Reject(PostgresSchemaDiagnosticCodes.ColumnMismatch);
+            await Execute($"ALTER TABLE {name} ALTER observation_version TYPE bigint");
+            await Reject(PostgresSchemaDiagnosticCodes.KeyMismatch);
+            await Execute($"""
+                CREATE UNIQUE INDEX ON {name}(tenant,id) WHERE reserved;
+                CREATE UNIQUE INDEX ON {name}(tenant,lower(id));
+                CREATE UNIQUE INDEX ON {name}(tenant,id,reserved);
+                """);
+            await Reject(PostgresSchemaDiagnosticCodes.KeyMismatch);
+            await Execute($"ALTER TABLE {name} ADD CONSTRAINT deferred_{name} UNIQUE (tenant,id) DEFERRABLE");
+            await Reject(PostgresSchemaDiagnosticCodes.KeyMismatch);
+            await Execute($"CREATE UNIQUE INDEX ON {name}(id,tenant) INCLUDE (reserved)");
+            await Reject(PostgresSchemaDiagnosticCodes.KeyMismatch);
+            await Execute($"ALTER TABLE {name} DROP CONSTRAINT deferred_{name}");
+            await command.ValidateCreateMappingsAsync();
+            await Execute($"ALTER TABLE {name} ADD source text NOT NULL");
+            await Reject(PostgresSchemaDiagnosticCodes.ColumnMismatch);
+            await Execute($"ALTER TABLE {name} ALTER source SET DEFAULT 'local'");
+            await command.ValidateCreateMappingsAsync();
+            await using var count = db.CreateCommand($"SELECT count(*) FROM {name}");
+            Assert.Equal(0L, await count.ExecuteScalarAsync());
+        }
+        finally
+        {
+            await Execute($"DROP TABLE IF EXISTS {name}");
+        }
+    }
+
+    [PostgresRelationQueryCompilerTests.NativePostgresFact]
     public async Task CreationAuthorizesTheCandidateAndCommitsOnlyWithTheRemainingTransitions()
     {
         await using var db = NpgsqlDataSource.Create(Environment.GetEnvironmentVariable("COHESIVE_POSTGRES_TEST_CONNECTION_STRING")!);
@@ -364,6 +419,8 @@ public sealed class PostgresAtomicProcessTests
                 """);
             await setup.ExecuteNonQueryAsync();
 
+            await storage.PrepareAtomic(model, Scope, Allow, TimeSpan.FromSeconds(5))
+                .WithConflictRetries(2).ValidateCreateMappingsAsync();
             var calls = 0;
             var denied = storage.BindAtomic(process, Scope, model.Dependencies, (_, _) => ValueTask.FromResult(++calls == 1));
             var failure = await Assert.ThrowsAsync<EphemeralProcessExecutionException>(() => Run("ready", denied));

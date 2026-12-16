@@ -41,7 +41,8 @@ public static class AtomicProcessExtensions
         ArgumentNullException.ThrowIfNull(model);
         if (timeout <= TimeSpan.Zero || timeout.TotalMilliseconds > uint.MaxValue - 1)
             throw new ArgumentOutOfRangeException(nameof(timeout));
-        var binding = storage.BindAtomic(model.Definition, scope, model.Dependencies, authorizeResource,
+        var binding = storage.BindAtomicCore(model.Definition, scope, model.Dependencies, authorizeResource,
+            shapeGraph: null, validateResource: null, admit: null,
             authorizeQuery: authorizeQuery, receipts: receipts);
         return new(binding, timeout);
     }
@@ -52,18 +53,27 @@ public static class AtomicProcessExtensions
 /// <typeparam name="TResult">Declared result.</typeparam>
 public sealed class PreparedAtomicProcess<TInput, TResult> : IPreparedAtomicProcess<TInput, TResult>
 {
+    readonly PostgresPersistenceRegistration.ICreateValidation validation;
     readonly EphemeralProcessExecutor executor;
     readonly InteractionAuthorityScope scope;
     readonly TimeSpan timeout;
     readonly int maxAttempts = 1;
+
+    /// <summary>Check live create columns and conflict keys after migrations and before dispatch.</summary>
+    /// <param name="cancellationToken">Cancels catalog inspection.</param>
+    /// <returns>Completion without writes. Commands without creation participants need no connection.</returns>
+    /// <exception cref="PostgresSchemaValidationException">A mapped create table, column or key is incompatible.</exception>
+    public Task ValidateCreateMappingsAsync(CancellationToken cancellationToken = default) =>
+        validation.ValidateCreateMappingsAsync(cancellationToken);
 
     /// <inheritdoc/>
     public ExecutionDefinitionDocument Document => executor.Plan.Document;
     /// <inheritdoc/>
     public TimeSpan Timeout => timeout;
 
-    internal PreparedAtomicProcess(IAtomicProcessBinding binding, TimeSpan timeout)
+    internal PreparedAtomicProcess(PostgresPersistenceRegistration.ICreateValidation binding, TimeSpan timeout)
     {
+        validation = binding;
         executor = EphemeralProcessExecutor.BindAtomic(binding);
         scope = binding.Scope;
         this.timeout = timeout;
@@ -71,6 +81,7 @@ public sealed class PreparedAtomicProcess<TInput, TResult> : IPreparedAtomicProc
 
     PreparedAtomicProcess(PreparedAtomicProcess<TInput, TResult> command, int maxAttempts)
     {
+        validation = command.validation;
         executor = command.executor;
         scope = command.scope;
         timeout = command.timeout;

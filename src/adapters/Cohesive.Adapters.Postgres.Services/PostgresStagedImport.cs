@@ -86,6 +86,7 @@ public sealed class PostgresStagedImport<T> : BackgroundService, IStagedImport<T
     /// <inheritdoc/>
     public override async Task StartAsync(CancellationToken cancellationToken)
     {
+        await command.ValidateCreateMappingsAsync(cancellationToken);
         await using var setup = db.CreateCommand($"""
             CREATE TABLE IF NOT EXISTS {jobs} (
                 batch_id text PRIMARY KEY, state text NOT NULL CHECK(state IN ('Running','Paused','Completed')),

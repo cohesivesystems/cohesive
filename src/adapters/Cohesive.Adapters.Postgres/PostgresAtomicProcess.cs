@@ -53,7 +53,7 @@ public sealed partial class PostgresPersistenceRegistration
         BindAtomicCore(process, scope, dependencies, authorizeResource, shapeGraph, validateResource,
             admit: null, authorizeQuery, receipts);
 
-    internal IAtomicProcessBinding BindAtomicCore<TInput, TResult>(Process<TInput, TResult> process,
+    internal ICreateValidation BindAtomicCore<TInput, TResult>(Process<TInput, TResult> process,
         InteractionAuthorityScope scope, IEnumerable<ProcessDependency> dependencies,
         Func<OperationContext, EntitySnapshot, ValueTask<bool>> authorizeResource, ShapeGraph? shapeGraph,
         Action<EntityDefinition>? validateResource, Func<OperationContext, NpgsqlTransaction, ValueTask>? admit,
@@ -120,6 +120,7 @@ public sealed partial class PostgresPersistenceRegistration
         Func<OperationContext, ExecutionDefinitionReference, PortableValue, ValueTask<bool>>? authorizeQuery,
         AtomicReceiptPolicy receipts) : IProcessDependencyReceiver
     {
+        internal readonly Dictionary<QualifiedShapeId, PostgresCatalogSchema.Table> Creates = [];
         internal readonly List<ProcessDefinitionLink> Links = [];
         internal readonly Dictionary<ExecutionDefinitionReference,
             Func<NpgsqlTransaction, OperationContext, ProcessTransitionInvocation, Task<ProcessOperationResult>>> Writes = [];
@@ -136,7 +137,18 @@ public sealed partial class PostgresPersistenceRegistration
             validateResource?.Invoke(repository.EntityDefinition);
             var creates = plan.Definition.SubjectCreation is not null;
             if (creates)
+            {
                 repository.CreationCapabilities.Require(EntityCreationPolicy.IfAbsent);
+                var shape = repository.EntityDefinition.StateShape.QualifiedId;
+                if (!Creates.ContainsKey(shape))
+                {
+                    var (entity, mapping) = storage.tables[shape];
+                    Creates.Add(shape, new(mapping.Table.ToSql(PostgresSqlDialect.Instance),
+                        [.. mapping.Fields.Select(field => PostgresEntitySchema.MappedColumn(entity, mapping, field.FieldName)),
+                            new(mapping.VersionColumn.Value, "bigint", true)],
+                        [new([.. mapping.ConflictColumns])]));
+                }
+            }
             Links.Add(new(transition.Reference, ProcessDefinitionLinkKind.Transition, plan.Definition.Input, plan.Definition.Outcome));
             Writes.Add(transition.Reference, async (tx, context, invocation) =>
             {
@@ -219,9 +231,17 @@ public sealed partial class PostgresPersistenceRegistration
         }
     }
 
-    sealed class AtomicBinding(NpgsqlDataSource source, InteractionAuthorityScope scope, Participants operations,
-        CompiledProcessPlan plan, Func<OperationContext, NpgsqlTransaction, ValueTask>? admit) : IAtomicProcessBinding
+    internal interface ICreateValidation : IAtomicProcessBinding
     {
+        Task ValidateCreateMappingsAsync(CancellationToken token);
+    }
+
+    sealed class AtomicBinding(NpgsqlDataSource source, InteractionAuthorityScope scope, Participants operations,
+        CompiledProcessPlan plan, Func<OperationContext, NpgsqlTransaction, ValueTask>? admit) : ICreateValidation
+    {
+        public Task ValidateCreateMappingsAsync(CancellationToken token) =>
+            new PostgresCatalogSchema([.. operations.Creates.Values]).ValidateCreatesAsync(source, token);
+
         public CompiledProcessPlan Plan => plan;
         public InteractionAuthorityScope Scope => scope;
         public ProcessIsolation Isolation => plan.Definition.AtomicIsolation!.Value;
