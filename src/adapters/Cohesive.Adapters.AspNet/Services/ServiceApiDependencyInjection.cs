@@ -110,7 +110,8 @@ public static class ServiceApiDependencyInjection
         CancellationToken cancellationToken = default) where TBindings : ApiBindingModel
     {
         ArgumentNullException.ThrowIfNull(routes);
-        var runtime = routes.ServiceProvider.GetRequiredService<ServiceApiRuntime<TBindings>>();
+        var runtime = routes.ServiceProvider.GetService<ServiceApiRuntime<TBindings>>()
+            ?? throw new MissingRegistration(typeof(TBindings));
         routes.MapServices(await runtime.PrepareAsync(cancellationToken).ConfigureAwait(false));
         runtime.MarkMapped();
         return routes;

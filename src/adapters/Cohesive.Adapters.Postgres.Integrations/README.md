@@ -174,4 +174,19 @@ to represent persisted state accurately. The provider still needs to deduplicate
 
 ### Delivery preflight
 
+Use `RequireAll` inside `DeliverFrom` when one worker owns every request in an integration.
+
+```csharp
+routes =>
+{
+    routes.RequireAll(studio);
+    routes.Bind(render, renderProvider);
+    routes.Bind(publish, publishProvider);
+}
+```
+
+The integration's request contracts are independent of the route list. At worker construction the SDK checks the exact identity, revision and fingerprint of every required request. A missing route raises `delivery.missingHandler` with all missing contracts, even for an empty route list. Extra routes remain valid. This check runs on ordinary startup and during preflight without issuing requests.
+
+This is per-worker coverage. When the model mixes providers, read-only requests or multiple workers, leave the requirement off or split the model by ownership. Unchecked subsets get the existing binding and duplicate checks only. Removing a request from the model itself removes its obligation.
+
 Resolve each registered worker to validate its bindings. Duplicate receipt targets name both operations and the mapped column. Call `PostgresDeliveryWorker.ValidateSchemaAsync(ct)` to inspect the current catalog without starting delivery, claiming work or suppressing the normal startup check. See [CLI preflight](../../Cohesive.Sdk.Cli/README.md#check-an-application-before-startup).
