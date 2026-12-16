@@ -1167,12 +1167,14 @@ between revisions. Older writers must also be stopped for this transition.
 
 ### Sharing a target across rooted paths
 
-Declare each forward relationship where it belongs in the projection.
+Follow each relationship from its parent binding. You can revisit a binding
+after declaring siblings. Each traversal appends to the same rooted plan.
+The original overloads that take an explicit parent remain available.
 
 ```csharp
 var primary = loads.Optional<Equipment>(l => l.EquipmentId);
 var links = loads.Children<EquipmentAssignment>(a => a.LoadId);
-var assigned = loads.Optional<EquipmentAssignment, Equipment>(links, a => a.EquipmentId);
+var assigned = links.Optional<Equipment>(a => a.EquipmentId);
 tables.Table<Equipment>("equipment").Table<EquipmentAssignment>("equipment_assignments");
 ```
 
@@ -1187,7 +1189,7 @@ Repeated inverse paths and multiple stores for one type are unsupported.
 ### Children of children and composite lookups
 
 An inverse path can feed a second collection on the same document. For example,
-`loads.Children<Shipment, Note>(shipments, n => n.ShipmentId)` requests notes by
+`shipments.Children<Note>(n => n.ShipmentId)` requests notes by
 shipment ID. Each note stays grouped under the load. Empty shipments retain a
 membership for a future insert. Bind both tables with `Table<T>(name)`.
 

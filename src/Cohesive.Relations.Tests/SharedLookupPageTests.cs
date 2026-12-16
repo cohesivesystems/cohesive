@@ -1,3 +1,4 @@
+using Cohesive.Relations.Compilation;
 using Cohesive.Relations.Authoring;
 
 namespace Cohesive.Relations.Tests;
@@ -11,19 +12,32 @@ public sealed class SharedLookupPageTests
     public sealed record Item(string Id, string? Name);
     public sealed record Result(string Id, string? Name, IReadOnlyList<Item> Items);
 
-    static RootedRelation<Result> Jobs()
+    static RootedRelation<Result> Jobs(bool explicitParents = false)
     {
         var jobs = RelationQuery.Expression().Rooted<Job>(r => r.Id);
         var primary = jobs.Optional<Unit>(r => r.Primary);
-        var type = jobs.Optional<Unit, Kind>(primary, u => u.Kind);
         var extra = jobs.Children<Assignment>(a => a.Owner);
-        var unit = jobs.Optional<Assignment, Unit>(extra, a => a.Unit);
-        var kind = jobs.Optional<Unit, Kind>(unit, u => u.Kind);
+        // Return to the primary binding after adding the assignment sibling.
+        var type = explicitParents ? jobs.Optional<Unit, Kind>(primary, u => u.Kind)
+            : primary.Optional<Kind>(u => u.Kind);
+        var unit = explicitParents ? jobs.Optional<Assignment, Unit>(extra, a => a.Unit)
+            : extra.Optional<Unit>(a => a.Unit);
+        var kind = explicitParents ? jobs.Optional<Unit, Kind>(unit, u => u.Kind)
+            : unit.Optional<Kind>(u => u.Kind);
         return jobs.Project<Result>().Identity(r => r.Id)
             .Field(r => r.Name, type, k => k.Name)
             .Collection(r => r.Items, extra, a => a.Id, i => i.Id,
                 child => child.Field(i => i.Name, kind, k => k.Name))
             .BuildRelation(new("Jobs"));
+    }
+
+    [Fact]
+    public void ParentBindingsPreserveTheCompiledPlan()
+    {
+        var expected = RelationQueryCompiledPlanReference.From(Jobs(explicitParents: true).Plan);
+        var actual = RelationQueryCompiledPlanReference.From(Jobs().Plan);
+        Assert.Equal(RelationQueryCompiledPlanReferenceFingerprinter.Compute(expected),
+            RelationQueryCompiledPlanReferenceFingerprinter.Compute(actual));
     }
 
     [Fact]

@@ -15,7 +15,7 @@ public sealed class InverseChainPageTests
     {
         var jobs = RelationQuery.Expression().Rooted<Job>(j => j.Id);
         var parts = jobs.Children<Part>(p => p.JobId);
-        var notes = jobs.Children<Part, Note>(parts, n => n.PartId);
+        var notes = parts.Children<Note>(n => n.PartId);
         var relation = jobs.Project<Summary>().Identity(s => s.Id)
             .Collection(s => s.Parts, parts, p => p.Id, i => i.Id, _ => { })
             .Collection(s => s.Notes, notes, n => n.Id, i => i.Id, _ => { })

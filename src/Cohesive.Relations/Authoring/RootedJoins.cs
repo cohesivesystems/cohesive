@@ -11,18 +11,10 @@ using Cohesive.Relations.Model;
 namespace Cohesive.Relations.Authoring;
 
 /// <summary>A direct child collection. Filtering preserves the root, including when all children are excluded.</summary>
-public sealed class RootedChildren<R, C> : RelationQueryExpressionBoundNode<C> where R : notnull where C : notnull
+public sealed class RootedChildren<R, C> : RootedBinding<R, C> where R : notnull where C : notnull
 {
-    readonly RootedBranch<R> branch;
-
     internal RootedChildren(RootedBranch<R> branch, RelationQueryExpressionBoundNode<C> child)
-        : base(child.StructuralNode, child.Binding, child.RelationRoot) => this.branch = branch;
-
-    internal RootedBranch<R> Branch => branch;
-
-    /// <summary>Follow an optional reference on this child.</summary>
-    public RelationQueryExpressionBoundNode<T> Optional<T>(Expression<Func<C, object?>> reference) where T : notnull =>
-        branch.Optional<C, T>(this, reference);
+        : base(branch, child) { }
 }
 
 /// <summary>Declare admission predicates on rooted child collections.</summary>
@@ -78,7 +70,7 @@ public sealed class CompositeLookup<R, T, A, B> where R : notnull where T : clas
         (this.branch, this.first, this.second) = (branch, first, second);
 
     /// <summary>Correlate matches by the child identity. The target's own fields remain available unchanged.</summary>
-    public RelationQueryExpressionBoundNode<T> For<C>(RootedChildren<R, C> children,
+    public RootedBinding<R, T> For<C>(RootedChildren<R, C> children,
         Expression<Func<C, string>> identity) where C : class
     {
         if (branch != children.Branch) throw new ArgumentException("Select children from the same rooted relation.");

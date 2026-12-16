@@ -9,6 +9,25 @@ public sealed partial class RelationQueryExpressionAuthoring
     public RootedBranch<T> Rooted<T>(Expression<Func<T, string>> key) where T : notnull => new(this, key);
 }
 
+/// <summary>A binding that can start further forward and inverse traversals on its rooted branch.</summary>
+public class RootedBinding<TRoot, T> : RelationQueryExpressionBoundNode<T>
+    where TRoot : notnull where T : notnull
+{
+    internal RootedBinding(RootedBranch<TRoot> branch, RelationQueryExpressionBoundNode<T> node)
+        : base(node.StructuralNode, node.Binding, node.RelationRoot) => Branch = branch;
+
+    internal RootedBranch<TRoot> Branch { get; }
+
+    // Append to the current rowset, even when the caller revisits an earlier sibling.
+    /// <summary>Follow an optional reference on this binding.</summary>
+    public RootedBinding<TRoot, TTarget> Optional<TTarget>(Expression<Func<T, object?>> reference)
+        where TTarget : notnull => Branch.Optional<T, TTarget>(this, reference);
+
+    /// <summary>Follow an inverse reference to this binding, retaining the original root owner.</summary>
+    public RootedBinding<TRoot, TChild> Children<TChild>(Expression<Func<TChild, object?>> owner)
+        where TChild : notnull => Branch.Children<T, TChild>(this, owner);
+}
+
 /// <summary>Tracks the joined rowset separately from each edge's typed parent. All edges lower through
 /// the existing expression author. Use explicit traversal authoring for required or non-left joins.</summary>
 public sealed class RootedBranch<TRoot> where TRoot : notnull
@@ -22,20 +41,25 @@ public sealed class RootedBranch<TRoot> where TRoot : notnull
     {
         this.author = author;
         this.key = key ?? throw new ArgumentNullException(nameof(key));
-        Root = author.Source<TRoot>();
+        Root = new(this, author.Source<TRoot>());
         tail = Root.StructuralNode;
     }
 
     /// <summary>The root binding, also available after traversing other sources.</summary>
-    public RelationQueryExpressionBoundNode<TRoot> Root { get; }
+    public RootedBinding<TRoot, TRoot> Root { get; }
 
     /// <summary>Include zero or more children by their reference to the root.</summary>
     public RootedChildren<TRoot, TChild> Children<TChild>(Expression<Func<TChild, object?>> owner)
         where TChild : notnull
-        => new(this, Children(Root, owner));
+        => new(this, TraverseChildren(Root, owner));
 
     /// <summary>Include children of an earlier binding. Their collection groups by the original root.</summary>
-    public RelationQueryExpressionBoundNode<TChild> Children<TParent, TChild>(
+    public RootedBinding<TRoot, TChild> Children<TParent, TChild>(
+        RelationQueryExpressionBoundNode<TParent> parent, Expression<Func<TChild, object?>> owner)
+        where TParent : notnull where TChild : notnull
+        => new(this, TraverseChildren(parent, owner));
+
+    RelationQueryExpressionBoundNode<TChild> TraverseChildren<TParent, TChild>(
         RelationQueryExpressionBoundNode<TParent> parent, Expression<Func<TChild, object?>> owner)
         where TParent : notnull where TChild : notnull
     {
@@ -50,18 +74,18 @@ public sealed class RootedBranch<TRoot> where TRoot : notnull
     public CompositeLookup<TRoot, T> Optional<T>() where T : class => new(this);
 
     /// <summary>Include an optional target referenced by the root.</summary>
-    public RelationQueryExpressionBoundNode<T> Optional<T>(Expression<Func<TRoot, object?>> reference)
+    public RootedBinding<TRoot, T> Optional<T>(Expression<Func<TRoot, object?>> reference)
         where T : notnull => Optional<TRoot, T>(Root, reference);
 
     /// <summary>Include an optional target referenced by an earlier binding.</summary>
-    public RelationQueryExpressionBoundNode<T> Optional<TParent, T>(RelationQueryExpressionBoundNode<TParent> parent,
+    public RootedBinding<TRoot, T> Optional<TParent, T>(RelationQueryExpressionBoundNode<TParent> parent,
         Expression<Func<TParent, object?>> reference) where TParent : notnull where T : notnull
     {
         ArgumentNullException.ThrowIfNull(parent);
         var target = author.Traverse(tail, parent.Binding, author.Relationship<TParent, T>(reference),
             requirement: QueryInputRequirement.Optional);
         tail = target.StructuralNode;
-        return target;
+        return new(this, target);
     }
 
     /// <summary>Project the current branch grouped by the original root key.</summary>
