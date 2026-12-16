@@ -52,3 +52,23 @@ For custom checks use `plan.Checks.Add(name, callback, requires: earlierStep)`. 
 Use the same registration code as the serving path. Include each keyed worker. The host declares coverage and must keep checks free of side effects. No automatic DI enumeration, migrations, HTTP requests or claims are required. Each step reports its first error. Only explicit dependents skip. Keep argument and preparation messages safe for diagnostics. Other tools can call `EvaluateAsync` directly in a trusted host. The read-only MCP workspace check remains limited to exported documents.
 
 The CLI prints JSON. Exit 0 means every declared check passed. Exit 1 means a build error (checks skipped) or failed checks. Exit 2 means incomplete execution, including missing opt-in, timeouts and invalid host reports. A clean preflight says nothing about undeclared checks, runtime authorization decisions or business behavior.
+
+## Read an exported application
+
+Run in the application root after exporting a semantic workspace. Use `--root` to change
+the directory and `--bundle` for a relative path other than `artifacts/development.json`.
+
+```sh
+cohesive resolve cancel
+cohesive explain orders/cancel
+cohesive explain orders/cancel --snapshot "$snapshotId" --offset "$nextOffset" --bytes 4096
+```
+
+Pick an exact ID from `resolve`. Each `explain` page includes the snapshot ID, freshness of
+declared inputs, direct consumers where known, and facts from the exported definition.
+Use the returned snapshot ID and next offset for subsequent pages. The default limit
+is 2,048 UTF-8 bytes of compact JSON, adjustable from 1,024 to 16,384. If one fact
+cannot fit, repeat its offset with a higher limit. For omitted details use MCP
+`inspect` or read the owning source. A nonzero `incompleteReferenceReaders` means
+the workspace cannot enumerate all dependencies. Re-export stale inputs before
+relying on a summary. Neither command runs the application or verifies its deployment.

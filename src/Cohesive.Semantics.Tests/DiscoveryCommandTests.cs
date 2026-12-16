@@ -8,7 +8,7 @@ namespace Cohesive.Semantics.Tests;
 
 public sealed class DiscoveryCommandTests
 {
-    static async Task<(int Exit, string Output, string Error)> Run(params string[] args)
+    internal static async Task<(int Exit, string Output, string Error)> Run(params string[] args)
     {
         using var output = new MemoryStream();
         using var errors = new StringWriter();

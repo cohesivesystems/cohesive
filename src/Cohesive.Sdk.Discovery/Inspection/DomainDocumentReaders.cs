@@ -10,7 +10,7 @@ using Cohesive.Relations.IR;
 using Cohesive.Relations.Serialization;
 using Cohesive.Semantics;
 
-namespace Cohesive.Adapters.Mcp.Development;
+namespace Cohesive.Sdk.Discovery;
 
 // Domain dispatch stays outside the protocol-independent workspace. Original serializers own integrity.
 internal static class DomainDocumentReaders
@@ -20,7 +20,7 @@ internal static class DomainDocumentReaders
     internal static readonly IReadOnlyDictionary<string, Func<JsonElement, WorkspaceDocument>> Readers =
         new Dictionary<string, Func<JsonElement, WorkspaceDocument>>
         {
-            [ProcessRecoveryWorkspaceProjection.Schema] = ProcessRecoveryWorkspaceProjection.Read,
+            [RecoveryProjection.Schema] = RecoveryProjection.Read,
             [EntityStateDocument.Schema] = Entity,
             [ShapeGraphDocument.CurrentSchemaVersion] = ShapeWorkspaceProjection.Read,
             [RelationshipCatalogDocument.CurrentSchemaVersion] = Relationships,

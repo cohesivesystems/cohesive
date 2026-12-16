@@ -32,6 +32,29 @@ internal static class Program
             .OnExecute(async context => await ProjectCheck.RunAsync(
                 Required(context.Configuration, "project"), context.Io, context.CancellationToken));
 
+        var explain = app.Command("explain", WorkspaceOptions("id", "Exact exported definition identity", explain: true),
+            "Explain an exported definition and its direct consumers without executing the app");
+        explain.Argument("id");
+        explain.OnExecute(context => Print(context.Io, () =>
+        {
+            var options = context.Configuration;
+            var workspace = InspectionWorkspace.Open(Required(options, "root"), Required(options, "bundle"));
+            return JsonSerializer.Serialize(WorkspaceExplanation.Explain(workspace, Required(options, "id"), options.Get<string?>("snapshot"),
+                options.Get<int>("offset"), options.Get<int>("bytes")), JsonSerializerOptions.Web);
+        }));
+
+        var resolve = app.Command("resolve", WorkspaceOptions("query", "Part of a definition id, name or source"),
+            "Find exported identities to use with explain");
+        resolve.Argument("query");
+        resolve.OnExecute(context => Print(context.Io, () =>
+        {
+            var options = context.Configuration;
+            var workspace = InspectionWorkspace.Open(Required(options, "root"), Required(options, "bundle"));
+            var snapshot = options.Get<string?>("snapshot") ?? workspace.Describe(limit: 1).SnapshotId;
+            var page = workspace.Resolve(Required(options, "query"), snapshot, options.Get<int>("offset"), 10);
+            return JsonSerializer.Serialize(page, JsonSerializerOptions.Web);
+        }));
+
         var lookup = app.Command("lookup", new Dictionary<string, CliOption>
         {
             ["symbol"] = CliOption.For<string>() with { Required = true },
@@ -54,6 +77,21 @@ internal static class Program
             command.Argument(key);
             command.OnExecute(context => Print(context.Io, () => execute(Required(context.Configuration, key))));
         }
+    }
+
+    static Dictionary<string, CliOption> WorkspaceOptions(string name, string description, bool explain = false)
+    {
+        var options = new Dictionary<string, CliOption>
+        {
+            [name] = CliOption.For<string>(description: description) with { Required = true },
+            ["root"] = CliOption.For(defaultValue: ".", description: "Repository root"),
+            ["bundle"] = CliOption.For(defaultValue: "artifacts/development.json", description: "Export relative to root"),
+            ["snapshot"] = CliOption.For<string>(description: "Pin snapshotId from the first page"),
+            ["offset"] = CliOption.For(defaultValue: 0)
+        };
+        if (explain)
+            options["bytes"] = CliOption.For(defaultValue: WorkspaceExplanation.DefaultBytes);
+        return options;
     }
 
     static string Required(CliValues values, string name) => values.Get<string>(name)
