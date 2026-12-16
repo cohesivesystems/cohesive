@@ -33,6 +33,45 @@ public sealed class EntityDefinitionCreateStateTests
     }
 
     [Fact]
+    public void StateRetainsSnapshotFieldsButIsolatesMutableCallersAndRevalidatesTypes()
+    {
+        var definition = new EntityDefinition(new("Customer"), EntityShape("Customer", ScalarTypeKind.String));
+        Dictionary<string, ObservationValue> supplied = new(StringComparer.OrdinalIgnoreCase)
+        {
+            ["Value"] = ObservationValue.FromString("before")
+        };
+        var first = definition.CreateState("first", supplied, 7);
+        supplied["value"] = ObservationValue.FromString("after");
+        Assert.Equal("before", first.Fields["Value"].GetRequiredString());
+        Assert.False(first.Fields.ContainsKey("value"));
+        Assert.Equal("after", definition.CreateState("second", supplied).Fields["Value"].GetRequiredString());
+
+        var copy = definition.CreateState("copy", first.Fields, 8);
+        Assert.Same(first.Fields, copy.Fields);
+        Assert.Equal("copy", copy.EntityId.Value);
+        Assert.Equal(8, copy.Version);
+        Assert.Equal(first.Observation, copy.Observation);
+        var different = new EntityDefinition(new("Customer"), EntityShape("Customer", ScalarTypeKind.Int64));
+        var error = Assert.Throws<SemanticRuleViolationException>(() => different.CreateState("copy", first.Fields));
+        Assert.Contains("state field 'Value'", error.Message);
+    }
+
+    [Fact]
+    public void UnknownNamesPrecedeInvalidValuesAndUseExactCase()
+    {
+        var definition = new EntityDefinition(new("Customer"), EntityShape("Customer", ScalarTypeKind.String));
+        var input = ObservationValue.FromObject(new Dictionary<string, ObservationValue>
+        {
+            ["Value"] = ObservationValue.FromInt64(123),
+            ["value"] = ObservationValue.FromString("wrong case")
+        });
+        var error = Assert.Throws<SemanticRuleViolationException>(() => definition.CreateState("id", input.Fields!));
+        Assert.Contains("unknown field 'value'", error.Message);
+        var projected = Assert.Throws<SemanticRuleViolationException>(() => definition.CreateSnapshot("id", input));
+        Assert.Equal(error.Message, projected.Message);
+    }
+
+    [Fact]
     public void InlineStateShapeIdentity_IsDeterministicAndChangesWithShapeSemantics()
     {
         var first = new EntityDefinition(new("Customer"), EntityShape("Customer", ScalarTypeKind.String));

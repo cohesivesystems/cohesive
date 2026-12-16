@@ -93,23 +93,18 @@ internal sealed class EntityStateInterpreter
         return mutableState.ToEntityState(state.Version);
     }
 
-    internal IReadOnlyDictionary<string, ObservationValue> NormalizeStateValues(
-        string entityId,
-        IReadOnlyDictionary<string, ObservationValue> values)
+    internal ObservationValue NormalizeStateValues(string entityId, ObservationValue value)
     {
-        ArgumentException.ThrowIfNullOrWhiteSpace(entityId);
-        ArgumentNullException.ThrowIfNull(values);
-
         if (computedFields.Count == 0)
-            return values;
+            return value;
 
-        var mutableState = CreateMutableState(entityId, values);
+        var mutableState = CreateMutableState(entityId, value.Fields!);
         var context = new EvaluationContext(
             EntityId: entityId,
             FieldByIdentity: fieldByIdentity,
             State: mutableState);
         ApplyComputedFields(entityId: entityId, context: context);
-        return mutableState.ToValues();
+        return ObservationValue.FromOwnedObject(mutableState.ToValues());
     }
 
     MutableStateBuffer CreateMutableState(string entityId, EntityState state)
@@ -480,9 +475,9 @@ internal sealed class EntityStateInterpreter
                 : entityDefinition.CreateState(entityId, values, version, lineage);
         }
 
-        public IReadOnlyDictionary<string, ObservationValue> ToValues()
+        public Dictionary<string, ObservationValue> ToValues()
         {
-            Dictionary<string, ObservationValue> values = new(StringComparer.Ordinal);
+            Dictionary<string, ObservationValue> values = new(fieldsByOrdinal.Count, StringComparer.Ordinal);
             for (var i = 0; i < fieldsByOrdinal.Count; i++)
                 values[fieldsByOrdinal[i].Name.Value] = GetObservationValue(i);
             return values;

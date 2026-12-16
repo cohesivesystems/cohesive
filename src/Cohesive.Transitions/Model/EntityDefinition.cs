@@ -183,11 +183,7 @@ public sealed record EntityDefinition
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(entityId);
         ArgumentNullException.ThrowIfNull(values);
-        var observed = ObservationValue.FromObject(values);
-        var stateValues = observed.Fields ?? throw new SemanticRuleViolationException($"State for entity type '{Name.Value}' must be an object value.");
-        var normalizedValues = NormalizeStateValues(stateValues);
-        ValidateStateValues(normalizedValues);
-        return new(BuildSnapshot(new(entityId), normalizedValues, version));
+        return new(BuildSnapshot(new(entityId), ObservationValue.FromObject(values), version));
     }
 
     internal EntityState CreateState(string entityId, IReadOnlyDictionary<string, ObservationValue> values, long version, EntityStateLineage lineage)
@@ -195,11 +191,7 @@ public sealed record EntityDefinition
         ArgumentException.ThrowIfNullOrWhiteSpace(entityId);
         ArgumentNullException.ThrowIfNull(values);
         ArgumentNullException.ThrowIfNull(lineage);
-        var observed = ObservationValue.FromObject(values);
-        var stateValues = observed.Fields ?? throw new SemanticRuleViolationException($"State for entity type '{Name.Value}' must be an object value.");
-        var normalizedValues = NormalizeStateValues(stateValues);
-        ValidateStateValues(normalizedValues);
-        return new(BuildSnapshot(new(entityId), normalizedValues, version), lineage);
+        return new(BuildSnapshot(new(entityId), ObservationValue.FromObject(values), version), lineage);
     }
 
     /// <summary>
@@ -246,9 +238,7 @@ public sealed record EntityDefinition
         var observed = ObservationValue.FromObject(stateObject);
         if (observed.Kind != ObservationValueKind.Object || observed.Fields is null)
             throw new SemanticRuleViolationException($"State for entity type '{Name.Value}' must serialize to a JSON object.");
-        var normalizedValues = NormalizeStateValues(observed.Fields, plan);
-        ValidateStateValues(normalizedValues);
-        return BuildSnapshot(new(entityId), normalizedValues, version);
+        return BuildSnapshot(new(entityId), observed, version, plan);
     }
 
     EntityObservationSnapshot ProjectSnapshot(string entityId, object source, long version, StateProjection projection)
@@ -345,20 +335,17 @@ public sealed record EntityDefinition
         new EntityStateInterpreter(this).ValidateState(state.EntityId.Value, validated);
     }
 
-    void ValidateStateValues(IReadOnlyDictionary<string, ObservationValue> values)
+    void ValidateStateValues(IReadOnlyDictionary<string, ObservationValue> values, StateValidationPlan validationPlan)
     {
-        var validationPlan = StateValidationPlanByEntityDefinition.GetValue(
-            key: this,
-            createValueCallback: static definition => StateValidationPlan.Build(definition)
-            );
+        // ObservationValue already owns a snapshot with unique, ordinal keys. The plan
+        // indexes exact field names, so checking names cannot rename or merge entries.
+        // Diagnose unknown names before any type errors, as normalization did.
+        foreach (var (name, _) in values)
+            if (!validationPlan.FieldByName.ContainsKey(name))
+                throw new SemanticRuleViolationException($"State for entity type '{Name.Value}' contains unknown field '{name}'.");
 
-        foreach (var (fieldName, value) in values)
-        {
-            if (!validationPlan.FieldByName.TryGetValue(fieldName, out var field))
-                throw new SemanticRuleViolationException($"State for entity type '{Name.Value}' contains unknown field '{fieldName}'.");
-
-            EnsureFieldValueMatchesType(field, value);
-        }
+        foreach (var (name, value) in values)
+            EnsureFieldValueMatchesType(validationPlan.FieldByName[name], value);
 
         foreach (var requiredField in validationPlan.RequiredFields)
         {
@@ -449,21 +436,17 @@ public sealed record EntityDefinition
         throw new SemanticRuleViolationException($"{context} on entity type '{Name.Value}' does not satisfy expected type '{JsonTypeSemantics.DescribeType(field.Type)}'.");
     }
 
-    // Callers transfer a freshly normalized dictionary; computed-field normalization returns either that
-    // dictionary or a new one, so the observation can own the result without another snapshot copy.
-    EntityObservationSnapshot BuildSnapshot(EntityId entityId, Dictionary<string, ObservationValue> valuesByName, long version)
+    EntityObservationSnapshot BuildSnapshot(EntityId entityId, ObservationValue value, long version,
+        StateValidationPlan? plan = null)
     {
+        plan ??= StateValidationPlanByEntityDefinition.GetValue(this, static definition => StateValidationPlan.Build(definition));
+        ValidateStateValues(value.Fields!, plan);
         Observation observation;
         try
         {
-            var completeValues = new EntityStateInterpreter(this).NormalizeStateValues(
-                entityId.Value,
-                valuesByName);
-            observation = Observation.Create(
-                StateShape,
-                completeValues is Dictionary<string, ObservationValue> owned
-                    ? ObservationValue.FromOwnedObject(owned)
-                    : ObservationValue.FromObject(completeValues));
+            if (plan.HasComputedFields)
+                value = new EntityStateInterpreter(this).NormalizeStateValues(entityId.Value, value);
+            observation = Observation.Create(StateShape, value);
         }
         catch (ArgumentException exception)
         {
@@ -502,6 +485,8 @@ public sealed record EntityDefinition
 
         public ImmutableArray<FieldDefinition> RequiredFields { get; } = requiredFields;
 
+        public bool HasComputedFields { get; } = definition.Fields.Any(static f => f.Mutability == FieldMutability.Computed);
+
         // The definition owns the layout. A runtime type can map differently under
         // another definition, and collectible types must not stay alive through it.
         readonly WeakPreparationCache<Type, StateProjection?> projections = new();
@@ -511,7 +496,7 @@ public sealed record EntityDefinition
 
         StateProjection? PrepareProjection(Type type)
         {
-            if (!type.IsClass || definition.Fields.Any(static f => f.Mutability == FieldMutability.Computed))
+            if (!type.IsClass || HasComputedFields)
                 return null;
 
             var layout = ObservationLayout.Create(definition.StateShape);
@@ -536,27 +521,6 @@ public sealed record EntityDefinition
 
             return new(definition, fieldByName, [.. requiredFields]);
         }
-    }
-
-    Dictionary<string, ObservationValue> NormalizeStateValues(
-        IReadOnlyDictionary<string, ObservationValue> values,
-        StateValidationPlan? validationPlan = null,
-        string source = "State"
-        )
-    {
-        validationPlan ??= StateValidationPlanByEntityDefinition.GetValue(key: this, createValueCallback: static definition => StateValidationPlan.Build(definition));
-
-        Dictionary<string, ObservationValue> normalized = new(StringComparer.Ordinal);
-        foreach (var (fieldName, value) in values)
-        {
-            if (!validationPlan.FieldByName.TryGetValue(fieldName, out var field))
-                throw new SemanticRuleViolationException($"{source} for entity type '{Name.Value}' contains unknown field '{fieldName}'.");
-
-            if (!normalized.TryAdd(field.Name.Value, value))
-                throw new SemanticRuleViolationException($"{source} for entity type '{Name.Value}' contains multiple aliases for field '{field.Name.Value}'.");
-        }
-
-        return normalized;
     }
 
 	static Shape CreateDefaultShape(EntityTypeName name, ImmutableArray<FieldDefinition> fields) => new(

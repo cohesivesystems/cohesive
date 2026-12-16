@@ -43,6 +43,13 @@ an invalid binding through `EntityShapeGraphValidationException`, which retains 
 The fluent `EntityBuilder.ShapeGraph(...)` projection lowers to the same graph-backed definition as
 direct IR construction and preserves the graph document's provenance metadata.
 
+Entity state construction uses the immutable field snapshot produced by `ObservationValue`.
+Mutable inputs are copied at that boundary. Exact ordinal field names are checked before types
+and required fields so unknown names retain diagnostic precedence. The receiving definition
+validates its own contracts and qualified shape even for fields retained from another snapshot.
+Computed fields still run through the state interpreter and produce a fresh map. Reusing an
+immutable view can keep its underlying storage alive for the lifetime of the resulting state.
+
 ## Canonical C# Authoring
 
 The C# frontend accepts a finite, typed syntax for inputs, observations, absent-subject initialization,
