@@ -103,6 +103,11 @@ public sealed class PostgresRootedView<TRoot, TDocument> where TRoot : class whe
     readonly Func<NpgsqlConnection, PostgresRootedView<TRoot, TDocument>> onSession;
     readonly RootedRelation<TDocument> relation;
     readonly RootedPageSources sources;
+
+    /// <summary>Whether this view consumes changes to this physical source.</summary>
+    public bool HandlesChange<T>() where T : class => typeof(T) == typeof(TRoot) ||
+        sources.Readers.ContainsKey(typeof(T)) || composition?.Routes.ContainsKey(typeof(T)) == true;
+
     readonly Func<NpgsqlDataReader, TRoot> read;
     readonly Func<TDocument, string> documentId;
     readonly long buildLock;

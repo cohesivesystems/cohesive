@@ -60,6 +60,15 @@ public sealed class RootedPageSources
 
 public sealed partial class RootedRelation<TResult>
 {
+    internal void ValidatePageBindings(ICollection<Type> bindings)
+    {
+        var pending = Plan.InputContract.Traversals;
+        if (pending.Length != bindings.Count || pending.Select(t => t.ResultShape).Distinct().Count() != pending.Length
+            || bindings.Any(type => !sourceTypes.TryGetValue(type, out var bound)
+                || !pending.Any(edge => edge.ResultShape == bound)))
+            throw new ArgumentException("Bind exactly one distinct CLR type per traversal.", nameof(bindings));
+    }
+
     // Only immutable shape/identity resolution is used here. Page bindings are never shared.
     readonly Lazy<RelationQueryInMemorySources> changeAdmission;
     ImmutableDictionary<QualifiedShapeId, RootedChangeRoute> changeRoutes = ImmutableDictionary<QualifiedShapeId, RootedChangeRoute>.Empty;
@@ -186,10 +195,7 @@ public sealed partial class RootedRelation<TResult>
         var dependencyCount = 0;
         var pending = contract.Traversals.ToList();
         var readers = new Dictionary<Type, RootedPageSources.Read>(bindings.Readers);
-        if (pending.Count != readers.Count || pending.Select(t => t.ResultShape).Distinct().Count() != pending.Count
-            || readers.Keys.Any(type => !sourceTypes.TryGetValue(type, out var bound)
-                || !pending.Any(edge => edge.ResultShape == bound)))
-            throw new ArgumentException("Bind exactly one distinct CLR type per traversal.", nameof(bindings));
+        ValidatePageBindings(readers.Keys);
         var types = readers.Keys.ToDictionary(type => sourceTypes[type]);
         while (pending.Count > 0)
         {

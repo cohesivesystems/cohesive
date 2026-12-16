@@ -146,6 +146,14 @@ public sealed partial class PostgresRootedTables<TRoot> where TRoot : class
         string? storageSchema = null) where TDocument : class
     {
         if (built) throw new InvalidOperationException("The view is already bound.");
+        if (inputBindings.Count != 0 && supplied == null)
+            throw new InvalidOperationException("Derive the rooted input plan before opening the view.");
+        if (supplied != null)
+        {
+            if (supplied.Any(sources.Readers.ContainsKey))
+                throw new ArgumentException("A derived traversal cannot also have a direct provider.");
+            relation.ValidatePageBindings([.. sources.Readers.Keys, .. supplied]);
+        }
         composition?.Validate();
         var reader = RecordReader<TRoot>.Create();
         var view = new PostgresRootedView<TRoot, TDocument>(sql, name, relation, sources, table, key,

@@ -1164,3 +1164,40 @@ provider semantics. Same-revision rebuilds replay live changes. Quiesce
 deliveries for a cross-revision rebuild with composition, then rebind and
 retry after cutover. Arbitrary application selectors cannot be translated
 between revisions. Older writers must also be stopped for this transition.
+
+### Deriving a read plan from rooted relationships
+
+Declare typed paths once in Cohesive.Relations. In this example an order has a
+preferred product and many lines. Each line also references a product. The
+result relation consumes Preferred and LineLabel as ordinary traversal inputs.
+
+```csharp
+var graph = new RootedInputs<Order>("products-v1");
+var products = graph.One<Product>(p => p.Id);
+var lines = graph.Many<Line>(l => l.OrderId, exclude: l => l.Voided);
+graph.Supply(graph.Root.Optional(products, r => r.ProductId,
+    (r, p) => new Preferred(r.Id, p?.Name)));
+graph.Supply(graph.Root.Children(lines, r => r.Id, (_, line) => line)
+    .Optional(products, line => line.ProductId,
+        (line, p) => new LineLabel(line.Id, line.OrderId, p?.Name)));
+
+var view = tables.Input<Product>("products").Input<Line>("lines")
+    .Derive(graph).Open("orders", relation, d => d.Id, operators);
+```
+
+Calling `graph.Plan()` freezes the paths and shows Lines before Products even
+though the preferred product was declared first. All paths to Products share
+one lookup. A repeated product still produces a label for each line. To read
+an exact pair declare `graph.Pair<Label>(a => a.BuyerId, a => a.SiteId)` and
+pass a tuple selector to Optional. A null component skips that edge. Supply a
+source directly to expose its fetched rows independently of path multiplicity.
+
+Use one source per physical CLR type. Each source and each expanded path is
+bounded by SourceRows. Cycles requiring another read of the same source fail
+at plan construction. Steps run serially on the page session. Use Input with
+a reader for single-key external sources. HandlesChange reports the bound
+physical sources, including the root, so narrower views can skip unrelated
+deliveries. Composed rebuild and version rules above apply. Selectors are
+local CLR functions, so change the version for selector edits even when
+the read topology stays the same. The inspectable schedule describes
+acquisition and does not serialize those functions into the portable query IR.

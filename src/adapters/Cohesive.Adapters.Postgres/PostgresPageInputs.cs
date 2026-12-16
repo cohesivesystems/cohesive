@@ -24,7 +24,7 @@ public sealed class PostgresPageInput<T, TKey> where T : class where TKey : notn
 
 /// <summary>One bounded root page. Await reads in dependency order. Every requested
 /// key is tracked for its root, including keys with no matching row.</summary>
-public sealed class PostgresRootPage<TRoot> where TRoot : class
+public sealed class PostgresRootPage<TRoot> : IRootedInputPage<TRoot> where TRoot : class
 {
     readonly NpgsqlConnection sql;
     readonly RootedPageLimits limits;
@@ -65,7 +65,9 @@ public sealed class PostgresRootPage<TRoot> where TRoot : class
         Func<TRoot, IEnumerable<TKey?>> keys) where T : class where TKey : notnull =>
         (await Fetch(input, keys)).ToLookup(input.Key);
 
-    async Task<T[]> Fetch<T, TKey>(PostgresPageInput<T, TKey> input, Func<TRoot, IEnumerable<TKey?>> keys)
+    int IRootedInputPage<TRoot>.RowLimit => limits.SourceRows;
+
+    internal async Task<T[]> Fetch<T, TKey>(PostgresPageInput<T, TKey> input, Func<TRoot, IEnumerable<TKey?>> keys)
         where T : class where TKey : notnull
     {
         if (!pending.Remove(input.Route))
