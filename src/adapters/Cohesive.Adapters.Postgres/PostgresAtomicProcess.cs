@@ -78,6 +78,9 @@ public sealed partial class PostgresPersistenceRegistration
         return binding;
     }
 
+    /// <summary>Failure code for an unhandled transition refusal in an atomic attempt.</summary>
+    public const string TransitionRejectedCode = "processes.atomic.transitionRejected";
+
     // A rejection retaining effects cannot be acknowledged as a non-writing outcome.
     internal static ProcessOperationResult ProjectAtomicTransition(TransitionDecision decision, bool creates,
         bool returnRejection, string node)
@@ -91,7 +94,7 @@ public sealed partial class PostgresPersistenceRegistration
                     ? Failure("processes.atomic.rejectionRequiresCommit", "TryTransition cannot return a rejection that requires a commit.")
                     : Completed(),
             TransitionDecisionKind.AdmissionRejected or TransitionDecisionKind.DomainRejected =>
-                Failure("processes.atomic.transitionRejected", "The transition rejected the command."),
+                Failure(TransitionRejectedCode, "The transition rejected the command."),
             TransitionDecisionKind.Conflict => Failure("processes.atomic.conflict", "The observation is stale."),
             _ => throw new InvalidOperationException($"Invalid transition decision {decision.Kind}.")
         };

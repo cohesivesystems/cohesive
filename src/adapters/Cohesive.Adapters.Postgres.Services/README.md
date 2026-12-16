@@ -96,3 +96,37 @@ product tables.
 A later phase can fail after earlier schemas were prepared; the whole initialization is not one distributed
 transaction. Embedded SQL uses the same locked transaction as built-in creation; custom callbacks own their
 transaction policy. Runtime provenance keeps the `di/<database>` default, with an explicit authority override.
+
+## Run a generated atomic command directly
+
+Use `PrepareAtomic` for a finite command owned by a host that already handles
+request admission. Both class-based and lambda declarations supply a
+`ProcessModel<TInput, TResult>`. Prepare once after completing the model.
+
+```csharp
+var cancel = storage.PrepareAtomic(commands.CancelRemainder, scope,
+    authorizeResource, timeout: TimeSpan.FromSeconds(5),
+    authorizeQuery: authorizeQuery, receipts: AtomicReceiptPolicy.StateOnly);
+```
+
+Pass the authenticated request context separately on every invocation.
+
+```csharp
+var result = await cancel.ExecuteAsync(context, orderId);
+if (result.IsTransitionRejected)
+    return Results.Conflict();
+return Results.Ok(result.RequireResult());
+```
+
+The binding takes the exact model dependencies. Scope, grants and timeout
+remain host decisions. Omit the query grant only for commands without native
+queries. A grant covers the full projection. Check all partition predicates
+before authorizing it. StateOnly is an explicit choice for existing rows
+on a registration shared with receipt-backed commands.
+
+Each invocation runs one fresh activation with no retry. A handled
+`TryTransition` rejection returns the declared result. A strict refusal
+aborts the transaction. Preserve other faults and cancellation separately.
+`Execution` contains protected evidence for diagnostics. Result decoding
+happens after commit, so decoding errors do not imply rollback.
+Use the lower-level binding when supplying your own continuation or attribution.

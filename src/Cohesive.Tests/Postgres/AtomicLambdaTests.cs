@@ -110,21 +110,18 @@ public sealed class AtomicLambdaTests
             (_, _) => ValueTask.FromResult(true), authorizeQuery: (_, _, _) => ValueTask.FromResult(true)));
         Assert.Throws<ArgumentException>(() => storage.BindAtomic(read.Definition, scope, read.Dependencies,
             (_, _) => ValueTask.FromResult(true), receipts: AtomicReceiptPolicy.StateOnly));
-        IAtomicProcessBinding BindRead(bool grant) => storage.BindAtomic(read.Definition, scope, read.Dependencies,
-            (_, _) => ValueTask.FromResult(true), authorizeQuery: (_, reference, input) =>
+        var timeout = TimeSpan.FromSeconds(5);
+        PreparedAtomicProcess<string, Stock[]> BindRead(bool grant) => storage.PrepareAtomic(read, scope,
+            (_, _) => ValueTask.FromResult(true), timeout, authorizeQuery: (_, reference, input) =>
                 ValueTask.FromResult(grant && reference == commands.Balance.Reference && input.Value?.GetRequiredString() == "sku"),
             receipts: AtomicReceiptPolicy.StateOnly);
         var model = commands.CancelRemainder;
-        var binding = storage.BindAtomic(model.Definition, scope, model.Dependencies, (_, _) => ValueTask.FromResult(true),
+        Assert.Throws<ArgumentOutOfRangeException>(() => storage.PrepareAtomic(model, scope,
+            (_, _) => ValueTask.FromResult(true), TimeSpan.Zero));
+        var command = storage.PrepareAtomic(model, scope, (_, _) => ValueTask.FromResult(true), timeout,
             receipts: AtomicReceiptPolicy.StateOnly);
-        async Task<EphemeralProcessResult> Run(string id, IAtomicProcessBinding? target = null) =>
-            await EphemeralProcessExecutor.BindAtomic(target ?? binding).ExecuteAtomicAsync(OperationContext.Create(),
-                new(new(Guid.NewGuid().ToString("N")), new("attempt")),
-                PortableValue.Concrete(model.Definition.Definition.Input, ObservationValue.FromString(id)),
-                new(scope, new("correlation"),
-                    new(InteractionDurabilityDemand.ActivationLocal, InteractionVisibilityDemand.ActivationLocal),
-                    target is null ? model.Provenance : read.Provenance),
-                TimeSpan.FromSeconds(5));
+        var cancelled = OperationContext.Create(cancellationToken: new CancellationToken(canceled: true));
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => command.ExecuteAsync(cancelled, "one").AsTask());
         try
         {
             await using var setup = db.CreateCommand($"""
@@ -136,20 +133,23 @@ public sealed class AtomicLambdaTests
             await setup.ExecuteNonQueryAsync();
             async Task Expect(string id, Admission expected)
             {
-                var result = await Run(id);
-                Assert.True(result.Decision.Disposition == ProcessActivationDisposition.Completed,
-                    string.Join(" | ", result.Decision.Diagnostics.Select(d => d.Code + " " + d.Message)));
-                Assert.Equal(expected.ToString(), result.Decision.State.Terminal!.Detail!.Value!.Value!.Value.GetString());
+                var result = await command.ExecuteAsync(OperationContext.Create(), id);
+                Assert.False(result.IsTransitionRejected);
+                Assert.Equal(expected, result.RequireResult());
             }
-            var denied = await Assert.ThrowsAsync<EphemeralProcessExecutionException>(() => Run("sku", BindRead(false)));
+            var denied = await Assert.ThrowsAsync<EphemeralProcessExecutionException>(() =>
+                BindRead(false).ExecuteAsync(OperationContext.Create(), "sku").AsTask());
             Assert.IsType<UnauthorizedAccessException>(denied.InnerException);
-            var observed = await Run("sku", BindRead(true));
-            Assert.Equal(6, Assert.Single(observed.Decision.State.Terminal!.Detail!.Value!.Value!.Value.Deserialize<Stock[]>()!).Units);
+            var observed = await BindRead(true).ExecuteAsync(OperationContext.Create(), "sku");
+            Assert.Equal(6, Assert.Single(observed.RequireResult()).Units);
             await Expect("missing", Admission.Missing);
             await Expect("done", Admission.Conflict);
             await Task.WhenAll(Expect("one", Admission.Accepted), Expect("one", Admission.Accepted));
             await Expect("one", Admission.Accepted);
-            var failed = await Run("two");
+            var refusal = await command.ExecuteAsync(OperationContext.Create(), "two");
+            Assert.True(refusal.IsTransitionRejected);
+            Assert.Throws<InvalidOperationException>(() => refusal.RequireResult());
+            var failed = refusal.Execution;
             Assert.Equal(ProcessActivationDisposition.Failed, failed.Decision.Disposition);
             Assert.Contains(failed.Evidence.CompletedOperations.Values,
                 op => op.Failure?.Code == "processes.atomic.transitionRejected");
