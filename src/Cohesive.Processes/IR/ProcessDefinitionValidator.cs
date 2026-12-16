@@ -274,6 +274,43 @@ public static class ProcessDefinitionValidator
         return new ValidationContext(definition, context, currentDefinition).Validate(capture);
     }
 
+    internal static bool TryGetBooleanConstant(Expr? expression, out bool value)
+    {
+        switch (expression)
+        {
+            case ConstantExpr constant when constant.Value.TryGetBoolean(out value):
+                return true;
+            case LiteralExpr literal when literal.Value.TryGetBoolean(out value):
+                return true;
+            case UnaryExpr { Operator: UnaryOperator.Not } unary
+                when TryGetBooleanConstant(unary.Operand, out var operand):
+                value = !operand;
+                return true;
+            case BinaryExpr { Operator: BinaryOperator.And } binary
+                when TryGetBooleanConstant(binary.Left, out var left):
+                if (!left)
+                {
+                    value = false;
+                    return true;
+                }
+                return TryGetBooleanConstant(binary.Right, out value);
+            case BinaryExpr { Operator: BinaryOperator.Or } binary
+                when TryGetBooleanConstant(binary.Left, out var left):
+                if (left)
+                {
+                    value = true;
+                    return true;
+                }
+                return TryGetBooleanConstant(binary.Right, out value);
+            case ConditionalExpr conditional
+                when TryGetBooleanConstant(conditional.Test, out var test):
+                return TryGetBooleanConstant(test ? conditional.IfTrue : conditional.IfFalse, out value);
+            default:
+                value = false;
+                return false;
+        }
+    }
+
     sealed class ValidationContext(
         ProcessDefinition definition,
         ProcessDefinitionValidationContext? context,
@@ -3352,43 +3389,6 @@ public static class ProcessDefinitionValidator
                 result.UnionWith(guaranteed);
             }
             return result;
-        }
-
-        static bool TryGetBooleanConstant(Expr? expression, out bool value)
-        {
-            switch (expression)
-            {
-                case ConstantExpr constant when constant.Value.TryGetBoolean(out value):
-                    return true;
-                case LiteralExpr literal when literal.Value.TryGetBoolean(out value):
-                    return true;
-                case UnaryExpr { Operator: UnaryOperator.Not } unary
-                    when TryGetBooleanConstant(unary.Operand, out var operand):
-                    value = !operand;
-                    return true;
-                case BinaryExpr { Operator: BinaryOperator.And } binary
-                    when TryGetBooleanConstant(binary.Left, out var left):
-                    if (!left)
-                    {
-                        value = false;
-                        return true;
-                    }
-                    return TryGetBooleanConstant(binary.Right, out value);
-                case BinaryExpr { Operator: BinaryOperator.Or } binary
-                    when TryGetBooleanConstant(binary.Left, out var left):
-                    if (left)
-                    {
-                        value = true;
-                        return true;
-                    }
-                    return TryGetBooleanConstant(binary.Right, out value);
-                case ConditionalExpr conditional
-                    when TryGetBooleanConstant(conditional.Test, out var test):
-                    return TryGetBooleanConstant(test ? conditional.IfTrue : conditional.IfFalse, out value);
-                default:
-                    value = false;
-                    return false;
-            }
         }
 
         static bool TryGetConstant(Expr? expression, out ObservationValue value)

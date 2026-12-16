@@ -47,6 +47,27 @@ if (await app.RunPreflightAsync(args, plan => plan
 
 On a check invocation the helper owns disposal, writes the report and sets the exit code. Otherwise it skips the callback. Declare expected binding types and keys explicitly so missing registrations can fail. Each worker resolves once, then its schema is checked separately. If this worker owns a whole integration, call [`routes.RequireAll(model)`](../adapters/Cohesive.Adapters.Postgres.Integrations/README.md#delivery-preflight) during normal delivery configuration to catch missing routes.
 
+### Check atomic refusals and partition prerequisites
+
+`Service<TBindings>` checks linked atomic subject commands before preparing storage. Suppose a transition returns `true` on success and a guard rejects with `false`.
+
+```csharp
+var approved = await process.Transition(domain.Approve, input.Id, input);
+if (!approved)
+    return Decision.Conflict;
+```
+
+`processes.unreachableRejection` identifies the Process, invocation and Transition. A strict call aborts on refusal. Use `TryTransition` or `onRejection: TransitionRejection.ReturnOutcome` to handle a non-writing rejection. If rollback is intended, keep the strict call and remove the dead branch. Standalone models can call `model.ValidateRejectionHandling()`. This check covers direct Boolean refusal tests after a straight-line write with a known opposite outcome. Computed results, indirect branches and receipt calls are outside its scope. Runtime binding and execution are unchanged.
+
+After bootstrap, check the actual row for each expected partition. Add a named step per required row to the plan, for example
+
+```csharp
+.Validate<PostgresPersistenceRegistration>("west-policy", (store, ct) =>
+    store.ValidatePartitionRowAsync(domain.Policies, "west", "commitments", ct))
+```
+
+A missing row reports `postgres.partitionRowMissing`. The step name distinguishes partitions without echoing keys. The host must identify required rows. An optional read can legitimately miss. The check never starts hosted services or inserts rows. Run it against initialized fixtures, including a partition that joins after schema creation. See [partition lifecycle](../adapters/Cohesive.Adapters.Postgres/README.md#initialize-a-partition-before-serving-requests).
+
 For custom checks use `plan.Checks.Add(name, callback, requires: earlierStep)`. Other hosts can call `Cohesive.Cli.ApplicationPreflight.RunAsync()` directly for `ApplicationPreflight.Argument` and propagate its exit code.
 
 Use the same registration code as the serving path. Include each keyed worker. The host declares coverage and must keep checks free of side effects. No automatic DI enumeration, migrations, HTTP requests or claims are required. Each step reports its first error. Only explicit dependents skip. Keep argument and preparation messages safe for diagnostics. Other tools can call `EvaluateAsync` directly in a trusted host. The read-only MCP workspace check remains limited to exported documents.
