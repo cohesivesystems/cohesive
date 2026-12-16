@@ -387,7 +387,7 @@ public static class TransitionReferenceInterpreter
             Dictionary<ValueBindingId, PortableExpressionValue> scope)
         {
             var value = Evaluate(let.Value, let.Id, candidateState: false, scope);
-            _ = ValidateTyped(value, let.Contract, let.Id);
+            CheckTyped(value, let.Contract, let.Id);
             scope.Add(let.Binding, value);
             AddTrace(TransitionTraceEventKind.BindingCreated, let.Id, detail: let.Binding.Value);
             return null;
@@ -436,7 +436,7 @@ public static class TransitionReferenceInterpreter
             Dictionary<ValueBindingId, PortableExpressionValue> scope)
         {
             var value = Evaluate(match.Value, match.Id, candidateState: false, scope);
-            _ = ValidateTyped(value, match.Contract, match.Id);
+            CheckTyped(value, match.Contract, match.Id);
             foreach (var matchCase in match.Cases)
             {
                 if (!RuntimeEquals(value, PortableExpressionValue.FromPortable(matchCase.Pattern)))
@@ -960,6 +960,16 @@ public static class TransitionReferenceInterpreter
             Dictionary<ValueBindingId, PortableExpressionValue>? scope = null) =>
             ValidateTyped(Evaluate(expression, node, candidateState, scope), contract, node);
 
+        // Parameters, let bindings and match inputs stay in the evaluator. Only concrete
+        // observations bypass wrapping. Other states keep the ordinary terminal diagnostics.
+        void CheckTyped(PortableExpressionValue value, ValueContract contract, ExecutionNodeId node)
+        {
+            if (value.State == PortableValueState.Concrete)
+                RequireValid(PortableExecutionValidator.ValidateConcrete(contract, value.Observation, plan.ShapeGraph), node);
+            else
+                _ = ValidateTyped(value, contract, node);
+        }
+
         PortableValue ValidateTyped(
             PortableExpressionValue value,
             ValueContract contract,
@@ -982,7 +992,12 @@ public static class TransitionReferenceInterpreter
             }
 
             var portable = value.ToPortable(contract);
-            var validation = PortableExecutionValidator.Validate(portable, plan.ShapeGraph);
+            RequireValid(PortableExecutionValidator.Validate(portable, plan.ShapeGraph), node);
+            return portable;
+        }
+
+        static void RequireValid(DocumentValidationResult validation, ExecutionNodeId node)
+        {
             if (!validation.IsValid)
             {
                 throw Invalid(
@@ -991,7 +1006,6 @@ public static class TransitionReferenceInterpreter
                     + string.Join("; ", validation.Diagnostics.Select(static diagnostic => diagnostic.Message)),
                     node);
             }
-            return portable;
         }
 
         public override PortableExpressionValue ResolveBinding(ValueBindingId binding)
@@ -1031,7 +1045,7 @@ public static class TransitionReferenceInterpreter
                 prepared = (path, ResolveRelativeContract(plan.Definition.Input, path), new($"input/{parameter}"));
             }
             var value = PortableExpressionValue.FromPortable(activation.Input).Project(prepared.Path);
-            _ = ValidateTyped(value, prepared.Contract, prepared.Node);
+            CheckTyped(value, prepared.Contract, prepared.Node);
             return value;
         }
 
