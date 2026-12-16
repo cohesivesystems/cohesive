@@ -105,6 +105,8 @@ structure Process (Block : Type) where
   entry : Block
   /-- Blocks in canonical label order. -/
   continuations : List (String × Block)
+  /-- Absence preserves independent step publication. -/
+  atomicIsolation? : Option IR.Isolation
   /-- Omitted when host-local admission is permitted. -/
   durability? : Option WorkflowDurability
   /-- Required restart behavior. -/

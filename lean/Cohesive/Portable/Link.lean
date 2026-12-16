@@ -157,17 +157,31 @@ private def checkResult (symbols : Symbols) (scope : Scope) (name : String)
   unless scope.context == .request && scope.bags.lookup name == some target do
     throw s!"unbound or incompatible query result '{name}'"
 
+-- Only finite serial decisions fit the first transaction interpreter.
+-- Check both branches before any host opens a transaction.
+private def atomicFlow : IR.Process.Flow result → Bool
+  | .done _ | .fail _ => true
+  | .perform (.evaluateRelation _ _ (some _)) .. => false
+  | .perform _ yes no | .choice _ yes no | .matchText _ _ yes no =>
+    atomicFlow yes && atomicFlow no
+  | _ => false
+
 -- Both a child call's linking evidence and the declared process go through
 -- this constructor. The call keeps only its exact reference after resolution.
 private def definition (input : Schema) (result : EnumSchema) (entry : IR.Process.Flow result)
     (blocks : List (String × IR.Process.Flow result)) (durability : IR.Process.WorkflowDurability)
     (recovery : IR.Process.Recovery)
-    (finalizer : Option IR.Process.Child) : Except String IR.Process.Definition := do
+    (finalizer : Option IR.Process.Child) (isolation : Option IR.Isolation := none) :
+    Except String IR.Process.Definition := do
+  if isolation.isSome then
+    unless durability == .optional && recovery == .ephemeral && blocks.isEmpty &&
+        finalizer.isNone && atomicFlow entry do
+      throw "atomic workflow requires a finite serial attempt without suspension or recovery"
   checkWorkflowInput input.shape
   -- An accepted invocation must have a restart policy. A separately authored
   -- restartAttempt remains visible for targets that can honor it.
   let policy := if durability == .required && recovery == .ephemeral then .continueAttempt else recovery
-  return ⟨← input.lower, result, entry, blocks, durability, policy, finalizer⟩
+  return ⟨← input.lower, result, entry, blocks, isolation, durability, policy, finalizer⟩
 
 private def flow (symbols : Symbols) (scope : Scope) :
     Workflow.Body input result → FlowM (IR.Process.Flow result)
@@ -307,7 +321,7 @@ private def lowerWorkflow (symbols : Symbols) :
       throw s!"{w.id}: invalid workflow inputs"
     unless (result.cases.map Prod.fst).mergeSort == use.outcomes.eraseDups.mergeSort do
       throw s!"{w.id}: every workflow result case must occur in the body"
-    let body ← definition input result entry blocks.toList w.durability w.recovery w.finalizer
+    let body ← definition input result entry blocks.toList w.durability w.recovery w.finalizer w.atomicIsolation?
     return (⟨⟨w.id, w.revision⟩, w.source, body⟩, use.children)
 
 /-- Verify an exact typed dependency independently of declaration order. -/
@@ -604,6 +618,8 @@ def Application.lower (app : Application) : Except String IR.Application.Definit
   let mut dependencies := []
   for w in app.workflows do
     let (doc, children) ← lowerWorkflow result w
+    if doc.definition.atomicIsolation.isSome && !app.repository.receipts then
+      throw s!"{doc.target.id}: atomic workflow requires a transaction-capable receipt repository"
     let (_, merged) ← (IR.useEnum doc.definition.result).run enums
     enums := merged
     refinements ← doc.definition.input.register refinements

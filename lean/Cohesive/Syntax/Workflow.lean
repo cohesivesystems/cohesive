@@ -148,6 +148,10 @@ scoped syntax:lead "require" cohesiveExpr "else" "." ident : term
 scoped syntax:lead "require" &"child" ident projectionFields &"returns" "." ident "else" "." ident : term
 /-- A local task may follow a scheduled continuation. -/
 scoped syntax:lead "require" workflowTask "else" "." ident : term
+/-- Explicit failure edge, rolling back a transaction instead of returning normally. -/
+scoped syntax:lead "require" workflowTask "else" &"abort" "." ident : term
+/-- End an attempt with a typed failure. -/
+scoped syntax:lead &"abort" "." ident : term
 /-- A rejection can run a terminal recovery script, including compensation. -/
 scoped syntax:lead "require" workflowTask "else" "do" doSeq : term
 -- A leading contextual keyword must also be indexed as an identifier.
@@ -210,6 +214,9 @@ macro_rules
   | `(require child $child:ident $args:projectionFields returns .$accepted:ident else .$no:ident) => do
     let arg ← expression (← `(cohesiveExpr| $args:projectionFields))
     `(Workflow.Script.requireChild $child $arg $(← terminal accepted) $(← terminal no))
+  | `(abort .$outcome:ident) => do `(Workflow.Script.abort $(← terminal outcome))
+  | `(require $action:workflowTask else abort .$outcome:ident) => do
+    `(Workflow.Script.requireOr $(← task action) (Workflow.Script.abort $(← terminal outcome)))
   | `(require $action:workflowTask else .$outcome:ident) => do
     `(Workflow.Script.requireTask $(← task action) $(← terminal outcome))
   | `(require $action:workflowTask else do $seq:doSeq) => do

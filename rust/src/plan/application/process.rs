@@ -169,6 +169,7 @@ enum Node {
 }
 
 pub(crate) struct Prepared {
+    pub(crate) atomic_isolation: Option<crate::plan::codec::Isolation>,
     pub(in crate::plan) input: Shape,
     pub(in crate::plan) refinements: validation::Refinements,
     validation: Option<validation::Prepared>,
@@ -391,6 +392,7 @@ impl<'a> Compiler<'a> {
             blocks: BTreeMap::new(),
             steps: child.steps,
             outcomes: child.outcomes.into_iter().collect(),
+            atomic_isolation: None,
             can_fail: child.can_fail,
             entry,
             input,
@@ -632,6 +634,7 @@ impl Process {
             steps, can_fail, ..
         } = compiler;
         let program = Prepared {
+            atomic_isolation: self.atomic_isolation,
             input: self.input,
             refinements,
             validation,
@@ -641,6 +644,12 @@ impl Process {
             entry,
             blocks,
         };
+        if program.atomic_isolation.is_some() {
+            if scope != Scope::Request || self.durability.is_some() {
+                return Err("atomic workflows require one ephemeral attempt".into());
+            }
+            program.check_serial()?;
+        }
         if child {
             program.check_child()?;
         }
@@ -944,7 +953,6 @@ where
 impl Prepared {
     // Until occurrence paths include row/branch identity, a database-backed
     // receipt slot must execute at most once per activation.
-    #[cfg(feature = "databases")]
     pub(crate) fn check_serial(&self) -> Check<()> {
         let mut pending = vec![&self.entry];
         while let Some(node) = pending.pop() {
@@ -1036,6 +1044,19 @@ impl<'a> Request<'a> {
         self.overrides
             .get(&i)
             .or(self.program.steps[i].payload.as_ref())
+    }
+
+    /// Resolve every potential subject before opening a serial attempt.
+    /// Both branches participate in the same globally ordered lock protocol.
+    #[cfg(feature = "databases")]
+    pub(crate) fn subjects<'b>(
+        &'b self,
+        app: &'b Application,
+    ) -> impl Iterator<Item = (usize, &'b str)> {
+        self.program.steps.iter().filter_map(|step| {
+            step.key
+                .map(|key| (app.ops[step.operation].root, self.key(key)))
+        })
     }
 
     fn key(&self, slot: usize) -> &str {

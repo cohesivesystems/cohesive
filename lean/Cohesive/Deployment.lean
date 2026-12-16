@@ -29,13 +29,8 @@ inductive Durability where
   | asynchronous
   deriving BEq, Lean.ToJson
 
-/-- Isolation expected on the serving sessions. -/
-inductive Isolation where
-  /-- A fresh snapshot per statement with explicit conditional writes. -/
-  | readCommitted
-  /-- Requires handling serialization failures beyond this adapter's protocol. -/
-  | serializable
-  deriving BEq, Lean.ToJson
+/-- The same isolation vocabulary names session defaults and individual demands. -/
+abbrev Isolation := IR.Isolation
 
 /-- Operator-owned database requirements. Credentials remain runtime inputs. -/
 structure Postgres where
@@ -46,7 +41,7 @@ structure Postgres where
   /-- Required acknowledgment mode. -/
   durability : Durability := .synchronous
   /-- Expected session default for application transactions. -/
-  isolation : Isolation := .readCommitted
+  isolation : IR.Isolation := .readCommitted
   deriving Lean.ToJson
 
 /-- A versioned deployment owns its named resources. This host needs one coordinator. -/
@@ -160,8 +155,10 @@ inductive Gap where
   | invalidCoordinator
   /-- Choose a valid PostgreSQL major version. -/
   | invalidVersion
-  /-- This protocol requires read committed transactions. -/
+  /-- Serving sessions must default to read committed. -/
   | unsupportedIsolation
+  /-- A transaction snapshot cannot precede the subject lock of a serialized command. -/
+  | snapshotBeforeSubjectLock
   /-- Use a repository that records operation receipts. -/
   | receiptsRequired
   /-- The application requires synchronous acknowledgments. -/
@@ -222,11 +219,18 @@ def Deployment.diagnostics (d : Deployment) : List Gap :=
   let recoverable := needsFlush && (split == (i.processes matches .postgresReceiptJournal _)) &&
     i.admission.acceptLoss?.isNone &&
     i.coordinator?.any (fun p => some p.connection == journal && p.durability == .synchronous)
+  -- Acquiring a transaction advisory lock already establishes the snapshot
+  -- under repeatable read and serializable isolation. This profile cannot
+  -- then guarantee a fresh observation after waiting for the prior writer.
+  let fixedSnapshot := (d.application.workflows.any fun
+    | .pack w => w.atomicIsolation?.any (· != .readCommitted)) ||
+    i.imports.any (fun m => m.scope?.any (·.isolation != .readCommitted))
   let checks : List (Gap × Bool) := [
     (.invalidIdentity, i.id.trimAscii.isEmpty || i.revision == 0 || i.revision >= 2^53),
     (.invalidCoordinator, i.coordinator?.isNone),
     (.invalidVersion, i.coordinator?.any fun p => p.version == 0 || p.version >= 2^53),
     (.unsupportedIsolation, i.coordinator?.any fun p => p.isolation != .readCommitted),
+    (.snapshotBeforeSubjectLock, fixedSnapshot && d.application.entities.any (·.concurrency == .serialized)),
     (.receiptsRequired, !d.application.repository.receipts),
     (.durabilityConflict, needsFlush && i.coordinator?.any (·.durability != .synchronous)),
     (.serializedCommandsUnavailable, i.entities != .keyedTransactions &&
@@ -321,6 +325,11 @@ private def Deployment.prepare (d : Deployment) : Except String (Infrastructure 
       let parts := if c.components == [.fixed c.scope] then [.scope] else c.components
       if (r matches .postgres _) && parts == [.scope] then none
       else some (Placement.mk c.subject c.resource parts c.independent)
+  if d.application.workflows.any (fun | .pack w => w.atomicIsolation?.isSome) then
+    unless d.infrastructure.processes matches .hostLocal do
+      throw "atomic workflows require host-local admission without a step journal"
+    if routes.any (fun (_, r) => r matches .cosmos _) then
+      throw "atomic workflows require a single PostgreSQL authority"
   let imports ← Storage.planImports d.application d.infrastructure.imports
   -- The Cosmos profile fixes its membership at installation. An installed
   -- batch requires one transaction for both references and writes.

@@ -47,7 +47,7 @@ const HOLDING_LOCK_AT_PUBLICATION: &str =
      AND r.relation='cohesive.receipts'::regclass)";
 
 // Wait for an actual blocked backend instead of using sleeps to infer contention.
-async fn blocked(pool: &PgPool, waiting: &'static str) {
+pub(super) async fn blocked(pool: &PgPool, waiting: &'static str) {
     timeout(Duration::from_secs(4), async {
         while !sqlx::query_scalar::<_, bool>(waiting)
             .fetch_one(pool)

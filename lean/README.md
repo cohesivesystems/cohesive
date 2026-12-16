@@ -230,6 +230,12 @@ method follows the operation kind. Point reads and workflow polling use GET.
 Other HTTP operations use POST. The same path may serve both methods under
 distinct names. Ambiguous routes within a method fail during linking.
 
+### Choose a transaction boundary
+
+[Transaction scopes](design/Transactions.md) covers `Workflow.atomic`, explicit
+abort branches and `dataImport` grouping. See [atomic fulfillment](Examples/Atomic.lean)
+and [batched stock reservations](Examples/Batched.lean) for runnable deployments.
+
 ### Admit a workflow and poll its result
 
 Use `.asyncWorkflow` to declare the start and poll routes together. The

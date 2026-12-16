@@ -52,6 +52,28 @@ fn semantic_changes_distinguish_ids_tokens_order_and_data_named_source() {
 }
 
 #[test]
+fn transaction_isolation_requires_capability_and_changes_semantic_identity() {
+    let mut p = sample();
+    let original = semantic(&p);
+    p["model"]["workflows"][0][1]["atomicIsolation"] = json!("snapshot");
+    assert!(
+        package_application(&p.to_string())
+            .unwrap_err()
+            .contains("capability mismatch")
+    );
+    p["requires"]
+        .as_array_mut()
+        .unwrap()
+        .insert(1, json!("atomic-workflows"));
+    let snapshot = semantic(&p);
+    assert_ne!(original, snapshot);
+    p["model"]["workflows"][0][1]["atomicIsolation"] = json!("serializable");
+    assert_ne!(snapshot, semantic(&p));
+    p["model"]["workflows"][0][1]["atomicIsolation"] = Value::Null;
+    assert!(package_application(&p.to_string()).is_err());
+}
+
+#[test]
 fn durable_workflows_require_an_exact_manifest_and_change_the_semantic_pin() {
     let mut p = sample();
     let original = semantic(&p);

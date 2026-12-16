@@ -1,6 +1,6 @@
 //! PostgreSQL interpretation for a single pinned application on an isolated
-//! database. Direct and workflow commands commit individually with a receipt.
-//! Offline invocations commit their receipts with the entire document.
+//! database. Direct and unscoped commands commit individually. A declared
+//! transaction owns all participating reads, writes and receipts.
 //! Catalog queries run in memory over one PostgreSQL statement snapshot,
 //! optionally combined with an explicitly independent remote observation.
 //! Automatic recovery retains serial observations. Direct commands always
@@ -30,6 +30,9 @@ fn database(error: sqlx::Error) -> String {
 }
 
 mod admission;
+mod atomic;
+#[cfg(test)]
+mod atomic_tests;
 mod cosmos;
 mod deployment;
 mod http;
@@ -316,6 +319,15 @@ impl PostgresApplication {
     }
 
     async fn point(&self, i: usize, key: &str) -> Result<Option<Json>> {
+        self.point_in(i, key, None).await
+    }
+
+    async fn point_in(
+        &self,
+        i: usize,
+        key: &str,
+        conn: Option<&mut sqlx::PgConnection>,
+    ) -> Result<Option<Json>> {
         let op = &self.app.ops[i];
         let Action::Query(q) = &op.action else {
             return Err("expected point read".into());
@@ -324,14 +336,16 @@ impl PostgresApplication {
         let value: Option<Json> = if let Some(remote) = self.remotes.get(&plan.entity) {
             remote.point(key).await?
         } else {
-            sqlx::query_scalar(
+            let query = sqlx::query_scalar(
                 "SELECT body FROM cohesive.entities WHERE root=$1 AND key=$2 AND route=$3",
             )
             .bind(&plan.entity)
             .bind(key)
-            .bind(self.route(&plan.entity, key))
-            .fetch_optional(&self.pool)
-            .await
+            .bind(self.route(&plan.entity, key));
+            match conn {
+                Some(c) => query.fetch_optional(c).await,
+                None => query.fetch_optional(&self.pool).await,
+            }
             .map_err(database)?
         };
         value
@@ -365,6 +379,16 @@ impl PostgresApplication {
         q: &crate::plan::query::QueryPlan,
         args: Row,
     ) -> Result<Vec<Row>> {
+        self.acquire_rows_in(i, q, args, None).await
+    }
+
+    async fn acquire_rows_in(
+        &self,
+        i: usize,
+        q: &crate::plan::query::QueryPlan,
+        args: Row,
+        conn: Option<&mut sqlx::PgConnection>,
+    ) -> Result<Vec<Row>> {
         let roots = &self.sources[&i];
         let names: Vec<_> = roots
             .iter()
@@ -375,12 +399,15 @@ impl PostgresApplication {
         // Separate acquisition budget from endpoint result limits. Never
         // expose a prefix when either bound or a stored invariant fails.
         const SNAPSHOT_ROWS: usize = 20_000;
-        let mut stream = sqlx::query_as::<_, (String, String, Vec<String>, Json)>(
+        let query = sqlx::query_as::<_, (String, String, Vec<String>, Json)>(
             "SELECT root,key,route,body FROM cohesive.entities WHERE root=ANY($1) ORDER BY ordinal LIMIT $2",
         )
         .bind(&names)
-        .bind(SNAPSHOT_ROWS as i64 + 1)
-        .fetch(&self.pool);
+        .bind(SNAPSHOT_ROWS as i64 + 1);
+        let mut stream = match conn {
+            Some(c) => query.fetch(c),
+            None => query.fetch(&self.pool),
+        };
         let mut remaining = SNAPSHOT_ROWS;
         while let Some((root, key, route, body)) = stream.try_next().await.map_err(database)? {
             if route != self.route(&root, &key) {
@@ -565,17 +592,21 @@ impl PostgresApplication {
             return Err("invalid workflow instance".into());
         }
         let request = w.bind(&self.app, object(args.clone())?)?;
-        // Claim once before evaluating any reads. Per-step idempotence alone
-        // cannot make a second traversal of a changed database safe.
-        if sqlx::query("INSERT INTO cohesive.invocations(instance,workflow,input) VALUES ($1,$2,$3) ON CONFLICT DO NOTHING")
-            .bind(instance).bind(method).bind(&args).execute(&self.pool).await.map_err(database)?.rows_affected() == 0 {
-            let (workflow, input, outcome): (String, Json, Option<String>) =
-                sqlx::query_as("SELECT workflow,input,outcome FROM cohesive.invocations WHERE instance=$1")
-                    .bind(instance).fetch_one(&self.pool).await.map_err(database)?;
-            if workflow != method || input != args {
-                return Err("workflow occurrence reused with different intent".into());
-            }
-            return outcome.ok_or("workflow occurrence incomplete, recovery required".into());
+        if let Some(isolation) = w.atomic_isolation {
+            return self
+                .atomic_workflow(isolation, instance, method, &args, &request)
+                .await;
+        }
+        // Unscoped invocations must publish the claim before the first read.
+        if let Some(found) = Self::claim(
+            &mut *self.pool.acquire().await.map_err(database)?,
+            instance,
+            method,
+            &args,
+        )
+        .await?
+        {
+            return Ok(found);
         }
         let (outcome, failed) = request
             .walk(
@@ -590,12 +621,12 @@ impl PostgresApplication {
         if failed {
             return Err("workflow failed".into());
         }
-        sqlx::query("UPDATE cohesive.invocations SET outcome=$2 WHERE instance=$1")
-            .bind(instance)
-            .bind(outcome)
-            .execute(&self.pool)
-            .await
-            .map_err(database)?;
+        Self::complete(
+            &mut *self.pool.acquire().await.map_err(database)?,
+            instance,
+            outcome,
+        )
+        .await?;
         Ok(outcome.into())
     }
 }

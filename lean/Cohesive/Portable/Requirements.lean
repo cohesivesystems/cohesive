@@ -17,6 +17,8 @@ inductive Capability where
   | «atomic-entity»
   /-- State and the step's replay evidence publish together. -/
   | «atomic-receipts»
+  /-- One transaction per attempt, including reads, receipts and the terminal result. -/
+  | «atomic-workflows»
   /-- Queries can resolve named source catalogs. -/
   | «catalog-query»
   /-- Integer operations check the signed 64-bit range. -/
@@ -97,6 +99,7 @@ def Application.Definition.requirements (d : Application.Definition) : List Capa
     if !q.definition.enums.isEmpty then tags := tags.insert .enums
   for w in d.workflows do
     tags := (tags.insert .workflows).insert .enums
+    if w.definition.atomicIsolation.isSome then tags := tags.insert .«atomic-workflows»
     if w.definition.durability == .required then tags := tags.insert .«durable-workflows»
     if !w.definition.input.fields.isEmpty then tags := tags.insert .refinements
   for endpoint in d.endpoints do

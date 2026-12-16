@@ -98,6 +98,7 @@ jobs:
           service=$(mktemp -d)
           tar -xzf ../rust/target/cohesive-fulfillment.tar.gz -C "$service"
           python3 -B ../rust/examples/fulfillment/imports.py
+          python3 -B ../rust/examples/fulfillment/scopes.py
           python3 ../rust/examples/fulfillment/check.py --storage --host "$service/cohesive-runtime" --artifact "$service/benchmark.cohesive"
           sdk=$(mktemp -d)
           tar -xzf ../rust/target/cohesive-sdk.tar.gz -C "$sdk"

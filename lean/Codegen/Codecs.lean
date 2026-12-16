@@ -30,7 +30,7 @@ private def names : List Name :=
    ``Wire.Domain, ``Wire.Read, ``Wire.Expr, ``Wire.Outputs, ``Wire.Emission,
    ``Wire.Body, ``Transition.Trigger, ``Wire.Substitution, ``Wire.Test, ``Wire.Rule,
    ``Wire.Validation, ``Wire.Relational.Mode, ``Wire.Relational.Measure, ``Wire.Relational.Node,
-   ``Wire.Relational.QuerySpec, ``Concurrency, ``Process.WorkflowDurability, ``Repository, ``Application.SubjectCondition, ``Wire.SharedState, ``Wire.OperationSpec,
+   ``Wire.Relational.QuerySpec, ``Isolation, ``Concurrency, ``Process.WorkflowDurability, ``Repository, ``Application.SubjectCondition, ``Wire.SharedState, ``Wire.OperationSpec,
    ``Application.Status, ``Application.RequestBody, ``ErrorBody, ``Application.AdmissionPolicy,
    ``Traversal, ``Selector, ``Application.ViewPolicy, ``Wire.Endpoint, ``Wire.ModuleSpec, ``Wire.ApplicationSpec, ``Wire.ApplicationPayload]
 
@@ -93,11 +93,11 @@ private def realizationNames : List Name :=
    ``Cohesive.Realization.Rejection, ``Cohesive.Realization.HttpSpec]
 
 private def infraNames : List Name :=
-  [``Cohesive.Storage.ImportCall, ``Cohesive.Storage.ImportMode, ``Cohesive.Storage.ImportField, ``Cohesive.Storage.ImportPlan,
+  [``Cohesive.Storage.ImportUnit, ``Cohesive.Storage.ImportScope, ``Cohesive.Storage.ImportCall, ``Cohesive.Storage.ImportMode, ``Cohesive.Storage.ImportField, ``Cohesive.Storage.ImportPlan,
    ``Cohesive.Storage.Component, ``Cohesive.Realization.Cosmos, ``Cohesive.Infra.Resource, ``Cohesive.Infra.Placement,
    ``Cohesive.Infra.Obligation, ``Cohesive.Infra.Strategy, ``Cohesive.Infra.Witness,
    ``Cohesive.Infra.ItemRule, ``Cohesive.Infra.Check, ``Cohesive.Infra.Rule, ``Cohesive.Infra.Decision,
-   ``Cohesive.Infra.Durability, ``Cohesive.Infra.Isolation, ``Cohesive.Infra.Postgres,
+   ``Cohesive.Infra.Durability, ``Cohesive.Infra.Postgres,
    ``Cohesive.Infra.EntityExecution, ``Cohesive.Infra.ProcessExecution,
    ``Cohesive.Infra.AcceptAdmissionLoss, ``Cohesive.Infra.Admission,
    ``Cohesive.Infra.Infrastructure, ``Cohesive.Infra.DeploymentSpec, ``Cohesive.Infra.Gap]
@@ -151,7 +151,7 @@ private def derives (n : Name) : String :=
     else if [``Ref, ``DefinitionRef, ``DefinitionPin].contains n then "Clone, PartialOrd, Ord, "
     else if [``Wire.Refinements, ``Wire.Validation, ``Wire.Runtime.Issues,
         ``Wire.Runtime.Observed, ``Wire.Journal.ParentStatus].contains n then "Default, "
-    else if [``Cohesive.Infra.Check, ``Repository, ``Wire.Runtime.ProblemCode, ``Wire.Runtime.InputCode,
+    else if [``Cohesive.Infra.Check, ``Isolation, ``Repository, ``Wire.Runtime.ProblemCode, ``Wire.Runtime.InputCode,
         ``Wire.Placement.Limits, ``Wire.Placement.Decision].contains n then "Clone, Copy, "
     else if [``Wire.Journal.Wait, ``Process.WaitObservation, ``Wire.Journal.Start, ``Wire.Journal.Ticket,
         ``Wire.Journal.ChildRequest, ``Wire.Journal.ChildStep, ``Wire.Journal.Delivery].contains n then "Clone, "
@@ -369,7 +369,7 @@ private def declaration (n : Name) : MetaM String := do
   -- reflected constructors so adding a new enum cannot bypass strict decoding.
   let token ← if placementNames.contains n then
       ctors.allM fun ctor => do return (← getConstInfoCtor ctor).numFields == 0
-    else pure ([``Capability, ``Traversal, ``Concurrency, ``Process.WorkflowDurability, ``Process.Recovery,
+    else pure ([``Capability, ``Traversal, ``Concurrency, ``Isolation, ``Process.WorkflowDurability, ``Process.Recovery,
       ``Wire.Runtime.ProblemCode, ``Wire.Runtime.InputCode].contains n)
   let tagged := fun key => "#[serde(deny_unknown_fields, tag = " ++ reprStr key ++ ")]\n"
   let attr := if token then "#[serde(try_from = \"String\")]\n"
@@ -465,7 +465,7 @@ private def infraModule : MetaM String := do
     "pub(crate) const REPEATABLE: &str = " ++ reprStr (toJson Cohesive.Realization.repeatable).compress ++ ";\n" ++
     String.intercalate "\n" common ++ "}\n" ++
     "#[cfg(feature = \"databases\")]\npub(crate) mod infra {\n" ++
-    "use super::{Capability,Target,Shape,EnumSchema,Expr,realization::{Offer,Feature}};\nuse serde::{Deserialize, Serialize};\n" ++
+    "pub(crate) use super::Isolation;\nuse super::{Capability,Target,Shape,EnumSchema,Expr,realization::{Offer,Feature}};\nuse serde::{Deserialize, Serialize};\n" ++
     "pub(crate) const ITEM_RULES: &str = " ++ reprStr (toJson Cohesive.Infra.itemRules).compress ++ ";\n" ++
     "pub(crate) const DEPLOYMENT: &str = " ++ reprStr Cohesive.Infra.deploymentProfile ++ ";\n" ++
     "pub(crate) const PARTITION_LIMIT: usize = " ++ toString Cohesive.Infra.partitionLimit ++ ";\n" ++
@@ -490,7 +490,7 @@ elab "rustCodecs%" : term => do
     "pub(in crate::plan) const VERSION: &str = " ++ reprStr Wire.Placement.version ++ ";\n\n" ++
     String.intercalate "\n" placement ++ "}\n"
   let native := "#[cfg(feature = \"host\")]\npub(in crate::plan) mod process {\n" ++
-    "use super::{EnumSchema, Expr, Refinements, Shape, Target, WorkflowDurability};\nuse serde::{Deserialize, Serialize};\n\n" ++
+    "use super::{EnumSchema, Expr, Refinements, Shape, Target, Isolation, WorkflowDurability};\nuse serde::{Deserialize, Serialize};\n\n" ++
     "pub(in crate::plan) const REQUEST_PROFILE: &str = " ++ reprStr Wire.requestProfile ++ ";\n" ++
     "pub(in crate::plan) const REQUEST_STAGES: [&str; 3] = [" ++
     String.intercalate ", " ([Wire.startMethod, Wire.successMethod, Wire.failureMethod].map reprStr) ++

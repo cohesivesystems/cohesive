@@ -243,6 +243,26 @@ abbrev ImportMode.output (entity : Entity s) {input : Shape} :
   | .invoke call => call.command.shape
   | _ => importShape entity
 
+/-- Which ordered writes share a transaction in an installed store. -/
+inductive ImportUnit where
+  /-- All rows of the document, including every target. -/
+  | document
+  /-- Each individual operation. -/
+  | row
+  /-- At most this many consecutive operations, in linked order. -/
+  | batch : Nat → ImportUnit
+  /-- One target root and its entire ordered storage partition key. -/
+  | partition
+  deriving BEq, Lean.ToJson
+
+/-- Transaction boundary and isolation are independent choices. -/
+structure ImportScope where
+  /-- Grouping precedes execution. -/
+  unit : ImportUnit := .document
+  /-- One attempt per group. -/
+  isolation : IR.Isolation := .readCommitted
+  deriving BEq, Lean.ToJson
+
 /-- One required array. The catalog names other raw arrays in the same
 document. No expression can read a projected row or a live repository. -/
 structure Import where
@@ -260,6 +280,8 @@ structure Import where
   mode : ImportMode (Invocation entity input) := .seed
   /-- Fields in the order required by the selected operation. -/
   project : MultiEnrichment input catalog (mode.output entity)
+  /-- One policy shared by all mappings. Omission retains whole-document publication. -/
+  scope? : Option ImportScope := none
 
 /-- Invoke a typed command for each row, in array order. -/
 def invokeFrom (collection : String) {entity : Entity s} {cmd : Schema}
@@ -309,6 +331,8 @@ structure ImportCall where
 structure ImportPlan where
   /-- Operation to execute for every projected row. -/
   mode : ImportMode ImportCall
+  /-- Absent on seeds and legacy whole-document mappings. -/
+  scope? : Option ImportScope
   /-- Required JSON array. -/
   collection : String
   /-- Exact root and revision. -/
@@ -373,7 +397,7 @@ private def Import.lower (i : Import) (m : EntityModule) (sources : List (String
     unless mode matches .invoke _ do
       unless fields.any (fun (name, expr) => name == identity && (expr matches .value (.entity _))) do
         throw "import identity must come directly from the source"
-    return ⟨mode, i.collection, ⟨i.entity.id, i.entity.revision⟩, input, lookups,
+    return ⟨mode, i.scope?, i.collection, ⟨i.entity.id, i.entity.revision⟩, input, lookups,
       (← get).toList.map Prod.snd, fields⟩
   return (← build.run {} |>.mapError (fun err => s!"{i.collection}: {err}")).1
 
@@ -382,7 +406,12 @@ Installed-store batches may target a subset. Whole-row writes resolve
 references against installed rows. Invocation batches bind command contracts.
 All modes preserve application order and exact layouts. -/
 def planImports (app : Application) (imports : List Import) : Except String (List ImportPlan) := do
-  if imports.isEmpty then return []
+  let first :: _ := imports | return []
+  unless imports.all (·.scope? == first.scope?) do throw "conflicting import transaction scopes"
+  if let some scope := first.scope? then
+    if imports.any (fun i => i.mode matches .seed) then throw "seed cannot declare an import transaction scope"
+    if let .batch n := scope.unit then
+      unless 0 < n && n < 2^53 do throw "invalid import batch size"
   let fresh := imports.any (fun i => i.mode matches .seed)
   if fresh && imports.any (fun i => !(i.mode matches .seed)) then
     throw "cannot mix seed with installed imports"

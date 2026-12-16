@@ -1,4 +1,4 @@
-//! A step owns its command transaction or borrows the import transaction. A serialized command
+//! A step owns its command transaction or borrows an enclosing transaction. A serialized command
 //! takes the subject lock *before* its first observation. Read committed
 //! gives the next statement a fresh snapshot after waiting. Never combine
 //! lock acquisition with the receipt lookup in one statement.
@@ -37,7 +37,7 @@ pub(super) async fn lock(
 enum Session<'a> {
     Optimistic,
     Serialized(Transaction<'static, Postgres>),
-    Document(&'a mut Transaction<'static, Postgres>),
+    Borrowed(&'a mut Transaction<'static, Postgres>),
 }
 
 impl Session<'_> {
@@ -45,7 +45,7 @@ impl Session<'_> {
         match self {
             Self::Optimistic => None,
             Self::Serialized(tx) => Some(tx),
-            Self::Document(tx) => Some(tx),
+            Self::Borrowed(tx) => Some(tx),
         }
     }
 }
@@ -63,13 +63,13 @@ impl<'a> Step<'a> {
         }
     }
 
-    pub fn in_document(
+    pub fn in_scope(
         db: &'a PostgresApplication,
         tx: &'a mut Transaction<'static, Postgres>,
     ) -> Self {
         Self {
             db,
-            session: Session::Document(tx),
+            session: Session::Borrowed(tx),
         }
     }
 
@@ -121,9 +121,9 @@ impl Store for Step<'_> {
         // decision evaluated under a lost lock. A conflict rolls back before
         // Operation::execute looks for a matching receipt on the pool.
         let mut tx = match std::mem::replace(&mut self.session, Session::Optimistic) {
-            Session::Document(tx) => {
+            Session::Borrowed(tx) => {
                 if !self.fence_and_record(tx, req, change).await? {
-                    return Err("import publication conflict".into());
+                    return Err("transaction publication conflict".into());
                 }
                 return Ok(true);
             }

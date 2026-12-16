@@ -1,5 +1,9 @@
 # Durable fulfillment
 
+For a single transaction across a finite workflow or an import group, see
+[transaction scopes](../lean/design/Transactions.md). The recovery protocol
+below commits individual steps and can resume after an interruption.
+
 An HTTP client can keep its original polling URL across a host crash.
 The [application](../lean/Examples/Benchmark.lean) declares the minimum
 lifetime of each accepted invocation. The [deployment](../lean/Examples/DurableFulfillment.lean)

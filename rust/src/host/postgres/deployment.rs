@@ -18,6 +18,8 @@ pub(super) struct Binding {
     // Reconstructed from the linked application for inspection, never supplied by the operator.
     #[serde(rename = "durableWorkflows")]
     durable_workflows: Vec<crate::plan::Target>,
+    #[serde(rename = "atomicWorkflows", skip_serializing_if = "Vec::is_empty")]
+    atomic_workflows: Vec<(crate::plan::Target, Isolation)>,
     #[serde(skip)]
     pub(super) primary: infra::Postgres,
     #[serde(skip)]
@@ -54,6 +56,20 @@ impl Binding {
         }
         if self.primary.isolation != Isolation::ReadCommitted {
             gaps.push(Gap::UnsupportedIsolation);
+        }
+        // A transaction-level advisory lock takes a snapshot before it
+        // waits. Serialized commands require a fresh observation afterwards.
+        let fixed_snapshot = self
+            .atomic_workflows
+            .iter()
+            .any(|(_, iso)| *iso != Isolation::ReadCommitted)
+            || self.imports.iter().any(|m| {
+                m.scope
+                    .as_ref()
+                    .is_some_and(|s| s.isolation != Isolation::ReadCommitted)
+            });
+        if app.has_serialized_roots() && fixed_snapshot {
+            gaps.push(Gap::SnapshotBeforeSubjectLock);
         }
         match &app.receipts {
             None => gaps.push(Gap::ReceiptsRequired),
@@ -145,6 +161,7 @@ impl PostgresDeployment {
         let app = Application::load(program.as_bytes())?;
         let binding = Binding {
             durable_workflows: app.durable_workflows.clone(),
+            atomic_workflows: app.atomic_workflows.clone(),
             primary,
             witnesses: spec.witnesses,
             profile: infra::DEPLOYMENT,
@@ -156,6 +173,12 @@ impl PostgresDeployment {
         let (app, rules) = qualification::bind(app)?;
         let (expected, remotes) =
             app.storage_plan(&binding.infrastructure, &binding.primary, &rules)?;
+        if !binding.atomic_workflows.is_empty() && (binding.uses_journal() || !remotes.is_empty()) {
+            return Err(
+                "atomic workflows require host-local admission on a single PostgreSQL authority"
+                    .into(),
+            );
+        }
         if !remotes.is_empty()
             && binding
                 .imports

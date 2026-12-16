@@ -463,6 +463,8 @@ structure Workflow (input : Schema) (result : EnumSchema) where
   body : Workflow.Body input.shape result
   /-- Resumption bodies for external instructions and cancellation. -/
   continuations : List (String × Workflow.Body input.shape result) := []
+  /-- When present, every operation participates in one transaction. -/
+  atomicIsolation? : Option IR.Isolation := none
   /-- Retention and rediscovery of the public invocation across a host restart. -/
   durability : IR.Process.WorkflowDurability := .optional
   /-- Attempt policy on interruption, including caller-driven resumption. -/
@@ -471,6 +473,11 @@ structure Workflow (input : Schema) (result : EnumSchema) where
   finalizer : Option IR.Process.Child := none
   /-- Source location captured by the workflow syntax. -/
   source : String := ""
+
+/-- Require a single transaction per attempt. An ordinary return commits
+and an authored failure rolls back, independently of the outcome token. -/
+def Workflow.atomic (isolation : IR.Isolation) (w : Workflow input result) : Workflow input result :=
+  { w with atomicIsolation? := some isolation }
 
 /-- One effect requested from a Lean interpreter. -/
 inductive Workflow.Step where
@@ -630,6 +637,7 @@ def Workflow.run [Monad m] [MonadExceptOf String m] (w : Workflow input result) 
     (read : Reader m := fun _ _ _ => throwThe String "missing workflow query reader")
     (onKeyedBatch : String → Array Nat → m Unit := fun _ _ => pure ()) :
     m (Terminal result) := do
+  if w.atomicIsolation?.isSome then throwThe String "atomic workflow requires a transaction interpreter"
   ofExcept (w.preflight request)
   let some result ← go request {} w.body | throwThe String "advance outside iteration"
   return result
@@ -725,6 +733,19 @@ where
       for b in branches.mergeSort (fun a b => a.id ≤ b.id) do
         if (← b.tasks.allM (perform x)) then count := count + 1
       if count >= join.mode.threshold branches.length then go x bags yes else go x bags no
+
+/-- Reference execution on one immutable snapshot. Reads and commands
+share provisional state. A failed terminal restores the entry state.
+Adapter errors yield no publishable state. Concurrency is outside this oracle. -/
+def Workflow.runAtomic {σ : Type} (w : Workflow input result) (partition : String)
+    (request : Record input.shape) (initial : σ)
+    (step : Step → StateT σ (Except String) Bool)
+    (read : Reader (StateT σ (Except String)) := fun _ _ _ => throw "missing workflow query reader") :
+    Except String (Terminal result × σ) := do
+  unless w.atomicIsolation?.isSome do throw "expected an atomic workflow"
+  let localWorkflow := { w with atomicIsolation? := none }
+  let (exit, provisional) ← (localWorkflow.run partition request step read).run initial
+  return (exit, if exit.failed then initial else provisional)
 
 /-- Keep each workflow's own indices when collecting heterogeneous definitions. -/
 inductive Workflow.Packed where

@@ -96,6 +96,10 @@ private def edge (block : Block i r) (label : String) :
 private def rejected (outcome : Case r) : Block i r :=
   fun label => pure (label, .fail outcome)
 
+/-- Terminate without committing an atomic attempt. The declared outcome
+remains observable by the caller. -/
+def abort (outcome : Case r) : Script i r α := ⟨fun _ => rejected outcome⟩
+
 private def finish (value : Case r) : Block i r :=
   fun label => pure (label, .done value)
 
@@ -129,7 +133,7 @@ cannot require independent durable admission. Cancellation finalizers still requ
 an adapter with cancellation support. -/
 def requireChild (child : Workflow params out) (args : Expr i .nil (object params.shape))
     (accepted : Case out) (rejected : Case r)
-    (_ : (child.durability == .optional && child.recovery == .continueAttempt && child.finalizer.isNone) = true :=
+    (_ : (child.atomicIsolation?.isNone && child.durability == .optional && child.recovery == .continueAttempt && child.finalizer.isNone) = true :=
       by decide) : Script i r Unit :=
   ⟨fun k label => do
     let (_, next) ← k () (label ++ "_next")

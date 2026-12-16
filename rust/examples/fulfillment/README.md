@@ -500,6 +500,10 @@ transitions and emits no events or receipts. See the
 [write policies](../../../lean/design/Storage.md#write-policies) and
 [import regression suite](imports.py) for concurrency and rollback details.
 
+The default scope is the entire document. Use [transaction scopes](../../../lean/design/Transactions.md)
+to opt into row, batch or partition commits and choose an isolation level.
+Earlier units remain committed if a later unit fails.
+
 ## Invoke a transition for each row
 
 [Invoke.lean](../../../lean/Examples/Invoke.lean) reuses the fulfillment

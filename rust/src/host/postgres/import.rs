@@ -1,13 +1,18 @@
 //! Offline document writes into one installed PostgreSQL authority.
 //! Projection is pure. Reference checks, conflicts and publication belong
-//! to one transaction. Invocations use the ordinary receipt protocol.
+//! to each declared transaction. Invocations use the ordinary receipt protocol.
 use super::{
-    Occurrence, PostgresApplication, Result, Step, concurrency, database, infra::ImportMode,
+    Occurrence, PostgresApplication, Result, Step, database,
+    infra::{ImportMode, ImportUnit, Isolation},
 };
+use crate::plan::import::Batch;
 use serde_json::{Value as Json, json};
+use std::collections::BTreeMap;
 
 impl PostgresApplication {
     /// Apply a declared write or transition document to an existing installation.
+    /// The full input is validated before any unit starts. After a failed
+    /// unit, earlier committed units remain visible and later ones never start.
     /// An upsert replaces the entire row. Identical bodies retain their version.
     /// # Errors
     /// Reject a seed, incompatible store, missing reference, duplicate insert,
@@ -21,23 +26,64 @@ impl PostgresApplication {
             return Err("import requires insert, upsert or invoke mappings".into());
         }
         let batch = self.app.import_rows(&binding.imports, bytes)?;
-        let mut tx = self.pool.begin().await.map_err(database)?;
+        let scope = binding.imports[0].scope.as_ref();
+        let isolation = scope.map_or(Isolation::ReadCommitted, |s| s.isolation);
+        let unit = scope.map_or(&ImportUnit::Document, |s| &s.unit);
+        for (i, group) in self.groups(batch, unit).into_iter().enumerate() {
+            self.apply_group(group, isolation)
+                .await
+                .map_err(|why| format!("import unit {} ({i} earlier committed): {why}", i + 1))?;
+        }
+        Ok(())
+    }
 
-        // Respect serialized commands from their first observation. Take
-        // gates in stable address order before any table-level write lock.
-        let mut gates = batch
+    // Partition grouping follows first encounter, never lexical key order.
+    // Keep source order within each group. Different entity tables do not
+    // share a partition even if their physical components happen to match.
+    fn groups(&self, batch: Batch, unit: &ImportUnit) -> Vec<Batch> {
+        if *unit == ImportUnit::Document || (batch.rows.is_empty() && batch.calls.is_empty()) {
+            return vec![batch];
+        }
+        let mut groups: Vec<Batch> = Vec::new();
+        let mut partitions = BTreeMap::new();
+        let mut index = |position: usize, root: usize, key: &str, groups: &mut Vec<Batch>| {
+            let slot = match unit {
+                ImportUnit::Row => position,
+                ImportUnit::Batch(size) => position / *size as usize,
+                ImportUnit::Partition => {
+                    let route: Vec<_> = self
+                        .route(&self.app.root(root).entity, key)
+                        .into_iter()
+                        .map(str::to_owned)
+                        .collect();
+                    *partitions.entry((root, route)).or_insert(groups.len())
+                }
+                ImportUnit::Document => 0,
+            };
+            if slot == groups.len() {
+                groups.push(Batch::default());
+            }
+            slot
+        };
+        // Calls and raw writes are mutually exclusive by admission.
+        for (i, row) in batch.rows.into_iter().enumerate() {
+            let slot = index(i, row.root, &row.key, &mut groups);
+            groups[slot].rows.push(row);
+        }
+        for (i, call) in batch.calls.into_iter().enumerate() {
+            let slot = index(i, call.root, &call.key, &mut groups);
+            groups[slot].calls.push(call);
+        }
+        groups
+    }
+
+    async fn apply_group(&self, batch: Batch, isolation: Isolation) -> Result<()> {
+        let subjects = batch
             .rows
             .iter()
             .map(|w| (w.root, w.key.as_str()))
-            .chain(batch.calls.iter().map(|c| (c.root, c.key.as_str())))
-            .filter(|(root, _)| self.app.serialized_root(*root))
-            .map(|(root, key)| (self.app.root(root).entity.as_str(), key))
-            .collect::<Vec<_>>();
-        gates.sort_unstable();
-        gates.dedup();
-        for (root, key) in gates {
-            concurrency::lock(&mut tx, self.partition(), root, key).await?;
-        }
+            .chain(batch.calls.iter().map(|c| (c.root, c.key.as_str())));
+        let mut tx = self.begin_scope(isolation, subjects).await?;
 
         // This is a maintenance operation. Readers can continue. Fence
         // competing writers through the reference check and publication.
@@ -53,15 +99,16 @@ impl PostgresApplication {
 
         // Every row observes earlier writes on the same connection. A
         // rejection aborts even the receipts of earlier successful rows.
-        for call in batch.calls {
-            self.invoke_import(&mut tx, &call)
+        for call in &batch.calls {
+            self.invoke_import(&mut tx, call)
                 .await
                 .map_err(|why| format!("{}: {why}", call.origin))?;
         }
 
-        if !batch.required.is_empty() {
-            let required = batch
-                .required
+        self.write_rows(&mut tx, &batch).await?;
+        let required: BTreeMap<_, _> = batch.rows.into_iter().flat_map(|w| w.required).collect();
+        if !required.is_empty() {
+            let required = required
                 .into_iter()
                 .map(|((root, key), origin)| {
                     json!({
@@ -84,6 +131,14 @@ impl PostgresApplication {
             }
         }
 
+        tx.commit().await.map_err(database)
+    }
+
+    async fn write_rows(
+        &self,
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        batch: &Batch,
+    ) -> Result<()> {
         // One set-based statement per nonempty root, in linked order.
         // Preserve the ordinal of replacements and the document order
         // of newly inserted rows. The primary key also fences concurrent creation.
@@ -108,7 +163,7 @@ impl PostgresApplication {
                 .bind(root)
                 .bind(Json::Array(values))
                 .bind(replace)
-                .execute(&mut *tx)
+                .execute(&mut **tx)
                 .await
                 .map_err(database)?;
             // An insert is all-or-nothing. A conflicting row failed the
@@ -117,7 +172,7 @@ impl PostgresApplication {
                 return Err(format!("{root}: insert identity already exists"));
             }
         }
-        tx.commit().await.map_err(database)
+        Ok(())
     }
 
     async fn invoke_import(
@@ -132,7 +187,7 @@ impl PostgresApplication {
             &call.args,
         )?;
         let decision = op
-            .execute(Step::in_document(self, tx))
+            .execute(Step::in_scope(self, tx))
             .await?
             .ok_or("missing transition subject")?;
         if decision["applied"] != true {

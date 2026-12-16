@@ -7,12 +7,14 @@ use super::{
     codec::{ApplicationSpec, Endpoint, ErrorBody, RequestBody, SubjectCondition},
     collection, frame, reads, valid_id, validate_path,
 };
+#[cfg(any(feature = "databases", all(unix, feature = "host")))]
+pub(crate) use process::Request;
 #[cfg(feature = "databases")]
 pub(crate) use process::StepExecutor;
+#[cfg(all(unix, feature = "host"))]
+pub(crate) use process::Work;
 #[cfg(feature = "host")]
 pub(super) use process::dependencies as workflow_dependencies;
-#[cfg(all(unix, feature = "host"))]
-pub(crate) use process::{Request, Work};
 #[cfg(feature = "host")]
 use serde_json::Value as Json;
 use serde_json::value::RawValue;
@@ -126,6 +128,9 @@ pub struct Application {
     /// Exact workflow contracts requiring retained admissions and automatic resumption.
     #[cfg(feature = "host")]
     pub(crate) durable_workflows: Vec<Target>,
+    /// Exact atomic participants for deployment diagnostics and inspection.
+    #[cfg(feature = "host")]
+    pub(crate) atomic_workflows: Vec<(Target, super::codec::Isolation)>,
     // One representative command per root provides the shared contract and seeds.
     pub(crate) roots: Vec<usize>,
     pub(crate) ops: Vec<Operation>,
@@ -277,6 +282,12 @@ impl Application {
     /// A standalone host has no admission ledger or startup dispatcher.
     #[cfg(feature = "host")]
     pub(crate) fn check_host_local(&self) -> Check<()> {
+        if let Some((target, _)) = self.atomic_workflows.first() {
+            return Err(format!(
+                "{}@{} requires a transaction-capable deployment",
+                target.id, target.revision
+            ));
+        }
         if let Some(target) = self.durable_workflows.first() {
             return Err(format!(
                 "{}@{} requires a durable workflow deployment",
@@ -364,6 +375,8 @@ impl Application {
         }
         #[cfg(feature = "host")]
         let mut durable_workflows = Vec::new();
+        #[cfg(feature = "host")]
+        let mut atomic_workflows = Vec::new();
         let mut linker = Linker::default();
         let mut roots = Vec::new();
         let mut seen = BTreeSet::new();
@@ -481,6 +494,15 @@ impl Application {
                 let body: process::Process = serde_json::from_str(raw.get()).map_err(|e| {
                     format!("{}: unsupported or invalid process node: {e}", target.id)
                 })?;
+                if let Some(isolation) = body.atomic_isolation {
+                    if !receipts {
+                        return Err(format!(
+                            "{}: atomic workflow requires a transaction-capable receipt repository",
+                            target.id
+                        ));
+                    }
+                    atomic_workflows.push((target.clone(), isolation));
+                }
                 if body.durability.is_some() {
                     durable_workflows.push(target.clone());
                 }
@@ -740,6 +762,8 @@ impl Application {
             durable,
             #[cfg(feature = "host")]
             durable_workflows,
+            #[cfg(feature = "host")]
+            atomic_workflows,
             #[cfg(feature = "host")]
             receipts: receipts.then_some(Receipts {
                 durable: repository == Repository::DurableReceipts,

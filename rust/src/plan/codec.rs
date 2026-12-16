@@ -59,6 +59,8 @@ pub(crate) enum Capability {
     AtomicEntity,
     #[serde(rename = "atomic-receipts")]
     AtomicReceipts,
+    #[serde(rename = "atomic-workflows")]
+    AtomicWorkflows,
     #[serde(rename = "catalog-query")]
     CatalogQuery,
     #[serde(rename = "checked-i64")]
@@ -110,6 +112,7 @@ impl TryFrom<String> for Capability {
         match token.as_str() {
             "atomic-entity" => Ok(Self::AtomicEntity),
             "atomic-receipts" => Ok(Self::AtomicReceipts),
+            "atomic-workflows" => Ok(Self::AtomicWorkflows),
             "catalog-query" => Ok(Self::CatalogQuery),
             "checked-i64" => Ok(Self::CheckedI64),
             "create-if-absent" => Ok(Self::CreateIfAbsent),
@@ -438,6 +441,28 @@ pub(crate) struct QuerySpec {
     pub(in crate::plan) plan: Node<Vec<String>, Target>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(try_from = "String")]
+pub(crate) enum Isolation {
+    #[serde(rename = "readCommitted")]
+    ReadCommitted,
+    #[serde(rename = "serializable")]
+    Serializable,
+    #[serde(rename = "snapshot")]
+    Snapshot,
+}
+impl TryFrom<String> for Isolation {
+    type Error = String;
+    fn try_from(token: String) -> Result<Self, String> {
+        match token.as_str() {
+            "readCommitted" => Ok(Self::ReadCommitted),
+            "serializable" => Ok(Self::Serializable),
+            "snapshot" => Ok(Self::Snapshot),
+            _ => Err(format!("unsupported Isolation token '{token}'")),
+        }
+    }
+}
+
 #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(try_from = "String")]
 pub(crate) enum Concurrency {
@@ -708,7 +733,7 @@ pub(crate) struct ApplicationPayload<F> {
 
 #[cfg(feature = "host")]
 pub(in crate::plan) mod process {
-    use super::{EnumSchema, Expr, Refinements, Shape, Target, WorkflowDurability};
+    use super::{EnumSchema, Expr, Isolation, Refinements, Shape, Target, WorkflowDurability};
     use serde::{Deserialize, Serialize};
 
     pub(in crate::plan) const REQUEST_PROFILE: &str = "transition-request/1";
@@ -1241,6 +1266,13 @@ pub(in crate::plan) mod process {
         pub(in crate::plan) outcomes: Vec<String>,
         pub(in crate::plan) entry: F,
         pub(in crate::plan) continuations: Vec<(String, F)>,
+        #[serde(rename = "atomicIsolation")]
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::plan::model::present"
+        )]
+        pub(in crate::plan) atomic_isolation: Option<Isolation>,
         #[serde(
             default,
             skip_serializing_if = "Option::is_none",
@@ -2890,6 +2922,7 @@ pub(crate) mod realization {
 }
 #[cfg(feature = "databases")]
 pub(crate) mod infra {
+    pub(crate) use super::Isolation;
     use super::{
         Capability, EnumSchema, Expr, Shape, Target,
         realization::{Feature, Offer},
@@ -2901,6 +2934,25 @@ pub(crate) mod infra {
     pub(crate) const ADMISSION_LIMIT: u64 = 100000;
     pub(crate) const PROFILE: &str = "postgres-receipts/2";
     pub(crate) const RULES: &str = "[{\"adapter\":[\"Validate the observed subject version and publish the decision and receipt in one transaction.\",\"Match retries by occurrence and compare the original intent.\"],\"assumptions\":[\"All writers use this protocol on one authoritative database with a stable dedicated schema.\",\"Retain invocation records and receipts throughout the retry horizon.\"],\"checks\":[\"deploymentPin\",\"writable\",\"entityKey\",\"receiptKey\",\"invocationKey\"],\"requirement\":\"atomic-receipts\"},{\"adapter\":[\"Validate the observed subject version and publish the decision and receipt in one transaction.\",\"Match retries by occurrence and compare the original intent.\"],\"assumptions\":[\"All writers use this protocol on one authoritative database with a stable dedicated schema.\",\"Retain invocation records and receipts throughout the retry horizon.\",\"The storage stack honors PostgreSQL WAL flushes across restart.\"],\"checks\":[\"deploymentPin\",\"writable\",\"entityKey\",\"receiptKey\",\"invocationKey\",\"loggedDeployment\",\"loggedEntities\",\"loggedReceipts\",\"loggedInvocations\",\"fsync\",\"synchronousCommit\"],\"requirement\":\"durable-receipts\"},{\"adapter\":[\"Insert on the subject key and roll back on conflict.\"],\"assumptions\":[],\"checks\":[\"entityKey\"],\"requirement\":\"create-if-absent\"},{\"adapter\":[\"Lock the root, partition and key before reading the receipt or subject.\",\"Evaluate and publish on the same transaction, including absent subjects and rejections.\"],\"assumptions\":[\"Every writer uses the same key protocol on one authoritative PostgreSQL database.\",\"Session loss aborts the transaction. Detached calculations cannot publish through another session.\"],\"checks\":[\"deploymentPin\",\"writable\",\"transactionLocks\"],\"requirement\":\"serialized-commands\"}]";
+    #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+    pub(crate) enum ImportUnit {
+        #[serde(rename = "batch")]
+        Batch(u64),
+        #[serde(rename = "document")]
+        Document,
+        #[serde(rename = "partition")]
+        Partition,
+        #[serde(rename = "row")]
+        Row,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
+    pub(crate) struct ImportScope {
+        pub(crate) unit: ImportUnit,
+        pub(crate) isolation: Isolation,
+    }
+
     #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
     #[serde(deny_unknown_fields)]
     pub(crate) struct ImportCall {
@@ -2933,6 +2985,12 @@ pub(crate) mod infra {
     #[serde(deny_unknown_fields)]
     pub(crate) struct ImportPlan {
         pub(in crate::plan) mode: ImportMode<ImportCall>,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::plan::model::present"
+        )]
+        pub(in crate::plan) scope: Option<ImportScope>,
         pub(in crate::plan) collection: String,
         pub(in crate::plan) subject: Target,
         pub(in crate::plan) input: Shape,
@@ -3062,14 +3120,6 @@ pub(crate) mod infra {
     }
 
     #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
-    pub(crate) enum Isolation {
-        #[serde(rename = "readCommitted")]
-        ReadCommitted,
-        #[serde(rename = "serializable")]
-        Serializable,
-    }
-
-    #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
     #[serde(deny_unknown_fields)]
     pub(crate) struct Postgres {
         pub(crate) connection: String,
@@ -3170,6 +3220,8 @@ pub(crate) mod infra {
         SerializedCommandsUnavailable,
         #[serde(rename = "serverVersion")]
         ServerVersion,
+        #[serde(rename = "snapshotBeforeSubjectLock")]
+        SnapshotBeforeSubjectLock,
         #[serde(rename = "transactionIsolation")]
         TransactionIsolation,
         #[serde(rename = "unsupportedAttemptPolicy")]

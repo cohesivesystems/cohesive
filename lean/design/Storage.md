@@ -210,8 +210,9 @@ serialized subject locks in sorted address order, then locks the deployment
 and takes a `SHARE ROW EXCLUSIVE` lock on the entity table. This is a
 maintenance operation. Ordinary reads continue, while other entity writers
 wait, including writers of unrelated rows. The transaction checks the
-installation and reference targets, then writes each nonempty root with
-one set-based statement. A late conflict rolls back all row changes.
+installation, writes each nonempty root with one set-based statement per
+[transaction unit](Transactions.md#installed-store-imports), then checks
+references before commit. A late conflict rolls back the current unit.
 Replacement preserves the row ordinal and increments the version only
 if the body changes. PostgreSQL identity sequences can have gaps.
 
@@ -219,7 +220,7 @@ The C# [PostgreSQL repository](../../src/adapters/Cohesive.Adapters.Postgres/Pos
 distinguishes create-only and replacement and checks batch atomicity.
 Its [conformance suite](../../src/Cohesive.Tests/Storage/Conformance/EntityRepositoryConformance.cs)
 covers stale versions, partial batches and atomic rollback. This profile
-always requires one PostgreSQL transaction and offers unconditional
+uses one PostgreSQL transaction per unit and offers unconditional
 replacement without caller-supplied version tokens. The C#
 [Cosmos repository](../../src/adapters/Cohesive.Adapters.Cosmos/CosmosEntityOutboxRepository.cs)
 can replace a document conditionally. The Rust Cosmos profile has immutable
@@ -242,7 +243,7 @@ The existing deployment profile can still read whole-row mappings. Hosts
 without the new variant reject `invoke`.
 
 Use a separate invocation document, with at most one transition mapping
-per entity. The host validates all inputs before starting the transaction.
+per entity. The host validates all inputs before starting the first transaction.
 It acquires the same gates and maintenance locks as installed row writes,
 then runs commands in application root order and source array order.
 Multiple requests can address one subject. Each sees previous writes in
@@ -260,8 +261,8 @@ import receipts use disjoint step numbers. A retry can include old and new
 occurrences. Idempotency applies to individual commands, not the file.
 
 A missing subject, rejected decision, conflicting occurrence or database
-failure before commit aborts all new writes and receipts. A rejected
-document can be corrected and retried. After an uncertain commit, resend
+failure before commit aborts the unit's new writes and receipts. Earlier
+units stay committed. A rejected document can be corrected and retried. After an uncertain commit, resend
 the original occurrences. Successful receipts preserve the decision,
 including events. The importer does not dispatch events or initiate
 external requests. This is a trusted offline operation gated by
@@ -270,14 +271,12 @@ external requests. This is a trusted offline operation gated by
 The C# [direct executor](../../src/Cohesive.Storage/DirectTransitionExecutor.cs)
 and [receipt tests](../../src/Cohesive.Tests/ExecutionKernel/DirectTransitionExecutorTests.cs)
 motivate intent checks and replay after later changes. Direct execution
-can retain a rejection independently. This import rolls back the entire
+can retain a rejection independently. The default import scope rolls back the entire
 document on rejection. The C# [staged importer proposal](https://github.com/cohesivesystems/cohesive/pull/1019)
-uses a cursor and a bounded atomic process per staged row. Here a single
-PostgreSQL transaction covers a bounded in-memory document. There is no
-cursor, background worker or pause/resume protocol. The separate
-[process transaction work](https://github.com/cohesivesystems/cohesive/issues/1035)
-covers isolation declarations and verification of participation across
-queries and transitions. Durable Rust workflow steps still commit individually.
+uses a cursor and a bounded atomic process per staged row. Here
+[transaction scopes](Transactions.md) apply to a document, a row, a
+bounded batch or one target partition. There is no cursor, background
+worker or pause/resume protocol.
 
 ### Relational imports
 

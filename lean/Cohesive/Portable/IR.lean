@@ -4,6 +4,17 @@ import Cohesive.Relations.Relation
 
 namespace Cohesive.Portable.IR
 
+/-- Isolation of one transaction attempt, shared by processes and imports.
+The deployment's session default is independent of this per-attempt demand. -/
+inductive Isolation where
+  /-- Each statement observes committed data and its own earlier writes. -/
+  | readCommitted
+  /-- One transaction snapshot. Write skew remains possible. -/
+  | snapshot
+  /-- Successful attempts must be equivalent to some serial ordering. -/
+  | serializable
+  deriving BEq, Lean.ToJson
+
 /-- Exact dependency, independent of the node or endpoint using it. -/
 structure Ref where
   /-- Stable catalog identity. -/

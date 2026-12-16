@@ -78,9 +78,14 @@ private def assignment (left : Ident) (value : TSyntax `importValue) :
   | `(importValue| $v:cohesiveExpr) => return (← `(EnrichmentField.value $(← source v)), none)
   | _ => Macro.throwUnsupported
 
+/-- One transaction policy applies to every mapping in the declaration. -/
+declare_syntax_cat importTransaction
+/-- Select document, row, batch or partition grouping and optional isolation. -/
+scoped syntax "atomic" term:max (num)? (&"isolation" term:max)? : importTransaction
+
 /-- Declare raw document arrays once and write each entity from a typed
 source. Lookups can refer to other sources regardless of write order. -/
-scoped macro "dataImport" "{" &"sources" "{" declarations:importSource+ "}"
+scoped macro "dataImport" "{" scope:(importTransaction)? &"sources" "{" declarations:importSource+ "}"
     writes:importWrite+ "}" : term => do
   let sources ← declarations.mapM fun decl => match decl with
     | `(importSource| $id:ident : collection $row:term,)
@@ -133,11 +138,23 @@ scoped macro "dataImport" "{" &"sources" "{" declarations:importSource+ "}"
         («catalog» := $db) (path% $k) (path% $occurrence) $project))
     else
       let mode ← writeMode verb
-      plans := plans.push (← `(Import.mk $(quote key) $entity $input $db $mode $project))
+      plans := plans.push (← `(Import.mk $(quote key) $entity $input $db $mode $project none))
   for (name, _) in sources do
     let key := Schema.label name
     unless roots.contains key || used.contains key do
       Macro.throwErrorAt name s!"unused import source '{key}'"
-  `([$plans,*])
+  if let some clause := scope then
+    let `(importTransaction| atomic $unit:term $[$size:num]? $[isolation $level:term]?) := clause
+      | Macro.throwUnsupported
+    let policy ← match size with
+      | none => pure unit
+      | some n => `($unit $n)
+    let iso ← match level with
+      | none => `(Portable.IR.Isolation.readCommitted)
+      | some value => pure value
+    `(([$plans,*] : List Storage.Import).map fun i =>
+      { i with scope? := some { unit := $policy, isolation := $iso } })
+  else
+    `([$plans,*])
 
 end Cohesive.RelationSyntax

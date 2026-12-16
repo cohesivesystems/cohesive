@@ -5,7 +5,7 @@ use super::{
     application::{Action, Application},
     entities::Entity,
     expressions::{Field, Read},
-    infra::{ImportField, ImportMode, ImportPlan},
+    infra::{ImportField, ImportMode, ImportPlan, ImportScope, ImportUnit},
     model::{Layout, enum_catalog},
     navigation::Path,
     strict::Exact,
@@ -142,6 +142,7 @@ impl Application {
         Ok(Prepared {
             root,
             mode,
+            scope: mapping.scope.clone(),
             collection: mapping.collection.clone(),
             sources: std::iter::once((mapping.collection.clone(), input.clone()))
                 .chain(mapping.relations.clone())
@@ -158,6 +159,7 @@ impl Application {
 pub(crate) struct Prepared {
     root: usize,
     pub(crate) mode: ImportMode<Box<BoundCall>>,
+    pub(crate) scope: Option<ImportScope>,
     collection: String,
     sources: Vec<(String, Shape)>,
     enums: Catalog,
@@ -259,6 +261,8 @@ pub(crate) struct Write {
     pub(crate) mode: ImportMode<Box<BoundCall>>,
     pub(crate) key: String,
     pub(crate) body: Json,
+    /// Targets to verify inside the same commit unit as this write.
+    pub(crate) required: BTreeMap<(String, String), String>,
 }
 
 /// A fully validated command, kept as typed slots through execution.
@@ -272,13 +276,11 @@ pub(crate) struct Call {
     pub(crate) origin: String,
 }
 
-/// References outside this document must be checked by the writer inside
-/// the transaction. The value identifies the first referring input field.
-#[derive(Debug, PartialEq)]
+/// Validated document or one ordered subset that will commit together.
+#[derive(Debug, Default, PartialEq)]
 pub(crate) struct Batch {
     pub(crate) rows: Vec<Write>,
     pub(crate) calls: Vec<Call>,
-    pub(crate) required: BTreeMap<(String, String), String>,
 }
 
 impl Application {
@@ -289,6 +291,20 @@ impl Application {
             return Ok(Vec::new());
         }
         let fresh = mappings[0].mode == ImportMode::Seed;
+        let scope = &mappings[0].scope;
+        if mappings.iter().any(|m| m.scope != *scope) {
+            return Err("conflicting import transaction scopes".into());
+        }
+        if let Some(scope) = scope {
+            if fresh {
+                return Err("seed cannot declare an import transaction scope".into());
+            }
+            if let ImportUnit::Batch(n) = scope.unit
+                && (!(1..1 << 53).contains(&n) || usize::try_from(n).is_err())
+            {
+                return Err("invalid import batch size".into());
+            }
+        }
         if mappings
             .iter()
             .any(|m| (m.mode == ImportMode::Seed) != fresh)
@@ -456,33 +472,39 @@ impl Application {
                 return Err(format!("{name}[{i}]: duplicate identity"));
             }
         }
-        let mut required = BTreeMap::new();
-        for (mapping, _, domain, name, i, _, row) in &rows {
+        // Only a whole-document transaction can assume that all of its
+        // referenced rows will be published together. For smaller units,
+        // check even in-file references against the provisional store.
+        let mut writes = Vec::with_capacity(rows.len());
+        for (mapping, plan, domain, name, i, key, row) in &rows {
+            let whole = mapping
+                .scope
+                .as_ref()
+                .is_none_or(|s| s.unit == ImportUnit::Document);
+            let mut required = BTreeMap::new();
             for (field, address) in domain.addresses(row) {
-                if !keys.contains(&(address.entity, address.id)) {
-                    let origin = format!("{name}[{i}].{field}");
-                    if mapping.mode == ImportMode::Seed {
-                        return Err(format!("{origin}: unresolved reference"));
-                    }
-                    required
-                        .entry((address.entity.to_owned(), address.id.to_owned()))
-                        .or_insert(origin);
+                if whole && keys.contains(&(address.entity, address.id)) {
+                    continue;
                 }
+                let origin = format!("{name}[{i}].{field}");
+                if mapping.mode == ImportMode::Seed {
+                    return Err(format!("{origin}: unresolved reference"));
+                }
+                required
+                    .entry((address.entity.to_owned(), address.id.to_owned()))
+                    .or_insert(origin);
             }
-        }
-        let rows = rows
-            .into_iter()
-            .map(|(mapping, plan, _, _, _, key, row)| Write {
+            writes.push(Write {
                 root: mapping.root,
                 mode: mapping.mode.clone(),
-                key,
-                body: json!(plan.state.object(&row)),
-            })
-            .collect();
+                key: key.clone(),
+                body: json!(plan.state.object(row)),
+                required,
+            });
+        }
         Ok(Batch {
-            rows,
+            rows: writes,
             calls,
-            required,
         })
     }
 }
@@ -509,7 +531,7 @@ mod tests {
         let rows = app
             .import_rows(&mappings, &serde_json::to_vec(&input).unwrap())
             .unwrap();
-        assert!(rows.required.is_empty());
+        assert!(rows.rows.iter().all(|w| w.required.is_empty()));
         assert_eq!(rows.rows.len(), expected.len());
         for (Write { mut body, .. }, target) in rows.rows.into_iter().zip(expected) {
             assert_eq!(
@@ -621,6 +643,28 @@ mod tests {
             let error = bind(forged).err().expect("invalid invocation admitted");
             assert!(error.contains(reason), "{error}");
         }
+    }
+
+    #[test]
+    fn split_import_cannot_assume_a_target_in_another_unit_will_commit() {
+        let (app, _, input, _) = fixture();
+        let (mut plans, _): (Vec<ImportPlan>, Json) =
+            serde_json::from_str(include_str!("import_vectors.json")).unwrap();
+        for plan in &mut plans {
+            plan.mode = ImportMode::Insert;
+            plan.scope = Some(ImportScope {
+                unit: ImportUnit::Row,
+                isolation: super::super::infra::Isolation::ReadCommitted,
+            });
+        }
+        let mappings = app.prepare_imports(&plans).unwrap();
+        let batch = app
+            .import_rows(&mappings, &serde_json::to_vec(&input).unwrap())
+            .unwrap();
+        let line = batch.rows.iter().find(|w| w.key == "L1").unwrap();
+        assert_eq!(line.required.len(), 2);
+        plans[0].scope = None;
+        assert!(app.prepare_imports(&plans).is_err());
     }
 
     #[test]
