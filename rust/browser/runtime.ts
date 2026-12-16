@@ -127,7 +127,14 @@ export class WorkflowHttpError extends Error {
   }
 }
 
-type Projection = "admit" | "poll" | "read" | "create" | "submit" | "decision" | "endpoint";
+/** A bounded read exceeded its public limits or could not be assembled. */
+export class ViewHttpError extends Error {
+  constructor(readonly status: number, readonly code: string) {
+    super(code);
+  }
+}
+
+type Projection = "view" | "admit" | "poll" | "read" | "create" | "submit" | "decision" | "endpoint";
 
 function isProblemCode(code: unknown): code is ProblemCode {
   return typeof code === "string" && Object.hasOwn(problemStatus, code);
@@ -146,6 +153,7 @@ async function classify(response: Response, revision: string, projection: Projec
     throw new Error(mismatch);
   }
   const text = await response.text();
+  if (!stale && projection === "view" && status === 404 && !text) return undefined;
   if (!stale && (projection === "poll" || projection === "admit")) {
     if (projection === "poll" && !text) {
       if (status === 202) return null;
@@ -175,6 +183,7 @@ async function classify(response: Response, revision: string, projection: Projec
     throw new RuntimeProblem(status, code, result.error);
   }
   if (stale) throw new Error(mismatch);
+  if (projection === "view" && typeof code === "string") throw new ViewHttpError(status, code);
   if ((projection === "poll" || projection === "admit") && typeof code === "string") {
     throw new WorkflowHttpError(status, code);
   }
@@ -297,13 +306,16 @@ export function bind<State, Command, Outcome extends string,
 }
 
 /** Execute one generated HTTP projection. A workflow outcome or a rejected
- * decision is data. Missing rows and transport failures throw. */
+ * decision is data. A missing view root resolves to undefined. */
 export async function callEndpoint<Result>(
   origin: string, revision: string, method: "GET" | "POST", route: string, chars: string,
   id: string | undefined, input: unknown, signal?: AbortSignal,
-  projection: "endpoint" | "admit" | "poll" = "endpoint",
+  projection: "endpoint" | "admit" | "poll" | "view" = "endpoint",
 ): Promise<Result> {
-  if (id !== undefined && !valid(id, chars)) throw new Error("Invalid entity ID");
+  if (projection === "view") {
+    if (!id?.trim() || id === "." || id === ".." || id.includes("\0")) throw new Error("Invalid view key");
+    id = encodeURIComponent(id);
+  } else if (id !== undefined && !valid(id, chars)) throw new Error("Invalid entity ID");
   const path = id === undefined ? route : route.replace("{id}", id);
   const response = await fetch(new URL(origin).origin + path, {
     method, signal, redirect: "error", cache: "no-store",

@@ -29,6 +29,14 @@ pub(super) async fn serve(router: Router, started: Instant) -> Result<(), String
 }
 
 pub(super) fn reply(code: StatusCode, body: impl Serialize, revision: &str) -> Response {
+    reply_bytes(
+        code,
+        serde_json::to_vec(&body).expect("scalar response"),
+        revision,
+    )
+}
+
+pub(super) fn reply_bytes(code: StatusCode, bytes: Vec<u8>, revision: &str) -> Response {
     (
         code,
         [
@@ -36,7 +44,7 @@ pub(super) fn reply(code: StatusCode, body: impl Serialize, revision: &str) -> R
             (REVISION_HEADER, revision),
             ("cache-control", "no-store"),
         ],
-        serde_json::to_vec(&body).expect("scalar response"),
+        bytes,
     )
         .into_response()
 }

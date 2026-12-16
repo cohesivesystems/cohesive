@@ -34,6 +34,8 @@ pub(crate) mod strict;
 mod transitions;
 mod typescript;
 mod validation;
+#[cfg(feature = "databases")]
+pub(crate) mod view;
 
 use codec::{OperationSpec, Repository, SharedState};
 use expressions::{Bindings, Expr};

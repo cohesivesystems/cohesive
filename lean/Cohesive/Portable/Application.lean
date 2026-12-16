@@ -790,6 +790,36 @@ structure HttpAdmission (result : EnumSchema) where
   /-- Publish a status for this outcome or mask it as an execution failure. -/
   status : Case result → Option String
 
+/-- Result shape for reusable projections, derived from the query declaration. -/
+abbrev CatalogQuery.output (_ : CatalogQuery db params result) := result
+
+/-- A public scalar selected from a query row. Missing required join partners
+fail the whole read. No unselected fields enter a response. -/
+inductive ViewField (row : Shape) where
+  /-- Publish a direct scalar under a public label. -/
+  | field {k : Scalar} (label : String) (source : Path row (.scalar k))
+  /-- Require a matching optional record and publish one of its scalar fields. -/
+  | require {child : Shape} {k : Scalar} (label : String)
+      (join : Path row (.optional child)) (source : Path child (.scalar k))
+
+/-- Project one root or return 404. View integers must fit signed 32 bits.
+Limits reject the entire response, independently of query acquisition budgets. -/
+structure HttpView (root : Shape) where
+  /-- Element contract inferred from the collection selector. -/
+  {item : Shape}
+  /-- Direct collection on the root. Retain its label in a nested reply. -/
+  collection : Path root (.collection item)
+  /-- Stable ascending UTF-16 ordinal order. Preserve bag multiplicity. -/
+  orderBy : Path item text
+  /-- Nonempty public element projection. -/
+  columns : List (ViewField item)
+  /-- Omit for a bare array. Otherwise include exactly these root scalars. -/
+  parent : Option (List (ViewField root)) := none
+  /-- Inclusive maximum number of projected items. -/
+  maxRows : Nat
+  /-- Inclusive maximum compact web JSON size in UTF-8 bytes. -/
+  maxBytes : Nat
+
 /-- Explicitly expose a typed definition through one protocol. -/
 inductive Endpoint where
   /-- Expose a full decision including the resulting state, events and references.
@@ -812,6 +842,10 @@ inductive Endpoint where
   | asyncWorkflow {input : Schema} {result : EnumSchema}
       (name path : String) (process : Workflow input result)
       (policy : HttpAdmission result)
+  /-- GET a projection of a single-root catalog query. The path ID supplies
+  the sole text parameter, regardless of its declared name. -/
+  | view {db : Catalog} {param : String} {result : Shape} (name path : String)
+      (query : CatalogQuery db (.field param text .nil) result) (policy : HttpView result)
   /-- HTTP derives the method from the definition. Prefer the checked get/post helpers. -/
   | http (name path : String) (handler : Handler) (responses : handler.Responses)
   /-- Standard input/output method name and the definition to execute. -/

@@ -74,9 +74,27 @@ pub(crate) struct WorkflowHttp {
     pub(crate) results: Vec<(String, Option<String>)>,
 }
 
+/// Only receipt deployments can bind a workflow pair or a catalog view.
+#[cfg(feature = "databases")]
+pub(crate) enum HttpBinding {
+    Direct,
+    Workflow(Arc<WorkflowHttp>),
+    View(Box<super::view::View>),
+}
+
+#[cfg(feature = "databases")]
+impl Route {
+    pub(crate) fn admission(&self) -> Option<&WorkflowHttp> {
+        match &self.binding {
+            HttpBinding::Workflow(pair) => Some(pair),
+            _ => None,
+        }
+    }
+}
+
 pub(crate) struct Route {
     #[cfg(feature = "databases")]
-    pub(crate) admission: Option<Arc<WorkflowHttp>>,
+    pub(crate) binding: HttpBinding,
     pub(crate) projection: Projection,
     pub(crate) name: String,
     pub(crate) path: String,
@@ -227,7 +245,7 @@ fn bind_admission(
                 path,
                 operation,
                 get,
-                admission: Some(pair.clone()),
+                binding: HttpBinding::Workflow(pair.clone()),
                 statuses: vec![],
                 projection: Projection::Standard,
                 fixed: None,
@@ -433,6 +451,7 @@ impl Application {
                     Endpoint::Http(..)
                     | Endpoint::Decision(..)
                     | Endpoint::Action(..)
+                    | Endpoint::View(..)
                     | Endpoint::Admission(..) => None,
                 })
                 .collect();
@@ -524,6 +543,37 @@ impl Application {
         let mut lines = BTreeMap::new();
         for endpoint in spec.endpoints {
             let (name, path, target, responses, projection, input, _errors) = match endpoint {
+                #[cfg(not(feature = "databases"))]
+                Endpoint::View(..) => return Err("HTTP views require the databases feature".into()),
+                #[cfg(feature = "databases")]
+                Endpoint::View(name, path, target, policy) => {
+                    if !receipts || !valid_id(&name) || path.contains("//") {
+                        return Err(format!("{name}: invalid receipt view binding"));
+                    }
+                    validate_path("GET", &path, false)?;
+                    let operation = linker.resolve(target)?;
+                    let Action::Catalog(q) = &linker.ops[operation].action else {
+                        return Err(format!("{name}: view requires a catalog query"));
+                    };
+                    let view = super::view::View::prepare(&q.params, &q.result, policy)
+                        .map_err(|e| format!("{name}: {e}"))?;
+                    register_route(
+                        &mut routes,
+                        Route {
+                            name,
+                            path,
+                            operation,
+                            get: true,
+                            binding: HttpBinding::View(Box::new(view)),
+                            statuses: vec![],
+                            projection: Projection::Standard,
+                            fixed: None,
+                            errors: ErrorBody::Code,
+                        },
+                        receipts,
+                    )?;
+                    continue;
+                }
                 #[cfg(not(feature = "databases"))]
                 Endpoint::Admission(..) => {
                     return Err("workflow admission requires the databases feature".into());
@@ -642,7 +692,7 @@ impl Application {
                 &mut routes,
                 Route {
                     #[cfg(feature = "databases")]
-                    admission: None,
+                    binding: HttpBinding::Direct,
                     projection,
                     name,
                     path,
@@ -659,7 +709,7 @@ impl Application {
             )?;
         }
         #[cfg(feature = "databases")]
-        for binding in routes.iter().filter_map(|r| r.admission.as_deref()) {
+        for binding in routes.iter().filter_map(Route::admission) {
             if lines.contains_key(&binding.key) {
                 return Err(format!("reserved workflow dispatch key '{}'", binding.key));
             }

@@ -253,7 +253,7 @@ impl PostgresApplication {
             .app
             .routes
             .iter()
-            .find(|r| !r.get && r.admission.as_ref().is_some_and(|p| p.key == method))
+            .find(|r| !r.get && r.admission().is_some_and(|p| p.key == method))
             .map_or_else(|| self.app.method(&method), |r| Ok(r.operation))?;
         let Action::Workflow(w) = &self.app.ops[slot].action else {
             return Err("missing durable workflow".into());

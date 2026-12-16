@@ -1,49 +1,9 @@
-//! Thin G0 HTTP adapter. Domain decisions and data selection belong to
-//! Examples.Benchmark. Only composite display routes remain local.
+//! Start a declared deployment. Only offline fixture import is domain-specific.
 mod seed;
-mod views;
-
-use axum::{
-    Router,
-    extract::{Path, State},
-    http::{StatusCode as Code, header::CONTENT_TYPE},
-    response::{IntoResponse, Response},
-    routing::get,
-};
-use cohesive_host::{PostgresApplication, PostgresDeployment};
-use serde_json::{Value as Json, json};
+use cohesive_host::PostgresDeployment;
+use serde_json::json;
 use std::{env, sync::Arc};
-use views::View;
 
-type Pg = Arc<PostgresApplication>;
-#[derive(Clone)]
-struct Host {
-    pg: Pg,
-}
-
-fn wire(code: Code, body: Vec<u8>) -> Response {
-    (code, [(CONTENT_TYPE, "application/json")], body).into_response()
-}
-fn reply(code: Code, body: Json) -> Response {
-    wire(code, body.to_string().into_bytes())
-}
-fn error(code: Code, kind: &str) -> Response {
-    reply(code, json!({"code":kind}))
-}
-fn fault() -> Response {
-    error(Code::INTERNAL_SERVER_ERROR, "ExecutionFailed")
-}
-fn failed(reason: String) -> Response {
-    eprintln!("request failed: {reason}");
-    fault()
-}
-
-async fn read(h: Host, id: String, view: View) -> Response {
-    h.pg.query("details", json!({"orderId":id}))
-        .await
-        .and_then(|rows| views::render(rows, view))
-        .unwrap_or_else(failed)
-}
 #[tokio::main]
 async fn main() -> Result<(), String> {
     let args = env::args().skip(1).collect::<Vec<_>>();
@@ -83,17 +43,7 @@ async fn main() -> Result<(), String> {
         return report.verify();
     }
     pg.verify().await?;
-    let router = Router::new()
-        .merge(pg.http_router().await?)
-        .route(
-            "/orders/{id}/details",
-            get(|State(h), Path(id)| read(h, id, View::Details)),
-        )
-        .route(
-            "/orders/{id}/availability",
-            get(|State(h), Path(id)| read(h, id, View::Availability)),
-        )
-        .with_state(Host { pg });
+    let router = pg.http_router::<()>().await?;
     let addr = env::var("COHESIVE_ADDR").unwrap_or_else(|_| "127.0.0.1:8080".into());
     let listener = tokio::net::TcpListener::bind(addr)
         .await

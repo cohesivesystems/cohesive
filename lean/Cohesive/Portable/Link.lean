@@ -393,7 +393,35 @@ private def http (name path : String) (op : IR.Application.Operation IR.Applicat
   if name.isEmpty || !valid then throw s!"invalid HTTP binding '{name}' at '{path}'"
   return .http ⟨name, segments, op⟩
 
+private def viewName (p : Path row k) : Except String String :=
+  match p.directName with
+  | some name => pure name
+  | none => throw "view selectors require direct fields"
+
+private def viewFields (fields : List (ViewField row)) (reserved : List String := []) :
+    Except String (List (String × IR.Application.ViewSource)) := do
+  let mut names := reserved
+  let mut result := #[]
+  for field in fields do
+    let (label, path) : String × IR.Application.ViewSource ← match field with
+      | .field label p => do pure (label, .field (← viewName p))
+      | .require label p q => do pure (label, .require (← viewName p) (← viewName q))
+    if label.isEmpty || names.contains label then throw s!"invalid or duplicate view field '{label}'"
+    names := label :: names
+    result := result.push (label, path)
+  return result.toList
+
 private def binding (table : Symbols) : Endpoint → Except String IR.Application.Endpoint
+  | .view name path query policy => do
+    let op ← handlerOperation table (.catalog query) ()
+    unless Get.validPartition name && Get.validPath path && !path.contains "//" do
+      throw s!"{name}: expected one view ID in '{path}'"
+    unless !policy.columns.isEmpty && [policy.maxRows, policy.maxBytes].all (fun n => 0 < n && n < 2^64) do
+      throw s!"{name}: expected view columns and positive 64-bit limits"
+    let collection ← viewName policy.collection
+    let parent ← policy.parent.mapM (viewFields · [collection])
+    return .view name path op.target ⟨collection, ← viewName policy.orderBy,
+      ← viewFields policy.columns, parent, policy.maxRows, policy.maxBytes⟩
   | .asyncWorkflow (input := input) (result := result) name path process policy => do
     let ⟨identity, pollName, pollPath, status⟩ := policy
     let op ← handlerOperation table (.mutation (.workflow (.pack process))) ()
@@ -453,6 +481,7 @@ private def bindings (opaqueKeys : Bool) (table : Symbols) (entries : List Endpo
     let endpoint ← binding table entry
     let paths : List (String × IR.Application.Method × String × List IR.Application.Segment) := match endpoint with
       | .http route => [(route.name, route.method, route.path, route.segments)]
+      | .view name path .. => [(name, .get, path, IR.Application.Segment.parse path)]
       | .admission name path _ policy =>
         [(name, .post, path, IR.Application.Segment.parse path),
          (policy.pollName, .get, policy.pollPath, IR.Application.Segment.parse policy.pollPath)]
@@ -463,7 +492,7 @@ private def bindings (opaqueKeys : Bool) (table : Symbols) (entries : List Endpo
         throw s!"duplicate name or ambiguous route '{name}' at '{path}'"
       routes := (name, verb, parts) :: routes
     match endpoint with
-    | .http .. | .admission .. => pure ()
+    | .http .. | .view .. | .admission .. => pure ()
     | .jsonLines method _ =>
       if methods.contains method then throw s!"duplicate JSON Lines method '{method}'"
       methods := methods.insert method
@@ -553,6 +582,8 @@ def Application.lower (app : Application) : Except String IR.Application.Definit
   checkChildren result dependencies
   if !app.repository.receipts && app.endpoints.any (· matches .asyncWorkflow ..) then
     throw "workflow HTTP admission requires a receipt repository"
+  if !app.repository.receipts && app.endpoints.any (· matches .view ..) then
+    throw "HTTP views require a receipt repository"
   if !app.repository.receipts && app.endpoints.any (· matches .action ..) then
     throw "HTTP actions require a receipt repository"
   return ⟨⟨app.id, app.revision⟩, app.partition, app.repository, entities, queries, workflows,

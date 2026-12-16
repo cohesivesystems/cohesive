@@ -68,6 +68,56 @@ whole command or constant record. Composite request mapping, authorization,
 OpenAPI and receipt-backed entity clients remain separate work. The memory
 receipt adapter rejects HTTP bindings.
 
+## Order details and availability
+
+[Benchmark.viewApi](../../../lean/Examples/Benchmark.lean) binds two GETs
+to the same typed `details` catalog query. The HTTP adapter passes the
+decoded key directly to the query. No JSON Lines alias is needed.
+
+| GET | Existing order | Existing order with no reservations |
+|---|---|---|
+| `/orders/{id}/details` | Order ID, status and reservations with `id` | Order with `reservations: []` |
+| `/orders/{id}/availability` | Reservation array with `reservationId` | `[]` |
+
+A missing order gives an empty 404 for either route. Items include SKU,
+quantity and current available stock. The C# [reference endpoints](https://github.com/cohesivesystems/cohesive-evals/blob/2859341b0836965113c317177d35351e05facae5/cross-layer/order-fulfillment/conditions/cohesive/src/Fulfillment.Application/Program.cs)
+also build both replies from one details read. Querying availability
+directly would lose the distinction between absence and an empty order.
+
+* The [planner](../../src/plan/view.rs) resolves the text key, collection,
+  sort field and scalar slots before serving. A duplicate root, absent
+  required join partner or projected integer outside the signed 32-bit range
+  fails the read with 500 `ExecutionFailed`. No partial list is returned.
+* The C# [nested assembler tests](../../../src/Cohesive.Adapters.Aspire.Tests/NestedResultTests.cs)
+  cover grouping repeated join rows by identity and conflicting duplicates.
+  Here `collect` already supplies one bag per parent. Views retain duplicates
+  and sort stably by UTF-16 ordinal reservation ID in Rust. Any identity
+  grouping belongs in the relation.
+* The [reference response limits](https://github.com/cohesivesystems/cohesive-evals/blob/2859341b0836965113c317177d35351e05facae5/cross-layer/order-fulfillment/conditions/cohesive/src/Fulfillment.Application/ReadResults.cs)
+  apply independently to each final response. More than 1,000 items or
+  1,000,000 bytes of [compact web JSON](../../src/host/postgres/http/encoding.rs)
+  gives 422 `ReadResultTooLarge`. These are materialized response limits.
+  They do not bound database work or peak memory.
+
+Generate a pinned client after building the deployment with the database feature.
+
+```sh
+mkdir -p rust/target/views
+rust/target/release/cohesive view-types rust/target/benchmark.cohesive > rust/target/views/views.ts
+cp rust/browser/runtime.ts rust/target/views/
+```
+
+```ts
+import { views } from "./views.js"
+
+const order = await views.details(origin, orderId)
+const lines = await views.availability(origin, orderId)
+```
+
+An empty 404 resolves to `undefined`. A failed projection throws
+`ViewHttpError` with its status and code. Each call observes a fresh
+snapshot, so a concurrent update may change the result between requests.
+
 ## Workflow admission and polling
 
 [Benchmark.fulfillmentApi](../../../lean/Examples/Benchmark.lean) binds
@@ -126,7 +176,7 @@ admission pairs. Poll once per call. The caller owns the polling interval
 and retry policy. Transport errors throw. `WorkflowHttpError` exposes the HTTP
 status and any workflow error code. With Node and the repository TypeScript
 compiler installed, run `python3 -B rust/examples/fulfillment/workflow_http.py`
-to rebind both routes in Lean, compile the client and check recovery.
+to rebind workflows and views in Lean, compile both clients and check recovery.
 
 ## Reproduce the development check
 
@@ -147,8 +197,8 @@ the HTTP process exits. Omit `--evals` for the independent CI smoke test. It inc
 receipt constraint failure (SQLSTATE 23514). The failed insert must leave
 no reservation. The earlier stock decrement and order submission must survive.
 It also checks compensation, replay, setup gating and the stored model pin.
-Run `cargo test --manifest-path rust/Cargo.toml --features databases --locked --example fulfillment`
-for encoding tests. The dispatcher tests run with the database-enabled library suite.
+Run `cargo test --manifest-path rust/Cargo.toml --features databases --locked --lib`
+for the projection, encoding and dispatcher tests.
 
 With a local evaluator checkout, [check.py](check.py) reads only the shared
 [public suite](https://github.com/cohesivesystems/cohesive-evals/blob/2859341b0836965113c317177d35351e05facae5/cross-layer/order-fulfillment/conditions/conventional/tests/contract_tests.py)
@@ -317,11 +367,9 @@ curl -sS "$base/orders/$ORDER_ID/details"
   source rows and retains the interpreter work limit. These limits can fail
   small results over large datasets. They are separate from the public limits
   of 1,000 reservations and 1,000,000 encoded bytes per view.
-* [Benchmark.entityApi](../../../lean/Examples/Benchmark.lean) owns create, order and
-  inventory reads, and submit. [main.rs](main.rs) mounts the application and adds
-  the two composite views. The shared router mounts the admission/result pair.
-  There is no public JSON Lines listener. [views.rs](views.rs) sorts by UTF-16
-  ordinal ID and encodes each response for its own size check.
+* The [Lean application](../../../lean/Examples/Benchmark.lean) owns entity routes,
+  workflow admission and polling, and both view projections.
+  [main.rs](main.rs) mounts the shared router. There is no public JSON Lines listener.
 * In the default deployment [the dispatcher](../../src/host/postgres/admission.rs) uses the declared capacity of 1,000 admitted request identities and
   results for this host lifetime. A single worker survives caller disconnects.
   Duplicate input returns the same operation even after failure or at capacity.
@@ -407,7 +455,7 @@ invocation IDs. Do not infer cross-restart HTTP deduplication from step replay.
 ## Qualification still open
 
 The public run exercises HTTP behavior. It does not register a scored condition.
-The two composite views and offline setup remain example-specific Rust code.
+Only offline fixture import remains domain-specific in the Rust example.
 Follow-up work includes generated entity bindings, a pinned SDK and image digest,
 an isolated editable application outside the SDK source tree and qualification
 with the evaluation maintainers. Keep benchmark materials outside that workspace.

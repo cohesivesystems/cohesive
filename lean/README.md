@@ -203,7 +203,7 @@ import Examples.Store
     if endpoint.target.id != fulfill.id then none
     else match endpoint with
       | .http route => some (route.path, endpoint.target.revision)
-      | .admission _ path _ _ => some (path, endpoint.target.revision)
+      | .admission _ path _ _ | .view _ path _ _ => some (path, endpoint.target.revision)
       | .jsonLines method _ => some (method, endpoint.target.revision)
 -- Except.ok [("/fulfill", 2), ("fulfill", 2)]
 ```
@@ -263,6 +263,40 @@ the admission, including the right to replay after a restart. No JSON Lines
 alias is required. The journal reserves `http:<admission name>` for each pair.
 See the [HTTP contract and generated client](../rust/examples/fulfillment/README.md#workflow-admission-and-polling)
 and the [design review](design/WorkflowHttp.md).
+
+### Project a catalog query over HTTP
+
+Use `.view` for a keyed GET of one parent and a collected child list.
+The URL supplies the query's only text parameter. In
+[Benchmark](Examples/Benchmark.lean), the query already filters the
+order, collects reservations and left joins inventory. Both endpoints
+reference that exact query.
+
+```lean
+def reservationView (idLabel : String) : HttpView details.output where
+  collection := path% reservations
+  orderBy := path% id
+  columns := [
+    .field idLabel (path% id),
+    .field "sku" (path% sku),
+    .field "quantity" (path% quantity),
+    .require "availableStock" (path% stock) (path% available) ]
+  maxRows := 1000
+  maxBytes := 1_000_000
+
+def viewApi : List Endpoint := [
+  .view "details" "/orders/{id}/details" details {
+    reservationView "id" with
+    parent := some [.field "id" (path% id), .field "status" (path% status)] },
+  .view "availability" "/orders/{id}/availability" details (reservationView "reservationId") ]
+```
+
+`path%` resolves against the parent, item or joined shape at elaboration.
+`.require` fails the read if a join partner is absent. A missing order is
+an empty HTTP 404. An existing order with no reservations yields an object
+with `reservations: []` for details and `[]` for availability. Every field
+is selected explicitly. Both endpoints require the receipt deployment profile.
+See [view limits and TypeScript](../rust/examples/fulfillment/README.md#order-details-and-availability).
 
 ### Publish the linked application
 

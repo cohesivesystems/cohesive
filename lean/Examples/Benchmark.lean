@@ -2,7 +2,7 @@ import Examples.Shared.StockEvents
 import Examples.Availability
 import Cohesive.Realization
 /-! Order fulfillment in a fixed local scope. The application owns the admission
-contract. The host supplies operation IDs, receipt storage, views and scheduling. -/
+contract. The host supplies operation IDs, receipt storage and scheduling. -/
 open Cohesive Cohesive.Portable
 open scoped Cohesive.Entity Cohesive.ExpressionSyntax Cohesive.TransitionSyntax Cohesive.WorkflowSyntax
 
@@ -121,6 +121,25 @@ def entityApi : List Endpoint := [
   .action "submit" "/orders/{id}/submit" submit (.fixed ())
     (respond { submitted => 200, notDraft => 409 }) orderSummary .code ]
 
+/-- Both resources observe the same query. Require the matching stock row
+rather than substituting zero or silently removing a reservation. -/
+def reservationView (idLabel : String) : HttpView details.output where
+  collection := path% reservations
+  orderBy := path% id
+  columns := [
+    .field idLabel (path% id),
+    .field "sku" (path% sku),
+    .field "quantity" (path% quantity),
+    .require "availableStock" (path% stock) (path% available) ]
+  maxRows := 1000
+  maxBytes := 1_000_000
+
+def viewApi : List Endpoint := [
+  .view "details" "/orders/{id}/details" details {
+    reservationView "id" with
+    parent := some [.field "id" (path% id), .field "status" (path% status)] },
+  .view "availability" "/orders/{id}/availability" details (reservationView "reservationId") ]
+
 /-- Public workflow replies never expose a failed compensation as a domain decision. -/
 def fulfillmentApi (process : Workflow Request Outcome) : Endpoint :=
   .asyncWorkflow "fulfill" "/fulfillment" process {
@@ -143,22 +162,32 @@ def serviceFor (revision : Nat) (process : Workflow Request Outcome) : Applicati
   entities := [orders, inventory, reservations]
   queries := [matching, submitted, details]
   workflows := [process]
-  endpoints := entityApi ++ [fulfillmentApi process,
+  endpoints := entityApi ++ viewApi ++ [fulfillmentApi process,
     .jsonLines "draft" draft, .jsonLines "order" orderSummary,
     .jsonLines "submit" submit, .jsonLines "stock" stockSummary,
-    .jsonLines "details" details, .jsonLines "fulfill" process,
+    .jsonLines "fulfill" process,
     .jsonLines "reservation" byId ]
 
-def service := serviceFor 10 fulfill
+def service := serviceFor 13 fulfill
 
 /-- Same business steps, with durable acceptance as part of the workflow contract. -/
 def durableFulfill : Workflow Request Outcome :=
   { fulfill with revision := 3, durability := .required }
 
-def durableService := serviceFor 11 durableFulfill
+def durableService := serviceFor 14 durableFulfill
 
 #guard service.checkLinks.isOk
 #guard service.lower.toOption.any (·.requirements.contains .«http-admission»)
+
+private def checkView (path : String) (policy : HttpView details.output) :=
+  ({ service with endpoints := entityApi ++ [.view "test" path details policy] } : Application).checkLinks
+
+#guard !(checkView "/bad" (reservationView "id")).isOk
+#guard !(checkView "/orders/{id}" (reservationView "id")).isOk
+#guard !(checkView "/test/{id}" (reservationView "sku")).isOk
+#guard !(checkView "/test/{id}" { reservationView "id" with maxBytes := 0 }).isOk
+#guard !(checkView "/test/{id}" { reservationView "id" with
+  parent := some [.field "reservations" (path% id)] }).isOk
 
 private def probe (identity path : String) :=
   ({ service with endpoints := entityApi ++ [

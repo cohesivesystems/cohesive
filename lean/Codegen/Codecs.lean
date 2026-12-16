@@ -31,7 +31,8 @@ private def names : List Name :=
    ``Wire.Body, ``Transition.Trigger, ``Wire.Substitution, ``Wire.Test, ``Wire.Rule,
    ``Wire.Validation, ``Wire.Relational.Mode, ``Wire.Relational.Measure, ``Wire.Relational.Node,
    ``Wire.Relational.QuerySpec, ``Concurrency, ``Process.WorkflowDurability, ``Repository, ``Application.SubjectCondition, ``Wire.SharedState, ``Wire.OperationSpec,
-   ``Application.Status, ``Application.RequestBody, ``ErrorBody, ``Application.AdmissionPolicy, ``Wire.Endpoint, ``Wire.ModuleSpec, ``Wire.ApplicationSpec, ``Wire.ApplicationPayload]
+   ``Application.Status, ``Application.RequestBody, ``ErrorBody, ``Application.AdmissionPolicy,
+   ``Application.ViewSource, ``Application.ViewPolicy, ``Wire.Endpoint, ``Wire.ModuleSpec, ``Wire.ApplicationSpec, ``Wire.ApplicationPayload]
 
 -- The native process reader shares the policy catalog with standalone
 -- schedules. The browser profile still excludes workflows entirely.
@@ -176,7 +177,8 @@ private def member (owner : Name) (name : Name) (ty : String) (vis : String) : S
   if owner == ``Wire.Placement.Stage && key == "action" ||
       owner == ``Wire.Placement.Requirement && key == "demand" then
     attrs := attrs ++ "#[serde(flatten)]\n"
-  let requiredNullable := (journalNames.contains owner || placementNames.contains owner) &&
+  let requiredNullable := (journalNames.contains owner || placementNames.contains owner ||
+      owner == ``Application.ViewPolicy) &&
     ty.startsWith "Option<" && !name.getString!.endsWith "?" && owner != ``Wire.Journal.Action &&
     owner != ``Wire.Journal.ScheduleDelivery
   if requiredNullable ||

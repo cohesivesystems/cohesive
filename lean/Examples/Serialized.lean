@@ -7,7 +7,7 @@ open Cohesive Cohesive.Portable Cohesive.Infra
 namespace Benchmark
 
 def orderedService : Application := { service with
-  revision := 10
+  revision := 15
   entities := [
     orders,
     { inventory with concurrency := .serialized },

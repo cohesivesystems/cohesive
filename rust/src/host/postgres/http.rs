@@ -1,6 +1,7 @@
 //! HTTP over the same receipt authority used by direct calls and workflow
 //! steps. Direct commands get fresh occurrences. Workflow bindings retain
 //! admission identities and expose only the declared result projection.
+mod encoding;
 use super::{Action, Application, Json, Occurrence, PostgresApplication, Result, TaskError, json};
 use crate::{
     host::{
@@ -9,9 +10,10 @@ use crate::{
     },
     plan::{
         ErrorBody, Failure,
-        application::{Projection, Route},
+        application::{HttpBinding, Projection, Route},
         runtime::{Created, ProblemCode, Rejection},
         strict,
+        view::{Projected, View},
     },
 };
 use axum::{
@@ -30,7 +32,8 @@ type Reply = (Status, Json);
 pub(super) fn check(app: &Application) -> Result<()> {
     for route in &app.routes {
         match &app.ops[route.operation].action {
-            Action::Workflow(_) if route.admission.is_some() => (),
+            Action::Workflow(_) if route.admission().is_some() => (),
+            Action::Catalog(_) if matches!(route.binding, HttpBinding::View(_)) => (),
             Action::Query(_) => (),
             Action::Create(_)
                 if !app
@@ -53,12 +56,41 @@ impl PostgresApplication {
     pub async fn http_router<S: Clone + Send + Sync + 'static>(
         self: &Arc<Self>,
     ) -> Result<Router<S>> {
-        if self.app.routes.iter().any(|r| r.admission.is_some()) {
+        if self.app.routes.iter().any(|r| r.admission().is_some()) {
             self.dispatcher
                 .get_or_try_init(|| super::admission::Dispatcher::start(self))
                 .await?;
         }
         Ok(Router::new().fallback(request).with_state(self.clone()))
+    }
+
+    async fn view_response(&self, operation: usize, view: &View, key: String) -> Result<Response> {
+        let Action::Catalog(query) = &self.app.ops[operation].action else {
+            return Err("expected catalog view".into());
+        };
+        let rows = self
+            .acquire_rows(operation, query, view.arguments(key))
+            .await?;
+        let rev = &self.app.revision;
+        let too_large = || {
+            http::reply(
+                Status::UNPROCESSABLE_ENTITY,
+                json!({"code":"ReadResultTooLarge"}),
+                rev,
+            )
+        };
+        Ok(match view.project(rows)? {
+            Projected::Missing => http::not_found(rev),
+            Projected::TooLarge => too_large(),
+            Projected::Body(body) => {
+                let bytes = encoding::web(&body);
+                if bytes.len() as u64 > view.max_bytes {
+                    too_large()
+                } else {
+                    http::reply_bytes(Status::OK, bytes, rev)
+                }
+            }
+        })
     }
 
     async fn dispatch_http(
@@ -187,13 +219,22 @@ async fn request(
     let (status, body) = match bytes {
         Err(e) if e.status() == Status::PAYLOAD_TOO_LARGE => problem(ProblemCode::BodyTooLarge),
         Err(_) => problem(ProblemCode::UnreadableBody),
-        Ok(bytes) if let Some(policy) = &route.admission => {
+        Ok(bytes) if route.get && !bytes.is_empty() => problem(ProblemCode::UnexpectedBody),
+        Ok(_) if let HttpBinding::View(view) = &route.binding => {
+            match host.view_response(route.operation, view, key).await {
+                Ok(response) => return response,
+                Err(reason) => {
+                    eprintln!("HTTP view {} failed: {reason}", route.name);
+                    (
+                        Status::INTERNAL_SERVER_ERROR,
+                        json!({"code":"ExecutionFailed"}),
+                    )
+                }
+            }
+        }
+        Ok(bytes) if let Some(policy) = route.admission() => {
             let dispatcher = host.dispatcher.get().expect("initialized workflow HTTP");
             let result = if route.get {
-                if !bytes.is_empty() {
-                    let (status, body) = problem(ProblemCode::UnexpectedBody);
-                    return http::reply(status, body, rev);
-                }
                 dispatcher.poll(&host, policy, &key).await
             } else {
                 if let Err((status, body)) = json_media(&headers) {

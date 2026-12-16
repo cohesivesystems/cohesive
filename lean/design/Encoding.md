@@ -310,6 +310,16 @@ full decision and an exact point read requests a projection.
 Named fields ending in `?` in Lean use omission. For example, unrefined
 commands omit `refinements`. An explicit null there fails decoding.
 
+The `http-view` capability adds a `view` tuple with a name, keyed GET path,
+exact catalog query reference and `ViewPolicy`. Each labeled `ViewSource`
+selects a direct scalar or requires an optional record and selects its scalar.
+The required `parent` member is null for a bare array. A list selects a
+nested object with those root fields and the named collection. The reader
+resolves all slots against the inferred query output. The collection,
+UTF-16 ordinal order key, output labels and positive limits contribute to
+the application fingerprint. A change to the presentation alone leaves
+the referenced query unchanged.
+
 The `http-admission` capability adds a single `admission` tuple with a
 name, POST path, exact workflow target and `AdmissionPolicy`. The policy
 contains the separate identity field, polling name and template, and one

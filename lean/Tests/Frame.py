@@ -113,7 +113,12 @@ def test(directory):
         return payload, next(p["reference"] for p in pins if p["reference"]["kind"] == "workflow")
 
     local, before = fulfillment("optional")
-    assert "http-admission" in local["requires"]
+    assert {"http-view", "http-admission"} <= set(local["requires"])
+    details, availability = [e["view"] for e in local["model"]["endpoints"] if "view" in e]
+    assert details[2] == availability[2] == {"id": "fulfillment/details", "revision": 1}
+    assert details[3]["parent"] == [["id", {"field": "id"}], ["status", {"field": "status"}]]
+    assert availability[3]["parent"] is None
+    assert availability[3]["columns"][-1] == ["availableStock", {"require": ["stock", "available"]}]
     admission, = [e["admission"] for e in local["model"]["endpoints"] if "admission" in e]
     assert admission[2] == before["target"] and admission[3]["identity"] == "requestId"
     durable, after = fulfillment("required")

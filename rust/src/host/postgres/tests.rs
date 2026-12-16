@@ -260,7 +260,7 @@ async fn live_workflow_replay() {
     let mut incomplete = 0;
     for (id, mut args, outcome) in rows {
         let route = pg.app.routes.iter().find(|r| r.name == "fulfill").unwrap();
-        let key = &route.admission.as_ref().unwrap().key;
+        let key = &route.admission().unwrap().key;
         let replay = pg
             .workflow_at(route.operation, key, &id, args.clone())
             .await;

@@ -1,5 +1,7 @@
 """Run a Lean-only HTTP rebind through the generated client and a real recovery worker."""
 import argparse
+import hashlib
+import json
 import os
 from pathlib import Path
 import shutil
@@ -13,6 +15,7 @@ from recovery import interrupt, until
 # tests that visibility is scoped to an admission, not just the operation type.
 SOURCE = """import Examples.Shared.LocalInfra
 open Cohesive Cohesive.Portable Cohesive.Infra Benchmark
+open scoped Cohesive.ExpressionSyntax
 
 def job (name path pollName pollPath : String) : Endpoint :=
   .asyncWorkflow name path durableFulfill {
@@ -23,10 +26,14 @@ def job (name path pollName pollPath : String) : Endpoint :=
 
 def api : Application :=
   { durableService with
-    revision := 12
+    revision := 16
     endpoints := [
       job "start" "/jobs" "inspect" "/jobs/{id}/state",
       job "other" "/other" "observe" "/other/{id}",
+      .view "summary" "/jobs/{id}/summary" details {
+        reservationView "line" with parent := some [.field "state" (path% status)] },
+      .view "lines" "/items/{id}" details (reservationView "line"),
+      .view "small" "/small/{id}" details { reservationView "line" with maxBytes := 2 },
       .jsonLines "order" orderSummary, .jsonLines "stock" stockSummary,
       .jsonLines "reservation" byId ] }
 
@@ -36,7 +43,8 @@ def main : IO Unit := (realize api { localInfra with
 """
 
 CLIENT = """import { workflows as api } from "./workflows.js";
-import { WorkflowHttpError } from "./runtime.js";
+import { views, revision } from "./views.js";
+import { WorkflowHttpError, ViewHttpError } from "./runtime.js";
 const request = { retryKey: "one", orderId: "A", sku: "X", quantity: 1 };
 
 async function error(p: Promise<unknown>, status: number, code?: string) {
@@ -49,11 +57,39 @@ async function error(p: Promise<unknown>, status: number, code?: string) {
 
 export async function check(origin: string, first: boolean) {
   if (false) {
+    // @ts-expect-error the root ID was omitted
+    (await views.summary(origin, "A"))?.id;
+    // @ts-expect-error the child ID has a new label
+    (await views.lines(origin, "A"))?.[0].reservationId;
+    // @ts-expect-error no previous route is exposed
+    await views.details(origin, "A");
+    // @ts-expect-error a view needs a text key
+    await views.lines(origin, 42);
     // @ts-expect-error the identity belongs to this binding
     await api.start(origin, { orderId: "A", sku: "X", quantity: 1 });
     // @ts-expect-error the workflow is private under its previous name
     await api.fulfill(origin, request);
   }
+  if (await views.summary(origin, "missing") !== undefined) throw new Error("missing root");
+  const empty = await views.small(origin, "Café /?#");
+  if (!empty || empty.length) throw new Error("expected empty list at the exact byte limit");
+  const current = await views.summary(origin, "A");
+  if (!current || "id" in current || current.state !== (first ? "Draft" : "Submitted"))
+    throw new Error("incorrect parent projection");
+  if (!first) {
+    const lines = await views.lines(origin, "A");
+    if (lines?.length !== 1 || lines[0].line !== "A" || lines[0].availableStock !== 2 ||
+        JSON.stringify(current.reservations) !== JSON.stringify(lines)) throw new Error("item projection");
+    try {
+      await views.small(origin, "A");
+      throw new Error("missing size rejection");
+    } catch (e) {
+      if (!(e instanceof ViewHttpError && e.code === "ReadResultTooLarge" && e.status === 422)) throw e;
+    }
+  }
+  const stale = await fetch(origin + "/items/A", { headers: {"x-cohesive-revision": "stale"} });
+  if (stale.status !== 412 || stale.headers.get("x-cohesive-revision") !== revision ||
+      stale.headers.get("cache-control") !== "no-store") throw new Error("missing view pin");
   const { operationId: id, resultUrl } = await api.start(origin, request);
   if (resultUrl !== "/jobs/" + id + "/state") throw new Error(resultUrl);
   if (await api.observe(origin, id) !== undefined) throw new Error("cross-binding disclosure");
@@ -73,13 +109,35 @@ export async function check(origin: string, first: boolean) {
 """
 
 
+def reject_forged_views(compiler, artifact):
+    """Reissue the digest so the independent Rust linker has to check the route."""
+    path = artifact.with_name("invalid.cohesive")
+    for index, value, reason in [
+        (1, "/jobs/{id}/state", "ambiguous route"),
+        (1, "/missing", "requires /{id}"),
+        (2, {"id": "fulfillment/details", "revision": 999}, "unresolved target"),
+        (2, {"id": "fulfillment/submit", "revision": 3}, "requires a catalog query"),
+    ]:
+        model = json.loads(artifact.read_bytes())["model"]
+        binding = next(e["view"] for e in model["program"]["endpoints"] if "view" in e)
+        binding[index] = value
+        raw = json.dumps(model, ensure_ascii=False, separators=(",", ":"))
+        digest = hashlib.sha256(raw.encode()).hexdigest()
+        path.write_text('{"sha256":"' + digest + '","model":' + raw + '}')
+        result = subprocess.run([compiler, "view-types", path], capture_output=True, text=True)
+        assert result.returncode and reason in result.stderr, result.stderr
+
+
 def compile_client(tmp, compiler):
-    """Compile an alternate declaration and its pinned workflow-only TypeScript surface."""
+    """Compile an alternate declaration and its pinned workflow and view clients."""
     artifact = tmp / "deployment.cohesive"
     entry = tmp / "Jobs.lean"
     entry.write_text(SOURCE)
     subprocess.run(["lake", "build", "Examples.Shared.LocalInfra"], cwd=ROOT / "lean", check=True)
     subprocess.run([compiler, "deployment", entry, artifact], cwd=ROOT / "lean", check=True)
+    reject_forged_views(compiler, artifact)
+    with (tmp / "views.ts").open("w") as file:
+        subprocess.run([compiler, "view-types", artifact], stdout=file, check=True)
     with (tmp / "workflows.ts").open("w") as file:
         subprocess.run([compiler, "workflow-types", artifact], stdout=file, check=True)
     (tmp / "client.ts").write_text(CLIENT)
@@ -108,13 +166,17 @@ def main():
     with tempfile.TemporaryDirectory() as directory:
         tmp = Path(directory)
         artifact = compile_client(tmp, args.bin.resolve() / "cohesive")
-        seed = dict(orders=[dict(id="A", status="Draft")],
+        seed = dict(orders=[dict(id="A", status="Draft"), dict(id="Café /?#", status="Draft")],
                     inventory=[dict(sku="X", available=3)], reservations=[])
         with temporary_postgres("postgres:17-alpine") as (url, sql):
             with serve(args, tmp, url, seed, artifact, crash=True) as base:
                 interrupt(sql, "true")
                 send(base, "POST", "/fulfillment", 404, {})
                 send(base, "POST", "/jobs", 400, dict(requestId="r", orderId="A", sku="X", quantity=1))
+                send(base, "GET", "/orders/A/details", 404)
+                send(base, "GET", "/orders/A/availability", 404)
+                send(base, "POST", "/items/A", 405, {})
+                send(base, "GET", "/items/A", 400, {})
                 path = client(tmp, base, True)
                 send(base, "POST", path, 405, {})
                 send(base, "GET", path, 400, {})
@@ -124,7 +186,7 @@ def main():
                 until(lambda: send(base, "GET", path, (202, 200)))
                 assert client(tmp, base, False) == path
                 assert sql("SELECT count(*) FROM cohesive.invocations") == "1"
-    print("Generated workflow client, scoped polling and restart passed")
+    print("Generated workflow and view clients, scoped polling and restart passed")
 
 
 if __name__ == "__main__":

@@ -81,6 +81,8 @@ pub(crate) enum Capability {
     HttpAction,
     #[serde(rename = "http-admission")]
     HttpAdmission,
+    #[serde(rename = "http-view")]
+    HttpView,
     #[serde(rename = "initializers")]
     Initializers,
     #[serde(rename = "json-lines")]
@@ -117,6 +119,7 @@ impl TryFrom<String> for Capability {
             "http" => Ok(Self::Http),
             "http-action" => Ok(Self::HttpAction),
             "http-admission" => Ok(Self::HttpAdmission),
+            "http-view" => Ok(Self::HttpView),
             "initializers" => Ok(Self::Initializers),
             "json-lines" => Ok(Self::JsonLines),
             "named-events" => Ok(Self::NamedEvents),
@@ -592,6 +595,29 @@ pub(crate) struct AdmissionPolicy {
 }
 
 #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub(crate) enum ViewSource {
+    #[serde(rename = "field")]
+    Field(String),
+    #[serde(rename = "require")]
+    Require(String, String),
+}
+
+#[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ViewPolicy {
+    pub(in crate::plan) collection: String,
+    #[serde(rename = "orderBy")]
+    pub(in crate::plan) order_by: String,
+    pub(in crate::plan) columns: Vec<(String, ViewSource)>,
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub(in crate::plan) parent: Option<Vec<(String, ViewSource)>>,
+    #[serde(rename = "maxRows")]
+    pub(in crate::plan) max_rows: u64,
+    #[serde(rename = "maxBytes")]
+    pub(in crate::plan) max_bytes: u64,
+}
+
+#[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
 pub(crate) enum Endpoint {
     #[serde(rename = "action")]
     Action(
@@ -611,6 +637,8 @@ pub(crate) enum Endpoint {
     Http(String, String, Target, Vec<Status>),
     #[serde(rename = "jsonLines")]
     JsonLines(String, Target),
+    #[serde(rename = "view")]
+    View(String, String, Target, ViewPolicy),
 }
 
 #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]

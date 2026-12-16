@@ -255,6 +255,30 @@ fn quote(s: &str) -> String {
     serde_json::to_string(s).unwrap()
 }
 
+fn field_type(k: &Kind, inline: Option<&super::Catalog>) -> String {
+    match k {
+        Kind::Flag => "boolean".to_owned(),
+        Kind::Integer => "number".to_owned(),
+        Kind::Text => "string".to_owned(),
+        Kind::Enum(id) if inline.is_some() => inline.unwrap()[id]
+            .cases
+            .iter()
+            .map(|(_, wire)| quote(wire))
+            .collect::<Vec<_>>()
+            .join(" | "),
+        Kind::Enum(id) => {
+            format!("EnumValues[{}]", serde_json::to_string(id).unwrap())
+        }
+        Kind::Object(item) => format!("{{ {} }}", fields(item, None, &[], inline)),
+        Kind::Optional(item) => {
+            format!("{{ {} }} | null", fields(item, None, &[], inline))
+        }
+        Kind::Collection(item) => {
+            format!("ReadonlyArray<{{ {} }}>", fields(item, None, &[], inline))
+        }
+    }
+}
+
 fn fields(
     s: &Shape,
     input: Option<&validation::Prepared>,
@@ -267,27 +291,7 @@ fn fields(
             let ty = if let Some((_, id)) = refs.iter().find(|(field, _)| field == name) {
                 format!("RefinedValues[{}]", serde_json::to_string(id).unwrap())
             } else {
-                match k {
-                    Kind::Flag => "boolean".to_owned(),
-                    Kind::Integer => "number".to_owned(),
-                    Kind::Text => "string".to_owned(),
-                    Kind::Enum(id) if inline.is_some() => inline.unwrap()[id]
-                        .cases
-                        .iter()
-                        .map(|(_, wire)| quote(wire))
-                        .collect::<Vec<_>>()
-                        .join(" | "),
-                    Kind::Enum(id) => {
-                        format!("EnumValues[{}]", serde_json::to_string(id).unwrap())
-                    }
-                    Kind::Object(item) => format!("{{ {} }}", fields(item, None, &[], inline)),
-                    Kind::Optional(item) => {
-                        format!("{{ {} }} | null", fields(item, None, &[], inline))
-                    }
-                    Kind::Collection(item) => {
-                        format!("ReadonlyArray<{{ {} }}>", fields(item, None, &[], inline))
-                    }
-                }
+                field_type(k, inline)
             };
             let defaults = input.map(|v| &v.defaults[i]);
             let optional = if defaults.is_some_and(|d| d.missing.is_some()) {
@@ -320,6 +324,35 @@ struct Preview<'a> {
 }
 
 impl Application {
+    /// Export only the whitelisted fields. Query numbers have passed the
+    /// signed i32 view profile before a successful response can be sent.
+    #[cfg(feature = "databases")]
+    pub(crate) fn view_typescript(&self) -> Check<String> {
+        let mut out = format!(
+            "// Generated from admitted catalog views.\nimport {{ callEndpoint }} from \"./runtime.js\";\nexport const revision = {};\nexport const views = Object.freeze({{\n",
+            quote(&self.revision)
+        );
+        let mut found = false;
+        for route in &self.routes {
+            let super::application::HttpBinding::View(view) = &route.binding else {
+                continue;
+            };
+            let Action::Catalog(q) = &self.ops[route.operation].action else {
+                return Err("expected catalog view".into());
+            };
+            found = true;
+            let ty = field_type(&view.output(), Some(&q.enums));
+            let name = quote(&route.name);
+            let path = quote(&route.path);
+            out.push_str(&format!("  [{name}]: (origin: string, id: string, signal?: AbortSignal) => callEndpoint<{ty} | undefined>(origin, revision, \"GET\", {path}, \"\", id, undefined, signal, \"view\"),\n"));
+        }
+        if !found {
+            return Err("no catalog view endpoints".into());
+        }
+        out.push_str("});\n");
+        Ok(out)
+    }
+
     /// Only the paired workflow surface of a receipt deployment. Its input
     /// profile bounds integers to i32 before admission. No private targets,
     /// entity commands or unbounded model integers are projected.
@@ -332,7 +365,7 @@ impl Application {
         );
         let mut found = false;
         for route in &self.routes {
-            let Some(pair) = &route.admission else {
+            let Some(pair) = route.admission() else {
                 continue;
             };
             found = true;

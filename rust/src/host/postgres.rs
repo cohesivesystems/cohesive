@@ -280,6 +280,17 @@ impl PostgresApplication {
         let Action::Catalog(q) = &self.app.ops[i].action else {
             return Err("expected catalog query".into());
         };
+        Ok(q.normalized_rows(self.acquire_rows(i, q, args).await?))
+    }
+
+    // HTTP views consume typed rows directly. Only the general query boundary
+    // needs a complete JSON copy of the unprojected result.
+    async fn acquire_rows(
+        &self,
+        i: usize,
+        q: &crate::plan::query::QueryPlan,
+        args: Row,
+    ) -> Result<Vec<Row>> {
         let roots = &self.sources[&i];
         let names: Vec<_> = roots
             .iter()

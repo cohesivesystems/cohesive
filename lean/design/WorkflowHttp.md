@@ -159,8 +159,10 @@ must remain distinguishable from a live probe and a kernel proof.
 
 [Benchmark.fulfillmentApi](../Examples/Benchmark.lean) declares the pair.
 The [generic dispatcher](../../rust/src/host/postgres/admission.rs) realizes
-local and durable admission. The [example](../../rust/examples/fulfillment/main.rs)
-still owns the two composite reads.
+local and durable admission. [Benchmark.viewApi](../Examples/Benchmark.lean)
+declares both composite reads. The [view planner](../../rust/src/plan/view.rs)
+orders the collected items locally. The [example](../../rust/examples/fulfillment/main.rs)
+mounts one router and retains the offline seed importer.
 
 | Public operation | Required declaration | Runtime responsibility |
 |---|---|---|

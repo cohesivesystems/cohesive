@@ -160,6 +160,13 @@ impl PostgresDeployment {
         })
     }
 
+    /// Project read-only catalog views into a pinned TypeScript client.
+    /// # Errors
+    /// Returns an error when no views were declared.
+    pub fn view_typescript(&self) -> Result<String> {
+        self.app.view_typescript()
+    }
+
     /// Project the admitted workflow POST and GET pairs for this deployment.
     /// # Errors
     /// Returns an error when no such bindings were declared.
