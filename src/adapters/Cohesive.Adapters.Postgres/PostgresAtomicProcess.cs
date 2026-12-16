@@ -30,7 +30,9 @@ public sealed partial class PostgresPersistenceRegistration
     internal IAtomicProcessBinding BindAtomicCore<TInput, TResult>(Process<TInput, TResult> process,
         InteractionAuthorityScope scope, IEnumerable<ProcessDependency> dependencies,
         Func<OperationContext, EntitySnapshot, ValueTask<bool>> authorizeResource, ShapeGraph? shapeGraph,
-        Action<EntityDefinition>? validateResource, Func<OperationContext, NpgsqlTransaction, ValueTask>? admit)
+        Action<EntityDefinition>? validateResource, Func<OperationContext, NpgsqlTransaction, ValueTask>? admit,
+        ExecutionDefinitionReference? guarded = null,
+        Func<OperationContext, NpgsqlTransaction, EntitySnapshot, ValueTask>? check = null)
     {
         ArgumentNullException.ThrowIfNull(process);
         ArgumentNullException.ThrowIfNull(scope);
@@ -39,7 +41,7 @@ public sealed partial class PostgresPersistenceRegistration
         ArgumentException.ThrowIfNullOrWhiteSpace(scope.Tenant);
         if (process.Definition.AtomicIsolation is null)
             throw new ArgumentException("Require atomicity on the Process before binding.", nameof(process));
-        var operations = new Participants(this, scope.Tenant, authorizeResource, validateResource);
+        var operations = new Participants(this, scope.Tenant, authorizeResource, validateResource, guarded, check);
         var participants = new HashSet<ExecutionDefinitionReference>();
         foreach (var dependency in dependencies)
         {
@@ -48,6 +50,8 @@ public sealed partial class PostgresPersistenceRegistration
                 throw new ArgumentException($"Duplicate participant '{dependency.Reference.DefinitionId}'.", nameof(dependencies));
             dependency.Contribute(operations);
         }
+        if ((guarded is null) != (check is null) || guarded is not null && !operations.Writes.ContainsKey(guarded))
+            throw new ArgumentException("The guarded transition must be bound to this atomic Process.", nameof(guarded));
         var compilation = process.Compile(new(operations.Links, shapeGraph: shapeGraph,
             nonEmittingOperations: participants));
         if (!compilation.IsSuccessful)
@@ -84,7 +88,9 @@ public sealed partial class PostgresPersistenceRegistration
     }
 
     sealed class Participants(PostgresPersistenceRegistration storage, string partition,
-        Func<OperationContext, EntitySnapshot, ValueTask<bool>> authorize, Action<EntityDefinition>? validateResource) : IProcessDependencyReceiver
+        Func<OperationContext, EntitySnapshot, ValueTask<bool>> authorize, Action<EntityDefinition>? validateResource,
+        ExecutionDefinitionReference? guarded, Func<OperationContext, NpgsqlTransaction, EntitySnapshot, ValueTask>? check)
+        : IProcessDependencyReceiver
     {
         internal readonly List<ProcessDefinitionLink> Links = [];
         internal readonly Dictionary<ExecutionDefinitionReference,
@@ -98,6 +104,8 @@ public sealed partial class PostgresPersistenceRegistration
             var plan = storage.PrepareLocalPlan(repository.EntityDefinition, transition);
             validateResource?.Invoke(repository.EntityDefinition);
             var creates = plan.Definition.SubjectCreation is not null;
+            if (creates && guarded == transition.Reference)
+                throw new ArgumentException("A participant must come from existing locked state.", nameof(guarded));
             if (creates)
                 repository.CreationCapabilities.Require(EntityCreationPolicy.IfAbsent);
             Links.Add(new(transition.Reference, ProcessDefinitionLinkKind.Transition, plan.Definition.Input, plan.Definition.Outcome));
@@ -115,8 +123,15 @@ public sealed partial class PostgresPersistenceRegistration
                 }
                 else
                 {
+                    async ValueTask<bool> AuthorizeParticipant(OperationContext ctx, EntitySnapshot row)
+                    {
+                        if (!await authorize(ctx, row).ConfigureAwait(false)) return false;
+                        await check!(ctx, tx, row).ConfigureAwait(false);
+                        return true;
+                    }
                     var applied = await repository.ApplyLocalAsync(tx, context, partition, id, plan,
-                        invocation.Input, invocation.Activation, authorize).ConfigureAwait(false);
+                        invocation.Input, invocation.Activation, guarded == transition.Reference ? AuthorizeParticipant : authorize)
+                        .ConfigureAwait(false);
                     if (applied is not { } result)
                         return Failure("processes.atomic.subjectMissing", "The subject does not exist in the admitted partition.");
                     decision = result.Decision;

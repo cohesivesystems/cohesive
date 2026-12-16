@@ -11,6 +11,21 @@ using Cohesive.Transitions.Authoring;
 
 namespace Cohesive.Api.Execution.Services;
 
+/// <summary>Required route values for a subject. Identity and scope never come from this collection.</summary>
+public readonly struct SubjectRouteValues(IReadOnlyDictionary<string, object?> values)
+{
+    /// <summary>Return the required route segment as text.</summary>
+    public string this[string name] => values.TryGetValue(name, out var value) && value?.ToString() is { Length: > 0 } text
+        ? text : throw new ArgumentException($"Missing route value '{name}'.", nameof(name));
+}
+
+/// <summary>Actor-bound Process inputs carry their verified user in the required logical field Actor.</summary>
+public interface IActorCommand
+{
+    /// <summary>Authenticated principal identifier. Also checked on direct service invocation.</summary>
+    string Actor { get; }
+}
+
 /// <summary>Authors an atomic command family and separately authorized entity reads on a fresh service.</summary>
 /// <remarks>Post, Get and GetMany return new builders. A shared prefix can be extended and built independently.</remarks>
 public sealed class ServiceSubjectBuilder<T> where T : struct, Enum
@@ -81,6 +96,31 @@ public sealed class ServiceSubjectBuilder<T> where T : struct, Enum
         return AddPost(id, route, process, subject, input, write, check);
     }
 
+    /// <summary>Project route values and the authenticated actor into an atomic command.
+    /// A participant grant applies only when the Process invokes its selected transition.</summary>
+    public ServiceSubjectBuilder<T> PostAs<TBody, TInput>(string id, string route, ProcessModel<TInput, T> process,
+        string[] parameters, Func<SubjectRouteValues, PrincipalRef, TBody, TInput> input,
+        ApiAuthorizationRequirement? write = null, ParticipantGrant? participant = null)
+        where TBody : notnull where TInput : notnull, IActorCommand
+    {
+        ArgumentNullException.ThrowIfNull(input);
+        if (access?.Directory is null || process.Definition.Definition.AtomicIsolation is null)
+            throw new ArgumentException("PostAs requires an atomic Process and a current membership directory.");
+        var http = new HttpBinding("POST", route, Parameters(parameters), new(typeof(TBody)));
+        var validator = inputs?.For<TBody>();
+        var next = service.Operation(id).Require(write ?? this.write).Run(process.Definition).ExecuteEphemerally(timeout);
+        return new(this, next, commands.Add(document => ServiceSubjectApi<T>.Create(document, id, process,
+            ServiceApiProjection.ProjectSubjectResponses<TBody, TInput, T>(document, id, process.Definition,
+                http, rules, null, validator is null ? null : body => validator.Validate(body).IsValid, input), participant)), reads);
+    }
+
+    static HttpParameter[] Parameters(string[] names)
+    {
+        if (names.Length == 0 || names.Distinct(StringComparer.OrdinalIgnoreCase).Count() != names.Length)
+            throw new ArgumentException("Declare distinct required route parameters.", nameof(names));
+        return names.Select(name => new HttpParameter(name, HttpParameterSource.Route, typeof(string))).ToArray();
+    }
+
     ServiceSubjectBuilder<T> AddPost<TBody, TInput>(string id, string route, ProcessModel<TInput, T> process,
         string subject, Func<string, TBody, TInput>? input, ApiAuthorizationRequirement? requirement,
         Func<TBody, bool>? validate) where TBody : notnull where TInput : notnull
@@ -107,14 +147,22 @@ public sealed class ServiceSubjectBuilder<T> where T : struct, Enum
         ApiAuthorizationRequirement read, Func<TEntity, TView> project, string subject = "id")
         where TEntity : class where TView : notnull
     {
-        ArgumentNullException.ThrowIfNull(read);
+        return Get(id, route, entity, project, [subject], values => values[subject], read);
+    }
+
+    /// <summary>Read one scoped subject whose identity combines required route parameters.</summary>
+    public ServiceSubjectBuilder<T> Get<TEntity, TView>(string id, string route, DomainEntity<TEntity> entity,
+        Func<TEntity, TView> project, string[] parameters, Func<SubjectRouteValues, string> key,
+        ApiAuthorizationRequirement? read = null) where TEntity : class where TView : notnull
+    {
+        ArgumentNullException.ThrowIfNull(key);
         ArgumentNullException.ThrowIfNull(project);
         var query = entity.PointRead();
-        var http = new HttpBinding("GET", route, [new(subject, HttpParameterSource.Route, typeof(string))], body: null);
+        var http = new HttpBinding("GET", route, Parameters(parameters), body: null);
         var materializer = ObservationMaterializer.For<TEntity>(entity.Definition.StateShape).Compile();
-        var next = service.ReadSubject(id, query.Reference, read);
+        var next = service.ReadSubject(id, query.Reference, read ?? DefaultRead());
         return new(this, next, commands, reads.Add(document => new(document, id, http, ValueContract.FromShape(entity.Definition.Shape), typeof(TView),
-            snapshot => project(materializer.Materialize(snapshot.Entity.Observation)))));
+            snapshot => project(materializer.Materialize(snapshot.Entity.Observation)), key)));
     }
 
     /// <summary>Use the group's declared ownership policy and optional read permission override.</summary>
@@ -233,12 +281,13 @@ public sealed class ServiceSubjectGroup<T> where T : struct, Enum
 public sealed class ServiceSubjectRead
 {
     internal ServiceSubjectRead(ExecutionDefinitionDocument declaration, string id, HttpBinding http,
-        ValueContract observation, Type view, Func<EntitySnapshot, object> project)
+        ValueContract observation, Type view, Func<EntitySnapshot, object> project, Func<SubjectRouteValues, string> key)
     {
         Declaration = declaration;
         Operation = (ServiceEntityReadOperation)declaration.GetDefinition<ServiceDefinition>().Operations.Single(o => o.Id == id);
         Observation = observation;
         Project = project;
+        Key = key;
         Endpoint = new(new ApiOperation(id, ApiOperationKind.Query, typeof(string), view,
             id: new(ServiceApiProjection.OperationIdentity(declaration.Reference, id)),
             authorizationRequirements: Operation.AuthorizationRequirements,
@@ -246,6 +295,8 @@ public sealed class ServiceSubjectRead
                 new(ApiResultKind.NotFound, typeof(void)), new(ApiResultKind.Forbidden, typeof(void))]).WithHttp(http));
     }
 
+    /// <summary>Project the route to a repository identity before the authorized read.</summary>
+    public Func<SubjectRouteValues, string> Key { get; }
     internal Func<EntitySnapshot, object> Project { get; }
     /// <summary>Exact service revision.</summary>
     public ExecutionDefinitionDocument Declaration { get; }

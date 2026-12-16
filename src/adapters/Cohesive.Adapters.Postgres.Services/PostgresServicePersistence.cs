@@ -59,11 +59,14 @@ public static class PostgresServicePersistenceExtensions
         public bool SupportsCurrentMembership => true;
 
         public IAtomicProcessBinding BindAtomic<TInput, TResult>(ProcessModel<TInput, TResult> model,
-            InteractionAuthorityScope scope, ServiceProcessOperation operation, IServiceInvocationAuthorization authorization)
+            InteractionAuthorityScope scope, ServiceProcessOperation operation, IServiceInvocationAuthorization authorization,
+            ParticipantGrant? participant = null)
         {
             // The local transaction path cannot yet enlist these repository attachments.
             if (receipts is not null || stateHistory is not null || outbox is not null)
                 throw new NotSupportedException("Atomic PostgreSQL processes cannot bypass configured receipts, history or outbox storage.");
+            if (participant is not null && authorization is not IdentityServiceInvocationAuthorization { Directory: not null })
+                throw new NotSupportedException("Participant checks require a current membership directory.");
             if (authorization is IdentityServiceInvocationAuthorization { Directory: { } directory } policy)
             {
                 if (directory is not PostgresMembershipDirectory postgres ||
@@ -72,7 +75,9 @@ public static class PostgresServicePersistenceExtensions
                 return persistence.BindAtomicCore(model.Definition, scope, model.Dependencies,
                     (_, snapshot) => ValueTask.FromResult(policy.Owns(snapshot, scope.Tenant!)), null,
                     entity => policy.ValidateResource(operation, entity),
-                    (context, tx) => postgres.AdmitAsync(context, tx, policy, operation, scope.Tenant!));
+                    (context, tx) => postgres.AdmitAsync(context, tx, policy, operation, scope.Tenant!),
+                    participant?.Transition, participant is null ? null :
+                        (context, tx, row) => PostgresMembershipDirectory.RequireParticipantAsync(context, tx, policy, participant, row));
             }
             return persistence.BindAtomic(model.Definition, scope, model.Dependencies,
                 (context, snapshot) => authorization.AuthorizeResourceAsync(context, operation, snapshot),

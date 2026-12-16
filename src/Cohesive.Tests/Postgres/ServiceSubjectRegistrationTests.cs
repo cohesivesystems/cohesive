@@ -242,8 +242,9 @@ public sealed partial class ServiceSubjectRegistrationTests
     {
         public IEntityRepository Repository(ValueContract observation) => storage.Repository(observation);
         public IAtomicProcessBinding BindAtomic<TInput, TResult>(ProcessModel<TInput, TResult> model,
-            InteractionAuthorityScope scope, ServiceProcessOperation operation, IServiceInvocationAuthorization authorization) =>
-            storage.BindAtomic(model, scope, operation, authorization);
+            InteractionAuthorityScope scope, ServiceProcessOperation operation, IServiceInvocationAuthorization authorization,
+            ParticipantGrant? participant = null) =>
+            storage.BindAtomic(model, scope, operation, authorization, participant);
         public IRelationQueryReader<TInput, TResult> Query<TInput, TResult>(RelationQuery<TInput, TResult> query,
             int maximumRows, long maximumBytes, RelationQueryConsistency consistency)
         {

@@ -14,7 +14,8 @@ public interface IAtomicServicePersistence : IServicePersistence
 
     /// <summary>Prepare the exact model with its generated dependencies and locked resource checks.</summary>
     IAtomicProcessBinding BindAtomic<TInput, TResult>(ProcessModel<TInput, TResult> model,
-        InteractionAuthorityScope scope, ServiceProcessOperation operation, IServiceInvocationAuthorization authorization);
+        InteractionAuthorityScope scope, ServiceProcessOperation operation, IServiceInvocationAuthorization authorization,
+        ParticipantGrant? participant = null);
 }
 
 /// <summary>Declares bodyless success and refusal alternatives for a terminal result.</summary>
@@ -29,7 +30,9 @@ public sealed class SubjectOutcomes<T> where T : struct, Enum
     public SubjectOutcomes<T> NoContent(T value) => Add(value, ApiResultKind.NoContent);
     /// <summary>The subject is absent (404).</summary>
     public SubjectOutcomes<T> NotFound(T value) => Add(value, ApiResultKind.NotFound);
-    /// <summary>The command conflicts with current state (409).</summary>
+    /// <summary>Map a business authorization refusal to an empty 403.</summary>
+    public SubjectOutcomes<T> Forbidden(T value) => Add(value, ApiResultKind.Forbidden);
+    /// <summary>Map an application conflict to an empty 409.</summary>
     public SubjectOutcomes<T> Conflict(T value) => Add(value, ApiResultKind.Conflict);
     /// <summary>A request precondition failed (412).</summary>
     public SubjectOutcomes<T> PreconditionFailed(T value) => Add(value, ApiResultKind.PreconditionFailed);
@@ -79,7 +82,7 @@ public sealed class ServiceSubjectApi<T> where T : struct, Enum
         Cohesive.Processes.IR.ProcessDefinition Definition { get; }
         ServiceDependencies Dependencies();
         IAtomicProcessBinding Bind(IAtomicServicePersistence storage, InteractionAuthorityScope scope,
-            ServiceProcessOperation operation, IServiceInvocationAuthorization authorization);
+            ServiceProcessOperation operation, IServiceInvocationAuthorization authorization, ParticipantGrant? participant);
     }
 
     sealed class Command<TInput>(ProcessModel<TInput, T> process) : ICommand
@@ -88,8 +91,12 @@ public sealed class ServiceSubjectApi<T> where T : struct, Enum
         public Cohesive.Processes.IR.ProcessDefinition Definition => process.Definition.Definition;
         public ServiceDependencies Dependencies() => new ServiceDependencies().Process(process);
         public IAtomicProcessBinding Bind(IAtomicServicePersistence storage, InteractionAuthorityScope scope,
-            ServiceProcessOperation operation, IServiceInvocationAuthorization authorization) =>
-            storage.BindAtomic(process, scope, operation, authorization);
+            ServiceProcessOperation operation, IServiceInvocationAuthorization authorization, ParticipantGrant? participant)
+        {
+            if (participant is not null && !process.Dependencies.Any(d => d.Reference == participant.Transition))
+                throw new ArgumentException("The selected participant transition is not part of this Process.", nameof(participant));
+            return storage.BindAtomic(process, scope, operation, authorization, participant);
+        }
     }
 
     readonly ICommand model;
@@ -99,8 +106,11 @@ public sealed class ServiceSubjectApi<T> where T : struct, Enum
         : this(operation.Declaration, operation.OperationId, new Command<string>(operation.Model), responses) { }
 
     internal static ServiceSubjectApi<T> Create<TInput>(ExecutionDefinitionDocument declaration, string id,
-        ProcessModel<TInput, T> process, SubjectProcessResponses<T> responses) =>
-        new(declaration, id, new Command<TInput>(process), responses);
+        ProcessModel<TInput, T> process, SubjectProcessResponses<T> responses, ParticipantGrant? participant = null) =>
+        new(declaration, id, new Command<TInput>(process), responses) { Participant = participant };
+
+    /// <summary>Additional grant required on a locked subject during this command.</summary>
+    public ParticipantGrant? Participant { get; private init; }
 
     ServiceSubjectApi(ExecutionDefinitionDocument declaration, string id, ICommand process, SubjectProcessResponses<T> responses)
     {
@@ -145,10 +155,12 @@ public sealed class ServiceSubjectApi<T> where T : struct, Enum
         if (authorization is IdentityServiceInvocationAuthorization { Directory: not null } && !target.SupportsCurrentMembership)
             throw ServiceBindingValidationException.Error("services.binding.membershipUnsupported",
                 "Atomic commands require a transactionally enlisted membership directory.", "/bindings/process");
-        var binding = process.Bind(target, scope, Operation, authorization);
+        if (Participant is not null && authorization is not IdentityServiceInvocationAuthorization { Directory: not null })
+            throw new NotSupportedException("A participant grant requires an enlisted current membership directory.");
+        var binding = process.Bind(target, scope, Operation, authorization, Participant);
         if (binding.Scope != scope)
             throw ServiceBindingValidationException.Error("services.binding.scopeMismatch",
                 "Atomic persistence returned a different authority or tenant.", "/bindings/process");
-        return new ServiceEphemeralProcessBinding(OperationId, binding);
+        return new ServiceEphemeralProcessBinding(OperationId, binding) { RequiresActor = Responses.RequiresActor };
     }
 }

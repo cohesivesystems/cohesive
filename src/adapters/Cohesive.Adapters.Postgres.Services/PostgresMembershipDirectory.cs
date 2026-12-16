@@ -81,6 +81,24 @@ public sealed class PostgresMembershipDirectory(NpgsqlDataSource source) : ICurr
         }
     }
 
+    internal static async ValueTask RequireParticipantAsync(OperationContext context, NpgsqlTransaction transaction,
+        IdentityServiceInvocationAuthorization policy, ParticipantGrant grant, Cohesive.Storage.EntitySnapshot snapshot)
+    {
+        var identity = context.GetIdentityContextOrDefault();
+        if (identity is null || !identity.TryGetSingleEffectiveScope(policy.ScopeKind, out var scope)
+            || !snapshot.Entity.Observation.Fields.TryGetValue(grant.Field, out var value)
+            || value.Kind != Cohesive.Model.ObservationValueKind.String || string.IsNullOrWhiteSpace(value.GetString()))
+            throw new MembershipDeniedException();
+        var actor = value.GetString()!;
+        if (grant.DistinctFromCaller && identity.Actor.Id == actor)
+            throw new MembershipDeniedException();
+        var current = await new Locked(transaction).FindAsync(new(actor, PrincipalKind.User), scope!,
+            context.CancellationToken).ConfigureAwait(false);
+        if (current is null || current.Capabilities.IsDefaultOrEmpty ||
+            !current.Capabilities.Contains(grant.Requirement.Id, StringComparer.Ordinal))
+            throw new MembershipDeniedException();
+    }
+
     internal async ValueTask AdmitAsync(OperationContext context, NpgsqlTransaction transaction,
         IdentityServiceInvocationAuthorization policy, ServiceOperation operation, string tenant)
     {

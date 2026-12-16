@@ -1,6 +1,7 @@
 using Cohesive.Api.Services;
 using Cohesive.Execution;
 using Cohesive.Model;
+using Cohesive.Identity;
 
 namespace Cohesive.Api.Execution.Services;
 
@@ -199,14 +200,15 @@ public static class ServiceApiProjection
         ExecutionDefinitionDocument declaration, string operationId,
         Cohesive.Processes.Authoring.Process<TInput, TOutcome> process, HttpBinding http,
         IReadOnlyDictionary<TOutcome, ApiResultKind> outcomes, Func<string, TBody, TInput>? input,
-        Func<TBody, bool>? validate = null)
+        Func<TBody, bool>? validate = null,
+        Func<SubjectRouteValues, PrincipalRef, TBody, TInput>? asActor = null)
         where TOutcome : struct, Enum where TBody : notnull where TInput : notnull
     {
         ArgumentNullException.ThrowIfNull(http);
         ArgumentNullException.ThrowIfNull(outcomes);
-        if ((http.Body is null) != (input is null) || http.Query is not null || http.Method != "POST"
-            || http.Parameters is not [{ Source: HttpParameterSource.Route, IsOptional: false } subject]
-            || subject.Type != typeof(string))
+        if ((http.Body is null) != (input is null && asActor is null) || http.Query is not null || http.Method != "POST"
+            || http.Parameters.Count == 0 || (asActor is null && http.Parameters.Count != 1)
+            || http.Parameters.Any(p => p.Source != HttpParameterSource.Route || p.IsOptional || p.Type != typeof(string)))
             throw new ArgumentException("Expected a subject POST with a matching body projection.", nameof(http));
         var original = ProjectEphemeralProcess<TBody, TOutcome, TInput, TOutcome>(
             declaration, operationId, process, http).Operation;
@@ -217,14 +219,14 @@ public static class ServiceApiProjection
             throw new ArgumentException("Map every declared outcome and no undefined values.", nameof(outcomes));
         var kinds = frozen.Values.Distinct().Order().ToArray();
         if (kinds.Any(k => k is not (ApiResultKind.Accepted or ApiResultKind.NoContent or
-            ApiResultKind.NotFound or ApiResultKind.Conflict or ApiResultKind.PreconditionFailed))
+            ApiResultKind.NotFound or ApiResultKind.Forbidden or ApiResultKind.Conflict or ApiResultKind.PreconditionFailed))
             || kinds.Count(k => k is ApiResultKind.Accepted or ApiResultKind.NoContent) != 1)
             throw new ArgumentException("Declare one empty success kind and only supported business rejections.", nameof(outcomes));
 
         var empty = kinds.Select(k => new ApiResultDefinition(k, typeof(void),
             isPrimary: k is ApiResultKind.Accepted or ApiResultKind.NoContent,
             http: new(ApiHttpResultConventions.DefaultStatusCode(k, typeof(void)), null))).ToArray();
-        var problems = original.Results.Where(r => r.Kind is ApiResultKind.Forbidden or ApiResultKind.ValidationFailed
+        var problems = original.Results.Where(r => !kinds.Contains(r.Kind)).Where(r => r.Kind is ApiResultKind.Forbidden or ApiResultKind.ValidationFailed
             or ApiResultKind.DomainError or ApiResultKind.InfrastructureError);
         var operation = new ApiOperation(original.Name, original.Kind, original.RequestType, typeof(void),
             http, original.Id, authorizationRequirements: original.AuthorizationRequirements,
@@ -232,7 +234,8 @@ public static class ServiceApiProjection
         var statuses = empty.ToDictionary(r => r.Kind, r => r.Http!.StatusCode);
         return new(new ApiEndpoint(operation), frozen.ToDictionary(pair => pair.Key, pair => statuses[pair.Value]),
             input is null ? static (id, _) => id : (id, body) => input(id, (TBody)body!),
-            validate is null ? null : body => body is TBody typed && validate(typed));
+            validate is null ? null : body => body is TBody typed && validate(typed),
+            asActor is null ? null : (route, actor, body) => asActor(route, actor, (TBody)body!));
     }
 
     static ServiceOperation GetOperation(ExecutionDefinitionDocument declaration, string operationId)
@@ -296,15 +299,30 @@ public sealed class SubjectProcessResponses<TOutcome> where TOutcome : struct, E
     readonly Dictionary<TOutcome, int> statuses;
 
     readonly Func<string, object?, object> bind;
+    readonly Func<SubjectRouteValues, PrincipalRef, object?, object>? asActor;
+    /// <summary>Whether the binding requires an authenticated principal as an input source.</summary>
+    public bool RequiresActor => asActor is not null;
+
+    /// <summary>Bind trusted identity independently of any client-supplied fields.</summary>
+    public bool TryBindActor(SubjectRouteValues route, PrincipalRef actor, object? body, out object? input)
+    {
+        if (asActor is null) throw new InvalidOperationException("This command does not bind an actor.");
+        input = null;
+        if (validate is not null && !validate(body)) return false;
+        input = asActor(route, actor, body) ?? throw new InvalidOperationException("A Process input projection returned null.");
+        return true;
+    }
 
     readonly Func<object?, bool>? validate;
 
     internal SubjectProcessResponses(ApiEndpoint endpoint, Dictionary<TOutcome, int> statuses,
-        Func<string, object?, object> bind, Func<object?, bool>? validate)
+        Func<string, object?, object> bind, Func<object?, bool>? validate,
+        Func<SubjectRouteValues, PrincipalRef, object?, object>? asActor)
     {
         Endpoint = endpoint;
         this.statuses = statuses;
         this.bind = bind;
+        this.asActor = asActor;
         this.validate = validate;
     }
 
@@ -320,6 +338,7 @@ public sealed class SubjectProcessResponses<TOutcome> where TOutcome : struct, E
     public bool TryBindInput(string subject, object? body,
         [System.Diagnostics.CodeAnalysis.NotNullWhen(true)] out object? input)
     {
+        if (RequiresActor) throw new InvalidOperationException("Use TryBindActor for this command.");
         if (validate is not null && !validate(body))
         {
             input = null;

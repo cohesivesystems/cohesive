@@ -159,7 +159,8 @@ public sealed class ServiceApiBindingsBuilder
                         throw new ArgumentException("A scoped collection route cannot accept caller parameters.");
                 }
                 else
-                    ServiceEndpointRouteBuilderExtensions.ValidateSubjectRoute(http.Route, http.Parameters.Single().Name);
+                    foreach (var parameter in http.Parameters)
+                        ServiceEndpointRouteBuilderExtensions.ValidateSubjectRoute(http.Route, parameter.Name);
                 ConfigureServices(services => policies.Add(endpoint, ServiceProcessHttpAuthorization.Register(
                     services, endpoint, operation, authorization)));
             }
@@ -198,10 +199,9 @@ public sealed class ServiceApiBindingsBuilder
                     }
                     foreach (var read in group.Reads)
                     {
-                        var parameter = read.Endpoint.Operation.Http!.Parameters.Single().Name;
                         routes.MapApiEndpoint(read.Endpoint, async (OperationContext context, HttpContext http) =>
                         {
-                            var subject = http.Request.RouteValues[parameter]?.ToString();
+                            var subject = read.Key(new(http.Request.RouteValues));
                             if (string.IsNullOrWhiteSpace(subject)) return Results.NotFound();
                             var result = await runtime.ReadSubjectAsync(context, read.Operation.Id, subject).ConfigureAwait(false);
                             return ReadResponse(result);

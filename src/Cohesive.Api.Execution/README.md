@@ -580,3 +580,26 @@ contract passes. A rejected decoded body yields the declared 400 problem with co
 `services.input.invalid` before projecting the Process input. Neither HTTP predicates nor claims
 mapping are part of the portable Process. Keep business invariants inside transitions or Processes
 for callers that bypass HTTP.
+
+### A second current grant on an atomic command
+
+Use a directory-backed subject group and an input implementing `IActorCommand` with a required
+`string Actor`. The service checks that field against the authenticated principal even for
+direct invocations. Use route values to identify the subject.
+
+```csharp
+.PostAs("approve", "/orders/{id}/requests/{reference}", new Approve(domain),
+    ["id", "reference"],
+    (SubjectRouteValues route, PrincipalRef caller, ApprovalBody _) =>
+        new Approval(route["id"], route["reference"], caller.Id),
+    write: new("requests.approve"),
+    participant: ParticipantGrant.On(domain.Requests, domain.Approve,
+        row => row.ProposedBy, new("requests.write")))
+```
+
+PostgreSQL checks the caller on every attempt. Immediately before applying the selected
+transition it reads the other user from the locked entity and holds both local membership
+locks until commit. By default the users must differ. A replay path that returns before
+that transition rechecks only the caller. Route every first acceptance through the guarded
+transition. The policy is local to this service binding and covers one existing subject,
+one direct, required text field and one grant. It cannot protect writes made outside this binding.
