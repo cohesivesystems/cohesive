@@ -10,11 +10,17 @@ namespace Cohesive.Storage;
 /// A key entry remains retained while any caller holds or waits for its lease. The final lease retires and disposes
 /// the entry, so storage is proportional to active or queued work rather than historical key cardinality.
 /// Cancellation applies only while acquiring a lease. A returned lease owns the exclusion until disposed.
-/// Different keys proceed independently; same-key waiter fairness follows <see cref="SemaphoreSlim"/> and is not
+/// Use one shared instance per coordination domain and a stable key including the partition and
+/// resource identity. For optimistic writes, acquire before reading the expected version and release
+/// after the transaction completes, before retrying or doing unrelated work. The lock is non-reentrant.
+/// It coordinates only callers sharing this instance. Keep database concurrency checks and handle
+/// stale versions from other writers. Waiting callers do not hold a database connection unless the
+/// caller already acquired one.
+/// Different keys proceed independently. Same-key waiter fairness follows <see cref="SemaphoreSlim"/> and is not
 /// guaranteed. The owner of this lock owns its entries for the lock's lifetime, but callers do not dispose the lock
 /// itself because idle entries retire eagerly.
 /// </remarks>
-internal sealed class KeyedAsyncLock<TKey>
+public sealed class KeyedAsyncLock<TKey>
     where TKey : notnull
 {
     readonly ConcurrentDictionary<TKey, Entry> entries = [];
@@ -36,13 +42,14 @@ internal sealed class KeyedAsyncLock<TKey>
     /// <paramref name="cancellationToken"/> is cancelled before the lease is acquired.
     /// </exception>
     /// <exception cref="ArgumentNullException"><paramref name="key"/> is <see langword="null"/>.</exception>
-    internal async ValueTask<Lease> AcquireAsync(
+    public async ValueTask<Lease> AcquireAsync(
         TKey key,
         CancellationToken cancellationToken = default)
     {
         cancellationToken.ThrowIfCancellationRequested();
 
         Entry entry;
+        SemaphoreSlim waiters;
         while (true)
         {
             entry = entries.GetOrAdd(key, static _ => new());
@@ -58,45 +65,44 @@ internal sealed class KeyedAsyncLock<TKey>
                     entry.ReferenceCount++;
                 }
                 Interlocked.Increment(ref registeredLeaseCount);
+                // The first registration already has exclusive ownership. Create a
+                // zero-permit queue only if someone arrives before it retires.
+                if (entry.ReferenceCount == 1)
+                    return new(this, key, entry);
+
+                waiters = entry.Waiters ??= new(initialCount: 0, maxCount: 1);
                 break;
             }
         }
 
         try
         {
-            await entry.Semaphore.WaitAsync(cancellationToken).ConfigureAwait(false);
+            await waiters.WaitAsync(cancellationToken).ConfigureAwait(false);
             return new(this, key, entry);
         }
         catch
         {
-            ReleaseReference(key, entry);
+            ReleaseReference(key, entry, ownsLease: false);
             throw;
         }
     }
 
-    void Release(TKey key, Entry entry)
+    void ReleaseReference(TKey key, Entry entry, bool ownsLease)
     {
-        entry.Semaphore.Release();
-        ReleaseReference(key, entry);
-    }
-
-    void ReleaseReference(TKey key, Entry entry)
-    {
-        var retire = false;
         lock (entry)
         {
             entry.ReferenceCount--;
             Interlocked.Decrement(ref registeredLeaseCount);
-            if (entry.ReferenceCount == 0)
+            if (entry.ReferenceCount != 0)
             {
-                entry.IsRetired = true;
-                retire = true;
+                // Hand off under the registration lock so the last cancelled
+                // waiter cannot retire the semaphore while we release it.
+                if (ownsLease)
+                    entry.Waiters!.Release();
+                return;
             }
-        }
 
-        if (!retire)
-        {
-            return;
+            entry.IsRetired = true;
         }
 
         if (!entries.TryRemove(key, out var removed) || !ReferenceEquals(removed, entry))
@@ -104,12 +110,12 @@ internal sealed class KeyedAsyncLock<TKey>
             throw new InvalidOperationException(
                 "A retired keyed-lock entry was not the current entry for its key.");
         }
-        entry.Semaphore.Dispose();
+        entry.Waiters?.Dispose();
     }
 
     internal sealed class Entry
     {
-        internal readonly SemaphoreSlim Semaphore = new(initialCount: 1, maxCount: 1);
+        internal SemaphoreSlim? Waiters;
 
         internal int ReferenceCount;
 
@@ -117,7 +123,7 @@ internal sealed class KeyedAsyncLock<TKey>
     }
 
     /// <summary>Owned same-key exclusion lease.</summary>
-    internal sealed class Lease : IDisposable
+    public sealed class Lease : IDisposable
     {
         KeyedAsyncLock<TKey>? owner;
         readonly TKey key;
@@ -134,7 +140,7 @@ internal sealed class KeyedAsyncLock<TKey>
         public void Dispose()
         {
             var currentOwner = Interlocked.Exchange(ref owner, null);
-            currentOwner?.Release(key, entry);
+            currentOwner?.ReleaseReference(key, entry, ownsLease: true);
         }
     }
 }
