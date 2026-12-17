@@ -29,15 +29,23 @@ public sealed partial class PostgresPersistenceRegistration
         readonly Dictionary<ExecutionDefinitionReference, Creation> creations = [];
         readonly Dictionary<ExecutionNodeId, CreationBatch> batches = [];
 
+        readonly HashSet<ExecutionNodeId> beforeProjectedBatch = [];
+
+        static bool InputField(Expr expression) =>
+            expression is FieldExpr field && (field.Binding is null || field.Binding == ProcessBindingIds.Input)
+            && field.Path.Segments.All(segment => segment.Kind == SegmentKind.Field);
+
         // Only the original process input is immutable across these edges. Never speculate
-        // across a condition, read, update, receipt, different key or dependent input.
+        // across a condition, read, update, receipt, or dependent input.
         internal void PrepareBatches(CompiledProcessPlan plan)
         {
             HashSet<ExecutionNodeId> assigned = [];
             foreach (var first in plan.Definition.Nodes.OfType<InvokeTransitionProcessNode>())
             {
-                if (first.Input is not BindingExpr input || input.Binding != ProcessBindingIds.Input
-                    || first.Subject is not FieldExpr field || field.Binding is { } source && source != input.Binding)
+                var projected = writeMode == PostgresAtomicWriteMode.LockedUpdateAndPrimaryKeyCreations
+                    && InputField(first.Input);
+                if (!InputField(first.Subject) || !projected &&
+                    (first.Input is not BindingExpr input || input.Binding != ProcessBindingIds.Input))
                     continue;
                 List<Step> steps = [];
                 HashSet<SqlQualifiedTable> tables = [];
@@ -46,35 +54,49 @@ public sealed partial class PostgresPersistenceRegistration
                      node = plan.GetNode(node.Continuation.Edge.Target) as InvokeTransitionProcessNode)
                 {
                     if (assigned.Contains(node.Id) || node.Receipt is not null || node.ReturnRejection
-                        || node.Subject != first.Subject || node.Input != input
-                        || node.Continuation.Output?.Binding == input.Binding
+                        || node.Continuation.Output?.Binding == ProcessBindingIds.Input
                         || !creations.TryGetValue(node.Transition, out var creation)
-                        || creation.Plan.Definition.Input != plan.Definition.Input
-                        || !tables.Add(creation.Writer.Mapping.Table)
+                        || (projected
+                            ? !InputField(node.Subject) || !InputField(node.Input)
+                            : node.Subject != first.Subject || node.Input != first.Input
+                                || creation.Plan.Definition.Input != plan.Definition.Input
+                                || !tables.Add(creation.Writer.Mapping.Table))
                         || (parameters += creation.Writer.Mapping.Fields.Length) > ushort.MaxValue)
                         break;
                     steps.Add(new(node, creation));
                 }
                 if (steps.Count < 2) continue;
-                batches.Add(first.Id, new([.. steps], writeMode == PostgresAtomicWriteMode.LockedUpdateAndPrimaryKeyCreations));
+                batches.Add(first.Id, new([.. steps], writeMode == PostgresAtomicWriteMode.LockedUpdateAndPrimaryKeyCreations,
+                    projected ? plan : null));
                 foreach (var step in steps) assigned.Add(step.Node.Id);
             }
+            // PrepareLocalAsync already holds this update's row lock, even without an
+            // earlier point read. Only defer it across an edge directly into the batch.
+            foreach (var node in plan.Definition.Nodes.OfType<InvokeTransitionProcessNode>())
+                if (batches.TryGetValue(node.Continuation.Edge.Target, out var next) && next.Projected)
+                    beforeProjectedBatch.Add(node.Id);
         }
     }
 
     // Each INSERT consumes its predecessor's RETURNING row. A lost identity fence
     // yields an empty source for every successor, even under concurrent creation.
-    sealed class CreationBatch(Step[] steps, bool primaryKeys)
+    readonly record struct Arguments(string Id, PortableValue Input);
+
+    sealed class CreationBatch(Step[] steps, bool validateKeys, CompiledProcessPlan? projection)
     {
+        // A unique violation identifies a table, not which line hit it. For projected
+        // inputs count the returning prefix even with admitted primary keys.
+        internal bool Projected => projection is not null;
+        bool PrimaryKeys => validateKeys && !Projected;
         internal Step[] Steps { get; } = steps;
-        readonly PostgresCommandPool inserts = new(BuildSql(steps, primaryKeys));
+        readonly PostgresCommandPool inserts = new(BuildSql(steps, validateKeys && projection is null));
         // Keys come only from this binding's finite registration, never from user values.
         readonly ConcurrentDictionary<PostgresEntityRepository, PostgresCommandPool> combined = new();
         readonly int parameterCount = steps.Sum(step => step.Creation.Writer.Mapping.Fields.Length);
 
         bool CanCombine(PostgresEntityRepository repository)
         {
-            if (primaryKeys && repository.LocalMapping.Table.SchemaName is null) return false;
+            if (validateKeys && repository.LocalMapping.Table.SchemaName is null) return false;
             if (parameterCount + repository.LocalReplace.Parameters.Length > ushort.MaxValue) return false;
             foreach (var step in Steps)
                 if (step.Creation.Writer.Mapping.Table == repository.LocalMapping.Table) return false;
@@ -87,7 +109,7 @@ public sealed partial class PostgresPersistenceRegistration
 
         async Task ValidateKeysAsync(NpgsqlTransaction transaction, CancellationToken token)
         {
-            var tables = Steps.Select(step =>
+            var tables = Steps.DistinctBy(step => step.Creation.Writer.Mapping.Table).Select(step =>
             {
                 var mapping = step.Creation.Writer.Mapping;
                 var keys = new[] { mapping.PartitionField, mapping.IdentityField }.Distinct()
@@ -152,16 +174,41 @@ public sealed partial class PostgresPersistenceRegistration
             return $"WITH {string.Join(", ", writes)} SELECT {string.Join(" + ", counts)}";
         }
 
+        // Resolve the entire independent chain before authorizing any candidate.
+        // A missing or invalid projection leaves evaluation to the ordinary reducer.
+        Arguments[]? Project(PortableValue? processInput)
+        {
+            if (processInput?.Value is not { } root || projection is null) return null;
+            var arguments = new Arguments[Steps.Length];
+            for (var i = 0; i < Steps.Length; i++)
+            {
+                var (node, creation) = Steps[i];
+                if (!root.TryGetField(((FieldExpr)node.Subject).Path, out var key)
+                    || key.Kind != ObservationValueKind.String || string.IsNullOrWhiteSpace(key.String)
+                    || !root.TryGetField(((FieldExpr)node.Input).Path, out var value)
+                    || value.Kind is ObservationValueKind.Null or ObservationValueKind.Undefined)
+                    return null;
+                var input = PortableValue.Concrete(creation.Plan.Definition.Input, value);
+                if (!PortableExecutionValidator.Validate(input, projection.ValidationContext.ShapeGraph).IsValid)
+                    return null;
+                arguments[i] = new(key.String, input);
+            }
+            return arguments;
+        }
+
         [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
         internal async ValueTask<BatchResults?> ExecuteAsync(Session session, OperationContext context,
             string partition, string id, ProcessTransitionInvocation invocation,
             Func<OperationContext, EntitySnapshot, ValueTask<bool>> authorize)
         {
+            var arguments = Project(session.Input);
+            if (Projected && (arguments is null || arguments[0] != new Arguments(id, invocation.Input)))
+                return null;
             if (session.Update is { } prior && !CanCombine(prior.Repository))
                 await session.FlushUpdate(context).ConfigureAwait(false);
             var update = session.Update;
             var commands = update is null ? inserts : combined.GetOrAdd(update.Repository,
-                static (repo, args) => new PostgresCommandPool(BuildSql(args.Steps, args.primaryKeys, repo.LocalReplace)), (Steps, primaryKeys));
+                static (repo, args) => new PostgresCommandPool(BuildSql(args.Steps, args.primaryKeys, repo.LocalReplace)), (Steps, primaryKeys: PrimaryKeys));
             var command = commands.Take();
             var results = new ProcessOperationResult[Steps.Length];
             try
@@ -177,8 +224,9 @@ public sealed partial class PostgresPersistenceRegistration
                     var (node, creation) = Steps[i];
                     try
                     {
-                        var (decision, candidate) = await creation.Writer.PrepareAsync(context, partition, id,
-                            creation.Plan, invocation.Input, invocation.Activation, authorize).ConfigureAwait(false);
+                        var argument = arguments?[i] ?? new Arguments(id, invocation.Input);
+                        var (decision, candidate) = await creation.Writer.PrepareAsync(context, partition, argument.Id,
+                            creation.Plan, argument.Input, invocation.Activation, authorize).ConfigureAwait(false);
                         if (candidate is null)
                         {
                             command.Dispose();
@@ -203,13 +251,13 @@ public sealed partial class PostgresPersistenceRegistration
                     }
                 }
                 var transaction = session.RequireCommit();
-                if (primaryKeys && constraintNames is null)
+                if (validateKeys && constraintNames is null)
                     await ValidateKeysAsync(transaction, context.CancellationToken).ConfigureAwait(false);
                 command.Connection = transaction.Connection;
                 command.Transaction = transaction;
                 var length = Steps.Length + (update is null ? 0 : 1);
                 long count;
-                if (primaryKeys)
+                if (PrimaryKeys)
                 {
                     // Trigger/rule-free inserts cannot silently suppress a row. Only
                     // the pending revision fence can leave the final source empty.
@@ -234,9 +282,9 @@ public sealed partial class PostgresPersistenceRegistration
                     count--;
                 }
                 commands.Return(command);
-                return new(this, invocation, id, results, (int)count);
+                return new(this, invocation, id, arguments, results, (int)count);
             }
-            catch (PostgresException error) when (error.SqlState == PostgresErrorCodes.UniqueViolation && error.Where is null
+            catch (PostgresException error) when (PrimaryKeys && error.SqlState == PostgresErrorCodes.UniqueViolation && error.Where is null
                 && command.Transaction is not null && constraintNames is { } names
                 && ConflictIndex(error, names) is var index && index >= 0)
             {
@@ -245,7 +293,7 @@ public sealed partial class PostgresPersistenceRegistration
                 // PostgreSQL aborted the transaction and Pending blocks any commit.
                 command.Dispose();
                 session.Update = null;
-                return new(this, invocation, id, results, index);
+                return new(this, invocation, id, arguments, results, index);
             }
             catch
             {
@@ -258,17 +306,18 @@ public sealed partial class PostgresPersistenceRegistration
     // The reducer still visits and validates every operation. Do not publish a
     // success for the conflicting node or let an undelivered prefix commit.
     sealed class BatchResults(CreationBatch batch, ProcessTransitionInvocation first, string id,
-        ProcessOperationResult[] results, int completed)
+        Arguments[]? arguments, ProcessOperationResult[] results, int completed)
     {
         int index;
 
         internal ProcessOperationResult Take(Session session, ProcessTransitionInvocation invocation, string subject)
         {
             var node = batch.Steps[index].Node;
-            if (node.Id != invocation.Node || node.Transition != invocation.Definition || subject != id
+            var expected = arguments?[index] ?? new Arguments(id, first.Input);
+            if (node.Id != invocation.Node || node.Transition != invocation.Definition || subject != expected.Id
                 || invocation.Token != first.Token || invocation.Occurrence != first.Occurrence + index
                 || invocation.Activation != first.Activation || invocation.Continuation != first.Continuation
-                || invocation.Input != first.Input || invocation.ReturnRejection)
+                || invocation.Input != expected.Input || invocation.ReturnRejection)
                 throw new InvalidOperationException("Unexpected transition in atomic creation batch.");
             if (index == completed)
                 return CreationConflict(node.Id);

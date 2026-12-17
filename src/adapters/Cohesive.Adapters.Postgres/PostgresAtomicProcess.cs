@@ -46,7 +46,9 @@ public enum PostgresAtomicWriteMode
     /// <summary>Also allow a locked update to supply the first fence of an independent creation batch.</summary>
     LockedUpdateAndCreations,
     /// <summary>Use ordinary inserts for combined batches with verified primary keys. Requires
-    /// stable, qualified tables with no other unique indexes or user triggers. Rebind after DDL.</summary>
+    /// stable, qualified tables with no other unique indexes or user triggers. Independent
+    /// input-field creations may target the same table and use counted identity fences.
+    /// Rebind after DDL.</summary>
     LockedUpdateAndPrimaryKeyCreations
 }
 
@@ -253,7 +255,7 @@ public sealed partial class PostgresPersistenceRegistration
                         var tx = session.RequireCommit();
                         if (writeMode is PostgresAtomicWriteMode.LockedUpdateAndCreations
                                 or PostgresAtomicWriteMode.LockedUpdateAndPrimaryKeyCreations
-                            && locked is not null
+                            && (locked is not null || beforeProjectedBatch.Contains(invocation.Node))
                             && decision.Kind == TransitionDecisionKind.Applied && batches.Count != 0)
                             session.Update = new(invocation.Node, repository, write);
                         else
@@ -358,7 +360,11 @@ public sealed partial class PostgresPersistenceRegistration
                     [new("postgres/single-registration"), new("postgres/tenant-partition"),
                      new($"postgres/isolation/{plan.Definition.AtomicIsolation}")])]);
 
-        public async ValueTask<IAtomicProcessSession> BeginAsync(OperationContext context, ProcessActivationContext activation)
+        public ValueTask<IAtomicProcessSession> BeginAsync(OperationContext context, ProcessActivationContext activation) =>
+            BeginAsync(context, activation, null);
+
+        public async ValueTask<IAtomicProcessSession> BeginAsync(OperationContext context,
+            ProcessActivationContext activation, PortableValue? input)
         {
             if (activation.AuthorityScope != scope)
                 throw new UnauthorizedAccessException("The invocation is outside the bound authority or tenant.");
@@ -368,7 +374,7 @@ public sealed partial class PostgresPersistenceRegistration
                 var tx = await connection.BeginTransactionAsync(isolation, context.CancellationToken).ConfigureAwait(false);
                 if (admit is not null)
                     await admit(context, tx).ConfigureAwait(false);
-                return new Session(connection, tx, operations, completionMode == PostgresAtomicCompletionMode.RollbackIfUnwritten);
+                return new Session(connection, tx, operations, input, completionMode == PostgresAtomicCompletionMode.RollbackIfUnwritten);
             }
             catch
             {
@@ -389,8 +395,9 @@ public sealed partial class PostgresPersistenceRegistration
     sealed record LockedUpdate(ExecutionNodeId Node, PostgresEntityRepository Repository, EntityWriteRequest Write);
 
     sealed class Session(NpgsqlConnection connection, NpgsqlTransaction transaction, Participants operations,
-        bool mayRollback) : IStagedAtomicProcessSession
+        PortableValue? input, bool mayRollback) : IStagedAtomicProcessSession
     {
+        internal PortableValue? Input => input;
         internal LockedUpdate? Update;
         public ExecutionNodeId? UnconfirmedWrite => Update?.Node;
 
