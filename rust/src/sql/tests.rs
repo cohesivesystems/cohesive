@@ -23,6 +23,36 @@ fn nested_and_outer_queries_share_deterministic_slots() {
 }
 
 #[test]
+fn group_and_scope_keep_disjunctions_and_share_cte_slots() {
+    let source = Select::from(Table::new("lines").alias("l"))
+        .column(col("l", "sku"))
+        .column(col("l", "units"))
+        .filter(col("l", "tenant").binary_text().eq(param("tenant")))
+        .filter(
+            col("l", "id")
+                .eq(param("id"))
+                .binary(Op::Or, col("l", "parent").eq(param("id"))),
+        );
+    let inputs = [Cte::Materialized("visible".into(), source)];
+    let totals = Select::from(Table::new("visible"))
+        .project("sku", field("sku"))
+        .project("total", Expr::Sum(Box::new(field("units"))))
+        .group_by(field("sku"))
+        .having(Count.binary(Op::Gt, param("minimum")));
+    for (d, collation) in [(Postgres, r#""C""#), (Sqlite, "BINARY")] {
+        let t = totals.compile_with(d, &inputs).unwrap();
+        assert_eq!(t.parameters(), ["tenant", "id", "minimum"]);
+        assert!(t.text().contains(&format!(
+            r#"WHERE l."tenant" COLLATE {collation} = $1 AND ((l."id" = $2) OR (l."parent" = $2))"#
+        )));
+        assert!(
+            t.text()
+                .ends_with(r#"GROUP BY "sku" HAVING (COUNT(*) > $3)"#)
+        );
+    }
+}
+
+#[test]
 fn names_are_indivisible_and_obey_dialect_limits() {
     let query = Select::from(Table::new("n.x").in_schema("a.b"))
         .column(field("c\"; -- $9"))

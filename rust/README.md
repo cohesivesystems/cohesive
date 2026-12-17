@@ -113,6 +113,9 @@ producer. Source locations refer to the export declaration.
   bounded local fixtures. The memory runner provides no byte limit, HTTP
   route or browser query binding.
 
+For adapter authors, see [SQL construction](SQL.md) for typed statements,
+dialect checks and parameter binding.
+
 See [Inspect query placement](PLACEMENT.md) to compare the same artifact
 under memory, PostgreSQL and bounded mixed policies before reading any rows.
 [Aggregate pushdown](AGGREGATES.md) walks through fulfillment on PostgreSQL and

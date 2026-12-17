@@ -1,6 +1,6 @@
-//! Read-only coordinator tables. Bind direct columns from the admitted
-//! schema. A single statement observes the ledger and every external source
-//! at the same PostgreSQL snapshot. Evaluation stays in the ordered-bag VM.
+//! Bind coordinator tables from the admitted schema. A read observes the
+//! ledger and every external source at one PostgreSQL snapshot. Only a
+//! separate backfill grant can authorize writes to these tables.
 use super::{
     Check, Kind, QueryPlan,
     sql::{literal, quoted},
