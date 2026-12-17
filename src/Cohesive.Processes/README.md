@@ -623,6 +623,12 @@ failure; an in-flight node without returned evidence remains uncertain. This sha
 and not durable audit storage. Success, semantic failure, cancellation and physical failure never authorize
 an automatic mutation retry.
 
+For a known operation, call `result.Evidence.CompletedOperations[node].RequireValue<T>()`
+to read its concrete domain result. The reader prepares the plain JSON projection by CLR type.
+It preserves the portable payload and any receipt reference. Failed or undisclosed results
+throw. A successful point read with no matching entity still returns a wrapper whose
+`Entity` is null. A decoded step alone cannot confirm a transaction commit.
+
 Ephemeral admission uses `ProcessInterpreterRealizationCompiler`, with its report retained on the executor.
 `ProcessExecutionLifetime` is shared by service policy and interpreter inventory; there is no service-local
 copy of the lifetime enum. The default inventory remains durable. An ephemeral inventory omits only persistent

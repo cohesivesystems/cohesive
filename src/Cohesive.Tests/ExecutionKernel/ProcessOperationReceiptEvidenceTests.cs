@@ -1,6 +1,8 @@
 using System.Text.Json;
 using Cohesive.Execution;
+using Cohesive.Model;
 using Cohesive.Model.Serialization;
+using Cohesive.Processes.Authoring;
 using Cohesive.Processes.Execution;
 using Cohesive.Storage;
 using Cohesive.Storage.Processes;
@@ -9,6 +11,65 @@ namespace Cohesive.Tests.ExecutionKernel;
 
 public sealed class ProcessOperationReceiptEvidenceTests
 {
+    public sealed record Account(string Id, int Balance, string[] Tags);
+
+    [Fact]
+    public void PreparedOperationValuePreservesEvidenceAndIndependentPointReads()
+    {
+        var value = new EntityPointReadResult<Account>(new("a1", 42, ["original"]));
+        var contract = new ValueContract(new JsonTypeRef(JsonTypeKind.Object));
+        var operation = ProcessOperationResult.Completed(PortableValue.Concrete(contract, ObservationValue.FromObject(value)))
+            .WithReceiptReference(ProcessDurabilityTestFixture.StringValue("receipt"));
+        var options = ProcessDurableCheckpointJsonSerializer.CreateOptions();
+        var bytes = JsonSerializer.SerializeToUtf8Bytes(operation, options);
+        var restored = JsonSerializer.Deserialize<ProcessOperationResult>(bytes, options)!;
+        foreach (var result in new[] { operation, restored })
+        {
+            var first = result.RequireValue<EntityPointReadResult<Account>>();
+            first.Entity!.Tags[0] = "changed";
+            var second = result.RequireValue<EntityPointReadResult<Account>>();
+            Assert.Equal("a1", second.Entity!.Id);
+            Assert.Equal(42, second.Entity.Balance);
+            Assert.Equal("original", Assert.Single(second.Entity.Tags));
+            Assert.Equal(bytes, JsonSerializer.SerializeToUtf8Bytes(result, options));
+        }
+
+        var absent = ProcessOperationResult.Completed(PortableValue.Concrete(contract,
+            ObservationValue.FromObject(new EntityPointReadResult<Account>(null))));
+        Assert.Null(absent.RequireValue<EntityPointReadResult<Account>>().Entity);
+    }
+
+    [Fact]
+    public void NoConcreteOperationValueCannotBeReadAsDefaultOrReceipt()
+    {
+        var contract = ProcessDurabilityTestFixture.StringContract;
+        var receipt = ProcessDurabilityTestFixture.StringValue("private");
+        foreach (var state in new[] { PortableValue.Unknown(contract), PortableValue.Absent(contract),
+                     PortableValue.Missing(contract), PortableValue.Null(contract) })
+        {
+            var result = ProcessOperationResult.Completed(state).WithReceiptReference(receipt);
+            Assert.Throws<InvalidOperationException>(() => result.RequireValue<bool>());
+        }
+        var failure = ProcessOperationResult.Failed(new("test.failure", DiagnosticSeverity.Error, "failed"));
+        Assert.Throws<InvalidOperationException>(() => failure.RequireValue<string>());
+        Assert.Throws<JsonException>(() => ProcessOperationResult.Completed(receipt).RequireValue<bool>());
+    }
+
+    [Fact]
+    public void WarmBooleanEvidenceReadPreservesFalseWithoutAllocation()
+    {
+        var result = ProcessOperationResult.Completed(PortableValue.Concrete(
+            new ValueContract(new ScalarTypeRef(ScalarTypeKind.Bool)), ObservationValue.FromBool(false)));
+        Assert.False(result.RequireValue<bool>());
+        var start = GC.GetAllocatedBytesForCurrentThread();
+        bool any = false;
+        for (int i = 0; i < 1024; i++)
+            any |= result.RequireValue<bool>();
+        var allocated = GC.GetAllocatedBytesForCurrentThread() - start;
+        Assert.False(any);
+        Assert.Equal(0, allocated);
+    }
+
     [Fact]
     public void TraceInteractionFields_RoundTripEvenOnAnInvalidEventAndCopiesAreIndependent()
     {
