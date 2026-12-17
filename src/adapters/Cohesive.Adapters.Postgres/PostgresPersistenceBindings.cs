@@ -172,6 +172,8 @@ public sealed partial class PostgresPersistenceBindings : Cohesive.Storage.IStor
     /// the association; the existing explicit runtime-binding overload supports additional replication configuration.</remarks>
     /// <exception cref="ArgumentNullException">Data source or authority is null.</exception>
     /// <exception cref="ArgumentException">The data source is multi-host or the authority is invalid.</exception>
+    /// <remarks>After schema setup, use AddPostgresPartition at host startup or InitializePartitionAsync
+    /// on the registration to ensure required rows for each new partition without resetting existing data.</remarks>
     public PostgresPersistenceRegistration Bind(NpgsqlDataSource dataSource, string authority) =>
         Bind(new PostgresNpgsqlRuntimeBinding(Database, dataSource, authority));
 

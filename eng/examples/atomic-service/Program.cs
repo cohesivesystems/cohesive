@@ -196,6 +196,12 @@ static class Program
             builder.Services.AddSingleton(db);
             builder.Services.AddSingleton(sp =>
                 storage.Mappings.Bind(sp.GetRequiredService<NpgsqlDataSource>(), "library"));
+            #region AddPostgresPartition
+            // After schema setup, initialize each campus before serving requests.
+            // Reopening the campus preserves the current credit balance.
+            builder.Services.AddPostgresPartition("north", p =>
+                p.Ensure(Members, new Member("ada", p.Key, 2)));
+            #endregion AddPostgresPartition
             #region AddCohesiveServices
             builder.Services.AddCohesiveServices(new CardApi(), (sp, _) =>
                 new(sp.GetRequiredService<PostgresPersistenceRegistration>().ForServices()));
@@ -238,12 +244,17 @@ static class Program
                 observation_version bigint NOT NULL, PRIMARY KEY(campus,id));
             CREATE TABLE {schema}.cards (id text, campus text, active boolean NOT NULL,
                 observation_version bigint NOT NULL, PRIMARY KEY(campus,id));
-            INSERT INTO {schema}.members VALUES ('ada','north',2,0), ('lin','north',0,0);
+            INSERT INTO {schema}.members VALUES ('lin','north',0,0);
             INSERT INTO {schema}.cards VALUES ('sam','south',false,0);
             """);
         await setup.ExecuteNonQueryAsync();
         try
         {
+            if (!existingHost)
+            {
+                await using var seed = db.CreateCommand($"INSERT INTO {schema}.members VALUES ('ada','north',2,0)");
+                await seed.ExecuteNonQueryAsync();
+            }
             var storage = new LibraryStorage(schema);
             await using var writer = await Start(db, storage, "cards.write", existingHost);
             await using var reader = await Start(db, storage, "cards.read", existingHost);
@@ -273,6 +284,8 @@ static class Program
                 || await read.GetFromJsonAsync<SuspendedCard[]>("/suspended-cards") is not [{ Id: "ada" }])
                 throw new InvalidOperationException("Repeated suspension must leave one unchanged card.");
             await Expect(write.PostAsync("/cards/ada/issue", null), HttpStatusCode.Accepted);
+            // Recreate the host after the debit. A destructive initializer would restore two credits.
+            await using var restarted = existingHost ? await Start(db, storage, "cards.read", existingHost) : null;
             await using var credits = db.CreateCommand($"SELECT credits FROM {schema}.members WHERE id = 'ada'");
             if (await read.GetFromJsonAsync<CardStatus>("/cards/ada") != new CardStatus(false)
                 || await credits.ExecuteScalarAsync() is not 1)

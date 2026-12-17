@@ -187,6 +187,8 @@ public sealed class DiscoveryCommandTests
     [InlineData("transactional entity creation", "atomic-service")]
     [InlineData("existing ASP.NET host", "atomic-service")]
     [InlineData("ForServices", "atomic-service")]
+    [InlineData("initialize partition", "atomic-service")]
+    [InlineData("seed required row", "atomic-service")]
     [InlineData("service composition", "atomic-service")]
     [InlineData("atomic commands", "atomic-service")]
     [InlineData("protected entity reads", "atomic-service")]
@@ -353,6 +355,31 @@ public sealed class DiscoveryCommandTests
         Assert.Contains("r => r.RequestedBy", example);
         foreach (var name in new[] { "ParticipantGrant", "IActorCommand", "PostgresMembershipDirectory" })
             Assert.Equal(example, SdkCatalog.FindExample(name).Snippet);
+    }
+
+    [Fact]
+    public async Task RequiredRowsHaveTheSameStartupExampleAcrossDiscoverySurfaces()
+    {
+        var tools = new DevelopmentTools(new SemanticWorkspace(Path.GetTempPath(), "absent.json"), new("host", "guide"));
+        var cli = await Run("snippet", "AddPostgresPartition");
+        Assert.Equal(0, cli.Exit);
+        Assert.Contains("p.Ensure(Members", cli.Output);
+        Assert.Contains("preserves existing values", cli.Output);
+        Assert.Equal(cli.Output, tools.Learn(example: "InitializePartitionAsync").Content);
+        var lookup = PackageLookup(typeof(Cohesive.Processes.Authoring.ProcessContext));
+        foreach (var method in new[] { "PointRead", "RequireValue" })
+            Assert.Contains("AddPostgresPartition", lookup("ProcessContext." + method, 0).Guidance);
+    }
+
+    [Theory]
+    [InlineData("PostgresPersistenceBindings.Bind")]
+    [InlineData("PostgresPersistenceRegistration.ValidatePartitionRowAsync")]
+    [InlineData("PostgresPartitionInitialization.Ensure")]
+    [InlineData("AddPostgresPartition")]
+    public void PartitionLookupsPointToTheStartupSnippet(string symbol)
+    {
+        var lookup = PackageLookup(typeof(Cohesive.Adapters.Postgres.PostgresPersistenceBindings));
+        Assert.Contains("snippet AddPostgresPartition", lookup(symbol, 0).Guidance);
     }
 
     [Fact]

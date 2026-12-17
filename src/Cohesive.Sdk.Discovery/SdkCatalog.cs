@@ -65,13 +65,13 @@ internal static class SdkCatalog
             "Authorize a caller at the HTTP boundary and enforce service grants.",
             "permission actor scope policy ASP.NET forbidden", Read("caller-authorization.md")),
         new(AtomicService, "Cohesive.Adapters.Postgres.Services",
-            "Atomic commands and protected reads. Subjects, CreatesFrom, Storage.Postgres, TryTransition, GetMany. Approvals use PostAs and ParticipantGrant.",
+            "Atomic commands and protected reads. Subjects, CreatesFrom, Storage.Postgres, AddPostgresPartition, TryTransition, GetMany. Approvals use PostAs and ParticipantGrant.",
             "service composition group routes existing endpoints transactional creation create insert repository repositories mapping persistence process BindAtomic existing host incremental adoption ForServices AddCohesiveServices endpoint endpoints status GET POST authorization grants " +
-            "handle rejected transition rejection outcome refusal continue idempotent collection collections list results array query membership PostgresMembershipDirectory IActorCommand ApproveCard approval approve participant second separation duties",
-            "Existing ASP.NET host? Reuse the data source and group participating mappings under one transaction owner. " +
-            "Pass the API binding and persistence.ForServices() to AddCohesiveServices, then call MapServicesAsync<CardApi>(). No root ApplicationModel is required. " +
+            "AddPostgresPartition InitializePartitionAsync initialize partition startup seed required row defaults tenant bootstrap handle rejected transition rejection outcome refusal continue idempotent collection collections list results array query membership PostgresMembershipDirectory IActorCommand ApproveCard approval approve participant second separation duties",
+            "Existing host? Reuse one data source and transaction owner. " +
+            "Pass the API binding and persistence.ForServices() to AddCohesiveServices, then call MapServicesAsync<CardApi>(). No root ApplicationModel is required.\n\n" +
             "Every resource needs the exact logical string field named by the identity policy, including JSON aliases. The database column can differ.\n\n" +
-            "Issue a library card and spend one credit in the same PostgreSQL transaction. Lock the existing member before checking for a card so retries can reuse it. " +
+            "For required rows at each host startup see snippet AddPostgresPartition. Apply schema migrations first.\n\nIssue a library card and spend one credit in the same PostgreSQL transaction. Lock the existing member before checking for a card so retries can reuse it. " +
             "PointRead may return no entity. Handle absence and use an explicit comparison such as card.Entity.Active == true for flags. Use Transition when rejection must abort. In an atomic Process, assign the result of TryTransition to a local even when both outcomes share a response. A rejection requiring a commit still aborts. " +
             "Suspend returns false for an inactive card. A repeat still succeeds without a second write. Missing subjects and storage errors still abort, so check existence separately.\n\n" +
             "GetMany binds an entity filter and projection or a typed collection query. Pass the binding policy for automatic scope filtering. " +
@@ -149,10 +149,11 @@ internal static class SdkCatalog
         new(AtomicService, "Subjects", "BindAtomic serves two commands and protected reads."),
         new(AtomicService, "TryTransition", "Transition aborts on rejection. To handle a non-writing refusal in an atomic Process use TryTransition or pass onRejection: TransitionRejection.ReturnOutcome to Transition. The local is the declared outcome itself. For a Boolean, test if (!changed) directly. Earlier writes can commit on success.", "Transition", "ProcessContext.Transition", "ProcessContext.TryTransition"),
         new(AtomicService, "GetMany", "List entities with a read grant. GetMany adds the scope filter from the same access policy passed to BindAtomic. Supply the business filter and projection."),
-        new(AtomicService, "AddCohesiveServices", "Register the persistence owner first. After building the host, await app.MapServicesAsync<CardApi>()."),
-        new(AtomicService, "PointRead", "PointRead may find no entity. Handle absence first. Even after a null check, compare an optional flag explicitly, e.g. if (card.Entity.Active == true).", "ProcessContext.PointRead"),
+        new(AtomicService, "AddPostgresPartition", "After schema setup, register AddPostgresPartition with one PostgresPersistenceRegistration. Ensure inserts missing rows for the host partition and preserves existing values. For explicit startup use registration.InitializePartitionAsync(key, configure).", "InitializePartitionAsync", "PostgresPartitionInitialization.Ensure"),
+        new(AtomicService, "AddCohesiveServices", "Register the persistence owner first. For required initial rows see AddPostgresPartition. After building the host, await app.MapServicesAsync<CardApi>()."),
+        new(AtomicService, "PointRead", "PointRead may find no entity. Handle absence first. RequireValue asserts presence. For startup defaults see AddPostgresPartition. Even after a null check, compare an optional flag explicitly, e.g. if (card.Entity.Active == true).", "ProcessContext.PointRead"),
         new(AtomicService, "CreatesFrom", "Create the card from a member. The Issue transition returns a bool."),
-        new(AtomicService, "Storage.Postgres", "Group participating mappings under one transaction owner."),
+        new(AtomicService, "Storage.Postgres", "Group participating mappings under one transaction owner. For initial rows per partition see AddPostgresPartition."),
         new(Delivery, "Requires", "State guards drive eligibility. Receipt checks run when applying a reply."),
         new(Delivery, "RequestEffect", "Use Requires for predicates. Omit outstanding unless selecting a direct Boolean intent field. Keep the handles for DeliverFrom.", "outstanding"),
         new(Delivery, "DeliverFrom", "Register the worker as a hosted service in an application. Set RequestTimeout alone to derive the lease.",
