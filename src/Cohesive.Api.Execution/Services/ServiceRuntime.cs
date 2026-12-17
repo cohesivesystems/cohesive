@@ -85,8 +85,11 @@ public static class ServiceBindingDiagnosticCodes
 }
 
 /// <summary>Structured declaration/binding diagnostics retained for human and agent inspection.</summary>
-public sealed class ServiceBindingValidationException : ArgumentException
+public sealed class ServiceBindingValidationException : ArgumentException, Prelude.IPreparationDiagnostic
 {
+    /// <summary>Primary diagnostic for preflight. Validation retains the complete set.</summary>
+    public string Code => Validation.Diagnostics.FirstOrDefault()?.Code ?? "services.invalidBinding";
+
     /// <summary>Retains the existing document-validation result without flattening diagnostic evidence.</summary>
     public ServiceBindingValidationException(DocumentValidationResult validation)
         : base(string.Join("; ", validation.Diagnostics.Select(Describe))) => Validation = validation;

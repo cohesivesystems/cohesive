@@ -74,6 +74,36 @@ Use the same registration code as the serving path. Include each keyed worker. T
 
 The CLI prints JSON. Exit 0 means every declared check passed. Exit 1 means a build error (checks skipped) or failed checks. Exit 2 means incomplete execution, including missing opt-in, timeouts and invalid host reports. A clean preflight says nothing about undeclared checks, runtime authorization decisions or business behavior.
 
+### Check service registration before the host exists
+
+If constructing the service model can fail, wrap registration and host construction in the same preflight boundary. Use this in place of the post-build check above. Ordinary startup still throws on invalid registration.
+
+```csharp
+var app = await WebApplicationPreflight.BuildAsync(args, () =>
+{
+    RegisterServices(builder.Services);
+    return builder.Build();
+}, checks => checks.Service<OrderApi>("orders"));
+if (app is null) return;
+// Normal migration and startup follow.
+```
+
+A declaration mapping both Accepted and NoContent to one subject command now reports `services.subjectSuccessConflict` with the operation and the conflicting alternatives. An unbound physical key reports `postgres.mapping.unboundKey` with the table and candidate field names. A registration failure emits one failed step. No host exists on which to run the remaining probes. Unexpected registration exceptions omit the original message.
+
+### Optional PostgreSQL migration check
+
+Keep development export offline. For a separate integration check, opt in with a disposable PostgreSQL database at the required schema version. In the check callback register a step that constructs the same command used by the migration.
+
+```csharp
+checks.Checks.Add("policy-migration", async ct =>
+{
+    await using var command = CreatePolicyCommand();
+    await PostgresMigrationPreflight.PrepareAsync(validationDatabase, command, ct);
+});
+```
+
+Preparation asks PostgreSQL to parse and describe a copy of the text and parameters on the explicit validation connection. It never executes the migration. A positional-parameter insert combined with DDL in one command reports `postgres.migration.42601`. Split the commands and prepare dependent statements against a schema with their prerequisites installed. PostgreSQL class 42 errors retain SQLSTATE without server text. Connectivity failures remain separate. A passing check cannot establish that a migration will execute, preserve data or repeat safely. Exercise those properties on a disposable database.
+
 ## Read an exported application
 
 Run in the application root after exporting a semantic workspace. Use `--root` to change

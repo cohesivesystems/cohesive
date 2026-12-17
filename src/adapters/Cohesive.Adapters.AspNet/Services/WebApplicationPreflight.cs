@@ -37,6 +37,31 @@ public sealed class WebApplicationPreflight
 {
     readonly WebApplication app;
 
+    /// <summary>Build once. On a check invocation, include registration failures in the report and return null.</summary>
+    /// <remarks>Put service construction inside build. Registration and validation must be side-effect-free.
+    /// On ordinary invocations the caller owns the application and build failures propagate unchanged.</remarks>
+    public static async Task<WebApplication?> BuildAsync(string[] args, Func<WebApplication> build,
+        Action<WebApplicationPreflight> configure, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(build);
+        ArgumentNullException.ThrowIfNull(configure);
+        if (args is not [ApplicationPreflight.Argument])
+            return build();
+
+        cancellationToken.ThrowIfCancellationRequested();
+        WebApplication app;
+        try { app = build(); }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { throw; }
+        catch (Exception error)
+        {
+            Environment.ExitCode = ApplicationPreflight.ReportRegistrationFailure(error);
+            return null;
+        }
+        await app.RunPreflightAsync(args, configure, cancellationToken).ConfigureAwait(false);
+        return null;
+    }
+
+
     /// <summary>Build a plan against an unstarted application. The caller owns the host.</summary>
     public WebApplicationPreflight(WebApplication app) => this.app = app ?? throw new ArgumentNullException(nameof(app));
 

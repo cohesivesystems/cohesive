@@ -59,10 +59,7 @@ public sealed class ApplicationPreflight
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { throw; }
             catch (Exception ex)
             {
-                var code = ex is PreparationException preparation ? preparation.Code : ex.GetType().Name;
-                var message = ex is PreparationException or ArgumentException or NotSupportedException
-                    ? ex.Message : "Check the host configuration and dependency availability.";
-                results.Add(new(step.Name, "failed", code, message));
+                results.Add(Failure(step.Name, ex, registration: false));
             }
         }
         cancellationToken.ThrowIfCancellationRequested();
@@ -73,6 +70,27 @@ public sealed class ApplicationPreflight
     public async Task<int> RunAsync(CancellationToken cancellationToken = default)
     {
         var results = await EvaluateAsync(cancellationToken).ConfigureAwait(false);
+        return Report(results);
+    }
+
+    /// <summary>Emit a failed report if registration failed before a host or check plan existed.</summary>
+    public static int ReportRegistrationFailure(Exception error) =>
+        Report([Failure("registration", error, registration: true)]);
+
+    static PreflightResult Failure(string name, Exception error, bool registration)
+    {
+        if (error is IPreparationDiagnostic diagnostic)
+            return new(name, "failed", diagnostic.Code, diagnostic.Message);
+        // Registration may include connection strings and other configuration. Only report trusted diagnostics.
+        if (registration)
+            return new(name, "failed", "check.registration",
+                $"Host registration failed ({error.GetType().Name}). Check service declarations and dependencies.");
+        return new(name, "failed", error.GetType().Name, error is ArgumentException or NotSupportedException
+            ? error.Message : "Check the host configuration and dependency availability.");
+    }
+
+    static int Report(IReadOnlyList<PreflightResult> results)
+    {
         Console.WriteLine(ReportPrefix + JsonSerializer.Serialize(results, JsonSerializerOptions.Web));
         return results.All(result => result.Status == "passed") ? 0 : 1;
     }

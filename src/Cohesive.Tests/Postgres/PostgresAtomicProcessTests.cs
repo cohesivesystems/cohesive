@@ -12,6 +12,7 @@ using Cohesive.Execution;
 using Cohesive.Identity;
 using Cohesive.Model;
 using Cohesive.Model.Serialization;
+using Cohesive.Prelude;
 using Cohesive.Processes.Authoring;
 using Cohesive.Processes.Compilation;
 using Cohesive.Processes.Execution;
@@ -527,11 +528,11 @@ public sealed class PostgresAtomicProcessTests
 
         var projection = Project();
         outcomes[Admission.Conflict] = ApiResultKind.NoContent;
-        Assert.Throws<ArgumentException>(Project);
+        Assert.Equal("services.subjectSuccessConflict", Assert.Throws<PreparationArgumentException>(Project).Code);
         outcomes.Remove(Admission.Conflict);
-        Assert.Throws<ArgumentException>(Project);
+        Assert.Equal("services.outcomeCoverage", Assert.Throws<PreparationArgumentException>(Project).Code);
         outcomes[(Admission)99] = ApiResultKind.Conflict;
-        Assert.Throws<ArgumentException>(Project);
+        Assert.Equal("services.outcomeCoverage", Assert.Throws<PreparationArgumentException>(Project).Code);
         Assert.Throws<InvalidOperationException>(() => projection.Status((Admission)99));
         foreach (var (value, kind) in Responses())
         {
@@ -555,7 +556,9 @@ public sealed class PostgresAtomicProcessTests
     {
         var model = new AdmitOrder();
         var operation = Operation(model);
-        Assert.Throws<ArgumentException>(() => operation.PostSubject("/{id}", r => r.Accepted(Admission.Accepted)));
+        var incomplete = Assert.Throws<PreparationArgumentException>(() =>
+            operation.PostSubject("/{id}", r => r.Accepted(Admission.Accepted)));
+        Assert.Equal("services.outcomeCoverage", incomplete.Code);
         var duplicate = Assert.Throws<ArgumentException>(() => operation.PostSubject("/{id}",
             r => r.Conflict(Admission.Missing).NotFound(Admission.Missing)));
         Assert.Contains("Missing", duplicate.Message);

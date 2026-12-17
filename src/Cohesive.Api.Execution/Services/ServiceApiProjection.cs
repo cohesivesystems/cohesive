@@ -216,12 +216,21 @@ public static class ServiceApiProjection
             throw new ArgumentException("The enum mapping must be the only classifier for this operation.", nameof(operationId));
         var frozen = new Dictionary<TOutcome, ApiResultKind>(outcomes);
         if (!Enum.GetValues<TOutcome>().ToHashSet().SetEquals(frozen.Keys))
-            throw new ArgumentException("Map every declared outcome and no undefined values.", nameof(outcomes));
+            throw new Prelude.PreparationArgumentException("services.outcomeCoverage",
+                $"Operation '{operationId}' must map every {typeof(TOutcome).Name} value and no others. " +
+                $"Missing [{string.Join(", ", Enum.GetValues<TOutcome>().Except(frozen.Keys))}], " +
+                $"undefined [{string.Join(", ", frozen.Keys.Except(Enum.GetValues<TOutcome>()))}].", nameof(outcomes));
         var kinds = frozen.Values.Distinct().Order().ToArray();
         if (kinds.Any(k => k is not (ApiResultKind.Accepted or ApiResultKind.NoContent or
-            ApiResultKind.NotFound or ApiResultKind.Forbidden or ApiResultKind.Conflict or ApiResultKind.PreconditionFailed))
-            || kinds.Count(k => k is ApiResultKind.Accepted or ApiResultKind.NoContent) != 1)
-            throw new ArgumentException("Declare one empty success kind and only supported business rejections.", nameof(outcomes));
+            ApiResultKind.NotFound or ApiResultKind.Forbidden or ApiResultKind.Conflict or ApiResultKind.PreconditionFailed)))
+            throw new Prelude.PreparationArgumentException("services.unsupportedSubjectOutcome",
+                $"Operation '{operationId}' maps [{string.Join(", ", kinds)}]. Use Accepted or NoContent with " +
+                "NotFound, Forbidden, Conflict or PreconditionFailed.", nameof(outcomes));
+        if (kinds.Count(k => k is ApiResultKind.Accepted or ApiResultKind.NoContent) != 1)
+            throw new Prelude.PreparationArgumentException("services.subjectSuccessConflict",
+                $"Operation '{operationId}' maps {typeof(TOutcome).Name} to [{string.Join(", ", kinds)}]. " +
+                "Declare one empty success kind per operation. Use separate outcome types for Accepted (202) and NoContent (204).",
+                nameof(outcomes));
 
         var empty = kinds.Select(k => new ApiResultDefinition(k, typeof(void),
             isPrimary: k is ApiResultKind.Accepted or ApiResultKind.NoContent,
