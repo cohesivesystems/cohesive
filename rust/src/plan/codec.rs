@@ -3567,9 +3567,53 @@ pub(crate) mod infra {
     }
 
     #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
-    #[serde(bound(deserialize = "F: Deserialize<'de>, S: Deserialize<'de>"))]
     #[serde(deny_unknown_fields)]
-    pub(crate) struct Infrastructure<F, S> {
+    pub(crate) struct BackfillPlan {
+        pub(crate) target: Target,
+        pub(crate) source: String,
+        pub(crate) input: Shape,
+        pub(crate) table: String,
+        pub(crate) batch: String,
+        pub(crate) ordinal: String,
+        pub(crate) outputs: Vec<(Target, Vec<(String, String)>)>,
+        pub(crate) path: String,
+        #[serde(rename = "maxRate")]
+        pub(crate) max_rate: u64,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
+    pub(crate) struct BatchRate {
+        #[serde(rename = "rowsPerSecond")]
+        pub(crate) rows_per_second: u64,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+    pub(crate) enum BatchState {
+        #[serde(rename = "Completed")]
+        Completed,
+        #[serde(rename = "Paused")]
+        Paused,
+        #[serde(rename = "Running")]
+        Running,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
+    pub(crate) struct BatchStatus {
+        #[serde(rename = "rowsPerSecond")]
+        pub(crate) rows_per_second: u64,
+        #[serde(rename = "batchId")]
+        pub(crate) batch_id: String,
+        pub(crate) state: BatchState,
+        pub(crate) imported: u64,
+        pub(crate) total: u64,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(bound(deserialize = "F: Deserialize<'de>, S: Deserialize<'de>, L: Deserialize<'de>"))]
+    #[serde(deny_unknown_fields)]
+    pub(crate) struct Infrastructure<F, S, L> {
         pub(crate) id: String,
         pub(crate) revision: u64,
         pub(crate) resources: Vec<Resource>,
@@ -3582,6 +3626,12 @@ pub(crate) mod infra {
         )]
         pub(crate) read_tables: Option<Vec<ReadTable>>,
         pub(crate) imports: Vec<S>,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::plan::model::present"
+        )]
+        pub(crate) backfill: Option<L>,
         pub(crate) entities: EntityExecution,
         pub(crate) processes: ProcessExecution,
         pub(crate) admission: Admission,
@@ -3592,7 +3642,7 @@ pub(crate) mod infra {
     #[serde(deny_unknown_fields)]
     pub(crate) struct DeploymentSpec<F> {
         pub(crate) profile: String,
-        pub(crate) infrastructure: Infrastructure<Placement, ImportPlan>,
+        pub(crate) infrastructure: Infrastructure<Placement, ImportPlan, BackfillPlan>,
         pub(crate) witnesses: Vec<Witness>,
         pub(crate) program: F,
     }

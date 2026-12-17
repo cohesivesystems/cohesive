@@ -62,6 +62,7 @@ impl PostgresApplication {
                 .get_or_try_init(|| super::admission::Dispatcher::start(self))
                 .await?;
         }
+        self.start_backfill();
         Ok(Router::new().fallback(request).with_state(self.clone()))
     }
 
@@ -217,6 +218,66 @@ async fn request(
     headers: HeaderMap,
     bytes: std::result::Result<Bytes, BytesRejection>,
 ) -> Response {
+    if let Some(plan) = host.backfill()
+        && let Some((index, (_, batch))) = plan
+            .paths
+            .iter()
+            .enumerate()
+            .find_map(|(i, path)| http::key(path, uri.path(), true).map(|key| (i, key)))
+    {
+        use super::backfill::{Control, rate};
+        let rev = &host
+            .deployment
+            .as_ref()
+            .expect("deployed backfill")
+            .fingerprint;
+        if let Err(response) = http::check_revision(rev, &headers) {
+            return response;
+        }
+        let bytes = match bytes {
+            Ok(bytes) => bytes,
+            Err(e) => return http::reply(e.status(), Json::Null, rev),
+        };
+        let command = match (index, method) {
+            (0, Method::PUT) => {
+                if let Err((status, body)) = json_media(&headers) {
+                    return http::reply(status, body, rev);
+                }
+                let Some(rate) = rate(&bytes, plan.max_rate) else {
+                    return http::reply(Status::BAD_REQUEST, json!({"code":"invalidRate"}), rev);
+                };
+                Control::Start(rate)
+            }
+            (0, Method::GET) => Control::Inspect,
+            (1, Method::POST) => Control::Pause,
+            (2, Method::POST) => Control::Resume,
+            _ => {
+                let mut reply = http::reply(Status::METHOD_NOT_ALLOWED, Json::Null, rev);
+                reply.headers_mut().insert(
+                    axum::http::header::ALLOW,
+                    axum::http::HeaderValue::from_static(if index == 0 {
+                        "GET, PUT"
+                    } else {
+                        "POST"
+                    }),
+                );
+                return reply;
+            }
+        };
+        if !matches!(command, Control::Start(_)) && !bytes.is_empty() {
+            let (code, body) = problem(ProblemCode::UnexpectedBody);
+            return http::reply(code, body, rev);
+        }
+        return match host.control(plan, &batch, command).await {
+            Ok(Some(status)) => http::reply(Status::OK, status, rev),
+            Ok(None) => http::not_found(rev),
+            Err(reason) => {
+                eprintln!("backfill control failed: {reason}");
+                let (code, body) = problem(ProblemCode::RepositoryUnavailable);
+                http::reply(code, body, rev)
+            }
+        };
+    }
     let (route, _, key) = match http::select(&host.app, &headers, &method, &uri) {
         Ok(found) => found,
         Err(response) => return response,

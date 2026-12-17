@@ -77,7 +77,7 @@ fn decode(raw: &str) -> Option<String> {
 }
 
 // Match complete segments only. The planner checks placeholder order and uniqueness.
-fn key(route: &str, path: &str, opaque: bool) -> Option<(String, String)> {
+pub(super) fn key(route: &str, path: &str, opaque: bool) -> Option<(String, String)> {
     let mut parts = path.split('/');
     let (mut partition, mut id) = ("", "");
     for segment in route.split('/') {
@@ -120,7 +120,7 @@ fn failure(code: ProblemCode, rev: &str) -> Response {
     reply(status, body, rev)
 }
 
-fn check_revision(rev: &str, headers: &HeaderMap) -> Result<(), Response> {
+pub(super) fn check_revision(rev: &str, headers: &HeaderMap) -> Result<(), Response> {
     let mut pins = headers.get_all(REVISION_HEADER).iter();
     let pin = pins.next();
     if pins.next().is_some() {

@@ -14,8 +14,11 @@ use sqlx::{Postgres, Transaction};
 #[derive(Clone, Serialize)]
 pub(super) struct Binding {
     profile: &'static str,
-    fingerprint: String,
-    pub(super) infrastructure: Infrastructure<infra::Placement, infra::ImportPlan>,
+    pub(super) fingerprint: String,
+    pub(super) infrastructure:
+        Infrastructure<infra::Placement, infra::ImportPlan, infra::BackfillPlan>,
+    #[serde(skip)]
+    pub(super) backfill: Option<crate::plan::query::tables::BackfillSql>,
     witnesses: Vec<infra::Witness>,
     // Reconstructed from the linked application for inspection, never supplied by the operator.
     #[serde(rename = "durableWorkflows")]
@@ -84,6 +87,9 @@ impl Binding {
     fn validate(&self, app: &Application) -> Result<()> {
         let i = &self.infrastructure;
         let mut gaps = Vec::new();
+        if i.backfill.is_some() && self.primary.durability != Durability::Synchronous {
+            gaps.push(Gap::DurabilityConflict);
+        }
         if i.id.trim_ascii().is_empty() || !(1..1 << 53).contains(&i.revision) {
             gaps.push(Gap::InvalidIdentity);
         }
@@ -203,6 +209,18 @@ impl PostgresDeployment {
             witnesses: spec.witnesses,
             profile: infra::DEPLOYMENT,
             fingerprint,
+            backfill: spec
+                .infrastructure
+                .backfill
+                .as_ref()
+                .map(|b| {
+                    crate::plan::query::tables::backfill(
+                        &app,
+                        b,
+                        spec.infrastructure.read_tables.as_deref(),
+                    )
+                })
+                .transpose()?,
             imports: app.prepare_imports(&spec.infrastructure.imports)?,
             infrastructure: spec.infrastructure,
         };
@@ -365,7 +383,9 @@ impl Settings {
         if self.isolation != "read committed" {
             gaps.push(Gap::TransactionIsolation);
         }
-        if self.synchronous_commit != binding.commit() {
+        if self.synchronous_commit != binding.commit()
+            || (binding.backfill.is_some() && !self.fsync)
+        {
             gaps.push(Gap::CommitMode);
         }
         gaps

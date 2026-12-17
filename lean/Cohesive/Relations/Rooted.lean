@@ -213,6 +213,15 @@ private def direct (p : Path s k) : Except String String :=
   | some name => .ok name
   | none => .error "expected a direct mapping column"
 
+/-- Resolve a flat, named projection for either a read or a relational write. -/
+def directColumns (columns : RecordProjection s) : Except String (List (String × String)) := do
+  columns.checkLabels []
+  columns.fields.mapM fun f => do
+    let sel := IR.Selector.lower f.source
+    let [field] := sel.leaf | throw "expected direct selection"
+    unless sel.steps.isEmpty do throw "expected flat input"
+    return (f.label, field)
+
 private def lowerInput {s : Shape} (i : Input s) : Except String Wire.MappingSource := do
   let (fields, enums) ← (Wire.fields false s).run {}
   unless enums.isEmpty do throw "snapshot mappings require primitive fields"
@@ -220,12 +229,7 @@ private def lowerInput {s : Shape} (i : Input s) : Except String Wire.MappingSou
   let nullable ← i.nullable.mapM direct
   if i.name.isEmpty || nullable.contains key || nullable.eraseDups != nullable then
     throw s!"invalid source or nullability in {i.name}"
-  i.columns.checkLabels []
-  let columns ← i.columns.fields.mapM fun f => do
-    let sel := IR.Selector.lower f.source
-    let [field] := sel.leaf | throw "expected direct selection"
-    unless sel.steps.isEmpty do throw "expected flat input"
-    return (f.label, field)
+  let columns ← directColumns i.columns
   return ⟨i.name, fields, nullable, key, columns⟩
 
 private def checkIdentity (id : String) (revision : Nat) (source : String) : Except String Unit := do

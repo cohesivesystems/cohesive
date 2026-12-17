@@ -369,7 +369,7 @@ private def handlerOperation (table : Symbols) (handler : Handler) (options : α
 
 -- Reject ambiguous bindings before paying for solver calls. An ID segment
 -- can overlap a literal only if that literal is a valid entity key.
-private def overlaps (opaqueKeys : Bool) : List IR.Application.Segment → List IR.Application.Segment → Bool
+def IR.Application.Segment.overlaps (opaqueKeys : Bool) : List IR.Application.Segment → List IR.Application.Segment → Bool
   | [], [] => true
   | x :: xs, y :: ys =>
     let compatible := match x, y with
@@ -536,6 +536,16 @@ private def binding (table : Symbols) (limits : ViewLimits EffectiveLimit) : End
     let op ← handlerOperation table handler options
     http name path op
 
+/-- All concrete route templates, including generated poll endpoints. -/
+def IR.Application.Endpoint.routes (endpoint : IR.Application.Endpoint) : List (String × IR.Application.Method × String × List IR.Application.Segment) := match endpoint with
+      | .http route => [(route.name, route.method, route.path, route.segments)]
+      | .transaction name method path .. => [(name, method, path, IR.Application.Segment.parse path)]
+      | .view name path .. => [(name, .get, path, IR.Application.Segment.parse path)]
+      | .admission name path _ policy =>
+        [(name, .post, path, IR.Application.Segment.parse path),
+         (policy.pollName, .get, policy.pollPath, IR.Application.Segment.parse policy.pollPath)]
+      | .jsonLines .. => []
+
 private def bindings (opaqueKeys : Bool) (table : Symbols)
     (entries : Array (Endpoint × ViewLimits EffectiveLimit)) :
     Except String (Array IR.Application.Endpoint) := do
@@ -544,17 +554,9 @@ private def bindings (opaqueKeys : Bool) (table : Symbols)
   let mut result := #[]
   for (entry, limits) in entries do
     let endpoint ← binding table limits entry
-    let paths : List (String × IR.Application.Method × String × List IR.Application.Segment) := match endpoint with
-      | .http route => [(route.name, route.method, route.path, route.segments)]
-      | .transaction name method path .. => [(name, method, path, IR.Application.Segment.parse path)]
-      | .view name path .. => [(name, .get, path, IR.Application.Segment.parse path)]
-      | .admission name path _ policy =>
-        [(name, .post, path, IR.Application.Segment.parse path),
-         (policy.pollName, .get, policy.pollPath, IR.Application.Segment.parse policy.pollPath)]
-      | .jsonLines .. => []
-    for (name, verb, path, parts) in paths do
+    for (name, verb, path, parts) in endpoint.routes do
       if routes.any (fun (other, method, segments) => other == name ||
-          (method == verb && overlaps opaqueKeys segments parts)) then
+          (method == verb && IR.Application.Segment.overlaps opaqueKeys segments parts)) then
         throw s!"duplicate name or ambiguous route '{name}' at '{path}'"
       routes := (name, verb, parts) :: routes
     match endpoint with

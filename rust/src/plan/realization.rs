@@ -200,7 +200,7 @@ impl Application {
     // A placement can refine the default, never add a root or alter its demand.
     pub(crate) fn storage_plan(
         &self,
-        i: &infra::Infrastructure<infra::Placement, infra::ImportPlan>,
+        i: &infra::Infrastructure<infra::Placement, infra::ImportPlan, infra::BackfillPlan>,
         pg: &infra::Postgres,
         rules: &[infra::Rule],
     ) -> Check<(Vec<infra::Witness>, Vec<RemotePlan>)> {

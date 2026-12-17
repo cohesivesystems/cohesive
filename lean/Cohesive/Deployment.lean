@@ -1,3 +1,4 @@
+import Cohesive.Backfill
 import Cohesive.Assurance
 import Cohesive.Syntax.DataImport
 import Cohesive.Portable.ApplicationJson
@@ -146,7 +147,7 @@ def readTable (entity : Entity s) (table : String) (keys : List (Path s.shape te
 
 /-- One versioned composition. Source declarations retain typed storage bindings.
 Only a checked deployment projects them into host placements. -/
-structure Infrastructure (P : Type := Storage.Binding) (I : Type := Storage.Import) where
+structure Infrastructure (P : Type := Storage.Binding) (I : Type := Storage.Import) (B : Type := Backfill) where
   /-- Stable identity scoped by the operator. -/
   id : String
   /-- Positive exact revision of this composition. -/
@@ -159,6 +160,8 @@ structure Infrastructure (P : Type := Storage.Binding) (I : Type := Storage.Impo
   readTables? : Option (List ReadTable) := none
   /-- Optional document write contract, independent of endpoint exposure. -/
   imports : List I := []
+  /-- Optional controlled writer on the coordinator, independent of document imports. -/
+  backfill? : Option B := none
   /-- How entity writes are serialized. -/
   entities : EntityExecution
   /-- How workflow progress is recovered. -/
@@ -218,7 +221,7 @@ structure Deployment where
 def realize (app : Application) (infra : Infrastructure) : Deployment := ⟨app, infra⟩
 
 /-- The coordinator also owns workflow identities when every entity is remote. -/
-def Infrastructure.coordinator? (i : Infrastructure P I) : Option Postgres :=
+def Infrastructure.coordinator? (i : Infrastructure P I B) : Option Postgres :=
   match i.resources.filterMap (fun | .postgres p => some p | _ => none) with
   | [p] => some p
   | _ => none
@@ -374,10 +377,26 @@ private def checkAuthorities (items : List IR.Ref) (position : BlockPosition) :
 
 /-- Project checked decisions into the existing host profile. Explicit and
 inherited coordinator placements share the same transaction and journal. -/
-private def Deployment.prepare (d : Deployment) : Except String (Infrastructure Placement Storage.ImportPlan × List Witness) := do
+private def Deployment.prepare (d : Deployment) : Except String (Infrastructure Placement Storage.ImportPlan BackfillPlan × List Witness) := do
   unless d.diagnostics.isEmpty do throw s!"deployment blocked {(Lean.toJson d.diagnostics).compress}"
+  let backfill? ← d.infrastructure.backfill?.mapM Backfill.lower
+  if let some b := backfill? then
+    unless d.infrastructure.coordinator?.any (·.durability == .synchronous) do
+      throw "backfill requires synchronous PostgreSQL"
+    let tables := d.infrastructure.readTables?.getD []
+    let mut destinations := [b.table]
+    for (target, _) in b.outputs do
+      let some t := tables.find? (·.subject == target) | throw s!"unbound backfill output {target.id}"
+      if destinations.contains t.table then throw "backfill requires distinct physical tables"
+      destinations := t.table :: destinations
   if let some tables := d.infrastructure.readTables? then
     let linked ← d.application.lower
+    if let some b := backfill? then
+      for endpoint in linked.endpoints do
+        for (_, _, _, parts) in endpoint.routes do
+          for path in [b.path, b.path ++ "/pause", b.path ++ "/resume"] do
+            if IR.Application.Segment.overlaps true parts (IR.Application.Segment.parse path) then
+              throw s!"ambiguous backfill route {path}"
     if tables.isEmpty then throw "expected at least one read table"
     let mut seen := []
     for t in tables do
@@ -396,6 +415,7 @@ private def Deployment.prepare (d : Deployment) : Except String (Infrastructure 
             if ref != t.subject || columns.length > 50 || columns.any (fun (name, _) =>
                 name.trimAscii.isEmpty || name.utf8ByteSize > 63 || name.contains '\x00') then
               throw s!"invalid read table revision or columns for {s.id}"
+            if let some b := backfill? then b.checkOutput ref columns
             for key in t.keys do
               unless columns.any (fun (n, k) => n == key && (k matches .text)) do
                 throw s!"expected direct stored text key {s.id}.{key}"
@@ -432,7 +452,7 @@ private def Deployment.prepare (d : Deployment) : Except String (Infrastructure 
   -- batch requires one transaction for both references and writes.
   if imports.any (·.mode != .seed) && routes.any (fun (_, r) => r matches .cosmos _) then
     throw "insert, upsert and invoke require a single PostgreSQL authority"
-  return ({ d.infrastructure with placements, imports }, ws)
+  return ({ d.infrastructure with placements, imports, backfill? }, ws)
 
 /-- Compile the static part of the assurance report independently of live observations. -/
 def Deployment.assurance (d : Deployment) : Except String (List Witness) :=
@@ -451,7 +471,7 @@ structure DeploymentSpec (M : Type) where
   /-- Versioned deployment protocol. -/
   profile : String
   /-- Binding and scoped acceptance. -/
-  infrastructure : Infrastructure Placement Storage.ImportPlan
+  infrastructure : Infrastructure Placement Storage.ImportPlan BackfillPlan
   /-- Checked resource and rule for every entity obligation, in application order. -/
   witnesses : List Witness
   /-- Verified application model. -/

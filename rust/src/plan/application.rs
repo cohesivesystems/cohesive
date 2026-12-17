@@ -180,7 +180,7 @@ impl Linker {
     }
 }
 
-fn overlaps(a: &str, b: &str, opaque: bool) -> bool {
+pub(crate) fn overlaps(a: &str, b: &str, opaque: bool) -> bool {
     let key = |s: &str| matches!(s, "{id}" | "{partition}");
     let literal = |s: &str| valid_id(s) || opaque && !s.is_empty();
     a.split('/').count() == b.split('/').count()

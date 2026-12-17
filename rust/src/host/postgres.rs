@@ -32,6 +32,7 @@ mod admission;
 mod atomic;
 #[cfg(test)]
 mod atomic_tests;
+mod backfill;
 mod catalog;
 mod cosmos;
 mod deployment;
@@ -61,6 +62,7 @@ mod tests;
 /// The embedding service controls the named methods exposed to callers.
 pub struct PostgresApplication {
     app: Application,
+    backfill_worker: std::sync::OnceLock<backfill::Worker>,
     dispatcher: tokio::sync::OnceCell<admission::Dispatcher>,
     pool: PgPool,
     rules: Vec<infra::Rule>,
@@ -131,6 +133,7 @@ impl PostgresApplication {
             .max_connections(6)
             .connect_lazy_with(options);
         Ok(Self {
+            backfill_worker: Default::default(),
             dispatcher: tokio::sync::OnceCell::new(),
             app,
             pool,
@@ -163,6 +166,9 @@ impl PostgresApplication {
             // Changes to queue settings do not invalidate durable rows. Changes to
             // an authority, its connection or its placements require fresh storage.
             let i = &binding.infrastructure;
+            if let Some(plan) = &i.backfill {
+                pin["backfill"] = json!(plan);
+            }
             if let Some(tables) = &i.read_tables {
                 pin["readTables"] = json!(tables);
             }
@@ -298,6 +304,12 @@ impl PostgresApplication {
         .map_err(database)?;
         if self.automatic_recovery() {
             recovery::install(&mut tx).await?;
+        }
+        if self.backfill().is_some() {
+            sqlx::raw_sql(backfill::INSTALL)
+                .execute(&mut *tx)
+                .await
+                .map_err(database)?;
         }
         let mut pin = self.pin();
         if self.split_recovery() {
