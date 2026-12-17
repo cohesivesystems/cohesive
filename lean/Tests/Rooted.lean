@@ -62,7 +62,24 @@ def main (args : List String) : IO Unit := do
       { page with path := "/../items" }, { page with invalidQuery := ⟨200, "oops"⟩ }] do
     if let .ok _ := filtered.placeSqlite deployment (some bad) then
       throw (IO.userError "accepted invalid page")
-  if args == ["http"] then
+  let cursor := { page with
+    offset := "offset"
+    position? := some (.cursor "after")
+    invalidCursor? := some ⟨400, "bad-cursor"⟩ }
+  for bad in [{ cursor with position? := some (.cursor "WANTED") },
+      { cursor with maxOffset := 9 }, { cursor with position? := none }] do
+    if let .ok _ := filtered.placeSqlite deployment (some bad) then
+      throw (IO.userError "accepted ambiguous cursor")
+  if args == ["cursor"] then
+    filtered.exportSqlite deployment (some cursor)
+  else if args == ["number"] then
+    filtered.exportSqlite deployment (some { page with
+      offset := "offset"
+      position? := some (.pageNumber "page")
+      maxOffset := 2 })
+  else if args == ["skip"] then
+    filtered.exportSqlite deployment (some {page with offset := "offset", position? := some (.skip "skip")})
+  else if args == ["http"] then
     filtered.exportSqlite deployment (some page)
   else if args == ["sqlite"] then
     filtered.exportSqlite { tables, consistency := .independent }

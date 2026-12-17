@@ -13,6 +13,7 @@ mod batch;
 mod eval;
 #[cfg(feature = "host")]
 pub(crate) mod live;
+mod page;
 mod placement;
 mod requirements;
 pub(crate) mod sql;
@@ -40,6 +41,14 @@ pub(super) const REQUIREMENTS: [Capability; 3] = [
     Capability::OrderedBags,
     Capability::CheckedI64,
 ];
+
+pub(super) fn profile(paged: bool) -> Vec<Capability> {
+    let mut capabilities = REQUIREMENTS.to_vec();
+    if paged {
+        capabilities.push(Capability::Pagination);
+    }
+    capabilities
+}
 
 struct Source {
     entity: Entity,
@@ -100,7 +109,7 @@ impl QueryPlan {
 
     fn prepare(spec: QuerySpec, revision: String) -> Check<Self> {
         check_target(&spec.query)?;
-        if spec.source.is_empty() || spec.requires != REQUIREMENTS {
+        if spec.source.is_empty() || spec.requires != profile(spec.plan.paged()) {
             return Err("missing query source or unsupported capability profile".into());
         }
         let enums = enum_catalog(spec.enums)?;

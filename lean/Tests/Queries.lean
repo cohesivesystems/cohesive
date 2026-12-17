@@ -152,7 +152,50 @@ private def competingFailures : sources.Snapshot :=
      ("s", "west", "A", "A", Int64.maxValue.toInt, false, ()),
      ("t", "west", "A", "A", 1, false, ())], [], [], ())⟩
 
+open scoped Cohesive.ExpressionSyntax
+
+private def pageLines := relation sources fun _p : DemandFilter => {
+  from r in Reservation
+  select { id := r.id, quantity := r.quantity }
+}
+
+private def firstPage := pageLines.page {
+  orderBy := [.number (path% quantity) .desc, .string (path% id)]
+  limit := 2
+}
+
+private def nextPage := pageLines.page {
+  orderBy := [
+    .number (path% quantity) .desc (some (path% minimum)),
+    .string (path% id) .asc (some (path% orderId))]
+  limit := 2
+}
+
+private def offsetPage := pageLines.page {
+  orderBy := [.number (path% quantity) .desc, .string (path% id)]
+  offset := 2
+  limit := 2
+}
+
+private def ties : sources.Snapshot :=
+  ⟨([("z", "west", "A", "X", 3, false, ()),
+     ("", "west", "A", "X", 3, false, ()),
+     ("😀", "west", "A", "X", 3, false, ()),
+     ("a", "west", "A", "X", 2, false, ())], [], [], ())⟩
+
+#guard (firstPage.eval ties "west" ("", 0, ())).toOption == some [("z", 3, ()), ("😀", 3, ())]
+#guard (nextPage.eval ties "west" ("😀", 3, ())).toOption == some [("", 3, ()), ("a", 2, ())]
+#guard (offsetPage.eval ties "west" ("", 0, ())).toOption == (nextPage.eval ties "west" ("😀", 3, ())).toOption
+
 def main : IO Unit := do
+  let pages : List (String × sources.Snapshot × Record DemandFilter) :=
+    [("west", ties, "😀", 3, ()), ("west", ties, "a", 2, ()), ("west", ties, "y", 3, ()),
+     ("west", ties, "b", 9, ()), ("east", ties, "z", 3, ()), ("west", fixture, "r2", 4, ())]
+  suite "firstPage" firstPage pages
+  suite "nextPage" nextPage pages
+  suite "offsetPage" offsetPage pages
+  suite "tiedPage" (pageLines.page { orderBy := [.number (path% quantity)], limit := 1 }) pages
+  suite "pagedGroups" (activeDemand.page { orderBy := [.string (path% sku)], limit := 2 }) matrix
   let edge : List (String × sources.Snapshot × Record DemandFilter) :=
     [[Int64.maxValue.toInt, 1, -1], [Int64.maxValue.toInt, 1],
      [Int64.minValue.toInt, -1], [-2, 1], [], [3, 3, 3]].map fun ns =>

@@ -203,6 +203,7 @@ impl Builder<'_> {
         use Node::*;
         let input = format!("{path}.input");
         match n {
+            Page(..) => Err(placement::unsupported_page(path)),
             Scan(_) => self.scan(path, None, args),
             Filter(x, p) if matches!(**x, Scan(_)) => self.scan(&input, Some(p), args),
             Filter(x, p) => {

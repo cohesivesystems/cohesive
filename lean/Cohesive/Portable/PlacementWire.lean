@@ -370,6 +370,8 @@ inductive Demand where
   | filter («requires» : List Feature)
   /-- Projected expressions. -/
   | project («requires» : List Feature)
+  /-- Unique ordered window. A boundary seeks strictly past the given tuple. -/
+  | orderedPage (limit offset : Nat) (keyset : Bool)
   /-- Global measures. -/
   | globalAggregate («requires» : List Feature)
   /-- Groups in first occurrence order. -/
@@ -423,6 +425,8 @@ inductive RejectionCode where
   | aggregateUnavailable
   /-- The lookup cannot lower a grouped input. -/
   | aggregation
+  /-- No certified lowering preserves the requested ordering and uniqueness. -/
+  | pagination
   /-- The reader cannot perform the bounded batch. -/
   | batchUnavailable
   /-- The binding has no execution domain or relation. -/

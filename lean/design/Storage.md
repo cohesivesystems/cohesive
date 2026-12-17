@@ -692,3 +692,102 @@ Rename controls with `offset` and `pageSize`, lower `maxOffset`, or set
 `invalidPageSize? := some ⟨400, "invalid-page-size"⟩` to distinguish count
 errors. See the [renamed fixture](../Tests/Rooted.lean) and
 [live checks](../../rust/examples/rooted.py).
+
+## Relational pagination
+
+Use [`Plan.page`](../Cohesive/Relations/Plan.lean) after any input that
+produces the required scalar fields. An ordered page is itself a relation.
+A child page runs once per correlated invocation. Projecting away a key
+after paging is safe. Applying that projection before the page would
+remove the field used to seek.
+
+```lean
+def Seek := shape { lastPriority : integer, lastId : text }
+
+-- The input candidates has parameters Seek and exposes priority and id.
+def nextPage := candidates.page {
+  orderBy := [
+    .number (path% priority) .desc (some (path% lastPriority)),
+    .string (path% id) .asc (some (path% lastId))]
+  limit := 20
+}
+```
+
+For the first page, leave off both `some` arguments. For an offset page
+use those same unbound keys and set `offset := 40`. See the
+[executable queries](../Tests/Queries.lean). A continuation must bind one
+argument of the same type per key. A nonzero offset cannot accompany a
+continuation. Limits are positive. Offsets and limits fit signed 32 bits.
+
+The order in this example means lower priorities follow the boundary,
+as do greater IDs at equal priority. Both interpreters use signed integers
+and UTF-16 ordinal text. Nulls and optional paths are outside this profile.
+The [Lean reference](../Cohesive/Relations/Pagination.lean) and
+[Rust evaluator](../../rust/src/plan/query/page.rs) check uniqueness on
+the complete input, even when the duplicate would fall beyond the window.
+Add a durable identity to break ties. A tie produces `invalidPage` and
+no rows. Observed uniqueness on one invocation cannot establish uniqueness
+on future data. Sorting consumes the query work budget.
+
+### Placement and prior art
+
+[C# query nodes](../../src/Cohesive.Relations/IR/LogicalQueryNodes.cs) separate
+offset and keyset boundaries from cursor encoding. The [in-memory interpreter](../../src/Cohesive.Relations/Execution/RelationQueryInMemoryInterpreter.cs)
+compares strictly after the retained order, with a separate window per root.
+Lean keeps ordering inside the page operator so a keyset has no unbound
+order dependency. An explicit `pagination` capability covers the whole
+tree, including nested pages. `cohesive-runtime explain` reports the
+`orderedPage` requirement and placement.
+
+| C# adapter reviewed | Evidence needed for a corresponding native plan |
+| --- | --- |
+| [PostgreSQL](../../src/adapters/Cohesive.Adapters.Postgres/PostgresRelationQueryCompiler.cs) | Strict keyset predicates with compatible collation, direction and null order |
+| [SQLite](../../src/adapters/Cohesive.Adapters.SQLite/SqliteRelationQueryCompiler.cs) | Total order and text encoding evidence. Binary UTF-8 and UTF-16 ordinal order can differ |
+| [Cosmos DB](../../src/adapters/Cohesive.Adapters.Cosmos/CosmosRelationQueryCompiler.cs) | Comparable keys, supported orderings and complete mixed-direction boundaries |
+| [Elastic](../../src/adapters/Cohesive.Adapters.Elastic/ElasticRelationQueryCompiler.cs) | Stable search view and compatible continuation keys |
+
+Today the Rust catalog evaluator can page complete snapshots. The SQL
+statement and mixed planners return a structured `pagination` rejection
+at the page node. A provider LIMIT could hide ties, change error precedence
+or discard inputs needed for a correlated page. Native seek and provider
+continuation tokens remain separate adapter work.
+
+## Cursor GETs
+
+A live rooted mapping already has a total order, its unique signed root
+ordinal. It uses that key directly in the [shared window](../../rust/src/plan/window.rs).
+It does not need a visible ID in each projected item. For example, change
+the offset binding above to a cursor binding.
+
+```lean
+def cursorPage : Rooted.HttpPage := { loadsPage with
+  position? := some (.cursor "after")
+  invalidCursor? := some ⟨400, "invalid-cursor"⟩ }
+```
+
+Configure `COHESIVE_CURSOR_KEY` with 32 random bytes in lowercase hex.
+Keep it outside the model. Use the same key on replicas for one dataset
+and distinct keys across authorities. Startup fails without a valid key.
+The [host](../../rust/src/host/http/cursor.rs) authenticates a versioned
+ordinal, artifact digest and exact bound text filters with HMAC-SHA256.
+The token exposes its ordinal. It provides neither confidentiality nor
+authorization. Rotation invalidates existing cursors.
+
+Request `GET /loads?region=West&pageSize=2`. The [response contract](../Cohesive/Portable/RuntimeWire.lean)
+contains `items` and `pageInfo` with `limit`, `startCursor`, `endCursor` and
+`hasNextPage`. If more matches exist, send `endCursor` as `after` with the
+same filters. Page size may change. Empty pages have two null cursors.
+Resumption seeks strictly past the old ordinal even when that row has
+been deleted. Keep ordinals immutable and never reuse them. Both files
+are read afresh, so changes in eligibility may affect later pages.
+No snapshot spans requests. A broken required relation anywhere, including
+before the cursor, still invalidates the response.
+
+The [C# API modes](../../src/Cohesive.Api/ApiPagination.cs) also include
+skip and page number. Set `position? := some (.skip "skip")` with
+`pageSize := "limit"`, or `position? := some (.pageNumber "page")`.
+Page numbers start at one and the derived offset must fit `maxOffset`.
+These modes preserve the existing array response. Alternate positions
+reject a simultaneous `offset` argument. The signed cursor envelope is
+currently available on the standalone rooted GET. The catalog node uses
+typed arguments for its boundary independently of HTTP.

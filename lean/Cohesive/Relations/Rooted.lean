@@ -81,6 +81,16 @@ structure PageError where
   code : String
   deriving Lean.ToJson
 
+/-- Public spelling of a page position. Omission retains the original offset contract. -/
+inductive PagePosition where
+  /-- Skip a number of matches. -/
+  | skip : String → PagePosition
+  /-- One-based page number, converted to a checked offset. -/
+  | pageNumber : String → PagePosition
+  /-- Resume after an authenticated root ordinal. -/
+  | cursor : String → PagePosition
+  deriving Lean.ToJson
+
 /-- A GET collection. The mapping supplies optional text parameters and their
 comparison semantics. Offset counts matches in root order. -/
 structure HttpPage where
@@ -88,6 +98,10 @@ structure HttpPage where
   path : String
   /-- Name of the zero-based offset parameter. -/
   offset : String := "offset"
+  /-- Alternative to the offset parameter. Use the default offset name when supplied. -/
+  position? : Option PagePosition := none
+  /-- Override the query error for malformed or mismatched cursors. -/
+  invalidCursor? : Option PageError := none
   /-- Name of the positive result count parameter. -/
   pageSize : String := "pageSize"
   /-- Size when the count is omitted. -/
@@ -248,13 +262,21 @@ abbrev HttpPage := Wire.HttpPage
 private def checkPage (p : HttpPage) (plan : Wire.RootedSpec) : Except String Unit := do
   unless Get.validPath (p.path ++ "/{id}") && !p.path.isEmpty &&
       !p.path.endsWith "/" && !p.path.contains "//" do throw "invalid collection path"
-  let names := p.offset :: p.pageSize :: plan.lookups.filterMap (fun l => l.whereEq?.map Prod.fst)
+  let (name, cursor) := match p.position? with
+    | none => (p.offset, false)
+    | some (.skip n) | some (.pageNumber n) => (n, false)
+    | some (.cursor n) => (n, true)
+  if (p.position?.isSome && p.offset != "offset") || (cursor && p.maxOffset != 2147483647) then
+    throw "unused offset settings"
+  if p.invalidCursor?.isSome && !cursor then throw "unused cursor error"
+  let names := name :: p.pageSize :: plan.lookups.filterMap (fun l => l.whereEq?.map Prod.fst)
   let folded := names.map String.toLower
-  unless names.all Get.validPartition && folded.eraseDups == folded do
+  unless names.all Get.validPartition && folded.eraseDups == folded &&
+      !(p.position?.isSome && folded.contains "offset") do
     throw "invalid or duplicate query parameter"
   unless 0 < p.defaultSize && p.defaultSize <= p.maxSize &&
       p.maxSize < 2^31 && p.maxOffset < 2^31 do throw "invalid page bounds"
-  for e in p.invalidQuery :: p.missingRelation :: p.invalidPageSize?.toList do
+  for e in p.invalidQuery :: p.missingRelation :: (p.invalidPageSize?.toList ++ p.invalidCursor?.toList) do
     unless 400 <= e.status && e.status < 500 && Get.validPartition e.code do
       throw "invalid page error"
 

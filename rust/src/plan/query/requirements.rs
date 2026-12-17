@@ -104,6 +104,14 @@ impl Prepared {
                     partition: e.fields.0[q.sources[*i].partition].0.clone(),
                 }
             }
+            Page(input, p) => {
+                child("input", input);
+                Demand::OrderedPage {
+                    limit: p.limit,
+                    offset: p.offset,
+                    keyset: p.order_by[0].boundary.is_some(),
+                }
+            }
             Filter(input, p) => {
                 child("input", input);
                 p.features(&mut demands);

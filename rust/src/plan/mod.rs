@@ -30,6 +30,7 @@ mod navigation;
 pub(crate) mod query;
 mod reads;
 pub(crate) mod rooted;
+pub(crate) mod window;
 
 #[cfg(feature = "host")]
 pub(crate) mod realization;

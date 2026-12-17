@@ -107,9 +107,10 @@ fn collect(
         Node::Filter(input, _) if matches!(**input, Node::Scan(_)) => {
             scan(node, parameters, slots).map(|_| ())
         }
-        Node::Project(input, _) | Node::Group(input, ..) | Node::Filter(input, _) => {
-            collect(input, parameters, slots)
-        }
+        Node::Page(input, _)
+        | Node::Project(input, _)
+        | Node::Group(input, ..)
+        | Node::Filter(input, _) => collect(input, parameters, slots),
         Node::Scan(_) | Node::LeftJoin(..) => None,
     }
 }

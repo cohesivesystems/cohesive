@@ -33,8 +33,10 @@ place catalogs, field bindings and creation rows.
 exact sources and shape-indexed projections. Like C# [logical nodes](../../src/Cohesive.Relations/IR/LogicalQueryNodes.cs)
 and [binding flow](../../src/Cohesive.Relations/IR/RelationQueryBindingFlowAnalyzer.cs),
 they separate expression scope and result contracts from execution placement.
-Lean's current profile is an ordered tree with explicit child arguments. It has
-no shared node IDs or general DAG, temporal joins, paging or Datalog transport.
+Lean's current profile is an ordered tree with explicit child arguments.
+[Ordered windows](Storage.md#relational-pagination) bind continuations
+to parameter paths and add the pagination capability. The profile has
+no shared node IDs or general DAG, temporal joins or Datalog transport.
 Preserve snapshot order, argument order, projection order and duplicates across
 codecs. [Query projection](../Cohesive/Portable/Query.lean) maps these
 operators to a [wire layout](../Cohesive/Portable/QueryWire.lean) shared
@@ -47,7 +49,7 @@ separates named operations from their public exposure and host lifecycle.
 HTTP and JSON Lines can target the same revision. Preserve the operation
 kind, path segments, command response mapping, projected read reference
 and endpoint order. The current profile does not include gRPC, GraphQL,
-pagination or authorization policy.
+cursor bindings on Application routes or authorization policy.
 
 [Linking](../Cohesive/Portable/Link.lean) returns data without a proof
 marker. [Publication](../Cohesive/Portable/ApplicationJson.lean) uses the

@@ -57,6 +57,8 @@ inductive Capability where
   | navigation
   /-- Query results preserve encounter order and multiplicity. -/
   | «ordered-bags»
+  /-- Ordered offset or exclusive keyset windows. -/
+  | pagination
   /-- Point projections over an entity row. -/
   | «point-reads»
   /-- Reusable validation contracts. -/
@@ -72,7 +74,8 @@ inductive Capability where
   deriving BEq, Ord, Lean.ToJson, Lean.FromJson
 
 /-- The ordered logical query profile shared by standalone and embedded queries. -/
-def Query.requirements : List Capability := [.«catalog-query», .«ordered-bags», .«checked-i64»]
+def Query.requirements (plan : Query.Node a r) : List Capability :=
+  [.«catalog-query», .«ordered-bags», .«checked-i64»] ++ (if plan.hasPage then [.pagination] else [])
 
 /-- Storage requirement shared by the application manifest and resource witnesses. -/
 def repositoryCapability : Repository → Capability
@@ -101,7 +104,7 @@ def Application.Definition.requirements (d : Application.Definition) : List Capa
       if !t.observation.fields.isEmpty || !t.input.fields.isEmpty then
         tags := tags.insert .refinements
   for q in d.queries do
-    for tag in Query.requirements do tags := tags.insert tag
+    for tag in Query.requirements q.definition.plan do tags := tags.insert tag
     if !q.definition.enums.isEmpty then tags := tags.insert .enums
   for w in d.workflows do
     tags := (tags.insert .workflows).insert .enums

@@ -26,7 +26,7 @@ pub(super) struct Plan<'a> {
 fn grouped(n: &Prepared) -> bool {
     match n {
         Node::Group(..) => true,
-        Node::Filter(x, _) | Node::Project(x, _) => grouped(x),
+        Node::Page(x, _) | Node::Filter(x, _) | Node::Project(x, _) => grouped(x),
         Node::LeftJoin(_, x, y, ..) | Node::Bind(_, x, y, ..) => grouped(x) || grouped(y),
         Node::Scan(_) => false,
     }
@@ -183,6 +183,7 @@ impl Resolve<'_> {
         let mut read = |e, slots: &mut Fields| demand(e, path, slots, params);
         let input = format!("{path}.input");
         match n {
+            Page(..) => Err(placement::unsupported_page(path)),
             Scan(_) => Err(reject(
                 RejectionCode::AggregateScope,
                 path,

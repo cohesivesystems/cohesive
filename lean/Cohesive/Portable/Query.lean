@@ -47,6 +47,7 @@ private def observation : Catalog.Observe s k → Wire.Relational.Mode
 
 private def tree : Node a r → Lower (Wire.Relational.Node (List String) Ref)
   | .scan source => pure (.scan source)
+  | .page input p => return .page (← tree input) p
   | .filter input pred => return .filter (← tree input) (term pred)
   | .project input cols => return .project (← tree input) (projection column cols)
   | .leftJoin name left right pred required matched => do
@@ -68,7 +69,7 @@ def Document.toWire (doc : Document) : Except String Wire.Relational.QuerySpec :
     let result ← Wire.nestedFields d.result
     let plan ← tree d.plan
     return {
-      query := doc.target, source := doc.source, requires := requirements,
+      query := doc.target, source := doc.source, requires := requirements d.plan,
       enums := (← get).toList.map Prod.snd, entities, params, result, plan }
   return (← build.run d.enums).1
 

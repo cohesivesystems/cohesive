@@ -180,6 +180,15 @@ impl Prepared {
                 charge(budget, tables[*index].len())?;
                 tables[*index].clone()
             }
+            Page(input, page) => {
+                let rows = input.evaluate(tables, args, budget)?;
+                let work = rows
+                    .len()
+                    .saturating_mul(page.order_by.len())
+                    .saturating_mul(1 + rows.len().max(1).ilog2() as usize);
+                charge(budget, work)?;
+                page.select(rows, args)?
+            }
             Filter(input, p) => {
                 let mut out = Vec::new();
                 for x in input.evaluate(tables, args, budget)? {

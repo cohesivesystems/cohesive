@@ -34,6 +34,14 @@ def check(runtime, path, suites, package, postgres=False):
             assert any(reason in r["reason"] for r in report["rejected"]), (report, reason)
         return report
 
+    # A database index alone cannot prove the unique order and error semantics.
+    package(path, suites["nextPage"]["model"])
+    demand = explain()["requirements"][-1]
+    assert demand["op"] == "orderedPage" and demand["keyset"] and demand["limit"] == 2
+    for target in (database, json.loads((EXAMPLES / "sqlite.json").read_text()), split):
+        report = explain(target, "ordered pages")
+        assert report["rejected"][0]["code"] == "pagination"
+
     # The complete fulfillment query is one database stage across all parents.
     package(path, suites["fulfillment/order-coverage"]["model"])
     demands = explain()["requirements"]

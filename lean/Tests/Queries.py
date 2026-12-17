@@ -62,6 +62,20 @@ def compare(path, suite):
 
 
 def rejected(path, suites):
+    for change, message in [
+        (lambda q, p: q["requires"].remove("pagination"), "capability profile"),
+        (lambda q, p: p.update(limit=0), "page bounds"),
+        (lambda q, p: p.update(offset=1), "no offset"),
+        (lambda q, p: p.update(orderBy=[]), "page keys"),
+        (lambda q, p: p["orderBy"][1].pop("boundary"), "incomplete page boundary"),
+        (lambda q, p: p["orderBy"][1].update(boundary=["minimum"]), "page boundary type"),
+        (lambda q, p: p["orderBy"][1].update(field=["quantity"]), "distinct integer"),
+    ]:
+        query = json.loads(suites["nextPage"]["model"])
+        change(query, query["plan"]["page"][1])
+        package(path, json.dumps(query))
+        execute(path, "west", [], message)
+
     raw = suites["active"]["model"]
     package(path, raw)
     path.write_text(path.read_text().replace('"active"', '"different"'))

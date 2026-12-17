@@ -31,9 +31,10 @@ private def names : List Name :=
    ``Cohesive.Refinement, ``Wire.Refinements, ``Wire.Entity, ``Wire.Reference,
    ``Wire.Domain, ``Wire.Read, ``Wire.Expr, ``Wire.Outputs, ``Wire.Emission,
    ``Wire.Body, ``Transition.Trigger, ``Wire.Substitution, ``Wire.Test, ``Wire.Rule,
-   ``Wire.Validation, ``Wire.Relational.Mode, ``Wire.Relational.Measure, ``Wire.Relational.Node,
+   ``Wire.Validation, ``Cohesive.Catalog.Direction, ``Cohesive.Catalog.PageColumn, ``Cohesive.Catalog.Page,
+   ``Wire.Relational.Mode, ``Wire.Relational.Measure, ``Wire.Relational.Node,
    ``Wire.MappingSource, ``Wire.MappingLookup, ``Wire.MappingChildren,
-   ``Wire.PageError, ``Wire.HttpPage, ``Wire.RootedSpec,
+   ``Wire.PageError, ``Wire.PagePosition, ``Wire.HttpPage, ``Wire.RootedSpec,
    ``Wire.Relational.QuerySpec, ``Isolation, ``Concurrency, ``Process.WorkflowDurability, ``Repository, ``Application.SubjectCondition, ``Wire.SharedState, ``Wire.OperationSpec,
    ``Application.Method, ``Application.Status, ``Application.RequestBody, ``ErrorBody, ``Application.AdmissionPolicy,
    ``Traversal, ``Selector, ``Application.ViewPolicy, ``Wire.Endpoint, ``Wire.ModuleSpec, ``Wire.ApplicationSpec, ``Wire.ApplicationPayload]
@@ -88,7 +89,9 @@ private def dispatchNames : List Name :=
 
 private def browserNames : List Name := [``Wire.Runtime.Preview, ``Wire.Runtime.Validated]
 
-private def runtimeNames : List Name := dispatchNames ++ browserNames ++
+private def pageNames : List Name := [``Wire.Runtime.PageInfo, ``Wire.Runtime.CursorPage]
+
+private def runtimeNames : List Name := dispatchNames ++ browserNames ++ pageNames ++
   [``Wire.Runtime.InputCode, ``Wire.Runtime.IssueCode, ``Wire.Runtime.Issue, ``Wire.Runtime.Issues, ``Wire.Runtime.NamedEvent, ``Wire.Runtime.Address, ``Wire.Runtime.Decision,
    ``Wire.Runtime.Snapshot, ``Cohesive.Catalog.QueryError,
    ``Wire.Runtime.QueryFailure, ``Wire.Runtime.QueryResult, ``Wire.Runtime.Observed, ``Wire.Runtime.Simulation]
@@ -187,7 +190,7 @@ private def member (owner : Name) (name : Name) (ty : String) (vis : String) : S
       owner == ``Wire.Placement.Requirement && key == "demand" then
     attrs := attrs ++ "#[serde(flatten)]\n"
   let requiredNullable := (journalNames.contains owner || placementNames.contains owner ||
-      owner == ``Application.ViewPolicy) &&
+      owner == ``Application.ViewPolicy || owner == ``Wire.Runtime.PageInfo) &&
     ty.startsWith "Option<" && !name.getString!.endsWith "?" && owner != ``Wire.Journal.Action &&
     owner != ``Wire.Journal.ScheduleDelivery
   if requiredNullable ||
@@ -452,6 +455,7 @@ elab "browserProblems%" : term => do
 private def runtimeModule : MetaM String := do
   let decls ← runtimeNames.mapM fun n => do
     let guard := if dispatchNames.contains n then "#[cfg(feature = \"host\")]\n"
+      else if pageNames.contains n then "#[cfg(feature = \"databases\")]\n"
       else if browserNames.contains n then "#[cfg(any(test, not(feature = \"host\")))]\n"
       else ""
     return guard ++ (← declaration n)

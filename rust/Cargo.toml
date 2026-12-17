@@ -7,7 +7,7 @@ publish = false
 [features]
 default = ["host"]
 host = ["dep:axum", "dep:tokio", "dep:futures-util"]
-databases = ["host", "dep:sqlx"]
+databases = ["host", "dep:sqlx", "dep:hmac", "dep:cursor-sha2"]
 
 [[bin]]
 name = "cohesive"
@@ -21,6 +21,8 @@ required-features = ["host"]
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["raw_value"] }
 sha2 = "0.10"
+cursor-sha2 = { package = "sha2", version = "0.11", default-features = false, optional = true }
+hmac = { version = "0.13", optional = true }
 axum = { optional = true, version = "0.8", default-features = false, features = ["http1", "tokio"] }
 tokio = { optional = true, version = "1", features = ["macros", "rt-multi-thread", "time", "sync"] }
 sqlx = { optional = true, version = "0.9.1", default-features = false, features = ["runtime-tokio", "tls-rustls-ring-native-roots", "postgres", "sqlite-bundled", "json"] }

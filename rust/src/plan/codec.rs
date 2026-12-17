@@ -99,6 +99,8 @@ pub(crate) enum Capability {
     Navigation,
     #[serde(rename = "ordered-bags")]
     OrderedBags,
+    #[serde(rename = "pagination")]
+    Pagination,
     #[serde(rename = "point-reads")]
     PointReads,
     #[serde(rename = "refinements")]
@@ -138,6 +140,7 @@ impl TryFrom<String> for Capability {
             "named-events" => Ok(Self::NamedEvents),
             "navigation" => Ok(Self::Navigation),
             "ordered-bags" => Ok(Self::OrderedBags),
+            "pagination" => Ok(Self::Pagination),
             "point-reads" => Ok(Self::PointReads),
             "refinements" => Ok(Self::Refinements),
             "saga-compensation" => Ok(Self::SagaCompensation),
@@ -374,6 +377,38 @@ pub(crate) struct Validation {
 }
 
 #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub(crate) enum Direction {
+    #[serde(rename = "asc")]
+    Asc,
+    #[serde(rename = "desc")]
+    Desc,
+}
+
+#[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(bound(deserialize = "F: Deserialize<'de>"))]
+#[serde(deny_unknown_fields)]
+pub(crate) struct PageColumn<F> {
+    pub(in crate::plan) field: F,
+    pub(in crate::plan) direction: Direction,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::plan::model::present"
+    )]
+    pub(in crate::plan) boundary: Option<F>,
+}
+
+#[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(bound(deserialize = "F: Deserialize<'de>"))]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Page<F> {
+    #[serde(rename = "orderBy")]
+    pub(in crate::plan) order_by: Vec<F>,
+    pub(in crate::plan) limit: u64,
+    pub(in crate::plan) offset: u64,
+}
+
+#[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
 pub(crate) enum Mode {
     #[serde(rename = "collect")]
     Collect,
@@ -431,6 +466,8 @@ pub(crate) enum Node<F, S> {
         Vec<(String, Expr<F>)>,
         Vec<(String, Expr<F>)>,
     ),
+    #[serde(rename = "page")]
+    Page(Box<Self>, Page<PageColumn<F>>),
     #[serde(rename = "project")]
     Project(Box<Self>, Vec<(String, Expr<F>)>),
     #[serde(rename = "scan")]
@@ -480,10 +517,33 @@ pub(crate) struct PageError {
 }
 
 #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub(crate) enum PagePosition {
+    #[serde(rename = "cursor")]
+    Cursor(String),
+    #[serde(rename = "pageNumber")]
+    PageNumber(String),
+    #[serde(rename = "skip")]
+    Skip(String),
+}
+
+#[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct HttpPage {
     pub(crate) path: String,
     pub(crate) offset: String,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::plan::model::present"
+    )]
+    pub(crate) position: Option<PagePosition>,
+    #[serde(rename = "invalidCursor")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::plan::model::present"
+    )]
+    pub(crate) invalid_cursor: Option<PageError>,
     #[serde(rename = "pageSize")]
     pub(crate) page_size: String,
     #[serde(rename = "defaultSize")]
@@ -2476,6 +2536,12 @@ pub(in crate::plan) mod placement {
         GroupByFirstOccurrence { requires: Vec<Feature> },
         #[serde(rename = "orderedLeftJoin")]
         OrderedLeftJoin { requires: Vec<Feature> },
+        #[serde(rename = "orderedPage")]
+        OrderedPage {
+            limit: u64,
+            offset: u64,
+            keyset: bool,
+        },
         #[serde(rename = "project")]
         Project { requires: Vec<Feature> },
         #[serde(rename = "scalarOrCardinalityError")]
@@ -2556,6 +2622,8 @@ pub(in crate::plan) mod placement {
         ObjectWidth,
         #[serde(rename = "orderEvidence")]
         OrderEvidence,
+        #[serde(rename = "pagination")]
+        Pagination,
         #[serde(rename = "partitionDriver")]
         PartitionDriver,
         #[serde(rename = "policy")]
@@ -2610,6 +2678,7 @@ pub(in crate::plan) mod placement {
                 "nativeUnavailable" => Ok(Self::NativeUnavailable),
                 "objectWidth" => Ok(Self::ObjectWidth),
                 "orderEvidence" => Ok(Self::OrderEvidence),
+                "pagination" => Ok(Self::Pagination),
                 "partitionDriver" => Ok(Self::PartitionDriver),
                 "policy" => Ok(Self::Policy),
                 "predicate" => Ok(Self::Predicate),
@@ -2827,6 +2896,31 @@ pub(crate) mod runtime {
         pub(crate) value: F,
     }
 
+    #[cfg(feature = "databases")]
+    #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
+    pub(crate) struct PageInfo {
+        #[serde(rename = "hasNextPage")]
+        pub(crate) has_next_page: bool,
+        pub(crate) limit: u64,
+        #[serde(rename = "startCursor")]
+        #[serde(deserialize_with = "Option::deserialize")]
+        pub(crate) start_cursor: Option<String>,
+        #[serde(rename = "endCursor")]
+        #[serde(deserialize_with = "Option::deserialize")]
+        pub(crate) end_cursor: Option<String>,
+    }
+
+    #[cfg(feature = "databases")]
+    #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(bound(deserialize = "F: Deserialize<'de>"))]
+    #[serde(deny_unknown_fields)]
+    pub(crate) struct CursorPage<F> {
+        pub(crate) items: Vec<F>,
+        #[serde(rename = "pageInfo")]
+        pub(crate) page_info: PageInfo,
+    }
+
     #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
     #[serde(try_from = "String")]
     pub(crate) enum InputCode {
@@ -2926,6 +3020,8 @@ pub(crate) mod runtime {
         Cardinality(String, usize),
         #[serde(rename = "empty")]
         Empty(String),
+        #[serde(rename = "invalidPage")]
+        InvalidPage(String),
         #[serde(rename = "overflow")]
         Overflow(String),
     }

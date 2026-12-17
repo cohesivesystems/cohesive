@@ -151,6 +151,27 @@ structure QueryRequest where
   args : Object
   deriving ToJson, FromJson
 
+/-- Forward navigation over one fresh observation. A missing endpoint
+cursor is explicit JSON null. Tokens stay opaque to clients. -/
+structure PageInfo where
+  /-- Another matching row existed in this observation. -/
+  hasNextPage : Bool
+  /-- Applied page size, including for a short final page. -/
+  limit : Nat
+  /-- Position of the first emitted row, if present. -/
+  startCursor : Option String
+  /-- Position to use for the next request, if present. -/
+  endCursor : Option String
+  deriving ToJson, FromJson
+
+/-- Cursor GET response. The declaration determines the item schema. -/
+structure CursorPage (Item : Type) where
+  /-- Matching rows in the declared order. -/
+  items : List Item
+  /-- Continuations for this result. -/
+  pageInfo : PageInfo
+  deriving ToJson, FromJson
+
 -- The catalog owns the closed set of semantic errors. Their JSON operands
 -- are positional, including the observed cardinality.
 deriving instance ToJson, FromJson for Cohesive.Catalog.QueryError

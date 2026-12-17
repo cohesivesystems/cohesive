@@ -1,7 +1,7 @@
 //! Independent, bounded observations. SQL chooses the fields and snapshot
 //! boundary. The same interpreter owns reference failures and selection for
 //! live sources and for the in-memory reference input.
-use super::{Check, Json, Kind, Object, RootedPlan, strict};
+use super::{Check, Json, Kind, Object, RootedPlan, Window, strict};
 use crate::plan::query::live::{QueryCommand, QueryDialect, QueryDriver, QueryLimits};
 use std::{collections::BTreeMap, time::Instant};
 
@@ -25,7 +25,7 @@ impl RootedPlan {
         bytes: &[u8],
     ) -> Check<Json> {
         let request = strict::request_object(bytes).map_err(|_| "expected mapping arguments")?;
-        self.read_live(drivers, limits, &request, 0..usize::MAX)
+        self.read_live(drivers, limits, &request, Window::all())
             .await
             .map(super::Mapped::into_json)
     }
@@ -35,7 +35,7 @@ impl RootedPlan {
         drivers: &[D],
         limits: QueryLimits,
         request: &Object,
-        window: std::ops::Range<usize>,
+        window: Window<i64>,
     ) -> Check<super::Mapped> {
         self.check_drivers(drivers, limits)?;
         if request.keys().any(|name| !self.is_argument(name)) {
@@ -100,13 +100,20 @@ impl RootedPlan {
                 .await
                 .map_err(|reason| format!("{}: {reason}", scan.domain))?;
         }
+        // The physical ordinal is the unique order witness, even when the
+        // projection hides every identity. Preserve it only for HTTP windows.
+        let ordinals = if window.limit == usize::MAX {
+            Vec::new()
+        } else {
+            ordered.keys().copied().collect()
+        };
         bags[0] = ordered.into_values().collect();
         let snapshot = inputs
             .into_iter()
             .zip(bags)
             .map(|(i, bag)| (i.name.clone(), Json::Array(bag)))
             .collect();
-        self.evaluate(&snapshot, &args, window)
+        self.evaluate(&snapshot, &args, window, &ordinals)
     }
 
     pub(crate) fn check_drivers<D: QueryDriver>(

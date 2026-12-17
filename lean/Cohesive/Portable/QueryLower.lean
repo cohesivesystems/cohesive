@@ -46,6 +46,11 @@ private def measure : Catalog.Measure r a g k → Lower (Measure k)
 
 private def tree : Catalog.Plan db a r → Lower (Node a r)
   | .scan root _ => pure (.scan ⟨root.id, root.revision⟩)
+  | .page input p => do
+    let spec ← match p.resolve with
+      | .ok spec => pure spec
+      | .error reason => throw reason
+    return .page (← tree input) spec
   | .filter input pred => return .filter (← tree input) (← term pred)
   | .project (out := out) input cols => do
     checkNames out

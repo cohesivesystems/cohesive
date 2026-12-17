@@ -1,5 +1,7 @@
 //! Native HTTP listener and common revision-pinned replies.
 #[cfg(feature = "databases")]
+mod cursor;
+#[cfg(feature = "databases")]
 mod pages;
 
 use super::runtime::problem;

@@ -3,8 +3,10 @@
 #[cfg(feature = "host")]
 mod live;
 
+pub(crate) use super::codec::PagePosition;
 #[cfg(feature = "databases")]
 pub(crate) use super::codec::{HttpPage, PageError};
+use super::window::Window;
 use super::{
     Artifact, Check, Kind, Object,
     codec::{MappingSource, RootedSpec},
@@ -14,7 +16,6 @@ use super::{
 };
 use serde_json::{Value as Json, json};
 use std::collections::{HashMap, HashSet};
-use std::ops::Range;
 
 /// Rooted snapshot mapping admitted independently of the input data.
 pub struct RootedPlan {
@@ -25,7 +26,12 @@ pub struct RootedPlan {
 
 /// A broken relationship invalidates the whole result, including already selected rows.
 pub(crate) enum Mapped {
-    Rows(Vec<Json>),
+    Rows {
+        rows: Vec<Json>,
+        first: Option<i64>,
+        last: Option<i64>,
+        more: bool,
+    },
     Missing {
         relationship: String,
         reference_id: Json,
@@ -35,7 +41,14 @@ pub(crate) enum Mapped {
 impl Mapped {
     fn into_json(self) -> Json {
         match self {
-            Self::Rows(rows) => {
+            Self::Rows {
+                rows,
+                first,
+                last,
+                more,
+            } => {
+                // The snapshot and line protocols always return a complete bag.
+                debug_assert!(!more && first.is_none() && last.is_none());
                 Json::Object(Object::from_iter([("rows".into(), Json::Array(rows))]))
             }
             Self::Missing {
@@ -66,7 +79,23 @@ impl RootedSpec {
             return Err("invalid collection path".into());
         }
         let mut names = HashSet::new();
-        for name in [p.offset.as_str(), &p.page_size]
+        if p.position.is_some() {
+            names.insert("offset".to_owned());
+        }
+        let cursor = matches!(p.position, Some(PagePosition::Cursor(_)));
+        if (p.position.is_some() && p.offset != "offset")
+            || (cursor && p.max_offset != i32::MAX as u64)
+            || (!cursor && p.invalid_cursor.is_some())
+        {
+            return Err("unused page settings".into());
+        }
+        let position = match &p.position {
+            None => &p.offset,
+            Some(PagePosition::Skip(n) | PagePosition::PageNumber(n) | PagePosition::Cursor(n)) => {
+                n
+            }
+        };
+        for name in [position.as_str(), &p.page_size]
             .into_iter()
             .chain(self.parameters())
         {
@@ -83,6 +112,7 @@ impl RootedSpec {
         for error in [&p.invalid_query, &p.missing_relation]
             .into_iter()
             .chain(&p.invalid_page_size)
+            .chain(&p.invalid_cursor)
         {
             if !(400..500).contains(&error.status) || !valid_id(&error.code) {
                 return Err("invalid page error".into());
@@ -295,7 +325,7 @@ impl RootedPlan {
         {
             return Err("unexpected mapping inputs".into());
         }
-        self.evaluate(&snapshot, &args, 0..usize::MAX)
+        self.evaluate(&snapshot, &args, Window::all(), &[])
             .map(Mapped::into_json)
     }
 
@@ -303,7 +333,8 @@ impl RootedPlan {
         &self,
         snapshot: &Object,
         args: &[Option<&str>],
-        window: Range<usize>,
+        mut window: Window<i64>,
+        ordinals: &[i64],
     ) -> Check<Mapped> {
         let spec = &self.spec;
         let refs = spec
@@ -353,10 +384,10 @@ impl RootedPlan {
             }
             groups.push(owners);
         }
-        let mut results = Vec::with_capacity(roots.len().min(window.len()));
-        let mut eligible = 0;
+        let mut results = Vec::with_capacity(roots.len().min(window.limit));
+        let (mut first, mut last, mut more) = (None, None, false);
         let mut matches = Vec::with_capacity(indexes.len());
-        for root in roots {
+        for (index, root) in roots.into_iter().enumerate() {
             matches.clear();
             // An excluded root still owes every required reference. Resolve
             // even the lookups following the one that supplies the filter.
@@ -392,11 +423,18 @@ impl RootedPlan {
                 continue;
             }
             // Count only matches. Keep checking references after the last page row.
-            let position = eligible;
-            eligible += 1;
-            if !window.contains(&position) {
+            let ordinal = ordinals.get(index).copied();
+            if window.skip(|key| ordinal.expect("live keyset ordinal").cmp(key)) {
                 continue;
             }
+            if results.len() == window.limit {
+                more = true;
+                continue;
+            }
+            if results.is_empty() {
+                first = ordinal;
+            }
+            last = ordinal;
             let mut row = Object::new();
             spec.root.project(Some(root), &mut row);
             for (link, item) in spec.lookups.iter().zip(&matches) {
@@ -417,7 +455,12 @@ impl RootedPlan {
             }
             results.push(Json::Object(row));
         }
-        Ok(Mapped::Rows(results))
+        Ok(Mapped::Rows {
+            rows: results,
+            first,
+            last,
+            more,
+        })
     }
 }
 

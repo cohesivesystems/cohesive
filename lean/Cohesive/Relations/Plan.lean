@@ -1,4 +1,4 @@
-import Cohesive.Relations.Catalog
+import Cohesive.Relations.Pagination
 import Cohesive.Relations.Enrichment
 
 namespace Cohesive.Catalog
@@ -11,6 +11,8 @@ inductive QueryError where
   | empty : String → QueryError
   /-- A scalar subquery returned zero or multiple rows. -/
   | cardinality : String → Nat → QueryError
+  /-- Invalid page declaration or non-unique order. -/
+  | invalidPage : String → QueryError
   deriving Repr, DecidableEq
 
 /-- Group keys are scalar expressions. Composite keys use several named fields. -/
@@ -122,6 +124,8 @@ inductive Plan (db : Catalog) : Shape → Shape → Type where
   /-- Read only rows in the invocation partition from an exact catalog entry. -/
   | scan (root : Entity s) (slot : Slot root db.entries := by resolveCatalogSlot) :
       Plan db params s.shape
+  /-- Sort by a total key and select an offset or exclusive continuation window. -/
+  | page : Plan db a r → Page (PageKey r a) → Plan db a r
   /-- Retain matching rows, preserving order and multiplicity. -/
   | filter : Plan db a r → Expr r a flag → Plan db a r
   /-- Compute named result fields from the current row and parameters. -/
@@ -150,6 +154,8 @@ def Plan.eval {db : Catalog} (q : Plan db params result) (snapshot : db.Snapshot
   match q with
   | .scan root slot => .ok <| (slot.path.read snapshot.rows).filter fun x =>
       root.partition.read x == partition
+  | .page input p => do
+    (p.apply (← input.eval snapshot partition args) args).mapError QueryError.invalidPage
   | .filter input pred => do
     return (← input.eval snapshot partition args).filter fun x => pred.eval x args
   | .project input proj => do

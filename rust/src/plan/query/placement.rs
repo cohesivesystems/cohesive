@@ -26,6 +26,14 @@ pub(super) fn reject(code: RejectionCode, node: &str, reason: impl Into<String>)
     }
 }
 
+pub(super) fn unsupported_page(path: &str) -> Issue {
+    reject(
+        RejectionCode::Pagination,
+        path,
+        "ordered pages require a complete local snapshot or a certified total database order",
+    )
+}
+
 impl Limits {
     pub(super) fn validate(&self) -> Check<()> {
         if [
@@ -129,6 +137,7 @@ impl QueryPlan {
                 ));
             }
         }
+        let mut requirements = self.demands();
         let mut rejected = Vec::new();
         let mut stages = Vec::new();
         let mut select = || -> Admission<Strategy> {
@@ -147,6 +156,16 @@ impl QueryPlan {
                     },
                 ));
                 return Ok(Strategy::Memory);
+            }
+            // Neither statement compiler can certify tie freedom or reproduce
+            // the duplicate-order error over a truncated provider response.
+            if let Some(page) = requirements.iter().find(|r| {
+                matches!(
+                    r.demand,
+                    crate::plan::codec::placement::Demand::OrderedPage { .. }
+                )
+            }) {
+                return Err(unsupported_page(&page.node));
             }
             if let Some(plan) = aggregate::Plan::resolve(self, &bindings)? {
                 let (dialect, stage) = plan.compile(self)?;
@@ -202,7 +221,6 @@ impl QueryPlan {
             .iter()
             .map(|(id, b)| (id.clone(), b.adapter.methods()))
             .collect();
-        let mut requirements = self.demands();
         // A statement covers its whole subtree. The local mixed join consumes
         // two remote subtrees. Keep the logical occurrence path on every stage.
         for node in &mut requirements {
