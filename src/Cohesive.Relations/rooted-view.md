@@ -84,6 +84,45 @@ children reached through multiple traversals. The compiler validates constructor
 and initializer assignments and lowers the fields to the same portable assembly
 as `Field` and `Collection`. No projection delegate runs on each document.
 
+## Check relationship paths without a database
+
+Copy [preview.sh](../../eng/examples/rooted-preview/preview.sh) to your project directory.
+The script uses a temporary .NET 10 project with local build outputs and no package downloads.
+Pass a custom output directory as its first argument if you build outside `bin/Debug/net10.0`.
+
+After `dotnet build`, run your own top-level C# checks without creating a project.
+Use `sh preview.sh < /tmp/check.cs` or a here-document. It references the current
+build and imports Cohesive.Relations.Authoring. Rebuild after editing.
+
+```sh
+sh preview.sh <<'CS'
+Console.WriteLine(typeof(RootedSamples).Name);
+// Supply sample rows and assert against your public plan here.
+CS
+```
+
+### Follow a relationship through a page
+
+* **Two keys.** Chain two `.On(binding, parentKey, targetKey)` calls on
+  `Optional<T>()` to request exact ordered pairs. Use the resolved optional
+  bindings when both rows must exist. A foreign key on the root can still
+  have a value when its target is missing. End with `.For(lines, l => l.Id)`
+  to associate each result with the child that requested it. For a nullable
+  string, `price.Row.Label ?? product.Row.Label` keeps an empty label.
+* **Multiple paths.** Register a physical type once with `Input<T>`. Follow
+  each path from its own parent with `Optional<T>(...)`. For paths sharing a
+  lookup key, acquisition combines distinct requested keys. The source row
+  limit applies to the matching rows across that union. Two children sharing
+  one target still produce two children. `Select` uses child identity for
+  default ordering and as a tie-breaker after `OrderBy`.
+* **Changes.** A missing optional target still has a lookup when its key was
+  requested. A later insert can therefore reach the root. A downstream pair
+  that requires the missing row is requested only once both parents resolve.
+  Inspect `page.Lookups` by root and source. Use `page.AffectedRoots(old, next)`
+  to check both sides of a move. A remaining path can still reach a root
+  after another path is removed. Preview shows logical requests. Count
+  physical queries separately with an instrumented provider.
+
 ## Verify a compiled relation offline
 
 Use `PreviewAsync` on the same relation you pass to `Open`. It runs derived
