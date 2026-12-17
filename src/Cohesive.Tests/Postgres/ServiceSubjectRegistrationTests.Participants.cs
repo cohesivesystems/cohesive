@@ -136,6 +136,8 @@ public sealed partial class ServiceSubjectRegistrationTests
             .Subjects<Admission>(new("approve"), TimeSpan.FromSeconds(5),
                 r => r.NoContent(Admission.Accepted).NotFound(Admission.Missing).Conflict(Admission.Conflict), access: access)
             .PostAs("confirm", "/desk/confirm", new ConfirmByUser(), actor => new ConfirmBy("desk", actor.Id))
+            .PostAs("strict", "/desk/strict", new ConfirmByUser(), actor => new ConfirmBy("desk", actor.Id),
+                requireEmptyObject: true)
             .Build();
         const string remove = "DELETE FROM cohesive_identity.membership WHERE actor='alice' AND scope_kind='tenant' AND scope_id='local'";
         await using var setup = db.CreateCommand(PostgresMembershipDirectory.SchemaSql);
@@ -158,10 +160,20 @@ public sealed partial class ServiceSubjectRegistrationTests
                 return response.StatusCode;
             }
 
+            async Task<System.Net.HttpStatusCode> Strict(string json)
+            {
+                using var content = new StringContent(json, System.Text.Encoding.UTF8, "application/json");
+                using var response = await http.PostAsync("/desk/strict", content);
+                return response.StatusCode;
+            }
+            foreach (var json in new[] { "", "null", "[]", "42", "{", """{"actor":"mallory"}""" })
+                Assert.Equal(System.Net.HttpStatusCode.BadRequest, await Strict(json));
+            Assert.Equal(System.Net.HttpStatusCode.NoContent, await Strict("{ }"));
             Assert.Equal(System.Net.HttpStatusCode.NoContent, await Confirm());
             await using var revoke = db.CreateCommand(remove);
             await revoke.ExecuteNonQueryAsync();
             Assert.Equal(System.Net.HttpStatusCode.Forbidden, await Confirm());
+            Assert.Equal(System.Net.HttpStatusCode.Forbidden, await Strict("{}"));
         }
         finally
         {

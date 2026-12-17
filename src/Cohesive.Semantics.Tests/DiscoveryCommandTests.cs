@@ -328,6 +328,7 @@ public sealed class DiscoveryCommandTests
         Assert.Throws<ModelContextProtocol.McpException>(() => tools.Learn("entity-delivery", example: "ParticipantGrant"));
         var binding = tools.Learn(example: "participantgrant").Content;
         Assert.Contains(label, binding);
+        Assert.Contains("requireEmptyObject: true", binding);
         Assert.Contains("snippet ApproveCard", binding);
         var process = tools.Learn(example: "ApproveCard").Content;
         Assert.Contains("process.Transition(Approve", process);

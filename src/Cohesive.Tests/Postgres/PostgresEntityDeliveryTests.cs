@@ -61,12 +61,12 @@ public sealed class PostgresEntityDeliveryTests
         readonly Exports model = new();
         readonly bool live;
 
-        internal Fixture(bool live = true)
+        internal Fixture(bool live = true, string? offlineConnection = null)
         {
             this.live = live;
             db = NpgsqlDataSource.Create(live
                 ? Environment.GetEnvironmentVariable("COHESIVE_POSTGRES_TEST_CONNECTION_STRING")!
-                : "Host=localhost");
+                : offlineConnection ?? "Host=localhost");
             var mapping = PostgresEntityRepositoryMapping.For(jobs).Table("public", table)
                 .Identity(j => j.Id, "job_id").Partition(j => j.Tenant, "tenant")
                 .Column(j => j.RenderKey, "source_key").Column(j => j.PublishKey, "output_key")
@@ -835,12 +835,28 @@ public sealed class PostgresEntityDeliveryTests
         Assert.Equal(PostgresSchemaDiagnosticCodes.ColumnMismatch, missing.Code);
     }
 
+    [Fact]
+    public async Task RetryDuringOutageNeverClaimsAndDoesNotChangeManualChecks()
+    {
+        await using var fixture = new Fixture(false, "Host=127.0.0.1;Port=1;Timeout=1");
+        using var client = Client((_, _) => throw new Xunit.Sdk.XunitException("Unexpected HTTP"));
+        using var strict = fixture.Worker(client);
+        await Assert.ThrowsAnyAsync<NpgsqlException>(() => strict.StartAsync(default));
+        using var retry = fixture.Worker(client, new() { RetryTransientStartup = true });
+        await retry.StartAsync(default);
+        Assert.False(retry.IsSchemaValidated);
+        await Assert.ThrowsAnyAsync<NpgsqlException>(() => retry.RunOnceAsync());
+        await retry.StopAsync(default);
+        Assert.False(retry.IsSchemaValidated);
+        Assert.True(retry.ExecuteTask!.IsCompleted);
+    }
+
     [PostgresRelationQueryCompilerTests.NativePostgresFact]
     public async Task StartupRejectsSchemaDriftBeforeSending()
     {
         await using var fixture = new Fixture();
         using var client = Client((_, _) => throw new Xunit.Sdk.XunitException("Unexpected HTTP"));
-        using var worker = fixture.Worker(client, new());
+        using var worker = fixture.Worker(client, new() { RetryTransientStartup = true });
         await Assert.ThrowsAsync<PostgresSchemaValidationException>(() => worker.StartAsync(default));
         await fixture.Seed();
         foreach (var ddl in new[] {

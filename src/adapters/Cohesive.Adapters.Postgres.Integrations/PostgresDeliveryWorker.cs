@@ -21,7 +21,10 @@ public sealed class PostgresDeliveryWorker : BackgroundService
     readonly PostgresCatalogSchema schema;
     readonly string park;
     readonly string inspect;
-    volatile bool validated;
+    readonly PostgresStartupCheck startup;
+
+    /// <summary>Whether the worker has admitted its schema. Does not probe current database connectivity.</summary>
+    public bool IsSchemaValidated => startup.IsReady;
 
     sealed record Attempt(string Id, uint Version, int Count, DeliveryRoute Route, string Key,
         EntitySnapshot? Snapshot, Exception? Invalid);
@@ -34,6 +37,7 @@ public sealed class PostgresDeliveryWorker : BackgroundService
         this.repository = repository;
         this.partition = partition;
         this.logger = logger;
+        startup = new("entity delivery schema", logger);
         this.options = options;
         this.routes = routes;
         var dialect = PostgresSqlDialect.Instance;
@@ -156,15 +160,15 @@ public sealed class PostgresDeliveryWorker : BackgroundService
 
     async Task EnsureSchemaAsync(CancellationToken ct)
     {
-        if (validated) return;
-        await ValidateSchemaAsync(ct).ConfigureAwait(false);
-        validated = true;
+        if (!startup.IsReady)
+            await startup.RunAsync(ValidateSchemaAsync, ct).ConfigureAwait(false);
     }
 
     /// <inheritdoc/>
     public override async Task StartAsync(CancellationToken cancellationToken)
     {
-        await EnsureSchemaAsync(cancellationToken).ConfigureAwait(false);
+        if (!startup.IsReady)
+            await startup.StartAsync(ValidateSchemaAsync, options.RetryTransientStartup, cancellationToken).ConfigureAwait(false);
         await base.StartAsync(cancellationToken).ConfigureAwait(false);
     }
 
@@ -260,9 +264,12 @@ public sealed class PostgresDeliveryWorker : BackgroundService
     }
 
     /// <inheritdoc/>
-    protected override Task ExecuteAsync(CancellationToken stoppingToken) =>
-        DeliveryLoop.RunAsync(async ct => await RunOnceAsync(ct).ConfigureAwait(false) > 0,
-            options.IdleDelay, logger, partition, stoppingToken);
+    protected override async Task ExecuteAsync(CancellationToken stoppingToken)
+    {
+        await startup.CompleteAsync(ValidateSchemaAsync, stoppingToken).ConfigureAwait(false);
+        await DeliveryLoop.RunAsync(async ct => await RunOnceAsync(ct).ConfigureAwait(false) > 0,
+            options.IdleDelay, logger, partition, stoppingToken).ConfigureAwait(false);
+    }
 }
 
 /// <summary>Disposition counts for one bounded delivery pass.</summary>
