@@ -73,9 +73,26 @@ def admission(args, tmp, url):
 
 def picking(args, tmp):
     """Bind a live-table plan offline, including untrusted edits with a fresh digest."""
-    subprocess.run(["lake", "build", "Examples.Picking"], cwd=ROOT / "lean", check=True)
-    raw = subprocess.check_output(["lake", "env", "lean", "-DwarningAsError=true",
-                                   "Tests/Picking.lean"], cwd=ROOT / "lean", text=True).strip()
+    subprocess.run(["lake", "build", "Examples.History"], cwd=ROOT / "lean", check=True)
+    raw, history = subprocess.check_output(
+        ["lake", "env", "lean", "-DwarningAsError=true", "Tests/Picking.lean"],
+        cwd=ROOT / "lean", text=True).splitlines()
+    subprocess.run([args.host, "recommend-indexes", package(tmp, history)], env={}, check=True,
+                   stdout=subprocess.DEVNULL)
+    for change, reason in [
+        (dict(maxRate=0), b"backfill controls"),
+        (dict(path="/locations/{id}/pick-list"), b"overlapping backfill"),
+        (dict(table="picking_line"), b"distinct tables"),
+        (dict(ordinal="order_id"), b"integer ordinal"),
+        (dict(outputs=[]), b"backfill"),
+        (dict(outputs=[[dict(id="warehouse/assignment", revision=1), [["priority", "sku"]]]]),
+         b"invalid backfill assignment"),
+    ]:
+        model = json.loads(history)
+        model["infrastructure"]["backfill"].update(change)
+        path = package(tmp, json.dumps(model, separators=(",", ":")))
+        result = subprocess.run([args.host, "recommend-indexes", path], env={}, capture_output=True)
+        assert result.returncode and reason in result.stderr, result.stderr
     subprocess.run([args.host, "recommend-indexes", package(tmp, raw)], env={}, check=True,
                    stdout=subprocess.DEVNULL)
     for change, reason in [

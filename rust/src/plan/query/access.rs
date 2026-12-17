@@ -146,19 +146,25 @@ impl<'a> Input<'a> {
     }
 }
 
-pub(super) fn equality(p: &Expr<Path>, node: &str) -> Admission<(usize, usize)> {
+pub(super) fn direct_equality(p: &Expr<Path>) -> Option<(usize, usize)> {
     if let Expr::Eq(a, b) = p
         && let (Expr::Entity(a), Expr::Command(b)) | (Expr::Command(b), Expr::Entity(a)) =
             (&**a, &**b)
         && let ([x], [y]) = (a.as_slice(), b.as_slice())
     {
-        return Ok((*x, *y));
+        return Some((*x, *y));
     }
-    Err(reject(
-        RejectionCode::Predicate,
-        node,
-        "requires indexed equality between direct fields of both bindings",
-    ))
+    None
+}
+
+pub(super) fn equality(p: &Expr<Path>, node: &str) -> Admission<(usize, usize)> {
+    direct_equality(p).ok_or_else(|| {
+        reject(
+            RejectionCode::Predicate,
+            node,
+            "requires indexed equality between direct fields of both bindings",
+        )
+    })
 }
 
 pub(super) struct Predicate {

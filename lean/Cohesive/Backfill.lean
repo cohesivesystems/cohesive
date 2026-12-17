@@ -58,8 +58,11 @@ structure BackfillPlan where
 
 /-- An active job may be paused. Completion is terminal. -/
 inductive BatchState where
+  /-- The next claim may run when due. -/
   | Running
+  /-- No new claims until explicitly resumed. -/
   | Paused
+  /-- The last ordinal and all projections have committed. -/
   | Completed
   deriving Lean.ToJson
 

@@ -367,8 +367,8 @@ private def handlerOperation (table : Symbols) (handler : Handler) (options : α
     | .create _ => .create target
     | .workflow _ => .workflow target
 
--- Reject ambiguous bindings before paying for solver calls. An ID segment
--- can overlap a literal only if that literal is a valid entity key.
+/-- Check ambiguity before solver calls. An ID segment can overlap a
+literal only if that literal is a valid entity key. -/
 def IR.Application.Segment.overlaps (opaqueKeys : Bool) : List IR.Application.Segment → List IR.Application.Segment → Bool
   | [], [] => true
   | x :: xs, y :: ys =>

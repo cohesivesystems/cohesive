@@ -23,6 +23,10 @@ assumptions under which the selected resources discharge all five obligations.
 See [running both examples](../../rust/examples/REALIZATION.md) for prerequisites,
 verification commands and the limits of the local adapters.
 
+[History](History.lean) adds a [controlled PostgreSQL import](../design/Storage.md#import-an-immutable-batch)
+to the [ranked picking service](Picking.lean). Each staged ticket supplies one
+assignment and one line, with a shared checkpoint.
+
 For a typed query over the fulfillment entities, build
 [Availability](Availability.lean) with `lake build Examples.Proofs.Availability`.
 Try the [catalog example](../README.md#query-a-typed-entity-catalog) to inspect

@@ -141,6 +141,53 @@ pub(super) fn charge(left: &mut usize, n: usize) -> Result<()> {
     Ok(())
 }
 
+// Each invocation borrows its own immutable snapshot. A first visit scans
+// normally. Build an ordered multimap only if that source/field recurs.
+type Buckets<'a> = HashMap<&'a Value, Vec<&'a Row>>;
+type Indexes<'a> = HashMap<(usize, usize), Option<Buckets<'a>>>;
+
+// None means run the ordinary scan. Some(empty) is a completed lookup.
+fn probe<'a, 'b>(
+    indexes: &'b mut Indexes<'a>,
+    tables: &'a [Vec<Row>],
+    source: usize,
+    column: usize,
+    key: &Value,
+    budget: &mut usize,
+) -> Result<Option<&'b [&'a Row]>> {
+    use std::collections::hash_map::Entry;
+    let slot = match indexes.entry((source, column)) {
+        Entry::Vacant(first) => {
+            first.insert(None);
+            return Ok(None);
+        }
+        Entry::Occupied(repeat) => repeat.into_mut(),
+    };
+    if slot.is_none() {
+        charge(budget, tables[source].len())?;
+        let mut index = Buckets::new();
+        for row in &tables[source] {
+            index.entry(&row[column]).or_default().push(row);
+        }
+        *slot = Some(index);
+    }
+    let rows = slot
+        .as_ref()
+        .and_then(|i| i.get(key))
+        .map_or(&[][..], Vec::as_slice);
+    charge(budget, 1 + rows.len())?;
+    Ok(Some(rows))
+}
+
+fn leading_key(mut predicate: &Expr<Path>) -> Option<(usize, usize)> {
+    // Both short-circuits left to right. Looking past an earlier arithmetic
+    // operation could suppress an overflow, even for a nonmatching row.
+    while let Expr::Both(left, _) = predicate {
+        predicate = left;
+    }
+    super::access::direct_equality(predicate)
+}
+
 impl Prepared {
     pub(super) fn run(&self, tables: &[Vec<Row>], args: &Row) -> Result<Vec<Row>> {
         let mut budget = super::QueryPlan::WORK_LIMIT;
@@ -174,6 +221,16 @@ impl Prepared {
         args: &Row,
         budget: &mut usize,
     ) -> Result<Vec<Row>> {
+        self.indexed(tables, args, budget, &mut Indexes::new())
+    }
+
+    fn indexed<'a>(
+        &self,
+        tables: &'a [Vec<Row>],
+        args: &Row,
+        budget: &mut usize,
+        indexes: &mut Indexes<'a>,
+    ) -> Result<Vec<Row>> {
         use Node::*;
         Ok(match self {
             Scan(index) => {
@@ -181,7 +238,7 @@ impl Prepared {
                 tables[*index].clone()
             }
             Page(input, page) => {
-                let rows = input.evaluate(tables, args, budget)?;
+                let rows = input.indexed(tables, args, budget, indexes)?;
                 let work = rows
                     .len()
                     .saturating_mul(page.order_by.len())
@@ -191,7 +248,20 @@ impl Prepared {
             }
             Filter(input, p) => {
                 let mut out = Vec::new();
-                for x in input.evaluate(tables, args, budget)? {
+                if let Scan(source) = **input
+                    && tables[source].len() > 1
+                    && let Some((column, parameter)) = leading_key(p)
+                    && let Some(rows) =
+                        probe(indexes, tables, source, column, &args[parameter], budget)?
+                {
+                    for &row in rows {
+                        if p.test(row, args)? {
+                            out.push(row.clone());
+                        }
+                    }
+                    return Ok(out);
+                }
+                for x in input.indexed(tables, args, budget, indexes)? {
                     if p.test(&x, args)? {
                         out.push(x);
                     }
@@ -199,16 +269,19 @@ impl Prepared {
                 out
             }
             Project(input, cols) => input
-                .evaluate(tables, args, budget)?
+                .indexed(tables, args, budget, indexes)?
                 .iter()
                 .map(|x| project(cols, x, args))
                 .collect::<Result<_>>()?,
-            Group(input, keys, measures) => {
-                group(&input.evaluate(tables, args, budget)?, keys, measures, args)?
-            }
+            Group(input, keys, measures) => group(
+                &input.indexed(tables, args, budget, indexes)?,
+                keys,
+                measures,
+                args,
+            )?,
             LeftJoin(_, left, right, ..) => {
-                let xs = left.evaluate(tables, args, budget)?;
-                let ys = right.evaluate(tables, args, budget)?;
+                let xs = left.indexed(tables, args, budget, indexes)?;
+                let ys = right.indexed(tables, args, budget, indexes)?;
                 charge(budget, xs.len().saturating_mul(ys.len()))?;
                 let mut out = Vec::new();
                 for x in xs {
@@ -217,10 +290,11 @@ impl Prepared {
                 out
             }
             Bind(name, outer, child, _, inputs, mode) => {
-                let mut xs = outer.evaluate(tables, args, budget)?;
+                let mut xs = outer.indexed(tables, args, budget, indexes)?;
                 charge(budget, xs.len())?;
                 for x in &mut xs {
-                    let mut rows = child.evaluate(tables, &project(inputs, x, args)?, budget)?;
+                    let mut rows =
+                        child.indexed(tables, &project(inputs, x, args)?, budget, indexes)?;
                     let observed = match mode {
                         Mode::Collect => Value::Records(rows),
                         Mode::Exists => Value::Flag(!rows.is_empty()),
@@ -234,5 +308,62 @@ impl Prepared {
                 xs
             }
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use Value::Integer;
+
+    #[test]
+    fn repeated_probes_preserve_duplicates_order_and_the_work_bound() {
+        let tables = [vec![
+            vec![Integer(1), Integer(3)],
+            vec![Integer(2), Integer(4)],
+            vec![Integer(1), Integer(2)],
+        ]];
+        let equality = Expr::Eq(
+            Box::new(Expr::Command(vec![0])),
+            Box::new(Expr::Entity(vec![0])),
+        );
+        let filter = Node::Filter(Box::new(Node::Scan(0)), equality);
+        let mut indexes = Indexes::new();
+        // Scan 3, build 3, probe one match, miss, probe two matches.
+        let mut budget = 12;
+        for (key, expected) in [(1, vec![3, 2]), (2, vec![4]), (3, vec![]), (1, vec![3, 2])] {
+            let rows = filter
+                .indexed(&tables, &vec![Integer(key)], &mut budget, &mut indexes)
+                .ok()
+                .unwrap();
+            assert_eq!(
+                rows,
+                expected
+                    .into_iter()
+                    .map(|n| vec![Integer(key), Integer(n)])
+                    .collect::<Vec<_>>()
+            );
+        }
+        assert_eq!(budget, 0);
+        assert!(
+            filter
+                .indexed(&tables, &vec![Integer(1)], &mut budget, &mut indexes)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn only_a_leading_equality_can_skip_rows() {
+        let equality = Expr::Eq(
+            Box::new(Expr::Entity(vec![0])),
+            Box::new(Expr::Command(vec![0])),
+        );
+        let other = Expr::Lit(Value::Flag(false));
+        let both = |a, b| Expr::Both(Box::new(a), Box::new(b));
+        assert_eq!(
+            leading_key(&both(equality.clone(), other.clone())),
+            Some((0, 0))
+        );
+        assert_eq!(leading_key(&both(other, equality)), None);
     }
 }

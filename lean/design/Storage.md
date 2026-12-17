@@ -491,6 +491,58 @@ declarations remain seed operations.
   remote creation or remote serialized commands.
   Local emulator checks cannot establish live Azure guarantees.
 
+## Import an immutable batch
+
+[History](../Examples/History.lean) adds one [backfill](../Cohesive/Backfill.lean)
+to an existing deployment. Use this profile when the coordinator already
+holds the complete input. Use `dataImport` for caller-supplied documents.
+The existing query table bindings supply the physical destination names.
+Only `appendTo` grants the import permission to insert. The compiler checks
+each projection against all stored fields of the exact catalog revision,
+excluding synthetic identity and scope. Controls reserve three route
+templates and reject overlap with application routes.
+
+* PUT `/picking-imports/{id}` with `{"rowsPerSecond":16}` starts a job
+  or changes its rate without moving its cursor or resuming a paused job.
+* POST to its `/pause` or `/resume` suffix with an empty body. Completion
+  is terminal. A pause waits behind an in-flight commit on the same job.
+* GET the same job to read batchId, state, imported, total and rowsPerSecond.
+  Unknown jobs and empty batches return 404. Rates must be integers between
+  one and the declared maximum. These operator routes require trusted access.
+  The revision header pins the deployment, including its control contract.
+
+Fresh initialization installs the [checkpoint table](../../rust/src/host/postgres/backfill.sql).
+For an existing deployment stop the writers, install that schema and apply
+an explicit offline storage pin migration. Never reinterpret existing job
+cursors under a different mapping. Provision the public source and outputs
+separately. The input has a text batch key and a signed integer ordinal as
+its composite primary key. Ordinals may have gaps. The source must remain
+immutable, with unique destination keys disjoint from live rows. The
+adapter checks logged tables, primary keys and required text, int4 and bool
+columns at startup. It assumes stable trusted DDL, no data-transforming
+triggers and a dedicated scope. Grant SELECT on the source and INSERT on
+the outputs. The coordinator requires synchronous commits and fsync.
+
+The [worker](../../rust/src/host/postgres/backfill.rs) follows the
+[C# repair](https://github.com/cohesivesystems/cohesive-evals/blob/e7f8ae31/benchmarks/order-fulfillment/tasks/historical/repairs/HistoryImport.cs).
+Each statement locks one due job with SKIP LOCKED and commits every projection,
+the largest imported ordinal, count and next due time together. A short insert
+aborts the statement. The next attempt always reads committed progress, including
+after an uncertain acknowledgement. This construction covers one PostgreSQL
+authority and no external effects. The worker caps a claim at two inputs,
+charges actual rows and accumulates no credit while offline. The requested rate
+is a ceiling with a small burst, not a throughput guarantee. Persistent errors
+retry after 500 ms and can delay other batches. Pause the offending job before
+repair. There is no cancellation or dead-letter policy in this profile.
+
+The first full history page exposed repeated correlated scans in the local
+interpreter. Like the [C# equality join](../../src/Cohesive.Relations/Execution/RelationQueryInMemoryInterpreter.cs),
+the [Rust evaluator](../../rust/src/plan/query/eval.rs) uses only a leading direct
+equality to skip candidates. Repeated probes share ordered buckets within a
+single immutable snapshot. Every matching row still runs the complete predicate.
+The existing work limit charges scans, index construction, probes and matching
+rows. Large repeated buckets can still exhaust it.
+
 ## Read a ranked page from live tables
 
 [Picking](../Examples/Picking.lean) extends a deployment with one query, a GET

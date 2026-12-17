@@ -82,7 +82,7 @@ pub struct QueryPlan {
 }
 
 impl QueryPlan {
-    /// Maximum combined scan rows, join candidates and outer bindings per invocation.
+    /// Maximum scan and index-build rows, probes, candidates and outer bindings per invocation.
     /// This limits repeated work, independently of input decoding or memory usage.
     pub const WORK_LIMIT: usize = 1_000_000;
 
