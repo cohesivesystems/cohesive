@@ -73,6 +73,51 @@ public sealed class RootedPreviewTests
 
     public sealed record Product(string Id, string Default);
 
+    public sealed record DirectoryEntry(string Id, string? Name);
+
+    static RootedRelation<DirectoryEntry> DirectoryPlan()
+    {
+        var baskets = RelationQuery.Expression().Rooted<Basket>(b => b.Id);
+        var store = baskets.Optional<Store>(b => b.StoreId);
+        return baskets.Project(b => new DirectoryEntry(b.Id, store.Row.Name)).BuildRelation(new("Directory"));
+    }
+
+    [Fact]
+    public async Task SharedTablesAreSelectedPerPlanWithoutChangingTheDataset()
+    {
+        var samples = RootedSamples.Shared().Add(new Store("x","shop"))
+            .Add(new Line("1","a","p")).Add(West);
+        var directory = DirectoryPlan();
+        var receipts = Plan();
+        var small = await directory.PreviewAsync(Roots, samples, new(2,1,32));
+        Assert.All(small.Rows, row => Assert.Equal("shop", row.Name));
+        Assert.All(small.Lookups, lookup => Assert.Equal(typeof(Store), lookup.Source));
+        Assert.Empty(small.AffectedRoots(null, West));
+        Assert.Throws<ArgumentException>(() => small.AffectedRoots(null, new Product("x","name")));
+        Assert.Throws<ArgumentException>(() => small.AffectedRoots<Price>(null, null));
+        var full = await receipts.PreviewAsync(Roots, samples, new(2,2,32));
+        Assert.Equal("5", Assert.Single(full.Rows.Single(r => r.Id == "a").Items).Amount);
+        Assert.Equal(["a"], full.AffectedRoots(null, West));
+        Assert.Equal(["a","b"], small.AffectedRoots(null, new Store("x","changed")));
+        Assert.Empty(small.AffectedRoots(null, West));
+    }
+
+    [Fact]
+    public async Task SharingStillRequiresExplicitInputsAndEnforcesLimits()
+    {
+        var directory = DirectoryPlan();
+        await Assert.ThrowsAsync<ArgumentException>(() => directory.PreviewAsync(Roots, Samples(West), new(2,2,32)));
+        var samples = RootedSamples.Shared().Add<Store>().Add(West, West);
+        Assert.Throws<ArgumentException>(() => samples.Add<Store>());
+        var page = await directory.PreviewAsync(Roots, samples, new(2,1,32));
+        Assert.All(page.Rows, row => Assert.Null(row.Name));
+        await Assert.ThrowsAsync<ArgumentException>(() => Plan().PreviewAsync(Roots, samples, new(2,2,32)));
+        await Assert.ThrowsAsync<ArgumentException>(() => directory.PreviewAsync(Roots,
+            RootedSamples.Shared().Add(West), new(2,2,32)));
+        samples.Add(new Line("1","a","p"), new Line("2","b","p"));
+        await Assert.ThrowsAsync<InvalidOperationException>(() => Plan().PreviewAsync(Roots, samples, new(2,1,32)));
+    }
+
     [Fact]
     public async Task PreviewRejectsIncompleteOrAmbiguousInputs()
     {

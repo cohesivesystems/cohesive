@@ -4,10 +4,17 @@ using LookupKey = (string First, string? Second);
 
 namespace Cohesive.Relations.Authoring;
 
-/// <summary>Physical sample tables for one offline page. Supply empty tables explicitly.</summary>
+/// <summary>Physical sample tables for offline pages. Supply empty tables explicitly.</summary>
 public sealed class RootedSamples
 {
     internal readonly Dictionary<Type, ITable> Tables = [];
+    internal bool IsShared { get; private init; }
+
+    /// <summary>Create a dataset for multiple plans. Each preview selects its own physical
+    /// inputs. Register each table once, including explicit empty tables for required inputs.
+    /// Use the default constructor to reject unrelated tables.</summary>
+    /// <returns>A sample set that accepts the union of the plans' inputs.</returns>
+    public static RootedSamples Shared() => new() { IsShared = true };
 
     /// <summary>Register one table of immutable sample rows, including any unrelated rows.</summary>
     /// <typeparam name="T">Physical row type.</typeparam>
@@ -64,6 +71,7 @@ public sealed class RootedPreview<TResult> where TResult : class
     public IReadOnlyList<RootedLookup> Lookups { get; }
 
     /// <summary>Match both change images against this page's physical requests, including misses.
+    /// A registered shared table unused by this plan affects no roots.
     /// This does not query other pages or simulate a persistent index.</summary>
     /// <typeparam name="T">Registered physical input type.</typeparam>
     /// <param name="before">Old row, or null for insertion.</param>
@@ -88,7 +96,7 @@ public sealed partial class RootedRelation<TResult>
     /// page and one sample table per physical input. No provider, SQL or persistence is exercised.</summary>
     /// <typeparam name="TRoot">Declared root type.</typeparam>
     /// <param name="roots">Selected root rows.</param>
-    /// <param name="samples">Physical rows keyed by their CLR type.</param>
+    /// <param name="samples">Physical rows keyed by their CLR type. Use <see cref="RootedSamples.Shared"/> across plans.</param>
     /// <param name="limits">Bounds for the sample page and its evaluation.</param>
     /// <param name="cancellationToken">Cancels acquisition or evaluation.</param>
     /// <returns>Documents, requested keys and page-local change matching.</returns>
@@ -111,6 +119,13 @@ public sealed partial class RootedRelation<TResult>
         foreach (var (type, table) in samples.Tables)
         {
             if (page.Selectors.ContainsKey(type)) continue;
+            // Derived inputs were bound by the graph above. Only direct traversals remain.
+            if (samples.IsShared && (!sourceTypes.TryGetValue(type, out var shape)
+                || !PageTraversals.Any(edge => edge.ResultShape == shape)))
+            {
+                page.Selectors.Add(type, static _ => null);
+                continue;
+            }
             var route = ChangeRoute(type);
             direct.Add(route.Input, type);
             page.Selectors.Add(type, table.Bind(page.Sources, route));

@@ -127,6 +127,24 @@ CS
 
 ## Verify a compiled relation offline
 
+### Share samples across plans
+
+For two or more plans, start with `RootedSamples.Shared()` instead of
+`new RootedSamples()`. Register the union of their physical input tables once.
+For example, if a directory needs stores while receipts also need lines and
+prices, both previews can reuse the same data.
+
+```csharp
+var samples = RootedSamples.Shared().Add(stores).Add(lines).Add(prices);
+var full = await receipts.PreviewAsync(baskets, samples, limits);
+var shortList = await directory.PreviewAsync(baskets, samples, limits);
+```
+
+Each plan binds only its own inputs. Unused tables produce no lookups, consume
+no row budget and return no affected roots for changes. A missing table still
+fails. Use `.Add<Price>()` for a deliberately empty table. Finish registration
+before previewing. The default constructor still rejects unrelated tables.
+
 Use `PreviewAsync` on the same relation you pass to `Open`. It runs derived
 acquisition (including filters and composite joins), child correlation and
 projection against immutable sample rows. Each `Add<T>` registers a whole
