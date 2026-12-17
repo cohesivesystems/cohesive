@@ -66,7 +66,10 @@ public sealed class PostgresRootPage<TRoot> : IRootedInputPage<TRoot> where TRoo
         Func<TRoot, IEnumerable<TKey?>> keys) where T : class where TKey : notnull =>
         (await Fetch(input, keys)).ToLookup(input.Key);
 
-    int IRootedInputPage<TRoot>.RowLimit => limits.SourceRows;
+    int IRootedInputPage<TRoot>.PathRowLimit => limits.ExecutionRows;
+
+    void IRootedInputPage<TRoot>.BindDerived<T>(IEnumerable<T> rows) =>
+        Sources.BindDerived(rows);
 
     internal async Task<T[]> Fetch<T, TKey>(PostgresPageInput<T, TKey> input, Func<TRoot, IEnumerable<TKey?>> keys)
         where T : class where TKey : notnull

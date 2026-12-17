@@ -204,7 +204,10 @@ public sealed partial class RootedRelation<TResult>
         internal readonly HashSet<RootedLookup> Requests = [];
         internal readonly Dictionary<Type, Func<object, LookupKey?>> Selectors = [];
         public IReadOnlyList<R> Roots => roots;
-        public int RowLimit => limits.SourceRows;
+        public int PathRowLimit => limits.ExecutionRows;
+
+        public void BindDerived<T>(IEnumerable<T> rows) where T : class =>
+            Sources.BindDerived(rows);
 
         public void Bind<T>(IEnumerable<T> rows) where T : class
         {
@@ -247,8 +250,8 @@ public sealed partial class RootedRelation<TResult>
                 }
                 var rows = ((RootedSamples.Table<T>)table).Rows.Where(row =>
                     exclude?.Invoke(row) != true && requested.Contains(source.identify(row))).ToArray();
-                if (rows.Length > RowLimit)
-                    throw RootedPageLimits.SourceOverflow(typeof(T), rows.Length, RowLimit);
+                if (rows.Length > limits.SourceRows)
+                    throw RootedPageLimits.SourceOverflow(typeof(T), rows.Length, limits.SourceRows);
                 return Task.FromResult(rows);
             };
         }

@@ -11,8 +11,9 @@ internal sealed record ChildMatch<T>(string Id, T? Value) where T : class;
 internal interface IRootedInputPage<TRoot> where TRoot : class
 {
     IReadOnlyList<TRoot> Roots { get; }
-    int RowLimit { get; }
+    int PathRowLimit { get; }
     void Bind<T>(IEnumerable<T> rows) where T : class;
+    void BindDerived<T>(IEnumerable<T> rows) where T : class;
     void BindMatches<T>(ChildMatch<T>[] matches) where T : class;
 }
 
@@ -141,12 +142,12 @@ public sealed class RootedInputs<TRoot> where TRoot : class
 
                         void Add(T? child)
                         {
-                            if (rows.Count >= state.Page.RowLimit)
+                            if (rows.Count >= state.Page.PathRowLimit)
                                 throw new InvalidOperationException(
-                                    $"Path {typeof(P).Name} -> {typeof(T).Name} exceeded the source row limit. " +
+                                    $"Path {typeof(P).Name} -> {typeof(T).Name} exceeded the derived row limit. " +
                                     $"Derived rows count per parent, including repeated keys and optional misses. " +
-                                    $"Reduce the page or set RootedPageLimits.SourceRows to at least {rows.Count + 1} " +
-                                    $"(currently {state.Page.RowLimit}).");
+                                    $"Reduce the page or set RootedPageLimits.ExecutionRows to at least {rows.Count + 1} " +
+                                    $"(currently {state.Page.PathRowLimit}).");
                             rows.Add((root, select(row, child)));
                         }
                     }
@@ -205,7 +206,7 @@ public sealed class RootedInputs<TRoot> where TRoot : class
     public void Supply<T>(Path<T> path) where T : class
     {
         Check(path.Graph);
-        outputs.Add(typeof(T), state => state.Page.Bind(path.Rows(state).Select(pair => pair.Row)));
+        outputs.Add(typeof(T), state => state.Page.BindDerived(path.Rows(state).Select(pair => pair.Row)));
     }
 
     /// <summary>Expose the distinct fetched rows before path expansion.</summary>

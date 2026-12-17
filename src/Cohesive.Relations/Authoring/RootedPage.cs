@@ -23,7 +23,8 @@ public readonly record struct RootDependency(string Root, RelationQueryInputId I
 public sealed record RootedChangeRoute(RelationQueryInputId Input, QualifiedShapeId Shape,
     RelationshipTraversalDirection? Direction, FieldPath Key);
 
-/// <summary>Independent bounds on supplied roots, rows per acquired source and per derived path, dependency pairs, execution
+/// <summary>SourceRows bounds each physical read. ExecutionRows bounds each derived path and query execution.
+/// Roots, Dependencies and ConcurrentReads limit page size, dependency pairs
 /// and simultaneous provider calls. Increase concurrency only for readers safe to overlap.</summary>
 public sealed record RootedPageLimits(int Roots, int SourceRows, int Dependencies,
     int ExecutionRows = 100_000, int ConcurrentReads = 1)
@@ -45,6 +46,17 @@ public sealed class RootedPageSources
     internal readonly record struct Lookup(Type Type, string[] Keys);
     internal delegate Task<Action<RelationQueryInMemorySources>[]> Read(int limit, Lookup[] requests, CancellationToken token);
     internal readonly Dictionary<Type, Read> Readers = [];
+
+    // Path expansion has already enforced ExecutionRows. Repeated keys need no further physical read.
+    internal void BindDerived<T>(IEnumerable<T> rows) where T : class
+    {
+        var snapshot = rows.ToArray();
+        Readers.Add(typeof(T), (_, requests, _) =>
+        {
+            T[] selected = requests.Single().Keys.Length == 0 ? [] : snapshot;
+            return Task.FromResult<Action<RelationQueryInMemorySources>[]>([sources => sources.Bind(selected)]);
+        });
+    }
 
     /// <summary>Reads all matching rows by target ID or inverse owner ID. Throw on incomplete reads.
     /// Use global string row identities and enforce a provider-side limit with overflow detection.</summary>

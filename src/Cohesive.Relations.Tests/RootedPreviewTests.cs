@@ -182,7 +182,7 @@ public sealed class RootedPreviewTests
     }
 
     [Fact]
-    public async Task PreviewReportsRepeatedParentsEvenWithOneMatchingStore()
+    public async Task PreviewSeparatesPhysicalReadsFromDerivedParents()
     {
         var baskets = RelationQuery.Expression().Rooted<Basket>(b => b.Id);
         var store = baskets.Optional<Store>(b => b.StoreId);
@@ -194,12 +194,27 @@ public sealed class RootedPreviewTests
         var plan = baskets.Project(b => new Receipt(b.Id, store.Row.Name,
             lines.Select(l => new Entry(l.Id, price.Row.Amount)))).BuildRelation(new("Repeated"));
         var samples = new RootedSamples().Add(new Store("x","west")).Add<Line>().Add<Price>();
+        var shared = Enumerable.Range(1, 101).Select(i => new Basket(i.ToString(), "west", "x")).ToArray();
+        var limits = new RootedPageLimits(101, 100, 1024);
+        var found = await plan.PreviewAsync(shared, samples, limits);
+        Assert.Equal(101, found.Rows.Count);
+        Assert.All(found.Rows, row => Assert.Equal("west", row.Store));
+        var missing = await plan.PreviewAsync(shared, new RootedSamples().Add<Store>().Add<Line>().Add<Price>(), limits);
+        Assert.Equal(101, missing.Rows.Count);
+        Assert.All(missing.Rows, row => Assert.Null(row.Store));
+
+        var distinct = shared.Select(b => b with { StoreId = b.Id }).ToArray();
+        var many = new RootedSamples().Add(distinct.Select(b => new Store(b.Id, "west")).ToArray()).Add<Line>().Add<Price>();
+        var physical = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            plan.PreviewAsync(distinct, many, limits));
+        Assert.Contains("SourceRows to at least 101", physical.Message);
+
         var error = await Assert.ThrowsAsync<InvalidOperationException>(() =>
-            plan.PreviewAsync(Roots, samples, new(2,1,32)));
+            plan.PreviewAsync(Roots, samples, new(2,1,32, ExecutionRows: 1)));
         Assert.Contains("Basket -> Store", error.Message);
-        Assert.Contains("SourceRows to at least 2", error.Message);
+        Assert.Contains("ExecutionRows to at least 2", error.Message);
         Assert.Contains("currently 1", error.Message);
-        Assert.Equal(2, (await plan.PreviewAsync(Roots, samples, new(2,2,32))).Rows.Count);
+        Assert.Equal(2, (await plan.PreviewAsync(Roots, samples, new(2,1,32))).Rows.Count);
     }
 
     [Fact]

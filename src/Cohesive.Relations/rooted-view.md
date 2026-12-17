@@ -148,8 +148,10 @@ produce no lookups. `RootedSamples.Strict()` rejects unused tables.
 Preview sizes the root budget to the page and estimates row and dependency
 budgets from the sample size, capped at 100,000 each. For large fan-outs or
 boundary tests pass explicit `RootedPageLimits` as the third argument.
-`SourceRows` limits both matching rows per table and rows per derived path.
-Two baskets referencing one store can produce two Store path rows.
+`SourceRows` limits matching physical rows per table. `ExecutionRows` bounds
+each derived path and query execution. Two baskets referencing one store
+consume one Store read row and two path rows. An optional miss consumes
+one path row and no physical row.
 
 Use `PreviewAsync` on the same relation you pass to `Open`. It runs derived
 acquisition (including filters and composite joins), child correlation and
