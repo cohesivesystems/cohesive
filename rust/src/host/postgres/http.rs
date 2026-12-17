@@ -27,11 +27,12 @@ use std::sync::Arc;
 
 type Reply = (Status, Json);
 
-/// This profile excludes raw decisions, synchronous workflows and raw catalogs.
+/// This profile excludes raw decisions, unscoped workflows and raw catalogs.
 /// In particular, a workflow's private initializer cannot become a create API.
 pub(super) fn check(app: &Application) -> Result<()> {
     for route in &app.routes {
         match &app.ops[route.operation].action {
+            Action::Workflow(_) if matches!(route.binding, HttpBinding::Transaction { .. }) => (),
             Action::Workflow(_) if route.admission().is_some() => (),
             Action::Catalog(_) if matches!(route.binding, HttpBinding::View(_)) => (),
             Action::Query(_) => (),
@@ -105,6 +106,11 @@ impl PostgresApplication {
         if !bytes.is_empty() && (route.fixed.is_some() || !matches!(op.action, Action::Command(_)))
         {
             return Ok(Some(problem(ProblemCode::UnexpectedBody)));
+        }
+        if let HttpBinding::Transaction { query } = route.binding {
+            let (code, body) = self.transaction_response(route, query, key).await?;
+            let status = Status::from_u16(code).map_err(|_| "invalid transaction status")?;
+            return Ok(Some((status, body)));
         }
         match &op.action {
             Action::Query(_) => Ok(self.point(i, key).await?.map(|v| (Status::OK, v))),

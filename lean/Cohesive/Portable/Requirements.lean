@@ -41,6 +41,8 @@ inductive Capability where
   | «http-action»
   /-- Paired workflow admission and observation with retained request identities. -/
   | «http-admission»
+  /-- Keyed HTTP workflow with a transactional result query. -/
+  | «http-transaction»
   /-- Bounded GET projections of collected catalog results. -/
   | «http-view»
   /-- Entity creation from a declared template. -/
@@ -109,6 +111,7 @@ def Application.Definition.requirements (d : Application.Definition) : List Capa
     match endpoint with
     | .jsonLines .. => tags := tags.insert .«json-lines»
     | .view .. => tags := ((tags.insert .http).insert .«http-view»).insert .navigation
+    | .transaction .. => tags := (tags.insert .http).insert .«http-transaction»
     | .admission .. => tags := (tags.insert .http).insert .«http-admission»
     | .http route =>
       tags := tags.insert .http

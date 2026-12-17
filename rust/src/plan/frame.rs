@@ -200,6 +200,9 @@ fn normalize(model: &mut Value, results: &[(Target, EnumSchema)]) -> Check<BTree
                 Capability::HttpView,
                 Capability::Navigation,
             ]),
+            Endpoint::Transaction(..) => {
+                tags.extend([Capability::Http, Capability::HttpTransaction])
+            }
             Endpoint::Admission(..) => tags.extend([Capability::Http, Capability::HttpAdmission]),
             Endpoint::Action(..) => tags.extend([
                 Capability::Http,

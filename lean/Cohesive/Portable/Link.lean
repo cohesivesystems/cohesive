@@ -471,6 +471,16 @@ private def binding (table : Symbols) (limits : ViewLimits EffectiveLimit) : End
       return (label, ← viewFields name fields [label])
     return .view name path op.target ⟨projection.collection.segments, projection.orderBy.segments,
       ← viewFields name projection.columns, parent, limits.maxRows.value, limits.maxBytes.value⟩
+  | .transaction name method path process responses query => do
+    process.checkTransaction method responses
+    unless Get.validPartition name && Get.validPath path && !path.contains "//" do
+      throw s!"{name}: expected one transaction ID in '{path}'"
+    let op ← handlerOperation table (.mutation (.workflow (.pack process))) ()
+    let projection ← resolve table (← catalogSymbol query)
+    let codes ← checkStatuses name (responses.entries.map fun (c, n) => (c.wire, n))
+    unless codes.all (fun s => s.code == 200 || (400 ≤ s.code && s.code < 500)) do
+      throw s!"{name}: expected 200 or a client error for each transaction outcome"
+    return .transaction name method path op.target codes projection
   | .asyncWorkflow (input := input) (result := result) name path process policy => do
     let ⟨identity, pollName, pollPath, status⟩ := policy
     let op ← handlerOperation table (.mutation (.workflow (.pack process))) ()
@@ -531,6 +541,7 @@ private def bindings (opaqueKeys : Bool) (table : Symbols)
     let endpoint ← binding table limits entry
     let paths : List (String × IR.Application.Method × String × List IR.Application.Segment) := match endpoint with
       | .http route => [(route.name, route.method, route.path, route.segments)]
+      | .transaction name method path .. => [(name, method, path, IR.Application.Segment.parse path)]
       | .view name path .. => [(name, .get, path, IR.Application.Segment.parse path)]
       | .admission name path _ policy =>
         [(name, .post, path, IR.Application.Segment.parse path),
@@ -542,7 +553,7 @@ private def bindings (opaqueKeys : Bool) (table : Symbols)
         throw s!"duplicate name or ambiguous route '{name}' at '{path}'"
       routes := (name, verb, parts) :: routes
     match endpoint with
-    | .http .. | .view .. | .admission .. => pure ()
+    | .http .. | .view .. | .transaction .. | .admission .. => pure ()
     | .jsonLines method _ =>
       if methods.contains method then throw s!"duplicate JSON Lines method '{method}'"
       methods := methods.insert method
@@ -633,6 +644,8 @@ def Application.lower (app : Application) : Except String IR.Application.Definit
     result ← register result (workflowSymbol doc)
     workflows := workflows.push doc
   checkChildren result dependencies
+  if !app.repository.receipts && entries.any (·.1 matches .transaction ..) then
+    throw "HTTP transactions require a receipt repository"
   if !app.repository.receipts && entries.any (·.1 matches .asyncWorkflow ..) then
     throw "workflow HTTP admission requires a receipt repository"
   if !app.repository.receipts && entries.any (·.1 matches .view ..) then

@@ -22,12 +22,6 @@ impl PostgresApplication {
         isolation: Isolation,
         subjects: impl Iterator<Item = (usize, &'a str)>,
     ) -> Result<Attempt> {
-        let mut gates = subjects
-            .filter(|(root, _)| self.app.serialized_root(*root))
-            .map(|(root, key)| (self.app.root(root).entity.as_str(), key))
-            .collect::<Vec<_>>();
-        gates.sort_unstable();
-        gates.dedup();
         let mut tx = self.pool.begin().await.map_err(database)?;
         let setting = match isolation {
             Isolation::ReadCommitted => "SET TRANSACTION ISOLATION LEVEL READ COMMITTED",
@@ -38,10 +32,71 @@ impl PostgresApplication {
             .execute(&mut *tx)
             .await
             .map_err(database)?;
-        for (root, key) in gates {
-            concurrency::lock(&mut tx, self.partition(), root, key).await?;
-        }
+        self.enlist(&mut tx, subjects).await?;
         Ok(tx)
+    }
+
+    async fn enlist<'a>(
+        &self,
+        tx: &mut Attempt,
+        subjects: impl Iterator<Item = (usize, &'a str)>,
+    ) -> Result<()> {
+        let mut gates = subjects
+            .filter(|(root, _)| self.app.serialized_root(*root))
+            .map(|(root, key)| (self.app.root(root).entity.as_str(), key))
+            .collect::<Vec<_>>();
+        gates.sort_unstable();
+        gates.dedup();
+        for (root, key) in gates {
+            concurrency::lock(tx, self.partition(), root, key).await?;
+        }
+        Ok(())
+    }
+
+    // Each HTTP attempt is fresh. The model decides whether a repeat is a
+    // replay. Project before commit so a later writer cannot change the reply.
+    pub(super) async fn transaction_response(
+        &self,
+        route: &crate::plan::application::Route,
+        query: usize,
+        key: &str,
+    ) -> Result<(u16, Json)> {
+        let Action::Workflow(w) = &self.app.ops[route.operation].action else {
+            return Err("expected atomic workflow".into());
+        };
+        let (request, args) = w.transaction_input(&self.app, key)?;
+        let instance = if route.get {
+            String::new()
+        } else {
+            self.identity().await?
+        };
+        let tx = self
+            .begin_scope(
+                w.atomic_isolation.ok_or("missing transaction")?,
+                request.subjects(&self.app),
+            )
+            .await?;
+        let session = Session::new(self, &instance, Some(tx), None);
+        let (outcome, failed) = session
+            .walk(&request)
+            .await
+            .map_err(TaskError::message)?
+            .ok_or("missing transaction outcome")?;
+        let code = route.statuses[w.outcome_index(outcome)?];
+        if code != 200 {
+            session.finish(TransactionEnd::Rollback).await?;
+            return Ok((code, serde_json::json!({"code":outcome})));
+        }
+        if failed {
+            return Err("aborted transaction mapped to success".into());
+        }
+        let mut rows = session.query(query, args).await?;
+        if rows.len() != 1 {
+            session.finish(TransactionEnd::Rollback).await?;
+            return Ok((409, serde_json::json!({"code":"ExpectedSingleResult"})));
+        }
+        session.finish(TransactionEnd::Commit).await?;
+        Ok((200, rows.swap_remove(0)))
     }
 
     // Unscoped execution publishes this claim immediately. An atomic
@@ -285,6 +340,14 @@ impl StepExecutor<TaskError> for Session<'_> {
         }
         *active = Some(Participant::Local(attempt));
         Ok(())
+    }
+
+    async fn enlist(&self, subjects: Vec<(usize, &str)>) -> Result<()> {
+        let mut active = self.active.lock().await;
+        let Some(Participant::Local(tx)) = active.as_mut() else {
+            return Err("singleton requires an active transaction".into());
+        };
+        self.db.enlist(tx, subjects.into_iter()).await
     }
 
     async fn observe<F: Future<Output = TaskResult<bool>> + Send>(

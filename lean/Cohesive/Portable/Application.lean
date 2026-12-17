@@ -520,7 +520,7 @@ private def Workflow.Body.participant (wrote : Bool) : Body i r → Bool
 
 -- Only a lexical block may fall through or transfer to a post-rollback handler.
 -- The invocation-wide transaction additionally owns the workflow claim.
-private def Workflow.Body.serial (inside : Bool) : Body i r → Bool
+private def Workflow.Body.serial (inside : Bool) (capture : Bool := false) : Body i r → Bool
   | .done _ | .fail _ => true
   | .advance => inside
   | .saga _ body _ undo next =>
@@ -533,7 +533,10 @@ private def Workflow.Body.serial (inside : Bool) : Body i r → Bool
   | .atomic _ body next => !inside && body.serial true && next.serial false
   | .rollback _ handler => inside && handler.serial false
   | .perform (.read _ _ (some _)) .. => false
-  | .perform _ a b | .choice _ a b | .matchText _ _ a b => a.serial inside && b.serial inside
+  | .fetch _ _ _ next | .nonempty _ _ _ next => capture && next.serial inside true
+  | .one _ _ _ _ next => capture && next.serial inside false
+  | .perform _ a b | .choice _ a b | .matchText _ _ a b =>
+    a.serial inside capture && b.serial inside capture
   | _ => false
 
 /-- Check all atomic paths before linking or exposing effects in the reference interpreter. -/
@@ -543,7 +546,7 @@ def Workflow.checkScopes (w : Workflow input result) : Except String Unit := do
     | .optional => w.recovery == .ephemeral && !w.body.hasSaga
     | .required => w.atomicIsolation?.isNone && w.recovery != .restartAttempt
   unless policy && w.continuations.isEmpty &&
-      w.finalizer.isNone && w.body.serial false &&
+      w.finalizer.isNone && w.body.serial false w.atomicIsolation?.isSome &&
       (w.atomicIsolation?.isNone || w.body.isolations.isEmpty) do
     throw "expected finite serial atomic scopes with compatible durability and command-backed saga participants"
 
@@ -1018,6 +1021,42 @@ def ViewLimits.overlay (base : ViewLimits EffectiveLimit) (settings : ViewLimits
   return { maxRows := ← select "maxRows" settings.maxRows base.maxRows
            maxBytes := ← select "maxBytes" settings.maxBytes base.maxBytes }
 
+/-- HTTP methods supported by the current portable profile. -/
+inductive IR.Application.Method where
+  /-- Fetch a projection without issuing commands. -/
+  | get
+  /-- Supply a request for a query, creation, command or workflow. -/
+  | post
+  deriving BEq, Repr, Lean.ToJson
+
+-- HTTP presentation must not reinterpret an authored transaction exit.
+-- A normal 4xx can only occur before the first command (including receipts).
+private def Workflow.Body.compatible (method : IR.Application.Method) (success : Case r → Bool)
+    (issued : Bool) : Body i r → Bool
+  | .done c => !issued || success c
+  | .fail c => !success c
+  | .fetch _ _ _ next => next.compatible method success issued
+  | .nonempty _ _ empty next =>
+    (!issued || success empty) && next.compatible method success issued
+  | .one _ _ empty many next =>
+    (!issued || (success empty && success many)) && next.compatible method success issued
+  | .perform task yes no =>
+    let writes := task matches .invoke ..
+    (!writes || method == .post) &&
+      yes.compatible method success (issued || writes) && no.compatible method success (issued || writes)
+  | .choice _ a b | .matchText _ _ a b =>
+    a.compatible method success issued && b.compatible method success issued
+  | _ => false
+
+/-- Require whole-attempt execution, read-only GET and explicit aborts
+for client errors after the first command. Checks every reachable exit. -/
+def Workflow.checkTransaction (w : Workflow input result) (method : IR.Application.Method)
+    (responses : ClosedResponses result) : Except String Unit := do
+  w.checkScopes
+  let success (c : Case result) := responses.entries.any fun (k, n) => k == c && n == 200
+  unless w.atomicIsolation?.isSome && w.body.compatible method success false do
+    throw "expected a whole atomic workflow, read-only GET and explicit aborts for command failures"
+
 /-- Explicitly expose a typed definition through one protocol. -/
 inductive Endpoint where
   /-- Expose a full decision including the resulting state, events and references.
@@ -1033,6 +1072,12 @@ inductive Endpoint where
   | action {s : Schema} {root : Entity s} {cmd : Schema} {result : EnumSchema} {event : Events}
       (name path : String) (op : Transition root cmd result event) (input : HttpInput cmd)
       (responses : ClosedResponses result) (query : IR.PointRead root) (errors : ErrorBody)
+  /-- Bind the path key to both the workflow and the final singleton query.
+  Only a successful terminal with one projected row can commit. -/
+  | transaction {db : Catalog} {param : String} {row : Shape} {result : EnumSchema}
+      (name : String) (method : IR.Application.Method) (path : String)
+      (process : Workflow (Shape.field param text .nil) result) (responses : ClosedResponses result)
+      (query : CatalogQuery db (.field param text .nil) row)
   /-- Admit a flat JSON request under a separate text identity and expose one
   read-only polling route. The HTTP profile accepts nonblank text and signed
   32-bit integers. Lowering evaluates the projection once per result case.

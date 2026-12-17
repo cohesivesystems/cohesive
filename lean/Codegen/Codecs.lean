@@ -31,7 +31,7 @@ private def names : List Name :=
    ``Wire.Body, ``Transition.Trigger, ``Wire.Substitution, ``Wire.Test, ``Wire.Rule,
    ``Wire.Validation, ``Wire.Relational.Mode, ``Wire.Relational.Measure, ``Wire.Relational.Node,
    ``Wire.Relational.QuerySpec, ``Isolation, ``Concurrency, ``Process.WorkflowDurability, ``Repository, ``Application.SubjectCondition, ``Wire.SharedState, ``Wire.OperationSpec,
-   ``Application.Status, ``Application.RequestBody, ``ErrorBody, ``Application.AdmissionPolicy,
+   ``Application.Method, ``Application.Status, ``Application.RequestBody, ``ErrorBody, ``Application.AdmissionPolicy,
    ``Traversal, ``Selector, ``Application.ViewPolicy, ``Wire.Endpoint, ``Wire.ModuleSpec, ``Wire.ApplicationSpec, ``Wire.ApplicationPayload]
 
 -- The native process reader shares the policy catalog with standalone

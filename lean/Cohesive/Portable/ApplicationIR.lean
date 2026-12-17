@@ -74,14 +74,6 @@ inductive Operation (options : Type) where
 def Operation.target : Operation options → Ref
   | .read t | .catalog t | .create t | .command t _ | .workflow t => t
 
-/-- HTTP methods supported by the current portable profile. -/
-inductive Method where
-  /-- Fetch a point projection. -/
-  | get
-  /-- Supply a request for a query, creation, command or workflow. -/
-  | post
-  deriving BEq, Repr
-
 /-- An HTTP binding after target resolution and route checks. -/
 structure Http where
   /-- Unique within the HTTP surface, independent of JSON Lines names. -/
@@ -140,6 +132,9 @@ inductive Endpoint where
   | http (route : Http)
   /-- A read-only projection of an exact catalog query. -/
   | view (name path : String) (target : Ref) (policy : ViewPolicy)
+  /-- Execute by path key and return the projection from the same transaction. -/
+  | transaction (name : String) (method : Method) (path : String) (target : Ref)
+      (statuses : List Status) (query : Ref)
   /-- Paired admission and polling cannot address different workflows. -/
   | admission (name path : String) (target : Ref) (policy : AdmissionPolicy)
   /-- Named request on the line-oriented transport. -/
@@ -149,6 +144,7 @@ inductive Endpoint where
 /-- Exact operation exposed by this endpoint. -/
 def Endpoint.target : Endpoint → Ref
   | .http route => route.operation.target
+  | .transaction _ _ _ target _ _ => target
   | .view _ _ target _ | .admission _ _ target _ => target
   | .jsonLines _ op => op.target
 

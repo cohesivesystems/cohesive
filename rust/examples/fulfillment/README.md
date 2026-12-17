@@ -139,6 +139,30 @@ An empty 404 resolves to `undefined`. A failed projection throws
 `ViewHttpError` with its status and code. Each call observes a fresh
 snapshot, so a concurrent update may change the result between requests.
 
+## Cancel an unshipped remainder
+
+The [separate deployment](../../../lean/Examples/Remainder.lean) exercises
+[synchronous HTTP transactions](../../../lean/design/Transactions.md#synchronous-http-transactions)
+on a partial-release fixture. It binds `POST /orders/{id}/cancel-remainder`
+and `GET /orders/{id}/reservation-balance` to one balance query. The command
+credits only unshipped units. Reservation keys are independent of order IDs.
+Both routes run in the generic host. This fixture seeds its own database
+and does not migrate the benchmark checkpoint.
+
+Run from the repository root with PostgreSQL 17 Alpine available in Docker.
+
+```sh
+(cd lean && lake build)
+cargo build --manifest-path rust/Cargo.toml --features databases --locked --bins
+docker pull postgres:17-alpine
+python3 -B rust/examples/fulfillment/remainder.py --bin rust/target/debug
+```
+
+The test injects a failed result projection and a deferred PostgreSQL
+constraint error. Both must leave the original order, stock, reservation
+and receipts intact. It also races shipping against cancellation, races
+duplicate cancellations and repeats the command after killing the host.
+
 ## Workflow admission and polling
 
 [Benchmark.workflowApi](../../../lean/Examples/Benchmark.lean) binds

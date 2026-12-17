@@ -85,6 +85,7 @@ pub(crate) enum HttpBinding {
     Direct,
     Workflow(Arc<WorkflowHttp>),
     View(Box<super::view::View>),
+    Transaction { query: usize },
 }
 
 #[cfg(feature = "databases")]
@@ -472,6 +473,7 @@ impl Application {
                     Endpoint::Http(..)
                     | Endpoint::Decision(..)
                     | Endpoint::Action(..)
+                    | Endpoint::Transaction(..)
                     | Endpoint::View(..)
                     | Endpoint::Admission(..) => None,
                 })
@@ -577,6 +579,50 @@ impl Application {
         let mut lines = BTreeMap::new();
         for endpoint in spec.endpoints {
             let (name, path, target, responses, projection, input, _errors) = match endpoint {
+                #[cfg(not(feature = "databases"))]
+                Endpoint::Transaction(..) => {
+                    return Err("HTTP transactions require the databases feature".into());
+                }
+                #[cfg(feature = "databases")]
+                Endpoint::Transaction(name, method, path, target, statuses, projection) => {
+                    let get = matches!(method, super::codec::Method::Get);
+                    validate_path(if get { "GET" } else { "POST" }, &path, false)?;
+                    let operation = linker.resolve(target)?;
+                    let query = linker.resolve(projection)?;
+                    let (Action::Workflow(w), Action::Catalog(q)) =
+                        (&linker.ops[operation].action, &linker.ops[query].action)
+                    else {
+                        return Err(format!(
+                            "{name}: transaction requires a workflow and a result query"
+                        ));
+                    };
+                    if !receipts
+                        || !valid_id(&name)
+                        || path.contains("//")
+                        || q.params.0 != w.input.0
+                        || !statuses.iter().map(|s| &s.0).eq(&w.outcomes)
+                        || statuses.iter().any(|s| !matches!(s.1, 200 | 400..=499))
+                    {
+                        return Err(format!("{name}: invalid transaction binding"));
+                    }
+                    w.check_transaction(get, &statuses)?;
+                    register_route(
+                        &mut routes,
+                        Route {
+                            name,
+                            path,
+                            operation,
+                            get,
+                            binding: HttpBinding::Transaction { query },
+                            statuses: statuses.into_iter().map(|s| s.1).collect(),
+                            projection: Projection::Standard,
+                            fixed: None,
+                            errors: ErrorBody::Code,
+                        },
+                        receipts,
+                    )?;
+                    continue;
+                }
                 #[cfg(not(feature = "databases"))]
                 Endpoint::View(..) => return Err("HTTP views require the databases feature".into()),
                 #[cfg(feature = "databases")]

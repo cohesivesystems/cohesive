@@ -187,6 +187,9 @@ enum Node {
 }
 
 pub(crate) struct Prepared {
+    // A singleton tail has its own argument layout and local step indices.
+    // Its receipt slots must be disjoint from the prefix that selected it.
+    receipt_base: usize,
     pub(crate) atomic_isolation: Option<Isolation>,
     pub(crate) scopes: Vec<Isolation>,
     pub(in crate::plan) input: Shape,
@@ -415,6 +418,11 @@ impl<'a> Compiler<'a> {
         self.outcomes.extend(child.outcomes.iter().cloned());
         self.can_fail |= child.can_fail;
         Ok(Box::new(Prepared {
+            receipt_base: if scope == Scope::Singleton {
+                self.steps.len()
+            } else {
+                0
+            },
             // Lexical row scopes extend an already validated request.
             refinements: Default::default(),
             validation: None,
@@ -755,6 +763,7 @@ impl Process {
             ..
         } = compiler;
         let program = Prepared {
+            receipt_base: 0,
             atomic_isolation: self.atomic_isolation,
             scopes,
             input: self.input,
@@ -1058,6 +1067,11 @@ pub(crate) trait StepExecutor<E>: Sync {
         std::future::ready(Err("missing transaction interpreter".into()))
     }
 
+    // Singleton subjects are known only after the row has been bound.
+    fn enlist(&self, _subjects: Vec<(usize, &str)>) -> impl Future<Output = Check<()>> + Send {
+        std::future::ready(Err("transaction cannot enlist query subjects".into()))
+    }
+
     fn immediate(&self) -> bool;
 
     // The interpreter, including local journal execution, owns branching.
@@ -1133,6 +1147,11 @@ impl Prepared {
                     pending.extend([body.as_ref(), next.as_ref()]);
                     pending.extend(correction.as_deref());
                 }
+                Node::Fetch(_, next) if self.atomic_isolation.is_some() => pending.push(next),
+                Node::Decide(Test::Nonempty(_), yes, no) if self.atomic_isolation.is_some() => {
+                    pending.extend([yes.as_ref(), no.as_ref()]);
+                }
+                Node::One { rest, .. } if self.atomic_isolation.is_some() => rest.check_serial()?,
                 Node::Rollback(handler) => pending.push(handler),
                 Node::Advance | Node::Exit { .. } => (),
                 Node::Decide(Test::Task(_) | Test::Predicate(_), yes, no) => {
@@ -1141,6 +1160,79 @@ impl Prepared {
                 _ => {
                     return Err("atomic receipt profile requires a finite serial workflow".into());
                 }
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "databases")]
+    pub(crate) fn transaction_input<'a>(
+        &'a self,
+        app: &Application,
+        key: &str,
+    ) -> Check<(Request<'a>, Row)> {
+        let args = vec![Value::Text(key.into())];
+        Ok((self.bind_row(app, args.clone())?, args))
+    }
+
+    #[cfg(feature = "databases")]
+    pub(crate) fn outcome_index(&self, token: &str) -> Check<usize> {
+        self.outcomes
+            .iter()
+            .position(|c| c == token)
+            .ok_or_else(|| "unknown workflow outcome".into())
+    }
+
+    #[cfg(feature = "databases")]
+    pub(super) fn check_transaction(
+        &self,
+        get: bool,
+        statuses: &[crate::plan::codec::Status],
+    ) -> Check<()> {
+        if self.atomic_isolation.is_none()
+            || !matches!(self.input.0.as_slice(), [(_, Kind::Text)])
+            || self.validation.is_some()
+        {
+            return Err(
+                "HTTP transaction requires a whole atomic workflow with one text key".into(),
+            );
+        }
+        // Check the same exit policy as the Lean linker, including the
+        // continuation's separate step table. A rejected command can also
+        // stage a receipt, so both edges require a compatible terminal.
+        let check = |token: &str, failed: bool, issued: bool| -> Check<()> {
+            let success = statuses[self.outcome_index(token)?].1 == 200;
+            if (failed && success) || (issued && !failed && !success) {
+                return Err(format!("transaction status conflicts with exit '{token}'"));
+            }
+            Ok(())
+        };
+        let mut pending = vec![(self, &self.entry, false)];
+        while let Some((program, node, issued)) = pending.pop() {
+            match node {
+                Node::Fetch(_, next) => pending.push((program, next, issued)),
+                Node::One {
+                    empty,
+                    multiple,
+                    rest,
+                    ..
+                } => {
+                    check(empty, false, issued)?;
+                    check(multiple, false, issued)?;
+                    pending.push((rest, &rest.entry, issued));
+                }
+                Node::Decide(test, yes, no) => {
+                    let writes = matches!(test,Test::Task(i) if program.steps[*i].key.is_some() && program.steps[*i].payload.is_some());
+                    if get && writes {
+                        return Err("GET transaction cannot execute a command".into());
+                    }
+                    pending.extend([
+                        (program, yes.as_ref(), issued || writes),
+                        (program, no.as_ref(), issued || writes),
+                    ]);
+                }
+                Node::Exit { outcome, failed } => check(outcome, *failed, issued)?,
+                _ => return Err("unsupported transaction control flow".into()),
             }
         }
         Ok(())
@@ -1223,9 +1315,8 @@ impl<'a> Request<'a> {
             .or(self.program.steps[i].payload.as_ref())
     }
 
-    /// Resolve every potential subject before opening a serial attempt.
-    /// Both branches participate in the same globally ordered lock protocol.
-    #[cfg(feature = "databases")]
+    /// Resolve all subjects in the current argument layout. A singleton tail
+    /// acquires its own set after binding the observed row.
     pub(crate) fn subjects<'b>(
         &'b self,
         app: &'b Application,
@@ -1363,7 +1454,7 @@ impl<'a> Request<'a> {
         let invoke = |i: usize| {
             let step = &self.program.steps[i];
             apply.invoke(
-                i,
+                self.program.receipt_base + i,
                 step.operation,
                 self.key(step.key.expect("local step")),
                 payload(i),
@@ -1488,6 +1579,12 @@ impl<'a> Request<'a> {
                     let mut input = self.input.clone();
                     input.extend_from_slice(row);
                     let bound = rest.bind_row(app, input).map_err(invalid)?;
+                    if self.program.atomic_isolation.is_some() {
+                        apply
+                            .enlist(bound.subjects(app).collect())
+                            .await
+                            .map_err(invalid)?;
+                    }
                     return Box::pin(bound.walk(app, apply, read, invalid))
                         .await
                         .map(Stop::Finished);

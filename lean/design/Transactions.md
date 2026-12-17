@@ -58,6 +58,71 @@ parallel work, external interactions, child orchestration, finalizers and
 journal recovery in this profile. A durable receipt for a committed attempt
 does not guarantee recovery of a request still in a host-local queue.
 
+## Synchronous HTTP transactions
+
+[Cancel remainder](../Examples/Remainder.lean) uses the same atomic process
+interpreter. The path supplies a single text key. The workflow can bind an
+observed row and use its fields as typed transition keys and arguments.
+
+```lean
+def cancelRemainder : Workflow Benchmark.Key Outcome :=
+  Workflow.atomic .readCommitted <|
+    workflow "orders/cancel" 1 fun input => do
+      require exists summary(input.orderId) else .missing
+      let rows ← fetch reservations { orderId := input.orderId }
+      let line ← require one rows
+        empty .conflict
+        many .conflict
+      require line.cancelled == 0 else .ok
+      require call cancel(input.orderId) { quantity := line.quantity } else abort .conflict
+      require call Benchmark.putBack(line.sku) { quantity := line.remaining } else abort .conflict
+      return .ok
+```
+
+The HTTP declaration adds a result query and a closed outcome mapping.
+Both the process and the query must take the same named text parameter.
+
+```lean
+.transaction "cancel" .post "/orders/{id}/cancel-remainder" cancelRemainder
+  (respond { ok => 200, missing => 404, conflict => 409 }) balance
+```
+
+- A bodyless request starts a fresh attempt. A GET can use the same binding
+  with a read-only process. Both Lean and Rust reject a GET containing a
+  command, even inside a singleton continuation.
+- A 200 requires a normal return. The adapter runs the result query on the
+  same connection before committing. Zero or multiple rows cause rollback
+  and 409. A failed commit cannot publish a success response.
+- A 4xx can be a normal exit before the first command. After a command,
+  even a refusal can have a provisional receipt. The workflow must use
+  `abort` for that exit. HTTP status never changes an authored commit to
+  an abort. The response exposes the workflow outcome token as `code`.
+- The order point read enlists the same serialized key as shipping before
+  any observations. Each request reads current state after acquiring the
+  lock. With read committed, unrelated reads can observe intervening commits.
+  This model keeps the original reservation immutable. Inventory uses a
+  conditional update. If another writer wins the version check, the whole
+  attempt fails. The host never retries an uncertain commit automatically.
+- A singleton tail runs at most once. Its receipt slots follow its prefix.
+  The adapter enlists any new serialized subjects in sorted order before
+  executing the tail. Ordering is local to each acquisition, so a deadlock
+  across acquisitions can abort an attempt. Loops, suspension and journaled
+  row captures remain outside this profile.
+
+The [C# atomic examples](../../src/Cohesive.Processes/README.md) distinguish
+a freshly applied command from a replay before crediting stock. The Lean
+example reads the cancellation marker under the order lock. Its invariant
+requires a positive marker to imply a cancelled order with no remaining
+units. Replays still validate reservation cardinality and project the
+balance. They issue no commands. This is a model-specific retry guarantee.
+The bodyless binding has no client invocation ID and supplies no general
+deduplication or durable admission.
+
+The current adapter evaluates the relational plans in memory over bounded
+PostgreSQL snapshots. A transaction does not imply SQL pushdown. See the
+[Lean oracle](../Examples/Proofs/Remainder.lean) and the
+[live PostgreSQL tests](../../rust/examples/fulfillment/remainder.py).
+
 ## Multiple transactions in one workflow
 
 [Scoped fulfillment](../Examples/Scoped.lean) commits a reservation before

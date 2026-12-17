@@ -83,6 +83,8 @@ pub(crate) enum Capability {
     HttpAction,
     #[serde(rename = "http-admission")]
     HttpAdmission,
+    #[serde(rename = "http-transaction")]
+    HttpTransaction,
     #[serde(rename = "http-view")]
     HttpView,
     #[serde(rename = "initializers")]
@@ -126,6 +128,7 @@ impl TryFrom<String> for Capability {
             "http" => Ok(Self::Http),
             "http-action" => Ok(Self::HttpAction),
             "http-admission" => Ok(Self::HttpAdmission),
+            "http-transaction" => Ok(Self::HttpTransaction),
             "http-view" => Ok(Self::HttpView),
             "initializers" => Ok(Self::Initializers),
             "json-lines" => Ok(Self::JsonLines),
@@ -596,6 +599,14 @@ pub(crate) struct OperationSpec {
 }
 
 #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub(crate) enum Method {
+    #[serde(rename = "get")]
+    Get,
+    #[serde(rename = "post")]
+    Post,
+}
+
+#[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
 pub(crate) struct Status(pub(in crate::plan) String, pub(in crate::plan) u16);
 
 #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -689,6 +700,8 @@ pub(crate) enum Endpoint {
     Http(String, String, Target, Vec<Status>),
     #[serde(rename = "jsonLines")]
     JsonLines(String, Target),
+    #[serde(rename = "transaction")]
+    Transaction(String, Method, String, Target, Vec<Status>, Target),
     #[serde(rename = "view")]
     View(String, String, Target, ViewPolicy),
 }

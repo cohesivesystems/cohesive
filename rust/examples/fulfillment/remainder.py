@@ -1,0 +1,163 @@
+"""Run the keyed HTTP transaction contract against a disposable PostgreSQL 17."""
+import argparse
+from concurrent.futures import ThreadPoolExecutor
+import hashlib
+import json
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+import threading
+
+from check import ROOT, send, serve, temporary_postgres
+
+
+def fixture():
+    data = dict(orders=[], inventory=[], reservations=[])
+    for key in ("legacy", "first", "absent", "many", "invalid", "unpacked", "shipped",
+                "overflow", "duplicate", "race0", "race1", "race2"):
+        status = {"unpacked": "Submitted", "shipped": "Shipped"}.get(key, "Packed")
+        packed = status == "Packed"
+        data["orders"].append(dict(id=key, status=status, held=packed,
+                                   remaining=0 if status == "Shipped" else 2,
+                                   released=int(packed), cancelledQuantity=0))
+        sku = "widget" if key == "legacy" else f"sku-{key}"
+        data["inventory"].append(dict(sku=sku, available=2**31-1 if key == "overflow" else 7))
+        for n in range({"absent": 0, "many": 2}.get(key, 1)):
+            data["reservations"].append(dict(id=f"line-{key}-{n}", sku=sku, orderId=key,
+                                             quantity=1 if key == "invalid" else 3, released=False))
+    return data
+
+
+def admission(args, tmp, url):
+    # Replace the digest so the reader has to validate the actual policy.
+    def reject(index, value, reason):
+        model = json.loads(args.artifact.read_bytes())["model"]
+        model["program"]["endpoints"][3]["transaction"][index] = value
+        raw = json.dumps(model, ensure_ascii=False, separators=(",", ":"))
+        digest = hashlib.sha256(raw.encode()).hexdigest()
+        path = tmp / digest
+        path.write_text('{"sha256":"' + digest + '","model":' + raw + '}')
+        result = subprocess.run([args.host, "inspect-infra", path], capture_output=True, timeout=15,
+                                env=dict(os.environ, COHESIVE_RESOURCE_primary=url))
+        assert result.returncode and reason in result.stderr, result.stderr
+
+    reject(1, "get", b"GET transaction cannot execute a command")
+    reject(4, [], b"invalid transaction binding")
+    reject(4, [["OK", 200], ["OrderMissing", 404], ["OrderRemainderNotCancellable", 200]],
+           b"transaction status conflicts with exit")
+    reject(5, dict(id="orders/ship", revision=3), b"requires a workflow and a result query")
+
+
+def exercise(args, tmp, url, sql):
+    admission(args, tmp, url)
+
+    def snapshot():
+        return sql("SELECT key,version,body FROM cohesive.entities ORDER BY ordinal; "
+                   "SELECT count(*) FROM cohesive.receipts")
+
+    def cancel(key, status=200):
+        return send(base, "POST", f"/orders/{key}/cancel-remainder", status)
+
+    def ship(key, status=200):
+        return send(base, "POST", f"/orders/{key}/ship", status, dict(quantity=1))
+
+    def balance(key, status=200):
+        return send(base, "GET", f"/orders/{key}/reservation-balance", status)
+
+    def check(key, shipped):
+        expected = dict(id=key, status="Cancelled", shipped=shipped, cancelled=3-shipped, outstanding=0)
+        before = snapshot()
+        assert cancel(key) == balance(key) == expected
+        assert snapshot() == before
+        assert send(base, "GET", f"/orders/{key}", 200) == dict(
+            id=key, status="Cancelled", held=False, remaining=0, released=0)
+        sku = "widget" if key == "legacy" else f"sku-{key}"
+        assert send(base, "GET", f"/inventory/{sku}", 200)["available"] == 10-shipped
+        ship(key, 409)
+
+    def race(left, right):
+        barrier = threading.Barrier(2)
+
+        def run(action):
+            barrier.wait(timeout=5)
+            return action()
+
+        with ThreadPoolExecutor(2) as pool:
+            return list(pool.map(run, (left, right)))
+
+    with serve(args, tmp, url, fixture(), crash=True) as base:
+        before = snapshot()
+        send(base, "POST", "/orders/legacy/cancel-remainder", 400, {})
+        send(base, "GET", "/orders/legacy/cancel-remainder", 405)
+        balance("missing", 404)
+        cancel("missing", 404)
+        for key in ("absent", "many", "invalid"):
+            balance(key, 409)
+            cancel(key, 409)
+        for key in ("unpacked", "shipped", "overflow"):
+            balance(key)
+            cancel(key, 409)
+        assert snapshot() == before
+
+        # Hide the source row after credit. The final projection must see
+        # the change and roll everything back, including the trigger's delete.
+        sql("""
+          CREATE FUNCTION hide_line() RETURNS trigger LANGUAGE plpgsql AS $$
+          BEGIN
+            DELETE FROM cohesive.entities WHERE key = 'line-legacy-0';
+            RETURN NEW;
+          END $$;
+          CREATE TRIGGER hide_line AFTER UPDATE ON cohesive.entities
+          FOR EACH ROW WHEN (NEW.key = 'widget') EXECUTE FUNCTION hide_line();
+        """)
+        assert cancel("legacy", 409) == {"code": "ExpectedSingleResult"}
+        assert snapshot() == before
+        sql("DROP TRIGGER hide_line ON cohesive.entities")
+
+        # Raise only at COMMIT, after both decisions and the response query.
+        sql("""
+          CREATE FUNCTION reject_credit() RETURNS trigger LANGUAGE plpgsql AS $$
+          BEGIN RAISE EXCEPTION 'credit refused'; END $$;
+          CREATE CONSTRAINT TRIGGER reject_credit AFTER UPDATE ON cohesive.entities
+          DEFERRABLE INITIALLY DEFERRED FOR EACH ROW WHEN (NEW.key = 'widget')
+          EXECUTE FUNCTION reject_credit();
+        """)
+        cancel("legacy", 503)
+        assert snapshot() == before
+        sql("DROP TRIGGER reject_credit ON cohesive.entities")
+        assert balance("legacy") == dict(id="legacy", status="Packed", shipped=1, cancelled=0, outstanding=2)
+        assert cancel("legacy") == balance("legacy")
+        check("legacy", 1)
+        ship("first")
+        assert balance("first") == dict(id="first", status="Packed", shipped=2, cancelled=0, outstanding=1)
+        assert cancel("first") == balance("first")
+        check("first", 2)
+
+        first, second = race(lambda: cancel("duplicate"), lambda: cancel("duplicate"))
+        assert first == second
+        check("duplicate", 1)
+        for key in ("race0", "race1", "race2"):
+            result, shipment = race(lambda: cancel(key), lambda: ship(key, (200, 409)))
+            assert result == balance(key)
+            check(key, 2 if "remaining" in shipment else 1)
+        assert sql("SELECT version,body->>'quantity' FROM cohesive.entities WHERE key='line-legacy-0'") == "1|3"
+
+    with serve(args, tmp, url, None) as base:
+        check("legacy", 1)
+        check("first", 2)
+    print("HTTP transactions passed admission, rollback, replay, restart and shipment races")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--bin", type=Path, default=ROOT / "rust/target/release")
+    args = parser.parse_args()
+    with tempfile.TemporaryDirectory() as directory:
+        tmp = Path(directory)
+        args.artifact = tmp / "remainder.cohesive"
+        args.host = args.bin.resolve() / "cohesive-runtime"
+        subprocess.run([args.bin.resolve() / "cohesive", "deployment", "Examples/Remainder.lean",
+                        args.artifact], cwd=ROOT / "lean", check=True)
+        with temporary_postgres("postgres:17-alpine") as (url, sql):
+            exercise(args, tmp, url, sql)

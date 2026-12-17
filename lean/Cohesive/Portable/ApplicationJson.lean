@@ -18,6 +18,7 @@ open Lean (Json toJson)
 private def endpoint : IR.Application.Endpoint → Wire.Endpoint
   | .jsonLines method op => .jsonLines method op.target
   | .view name path target policy => .view name path target policy
+  | .transaction name method path target statuses query => .transaction name method path target statuses query
   | .admission name path target policy => .admission name path target policy
   | .http route =>
     let (reply, statuses) := match route.operation with
