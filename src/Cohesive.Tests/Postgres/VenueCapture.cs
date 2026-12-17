@@ -29,7 +29,7 @@ internal static class VenueCapture
         return index;
     }
 
-    internal static async Task Tagged<TResult>(PostgresPerInputIndex<TResult> index, NpgsqlTransaction write,
+    internal static async Task Tagged<TResult>(PostgresPerInputIndex<TResult> index, NpgsqlDataSource db,
         string traceparent, string version, CancellationToken ct,
         Func<NpgsqlTransaction, PublicationReceipt<PublicationContext>, CancellationToken, Task> stage)
     {
@@ -38,10 +38,21 @@ internal static class VenueCapture
         // in the supplied claim transaction. Source.Context has Writer, Kind, Traceparent, Version.
         index.CaptureContext<Capacity>("capacity").CaptureContext<Booking>("booking")
             .ObservePublication("venue", "terminal", stage);
-        // In a separate business transaction, before the write:
-        await PublicationContext.SetAsync(write, "venue", traceparent, version, "api", DateTimeOffset.UtcNow, ct);
+        // For writes see cohesive snippet ExecuteTaggedAsync. Use SetAsync for an existing transaction.
         // External writers can SET LOCAL venue.traceparent and venue.source_version (writer defaults to terminal).
         #endregion CaptureContext
+        #region ExecuteTaggedAsync
+        // Pass null instead of a tag for ordinary writes. The helper owns commit and rollback.
+        // Bind the supplied command. A command from db.CreateCommand cannot be rebound.
+        var tag = new PublicationTag("venue", traceparent, version, "api", DateTimeOffset.UtcNow);
+        var seats = await PublicationContext.ExecuteTaggedAsync<object?>(db,
+            "UPDATE capacity SET seats=$1 WHERE venue=$2 RETURNING seats", tag, (cmd, token) =>
+            {
+                cmd.Parameters.AddWithValue(100);
+                cmd.Parameters.AddWithValue("A");
+                return cmd.ExecuteScalarAsync(token);
+            }, ct);
+        #endregion ExecuteTaggedAsync
     }
 
     internal static async Task Test(Func<string,string,Task> run)

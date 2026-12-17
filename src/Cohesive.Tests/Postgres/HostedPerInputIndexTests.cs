@@ -345,6 +345,38 @@ public sealed class HostedPerInputIndexTests
         Assert.Equal(new PublicationContext("api","stock",trace,"v2"), staged.Source.Context);
     }
 
+    [NativeFact]
+    public async Task TaggedCommandCommitsOrRollsBackWithoutLeakingContext()
+    {
+        await using var db = NpgsqlDataSource.Create(Environment.GetEnvironmentVariable("COHESIVE_POSTGRES_TEST_CONNECTION_STRING")!);
+        var table = "tagged_" + Guid.NewGuid().ToString("N");
+        await using var setup = db.CreateCommand($"CREATE TABLE {table}(version text)");
+        await setup.ExecuteNonQueryAsync();
+        try
+        {
+            var tag = new PublicationTag("venue", "trace", "v2", "api", DateTimeOffset.UtcNow);
+            var sql = $"INSERT INTO {table} VALUES (nullif(current_setting('venue.source_version', true),'')) RETURNING version";
+            await Assert.ThrowsAsync<InvalidOperationException>(() =>
+                PublicationContext.ExecuteTaggedAsync<int>(db, sql, tag, async (cmd, ct) =>
+                {
+                    Assert.Same(cmd.Connection, cmd.Transaction!.Connection);
+                    Assert.Equal("v2", await cmd.ExecuteScalarAsync(ct));
+                    throw new InvalidOperationException("refuse after update");
+                }));
+            Assert.Equal("v2", await PublicationContext.ExecuteTaggedAsync(db, sql, tag,
+                (cmd, ct) => cmd.ExecuteScalarAsync(ct)));
+            Assert.Equal(DBNull.Value, await PublicationContext.ExecuteTaggedAsync(db, sql, null,
+                (cmd, ct) => cmd.ExecuteScalarAsync(ct)));
+            await using var count = db.CreateCommand($"SELECT count(*) FROM {table}");
+            Assert.Equal(2L, await count.ExecuteScalarAsync());
+        }
+        finally
+        {
+            await using var cleanup = db.CreateCommand($"DROP TABLE {table}");
+            await cleanup.ExecuteNonQueryAsync();
+        }
+    }
+
     [Fact]
     public async Task ElasticPublicationFixtureExercisesCompressedClient()
     {

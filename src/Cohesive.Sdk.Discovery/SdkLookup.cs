@@ -94,6 +94,10 @@ internal sealed class SdkLookup
         if (page.Any(hit => hit.Library.Pin.Id == "Cohesive.Transitions" &&
             hit.Member is IMethodSymbol { Name: "Source", ContainingType.Name: "DomainModelDsl" }))
             return source;
+        if (page.Any(hit => hit.Library.Pin.Id == "Cohesive.Adapters.Postgres" &&
+            hit.Member.Name is "ExecuteTaggedAsync" or "PublicationTag"))
+            return "See cohesive learn typed-capture and snippet CaptureContext for source enrollment. " +
+                SdkCatalog.FindExample("ExecuteTaggedAsync").Code;
         if (page.Any(hit => (hit.Library.Pin.Id, hit.Member.Name) is
             ("Cohesive.Adapters.Postgres", "CaptureContext" or "PublicationContext" or "ObservePublication" or "PublishOnDemand" or "PublicationEdit" or "PublicationReceipt")
             or ("Cohesive.Adapters.Elastic", "ElasticPublicationFixture" or "ElasticPerInputDocuments")

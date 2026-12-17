@@ -4,6 +4,9 @@ using Npgsql;
 
 namespace Cohesive.Adapters.Postgres;
 
+/// <summary>Transaction-local metadata for a source change. Use a stable low-cardinality writer name.</summary>
+public sealed record PublicationTag(string Prefix, string Traceparent, string Version, string Writer, DateTimeOffset StartedAt);
+
 /// <summary>Source of a tagged write. Treat trace and version as untrusted data, never as metric labels.</summary>
 public sealed record PublicationContext(string Writer, string Kind, string Traceparent, string Version)
 {
@@ -11,6 +14,27 @@ public sealed record PublicationContext(string Writer, string Kind, string Trace
     {
         if (!Regex.IsMatch(name, @"\A[a-z][a-z0-9_]{0,62}\z", RegexOptions.CultureInvariant))
             throw new ArgumentException("Expected a simple lowercase PostgreSQL name.", nameof(name));
+    }
+
+    /// <summary>Run one command on an owned connection and transaction, optionally tagging its writes.
+    /// Commit only after successful completion. Exceptions propagate and disposal rolls back uncommitted work.</summary>
+    /// <remarks>The callback binds parameters and executes the supplied command. Return a materialized value.
+    /// Do not commit, dispose, or retain the command or return a live reader. No automatic retries.
+    /// For a caller-owned transaction use SetAsync instead.</remarks>
+    public static async Task<T> ExecuteTaggedAsync<T>(NpgsqlDataSource db, string sql, PublicationTag? tag,
+        Func<NpgsqlCommand, CancellationToken, Task<T>> execute, CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(db);
+        ArgumentException.ThrowIfNullOrWhiteSpace(sql);
+        ArgumentNullException.ThrowIfNull(execute);
+        await using var connection = await db.OpenConnectionAsync(ct);
+        await using var tx = await connection.BeginTransactionAsync(ct);
+        if (tag is not null)
+            await SetAsync(tx, tag.Prefix, tag.Traceparent, tag.Version, tag.Writer, tag.StartedAt, ct);
+        await using var command = new NpgsqlCommand(sql, connection, tx);
+        var result = await execute(command, ct);
+        await tx.CommitAsync(ct);
+        return result;
     }
 
     /// <summary>Tag subsequent writes until transaction end. External writers may SET LOCAL
