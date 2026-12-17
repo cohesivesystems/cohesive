@@ -88,7 +88,7 @@ if (app is null) return;
 // Normal migration and startup follow.
 ```
 
-A declaration mapping both Accepted and NoContent to one subject command now reports `services.subjectSuccessConflict` with the operation and the conflicting alternatives. An unbound physical key reports `postgres.mapping.unboundKey` with the table and candidate field names. A registration failure emits one failed step. No host exists on which to run the remaining probes. Unexpected registration exceptions omit the original message.
+Subject commands can share an enum mapping Accepted and NoContent. Registration reports `services.subjectSuccessConflict` when a command has no unique success kind or returns a dynamic outcome under a mixed mapping. An unbound physical key reports `postgres.mapping.unboundKey` with the table and candidate field names. A registration failure emits one failed step. No host exists on which to run the remaining probes. Unexpected registration exceptions omit the original message.
 
 ### Optional PostgreSQL migration check
 

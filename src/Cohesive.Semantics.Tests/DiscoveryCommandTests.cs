@@ -187,6 +187,7 @@ public sealed class DiscoveryCommandTests
     [InlineData("transactional entity creation", "atomic-service")]
     [InlineData("existing ASP.NET host", "atomic-service")]
     [InlineData("ForServices", "atomic-service")]
+    [InlineData("202 204", "atomic-service")]
     [InlineData("initialize partition", "atomic-service")]
     [InlineData("seed required row", "atomic-service")]
     [InlineData("service composition", "atomic-service")]

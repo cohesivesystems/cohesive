@@ -67,13 +67,13 @@ internal static class SdkCatalog
         new(AtomicService, "Cohesive.Adapters.Postgres.Services",
             "Atomic commands and protected reads. Subjects, CreatesFrom, Storage.Postgres, AddPostgresPartition, TryTransition, GetMany. Approvals use PostAs and ParticipantGrant.",
             "service composition group routes existing endpoints transactional creation create insert repository repositories mapping persistence process BindAtomic existing host incremental adoption ForServices AddCohesiveServices endpoint endpoints status GET POST authorization grants " +
-            "AddPostgresPartition InitializePartitionAsync initialize partition startup seed required row defaults tenant bootstrap handle rejected transition rejection outcome refusal continue idempotent collection collections list results array query membership PostgresMembershipDirectory IActorCommand ApproveCard approval approve participant second separation duties",
+            "202 204 Accepted NoContent status codes AddPostgresPartition InitializePartitionAsync initialize partition startup seed required row defaults tenant bootstrap handle rejected transition rejection outcome refusal continue idempotent collection collections list results array query membership PostgresMembershipDirectory IActorCommand ApproveCard approval approve participant second separation duties",
             "Existing host? Reuse one data source and transaction owner. " +
             "Pass the API binding and persistence.ForServices() to AddCohesiveServices, then call MapServicesAsync<CardApi>(). No root ApplicationModel is required.\n\n" +
             "Every resource needs the exact logical string field named by the identity policy, including JSON aliases. The database column can differ.\n\n" +
             "For required rows at each host startup see snippet AddPostgresPartition. Apply schema migrations first.\n\nIssue a library card and spend one credit in the same PostgreSQL transaction. Lock the existing member before checking for a card so retries can reuse it. " +
             "PointRead may return no entity. Handle absence and use an explicit comparison such as card.Entity.Active == true for flags. Use Transition when rejection must abort. In an atomic Process, assign the result of TryTransition to a local even when both outcomes share a response. A rejection requiring a commit still aborts. " +
-            "Suspend returns false for an inactive card. A repeat still succeeds without a second write. Missing subjects and storage errors still abort, so check existence separately.\n\n" +
+            "Issue returns Accepted (202). Suspend returns Suspended (204) from the same enum. The transition returns false for an inactive card. A repeat still succeeds without a second write. Missing subjects and storage errors still abort, so check existence separately.\n\n" +
             "GetMany binds an entity filter and projection or a typed collection query. Pass the binding policy for automatic scope filtering. " +
             "Results inherit the service revision and limits (10,000 rows and 16 MiB by default). Override maximumRows or maximumBytes per operation. Exceeding a limit returns HTTP 422 without partial results.\n\n" +
             "Use snippet PostAs for the binding with IActorCommand and PostgresMembershipDirectory, and ApproveCard for the Process. ParticipantGrant.On checks a distinct user from the locked row at the selected transition. Return earlier for an accepted replay that needs only current caller authorization. The separate ApprovalApi below is constructed but not hosted.\n\n" +
@@ -143,10 +143,10 @@ internal static class SdkCatalog
     internal static readonly IReadOnlyList<Example> Examples = Array.AsReadOnly<Example>(
     [
         new(AtomicService, "PostAs",
-            "POST {}. Literal route? Bind just the actor. Check the caller every time. See snippet ApproveCard.",
+            "POST {}. Check the caller. See snippet ApproveCard.",
             "ParticipantGrant", "IActorCommand", "PostgresMembershipDirectory"),
         new(AtomicService, "ApproveCard", "Process for PostAs. Returning before the guarded transition skips the participant check. This library permits any authorized approver to replay."),
-        new(AtomicService, "Subjects", "BindAtomic serves two commands and protected reads."),
+        new(AtomicService, "Subjects", "One enum, one success per Process (202 or 204)."),
         new(AtomicService, "TryTransition", "Transition aborts on rejection. To handle a non-writing refusal in an atomic Process use TryTransition or pass onRejection: TransitionRejection.ReturnOutcome to Transition. The local is the declared outcome itself. For a Boolean, test if (!changed) directly. Earlier writes can commit on success.", "Transition", "ProcessContext.Transition", "ProcessContext.TryTransition"),
         new(AtomicService, "GetMany", "List entities with a read grant. GetMany adds the scope filter from the same access policy passed to BindAtomic. Supply the business filter and projection."),
         new(AtomicService, "AddPostgresPartition", "After schema setup, register AddPostgresPartition with one PostgresPersistenceRegistration. Ensure inserts missing rows for the host partition and preserves existing values. For explicit startup use registration.InitializePartitionAsync(key, configure).", "InitializePartitionAsync", "PostgresPartitionInitialization.Ensure"),

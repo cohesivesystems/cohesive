@@ -49,7 +49,9 @@ public sealed class SubjectOutcomes<T> where T : struct, Enum
 public static class ServiceSubjectExtensions
 {
     /// <summary>Share a command grant, timeout and exhaustive response mapping within one service.</summary>
-    /// <remarks>Reads inherit read unless overridden. Access supplies the ownership field for entity lists and
+    /// <remarks>Accepted (202) and NoContent (204) can share an enum. Return explicit enum members so each
+    /// Process selects one success kind. Registration rejects ambiguous or dynamic mixed-success returns.
+    /// Reads inherit read unless overridden. Access supplies the ownership field for entity lists and
     /// the policy for binding the group. Inputs prepares typed HTTP body validators when each POST is declared.</remarks>
     public static ServiceSubjectBuilder<T> Subjects<T>(this ServiceBuilder service, ApiAuthorizationRequirement write,
         TimeSpan timeout, Action<SubjectOutcomes<T>> respond, ApiAuthorizationRequirement? read = null,

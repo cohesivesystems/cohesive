@@ -20,7 +20,7 @@ record Member(string Id, string Campus, int Credits);
 record Card(string Id, string Campus, bool Active);
 record CardStatus(bool Active);
 record SuspendedCard(string Id);
-enum Admission { Accepted, Missing, Conflict }
+enum Admission { Accepted, Missing, Conflict, Suspended }
 
 static class Library
 {
@@ -78,7 +78,7 @@ sealed partial class SuspendCard : ProcessModel<string, Admission>
             return Admission.Missing;
         // Suspend returns false when already inactive. Both outcomes acknowledge the request.
         var changed = await process.TryTransition(Suspend, input);
-        return Admission.Accepted;
+        return Admission.Suspended;
     }
 }
 #endregion TryTransition
@@ -93,7 +93,8 @@ sealed class CardApi : ApiBindingModel
         var access = new IdentityServiceInvocationAuthorization("campus", new("Campus"));
         var service = Service.Define(new("library/cards"), new("1"), issue.Provenance)
             .Subjects<Admission>(new("cards.write"), TimeSpan.FromSeconds(5),
-                r => r.Accepted(Admission.Accepted).NotFound(Admission.Missing).Conflict(Admission.Conflict))
+                r => r.Accepted(Admission.Accepted).NoContent(Admission.Suspended)
+                    .NotFound(Admission.Missing).Conflict(Admission.Conflict))
             .Post("issue", "/cards/{id}/issue", issue)
             .Post("suspend", "/cards/{id}/suspend", new SuspendCard())
             .Get("status", "/cards/{id}", Cards, new("cards.read"), c => new CardStatus(c.Active))
@@ -166,7 +167,8 @@ sealed class ApprovalApi : ApiBindingModel
         var approve = new ApproveCard();
         var service = Service.Define(new("library/approvals"), new("1"), approve.Provenance)
             .Subjects<Admission>(new("cards.approve"), TimeSpan.FromSeconds(5),
-                r => r.Accepted(Admission.Accepted).NotFound(Admission.Missing)
+                r => r.Accepted(Admission.Accepted).NoContent(Admission.Suspended)
+                    .NotFound(Admission.Missing)
                     .Conflict(Admission.Conflict), access: access)
             .PostAs("approve", "/requests/{id}/approve", approve, ["id"],
                 (route, caller) => new Approval(route["id"], caller.Id),
@@ -276,10 +278,10 @@ static class Program
             if (await read.GetFromJsonAsync<SuspendedCard[]>("/suspended-cards") is not [])
                 throw new InvalidOperationException("The south campus card must be excluded.");
 
-            await Expect(write.PostAsync("/cards/ada/suspend", null), HttpStatusCode.Accepted);
+            await Expect(write.PostAsync("/cards/ada/suspend", null), HttpStatusCode.NoContent);
             await using var version = db.CreateCommand($"SELECT observation_version FROM {schema}.cards WHERE id = 'ada'");
             var suspendedVersion = await version.ExecuteScalarAsync();
-            await Expect(write.PostAsync("/cards/ada/suspend", null), HttpStatusCode.Accepted);
+            await Expect(write.PostAsync("/cards/ada/suspend", null), HttpStatusCode.NoContent);
             if (!Equals(suspendedVersion, await version.ExecuteScalarAsync())
                 || await read.GetFromJsonAsync<SuspendedCard[]>("/suspended-cards") is not [{ Id: "ada" }])
                 throw new InvalidOperationException("Repeated suspension must leave one unchanged card.");

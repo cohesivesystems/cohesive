@@ -1,6 +1,7 @@
 using Cohesive.Api.Services;
 using Cohesive.Execution;
 using Cohesive.Model;
+using Cohesive.Processes.IR;
 using Cohesive.Identity;
 
 namespace Cohesive.Api.Execution.Services;
@@ -189,6 +190,7 @@ public static class ServiceApiProjection
 
     /// <summary>Declare empty HTTP alternatives from every terminal enum value of a subject command.</summary>
     /// <remarks>The semantic result kinds supply both the route metadata and the runtime status table.
+    /// With both 202 and 204 declared, each Process must return one statically identifiable success kind.
     /// This does not start a durable worker. Accepted means the application recorded the request.</remarks>
     public static SubjectProcessResponses<TOutcome> ProjectSubjectResponses<TOutcome>(
         ExecutionDefinitionDocument declaration, string operationId,
@@ -226,14 +228,11 @@ public static class ServiceApiProjection
             throw new Prelude.PreparationArgumentException("services.unsupportedSubjectOutcome",
                 $"Operation '{operationId}' maps [{string.Join(", ", kinds)}]. Use Accepted or NoContent with " +
                 "NotFound, Forbidden, Conflict or PreconditionFailed.", nameof(outcomes));
-        if (kinds.Count(k => k is ApiResultKind.Accepted or ApiResultKind.NoContent) != 1)
-            throw new Prelude.PreparationArgumentException("services.subjectSuccessConflict",
-                $"Operation '{operationId}' maps {typeof(TOutcome).Name} to [{string.Join(", ", kinds)}]. " +
-                "Declare one empty success kind per operation. Use separate outcome types for Accepted (202) and NoContent (204).",
-                nameof(outcomes));
+        var success = SelectSubjectSuccess(operationId, process.Definition, frozen);
+        kinds = kinds.Where(k => !IsSubjectSuccess(k) || k == success).ToArray();
 
         var empty = kinds.Select(k => new ApiResultDefinition(k, typeof(void),
-            isPrimary: k is ApiResultKind.Accepted or ApiResultKind.NoContent,
+            isPrimary: k == success,
             http: new(ApiHttpResultConventions.DefaultStatusCode(k, typeof(void)), null))).ToArray();
         var problems = original.Results.Where(r => !kinds.Contains(r.Kind)).Where(r => r.Kind is ApiResultKind.Forbidden or ApiResultKind.ValidationFailed
             or ApiResultKind.DomainError or ApiResultKind.InfrastructureError);
@@ -241,10 +240,57 @@ public static class ServiceApiProjection
             http, original.Id, authorizationRequirements: original.AuthorizationRequirements,
             results: [.. empty, .. problems]);
         var statuses = empty.ToDictionary(r => r.Kind, r => r.Http!.StatusCode);
-        return new(new ApiEndpoint(operation), frozen.ToDictionary(pair => pair.Key, pair => statuses[pair.Value]),
+        return new(new ApiEndpoint(operation), frozen.Where(pair => statuses.ContainsKey(pair.Value))
+            .ToDictionary(pair => pair.Key, pair => statuses[pair.Value]),
             input is null ? static (id, _) => id : (id, body) => input(id, (TBody)body!),
             validate is null ? null : body => body is TBody typed && validate(typed),
             asActor is null ? null : (route, actor, body) => asActor(route, actor, (TBody)body!));
+    }
+
+    static bool IsSubjectSuccess(ApiResultKind kind) => kind is ApiResultKind.Accepted or ApiResultKind.NoContent;
+
+    // The group maps the whole enum. Each route still needs one primary result. Only specialize
+    // mixed success tables and retain refusals, which may also be issued by service authorization.
+    static ApiResultKind SelectSubjectSuccess<T>(string operationId, ProcessDefinition process,
+        IReadOnlyDictionary<T, ApiResultKind> outcomes) where T : struct, Enum
+    {
+        var successes = outcomes.Values.Where(IsSubjectSuccess).Distinct().ToArray();
+        if (successes.Length == 1) return successes[0];
+        if (successes.Length == 0) throw Conflict("No success mapping was declared.");
+
+        var declared = outcomes.ToDictionary(pair => ObservationValue.FromObject(pair.Key), pair => pair.Value);
+        ApiResultKind? selected = null;
+        foreach (var terminal in process.Nodes.OfType<ReturnProcessNode>())
+            Inspect(terminal.Result);
+        return selected ?? throw Conflict("No return selects a success mapping.");
+
+        void Inspect(Expr result)
+        {
+            // Never evaluate a condition with sample data. Both branches must agree on success.
+            if (result is ConditionalExpr choice)
+            {
+                Inspect(choice.IfTrue);
+                Inspect(choice.IfFalse);
+                return;
+            }
+            var value = result switch
+            {
+                ConstantExpr constant => constant.Value,
+                LiteralExpr literal => literal.Value,
+                _ => default
+            };
+            if (!declared.TryGetValue(value, out var kind))
+                throw Conflict("A return value cannot be determined statically.");
+            if (!IsSubjectSuccess(kind)) return;
+            if (selected is not null && selected != kind)
+                throw Conflict("This Process can return both success kinds.");
+            selected = kind;
+        }
+
+        Prelude.PreparationArgumentException Conflict(string reason) => new("services.subjectSuccessConflict",
+            $"Operation '{operationId}' maps {typeof(T).Name}. {reason} " +
+            "Use one success kind per operation. With both Accepted (202) and NoContent (204) in a shared enum, " +
+            "return explicit enum members or use separate outcome types.", nameof(outcomes));
     }
 
     static ServiceOperation GetOperation(ExecutionDefinitionDocument declaration, string operationId)
