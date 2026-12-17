@@ -142,6 +142,17 @@ internal sealed class DevelopmentTools(SemanticWorkspace workspace, DevelopmentG
         }
     }
 
+    [McpServerTool(Name = "performance", ReadOnly = true, OpenWorld = false, UseStructuredContent = true)]
+    [Description("Read cumulative live PostgreSQL table scan counters and index usage for an exported relation. Supply a text column for a generic equality plan without executing the lookup.")]
+    public async Task<DatabasePerformance> Performance(string relation, string? column = null, CancellationToken ct = default)
+    {
+        try { return await DatabasePerformance.ReadAsync(relation, column, ct); }
+        catch (Exception error) when (error is ArgumentException or InvalidOperationException or InvalidDataException)
+        {
+            throw new McpException(error.Message);
+        }
+    }
+
     [McpServerTool(Name = "database", ReadOnly = true, OpenWorld = false, UseStructuredContent = true)]
     [Description("Inspect the starting PostgreSQL schema and fixture rows offline. No arguments lists names. Use qualified or unique short relation names for columns, triggers, constraints, indexes or view SQL, or fixture for sample data. No live changes.")]
     public DatabasePage Database(string? relation = null, string? fixture = null, int offset = 0, string? expectedSnapshot = null)

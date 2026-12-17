@@ -43,6 +43,18 @@ internal static class Program
             }));
         }
 
+        if (DatabasePerformance.Enabled)
+        {
+            var performance = app.Command("performance", new Dictionary<string, CliOption>
+            {
+                ["relation"] = CliOption.For<string>(description: "Exported table name") with { Required = true },
+                ["column"] = CliOption.For<string>(description: "Optional text column for a generic equality plan")
+            }, "Read live PostgreSQL scan counters, index usage and an optional planner estimate");
+            performance.OnExecute(context => Print(context.Io, () => JsonSerializer.Serialize(
+                DatabasePerformance.ReadAsync(context.Configuration.Get<string>("relation")!,
+                    context.Configuration.Get<string>("column")).GetAwaiter().GetResult(), JsonSerializerOptions.Web)));
+        }
+
         if (PublicationInspection.Enabled)
         {
             var publication = app.Command("publication", new Dictionary<string, CliOption>

@@ -102,3 +102,26 @@ Use a qualified source when names collide. Supply old and new values separately 
 * pagePending checks the dirty queue only. Replace describes the expected page operation
   if processed. A lookup cannot establish that a source row exists, reconstruct historical
   ownership, predict document contents or prove delivery.
+
+### Inspect table read costs
+
+Set `COHESIVE_PERFORMANCE_CONNECTION` only on a trusted development host with an installed
+database export. Use a restricted read-only PostgreSQL role and trusted schemas, indexes and
+functions. Leave the setting unset to disable this capability. Only exported ordinary tables
+with SELECT permission and without row security are eligible.
+
+```sh
+cohesive performance --relation picking_stock
+cohesive performance --relation picking_stock --column location
+```
+
+The MCP tool `performance` accepts the same relation and optional column. Sequential rows
+read and total index entries read are cumulative across sessions. Counters can lag or
+reset. Compare snapshots on an isolated database after statistics have settled. The top
+16 indexes are shown by entries read. The total includes omitted indexes.
+
+A live text column adds the generic plan for a single equality predicate selecting all
+columns on that table only. No SQL or predicate values are accepted. The lookup is never
+executed. The estimate can differ from an application's joins, collations or selective
+parameters. Planning is limited to 16 nodes and 64K characters, with a 500 ms lock timeout,
+two seconds per statement and five seconds for the database request.
