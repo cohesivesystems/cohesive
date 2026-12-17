@@ -944,6 +944,10 @@ structure OrderedView (query : CatalogQuery db params root) where
   collection : Path root (.collection item)
   /-- Stable ascending UTF-16 ordinal order. Preserve bag multiplicity. -/
   orderBy : Path item text
+  /-- Optional leading numeric sort key, highest first. The text path breaks ties. -/
+  descending? : Option (Path item integer) := none
+  /-- Apply after sorting and before charging the response budget. -/
+  take? : Option Nat := none
   /-- Projection applied to each occurrence. -/
   columns : RecordProjection item
   /-- A named collection alongside root fields, or just the array if absent. -/

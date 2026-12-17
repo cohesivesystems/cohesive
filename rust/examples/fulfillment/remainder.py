@@ -71,6 +71,28 @@ def admission(args, tmp, url):
     reject(5, dict(id="orders/ship", revision=3), b"requires a workflow and a result query")
 
 
+def picking(args, tmp):
+    """Bind a live-table plan offline, including untrusted edits with a fresh digest."""
+    subprocess.run(["lake", "build", "Examples.Picking"], cwd=ROOT / "lean", check=True)
+    raw = subprocess.check_output(["lake", "env", "lean", "-DwarningAsError=true",
+                                   "Tests/Picking.lean"], cwd=ROOT / "lean", text=True).strip()
+    subprocess.run([args.host, "recommend-indexes", package(tmp, raw)], env={}, check=True,
+                   stdout=subprocess.DEVNULL)
+    for change, reason in [
+        (dict(keys=["key"]), b"incompatible read table key"),
+        (dict(keys=["priority"]), b"incompatible read table key"),
+        (dict(keys=["order_id", "order_id"]), b"invalid or duplicate read table"),
+        (dict(table="x" * 64), b"invalid or duplicate read table"),
+        (dict(subject=dict(id="warehouse/assignment", revision=2)), b"incompatible read table key"),
+        (dict(subject=dict(id="example/order", revision=1)), b"invalid or duplicate read table"),
+    ]:
+        model = json.loads(raw)
+        model["infrastructure"]["readTables"][0].update(change)
+        path = package(tmp, json.dumps(model, separators=(",", ":")))
+        result = subprocess.run([args.host, "recommend-indexes", path], env={}, capture_output=True)
+        assert result.returncode and reason in result.stderr, result.stderr
+
+
 def advice(args, tmp):
     """Exercise real Lean declarations before a database or resource URL exists."""
     raw, local, split, expected = subprocess.check_output(
@@ -304,6 +326,7 @@ if __name__ == "__main__":
         subprocess.run([args.bin.resolve() / "cohesive", "deployment", "Examples/Remainder.lean",
                         args.artifact], cwd=ROOT / "lean", check=True)
         advice(args, tmp)
+        picking(args, tmp)
         with temporary_postgres("postgres:17-alpine") as (url, sql):
             exercise(args, tmp, url, sql)
         with temporary_postgres("postgres:17-alpine") as (url, sql):

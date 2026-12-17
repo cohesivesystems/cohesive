@@ -124,6 +124,10 @@ structure ViewPolicy where
   maxRows : Nat
   /-- Inclusive byte limit after web JSON escaping. -/
   maxBytes : Nat
+  /-- Numeric priority ahead of the ordinal tie breaker. -/
+  descending? : Option (List String) := none
+  /-- Semantic prefix length, independent of the response budget. -/
+  take? : Option Nat := none
   deriving BEq, Lean.ToJson
 
 /-- The protocol boundary. Private operations have no entry here. -/

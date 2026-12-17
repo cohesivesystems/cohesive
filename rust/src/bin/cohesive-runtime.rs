@@ -12,6 +12,16 @@ use std::{env, time::Instant};
 async fn main() -> Result<(), String> {
     let start = Instant::now();
     let args: Vec<_> = env::args().skip(1).collect();
+    if let [cmd, path] = args.as_slice()
+        && cmd == "mapping"
+    {
+        let plan = cohesive_host::RootedPlan::load(&read_file(path)?)?;
+        for line in std::io::stdin().lock().lines() {
+            let line = line.map_err(|e| e.to_string())?;
+            println!("{}", plan.execute(line.as_bytes())?);
+        }
+        return Ok(());
+    }
     if database::deployment(&args).await? {
         return Ok(());
     }

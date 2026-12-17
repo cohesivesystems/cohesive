@@ -471,8 +471,11 @@ private def binding (table : Symbols) (limits : ViewLimits EffectiveLimit) : End
     let parent ← projection.parent.mapM fun (label, fields) => do
       if label.isEmpty then throw s!"{name}: empty view collection label"
       return (label, ← viewFields name fields [label])
+    if projection.take?.any (fun n => n == 0 || n > limits.maxRows.value) then
+      throw s!"{name}: page size must be positive and fit the view limit"
     return .view name path op.target ⟨projection.collection.segments, projection.orderBy.segments,
-      ← viewFields name projection.columns, parent, limits.maxRows.value, limits.maxBytes.value⟩
+      ← viewFields name projection.columns, parent, limits.maxRows.value, limits.maxBytes.value,
+      projection.descending?.map (·.segments), projection.take?⟩
   | .transaction name method path process responses query => do
     process.checkTransaction method responses
     unless Get.validPartition name && Get.validPath path && !path.contains "//" do

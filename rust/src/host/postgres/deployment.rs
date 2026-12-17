@@ -229,7 +229,11 @@ impl PostgresDeployment {
         if expected != binding.witnesses {
             return Err("deployment storage witness mismatch".into());
         }
-        let sources = PostgresApplication::sources(&app, &remotes)?;
+        let sources = PostgresApplication::sources(
+            &app,
+            &remotes,
+            binding.infrastructure.read_tables.as_deref(),
+        )?;
         Ok(Self {
             binding,
             app,

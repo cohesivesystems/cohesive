@@ -128,6 +128,22 @@ structure Admission where
   acceptLoss? : Option AcceptAdmissionLoss := none
   deriving Lean.ToJson
 
+/-- An externally owned PostgreSQL table in public, dedicated to this scope.
+The adapter derives the synthetic identity from the ordered text key. -/
+structure ReadTable where
+  /-- Exact catalog source contract, separate from mutable roots. -/
+  subject : IR.Ref
+  /-- Physical table name. Non-selector fields use the same column names. -/
+  table : String
+  /-- Nonempty unique tuple of direct text columns, also the source order. -/
+  keys : List String
+  deriving Lean.ToJson
+
+/-- Bind a read-only catalog source on the coordinator. Neither selector
+is stored in the source table. Both are supplied by the adapter. -/
+def readTable (entity : Entity s) (table : String) (keys : List (Path s.shape text)) : ReadTable :=
+  ⟨⟨entity.id, entity.revision⟩, table, keys.map fun k => k.directName.getD ""⟩
+
 /-- One versioned composition. Source declarations retain typed storage bindings.
 Only a checked deployment projects them into host placements. -/
 structure Infrastructure (P : Type := Storage.Binding) (I : Type := Storage.Import) where
@@ -139,6 +155,8 @@ structure Infrastructure (P : Type := Storage.Binding) (I : Type := Storage.Impo
   resources : List Resource
   /-- At most one placement per declared root. -/
   placements : List P := []
+  /-- Explicit read-only tables in the PostgreSQL coordinator database. -/
+  readTables? : Option (List ReadTable) := none
   /-- Optional document write contract, independent of endpoint exposure. -/
   imports : List I := []
   /-- How entity writes are serialized. -/
@@ -358,6 +376,32 @@ private def checkAuthorities (items : List IR.Ref) (position : BlockPosition) :
 inherited coordinator placements share the same transaction and journal. -/
 private def Deployment.prepare (d : Deployment) : Except String (Infrastructure Placement Storage.ImportPlan × List Witness) := do
   unless d.diagnostics.isEmpty do throw s!"deployment blocked {(Lean.toJson d.diagnostics).compress}"
+  if let some tables := d.infrastructure.readTables? then
+    let linked ← d.application.lower
+    if tables.isEmpty then throw "expected at least one read table"
+    let mut seen := []
+    for t in tables do
+      if t.table.trimAscii.isEmpty || t.table.utf8ByteSize > 63 || t.table.contains '\x00' ||
+         t.keys.isEmpty || t.keys.contains "" || t.keys.eraseDups != t.keys ||
+         seen.contains t.subject.id || d.application.entities.any (fun m => m.root.id == t.subject.id) then
+        throw s!"invalid or duplicate read table for {t.subject.id}"
+      let mut used := false
+      for q in linked.queries do
+        for s in q.definition.sources do
+          if s.id == t.subject.id then
+            let .declared ref identity partition := s.subject
+              | throw s!"expected declared read table {s.id}"
+            let (fields, _) ← (Wire.fields false s.schema.shape).run {}
+            let columns := fields.filter fun f => f.1 != identity && f.1 != partition
+            if ref != t.subject || columns.length > 50 || columns.any (fun (name, _) =>
+                name.trimAscii.isEmpty || name.utf8ByteSize > 63 || name.contains '\x00') then
+              throw s!"invalid read table revision or columns for {s.id}"
+            for key in t.keys do
+              unless columns.any (fun (n, k) => n == key && (k matches .text)) do
+                throw s!"expected direct stored text key {s.id}.{key}"
+            used := true
+      unless used do throw s!"unbound read table for {t.subject.id}"
+      seen := t.subject.id :: seen
   let routes ← d.resolveStorage.mapError (fun e => s!"storage blocked {(Lean.toJson e).compress}")
   let ws ← (← obligations d.application).mapM fun need => do
     let some (_, resource) := routes.find? (fun (c, _) => c.subject == need.subject)

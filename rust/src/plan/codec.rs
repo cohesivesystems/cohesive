@@ -439,6 +439,44 @@ pub(crate) enum Node<F, S> {
 
 #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
+pub(crate) struct MappingSource {
+    pub(in crate::plan) name: String,
+    pub(in crate::plan) fields: Shape,
+    pub(in crate::plan) nullable: Vec<String>,
+    pub(in crate::plan) key: String,
+    pub(in crate::plan) columns: Vec<(String, String)>,
+}
+
+#[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct MappingLookup {
+    pub(in crate::plan) relationship: String,
+    #[serde(rename = "foreignKey")]
+    pub(in crate::plan) foreign_key: String,
+    pub(in crate::plan) input: MappingSource,
+}
+
+#[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct MappingChildren {
+    pub(in crate::plan) label: String,
+    pub(in crate::plan) owner: String,
+    pub(in crate::plan) sequence: String,
+    pub(in crate::plan) input: MappingSource,
+}
+
+#[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RootedSpec {
+    pub(in crate::plan) target: Target,
+    pub(in crate::plan) source: String,
+    pub(in crate::plan) root: MappingSource,
+    pub(in crate::plan) lookups: Vec<MappingLookup>,
+    pub(in crate::plan) children: Vec<MappingChildren>,
+}
+
+#[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct QuerySpec {
     pub(in crate::plan) query: Target,
     pub(in crate::plan) source: String,
@@ -681,6 +719,18 @@ pub(crate) struct ViewPolicy {
     pub(in crate::plan) max_rows: u64,
     #[serde(rename = "maxBytes")]
     pub(in crate::plan) max_bytes: u64,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::plan::model::present"
+    )]
+    pub(in crate::plan) descending: Option<Vec<String>>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::plan::model::present"
+    )]
+    pub(in crate::plan) take: Option<u64>,
 }
 
 #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -3131,6 +3181,14 @@ pub(crate) mod infra {
 
     #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
     #[serde(deny_unknown_fields)]
+    pub(crate) struct ReadTable {
+        pub(crate) subject: Target,
+        pub(crate) table: String,
+        pub(crate) keys: Vec<String>,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
     pub(crate) struct Placement {
         pub(crate) subject: Target,
         pub(crate) resource: String,
@@ -3284,6 +3342,13 @@ pub(crate) mod infra {
         pub(crate) revision: u64,
         pub(crate) resources: Vec<Resource>,
         pub(crate) placements: Vec<F>,
+        #[serde(rename = "readTables")]
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::plan::model::present"
+        )]
+        pub(crate) read_tables: Option<Vec<ReadTable>>,
         pub(crate) imports: Vec<S>,
         pub(crate) entities: EntityExecution,
         pub(crate) processes: ProcessExecution,

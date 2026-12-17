@@ -12,6 +12,7 @@ const FULL: &str = "SELECT root,key,route,body FROM cohesive.entities WHERE root
 
 pub(super) struct Catalog {
     roots: Vec<usize>,
+    external: Option<SqlStr>,
     selective: Option<(SqlStr, Vec<TextLookup>)>,
 }
 
@@ -21,17 +22,31 @@ impl Catalog {
         q: &QueryPlan,
         app: &super::Application,
         remotes: &[crate::plan::realization::RemotePlan],
-    ) -> Self {
+        tables: &[super::infra::ReadTable],
+    ) -> Result<Self> {
+        let external = crate::plan::query::tables::statement(q, tables)?
+            .map(|sql| AssertSqlSafe(Arc::<str>::from(sql)).into_sql_str());
         // Mixed-authority queries always acquire snapshots. Make that decision
         // once so the explanation and execution see the same eligible paths.
         if roots
             .iter()
             .any(|&r| remotes.iter().any(|m| m.root == app.root(r).entity))
         {
-            return Self {
+            if external.is_some() {
+                return Err("read tables require one PostgreSQL authority".into());
+            }
+            return Ok(Self {
                 roots,
+                external,
                 selective: None,
-            };
+            });
+        }
+        if external.is_some() {
+            return Ok(Self {
+                roots,
+                external,
+                selective: None,
+            });
         }
         // One LIMIT plus at most three bound parameters per scan. PostgreSQL encodes
         // the count in an unsigned 16-bit field.
@@ -48,7 +63,11 @@ impl Catalog {
                     .any(|k| k.field.as_ref().is_some_and(|name| name.contains('\0')))
             })
             .map(|keys| (statement(&keys, &roots, app), keys));
-        Self { roots, selective }
+        Ok(Self {
+            roots,
+            external,
+            selective,
+        })
     }
 
     /// Only predicates in the prepared SQL can benefit from a secondary index.
@@ -104,14 +123,24 @@ impl PostgresApplication {
             .map(|&r| self.app.root(r).entity.as_str())
             .filter(|id| !self.remotes.contains_key(*id))
             .collect();
-        let mut tables = vec![Vec::new(); roots.len()];
+        let mut tables = (0..q.source_ids().len())
+            .map(|_| Vec::new())
+            .collect::<Vec<_>>();
         // Arguments outside PostgreSQL text's domain require a snapshot.
         // Never retry after a provider failure.
         let selected = catalog.selective.as_ref().filter(|(_, keys)| {
             keys.iter()
                 .all(|k| k.argument(&args).is_some_and(|v| !v.contains('\0')))
         });
-        let sql = selected.map_or_else(|| FULL.into_sql_str(), |(sql, _)| sql.clone());
+        let sql = selected.map_or_else(
+            || {
+                catalog
+                    .external
+                    .clone()
+                    .unwrap_or_else(|| FULL.into_sql_str())
+            },
+            |(sql, _)| sql.clone(),
+        );
         let mut query = sqlx::query_as::<_, (String, String, Vec<String>, Json)>(sql)
             .bind(SNAPSHOT_ROWS as i64 + 1);
         if let Some((_, keys)) = selected {
@@ -130,18 +159,35 @@ impl PostgresApplication {
             None => query.fetch(&self.pool),
         };
         let mut remaining = SNAPSHOT_ROWS;
+        let mut external_keys = std::collections::BTreeSet::new();
         while let Some((root, key, route, body)) = stream.try_next().await.map_err(database)? {
-            if route != self.route(&root, &key) {
-                return Err("stored entity outside its admitted partition".into());
-            }
             remaining = remaining
                 .checked_sub(1)
                 .ok_or_else(|| format!("{}: snapshot exceeds {SNAPSHOT_ROWS} rows", q.id()))?;
-            let j = roots
-                .iter()
-                .position(|&r| self.app.root(r).entity == root)
+            let j = q
+                .source_ids()
+                .position(|s| s == root)
                 .ok_or("unexpected query source")?;
-            tables[j].push(self.app.decode(self.app.root(roots[j]), &key, body)?);
+            // Ordinary catalogs retain one repository slot per query source.
+            let repository = if catalog.external.is_none() {
+                Some(roots[j])
+            } else {
+                roots
+                    .iter()
+                    .copied()
+                    .find(|&r| self.app.root(r).entity == root)
+            };
+            if let Some(r) = repository {
+                if route != self.route(&root, &key) {
+                    return Err("stored entity outside its admitted partition".into());
+                }
+                tables[j].push(self.app.decode(self.app.root(r), &key, body)?);
+            } else {
+                if !external_keys.insert((j, key.clone())) {
+                    return Err(format!("{root}: duplicate read table key"));
+                }
+                tables[j].push(q.read_table_row(j, super::object(body)?, key, self.partition())?);
+            }
         }
         drop(stream);
         for remote in self.remotes.values().filter(|r| r.reads.contains(&i)) {

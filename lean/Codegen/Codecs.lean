@@ -1,6 +1,7 @@
 import Lean
 import Cohesive.Deployment
 import Cohesive.IndexAdvice
+import Cohesive.Relations.Rooted
 import Cohesive.Portable.FrameWire
 import Cohesive.Portable.RuntimeWire
 import Cohesive.Portable.RuntimeStatus
@@ -31,6 +32,7 @@ private def names : List Name :=
    ``Wire.Domain, ``Wire.Read, ``Wire.Expr, ``Wire.Outputs, ``Wire.Emission,
    ``Wire.Body, ``Transition.Trigger, ``Wire.Substitution, ``Wire.Test, ``Wire.Rule,
    ``Wire.Validation, ``Wire.Relational.Mode, ``Wire.Relational.Measure, ``Wire.Relational.Node,
+   ``Wire.MappingSource, ``Wire.MappingLookup, ``Wire.MappingChildren, ``Wire.RootedSpec,
    ``Wire.Relational.QuerySpec, ``Isolation, ``Concurrency, ``Process.WorkflowDurability, ``Repository, ``Application.SubjectCondition, ``Wire.SharedState, ``Wire.OperationSpec,
    ``Application.Method, ``Application.Status, ``Application.RequestBody, ``ErrorBody, ``Application.AdmissionPolicy,
    ``Traversal, ``Selector, ``Application.ViewPolicy, ``Wire.Endpoint, ``Wire.ModuleSpec, ``Wire.ApplicationSpec, ``Wire.ApplicationPayload]
@@ -97,7 +99,7 @@ private def infraNames : List Name :=
   [``Cohesive.Storage.IndexSample, ``Cohesive.Storage.IndexObservation, ``Cohesive.Storage.IndexEstimate,
    ``Cohesive.Storage.IndexUse, ``Cohesive.Storage.IndexRecommendation, ``Cohesive.Storage.IndexAdvice,
    ``Cohesive.Storage.ImportUnit, ``Cohesive.Storage.ImportScope, ``Cohesive.Storage.ImportCall, ``Cohesive.Storage.ImportMode, ``Cohesive.Storage.ImportField, ``Cohesive.Storage.ImportPlan,
-   ``Cohesive.Storage.Component, ``Cohesive.Realization.Cosmos, ``Cohesive.Infra.Resource, ``Cohesive.Infra.Placement,
+   ``Cohesive.Storage.Component, ``Cohesive.Realization.Cosmos, ``Cohesive.Infra.Resource, ``Cohesive.Infra.ReadTable, ``Cohesive.Infra.Placement,
    ``Cohesive.Infra.Obligation, ``Cohesive.Infra.Strategy, ``Cohesive.Infra.Witness,
    ``Cohesive.Infra.ItemRule, ``Cohesive.Infra.Check, ``Cohesive.Infra.Rule, ``Cohesive.Infra.Decision,
    ``Cohesive.Infra.Durability, ``Cohesive.Infra.Postgres,

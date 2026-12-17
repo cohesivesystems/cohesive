@@ -490,3 +490,76 @@ declarations remain seed operations.
   It has no native multi-item batch,
   remote creation or remote serialized commands.
   Local emulator checks cannot establish live Azure guarantees.
+
+## Read a ranked page from live tables
+
+[Picking](../Examples/Picking.lean) extends a deployment with one query, a GET
+view and three read-only bindings. Bindings name existing tables in the
+coordinator's `public` schema. For example, `readTable Stock "picking_stock"
+[path% location, path% sku]` derives the synthetic ID from a JSON tuple.
+The stored text columns must form a unique, non-null key. The tables must
+be dedicated to the deployment's single logical scope. Grant the host access
+only to trusted sources. The binding neither provisions the writer's schema
+nor filters a shared table by tenant.
+
+The [PostgreSQL adapter](../../rust/src/plan/query/tables.rs) quotes direct
+column names and selects the ledger and all required tables in one statement.
+Each invocation sees a single committed snapshot. The table key determines
+source order. Duplicate keys and malformed rows fail the read. The current
+profile accepts at most 50 stored columns per table, 20,000 total input rows
+and the query evaluator's one million work units. These are separate from
+the output page size. A mixed Cosmos and external-table snapshot is rejected.
+An older reader rejects unknown fields. Deploy the matching host before
+enabling read tables and migrate the storage pin explicitly.
+
+The query groups lines by SKU before comparing stock. Every group must
+be covered, the sum must match the packed order and a hold must allow the
+whole ticket. A global aggregate provides one result even when no assignment
+matches. The view sorts eligible occurrences by descending integer priority,
+then ascending UTF-16 ordinal order ID. A stable sort preserves equal keys.
+`take? := some 50` selects a prefix before the response budget is charged.
+A plain response limit alone still rejects oversized responses.
+
+The current physical plan acquires bounded snapshots and executes the
+query and sort in Rust. The C# [ranked compiler](../../src/adapters/Cohesive.Adapters.Postgres/PostgresRelationQueryCompiler.RankedCandidates.cs)
+and [tests](../../src/Cohesive.Tests/Postgres/PostgresRankedCandidateTests.cs)
+show when candidate pruning can preserve multiplicity, missing groups and
+aggregates. The [SQLite compiler](../../src/adapters/Cohesive.Adapters.SQLite/SqliteRelationQueryCompiler.cs)
+also checks ordering evidence. Pushing a limit below eligibility, or using
+UTF-8 byte order for a UTF-16 tie at the cutoff, can change the page.
+No native top-k, secondary index recommendation for these scans, or incremental
+maintenance is implied.
+
+## Map one finite snapshot
+
+[Rooted.Mapping](../Cohesive/Relations/Rooted.lean) names an input bag, typed
+scalar references and independent children. Each uses the shared projection
+syntax. A lookup checks every supplied ID. Null is allowed only on a declared
+nullable edge and yields null output fields. A required null or dangling
+reference yields the first missing relation in root and declaration order
+with no partial rows. An omitted field is malformed. A downstream mapping
+can consume a subset of row fields. Inputs use flat text, integer and boolean
+columns and nullable text. Unknown input bags, duplicate identities and
+malformed values fail before projection.
+
+The [host](../../rust/src/plan/rooted.rs) indexes each lookup once per
+snapshot, groups children by owner and emits roots in input order. Child
+identity is owner-local. Each collection uses signed sequence followed by
+ordinal ID, with an empty array for no matches. Orphans do not contribute
+rows. These rules follow the C# [rooted view](../../src/Cohesive.Relations/rooted-view.md).
+The snapshot lives in memory for one request. Persistent maintenance would
+also have to invalidate both owners on a move and publish changes and
+checkpoints atomically. There is no durable materialization in this profile.
+
+Run the [fixture](../Tests/Rooted.lean) from the Lean directory with the
+Rust binaries on PATH.
+
+```sh
+cohesive mapping Tests/Rooted.lean /tmp/rooted.cohesive
+echo '{"roots":[{"id":"a","ref":null}],"links":[],"children":[]}' |
+  cohesive-runtime mapping /tmp/rooted.cohesive
+```
+
+The expected response is `{"rows":[{"key":"a","label":null,"items":[]}]}`.
+The CLI stops on a malformed snapshot. A missing relation is a successful
+evaluation with a `missing` outcome and the next line can still run.

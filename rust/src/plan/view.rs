@@ -12,6 +12,8 @@ use std::collections::BTreeSet;
 pub(crate) struct View {
     collection: Path,
     order: Path,
+    descending: Option<Path>,
+    take: Option<u64>,
     pub(super) items: Columns,
     pub(super) parent: Option<(String, Columns)>,
     max_rows: u64,
@@ -86,6 +88,18 @@ impl View {
         let (order, Kind::Text) = policy.order_by.resolve(&items)? else {
             return Err("expected text order key".into());
         };
+        let descending = policy
+            .descending
+            .map(|path| {
+                let (path, Kind::Integer) = path.resolve(&items)? else {
+                    return Err("expected integer priority".to_string());
+                };
+                Ok(path)
+            })
+            .transpose()?;
+        if policy.take.is_some_and(|n| n == 0 || n > policy.max_rows) {
+            return Err("page size must be positive and fit the view limit".into());
+        }
         let parent = match policy.parent {
             None => None,
             Some((name, fields)) => {
@@ -99,6 +113,8 @@ impl View {
         Ok(Self {
             collection,
             order,
+            descending,
+            take: policy.take,
             items: columns(&items, policy.columns, None)?,
             parent,
             max_rows: policy.max_rows,
@@ -129,16 +145,27 @@ impl View {
         };
         let mut remaining = self
             .max_rows
-            .checked_sub(items.len() as u64)
+            .checked_sub(self.take.unwrap_or(u64::MAX).min(items.len() as u64))
             .ok_or(ReadError::TooLarge)?;
         // Sort references only. A second path such as rows[*].id retains bag order.
         let mut ordered: Vec<_> = items.iter().collect();
         ordered.sort_by(|a, b| {
+            if let Some(key) = &self.descending {
+                let (Value::Integer(x), Value::Integer(y)) = (key.read(a), key.read(b)) else {
+                    unreachable!("checked numeric priority")
+                };
+                if x != y {
+                    return y.cmp(x);
+                }
+            }
             let (Value::Text(a), Value::Text(b)) = (self.order.read(a), self.order.read(b)) else {
                 unreachable!("checked text order key")
             };
-            a.encode_utf16().cmp(b.encode_utf16())
+            super::ordinal(a, b)
         });
+        if let Some(take) = self.take {
+            ordered.truncate(usize::try_from(take).unwrap_or(usize::MAX));
+        }
         let list = Json::Array(
             ordered
                 .into_iter()
@@ -162,12 +189,19 @@ mod tests {
     use serde_json::json;
 
     fn bind(policy: Json) -> Check<View> {
+        bind_item(policy, false)
+    }
+
+    fn bind_item(policy: Json, ranked: bool) -> Check<View> {
         let key = Shape(vec![("key".into(), Kind::Text)]);
         let partner = Shape(vec![("count".into(), Kind::Integer)]);
-        let item = Shape(vec![
+        let mut item = Shape(vec![
             ("label".into(), Kind::Text),
             ("partner".into(), Kind::Optional(Box::new(partner))),
         ]);
+        if ranked {
+            item.0.push(("score".into(), Kind::Integer));
+        }
         let root = Shape(vec![("items".into(), Kind::Collection(Box::new(item)))]);
         View::prepare(
             &key,
@@ -186,6 +220,9 @@ mod tests {
         for (field, bad) in [
             ("collection", json!(["unknown"])),
             ("orderBy", json!(["partner"])),
+            ("take", json!(0)),
+            ("take", json!(4)),
+            ("descending", json!(["label"])),
             ("columns", json!([])),
             ("columns", json!([["n",{"steps":[],"leaf":[]}]])),
             (
@@ -264,6 +301,27 @@ mod tests {
         spec["maxRows"] = json!(6);
         spec["parent"][1][0][1]["steps"][1][0] = json!("require");
         assert!(bind(spec).unwrap().project(input).is_err());
+    }
+
+    #[test]
+    fn numeric_rank_then_ordinal_tie_before_page_limit() {
+        let mut spec = policy();
+        spec["columns"] = json!([["name",{"steps":[],"leaf":["label"]}]]);
+        spec["descending"] = json!(["score"]);
+        spec["take"] = json!(2);
+        let line =
+            |label: &str, n| vec![Value::Text(label.into()), Value::Absent, Value::Integer(n)];
+        let items = vec![
+            line("a", i64::MIN),
+            line("\u{e000}", 4),
+            line("𐀀", 4),
+            line("z", i64::MAX),
+        ];
+        let rows = vec![vec![Value::Records(items)]];
+        let Projected::Body(body) = bind_item(spec, true).unwrap().project(rows).unwrap() else {
+            panic!("expected array")
+        };
+        assert_eq!(body, json!([{"name":"z"},{"name":"𐀀"}]));
     }
 
     #[test]

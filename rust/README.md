@@ -5,6 +5,12 @@ on the Lean semantics from #687. Start with the [examples](../lean/Examples/READ
 or [model roadmap](../lean/ROADMAP.md). The generic Rust host runs without .NET,
 Azure or application-specific Rust code. The [standalone G0 example](examples/fulfillment/)
 uses Lean-defined imports, HTTP routes and PostgreSQL process-step receipts.
+For an ordered collection with optional lookups, compile a
+[rooted mapping](../lean/design/Storage.md#map-one-finite-snapshot) with
+`cohesive mapping ENTRY FILE`. The command `cohesive-runtime mapping FILE`
+reads one complete JSON snapshot per line. For live PostgreSQL data, see
+[ranked picking](../lean/design/Storage.md#read-a-ranked-page-from-live-tables).
+
 With `--features databases`, both `cohesive` and `cohesive-runtime` accept
 `seed DEPLOYMENT FILE`, [`import DEPLOYMENT FILE`](examples/fulfillment/README.md#write-to-an-installed-store),
 [`recommend-indexes DEPLOYMENT [OBSERVATIONS]`](../lean/design/Storage.md#review-missing-indexes-before-deployment),

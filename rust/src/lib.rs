@@ -28,6 +28,7 @@ pub use plan::{
     application::Application,
     package,
     query::{PhysicalPlan, QueryPlan},
+    rooted::RootedPlan,
 };
 
 #[cfg(feature = "host")]

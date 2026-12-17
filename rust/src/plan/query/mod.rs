@@ -4,6 +4,8 @@ mod access;
 #[cfg(feature = "databases")]
 mod lookup;
 #[cfg(feature = "databases")]
+pub(crate) mod tables;
+#[cfg(feature = "databases")]
 pub(crate) use lookup::TextLookup;
 mod adapter;
 mod aggregate;
@@ -13,7 +15,7 @@ mod eval;
 pub(crate) mod live;
 mod placement;
 mod requirements;
-mod sql;
+pub(crate) mod sql;
 pub use placement::PhysicalPlan;
 mod wire;
 
@@ -197,12 +199,38 @@ impl QueryPlan {
     // A repository snapshot uses the same typed evaluator as a JSON fixture.
     // Match the full entity contract before reusing positional row slots.
     #[cfg(feature = "databases")]
+    pub(crate) fn source_ids(&self) -> impl ExactSizeIterator<Item = &str> {
+        self.sources.iter().map(|s| s.entity.id.as_str())
+    }
+
+    #[cfg(feature = "databases")]
+    fn source_slots(&self) -> impl Iterator<Item = &Entity> {
+        self.sources.iter().map(|s| &s.entity)
+    }
+
+    #[cfg(feature = "databases")]
+    pub(crate) fn read_table_row(
+        &self,
+        slot: usize,
+        mut raw: Object,
+        key: String,
+        scope: &str,
+    ) -> Check<Row> {
+        let entity = &self.sources[slot].entity;
+        raw.insert(entity.identity.clone(), Json::String(key));
+        raw.insert(entity.partition.clone(), Json::String(scope.into()));
+        entity.fields.read(raw, &self.enums)
+    }
+
+    #[cfg(feature = "databases")]
     pub(crate) fn storage_sources(
         &self,
         app: &super::application::Application,
+        tables: &[super::infra::ReadTable],
     ) -> Check<Vec<usize>> {
         self.sources
             .iter()
+            .filter(|s| !tables.iter().any(|t| t.subject.id == s.entity.id))
             .map(|source| {
                 (0..app.roots.len())
                     .find(|&i| {

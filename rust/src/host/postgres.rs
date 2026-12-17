@@ -82,14 +82,16 @@ impl PostgresApplication {
         if app.has_serialized_roots() {
             return Err("serialized commands require a keyed transaction deployment".into());
         }
-        let sources = Self::sources(&app, &[])?;
+        let sources = Self::sources(&app, &[], None)?;
         Self::connect(url, app, rules, sources, None)
     }
 
     fn sources(
         app: &Application,
         remotes: &[crate::plan::realization::RemotePlan],
+        tables: Option<&[infra::ReadTable]>,
     ) -> Result<Sources> {
+        let tables = crate::plan::query::tables::validate(app, tables)?;
         for op in &app.ops {
             if let Action::Workflow(w) = &op.action {
                 w.check_serial()?;
@@ -99,7 +101,13 @@ impl PostgresApplication {
             .map(|(i, q)| {
                 Ok((
                     i,
-                    catalog::Catalog::prepare(q.storage_sources(app)?, q, app, remotes),
+                    catalog::Catalog::prepare(
+                        q.storage_sources(app, tables)?,
+                        q,
+                        app,
+                        remotes,
+                        tables,
+                    )?,
                 ))
             })
             .collect()
@@ -155,6 +163,9 @@ impl PostgresApplication {
             // Changes to queue settings do not invalidate durable rows. Changes to
             // an authority, its connection or its placements require fresh storage.
             let i = &binding.infrastructure;
+            if let Some(tables) = &i.read_tables {
+                pin["readTables"] = json!(tables);
+            }
             pin["resources"] = json!(
                 i.resources
                     .iter()

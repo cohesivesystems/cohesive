@@ -62,6 +62,8 @@ jobs:
           diff -u ../rust/src/plan/process_vectors.json "$generated"
           lake env lean Tests/QueryCodecs.lean > "$generated"
           diff -u ../rust/src/plan/query_vectors.json "$generated"
+          lake env lean -DwarningAsError=true --run Tests/Rooted.lean > "$generated"
+          diff -u ../rust/src/plan/rooted_vector.json "$generated"
           lake env lean Tests/ApplicationCodecs.lean > "$generated"
           diff -u ../rust/src/plan/application_vectors.json "$generated"
           lake env lean Tests/StorageCodecs.lean > "$generated"
@@ -80,7 +82,7 @@ jobs:
       - name: Check Lean SDK and Rust library documentation
         run: |
           export LEAN_PATH="$(lake env printenv LEAN_PATH)"
-          for module in Cohesive/Assurance.lean Cohesive/Realization.lean Cohesive/Deployment.lean Cohesive/Storage.lean Cohesive/Infra.lean Cohesive/Portable.lean Cohesive/{Portable,Model}/*.lean \
+          for module in Cohesive/Relations/Rooted.lean Cohesive/Assurance.lean Cohesive/Realization.lean Cohesive/Deployment.lean Cohesive/Storage.lean Cohesive/Infra.lean Cohesive/Portable.lean Cohesive/{Portable,Model}/*.lean \
             Cohesive/Transitions/{Events,Transition,Wp}.lean Cohesive/Processes/Process.lean Cohesive/Syntax/{Entity,Query,Shape,Transition,Workflow,Expression,View}.lean; do
             lean -Dlinter.missingDocs=true -DwarningAsError=true "$module"
           done
