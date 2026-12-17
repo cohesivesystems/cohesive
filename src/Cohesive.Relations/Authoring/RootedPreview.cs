@@ -4,7 +4,7 @@ using LookupKey = (string First, string? Second);
 
 namespace Cohesive.Relations.Authoring;
 
-/// <summary>Sample tables shared across plans by default. Supply empty tables explicitly.</summary>
+/// <summary>Sample tables shared across plans by default. Opt in to empty defaults for omitted inputs.</summary>
 public sealed class RootedSamples
 {
     internal readonly Dictionary<Type, ITable> Tables = [];
@@ -20,6 +20,27 @@ public sealed class RootedSamples
     /// <returns>A sample set for checking an exact table inventory.</returns>
     public static RootedSamples Strict() => new() { IsShared = false };
 
+    internal bool FillMissing { get; private set; }
+
+    /// <summary>Treat omitted physical inputs as empty for each preview. Explicit tables
+    /// still take precedence. No inferred tables are added to the shared dataset.</summary>
+    /// <returns>This sample set.</returns>
+    public RootedSamples EmptyRemaining()
+    {
+        FillMissing = true;
+        return this;
+    }
+
+    internal RootedPageLimits InferLimits(int roots)
+    {
+        // Allow a parent to contribute a row even for a miss. Leave headroom for
+        // small samples with many traversals, but bound unexpected fan-out.
+        const int ceiling = 100_000;
+        long size = Math.Min(ceiling, roots + Tables.Values.Sum(table => (long)table.Count));
+        int budget = (int)Math.Clamp(size * size, 1024, ceiling);
+        return new(Math.Max(1, roots), budget, budget);
+    }
+
     /// <summary>Register one table of immutable sample rows, including any unrelated rows.</summary>
     /// <typeparam name="T">Physical row type.</typeparam>
     /// <param name="rows">Complete sample data. Only matching rows count toward read limits.</param>
@@ -34,11 +55,13 @@ public sealed class RootedSamples
 
     internal interface ITable
     {
+        int Count { get; }
         Func<object, LookupKey?> Bind(RootedPageSources sources, RootedChangeRoute route);
     }
 
     internal sealed class Table<T>(T[] rows) : ITable where T : class
     {
+        public int Count => rows.Length;
         internal T[] Rows => rows;
 
         public Func<object, LookupKey?> Bind(RootedPageSources sources, RootedChangeRoute route)
@@ -96,6 +119,20 @@ public sealed class RootedPreview<TResult> where TResult : class
 
 public sealed partial class RootedRelation<TResult>
 {
+    /// <summary>Preview a small sample with inferred bounds. Use explicit limits for
+    /// large fan-outs or to check production budgets.</summary>
+    /// <typeparam name="TRoot">Declared root type.</typeparam>
+    /// <param name="roots">Selected root rows.</param>
+    /// <param name="samples">Physical sample tables.</param>
+    /// <returns>Projected documents and physical lookups.</returns>
+    public Task<RootedPreview<TResult>> PreviewAsync<TRoot>(IReadOnlyList<TRoot> roots,
+        RootedSamples samples) where TRoot : class
+    {
+        ArgumentNullException.ThrowIfNull(roots);
+        ArgumentNullException.ThrowIfNull(samples);
+        return PreviewAsync(roots, samples, samples.InferLimits(roots.Count));
+    }
+
     /// <summary>Run derived acquisition, correlation and projection offline. Supply one immutable
     /// page and one sample table per physical input. No provider, SQL or persistence is exercised.</summary>
     /// <typeparam name="TRoot">Declared root type.</typeparam>
@@ -131,6 +168,20 @@ public sealed partial class RootedRelation<TResult>
                 page.Selectors.Add(type, static _ => null);
                 continue;
             }
+            BindDirect(type, table);
+        }
+        if (samples.FillMissing)
+        {
+            // Derived paths have already installed their own readers. Only direct
+            // traversal types lack a generic binder at this point.
+            foreach (var (type, shape) in sourceTypes)
+                if (!page.Sources.Readers.ContainsKey(type) && PageTraversals.Any(t => t.ResultShape == shape))
+                    BindDirect(type, (RootedSamples.ITable)Activator.CreateInstance(
+                        typeof(RootedSamples.Table<>).MakeGenericType(type), [Array.CreateInstance(type, 0)])!);
+        }
+
+        void BindDirect(Type type, RootedSamples.ITable table)
+        {
             var route = ChangeRoute(type);
             direct.Add(route.Input, type);
             page.Selectors.Add(type, table.Bind(page.Sources, route));
@@ -169,7 +220,11 @@ public sealed partial class RootedRelation<TResult>
             where T : class where K : notnull
         {
             if (!samples.Tables.TryGetValue(typeof(T), out var table))
-                throw new ArgumentException($"Missing sample table for {typeof(T)}.");
+            {
+                if (!samples.FillMissing)
+                    throw new ArgumentException($"Missing sample table for {typeof(T)}.");
+                table = new RootedSamples.Table<T>([]);
+            }
             var exclude = source.Exclude?.Compile();
             static LookupKey Lookup(K key) => key switch
             {

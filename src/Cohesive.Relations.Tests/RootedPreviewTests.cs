@@ -31,6 +31,34 @@ public sealed class RootedPreviewTests
         .Add(prices);
 
     [Fact]
+    public async Task InferredPreviewFillsDirectAndCompositeTablesOnlyWhenRequested()
+    {
+        var samples = new RootedSamples().Add(new Line("1","a","p"));
+        await Assert.ThrowsAsync<ArgumentException>(() => Plan().PreviewAsync(Roots, samples));
+        var page = await Plan().PreviewAsync(Roots, samples.EmptyRemaining());
+        Assert.Null(Assert.Single(page.Rows.Single(r => r.Id == "a").Items).Amount);
+        Assert.Equal(["a"], page.AffectedRoots(null, West));
+        var directory = await DirectoryPlan().PreviewAsync(Roots, samples);
+        Assert.All(directory.Rows, r => Assert.Null(r.Name));
+        Assert.Equal(["a","b"], directory.AffectedRoots(null, new Store("x","shop")));
+        samples.Add(new Store("x","shop"));
+        Assert.All((await DirectoryPlan().PreviewAsync(Roots, samples)).Rows, r => Assert.Equal("shop", r.Name));
+        await Assert.ThrowsAsync<ArgumentException>(() => Plan().PreviewAsync(Roots, samples, new(1,2,32)));
+    }
+
+    [Fact]
+    public async Task InferredPreviewRetainsEmptyChildOwnersAndBoundsLargeSamples()
+    {
+        var samples = new RootedSamples().EmptyRemaining();
+        var page = await Plan().PreviewAsync(Roots, samples);
+        Assert.All(page.Rows, r => Assert.Empty(r.Items));
+        Assert.Equal(["a"], page.AffectedRoots(null, new Line("1","a","p")));
+        Assert.Empty(page.AffectedRoots(null, West));
+        Assert.Empty((await Plan().PreviewAsync(Array.Empty<Basket>(), samples)).Rows);
+        Assert.Equal(100_000, samples.InferLimits(50_000).SourceRows);
+    }
+
+    [Fact]
     public async Task PreviewRetainsMissingPairsAndDirectOwners()
     {
         var page = await Plan().PreviewAsync(Roots, Samples(West, new("west","q","8")), new(2,2,32));

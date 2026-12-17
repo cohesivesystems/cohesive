@@ -129,24 +129,27 @@ CS
 
 ### Share samples across plans
 
-Use one `new RootedSamples()` for multiple plans. Register the union of their
-physical tables once, including explicit empty tables such as `.Add<Price>()`.
-Each preview binds its own inputs. Unused tables cost no rows or lookups and
-changes to them affect no roots. Missing inputs and duplicate registrations
-still fail. Finish registration before previewing. `RootedSamples.Shared()`
-is equivalent. Use `RootedSamples.Strict()` to reject unused tables.
+For a small offline example, add the rows you care about and call
+`.EmptyRemaining()` to supply empty tables for every other input in each plan.
+Pass just roots and samples. No connection or manual limits are needed.
 
 ```csharp
-var samples = new RootedSamples().Add(stores).Add(lines).Add(prices);
-var full = await receipts.PreviewAsync(baskets, samples, limits);
-var shortList = await directory.PreviewAsync(baskets, samples, limits);
+var samples = new RootedSamples().Add(stores).Add(lines).EmptyRemaining();
+var full = await receipts.PreviewAsync(baskets, samples);
+var shortList = await directory.PreviewAsync(baskets, samples);
 ```
 
+Finish registration before previewing. Each plan selects its own tables.
+Empty tables still record missing lookups, so you can test later inserts.
+Omit `.EmptyRemaining()` to catch forgotten inputs and use `.Add<Price>()`
+for a single empty table. Duplicate registrations fail. Unused tables
+produce no lookups. `RootedSamples.Strict()` rejects unused tables.
+
+Preview sizes the root budget to the page and estimates row and dependency
+budgets from the sample size, capped at 100,000 each. For large fan-outs or
+boundary tests pass explicit `RootedPageLimits` as the third argument.
 `SourceRows` limits both matching rows per table and rows per derived path.
-Two baskets referencing the same store can produce two Store path rows from
-one physical row. An optional miss can also contribute one row per parent.
-For a small preview, start with the normal application limits. When testing a
-tight bound, keep the other paths within that bound too.
+Two baskets referencing one store can produce two Store path rows.
 
 Use `PreviewAsync` on the same relation you pass to `Open`. It runs derived
 acquisition (including filters and composite joins), child correlation and
