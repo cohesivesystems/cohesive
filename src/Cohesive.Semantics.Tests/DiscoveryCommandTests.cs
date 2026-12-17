@@ -334,7 +334,7 @@ public sealed class DiscoveryCommandTests
     [Theory]
     [InlineData("Transition", "if (!changed)")]
     [InlineData("TryTransition", "Transition aborts on rejection")]
-    [InlineData("PointRead", "card.Entity.Active == true")]
+    [InlineData("PointRead", "card.Entity?.Active ?? false")]
     public async Task ProcessExamplesExplainTheResultAtTheCallSite(string method, string guidance)
     {
         var tools = new DevelopmentTools(new SemanticWorkspace(Path.GetTempPath(), "absent.json"), new("host", "guide"));

@@ -133,7 +133,8 @@ public sealed class ProcessContext
         throw SyntaxOnly();
 
     /// <summary>Reads one declared entity by identity in its configured repository's trusted partition.
-    /// Handle a missing Entity explicitly. For an optional flag, compare with true even after a null check.</summary>
+    /// Guard Entity before accessing its members, for example <c>if (read.Entity is null || read.Entity.Paused)</c>.
+    /// To supply a default for a required flag, use <c>read.Entity?.Paused ?? true</c>.</summary>
     /// <typeparam name="TEntity">Entity state.</typeparam>
     /// <param name="entity">Canonical entity declaration; the generator derives and retains its read dependency.</param>
     /// <param name="key">Portable invocation-time entity key.</param>

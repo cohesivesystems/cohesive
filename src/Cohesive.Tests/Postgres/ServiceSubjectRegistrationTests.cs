@@ -505,7 +505,7 @@ public sealed partial class ServiceSubjectRegistrationTests
         Assert.Contains("Reserved", error.Message);
         Assert.Contains("compare with true", error.Message);
         Assert.Contains("== true", error.Message);
-        Assert.Contains("prior null check", error.Message);
+        Assert.Contains("guard the same Entity", error.Message);
         Assert.Contains("expr.result.typeMismatch", error.Message);
         Assert.All(error.Validation.Diagnostics, diagnostic => Assert.NotNull(diagnostic.Location));
     }

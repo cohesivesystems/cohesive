@@ -53,7 +53,7 @@ sealed partial class IssueCard : ProcessModel<string, Admission>
     {
         // Lock the existing member first so concurrent retries see the winning card.
         var member = await process.PointRead(Members, input);
-        if (member.Entity == null)
+        if (member.Entity is null)
             return Admission.Missing;
         var card = await process.PointRead(Cards, input);
         if (card.Entity != null)

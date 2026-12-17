@@ -496,6 +496,7 @@ public sealed class PostgresAtomicProcessTests
             Assert.Equal(4, success.Outcome!.Decision.State.Terminal.RequireOutput<int>());
             Assert.Equal("4/1/true/1", await State());
 
+            await AssertPointReadGuards(storage, context, policy);
             await AssertAdmissionRoute(storage, context, policy);
             await AssertSubjectRoute(db, storage, orders, context, policy);
         }
@@ -631,6 +632,22 @@ public sealed class PostgresAtomicProcessTests
         await using var app = WebApplication.CreateSlimBuilder().Build();
         Assert.Throws<ArgumentException>(() => app.MapServiceSubjectProcess(AdmissionApi(new AdmitOrder()), runtime));
         app.MapServiceSubjectProcess(api, runtime, (_, requirement) => requirement.Id);
+    }
+
+    static async Task AssertPointReadGuards(PostgresPersistenceRegistration storage,
+        OperationContext context, IServiceInvocationAuthorization policy)
+    {
+        foreach (var (process, missing) in PointReadGuardTests.Supported())
+        {
+            var api = AdmissionApi(process);
+            var runtime = api.BindAtomic(storage.ForServices(), Scope, policy);
+            foreach (var (id, expected) in new[] { ("missing", missing), ("pending", Admission.Accepted), ("done", Admission.Conflict) })
+            {
+                var result = await runtime.ExecuteProcessAsync(context, api.OperationId, Attempt, ObservationValue.FromString(id));
+                Assert.Equal(ApiResultKind.Success, result.Kind);
+                Assert.Equal(expected, result.Outcome!.Decision.State.Terminal.RequireOutput<Admission>());
+            }
+        }
     }
 
     static async Task AssertAdmissionRoute(PostgresPersistenceRegistration storage,

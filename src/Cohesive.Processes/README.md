@@ -187,9 +187,24 @@ Omitting the policy or specifying `TransitionRejection.Abort` stops on rejection
 the author checks the result on the next line. The policy must be a compile-time constant.
 The result is the transition's own outcome. A Boolean result is tested directly with
 `if (!changed)`. Only the separate receipt-bearing API wraps an outcome with a receipt.
-A `PointRead` may find no entity. Handle that case before testing a flag. Each expression
-is checked independently, so compare explicitly, for example `if (card.Entity.Active == true)`.
-The C# null-forgiving operator does not change the portable contract.
+A `PointRead` may find no entity. Decide what absence means in the Process.
+
+```csharp
+var card = await process.PointRead(Cards, input);
+if (card.Entity is null) return Admission.Missing;
+if (!card.Entity.Active) return Admission.Conflict;
+```
+
+With nullable analysis enabled, the generator uses C# flow information on the same read
+or an immutable alias. An early exit, a conditional arm or the right side of
+`card.Entity != null && card.Entity.Active` can prove presence. Only the receiver
+is required. Nullable members keep their own contracts. Suppression (`!`) alone is
+not a guard. Use `process.RequireValue(card.Entity)` for an explicit runtime assertion.
+
+For a direct non-nullable value property, `card.Entity?.Active ?? false` also works.
+The fallback is evaluated only for a missing row. A stored false or zero is retained.
+These forms use existing Process expressions. Regenerating a definition can change its
+fingerprint, so review revisions before replacing a definition with active instances.
 
 Give refusals distinct values if the caller needs to tell
 them apart. Only a rejection with no commit requirement can continue. A rejection that retains an

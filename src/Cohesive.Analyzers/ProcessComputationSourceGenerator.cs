@@ -906,12 +906,13 @@ public sealed class ProcessComputationSourceGenerator : IIncrementalGenerator
             var declarator = declaration.Declaration.Variables[0];
             if (declarator.Initializer is null
                 || semanticModel.GetDeclaredSymbol(declarator) is not ILocalSymbol local
-                || semanticModel.GetOperation(declarator.Initializer.Value) is not { } operation)
+                || semanticModel.GetOperation(declarator.Initializer) is not IVariableInitializerOperation initializer)
             {
                 return StatementFailure(declaration, "a local declaration requires an analyzable initializer");
             }
 
-            operation = Strip(operation);
+            // Roslyn has no operation for a trailing ! itself. Preserve the operand for guard checks.
+            var operation = Strip(initializer.Value);
             if (operation is IInvocationOperation factory)
             {
                 if (ScopeReceiver(factory) is { } parent)
@@ -5880,6 +5881,54 @@ public sealed class ProcessComputationSourceGenerator : IIncrementalGenerator
             this.projectedParameters = projectedParameters;
         }
 
+        // Refine only immutable point-read results. Keep the original binding and require the
+        // receiver, never its leaf. Serialized nullable members must retain their own contract.
+        bool IsReadEntity(IOperation receiver)
+        {
+            if (receiver is ILocalReferenceOperation local && pureLocals.ContainsKey(local.Local))
+                TryResolvePureAlias(receiver, out receiver);
+            return receiver is IPropertyReferenceOperation
+            {
+                Property: { Name: "Entity", ContainingType: { Name: "EntityPointReadResult", Arity: 1 } type },
+                Instance: { } instance
+            } && type.ContainingNamespace.ToDisplayString() == "Cohesive.Processes.Authoring"
+              && TryResolveReadLocal(instance);
+        }
+
+        bool TryResolveReadLocal(IOperation instance)
+        {
+            TryResolvePureAlias(instance, out var result);
+            return result is ILocalReferenceOperation local && outputs.ContainsKey(local.Local);
+        }
+
+        bool IsGuarded(IOperation value)
+        {
+            if (value.SemanticModel?.GetTypeInfo(value.Syntax).Nullability.FlowState != NullableFlowState.NotNull)
+                return false;
+
+            // A suppression can also sit on an alias initializer. It is not a guard.
+            while (true)
+            {
+                var syntax = value.Syntax;
+                while (syntax.Parent is ParenthesizedExpressionSyntax parent) syntax = parent;
+                if (syntax.IsKind(SyntaxKind.SuppressNullableWarningExpression)
+                    || syntax.Parent?.IsKind(SyntaxKind.SuppressNullableWarningExpression) == true)
+                    return false;
+                if (value is not ILocalReferenceOperation local || !pureLocals.TryGetValue(local.Local, out var initializer))
+                    return true;
+                value = Strip(initializer);
+            }
+        }
+
+        static string Conditional(string condition, string whenTrue, string whenFalse, ITypeSymbol? type) =>
+            $"new global::Cohesive.Model.ConditionalExpr(test: {condition}, ifTrue: {whenTrue}, ifFalse: {whenFalse}, returnType: {ReturnType(type)})";
+
+        static string Require(string value, ITypeSymbol? type) =>
+            $"new global::Cohesive.Model.CallExpr(global::Cohesive.Model.ExprFunctionNames.RequireValue, [{value}], {ReturnType(type)})";
+
+        static string Select(string source, string selector, ITypeSymbol? type) =>
+            $"new global::Cohesive.Model.CallExpr(global::Cohesive.Model.ExprFunctionNames.SelectMember, [{source}, {selector}], {ReturnType(type)})";
+
         public bool TryEmit(IOperation operation, out string expression, out string failure)
         {
             operation = Strip(operation);
@@ -5899,7 +5948,7 @@ public sealed class ProcessComputationSourceGenerator : IIncrementalGenerator
                     expression = string.Empty;
                     return false;
                 }
-                expression = $"new global::Cohesive.Model.CallExpr(global::Cohesive.Model.ExprFunctionNames.RequireValue, [{value}], {ReturnType(required.Type)})";
+                expression = Require(value, required.Type);
                 return true;
             }
 
@@ -5921,6 +5970,18 @@ public sealed class ProcessComputationSourceGenerator : IIncrementalGenerator
             List<string> pathParts = [];
             while (true)
             {
+                // Roslyn already tracks early exits, selected conditional arms and the right
+                // operand of &&/||. Query the use site before following a local to its initializer.
+                if (pathParts.Count > 0 && IsReadEntity(receiver) && IsGuarded(receiver))
+                {
+                    if (!TryEmit(receiver, out var guarded, out failure))
+                    {
+                        expression = string.Empty;
+                        return false;
+                    }
+                    expression = Select(Require(guarded, receiver.Type), Selector(), operation.Type);
+                    return true;
+                }
                 if (TryResolvePureAlias(receiver, out var receiverAlias))
                 {
                     receiver = Strip(receiverAlias);
@@ -5945,7 +6006,7 @@ public sealed class ProcessComputationSourceGenerator : IIncrementalGenerator
                     expression = string.Empty;
                     return false;
                 }
-                expression = $"new global::Cohesive.Model.CallExpr(global::Cohesive.Model.ExprFunctionNames.SelectMember, [{source}, {Selector()}], {ReturnType(operation.Type)})";
+                expression = Select(source, Selector(), operation.Type);
                 return true;
             }
 
@@ -6038,6 +6099,38 @@ public sealed class ProcessComputationSourceGenerator : IIncrementalGenerator
                 case IBinaryOperation binary:
                     return TryEmitBinary(binary, out expression, out failure);
 
+                case IIsPatternOperation pattern when IsReadEntity(pattern.Value)
+                    && pattern.Pattern is IConstantPatternOperation { Value.ConstantValue: { HasValue: true, Value: null } }
+                        or INegatedPatternOperation { Pattern: IConstantPatternOperation { Value.ConstantValue: { HasValue: true, Value: null } } }:
+                    if (!TryEmit(pattern.Value, out var tested, out failure))
+                    {
+                        expression = string.Empty;
+                        return false;
+                    }
+                    var comparison = pattern.Pattern is INegatedPatternOperation ? "Ne" : "Eq";
+                    expression = $"global::Cohesive.Model.Expr.{comparison}({tested}, global::Cohesive.Model.Expr.Null())";
+                    return true;
+
+                case ICoalesceOperation { Value: IConditionalAccessOperation pointAccess } coalesce
+                    when IsReadEntity(pointAccess.Operation)
+                        && pointAccess.WhenNotNull is IPropertyReferenceOperation
+                        {
+                            Instance: IConditionalAccessInstanceOperation,
+                            Type: { IsValueType: true, OriginalDefinition.SpecialType: not SpecialType.System_Nullable_T }
+                        } leaf && SymbolEqualityComparer.Default.Equals(leaf.Type, coalesce.Type):
+                    // For a non-nullable value member only the missing row chooses the fallback.
+                    if (!TryEmit(pointAccess.Operation, out var entity, out failure)
+                        || !TryEmit(coalesce.WhenNull, out var fallback, out failure))
+                    {
+                        expression = string.Empty;
+                        return false;
+                    }
+                    pathParts.Add(SerializedName(leaf.Property) ?? leaf.Property.Name);
+                    var selected = Select(Require(entity, pointAccess.Operation.Type), Selector(), leaf.Type);
+                    var absent = $"global::Cohesive.Model.Expr.Eq({entity}, global::Cohesive.Model.Expr.Null())";
+                    expression = Conditional(absent, fallback, selected, coalesce.Type);
+                    return true;
+
                 case IConditionalOperation conditional:
                     if (conditional.WhenFalse is null)
                     {
@@ -6051,8 +6144,7 @@ public sealed class ProcessComputationSourceGenerator : IIncrementalGenerator
                         expression = string.Empty;
                         return false;
                     }
-                    expression =
-                        $"new global::Cohesive.Model.ConditionalExpr(test: {condition}, ifTrue: {whenTrue}, ifFalse: {whenFalse}, returnType: {ReturnType(conditional.Type)})";
+                    expression = Conditional(condition, whenTrue, whenFalse, conditional.Type);
                     return true;
 
                 case IObjectCreationOperation creation:
@@ -6794,8 +6886,13 @@ public sealed class ProcessComputationSourceGenerator : IIncrementalGenerator
             return true;
         }
 
-        static string ReturnType(ITypeSymbol? type) =>
-            $"__typeMapper.Map(clrType: typeof({FormatType(type ?? throw new InvalidOperationException("A portable expression requires a CLR result type."))}), nullability: null)";
+        static string ReturnType(ITypeSymbol? type)
+        {
+            if (type is null)
+                throw new InvalidOperationException("A portable expression requires a CLR result type.");
+            // typeof cannot contain a nullable reference annotation. Value types keep Nullable<T>.
+            return $"__typeMapper.Map(clrType: typeof({type.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat)}), nullability: null)";
+        }
 
         static bool Failure(string reason, out string expression, out string failure)
         {
