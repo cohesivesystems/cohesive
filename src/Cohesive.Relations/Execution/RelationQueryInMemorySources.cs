@@ -82,6 +82,8 @@ public sealed class RelationQueryInMemorySources
 
     internal bool UsesDefaultPlacement => !explicitPlacement;
     internal ImmutableArray<(string Id, ObservationValue Value)> Snapshot(RelationQueryInputId input) => sources[input].EvidenceRows();
+    internal bool IndexForwardRows { get; init; }
+    internal IReadOnlyDictionary<string, int>? ForwardIndex(RelationQueryInputId input) => sources[input].Index;
     internal OwnerScopedChildIndex? BoundChildren(RelationQueryInputId input) => sources[input].Children;
     internal IRelationRequirementGapPolicy? GapPolicy { get; private set; }
 
@@ -228,7 +230,10 @@ public sealed class RelationQueryInMemorySources
         var capacity = count <= maximumRows ? count : 0;
         var admit = prepareScalarReaders ? RootedInputAdmission<T>.PrepareValue(graphShape, capacity) : null;
         var snapshot = children is null ? ImmutableArray.CreateBuilder<(string Id, ObservationValue Value)>(capacity) : null;
-        var keys = children is null ? new HashSet<string>(capacity, StringComparer.Ordinal) : null;
+        // A forward lookup can use the same ordinal index that rejects duplicate identities.
+        var index = IndexForwardRows && input.Traversal?.Input.Direction == RelationshipTraversalDirection.Forward
+            ? new Dictionary<string, int>(capacity, StringComparer.Ordinal) : null;
+        var keys = children is null && index is null ? new HashSet<string>(capacity, StringComparer.Ordinal) : null;
         foreach (var row in rows)
         {
             if ((children?.Count ?? snapshot!.Count) == maximumRows)
@@ -256,7 +261,8 @@ public sealed class RelationQueryInMemorySources
                 if (ownerScoped)
                     id = OwnerScopedChildIndex.EvidenceIdentity(owner.String, id);
             }
-            if (!keys!.Add(id))
+            var added = index is null ? keys!.Add(id) : index.TryAdd(id, snapshot!.Count);
+            if (!added)
                 throw new ArgumentException($"Source '{input.Node}' has duplicate identities.", nameof(rows));
             snapshot!.Add((id, value));
         }
@@ -272,11 +278,12 @@ public sealed class RelationQueryInMemorySources
             ConfigurePlacement(shape is null ? placement.Place(set, source) : placement.Place(set, source, shape), field);
         else
             ConfigurePlacement(shape is null ? placement.Place(input.Traversal!, source) : placement.Place(input.Traversal!, source, shape), field);
-        sources.Add(input.Id, new(snapshot?.DrainToImmutable() ?? [], children));
+        sources.Add(input.Id, new(snapshot?.DrainToImmutable() ?? [], children, index));
         return this;
     }
 
-    readonly record struct BoundSource(ImmutableArray<(string Id, ObservationValue Value)> Rows, OwnerScopedChildIndex? Children)
+    readonly record struct BoundSource(ImmutableArray<(string Id, ObservationValue Value)> Rows,
+        OwnerScopedChildIndex? Children, IReadOnlyDictionary<string, int>? Index)
     {
         internal ImmutableArray<(string Id, ObservationValue Value)> EvidenceRows() => Children?.EvidenceRows() ?? Rows;
     }

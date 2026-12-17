@@ -141,6 +141,7 @@ public sealed partial class RootedRelation<TResult>
             throw new ArgumentException("Supply the single authored root type.", nameof(roots));
 
         var sources = new RelationQueryInMemorySources(Plan, sourceTypes, limits.ExecutionRows, prepareScalarReaders: true)
+            { IndexForwardRows = !NeedsEvaluationTelemetry && independent.Value is not null }
             .WithRequirementGapPolicy(RelationRequirementGapPolicy.OptionalNull);
         var rootShape = sources.RootShape;
         var identity = sources.DefaultRootIdentity;
@@ -256,7 +257,7 @@ public sealed partial class RootedRelation<TResult>
                     throw new InvalidOperationException($"Reader for {edge.Input.Id.Value} returned a row outside its requested keys.");
                 owners[i] = affected;
             }
-            inputs.Add(edge.Result, new(rows, owners));
+            inputs.Add(edge.Result, new(rows, owners, sources.ForwardIndex(edge.Input.Id)));
         }
 
         IReadOnlyCollection<RootDependency> retained = dependencies is null ? [] : dependencies;
@@ -293,11 +294,13 @@ public sealed partial class RootedRelation<TResult>
             : throw new InvalidOperationException("A direct child must belong to exactly one root.");
     }
 
-    // Keep the admitted snapshot authoritative. Only traversal owners need parallel storage.
-    sealed class PageInput(ImmutableArray<(string Id, ObservationValue Value)> rows, PageOwners[]? owners)
+    // The forward index addresses the same admitted snapshot used by fallback evaluation.
+    sealed class PageInput(ImmutableArray<(string Id, ObservationValue Value)> rows, PageOwners[]? owners,
+        IReadOnlyDictionary<string, int>? index = null)
     {
         public ImmutableArray<(string Id, ObservationValue Value)> Rows => rows;
-        public PageOwners Owners(int index) => owners is null ? new(rows[index].Id) : owners[index];
+        public PageOwners Owners(int position) => owners is null ? new(rows[position].Id) : owners[position];
+        public IReadOnlyDictionary<string, int>? Index => index;
     }
 
     static string? Reference(ObservationValue value, RelationQueryTraversalInputContract edge)
