@@ -47,7 +47,7 @@ public enum PostgresAtomicWriteMode
     LockedUpdateAndCreations,
     /// <summary>Use ordinary inserts for combined batches with verified primary keys. Requires
     /// stable, qualified tables with no other unique indexes or user triggers. Independent
-    /// input-field creations may target the same table and use counted identity fences.
+    /// input-field creations may target the same table with ordered identity fences.
     /// Rebind after DDL.</summary>
     LockedUpdateAndPrimaryKeyCreations,
     /// <summary>Also send a locked update and the next locking read of the same transition

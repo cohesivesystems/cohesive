@@ -754,6 +754,7 @@ public sealed class PostgresAtomicProcessTests
         var storage = Storage(db, stock, orders);
         var model = new OpenLines();
         var fused = 0;
+        string? lastCommand = null;
         using var listener = new System.Diagnostics.ActivityListener
         {
             ShouldListenTo = source => source.Name == "Npgsql",
@@ -762,7 +763,11 @@ public sealed class PostgresAtomicProcessTests
             ActivityStopped = activity =>
             {
                 if (activity.GetTagItem("db.query.text") is string sql && sql.StartsWith("WITH ", StringComparison.Ordinal)
-                    && sql.Contains(stock) && sql.Contains(orders)) Interlocked.Increment(ref fused);
+                    && sql.Contains(stock) && sql.Contains(orders))
+                {
+                    Interlocked.Increment(ref fused);
+                    lastCommand = sql;
+                }
             }
         };
         System.Diagnostics.ActivitySource.AddActivityListener(listener);
@@ -827,6 +832,10 @@ public sealed class PostgresAtomicProcessTests
                 }
             }
             Assert.Equal(4, fused);
+            Assert.NotNull(lastCommand);
+            Assert.Equal(2, lastCommand.Split("ON CONFLICT").Length);
+            Assert.DoesNotContain("count(*)", lastCommand);
+            Assert.Contains("COALESCE", lastCommand);
             await Execute($"TRUNCATE {orders}");
             var denied = await Assert.ThrowsAsync<EphemeralProcessExecutionException>(() =>
                 Run(new("sku", new("a", "local", 1), new("b", "local", 1)), combined,

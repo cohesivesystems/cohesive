@@ -98,12 +98,10 @@ public sealed partial class PostgresPersistenceRegistration
 
     sealed class CreationBatch(Step[] steps, bool validateKeys, CompiledProcessPlan? projection)
     {
-        // A unique violation identifies a table, not which line hit it. For projected
-        // inputs count the returning prefix even with admitted primary keys.
         internal bool Projected => projection is not null;
-        bool PrimaryKeys => validateKeys && !Projected;
+        bool UseCommandTag => validateKeys && !Projected;
         internal Step[] Steps { get; } = steps;
-        readonly PostgresCommandPool inserts = new(BuildSql(steps, validateKeys && projection is null));
+        readonly PostgresCommandPool inserts = new(BuildSql(steps, validateKeys, validateKeys && projection is null));
         // Keys come only from this binding's finite registration, never from user values.
         readonly ConcurrentDictionary<PostgresEntityRepository, PostgresCommandPool> combined = new();
         readonly int parameterCount = steps.Sum(step => step.Creation.Writer.Mapping.Fields.Length);
@@ -135,12 +133,14 @@ public sealed partial class PostgresPersistenceRegistration
             }).ToArray();
             var catalog = new PostgresCatalogSchema([.. tables]);
             var admission = await catalog.ValidateCreationKeysAsync(transaction, token).ConfigureAwait(false);
-            constraintNames = [.. tables.Select(table => admission.FenceNames[table.Sql].Single())];
+            constraintNames = [.. Steps.Select(step =>
+                admission.FenceNames[step.Creation.Writer.Mapping.Table.ToSql(PostgresSqlDialect.Instance)].Single())];
         }
 
         int ConflictIndex(PostgresException error, string[] names)
         {
-            for (var i = 0; i < Steps.Length; i++)
+            // Only the last insert per table can raise a unique violation.
+            for (var i = Steps.Length - 1; i >= 0; i--)
             {
                 var table = Steps[i].Creation.Writer.Mapping.Table;
                 if (error.SchemaName == table.SchemaName?.Value && error.TableName == table.TableName.Value
@@ -150,18 +150,24 @@ public sealed partial class PostgresPersistenceRegistration
             return -1;
         }
 
-        static string BuildSql(Step[] steps, bool primaryKeys, SqlCommandTemplate? update = null)
+        static string BuildSql(Step[] steps, bool admitted, bool useCommandTag, SqlCommandTemplate? update = null)
         {
             var dialect = PostgresSqlDialect.Instance;
             var writes = new List<string>();
-            var counts = primaryKeys ? null : new List<string>();
+            // An admitted table has a single possible conflict target. Leave its
+            // last INSERT plain and identify any 23505 by schema, table and key.
+            // Earlier occurrences must still stop the chain without ambiguity.
+            var last = new Dictionary<SqlQualifiedTable, int>();
+            if (admitted)
+                for (var i = 0; i < steps.Length; i++)
+                    last[steps[i].Creation.Writer.Mapping.Table] = i;
+            var prefixes = new List<string>();
             var slot = 0;
             if (update is not null)
             {
                 // Reuse the repository's exact key, partition, xmin and RETURNING clause.
                 // A lost update fence must suppress *all* inserts.
                 writes.Add($"w0 AS ({update.Text})");
-                counts?.Add("(SELECT count(*) FROM w0)");
                 slot = update.Parameters.Length;
             }
             for (var i = 0; i < steps.Length; i++)
@@ -174,18 +180,24 @@ public sealed partial class PostgresPersistenceRegistration
                     .Select(name => mapping.FieldByName[name].Column.ToSql(dialect));
                 var index = writes.Count;
                 var source = index == 0 ? "" : $" FROM w{index - 1}";
-                var conflict = primaryKeys ? "" : $" WHERE TRUE ON CONFLICT ({string.Join(", ", keys)}) DO NOTHING";
+                var plain = admitted && last[mapping.Table] == i;
+                if (!plain && index > 0)
+                    prefixes.Add($"(SELECT {index} FROM w{index - 1})");
+                var conflict = plain ? "" : $" WHERE TRUE ON CONFLICT ({string.Join(", ", keys)}) DO NOTHING";
                 var insert = $"INSERT INTO {mapping.Table.ToSql(dialect)} ({string.Join(", ", columns)}) " +
                     $"SELECT {string.Join(", ", values)}{source}{conflict}";
                 // Admitted primary-key inserts either write one row or throw. A final
                 // INSERT tag confirms the whole chain without a scalar result set.
-                if (primaryKeys && i == steps.Length - 1)
+                if (useCommandTag && i == steps.Length - 1)
                     return $"WITH {string.Join(", ", writes)} {insert}";
                 writes.Add($"w{index} AS ({insert} RETURNING 1)");
-                counts?.Add($"(SELECT count(*) FROM w{index})");
             }
-            if (counts is null) throw new InvalidOperationException("Missing final insert.");
-            return $"WITH {string.Join(", ", writes)} SELECT {string.Join(" + ", counts)}";
+            // Each source is empty or a singleton. Probe the terminal row first,
+            // then just the predecessors of fences that could silently stop it.
+            // Zero covers a stale update or a conflict at the very first insert.
+            prefixes.Add($"(SELECT {writes.Count} FROM w{writes.Count - 1})");
+            prefixes.Reverse();
+            return $"WITH {string.Join(", ", writes)} SELECT COALESCE({string.Join(", ", prefixes)}, 0)::bigint";
         }
 
         // Resolve the entire independent chain before authorizing any candidate.
@@ -222,7 +234,8 @@ public sealed partial class PostgresPersistenceRegistration
                 await session.FlushUpdate(context).ConfigureAwait(false);
             var update = session.Update;
             var commands = update is null ? inserts : combined.GetOrAdd(update.Repository,
-                static (repo, args) => new PostgresCommandPool(BuildSql(args.Steps, args.primaryKeys, repo.LocalReplace)), (Steps, primaryKeys: PrimaryKeys));
+                static (repo, args) => new PostgresCommandPool(BuildSql(args.Steps, args.validateKeys,
+                    args.UseCommandTag, repo.LocalReplace)), (Steps, validateKeys, UseCommandTag));
             var command = commands.Take();
             var results = new ProcessOperationResult[Steps.Length];
             try
@@ -271,7 +284,7 @@ public sealed partial class PostgresPersistenceRegistration
                 command.Transaction = transaction;
                 var length = Steps.Length + (update is null ? 0 : 1);
                 long count;
-                if (PrimaryKeys)
+                if (UseCommandTag)
                 {
                     // Trigger/rule-free inserts cannot silently suppress a row. Only
                     // the pending revision fence can leave the final source empty.
@@ -298,7 +311,7 @@ public sealed partial class PostgresPersistenceRegistration
                 commands.Return(command);
                 return new(this, invocation, id, arguments, results, (int)count);
             }
-            catch (PostgresException error) when (PrimaryKeys && error.SqlState == PostgresErrorCodes.UniqueViolation && error.Where is null
+            catch (PostgresException error) when (validateKeys && error.SqlState == PostgresErrorCodes.UniqueViolation && error.Where is null
                 && command.Transaction is not null && constraintNames is { } names
                 && ConflictIndex(error, names) is var index && index >= 0)
             {
