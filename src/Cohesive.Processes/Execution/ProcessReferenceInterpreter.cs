@@ -422,7 +422,7 @@ public static partial class ProcessReferenceInterpreter
             bool deferTrace = false)
         {
             if (deferTrace)
-                deferredTrace = new(state.Continuation);
+                deferredTrace = new(state.Continuation, plan);
             else
                 trace = [];
             this.plan = plan;

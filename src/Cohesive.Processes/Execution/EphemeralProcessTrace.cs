@@ -1,6 +1,7 @@
 using System.Collections.Immutable;
 using System.Runtime.CompilerServices;
 using Cohesive.Execution;
+using Cohesive.Processes.Compilation;
 
 namespace Cohesive.Processes.Execution;
 
@@ -8,7 +9,7 @@ namespace Cohesive.Processes.Execution;
 /// One reducer appends until it publishes its decision. Keep only immutable event data,
 /// never the reducer, source map, plan or host. Readers share a single expansion.
 /// </summary>
-internal sealed class EphemeralProcessTrace(ProcessContinuationIdentity continuation)
+internal sealed class EphemeralProcessTrace(ProcessContinuationIdentity continuation, CompiledProcessPlan plan)
 {
     // Each entry's position is its sequence. Definition and activation are in the header.
     // Uncommon events carry the complete original record including protected evidence.
@@ -94,6 +95,46 @@ internal sealed class EphemeralProcessTrace(ProcessContinuationIdentity continua
         internal Block? Next;
     }
 
+    // A common path needs just the local token and the number of matching events.
+    // Share only plan metadata. A position is written at most once, so readers can
+    // expand an earlier decision even while other executions extend the prefix.
+    const int PrefixLimit = 32;
+    sealed class Template(Entry metadata)
+    {
+        internal readonly Entry Metadata = metadata;
+    }
+
+    static readonly ConditionalWeakTable<CompiledProcessPlan, Template?[]> prefixes = new();
+    Template?[]? prefix = prefixes.GetValue(plan, static _ => new Template?[PrefixLimit]);
+    TokenId prefixToken;
+    int prefixLength;
+
+    bool TryShare(in Entry entry)
+    {
+        if (prefixLength == PrefixLimit || entry.Complete is not null
+            || entry.Kind is not (ProcessTraceEventKind.NodeEntered or ProcessTraceEventKind.BranchSelected
+                or ProcessTraceEventKind.OperationCompleted or ProcessTraceEventKind.TokenAdvanced
+                or ProcessTraceEventKind.TerminalReached))
+            return false;
+
+        if (prefixLength == 0)
+            prefixToken = entry.Token;
+        else if (prefixToken != entry.Token)
+            return false;
+
+        // The allowed kinds carry only authored IDs, status text and occurrence
+        // numbers. Never publish the activation-specific token or a complete event.
+        var metadata = entry with { Token = default };
+        ref var slot = ref prefix![prefixLength];
+        var existing = Volatile.Read(ref slot);
+        if (existing is null)
+            existing = Interlocked.CompareExchange(ref slot, new Template(metadata), null);
+        if (existing is not null && existing.Metadata != metadata)
+            return false;
+        prefixLength++;
+        return true;
+    }
+
     Block? first;
     Block? last;
     ProcessExecutionEvidence? expanded;
@@ -102,6 +143,12 @@ internal sealed class EphemeralProcessTrace(ProcessContinuationIdentity continua
 
     internal void Append(Entry entry)
     {
+        // Once a path diverges, the entire suffix stays decision-local.
+        if (first is null && TryShare(entry))
+        {
+            Count++;
+            return;
+        }
         if (last is null || !last.Items[last.Used - 1].TryExtend(entry))
         {
             if (last is null || last.Used == BlockSize)
@@ -125,6 +172,11 @@ internal sealed class EphemeralProcessTrace(ProcessContinuationIdentity continua
             if (expanded is not null)
                 return expanded;
             var trace = ImmutableArray.CreateBuilder<ProcessTraceEvent>(Count);
+            for (var i = 0; i < prefixLength; i++)
+            {
+                var entry = prefix![i]!.Metadata with { Token = prefixToken };
+                new Slot(entry).Expand(trace, header, continuation);
+            }
             for (var block = first; block is not null; block = block.Next)
             {
                 for (var i = 0; i < block.Used; i++)
@@ -132,6 +184,7 @@ internal sealed class EphemeralProcessTrace(ProcessContinuationIdentity continua
             }
             var result = header with { Trace = trace.MoveToImmutable() };
             Volatile.Write(ref expanded, result);
+            prefix = null;
             first = last = null;
             return result;
         }

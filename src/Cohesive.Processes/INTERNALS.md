@@ -437,10 +437,14 @@ An activation without optional admission or cancellation observations needs no g
 sorting. Fork and partition counters are created on the first admission. The v1 token derivation
 still hashes the same length-prefixed UTF-8 bytes, using bounded stack storage for short inputs.
 
-The ephemeral executor records the same ordered events as the reducer runs. Local entries store
-token, node, branch, detail, operation occurrence and resolved source references in small blocks.
-Their position supplies the sequence. Definition, continuation and activation are shared within the
-decision. Events carrying interactions or protected receipts are captured as complete records.
+The ephemeral executor records each event as it occurs. A compiled plan can share immutable
+metadata for a prefix of up to 32 entries, indexed by position. Each position is published once.
+The decision retains its own token and prefix length. Only node entry, branch selection, operation
+completion, advancement and terminal events qualify, with exact matches on all non-token fields.
+The first difference, token change, complete event or size limit sends the rest of that decision to
+private blocks. The shared metadata contains no activation, token, interaction or receipt.
+Sequence follows append order. Definition, continuation and activation come from the decision.
+Events carrying interactions or protected receipts are captured as complete records.
 The first read of `ProcessActivationDecision.Evidence` expands the public trace once and releases
 the blocks. Copies and concurrent readers share that result. Expansion needs no plan, host,
 transaction, clock or reducer. This saves allocations when callers only consume the outcome.

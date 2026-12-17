@@ -161,10 +161,11 @@ public sealed class EphemeralProcessExecutorTests
             entered, operation with { ReceiptReference = Value("protected") }, advance,
             advance, advance, entered
         ];
+        var plan = Plan();
         // Every prefix can be the endpoint of a failure or interruption.
         for (int length = 0; length <= events.Length; length++)
         {
-            var buffer = new EphemeralProcessTrace(continuation);
+            var buffer = new EphemeralProcessTrace(continuation, plan);
             var expected = events.Take(length).Select((e, i) => e with { Sequence = i }).ToArray();
             foreach (var e in expected)
             {
@@ -178,6 +179,46 @@ public sealed class EphemeralProcessExecutorTests
             var result = buffer.Materialize(header);
             Assert.Equal<ProcessTraceEvent>(expected, result.Trace);
             Assert.Same(result, buffer.Materialize(header));
+        }
+    }
+
+    [Fact]
+    public void ConcurrentDeferredTracesKeepLocalIdentityAndDivergentSuffixes()
+    {
+        var plan = Plan();
+        ImmutableArray<string> sources = ["shared-source"];
+        // Race first publication, then read in reverse after all appenders finish.
+        var runs = Enumerable.Range(0, 64).AsParallel().AsOrdered().Select(index =>
+        {
+            ProcessContinuationIdentity id = new(new($"instance/{index}"), new("attempt"));
+            ProcessExecutionEvidence header = new(Transition, new($"activation/{index}"),
+                ProcessActivationCause.Start, null, []);
+            var buffer = new EphemeralProcessTrace(id, plan);
+            var expected = new List<ProcessTraceEvent>();
+            for (var i = 0; i < 40; i++)
+            {
+                TokenId token = new($"token/{index}/{(index % 3 == 0 && i >= 7 ? 1 : 0)}");
+                var occurrence = i == 10 && index % 2 == 0 ? 99 : i;
+                ProcessTraceEvent item = new(i, ProcessTraceEventKind.OperationCompleted, Transition, id,
+                    header.Activation, token, new("node"), null, null, "completed", sources,
+                    OperationOccurrence: occurrence);
+                if (i == 12 && index % 5 == 0)
+                {
+                    item = item with { ReceiptReference = Value($"receipt/{index}") };
+                    buffer.Append(new() { Complete = item });
+                }
+                else
+                    buffer.Append(new(item.Kind, token, item.Node, null, item.Detail, sources, occurrence));
+                expected.Add(item);
+            }
+            return (buffer, header, expected);
+        }).ToArray();
+
+        foreach (var (buffer, header, expected) in runs.Reverse())
+        {
+            var evidence = buffer.Materialize(header);
+            Assert.Equal<ProcessTraceEvent>(expected, evidence.Trace);
+            Assert.Same(evidence, buffer.Materialize(header));
         }
     }
 
