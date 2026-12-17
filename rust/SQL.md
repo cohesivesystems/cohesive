@@ -98,3 +98,60 @@ database, set `COHESIVE_STORAGE_TEST_URL` and run
 The fixture uses connection-local temporary tables. The
 [live query suite](DATABASES.md) compares both adapters to Lean and checks
 the approved physical plans.
+
+## Rendering cost
+
+[SqlParameterSlots](../src/adapters/Cohesive.Adapters.Sql/SqlParameterSlots.cs)
+keeps the C# binding order in a list and resolves runtime names through a
+case-sensitive dictionary. The [Rust allocator](src/sql.rs) borrows keys
+from the input tree until the final template takes ownership. It uses the
+ordered vector alone for up to 16 distinct keys, then builds a lookup index
+once. Only the vector determines marker numbers. The same allocator serves
+typed query arguments and keeps the trusted partition separate.
+
+A local threshold sweep found little benefit from hashing the first few
+names. At 64 distinct names, switching after 16 took about 3.7 µs against
+5.7 µs for a linear scan. The extra index uses memory proportional to the
+number of distinct names during compilation. Repeating one name never
+creates an index. The SQL writer starts with 128 bytes for small commands
+and appends escaped identifier spans, numbers and placeholders directly.
+The finished template still owns the text and each distinct binding name.
+
+To compare the working tree against the original DSL, run from the repository
+root with that trusted commit available locally.
+
+```sh
+python3 rust/bench/sql.py 46bf069339d3812dd7040fb99d2e4e28fd607f81
+```
+
+The [driver](bench/sql.py) compiles the [same standalone harness](bench/sql.rs)
+against each revision with `rustc -O`. Separate counting builds verify the
+SQL text and ordered bindings and count allocator calls for one operation.
+Timing builds use 100 warmups and nine timed batches per case, with 20,000
+iterations for each small case and 40,000 divided by width for wider cases.
+The report takes the median of six batch medians per revision, alternating
+the order in pairs. Each iteration includes dropping the result.
+
+The wide cases project either distinct names or one repeated name. They
+measure rendering alone. The aggregate and dispatch edit cases also measure
+tree construction plus rendering. Driver I/O, placement, and database
+execution are outside these measurements. The host reuses admitted templates
+when executing requests.
+
+Local example on Apple Silicon (arm64 macOS, rustc 1.98.1, optimized),
+comparing `46bf0693` with `20c52c20`. The timing and allocation runs used
+separate executables. All ten cases matched on SQL text and ordered names.
+The last two columns count allocation calls and reallocation calls separately.
+
+| Operation | Before µs | After µs | Speedup | Allocations before → after | Reallocations before → after |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Aggregate build and render | 1.185 | 0.570 | 2.08× | 36 → 23 | 14 → 0 |
+| Aggregate render | 0.849 | 0.200 | 4.24× | 18 → 5 | 14 → 0 |
+| Edit build and render | 1.011 | 0.522 | 1.94× | 35 → 21 | 8 → 0 |
+| Edit render | 0.777 | 0.261 | 2.97× | 21 → 7 | 8 → 0 |
+| 64 distinct | 8.485 | 4.462 | 1.90× | 132 → 70 | 66 → 6 |
+| 64 repeated | 3.618 | 1.313 | 2.76× | 132 → 4 | 7 → 2 |
+| 256 distinct | 76.313 | 16.713 | 4.57× | 516 → 264 | 262 → 10 |
+| 256 repeated | 13.804 | 4.543 | 3.04× | 516 → 4 | 9 → 4 |
+| 1,024 distinct | 1,025.643 | 63.618 | 16.12× | 2,052 → 1,034 | 1,034 → 14 |
+| 1,024 repeated | 58.605 | 17.432 | 3.36× | 2,052 → 4 | 11 → 6 |
