@@ -1,0 +1,135 @@
+//! PostgreSQL acquisition for the entity store. The normalized-table SQL
+//! adapter has different bindings. Here a row is a validated JSONB document
+//! and the physical key includes the deployment's partition route.
+use super::{Json, PostgresApplication, Result, Row, database};
+use crate::plan::query::{QueryPlan, TextLookup};
+use futures_util::TryStreamExt;
+use sqlx::{AssertSqlSafe, SqlSafeStr, SqlStr};
+use std::sync::Arc;
+
+const SNAPSHOT_ROWS: usize = 20_000;
+const FULL: &str = "SELECT root,key,route,body FROM cohesive.entities WHERE root=ANY($2) ORDER BY ordinal LIMIT $1";
+
+pub(super) struct Catalog {
+    roots: Vec<usize>,
+    selective: Option<(SqlStr, Vec<TextLookup>)>,
+}
+
+impl Catalog {
+    pub(super) fn prepare(roots: Vec<usize>, q: &QueryPlan) -> Self {
+        // One LIMIT plus three bound parameters per scan. PostgreSQL encodes
+        // the count in an unsigned 16-bit field.
+        let selective = q
+            .text_lookups()
+            .filter(|keys| !keys.is_empty() && keys.len() <= (u16::MAX as usize - 1) / 3)
+            .filter(|keys| {
+                !keys
+                    .iter()
+                    .any(|k| k.field.as_ref().is_some_and(|name| name.contains('\0')))
+            })
+            .map(|keys| (statement(&keys), keys));
+        Self { roots, selective }
+    }
+}
+
+/// Only ordinal placeholders enter SQL. Even JSON property names are bound.
+/// A single statement gives all branches one snapshot at READ COMMITTED.
+fn statement(keys: &[TextLookup]) -> SqlStr {
+    let branch = |(i, lookup): (usize, &TextLookup)| {
+        let root = 2 + 3 * i;
+        let (arg, selector) = (root + 1, root + 2);
+        let predicate = if lookup.field.is_some() {
+            format!(r#"(body ->> ${selector}::text) COLLATE "C" = ${arg}"#)
+        } else {
+            format!("key=${arg} AND route=${selector}")
+        };
+        format!(
+            "SELECT root,key,route,body,ordinal FROM cohesive.entities \
+                 WHERE root=${root} AND {predicate}"
+        )
+    };
+    let branches = keys
+        .iter()
+        .enumerate()
+        .map(branch)
+        .collect::<Vec<_>>()
+        .join(" UNION ALL ");
+    let sql = format!(
+        "SELECT root,key,route,body FROM ({branches}) AS candidates ORDER BY ordinal LIMIT $1"
+    );
+    AssertSqlSafe(Arc::<str>::from(sql)).into_sql_str()
+}
+
+impl PostgresApplication {
+    pub(super) async fn acquire_rows_in(
+        &self,
+        i: usize,
+        q: &QueryPlan,
+        args: Row,
+        conn: Option<&mut sqlx::PgConnection>,
+    ) -> Result<Vec<Row>> {
+        let catalog = &self.sources[&i];
+        let roots = &catalog.roots;
+        let names: Vec<_> = roots
+            .iter()
+            .map(|&r| self.app.root(r).entity.as_str())
+            .filter(|id| !self.remotes.contains_key(*id))
+            .collect();
+        let mut tables = vec![Vec::new(); roots.len()];
+        // Keep mixed authorities and arguments outside PostgreSQL text's
+        // domain on the snapshot path. Never retry after a provider failure.
+        let selected = catalog.selective.as_ref().filter(|(_, keys)| {
+            names.len() == roots.len()
+                && keys
+                    .iter()
+                    .all(|k| k.argument(&args).is_some_and(|v| !v.contains('\0')))
+        });
+        let sql = selected.map_or_else(|| FULL.into_sql_str(), |(sql, _)| sql.clone());
+        let mut query = sqlx::query_as::<_, (String, String, Vec<String>, Json)>(sql)
+            .bind(SNAPSHOT_ROWS as i64 + 1);
+        if let Some((_, keys)) = selected {
+            for (&root, lookup) in names.iter().zip(keys) {
+                let arg = lookup.argument(&args).ok_or("expected text argument")?;
+                query = query.bind(root).bind(arg);
+                query = match &lookup.field {
+                    None => query.bind(self.route(root, arg)),
+                    Some(name) => query.bind(name),
+                };
+            }
+        } else {
+            query = query.bind(&names);
+        }
+        let mut stream = match conn {
+            Some(c) => query.fetch(c),
+            None => query.fetch(&self.pool),
+        };
+        let mut remaining = SNAPSHOT_ROWS;
+        while let Some((root, key, route, body)) = stream.try_next().await.map_err(database)? {
+            if route != self.route(&root, &key) {
+                return Err("stored entity outside its admitted partition".into());
+            }
+            remaining = remaining
+                .checked_sub(1)
+                .ok_or_else(|| format!("{}: snapshot exceeds {SNAPSHOT_ROWS} rows", q.id()))?;
+            let j = roots
+                .iter()
+                .position(|&r| self.app.root(r).entity == root)
+                .ok_or("unexpected query source")?;
+            tables[j].push(self.app.decode(self.app.root(roots[j]), &key, body)?);
+        }
+        drop(stream);
+        for remote in self.remotes.values().filter(|r| r.reads.contains(&i)) {
+            let j = roots
+                .iter()
+                .position(|&r| self.app.root(r).entity == remote.root)
+                .ok_or("unresolved remote scan")?;
+            for (key, body) in remote.snapshot().await? {
+                remaining = remaining
+                    .checked_sub(1)
+                    .ok_or("mixed snapshot row limit exceeded")?;
+                tables[j].push(self.app.decode(self.app.root(roots[j]), &key, body)?);
+            }
+        }
+        q.evaluate_rows(&args, &tables)
+    }
+}

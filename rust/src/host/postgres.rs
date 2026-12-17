@@ -1,7 +1,7 @@
 //! PostgreSQL interpretation for a single pinned application on an isolated
 //! database. Direct and unscoped commands commit individually. A declared
 //! transaction owns all participating reads, writes and receipts.
-//! Catalog queries run in memory over one PostgreSQL statement snapshot,
+//! Catalog queries evaluate over one optionally filtered PostgreSQL snapshot,
 //! optionally combined with an explicitly independent remote observation.
 //! Automatic recovery retains serial observations. Direct commands always
 //! leave uncertain mutation retries to the caller with a stable occurrence.
@@ -15,7 +15,6 @@ use crate::{
         query::live::postgres_options,
     },
 };
-use futures_util::TryStreamExt;
 use serde_json::{Value as Json, json};
 use sqlx::{ConnectOptions, PgPool, Postgres, Transaction, postgres::PgPoolOptions};
 use std::collections::BTreeMap;
@@ -33,6 +32,7 @@ mod admission;
 mod atomic;
 #[cfg(test)]
 mod atomic_tests;
+mod catalog;
 mod cosmos;
 mod deployment;
 mod http;
@@ -49,7 +49,7 @@ mod recovery_tests;
 mod saga_tests;
 use concurrency::Step;
 pub use recovery::{Admission, WorkflowStatus};
-type Sources = BTreeMap<usize, Vec<usize>>;
+type Sources = BTreeMap<usize, catalog::Catalog>;
 pub use qualification::StorageQualification;
 #[cfg(test)]
 mod concurrency_tests;
@@ -92,7 +92,7 @@ impl PostgresApplication {
             }
         }
         app.queries()
-            .map(|(i, q)| Ok((i, q.storage_sources(app)?)))
+            .map(|(i, q)| Ok((i, catalog::Catalog::prepare(q.storage_sources(app)?, q))))
             .collect()
     }
 
@@ -360,7 +360,7 @@ impl PostgresApplication {
     }
 
     /// Evaluate the catalog over a PostgreSQL snapshot and any approved independent read.
-    /// Fail the whole read if its declared sources exceed 20,000 rows in total.
+    /// Fail the whole read if acquisition exceeds 20,000 rows, after any proven filters.
     pub async fn query(&self, method: &str, args: Json) -> Result<Vec<Json>> {
         let i = self.app.method(method)?;
         let Action::Catalog(q) = &self.app.ops[i].action else {
@@ -386,62 +386,6 @@ impl PostgresApplication {
         args: Row,
     ) -> Result<Vec<Row>> {
         self.acquire_rows_in(i, q, args, None).await
-    }
-
-    async fn acquire_rows_in(
-        &self,
-        i: usize,
-        q: &crate::plan::query::QueryPlan,
-        args: Row,
-        conn: Option<&mut sqlx::PgConnection>,
-    ) -> Result<Vec<Row>> {
-        let roots = &self.sources[&i];
-        let names: Vec<_> = roots
-            .iter()
-            .map(|&r| self.app.root(r).entity.as_str())
-            .filter(|id| !self.remotes.contains_key(*id))
-            .collect();
-        let mut tables = vec![Vec::new(); roots.len()];
-        // Separate acquisition budget from endpoint result limits. Never
-        // expose a prefix when either bound or a stored invariant fails.
-        const SNAPSHOT_ROWS: usize = 20_000;
-        let query = sqlx::query_as::<_, (String, String, Vec<String>, Json)>(
-            "SELECT root,key,route,body FROM cohesive.entities WHERE root=ANY($1) ORDER BY ordinal LIMIT $2",
-        )
-        .bind(&names)
-        .bind(SNAPSHOT_ROWS as i64 + 1);
-        let mut stream = match conn {
-            Some(c) => query.fetch(c),
-            None => query.fetch(&self.pool),
-        };
-        let mut remaining = SNAPSHOT_ROWS;
-        while let Some((root, key, route, body)) = stream.try_next().await.map_err(database)? {
-            if route != self.route(&root, &key) {
-                return Err("stored entity outside its admitted partition".into());
-            }
-            remaining = remaining
-                .checked_sub(1)
-                .ok_or_else(|| format!("{}: snapshot exceeds {SNAPSHOT_ROWS} rows", q.id()))?;
-            let j = roots
-                .iter()
-                .position(|&r| self.app.root(r).entity == root)
-                .ok_or("unexpected query source")?;
-            tables[j].push(self.app.decode(self.app.root(roots[j]), &key, body)?);
-        }
-        drop(stream);
-        for remote in self.remotes.values().filter(|r| r.reads.contains(&i)) {
-            let j = roots
-                .iter()
-                .position(|&r| self.app.root(r).entity == remote.root)
-                .ok_or("unresolved remote scan")?;
-            for (key, body) in remote.snapshot().await? {
-                remaining = remaining
-                    .checked_sub(1)
-                    .ok_or("mixed snapshot row limit exceeded")?;
-                tables[j].push(self.app.decode(self.app.root(roots[j]), &key, body)?);
-            }
-        }
-        q.evaluate_rows(&args, &tables)
     }
 
     /// Commit one initialization under a newly allocated key.

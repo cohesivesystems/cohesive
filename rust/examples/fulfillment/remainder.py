@@ -168,6 +168,23 @@ def exercise(args, tmp, url, sql):
     with serve(args, tmp, url, None) as base:
         check("legacy", 1)
         check("first", 2)
+        # A large unrelated bag must not crowd out the two matching rows.
+        # A large matching bag still breaches the acquisition limit before
+        # either a partial result or a cardinality outcome can escape.
+        sql("""
+          INSERT INTO cohesive.entities (root, key, route, body)
+          SELECT root, 'extra-' || i, route,
+                 jsonb_set(body, '{id}', to_jsonb('extra-' || i))
+          FROM cohesive.entities CROSS JOIN generate_series(1, 20000) AS i
+          WHERE key = 'line-many-0'
+        """)
+        check("legacy", 1)
+        cancel("many", 503)
+        balance("many", 503)
+        # Selected document fields still undergo route validation.
+        sql("UPDATE cohesive.entities SET route=ARRAY['wrong'] WHERE key='line-legacy-0'")
+        balance("legacy", 503)
+        cancel("legacy", 503)
     print("HTTP transactions passed admission, rollback, replay, restart and shipment races")
 
 

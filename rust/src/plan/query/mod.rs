@@ -1,6 +1,10 @@
 //! Read-only execution of catalog queries. Application and query loaders share
 //! the artifact envelope, source selectors, enum catalog and expression engine.
 mod access;
+#[cfg(feature = "databases")]
+mod lookup;
+#[cfg(feature = "databases")]
+pub(crate) use lookup::TextLookup;
 mod adapter;
 mod aggregate;
 mod batch;

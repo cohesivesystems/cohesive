@@ -632,12 +632,27 @@ curl -sS "$base/orders/$ORDER_ID/details"
   reference. The serial process interpreter identifies each step by its
   compiled task slot within a durable invocation. It excludes loops, forks,
   waits and child calls because those require richer occurrence identities.
-* Key lookups run in PostgreSQL. Catalog queries read one ordered statement
-  snapshot per invocation and execute filters, joins and collection in Rust.
-  This JSONB adapter has no SQL pushdown. It rejects snapshots over 20,000
-  source rows and retains the interpreter work limit. These limits can fail
-  small results over large datasets. They are separate from the public limits
-  of 1,000 reservations and 1,000,000 encoded bytes per view.
+* Key lookups run in PostgreSQL. [Catalog acquisition](../../src/host/postgres/catalog.rs)
+  reads an ordered statement snapshot on the caller's transaction when present.
+  The host can push mandatory text equalities into that statement. The
+  [bound query](../../src/plan/query/lookup.rs) must prove a direct filter
+  for every source. For example, if an order ID equals the request argument
+  and the child receives that same ID, both scans can use the argument.
+  A different correlation field, a repeated source, a join or a remote
+  participant keeps the full snapshot path for that query.
+* PostgreSQL matches an identity by root, route and key. Other fields use
+  bound JSONB property names and exact text comparison under C collation.
+  There is no secondary index requirement. Such a predicate may still scan
+  a table. All branches share one snapshot even under read committed.
+  Rust checks the acquired routes, keys, shapes and invariants and reruns
+  the original operators, including filters, grouping and scalar cardinality.
+  Rows excluded by acquisition are outside these checks. A selective read
+  cannot detect corruption elsewhere in the store.
+* Acquisition rejects more than 20,000 candidate rows across sources after
+  pushdown, probing one extra row without publishing a prefix. Full snapshots
+  retain the same limit over the complete sources. The interpreter work
+  limit applies to the acquired bags. Public view limits of 1,000 reservations
+  and 1,000,000 encoded bytes remain separate.
 * The [Lean application](../../../lean/Examples/Benchmark.lean) owns entity routes,
   workflow admission and polling, and both view projections.
   [The generic CLI](../../src/bin/shared/database.rs) mounts the shared router. There is no public JSON Lines listener.
