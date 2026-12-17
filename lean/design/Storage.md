@@ -653,7 +653,7 @@ sources and the logical destination labels. SQLite names belong to placement.
 
 ```lean
 import Cohesive
-open Cohesive Cohesive.Rooted
+open Cohesive Cohesive.Portable Cohesive.Rooted
 open scoped Cohesive.Entity Cohesive.ExpressionSyntax
 
 def LoadEdit := shape { id : text, dispatchLane : text, dispatchNote : text }
