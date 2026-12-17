@@ -126,7 +126,7 @@ internal static class SdkCatalog
             "Publish per-input query results with PostgresPerInputIndex, WatchMapped and WatchMappedThrough.",
             "Elasticsearch search cutover capture mutable owner indirect changes view dependencies trigger CDC alias " +
             "direct writers rebuild publish publication ElasticPerInputDocuments PrepareIndex DefinePerInput PublishOnDemand " +
-            "ExecuteTaggedAsync PublicationTag CaptureContext PublicationContext ElasticPublicationFixture publication test fixture ObservePublication telemetry tracing lag retries acknowledgement outbox",
+            "TryParseTraceparent traceparent FromHeaders IsSampled ExecuteTaggedAsync PublicationTag PublicationScanMeter WaitUntilReadyAsync WaitForDeliveryAsync scan entries CaptureContext PublicationContext ElasticPublicationFixture publication test fixture ObservePublication telemetry tracing lag retries acknowledgement outbox",
             "Use Materialization.DefinePerInput(id, query). Declare Route<T>(row => row.Key) only for direct " +
             "sources whose input key cannot be inferred. Call PrepareIndex(reader, inputs, target) with the prepared " +
             "PostgreSQL reader, complete baseline keys and a generation-aware target such as ElasticPerInputDocuments.\n\n" +
@@ -138,7 +138,9 @@ internal static class SdkCatalog
             "Host the index once. For explicit cutover call PublishOnDemand with a transient retry predicate before startup, " +
             "then RequestPublicationAsync. Serve source reads until StatusAsync reports Active > 0. " +
             "ObservePublication reads optional edit context in the page snapshot and enqueues an active replacement " +
-            "receipt with lag and retries in the claim transaction. See snippets CaptureContext and ElasticPublicationFixture for tagged writes and HTTP tests.",
+            "receipt with lag and retries in the claim transaction. Use PublicationTag.FromHeaders with ExecuteTaggedAsync for a validated " +
+            "transactional write and context.IsSampled() to select trace fields. See snippets CaptureContext, ExecuteTaggedAsync " +
+            "and ElasticPublicationFixture for enrollment, writes, readiness, delivery and PublicationScanMeter.",
             "VenueCapture.cs"),
         new("materialization", "Cohesive.Adapters.Postgres",
             "Maintain a persisted view asynchronously with MaterializeAsyncRows.",
@@ -167,9 +169,9 @@ internal static class SdkCatalog
 
     internal static readonly IReadOnlyList<Example> Examples = Array.AsReadOnly<Example>(
     [
-        new(Capture, "ExecuteTaggedAsync", "Bind and execute a tagged command in an owned transaction."),
+        new(Capture, "ExecuteTaggedAsync", "Validate traceparent with PublicationTag.FromHeaders and run a tagged command in an owned transaction."),
         new(Capture, "CaptureContext", "Capture transaction settings for direct and indirect changes without custom triggers."),
-        new(Capture, "ElasticPublicationFixture", "Test compressed page replacement and export retries over loopback HTTP."),
+        new(Capture, "ElasticPublicationFixture", "Wait for readiness and delivery, assert retries and measure scan entries with PublicationScanMeter."),
         new(Capture, "ObservePublication", "Associate an edit with the active page and enqueue a receipt for independent export."),
         new(Capture, "WatchMapped", "Bind a direct page key through the prepared reader. Register each source once."),
         new(Capture, "WatchMappedThrough", "The parent carries the page key. For a single proven join to its identity the selector is optional."),

@@ -1,4 +1,5 @@
 using Cohesive.Adapters.Postgres;
+using Cohesive.Adapters.Postgres.Testing;
 using Cohesive.Adapters.Elastic.Testing;
 using Cohesive.Storage.Materialization;
 using Npgsql;
@@ -38,13 +39,15 @@ internal static class VenueCapture
         // in the supplied claim transaction. Source.Context has Writer, Kind, Traceparent, Version.
         index.CaptureContext<Capacity>("capacity").CaptureContext<Booking>("booking")
             .ObservePublication("venue", "terminal", stage);
-        // For writes see cohesive snippet ExecuteTaggedAsync. Use SetAsync for an existing transaction.
+        // Use receipt.Source.Context.IsSampled() to decide whether to include trace fields.
+        // See snippet ExecuteTaggedAsync for PublicationTag.FromHeaders and transactional writes.
         // External writers can SET LOCAL venue.traceparent and venue.source_version (writer defaults to terminal).
         #endregion CaptureContext
         #region ExecuteTaggedAsync
         // Pass null instead of a tag for ordinary writes. The helper owns commit and rollback.
         // Bind the supplied command. A command from db.CreateCommand cannot be rebound.
-        var tag = new PublicationTag("venue", traceparent, version, "api", DateTimeOffset.UtcNow);
+        // Missing or malformed headers yield null. Both 00 and 01 flags preserve the edit.
+        var tag = PublicationTag.FromHeaders("venue", traceparent, version, "api", DateTimeOffset.UtcNow);
         var seats = await PublicationContext.ExecuteTaggedAsync<object?>(db,
             "UPDATE capacity SET seats=$1 WHERE venue=$2 RETURNING seats", tag, (cmd, token) =>
             {
@@ -55,15 +58,25 @@ internal static class VenueCapture
         #endregion ExecuteTaggedAsync
     }
 
-    internal static async Task Test(Func<string,string,Task> run)
+    internal static async Task Test(NpgsqlDataSource db, Func<string,string,Task> start,
+        Func<CancellationToken,Task<bool>> ready, Func<Task> edit, Func<Task> stop)
     {
         #region ElasticPublicationFixture
         // using Cohesive.Adapters.Elastic.Testing; reference Cohesive.Adapters.Elastic
         await using var fixture = new ElasticPublicationFixture("venues", "venues-g1");
         fixture.FailWrites("A", 2);
         fixture.FailExports(1);
-        await run(fixture.Url, fixture.CollectorUrl);
-        // After waiting for delivery. Poll ReplacementCount("A") for successful writes (HTTP 201).
+        // using Cohesive.Adapters.Postgres.Testing; isolate the database and finish setup first.
+        var meter = await PublicationScanMeter.StartAsync(db);
+        await start(fixture.Url, fixture.CollectorUrl);
+        try
+        {
+            await fixture.WaitUntilReadyAsync(ready); // poll application state, up to 30s
+            await edit();
+            await fixture.WaitForDeliveryAsync(expected: 1);
+        }
+        finally { await stop(); } // close app connections to flush statistics
+        var entries = await meter.ReadAsync(); // sequential rows + index entries since StartAsync
         fixture.AssertReplacement("A");
         fixture.AssertRetries("A", expected: 2);
         fixture.AssertDelivered(expected: 1);

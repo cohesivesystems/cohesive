@@ -1289,3 +1289,19 @@ Omitting the grant fails binding. A denied invocation aborts the transaction.
 The query uses the existing transaction and enforces its declared row and
 byte limits. ReadCommitted gives a snapshot per statement. Use PointRead to
 lock mutable inputs before deciding a write, or select stronger isolation.
+
+### Tag an API write
+
+Pass one traceparent and one opaque source version to
+`PublicationTag.FromHeaders("venue", traceparent, version, "api", startedAt)`.
+Invalid or absent context yields a null tag. Pass the result to
+`PublicationContext.ExecuteTaggedAsync` and bind parameters on the supplied command.
+Use `SetAsync` when the caller already owns the transaction. A valid unsampled edit
+still produces a receipt. Check `receipt.Source.Context.IsSampled()` before exporting
+trace fields. This publication profile accepts version 00 with flags 00 or 01 and
+nonzero lowercase hexadecimal identifiers. See `cohesive snippet ExecuteTaggedAsync`.
+
+In an isolated test database use `Cohesive.Adapters.Postgres.Testing.PublicationScanMeter.StartAsync(db)`
+after setup. Stop the host and close its connections before awaiting `meter.ReadAsync()`.
+The result includes sequential rows and index entries across all user tables, including
+other sessions. Statistics can lag. Reset or lost counters invalidate the measurement.

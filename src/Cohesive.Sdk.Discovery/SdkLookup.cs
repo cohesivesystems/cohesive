@@ -95,9 +95,13 @@ internal sealed class SdkLookup
             hit.Member is IMethodSymbol { Name: "Source", ContainingType.Name: "DomainModelDsl" }))
             return source;
         if (page.Any(hit => hit.Library.Pin.Id == "Cohesive.Adapters.Postgres" &&
-            hit.Member.Name is "ExecuteTaggedAsync" or "PublicationTag"))
+            hit.Member.Name is "ExecuteTaggedAsync" or "PublicationTag" or "FromHeaders" or "TryParseTraceparent" or "IsSampled"))
             return "See cohesive learn typed-capture and snippet CaptureContext for source enrollment. " +
                 SdkCatalog.FindExample("ExecuteTaggedAsync").Code;
+        if (page.Any(hit => (hit.Library.Pin.Id, hit.Member.Name) is
+            ("Cohesive.Adapters.Postgres", "PublicationScanMeter")
+            or ("Cohesive.Adapters.Elastic", "WaitUntilReadyAsync" or "WaitForDeliveryAsync")))
+            return SdkCatalog.FindExample("ElasticPublicationFixture").Code;
         if (page.Any(hit => (hit.Library.Pin.Id, hit.Member.Name) is
             ("Cohesive.Adapters.Postgres", "CaptureContext" or "PublicationContext" or "ObservePublication" or "PublishOnDemand" or "PublicationEdit" or "PublicationReceipt")
             or ("Cohesive.Adapters.Elastic", "ElasticPublicationFixture" or "ElasticPerInputDocuments")

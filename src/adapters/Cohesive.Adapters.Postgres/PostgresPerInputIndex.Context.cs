@@ -5,11 +5,40 @@ using Npgsql;
 namespace Cohesive.Adapters.Postgres;
 
 /// <summary>Transaction-local metadata for a source change. Use a stable low-cardinality writer name.</summary>
-public sealed record PublicationTag(string Prefix, string Traceparent, string Version, string Writer, DateTimeOffset StartedAt);
+public sealed record PublicationTag(string Prefix, string Traceparent, string Version, string Writer, DateTimeOffset StartedAt)
+{
+    /// <summary>Build a tag from one traceparent and an opaque nonempty source version.
+    /// Missing or malformed context returns null so the business write can proceed untagged.</summary>
+    public static PublicationTag? FromHeaders(string prefix, string? traceparent, string? version,
+        string writer, DateTimeOffset startedAt) =>
+        PublicationContext.TryParseTraceparent(traceparent, out _) && !string.IsNullOrEmpty(version)
+            ? new(prefix, traceparent!, version, writer, startedAt) : null;
+}
 
 /// <summary>Source of a tagged write. Treat trace and version as untrusted data, never as metric labels.</summary>
-public sealed record PublicationContext(string Writer, string Kind, string Traceparent, string Version)
+public sealed partial record PublicationContext(string Writer, string Kind, string Traceparent, string Version)
 {
+    // Keep the wire shape identical for API writes and the PostgreSQL trigger used by external writers.
+    internal const string TraceShape = "00-[0-9a-f]{32}-[0-9a-f]{16}-0[01]";
+
+    [GeneratedRegex(@"\A" + TraceShape + @"\z", RegexOptions.CultureInvariant)]
+    private static partial Regex TracePattern();
+
+    /// <summary>Accept lowercase version 00 traceparents with nonzero ids and flags 00 or 01.
+    /// A valid unsampled context returns true with sampled=false.</summary>
+    public static bool TryParseTraceparent(string? value, out bool sampled)
+    {
+        sampled = false;
+        if (value is not { Length: 55 } || !TracePattern().IsMatch(value) ||
+            !value.AsSpan(3, 32).ContainsAnyExcept('0') || !value.AsSpan(36, 16).ContainsAnyExcept('0'))
+            return false;
+        sampled = value[^1] == '1';
+        return true;
+    }
+
+    /// <summary>True for a valid sampled trace. Unsampled edits still produce publication metrics.</summary>
+    public bool IsSampled() => TryParseTraceparent(Traceparent, out var sampled) && sampled;
+
     internal static void Validate(string name)
     {
         if (!Regex.IsMatch(name, @"\A[a-z][a-z0-9_]{0,62}\z", RegexOptions.CultureInvariant))
@@ -122,7 +151,7 @@ public sealed partial class PostgresPerInputIndex<TResult>
             IF TG_OP <> 'TRUNCATE' THEN
                 trace_id := current_setting('{{contextPrefix}}.traceparent', true);
                 version_id := nullif(current_setting('{{contextPrefix}}.source_version', true),'');
-                IF version_id IS NOT NULL AND trace_id COLLATE "C" ~ '^00-[0-9a-f]{32}-[0-9a-f]{16}-0[01]$'
+                IF version_id IS NOT NULL AND trace_id COLLATE "C" ~ '^{{PublicationContext.TraceShape}}$'
                    AND substr(trace_id,4,32) <> repeat('0',32) AND substr(trace_id,37,16) <> repeat('0',16) THEN
                     captured := jsonb_build_object(
                         'Sequence', nextval('{{schema}}.edit_sequence'), 'Id', gen_random_uuid()::text,

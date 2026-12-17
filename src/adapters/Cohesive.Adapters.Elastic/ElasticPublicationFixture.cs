@@ -53,6 +53,47 @@ public sealed class ElasticPublicationFixture : IAsyncDisposable
     public void AssertDelivered(int expected) =>
         AssertCount("accepted deliveries", expected, Exports.Count(e => e.Status == 204));
 
+    /// <summary>Poll the application's readiness condition, tolerating connection errors during startup.
+    /// The probe receives the deadline token. Other failures propagate. Default timeout is 30 seconds.</summary>
+    public Task WaitUntilReadyAsync(Func<CancellationToken, Task<bool>> ready,
+        TimeSpan? timeout = null, CancellationToken ct = default) =>
+        WaitAsync(ready, timeout ?? TimeSpan.FromSeconds(30), "application readiness", ct);
+
+    /// <summary>Wait for at least the cumulative number of accepted deliveries. Use AssertDelivered for exact counts.</summary>
+    public Task WaitForDeliveryAsync(int expected, TimeSpan? timeout = null, CancellationToken ct = default)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegative(expected);
+        return WaitAsync(_ => Task.FromResult(Exports.Count(e => e.Status == 204) >= expected),
+            timeout ?? TimeSpan.FromSeconds(5), $"{expected} accepted deliveries", ct);
+    }
+
+    static async Task WaitAsync(Func<CancellationToken, Task<bool>> probe, TimeSpan timeout, string description,
+        CancellationToken ct)
+    {
+        ArgumentNullException.ThrowIfNull(probe);
+        if (timeout <= TimeSpan.Zero) throw new ArgumentOutOfRangeException(nameof(timeout));
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        deadline.CancelAfter(timeout);
+        var token = deadline.Token;
+        try
+        {
+            while (true)
+            {
+                token.ThrowIfCancellationRequested();
+                try
+                {
+                    if (await probe(token).WaitAsync(token)) return;
+                }
+                catch (HttpRequestException) { /* The host may not have bound its listener yet. */ }
+                await Task.Delay(50, token);
+            }
+        }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested && deadline.IsCancellationRequested)
+        {
+            throw new TimeoutException($"Timed out waiting for {description} after {timeout}.");
+        }
+    }
+
     static void AssertCount(string description, int expected, int actual)
     {
         ArgumentOutOfRangeException.ThrowIfNegative(expected);

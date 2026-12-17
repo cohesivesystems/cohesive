@@ -11,6 +11,11 @@ using Npgsql;
 
 namespace Cohesive.Tests.Postgres;
 
+// The scan meter observes every user table, so concurrent test teardown invalidates its baseline.
+[CollectionDefinition("Publication scan counters", DisableParallelization = true)]
+public sealed class PublicationScanCollection { }
+
+[Collection("Publication scan counters")]
 public sealed class HostedPerInputIndexTests
 {
     public sealed record Stock(string Location, int Units);
@@ -345,6 +350,71 @@ public sealed class HostedPerInputIndexTests
         Assert.Equal(new PublicationContext("api","stock",trace,"v2"), staged.Source.Context);
     }
 
+    const string ValidTrace = "00-0123456789abcdef0123456789abcdef-0123456789abcdef-01";
+
+    [Fact]
+    public void ParsesPublicationHeadersWithoutSuppressingUnsampledMetrics()
+    {
+        foreach (var value in new[] { ValidTrace, ValidTrace[..^1] + "0" })
+        {
+            Assert.True(PublicationContext.TryParseTraceparent(value, out var sampled));
+            Assert.Equal(value == ValidTrace, sampled);
+            var tag = PublicationTag.FromHeaders("venue", value, "v:2", "api", DateTimeOffset.UtcNow);
+            Assert.Equal("v:2", tag!.Version);
+            Assert.Equal(sampled, new PublicationContext("api", "seat", value, "v:2").IsSampled());
+        }
+        foreach (var value in new[] { null, "", ValidTrace + "\n", ValidTrace.ToUpperInvariant(),
+            ValidTrace[..^1] + "2", "01" + ValidTrace[2..], ValidTrace + "," + ValidTrace,
+            "00-" + new string('0', 32) + ValidTrace[35..], ValidTrace[..36] + new string('0', 16) + "-01" })
+        {
+            Assert.False(PublicationContext.TryParseTraceparent(value, out var sampled));
+            Assert.False(sampled);
+            Assert.Null(PublicationTag.FromHeaders("venue", value, "v", "api", DateTimeOffset.UtcNow));
+        }
+        Assert.Null(PublicationTag.FromHeaders("venue", ValidTrace, "", "api", DateTimeOffset.UtcNow));
+    }
+
+    [NativeFact]
+    public async Task MeasuresPublicationReadsAndRejectsDroppedTables()
+    {
+        var settings = new NpgsqlConnectionStringBuilder(Environment.GetEnvironmentVariable("COHESIVE_POSTGRES_TEST_CONNECTION_STRING")!) { Pooling = false };
+        await using var db = NpgsqlDataSource.Create(settings.ConnectionString);
+        var table = "reads_" + Guid.NewGuid().ToString("N");
+        await using var setup = db.CreateCommand($"CREATE TABLE {table} AS SELECT generate_series(1,20) n");
+        await setup.ExecuteNonQueryAsync();
+        var meter = await Cohesive.Adapters.Postgres.Testing.PublicationScanMeter.StartAsync(db);
+        try
+        {
+            await using var connection = await db.OpenConnectionAsync();
+            await using var scan = new NpgsqlCommand($"SELECT sum(n) FROM {table}", connection);
+            await scan.ExecuteScalarAsync();
+            await connection.CloseAsync();
+            using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+            while (await meter.ReadAsync(deadline.Token) < 20) await Task.Delay(50, deadline.Token);
+        }
+        finally
+        {
+            await using var drop = db.CreateCommand($"DROP TABLE {table}");
+            await drop.ExecuteNonQueryAsync();
+        }
+        await Assert.ThrowsAsync<InvalidOperationException>(() => meter.ReadAsync());
+    }
+
+    [Fact]
+    public async Task ReadinessRetriesConnectionErrorsAndRespectsDeadlines()
+    {
+        await using var fixture = new Cohesive.Adapters.Elastic.Testing.ElasticPublicationFixture("venues", "venues-g1");
+        var attempts = 0;
+        await fixture.WaitUntilReadyAsync(_ => ++attempts == 1
+            ? throw new HttpRequestException() : Task.FromResult(attempts == 3));
+        Assert.Equal(3, attempts);
+        await Assert.ThrowsAsync<TimeoutException>(() => fixture.WaitForDeliveryAsync(1, TimeSpan.FromMilliseconds(50)));
+        await Assert.ThrowsAsync<TimeoutException>(() => fixture.WaitUntilReadyAsync(
+            _ => new TaskCompletionSource<bool>().Task, TimeSpan.FromMilliseconds(50)));
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => fixture.WaitUntilReadyAsync(
+            _ => Task.FromResult(false), ct: new CancellationToken(true)));
+    }
+
     [NativeFact]
     public async Task TaggedCommandCommitsOrRollsBackWithoutLeakingContext()
     {
@@ -354,7 +424,7 @@ public sealed class HostedPerInputIndexTests
         await setup.ExecuteNonQueryAsync();
         try
         {
-            var tag = new PublicationTag("venue", "trace", "v2", "api", DateTimeOffset.UtcNow);
+            var tag = PublicationTag.FromHeaders("venue", ValidTrace, "v2", "api", DateTimeOffset.UtcNow);
             var sql = $"INSERT INTO {table} VALUES (nullif(current_setting('venue.source_version', true),'')) RETURNING version";
             await Assert.ThrowsAsync<InvalidOperationException>(() =>
                 PublicationContext.ExecuteTaggedAsync<int>(db, sql, tag, async (cmd, ct) =>
@@ -400,6 +470,7 @@ public sealed class HostedPerInputIndexTests
         Assert.Equal(new[] { 503, 204 }, fixture.Exports.Select(x => x.Status));
         fixture.AssertReplacement("A");
         fixture.AssertRetries("A", 1);
+        await fixture.WaitForDeliveryAsync(1);
         fixture.AssertDelivered(1);
         Assert.Throws<InvalidOperationException>(() => fixture.AssertReplacement("B"));
         Assert.Throws<InvalidOperationException>(() => fixture.AssertDelivered(2));

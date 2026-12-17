@@ -91,3 +91,12 @@ WarehousePage? page = await target.ReadAsync(location, cancellationToken);
 ```
 
 `ReadAsync` reads the active alias. A missing document returns null. A missing alias or unsuccessful Elasticsearch response reports a transport failure. The standard `ElasticPerInputPages<TRow>` target retains its existing document containing Rows.
+
+### Waiting for publication in tests
+
+Use `await fixture.WaitUntilReadyAsync(ready)` with an asynchronous application state
+probe accepting a cancellation token. Connection errors during startup are retried for
+up to 30 seconds. After an edit, `await fixture.WaitForDeliveryAsync(expected: 1)`
+waits up to five seconds for a cumulative successful collector delivery. Follow it
+with `fixture.AssertDelivered(1)` to reject duplicates. Pass explicit deadlines when
+the application contract differs. See `cohesive snippet ElasticPublicationFixture`.
