@@ -4,6 +4,8 @@ using Cohesive.Storage;
 using Cohesive.Transitions.Authoring;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
 using Npgsql;
 
 namespace Cohesive.Adapters.Postgres;
@@ -162,6 +164,17 @@ public static class PostgresPartitionServiceExtensions
     public static IServiceCollection AddPostgresPartition(this IServiceCollection services, string key) =>
         services.AddPostgresPartition(key, static _ => { });
 
+    /// <summary>Report whether this registered partition completed its startup transaction.
+    /// Gate dependent operations when opting into retries. This does not probe ongoing connectivity.</summary>
+    public static bool IsPostgresPartitionReady(this IServiceProvider services, string key) =>
+        services.GetRequiredKeyedService<Startup>(key).Check.IsReady;
+
+    /// <summary>When explicitly enabled, retry transient database failures after host startup.
+    /// Guard dependent work with IsPostgresPartitionReady until initialization commits.</summary>
+    public static IServiceCollection AddPostgresPartition(this IServiceCollection services, string key,
+        bool retryTransientStartup) =>
+        services.AddPostgresPartition(key, static _ => { }, retryTransientStartup);
+
     /// <summary>Initialize mapping defaults and additional rows before hosted workers and the HTTP server start.</summary>
     /// <param name="services">Services containing one unkeyed singleton PostgreSQL persistence registration.</param>
     /// <param name="key">Trusted host partition key.</param>
@@ -169,7 +182,12 @@ public static class PostgresPartitionServiceExtensions
     /// <returns>The service collection.</returns>
     /// <exception cref="ArgumentException">The partition key is blank or already registered.</exception>
     public static IServiceCollection AddPostgresPartition(this IServiceCollection services, string key,
-        Action<PostgresPartitionInitialization> configure)
+        Action<PostgresPartitionInitialization> configure) =>
+        services.AddPostgresPartition(key, configure, retryTransientStartup: false);
+
+    /// <summary>Apply additional initial rows with the same startup policy as the mapped defaults.</summary>
+    public static IServiceCollection AddPostgresPartition(this IServiceCollection services, string key,
+        Action<PostgresPartitionInitialization> configure, bool retryTransientStartup)
     {
         ArgumentNullException.ThrowIfNull(services);
         ArgumentException.ThrowIfNullOrWhiteSpace(key);
@@ -181,7 +199,8 @@ public static class PostgresPartitionServiceExtensions
             var stores = provider.GetServices<PostgresPersistenceRegistration>().ToArray();
             if (stores.Length != 1)
                 throw new InvalidOperationException("AddPostgresPartition requires exactly one PostgreSQL persistence registration.");
-            return new Startup(stores[0], key, configure);
+            return new Startup(stores[0], key, configure, retryTransientStartup,
+                provider.GetService<ILogger<Startup>>() ?? NullLogger<Startup>.Instance);
         });
         // A registration ordinal identifies each check without disclosing trusted partition keys.
         var ordinal = services.Count(d => d.ServiceType == typeof(Startup));
@@ -201,19 +220,23 @@ public static class PostgresPartitionServiceExtensions
             "Check the single store, plain mappings and required initial rows for AddPostgresPartition.", error);
 
     sealed class Startup(PostgresPersistenceRegistration store, string key,
-        Action<PostgresPartitionInitialization> configure) : IHostedLifecycleService
+        Action<PostgresPartitionInitialization> configure, bool retry, ILogger logger)
+        : BackgroundService, IHostedLifecycleService
     {
+        internal PostgresStartupCheck Check { get; } = new("partition initialization", logger);
         readonly Lazy<PostgresPartitionInitialization.Row[]> plan = new(() => store.PreparePartition(key, configure));
         internal void Validate() => _ = plan.Value;
         public Task StartingAsync(CancellationToken token)
         {
             token.ThrowIfCancellationRequested();
-            return store.ApplyPartitionAsync(key, plan.Value, token);
+            Validate(); // Configuration errors must never enter the database retry path.
+            return Check.StartAsync(Apply, retry, token);
         }
-        public Task StartAsync(CancellationToken token) => Task.CompletedTask;
+        Task Apply(CancellationToken token) => store.ApplyPartitionAsync(key, plan.Value, token);
+        protected override Task ExecuteAsync(CancellationToken stoppingToken) =>
+            Check.CompleteAsync(Apply, stoppingToken);
         public Task StartedAsync(CancellationToken token) => Task.CompletedTask;
         public Task StoppingAsync(CancellationToken token) => Task.CompletedTask;
-        public Task StopAsync(CancellationToken token) => Task.CompletedTask;
         public Task StoppedAsync(CancellationToken token) => Task.CompletedTask;
     }
 }

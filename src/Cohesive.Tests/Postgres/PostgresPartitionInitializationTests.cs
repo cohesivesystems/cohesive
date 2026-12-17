@@ -18,6 +18,39 @@ public sealed class PostgresPartitionInitializationTests
                 initialForPartition: factory)).Bind(db, "shop");
 
     [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task UnavailableDatabaseOnlyDefersOptedInPartitions(bool retry)
+    {
+        await using var db = NpgsqlDataSource.Create("Host=127.0.0.1;Port=1;Timeout=1");
+        var builder = Microsoft.Extensions.Hosting.Host.CreateApplicationBuilder();
+        builder.Services.AddSingleton(Mapped(db, "orders", key => new("policy", key, false)));
+        builder.Services.AddPostgresPartition("west", retryTransientStartup: retry);
+        using var host = builder.Build();
+        if (retry)
+            await host.StartAsync();
+        else
+            await Assert.ThrowsAnyAsync<NpgsqlException>(() => host.StartAsync());
+        Assert.False(host.Services.IsPostgresPartitionReady("west"));
+        Assert.Throws<InvalidOperationException>(() => host.Services.IsPostgresPartitionReady("unknown"));
+        await host.StopAsync();
+    }
+
+    [Fact]
+    public async Task DeferredStartupRetriesOnlyTransientFailuresAndReportsCompletion()
+    {
+        var check = new PostgresStartupCheck("probe", Microsoft.Extensions.Logging.Abstractions.NullLogger.Instance);
+        static Task Unavailable(CancellationToken _) => throw new NpgsqlException("offline", new IOException());
+        await check.StartAsync(Unavailable, true, default);
+        Assert.False(check.IsReady);
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            check.CompleteAsync(_ => throw new InvalidOperationException("schema"), default));
+        Assert.False(check.IsReady);
+        await check.CompleteAsync(_ => Task.CompletedTask, default);
+        Assert.True(check.IsReady);
+    }
+
+    [Theory]
     [InlineData("valid", null)]
     [InlineData("wrong", "postgres.partitionKeyMismatch")]
     [InlineData("explicit", "postgres.partitionKeyMismatch")]
@@ -249,6 +282,7 @@ public sealed class PostgresPartitionInitializationTests
 
             using var healthy = HostFor("b");
             await healthy.StartAsync();
+            Assert.True(healthy.Services.IsPostgresPartitionReady("west"));
             Assert.True(started);
             await healthy.StopAsync();
         }

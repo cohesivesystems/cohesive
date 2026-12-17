@@ -158,13 +158,13 @@ sealed partial class ApproveCard : ProcessModel<Approval, Admission>
 
 #endregion ApproveCard
 
-#region PostAs
 record Approval(string Id, string Actor) : IActorCommand;
 
 sealed class ApprovalApi : ApiBindingModel
 {
     public ApprovalApi(NpgsqlDataSource db)
     {
+#region PostAs
         var access = new IdentityServiceInvocationAuthorization("campus", new("Campus"),
             new PostgresMembershipDirectory(db));
         var approve = new ApproveCard();
@@ -179,10 +179,9 @@ sealed class ApprovalApi : ApiBindingModel
                     r => r.RequestedBy, new("cards.request")))
             .Build();
         Bindings.BindAtomic(new("library", "north"), access, service);
+#endregion PostAs
     }
 }
-#endregion PostAs
-
 static class Program
 {
     // Give each loopback host one fixed test identity. Use authenticated callers in production.

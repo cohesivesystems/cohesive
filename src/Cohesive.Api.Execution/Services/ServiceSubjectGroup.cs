@@ -98,6 +98,21 @@ public sealed class ServiceSubjectBuilder<T> where T : struct, Enum
 
     sealed record EmptyCommandBody;
 
+    [System.Text.Json.Serialization.JsonUnmappedMemberHandling(System.Text.Json.Serialization.JsonUnmappedMemberHandling.Disallow)]
+    sealed record StrictEmptyCommandBody;
+
+    /// <summary>Build a literal-route command from the authenticated actor. Set requireEmptyObject to
+    /// reject every JSON property. The body is still required and must be a JSON object.</summary>
+    public ServiceSubjectBuilder<T> PostAs<TInput>(string id, string route, ProcessModel<TInput, T> process,
+        Func<PrincipalRef, TInput> input, bool requireEmptyObject, ApiAuthorizationRequirement? write = null,
+        ParticipantGrant? participant = null) where TInput : notnull, IActorCommand
+    {
+        ArgumentNullException.ThrowIfNull(input);
+        return requireEmptyObject
+            ? PostAs<StrictEmptyCommandBody, TInput>(id, route, process, [], (_, actor, _) => input(actor), write, participant)
+            : PostAs(id, route, process, input, write, participant);
+    }
+
     /// <summary>Bind a required JSON object on a literal route using only the authenticated actor.</summary>
     /// <typeparam name="TInput">Atomic command carrying the trusted actor.</typeparam>
     /// <param name="id">Service operation identity.</param>
@@ -144,7 +159,8 @@ public sealed class ServiceSubjectBuilder<T> where T : struct, Enum
         if (parameters.Length == 0 && route.Contains('{'))
             throw new ArgumentException("Declare the required route parameters or use a literal path.", nameof(parameters));
         var http = new HttpBinding("POST", route, parameters.Length == 0 ? [] : Parameters(parameters), new(typeof(TBody)));
-        var validator = typeof(TBody) == typeof(EmptyCommandBody) ? null : inputs?.For<TBody>();
+        var validator = typeof(TBody) == typeof(EmptyCommandBody) || typeof(TBody) == typeof(StrictEmptyCommandBody)
+            ? null : inputs?.For<TBody>();
         var next = service.Operation(id).Require(write ?? this.write).Run(process.Definition).ExecuteEphemerally(timeout);
         return new(this, next, commands.Add(document => ServiceSubjectApi<T>.Create(document, id, process,
             ServiceApiProjection.ProjectSubjectResponses<TBody, TInput, T>(document, id, process.Definition,

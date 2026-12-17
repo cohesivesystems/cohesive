@@ -590,8 +590,10 @@ It still requires a JSON object and current directory membership. Extra fields c
 
 ```csharp
 .PostAs("close", "/desk/close", new CloseDesk(domain),
-    actor => new CloseDeskCommand(actor.Id), write: new("desk.control"))
+    actor => new CloseDeskCommand(actor.Id), requireEmptyObject: true, write: new("desk.control"))
 ```
+
+The optional `requireEmptyObject: true` accepts `{}` and rejects unknown fields before executing the command. Omit it to ignore extra fields. Both forms require a JSON object. Neither needs a request DTO or converter.
 
 For typed JSON on a literal path pass `[]` and use the route, caller and body overload.
 When the route identifies a subject, declare the required parameter names.

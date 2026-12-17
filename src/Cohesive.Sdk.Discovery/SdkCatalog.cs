@@ -143,7 +143,7 @@ internal static class SdkCatalog
     internal static readonly IReadOnlyList<Example> Examples = Array.AsReadOnly<Example>(
     [
         new(AtomicService, "PostAs",
-            "POST {}. Check the caller. See snippet ApproveCard.",
+            "POST {} on a literal route needs no DTO or converter: .PostAs(\"close\", \"/desk/close\", close, caller => new Close(caller.Id), requireEmptyObject: true). Omit the flag to ignore extra fields. See snippet ApproveCard.",
             "ParticipantGrant", "IActorCommand", "PostgresMembershipDirectory"),
         new(AtomicService, "ApproveCard", "Process for PostAs. Returning before the guarded transition skips the participant check. This library permits any authorized approver to replay."),
         new(AtomicService, "Subjects", "One enum, one success per Process (202 or 204)."),

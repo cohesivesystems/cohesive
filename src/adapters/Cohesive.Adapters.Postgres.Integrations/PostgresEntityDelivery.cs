@@ -13,6 +13,10 @@ namespace Cohesive.Adapters.Postgres.Integrations;
 /// <summary>Set RequestTimeout alone to derive the claim lease. RetryAfter must cover RequestTimeout plus 250 ms. MaximumRetryDelay must cover RetryAfter.</summary>
 public sealed record PostgresDeliveryOptions
 {
+    /// <summary>Allow the host to start after a transient database failure. The worker retries
+    /// schema validation before its first claim. Permanent schema errors still fail the worker.</summary>
+    public bool RetryTransientStartup { get; init; }
+
     /// <summary>Physical retry timestamp, initialized by the application when admitting work.</summary>
     public string DueColumn { get; init; } = "next_attempt";
     /// <summary>Store the failure code in unmapped nullable text column delivery_park_reason for inspection after restart.</summary>

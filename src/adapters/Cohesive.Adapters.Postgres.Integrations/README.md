@@ -53,7 +53,12 @@ services.AddHostedService(_ => storage.DeliverFrom(jobs, "studio-a", logger, rou
 - `RunOnceAsync` counts claims. Use `RunBatchAsync` to distinguish recorded, deferred, parked and superseded work. Invalid rows are parked with `next_attempt = 'infinity'`. After reconciliation, reset both the due time and the attempt count as shown below. Preserve the pin. Late replies and parking operations are fenced by the claim version.
 - Keep input, obligation, provider and meaning stable. The pin starts at first claim and covers only the outstanding key. Retain pending rows. Providers must deduplicate concurrent attempts and retain results throughout recovery. A lease reduces overlap but cannot guarantee one HTTP request.
 
-Startup configuration and schema errors prevent admission. After startup, the hosted loop logs a failed scan and waits before trying again. An unexpected callback failure triggers a parking attempt for that row. If the parking write fails, the worker reports the claim as deferred and logs the failure. Inspect the database before intervening. The existing lease allows recovery if the write did not commit. Shutdown cancellation and fatal runtime errors propagate.
+Startup configuration and schema errors prevent admission. A host with independent reads
+can opt into `PostgresDeliveryOptions.RetryTransientStartup` for transient database failures.
+The worker retries schema validation with capped backoff before its first claim, outside the
+batch error handler. `IsSchemaValidated` records successful admission, not ongoing health.
+Manual calls still report failures directly. See [partition startup](../Cohesive.Adapters.Postgres/README.md).
+After startup, the hosted loop logs a failed scan and waits before trying again. An unexpected callback failure triggers a parking attempt for that row. If the parking write fails, the worker reports the claim as deferred and logs the failure. Inspect the database before intervening. The existing lease allows recovery if the write did not commit. Shutdown cancellation and fatal runtime errors propagate.
 
 ### Diagnosing parked rows
 

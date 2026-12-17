@@ -117,6 +117,18 @@ storage.Entity(domain.Policies, policyMapping,
 builder.Services.AddPostgresPartition(campus);
 ```
 
+Startup normally fails if PostgreSQL is unavailable. If a host can serve an independent
+published index during an outage, use `AddPostgresPartition(campus, retryTransientStartup: true)`.
+Keep dependent operations closed until `app.Services.IsPostgresPartitionReady(campus)` is true.
+This flag records a committed startup transaction only. It cannot authorize a request or detect
+a later outage. Other hosted services have their own dependencies. For entity delivery,
+set `PostgresDeliveryOptions.RetryTransientStartup` on every affected worker.
+
+The first attempt still runs before listening. Only transient Npgsql failures defer work.
+A background service retries after 1, 2, 4, 8, 16 and then 30 seconds until success or shutdown.
+Invalid declarations fail immediately. Permanent errors found on reconnect fault the background
+service and stop the host under the default .NET policy.
+
 The factory is host configuration. Keep it deterministic and free of I/O. It runs once
 per hosted plan and must return the mapped partition key. Registration alone never
 creates a table. A host that does not register a partition does not run its defaults.
