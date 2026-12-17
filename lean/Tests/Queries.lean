@@ -187,7 +187,38 @@ private def ties : sources.Snapshot :=
 #guard (nextPage.eval ties "west" ("😀", 3, ())).toOption == some [("", 3, ()), ("a", 2, ())]
 #guard (offsetPage.eval ties "west" ("", 0, ())).toOption == (nextPage.eval ties "west" ("😀", 3, ())).toOption
 
+-- The boundary splits a tie. Competing rows are out of scope, released
+-- or for another order. The physical order differs from the requested one.
+private def seekRows : sources.Snapshot :=
+  ⟨([("a", "west", "A", "X", 3, false, ()),
+     ("B", "west", "A", "X", 3, false, ()),
+     ("A", "west", "A", "X", 3, false, ()),
+     ("C", "west", "A", "X", 3, true, ()),
+     ("D", "west", "B", "X", 3, false, ()),
+     ("B", "east", "A", "X", 3, false, ()),
+     ("end", "west", "A", "X", Int64.minValue.toInt, false, ()),
+     ("top", "west", "A", "X", Int64.maxValue.toInt, false, ())], [], [], ())⟩
+
+#guard (seekLines.eval seekRows "west" ("A", 3, "A", ())).toOption ==
+  some [("B", 3, false, ()), ("a", 3, false, ())]
+
 def main : IO Unit := do
+  let seeks : List (String × sources.Snapshot × Record ReservationSeek) :=
+    [("west", seekRows, "A", 3, "A", ()), ("west", seekRows, "A", 3, "B", ()),
+     ("west", seekRows, "A", 3, "Z", ()), ("west", seekRows, "A", 3, "a", ()),
+     ("west", seekRows, "A", Int64.maxValue.toInt, "", ()),
+     ("west", seekRows, "A", Int64.minValue.toInt, "end", ()),
+     ("east", seekRows, "A", 3, "A", ()), ("west", seekRows, "absent", 1, "'", ())]
+  suite "fulfillment/reservation-page" seekLines seeks
+  suite "startLines" (scopedLines.page {
+    orderBy := [.number (path% units) .desc, .string (path% line)], limit := 2 }) seeks
+  suite "skipLines" (scopedLines.page {
+    orderBy := [.number (path% units) .desc, .string (path% line)], offset := 2, limit := 2 }) seeks
+  suite "ascendingLines" (scopedLines.page {
+    orderBy := [.number (path% units) .asc (some (path% afterQuantity)),
+                .string (path% line) .asc (some (path% afterId))], limit := 2 }) seeks
+  suite "byLine" (scopedLines.page {
+    orderBy := [.string (path% line) .desc (some (path% afterId))], limit := 2 }) seeks
   let pages : List (String × sources.Snapshot × Record DemandFilter) :=
     [("west", ties, "😀", 3, ()), ("west", ties, "a", 2, ()), ("west", ties, "y", 3, ()),
      ("west", ties, "b", 9, ()), ("east", ties, "z", 3, ()), ("west", fixture, "r2", 4, ())]

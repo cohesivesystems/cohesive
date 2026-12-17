@@ -84,8 +84,9 @@ guarantees and column encodings as string tokens.
   deployment separately from the model. A domain identifies one execution
   and snapshot boundary. Two servers running PostgreSQL need separate IDs.
 - `stages` exposes the actual statement with positional parameters, projected
-  fields, batch size and enforced limits. `$1` is the trusted partition and
-  `$2` the named key argument. Bind both as text. `rejected` records why
+  fields, batch size and enforced limits. Bind in the reported parameter
+  order. Scoped lookups use `$1` for the trusted partition and `$2` for
+  the text key. Pages may also bind signed integers. `rejected` records why
   an alternative was unavailable. Match its stable `code` and logical `node`
   when tooling needs to distinguish a missing mapping from a policy failure.
   The [v4 rejection codes](../lean/Cohesive/Portable/PlacementWire.lean)
@@ -116,6 +117,12 @@ Both sources need a declared index beginning with partition and lookup key.
 Database execution requires one domain and the same adapter profile.
 Index evidence checks access eligibility. Each engine still chooses its own
 physical access path. The compiler does not promise a particular index scan.
+
+For [ordered pages](../lean/design/Storage.md#native-page-placement),
+supply `pageAccess` on a native adapter to attest uniqueness and text
+ordering. Inspect [pageIndex](../lean/design/Storage.md#reading-the-index-advice)
+for the equality prefix, varying directions and quoted physical terms.
+Only a complete single-statement lowering qualifies for live execution.
 
 [Adapter profiles](src/plan/query/adapter.rs) distinguish statement
 compilers from batch readers. The [SQL renderer](src/plan/query/sql.rs)

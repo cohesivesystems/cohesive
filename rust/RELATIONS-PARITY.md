@@ -229,7 +229,9 @@ quota. A failed automatic checkpoint fails publication of that delivery.
   completeness guarantees.
 - **Runtime qualification.** The Rust CLI trusts supplied storage evidence.
   Registration against actual metadata, connection affinity across registries,
-  keyset paging, continuation integrity and provider telemetry remain open.
+  provider continuation tokens and provider telemetry remain open.
+  [Single-table keyset paging](../lean/design/Storage.md#native-page-placement)
+  uses an attested unique key and parameterized SQL on PostgreSQL and SQLite.
   The work guard and simulated payload counters do not measure provider
   memory, wire bytes or billed reads. The current SQL recipe requires
   non-null scalar inputs and a unique ordinal. Nullable operands, contributor

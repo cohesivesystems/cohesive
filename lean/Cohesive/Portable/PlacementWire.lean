@@ -1,4 +1,4 @@
-import Cohesive.Portable.IR
+import Cohesive.Relations.Pagination
 import Cohesive.Portable.DiagnosticWire
 
 /-!
@@ -102,6 +102,31 @@ structure Ordinal where
   nullable : Bool
   deriving ToJson, FromJson
 
+/-- Deployment evidence for pushing ordered pages into a native statement.
+All names are logical source fields. An index alone never proves uniqueness. -/
+structure PageAccess where
+  /-- A nonempty tuple enforced unique within each partition under exact equality. -/
+  uniqueWithinPartition : List String
+  /-- Text fields constrained to ASCII, so binary order agrees with UTF-16 ordinal. -/
+  asciiFields : List String
+  /-- Actual ordered index prefixes with the adapter's binary text collation.
+  Each tuple lists fields in physical order with their forward directions. -/
+  orderedIndexes : List (List (String × Catalog.Direction))
+  deriving ToJson, FromJson
+
+/-- A candidate derived from the same physical keys that produce the statement.
+The manifest records the query, deployment and source revision. -/
+structure PageIndex where
+  /-- Binding owning the proposed index. -/
+  source : String
+  /-- Logical equality prefix followed by ordering fields. -/
+  keys : List (String × Catalog.Direction)
+  /-- Quoted, dialect-specific index terms including physical column names. -/
+  keySql : String
+  /-- A declared ordered index supplies this order in either scan direction. -/
+  covered : Bool
+  deriving ToJson, FromJson
+
 /-- Native SQL mapping. Absence of the partition driver grant means denial. -/
 structure Table where
   /-- SQL namespace. -/
@@ -110,6 +135,8 @@ structure Table where
   columns : List Column
   /-- Stable order and presence evidence. -/
   ordinal : Ordinal
+  /-- Absence disables native page execution. -/
+  pageAccess? : Option PageAccess := none
   /-- Optional tighter bound on aggregate input occurrences. -/
   maxAggregateRows? : Option Size := none
   /-- Explicit permission for a partition-only driver. -/
@@ -205,6 +232,8 @@ inductive Method where
   | aggregateJoin
   /-- Measures evaluated per outer occurrence. -/
   | correlatedAggregate
+  /-- Scoped, ordered windows with an optional exclusive continuation. -/
+  | orderedPage
   /-- Multiple ordered key lookups in one partition. -/
   | partitionBatch
   deriving ToJson, FromJson
@@ -534,6 +563,8 @@ structure Manifest where
   decision : Decision
   /-- Evaluation order. -/
   stages : List Stage
+  /-- Ordered index advice for a directly mapped page, including a missing access path. -/
+  pageIndex? : Option PageIndex := none
   /-- Reasons for unavailable alternatives. -/
   rejected : List Rejection
   /-- SHA-256 over the canonical object excluding this field. -/

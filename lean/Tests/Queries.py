@@ -40,14 +40,17 @@ def execute(path, partition, requests, error=None):
 def compare(path, suite):
     model = json.loads(suite["model"])
     name = model["query"]["id"]
-    if name == "fulfillment/order-coverage":
-        run("cohesive", "query", "Examples/Queries.lean", path)
+    examples = {"fulfillment/order-coverage": "Queries.lean",
+                "fulfillment/reservation-page": "ReservationPage.lean"}
+    if name in examples:
+        source = examples[name]
+        run("cohesive", "query", "Examples/" + source, path)
         built = json.loads(path.read_text())["model"]
-        assert built.pop("source").startswith("Queries.lean:")
+        assert built.pop("source").startswith(source + ":")
         model.pop("source")
         assert built == model
         original = path.read_bytes()
-        run("cohesive", "query", "Examples/Queries.lean", path)
+        run("cohesive", "query", "Examples/" + source, path)
         assert path.read_bytes() == original
     else:
         package(path, suite["model"])

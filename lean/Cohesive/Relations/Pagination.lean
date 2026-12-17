@@ -9,7 +9,7 @@ inductive Direction where
   | asc
   /-- Larger values precede smaller ones. -/
   | desc
-  deriving BEq, Lean.ToJson
+  deriving BEq, Lean.ToJson, Lean.FromJson
 
 /-- Each optional continuation is a typed invocation argument, never a row expression. -/
 inductive PageKey (row params : Shape) where

@@ -8,7 +8,8 @@ import subprocess
 import time
 
 from Aggregates import (EXAMPLES, POSTGRES_SCHEMA, SQLITE_SCHEMA, compare,
-                        seed_postgres, seed_sqlite, tables)
+                        seed_postgres, seed_sqlite, tables, values)
+from Placement import literal, page_binding
 
 
 @contextmanager
@@ -47,7 +48,16 @@ def postgres():
     """Prepare the relational adapter fixtures on the existing test profile."""
     with temporary_postgres("postgres:16-alpine") as (url, setup):
         setup(POSTGRES_SCHEMA)
-        yield (url,
+        def verify_index(ddl, statement, args):
+            # Test eligibility on a tiny fixture without assuming production cost estimates.
+            params = ", ".join(map(literal, args))
+            plan = setup(f"{ddl} SET enable_seqscan = off; SET enable_bitmapscan = off; "
+                         f"PREPARE page_plan AS {statement}; EXPLAIN EXECUTE page_plan({params});")
+            assert "Scan using page_seek" in plan and "Sort" not in plan, plan
+            assert "quantity <=" in plan.split("Filter:")[0], plan
+            print("PostgreSQL page index", plan)
+
+        yield (url, verify_index,
                lambda fixture: setup("\n".join(seed_postgres(fixture))),
                lambda: setup("ALTER TABLE reservations RENAME TO held; "
                              "CREATE VIEW reservations AS SELECT r.* FROM held r "
@@ -68,16 +78,24 @@ def check(runtime, artifact, suites, package, with_postgres):
             with db:
                 seed_sqlite(db, fixture)
 
+        def verify_index(ddl, statement, args):
+            db.execute(ddl)
+            plan = db.execute("EXPLAIN QUERY PLAN " + statement, args).fetchall()
+            assert "page_seek" in str(plan) and "TEMP B-TREE" not in str(plan), plan
+            assert "quantity<" in str(plan), plan
+            print("SQLite page index", plan)
+
         run(runtime, artifact, suites, package, "sqlite", {"COHESIVE_SQLITE_PATH": str(file)},
-            seed, lambda: db.execute("BEGIN EXCLUSIVE"), application, durable)
+            verify_index, seed, lambda: db.execute("BEGIN EXCLUSIVE"), application, durable)
         assert not missing.exists()
     if with_postgres:
-        with postgres() as (url, seed_pg, stall):
+        with postgres() as (url, verify_index, seed_pg, stall):
             run(runtime, artifact, suites, package, "postgres", {"COHESIVE_POSTGRES_URL": url},
-                seed_pg, stall, application, durable)
+                verify_index, seed_pg, stall, application, durable)
 
 
-def run(runtime, artifact, suites, package, provider, connection, seed, stall, application, durable):
+def run(runtime, artifact, suites, package, provider, connection, verify_index, seed, stall,
+        application, durable):
     deployment = EXAMPLES / (provider + ".json")
     domain = json.loads(deployment.read_text())["bindings"][0]["domain"]
     env = {k: v for k, v in os.environ.items() if not k.startswith(("COHESIVE_", "PG"))}
@@ -105,15 +123,35 @@ def run(runtime, artifact, suites, package, provider, connection, seed, stall, a
         assert len(rows) == len(inputs), (provider, p.stderr, len(rows), len(inputs))
         return rows
 
-    def compare_cases(name, cases):
+    def compare_cases(name, cases, config=deployment):
         nonlocal count
-        pin = prepare(name)
+        pin = prepare(name, config)
         for partition in sorted({c["partition"] for c in cases}):
             batch = [c for c in cases if c["partition"] == partition]
             inputs = [{"args": c["request"]["args"]} for c in batch]
-            for case, actual in zip(batch, invoke(pin, partition, inputs)):
+            for case, actual in zip(batch, invoke(pin, partition, inputs, config=config)):
                 compare(name, case, actual)
                 count += 1
+
+    # Apply the actual proposal once, then test the unchanged parameterized
+    # statement and the live driver with the new evidence pinned.
+    pages = page_binding(provider)
+    config = artifact.with_suffix(".pages.json")
+    config.write_text(json.dumps(pages))
+    prepare("fulfillment/reservation-page", config)
+    report = json.loads(subprocess.check_output([runtime, "explain", artifact, config], timeout=10))
+    advice = report["pageIndex"]
+    stage = report["stages"][0]
+    cases = suites["fulfillment/reservation-page"]["cases"]
+    seed(tables(cases[0]))
+    ddl = f'CREATE INDEX page_seek ON reservations ({advice["keySql"]});'
+    verify_index(ddl, stage["statement"], values(cases[0], stage))
+    pages["bindings"][0]["adapter"]["pageAccess"]["orderedIndexes"] = [advice["keys"]]
+    config.write_text(json.dumps(pages))
+    invoke(report["physical"], "west", [{"args": cases[0]["request"]["args"]}],
+           "stale physical plan", config=config)
+    for name in ("fulfillment/reservation-page", "startLines", "skipLines", "ascendingLines", "byLine"):
+        compare_cases(name, suites[name]["cases"], config)
 
     # Each process reads multiple requests through one pinned driver and pool.
     fixture = tables(suites["active"]["cases"][0])

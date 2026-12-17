@@ -11,6 +11,7 @@ use super::{
 use crate::plan::codec::placement::{Encoding, Statement, Table};
 mod aggregate;
 mod compose;
+pub(super) mod page;
 pub(in crate::plan) mod rooted;
 
 /// SQL grammar, parameter conventions and result encodings of a placed query.
@@ -189,17 +190,7 @@ impl Dialect {
             alias: "l",
         };
         let mut slots = Slots::default();
-        // Scope is the first parameter in either the ON or WHERE clause.
-        let scope = slots.bind(Parameter::Partition);
-        let argument = slots.bind(Parameter::Argument(plan.arg.into()));
-        let mut predicate = format!(
-            "{} AND {}",
-            self.equality(left.column(plan.left.partition), scope),
-            self.equality(left.column(plan.left.key), argument)
-        );
-        if let Some((slot, value)) = plan.flag {
-            predicate += &format!(" AND {} = {}", left.column(slot), self.flag(value));
-        }
+        let predicate = left.predicate(self, &mut slots, Some(plan.arg), plan.flag);
         let mut from = left.table_name();
         let mut order = left.ordinal();
         let (node, select, probe) = if let Some((fields, rows)) = transfer {
@@ -232,9 +223,7 @@ impl Dialect {
                             Expr::Command(p) => (right.expect("matched projection"), p[0]),
                             _ => unreachable!("direct projections only"),
                         };
-                        let value =
-                            self.json_value(source.column(slot), &source.source.shape.0[slot].1);
-                        Ok(format!("{}, {value}", self.label(name)?))
+                        source.field(self, name, slot)
                     })
                     .collect()
             };
@@ -323,7 +312,40 @@ impl Relation<'_> {
     fn ordinal(&self) -> String {
         format!("{}.{}", self.alias, quoted(&self.table.ordinal.column))
     }
+    fn predicate(
+        &self,
+        dialect: Dialect,
+        slots: &mut Slots,
+        arg: Option<&str>,
+        flag: Option<(usize, bool)>,
+    ) -> String {
+        let mut predicate = dialect.equality(
+            self.column(self.source.partition),
+            slots.bind(Parameter::Partition),
+        );
+        if let Some(arg) = arg {
+            let key = dialect.equality(
+                self.column(self.source.key),
+                slots.bind(Parameter::Argument(arg.into())),
+            );
+            predicate += &format!(" AND {key}");
+        }
+        if let Some((slot, value)) = flag {
+            predicate += &format!(" AND {} = {}", self.column(slot), dialect.flag(value));
+        }
+        predicate
+    }
+
+    fn field(&self, dialect: Dialect, name: &str, slot: usize) -> Admission<String> {
+        let value = dialect.json_value(self.column(slot), &self.source.shape.0[slot].1);
+        Ok(format!("{}, {value}", dialect.label(name)?))
+    }
+
     fn column(&self, slot: usize) -> String {
+        format!("{}.{}", self.alias, self.column_name(slot))
+    }
+
+    fn column_name(&self, slot: usize) -> String {
         let name = self.source.name(slot);
         let c = self
             .table
@@ -331,6 +353,6 @@ impl Relation<'_> {
             .iter()
             .find(|c| c.field == name)
             .expect("validated field");
-        format!("{}.{}", self.alias, quoted(&c.column))
+        quoted(&c.column)
     }
 }

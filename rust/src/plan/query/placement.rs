@@ -140,6 +140,7 @@ impl QueryPlan {
         let mut requirements = self.demands();
         let mut rejected = Vec::new();
         let mut stages = Vec::new();
+        let mut page_index = None;
         let mut select = || -> Admission<Strategy> {
             if matches!(deployment.policy, Policy::Memory) {
                 if !bindings.is_empty() {
@@ -157,8 +158,13 @@ impl QueryPlan {
                 ));
                 return Ok(Strategy::Memory);
             }
-            // Neither statement compiler can certify tie freedom or reproduce
-            // the duplicate-order error over a truncated provider response.
+            if let Node::Page(input, page) = &self.plan {
+                let (dialect, stage) =
+                    sql::page::compile(self, &bindings, input, page, &mut page_index)?;
+                stages.push(stage);
+                return Ok(Strategy::Statement(dialect));
+            }
+            // Pushing a limit through another operator could hide ties or errors.
             if let Some(page) = requirements.iter().find(|r| {
                 matches!(
                     r.demand,
@@ -248,6 +254,7 @@ impl QueryPlan {
             location,
             decision,
             stages,
+            page_index,
             rejected,
             physical: String::new(),
         };

@@ -376,7 +376,7 @@ pub(crate) struct Validation {
     pub(in crate::plan) rules: Vec<Rule<String>>,
 }
 
-#[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Clone, Copy, PartialOrd, Ord, Debug, PartialEq, Eq, Deserialize, Serialize)]
 pub(crate) enum Direction {
     #[serde(rename = "asc")]
     Asc,
@@ -2020,7 +2020,7 @@ pub(crate) mod journal {
 }
 
 pub(in crate::plan) mod placement {
-    use super::Target;
+    use super::{Direction, Target};
     use serde::{Deserialize, Serialize};
     pub(in crate::plan) const VERSION: &str = "catalog-placement-v4";
 
@@ -2055,6 +2055,8 @@ pub(in crate::plan) mod placement {
         CorrelatedAggregate,
         #[serde(rename = "orderedLeftJoin")]
         OrderedLeftJoin,
+        #[serde(rename = "orderedPage")]
+        OrderedPage,
         #[serde(rename = "partitionBatch")]
         PartitionBatch,
         #[serde(rename = "scopedAggregate")]
@@ -2069,6 +2071,7 @@ pub(in crate::plan) mod placement {
                 "aggregateJoin" => Ok(Self::AggregateJoin),
                 "correlatedAggregate" => Ok(Self::CorrelatedAggregate),
                 "orderedLeftJoin" => Ok(Self::OrderedLeftJoin),
+                "orderedPage" => Ok(Self::OrderedPage),
                 "partitionBatch" => Ok(Self::PartitionBatch),
                 "scopedAggregate" => Ok(Self::ScopedAggregate),
                 "scopedLookup" => Ok(Self::ScopedLookup),
@@ -2340,10 +2343,38 @@ pub(in crate::plan) mod placement {
 
     #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
     #[serde(deny_unknown_fields)]
+    pub(crate) struct PageAccess {
+        #[serde(rename = "uniqueWithinPartition")]
+        pub(in crate::plan) unique_within_partition: std::collections::BTreeSet<String>,
+        #[serde(rename = "asciiFields")]
+        pub(in crate::plan) ascii_fields: std::collections::BTreeSet<String>,
+        #[serde(rename = "orderedIndexes")]
+        pub(in crate::plan) ordered_indexes: std::collections::BTreeSet<Vec<(String, Direction)>>,
+    }
+
+    #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
+    pub(crate) struct PageIndex {
+        pub(in crate::plan) source: String,
+        pub(in crate::plan) keys: Vec<(String, Direction)>,
+        #[serde(rename = "keySql")]
+        pub(in crate::plan) key_sql: String,
+        pub(in crate::plan) covered: bool,
+    }
+
+    #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
     pub(crate) struct Table {
         pub(in crate::plan) namespace: String,
         pub(in crate::plan) columns: Vec<Column>,
         pub(in crate::plan) ordinal: Ordinal,
+        #[serde(rename = "pageAccess")]
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::plan::model::present"
+        )]
+        pub(in crate::plan) page_access: Option<PageAccess>,
         #[serde(rename = "maxAggregateRows")]
         #[serde(
             default,
@@ -2720,6 +2751,13 @@ pub(in crate::plan) mod placement {
         pub(in crate::plan) location: Location,
         pub(in crate::plan) decision: Decision,
         pub(in crate::plan) stages: Vec<Stage>,
+        #[serde(rename = "pageIndex")]
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::plan::model::present"
+        )]
+        pub(in crate::plan) page_index: Option<PageIndex>,
         pub(in crate::plan) rejected: Vec<Rejection>,
         pub(in crate::plan) physical: String,
     }

@@ -9,6 +9,71 @@ import subprocess
 EXAMPLES = Path("Examples/Placement")
 
 
+def page_binding(provider):
+    deployment = json.loads((EXAMPLES / (provider + ".json")).read_text())
+    deployment["bindings"][0]["adapter"]["pageAccess"] = {
+        "uniqueWithinPartition": ["orderId", "id"], "asciiFields": ["id"], "orderedIndexes": []}
+    return deployment
+
+
+def check_pages(path, suites, package, explain):
+    for provider, collation in (("postgres", '"C"'), ("sqlite", "BINARY")):
+        deployment = page_binding(provider)
+        binding = deployment["bindings"][0]
+        adapter = binding["adapter"]
+        access = adapter["pageAccess"]
+        package(path, suites["fulfillment/reservation-page"]["model"])
+        plan = explain(deployment)
+        assert plan["location"] == "database" and len(plan["stages"]) == 1
+        assert "orderedPage" in plan["methods"][binding["id"]]
+        stage = plan["stages"][0]
+        assert stage["parameters"] == ["partition", {"argument": "orderId"},
+                                       {"argument": "afterQuantity"}, {"argument": "afterId"}]
+        assert stage["statement"].endswith(
+            f'ORDER BY l."quantity" DESC, l."id" COLLATE {collation} ASC LIMIT 2')
+        keys = [["partition", "asc"], ["orderId", "asc"], ["released", "asc"],
+                ["quantity", "desc"], ["id", "asc"]]
+        assert plan["pageIndex"] == {
+            "source": binding["id"], "keys": keys, "covered": False,
+            "keySql": f'"partition" COLLATE {collation} ASC, "orderId" COLLATE {collation} ASC, '
+                      f'"released" ASC, "quantity" DESC, "id" COLLATE {collation} ASC'}
+        binding["indexes"] = []
+        assert explain(deployment, "missing scoped index")["pageIndex"] == plan["pageIndex"]
+        access["orderedIndexes"] = [keys]
+        covered = explain(deployment)
+        assert covered["pageIndex"]["covered"] and covered["physical"] != plan["physical"]
+        assert covered["logical"] == plan["logical"] and covered["stages"] == [stage]
+        access["orderedIndexes"] = [keys[:3] + [["quantity", "asc"], ["id", "desc"], ["sku", "asc"]]]
+        assert explain(deployment)["pageIndex"]["covered"]
+        access["orderedIndexes"] = [keys[:3] + [["quantity", "asc"], ["id", "asc"]]]
+        assert not explain(deployment)["pageIndex"]["covered"]
+        access["asciiFields"] = []
+        explain(deployment, "ASCII")
+        access["asciiFields"] = ["id"]
+        for fields in ([], ["sku"], ["partition"]):
+            access["uniqueWithinPartition"] = fields
+            assert "pageIndex" not in explain(deployment, "uniqueWithinPartition")
+        access["uniqueWithinPartition"] = ["id"]
+        adapter["columns"][0]["nullable"] = True
+        explain(deployment, "non-null")
+        adapter["columns"][0].update(nullable=False, column='physical"id')
+        renamed = explain(deployment)
+        assert '"physical""id"' in renamed["pageIndex"]["keySql"]
+        assert '"physical""id"' in renamed["stages"][0]["statement"]
+        package(path, suites["nextPage"]["model"])
+        explain(deployment, "allowPartitionDriver")
+        adapter["allowPartitionDriver"] = True
+        assert explain(deployment)["pageIndex"]["keys"] == [keys[0], *keys[-2:]]
+        package(path, suites["tiedPage"]["model"])
+        explain(deployment, "uniqueWithinPartition")
+        package(path, suites["pagedGroups"]["model"])
+        explain(deployment, "direct scan")
+        oversized = json.loads(suites["fulfillment/reservation-page"]["model"])
+        oversized["plan"]["page"][1]["limit"] = 1001
+        package(path, json.dumps(oversized))
+        explain(deployment, "1000 rows")
+
+
 def check(runtime, path, suites, package, postgres=False):
     database = json.loads((EXAMPLES / "postgres.json").read_text())
     split = json.loads((EXAMPLES / "split.json").read_text())
@@ -41,6 +106,8 @@ def check(runtime, path, suites, package, postgres=False):
     for target in (database, json.loads((EXAMPLES / "sqlite.json").read_text()), split):
         report = explain(target, "ordered pages")
         assert report["rejected"][0]["code"] == "pagination"
+
+    check_pages(path, suites, package, explain)
 
     # The complete fulfillment query is one database stage across all parents.
     package(path, suites["fulfillment/order-coverage"]["model"])

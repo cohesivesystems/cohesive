@@ -73,7 +73,8 @@ private def placementNames : List Name :=
    ``Wire.Placement.Accumulator, ``Wire.Placement.Correlation, ``Wire.Placement.ResultEncoding,
    ``Wire.Placement.Limits, ``Wire.Placement.Policy, ``Wire.Placement.Consistency,
    ``Wire.Placement.Guarantee, ``Wire.Placement.Encoding, ``Wire.Placement.Column,
-   ``Wire.Placement.Ordinal, ``Wire.Placement.Table, ``Wire.Placement.Reader,
+   ``Wire.Placement.Ordinal, ``Wire.Placement.PageAccess, ``Wire.Placement.PageIndex,
+   ``Wire.Placement.Table, ``Wire.Placement.Reader,
    ``Wire.Placement.Adapter, ``Wire.Placement.Binding, ``Wire.Placement.Deployment,
    ``Wire.Placement.Parameter, ``Wire.Placement.AggregateContract, ``Wire.Placement.Statement,
    ``Wire.Placement.Action, ``Wire.Placement.Stage, ``Wire.Placement.Decision,
@@ -158,7 +159,7 @@ private partial def rustType (e : Expr) (params : Array Expr := #[]) : MetaM Str
 private def derives (n : Name) : String :=
   let extra :=
     if [``Capability, ``DefinitionKind, ``Schedule.Observation,
-        ``Wire.Placement.Guarantee, ``Wire.Placement.Feature].contains n then "Clone, Copy, PartialOrd, Ord, "
+        ``Cohesive.Catalog.Direction, ``Wire.Placement.Guarantee, ``Wire.Placement.Feature].contains n then "Clone, Copy, PartialOrd, Ord, "
     else if [``Ref, ``DefinitionRef, ``DefinitionPin, ``Cohesive.Storage.IndexUse].contains n then "Clone, PartialOrd, Ord, "
     else if [``Wire.Refinements, ``Wire.Validation, ``Wire.Runtime.Issues,
         ``Wire.Runtime.Observed, ``Wire.Journal.ParentStatus].contains n then "Default, "
@@ -222,7 +223,8 @@ private def recordFields (env : Environment) (info : InductiveVal) : MetaM (Arra
       if ← isProp type then return none
       -- Deployment evidence is normalized before hashing. Index prefixes
       -- retain their inner order. Omitted grants are explicit denials.
-      if owner == ``Wire.Placement.Binding && [`indexes, `guarantees, `transfer?].contains field then
+      if owner == ``Wire.Placement.Binding && [`indexes, `guarantees, `transfer?].contains field ||
+          owner == ``Wire.Placement.PageAccess then
         let list := if type.isAppOfArity ``Option 1 then type.appArg! else type
         if list.isAppOfArity ``List 1 then
           return some ("std::collections::BTreeSet<" ++ (← rustType list.appArg!) ++ ">")
@@ -500,7 +502,7 @@ elab "rustCodecs%" : term => do
   let infra ← liftMetaM infraModule
   let placement ← liftMetaM (placementNames.mapM declaration)
   let planner := "pub(in crate::plan) mod placement {\n" ++
-    "use super::Target;\nuse serde::{Deserialize, Serialize};\n" ++
+    "use super::{Direction, Target};\nuse serde::{Deserialize, Serialize};\n" ++
     "pub(in crate::plan) const VERSION: &str = " ++ reprStr Wire.Placement.version ++ ";\n\n" ++
     String.intercalate "\n" placement ++ "}\n"
   let native := "#[cfg(feature = \"host\")]\npub(in crate::plan) mod process {\n" ++

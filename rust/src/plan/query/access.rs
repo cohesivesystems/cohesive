@@ -119,6 +119,38 @@ pub(super) fn equality(p: &Expr<Path>, node: &str) -> Admission<(usize, usize)> 
     ))
 }
 
+pub(super) struct Predicate {
+    pub key: usize,
+    pub param: usize,
+    pub flag: Option<(usize, bool)>,
+}
+
+pub(super) fn predicate(p: &Expr<Path>, path: &str) -> Admission<Predicate> {
+    // Preserve the mandatory indexed lookup. Only a conjunction with
+    // a direct Boolean equality can refine it, in either order.
+    let flag_test = |expr: &Expr<Path>| {
+        if let Expr::Eq(a, b) = expr
+            && let (Expr::Entity(p), Expr::Lit(Value::Flag(v)))
+            | (Expr::Lit(Value::Flag(v)), Expr::Entity(p)) = (&**a, &**b)
+            && let [slot] = p.as_slice()
+        {
+            Some((*slot, *v))
+        } else {
+            None
+        }
+    };
+    let (lookup, flag) = match p {
+        Expr::Both(a, b) => match (flag_test(a), flag_test(b)) {
+            (Some(f), None) => (&**b, Some(f)),
+            (None, Some(f)) => (&**a, Some(f)),
+            _ => (p, None),
+        },
+        _ => (p, None),
+    };
+    let (key, param) = equality(lookup, path)?;
+    Ok(Predicate { key, param, flag })
+}
+
 impl<'a> Lookup<'a> {
     pub fn resolve(q: &'a QueryPlan, bindings: &'a BTreeMap<String, Binding>) -> Admission<Self> {
         use Node::*;
@@ -162,28 +194,7 @@ impl<'a> Lookup<'a> {
         let Filter(scan, p) = &**driver else {
             return Err(unsupported(driver, path));
         };
-        // Preserve the mandatory indexed lookup. Only a conjunction with
-        // a direct Boolean equality can refine it, in either order.
-        let flag_test = |expr: &Expr<Path>| {
-            if let Expr::Eq(a, b) = expr
-                && let (Expr::Entity(p), Expr::Lit(Value::Flag(v)))
-                | (Expr::Lit(Value::Flag(v)), Expr::Entity(p)) = (&**a, &**b)
-                && let [slot] = p.as_slice()
-            {
-                Some((*slot, *v))
-            } else {
-                None
-            }
-        };
-        let (lookup, flag) = match p {
-            Expr::Both(a, b) => match (flag_test(a), flag_test(b)) {
-                (Some(f), None) => (&**b, Some(f)),
-                (None, Some(f)) => (&**a, Some(f)),
-                _ => (p, None),
-            },
-            _ => (p, None),
-        };
-        let (key, param) = equality(lookup, path)?;
+        let Predicate { key, param, flag } = predicate(p, path)?;
         let left = input(
             scan,
             key,

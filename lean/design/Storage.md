@@ -210,9 +210,9 @@ consults declared paths for inverse relationship equality. Its
 [explain projection](../../src/adapters/Cohesive.Adapters.Postgres/PostgresRelationQueryExplainProjector.cs)
 retains compilation provenance. Here the JSONB adapter can also suggest an
 undeclared path because it already emits an index-compatible predicate.
-Cosmos container policies, SQLite outbox indexes and normalized SQL
-table bindings have separate access rules. This profile makes no
-recommendations for them.
+[Ordered page advice](#reading-the-index-advice) belongs to the normalized
+SQL table planner. Cosmos container policies and SQLite outbox indexes
+remain outside both profiles.
 
 #### Optional paired measurements
 
@@ -746,11 +746,88 @@ tree, including nested pages. `cohesive-runtime explain` reports the
 | [Cosmos DB](../../src/adapters/Cohesive.Adapters.Cosmos/CosmosRelationQueryCompiler.cs) | Comparable keys, supported orderings and complete mixed-direction boundaries |
 | [Elastic](../../src/adapters/Cohesive.Adapters.Elastic/ElasticRelationQueryCompiler.cs) | Stable search view and compatible continuation keys |
 
-Today the Rust catalog evaluator can page complete snapshots. The SQL
-statement and mixed planners return a structured `pagination` rejection
-at the page node. A provider LIMIT could hide ties, change error precedence
-or discard inputs needed for a correlated page. Native seek and provider
-continuation tokens remain separate adapter work.
+### Native page placement
+
+The [PostgreSQL and SQLite planner](../../rust/src/plan/query/sql/page.rs)
+accepts a final page over one partition-scoped scan. It can retain a direct
+projection, a text lookup and an optional equality to a flag literal.
+Enumerating a partition requires `allowPartitionDriver`. Joins, groups,
+computed projections, nested pages and split execution still need an
+explicit complete snapshot. An unavailable placement returns a diagnostic
+without executing a partial plan.
+
+Consider [seekLines](../Examples/Demand.lean). For an active reservation
+of order A at (3, "B"), the next page includes other active lines of that
+order with quantity 3 and ID greater than "B", then smaller quantities.
+Only the caller supplies the partition. Arguments are typed and bound in
+the statement. The same order supports a first page without boundaries
+and an offset window. Each call takes a fresh statement snapshot. Changes
+to sort keys between calls can move a row across the boundary.
+
+To inspect both dialects from `lean/`, run the following with the SDK on PATH.
+Use the example claims only for data that satisfies them.
+
+```sh
+cohesive query Examples/ReservationPage.lean /tmp/page.cohesive
+for db in postgres sqlite; do
+  jq '.bindings[0].adapter.pageAccess = {
+        uniqueWithinPartition: ["orderId", "id"],
+        asciiFields: ["id"],
+        orderedIndexes: []
+      }' "Examples/Placement/$db.json" > "/tmp/$db-page.json"
+  cohesive-runtime explain /tmp/page.cohesive "/tmp/$db-page.json" |
+    jq '{location, pageIndex, stages, rejected}'
+done
+```
+
+[PageAccess](../Cohesive/Portable/PlacementWire.lean) is deployment evidence.
+The operator attests that the listed fields jointly identify a row inside
+each partition. Exclude the partition itself. Every unique field must be
+fixed by equality or appear in the sort. Rust resolves aliases to source
+fields and rejects repeated or fixed sort columns. For example, fixing
+`orderId` leaves `id` as the tie-breaker. A false uniqueness claim can
+hide a duplicate beyond the limit. The runtime trusts the declaration and
+does not inspect the live catalog or rescan a table for duplicates.
+
+Like the C# PostgreSQL profile, this profile caps pages at 1,000 rows.
+It follows the SQLite compiler's tuple coverage rule, so the final
+column alone need not be unique. Both targets require exact non-null
+encodings and ASCII evidence on ordered text fields. This restriction
+keeps PostgreSQL C and SQLite BINARY comparisons consistent with UTF-16
+ordinal order. General Unicode ordering and nullable keys remain open.
+A common limit of 32 index terms bounds SQL size, including equality keys.
+
+### Reading the index advice
+
+`pageIndex.keys` lists the partition, lookup and flag equalities, then the
+ordered fields with their directions. `keySql` uses the same physical
+names and collations as the statement. For the SQLite example it yields
+
+```sql
+"partition" COLLATE BINARY ASC, "orderId" COLLATE BINARY ASC,
+"released" ASC, "quantity" DESC, "id" COLLATE BINARY ASC
+```
+
+The existing scoped index is sufficient to admit a query that needs a
+sort. If even that prefix is missing, `explain` retains the proposal with
+a `scopedIndex` rejection. Review costs and apply any DDL separately.
+After verifying the index, add its logical keys to `orderedIndexes` and
+approve the new physical fingerprint. A declared ordered index can itself
+supply the required scoped prefix. `covered` means an index starts with
+the suggested fields in sequence, with compatible binary collations and
+all varying directions either matching or reversed together. Equality
+directions and trailing columns are immaterial. Ordinary `indexes`
+alone carry no direction evidence. The advice does not predict cost,
+permutation equivalence, inclusion of projected columns or optimizer choice.
+
+For uniform directions the compiler emits a strict tuple comparison.
+For mixed directions a leading inclusive range can use the index and
+a strict lexicographic predicate handles ties. Large tie groups may still
+require additional filtering. The [live checks](../Tests/Live.py) install
+the proposed index in disposable databases, inspect both plans for a
+range and absence of a sort, and compare returned rows against Lean.
+PostgreSQL disables sequential and bitmap scans for this eligibility
+check only. The driver comparisons use normal planning.
 
 ## Cursor GETs
 

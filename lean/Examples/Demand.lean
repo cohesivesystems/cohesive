@@ -1,7 +1,8 @@
 import Examples.Availability
+import Cohesive.Syntax.Expression
 
 open Cohesive
-open scoped Cohesive.RelationSyntax
+open scoped Cohesive.RelationSyntax Cohesive.ExpressionSyntax
 
 namespace Fulfillment
 
@@ -77,6 +78,23 @@ def orderCoverage := relation sources fun p : DemandFilter => {
   from o in Order where o.id == p.orderId
   with lines := collect demandWithStock { orderId := o.id, minimum := p.minimum }
   select { id := o.id, lines := o.lines }
+}
+
+/-- Retain both ordered values of the last row returned for this order. -/
+def ReservationSeek := shape { orderId : text, afterQuantity : integer, afterId : text }
+
+/-- Keep column aliases independent of physical names and filter out releases. -/
+def scopedLines := relation sources fun p : ReservationSeek => {
+  from r in Reservation where r.orderId == p.orderId && r.released == false
+  select { line := r.id, units := r.quantity, released := r.released }
+}
+
+/-- Continue with lower quantities or greater line IDs at equal quantity. -/
+def seekLines := scopedLines.page {
+  orderBy := [
+    .number (path% units) .desc (some (path% afterQuantity)),
+    .string (path% line) .asc (some (path% afterId))]
+  limit := 2
 }
 
 end Fulfillment
