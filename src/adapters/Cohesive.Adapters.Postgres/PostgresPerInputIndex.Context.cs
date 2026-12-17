@@ -1,0 +1,112 @@
+using System.Text.Json;
+using System.Text.RegularExpressions;
+using Npgsql;
+
+namespace Cohesive.Adapters.Postgres;
+
+/// <summary>Source of a tagged write. Treat trace and version as untrusted data, never as metric labels.</summary>
+public sealed record PublicationContext(string Writer, string Kind, string Traceparent, string Version)
+{
+    internal static void Validate(string name)
+    {
+        if (!Regex.IsMatch(name, @"\A[a-z][a-z0-9_]{0,62}\z", RegexOptions.CultureInvariant))
+            throw new ArgumentException("Expected a simple lowercase PostgreSQL name.", nameof(name));
+    }
+
+    /// <summary>Tag subsequent writes until transaction end. External writers may SET LOCAL
+    /// prefix.traceparent and prefix.source_version and use the configured fallback writer.</summary>
+    public static async Task SetAsync(NpgsqlTransaction tx, string prefix, string traceparent, string version,
+        string writer, DateTimeOffset startedAt, CancellationToken ct = default)
+    {
+        Validate(prefix);
+        Validate(writer);
+        await using var cmd = new NpgsqlCommand($"""
+            SELECT set_config('{prefix}.traceparent',$1,true), set_config('{prefix}.source_version',$2,true),
+                   set_config('{prefix}.writer',$3,true), set_config('{prefix}.started_at',$4,true)
+            """, tx.Connection, tx);
+        cmd.Parameters.AddWithValue(traceparent);
+        cmd.Parameters.AddWithValue(version);
+        cmd.Parameters.AddWithValue(writer);
+        cmd.Parameters.AddWithValue(startedAt.ToString("O", System.Globalization.CultureInfo.InvariantCulture));
+        await cmd.ExecuteNonQueryAsync(ct);
+    }
+}
+
+public sealed partial class PostgresPerInputIndex<TResult>
+{
+    readonly SortedDictionary<string,string> labels = new(StringComparer.Ordinal);
+    string? contextPrefix;
+    string? fallbackWriter;
+    string ExtraColumn => contextPrefix is null ? "" : ",edit";
+    string MergeEdit => contextPrefix is null ? "key=excluded.key" : """
+        edit=CASE WHEN dirty.edit IS NULL OR (excluded.edit->>'Sequence')::bigint > (dirty.edit->>'Sequence')::bigint
+                  THEN excluded.edit ELSE dirty.edit END
+        """;
+
+    /// <summary>Label tagged row changes on the watched physical dependencies of this source.</summary>
+    public PostgresPerInputIndex<TResult> CaptureContext<TSource>(string kind) where TSource : class
+    {
+        if (configured) throw new InvalidOperationException("Capture is frozen.");
+        PublicationContext.Validate(kind);
+        labels.Add(binding.Source<TSource>().ToString(), kind);
+        return this;
+    }
+
+    /// <summary>Stage receipts for tagged writes using prefix.traceparent and prefix.source_version.
+    /// The latest tagged edit by capture sequence wins per queued input. Untagged changes still refresh
+    /// the page. Use (Input, Source.Id) as the outbox key. Upgrade all workers before enabling.</summary>
+    public PostgresPerInputIndex<TResult> ObservePublication(string prefix, string defaultWriter,
+        Func<NpgsqlTransaction, PublicationReceipt<PublicationContext>, CancellationToken, Task> enqueue)
+    {
+        PublicationContext.Validate(prefix);
+        PublicationContext.Validate(defaultWriter);
+        ConfigureObservation<PublicationContext>((_, state, _) => Task.FromResult(state.Captured), enqueue);
+        contextPrefix = prefix;
+        fallbackWriter = defaultWriter;
+        return this;
+    }
+
+    async Task InstallContext(NpgsqlTransaction tx, CancellationToken ct)
+    {
+        if ((contextPrefix is null) != (labels.Count == 0) ||
+            labels.Keys.Any(key => !sources.TryGetValue(key, out var feed) || feed is null))
+            throw new InvalidOperationException("CaptureContext requires watched sources and a context observer.");
+        await using var policy = new NpgsqlCommand($"""
+            ALTER TABLE {schema}.control ADD COLUMN IF NOT EXISTS observation text;
+            SELECT observation FROM {schema}.control
+            """, tx.Connection, tx);
+        var retained = await policy.ExecuteScalarAsync(ct) as string;
+        var definition = contextPrefix is null ? null : JsonSerializer.Serialize(new { contextPrefix, fallbackWriter, labels });
+        if (retained != null && retained != definition)
+            throw new InvalidOperationException("Retained publication context policy differs.");
+        if (definition == null || retained != null) return;
+        await using var extend = new NpgsqlCommand($"""
+            CREATE SEQUENCE {schema}.edit_sequence;
+            ALTER TABLE {schema}.dirty ADD COLUMN edit jsonb;
+            """, tx.Connection, tx);
+        await extend.ExecuteNonQueryAsync(ct);
+        await using var save = new NpgsqlCommand($"UPDATE {schema}.control SET observation=$1", tx.Connection, tx);
+        save.Parameters.AddWithValue(definition);
+        await save.ExecuteNonQueryAsync(ct);
+    }
+
+    // Only validated simple names enter the SQL. Settings on pooled connections may reset to ''.
+    string CaptureEdit(string shape)
+    {
+        if (!labels.TryGetValue(shape, out var kind)) return "";
+        return $$"""
+            IF TG_OP <> 'TRUNCATE' THEN
+                trace_id := current_setting('{{contextPrefix}}.traceparent', true);
+                version_id := nullif(current_setting('{{contextPrefix}}.source_version', true),'');
+                IF version_id IS NOT NULL AND trace_id COLLATE "C" ~ '^00-[0-9a-f]{32}-[0-9a-f]{16}-0[01]$'
+                   AND substr(trace_id,4,32) <> repeat('0',32) AND substr(trace_id,37,16) <> repeat('0',16) THEN
+                    captured := jsonb_build_object(
+                        'Sequence', nextval('{{schema}}.edit_sequence'), 'Id', gen_random_uuid()::text,
+                        'StartedAt', coalesce(nullif(current_setting('{{contextPrefix}}.started_at',true),'')::timestamptz,statement_timestamp()),
+                        'Context', jsonb_build_object('Kind','{{kind}}','Traceparent',trace_id,'Version',version_id,
+                            'Writer',coalesce(nullif(current_setting('{{contextPrefix}}.writer',true),''),'{{fallbackWriter}}')));
+                END IF;
+            END IF;
+            """;
+    }
+}

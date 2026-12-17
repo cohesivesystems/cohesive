@@ -192,12 +192,12 @@ public sealed partial class PostgresPerInputIndex<TResult> : BackgroundService
                 if (feed == null) continue;
                 if (!mutable.TryGetValue(shape, out var route))
                 {
-                    await InstallTrigger(conn, tx, feed, sequence++, pinned == null, ct);
+                    await InstallTrigger(conn, tx, shape, feed, sequence++, pinned == null, ct);
                     continue;
                 }
                 await InstallMutable(conn, tx, route, lookup, pinned == null, ct);
                 foreach (var table in route.Tables)
-                    await InstallTrigger(conn, tx, feed with { Table = table }, sequence++, pinned == null, ct, lookup);
+                    await InstallTrigger(conn, tx, shape, feed with { Table = table }, sequence++, pinned == null, ct, lookup);
                 lookup++;
             }
             if (pinned == null)
@@ -211,6 +211,16 @@ public sealed partial class PostgresPerInputIndex<TResult> : BackgroundService
                 await insert.ExecuteNonQueryAsync(ct);
                 if (!OnDemand) await StartGeneration(conn, 1, ct);
             }
+            await InstallContext(tx, ct);
+            if (contextPrefix != null)
+            {
+                for (var i = 0; i < lookup; i++)
+                {
+                    await using var alter = new NpgsqlCommand(
+                        $"ALTER TABLE {schema}.pending_{i} ADD COLUMN IF NOT EXISTS edit jsonb", conn, tx);
+                    await alter.ExecuteNonQueryAsync(ct);
+                }
+            }
             await tx.CommitAsync(ct);
         }
         initialized = true;
@@ -218,7 +228,7 @@ public sealed partial class PostgresPerInputIndex<TResult> : BackgroundService
         while ((await StatusAsync(ct)).Active == 0) await RunOnceAsync(ct);
     }
 
-    async Task InstallTrigger(NpgsqlConnection conn, NpgsqlTransaction tx, Feed feed, int number, bool createTriggers, CancellationToken ct, int? lookup = null)
+    async Task InstallTrigger(NpgsqlConnection conn, NpgsqlTransaction tx, string shape, Feed feed, int number, bool createTriggers, CancellationToken ct, int? lookup = null)
     {
         var (table, column, parent) = feed;
         string Keys(string image) => parent == null
@@ -229,13 +239,16 @@ public sealed partial class PostgresPerInputIndex<TResult> : BackgroundService
         await using var check = new NpgsqlCommand($"{allKeys} LIMIT 0", conn, tx);
         await using (var reader = await check.ExecuteReaderAsync(ct))
             if (reader.GetFieldType(0) != typeof(string)) throw new ArgumentException("A watched index key must be a text column.");
+        var extra = contextPrefix == null ? "" : ",captured";
         string Enqueue(string keys) => lookup.HasValue
-            ? $"INSERT INTO {schema}.pending_{lookup}(key) SELECT DISTINCT page COLLATE \"C\" FROM ({keys}) k"
-            : $"INSERT INTO {schema}.dirty SELECT DISTINCT page COLLATE \"C\",statement_timestamp() FROM ({keys}) k "
+            ? $"INSERT INTO {schema}.pending_{lookup}(key{ExtraColumn}) SELECT DISTINCT page COLLATE \"C\"{extra} FROM ({keys}) k"
+            : $"INSERT INTO {schema}.dirty(key,queued{ExtraColumn}) SELECT DISTINCT page COLLATE \"C\",statement_timestamp(){extra} FROM ({keys}) k "
             + (parent == null ? "" : "WHERE page IS NOT NULL ")
-            + "ORDER BY 1 ON CONFLICT (key) DO UPDATE SET key=excluded.key";
+            + $"ORDER BY 1 ON CONFLICT (key) DO UPDATE SET {MergeEdit}";
         var body = $"""
+            {(contextPrefix == null ? "" : "DECLARE captured jsonb; trace_id text; version_id text;")}
             BEGIN
+                {CaptureEdit(shape)}
                 IF TG_OP = 'TRUNCATE' THEN
                     {Enqueue(allKeys)};
                 ELSIF TG_OP = 'UPDATE' THEN

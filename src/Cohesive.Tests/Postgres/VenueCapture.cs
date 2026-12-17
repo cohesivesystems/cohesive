@@ -1,4 +1,5 @@
 using Cohesive.Adapters.Postgres;
+using Cohesive.Adapters.Elastic.Testing;
 using Cohesive.Storage.Materialization;
 using Npgsql;
 
@@ -26,6 +27,34 @@ internal static class VenueCapture
         index.WatchMappedThrough<Booking, Show>(b => b.ShowId, parentKeyColumn: "show_id");
         #endregion WatchMappedThrough
         return index;
+    }
+
+    internal static async Task Tagged<TResult>(PostgresPerInputIndex<TResult> index, NpgsqlTransaction write,
+        string traceparent, string version, CancellationToken ct,
+        Func<NpgsqlTransaction, PublicationReceipt<PublicationContext>, CancellationToken, Task> stage)
+    {
+        #region CaptureContext
+        // After watches, before initialization. Stage an outbox row keyed by (Input, Source.Id)
+        // in the supplied claim transaction. Source.Context has Writer, Kind, Traceparent, Version.
+        index.CaptureContext<Capacity>("capacity").CaptureContext<Booking>("booking")
+            .ObservePublication("venue", "terminal", stage);
+        // In a separate business transaction, before the write:
+        await PublicationContext.SetAsync(write, "venue", traceparent, version, "api", DateTimeOffset.UtcNow, ct);
+        // External writers can SET LOCAL venue.traceparent and venue.source_version (writer defaults to terminal).
+        #endregion CaptureContext
+    }
+
+    internal static async Task Test(Func<string,string,Task> run)
+    {
+        #region ElasticPublicationFixture
+        // using Cohesive.Adapters.Elastic.Testing; reference Cohesive.Adapters.Elastic
+        await using var fixture = new ElasticPublicationFixture("venues", "venues-g1");
+        fixture.FailWrites("A", 2);
+        fixture.FailExports(1);
+        await run(fixture.Url, fixture.CollectorUrl);
+        // Inspect fixture.Writes (Location, Status, At), Exports (Body, Status, At),
+        // Documents[id] and Unexpected. At uses Stopwatch.GetTimestamp().
+        #endregion ElasticPublicationFixture
     }
 
     // After PrepareIndex with a PostgreSQL reader, before starting the hosted index.

@@ -317,6 +317,54 @@ public sealed class HostedPerInputIndexTests
         Assert.False(await worker.RunOnceAsync(ct));
         await using var audit = db.CreateCommand($"SELECT string_agg(version||retries, ',' ORDER BY version) FROM {table}_outbox");
         Assert.Equal("first1,later0,race0", await audit.ExecuteScalarAsync(ct));
+        PublicationReceipt<PublicationContext>? staged = null;
+        PostgresPerInputIndex<Row[]> Tagged() => Build().CaptureContext<Stock>("stock")
+            .ObservePublication("venue", "terminal", (_, receipt, _) =>
+            {
+                staged = receipt;
+                return Task.CompletedTask;
+            });
+        using var upgraded = Tagged();
+        await upgraded.InitializeAsync(ct);
+        const string trace = "00-0123456789abcdef0123456789abcdef-0123456789abcdef-00";
+        await using (var conn = await db.OpenConnectionAsync(ct))
+        await using (var tx = await conn.BeginTransactionAsync(ct))
+        {
+            await PublicationContext.SetAsync(tx, "venue", trace, "v2", "api", DateTimeOffset.UtcNow, ct);
+            await using var change = new NpgsqlCommand($"UPDATE {table} SET units=7 WHERE location='A'", conn, tx);
+            await change.ExecuteNonQueryAsync(ct);
+            await tx.CommitAsync(ct);
+        }
+        target.LoseReplaceAck = true;
+        await Assert.ThrowsAsync<IOException>(() => upgraded.RunOnceAsync(ct));
+        Assert.Null(staged);
+        using var retry = Tagged();
+        await retry.InitializeAsync(ct);
+        Assert.True(await retry.RunOnceAsync(ct));
+        Assert.Equal(1, staged!.Retries);
+        Assert.Equal(new PublicationContext("api","stock",trace,"v2"), staged.Source.Context);
+    }
+
+    [Fact]
+    public async Task ElasticPublicationFixtureExercisesCompressedClient()
+    {
+        await using var fixture = new Cohesive.Adapters.Elastic.Testing.ElasticPublicationFixture("venues", "venues-g1");
+        var client = new ElasticsearchClient(new ElasticsearchClientSettings(new Uri(fixture.Url))
+            .EnableHttpCompression().MaximumRetries(0));
+        var pages = new ElasticPerInputDocuments<Row,Row>(client, "venues", (_,row) => row);
+        fixture.FailWrites("A");
+        await Assert.ThrowsAsync<ElasticMaterializationTransportException>(() =>
+            pages.ReplaceAsync(new("g1"), "A", new Row(1), default));
+        Assert.Empty(fixture.Documents);
+        await pages.ReplaceAsync(new("g1"), "A", new Row(2), default);
+        Assert.Equal(new Row(2), await pages.ReadAsync("A"));
+        Assert.Equal(new[] { 503, 201 }, fixture.Writes.Select(w => w.Status));
+        fixture.FailExports();
+        using var http = new HttpClient();
+        using var failed = await http.PostAsJsonAsync(fixture.CollectorUrl, new Row(2));
+        using var sent = await http.PostAsJsonAsync(fixture.CollectorUrl, new Row(2));
+        Assert.Equal(new[] { 503, 204 }, fixture.Exports.Select(x => x.Status));
+        Assert.Empty(fixture.Unexpected);
     }
 
     [NativeFact]
@@ -414,11 +462,39 @@ public sealed class HostedPerInputIndexTests
         await Sql($"UPDATE {schema}.flags SET enabled=false");
         while (await worker.RunOnceAsync(ct)) { }
         Assert.Empty(target.Values[("g1","A")]);
-        using var restarted = Index().WatchMappedThrough<MutableDetail, Owner>(d => d.OwnerId, "ticket");
+        var receipts = new List<PublicationReceipt<PublicationContext>>();
+        PostgresPerInputIndex<Row[]> Tagged() => Index().WatchMappedThrough<MutableDetail, Owner>(d => d.OwnerId, "ticket")
+            .CaptureContext<MutableDetail>("detail")
+            .ObservePublication("venue", "terminal", (_, receipt, _) =>
+            {
+                receipts.Add(receipt);
+                return Task.CompletedTask;
+            });
+        using var restarted = Tagged();
         await restarted.InitializeAsync(ct);
         await Sql($"UPDATE {schema}.flags SET enabled=true; UPDATE {schema}.details SET units=3");
         while (await restarted.RunOnceAsync(ct)) { }
         Assert.Equal(3, Assert.Single(target.Values[("g1","A")]).Units);
+
+        Assert.Empty(receipts);
+        const string trace = "00-0123456789abcdef0123456789abcdef-0123456789abcdef-01";
+        await Sql($"""
+            BEGIN; SET LOCAL venue.traceparent='{trace}'; SET LOCAL venue.source_version='rolled';
+            UPDATE {schema}.details SET units=4; ROLLBACK;
+            """);
+        Assert.False(await restarted.RunOnceAsync(ct));
+        await Sql($"""
+            BEGIN; SET LOCAL venue.traceparent='{trace}'; SET LOCAL venue.source_version='first';
+            UPDATE {schema}.details SET units=5; SET LOCAL venue.source_version='last';
+            UPDATE {schema}.details SET units=6; COMMIT;
+            """);
+        using var resumed = Tagged();
+        await resumed.InitializeAsync(ct);
+        while (await resumed.RunOnceAsync(ct)) { }
+        Assert.Equal(new PublicationContext("terminal","detail",trace,"last"), Assert.Single(receipts).Source.Context);
+        Assert.Equal(6, Assert.Single(target.Values[("g1","A")]).Units);
+        using var untagged = Index().WatchMappedThrough<MutableDetail, Owner>(parentKeyColumn: "ticket");
+        await Assert.ThrowsAsync<InvalidOperationException>(() => untagged.InitializeAsync(ct));
 
         await Sql($"""
             CREATE OR REPLACE VIEW {schema}.tickets AS SELECT o.ticket AS id, o.site FROM {schema}.owner o

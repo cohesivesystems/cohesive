@@ -95,15 +95,17 @@ internal sealed class SdkLookup
             hit.Member is IMethodSymbol { Name: "Source", ContainingType.Name: "DomainModelDsl" }))
             return source;
         if (page.Any(hit => (hit.Library.Pin.Id, hit.Member.Name) is
-            ("Cohesive.Adapters.Postgres", "ObservePublication" or "PublishOnDemand" or "PublicationEdit" or "PublicationReceipt")
+            ("Cohesive.Adapters.Postgres", "CaptureContext" or "PublicationContext" or "ObservePublication" or "PublishOnDemand" or "PublicationEdit" or "PublicationReceipt")
+            or ("Cohesive.Adapters.Elastic", "ElasticPublicationFixture" or "ElasticPerInputDocuments")
             or ("Cohesive.Storage", "PrepareIndex")))
             return "ObservePublication reads edit context with the page and stages a receipt with lag and retries. " +
-                "See cohesive learn typed-capture for the full example. " + SdkCatalog.FindExample("ObservePublication").Code;
+                "Use CaptureContext for transaction settings. Test with ElasticPublicationFixture. See cohesive learn typed-capture. " +
+                SdkCatalog.FindExample(name == "ElasticPublicationFixture" ? name : "CaptureContext").Code;
         if (page.Any(hit => hit.Library.Pin.Id == "Cohesive.Adapters.Postgres" &&
             (hit.Member.Name == "PostgresPerInputIndex" || hit.Member.ContainingType?.Name == "PostgresPerInputIndex")))
             return "See cohesive learn typed-capture or MCP learn(topic: typed-capture, full: true). " +
                 "WatchMapped binds a direct page key. WatchMappedThrough binds both the child and its mutable owner. " +
-                "Use the same PostgreSQL reader and data source. For lag and retries see cohesive snippet ObservePublication. " +
+                "Use the same PostgreSQL reader and data source. For telemetry see snippets CaptureContext and ElasticPublicationFixture. " +
                 SdkCatalog.FindExample(name.Equals("WatchMapped", StringComparison.OrdinalIgnoreCase)
                     ? "WatchMapped" : "WatchMappedThrough").Code;
         const string post = "Run cohesive learn atomic-post for a compact Process.Atomic example with " +
