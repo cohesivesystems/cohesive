@@ -293,6 +293,10 @@ public sealed record ProcessActivationDecision
     readonly ProcessExecutionEvidence evidence;
     readonly EphemeralProcessTrace? deferredTrace;
 
+    /// <summary>Reads the recorded steps without requiring a full event array for compact traces.</summary>
+    /// <returns>An immutable view that remains valid across concurrent reads of <see cref="Evidence"/>.</returns>
+    public ProcessTraceView ReadTrace() => deferredTrace?.ReadTrace(evidence) ?? new(evidence);
+
     /// <summary>Exact definition provenance, safe point, and ordered trace.</summary>
     /// <remarks>Ephemeral decisions expand the complete trace once, on first access.</remarks>
     public ProcessExecutionEvidence Evidence => deferredTrace?.Materialize(evidence) ?? evidence;
