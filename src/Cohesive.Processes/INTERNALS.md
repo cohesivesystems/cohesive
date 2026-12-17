@@ -438,10 +438,12 @@ sorting. Fork and partition counters are created on the first admission. The v1 
 still hashes the same length-prefixed UTF-8 bytes, using bounded stack storage for short inputs.
 
 The ephemeral executor records each event as it occurs. A compiled plan can share immutable
-metadata for a prefix of up to 32 entries, indexed by position. Each position is published once.
+metadata for a prefix of up to 32 entries, indexed by position. Each position can hold four immutable
+alternatives, allowing an early exit and the successful path to share storage. A decision records
+the observed selection in two bits per event.
 The decision retains its own token and prefix length. Only node entry, branch selection, operation
 completion, advancement and terminal events qualify, with exact matches on all non-token fields.
-The first difference, token change, complete event or size limit sends the rest of that decision to
+A fifth variant, token change, complete event or size limit sends the rest of that decision to
 private blocks. The shared metadata contains no activation, token, interaction or receipt.
 Sequence follows append order. Definition, continuation and activation come from the decision.
 Events carrying interactions or protected receipts are captured as complete records.

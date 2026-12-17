@@ -183,6 +183,38 @@ public sealed class EphemeralProcessExecutorTests
     }
 
     [Fact]
+    public void AnEarlyExitDoesNotForceLaterBranchesIntoPrivateBlocks()
+    {
+        var plan = Plan();
+        ProcessContinuationIdentity id = new(new("instance"), new("attempt"));
+        ProcessExecutionEvidence header = new(Transition, new("activation"), ProcessActivationCause.Start, null, []);
+        ImmutableArray<string> sources = ["source"];
+        var paths = Enumerable.Range(0, 5).Select(i => new EphemeralProcessTrace.Entry(
+            ProcessTraceEventKind.BranchSelected, new("root"), new("choice"), new ExecutionNodeId($"path/{i}"),
+            null, sources, null)).ToArray();
+        foreach (var entry in paths)
+        {
+            var warm = new EphemeralProcessTrace(id, plan);
+            for (var i = 0; i < 32; i++)
+                warm.Append(entry);
+        }
+
+        // Saturation leaves the first four choices intact. The last position
+        // exercises the high bits, including the fourth variant.
+        var trace = new EphemeralProcessTrace(id, plan);
+        var start = GC.GetAllocatedBytesForCurrentThread();
+        for (var i = 0; i < 32; i++)
+            trace.Append(paths[i % 4]);
+        var bytes = GC.GetAllocatedBytesForCurrentThread() - start;
+        Assert.Equal(0, bytes);
+        trace.Append(paths[4]);
+        var events = trace.Materialize(header).Trace;
+        Assert.Equal(33, events.Length);
+        for (var i = 0; i < events.Length; i++)
+            Assert.Equal(paths[i == 32 ? 4 : i % 4].BranchOrClause, events[i].BranchOrClause);
+    }
+
+    [Fact]
     public void ConcurrentDeferredTracesKeepLocalIdentityAndDivergentSuffixes()
     {
         var plan = Plan();

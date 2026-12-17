@@ -95,19 +95,22 @@ internal sealed class EphemeralProcessTrace(ProcessContinuationIdentity continua
         internal Block? Next;
     }
 
-    // A common path needs just the local token and the number of matching events.
-    // Share only plan metadata. A position is written at most once, so readers can
-    // expand an earlier decision even while other executions extend the prefix.
-    const int PrefixLimit = 32;
+    // A short path (e.g. a missing entity) may be observed first. Remember a
+    // bounded set of alternatives at each position. A decision records its own
+    // selection in two bits, and a published slot is never overwritten.
+    const int ChoiceBits = 2;
+    const int Variants = 1 << ChoiceBits;
+    const int PrefixLimit = sizeof(ulong) * 8 / ChoiceBits;
     sealed class Template(Entry metadata)
     {
         internal readonly Entry Metadata = metadata;
     }
 
     static readonly ConditionalWeakTable<CompiledProcessPlan, Template?[]> prefixes = new();
-    Template?[]? prefix = prefixes.GetValue(plan, static _ => new Template?[PrefixLimit]);
+    Template?[]? prefix = prefixes.GetValue(plan, static _ => new Template?[PrefixLimit * Variants]);
     TokenId prefixToken;
     int prefixLength;
+    ulong selections;
 
     bool TryShare(in Entry entry)
     {
@@ -125,14 +128,20 @@ internal sealed class EphemeralProcessTrace(ProcessContinuationIdentity continua
         // The allowed kinds carry only authored IDs, status text and occurrence
         // numbers. Never publish the activation-specific token or a complete event.
         var metadata = entry with { Token = default };
-        ref var slot = ref prefix![prefixLength];
-        var existing = Volatile.Read(ref slot);
-        if (existing is null)
-            existing = Interlocked.CompareExchange(ref slot, new Template(metadata), null);
-        if (existing is not null && existing.Metadata != metadata)
-            return false;
-        prefixLength++;
-        return true;
+        for (int choice = 0; choice < Variants; choice++)
+        {
+            ref var slot = ref prefix![prefixLength * Variants + choice];
+            var existing = Volatile.Read(ref slot);
+            if (existing is null)
+                existing = Interlocked.CompareExchange(ref slot, new Template(metadata), null);
+            if (existing is not null && existing.Metadata != metadata)
+                continue;
+
+            selections |= (ulong)choice << (prefixLength * ChoiceBits);
+            prefixLength++;
+            return true;
+        }
+        return false;
     }
 
     Block? first;
@@ -174,7 +183,8 @@ internal sealed class EphemeralProcessTrace(ProcessContinuationIdentity continua
             var trace = ImmutableArray.CreateBuilder<ProcessTraceEvent>(Count);
             for (var i = 0; i < prefixLength; i++)
             {
-                var entry = prefix![i]!.Metadata with { Token = prefixToken };
+                int choice = (int)((selections >> (i * ChoiceBits)) & (Variants - 1));
+                var entry = prefix![i * Variants + choice]!.Metadata with { Token = prefixToken };
                 new Slot(entry).Expand(trace, header, continuation);
             }
             for (var block = first; block is not null; block = block.Next)
