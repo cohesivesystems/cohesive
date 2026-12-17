@@ -1138,6 +1138,13 @@ creation keys fail admission. Keep all mappings, constraints and tables stable
 across the data source. Drain and rebind around schema changes. Use the preceding
 policy instead when that lifetime cannot be guaranteed.
 
+The last insert consumes its predecessor's returned row and reports its affected
+row count directly. One affected row confirms every preceding operation. With
+the verified keys and no triggers or rules on the creation tables, only a lost
+update fence can supply an empty source. Unexpected counts abort the attempt.
+The `ON CONFLICT` policy still needs the exact prefix count because any of
+its inserts can silently skip a duplicate.
+
 For example, an existing reservation raises PostgreSQL 23505. Only a direct
 violation naming the verified schema, table and key is a creation conflict.
 The dependency chain proves that the debit and order produced rows before

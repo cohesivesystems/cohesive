@@ -534,7 +534,14 @@ public sealed class PostgresAtomicProcessTests
     }
 
     [PostgresRelationQueryCompilerTests.NativePostgresFact]
-    public async Task IndependentCreationsPreserveTheOrderedPrefixAndFullTrace()
+    public async Task IndependentCreationsPreserveTheOrderedPrefixAndFullTrace() =>
+        await CheckCreationPrefix(PostgresAtomicWriteMode.IndependentCreations);
+
+    [PostgresRelationQueryCompilerTests.NativePostgresFact]
+    public async Task FinalInsertConfirmsPrimaryKeyChainWithoutParentUpdate() =>
+        await CheckCreationPrefix(PostgresAtomicWriteMode.LockedUpdateAndPrimaryKeyCreations);
+
+    static async Task CheckCreationPrefix(PostgresAtomicWriteMode mode)
     {
         await using var db = NpgsqlDataSource.Create(Environment.GetEnvironmentVariable("COHESIVE_POSTGRES_TEST_CONNECTION_STRING")!);
         var stock = "stock_" + Guid.NewGuid().ToString("N");
@@ -566,7 +573,7 @@ public sealed class PostgresAtomicProcessTests
             Func<OperationContext, EntitySnapshot, ValueTask<bool>>? authorize = null)
         {
             var binding = storage.BindAtomic(model.Definition, Scope, model.Dependencies, authorize ?? Allow,
-                batchIndependentCreations: batch);
+                writeMode: batch ? mode : PostgresAtomicWriteMode.Sequential);
             return await EphemeralProcessExecutor.BindAtomic(binding).ExecuteAtomicAsync(OperationContext.Create(),
                 Attempt, PortableValue.Concrete(model.Definition.Definition.Input,
                     ObservationValue.FromObject(new Stock("pair", "local", units))),
@@ -619,6 +626,16 @@ public sealed class PostgresAtomicProcessTests
                 }
             }
             Assert.Equal(3, statements.Count);
+            Assert.All(statements, sql =>
+            {
+                if (mode == PostgresAtomicWriteMode.LockedUpdateAndPrimaryKeyCreations)
+                {
+                    Assert.DoesNotContain("count(*)", sql);
+                    Assert.EndsWith("FROM w0", sql);
+                }
+                else
+                    Assert.Contains("ON CONFLICT", sql);
+            });
             await Execute($"TRUNCATE {stock}, {orders}");
             var denied = await Assert.ThrowsAsync<EphemeralProcessExecutionException>(() =>
                 Run(true, authorize: (context, row) => new(row.Entity.Observation.Value.TryGetProperty("Units", out _))));

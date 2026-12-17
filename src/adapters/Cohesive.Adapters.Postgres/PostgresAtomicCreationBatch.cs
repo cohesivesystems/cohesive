@@ -118,19 +118,19 @@ public sealed partial class PostgresPersistenceRegistration
         {
             var dialect = PostgresSqlDialect.Instance;
             var writes = new List<string>();
-            var counts = new List<string>();
+            var counts = primaryKeys ? null : new List<string>();
             var slot = 0;
             if (update is not null)
             {
                 // Reuse the repository's exact key, partition, xmin and RETURNING clause.
                 // A lost update fence must suppress *all* inserts.
                 writes.Add($"w0 AS ({update.Text})");
-                counts.Add("(SELECT count(*) FROM w0)");
+                counts?.Add("(SELECT count(*) FROM w0)");
                 slot = update.Parameters.Length;
             }
-            foreach (var step in steps)
+            for (var i = 0; i < steps.Length; i++)
             {
-                var mapping = step.Creation.Writer.Mapping;
+                var mapping = steps[i].Creation.Writer.Mapping;
                 var columns = mapping.Fields.Select(field => field.Column.ToSql(dialect))
                     .Append(mapping.VersionColumn.ToSql(dialect));
                 var values = mapping.Fields.Select(_ => "$" + ++slot).Append("0::bigint");
@@ -139,10 +139,16 @@ public sealed partial class PostgresPersistenceRegistration
                 var index = writes.Count;
                 var source = index == 0 ? "" : $" FROM w{index - 1}";
                 var conflict = primaryKeys ? "" : $" WHERE TRUE ON CONFLICT ({string.Join(", ", keys)}) DO NOTHING";
-                writes.Add($"w{index} AS (INSERT INTO {mapping.Table.ToSql(dialect)} ({string.Join(", ", columns)}) " +
-                    $"SELECT {string.Join(", ", values)}{source}{conflict} RETURNING 1)");
-                counts.Add($"(SELECT count(*) FROM w{index})");
+                var insert = $"INSERT INTO {mapping.Table.ToSql(dialect)} ({string.Join(", ", columns)}) " +
+                    $"SELECT {string.Join(", ", values)}{source}{conflict}";
+                // Admitted primary-key inserts either write one row or throw. A final
+                // INSERT tag confirms the whole chain without a scalar result set.
+                if (primaryKeys && i == steps.Length - 1)
+                    return $"WITH {string.Join(", ", writes)} {insert}";
+                writes.Add($"w{index} AS ({insert} RETURNING 1)");
+                counts?.Add($"(SELECT count(*) FROM w{index})");
             }
+            if (counts is null) throw new InvalidOperationException("Missing final insert.");
             return $"WITH {string.Join(", ", writes)} SELECT {string.Join(" + ", counts)}";
         }
 
@@ -200,8 +206,23 @@ public sealed partial class PostgresPersistenceRegistration
                     await ValidateKeysAsync(session.Transaction, context.CancellationToken).ConfigureAwait(false);
                 command.Connection = session.Transaction.Connection;
                 command.Transaction = session.Transaction;
-                if (await command.ExecuteScalarAsync(context.CancellationToken).ConfigureAwait(false) is not long count
-                    || count < 0 || count > Steps.Length + (update is null ? 0 : 1))
+                var length = Steps.Length + (update is null ? 0 : 1);
+                long count;
+                if (primaryKeys)
+                {
+                    // Trigger/rule-free inserts cannot silently suppress a row. Only
+                    // the pending revision fence can leave the final source empty.
+                    count = await command.ExecuteNonQueryAsync(context.CancellationToken).ConfigureAwait(false) switch
+                    {
+                        1 => length,
+                        0 when update is not null => 0,
+                        _ => throw new InvalidOperationException("Invalid final atomic insert count.")
+                    };
+                }
+                else if (await command.ExecuteScalarAsync(context.CancellationToken).ConfigureAwait(false) is long prefix
+                    && prefix >= 0 && prefix <= length)
+                    count = prefix;
+                else
                     throw new InvalidOperationException("Invalid atomic write prefix.");
                 if (update is not null)
                 {
