@@ -160,6 +160,8 @@ public sealed class EphemeralProcessExecutor
             if (decision.Disposition is not (ProcessActivationDisposition.Completed or ProcessActivationDisposition.Failed
                 or ProcessActivationDisposition.Cancelled or ProcessActivationDisposition.Rejected))
                 throw new InvalidOperationException("Ephemeral execution did not terminate; no background continuation was admitted.");
+            if (session is IStagedAtomicProcessSession { UnconfirmedWrite: not null } staged)
+                await staged.FlushAsync(scoped).ConfigureAwait(false);
             var evidence = Snapshot();
             if (session is not null && decision.Disposition == ProcessActivationDisposition.Completed)
             {
@@ -177,8 +179,19 @@ public sealed class EphemeralProcessExecutor
             throw new EphemeralProcessExecutionException(Snapshot(), exception);
         }
 
-        EphemeralProcessEvidence Snapshot() => new(Plan.DefinitionReference, continuation,
-            observedHost.Results.ToImmutableDictionary(), observedHost.InFlight);
+        EphemeralProcessEvidence Snapshot()
+        {
+            // A failed combined command never completed the earlier locked write,
+            // even though its provisional decision allowed the reducer to branch.
+            var interrupted = observedHost.InFlight;
+            if (session is IStagedAtomicProcessSession { UnconfirmedWrite: { } node })
+            {
+                observedHost.Results.Remove(node);
+                interrupted = node;
+            }
+            return new(Plan.DefinitionReference, continuation,
+                observedHost.Results.ToImmutableDictionary(), interrupted);
+        }
     }
 
     sealed class ObservedHost(IAsyncProcessReferenceHost inner, ProcessControlCommandContext? attribution) : IAsyncProcessReferenceHost

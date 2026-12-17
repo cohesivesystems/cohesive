@@ -147,9 +147,12 @@ public sealed class PostgresLocalTransition<TEntity, TInput, TOutcome> where TEn
         ArgumentNullException.ThrowIfNull(context);
         ArgumentException.ThrowIfNullOrWhiteSpace(partition);
         ArgumentException.ThrowIfNullOrWhiteSpace(id);
-        var applied = await repository.ApplyLocalAsync(scope.Borrow(registration), context, partition, id,
+        var tx = scope.Borrow(registration);
+        var applied = await repository.PrepareLocalAsync(tx, context, partition, id,
             plan, PortableValue.Concrete(plan.Definition.Input, ObservationValue.FromObject(input)), invocation, expected: expected).ConfigureAwait(false);
         if (applied is not { } result) return null;
+        if (result.Write is { } write)
+            await repository.WriteLocalRow(context, tx, write).ConfigureAwait(false);
         var state = result.State.Deserialize<TEntity>()!;
         var outcome = (result.Decision.Outcome?.Value ?? throw new InvalidOperationException("Missing transition outcome.")).Deserialize<TOutcome>()!;
         return new(state, outcome, result.Decision.Kind);
@@ -161,7 +164,7 @@ public sealed partial class PostgresEntityRepository
     // Each internal operation is awaited exactly once by its immediate caller.
     // Pool only suspended continuations. Public transaction APIs still expose reusable Tasks.
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
-    internal async ValueTask<(TransitionDecision Decision, ObservationValue State)?> ApplyLocalAsync(
+    internal async ValueTask<(TransitionDecision Decision, ObservationValue State, EntityWriteRequest? Write)?> PrepareLocalAsync(
         NpgsqlTransaction transaction, OperationContext context, string partition, string id,
         CompiledTransitionPlan plan, PortableValue input, ActivationId invocation,
         Func<OperationContext, EntitySnapshot, ValueTask<bool>>? authorize = null, EntityConcurrencyToken? expected = null,
@@ -177,9 +180,13 @@ public sealed partial class PostgresEntityRepository
             PortableValue.Concrete(plan.Definition.Observation, before.Entity.Observation.Value));
         if (!decision.Emissions.IsEmpty) throw new NotSupportedException("Local state transitions cannot dispatch emitted interactions.");
         var projected = TransitionStateProjector.ApplyToEntity(EntityDefinition, id, decision, before.Entity);
+        EntityWriteRequest? write = null;
         if (decision.GuaranteeDemands.CommitRequired)
-            await WriteLocalRow(context, transaction, partition, new(projected.Snapshot, before.ConcurrencyToken)).ConfigureAwait(false);
-        return (decision, projected.Snapshot.Observation.Value);
+        {
+            write = new(projected.Snapshot, before.ConcurrencyToken);
+            ValidateLocalWrite(partition, write);
+        }
+        return (decision, projected.Snapshot.Observation.Value, write);
     }
 
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
@@ -289,11 +296,13 @@ public sealed partial class PostgresEntityRepository
         }
     }
 
-    ValueTask<EntitySnapshot> WriteLocalRow(OperationContext context, NpgsqlTransaction transaction, string partition, EntityWriteRequest write)
-    {
-        ValidateLocalWrite(partition, write);
-        return UpsertCore(context, transaction.Connection!, transaction, write);
-    }
+    internal ValueTask<EntitySnapshot> WriteLocalRow(OperationContext context, NpgsqlTransaction transaction, EntityWriteRequest write) =>
+        UpsertCore(context, transaction.Connection!, transaction, write);
+
+    internal PostgresEntityRepositoryMapping LocalMapping => mapping;
+    internal Cohesive.Adapters.Sql.SqlCommandTemplate LocalReplace => replace.Template;
+    internal void BindLocalReplace(NpgsqlParameterCollection parameters, EntityWriteRequest write) =>
+        BindWriteParameters(parameters, replace.Template, write);
 
     void ValidateLocalWrite(string partition, EntityWriteRequest write)
     {

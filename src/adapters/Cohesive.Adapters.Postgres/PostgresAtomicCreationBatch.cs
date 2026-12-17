@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Runtime.CompilerServices;
 using System.Runtime.ExceptionServices;
 using Cohesive.Adapters.Sql;
@@ -66,14 +67,33 @@ public sealed partial class PostgresPersistenceRegistration
     sealed class CreationBatch(Step[] steps)
     {
         internal Step[] Steps { get; } = steps;
-        readonly PostgresCommandPool commands = new(BuildSql(steps));
+        readonly PostgresCommandPool inserts = new(BuildSql(steps));
+        // Keys come only from this binding's finite registration, never from user values.
+        readonly ConcurrentDictionary<PostgresEntityRepository, PostgresCommandPool> combined = new();
+        readonly int parameterCount = steps.Sum(step => step.Creation.Writer.Mapping.Fields.Length);
 
-        static string BuildSql(Step[] steps)
+        bool CanCombine(PostgresEntityRepository repository)
+        {
+            if (parameterCount + repository.LocalReplace.Parameters.Length > ushort.MaxValue) return false;
+            foreach (var step in Steps)
+                if (step.Creation.Writer.Mapping.Table == repository.LocalMapping.Table) return false;
+            return true;
+        }
+
+        static string BuildSql(Step[] steps, SqlCommandTemplate? update = null)
         {
             var dialect = PostgresSqlDialect.Instance;
             var writes = new List<string>();
             var counts = new List<string>();
             var slot = 0;
+            if (update is not null)
+            {
+                // Reuse the repository's exact key, partition, xmin and RETURNING clause.
+                // A lost update fence must suppress *all* inserts.
+                writes.Add($"w0 AS ({update.Text})");
+                counts.Add("(SELECT count(*) FROM w0)");
+                slot = update.Parameters.Length;
+            }
             foreach (var step in steps)
             {
                 var mapping = step.Creation.Writer.Mapping;
@@ -97,11 +117,21 @@ public sealed partial class PostgresPersistenceRegistration
             string partition, string id, ProcessTransitionInvocation invocation,
             Func<OperationContext, EntitySnapshot, ValueTask<bool>> authorize)
         {
+            if (session.Update is { } prior && !CanCombine(prior.Repository))
+                await session.FlushUpdate(context).ConfigureAwait(false);
+            var update = session.Update;
+            var commands = update is null ? inserts : combined.GetOrAdd(update.Repository,
+                static (repo, steps) => new PostgresCommandPool(BuildSql(steps, repo.LocalReplace)), Steps);
             var command = commands.Take();
             var results = new ProcessOperationResult[Steps.Length];
             try
             {
                 var offset = 0;
+                if (update is not null)
+                {
+                    update.Repository.BindLocalReplace(command.Parameters, update.Write);
+                    offset = update.Repository.LocalReplace.Parameters.Length;
+                }
                 for (var i = 0; i < Steps.Length; i++)
                 {
                     var (node, creation) = Steps[i];
@@ -118,8 +148,13 @@ public sealed partial class PostgresPersistenceRegistration
                         offset += creation.Writer.Mapping.Fields.Length;
                         results[i] = ProjectAtomicTransition(decision, true, false, node.Id.Value);
                     }
-                    catch (Exception error) when (i > 0 && error is not OperationCanceledException)
+                    catch (Exception error) when (error is not OperationCanceledException)
                     {
+                        if (i == 0)
+                        {
+                            await session.FlushUpdate(context).ConfigureAwait(false);
+                            throw;
+                        }
                         // Execute the prefix ordinarily so an earlier conflict still wins.
                         // Never retry a failed authorization or report it against the first node.
                         command.Dispose();
@@ -130,8 +165,16 @@ public sealed partial class PostgresPersistenceRegistration
                 command.Connection = session.Transaction.Connection;
                 command.Transaction = session.Transaction;
                 if (await command.ExecuteScalarAsync(context.CancellationToken).ConfigureAwait(false) is not long count
-                    || count < 0 || count > Steps.Length)
-                    throw new InvalidOperationException("Invalid atomic creation prefix.");
+                    || count < 0 || count > Steps.Length + (update is null ? 0 : 1))
+                    throw new InvalidOperationException("Invalid atomic write prefix.");
+                if (update is not null)
+                {
+                    if (count == 0)
+                        throw new ObservationConcurrencyConflictException(
+                            $"Observation '{update.Repository.EntityType}:{update.Write.Entity.EntityId.Value}' failed optimistic concurrency validation.");
+                    session.Update = null;
+                    count--;
+                }
                 commands.Return(command);
                 return new(this, invocation, id, results, (int)count);
             }

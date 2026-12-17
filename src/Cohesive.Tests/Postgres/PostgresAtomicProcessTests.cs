@@ -142,6 +142,35 @@ internal sealed partial class OpenPair : ProcessModel<Stock, bool>
     }
 }
 
+[Process("shop/locked-pair", "1", AtomicIsolation = ProcessIsolation.ReadCommitted)]
+internal sealed partial class LockedPair : ProcessModel<Stock, bool>
+{
+    public sealed record Notice(string Id, string Tenant, int Quantity);
+    public static readonly DomainEntity<Notice> Notices = new DomainModelBuilder().Entity<Notice>("shop/notice");
+    static readonly Transition<Notice, Stock, bool> Notify = Notices.Transition<Stock, bool>(
+        new("shop/notify"), new("1"), t => t
+            .CreatesFrom(new("notice"), input => new Notice(input.Id, input.Tenant, input.Units))
+            .Return(true));
+
+    protected override async ProcessTask<bool> Execute(ProcessContext process, Stock input)
+    {
+        var row = await process.PointRead(Stocks, input.Id);
+        if (row.Entity == null) return false;
+        var reserved = await process.TryTransition(Reserve, input.Id);
+        if (!reserved) return false;
+        if (input.Units == 0) return true;
+        if (input.Units == 2)
+        {
+            var after = await process.PointRead(Stocks, input.Id);
+            if (after.Entity == null) return false;
+            return after.Entity.Units == 0;
+        }
+        await process.Transition(CreateOrder.Create, input.Id, input);
+        await process.Transition(Notify, input.Id, input);
+        return true;
+    }
+}
+
 [Process("shop/try-confirm", "1", AtomicIsolation = ProcessIsolation.ReadCommitted)]
 internal sealed partial class TryConfirm : ProcessModel<string, bool>
 {
@@ -371,6 +400,114 @@ public sealed class PostgresAtomicProcessTests
         Assert.Equal(derived.Reference, ServiceMutation.ForSubject(Confirm,
             Metadata.RequireAtomicity(ProcessIsolation.Snapshot)).Reference);
         Assert.NotEqual(derived.Reference, ServiceMutation.ForSubject(Confirm, Metadata).Reference);
+    }
+
+    [PostgresRelationQueryCompilerTests.NativePostgresFact]
+    public async Task LockedUpdateAndCreatesRetainBranchOrderRollbackAndEvidence()
+    {
+        await using var db = NpgsqlDataSource.Create(Environment.GetEnvironmentVariable("COHESIVE_POSTGRES_TEST_CONNECTION_STRING")!);
+        var suffix = Guid.NewGuid().ToString("N");
+        var stock = $"stock_{suffix}";
+        var orders = $"orders_{suffix}";
+        var notices = $"notices_{suffix}";
+        var model = new LockedPair();
+        var storage = PostgresPersistenceBindings.Define(new("shop"), b =>
+        {
+            b.Entity(Stocks, PostgresEntityRepositoryMapping.For(Stocks).Table("public", stock)
+                .Identity(s => s.Id, "id").Partition(s => s.Tenant, "tenant").Column(s => s.Units, "units").Build());
+            b.Entity(Orders, PostgresEntityRepositoryMapping.For(Orders).Table("public", orders)
+                .Identity(o => o.Id, "id").Partition(o => o.Tenant, "tenant").Column(o => o.Reserved, "reserved").Build());
+            b.Entity(LockedPair.Notices, PostgresEntityRepositoryMapping.For(LockedPair.Notices).Table("public", notices)
+                .Identity(n => n.Id, "id").Partition(n => n.Tenant, "tenant").Column(n => n.Quantity, "quantity").Build());
+        }).Bind(db, authority: "shop");
+        var fused = PostgresAtomicWriteMode.LockedUpdateAndCreations;
+
+        async Task Execute(string sql)
+        {
+            await using var command = db.CreateCommand(sql);
+            await command.ExecuteNonQueryAsync();
+        }
+
+        async Task<EphemeralProcessResult> Run(PostgresAtomicWriteMode mode, int units)
+        {
+            var binding = storage.BindAtomic(model.Definition, Scope, model.Dependencies, Allow, mode);
+            return await EphemeralProcessExecutor.BindAtomic(binding).ExecuteAtomicAsync(OperationContext.Create(),
+                Attempt, PortableValue.Concrete(model.Definition.Definition.Input,
+                    ObservationValue.FromObject(new Stock("pair", "local", units))),
+                new(Scope, new("correlation"), new(InteractionDurabilityDemand.ActivationLocal,
+                    InteractionVisibilityDemand.ActivationLocal), model.Provenance), TimeSpan.FromSeconds(5));
+        }
+
+        try
+        {
+            await Execute($"""
+                CREATE TABLE {stock}(id text, tenant text, units int, observation_version bigint NOT NULL, PRIMARY KEY(tenant,id));
+                CREATE TABLE {orders}(id text, tenant text, reserved boolean, observation_version bigint NOT NULL, PRIMARY KEY(tenant,id));
+                CREATE TABLE {notices}(id text, tenant text, quantity int, observation_version bigint NOT NULL, PRIMARY KEY(tenant,id))
+                """);
+            foreach (var (units, available, conflict, count) in new[]
+            {
+                (1, 1, "", 4), (1, 0, "", 2), (0, 1, "", 2), (2, 1, "", 3),
+                (1, 1, orders, 3), (1, 1, notices, 4)
+            })
+            {
+                async Task<EphemeralProcessResult> Check(PostgresAtomicWriteMode mode)
+                {
+                    await Execute($"""
+                        TRUNCATE {stock}, {orders}, {notices};
+                        INSERT INTO {stock} VALUES ('pair','local',{available},0)
+                        """);
+                    if (conflict == orders) await Execute($"INSERT INTO {orders} VALUES ('pair','local',true,0)");
+                    if (conflict == notices) await Execute($"INSERT INTO {notices} VALUES ('pair','local',9,0)");
+                    var result = await Run(mode, units);
+                    Assert.Equal(count, result.Evidence.CompletedOperations.Count);
+                    if (conflict.Length > 0)
+                    {
+                        Assert.Equal(ProcessActivationDisposition.Failed, result.Decision.Disposition);
+                        Assert.Equal("processes.atomic.conflict",
+                            Assert.Single(result.Evidence.CompletedOperations.Values, x => !x.IsSuccessful).Failure!.Code);
+                    }
+                    else
+                        Assert.Equal(available > 0, result.Decision.State.Terminal!.Detail!.Value!.Value!.Value.GetBoolean());
+                    var debit = available > 0 && conflict.Length == 0 ? 1 : 0;
+                    var created = units == 1 && debit == 1;
+                    await using var query = db.CreateCommand($"""
+                        SELECT (SELECT units={available - debit} AND observation_version={debit} FROM {stock})
+                            AND (SELECT count(*) FROM {orders})={(created || conflict == orders ? 1 : 0)}
+                            AND (SELECT count(*) FROM {notices})={(created || conflict == notices ? 1 : 0)}
+                        """);
+                    Assert.Equal(true, await query.ExecuteScalarAsync());
+                    return result;
+                }
+
+                var baseline = await Check(PostgresAtomicWriteMode.Sequential);
+                var candidate = await Check(fused);
+                Assert.Equal(System.Text.Json.JsonSerializer.Serialize(baseline.Decision.Evidence),
+                    System.Text.Json.JsonSerializer.Serialize(candidate.Decision.Evidence));
+                foreach (var (node, value) in baseline.Evidence.CompletedOperations)
+                    Assert.Equal(value.Value, candidate.Evidence.CompletedOperations[node].Value);
+            }
+
+            // An update policy can suppress a row even under FOR UPDATE. No create
+            // may run, and the interrupted operation must be the original debit.
+            await Execute($"""
+                TRUNCATE {orders}, {notices};
+                CREATE FUNCTION skip_{suffix}() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN NULL; END';
+                CREATE TRIGGER veto BEFORE UPDATE ON {stock} FOR EACH ROW EXECUTE FUNCTION skip_{suffix}()
+                """);
+            var error = await Assert.ThrowsAsync<EphemeralProcessExecutionException>(() => Run(fused, 1));
+            Assert.IsType<ObservationConcurrencyConflictException>(error.InnerException);
+            Assert.Single(error.Evidence.CompletedOperations);
+            var debitNode = model.Definition.Definition.Nodes.OfType<InvokeTransitionProcessNode>()
+                .Single(n => n.Transition == Reserve.Reference);
+            Assert.Equal(debitNode.Id, error.Evidence.InterruptedOperation);
+            await using var empty = db.CreateCommand($"SELECT (SELECT count(*) FROM {orders}) + (SELECT count(*) FROM {notices})");
+            Assert.Equal(0L, await empty.ExecuteScalarAsync());
+        }
+        finally
+        {
+            await Execute($"DROP TABLE IF EXISTS {stock}, {orders}, {notices}; DROP FUNCTION IF EXISTS skip_{suffix}()");
+        }
     }
 
     [PostgresRelationQueryCompilerTests.NativePostgresFact]

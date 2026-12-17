@@ -1102,6 +1102,30 @@ repeat checks during sequential fallback. A physical SQL error aborts the whole
 statement, with the first undelivered operation in flight and no successful
 results from that statement. There is no retry after dispatch.
 
+To include a locked update, use the explicit write policy on the binding.
+
+```csharp
+var binding = storage.BindAtomic(place.Definition, scope, place.Dependencies, authorize,
+    writeMode: PostgresAtomicWriteMode.LockedUpdateAndCreations);
+var executor = EphemeralProcessExecutor.BindAtomic(binding);
+```
+
+The same independence and preflight requirements apply to **all** combined tables.
+For example, the reducer can use a validated stock debit to choose between returning
+a rejection and creating the order, reservation and outbox row. Only an applied
+update to a previously read, still-locked row can be staged. Its original partition,
+key, observation version and `xmin` fence are retained. The first insert consumes
+the updated row's `RETURNING` output, so a lost update cannot create any children.
+The reducer still advances once per logical operation.
+
+A read, another update, an incompatible create or the end of reduction flushes the
+staged write separately. A SQL fault leaves the first unconfirmed operation in flight
+and excludes it from completed evidence. A creation conflict still reports the
+successful provisional prefix and rolls back the transaction. The ephemeral executor
+handles flushing. Direct users of `IStagedAtomicProcessSession` must flush a remaining
+write before committing. Use `IndependentCreations` to keep the update separate,
+or leave batching off to execute each write independently.
+
 Prepare state-only transitions once using `storage.PrepareTransition(entity, transition)`.
 Inside `storage.InTransactionAsync(async tx => ...)`, call
 `prepared.ApplyAsync(tx, context, partition, id, input, invocation)`.
