@@ -1,5 +1,6 @@
 using System.Data;
 using System.Runtime.CompilerServices;
+using System.Runtime.ExceptionServices;
 using Cohesive.Execution;
 using Cohesive.Model;
 using Cohesive.Model.Serialization;
@@ -42,6 +43,10 @@ public sealed partial class PostgresPersistenceRegistration
     /// <param name="authorizeQuery">Grant access to the complete result for an exact query and input before acquisition.
     /// Omission rejects native query dependencies at binding.</param>
     /// <param name="receipts">Explicit policy when sharing a receipt-enabled registration.</param>
+    /// <param name="batchIndependentCreations">Allow adjacent creates on distinct tables with the same
+    /// input and subject to share one statement snapshot. Requires independent tables without cross-write
+    /// visibility, statement triggers or ordering-sensitive constraints. Authorization must be pure and
+    /// repeatable. It may preflight candidates beyond a conflict. Other shapes run sequentially.</param>
     /// <returns>A prepared binding that borrows one transaction per execution.</returns>
     /// <exception cref="ArgumentException">A participant or scope is invalid or lacks required authorization.</exception>
     /// <exception cref="PostgresAtomicProcessException">The process cannot be compiled.</exception>
@@ -50,16 +55,16 @@ public sealed partial class PostgresPersistenceRegistration
         Func<OperationContext, EntitySnapshot, ValueTask<bool>> authorizeResource, ShapeGraph? shapeGraph = null,
         Action<EntityDefinition>? validateResource = null,
         Func<OperationContext, ExecutionDefinitionReference, PortableValue, ValueTask<bool>>? authorizeQuery = null,
-        AtomicReceiptPolicy receipts = AtomicReceiptPolicy.Reject) =>
+        AtomicReceiptPolicy receipts = AtomicReceiptPolicy.Reject, bool batchIndependentCreations = false) =>
         BindAtomicCore(process, scope, dependencies, authorizeResource, shapeGraph, validateResource,
-            admit: null, authorizeQuery, receipts);
+            admit: null, authorizeQuery, receipts, batchIndependentCreations);
 
     internal IAtomicProcessBinding BindAtomicCore<TInput, TResult>(Process<TInput, TResult> process,
         InteractionAuthorityScope scope, IEnumerable<ProcessDependency> dependencies,
         Func<OperationContext, EntitySnapshot, ValueTask<bool>> authorizeResource, ShapeGraph? shapeGraph,
         Action<EntityDefinition>? validateResource, Func<OperationContext, NpgsqlTransaction, ValueTask>? admit,
         Func<OperationContext, ExecutionDefinitionReference, PortableValue, ValueTask<bool>>? authorizeQuery = null,
-        AtomicReceiptPolicy receipts = AtomicReceiptPolicy.Reject)
+        AtomicReceiptPolicy receipts = AtomicReceiptPolicy.Reject, bool batchIndependentCreations = false)
     {
         ArgumentNullException.ThrowIfNull(process);
         ArgumentNullException.ThrowIfNull(scope);
@@ -82,6 +87,8 @@ public sealed partial class PostgresPersistenceRegistration
             nonEmittingOperations: participants));
         if (!compilation.IsSuccessful)
             throw new PostgresAtomicProcessException(compilation.Validation);
+        if (batchIndependentCreations)
+            operations.PrepareBatches(compilation.Plan!);
         var binding = new AtomicBinding(runtime.DataSource, scope, operations, compilation.Plan!, admit);
         // Fail at registration, even for consumers that defer constructing their executor.
         _ = EphemeralProcessExecutor.BindAtomic(binding);
@@ -116,7 +123,7 @@ public sealed partial class PostgresPersistenceRegistration
             ProcessOperationResult.Failed(new(code, DiagnosticSeverity.Error, message, node));
     }
 
-    sealed class Participants(PostgresPersistenceRegistration storage, string partition,
+    sealed partial class Participants(PostgresPersistenceRegistration storage, string partition,
         Func<OperationContext, EntitySnapshot, ValueTask<bool>> authorize, Action<EntityDefinition>? validateResource,
         Func<OperationContext, ExecutionDefinitionReference, PortableValue, ValueTask<bool>>? authorizeQuery,
         AtomicReceiptPolicy receipts) : IProcessDependencyReceiver
@@ -138,6 +145,8 @@ public sealed partial class PostgresPersistenceRegistration
                 throw new NotSupportedException("State-only atomic commands require existing subjects.");
             validateResource?.Invoke(repository.EntityDefinition);
             var creation = plan.Definition.SubjectCreation is null ? null : repository.PrepareLocalCreation();
+            if (creation is not null)
+                creations.Add(transition.Reference, new(creation, plan));
             Links.Add(new(transition.Reference, ProcessDefinitionLinkKind.Transition, plan.Definition.Input, plan.Definition.Outcome));
             Writes.Add(transition.Reference, Apply);
 
@@ -149,13 +158,25 @@ public sealed partial class PostgresPersistenceRegistration
                 var prior = session.TakeLock();
                 var id = invocation.Subject.Value?.GetRequiredString();
                 ArgumentException.ThrowIfNullOrWhiteSpace(id);
+                if (session.DeferredFault is { } fault && fault.Node == invocation.Node)
+                    fault.Error.Throw();
+                if (session.Pending is { } pending)
+                    return pending.Take(session, invocation, id);
                 TransitionDecision? decision;
                 if (creation is not null)
                 {
+                    if (session.DeferredFault is null && batches.TryGetValue(invocation.Node, out var batch)
+                        && batch.Steps[0].Node.Transition == invocation.Definition
+                        && await batch.ExecuteAsync(session, context, partition, id, invocation, authorize)
+                            .ConfigureAwait(false) is { } results)
+                    {
+                        session.Pending = results;
+                        return results.Take(session, invocation, id);
+                    }
                     decision = await creation.ExecuteAsync(tx, context, partition, id, plan,
                         invocation.Input, invocation.Activation, authorize).ConfigureAwait(false);
                     if (decision is null)
-                        return Failure("processes.atomic.conflict", "The subject already exists in the admitted partition.");
+                        return CreationConflict(invocation.Node);
                 }
                 else
                 {
@@ -183,6 +204,7 @@ public sealed partial class PostgresPersistenceRegistration
             Reads.Add(query.Reference, async (session, context, evaluation) =>
             {
                 using var operation = session.Enter();
+                session.RequireDrained();
                 if (!await authorizeQuery(context, query.Reference, evaluation.Input).ConfigureAwait(false))
                     throw new UnauthorizedAccessException("Access to the atomic relation query was denied.");
                 var value = evaluation.Input.Value ?? throw new InvalidOperationException("Missing query input.");
@@ -218,6 +240,7 @@ public sealed partial class PostgresPersistenceRegistration
             async ValueTask<ProcessOperationResult> Read(Session session, OperationContext context, ProcessRelationEvaluation evaluation)
             {
                 using var operation = session.Enter();
+                session.RequireDrained();
                 var value = evaluation.Input.Value ?? throw new InvalidOperationException("Missing point-read input.");
                 var input = value.Deserialize<TInput>()!;
                 var key = read.Key(input);
@@ -289,6 +312,8 @@ public sealed partial class PostgresPersistenceRegistration
 
     sealed class Session(NpgsqlConnection connection, NpgsqlTransaction transaction, Participants operations) : IAtomicProcessSession
     {
+        internal BatchResults? Pending;
+        internal (ExecutionNodeId Node, ExceptionDispatchInfo Error)? DeferredFault;
         LockedRow lastLock;
         const int Idle = 0, Busy = 1, Closed = 2;
         int state;
@@ -334,11 +359,18 @@ public sealed partial class PostgresPersistenceRegistration
         public ValueTask<ProcessSignalTargetResult> ResolveSignalTargetAsync(OperationContext context, ProcessSignalTargetResolution resolution) =>
             throw new NotSupportedException("An atomic PostgreSQL Process cannot emit signals.");
 
+        internal void RequireDrained()
+        {
+            if (Pending is not null || DeferredFault is not null)
+                throw new InvalidOperationException("Unconsumed or conflicting atomic batch.");
+        }
+
         public ValueTask CommitAsync(CancellationToken cancellationToken)
         {
             if (Interlocked.CompareExchange(ref state, Closed, Idle) != Idle)
                 throw new InvalidOperationException("Atomic session is busy or closed.");
             lastLock = default;
+            RequireDrained();
             return new(transaction.CommitAsync(cancellationToken));
         }
 

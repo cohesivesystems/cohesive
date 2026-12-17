@@ -216,19 +216,18 @@ public sealed partial class PostgresEntityRepository
     {
         readonly PostgresEntityCommand insert = new(PostgresEntityRepositorySql.CreateLocalInsert(repository.mapping));
 
-        // A null decision means another creation won the identity fence. There is no
-        // operation receipt in this binding, so identical input alone cannot prove replay.
+        internal PostgresEntityRepositoryMapping Mapping => repository.mapping;
+
         [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
-        internal async ValueTask<TransitionDecision?> ExecuteAsync(
-            NpgsqlTransaction transaction, OperationContext context, string partition, string id,
-            CompiledTransitionPlan plan, PortableValue input, ActivationId invocation,
-            Func<OperationContext, EntitySnapshot, ValueTask<bool>> authorize)
+        internal async ValueTask<(TransitionDecision Decision, EntityObservationSnapshot? Candidate)> PrepareAsync(
+            OperationContext context, string partition, string id, CompiledTransitionPlan plan, PortableValue input,
+            ActivationId invocation, Func<OperationContext, EntitySnapshot, ValueTask<bool>> authorize)
         {
             var decision = TransitionReferenceInterpreter.DecideCreation(plan, invocation, input);
             if (!decision.Emissions.IsEmpty)
                 throw new NotSupportedException("Local creation cannot dispatch emitted interactions.");
             if (decision.Kind != TransitionDecisionKind.Applied)
-                return decision;
+                return (decision, null);
 
             var candidate = TransitionStateProjector.ApplyToEntity(repository.EntityDefinition, id, decision).Snapshot;
             // ApplyToEntity creates absent subjects at version zero. Never discard
@@ -241,20 +240,38 @@ public sealed partial class PostgresEntityRepository
             if (!await authorize(context, new(candidate, partition, default)).ConfigureAwait(false))
                 throw new UnauthorizedAccessException("Access to the proposed entity was denied.");
 
+            return (decision, candidate);
+        }
+
+        internal void Bind(NpgsqlParameterCollection parameters, int offset, EntityObservationSnapshot candidate)
+        {
+            // Both paths use positional fields in mapping order and a literal initial version.
+            var fields = Mapping.Fields;
+            for (var i = 0; i < fields.Length; i++)
+            {
+                var field = fields[i];
+                BindField(parameters, offset + i, candidate.Observation.GetField(field.FieldName), field);
+            }
+        }
+
+        // A null decision means another creation won the identity fence. There is no
+        // operation receipt in this binding, so identical input alone cannot prove replay.
+        [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+        internal async ValueTask<TransitionDecision?> ExecuteAsync(
+            NpgsqlTransaction transaction, OperationContext context, string partition, string id,
+            CompiledTransitionPlan plan, PortableValue input, ActivationId invocation,
+            Func<OperationContext, EntitySnapshot, ValueTask<bool>> authorize)
+        {
+            var (decision, candidate) = await PrepareAsync(context, partition, id, plan, input, invocation, authorize)
+                .ConfigureAwait(false);
+            if (candidate is null) return decision;
             var command = insert.Take();
             int affected;
             try
             {
                 command.Connection = transaction.Connection;
                 command.Transaction = transaction;
-                // The local insert has exactly one positional parameter per mapped
-                // field, in mapping order. The version is fixed in the template.
-                var fields = repository.mapping.Fields;
-                for (var i = 0; i < fields.Length; i++)
-                {
-                    var field = fields[i];
-                    BindField(command.Parameters, i, candidate.Observation.GetField(field.FieldName), field);
-                }
+                Bind(command.Parameters, 0, candidate);
                 affected = await command.ExecuteNonQueryAsync(context.CancellationToken).ConfigureAwait(false);
             }
             catch

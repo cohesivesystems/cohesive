@@ -1084,6 +1084,24 @@ lock a stable parent first and check for an existing child in the Process. The i
 never replaces an existing row or infers replay from a duplicate key. Only state-only
 mappings without history, receipt or outbox attachments are supported.
 
+For independent tables, opt in with
+`storage.BindAtomic(model.Definition, scope, model.Dependencies, authorize, batchIndependentCreations: true)`.
+For example, a stock debit can determine whether to create an order, reservation and
+outbox row. The debit and decision stay separate. Adjacent creations on distinct
+tables with the same input and subject field can share a single PostgreSQL statement.
+Each insert consumes its predecessor's returned row. A reservation collision leaves
+the order provisional, suppresses the outbox insert and fails at the reservation node.
+The executor retains the completed prefix and rolls the transaction back.
+The reducer still consumes each result in process order and produces its ordinary trace.
+
+Only opt in when the creates can share one statement snapshot. Keep the default
+for tables with interdependent visibility, statement triggers, rules, or constraints
+whose behavior depends on separate statements. Authorization must be pure and
+repeatable because preflight may inspect later candidates before a conflict or
+repeat checks during sequential fallback. A physical SQL error aborts the whole
+statement, with the first undelivered operation in flight and no successful
+results from that statement. There is no retry after dispatch.
+
 Prepare state-only transitions once using `storage.PrepareTransition(entity, transition)`.
 Inside `storage.InTransactionAsync(async tx => ...)`, call
 `prepared.ApplyAsync(tx, context, partition, id, input, invocation)`.

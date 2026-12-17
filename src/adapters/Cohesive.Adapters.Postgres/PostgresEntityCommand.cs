@@ -5,20 +5,24 @@ namespace Cohesive.Adapters.Postgres;
 
 /// <summary>Exclusive commands for one fixed template and connection ownership mode.</summary>
 internal sealed class PostgresEntityCommand(SqlCommandTemplate template, NpgsqlDataSource? source = null)
+    : PostgresCommandPool(template.Text, source)
+{
+    internal SqlCommandTemplate Template { get; } = template;
+}
+
+internal class PostgresCommandPool(string text, NpgsqlDataSource? source = null)
 {
     // Bound retained commands independently of caller concurrency and connection pool size.
     // Only the references are allocated up front. A miss never waits for an active caller.
     internal const int Capacity = 16;
     readonly NpgsqlCommand?[] idle = new NpgsqlCommand?[Capacity];
 
-    internal SqlCommandTemplate Template => template;
-
     internal NpgsqlCommand Take()
     {
         foreach (ref var slot in idle.AsSpan())
             if (Volatile.Read(ref slot) is not null && Interlocked.Exchange(ref slot, null) is { } command)
                 return command;
-        return source?.CreateCommand(template.Text) ?? new NpgsqlCommand(template.Text);
+        return source?.CreateCommand(text) ?? new NpgsqlCommand(text);
     }
 
     // Only successful executions return here, after the reader has closed. A data-source
@@ -32,7 +36,7 @@ internal sealed class PostgresEntityCommand(SqlCommandTemplate template, NpgsqlD
             command.Connection = null;
         }
         // Detach auto-preparation state before reuse on a different connector.
-        command.CommandText = template.Text;
+        command.CommandText = text;
         foreach (ref var slot in idle.AsSpan())
             if (Interlocked.CompareExchange(ref slot, command, null) is null)
                 return;
