@@ -160,10 +160,13 @@ pub(crate) fn backfill(
         return Err("invalid or overlapping backfill controls".into());
     }
     b.input.validate(&Default::default(), false)?;
-    if !identifier(&b.table)
-        || b.outputs.is_empty()
-        || b.input.resolve(&b.batch)?.1 != Kind::Text
-        || b.input.resolve(&b.ordinal)?.1 != Kind::Integer
+    if !identifier(&b.table) {
+        return Err("invalid backfill source table".into());
+    }
+    if b.outputs.is_empty() {
+        return Err("expected at least one backfill output".into());
+    }
+    if b.input.resolve(&b.batch)?.1 != Kind::Text || b.input.resolve(&b.ordinal)?.1 != Kind::Integer
     {
         return Err("expected batch text and integer ordinal".into());
     }
