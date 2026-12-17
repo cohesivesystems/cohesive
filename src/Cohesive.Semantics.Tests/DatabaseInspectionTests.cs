@@ -30,6 +30,22 @@ public sealed class DatabaseInspectionTests
     }
 
     [Fact]
+    public void ShortRelationsResolveOnlyWhenUnique()
+    {
+        var bytes = Export();
+        Assert.Equal("public.t00", DatabaseInspection.Inspect(bytes, "t00").Selected);
+        var ambiguous = JsonSerializer.SerializeToUtf8Bytes(new
+        {
+            version = 1, source = "sample", fixtures = new { },
+            relations = new Dictionary<string, object> { ["a.stock"] = new { }, ["b.stock"] = new { } }
+        });
+        var error = Assert.Throws<ArgumentException>(() => DatabaseInspection.Inspect(ambiguous, "stock"));
+        Assert.Contains("a.stock, b.stock", error.Message);
+        Assert.Equal("b.stock", DatabaseInspection.Inspect(ambiguous, "b.stock").Selected);
+        Assert.Throws<ArgumentException>(() => DatabaseInspection.Inspect(ambiguous, "c.stock"));
+    }
+
+    [Fact]
     public void RejectsUnknownKeysOversizedSamplesAndInvalidRequests()
     {
         var bytes = Export(17000);

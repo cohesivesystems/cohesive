@@ -31,6 +31,35 @@ public sealed class ElasticPublicationFixture : IAsyncDisposable
     /// <summary>Requests outside the configured contract.</summary>
     public ConcurrentQueue<string> Unexpected { get; } = new();
 
+    /// <summary>Count acknowledged replacements for an input across the fixture lifetime.</summary>
+    public int ReplacementCount(string id) => Writes.Count(w => w.Location == id && w.Status is >= 200 and < 300);
+
+    /// <summary>Assert an exact count of successful writes for one input after waiting for publication.</summary>
+    public void AssertReplacement(string id, int expected = 1) =>
+        AssertCount($"acknowledged replacements for {id}", expected, ReplacementCount(id));
+
+    /// <summary>Assert the total failed attempts for this input, requiring a final successful write.</summary>
+    public void AssertRetries(string id, int expected)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegative(expected);
+        var attempts = Writes.Where(w => w.Location == id).ToArray();
+        if (attempts.Length == 0 || attempts[^1].Status is < 200 or >= 300)
+            throw new InvalidOperationException($"No final acknowledged replacement for {id}.");
+        AssertCount($"failed writes before acknowledgement for {id}", expected,
+            attempts.Count(w => w.Status is < 200 or >= 300));
+    }
+
+    /// <summary>Assert the exact total accepted collector deliveries. Failed export attempts do not count.</summary>
+    public void AssertDelivered(int expected) =>
+        AssertCount("accepted deliveries", expected, Exports.Count(e => e.Status == 204));
+
+    static void AssertCount(string description, int expected, int actual)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegative(expected);
+        if (expected != actual)
+            throw new InvalidOperationException($"Expected {expected} {description}, observed {actual}.");
+    }
+
     /// <summary>Start a loopback listener with a fixed read alias and physical write index.</summary>
     public ElasticPublicationFixture(string alias, string generation)
     {

@@ -29,7 +29,7 @@ internal static class Program
         {
             var database = app.Command("database", new Dictionary<string, CliOption>
             {
-                ["relation"] = CliOption.For<string>(description: "Exact qualified table or view name"),
+                ["relation"] = CliOption.For<string>(description: "Qualified or unique short table or view name"),
                 ["fixture"] = CliOption.For<string>(description: "Exact fixture name"),
                 ["offset"] = CliOption.For(defaultValue: 0),
                 ["snapshot"] = CliOption.For<string>(description: "Require this database snapshot digest")
@@ -41,6 +41,17 @@ internal static class Program
                     options.Get<string>("fixture"), options.Get<int>("offset"), options.Get<string>("snapshot")),
                     JsonSerializerOptions.Web);
             }));
+        }
+
+        if (PublicationInspection.Enabled)
+        {
+            var publication = app.Command("publication", new Dictionary<string, CliOption>
+            {
+                ["id"] = CliOption.For<string>(description: "Optional publication id")
+            }, "Inspect live generation, pending inputs, unresolved changes and direct/indirect capture sources");
+            publication.OnExecute(context => Print(context.Io, () => JsonSerializer.Serialize(
+                PublicationInspection.ReadAsync(context.Configuration.Get<string>("id")).GetAwaiter().GetResult(),
+                JsonSerializerOptions.Web)));
         }
 
         var trace = app.Command("trace-post", new Dictionary<string, CliOption>

@@ -58,3 +58,20 @@ Install the same reviewed file beside each CLI and development MCP entry assembl
 MCP tool `database` accepts the same selectors. Use the returned nextOffset with offset to page.
 Pin snapshotId via CLI --snapshot or MCP expectedSnapshot. These tools never connect to a database or accept SQL.
 Re-export and restart after changes. Limits are 1 MiB per file, 16 KiB per detail and 24 names per page.
+
+Unique short relation names work too, for example `cohesive database --relation stock`. Qualify ambiguous names explicitly.
+
+## Inspect a running PostgreSQL publication
+
+Set COHESIVE_PUBLICATION_TARGET to one per-input target id (the physical alias for Elasticsearch) and
+COHESIVE_PUBLICATION_CONNECTION to a development database connection using a role with SELECT on
+the target control, dirty and pending tables. Supply these only to trusted tool hosts. Leave them
+unset to disable live access. Do not put credentials in prompts or command arguments.
+
+Run `cohesive publication` or `cohesive publication --id warehouse/picks`. MCP tool `publication`
+accepts the same optional id. Each call reads a committed PostgreSQL snapshot. A building generation
+can coexist with an active generation. PendingInputs counts dirty page keys, PendingChanges counts
+unresolved indirect edits, and neither includes baseline work. Each count stops at 1,000 and has a
+truncation flag. The source names describe registered physical dependencies. This does not check
+Elasticsearch health, worker liveness or trigger enablement. No application rows or edit payloads
+are returned. The database and fixture export remains static.

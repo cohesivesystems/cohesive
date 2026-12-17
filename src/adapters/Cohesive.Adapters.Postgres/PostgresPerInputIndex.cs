@@ -48,7 +48,7 @@ public sealed partial class PostgresPerInputIndex<TResult> : BackgroundService
         if (this.idleInterval <= TimeSpan.Zero) throw new ArgumentOutOfRangeException(nameof(idleInterval));
         // One exclusive namespace per physical target in this database. Definition drift is checked inside it.
         var hash = SHA256.HashData(Encoding.UTF8.GetBytes(binding.Target.Id.Value));
-        schema = "cpi_" + Convert.ToHexStringLower(hash.AsSpan(0, 16));
+        schema = PostgresPublicationInspection.Schema(hash);
         lease = System.Buffers.Binary.BinaryPrimitives.ReadInt64BigEndian(hash);
     }
 

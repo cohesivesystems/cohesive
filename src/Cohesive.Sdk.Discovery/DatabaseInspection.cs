@@ -40,6 +40,14 @@ internal static class DatabaseInspection
         if ((relation ?? fixture) is { } name)
         {
             var group = relation != null ? data.Relations : data.Fixtures;
+            if (relation != null && !group.ContainsKey(name) && !name.Contains('.') && name.Length > 0)
+            {
+                var matches = group.Keys.Where(key => key.EndsWith("." + name, StringComparison.Ordinal))
+                    .Order(StringComparer.Ordinal).Take(5).ToArray();
+                if (matches.Length > 1)
+                    throw new ArgumentException($"Ambiguous relation. Qualify the name, for example {string.Join(", ", matches)}.");
+                if (matches.Length == 1) name = matches[0];
+            }
             if (!group.TryGetValue(name, out var value))
                 throw new ArgumentException("Unknown name. Use an exact key from the database inventory.");
             if (value.ValueKind is not (JsonValueKind.Array or JsonValueKind.Object)

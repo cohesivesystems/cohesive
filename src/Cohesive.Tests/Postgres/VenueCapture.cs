@@ -63,6 +63,10 @@ internal static class VenueCapture
         fixture.FailWrites("A", 2);
         fixture.FailExports(1);
         await run(fixture.Url, fixture.CollectorUrl);
+        // After waiting for delivery. Poll ReplacementCount("A") for successful writes (HTTP 201).
+        fixture.AssertReplacement("A");
+        fixture.AssertRetries("A", expected: 2);
+        fixture.AssertDelivered(expected: 1);
         // Inspect fixture.Writes (Location, Status, At), Exports (Body, Status, At),
         // Documents[id] and Unexpected. At uses Stopwatch.GetTimestamp().
         #endregion ElasticPublicationFixture

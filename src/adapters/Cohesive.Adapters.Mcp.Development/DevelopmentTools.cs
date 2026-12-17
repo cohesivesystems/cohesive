@@ -130,8 +130,19 @@ internal sealed class DevelopmentTools(SemanticWorkspace workspace, DevelopmentG
     public WorkspaceResult<WorkspaceComparison> Compare(string baselineSnapshot, string expectedSnapshot, int offset = 0, int limit = 20)
         => Invoke(() => workspace.Compare(baselineSnapshot, expectedSnapshot, offset, limit));
 
+    [McpServerTool(Name = "publication", ReadOnly = true, OpenWorld = false, UseStructuredContent = true)]
+    [Description("Inspect live committed PostgreSQL publication state, generation, target, pending queues and capture sources. Omit id for the configured publication. Counts cap at 1000.")]
+    public async Task<Cohesive.Adapters.Postgres.PublicationRuntime> Publication(string? id = null, CancellationToken ct = default)
+    {
+        try { return await PublicationInspection.ReadAsync(id, ct); }
+        catch (Exception error) when (error is ArgumentException or InvalidOperationException)
+        {
+            throw new McpException(error.Message);
+        }
+    }
+
     [McpServerTool(Name = "database", ReadOnly = true, OpenWorld = false, UseStructuredContent = true)]
-    [Description("Inspect the starting PostgreSQL schema and fixture rows offline. No arguments lists names. Use relation for columns, triggers, constraints, indexes or view SQL, or fixture for sample data. No live changes.")]
+    [Description("Inspect the starting PostgreSQL schema and fixture rows offline. No arguments lists names. Use qualified or unique short relation names for columns, triggers, constraints, indexes or view SQL, or fixture for sample data. No live changes.")]
     public DatabasePage Database(string? relation = null, string? fixture = null, int offset = 0, string? expectedSnapshot = null)
         => Invoke(() => DatabaseInspection.Read(relation, fixture, offset, expectedSnapshot));
 

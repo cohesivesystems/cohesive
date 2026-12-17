@@ -388,6 +388,8 @@ public sealed class HostedPerInputIndexTests
         await Assert.ThrowsAsync<ElasticMaterializationTransportException>(() =>
             pages.ReplaceAsync(new("g1"), "A", new Row(1), default));
         Assert.Empty(fixture.Documents);
+        fixture.AssertReplacement("A", 0);
+        Assert.Throws<InvalidOperationException>(() => fixture.AssertRetries("A", 1));
         await pages.ReplaceAsync(new("g1"), "A", new Row(2), default);
         Assert.Equal(new Row(2), await pages.ReadAsync("A"));
         Assert.Equal(new[] { 503, 201 }, fixture.Writes.Select(w => w.Status));
@@ -396,6 +398,15 @@ public sealed class HostedPerInputIndexTests
         using var failed = await http.PostAsJsonAsync(fixture.CollectorUrl, new Row(2));
         using var sent = await http.PostAsJsonAsync(fixture.CollectorUrl, new Row(2));
         Assert.Equal(new[] { 503, 204 }, fixture.Exports.Select(x => x.Status));
+        fixture.AssertReplacement("A");
+        fixture.AssertRetries("A", 1);
+        fixture.AssertDelivered(1);
+        Assert.Throws<InvalidOperationException>(() => fixture.AssertReplacement("B"));
+        Assert.Throws<InvalidOperationException>(() => fixture.AssertDelivered(2));
+        Assert.Throws<InvalidOperationException>(() => fixture.AssertRetries("A", 0));
+        await pages.ReplaceAsync(new("g1"), "A", new Row(3), default);
+        fixture.AssertReplacement("A", 2);
+        Assert.Throws<InvalidOperationException>(() => fixture.AssertReplacement("A"));
         Assert.Empty(fixture.Unexpected);
     }
 
@@ -520,11 +531,21 @@ public sealed class HostedPerInputIndexTests
             UPDATE {schema}.details SET units=5; SET LOCAL venue.source_version='last';
             UPDATE {schema}.details SET units=6; COMMIT;
             """);
+        var queued = await PostgresPublicationInspection.ReadAsync(db, target.Id.Value, ct);
+        Assert.Equal("mapped", queued.Publication);
+        Assert.Equal("Active", queued.State);
+        Assert.Equal("g1", queued.ActiveGeneration);
+        Assert.Contains(queued.IndirectSources, name => name.Contains("details"));
+        Assert.Contains(queued.DirectSources, name => name.Contains("owner"));
+        Assert.Equal(2, queued.PendingChanges);
         using var resumed = Tagged();
         await resumed.InitializeAsync(ct);
         while (await resumed.RunOnceAsync(ct)) { }
         Assert.Equal(new PublicationContext("terminal","detail",trace,"last"), Assert.Single(receipts).Source.Context);
         Assert.Equal(6, Assert.Single(target.Values[("g1","A")]).Units);
+        var drained = await PostgresPublicationInspection.ReadAsync(db, target.Id.Value, ct);
+        Assert.Equal(0, drained.PendingChanges);
+        Assert.Equal(0, drained.PendingInputs);
         using var untagged = Index().WatchMappedThrough<MutableDetail, Owner>(parentKeyColumn: "ticket");
         await Assert.ThrowsAsync<InvalidOperationException>(() => untagged.InitializeAsync(ct));
 
