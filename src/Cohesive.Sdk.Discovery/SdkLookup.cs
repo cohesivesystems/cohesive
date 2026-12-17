@@ -84,6 +84,11 @@ internal sealed class SdkLookup
     // Suggest the service only on verified hits, never on arbitrary query text or later pages.
     static string? ServiceGuidance(string package, ISymbol member)
     {
+        if ((package, member.Name) is
+            ("Cohesive.Adapters.AspNet", "UseStartupReadiness" or "StartupReadPolicy" or "AllowDuringStartup") or
+            ("Cohesive.Adapters.Postgres", "IsPostgresPartitionReady") or
+            ("Cohesive.Adapters.Postgres.Integrations", "IsSchemaValidated" or "RetryTransientStartup"))
+            return $"See cohesive snippet UseStartupReadiness. {SdkCatalog.FindExample("UseStartupReadiness").Guidance}";
         if (package == "Cohesive.Processes" && member.ContainingType?.Name == "ProcessContext"
             && member.Name is "Transition" or "TryTransition" or "PointRead")
             return $"{SdkCatalog.ServiceHint} {SdkCatalog.FindExample(member.Name).Guidance}";

@@ -119,7 +119,9 @@ builder.Services.AddPostgresPartition(campus);
 
 Startup normally fails if PostgreSQL is unavailable. If a host can serve an independent
 published index during an outage, use `AddPostgresPartition(campus, retryTransientStartup: true)`.
-Keep dependent operations closed until `app.Services.IsPostgresPartitionReady(campus)` is true.
+ASP.NET Core hosts can use [startup read policies](../Cohesive.Adapters.AspNet/README.md#startup-read-policies)
+to include every hosted partition and entity delivery worker automatically. Otherwise keep
+dependent operations closed until `app.Services.IsPostgresPartitionReady(campus)` is true.
 This flag records a committed startup transaction only. It cannot authorize a request or detect
 a later outage. Other hosted services have their own dependencies. For entity delivery,
 set `PostgresDeliveryOptions.RetryTransientStartup` on every affected worker.

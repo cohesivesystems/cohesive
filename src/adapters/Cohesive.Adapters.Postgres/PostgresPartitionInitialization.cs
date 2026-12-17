@@ -167,7 +167,7 @@ public static class PostgresPartitionServiceExtensions
     /// <summary>Report whether this registered partition completed its startup transaction.
     /// Gate dependent operations when opting into retries. This does not probe ongoing connectivity.</summary>
     public static bool IsPostgresPartitionReady(this IServiceProvider services, string key) =>
-        services.GetRequiredKeyedService<Startup>(key).Check.IsReady;
+        services.GetRequiredKeyedService<Startup>(key).IsStartupReady;
 
     /// <summary>When explicitly enabled, retry transient database failures after host startup.
     /// Guard dependent work with IsPostgresPartitionReady until initialization commits.</summary>
@@ -221,20 +221,21 @@ public static class PostgresPartitionServiceExtensions
 
     sealed class Startup(PostgresPersistenceRegistration store, string key,
         Action<PostgresPartitionInitialization> configure, bool retry, ILogger logger)
-        : BackgroundService, IHostedLifecycleService
+        : BackgroundService, IHostedLifecycleService, IStartupReadiness
     {
-        internal PostgresStartupCheck Check { get; } = new("partition initialization", logger);
+        readonly PostgresStartupCheck check = new("partition initialization", logger);
+        public bool IsStartupReady => check.IsReady;
         readonly Lazy<PostgresPartitionInitialization.Row[]> plan = new(() => store.PreparePartition(key, configure));
         internal void Validate() => _ = plan.Value;
         public Task StartingAsync(CancellationToken token)
         {
             token.ThrowIfCancellationRequested();
             Validate(); // Configuration errors must never enter the database retry path.
-            return Check.StartAsync(Apply, retry, token);
+            return check.StartAsync(Apply, retry, token);
         }
         Task Apply(CancellationToken token) => store.ApplyPartitionAsync(key, plan.Value, token);
         protected override Task ExecuteAsync(CancellationToken stoppingToken) =>
-            Check.CompleteAsync(Apply, stoppingToken);
+            check.CompleteAsync(Apply, stoppingToken);
         public Task StartedAsync(CancellationToken token) => Task.CompletedTask;
         public Task StoppingAsync(CancellationToken token) => Task.CompletedTask;
         public Task StoppedAsync(CancellationToken token) => Task.CompletedTask;

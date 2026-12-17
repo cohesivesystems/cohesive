@@ -1,4 +1,5 @@
 using Cohesive.Adapters.Sql;
+using Cohesive.Prelude;
 using Cohesive.Storage;
 using Cohesive.Transitions.Model;
 using Microsoft.Extensions.Hosting;
@@ -8,7 +9,7 @@ using Npgsql;
 namespace Cohesive.Adapters.Postgres.Integrations;
 
 /// <summary>Claims due entities in one statement. HTTP runs after the claim commits, with no connection held.</summary>
-public sealed class PostgresDeliveryWorker : BackgroundService
+public sealed class PostgresDeliveryWorker : BackgroundService, IStartupReadiness
 {
     readonly NpgsqlDataSource database;
     readonly PostgresEntityRepository repository;
@@ -25,6 +26,7 @@ public sealed class PostgresDeliveryWorker : BackgroundService
 
     /// <summary>Whether the worker has admitted its schema. Does not probe current database connectivity.</summary>
     public bool IsSchemaValidated => startup.IsReady;
+    bool IStartupReadiness.IsStartupReady => IsSchemaValidated;
 
     sealed record Attempt(string Id, uint Version, int Count, DeliveryRoute Route, string Key,
         EntitySnapshot? Snapshot, Exception? Invalid);
