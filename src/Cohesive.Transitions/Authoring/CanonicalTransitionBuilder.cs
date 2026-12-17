@@ -132,6 +132,16 @@ public class TransitionSequenceBuilder<TEntity, TInput, TOutcome>
             Context.Source(sourceFile, sourceLine, sourceMember, $"Set '{id.Value}'"));
     }
 
+    /// <summary>Sets a POCO property from state and input using an authoring-order node identity.</summary>
+    /// <remarks>Use an explicit ID when the node must survive insertion or reordering of implicit steps.</remarks>
+    // Prefer the existing constant overload for null and default literals.
+    [OverloadResolutionPriority(-1)]
+    public TransitionSequenceBuilder<TEntity, TInput, TOutcome> Set<TValue>(
+        Expression<Func<TEntity, TValue>> field, Expression<Func<TEntity, TInput, TValue>> value,
+        [CallerFilePath] string sourceFile = "", [CallerLineNumber] int sourceLine = 0,
+        [CallerMemberName] string sourceMember = "") =>
+        Set(Context.NextConventionId("set"), field, value, sourceFile, sourceLine, sourceMember);
+
     /// <summary>Adds a constant field update with a deterministic authoring-order node identity.</summary>
     /// <remarks>Inserting or reordering implicit steps changes their identities. Use explicit IDs for edit-stable nodes.</remarks>
     public TransitionSequenceBuilder<TEntity, TInput, TOutcome> Set<TValue>(

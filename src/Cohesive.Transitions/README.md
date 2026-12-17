@@ -77,7 +77,7 @@ semantic contract. Use `Remove` when absence is intended.
 Updating the same field more than once, including in different branches, requires
 explicit step IDs. Duplicate field-named IDs produce ordinary duplicate-node
 validation diagnostics. Explicit-ID overloads remain available for every update.
-POCO short constant updates retain their documented authoring-order identities.
+For POCO properties, both `.Set(r => r.Active, false)` and `.Set(r => r.ApprovedBy, (_, input) => input.Actor)` use authoring-order identities.
 
 ## Candidate state and composition
 

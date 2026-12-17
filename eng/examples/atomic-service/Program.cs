@@ -141,7 +141,7 @@ sealed partial class ApproveCard : ProcessModel<Approval, Admission>
     public static readonly Transition<CardRequest, Approval, bool> Approve =
         Requests.Transition<Approval, bool>(new("library/approve-request"), new("1"), t => t
             .Requires((r, _) => r.ApprovedBy == "", (_, _) => false)
-            .Set(new("approver"), r => r.ApprovedBy, (_, input) => input.Actor).Return(true));
+            .Set(r => r.ApprovedBy, (_, input) => input.Actor).Return(true));
 
     protected override async ProcessTask<Admission> Execute(ProcessContext process, Approval input)
     {
