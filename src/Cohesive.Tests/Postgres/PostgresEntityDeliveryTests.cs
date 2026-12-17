@@ -6,6 +6,7 @@ using Cohesive.Adapters.Postgres;
 using Cohesive.Adapters.Postgres.Integrations;
 using Cohesive.Integrations.Authoring;
 using Cohesive.Model;
+using Cohesive.Prelude;
 using Cohesive.Transitions.Authoring;
 using Cohesive.Transitions.Execution;
 using Cohesive.Transitions.Compilation;
@@ -844,7 +845,7 @@ public sealed class PostgresEntityDeliveryTests
         await Assert.ThrowsAnyAsync<NpgsqlException>(() => strict.StartAsync(default));
         using var retry = fixture.Worker(client, new() { RetryTransientStartup = true });
         await retry.StartAsync(default);
-        Assert.False(retry.IsSchemaValidated);
+        Assert.False(((IStartupReadiness)retry).IsStartupReady);
         await Assert.ThrowsAnyAsync<NpgsqlException>(() => retry.RunOnceAsync());
         await retry.StopAsync(default);
         Assert.False(retry.IsSchemaValidated);
@@ -971,6 +972,7 @@ public sealed class PostgresEntityDeliveryTests
         await worker.StartAsync(timeout.Token);
         try
         {
+            Assert.True(((IStartupReadiness)worker).IsStartupReady);
             await reachedPeer.Task.WaitAsync(timeout.Token);
             Assert.False(worker.ExecuteTask!.IsCompleted);
             Assert.Equal(("existing-render", 1, false, false), await fixture.Claim());

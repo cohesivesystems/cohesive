@@ -363,6 +363,18 @@ public sealed class DiscoveryCommandTests
     }
 
     [Fact]
+    public async Task ReadinessExamplesLinkHostedChecksToIndependentReads()
+    {
+        var cli = await Run("snippet", "UseStartupReadiness");
+        Assert.Equal(0, cli.Exit);
+        Assert.Contains("AllowDuringStartup(published)", cli.Output);
+        var tools = new DevelopmentTools(new SemanticWorkspace(Path.GetTempPath(), "absent.json"), new("host", "guide"));
+        Assert.Equal(cli.Output, tools.Learn(example: "StartupReadPolicy").Content);
+        var lookup = PackageLookup(typeof(Cohesive.Adapters.Postgres.PostgresPartitionServiceExtensions));
+        Assert.Contains("snippet UseStartupReadiness", lookup("IsPostgresPartitionReady", 0).Guidance);
+    }
+
+    [Fact]
     public async Task RequiredRowsHaveTheSameStartupExampleAcrossDiscoverySurfaces()
     {
         var tools = new DevelopmentTools(new SemanticWorkspace(Path.GetTempPath(), "absent.json"), new("host", "guide"));

@@ -31,6 +31,8 @@ public sealed class PostgresPartitionInitializationTests
             await host.StartAsync();
         else
             await Assert.ThrowsAnyAsync<NpgsqlException>(() => host.StartAsync());
+        var gate = Assert.Single(host.Services.GetServices<IHostedService>().OfType<IStartupReadiness>());
+        Assert.False(gate.IsStartupReady);
         Assert.False(host.Services.IsPostgresPartitionReady("west"));
         Assert.Throws<InvalidOperationException>(() => host.Services.IsPostgresPartitionReady("unknown"));
         await host.StopAsync();
@@ -282,6 +284,8 @@ public sealed class PostgresPartitionInitializationTests
 
             using var healthy = HostFor("b");
             await healthy.StartAsync();
+            var gate = Assert.Single(healthy.Services.GetServices<IHostedService>().OfType<IStartupReadiness>());
+            Assert.True(gate.IsStartupReady);
             Assert.True(healthy.Services.IsPostgresPartitionReady("west"));
             Assert.True(started);
             await healthy.StopAsync();

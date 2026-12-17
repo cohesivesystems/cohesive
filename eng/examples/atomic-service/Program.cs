@@ -219,7 +219,16 @@ static class Program
         app.UseRequestOperationContext();
         app.UseAuthorization();
         if (existingHost)
+        {
+            #region UseStartupReadiness
+            // Hosted partition initialization contributes its readiness automatically.
+            app.UseStartupReadiness();
+            var hours = new[] { "Mon-Fri 09:00-17:00" };
+            var published = new StartupReadPolicy("opening-hours", () => hours.Length > 0);
+            app.MapGet("/hours", () => hours).AllowDuringStartup(published);
+            #endregion UseStartupReadiness
             await app.MapServicesAsync<CardApi>();
+        }
         else
             await app.MapServicesAsync();
         app.Urls.Add("http://127.0.0.1:0");
@@ -263,6 +272,7 @@ static class Program
             await using var reader = await Start(db, storage, "cards.read", existingHost);
             using var write = new HttpClient { BaseAddress = new(writer.Urls.Single()) };
             using var read = new HttpClient { BaseAddress = new(reader.Urls.Single()) };
+            if (existingHost) await Expect(read.GetAsync("/hours"), HttpStatusCode.OK);
             await Expect(read.PostAsync("/cards/ada/issue", null), HttpStatusCode.Forbidden);
             await Expect(read.GetAsync("/cards/ada"), HttpStatusCode.NotFound);
             await Expect(write.PostAsync("/cards/missing/issue", null), HttpStatusCode.NotFound);
