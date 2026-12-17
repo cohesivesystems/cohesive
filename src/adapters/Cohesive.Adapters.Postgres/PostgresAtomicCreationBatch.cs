@@ -202,10 +202,11 @@ public sealed partial class PostgresPersistenceRegistration
                         return null;
                     }
                 }
+                var transaction = session.RequireCommit();
                 if (primaryKeys && constraintNames is null)
-                    await ValidateKeysAsync(session.Transaction, context.CancellationToken).ConfigureAwait(false);
-                command.Connection = session.Transaction.Connection;
-                command.Transaction = session.Transaction;
+                    await ValidateKeysAsync(transaction, context.CancellationToken).ConfigureAwait(false);
+                command.Connection = transaction.Connection;
+                command.Transaction = transaction;
                 var length = Steps.Length + (update is null ? 0 : 1);
                 long count;
                 if (primaryKeys)
