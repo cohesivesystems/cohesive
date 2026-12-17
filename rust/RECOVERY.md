@@ -2,7 +2,8 @@
 
 For whole workflows, lexical blocks and import groups, see
 [transaction scopes](../lean/design/Transactions.md). The PostgreSQL journal supports
-individual tasks and lexical blocks on one authority. Whole-attempt
+individual tasks and lexical blocks. Each block has one authority.
+[Independent participants](#independent-saga-participants) require the receipt journal. Whole-attempt
 transactions use host-local admission.
 
 An HTTP client can keep its original polling URL across a host crash.
@@ -186,8 +187,8 @@ Programs without blocks keep `serial-observations/1`. The
 ordinary task entries. A block entry identifies the block slot, whether
 it committed and the ordered task slots and decisions within it.
 
-The [transaction interpreter](src/host/postgres/atomic.rs) creates a
-savepoint before the first task. Success commits effects, receipts and
+For a PostgreSQL block the [transaction interpreter](src/host/postgres/atomic.rs)
+creates a savepoint before the first task. Success commits effects, receipts and
 the journal entry together. On a domain abort, rollback to the savepoint
 discards all provisional writes. The outer transaction records the negative
 decision before a handler or correction can run. A failed append leaves
@@ -206,8 +207,51 @@ for the intervention rule.
 The [live tests](src/host/postgres/saga_tests.rs) force journal publication
 failures, reopen pools, interrupt a worker blocked on a row lock, exercise
 an ordinary rollback handler and reject inconsistent block entries.
-The scope profile requires a single PostgreSQL authority and one dispatcher.
-It supplies no cross-store transaction or external effect recovery.
+All profiles require one active dispatcher. They supply no cross-store
+transaction or external service recovery.
+
+### Independent saga participants
+
+[MixedSaga](../lean/Examples/MixedSaga.lean) places both inventory commands
+on the independent Cosmos authority. [Admission](src/host/postgres/deployment.rs)
+checks every potential participant against the linked operations, including
+catalog scans and rollback branches. A remote block must be a single
+transition with direct commit and abort edges. See the
+[placement table](../lean/design/Transactions.md#independent-blocks).
+
+The worker holds no PostgreSQL transaction while waiting on Cosmos. It uses
+the same [command protocol](#recovery-across-independent-authorities) for
+the forward and corrective transitions. The durable address is the invocation
+and **task** slot. The journal uses the **block** slot to group observations.
+A correction has its own task slot, stable across restarts.
+
+| Last durable evidence | Recovery |
+| --- | --- |
+| Coordinator intent only | Look up the receipt on the pinned item. If absent, attempt the original conditional write. A conflict requires another receipt lookup. |
+| Item decision with matching intent | Adopt the decision, including a refusal, and append the block observation in PostgreSQL. A failed append repeats reconciliation. |
+| Unavailable authority, missing subject or conflicting receipt | Leave the instance pending. Never advance, return stock or report completion on this evidence. |
+| Recorded block | Replay the saved branch and reconstruct the outstanding corrections without invoking this task again. |
+
+These boundaries follow the C# [lost reversal reply tests](../src/Cohesive.Tests/ExecutionKernel/FulfillmentRecoveryTests.cs)
+and [operation replay host](../src/Cohesive.Storage/Processes/ProcessOperationReplayHost.cs).
+The C# Cosmos adapter uses a partition-local transactional batch. The Rust
+adapter keeps state and receipts in the same bounded item. It requires
+pre-seeded membership and trusted receipt contents. There is no distributed
+worker fence or automatic reconciliation after loss of stored evidence.
+
+Run the [HTTP crash suite](examples/mixed_saga.py) from the repository root
+with Docker, PostgreSQL 17 Alpine and the database binaries available.
+
+```sh
+python3 -B rust/examples/mixed_saga.py --bin rust/target/debug
+python3 -B rust/examples/mixed_saga.py --bin rust/target/debug --emulator
+```
+
+CI uses a single conditional item test double. The second command uses the
+[pinned Cosmos emulator](examples/REALIZATION.md) and its loopback gateway.
+Both kill the host before and after remote publication, inject a conflicting
+correction receipt, interrupt a journal append, and verify the original
+polling identity, final state and exact occurrences.
 
 ## Reconciliation with C# and the Unix journal
 

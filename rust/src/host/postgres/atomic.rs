@@ -1,5 +1,5 @@
-//! One PostgreSQL transaction per declared scope. No participant may
-//! reconnect, commit independently or retry just one step on conflict.
+//! Local participants share a PostgreSQL transaction. An independent block
+//! owns exactly one conditional item command, recovered by its receipt.
 use super::{
     Action, Json, Occurrence, Postgres, PostgresApplication, Result, Row, Step, StepExecutor,
     Transaction, concurrency, database, infra::Isolation,
@@ -131,13 +131,11 @@ impl PostgresApplication {
             .ok_or("missing workflow outcome")?;
         if isolation.is_some() {
             if !failed {
-                let mut tx = session.tx.lock().await;
-                Self::complete(
-                    tx.as_mut().ok_or("missing invocation transaction")?,
-                    instance,
-                    outcome,
-                )
-                .await?;
+                let mut active = session.active.lock().await;
+                let Some(Participant::Local(tx)) = active.as_mut() else {
+                    return Err("missing invocation transaction".into());
+                };
+                Self::complete(tx, instance, outcome).await?;
             }
             session
                 .finish(if failed {
@@ -147,7 +145,7 @@ impl PostgresApplication {
                 })
                 .await?;
         } else {
-            if session.tx.into_inner().is_some() {
+            if session.active.into_inner().is_some() {
                 return Err("unterminated atomic block".into());
             }
             Self::complete(
@@ -179,12 +177,19 @@ struct Trace {
     decisions: Vec<(usize, bool)>,
 }
 
+// Only local scopes hold an open transaction. Independent participants
+// publish the command and its receipt at the item authority.
+enum Participant {
+    Local(Attempt),
+    Item,
+}
+
 // StepExecutor shares its receiver with the query callback. Only serial
 // programs are admitted. The mutex lends both callbacks the same connection.
 struct Session<'a> {
     db: &'a PostgresApplication,
     instance: &'a str,
-    tx: Mutex<Option<Attempt>>,
+    active: Mutex<Option<Participant>>,
     replay: Option<&'a Replay>,
     trace: Mutex<Option<Trace>>,
 }
@@ -199,7 +204,7 @@ impl<'db> Session<'db> {
         Self {
             db,
             instance,
-            tx: Mutex::new(tx),
+            active: Mutex::new(tx.map(Participant::Local)),
             replay,
             trace: Mutex::new(None),
         }
@@ -220,11 +225,13 @@ impl<'db> Session<'db> {
         let Action::Catalog(q) = &self.db.app.ops[i].action else {
             return Err("expected catalog query".into());
         };
-        let mut tx = self.tx.lock().await;
-        let rows = self
-            .db
-            .acquire_rows_in(i, q, args, tx.as_deref_mut())
-            .await?;
+        let mut active = self.active.lock().await;
+        let connection = match active.as_mut() {
+            Some(Participant::Local(tx)) => Some(&mut **tx),
+            Some(Participant::Item) => return Err("unexpected query in item block".into()),
+            None => None,
+        };
+        let rows = self.db.acquire_rows_in(i, q, args, connection).await?;
         Ok(q.normalized_rows(rows))
     }
 }
@@ -236,6 +243,10 @@ impl StepExecutor<TaskError> for Session<'_> {
         isolation: Isolation,
         subjects: Vec<(usize, &str)>,
     ) -> Result<()> {
+        let mut active = self.active.lock().await;
+        if active.is_some() {
+            return Err("nested atomic block".into());
+        }
         if let Some(replay) = self.replay {
             let mut trace = self.trace.lock().await;
             if trace.is_some() {
@@ -251,10 +262,17 @@ impl StepExecutor<TaskError> for Session<'_> {
                 }
                 return Ok(());
             }
-        }
-        let mut tx = self.tx.lock().await;
-        if tx.is_some() {
-            return Err("nested atomic block".into());
+            if subjects.iter().any(|(root, _)| {
+                self.db
+                    .remotes
+                    .contains_key(&self.db.app.root(*root).entity)
+            }) {
+                if !self.db.split_recovery() || subjects.len() != 1 {
+                    return Err("invalid independent atomic participant".into());
+                }
+                *active = Some(Participant::Item);
+                return Ok(());
+            }
         }
         let mut attempt = self.db.begin_scope(isolation, subjects.into_iter()).await?;
         if self.replay.is_some() {
@@ -265,7 +283,7 @@ impl StepExecutor<TaskError> for Session<'_> {
                 .await
                 .map_err(database)?;
         }
-        *tx = Some(attempt);
+        *active = Some(Participant::Local(attempt));
         Ok(())
     }
 
@@ -303,7 +321,7 @@ impl StepExecutor<TaskError> for Session<'_> {
     }
 
     async fn finish(&self, end: TransactionEnd) -> Result<()> {
-        let tx = self.tx.lock().await.take();
+        let active = self.active.lock().await.take();
         if let Some(replay) = self.replay {
             let block = self
                 .trace
@@ -316,25 +334,31 @@ impl StepExecutor<TaskError> for Session<'_> {
                 passed: matches!(end, TransactionEnd::Commit),
                 scope: Some(block.decisions),
             };
-            if let Some(saved) = replay.current() {
-                if saved != &record || tx.is_some() {
-                    return Err("atomic exit diverged from pinned program".into());
+            match (replay.current(), active) {
+                (Some(saved), None) if saved == &record => (),
+                (None, Some(Participant::Item)) => {
+                    // A lost append re-enters the same command occurrence.
+                    // The item owns the definitive decision, including refusal.
+                    replay.append(&self.db.pool, self.instance, record).await?;
                 }
-            } else {
-                let mut tx = tx.ok_or("missing scope transaction")?;
-                if !record.passed {
-                    sqlx::query("ROLLBACK TO SAVEPOINT workflow_block")
-                        .execute(&mut *tx)
-                        .await
-                        .map_err(database)?;
+                (None, Some(Participant::Local(mut tx))) => {
+                    if !record.passed {
+                        sqlx::query("ROLLBACK TO SAVEPOINT workflow_block")
+                            .execute(&mut *tx)
+                            .await
+                            .map_err(database)?;
+                    }
+                    replay.append(&mut *tx, self.instance, record).await?;
+                    tx.commit().await.map_err(database)?;
                 }
-                replay.append(&mut *tx, self.instance, record).await?;
-                tx.commit().await.map_err(database)?;
+                _ => return Err("atomic exit diverged from pinned program".into()),
             }
             replay.advance();
             return Ok(());
         }
-        let tx = tx.ok_or("missing atomic block")?;
+        let Some(Participant::Local(tx)) = active else {
+            return Err("missing atomic block".into());
+        };
         match end {
             TransactionEnd::Commit => tx.commit().await,
             TransactionEnd::Rollback => tx.rollback().await,
@@ -353,24 +377,31 @@ impl StepExecutor<TaskError> for Session<'_> {
         key: &str,
         command: Option<&Row>,
     ) -> TaskResult<bool> {
-        let mut tx = self.tx.lock().await;
-        let Some(tx) = tx.as_mut() else {
-            return super::Execution(self.db, self.instance, None)
-                .invoke(slot, op, key, command)
-                .await;
-        };
-        let Some(cmd) = command else {
-            return Ok(self.db.point_in(op, key, Some(tx)).await?.is_some());
-        };
         let id = Occurrence {
             instance: self.instance,
             step: slot as i64,
         };
-        let call = self.db.app.operation(id, op, key, cmd)?;
-        let decision = call
-            .execute(Step::in_scope(self.db, tx))
-            .await?
-            .ok_or_else(|| TaskError::Deferred("missing atomic transition subject".into()))?;
-        Ok(decision["applied"] == true)
+        let decision = match self.active.lock().await.as_mut() {
+            Some(Participant::Local(tx)) => {
+                let Some(cmd) = command else {
+                    return Ok(self.db.point_in(op, key, Some(tx)).await?.is_some());
+                };
+                let call = self.db.app.operation(id, op, key, cmd)?;
+                call.execute(Step::in_scope(self.db, tx)).await?
+            }
+            Some(Participant::Item) => {
+                let cmd = command.ok_or_else(|| "expected independent command".to_owned())?;
+                self.db.execute_step(id, op, key, cmd).await?
+            }
+            None => {
+                return super::Execution(self.db, self.instance, None)
+                    .invoke(slot, op, key, command)
+                    .await;
+            }
+        }
+        .ok_or_else(|| TaskError::Deferred("missing atomic transition subject".into()))?;
+        decision["applied"]
+            .as_bool()
+            .ok_or_else(|| TaskError::Deferred("invalid atomic receipt decision".into()))
     }
 }

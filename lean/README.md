@@ -234,8 +234,10 @@ distinct names. Ambiguous routes within a method fail during linking.
 
 Use [one transaction](Examples/Atomic.lean) for the entire workflow or
 [separate atomic blocks](Examples/Scoped.lean) for independently committed
-steps. A [durable saga](Examples/Saga.lean) pairs each reversible block with
+steps. A [durable saga](Examples/Shared/Saga.lean) pairs each reversible block with
 a corrective transaction and unwinds committed steps on a typed abort.
+The same workflow can run [entirely on PostgreSQL](Examples/Saga.lean)
+or [with inventory on Cosmos DB](Examples/MixedSaga.lean).
 [Transaction scopes](design/Transactions.md) explains typed aborts,
 post-rollback handlers and [batched imports](Examples/Batched.lean).
 

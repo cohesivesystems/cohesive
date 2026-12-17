@@ -100,8 +100,9 @@ when that intermediate state would violate an invariant.
   commands have their own receipt slots and do not acquire locks in the
   interrupted block. Every scope appears under `atomicWorkflows` in
   `inspect-infra` in traversal order.
-- Blocks run in a finite serial program on one PostgreSQL authority. The
-  journal can recover these blocks. Suspension, external calls, nested
+- Each block in a finite serial program has one storage authority.
+  [Independent blocks](#independent-blocks) require the receipt journal.
+  Suspension, external calls, nested
   transactions, loops and parallel branches are outside this profile.
 
 ### Claims and interrupted execution
@@ -133,7 +134,7 @@ The reference interpreter returns an error without state on adapter faults.
 
 ## Structured compensation
 
-[Durable fulfillment](../Examples/Saga.lean) ends in a `saga do` block.
+[Durable fulfillment](../Examples/Shared/Saga.lean) ends in a `saga do` block.
 The following shorter version shows a reservation and a final submission.
 
 ```lean
@@ -172,11 +173,54 @@ The [Lean trace checks](../Examples/Proofs/Saga.lean) and [PostgreSQL tests](../
 exercise refusal, reverse order and intervention on the same workflow.
 These rules follow the C# [compensation graph](../../src/Cohesive.Processes/Authoring/CompensationGraph.cs)
 and [scope tests](../../src/Cohesive.Tests/ExecutionKernel/ProcessCompensationScopeTests.cs).
-This first interpretation supports serial local transitions with inputs
+This first interpretation supports serial entity transitions with inputs
 known at admission. External confirmations need typed receipts and a way
 to reconcile uncertain effects. Nested or parallel compensation and
 [cooperative cancellation](../../src/Cohesive.Tests/ExecutionKernel/ProcessCancellationCompensationTests.cs)
 remain separate work. Dropping a worker means resume the same attempt.
+
+### Independent blocks
+
+The [PostgreSQL deployment](../Examples/Saga.lean) and
+[mixed deployment](../Examples/MixedSaga.lean) use the same application.
+Only the infrastructure changes.
+
+```lean
+def mixedSaga := realize sagaService { mixedInfra with
+  id := "fulfillment/mixed-saga"
+  processes := .postgresWithReceipts database
+  admission := sagaInfra.admission }
+```
+
+[Storage placement](../Examples/Shared/MixedInfra.lean) assigns inventory to
+Cosmos DB and keeps orders and reservation lines on PostgreSQL. The compiler
+checks the forward and corrective blocks separately. The mixed
+`inspect-infra` report pairs each `atomicWorkflows` entry with the resource
+at the same index in `atomicResources`.
+
+| Slot | Block | Resource |
+| --- | --- | --- |
+| 0 | Take stock | inventory |
+| 1 | Return stock | inventory |
+| 2 | Check absence and create the line | primary |
+| 3 | Release the line | primary |
+| 4 | Check the line and submit the order | primary |
+
+PostgreSQL can keep multiple reads and writes provisional. The current Cosmos
+adapter supports one command on an existing item, with success advancing and
+refusal aborting. A single conditional replacement checks the version read by
+the transition and commits the outcome with its receipt. This supplies the
+block's isolation over that item under the [adapter assumptions](../../rust/RECOVERY.md#recovery-across-independent-authorities).
+It supplies no snapshot across blocks. A guard inside the transition can
+inspect the item. A separate read in the same remote block is unsupported.
+Consent to independent scans outside transactions cannot authorize a
+cross-store join inside one.
+
+On a declined submission the runtime releases the line in PostgreSQL before
+requesting the stock correction in Cosmos. An unknown publication outcome
+leaves the workflow pending. [Receipt reconciliation](../../rust/RECOVERY.md#independent-saga-participants)
+determines which effects committed. Neither compensation nor a retry can
+infer this from current stock.
 
 ## Installed-store imports
 

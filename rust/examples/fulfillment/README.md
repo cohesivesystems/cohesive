@@ -512,11 +512,16 @@ the handler releases stock after the second transaction rolls back. See
 [interruption rules](../../../lean/design/Transactions.md#claims-and-interrupted-execution)
 before resubmitting.
 
-[Durable saga](../../../lean/Examples/Saga.lean) commits the reservation and
+[Durable saga](../../../lean/Examples/Shared/Saga.lean) commits the reservation and
 line separately. A declined submission releases the line before returning
 stock. A refused line release stops compensation and preserves the stock
 reservation for intervention. The [journal](../../RECOVERY.md#atomic-blocks-and-sagas)
-resumes at the first unpublished block. From the repository root, run
+resumes at the first unpublished block. For the
+[mixed deployment](../../../lean/Examples/MixedSaga.lean), the journal can
+[recover a stock correction](../../RECOVERY.md#independent-saga-participants)
+whose reply was lost after Cosmos committed it.
+
+From the repository root, run
 `python3 rust/examples/fulfillment/scopes.py --bin rust/target/debug` with
 Docker available and the database binaries built.
 

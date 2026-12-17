@@ -1,4 +1,4 @@
-import Examples.Saga
+import Examples.MixedSaga
 
 /-! Executable reference checks for the exact deployment served by the Rust tests.
 A private command trace models provisional state. Only successful blocks survive. -/
@@ -57,5 +57,36 @@ private def withdraw : Workflow Request Outcome :=
   | .call op _ _ => do modify (· ++ [op.id]); return true
   | _ => pure true).toOption.any fun (exit, calls) =>
     exit.outcome.id == "rejected" && calls == [takeStock.id, putBack.id]
+
+-- Every branch, including a correction that never runs on success, must
+-- have one transactional owner. Both models are valid on PostgreSQL.
+private def result := enum "test/result" 1 { failed => "Failed", done => "Done" }
+
+private def guardedReverse : Workflow Request result :=
+  workflow "test/guarded-reverse" 1 fun input => do
+    saga do
+      atomic .snapshot do
+        require call takeStock(input.sku) {quantity := input.quantity} else abort .failed
+      compensate do
+        require exists orderSummary(input.orderId) else abort .failed
+        require call putBack(input.sku) {quantity := input.quantity} else abort .failed
+      return .done
+
+private def scannedBlock : Workflow Key result :=
+  workflow "test/scanned-block" 1 fun input => do
+    atomic .serializable do
+      require exists details { orderId := input.orderId } else abort .failed
+      require call submit(input.orderId) {} else abort .failed
+    return .done
+
+private def placementRejected {s : Schema} (w : Workflow s result) (reason : String) : Bool :=
+  let app := {service with workflows := [w], apis := [entityApi, viewApi]}
+  app.lower.isOk && (realize app sagaInfra).assurance.isOk &&
+    match (realize app mixedSaga.infrastructure).assurance with
+    | .error message => message.contains reason
+    | .ok _ => false
+
+#guard placementRejected guardedReverse "one command"
+#guard placementRejected scannedBlock "independent scan"
 
 end SagaTests

@@ -311,6 +311,45 @@ Exact independent read consent is checked separately against linked scans. -/
 def Deployment.storagePlan (d : Deployment) : Except Storage.Error (List Storage.Decision) := do
   return (← d.resolveStorage).map Prod.fst
 
+-- The item adapter can publish one decision with one row. It cannot hold
+-- the row provisional across another task or roll it back on a later abort.
+private inductive BlockPosition where
+  | outside | first | later
+
+private def checkAuthorities (items : List IR.Ref) (position : BlockPosition) :
+    Workflow.Body i r → Except String Unit
+  | .saga _ body _ correction next => do
+    checkAuthorities items .first body
+    checkAuthorities items .first correction
+    checkAuthorities items .outside next
+  | .atomic _ body next => do
+    checkAuthorities items .first body
+    checkAuthorities items .outside next
+  | .rollback _ handler => checkAuthorities items .outside handler
+  | .perform task yes no => do
+    unless position matches .outside do
+      match task with
+      | .invoke (root := root) .. =>
+        if items.any (·.id == root.id) then
+          unless (position matches .first) && (yes matches .advance) && (no matches .fail _) do
+            throw s!"{root.id}: an independent atomic block requires one command with an explicit abort"
+      | .read (root := root) .. =>
+        if items.any (·.id == root.id) then
+          throw s!"{root.id}: independent read inside an atomic block"
+      | .someRows q _ =>
+        let doc ← q.lower
+        if items.any (fun item => scans item doc.definition.plan) then
+          throw s!"{q.id}: independent scan inside an atomic block"
+    let rest := if position matches .outside then BlockPosition.outside else .later
+    checkAuthorities items rest yes
+    checkAuthorities items rest no
+  | .choice _ yes no | .matchText _ _ yes no => do
+    let rest := if position matches .outside then BlockPosition.outside else .later
+    checkAuthorities items rest yes
+    checkAuthorities items rest no
+  | .advance | .done _ | .fail _ => pure ()
+  | _ => throw "mixed atomic blocks require a finite serial workflow"
+
 /-- Project checked decisions into the existing host profile. Explicit and
 inherited coordinator placements share the same transaction and journal. -/
 private def Deployment.prepare (d : Deployment) : Except String (Infrastructure Placement Storage.ImportPlan × List Witness) := do
@@ -329,8 +368,16 @@ private def Deployment.prepare (d : Deployment) : Except String (Infrastructure 
     if !(d.infrastructure.processes matches .hostLocal) &&
         d.application.workflows.any (fun | .pack w => w.atomicIsolation?.isSome) then
       throw "whole-attempt atomic workflows require host-local admission"
-    if routes.any (fun (_, r) => r matches .cosmos _) then
-      throw "atomic workflows require a single PostgreSQL authority"
+    let items := routes.filterMap fun (choice, r) =>
+      if r matches .cosmos _ then some choice.subject else none
+    unless items.isEmpty do
+      unless d.infrastructure.processes matches .postgresReceiptJournal _ do
+        throw "mixed atomic blocks require the independent receipt journal"
+      for .pack w in d.application.workflows do
+        unless w.isolations.isEmpty do
+          w.checkScopes
+          (checkAuthorities items .outside w.body).mapError fun reason =>
+            s!"{w.id}@{w.revision}: {reason}"
   let imports ← Storage.planImports d.application d.infrastructure.imports
   -- The Cosmos profile fixes its membership at installation. An installed
   -- batch requires one transaction for both references and writes.

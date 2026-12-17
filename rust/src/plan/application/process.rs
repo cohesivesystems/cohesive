@@ -326,9 +326,8 @@ impl<'a> Compiler<'a> {
                 (i, Some(self.key(&key)?), Some(row))
             }
         };
-        if key.is_some()
-            && let Some(slots) = &mut self.active
-        {
+        // Keep scans for placement checks. Only keyed tasks take row locks.
+        if let Some(slots) = &mut self.active {
             slots.push(self.steps.len());
         }
         self.steps.push(Step {
@@ -1104,15 +1103,33 @@ impl Prepared {
     // Until occurrence paths include row/branch identity, a database-backed
     // receipt slot must execute at most once per activation.
     pub(crate) fn check_serial(&self) -> Check<()> {
+        self.visit_scopes(|_, _, _| Ok(()))
+    }
+
+    /// Visit each block's operation slots, including scans, alternatives and
+    /// corrections. Only a sole command with commit/abort edges can publish
+    /// without retaining provisional state across tasks.
+    pub(crate) fn visit_scopes(
+        &self,
+        mut visit: impl FnMut(usize, usize, bool) -> Check<()>,
+    ) -> Check<()> {
         let mut pending = vec![&self.entry];
         while let Some(node) = pending.pop() {
             match node {
                 Node::Atomic {
+                    slot,
+                    subjects,
                     body,
                     next,
                     correction,
                     ..
                 } => {
+                    for &step in subjects {
+                        let single = matches!(&**body, Node::Decide(Test::Task(i), yes, no)
+                            if *i == step && matches!(**yes, Node::Advance)
+                            && matches!(**no, Node::Exit { failed: true, .. }));
+                        visit(*slot, self.steps[step].operation, single)?;
+                    }
                     pending.extend([body.as_ref(), next.as_ref()]);
                     pending.extend(correction.as_deref());
                 }

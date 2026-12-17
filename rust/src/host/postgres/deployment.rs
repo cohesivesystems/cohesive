@@ -20,6 +20,10 @@ pub(super) struct Binding {
     durable_workflows: Vec<crate::plan::Target>,
     #[serde(rename = "atomicWorkflows", skip_serializing_if = "Vec::is_empty")]
     atomic_workflows: Vec<(crate::plan::Target, Isolation)>,
+    // Aligned with atomicWorkflows in a mixed deployment. Corrections
+    // occupy their own slots even when they use the forward authority.
+    #[serde(rename = "atomicResources", skip_serializing_if = "Vec::is_empty")]
+    atomic_resources: Vec<String>,
     #[serde(skip)]
     pub(super) primary: infra::Postgres,
     #[serde(skip)]
@@ -43,6 +47,36 @@ impl Binding {
             Durability::Synchronous => "on",
             Durability::Asynchronous => "off",
         }
+    }
+
+    // Validate the linked operations independently of the author's placement
+    // check. Consent to independent query results supplies no atomic snapshot.
+    fn plan_scopes(&mut self, app: &Application, remotes: &[RemotePlan]) -> Result<()> {
+        if !self.uses_receipt_journal() {
+            return Err("mixed atomic blocks require the independent receipt journal".into());
+        }
+        for op in &app.ops {
+            let super::Action::Workflow(w) = &op.action else {
+                continue;
+            };
+            let mut resources = vec![self.primary.connection.clone(); w.scopes.len()];
+            w.visit_scopes(|slot, index, single| {
+                let task = &app.ops[index];
+                let remote = remotes.iter().find(|r| match task.action {
+                    super::Action::Catalog(_) => r.reads.contains(&index),
+                    _ => app.root(task.root).entity == r.root,
+                });
+                if let Some(r) = remote {
+                    if !single || !matches!(task.action, super::Action::Command(_)) {
+                        return Err(format!("{}: independent atomic block {slot} requires one command with an explicit abort", r.root));
+                    }
+                    resources[slot].clone_from(&r.spec.offer.connection);
+                }
+                Ok(())
+            })?;
+            self.atomic_resources.extend(resources);
+        }
+        Ok(())
     }
 
     fn validate(&self, app: &Application) -> Result<()> {
@@ -159,7 +193,8 @@ impl PostgresDeployment {
             .clone();
         let program = crate::plan::package_raw(spec.program)?;
         let app = Application::load(program.as_bytes())?;
-        let binding = Binding {
+        let mut binding = Binding {
+            atomic_resources: Vec::new(),
             durable_workflows: app.durable_workflows.clone(),
             atomic_workflows: app.atomic_workflows.clone(),
             primary,
@@ -173,13 +208,13 @@ impl PostgresDeployment {
         let (app, rules) = qualification::bind(app)?;
         let (expected, remotes) =
             app.storage_plan(&binding.infrastructure, &binding.primary, &rules)?;
-        if !binding.atomic_workflows.is_empty() && !remotes.is_empty() {
-            return Err("atomic workflows require a single PostgreSQL authority".into());
-        }
         if binding.uses_journal() && app.ops.iter().any(|op| {
             matches!(&op.action, super::Action::Workflow(w) if w.atomic_isolation.is_some())
         }) {
             return Err("whole-attempt atomic workflows require host-local admission".into());
+        }
+        if !binding.atomic_workflows.is_empty() && !remotes.is_empty() {
+            binding.plan_scopes(&app, &remotes)?;
         }
         if !remotes.is_empty()
             && binding
