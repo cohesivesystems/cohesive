@@ -751,10 +751,10 @@ tree, including nested pages. `cohesive-runtime explain` reports the
 The [PostgreSQL and SQLite planner](../../rust/src/plan/query/sql/page.rs)
 accepts a final page over one partition-scoped scan. It can retain a direct
 projection, a text lookup and an optional equality to a flag literal.
-Enumerating a partition requires `allowPartitionDriver`. Joins, groups,
-computed projections, nested pages and split execution still need an
-explicit complete snapshot. An unavailable placement returns a diagnostic
-without executing a partial plan.
+Enumerating a partition requires `allowPartitionDriver`. The planner also
+supports [joined rows and totals](#paging-joined-rows-and-totals) under
+additional cardinality checks. An unavailable placement returns a
+diagnostic without executing a partial plan.
 
 Consider [seekLines](../Examples/Demand.lean). For an active reservation
 of order A at (3, "B"), the next page includes other active lines of that
@@ -781,7 +781,7 @@ done
 ```
 
 [PageAccess](../Cohesive/Portable/PlacementWire.lean) is deployment evidence.
-The operator attests that the listed fields jointly identify a row inside
+For direct pages the operator attests that the listed fields identify a row inside
 each partition. Exclude the partition itself. Every unique field must be
 fixed by equality or appear in the sort. Rust resolves aliases to source
 fields and rejects repeated or fixed sort columns. For example, fixing
@@ -828,6 +828,97 @@ the proposed index in disposable databases, inspect both plans for a
 range and absence of a sort, and compare returned rows against Lean.
 PostgreSQL disables sequential and bitmap scans for this eligibility
 check only. The driver comparisons use normal planning.
+
+### Paging joined rows and totals
+
+The [fulfillment example](../Examples/Demand.lean) uses the same page
+operator at two different points in the query.
+
+```lean
+def seekStockLines := linesWithStock.page {
+  orderBy := [
+    .number (path% units) .desc (some (path% afterQuantity)),
+    .string (path% line) .asc (some (path% afterId))]
+  limit := 2
+}
+
+def seekDemand := rankedDemand.page {
+  orderBy := [
+    .number (path% total) .desc (some (path% afterUnits)),
+    .string (path% product) .asc (some (path% afterSku))]
+  limit := 2
+}
+```
+
+**Joined lines.** A reservation with no inventory match still contributes
+one row with absent stock. Two matching inventory records would repeat
+the same reservation ID. Before accepting the page the planner checks
+that the left order covers the reservation key and the partition-scoped
+right lookup is unique on SKU. A nonunique index on SKU alone supplies
+access but cannot certify that guarantee. The right partition predicate
+stays in the join condition so a missing match survives.
+
+**Grouped totals.** The example groups by order ID and SKU. The lookup
+fixes order ID, so the projected SKU (`product`) breaks ties between
+equal totals. Sorting only by the sum is rejected even if today's totals
+happen to differ. The [grouped planner](../../rust/src/plan/query/sql/page/grouped.rs)
+traces each varying key through aliases to check coverage and ASCII
+evidence. The driver can declare `uniqueWithinPartition: []` for this
+case. The grouping itself establishes uniqueness.
+
+The compiler evaluates the whole bounded input, then applies HAVING and
+the exclusive seek to the completed groups. An overflow in any group fails the
+whole page, even when the window would otherwise be empty. All error checks and work probes run
+independently of the result limit. Only the selected window is packed for
+the driver. This saves result transfer but still requires aggregation and
+can require sorting the computed totals on every call.
+
+A join before grouping may produce multiple matches. Each contributes to
+the measures. A join after grouping must preserve each group's identity.
+The [fixtures](../Tests/Queries.lean) exercise both directions and a
+failure outside an empty page. Direct joined pages support one left join
+with direct projections. Grouped pages support one grouping level on a
+scoped lookup with direct keys and optional flag equality. Right inputs
+must be direct scans in the same database domain. Nested pages, correlated
+bindings, optional ordering fields and cross-database pages require a
+different placement.
+
+To inspect the [stock](../Examples/StockPage.lean) and
+[demand](../Examples/DemandPage.lean) exports, run from `lean/` with the
+SDK and jq on PATH. These offline examples assume ASCII line IDs and SKUs
+and at most one inventory record per SKU in each partition.
+
+```sh
+work=$(mktemp -d)
+for page in Stock Demand; do
+  cohesive query "Examples/${page}Page.lean" "$work/$page.cohesive"
+  for db in postgres sqlite; do
+    jq '.bindings[0].adapter.pageAccess = {
+          uniqueWithinPartition: ["orderId","id"], asciiFields: ["id","sku"], orderedIndexes: []
+        } | .bindings[1].adapter.pageAccess = {
+          uniqueWithinPartition: ["sku"], asciiFields: [], orderedIndexes: []
+        }' "Examples/Placement/$db.json" > "$work/$db.json"
+    cohesive-runtime explain "$work/$page.cohesive" "$work/$db.json" |
+      jq '{query, location, pageIndex, pageInputs, rejected}'
+  done
+done
+```
+
+Read `pageInputs` by logical scan path. Each entry names the source binding
+and gives physical SQL terms for that occurrence.
+
+| Report entry | Suggested keys for this example | What the index can do |
+| --- | --- | --- |
+| Stock `pageIndex` | partition, orderId, released, quantity DESC, id ASC | Seek the ordered reservation input |
+| Stock `joinLookup.index` | partition, sku | Probe inventory. A scoped equality index is sufficient for access |
+| Demand `groupInput.index` | partition, orderId, released, sku | Restrict the scan and cluster contributing rows by SKU |
+
+The demand plan omits `pageIndex`. No base column contains the sum.
+On the small live fixture both engines used the ordered reservation and
+inventory indexes for the join. SQLite chose the suggested grouping
+input index. PostgreSQL chose its shorter partition and order index.
+Both sorted the grouped result. Check representative plans and index
+maintenance costs before deploying additional indexes.
 
 ## Cursor GETs
 

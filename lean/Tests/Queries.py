@@ -41,6 +41,8 @@ def compare(path, suite):
     model = json.loads(suite["model"])
     name = model["query"]["id"]
     examples = {"fulfillment/order-coverage": "Queries.lean",
+                "fulfillment/stock-page": "StockPage.lean",
+                "fulfillment/demand-page": "DemandPage.lean",
                 "fulfillment/reservation-page": "ReservationPage.lean"}
     if name in examples:
         source = examples[name]

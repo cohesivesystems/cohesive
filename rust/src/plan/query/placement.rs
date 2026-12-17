@@ -141,6 +141,7 @@ impl QueryPlan {
         let mut rejected = Vec::new();
         let mut stages = Vec::new();
         let mut page_index = None;
+        let mut page_inputs = BTreeMap::new();
         let mut select = || -> Admission<Strategy> {
             if matches!(deployment.policy, Policy::Memory) {
                 if !bindings.is_empty() {
@@ -159,8 +160,14 @@ impl QueryPlan {
                 return Ok(Strategy::Memory);
             }
             if let Node::Page(input, page) = &self.plan {
-                let (dialect, stage) =
-                    sql::page::compile(self, &bindings, input, page, &mut page_index)?;
+                let (dialect, stage) = sql::page::compile(
+                    self,
+                    &bindings,
+                    input,
+                    page,
+                    &mut page_index,
+                    &mut page_inputs,
+                )?;
                 stages.push(stage);
                 return Ok(Strategy::Statement(dialect));
             }
@@ -255,6 +262,7 @@ impl QueryPlan {
             decision,
             stages,
             page_index,
+            page_inputs: (!page_inputs.is_empty()).then_some(page_inputs),
             rejected,
             physical: String::new(),
         };

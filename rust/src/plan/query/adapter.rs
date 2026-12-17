@@ -78,11 +78,28 @@ impl Adapter {
 
 impl Input<'_> {
     pub(super) fn indexed(&self) -> bool {
+        let prefix = |first: Option<&str>, second: Option<&str>| {
+            first == Some(self.name(self.partition))
+                && (self.partition == self.key || second == Some(self.name(self.key)))
+        };
         self.binding.indexes.iter().any(|cols| {
-            cols.first().is_some_and(|s| s == self.name(self.partition))
-                && (self.partition == self.key
-                    || cols.get(1).is_some_and(|s| s == self.name(self.key)))
-        })
+            prefix(
+                cols.first().map(String::as_str),
+                cols.get(1).map(String::as_str),
+            )
+        }) || self
+            .binding
+            .adapter
+            .native()
+            .and_then(|(_, t)| t.page_access.as_ref())
+            .is_some_and(|access| {
+                access.ordered_indexes.iter().any(|cols| {
+                    prefix(
+                        cols.first().map(|k| k.0.as_str()),
+                        cols.get(1).map(|k| k.0.as_str()),
+                    )
+                })
+            })
     }
 
     /// Validate source affinity, the ordered lookup prefix and only guarantees

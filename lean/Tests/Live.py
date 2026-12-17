@@ -9,7 +9,7 @@ import time
 
 from Aggregates import (EXAMPLES, POSTGRES_SCHEMA, SQLITE_SCHEMA, compare,
                         seed_postgres, seed_sqlite, tables, values)
-from Placement import literal, page_binding
+from Placement import joined_binding, literal, page_binding
 
 
 @contextmanager
@@ -48,11 +48,17 @@ def postgres():
     """Prepare the relational adapter fixtures on the existing test profile."""
     with temporary_postgres("postgres:16-alpine") as (url, setup):
         setup(POSTGRES_SCHEMA)
-        def verify_index(ddl, statement, args):
+        def verify_index(ddl, statement, args, name="reservation"):
             # Test eligibility on a tiny fixture without assuming production cost estimates.
             params = ", ".join(map(literal, args))
             plan = setup(f"{ddl} SET enable_seqscan = off; SET enable_bitmapscan = off; "
                          f"PREPARE page_plan AS {statement}; EXPLAIN EXECUTE page_plan({params});")
+            if name == "fulfillment/demand-page":
+                assert "Aggregate" in plan and "Sort" in plan, plan
+                print("PostgreSQL grouped page", [l for l in plan.splitlines() if "Scan using" in l])
+                return
+            if name == "fulfillment/stock-page":
+                assert "inventory" in plan and "Left Join" in plan, plan
             assert "Scan using page_seek" in plan and "Sort" not in plan, plan
             assert "quantity <=" in plan.split("Filter:")[0], plan
             print("PostgreSQL page index", plan)
@@ -78,9 +84,16 @@ def check(runtime, artifact, suites, package, with_postgres):
             with db:
                 seed_sqlite(db, fixture)
 
-        def verify_index(ddl, statement, args):
-            db.execute(ddl)
+        def verify_index(ddl, statement, args, name="reservation"):
+            if ddl:
+                db.execute(ddl)
             plan = db.execute("EXPLAIN QUERY PLAN " + statement, args).fetchall()
+            if name == "fulfillment/demand-page":
+                assert "GROUP BY" in str(plan) and "ORDER BY" in str(plan), plan
+                print("SQLite grouped page", [row for row in plan if "INDEX" in row[-1]])
+                return
+            if name == "fulfillment/stock-page":
+                assert "scoped_inventory" in str(plan), plan
             assert "page_seek" in str(plan) and "TEMP B-TREE" not in str(plan), plan
             assert "quantity<" in str(plan), plan
             print("SQLite page index", plan)
@@ -102,10 +115,13 @@ def run(runtime, artifact, suites, package, provider, connection, verify_index, 
     env.update(connection, COHESIVE_DATABASE_DOMAIN=domain)
     count = 0
 
-    def prepare(name, config=deployment):
+    def explain(name, config):
         package(artifact, suites[name]["model"])
         report = subprocess.check_output([runtime, "explain", artifact, config], timeout=10)
-        return json.loads(report)["physical"]
+        return json.loads(report)
+
+    def prepare(name, config=deployment):
+        return explain(name, config)["physical"]
 
     def invoke(pin, partition, inputs, failure=None, config=deployment, **overrides):
         args = [runtime, "live", artifact, config, pin, partition]
@@ -138,8 +154,7 @@ def run(runtime, artifact, suites, package, provider, connection, verify_index, 
     pages = page_binding(provider)
     config = artifact.with_suffix(".pages.json")
     config.write_text(json.dumps(pages))
-    prepare("fulfillment/reservation-page", config)
-    report = json.loads(subprocess.check_output([runtime, "explain", artifact, config], timeout=10))
+    report = explain("fulfillment/reservation-page", config)
     advice = report["pageIndex"]
     stage = report["stages"][0]
     cases = suites["fulfillment/reservation-page"]["cases"]
@@ -152,6 +167,46 @@ def run(runtime, artifact, suites, package, provider, connection, verify_index, 
            "stale physical plan", config=config)
     for name in ("fulfillment/reservation-page", "startLines", "skipLines", "ascendingLines", "byLine"):
         compare_cases(name, suites[name]["cases"], config)
+
+    # Join probes use the existing scoped inventory index. Only the grouping
+    # input needs a new proposal. The aggregate result still requires a sort.
+    pages = joined_binding(provider)
+    pages["bindings"][0]["adapter"]["pageAccess"]["orderedIndexes"] = [advice["keys"]]
+    config.write_text(json.dumps(pages))
+    for name in ("fulfillment/stock-page", "fulfillment/demand-page"):
+        cases = suites[name]["cases"]
+        seed(tables(cases[0]))
+        report = explain(name, config)
+        stage = report["stages"][0]
+        ddl = ""
+        if name == "fulfillment/demand-page":
+            group = next(iter(report["pageInputs"].values()))["groupInput"]["index"]
+            ddl = f'CREATE INDEX page_group ON reservations ({group["keySql"]});'
+            pages["bindings"][0]["adapter"]["pageAccess"]["orderedIndexes"].append(group["keys"])
+            config.write_text(json.dumps(pages))
+        verify_index(ddl, stage["statement"], values(cases[0], stage), name)
+
+    for name in ("fulfillment/stock-page", "stockFirst", "fulfillment/demand-page", "demandFirst", "joinAfterSum",
+                 "sumAfterJoin"):
+        if name == "sumAfterJoin":
+            del pages["bindings"][1]["adapter"]["pageAccess"]
+            config.write_text(json.dumps(pages))
+        cases = suites[name]["cases"]
+        while cases:
+            data = tables(cases[0])
+            seed(data)
+            compare_cases(name, [c for c in cases if tables(c) == data], config)
+            cases = [c for c in cases if tables(c) != data]
+
+    # An empty requested window cannot hide an over-budget source.
+    pages["bindings"][0]["adapter"]["maxAggregateRows"] = 2
+    config.write_text(json.dumps(pages))
+    case = suites["fulfillment/demand-page"]["cases"][4]
+    assert case["expected"] == {"rows": []}
+    seed(tables(case))
+    pin = prepare("fulfillment/demand-page", config)
+    assert invoke(pin, "west", [{"args": case["request"]["args"]}], config=config) == [
+        {"error": {"workLimit": 2}}]
 
     # Each process reads multiple requests through one pinned driver and pool.
     fixture = tables(suites["active"]["cases"][0])

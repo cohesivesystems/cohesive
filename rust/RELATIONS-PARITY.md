@@ -230,9 +230,27 @@ quota. A failed automatic checkpoint fails publication of that delivery.
 - **Runtime qualification.** The Rust CLI trusts supplied storage evidence.
   Registration against actual metadata, connection affinity across registries,
   provider continuation tokens and provider telemetry remain open.
-  [Single-table keyset paging](../lean/design/Storage.md#native-page-placement)
-  uses an attested unique key and parameterized SQL on PostgreSQL and SQLite.
+  [Native keyset paging](../lean/design/Storage.md#native-page-placement)
+  uses parameterized SQL on PostgreSQL and SQLite.
   The work guard and simulated payload counters do not measure provider
   memory, wire bytes or billed reads. The current SQL recipe requires
   non-null scalar inputs and a unique ordinal. Nullable operands, contributor
-  identity, wider joins, temporal values and paging need separate contracts.
+  identity, wider joins, temporal values and nested paging need separate contracts.
+
+## Joined and grouped page orders
+
+[SQLite join compilation](../src/adapters/Cohesive.Adapters.SQLite/SqliteRelationQueryCompiler.cs)
+retains left identity when the matched right fields cover a unique key.
+Its [multiplication tests](../src/Cohesive.Adapters.SQLite.Tests/SqliteRelationQueryCompilerTests.cs)
+show why a left ID alone can fail. Rust admits the same cardinality
+argument for a direct right lookup. The Lean optional right record has
+no required identity to break a one-to-many tie. A subsequent GROUP BY
+can recover a total key after counting every match.
+
+[PostgreSQL compilation](../src/adapters/Cohesive.Adapters.Postgres/PostgresRelationQueryCompiler.cs)
+requires an exact unique final order independent of outer absence and
+separates grouping from paging. Rust proves uniqueness across the tuple,
+including fixed equality fields and varying group keys. It retains the
+[whole-input checks](AGGREGATES.md) for both dialects. See the
+[worked plans](../lean/design/Storage.md#paging-joined-rows-and-totals)
+for the ASCII constraint and separate index recommendations.

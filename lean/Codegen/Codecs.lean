@@ -74,7 +74,7 @@ private def placementNames : List Name :=
    ``Wire.Placement.Limits, ``Wire.Placement.Policy, ``Wire.Placement.Consistency,
    ``Wire.Placement.Guarantee, ``Wire.Placement.Encoding, ``Wire.Placement.Column,
    ``Wire.Placement.Ordinal, ``Wire.Placement.PageAccess, ``Wire.Placement.PageIndex,
-   ``Wire.Placement.Table, ``Wire.Placement.Reader,
+   ``Wire.Placement.PageInput, ``Wire.Placement.Table, ``Wire.Placement.Reader,
    ``Wire.Placement.Adapter, ``Wire.Placement.Binding, ``Wire.Placement.Deployment,
    ``Wire.Placement.Parameter, ``Wire.Placement.AggregateContract, ``Wire.Placement.Statement,
    ``Wire.Placement.Action, ``Wire.Placement.Stage, ``Wire.Placement.Decision,

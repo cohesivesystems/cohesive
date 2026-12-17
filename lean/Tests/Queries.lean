@@ -202,7 +202,62 @@ private def seekRows : sources.Snapshot :=
 #guard (seekLines.eval seekRows "west" ("A", 3, "A", ())).toOption ==
   some [("B", 3, false, ()), ("a", 3, false, ())]
 
+-- The driver contains a tie across SKUs, an absent match, a zero match and
+-- competing rows in another partition. Physical order is deliberately unrelated.
+private def stockRows : sources.Snapshot :=
+  ⟨([("d", "west", "A", "Y", 2, false, ()), ("c", "west", "A", "a", 5, false, ()),
+     ("b", "west", "A", "Z", 5, false, ()), ("a", "west", "A", "Y", 3, false, ()),
+     ("e", "west", "A", "X", 1, false, ()), ("b", "east", "A", "Z", 5, false, ()),
+     ("f", "west", "A", "Y", 99, true, ()), ("g", "west", "B", "Y", 9, false, ())],
+    [("Z", "west", 0, ()), ("Z", "east", 8, ()), ("Y", "west", 4, ())], [], ())⟩
+
+private def overfull : sources.Snapshot :=
+  ⟨([("r1", "west", "A", "X", 4, false, ()),
+     ("r2", "west", "A", "Y", Int64.maxValue.toInt, false, ()),
+     ("r3", "west", "A", "Y", 1, false, ())], [], [], ())⟩
+
+private def enrichedDemand := relation sources fun _p : DemandSeek => {
+  from d of rankedDemand
+  leftJoin i in InventoryItem on d.product == i.sku
+  select { sku := d.product, units := d.total }
+  optional stock { available := i.available, covered := d.total <= i.available }
+}
+
+private def summedLines := relation sources fun _p : ReservationSeek => {
+  from l of linesWithStock
+  groupBy { sku := l.sku } into g
+  aggregate { sku := g.sku, units := sum(l.units), copies := count() }
+}
+
+#guard (seekDemand.eval stockRows "west" ("A", 0, 5, "Y", ())).toOption ==
+  some [("Z", 5, ()), ("a", 5, ())]
+example : seekDemand.eval overfull "west" ("A", 99, 0, "z", ()) =
+  .error (.overflow "total") := rfl
+
 def main : IO Unit := do
+  let lines : List (String × sources.Snapshot × Record ReservationSeek) :=
+    [("west", stockRows, "A", 6, "", ()), ("west", stockRows, "A", 5, "b", ()),
+     ("west", stockRows, "A", 5, "c", ()), ("west", stockRows, "A", 1, "e", ()),
+     ("east", stockRows, "A", 7, "", ()), ("west", stockRows, "missing", 6, "", ())]
+  suite "fulfillment/stock-page" seekStockLines lines
+  suite "stockFirst" (linesWithStock.page {
+    orderBy := [.number (path% units) .desc, .string (path% line)], limit := 2 }) lines
+  suite "sumAfterJoin" (summedLines.page {
+    orderBy := [.number (path% units) .desc (some (path% afterQuantity)),
+                .string (path% sku) .asc (some (path% afterId))], limit := 2 })
+    (lines.concat ("west", withItems, "A", 11, "", ()) |>.concat ("west", joinedMax, "A", 0, "", ()))
+  let totals : List (String × sources.Snapshot × Record DemandSeek) :=
+    [("west", stockRows, "A", 0, 6, "", ()), ("west", stockRows, "A", 0, 5, "Y", ()),
+     ("west", stockRows, "A", 0, 5, "Z", ()), ("west", stockRows, "A", 5, 5, "a", ()),
+     ("west", stockRows, "A", 0, 1, "X", ()), ("east", stockRows, "A", 0, 6, "", ()),
+     ("west", stockRows, "missing", 0, 7, "", ()), ("west", overfull, "A", 99, 0, "z", ())]
+  suite "fulfillment/demand-page" seekDemand totals
+  suite "demandFirst" (rankedDemand.page {
+    orderBy := [.number (path% total) .desc, .string (path% product)], limit := 2 }) totals
+  suite "joinAfterSum" (enrichedDemand.page {
+    orderBy := [.number (path% units) .desc (some (path% afterUnits)),
+                .string (path% sku) .asc (some (path% afterSku))], limit := 2 }) totals
+  suite "untiedDemand" (rankedDemand.page { orderBy := [.number (path% total)], limit := 1 }) totals
   let seeks : List (String × sources.Snapshot × Record ReservationSeek) :=
     [("west", seekRows, "A", 3, "A", ()), ("west", seekRows, "A", 3, "B", ()),
      ("west", seekRows, "A", 3, "Z", ()), ("west", seekRows, "A", 3, "a", ()),

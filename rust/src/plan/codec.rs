@@ -2363,6 +2363,14 @@ pub(in crate::plan) mod placement {
     }
 
     #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+    pub(crate) enum PageInput {
+        #[serde(rename = "groupInput")]
+        GroupInput { index: PageIndex },
+        #[serde(rename = "joinLookup")]
+        JoinLookup { index: PageIndex },
+    }
+
+    #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
     #[serde(deny_unknown_fields)]
     pub(crate) struct Table {
         pub(in crate::plan) namespace: String,
@@ -2758,6 +2766,13 @@ pub(in crate::plan) mod placement {
             deserialize_with = "crate::plan::model::present"
         )]
         pub(in crate::plan) page_index: Option<PageIndex>,
+        #[serde(rename = "pageInputs")]
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::plan::model::present"
+        )]
+        pub(in crate::plan) page_inputs: Option<std::collections::BTreeMap<String, PageInput>>,
         pub(in crate::plan) rejected: Vec<Rejection>,
         pub(in crate::plan) physical: String,
     }

@@ -97,4 +97,39 @@ def seekLines := scopedLines.page {
   limit := 2
 }
 
+/-- The optional stock lookup must preserve the identity of each reservation. -/
+def linesWithStock := relation sources fun p : ReservationSeek => {
+  from r in Reservation where r.orderId == p.orderId && r.released == false
+  leftJoin i in InventoryItem on r.sku == i.sku
+  select { line := r.id, units := r.quantity, sku := r.sku }
+  optional stock { available := i.available }
+}
+
+/-- Continue the reservation order with stock attached to each selected line. -/
+def seekStockLines := linesWithStock.page {
+  orderBy := [
+    .number (path% units) .desc (some (path% afterQuantity)),
+    .string (path% line) .asc (some (path% afterId))]
+  limit := 2
+}
+
+/-- Rank the aggregate result using the complete varying group key for ties. -/
+def DemandSeek := shape { orderId : text, minimum : integer, afterUnits : integer, afterSku : text }
+
+/-- Filter active reservations before grouping, then test the demand threshold. -/
+def rankedDemand := relation sources fun p : DemandSeek => {
+  from r in Reservation where r.orderId == p.orderId && r.released == false
+  groupBy { orderId := r.orderId, sku := r.sku } into g
+  aggregate { product := g.sku, total := sum(r.quantity) }
+  having d => p.minimum <= d.total
+}
+
+/-- A stable page of totals even if many SKUs have equal demand. -/
+def seekDemand := rankedDemand.page {
+  orderBy := [
+    .number (path% total) .desc (some (path% afterUnits)),
+    .string (path% product) .asc (some (path% afterSku))]
+  limit := 2
+}
+
 end Fulfillment

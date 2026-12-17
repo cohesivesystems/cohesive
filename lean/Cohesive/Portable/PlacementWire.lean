@@ -105,7 +105,7 @@ structure Ordinal where
 /-- Deployment evidence for pushing ordered pages into a native statement.
 All names are logical source fields. An index alone never proves uniqueness. -/
 structure PageAccess where
-  /-- A nonempty tuple enforced unique within each partition under exact equality. -/
+  /-- Fields jointly unique within a partition. An empty list makes no uniqueness claim. -/
   uniqueWithinPartition : List String
   /-- Text fields constrained to ASCII, so binary order agrees with UTF-16 ordinal. -/
   asciiFields : List String
@@ -123,8 +123,16 @@ structure PageIndex where
   keys : List (String × Catalog.Direction)
   /-- Quoted, dialect-specific index terms including physical column names. -/
   keySql : String
-  /-- A declared ordered index supplies this order in either scan direction. -/
+  /-- A declared index supplies the requested prefix and any required ordering. -/
   covered : Bool
+  deriving ToJson, FromJson
+
+/-- Indexes for acquiring inputs cannot establish the order of computed measures. -/
+inductive PageInput where
+  /-- Probe a scoped right table for each left occurrence. -/
+  | joinLookup (index : PageIndex)
+  /-- Restrict the driving scan and cluster the contributing rows by group key. -/
+  | groupInput (index : PageIndex)
   deriving ToJson, FromJson
 
 /-- Native SQL mapping. Absence of the partition driver grant means denial. -/
@@ -135,7 +143,7 @@ structure Table where
   columns : List Column
   /-- Stable order and presence evidence. -/
   ordinal : Ordinal
-  /-- Absence disables native page execution. -/
+  /-- Required on page drivers and on joins whose lookup must preserve cardinality. -/
   pageAccess? : Option PageAccess := none
   /-- Optional tighter bound on aggregate input occurrences. -/
   maxAggregateRows? : Option Size := none
@@ -565,6 +573,8 @@ structure Manifest where
   stages : List Stage
   /-- Ordered index advice for a directly mapped page, including a missing access path. -/
   pageIndex? : Option PageIndex := none
+  /-- Supporting access paths keyed by scan occurrence, independent of final order. -/
+  pageInputs? : Option (ById PageInput) := none
   /-- Reasons for unavailable alternatives. -/
   rejected : List Rejection
   /-- SHA-256 over the canonical object excluding this field. -/

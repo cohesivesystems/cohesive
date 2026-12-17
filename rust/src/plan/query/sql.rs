@@ -178,6 +178,43 @@ impl Dialect {
         })
     }
 
+    // Use the same partition guard and presence marker in both access paths.
+    fn left_join(
+        self,
+        left: &Relation<'_>,
+        j: &access::Join<'_>,
+        slots: &mut Slots,
+    ) -> Admission<(String, String, String)> {
+        let (_, table) = j
+            .right
+            .binding
+            .adapter
+            .native()
+            .expect("co-located native join");
+        let right = Relation {
+            source: &j.right,
+            table,
+            alias: "r",
+        };
+        let on = self.equality(
+            right.column(j.right.partition),
+            slots.bind(Parameter::Partition),
+        );
+        let pair = self.equality(left.column(j.left_key), right.column(j.right.key));
+        let clause = format!(" LEFT JOIN {} ON {on} AND {pair}", right.table_name());
+
+        let body = self.object(left.project(self, j.matched, Some(&right))?)?;
+        let mut value = format!("CASE WHEN {} IS NOT NULL THEN {body} END", right.ordinal());
+        if self == Self::Sqlite {
+            value = format!("json({value})");
+        }
+        Ok((
+            clause,
+            right.ordinal(),
+            format!("{}, {value}", self.label(j.label)?),
+        ))
+    }
+
     pub(super) fn compile(
         self,
         table: &Table,
@@ -213,47 +250,12 @@ impl Dialect {
                 .join(", ");
             ("root.left", select, format!(" LIMIT {n}"))
         } else {
-            let projection = |cols: &Columns<Expr<Path>>,
-                              right: Option<&Relation<'_>>|
-             -> Admission<Vec<String>> {
-                cols.iter()
-                    .map(|(name, e)| {
-                        let (source, slot) = match e {
-                            Expr::Entity(p) => (&left, p[0]),
-                            Expr::Command(p) => (right.expect("matched projection"), p[0]),
-                            _ => unreachable!("direct projections only"),
-                        };
-                        source.field(self, name, slot)
-                    })
-                    .collect()
-            };
-            let mut fields = projection(plan.required, None)?;
+            let mut fields = left.project(self, plan.required, None)?;
             if let Some(j) = &plan.join {
-                let (_, table) = j
-                    .right
-                    .binding
-                    .adapter
-                    .native()
-                    .expect("co-located native join");
-                let right = Relation {
-                    source: &j.right,
-                    table,
-                    alias: "r",
-                };
-                let on = self.equality(
-                    right.column(j.right.partition),
-                    slots.bind(Parameter::Partition),
-                );
-                let pair = self.equality(left.column(j.left_key), right.column(j.right.key));
-                from += &format!(" LEFT JOIN {} ON {on} AND {pair}", right.table_name());
-                order += &format!(", {}", right.ordinal());
-                let body = self.object(projection(j.matched, Some(&right))?)?;
-                let mut value =
-                    format!("CASE WHEN {} IS NOT NULL THEN {body} END", right.ordinal());
-                if self == Self::Sqlite {
-                    value = format!("json({value})");
-                }
-                fields.push(format!("{}, {value}", self.label(j.label)?));
+                let (clause, ordinal, item) = self.left_join(&left, j, &mut slots)?;
+                from += &clause;
+                order += &format!(", {ordinal}");
+                fields.push(item);
             }
             ("root", self.object(fields)?, String::new())
         };
@@ -312,6 +314,24 @@ impl Relation<'_> {
     fn ordinal(&self) -> String {
         format!("{}.{}", self.alias, quoted(&self.table.ordinal.column))
     }
+    fn project(
+        &self,
+        dialect: Dialect,
+        cols: &Columns<Expr<Path>>,
+        right: Option<&Relation<'_>>,
+    ) -> Admission<Vec<String>> {
+        cols.iter()
+            .map(|(name, e)| {
+                let (source, slot) = match e {
+                    Expr::Entity(p) => (self, p[0]),
+                    Expr::Command(p) => (right.expect("matched projection"), p[0]),
+                    _ => unreachable!("direct projections only"),
+                };
+                source.field(dialect, name, slot)
+            })
+            .collect()
+    }
+
     fn predicate(
         &self,
         dialect: Dialect,

@@ -465,7 +465,15 @@ impl Dialect {
             )),
             shape: q.params.clone(),
         };
-        let rows = b.query(&q.plan, "root", &args)?;
+        let rows = if let Node::Page(input, spec) = &q.plan {
+            let mut rows = b.query(input, "root.input", &args)?;
+            rows.name = b.cte(page::grouped::window(
+                q, spec, self, &rows.name, &mut slots,
+            )?);
+            rows
+        } else {
+            b.query(&q.plan, "root", &args)?
+        };
         let result = b.pack(&rows, &Mode::Collect)?;
         let items = format!("COALESCE((SELECT items FROM {result}),{})", self.empty());
         let array = if self == Self::Sqlite {
