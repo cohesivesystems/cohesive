@@ -144,6 +144,17 @@ internal sealed partial class OpenPair : ProcessModel<Stock, bool>
 
 internal sealed record InputLines(string Sku, Stock First, Stock Second);
 
+[Process("shop/debit-two", "1", AtomicIsolation = ProcessIsolation.ReadCommitted)]
+internal sealed partial class DebitTwo : ProcessModel<Stock, bool>
+{
+    protected override async ProcessTask<bool> Execute(ProcessContext process, Stock input)
+    {
+        var first = await process.Transition(Reserve, "a");
+        var second = await process.Transition(Reserve, input.Id);
+        return true;
+    }
+}
+
 [Process("shop/open-lines", "1", AtomicIsolation = ProcessIsolation.ReadCommitted)]
 internal sealed partial class OpenLines : ProcessModel<InputLines, bool>
 {
@@ -618,6 +629,119 @@ public sealed class PostgresAtomicProcessTests
         finally
         {
             await Execute($"DROP TABLE IF EXISTS {stock}, {orders}, {notices}; DROP FUNCTION IF EXISTS skip_{suffix}()");
+        }
+    }
+
+    [PostgresRelationQueryCompilerTests.NativePostgresFact]
+    public async Task PipelinedUpdatesPreserveReadYourWritesRollbackAndOperationEvidence()
+    {
+        await using var db = NpgsqlDataSource.Create(Environment.GetEnvironmentVariable("COHESIVE_POSTGRES_TEST_CONNECTION_STRING")!);
+        var suffix = Guid.NewGuid().ToString("N");
+        var table = "stock_" + suffix;
+        var storage = Storage(db, table, "orders_" + suffix);
+        var model = new DebitTwo();
+        const PostgresAtomicWriteMode pipeline = PostgresAtomicWriteMode.PipelinedLockedUpdates;
+        var batches = new System.Collections.Concurrent.ConcurrentQueue<string>();
+        using var listener = new System.Diagnostics.ActivityListener
+        {
+            ShouldListenTo = source => source.Name == "Npgsql",
+            Sample = (ref System.Diagnostics.ActivityCreationOptions<System.Diagnostics.ActivityContext> _) =>
+                System.Diagnostics.ActivitySamplingResult.AllData,
+            ActivityStopped = activity =>
+            {
+                if (activity.GetTagItem("db.query.text") is string sql && sql.Contains(table)
+                    && sql.StartsWith("UPDATE ", StringComparison.Ordinal) && sql.Contains("FOR UPDATE"))
+                    batches.Enqueue(sql);
+            }
+        };
+        System.Diagnostics.ActivitySource.AddActivityListener(listener);
+
+        async Task Execute(string sql)
+        {
+            await using var command = db.CreateCommand(sql);
+            await command.ExecuteNonQueryAsync();
+        }
+
+        async Task<EphemeralProcessResult> Run(string second, PostgresAtomicWriteMode mode,
+            Func<OperationContext, EntitySnapshot, ValueTask<bool>>? authorize = null)
+        {
+            var binding = storage.BindAtomic(model.Definition, Scope, model.Dependencies, authorize ?? Allow, mode);
+            return await EphemeralProcessExecutor.BindAtomic(binding).ExecuteAtomicAsync(OperationContext.Create(),
+                Attempt, PortableValue.Concrete(model.Definition.Definition.Input,
+                    ObservationValue.FromObject(new Stock(second, "local", 1))),
+                new(Scope, new("correlation"), new(InteractionDurabilityDemand.ActivationLocal,
+                    InteractionVisibilityDemand.ActivationLocal), model.Provenance), TimeSpan.FromSeconds(5));
+        }
+
+        try
+        {
+            await Execute($"CREATE TABLE {table}(id text, tenant text, units int, observation_version bigint NOT NULL, PRIMARY KEY(tenant,id))");
+            foreach (var (second, available, debitA, debitB) in new[]
+            {
+                ("b", 2, 1, 1), ("a", 2, 2, 0), ("a", 1, 0, 0), ("missing", 2, 0, 0), ("b", 0, 0, 0)
+            })
+            {
+                async Task<EphemeralProcessResult> Check(PostgresAtomicWriteMode mode)
+                {
+                    await Execute($"""
+                        TRUNCATE {table};
+                        INSERT INTO {table} VALUES ('a','local',{available},0),('b','local',2,0),('a','other',5,0)
+                        """);
+                    var result = await Run(second, mode);
+                    Assert.Equal(debitA > 0 ? ProcessActivationDisposition.Completed : ProcessActivationDisposition.Failed,
+                        result.Decision.Disposition);
+                    await using var query = db.CreateCommand($"""
+                        SELECT (SELECT units={available-debitA} AND observation_version={debitA} FROM {table} WHERE id='a' AND tenant='local')
+                            AND (SELECT units={2-debitB} AND observation_version={debitB} FROM {table} WHERE id='b' AND tenant='local')
+                            AND (SELECT units=5 AND observation_version=0 FROM {table} WHERE tenant='other')
+                        """);
+                    Assert.Equal(true, await query.ExecuteScalarAsync());
+                    return result;
+                }
+
+                var baseline = await Check(PostgresAtomicWriteMode.LockedUpdateAndPrimaryKeyCreations);
+                var candidate = await Check(pipeline);
+                Assert.Equal(System.Text.Json.JsonSerializer.Serialize(baseline.Decision.Evidence),
+                    System.Text.Json.JsonSerializer.Serialize(candidate.Decision.Evidence));
+                Assert.Equal(baseline.Evidence.CompletedOperations.Count, candidate.Evidence.CompletedOperations.Count);
+                foreach (var (node, result) in baseline.Evidence.CompletedOperations)
+                {
+                    var actual = candidate.Evidence.CompletedOperations[node];
+                    Assert.Equal(result.Value, actual.Value);
+                    Assert.Equal(result.Failure?.Code, actual.Failure?.Code);
+                }
+            }
+            Assert.Equal(4, batches.Count);
+            await Execute($"UPDATE {table} SET units=2 WHERE tenant='local'");
+            var denied = await Assert.ThrowsAsync<EphemeralProcessExecutionException>(() =>
+                Run("b", pipeline, (_, row) => ValueTask.FromResult(row.Entity.EntityId.Value != "b")));
+            Assert.IsType<UnauthorizedAccessException>(denied.InnerException);
+            Assert.Single(denied.Evidence.CompletedOperations);
+            Assert.NotNull(denied.Evidence.InterruptedOperation);
+
+            // Simulate a lost fence even though the row was locked. The second
+            // result must never be authorized or reported as an interrupted debit.
+            await Execute($"""
+                CREATE FUNCTION skip_{suffix}() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN NULL; END';
+                CREATE TRIGGER veto BEFORE UPDATE ON {table} FOR EACH ROW EXECUTE FUNCTION skip_{suffix}()
+                """);
+            var authorized = new List<string>();
+            var veto = await Assert.ThrowsAsync<EphemeralProcessExecutionException>(() =>
+                Run("b", pipeline, (_, row) =>
+                {
+                    authorized.Add(row.Entity.EntityId.Value);
+                    return ValueTask.FromResult(true);
+                }));
+            Assert.IsType<ObservationConcurrencyConflictException>(veto.InnerException);
+            Assert.Empty(veto.Evidence.CompletedOperations);
+            Assert.Equal(Assert.Single(denied.Evidence.CompletedOperations).Key, veto.Evidence.InterruptedOperation);
+            Assert.Equal(["a"], authorized);
+            await using var unchanged = db.CreateCommand($"SELECT bool_and(units=2 AND observation_version=0) FROM {table} WHERE tenant='local'");
+            Assert.Equal(true, await unchanged.ExecuteScalarAsync());
+        }
+        finally
+        {
+            await Execute($"DROP TABLE IF EXISTS {table}; DROP FUNCTION IF EXISTS skip_{suffix}()");
         }
     }
 

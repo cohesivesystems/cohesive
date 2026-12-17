@@ -31,6 +31,10 @@ public sealed partial class PostgresPersistenceRegistration
 
         readonly HashSet<ExecutionNodeId> beforeProjectedBatch = [];
 
+        readonly Dictionary<ExecutionNodeId, ExecutionNodeId> pipelinedEdges = [];
+        bool ValidateCreationKeys => writeMode is PostgresAtomicWriteMode.LockedUpdateAndPrimaryKeyCreations
+            or PostgresAtomicWriteMode.PipelinedLockedUpdates;
+
         static bool InputField(Expr expression) =>
             expression is FieldExpr field && (field.Binding is null || field.Binding == ProcessBindingIds.Input)
             && field.Path.Segments.All(segment => segment.Kind == SegmentKind.Field);
@@ -42,7 +46,7 @@ public sealed partial class PostgresPersistenceRegistration
             HashSet<ExecutionNodeId> assigned = [];
             foreach (var first in plan.Definition.Nodes.OfType<InvokeTransitionProcessNode>())
             {
-                var projected = writeMode == PostgresAtomicWriteMode.LockedUpdateAndPrimaryKeyCreations
+                var projected = ValidateCreationKeys
                     && InputField(first.Input);
                 if (!InputField(first.Subject) || !projected &&
                     (first.Input is not BindingExpr input || input.Binding != ProcessBindingIds.Input))
@@ -66,15 +70,25 @@ public sealed partial class PostgresPersistenceRegistration
                     steps.Add(new(node, creation));
                 }
                 if (steps.Count < 2) continue;
-                batches.Add(first.Id, new([.. steps], writeMode == PostgresAtomicWriteMode.LockedUpdateAndPrimaryKeyCreations,
+                batches.Add(first.Id, new([.. steps], ValidateCreationKeys,
                     projected ? plan : null));
                 foreach (var step in steps) assigned.Add(step.Node.Id);
             }
             // PrepareLocalAsync already holds this update's row lock, even without an
             // earlier point read. Only defer it across an edge directly into the batch.
             foreach (var node in plan.Definition.Nodes.OfType<InvokeTransitionProcessNode>())
-                if (batches.TryGetValue(node.Continuation.Edge.Target, out var next) && next.Projected)
+            {
+                var target = node.Continuation.Edge.Target;
+                if (batches.TryGetValue(target, out var next) && next.Projected)
                     beforeProjectedBatch.Add(node.Id);
+                // A direct repeat uses the same repository and templates. Do not
+                // predict the next key or cross a choice, receipt or read.
+                if (writeMode == PostgresAtomicWriteMode.PipelinedLockedUpdates
+                    && !creations.ContainsKey(node.Transition) && node.Receipt is null
+                    && plan.GetNode(target) is InvokeTransitionProcessNode { Receipt: null } successor
+                    && successor.Transition == node.Transition)
+                    pipelinedEdges.Add(node.Id, target);
+            }
         }
     }
 

@@ -211,6 +211,52 @@ public sealed partial class PostgresEntityRepository
         return snapshot;
     }
 
+    // One fixed pair of repository templates. Separate statements retain the
+    // normal PostgreSQL snapshot and row-lock semantics of consecutive transitions.
+    internal sealed class UpdateAndLock(PostgresEntityRepository repository)
+    {
+        readonly PostgresIdlePool<NpgsqlBatch> idle = new();
+
+        internal NpgsqlBatch Rent(NpgsqlTransaction tx, EntityWriteRequest write, string partition, string id)
+        {
+            var batch = idle.Take() ?? new NpgsqlBatch
+            {
+                BatchCommands =
+                {
+                    new NpgsqlBatchCommand(repository.replace.Template.Text),
+                    new NpgsqlBatchCommand(repository.lockByPartition.Template.Text)
+                }
+            };
+            try
+            {
+                batch.Connection = tx.Connection;
+                batch.Transaction = tx;
+                repository.BindLocalReplace(batch.BatchCommands[0].Parameters, write);
+                BindReadParameters(batch.BatchCommands[1].Parameters, repository.lockByPartition.Template, id, partition);
+                return batch;
+            }
+            catch
+            {
+                batch.Dispose();
+                throw;
+            }
+        }
+
+        internal void Return(NpgsqlBatch batch)
+        {
+            batch.Transaction = null;
+            batch.Connection = null;
+            for (var i = 0; i < batch.BatchCommands.Count; i++)
+            {
+                var command = batch.BatchCommands[i];
+                for (var j = 0; j < command.Parameters.Count; j++)
+                    command.Parameters[j].Value = null;
+                command.CommandText = i == 0 ? repository.replace.Template.Text : repository.lockByPartition.Template.Text;
+            }
+            idle.Return(batch);
+        }
+    }
+
     internal LocalCreation PrepareLocalCreation()
     {
         CreationCapabilities.Require(EntityCreationPolicy.IfAbsent);

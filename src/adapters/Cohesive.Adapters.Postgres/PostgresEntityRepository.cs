@@ -414,8 +414,11 @@ public sealed partial class PostgresEntityRepository : IEntityTransitionOperatio
         return snapshot;
     }
 
+    static void BindReadParameters(NpgsqlCommand command, SqlCommandTemplate template, string identity, string? partition) =>
+        BindReadParameters(command.Parameters, template, identity, partition);
+
     static void BindReadParameters(
-        NpgsqlCommand command,
+        NpgsqlParameterCollection parameters,
         SqlCommandTemplate template,
         string identity,
         string? partition)
@@ -430,7 +433,7 @@ public sealed partial class PostgresEntityRepository : IEntityTransitionOperatio
                 _ => throw new InvalidOperationException(
                     $"PostgreSQL entity read template contains unsupported binding '{slot.Binding}'.")
             };
-            Bind<string?>(command.Parameters, index++, NpgsqlDbType.Text, SqlUtf8.RequireText(value, slot.Binding));
+            Bind<string?>(parameters, index++, NpgsqlDbType.Text, SqlUtf8.RequireText(value, slot.Binding));
         }
     }
 
