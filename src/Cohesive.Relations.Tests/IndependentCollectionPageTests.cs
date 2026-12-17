@@ -68,6 +68,26 @@ public sealed class IndependentCollectionPageTests
     }
 
     [Fact]
+    public async Task InterleavedChildrenMatchFlatEvaluationAcrossSparseBranches()
+    {
+        Root[] roots = [new("z"), new("b"), new("a"), new("empty")];
+        Visit[] visits = [new("v3", "z", 1, "p"), new("v2", "a", 2, "p"),
+            new("v1", "z", 1, "p"), new("v4", "a", 0, "p")];
+        Note[] notes = [new("n3", "b", "B"), new("n2", "a", "A"), new("n1", "b", "B1")];
+        Place[] places = [new("p", "Dock")];
+        var sources = new RootedPageSources()
+            .Bind<Visit>((_, _) => Task.FromResult(visits))
+            .Bind<Note>((_, _) => Task.FromResult(notes))
+            .Bind<Place>((_, _) => Task.FromResult(places));
+        var plan = Plan();
+        var page = await plan.ReadPageAsync(roots, sources, new(4, 4, 12));
+        var canonical = await plan.EvaluateInMemoryAsync(roots, s => s
+            .WithRequirementGapPolicy(RelationRequirementGapPolicy.OptionalNull)
+            .Bind(visits).Bind(places).Bind(notes));
+        Assert.Equal(JsonSerializer.Serialize(plan.Materialize(canonical)), JsonSerializer.Serialize(page.Rows));
+    }
+
+    [Fact]
     public async Task ReusedBuffersPreserveOrderingAndSeparateOwners()
     {
         var plan = Plan();

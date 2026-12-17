@@ -116,13 +116,25 @@ public sealed partial class RootedRelation<TResult>
                     for (var i = 0; i < rows.Length; i++) index.Add(rows[i].Id, i);
                     targets.Add(edge.Result, (input, index));
                 }
-            // Group positions, keeping each admitted value in its original snapshot.
+            // Share root positions across all branches. Prepending rows in reverse order
+            // preserves provider order, including for interleaved and empty owner groups.
+            var ordered = roots.OrderBy(r => r.Id, StringComparer.Ordinal).ToArray();
+            var positions = new Dictionary<string, int>(ordered.Length, StringComparer.Ordinal);
+            for (var i = 0; i < ordered.Length; i++) positions.Add(ordered[i].Id, i);
             var byOwner = children.Select(c =>
             {
                 var input = inputs[c.Start];
-                var positions = Enumerable.Range(0, input.Rows.Length)
-                    .ToLookup(i => input.Owners(i).Single(), StringComparer.Ordinal);
-                return (Input: input, Positions: positions, Fields: new PageFieldRows<Property>(c.Outputs.Count, input.Rows.Length));
+                var first = new int[ordered.Length];
+                Array.Fill(first, -1);
+                var next = new int[input.Rows.Length];
+                for (var i = next.Length - 1; i >= 0; i--)
+                {
+                    var owner = positions[input.Owners(i).Single()];
+                    next[i] = first[owner];
+                    first[owner] = i;
+                }
+                return (Input: input, First: first, Next: next,
+                    Fields: new PageFieldRows<Property>(c.Outputs.Count, input.Rows.Length));
             }).ToArray();
             token.ThrowIfCancellationRequested();
             var bound = new Dictionary<ValueBindingId, ObservationValue>();
@@ -132,16 +144,16 @@ public sealed partial class RootedRelation<TResult>
             var parents = new PageFieldRows<Property>(parent.Outputs.Count + children.Length, roots.Length);
             var documents = new ObservationValue[roots.Length];
             var items = children.Select(_ => new NestedQueryResultAssembler.ChildCollection()).ToArray();
-            var position = 0;
-            foreach (var root in roots.OrderBy(r => r.Id, StringComparer.Ordinal))
+            for (var position = 0; position < ordered.Length; position++)
             {
+                var root = ordered[position];
                 if (!Read(parent, root.Value) || slots[parent.Identity].String != root.Id) return null;
                 var fields = Project(parent, ref parents, children.Length);
                 for (var i = 0; i < children.Length; i++)
                 {
                     var branch = children[i];
                     ref var group = ref byOwner[i];
-                    foreach (var child in group.Positions[root.Id])
+                    for (var child = group.First[position]; child >= 0; child = group.Next[child])
                     {
                         if (!Read(branch, group.Input.Rows[child].Value)) return null;
                         var key = NestedQueryResultAssembler.IdentityKey(slots[branch.Identity]);
@@ -153,7 +165,7 @@ public sealed partial class RootedRelation<TResult>
                 }
                 var document = fields.Finish();
                 if (!ObservationValidator.TryValidateAgainstShape(document, shape, out _, graph)) return null;
-                documents[position++] = document;
+                documents[position] = document;
             }
             return documents;
 
