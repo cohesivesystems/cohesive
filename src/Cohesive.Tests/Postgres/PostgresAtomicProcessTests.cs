@@ -403,7 +403,14 @@ public sealed class PostgresAtomicProcessTests
     }
 
     [PostgresRelationQueryCompilerTests.NativePostgresFact]
-    public async Task LockedUpdateAndCreatesRetainBranchOrderRollbackAndEvidence()
+    public async Task LockedUpdateAndCreatesRetainBranchOrderRollbackAndEvidence() =>
+        await CheckLockedPrefix(PostgresAtomicWriteMode.LockedUpdateAndCreations);
+
+    [PostgresRelationQueryCompilerTests.NativePostgresFact]
+    public async Task PrimaryKeyWritesRetainBranchOrderRollbackAndEvidence() =>
+        await CheckLockedPrefix(PostgresAtomicWriteMode.LockedUpdateAndPrimaryKeyCreations);
+
+    static async Task CheckLockedPrefix(PostgresAtomicWriteMode fused)
     {
         await using var db = NpgsqlDataSource.Create(Environment.GetEnvironmentVariable("COHESIVE_POSTGRES_TEST_CONNECTION_STRING")!);
         var suffix = Guid.NewGuid().ToString("N");
@@ -420,7 +427,7 @@ public sealed class PostgresAtomicProcessTests
             b.Entity(LockedPair.Notices, PostgresEntityRepositoryMapping.For(LockedPair.Notices).Table("public", notices)
                 .Identity(n => n.Id, "id").Partition(n => n.Tenant, "tenant").Column(n => n.Quantity, "quantity").Build());
         }).Bind(db, authority: "shop");
-        var fused = PostgresAtomicWriteMode.LockedUpdateAndCreations;
+
 
         async Task Execute(string sql)
         {
@@ -443,7 +450,7 @@ public sealed class PostgresAtomicProcessTests
             await Execute($"""
                 CREATE TABLE {stock}(id text, tenant text, units int, observation_version bigint NOT NULL, PRIMARY KEY(tenant,id));
                 CREATE TABLE {orders}(id text, tenant text, reserved boolean, observation_version bigint NOT NULL, PRIMARY KEY(tenant,id));
-                CREATE TABLE {notices}(id text, tenant text, quantity int, observation_version bigint NOT NULL, PRIMARY KEY(tenant,id))
+                CREATE TABLE {notices}(id text, tenant text, quantity int, observation_version bigint NOT NULL, CONSTRAINT pk_{suffix} PRIMARY KEY(tenant,id))
                 """);
             foreach (var (units, available, conflict, count) in new[]
             {
@@ -486,6 +493,22 @@ public sealed class PostgresAtomicProcessTests
                     System.Text.Json.JsonSerializer.Serialize(candidate.Decision.Evidence));
                 foreach (var (node, value) in baseline.Evidence.CompletedOperations)
                     Assert.Equal(value.Value, candidate.Evidence.CompletedOperations[node].Value);
+            }
+
+            if (fused == PostgresAtomicWriteMode.LockedUpdateAndPrimaryKeyCreations)
+            {
+                // Refuse ambiguous uniqueness even when the correct primary key also exists.
+                await Execute($"CREATE UNIQUE INDEX extra_{suffix} ON {orders}(reserved)");
+                var invalid = await Assert.ThrowsAsync<EphemeralProcessExecutionException>(() => Run(fused, 1));
+                Assert.IsType<PostgresSchemaValidationException>(invalid.InnerException);
+                await Execute($"DROP INDEX extra_{suffix}");
+
+                // A different SQL error must never become an identity conflict.
+                await Execute($"TRUNCATE {notices}; ALTER TABLE {notices} ADD CONSTRAINT refuse CHECK (quantity < 0)");
+                var fault = await Assert.ThrowsAsync<EphemeralProcessExecutionException>(() => Run(fused, 1));
+                Assert.Equal(PostgresErrorCodes.CheckViolation, Assert.IsType<PostgresException>(fault.InnerException).SqlState);
+                Assert.Single(fault.Evidence.CompletedOperations);
+                await Execute($"ALTER TABLE {notices} DROP CONSTRAINT refuse");
             }
 
             // An update policy can suppress a row even under FOR UPDATE. No create

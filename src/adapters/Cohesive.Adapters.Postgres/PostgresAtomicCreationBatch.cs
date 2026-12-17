@@ -56,7 +56,7 @@ public sealed partial class PostgresPersistenceRegistration
                     steps.Add(new(node, creation));
                 }
                 if (steps.Count < 2) continue;
-                batches.Add(first.Id, new([.. steps]));
+                batches.Add(first.Id, new([.. steps], writeMode == PostgresAtomicWriteMode.LockedUpdateAndPrimaryKeyCreations));
                 foreach (var step in steps) assigned.Add(step.Node.Id);
             }
         }
@@ -64,23 +64,57 @@ public sealed partial class PostgresPersistenceRegistration
 
     // Each INSERT consumes its predecessor's RETURNING row. A lost identity fence
     // yields an empty source for every successor, even under concurrent creation.
-    sealed class CreationBatch(Step[] steps)
+    sealed class CreationBatch(Step[] steps, bool primaryKeys)
     {
         internal Step[] Steps { get; } = steps;
-        readonly PostgresCommandPool inserts = new(BuildSql(steps));
+        readonly PostgresCommandPool inserts = new(BuildSql(steps, primaryKeys));
         // Keys come only from this binding's finite registration, never from user values.
         readonly ConcurrentDictionary<PostgresEntityRepository, PostgresCommandPool> combined = new();
         readonly int parameterCount = steps.Sum(step => step.Creation.Writer.Mapping.Fields.Length);
 
         bool CanCombine(PostgresEntityRepository repository)
         {
+            if (primaryKeys && repository.LocalMapping.Table.SchemaName is null) return false;
             if (parameterCount + repository.LocalReplace.Parameters.Length > ushort.MaxValue) return false;
             foreach (var step in Steps)
                 if (step.Creation.Writer.Mapping.Table == repository.LocalMapping.Table) return false;
             return true;
         }
 
-        static string BuildSql(Step[] steps, SqlCommandTemplate? update = null)
+        // Immutable once published. Concurrent first uses can independently validate
+        // in their own transactions. A failed or cancelled admission is never cached.
+        volatile string[]? constraintNames;
+
+        async Task ValidateKeysAsync(NpgsqlTransaction transaction, CancellationToken token)
+        {
+            var tables = Steps.Select(step =>
+            {
+                var mapping = step.Creation.Writer.Mapping;
+                var keys = new[] { mapping.PartitionField, mapping.IdentityField }.Distinct()
+                    .Select(name => mapping.FieldByName[name].Column.Value);
+                if (mapping.Table.SchemaName is null)
+                    throw new InvalidOperationException("Primary-key batching requires schema-qualified tables.");
+                return new PostgresCatalogSchema.Table(mapping.Table.ToSql(PostgresSqlDialect.Instance), [],
+                    [new([.. keys], PostgresCatalogSchema.PrimaryKey)]);
+            }).ToArray();
+            var catalog = new PostgresCatalogSchema([.. tables]);
+            var admission = await catalog.ValidateCreationKeysAsync(transaction, token).ConfigureAwait(false);
+            constraintNames = [.. tables.Select(table => admission.FenceNames[table.Sql].Single())];
+        }
+
+        int ConflictIndex(PostgresException error, string[] names)
+        {
+            for (var i = 0; i < Steps.Length; i++)
+            {
+                var table = Steps[i].Creation.Writer.Mapping.Table;
+                if (error.SchemaName == table.SchemaName?.Value && error.TableName == table.TableName.Value
+                    && error.ConstraintName == names[i])
+                    return i;
+            }
+            return -1;
+        }
+
+        static string BuildSql(Step[] steps, bool primaryKeys, SqlCommandTemplate? update = null)
         {
             var dialect = PostgresSqlDialect.Instance;
             var writes = new List<string>();
@@ -104,9 +138,9 @@ public sealed partial class PostgresPersistenceRegistration
                     .Select(name => mapping.FieldByName[name].Column.ToSql(dialect));
                 var index = writes.Count;
                 var source = index == 0 ? "" : $" FROM w{index - 1}";
+                var conflict = primaryKeys ? "" : $" WHERE TRUE ON CONFLICT ({string.Join(", ", keys)}) DO NOTHING";
                 writes.Add($"w{index} AS (INSERT INTO {mapping.Table.ToSql(dialect)} ({string.Join(", ", columns)}) " +
-                    $"SELECT {string.Join(", ", values)}{source} WHERE TRUE " +
-                    $"ON CONFLICT ({string.Join(", ", keys)}) DO NOTHING RETURNING 1)");
+                    $"SELECT {string.Join(", ", values)}{source}{conflict} RETURNING 1)");
                 counts.Add($"(SELECT count(*) FROM w{index})");
             }
             return $"WITH {string.Join(", ", writes)} SELECT {string.Join(" + ", counts)}";
@@ -121,7 +155,7 @@ public sealed partial class PostgresPersistenceRegistration
                 await session.FlushUpdate(context).ConfigureAwait(false);
             var update = session.Update;
             var commands = update is null ? inserts : combined.GetOrAdd(update.Repository,
-                static (repo, steps) => new PostgresCommandPool(BuildSql(steps, repo.LocalReplace)), Steps);
+                static (repo, args) => new PostgresCommandPool(BuildSql(args.Steps, args.primaryKeys, repo.LocalReplace)), (Steps, primaryKeys));
             var command = commands.Take();
             var results = new ProcessOperationResult[Steps.Length];
             try
@@ -162,6 +196,8 @@ public sealed partial class PostgresPersistenceRegistration
                         return null;
                     }
                 }
+                if (primaryKeys && constraintNames is null)
+                    await ValidateKeysAsync(session.Transaction, context.CancellationToken).ConfigureAwait(false);
                 command.Connection = session.Transaction.Connection;
                 command.Transaction = session.Transaction;
                 if (await command.ExecuteScalarAsync(context.CancellationToken).ConfigureAwait(false) is not long count
@@ -177,6 +213,17 @@ public sealed partial class PostgresPersistenceRegistration
                 }
                 commands.Return(command);
                 return new(this, invocation, id, results, (int)count);
+            }
+            catch (PostgresException error) when (error.SqlState == PostgresErrorCodes.UniqueViolation && error.Where is null
+                && command.Transaction is not null && constraintNames is { } names
+                && ConflictIndex(error, names) is var index && index >= 0)
+            {
+                // Only this table's INSERT could reach its admitted key. Every preceding
+                // RETURNING produced a row. Deliver that provisional prefix to the reducer.
+                // PostgreSQL aborted the transaction and Pending blocks any commit.
+                command.Dispose();
+                session.Update = null;
+                return new(this, invocation, id, results, index);
             }
             catch
             {

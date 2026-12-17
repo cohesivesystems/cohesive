@@ -34,11 +34,27 @@ internal sealed class PostgresCatalogSchema(ImmutableArray<PostgresCatalogSchema
         await ValidateAsync(batch, PostgresSchemaInitialization.ValidateOnly, Scope.Projection, token).ConfigureAwait(false);
     }
 
-    enum Scope { OwnedTable, Projection }
+    // Unlike a read projection, a creation batch needs the actual names reported on 23505.
+    internal async Task<Admission> ValidateCreationKeysAsync(NpgsqlTransaction transaction, CancellationToken token)
+    {
+        await using var batch = new NpgsqlBatch(transaction.Connection, transaction);
+        return await ValidateAsync(batch, PostgresSchemaInitialization.ValidateOnly, Scope.Creation, token).ConfigureAwait(false);
+    }
+
+    enum Scope { OwnedTable, Projection, Creation }
 
     async Task<Admission> ValidateAsync(NpgsqlBatch batch, PostgresSchemaInitialization policy, Scope scope, CancellationToken token)
     {
-        var projection = scope == Scope.Projection;
+        var projection = scope != Scope.OwnedTable;
+        // A second unique index could fail before the intended identity fence. An
+        // insert trigger could raise a violation on behalf of another operation.
+        var creationFilter = scope == Scope.Creation ? """
+            AND EXISTS (SELECT FROM pg_class t WHERE t.oid=i.indrelid AND t.relkind='r'
+                        AND NOT t.relispartition AND NOT t.relhasrules)
+            AND NOT EXISTS (SELECT FROM pg_trigger t WHERE t.tgrelid=i.indrelid AND NOT t.tgisinternal)
+            AND NOT EXISTS (SELECT FROM pg_index u WHERE u.indrelid=i.indrelid
+                            AND u.indexrelid<>i.indexrelid AND (u.indisunique OR u.indisexclusion))
+            """ : "";
         if (!projection) Add("SELECT set_config('standard_conforming_strings','on',true)");
         var resultCounts = new int[tables.Length];
         var tableIndex = 0;
@@ -63,6 +79,7 @@ internal sealed class PostgresCatalogSchema(ImmutableArray<PostgresCatalogSchema
                 LEFT JOIN pg_constraint c ON c.conindid=i.indexrelid AND c.contype IN ('{PrimaryKey}','{UniqueConstraint}')
                 WHERE i.indrelid=to_regclass($1) AND i.indisunique AND i.indisvalid AND i.indisready AND i.indimmediate
                   AND i.indpred IS NULL AND i.indexprs IS NULL AND k.ordinality<=i.indnkeyatts
+                  {creationFilter}
                 GROUP BY i.indexrelid,c.contype,index_class.relname,NOT COALESCE((to_jsonb(i)->>'indnullsnotdistinct')::boolean,false)
                 """, table.Sql);
             if (!table.References.IsDefaultOrEmpty)
@@ -163,8 +180,9 @@ internal sealed class PostgresCatalogSchema(ImmutableArray<PostgresCatalogSchema
                     names.Add(reader.GetString(2));
                 }
             }
-            if (matched.Any(value => !value)) throw Failure(Diagnostic.KeyMismatch, table.Sql);
-            if (!projection) fences.Add(table.Sql, names);
+            if (matched.Any(value => !value))
+                throw Failure(scope == Scope.Creation ? Diagnostic.CreationKeyMismatch : Diagnostic.KeyMismatch, table.Sql);
+            if (scope != Scope.Projection) fences.Add(table.Sql, names);
             await reader.NextResultAsync(token).ConfigureAwait(false);
             if (!table.References.IsDefaultOrEmpty)
                 foreach (var reference in table.References)
@@ -209,6 +227,8 @@ internal sealed class PostgresCatalogSchema(ImmutableArray<PostgresCatalogSchema
         internal static readonly Diagnostic ColumnMismatch = new(PostgresSchemaDiagnosticCodes.ColumnMismatch, "Migrate the column to its declared type, nullability and collation; creation does not repair existing columns.");
         internal static readonly Diagnostic DefaultMismatch = new(PostgresSchemaDiagnosticCodes.DefaultMismatch, "Restore the declared constant default using a reviewed migration.");
         internal static readonly Diagnostic UndeclaredColumns = new(PostgresSchemaDiagnosticCodes.UndeclaredColumns, "Reconcile extra columns with the declared mapping using a reviewed migration.");
+        internal static readonly Diagnostic CreationKeyMismatch = new(PostgresSchemaDiagnosticCodes.KeyMismatch,
+            "Primary-key batching requires an ordinary table with only the mapped immediate primary key, no user triggers or rules. Use LockedUpdateAndCreations for other schemas.");
         internal static readonly Diagnostic KeyMismatch = new(PostgresSchemaDiagnosticCodes.KeyMismatch, "Restore the declared immediate primary/unique key and required NULL semantics; partial or deferred keys do not qualify.");
         internal static readonly Diagnostic IdentityMismatch = new(PostgresSchemaDiagnosticCodes.IdentityMismatch, "Restore the declared generated-always identity column using a reviewed migration.");
         internal static readonly Diagnostic ReferenceMismatch = new(PostgresSchemaDiagnosticCodes.ReferenceMismatch, "Restore the validated, non-deferrable foreign key with the declared target columns and NO ACTION behavior.");

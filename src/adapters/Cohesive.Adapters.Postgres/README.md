@@ -1126,6 +1126,26 @@ handles flushing. Direct users of `IStagedAtomicProcessSession` must flush a rem
 write before committing. Use `IndependentCreations` to keep the update separate,
 or leave batching off to execute each write independently.
 
+For stable schemas with infrequent conflicts, opt into
+`PostgresAtomicWriteMode.LockedUpdateAndPrimaryKeyCreations` to use ordinary
+inserts in the same dependent chain. This avoids speculative insertion and its
+extra unique-index probes. On first use of each batch the adapter checks the
+creation tables inside the transaction and caches their actual key names for
+the binding lifetime. Use schema-qualified ordinary tables with an immediate
+primary key on the mapped partition and identity, no other unique or exclusion
+indexes, no rules or user triggers, and no partition routing. Incompatible
+creation keys fail admission. Keep all mappings, constraints and tables stable
+across the data source. Drain and rebind around schema changes. Use the preceding
+policy instead when that lifetime cannot be guaranteed.
+
+For example, an existing reservation raises PostgreSQL 23505. Only a direct
+violation naming the verified schema, table and key is a creation conflict.
+The dependency chain proves that the debit and order produced rows before
+the reservation was attempted. The transaction is aborted, the reducer
+receives that provisional prefix and the reservation conflict, and the outbox
+cannot commit. Other database faults interrupt the attempt. The ordinary
+single-write fallback and sequential default are unchanged.
+
 Prepare state-only transitions once using `storage.PrepareTransition(entity, transition)`.
 Inside `storage.InTransactionAsync(async tx => ...)`, call
 `prepared.ApplyAsync(tx, context, partition, id, input, invocation)`.

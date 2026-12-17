@@ -34,7 +34,10 @@ public enum PostgresAtomicWriteMode
     /// <summary>Combine consecutive independent creations with ordered identity fences.</summary>
     IndependentCreations,
     /// <summary>Also allow a locked update to supply the first fence of an independent creation batch.</summary>
-    LockedUpdateAndCreations
+    LockedUpdateAndCreations,
+    /// <summary>Use ordinary inserts for combined batches with verified primary keys. Requires
+    /// stable, qualified tables with no other unique indexes or user triggers. Rebind after DDL.</summary>
+    LockedUpdateAndPrimaryKeyCreations
 }
 
 public sealed partial class PostgresPersistenceRegistration
@@ -218,7 +221,9 @@ public sealed partial class PostgresPersistenceRegistration
                     decision = result.Decision;
                     if (result.Write is { } write)
                     {
-                        if (writeMode == PostgresAtomicWriteMode.LockedUpdateAndCreations && locked is not null
+                        if (writeMode is PostgresAtomicWriteMode.LockedUpdateAndCreations
+                                or PostgresAtomicWriteMode.LockedUpdateAndPrimaryKeyCreations
+                            && locked is not null
                             && decision.Kind == TransitionDecisionKind.Applied && batches.Count != 0)
                             session.Update = new(invocation.Node, repository, write);
                         else
