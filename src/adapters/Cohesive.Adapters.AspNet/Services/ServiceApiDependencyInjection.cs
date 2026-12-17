@@ -11,6 +11,8 @@ using Microsoft.Extensions.Logging;
 namespace Cohesive.Adapters.AspNet.Services;
 
 /// <summary>Prepares model-owned storage and API bindings from the application's existing DI container.</summary>
+/// <remarks>For required PostgreSQL rows, pair initialForPartition on the mapping with
+/// AddPostgresPartition(key) on the host owning the persistence registration.</remarks>
 public static class ServiceApiDependencyInjection
 {
     /// <summary>Collects API binding and storage models exposed by public properties on the activated root.</summary>

@@ -59,6 +59,13 @@ if (!approved)
 
 `processes.unreachableRejection` identifies the Process, invocation and Transition. A strict call aborts on refusal. Use `TryTransition` or `onRejection: TransitionRejection.ReturnOutcome` to handle a non-writing rejection. If rollback is intended, keep the strict call and remove the dead branch. Standalone models can call `model.ValidateRejectionHandling()`. This check covers direct Boolean refusal tests after a straight-line write with a known opposite outcome. Computed results, indirect branches and receipt calls are outside its scope. Runtime binding and execution are unchanged.
 
+Before startup, each `AddPostgresPartition` contributes a `postgres.partition.N` check
+to `WebApplicationPreflight`. It prepares `initialForPartition` and explicit `Ensure` rows
+together, without accessing the database. A wrong key reports `postgres.partitionKeyMismatch`,
+a repeated mapped identity reports `postgres.partitionDuplicate`, and other binding failures
+report `postgres.partitionInvalid`. Use `cohesive snippet initialForPartition` and
+`cohesive snippet AddPostgresPartition` for the mapping and host examples.
+
 After bootstrap, check the actual row for each expected partition. Add a named step per required row to the plan, for example
 
 ```csharp

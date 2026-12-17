@@ -63,7 +63,16 @@ public sealed class WebApplicationPreflight
 
 
     /// <summary>Build a plan against an unstarted application. The caller owns the host.</summary>
-    public WebApplicationPreflight(WebApplication app) => this.app = app ?? throw new ArgumentNullException(nameof(app));
+    public WebApplicationPreflight(WebApplication app)
+    {
+        this.app = app ?? throw new ArgumentNullException(nameof(app));
+        foreach (var check in app.Services.GetServices<HostPreparationCheck>())
+            Checks.Add(check.Name, _ =>
+            {
+                check.Validate();
+                return Task.CompletedTask;
+            });
+    }
 
     /// <summary>Underlying plan for adding custom steps or evaluating without writing a CLI report.</summary>
     public ApplicationPreflight Checks { get; } = new();

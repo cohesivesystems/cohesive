@@ -88,12 +88,14 @@ internal sealed class SdkLookup
             && member.Name is "Transition" or "TryTransition" or "PointRead")
             return $"{SdkCatalog.ServiceHint} {SdkCatalog.FindExample(member.Name).Guidance}";
         if ((package, member.ContainingType?.Name, member.Name) is
-            ("Cohesive.Adapters.Postgres", "PostgresPersistenceBindings", "Bind") or
+            ("Cohesive.Adapters.AspNet", "ServiceApiDependencyInjection", "AddCohesiveServices") or
+            ("Cohesive.Adapters.Postgres", _, "PostgresPersistenceRegistration" or "PostgresPersistenceBindings") or
+            ("Cohesive.Adapters.Postgres", "PostgresPersistenceBindings", "Bind" or "Entity") or
             ("Cohesive.Adapters.Postgres", "PostgresPartitionServiceExtensions", "AddPostgresPartition") or
             ("Cohesive.Adapters.Postgres", "PostgresPartitionInitialization", "Ensure") or
             ("Cohesive.Adapters.Postgres", "PostgresPersistenceRegistration", "InitializePartitionAsync" or "ValidatePartitionRowAsync") or
             ("Cohesive.Processes", "ProcessContext", "RequireValue"))
-            return $"See cohesive snippet AddPostgresPartition. {SdkCatalog.FindExample("AddPostgresPartition").Guidance}";
+            return $"See cohesive snippet AddPostgresPartition (atomic-service). {SdkCatalog.FindExample("AddPostgresPartition").Guidance}";
         return SuggestService(package, member) ? SdkCatalog.ServiceHint : null;
     }
 

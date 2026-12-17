@@ -50,10 +50,12 @@ public sealed class PostgresPartitionInitialization
             ArgumentException.ThrowIfNullOrWhiteSpace(id);
             var snapshot = entity.Definition.CreateState(id, image.Fields!, version: 1).Snapshot;
             if (!StringComparer.Ordinal.Equals(snapshot.Observation.GetField(mapping.PartitionField).GetRequiredString(), Key))
-                throw new ArgumentException("The initial entity belongs to a different partition.", nameof(initial));
+                throw new PreparationArgumentException("postgres.partitionKeyMismatch",
+                    "The initial entity belongs to a different partition. Use the key supplied by the host.", nameof(initial));
             var table = mapping.Table.ToSql(PostgresSqlDialect.Instance);
             if (!rows.TryAdd((table, id), new(new(entity.Definition, registration.Runtime, mapping), new(snapshot))))
-                throw new ArgumentException($"Duplicate initial identity for {table} in this partition.", nameof(initial));
+                throw new PreparationArgumentException("postgres.partitionDuplicate",
+                    "Declare each initial identity only once across initialForPartition and Ensure.", nameof(initial));
             return this;
         });
 }
@@ -85,7 +87,11 @@ public sealed partial class PostgresPersistenceRegistration
             "Initialize each partition before serving, including when schema preparation is skipped. " +
             "Use AddPostgresPartition with Ensure or InitializePartitionAsync for plain mappings.");
 
-    /// <summary>Create absent initial rows in one local transaction and retain existing states and versions.</summary>
+    /// <summary>Apply just the declared mapping defaults to a trusted host partition.</summary>
+    public Task<int> InitializePartitionAsync(string key, CancellationToken cancellationToken = default) =>
+        InitializePartitionAsync(key, static _ => { }, cancellationToken);
+
+    /// <summary>Create absent mapping defaults and additional rows in one transaction, retaining existing versions.</summary>
     /// <remarks>For trusted bootstrap of plain mappings. Prepare tables first. Concurrent starters share
     /// the mapped unique key. A later default does not migrate an existing row.</remarks>
     /// <param name="key">Trusted partition key.</param>
@@ -98,11 +104,21 @@ public sealed partial class PostgresPersistenceRegistration
     {
         ArgumentNullException.ThrowIfNull(configure);
         cancellationToken.ThrowIfCancellationRequested();
+        return ApplyPartitionAsync(key, PreparePartition(key, configure), cancellationToken);
+    }
+
+    internal PostgresPartitionInitialization.Row[] PreparePartition(string key, Action<PostgresPartitionInitialization> configure)
+    {
         if (bindings.HistoryConfiguration is not null || bindings.OutboxOptions is not null || bindings.ReceiptOptions is not null)
             throw new NotSupportedException("Partition initialization requires plain mappings without history, receipts or outbox.");
         var partition = new PostgresPartitionInitialization(this, key);
+        bindings.ApplyDefaults(partition);
         configure(partition);
-        var rows = partition.Freeze();
+        return partition.Freeze();
+    }
+
+    internal Task<int> ApplyPartitionAsync(string key, PostgresPartitionInitialization.Row[] rows, CancellationToken cancellationToken)
+    {
         var context = OperationContext.Create(cancellationToken: cancellationToken);
         return InTransactionAsync(System.Data.IsolationLevel.ReadCommitted, async scope =>
         {
@@ -142,7 +158,11 @@ public sealed partial class PostgresEntityRepository
 /// <summary>PostgreSQL partition initialization for the .NET generic host.</summary>
 public static class PostgresPartitionServiceExtensions
 {
-    /// <summary>Initialize a partition before hosted workers and the HTTP server start.</summary>
+    /// <summary>Ensure all initialForPartition rows before workers and HTTP start. Register one store first.</summary>
+    public static IServiceCollection AddPostgresPartition(this IServiceCollection services, string key) =>
+        services.AddPostgresPartition(key, static _ => { });
+
+    /// <summary>Initialize mapping defaults and additional rows before hosted workers and the HTTP server start.</summary>
     /// <param name="services">Services containing one unkeyed singleton PostgreSQL persistence registration.</param>
     /// <param name="key">Trusted host partition key.</param>
     /// <param name="configure">Initial rows for this partition. Use one declaration per key.</param>
@@ -163,13 +183,33 @@ public static class PostgresPartitionServiceExtensions
                 throw new InvalidOperationException("AddPostgresPartition requires exactly one PostgreSQL persistence registration.");
             return new Startup(stores[0], key, configure);
         });
+        // A registration ordinal identifies each check without disclosing trusted partition keys.
+        var ordinal = services.Count(d => d.ServiceType == typeof(Startup));
+        services.AddSingleton(sp => new HostPreparationCheck($"postgres.partition.{ordinal}", () =>
+        {
+            try { sp.GetRequiredKeyedService<Startup>(key).Validate(); }
+            catch (Exception error) when (error is not IPreparationDiagnostic)
+            {
+                throw new InvalidDeclaration(error);
+            }
+        }));
         return services.AddSingleton<IHostedService>(sp => sp.GetRequiredKeyedService<Startup>(key));
     }
+
+    sealed class InvalidDeclaration(Exception error)
+        : PreparationException("storage", "postgres.partitionInvalid",
+            "Check the single store, plain mappings and required initial rows for AddPostgresPartition.", error);
 
     sealed class Startup(PostgresPersistenceRegistration store, string key,
         Action<PostgresPartitionInitialization> configure) : IHostedLifecycleService
     {
-        public Task StartingAsync(CancellationToken token) => store.InitializePartitionAsync(key, configure, token);
+        readonly Lazy<PostgresPartitionInitialization.Row[]> plan = new(() => store.PreparePartition(key, configure));
+        internal void Validate() => _ = plan.Value;
+        public Task StartingAsync(CancellationToken token)
+        {
+            token.ThrowIfCancellationRequested();
+            return store.ApplyPartitionAsync(key, plan.Value, token);
+        }
         public Task StartAsync(CancellationToken token) => Task.CompletedTask;
         public Task StartedAsync(CancellationToken token) => Task.CompletedTask;
         public Task StoppingAsync(CancellationToken token) => Task.CompletedTask;
