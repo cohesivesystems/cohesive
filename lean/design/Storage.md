@@ -563,3 +563,83 @@ echo '{"roots":[{"id":"a","ref":null}],"links":[],"children":[]}' |
 The expected response is `{"rows":[{"key":"a","label":null,"items":[]}]}`.
 The CLI stops on a malformed snapshot. A missing relation is a successful
 evaluation with a `missing` outcome and the next line can still run.
+
+## Filter a lookup across SQLite databases
+
+A lookup may compare a text field on its target with a named, optional
+invocation argument. For example, the following declaration filters by a
+customer's region without exposing that field in the output.
+
+```lean
+{ name := "Customer", via := path% customerId, input := directory,
+  whereEq? := some ("region", path% region) }
+```
+
+Missing or JSON null disables that condition. An empty string is a value.
+Matching is exact, case-sensitive and independent of the database collation.
+A null target field cannot match a supplied string. Conditions on multiple
+lookups are conjoined. The interpreter checks **every** required edge for
+each root in input order before it can exclude that root. A dangling ID
+on an excluded root still fails the whole request. Repeated foreign keys
+retain the distinct roots, children and order of every qualifying load.
+
+[Rooted.lean](../Cohesive/Relations/Rooted.lean) separates the logical
+mapping from a `Rooted.SqlitePlacement`. Each input binds to one table in
+`main`. Provide a physical name only for columns that differ. The root
+requires a unique non-null signed integer ordinal. Child order still comes
+from the logical sequence and identity. The placement defaults to
+`.singleSnapshot`. Multiple domains require explicit `.independent`.
+
+```lean
+def databases : Rooted.SqlitePlacement where
+  consistency := .independent
+  tables := [
+    loads.sqlite "operations" "loads"
+      [("customerId", "customer_id")] (ordinal := some "ordinal"),
+    directory.sqlite "directory" "customers"]
+
+def main : IO Unit := regional.exportSqlite databases
+```
+
+This two-input illustration assumes `regional` binds just loads and customers.
+The [executable fixture](../Tests/Rooted.lean) also binds children.
+Run the following commands with a database-enabled SDK and paths to existing,
+trusted files dedicated to the authorized dataset.
+
+```sh
+cohesive mapping Entry.lean /tmp/search.cohesive
+cohesive-runtime mapping-explain /tmp/search.cohesive
+export COHESIVE_RESOURCE_operations=/data/operations.db
+export COHESIVE_RESOURCE_directory=/data/customers.db
+printf '%s\n' '{}' '{"region":"West"}' | cohesive-runtime mapping-live /tmp/search.cohesive
+```
+
+[SQL preparation](../../rust/src/plan/query/sql/rooted.rs) groups inputs
+by domain in first-use order and emits a single tagged statement per domain.
+The [reader](../../rust/src/plan/rooted/live.rs) reuses the read-only SQLx
+pools. Each call obtains fresh observations. An edit between statements can
+be visible on one side only. No shared instant, cache, incremental view or
+tenant isolation across files is implied. `mapping` remains a separate
+caller-supplied snapshot mode for local testing. It accepts argument names
+alongside the arrays. `mapping-live` accepts arguments alone.
+
+The same host limits apply across all domains together. Defaults are
+10,000 input rows, 8 MiB of encoded transfer and ten seconds of acquisition
+time. Override with `COHESIVE_QUERY_MAX_ROWS`, `COHESIVE_QUERY_MAX_BYTES`
+and `COHESIVE_QUERY_TIMEOUT_MS`. These limits bound transferred observations,
+not SQLite's internal work or the size of the projected result. A read error,
+duplicate ordinal, malformed field or exceeded budget publishes no partial page.
+
+### C# comparison
+
+The [C# acquisition guide](../../src/Cohesive.Relations/docs/EXECUTION_AND_ADAPTERS.md)
+and [federated tests](../../src/Cohesive.Tests/Relations/CanonicalFederatedAdapterConformanceTests.cs)
+separate native branch feasibility from local correlation. The C# benchmark
+reads operations together and obtains customers separately. It validates
+relationships before filtering, then maps the matching roots. Lean declares
+the argument once on the target lookup instead of copying it onto each load.
+The [SQLite compiler](../../src/adapters/Cohesive.Adapters.SQLite/SqliteRelationQueryCompiler.cs)
+distinguishes missing edges and null fields. Keeping the keyed lookup in
+Rust preserves that distinction. This profile scans complete bounded inputs.
+Batching referenced customer IDs is a future optimization that must keep
+missing-key evidence and the per-domain snapshot guarantee.

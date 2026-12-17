@@ -128,14 +128,10 @@ pub(super) fn bind(runtime: Runtime, files: &[String]) -> Result<Runtime, String
     }
 }
 
-// Credentials and the domain-to-database registration belong to the host,
-// independently of the model, deployment file and incoming JSON lines.
 #[cfg(feature = "databases")]
-pub(super) fn database(
-    capacity: u32,
-) -> Result<(cohesive_host::SqlxDriver, cohesive_host::QueryLimits), String> {
-    use cohesive_host::{QueryLimits, SqlxDriver};
-    use std::{path::Path, time::Duration};
+pub(super) fn query_limits() -> Result<cohesive_host::QueryLimits, String> {
+    use cohesive_host::QueryLimits;
+    use std::time::Duration;
 
     fn limit<T: std::str::FromStr>(name: &str, default: T) -> Result<T, String> {
         match env::var(name) {
@@ -146,14 +142,25 @@ pub(super) fn database(
     }
 
     let defaults = QueryLimits::default();
-    let limits = QueryLimits {
+    Ok(QueryLimits {
         max_rows: limit("COHESIVE_QUERY_MAX_ROWS", defaults.max_rows)?,
         max_bytes: limit("COHESIVE_QUERY_MAX_BYTES", defaults.max_bytes)?,
         timeout: Duration::from_millis(limit(
             "COHESIVE_QUERY_TIMEOUT_MS",
             defaults.timeout.as_millis() as u64,
         )?),
-    };
+    })
+}
+
+// Credentials and the domain-to-database registration belong to the host,
+// independently of the model, deployment file and incoming JSON lines.
+#[cfg(feature = "databases")]
+pub(super) fn database(
+    capacity: u32,
+) -> Result<(cohesive_host::SqlxDriver, cohesive_host::QueryLimits), String> {
+    use cohesive_host::SqlxDriver;
+    use std::path::Path;
+    let limits = query_limits()?;
     let domain =
         env::var("COHESIVE_DATABASE_DOMAIN").map_err(|_| "missing COHESIVE_DATABASE_DOMAIN")?;
     let driver = match (

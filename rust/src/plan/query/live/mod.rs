@@ -216,19 +216,39 @@ impl Statement {
             self.aggregate_limit,
             &self.limits,
         );
+        command.stream(driver, |raw| output.accept(raw)).await?;
+        output.finish()
+    }
+}
+
+impl<'a> QueryCommand<'a> {
+    /// Only prepared adapter SQL may cross this boundary.
+    pub(in crate::plan) fn scan(sql: &'a str, timeout: Duration) -> Self {
+        Self {
+            sql,
+            parameters: Vec::new(),
+            timeout,
+        }
+    }
+
+    pub(in crate::plan) async fn stream(
+        self,
+        driver: &impl QueryDriver,
+        mut accept: impl FnMut(&[u8]) -> Check<()> + Send,
+    ) -> Check<()> {
         // A callback error poisons the invocation even if an adapter
         // mistakenly swallows it while draining or closing its reader.
         let mut accepted = Ok(());
-        let read = driver.read(command, |raw| {
+        let timeout = self.timeout;
+        let read = driver.read(self, |raw| {
             if accepted.is_ok() {
-                accepted = output.accept(raw);
+                accepted = accept(raw);
             }
             accepted.clone()
         });
-        tokio::time::timeout(self.limits.timeout, read)
+        tokio::time::timeout(timeout, read)
             .await
             .map_err(|_| "database query timed out")??;
-        accepted?;
-        output.finish()
+        accepted
     }
 }

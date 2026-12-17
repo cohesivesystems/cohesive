@@ -29,13 +29,31 @@ def mappingSpec : Rooted.Mapping Root where
   revision := 1
   source := location%
   root := roots
-  lookups := [⟨"link", path% ref, links⟩]
+  lookups := [{ name := "link", via := path% ref, input := links }]
   children := [⟨"items", items, path% fk, path% n⟩]
 
-def main : IO Unit := do
+def filtered := { mappingSpec with revision := 2, lookups := [
+    { name := "link", via := path% ref, input := links, whereEq? := some ("wanted", path% value) }] }
+
+def tables := [
+  roots.sqlite "ops" "roots" [("ref", "link_id")] (ordinal := some "ordinal"),
+  links.sqlite "directory" "links",
+  items.sqlite "ops" "children"]
+
+def main (args : List String) : IO Unit := do
   for invalid in [
       { mappingSpec with root := { roots with nullable := [path% id] } },
-      { mappingSpec with lookups := [⟨"link", path% id, links⟩] },
+      { mappingSpec with lookups := [{ name := "link", via := path% id, input := links }] },
       { mappingSpec with children := [⟨"label", items, path% fk, path% n⟩] }] do
     if let .ok _ := invalid.lower then throw (IO.userError "accepted invalid mapping")
-  mappingSpec.exportModel
+  if let .ok _ := filtered.placeSqlite { tables } then
+    throw (IO.userError "allowed independent snapshots without consent")
+  for bad in [tables.drop 1, tables.reverse ++ tables, [
+      roots.sqlite "ops" "roots" [("ref", "ID")] (ordinal := some "ordinal"),
+      links.sqlite "ops" "links", items.sqlite "ops" "children"]] do
+    if let .ok _ := filtered.placeSqlite { tables := bad, consistency := .independent } then
+      throw (IO.userError "accepted invalid table bindings")
+  if args == ["sqlite"] then
+    filtered.exportSqlite { tables, consistency := .independent }
+  else
+    mappingSpec.exportModel

@@ -454,6 +454,13 @@ pub(crate) struct MappingLookup {
     #[serde(rename = "foreignKey")]
     pub(in crate::plan) foreign_key: String,
     pub(in crate::plan) input: MappingSource,
+    #[serde(rename = "whereEq")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::plan::model::present"
+    )]
+    pub(in crate::plan) where_eq: Option<(String, String)>,
 }
 
 #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -473,6 +480,12 @@ pub(crate) struct RootedSpec {
     pub(in crate::plan) root: MappingSource,
     pub(in crate::plan) lookups: Vec<MappingLookup>,
     pub(in crate::plan) children: Vec<MappingChildren>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::plan::model::present"
+    )]
+    pub(in crate::plan) sqlite: Option<placement::RootedSqlite>,
 }
 
 #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -1911,6 +1924,28 @@ pub(in crate::plan) mod placement {
     use super::Target;
     use serde::{Deserialize, Serialize};
     pub(in crate::plan) const VERSION: &str = "catalog-placement-v4";
+
+    #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
+    pub(crate) struct RootedTable {
+        pub(in crate::plan) input: String,
+        pub(in crate::plan) domain: String,
+        pub(in crate::plan) table: String,
+        pub(in crate::plan) rename: Vec<(String, String)>,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::plan::model::present"
+        )]
+        pub(in crate::plan) ordinal: Option<String>,
+    }
+
+    #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
+    pub(crate) struct RootedSqlite {
+        pub(in crate::plan) consistency: Consistency,
+        pub(in crate::plan) tables: Vec<RootedTable>,
+    }
 
     #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
     #[serde(try_from = "String")]

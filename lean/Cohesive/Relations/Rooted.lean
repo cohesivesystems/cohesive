@@ -1,4 +1,5 @@
 import Cohesive.Portable.SchemaWire
+import Cohesive.Portable.PlacementWire
 import Cohesive.Portable.Navigation
 import Cohesive.Portable.IR
 
@@ -33,6 +34,8 @@ structure MappingLookup where
   foreignKey : String
   /-- Matching row supplies these columns. -/
   input : MappingSource
+  /-- Optional invocation argument and exact text field on the target. -/
+  whereEq? : Option (String × String) := none
   deriving Lean.ToJson
 
 /-- A collection ordered by numeric sequence and then ordinal child ID. -/
@@ -47,6 +50,29 @@ structure MappingChildren where
   input : MappingSource
   deriving Lean.ToJson
 
+/-- Physical source binding. Unrenamed fields keep their logical names.
+Only the root requires a physical ordinal. -/
+structure Placement.RootedTable where
+  /-- Logical input bag. -/
+  input : String
+  /-- Host resource name, never a file path. -/
+  domain : String
+  /-- Table in the SQLite main schema. -/
+  table : String
+  /-- Logical to physical column overrides. -/
+  rename : List (String × String) := []
+  /-- Required unique integer driver position. -/
+  ordinal? : Option String := none
+  deriving Lean.ToJson
+
+/-- One complete statement per SQLite resource. -/
+structure Placement.RootedSqlite where
+  /-- Independent observations require explicit opt-in. -/
+  consistency : Placement.Consistency := .singleSnapshot
+  /-- Exactly one table per named input. -/
+  tables : List Placement.RootedTable
+  deriving Lean.ToJson
+
 /-- Portable profile for one finite rooted projection. -/
 structure RootedSpec where
   /-- Exact operation identity. -/
@@ -59,6 +85,8 @@ structure RootedSpec where
   lookups : List MappingLookup
   /-- Independent collections, each grouped by its own owner key. -/
   children : List MappingChildren
+  /-- An optional realization for live execution. -/
+  sqlite? : Option Placement.RootedSqlite := none
   deriving Lean.ToJson
 
 end Cohesive.Portable.Wire
@@ -88,6 +116,9 @@ structure Lookup (s : Shape) where
   via : Path s text
   /-- Target lookup and projection. -/
   input : Input row
+  /-- A missing or null argument admits every row. A supplied string requires
+  an exact match after all mandatory references have been checked. -/
+  whereEq? : Option (String × Path row text) := none
 
 /-- A root-to-many relationship. -/
 structure Children where
@@ -145,7 +176,9 @@ def Mapping.lower (m : Mapping s) : Except String Wire.RootedSpec := do
   let lookups ← m.lookups.mapM fun l => do
     let key ← direct l.via
     if key == root.key then throw "expected a distinct foreign key"
-    return Wire.MappingLookup.mk l.name key (← lowerInput l.input)
+    let condition ← l.whereEq?.mapM fun (arg, path) => do
+      return (arg, ← direct path)
+    return Wire.MappingLookup.mk l.name key (← lowerInput l.input) condition
   let children ← m.children.mapM fun c => do
     let input ← lowerInput c.input
     let owner ← direct c.owner
@@ -154,12 +187,57 @@ def Mapping.lower (m : Mapping s) : Except String Wire.RootedSpec := do
   let inputs := root.name :: (lookups.map (·.input.name) ++ children.map (·.input.name))
   let outputs := root.columns.map Prod.fst ++ (lookups.flatMap (·.input.columns.map Prod.fst)) ++
     children.map (·.label)
-  for names in [inputs, outputs, lookups.map (·.relationship)] do
+  let args := lookups.filterMap (fun l => l.whereEq?.map Prod.fst)
+  for names in [inputs ++ args, outputs, lookups.map (·.relationship)] do
     if names.contains "" || names.eraseDups != names then throw "empty or duplicate mapping label"
-  return ⟨⟨m.id, m.revision⟩, m.source, root, lookups, children⟩
+  return ⟨⟨m.id, m.revision⟩, m.source, root, lookups, children, none⟩
 
 /-- Emit a checked rooted snapshot for packaging by the SDK. -/
 def Mapping.exportModel (m : Mapping s) : IO Unit := do
   IO.println (Lean.toJson (← IO.ofExcept m.lower)).compress
+
+/-- Read-only SQLite realization of a rooted mapping. Default to a single snapshot. -/
+abbrev SqlitePlacement := Wire.Placement.RootedSqlite
+
+/-- Bind a named input to a read-only table. Physical names are validated
+against the complete lowered mapping, including fields used only by filters. -/
+def Input.sqlite (i : Input s) (domain table : String)
+    (rename : List (String × String) := []) (ordinal : Option String := none) :
+    Wire.Placement.RootedTable :=
+  ⟨i.name, domain, table, rename, ordinal⟩
+
+private def validName (s : String) : Bool :=
+  !s.trimAscii.isEmpty && !s.contains '\x00'
+
+/-- Verify coverage, distinct physical slots and snapshot feasibility.
+A shared domain uses one statement even when its inputs are nonadjacent. -/
+def Mapping.placeSqlite (m : Mapping s) (deployment : SqlitePlacement) :
+    Except String Wire.RootedSpec := do
+  let plan ← m.lower
+  let inputs := plan.root :: (plan.lookups.map (·.input) ++ plan.children.map (·.input))
+  let tables := deployment.tables
+  unless tables.length == inputs.length do throw "expected one table per input"
+  for i in inputs do
+    let some t := tables.find? (·.input == i.name) | throw s!"unbound input {i.name}"
+    unless validName t.domain && !t.domain.contains '=' && validName t.table do
+      throw s!"invalid SQLite binding for {i.name}"
+    unless t.ordinal?.isSome == (i.name == plan.root.name) do
+      throw "expected an ordinal only on the root"
+    let fields := i.fields.map Prod.fst
+    let aliases := t.rename.map Prod.fst
+    if aliases.eraseDups != aliases || aliases.any (!fields.contains ·) then
+      throw s!"invalid column aliases for {i.name}"
+    let names := (fields.map fun n => (t.rename.lookup n).getD n) ++ t.ordinal?.toList
+    let folded := names.map String.toLower
+    if !names.all validName || folded.eraseDups != folded then
+      throw s!"empty or colliding SQLite column in {i.name}"
+  if let .singleSnapshot := deployment.consistency then
+    if (tables.map (·.domain)).eraseDups.length > 1 then
+      throw "a single SQLite snapshot requires a single domain"
+  return { plan with sqlite? := some deployment }
+
+/-- Package the logical mapping with its checked SQLite realization. -/
+def Mapping.exportSqlite (m : Mapping s) (deployment : SqlitePlacement) : IO Unit := do
+  IO.println (Lean.toJson (← IO.ofExcept (m.placeSqlite deployment))).compress
 
 end Cohesive.Rooted

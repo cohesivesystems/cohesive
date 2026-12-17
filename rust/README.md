@@ -8,7 +8,10 @@ uses Lean-defined imports, HTTP routes and PostgreSQL process-step receipts.
 For an ordered collection with optional lookups, compile a
 [rooted mapping](../lean/design/Storage.md#map-one-finite-snapshot) with
 `cohesive mapping ENTRY FILE`. The command `cohesive-runtime mapping FILE`
-reads one complete JSON snapshot per line. For live PostgreSQL data, see
+reads one complete JSON snapshot per line. For [live SQLite mappings](../lean/design/Storage.md#filter-a-lookup-across-sqlite-databases),
+use `mapping-explain FILE` to inspect snapshot boundaries and local evaluation,
+then `mapping-live FILE` to send one argument object per line. The latter
+requires the databases feature. For live PostgreSQL data, see
 [ranked picking](../lean/design/Storage.md#read-a-ranked-page-from-live-tables).
 
 With `--features databases`, both `cohesive` and `cohesive-runtime` accept

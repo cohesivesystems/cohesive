@@ -13,9 +13,40 @@ async fn main() -> Result<(), String> {
     let start = Instant::now();
     let args: Vec<_> = env::args().skip(1).collect();
     if let [cmd, path] = args.as_slice()
-        && cmd == "mapping"
+        && matches!(cmd.as_str(), "mapping" | "mapping-explain" | "mapping-live")
     {
         let plan = cohesive_host::RootedPlan::load(&read_file(path)?)?;
+        if cmd == "mapping-explain" {
+            println!("{}", plan.explain());
+            return Ok(());
+        }
+        if cmd == "mapping-live" {
+            #[cfg(not(feature = "databases"))]
+            return Err("mapping-live requires the databases feature".into());
+            #[cfg(feature = "databases")]
+            {
+                let limits = database::query_limits()?;
+                let drivers = plan
+                    .domains()
+                    .map(|name| {
+                        let file = env::var_os(format!("COHESIVE_RESOURCE_{name}"))
+                            .ok_or_else(|| format!("missing SQLite resource {name}"))?;
+                        cohesive_host::SqlxDriver::sqlite(name, std::path::Path::new(&file), 1)
+                    })
+                    .collect::<Result<Vec<_>, String>>()?;
+                if drivers.is_empty() {
+                    return Err("mapping-live requires a SQLite placement".into());
+                }
+                for line in std::io::stdin().lock().lines() {
+                    let line = line.map_err(|e| e.to_string())?;
+                    println!(
+                        "{}",
+                        plan.execute_live(&drivers, limits, line.as_bytes()).await?
+                    );
+                }
+                return Ok(());
+            }
+        }
         for line in std::io::stdin().lock().lines() {
             let line = line.map_err(|e| e.to_string())?;
             println!("{}", plan.execute(line.as_bytes())?);

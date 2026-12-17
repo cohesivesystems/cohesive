@@ -66,7 +66,8 @@ private def journalNames : List Name :=
 
 -- Placement is available offline, including in the portable planner.
 private def placementNames : List Name :=
-  [``Wire.Placement.Method, ``Wire.Placement.Feature, ``Wire.Placement.Candidate,
+  [``Wire.Placement.RootedTable, ``Wire.Placement.RootedSqlite,
+   ``Wire.Placement.Method, ``Wire.Placement.Feature, ``Wire.Placement.Candidate,
    ``Wire.Placement.Accumulator, ``Wire.Placement.Correlation, ``Wire.Placement.ResultEncoding,
    ``Wire.Placement.Limits, ``Wire.Placement.Policy, ``Wire.Placement.Consistency,
    ``Wire.Placement.Guarantee, ``Wire.Placement.Encoding, ``Wire.Placement.Column,
@@ -126,6 +127,7 @@ private partial def rustType (e : Expr) (params : Array Expr := #[]) : MetaM Str
   if e.isConstOf ``Bool then return "bool"
   if e.isConstOf ``Wire.Program.Arguments then return "std::collections::BTreeMap<String, Arg>"
   if e.isAppOfArity ``Option 1 then return "Option<" ++ (← rustType e.appArg! params) ++ ">"
+  if e.isConstOf ``Wire.Placement.RootedSqlite then return "placement::RootedSqlite"
   if e.isConstOf ``Wire.Placement.QueryPins then return "super::QueryPins"
   if e.isConstOf ``Wire.Journal.Index || e.isConstOf ``Wire.Placement.Size then return "usize"
   if e.isAppOfArity ``Wire.Placement.ById 1 then

@@ -11,6 +11,7 @@ use super::{
 use crate::plan::codec::placement::{Encoding, Statement, Table};
 mod aggregate;
 mod compose;
+pub(in crate::plan) mod rooted;
 
 /// SQL grammar, parameter conventions and result encodings of a placed query.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

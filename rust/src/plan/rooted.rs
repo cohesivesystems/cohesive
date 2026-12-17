@@ -1,5 +1,8 @@
 //! Finite DTO mapping. Build each related index once per input snapshot.
 //! Iterate only the driver's rows for output and failure precedence.
+#[cfg(feature = "host")]
+mod live;
+
 use super::{
     Artifact, Check, Kind, Object,
     codec::{MappingSource, RootedSpec},
@@ -10,7 +13,18 @@ use serde_json::{Value as Json, json};
 use std::collections::{HashMap, HashSet};
 
 /// Rooted snapshot mapping admitted independently of the input data.
-pub struct RootedPlan(RootedSpec);
+pub struct RootedPlan {
+    spec: RootedSpec,
+    scans: Vec<super::query::sql::rooted::Scan>,
+}
+
+impl RootedSpec {
+    pub(in crate::plan) fn inputs(&self) -> impl Iterator<Item = &MappingSource> {
+        std::iter::once(&self.root)
+            .chain(self.lookups.iter().map(|l| &l.input))
+            .chain(self.children.iter().map(|c| &c.input))
+    }
+}
 
 fn unique<'a>(names: &mut HashSet<&'a str>, name: &'a str) -> Check<()> {
     if name.is_empty() || !names.insert(name) {
@@ -121,6 +135,12 @@ impl RootedPlan {
                 return Err("expected a distinct text reference".into());
             }
             link.input.validate(&mut inputs, &mut labels)?;
+            if let Some((name, field)) = &link.where_eq {
+                unique(&mut inputs, name)?;
+                if link.input.fields.resolve(field)?.1 != Kind::Text {
+                    return Err(format!("expected text comparison on {field}"));
+                }
+            }
         }
         for child in &spec.children {
             unique(&mut labels, &child.label)?;
@@ -128,26 +148,79 @@ impl RootedPlan {
             child.input.required(&child.owner, Kind::Text)?;
             child.input.required(&child.sequence, Kind::Integer)?;
         }
-        Ok(Self(spec))
+        let scans = super::query::sql::rooted::prepare(&spec)?;
+        Ok(Self { spec, scans })
+    }
+
+    /// Inspect the physical read boundaries without opening a database.
+    /// Each statement is one snapshot. Filters and projections execute locally.
+    pub fn explain(&self) -> Json {
+        let inputs: Vec<_> = self.spec.inputs().collect();
+        let statements: Vec<_> = self
+            .scans
+            .iter()
+            .map(|s| {
+                json!({
+                    "domain": s.domain, "sql": s.sql,
+                    "inputs": s.slots.iter().map(|&i| &inputs[i].name).collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        json!({"target":self.spec.target,"source":self.spec.source,"sqlite":self.spec.sqlite,
+            "statements":statements,"evaluation":"local"})
+    }
+
+    fn is_argument(&self, key: &str) -> bool {
+        self.spec
+            .lookups
+            .iter()
+            .any(|l| l.where_eq.as_ref().is_some_and(|(arg, _)| arg == key))
+    }
+
+    fn arguments<'a>(&self, values: &'a Object) -> Check<Vec<Option<&'a str>>> {
+        self.spec
+            .lookups
+            .iter()
+            .map(|link| {
+                let Some((arg, _)) = &link.where_eq else {
+                    return Ok(None);
+                };
+                match values.get(arg) {
+                    None | Some(Json::Null) => Ok(None),
+                    Some(Json::String(s)) => Ok(Some(s.as_str())),
+                    _ => Err(format!("expected nullable text for {arg}")),
+                }
+            })
+            .collect()
     }
 
     /// Map one independent JSON snapshot, preserving root order and all
-    /// child occurrences. A failed relation returns no partial result.
+    /// child occurrences. Named filter arguments sit alongside the input
+    /// arrays. Missing or null disables a filter. Empty text is a value.
+    /// A failed relation returns no partial result.
     /// # Errors
     /// Invalid JSON, duplicate identities and malformed rows fail the request.
     pub fn execute(&self, bytes: &[u8]) -> Check<Json> {
-        let spec = &self.0;
         let snapshot: Object =
             strict::request_object(bytes).map_err(|e| format!("mapping input: {e}"))?;
-        if snapshot.len() != 1 + spec.children.len() + spec.lookups.len() {
+        let args = self.arguments(&snapshot)?;
+        if snapshot
+            .keys()
+            .any(|k| !self.spec.inputs().any(|i| &i.name == k) && !self.is_argument(k))
+        {
             return Err("unexpected mapping inputs".into());
         }
+        self.evaluate(&snapshot, &args)
+    }
+
+    fn evaluate(&self, snapshot: &Object, args: &[Option<&str>]) -> Check<Json> {
+        let spec = &self.spec;
         let refs = spec
             .lookups
             .iter()
             .map(|l| l.foreign_key.as_str())
             .collect();
-        let roots = spec.root.rows(&snapshot, &refs)?;
+        let roots = spec.root.rows(snapshot, &refs)?;
         let mut seen = HashSet::new();
         for row in &roots {
             unique(&mut seen, text(row, &spec.root.key))?;
@@ -155,7 +228,7 @@ impl RootedPlan {
         let mut indexes = Vec::new();
         for link in &spec.lookups {
             let mut index = HashMap::new();
-            for item in link.input.rows(&snapshot, &HashSet::new())? {
+            for item in link.input.rows(snapshot, &HashSet::new())? {
                 let id = text(item, &link.input.key);
                 if id.is_empty() || index.insert(id, item).is_some() {
                     return Err(format!("{}: empty or duplicate key", link.input.name));
@@ -167,7 +240,7 @@ impl RootedPlan {
         for child in &spec.children {
             let mut owners: HashMap<_, Vec<_>> = HashMap::new();
             let mut ids = HashSet::new();
-            for item in child.input.rows(&snapshot, &HashSet::new())? {
+            for item in child.input.rows(snapshot, &HashSet::new())? {
                 let owner = text(item, &child.owner);
                 let key = text(item, &child.input.key);
                 if key.is_empty() || !ids.insert((owner, key)) {
@@ -190,9 +263,11 @@ impl RootedPlan {
             groups.push(owners);
         }
         let mut results = Vec::with_capacity(roots.len());
+        let mut matches = Vec::with_capacity(indexes.len());
         for root in roots {
-            let mut row = Object::new();
-            spec.root.project(Some(root), &mut row);
+            matches.clear();
+            // An excluded root still owes every required reference. Resolve
+            // even the lookups following the one that supplies the filter.
             for (link, index) in spec.lookups.iter().zip(&indexes) {
                 let reference = &root[&link.foreign_key];
                 let item = reference
@@ -207,7 +282,26 @@ impl RootedPlan {
                         json!({"missing":{"relationship":link.relationship,"referenceId":reference}}),
                     );
                 }
-                link.input.project(item, &mut row);
+                matches.push(item);
+            }
+            if spec
+                .lookups
+                .iter()
+                .zip(&matches)
+                .zip(args)
+                .any(|((link, item), arg)| match (&link.where_eq, arg) {
+                    (Some((_, field)), Some(wanted)) => {
+                        item.and_then(|r| r[field].as_str()) != Some(*wanted)
+                    }
+                    _ => false,
+                })
+            {
+                continue;
+            }
+            let mut row = Object::new();
+            spec.root.project(Some(root), &mut row);
+            for (link, item) in spec.lookups.iter().zip(&matches) {
+                link.input.project(*item, &mut row);
             }
             for (child, owners) in spec.children.iter().zip(&groups) {
                 let items = owners
@@ -258,6 +352,29 @@ mod tests {
             *spec.pointer_mut(pointer).unwrap() = value;
             assert!(load(spec).is_err(), "{pointer}");
         }
+    }
+
+    #[test]
+    fn a_non_matching_root_still_owes_its_later_references() {
+        let mut spec = model();
+        spec["root"]["fields"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!(["other", "text"]));
+        spec["lookups"][0]["whereEq"] = json!(["wanted", "value"]);
+        spec["lookups"].as_array_mut().unwrap().push(json!({
+            "relationship":"second","foreignKey":"other",
+            "input":{"name":"seconds","key":"id","fields":[["id","text"]],
+              "nullable":[],"columns":[["secondKey","id"]]}
+        }));
+        let plan = load(spec).unwrap();
+        let request = json!({"roots":[{"id":"A","ref":"x","other":"y"},{"id":"B","ref":"z","other":"missing"}],
+            "links":[{"id":"x","value":"West"},{"id":"z","value":"East"}],"seconds":[{"id":"y"}],
+            "children":[], "wanted":"West"});
+        assert_eq!(
+            plan.execute(request.to_string().as_bytes()).unwrap(),
+            json!({"missing":{"relationship":"second","referenceId":"missing"}})
+        );
     }
 
     #[test]
