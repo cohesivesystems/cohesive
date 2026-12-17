@@ -31,3 +31,15 @@ public interface IAtomicProcessSession : IAsyncProcessReferenceHost, IAsyncDispo
     /// <summary>Publish all provisional effects. A lost acknowledgement does not prove rollback.</summary>
     ValueTask CommitAsync(CancellationToken cancellationToken);
 }
+
+/// <summary>A session that can stage one locked write while the reducer selects the next operation.</summary>
+/// <remarks>The provider must flush before any dependent operation. If the command fails,
+/// the staged node remains the first unconfirmed operation until the session is disposed.</remarks>
+public interface IStagedAtomicProcessSession : IAtomicProcessSession
+{
+    /// <summary>First provisional operation whose physical command is still outstanding.</summary>
+    ExecutionNodeId? UnconfirmedWrite { get; }
+
+    /// <summary>Confirm the last write before publishing a terminal decision.</summary>
+    ValueTask FlushAsync(OperationContext context);
+}

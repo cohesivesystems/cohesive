@@ -839,7 +839,26 @@ public sealed class CompiledTransitionPlan
                 observations.Add(fieldPath, contract);
         }
         ObservationContracts = observations.ToFrozenDictionary();
+
+        // Share only the immutable result wrapper for an exact literal site in this plan.
+        // Value equality can conflate different numeric representations. No activation data
+        // or decisions belong here, even if two activations happen to return equal values.
+        var outcomes = new Dictionary<Expr, PortableValue>(ReferenceEqualityComparer.Instance);
+        foreach (var site in analysis.ExpressionSites)
+        {
+            if (site.Kind == TransitionExpressionSiteKind.OutcomeValue
+                && site.Analysis.Site.Expression is ConstantExpr or LiteralExpr
+                && site.Analysis.KnownConstant is { } constant)
+            {
+                outcomes[site.Analysis.Site.Expression] =
+                    PortableExpressionValue.FromObservation(constant).ToPortable(definition.Outcome);
+            }
+        }
+        LiteralOutcomes = outcomes.ToFrozenDictionary(ReferenceEqualityComparer.Instance);
     }
+
+    /// <summary>Plan-owned literal results. Each decision still validates the contract and records its trace.</summary>
+    internal FrozenDictionary<Expr, PortableValue> LiteralOutcomes { get; }
 
     /// <summary>Immutable parameter navigation and validation metadata; never retains activation values.</summary>
     internal FrozenDictionary<string, (FieldPath Path, ValueContract Contract, ExecutionNodeId Node)> Parameters { get; }

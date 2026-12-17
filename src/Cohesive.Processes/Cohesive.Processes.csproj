@@ -12,6 +12,7 @@
   </PropertyGroup>
 
   <ItemGroup>
+    <InternalsVisibleTo Include="Cohesive.Tests" />
     <None Update="durable-execution.md" Pack="true" PackagePath="/" />
     <None Update="processes.md" Pack="true" PackagePath="/" />
     <PackageReference Include="Microsoft.Extensions.Logging.Abstractions" Version="10.0.0" />

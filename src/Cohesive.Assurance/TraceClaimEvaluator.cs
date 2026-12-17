@@ -381,11 +381,11 @@ public static class TraceClaimEvaluator
             }
             try
             {
-                var result = expressions.Evaluate(claim.Predicate, new()
+                var result = expressions.Evaluate(claim.Predicate, new PortableExpressionEvaluationContext.Callbacks
                 {
-                    ResolveBinding = Resolve,
-                    ResolveField = (id, path) => id is { } binding ? Resolve(binding).Project(path, missingFieldState: PortableValueState.Missing) : Missing,
-                    ResolveParameter = _ => Missing,
+                    Binding = Resolve,
+                    Field = (id, path) => id is { } binding ? Resolve(binding).Project(path, missingFieldState: PortableValueState.Missing) : Missing,
+                    Parameter = _ => Missing,
                     MissingFieldState = PortableValueState.Missing
                 });
                 return PortableExpressionReferenceEvaluator.RequireBoolean(result, "claim predicate")

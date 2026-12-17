@@ -54,12 +54,7 @@ public sealed record PortableValue
         {
             if (value is null)
                 throw new ArgumentException("A concrete portable value requires an observation payload.", nameof(value));
-            if (value.Value.Kind is ObservationValueKind.Undefined or ObservationValueKind.Null)
-            {
-                throw new ArgumentException(
-                    "A concrete portable value cannot contain an undefined or null root observation.",
-                    nameof(value));
-            }
+            RequireConcreteRoot(value.Value);
         }
         else if (value is not null)
         {
@@ -91,6 +86,14 @@ public sealed record PortableValue
         State = state;
         Value = value;
         Failure = failure;
+    }
+
+    internal static void RequireConcreteRoot(ObservationValue value)
+    {
+        if (value.Kind is ObservationValueKind.Undefined or ObservationValueKind.Null)
+            throw new ArgumentException(
+                "A concrete portable value cannot contain an undefined or null root observation.",
+                nameof(value));
     }
 
     /// <summary>The semantic type, cardinality, presence, and nullability expected at this boundary.</summary>

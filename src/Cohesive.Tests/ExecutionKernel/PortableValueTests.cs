@@ -10,6 +10,58 @@ namespace Cohesive.Tests.ExecutionKernel;
 
 public sealed class PortableValueTests(Xunit.Abstractions.ITestOutputHelper output)
 {
+    [Fact]
+    public void ConcreteExpressionChecksPreserveRootGuardsConstraintsAndGraphResolution()
+    {
+        var text = new ValueContract(new ScalarTypeRef(ScalarTypeKind.String), constraints: [new MaxLengthConstraint(2)]);
+        foreach (var invalid in new[] { ObservationValue.Undefined, ObservationValue.Null })
+        {
+            var expected = Assert.Throws<ArgumentException>(() => PortableValue.Concrete(text, invalid));
+            var actual = Assert.Throws<ArgumentException>(() => PortableExecutionValidator.ValidateConcrete(text, invalid, null));
+            Assert.Equal(expected.Message, actual.Message);
+        }
+
+        Check(text, ObservationValue.FromString("ok"), true);
+        Check(text, ObservationValue.FromString("long"), false);
+        Check(text, ObservationValue.FromInt64(7), false);
+        var nested = ObservationValue.FromObject(new Dictionary<string, ObservationValue>
+        {
+            ["items"] = ObservationValue.FromImmutableArray([ObservationValue.Undefined, ObservationValue.FromDouble(double.NaN)])
+        });
+        Check(new(new JsonTypeRef(JsonTypeKind.Object)), nested, false);
+
+        var shape = new Shape(new("s"), []);
+        var graph = new ShapeGraph(new("g"), [shape]);
+        var contract = new ValueContract(new ObjectTypeRef([]), shape: new(graph.Id, shape.Id));
+        var empty = ObservationValue.FromObject(new Dictionary<string, ObservationValue>());
+        Check(contract, empty, true, graph);
+        Check(contract, empty, false, new ShapeGraph(graph.Id, []));
+        Check(contract, empty, true, graph);
+
+        static void Check(ValueContract contract, ObservationValue value, bool valid, ShapeGraph? graph = null)
+        {
+            var expected = PortableExecutionValidator.Validate(PortableValue.Concrete(contract, value), graph);
+            var actual = PortableExecutionValidator.ValidateConcrete(contract, value, graph);
+            Assert.Equal(valid, actual.IsValid);
+            Assert.Equal(expected.Diagnostics.ToArray(), actual.Diagnostics.ToArray());
+        }
+    }
+
+    [Fact]
+    public void WarmConcreteParameterValidationAvoidsTemporaryWrappers()
+    {
+        var contract = new ValueContract(new ScalarTypeRef(ScalarTypeKind.Int64));
+        var value = ObservationValue.FromInt64(42);
+        void Check()
+        {
+            for (var i = 0; i < 128; i++)
+                if (!PortableExecutionValidator.ValidateConcrete(contract, value, null).IsValid)
+                    throw new InvalidOperationException("Valid parameter rejected.");
+        }
+        Check();
+        Assert.Equal(0, MeasureWarmAllocation(Check));
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]

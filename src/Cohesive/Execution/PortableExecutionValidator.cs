@@ -86,8 +86,19 @@ public static class PortableExecutionValidator
     {
         ArgumentNullException.ThrowIfNull(value);
         using var context = ValidationContext.Rent(graph, jsonDepthLimit);
-        context.ValidatePortableValue(value, location: context.Root);
+        context.ValidatePortableValue(value, context.Root);
         requiresJsonRoundTrip = context.RequiresJsonRoundTrip;
+        return context.ToResult();
+    }
+
+    // A synchronous expression check need not retain a PortableValue. Enforce the same
+    // concrete root invariant before entering the ordinary contract and observation walk.
+    internal static DocumentValidationResult ValidateConcrete(ValueContract contract, ObservationValue value, ShapeGraph? graph)
+    {
+        ArgumentNullException.ThrowIfNull(contract);
+        PortableValue.RequireConcreteRoot(value);
+        using var context = ValidationContext.Rent(graph);
+        context.ValidatePortableValue(contract, PortableValueState.Concrete, value, context.Root);
         return context.ToResult();
     }
 
@@ -227,37 +238,41 @@ public static class PortableExecutionValidator
         public DocumentValidationResult ToResult() =>
             diagnostics is null ? DocumentValidationResult.Valid : DocumentValidationResult.FromDiagnostics(diagnostics);
 
-        public void ValidatePortableValue(PortableValue value, Location location)
+        public void ValidatePortableValue(PortableValue value, Location location) =>
+            ValidatePortableValue(value.Contract, value.State, value.Value, location);
+
+        public void ValidatePortableValue(ValueContract contract, PortableValueState state,
+            ObservationValue? payload, Location location)
         {
-            ValidateContract(value.Contract, Child(location, "contract"));
-            if (!Enum.IsDefined(value.State))
+            ValidateContract(contract, Child(location, "contract"));
+            if (!Enum.IsDefined(state))
             {
                 Error(
                     PortableExecutionDiagnosticCodes.InvalidNode,
-                    $"Portable value state '{(int)value.State}' is not recognized.",
+                    $"Portable value state '{(int)state}' is not recognized.",
                     Child(location, "state"));
                 return;
             }
 
-            if (value.Contract.Constraints is { } constraints
-                && value.State is PortableValueState.Concrete or PortableValueState.Null or PortableValueState.Missing or PortableValueState.Absent
-                && !ConstraintSemantics.IsSatisfied(value.Value ?? (value.State == PortableValueState.Null ? ObservationValue.Null : default), constraints, objectType: value.Contract.Type as ObjectTypeRef))
+            if (contract.Constraints is { } constraints
+                && state is PortableValueState.Concrete or PortableValueState.Null or PortableValueState.Missing or PortableValueState.Absent
+                && !ConstraintSemantics.IsSatisfied(payload ?? (state == PortableValueState.Null ? ObservationValue.Null : default), constraints, objectType: contract.Type as ObjectTypeRef))
                 Error("constraint.violation", "The value violates its portable constraints.", Child(location, "value"));
 
-            switch (value.State)
+            switch (state)
             {
                 case PortableValueState.Missing:
                 case PortableValueState.Absent:
-                    if (value.Contract.Presence == FieldPresence.Required)
+                    if (contract.Presence == FieldPresence.Required)
                     {
                         Error(
                             PortableExecutionDiagnosticCodes.PresenceMismatch,
-                            $"State '{value.State}' does not satisfy a required-presence contract.",
+                            $"State '{state}' does not satisfy a required-presence contract.",
                             Child(location, "state"));
                     }
                     break;
                 case PortableValueState.Null:
-                    if (value.Contract.Nullability == FieldNullability.NonNullable)
+                    if (contract.Nullability == FieldNullability.NonNullable)
                     {
                         Error(
                             PortableExecutionDiagnosticCodes.NullabilityMismatch,
@@ -269,7 +284,7 @@ public static class PortableExecutionValidator
                 case PortableValueState.Failed:
                     break;
                 case PortableValueState.Concrete:
-                    if (value.Value is not { } observation)
+                    if (payload is not { } observation)
                     {
                         Error(
                             PortableExecutionDiagnosticCodes.InvalidNode,
@@ -279,7 +294,7 @@ public static class PortableExecutionValidator
                     }
 
                     ValidateObservation(observation, Child(location, "value"));
-                    ValidateConcreteContract(value.Contract, observation, location);
+                    ValidateConcreteContract(contract, observation, location);
                     break;
             }
         }

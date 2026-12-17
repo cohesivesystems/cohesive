@@ -1084,6 +1084,75 @@ lock a stable parent first and check for an existing child in the Process. The i
 never replaces an existing row or infers replay from a duplicate key. Only state-only
 mappings without history, receipt or outbox attachments are supported.
 
+For independent tables, opt in with
+`storage.BindAtomic(model.Definition, scope, model.Dependencies, authorize, batchIndependentCreations: true)`.
+For example, a stock debit can determine whether to create an order, reservation and
+outbox row. The debit and decision stay separate. Adjacent creations on distinct
+tables with the same input and subject field can share a single PostgreSQL statement.
+Each insert consumes its predecessor's returned row. A reservation collision leaves
+the order provisional, suppresses the outbox insert and fails at the reservation node.
+The executor retains the completed prefix and rolls the transaction back.
+The reducer still consumes each result in process order and produces its ordinary trace.
+
+Only opt in when the creates can share one statement snapshot. Keep the default
+for tables with interdependent visibility, statement triggers, rules, or constraints
+whose behavior depends on separate statements. Authorization must be pure and
+repeatable because preflight may inspect later candidates before a conflict or
+repeat checks during sequential fallback. A physical SQL error aborts the whole
+statement, with the first undelivered operation in flight and no successful
+results from that statement. There is no retry after dispatch.
+
+To include a locked update, use the explicit write policy on the binding.
+
+```csharp
+var binding = storage.BindAtomic(place.Definition, scope, place.Dependencies, authorize,
+    writeMode: PostgresAtomicWriteMode.LockedUpdateAndCreations);
+var executor = EphemeralProcessExecutor.BindAtomic(binding);
+```
+
+The same independence and preflight requirements apply to **all** combined tables.
+For example, the reducer can use a validated stock debit to choose between returning
+a rejection and creating the order, reservation and outbox row. Only an applied
+update to a previously read, still-locked row can be staged. Its original partition,
+key, observation version and `xmin` fence are retained. The first insert consumes
+the updated row's `RETURNING` output, so a lost update cannot create any children.
+The reducer still advances once per logical operation.
+
+A read, another update, an incompatible create or the end of reduction flushes the
+staged write separately. A SQL fault leaves the first unconfirmed operation in flight
+and excludes it from completed evidence. A creation conflict still reports the
+successful provisional prefix and rolls back the transaction. The ephemeral executor
+handles flushing. Direct users of `IStagedAtomicProcessSession` must flush a remaining
+write before committing. Use `IndependentCreations` to keep the update separate,
+or leave batching off to execute each write independently.
+
+For stable schemas with infrequent conflicts, opt into
+`PostgresAtomicWriteMode.LockedUpdateAndPrimaryKeyCreations` to use ordinary
+inserts in the same dependent chain. This avoids speculative insertion and its
+extra unique-index probes. On first use of each batch the adapter checks the
+creation tables inside the transaction and caches their actual key names for
+the binding lifetime. Use schema-qualified ordinary tables with an immediate
+primary key on the mapped partition and identity, no other unique or exclusion
+indexes, no rules or user triggers, and no partition routing. Incompatible
+creation keys fail admission. Keep all mappings, constraints and tables stable
+across the data source. Drain and rebind around schema changes. Use the preceding
+policy instead when that lifetime cannot be guaranteed.
+
+The last insert consumes its predecessor's returned row and reports its affected
+row count directly. One affected row confirms every preceding operation. With
+the verified keys and no triggers or rules on the creation tables, only a lost
+update fence can supply an empty source. Unexpected counts abort the attempt.
+The `ON CONFLICT` policy still needs the exact prefix count because any of
+its inserts can silently skip a duplicate.
+
+For example, an existing reservation raises PostgreSQL 23505. Only a direct
+violation naming the verified schema, table and key is a creation conflict.
+The dependency chain proves that the debit and order produced rows before
+the reservation was attempted. The transaction is aborted, the reducer
+receives that provisional prefix and the reservation conflict, and the outbox
+cannot commit. Other database faults interrupt the attempt. The ordinary
+single-write fallback and sequential default are unchanged.
+
 Prepare state-only transitions once using `storage.PrepareTransition(entity, transition)`.
 Inside `storage.InTransactionAsync(async tx => ...)`, call
 `prepared.ApplyAsync(tx, context, partition, id, input, invocation)`.

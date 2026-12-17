@@ -2,6 +2,67 @@ namespace Cohesive.Tests.Model;
 
 public sealed class EntityDefinitionCreateStateTests
 {
+    [Fact]
+    public void ValidationReadsImmutableFieldsAndRechecksTheReceivingDefinition()
+    {
+        var number = new ScalarTypeRef(ScalarTypeKind.Int64);
+        var definition = new EntityDefinition(new("stock"),
+        [
+            FieldDefinition.Create(new("quantity"), number, constraints:
+                [new("positive", Expr.Gt(Expr.Field("quantity"), Expr.Const(0)), "Quantity must be positive.")]),
+            FieldDefinition.Create(new("optional"), number, presence: FieldPresence.Optional)
+        ], [new("omitted", Expr.Eq(Expr.Field("optional"), Expr.Null()))]);
+
+        EntityState State(int quantity) => definition.CreateState("stock", new Dictionary<string, ObservationValue>
+        {
+            ["quantity"] = ObservationValue.FromInt64(quantity)
+        });
+        var valid = State(1);
+        definition.ValidateState(valid);
+        Assert.False(valid.Fields.ContainsKey("optional"));
+        Assert.Equal("Quantity must be positive.", Assert.Throws<SemanticRuleViolationException>(
+            () => definition.ValidateState(State(0))).Message);
+
+        var stricter = definition with { Invariants = [new("minimum", Expr.Gt(Expr.Field("quantity"), Expr.Const(1)))] };
+        Assert.Throws<InvariantViolationException>(() => stricter.ValidateState(valid));
+        definition.ValidateState(valid);
+    }
+
+    [Fact]
+    public void ComputedValuesAreOrderedAndIsolatedAcrossConcurrentValidations()
+    {
+        var number = new ScalarTypeRef(ScalarTypeKind.Int64);
+        var definition = new EntityDefinition(new("totals"),
+        [
+            FieldDefinition.Create(new("base"), number),
+            FieldDefinition.Create(new("first"), number, mutability: FieldMutability.Computed,
+                compute: new(Expr.Add(Expr.Field("base"), Expr.Const(1)))),
+            FieldDefinition.Create(new("second"), number, mutability: FieldMutability.Computed,
+                compute: new(Expr.Add(Expr.Field("first"), Expr.Const(1))))
+        ]);
+
+        Parallel.For(0, 64, i =>
+        {
+            var input = new Dictionary<string, ObservationValue> { ["base"] = ObservationValue.FromInt64(i) };
+            var state = definition.CreateState($"row-{i}", input, version: i);
+            definition.ValidateState(state);
+            Assert.Single(input);
+            Assert.Equal(i + 2, state.Fields["second"].Int64);
+            Assert.Equal(i, state.Version);
+        });
+
+        var wrong = Observation.Create(definition.StateShape, new Dictionary<string, ObservationValue>
+        {
+            ["base"] = ObservationValue.FromInt64(1),
+            ["first"] = ObservationValue.FromInt64(2),
+            ["second"] = ObservationValue.FromInt64(99)
+        });
+        var invalid = new EntityState(new(new("corrupt"), 3, wrong));
+        var error = Assert.Throws<SemanticRuleViolationException>(() => definition.ValidateState(invalid));
+        Assert.Contains("Computed field 'second'", error.Message);
+        Assert.Equal(99, invalid.Fields["second"].Int64);
+    }
+
     [Theory]
     [InlineData(FieldPresence.Required, FieldNullability.Nullable)]
     [InlineData(FieldPresence.Required, FieldNullability.NonNullable)]
@@ -30,6 +91,45 @@ public sealed class EntityDefinitionCreateStateTests
             Assert.Throws<SemanticRuleViolationException>(() => definition.CreateState("one", absent));
         else
             Assert.False(definition.CreateState("one", absent).Observation.TryGetField("value", out _));
+    }
+
+    [Fact]
+    public void StateRetainsSnapshotFieldsButIsolatesMutableCallersAndRevalidatesTypes()
+    {
+        var definition = new EntityDefinition(new("Customer"), EntityShape("Customer", ScalarTypeKind.String));
+        Dictionary<string, ObservationValue> supplied = new(StringComparer.OrdinalIgnoreCase)
+        {
+            ["Value"] = ObservationValue.FromString("before")
+        };
+        var first = definition.CreateState("first", supplied, 7);
+        supplied["value"] = ObservationValue.FromString("after");
+        Assert.Equal("before", first.Fields["Value"].GetRequiredString());
+        Assert.False(first.Fields.ContainsKey("value"));
+        Assert.Equal("after", definition.CreateState("second", supplied).Fields["Value"].GetRequiredString());
+
+        var copy = definition.CreateState("copy", first.Fields, 8);
+        Assert.Same(first.Fields, copy.Fields);
+        Assert.Equal("copy", copy.EntityId.Value);
+        Assert.Equal(8, copy.Version);
+        Assert.Equal(first.Observation, copy.Observation);
+        var different = new EntityDefinition(new("Customer"), EntityShape("Customer", ScalarTypeKind.Int64));
+        var error = Assert.Throws<SemanticRuleViolationException>(() => different.CreateState("copy", first.Fields));
+        Assert.Contains("state field 'Value'", error.Message);
+    }
+
+    [Fact]
+    public void UnknownNamesPrecedeInvalidValuesAndUseExactCase()
+    {
+        var definition = new EntityDefinition(new("Customer"), EntityShape("Customer", ScalarTypeKind.String));
+        var input = ObservationValue.FromObject(new Dictionary<string, ObservationValue>
+        {
+            ["Value"] = ObservationValue.FromInt64(123),
+            ["value"] = ObservationValue.FromString("wrong case")
+        });
+        var error = Assert.Throws<SemanticRuleViolationException>(() => definition.CreateState("id", input.Fields!));
+        Assert.Contains("unknown field 'value'", error.Message);
+        var projected = Assert.Throws<SemanticRuleViolationException>(() => definition.CreateSnapshot("id", input));
+        Assert.Equal(error.Message, projected.Message);
     }
 
     [Fact]
