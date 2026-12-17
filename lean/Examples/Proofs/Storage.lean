@@ -34,6 +34,8 @@ example : True := by
     let _ := store Reservation stockAccount (partitionBy := .field (path% quantity))
   fail_if_success
     let _ := store InventoryItem stockAccount (partitionBy := .field (path% orderId))
+  fail_if_success
+    let _ := store Reservation stockAccount (indexes := [path% quantity])
   trivial
 
 private def pg := Resource.postgres database
@@ -44,13 +46,13 @@ private def item := store InventoryItem stockAccount (independent := independent
 
 -- Reordering declarations cannot change application order or the inherited owner.
 #guard mixed.storagePlan.toOption == some [
-  ⟨⟨Order.id, Order.revision⟩, "primary", "local", [.scope], .declared, []⟩,
-  ⟨item.subject, "inventory", "local", [.scope], .declared, independentReads⟩,
-  ⟨localLine.subject, "primary", "local", [.scope], .declared, []⟩]
+  ⟨⟨Order.id, Order.revision⟩, "primary", "local", [.scope], .declared, [], []⟩,
+  ⟨item.subject, "inventory", "local", [.scope], .declared, independentReads, []⟩,
+  ⟨localLine.subject, "primary", "local", [.scope], .declared, [], []⟩]
 #guard (realize service { mixed.infrastructure with placements := [localLine, item] }).storagePlan.toOption ==
-  some [⟨⟨Order.id, Order.revision⟩, "primary", "local", [.scope], .inherited, []⟩,
-    ⟨item.subject, "inventory", "local", [.scope], .declared, independentReads⟩,
-    ⟨localLine.subject, "primary", "local", [.scope], .declared, []⟩]
+  some [⟨⟨Order.id, Order.revision⟩, "primary", "local", [.scope], .inherited, [], []⟩,
+    ⟨item.subject, "inventory", "local", [.scope], .declared, independentReads, []⟩,
+    ⟨localLine.subject, "primary", "local", [.scope], .declared, [], []⟩]
 private def blocked (b : Storage.Binding) := failure (localWith [b]).storagePlan
 #guard blocked (store Reservation pg (partitionBy := bySku)) ==
   some (.routing localLine.subject "primary" (.pointNeedsField ["sku"]))
@@ -64,7 +66,18 @@ private def four := Storage.Partition.pair byKey byKey
 #guard (localWith [store Reservation pg
   (partitionBy := .pair four (.pair four byKey))]).assurance.toOption.isNone
 #guard blocked (store Reservation pg (partitionBy := .fixed "east")) ==
-  some (.unsupportedPartition ⟨localLine.subject, "primary", "local", [.fixed "east"], .declared, []⟩)
+  some (.unsupportedPartition ⟨localLine.subject, "primary", "local", [.fixed "east"], .declared, [], []⟩)
+
+-- Independent indexes canonicalize without changing the primary route.
+#guard (localWith [store Reservation pg (indexes := [path% sku, path% orderId])]).storagePlan.toOption.any
+  (·.any fun d => d.subject == localLine.subject && d.indexes == ["orderId", "sku"])
+#guard blocked (store Reservation pg (indexes := [path% id])) ==
+  some (.invalidIndex localLine.subject ["id"])
+#guard blocked (store Reservation pg (indexes := [path% sku, path% sku])) ==
+  some (.invalidIndex localLine.subject ["sku"])
+#guard failure (realize service { mixed.infrastructure with placements := [
+  store Reservation stockAccount (indexes := [path% orderId])] }).storagePlan ==
+  some (.unsupportedIndexes localLine.subject "inventory" ["orderId"])
 
 -- SKU is the identity on InventoryItem, so point routing succeeds on Cosmos.
 private def perSku := realize service { mixed.infrastructure with placements := [

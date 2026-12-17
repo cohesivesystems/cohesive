@@ -11,7 +11,10 @@ pub(super) async fn deployment(args: &[String]) -> Result<bool, String> {
     let Some(cmd) = args.first().map(String::as_str) else {
         return Ok(false);
     };
-    if !matches!(cmd, "seed" | "import" | "inspect-infra" | "serve") {
+    if !matches!(
+        cmd,
+        "seed" | "import" | "prepare-indexes" | "inspect-infra" | "serve"
+    ) {
         return Ok(false);
     }
     #[cfg(not(feature = "databases"))]
@@ -29,7 +32,7 @@ pub(super) async fn deployment(args: &[String]) -> Result<bool, String> {
             [_, path] if !writes => (path, None),
             _ => {
                 return Err(
-                    "usage: seed DEPLOYMENT FILE | import DEPLOYMENT FILE | inspect-infra DEPLOYMENT | serve DEPLOYMENT"
+                    "usage: seed DEPLOYMENT FILE | import DEPLOYMENT FILE | prepare-indexes DEPLOYMENT | inspect-infra DEPLOYMENT | serve DEPLOYMENT"
                         .into(),
                 );
             }
@@ -43,6 +46,11 @@ pub(super) async fn deployment(args: &[String]) -> Result<bool, String> {
             } else {
                 pg.import_json(&data).await?;
             }
+        } else if cmd == "prepare-indexes" {
+            if env::var("COHESIVE_SETUP").as_deref() != Ok("1") {
+                return Err("prepare-indexes requires COHESIVE_SETUP=1".into());
+            }
+            pg.prepare_indexes().await?;
         } else if cmd == "inspect-infra" {
             let report = pg.inspect_infra().await?;
             println!("{}", serde_json::json!(report));

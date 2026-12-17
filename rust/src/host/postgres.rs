@@ -37,6 +37,7 @@ mod cosmos;
 mod deployment;
 mod http;
 mod import;
+mod indexes;
 pub use deployment::PostgresDeployment;
 use deployment::{Binding, Settings};
 mod concurrency;
@@ -92,7 +93,12 @@ impl PostgresApplication {
             }
         }
         app.queries()
-            .map(|(i, q)| Ok((i, catalog::Catalog::prepare(q.storage_sources(app)?, q))))
+            .map(|(i, q)| {
+                Ok((
+                    i,
+                    catalog::Catalog::prepare(q.storage_sources(app)?, q, app),
+                ))
+            })
             .collect()
     }
 
@@ -106,6 +112,7 @@ impl PostgresApplication {
         let commit = deployment.as_ref().map_or("on", Binding::commit);
         let options = postgres_options(url)?.disable_statement_logging().options([
             ("search_path", "pg_catalog"),
+            ("standard_conforming_strings", "on"),
             ("statement_timeout", "15000"),
             ("synchronous_commit", commit),
         ]);
@@ -151,7 +158,22 @@ impl PostgresApplication {
                     .filter(|r| matches!(r, infra::Resource::Cosmos(_)))
                     .collect::<Vec<_>>()
             );
-            pin["placements"] = json!(i.placements);
+            // An index can be installed offline without moving a single
+            // subject. Keep the original address pin for the implicit route.
+            let placements: Vec<_> = i
+                .placements
+                .iter()
+                .filter_map(|p| {
+                    if p.indexes.is_some() && p.components == [infra::Component::Scope] {
+                        return None;
+                    }
+                    Some(infra::Placement {
+                        indexes: None,
+                        ..p.clone()
+                    })
+                })
+                .collect();
+            pin["placements"] = json!(placements);
             pin["coordinator"] = json!(binding.primary.connection);
             if self.automatic_recovery() {
                 pin["journal"] = json!(if self.app.atomic_workflows.is_empty() {
@@ -289,6 +311,15 @@ impl PostgresApplication {
         .execute(&mut *tx)
         .await
         .map_err(database)?;
+        self.create_indexes(&mut tx).await?;
+        if self
+            .inspect_indexes(&mut tx)
+            .await?
+            .iter()
+            .any(|i| !i.valid)
+        {
+            return Err("secondary index installation mismatch".into());
+        }
         if self.split_recovery() {
             recovery::install_intents(&mut tx).await?;
         }

@@ -113,6 +113,44 @@ fn reject_unroutable_partitions_before_connecting() {
     assert!(load(&spec).is_err());
 }
 
+#[test]
+fn reject_invalid_secondary_indexes_before_connecting() {
+    let mut spec = storage_fixture();
+    let subject = spec["witnesses"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|w| w["obligation"]["subject"]["id"] == "example/reservation")
+        .unwrap()["obligation"]["subject"]
+        .clone();
+    spec["infrastructure"]["placements"] = json!([{
+        "subject":subject,"resource":"primary","components":["scope"],"independent":[],
+        "indexes":["orderId","sku"]
+    }]);
+    load(&spec).unwrap();
+    for fields in [
+        json!([]),
+        json!(["sku", "orderId"]),
+        json!(["sku", "sku"]),
+        json!(["id"]),
+        json!(["partition"]),
+        json!(["quantity"]),
+        json!(["unknown"]),
+        json!(null),
+    ] {
+        spec["infrastructure"]["placements"][0]["indexes"] = fields;
+        assert!(load(&spec).is_err());
+    }
+    let mut split = split_fixture();
+    split["infrastructure"]["placements"][0]["indexes"] = json!(["status"]);
+    assert!(
+        load(&split)
+            .err()
+            .unwrap()
+            .contains("unsupported or noncanonical secondary indexes")
+    );
+}
+
 fn split_fixture() -> Json {
     let mut spec = storage_fixture();
     // Use two pre-seeded roots. The reservation initializer stays on primary.

@@ -3069,6 +3069,12 @@ pub(crate) mod infra {
         pub(crate) resource: String,
         pub(crate) components: Vec<Component>,
         pub(crate) independent: Vec<Target>,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::plan::model::present"
+        )]
+        pub(crate) indexes: Option<Vec<String>>,
     }
 
     #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]

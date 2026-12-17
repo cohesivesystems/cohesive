@@ -35,6 +35,8 @@ pub struct StorageQualification {
     settings: Settings,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     secondary: Vec<Json>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    indexes: Vec<super::indexes::Observation>,
     drift: Vec<infra::Gap>,
 }
 
@@ -56,11 +58,16 @@ impl StorageQualification {
         if !self.drift.is_empty() {
             gaps.push(serde_json::json!({"deployment": self.drift}));
         }
+        for index in self.indexes.iter().filter(|i| !i.valid) {
+            gaps.push(serde_json::json!({"indexMismatch": index}));
+        }
         if gaps.is_empty() {
             return Ok(());
         }
         let reason = if mismatched {
             "database deployment mismatch"
+        } else if self.indexes.iter().any(|i| !i.valid) {
+            "database secondary index mismatch"
         } else {
             "database cannot provide required receipt and subject guarantees"
         };
@@ -206,6 +213,7 @@ impl PostgresApplication {
             })
             .collect();
         Ok(StorageQualification {
+            indexes: self.inspect_indexes(tx).await?,
             secondary: Vec::new(),
             profile: infra::PROFILE,
             model: self.app.revision.clone(),

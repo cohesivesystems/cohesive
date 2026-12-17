@@ -67,14 +67,16 @@ structure Placement where
   components : List Storage.Component
   /-- Queries accepting independent observations from this authority. -/
   independent : List IR.Ref
+  /-- Required equality indexes. Omit for the original unindexed profile. -/
+  indexes? : Option (List String) := none
   deriving Lean.ToJson
 
 /-- Bind an entity to a named resource. The default physical partition follows
 its logical scope. Keep both selectors typed until application admission. -/
 def store (entity : Entity s) (resource : Resource)
     (partitionBy : Storage.Partition s.shape := .field entity.partition)
-    (independent : List IR.Ref := []) : Storage.Binding :=
-  { entity, resource := resource.name, partitionBy, independent }
+    (independent : List IR.Ref := []) (indexes : List (Path s.shape text) := []) : Storage.Binding :=
+  { entity, resource := resource.name, partitionBy, independent, indexes }
 
 /-- Execution protocol for writers of a single entity. -/
 inductive EntityExecution where
@@ -294,6 +296,8 @@ private def Deployment.resolveStorage (d : Deployment) :
       | parts => parts.length ≤ partitionLimit
     unless valid && supported do
       throw (.unsupportedPartition choice)
+    if !choice.indexes.isEmpty && (resource matches .cosmos _) then
+      throw (.unsupportedIndexes choice.subject choice.resource choice.indexes)
     if choice.resource == pg.connection && !choice.independent.isEmpty then
       throw (.unexpectedConsent choice.subject)
     return (choice, resource)
@@ -362,8 +366,9 @@ private def Deployment.prepare (d : Deployment) : Except String (Infrastructure 
   let placements := routes.filterMap fun
     | (c, r) =>
       let parts := if c.components == [.fixed c.scope] then [.scope] else c.components
-      if (r matches .postgres _) && parts == [.scope] then none
-      else some (Placement.mk c.subject c.resource parts c.independent)
+      if (r matches .postgres _) && parts == [.scope] && c.indexes.isEmpty then none
+      else some (Placement.mk c.subject c.resource parts c.independent
+        (if c.indexes.isEmpty then none else some c.indexes))
   if d.application.workflows.any (fun | .pack w => !w.isolations.isEmpty) then
     if !(d.infrastructure.processes matches .hostLocal) &&
         d.application.workflows.any (fun | .pack w => w.atomicIsolation?.isSome) then

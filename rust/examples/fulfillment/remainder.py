@@ -71,6 +71,53 @@ def admission(args, tmp, url):
     reject(5, dict(id="orders/ship", revision=3), b"requires a workflow and a result query")
 
 
+def indexes(args, url, sql):
+    """Compare compiled index requirements with the installed catalog, including drift."""
+    env = dict(os.environ, COHESIVE_RESOURCE_primary=url)
+    env.pop("COHESIVE_SETUP", None)
+
+    def run(command, ok=True, setup=False):
+        """Use the same CLI and pin as the service, without starting its listener."""
+        result = subprocess.run([args.host, command, args.artifact], timeout=30, capture_output=True,
+                                env=dict(env, COHESIVE_SETUP="1") if setup else env)
+        assert (result.returncode == 0) == ok, (command, result.stderr)
+        return result
+
+    def inspect(ok):
+        """Validate both the exit status and the evidence for this exact root."""
+        result = run("inspect-infra", ok)
+        if not ok:
+            assert b"indexMismatch" in result.stderr
+        [index] = json.loads(result.stdout)["indexes"]
+        assert index["valid"] == ok and index["root"] == "example/reservation"
+        assert index["field"] == "orderId"
+        return index["name"]
+
+    name = inspect(True)
+    assert name.startswith("ix_text_") and name[8:].isalnum()
+    before = sql("SELECT pin FROM cohesive.deployment")
+    sql(f"DROP INDEX cohesive.{name}")
+    inspect(False)
+    assert b"COHESIVE_SETUP=1" in run("prepare-indexes", False).stderr
+    inspect(False)
+    for method, field, collation, owner in [
+            ("btree", "orderId", "C", "example/reservation"),
+            ("hash", "sku", "C", "example/reservation"),
+            ("hash", "orderId", "POSIX", "example/reservation"),
+            ("hash", "orderId", "C", "example/order")]:
+        sql(f"""CREATE INDEX {name} ON cohesive.entities USING {method}
+                ((body ->> '{field}') COLLATE "{collation}") WHERE root='{owner}'""")
+        inspect(False)
+        run("prepare-indexes", False, setup=True)
+        inspect(False)
+        sql(f"DROP INDEX cohesive.{name}")
+    for _ in range(2):
+        run("prepare-indexes", setup=True)
+        assert inspect(True) == name
+    assert before == sql("SELECT pin FROM cohesive.deployment")
+    print("Index setup, drift and requalification passed")
+
+
 def exercise(args, tmp, url, sql):
     admission(args, tmp, url)
 
@@ -165,6 +212,7 @@ def exercise(args, tmp, url, sql):
             check(key, 2 if "remaining" in shipment else 1)
         assert sql("SELECT version,body->>'quantity' FROM cohesive.entities WHERE key='line-legacy-0'") == "1|3"
 
+    indexes(args, url, sql)
     with serve(args, tmp, url, None) as base:
         check("legacy", 1)
         check("first", 2)

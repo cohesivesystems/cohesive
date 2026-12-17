@@ -115,6 +115,8 @@ structure Binding where
   partitionBy : Partition schema.shape
   /-- Exact queries allowed to observe this authority independently. -/
   independent : List IR.Ref := []
+  /-- Non-unique equality lookups on direct text fields of this schema. -/
+  indexes : List (Path schema.shape text) := []
 
 /-- Exact subject, independent of how the schema was authored. -/
 def Binding.subject (b : Binding) : IR.Ref := ⟨b.entity.id, b.entity.revision⟩
@@ -141,6 +143,8 @@ structure Decision where
   origin : Origin
   /-- Query consent retained until the linker can verify the actual scans. -/
   independent : List IR.Ref
+  /-- Canonically ordered fields requiring a secondary access path. -/
+  indexes : List String
   deriving BEq, Lean.ToJson
 
 /-- Failures with enough context to identify the declaration to change. -/
@@ -161,6 +165,10 @@ inductive Error where
   | routing (subject : IR.Ref) (resource : String) (reason : RoutingError)
   /-- Resource selection must be unambiguous before checking adapter capabilities. -/
   | invalidResources
+  /-- A secondary field must be direct, distinct and outside the logical key. -/
+  | invalidIndex (subject : IR.Ref) (path : List String)
+  /-- The selected authority cannot install and verify this access path. -/
+  | unsupportedIndexes (subject : IR.Ref) (resource : String) (fields : List String)
   /-- A declared authority is absent from this deployment. -/
   | missingResource (subject : IR.Ref) (resource : String)
   /-- The adapter cannot implement the entire selected route. -/
@@ -188,11 +196,19 @@ def plan (app : Application) (bindings : List Binding) (fallback : String) :
     let subject : IR.Ref := ⟨entity.id, entity.revision⟩
     if decisions.any (·.subject.id == entity.id) then throw (.duplicateRoot entity.id)
     match bindings.filter (·.subject == subject) with
-    | [] => decisions := decisions.push ⟨subject, fallback, app.partition, [.scope], .inherited, []⟩
+    | [] => decisions := decisions.push ⟨subject, fallback, app.partition, [.scope], .inherited, [], []⟩
     | [b] =>
       unless (← contract entity) == (← contract b.entity) do throw (.conflictingContract subject)
       let parts ← (b.partitionBy.resolve b.entity none).mapError (.routing subject b.resource ·)
-      decisions := decisions.push ⟨subject, b.resource, app.partition, parts, .declared, b.independent⟩
+      let mut fields := []
+      for path in b.indexes do
+        let some field := path.directName | throw (.invalidIndex subject path.segments)
+        if some field == entity.identity.directName || some field == entity.partition.directName ||
+            field.trimAscii.isEmpty || field.contains '\x00' || fields.contains field then
+          throw (.invalidIndex subject path.segments)
+        fields := field :: fields
+      decisions := decisions.push ⟨subject, b.resource, app.partition, parts, .declared, b.independent,
+        fields.mergeSort (· ≤ ·)⟩
     | _ => throw (.duplicateBinding subject)
   for b in bindings do
     unless decisions.any (·.subject == b.subject) do throw (.unknownSubject b.subject)

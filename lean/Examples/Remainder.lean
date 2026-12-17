@@ -161,6 +161,7 @@ def service : Application where
 
 def deployment := realize service { Benchmark.localInfra with
   entities := .keyedTransactions
+  placements := [store Reservation (.postgres Benchmark.database) (indexes := [path% orderId])]
   imports := dataImport {
     sources {
       orders : collection (importShape Purchase)

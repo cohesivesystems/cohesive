@@ -1,7 +1,7 @@
 //! PostgreSQL acquisition for the entity store. The normalized-table SQL
 //! adapter has different bindings. Here a row is a validated JSONB document
 //! and the physical key includes the deployment's partition route.
-use super::{Json, PostgresApplication, Result, Row, database};
+use super::{Json, PostgresApplication, Result, Row, database, indexes};
 use crate::plan::query::{QueryPlan, TextLookup};
 use futures_util::TryStreamExt;
 use sqlx::{AssertSqlSafe, SqlSafeStr, SqlStr};
@@ -16,44 +16,49 @@ pub(super) struct Catalog {
 }
 
 impl Catalog {
-    pub(super) fn prepare(roots: Vec<usize>, q: &QueryPlan) -> Self {
-        // One LIMIT plus three bound parameters per scan. PostgreSQL encodes
+    pub(super) fn prepare(roots: Vec<usize>, q: &QueryPlan, app: &super::Application) -> Self {
+        // One LIMIT plus at most three bound parameters per scan. PostgreSQL encodes
         // the count in an unsigned 16-bit field.
         let selective = q
             .text_lookups()
-            .filter(|keys| !keys.is_empty() && keys.len() <= (u16::MAX as usize - 1) / 3)
+            .filter(|keys| {
+                !keys.is_empty()
+                    && roots.iter().all(|&r| !app.root(r).entity.contains('\0'))
+                    && keys.len() <= (u16::MAX as usize - 1) / 3
+            })
             .filter(|keys| {
                 !keys
                     .iter()
                     .any(|k| k.field.as_ref().is_some_and(|name| name.contains('\0')))
             })
-            .map(|keys| (statement(&keys), keys));
+            .map(|keys| (statement(&keys, &roots, app), keys));
         Self { roots, selective }
     }
 }
 
-/// Only ordinal placeholders enter SQL. Even JSON property names are bound.
-/// A single statement gives all branches one snapshot at READ COMMITTED.
-fn statement(keys: &[TextLookup]) -> SqlStr {
-    let branch = |(i, lookup): (usize, &TextLookup)| {
-        let root = 2 + 3 * i;
-        let (arg, selector) = (root + 1, root + 2);
-        let predicate = if lookup.field.is_some() {
-            format!(r#"(body ->> ${selector}::text) COLLATE "C" = ${arg}"#)
+/// PostgreSQL must recognize the partial predicate and JSONB expression
+/// even after switching to a generic prepared plan. Inline escaped schema
+/// constants only. Every request value, including routing, stays bound.
+fn statement(keys: &[TextLookup], roots: &[usize], app: &super::Application) -> SqlStr {
+    let mut next = 2; // $1 is the candidate limit
+    let mut branches = Vec::with_capacity(keys.len());
+    for (lookup, &root) in keys.iter().zip(roots) {
+        let predicate = if let Some(field) = &lookup.field {
+            let arg = next;
+            next += 1;
+            let owner = indexes::predicate(&app.root(root).entity);
+            let key = indexes::expression(field);
+            format!("{owner} AND {key}=${arg}")
         } else {
-            format!("key=${arg} AND route=${selector}")
+            let (owner, arg, route) = (next, next + 1, next + 2);
+            next += 3;
+            format!("root=${owner} AND key=${arg} AND route=${route}")
         };
-        format!(
-            "SELECT root,key,route,body,ordinal FROM cohesive.entities \
-                 WHERE root=${root} AND {predicate}"
-        )
-    };
-    let branches = keys
-        .iter()
-        .enumerate()
-        .map(branch)
-        .collect::<Vec<_>>()
-        .join(" UNION ALL ");
+        branches.push(format!(
+            "SELECT root,key,route,body,ordinal FROM cohesive.entities WHERE {predicate}"
+        ));
+    }
+    let branches = branches.join(" UNION ALL ");
     let sql = format!(
         "SELECT root,key,route,body FROM ({branches}) AS candidates ORDER BY ordinal LIMIT $1"
     );
@@ -90,10 +95,9 @@ impl PostgresApplication {
         if let Some((_, keys)) = selected {
             for (&root, lookup) in names.iter().zip(keys) {
                 let arg = lookup.argument(&args).ok_or("expected text argument")?;
-                query = query.bind(root).bind(arg);
                 query = match &lookup.field {
-                    None => query.bind(self.route(root, arg)),
-                    Some(name) => query.bind(name),
+                    None => query.bind(root).bind(arg).bind(self.route(root, arg)),
+                    Some(_) => query.bind(arg),
                 };
             }
         } else {

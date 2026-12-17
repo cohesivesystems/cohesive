@@ -641,9 +641,9 @@ curl -sS "$base/orders/$ORDER_ID/details"
   A different correlation field, a repeated source, a join or a remote
   participant keeps the full snapshot path for that query.
 * PostgreSQL matches an identity by root, route and key. Other fields use
-  bound JSONB property names and exact text comparison under C collation.
-  There is no secondary index requirement. Such a predicate may still scan
-  a table. All branches share one snapshot even under read committed.
+  escaped JSONB property names and exact text comparison under C collation.
+  [Declared equality indexes](../../../lean/design/Storage.md#secondary-equality-indexes)
+  are provisioned and verified separately. An unindexed predicate may scan the table. All branches share one snapshot even under read committed.
   Rust checks the acquired routes, keys, shapes and invariants and reruns
   the original operators, including filters, grouping and scalar cardinality.
   Rows excluded by acquisition are outside these checks. A selective read

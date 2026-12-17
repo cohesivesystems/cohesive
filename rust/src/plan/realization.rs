@@ -241,6 +241,27 @@ impl Application {
                 return Err(format!("{id}: incompatible placement"));
             }
             let name = placement.map_or(&pg.connection, |p| &p.resource);
+            if let Some(fields) = placement.and_then(|p| p.indexes.as_ref()) {
+                if name != &pg.connection
+                    || fields.is_empty()
+                    || id.contains('\0')
+                    || fields.windows(2).any(|w| w[0] >= w[1])
+                {
+                    return Err(format!(
+                        "{id} on {name}: unsupported or noncanonical secondary indexes"
+                    ));
+                }
+                for field in fields {
+                    if field.trim_ascii().is_empty()
+                        || field.contains('\0')
+                        || field == &entity.identity
+                        || field == &entity.partition
+                        || !matches!(entity.fields.resolve(field), Ok((_, super::Kind::Text)))
+                    {
+                        return Err(format!("{id}: invalid secondary index field {field:?}"));
+                    }
+                }
+            }
             let creates = self
                 .ops
                 .iter()

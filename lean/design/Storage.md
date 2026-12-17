@@ -114,7 +114,7 @@ explicit placement. A default coordinator scope route can be omitted.
 The [generated codec](../Codegen/Codecs.lean) projects the same closed
 component type and arity limit into Rust. The [host](../../rust/src/plan/realization.rs)
 checks arity, literals, exact subjects, authority and consent before connecting.
-A changed placement invalidates the storage pin. Rebuild older deployments
+A changed authority or primary route invalidates the storage pin. Rebuild older deployments
 and provision new stores. There is no in-place repartition or journal migration.
 
 | Target | Physical representation | Consistency boundary |
@@ -136,6 +136,71 @@ The [emulator profile](../../rust/examples/REALIZATION.md#two-storage-authoritie
 describes the two-pass scan, provider assumptions, capacity allocation and
 failure cases. A changing item aborts the scan. The independent PostgreSQL
 and Cosmos observations may be from different instants.
+
+## Secondary equality indexes
+
+Declare mandatory access paths on the storage binding. The
+[remainder deployment](../Examples/Remainder.lean) keeps the default
+scope route and indexes the reservation's order reference.
+
+```lean
+placements := [
+  store Reservation (.postgres Benchmark.database)
+    (indexes := [path% orderId])
+]
+```
+
+Each entry requests one non-unique equality index. Two paths request two
+independent indexes. Lean checks the owner contract, path type and direct
+field, rejects duplicates and primary selectors, and sorts by field name.
+`Deployment.storagePlan` exposes the decision. Unindexed deployments keep
+their existing encoding. The optional `indexes` placement field is covered
+by the deployment fingerprint. Hosts unaware of this field reject the
+placement. The program digest, logical identity, partition and stored
+address pin stay unchanged when only secondary paths change.
+
+The infrastructure compiler rejects a Cosmos request until its adapter
+can provide and qualify an equivalent access path. PostgreSQL installs a
+partial hash index per root and field, using exact C-collated equality on
+the JSONB text value. Hash keys avoid imposing a B-tree entry size limit
+on arbitrary text. PostgreSQL rechecks collisions. The adapter derives a
+stable name from the root and field, independent of declaration order.
+
+The C# [entity schema](../../src/adapters/Cohesive.Adapters.Postgres/PostgresEntitySchema.cs)
+binds direct mapped columns and supports ordered covering payloads.
+The JSONB profile supports equality alone. It shares the C# requirement to
+[check the live definition](../../src/Cohesive.Tests/Postgres/PostgresEntitySchemaTests.cs)
+including method, predicate, expression, collation, operator class and
+validity. No name-only acceptance, uniqueness, range or covering promise
+is implied. The check establishes availability. PostgreSQL chooses each
+physical plan using its own statistics.
+
+### Installation
+
+Fresh `seed` installs and checks indexes in the local initialization
+transaction. For an existing matching store stop writers, set the usual
+resource environment variables and run the following offline.
+
+```sh
+COHESIVE_SETUP=1 cohesive-runtime prepare-indexes indexed.cohesive
+cohesive-runtime inspect-infra indexed.cohesive
+```
+
+Setup locks the entity table against writers and builds missing indexes
+in one transaction under the host statement timeout. A pin mismatch,
+wrong existing index or failed check aborts the batch. Setup never
+drops, rebuilds or renames an operator's object. Removing a declaration
+leaves the physical index in place. Startup and inspection perform no
+DDL. The inspection report lists each expected physical name, root,
+field and validity. Drift blocks serving. Schema management must remain
+exclusive while a host is running. Large online builds and index retirement
+remain separate operator tasks.
+
+The generic catalog reader emits the same escaped schema constants for
+the field and root as the index, so a generic prepared plan can prove the
+partial predicate. Request values stay bound. This adds no new logical
+pushdown rules. A query that still requires full acquisition cannot
+benefit from the equality index.
 
 ## Import projections
 
