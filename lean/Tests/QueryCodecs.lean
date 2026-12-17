@@ -19,15 +19,17 @@ private def vector (id : String) (q : Catalog.Plan sources DemandFilter r) :
   let observations ← (q.eval withItems "west" args).mapError fun _ => s!"{id}: expected successful query"
   return (id, Json.mkObj [("model", model), ("rows", toJson (observations.map (encode r)))])
 
-open scoped Cohesive.ExpressionSyntax
+open scoped Cohesive.RelationSyntax
 
 private def vectors : Except String Json := do
   let queries := [← vector "coverage" orderCoverage, ← vector "correlated" correlatedDemand,
     ← vector "stats" stats, ← vector "spread" spread, ← vector "exists" hasDemand,
-    ← vector "paged" (activeDemand.page {
-      orderBy := [.number (path% units) .desc (some (path% minimum)),
-                  .string (path% sku) .asc (some (path% orderId))]
-      limit := 2 })]
+    ← vector "paged" (page activeDemand fun row p => {
+        orderBy
+          row.units desc after p.minimum
+          row.sku asc after p.orderId
+        limit 2
+      })]
   let request := Json.mkObj [("args", encode DemandFilter args),
     ("rows", encode sources.snapshotShape withItems.rows)]
   return Json.mkObj [("queries", Json.mkObj queries), ("partition", .str "west"), ("request", request)]

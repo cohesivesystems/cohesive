@@ -28,12 +28,13 @@ private def findField (s : Lean.Expr) (field : String) : TermElabM (Term × Lean
   for _ in [:index] do p ← `(Path.next $p)
   return (p, k)
 
-private def totalPath (id : Ident) (ty : Lean.Expr) : TermElabM Term := withRef id do
-  unless ty.isAppOfArity ``Path 2 do throwError "expected a typed Cohesive path"
+/-- Resolve a required path once, returning its constructor term and terminal
+contract for syntax that infers a scalar kind from a field selection. -/
+def resolvePath (id : Ident) (root : Lean.Expr) : TermElabM (Term × Lean.Expr) := withRef id do
   -- A path denotes portable field labels. Its lexical receiver, if any,
   -- has already been separated by splitField and retains its scopes.
   let first :: rest := id.getId.eraseMacroScopes.components | unreachable!
-  let (p, k) ← findField ty.getAppArgs[0]! (Schema.label (mkIdent first))
+  let (p, k) ← findField root (Schema.label (mkIdent first))
   let mut result := p
   let mut contract := k
   for segment in rest do
@@ -47,7 +48,7 @@ private def totalPath (id : Ident) (ty : Lean.Expr) : TermElabM Term := withRef 
     let (child, next) ← findField obj.appArg! (Schema.label (mkIdent segment))
     result ← `(Path.down $result $child)
     contract := next
-  return result
+  return (result, contract)
 
 /-- Resolve a total selector or a read with explicit collection boundaries. -/
 scoped syntax (name := pathTerm) "path% " ident ("[" "*" "]" "." ident)* : term
@@ -85,7 +86,9 @@ private def navigation (first : Ident) (more : Array Ident) : TermElabM Term := 
   let `(path% $id:ident $[ [*].$more:ident ]*) := stx | throwUnsupportedSyntax
   let ty ← instantiateMVars expected
   let result ← if ty.isAppOfArity ``Navigation 2 then navigation id more
-    else if more.isEmpty then totalPath id ty
+    else if more.isEmpty then do
+      unless ty.isAppOfArity ``Path 2 do throwErrorAt id "expected a typed Cohesive path"
+      pure (← resolvePath id ty.getAppArgs[0]!).1
     else throwError "collection mapping requires a read-only Navigation"
   elabTermEnsuringType result expected
 

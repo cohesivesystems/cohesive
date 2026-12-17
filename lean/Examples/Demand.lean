@@ -1,8 +1,7 @@
 import Examples.Availability
-import Cohesive.Syntax.Expression
 
 open Cohesive
-open scoped Cohesive.RelationSyntax Cohesive.ExpressionSyntax
+open scoped Cohesive.RelationSyntax
 
 namespace Fulfillment
 
@@ -90,11 +89,11 @@ def scopedLines := relation sources fun p : ReservationSeek => {
 }
 
 /-- Continue with lower quantities or greater line IDs at equal quantity. -/
-def seekLines := scopedLines.page {
-  orderBy := [
-    .number (path% units) .desc (some (path% afterQuantity)),
-    .string (path% line) .asc (some (path% afterId))]
-  limit := 2
+def seekLines := page scopedLines fun row p => {
+  orderBy
+    row.units desc after p.afterQuantity
+    row.line asc after p.afterId
+  limit 2
 }
 
 /-- The optional stock lookup must preserve the identity of each reservation. -/
@@ -106,11 +105,11 @@ def linesWithStock := relation sources fun p : ReservationSeek => {
 }
 
 /-- Continue the reservation order with stock attached to each selected line. -/
-def seekStockLines := linesWithStock.page {
-  orderBy := [
-    .number (path% units) .desc (some (path% afterQuantity)),
-    .string (path% line) .asc (some (path% afterId))]
-  limit := 2
+def seekStockLines := page linesWithStock fun row p => {
+  orderBy
+    row.units desc after p.afterQuantity
+    row.line asc after p.afterId
+  limit 2
 }
 
 /-- Rank the aggregate result using the complete varying group key for ties. -/
@@ -125,11 +124,11 @@ def rankedDemand := relation sources fun p : DemandSeek => {
 }
 
 /-- A stable page of totals even if many SKUs have equal demand. -/
-def seekDemand := rankedDemand.page {
-  orderBy := [
-    .number (path% total) .desc (some (path% afterUnits)),
-    .string (path% product) .asc (some (path% afterSku))]
-  limit := 2
+def seekDemand := page rankedDemand fun row p => {
+  orderBy
+    row.total desc after p.afterUnits
+    row.product asc after p.afterSku
+  limit 2
 }
 
 end Fulfillment

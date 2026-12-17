@@ -695,29 +695,44 @@ errors. See the [renamed fixture](../Tests/Rooted.lean) and
 
 ## Relational pagination
 
-Use [`Plan.page`](../Cohesive/Relations/Plan.lean) after any input that
-produces the required scalar fields. An ordered page is itself a relation.
-A child page runs once per correlated invocation. Projecting away a key
-after paging is safe. Applying that projection before the page would
-remove the field used to seek.
+Use the [page syntax](../Cohesive/Syntax/Relation.lean) with a catalog
+plan that exposes the ordering fields. An ordered page is itself a relation.
+A child page runs once per correlated invocation. You can project away a
+key after paging. Projecting it away earlier removes the field used to seek.
 
 ```lean
+open scoped Cohesive.RelationSyntax
+
 def Seek := shape { lastPriority : integer, lastId : text }
 
 -- The input candidates has parameters Seek and exposes priority and id.
-def nextPage := candidates.page {
-  orderBy := [
-    .number (path% priority) .desc (some (path% lastPriority)),
-    .string (path% id) .asc (some (path% lastId))]
-  limit := 20
+def nextPage := page candidates fun row p => {
+  orderBy
+    row.priority desc after p.lastPriority
+    row.id asc after p.lastId
+  limit 20
+}
+
+def firstPage := page candidates fun row p => {
+  orderBy
+    row.priority desc
+    row.id asc
+  limit 20
 }
 ```
 
-For the first page, leave off both `some` arguments. For an offset page
-use those same unbound keys and set `offset := 40`. See the
-[executable queries](../Tests/Queries.lean). A continuation must bind one
-argument of the same type per key. A nonzero offset cannot accompany a
-continuation. Limits are positive. Offsets and limits fit signed 32 bits.
+The first binder names a result row. The second names the invocation
+parameters. Lean infers integer or text from each row field and checks
+the paired parameter against that type. Both selectors can traverse
+required nested records. Order keys must be distinct. A continuation
+uses `after` on every key. For an offset page, use the first-page form
+and add `offset 40` after `limit 20`. Limits are positive. Offsets and
+limits fit signed 32 bits.
+
+The binders exist only during elaboration. The [equivalence proofs](../Examples/Proofs/Pagination.lean)
+show that these declarations reduce to the same [Plan.page](../Cohesive/Relations/Plan.lean)
+and [PageKey](../Cohesive/Relations/Pagination.lean) constructors used in
+programmatic queries. See the [executable cases](../Tests/Queries.lean).
 
 The order in this example means lower priorities follow the boundary,
 as do greater IDs at equal priority. Both interpreters use signed integers
@@ -835,18 +850,18 @@ The [fulfillment example](../Examples/Demand.lean) uses the same page
 operator at two different points in the query.
 
 ```lean
-def seekStockLines := linesWithStock.page {
-  orderBy := [
-    .number (path% units) .desc (some (path% afterQuantity)),
-    .string (path% line) .asc (some (path% afterId))]
-  limit := 2
+def seekStockLines := page linesWithStock fun row p => {
+  orderBy
+    row.units desc after p.afterQuantity
+    row.line asc after p.afterId
+  limit 2
 }
 
-def seekDemand := rankedDemand.page {
-  orderBy := [
-    .number (path% total) .desc (some (path% afterUnits)),
-    .string (path% product) .asc (some (path% afterSku))]
-  limit := 2
+def seekDemand := page rankedDemand fun row p => {
+  orderBy
+    row.total desc after p.afterUnits
+    row.product asc after p.afterSku
+  limit 2
 }
 ```
 

@@ -152,29 +152,31 @@ private def competingFailures : sources.Snapshot :=
      ("s", "west", "A", "A", Int64.maxValue.toInt, false, ()),
      ("t", "west", "A", "A", 1, false, ())], [], [], ())⟩
 
-open scoped Cohesive.ExpressionSyntax
-
 private def pageLines := relation sources fun _p : DemandFilter => {
   from r in Reservation
   select { id := r.id, quantity := r.quantity }
 }
 
-private def firstPage := pageLines.page {
-  orderBy := [.number (path% quantity) .desc, .string (path% id)]
-  limit := 2
+private def firstPage := page pageLines fun row p => {
+  orderBy
+    row.quantity desc
+    row.id asc
+  limit 2
 }
 
-private def nextPage := pageLines.page {
-  orderBy := [
-    .number (path% quantity) .desc (some (path% minimum)),
-    .string (path% id) .asc (some (path% orderId))]
-  limit := 2
+private def nextPage := page pageLines fun row p => {
+  orderBy
+    row.quantity desc after p.minimum
+    row.id asc after p.orderId
+  limit 2
 }
 
-private def offsetPage := pageLines.page {
-  orderBy := [.number (path% quantity) .desc, .string (path% id)]
-  offset := 2
-  limit := 2
+private def offsetPage := page pageLines fun row p => {
+  orderBy
+    row.quantity desc
+    row.id asc
+  limit 2
+  offset 2
 }
 
 private def ties : sources.Snapshot :=
@@ -240,11 +242,18 @@ def main : IO Unit := do
      ("west", stockRows, "A", 5, "c", ()), ("west", stockRows, "A", 1, "e", ()),
      ("east", stockRows, "A", 7, "", ()), ("west", stockRows, "missing", 6, "", ())]
   suite "fulfillment/stock-page" seekStockLines lines
-  suite "stockFirst" (linesWithStock.page {
-    orderBy := [.number (path% units) .desc, .string (path% line)], limit := 2 }) lines
-  suite "sumAfterJoin" (summedLines.page {
-    orderBy := [.number (path% units) .desc (some (path% afterQuantity)),
-                .string (path% sku) .asc (some (path% afterId))], limit := 2 })
+  suite "stockFirst" (page linesWithStock fun row p => {
+      orderBy
+        row.units desc
+        row.line asc
+      limit 2
+    }) lines
+  suite "sumAfterJoin" (page summedLines fun row p => {
+      orderBy
+        row.units desc after p.afterQuantity
+        row.sku asc after p.afterId
+      limit 2
+    })
     (lines.concat ("west", withItems, "A", 11, "", ()) |>.concat ("west", joinedMax, "A", 0, "", ()))
   let totals : List (String × sources.Snapshot × Record DemandSeek) :=
     [("west", stockRows, "A", 0, 6, "", ()), ("west", stockRows, "A", 0, 5, "Y", ()),
@@ -252,12 +261,23 @@ def main : IO Unit := do
      ("west", stockRows, "A", 0, 1, "X", ()), ("east", stockRows, "A", 0, 6, "", ()),
      ("west", stockRows, "missing", 0, 7, "", ()), ("west", overfull, "A", 99, 0, "z", ())]
   suite "fulfillment/demand-page" seekDemand totals
-  suite "demandFirst" (rankedDemand.page {
-    orderBy := [.number (path% total) .desc, .string (path% product)], limit := 2 }) totals
-  suite "joinAfterSum" (enrichedDemand.page {
-    orderBy := [.number (path% units) .desc (some (path% afterUnits)),
-                .string (path% sku) .asc (some (path% afterSku))], limit := 2 }) totals
-  suite "untiedDemand" (rankedDemand.page { orderBy := [.number (path% total)], limit := 1 }) totals
+  suite "demandFirst" (page rankedDemand fun row p => {
+      orderBy
+        row.total desc
+        row.product asc
+      limit 2
+    }) totals
+  suite "joinAfterSum" (page enrichedDemand fun row p => {
+      orderBy
+        row.units desc after p.afterUnits
+        row.sku asc after p.afterSku
+      limit 2
+    }) totals
+  suite "untiedDemand" (page rankedDemand fun row p => {
+      orderBy
+        row.total asc
+      limit 1
+    }) totals
   let seeks : List (String × sources.Snapshot × Record ReservationSeek) :=
     [("west", seekRows, "A", 3, "A", ()), ("west", seekRows, "A", 3, "B", ()),
      ("west", seekRows, "A", 3, "Z", ()), ("west", seekRows, "A", 3, "a", ()),
@@ -265,23 +285,46 @@ def main : IO Unit := do
      ("west", seekRows, "A", Int64.minValue.toInt, "end", ()),
      ("east", seekRows, "A", 3, "A", ()), ("west", seekRows, "absent", 1, "'", ())]
   suite "fulfillment/reservation-page" seekLines seeks
-  suite "startLines" (scopedLines.page {
-    orderBy := [.number (path% units) .desc, .string (path% line)], limit := 2 }) seeks
-  suite "skipLines" (scopedLines.page {
-    orderBy := [.number (path% units) .desc, .string (path% line)], offset := 2, limit := 2 }) seeks
-  suite "ascendingLines" (scopedLines.page {
-    orderBy := [.number (path% units) .asc (some (path% afterQuantity)),
-                .string (path% line) .asc (some (path% afterId))], limit := 2 }) seeks
-  suite "byLine" (scopedLines.page {
-    orderBy := [.string (path% line) .desc (some (path% afterId))], limit := 2 }) seeks
+  suite "startLines" (page scopedLines fun row p => {
+      orderBy
+        row.units desc
+        row.line asc
+      limit 2
+    }) seeks
+  suite "skipLines" (page scopedLines fun row p => {
+      orderBy
+        row.units desc
+        row.line asc
+      limit 2
+      offset 2
+    }) seeks
+  suite "ascendingLines" (page scopedLines fun row p => {
+      orderBy
+        row.units asc after p.afterQuantity
+        row.line asc after p.afterId
+      limit 2
+    }) seeks
+  suite "byLine" (page scopedLines fun row p => {
+      orderBy
+        row.line desc after p.afterId
+      limit 2
+    }) seeks
   let pages : List (String × sources.Snapshot × Record DemandFilter) :=
     [("west", ties, "😀", 3, ()), ("west", ties, "a", 2, ()), ("west", ties, "y", 3, ()),
      ("west", ties, "b", 9, ()), ("east", ties, "z", 3, ()), ("west", fixture, "r2", 4, ())]
   suite "firstPage" firstPage pages
   suite "nextPage" nextPage pages
   suite "offsetPage" offsetPage pages
-  suite "tiedPage" (pageLines.page { orderBy := [.number (path% quantity)], limit := 1 }) pages
-  suite "pagedGroups" (activeDemand.page { orderBy := [.string (path% sku)], limit := 2 }) matrix
+  suite "tiedPage" (page pageLines fun row p => {
+      orderBy
+        row.quantity asc
+      limit 1
+    }) pages
+  suite "pagedGroups" (page activeDemand fun row p => {
+      orderBy
+        row.sku asc
+      limit 2
+    }) matrix
   let edge : List (String × sources.Snapshot × Record DemandFilter) :=
     [[Int64.maxValue.toInt, 1, -1], [Int64.maxValue.toInt, 1],
      [Int64.minValue.toInt, -1], [-2, 1], [], [3, 3, 3]].map fun ns =>

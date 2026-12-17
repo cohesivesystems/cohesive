@@ -276,6 +276,72 @@ private def distinctBinder (name : Ident) (others : List Ident) : MacroM Unit :=
   if others.any (fun id => id.getId == name.getId) then
     Macro.throwErrorAt name "duplicate query binding"
 
+/-- Direction belongs to each key, including its exclusive continuation. -/
+declare_syntax_cat pageDirection
+private def ascKeyword := Parser.nonReservedSymbol "asc" (includeIdent := true)
+private def descKeyword := Parser.nonReservedSymbol "desc" (includeIdent := true)
+/-- Smaller values first. -/
+scoped syntax ascKeyword : pageDirection
+/-- Larger values first. -/
+scoped syntax descKeyword : pageDirection
+
+/-- A result selector paired with an optional invocation parameter. -/
+declare_syntax_cat pageOrdering
+/-- Backtrack before the next clause so `limit` remains an ordinary identifier. -/
+scoped syntax atomic(ident pageDirection) (&"after" ident)? : pageOrdering
+
+private def pageKeyword := Parser.nonReservedSymbol "page" (includeIdent := true)
+
+/-- Order the result of a catalog plan. Either all keys have a matching
+`after` parameter, or none do and an optional offset follows the limit.
+The two binders are lexical names only. Elaboration produces `Plan.page`. -/
+scoped syntax:lead (name := pageTerm) atomic(pageKeyword term:max "fun") ident ident "=>" "{"
+  &"orderBy" pageOrdering+ &"limit" term:max (&"offset" term:max)? "}" : term
+
+@[term_elab pageTerm] private def elabPage : TermElab := fun stx _ => do
+  let `(page $input:term fun $row:ident $args:ident => {
+    orderBy $[$entries:pageOrdering]* limit $count:term $[offset $skip:term]? }) := stx
+    | throwUnsupportedSyntax
+  liftMacroM <| distinctBinder args [row]
+  let plan ← elabTerm input none
+  let some ty ← whnfUntil (← instantiateMVars (← inferType plan)) ``Catalog.Plan
+    | throwErrorAt input "expected a catalog plan"
+  let #[_, params, result] := ty.getAppArgs | throwErrorAt input "expected a catalog plan"
+  let mut keys : Array Term := #[]
+  let mut seen : Array Name := #[]
+  let mut seek := false
+  for entry in entries do
+    let `(pageOrdering| $field:ident $dir:pageDirection $[after $arg:ident]?) := entry
+      | throwUnsupportedSyntax
+    let path ← liftMacroM <| ExpressionSyntax.scopedPath row field
+    if seen.contains path.getId then throwErrorAt field "duplicate page key '{field.getId}'"
+    if seen.isEmpty then seek := arg.isSome
+    else if seek != arg.isSome then throwErrorAt entry "supply after on every page key or none"
+    seen := seen.push path.getId
+    let (selector, kind) ← ExpressionSyntax.resolvePath path result
+    let ctor ← if ← isDefEq kind (mkConst ``integer) then `(Catalog.PageKey.number)
+      else if ← isDefEq kind (mkConst ``text) then `(Catalog.PageKey.string)
+      else throwErrorAt field "page keys must be required integer or text fields"
+    let direction ← match dir with
+      | `(pageDirection| asc) => `(Catalog.Direction.asc)
+      | `(pageDirection| desc) => `(Catalog.Direction.desc)
+      | _ => throwUnsupportedSyntax
+    let boundary ← match arg with
+      | none => `(none)
+      | some id => do
+        let parameter ← liftMacroM <| ExpressionSyntax.scopedPath args id
+        let (cursor, actual) ← ExpressionSyntax.resolvePath parameter params
+        unless ← isDefEq actual kind do
+          throwErrorAt id "after parameter '{id.getId}' must match the type of '{field.getId}'"
+        `(some $cursor)
+    keys := keys.push (← withRef entry `($ctor $selector $direction $boundary))
+  if seek then
+    if let some offset := skip then throwErrorAt offset "cannot combine offset with after"
+  let offset ← match skip with | some n => pure n | none => `(0)
+  let spec ← `(Catalog.Page.mk [$keys,*] $count $offset)
+  let specType := mkApp (mkConst ``Catalog.Page) (mkApp2 (mkConst ``Catalog.PageKey) result params)
+  mkAppM ``Catalog.Plan.page #[plan, ← elabTermEnsuringType spec specType]
+
 /-- Grouped queries and derived tables. In a binding such as
 `with totals := scalar demand { sku := r.sku }`, later fields use `r.totals`. -/
 scoped syntax "relation" term:max "fun" ident ":" term:max "=>" "{"
