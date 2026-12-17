@@ -246,6 +246,28 @@ public sealed class TransitionReferenceInterpreterTests
     }
 
     [Fact]
+    public void AdmissionDetailFollowsTheCurrentObservationAcrossRepeatedDecisions()
+    {
+        var fixture = Ek01Fixture();
+        var input = Object(fixture.Definition.Input,
+            ("approved", ObservationValue.FromBool(true)),
+            ("decision", ObservationValue.FromString("hold")));
+        TransitionTraceEvent Check(string status)
+        {
+            var decision = TransitionReferenceInterpreter.DecideSparse(fixture.Plan, new(status), input,
+                [Entry(fixture.Plan, "status", ObservationValue.FromString(status)),
+                 Entry(fixture.Plan, "eligible", ObservationValue.FromBool(true))]);
+            return Assert.Single(decision.Evidence.Trace, e => e.Kind == TransitionTraceEventKind.AdmissionEvaluated);
+        }
+
+        var rejected = Check("closed");
+        var admitted = Check("pending");
+        Assert.Equal("false", rejected.Detail);
+        Assert.Equal("true", admitted.Detail);
+        Assert.Same(rejected, Check("closed"));
+    }
+
+    [Fact]
     public void Decide_AdmissionRejectedShortCircuitsBodyAndCommit()
     {
         var fixture = Ek01Fixture();
@@ -527,7 +549,7 @@ public sealed class TransitionReferenceInterpreterTests
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
-    public void LiteralOutcomeSharesOnlyTheValueAcrossActivations(bool typed)
+    public void LiteralOutcomeSharesImmutableValueAndMetadataAcrossActivations(bool typed)
     {
         Expr result = typed
             ? new LiteralExpr(StringContract.Type!, ObservationValue.FromString("ok"))
@@ -544,6 +566,40 @@ public sealed class TransitionReferenceInterpreterTests
         Assert.NotEqual(first.Evidence.Activation, second.Evidence.Activation);
         Assert.Equal(TransitionTraceEventKind.OutcomeReturned, Assert.Single(first.Evidence.Trace).Kind);
         Assert.Equal(first.Evidence.Trace.ToArray(), second.Evidence.Trace.ToArray());
+    }
+
+    [Fact]
+    public async Task ReusedTraceMetadataDoesNotShareWritesOrNormalizedOutcomes()
+    {
+        var definition = Definition(Sequence("root",
+            Set("set-status", "status", Expr.Const("same")),
+            Outcome("outcome", TransitionOutcomeDisposition.Applied, "ok")),
+            observation: ObjectContract(new ObjectFieldTypeDef("status", StringContract.Type!)));
+        var plan = Compile(definition);
+        var input = EmptyInput(definition.Input);
+        TransitionDecision Run(string value) => TransitionReferenceInterpreter.DecideSparse(
+            plan, new(value), input, [Entry(plan, "status", ObservationValue.FromString(value))]);
+
+        var results = await Task.WhenAll(Enumerable.Range(0, 64)
+            .Select(i => Task.Run(() => Run(i % 2 == 0 ? "same" : $"old-{i}"))));
+        var reference = Run("other").Evidence.Trace;
+        for (var i = 0; i < results.Length; i++)
+        {
+            var decision = results[i];
+            var events = decision.Evidence.Trace;
+            Assert.Equal([0, 1, 2], events.Select(item => item.Sequence));
+            Assert.Equal(TransitionTraceEventKind.ObservationRead, events[0].Kind);
+            Assert.Equal("status", events[0].Access!.Path!.Value.ToString());
+            Assert.NotSame(reference[1], events[1]);
+            Assert.Equal(i % 2 == 0 ? "same" : $"old-{i}", events[1].Before!.Value?.String);
+            Assert.Equal(i % 2 != 0, events[1].Changed);
+            Assert.Equal(i % 2 == 0 ? TransitionDecisionKind.NoChange : TransitionDecisionKind.Applied, decision.Kind);
+            Assert.Equal(decision.Kind.ToString(), events[2].Detail);
+        }
+        var next = Run("other").Evidence.Trace;
+        Assert.Same(reference[0], next[0]);
+        Assert.Same(reference[2], next[2]);
+        Assert.NotSame(reference[1], next[1]);
     }
 
     [Fact]

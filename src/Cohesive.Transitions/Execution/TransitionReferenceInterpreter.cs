@@ -1,4 +1,5 @@
 using System.Collections.Immutable;
+using System.Runtime.CompilerServices;
 using Cohesive.Execution;
 using Cohesive.Model.Expressions;
 using Cohesive.Model.Serialization;
@@ -169,7 +170,12 @@ public static class TransitionReferenceInterpreter
         ExecutionNodeId evaluationNode;
         bool evaluatingCandidate;
         Dictionary<ValueBindingId, PortableExpressionValue> evaluationScope;
-        readonly List<TransitionTraceEvent> trace = [];
+        // Bounded by plan lifetime and a short prefix. Only metadata goes here,
+        // never the activation, input, observed values, writes or emitted payloads.
+        const int SharedPositions = 16;
+        static readonly ConditionalWeakTable<CompiledTransitionPlan, TransitionTraceEvent?[]> metadata = new();
+        readonly TransitionTraceEvent?[] templates;
+        readonly ImmutableArray<TransitionTraceEvent>.Builder trace;
 
         // A creation can return without a read, patch, emission or movement. Only
         // the path that produces one needs storage. Trace every occurrence separately.
@@ -188,6 +194,10 @@ public static class TransitionReferenceInterpreter
             bool subjectAbsent)
         {
             this.plan = plan;
+            templates = metadata.GetValue(plan, static _ => new TransitionTraceEvent?[SharedPositions]);
+            // A simple creation records initialization and its outcome. When full,
+            // the builder can transfer the array directly to the decision.
+            trace = ImmutableArray.CreateBuilder<TransitionTraceEvent>(subjectAbsent ? 2 : 4);
             this.activation = activation;
             this.subjectAbsent = subjectAbsent;
             observation = activation.Observation;
@@ -214,7 +224,7 @@ public static class TransitionReferenceInterpreter
                         precondition.Id,
                         candidateState: false,
                         operation: "Transition admission predicate");
-                    AddTrace(
+                    AddMetadata(
                         TransitionTraceEventKind.AdmissionEvaluated,
                         precondition.Id,
                         detail: admitted ? "true" : "false");
@@ -225,7 +235,7 @@ public static class TransitionReferenceInterpreter
                             plan.Definition.Outcome,
                             precondition.Id,
                             candidateState: false);
-                        AddTrace(
+                        AddMetadata(
                             TransitionTraceEventKind.OutcomeReturned,
                             precondition.Id,
                             detail: TransitionDecisionKind.AdmissionRejected.ToString());
@@ -291,7 +301,9 @@ public static class TransitionReferenceInterpreter
                     kind = TransitionDecisionKind.NoChange;
                     // Receipt evidence describes the realized decision, including no-op normalization,
                     // rather than retaining the authored Applied category after it has changed.
-                    var outcomeIndex = trace.FindLastIndex(static item => item.Kind == TransitionTraceEventKind.OutcomeReturned);
+                    var outcomeIndex = trace.Count - 1;
+                    while (trace[outcomeIndex].Kind != TransitionTraceEventKind.OutcomeReturned)
+                        outcomeIndex--;
                     trace[outcomeIndex] = new(trace[outcomeIndex].Sequence, TransitionTraceEventKind.OutcomeReturned,
                         terminal.Node, detail: kind.ToString());
                 }
@@ -777,7 +789,7 @@ public static class TransitionReferenceInterpreter
                     movement.Id,
                     candidateState: false,
                     scope);
-                AddTrace(
+                AddMetadata(
                     TransitionTraceEventKind.OutcomeReturned,
                     movement.Id,
                     detail: TransitionDecisionKind.AdmissionRejected.ToString());
@@ -832,7 +844,7 @@ public static class TransitionReferenceInterpreter
                     $"Outcome '{outcome.Id.Value}' has no supported disposition.",
                     outcome.Id)
             };
-            AddTrace(TransitionTraceEventKind.OutcomeReturned, outcome.Id, detail: kind.ToString());
+            AddMetadata(TransitionTraceEventKind.OutcomeReturned, outcome.Id, detail: kind.ToString());
             return new(kind, value, outcome.Id);
         }
 
@@ -905,7 +917,7 @@ public static class TransitionReferenceInterpreter
                     candidateState: true,
                     operation: "Transition invariant",
                     bindings);
-                AddTrace(
+                AddMetadata(
                     TransitionTraceEventKind.InvariantEvaluated,
                     invariant.Id,
                     detail: holds ? "true" : "false");
@@ -1153,7 +1165,7 @@ public static class TransitionReferenceInterpreter
                 (observedReads ??= []).Add(access, portable);
             }
 
-            AddTrace(TransitionTraceEventKind.ObservationRead, node, access: access);
+            AddMetadata(TransitionTraceEventKind.ObservationRead, node, access: access);
             return PortableExpressionValue.FromPortable(portable);
         }
 
@@ -1302,7 +1314,7 @@ public static class TransitionReferenceInterpreter
         TransitionExecutionEvidence Evidence() => new(
             plan.DefinitionReference,
             activation.Id,
-            [.. trace], plan.Definition.MachineBinding);
+            trace.DrainToImmutable(), plan.Definition.MachineBinding);
 
         DocumentValidationDiagnostic? ValidateActivation()
         {
@@ -1509,10 +1521,29 @@ public static class TransitionReferenceInterpreter
             AddTrace(kind, patch.Node, path: patch.Path, before: patch.Before, after: patch.After, changed: changed);
         }
 
+        // Sequence is the slot index. A different branch, read path or predicate
+        // result always gets its own event. A race can only cost an extra allocation.
+        void AddMetadata(TransitionTraceEventKind kind, ExecutionNodeId node,
+            TransitionObservationAccess? access = null, string? detail = null)
+        {
+            var sequence = trace.Count;
+            var prior = sequence < templates.Length ? Volatile.Read(ref templates[sequence]) : null;
+            if (prior is not null && prior.Kind == kind && prior.Node == node
+                && prior.Access == access && prior.Detail == detail)
+            {
+                trace.Add(prior);
+                return;
+            }
+
+            var item = new TransitionTraceEvent(sequence, kind, node, access, detail: detail);
+            if (prior is null && sequence < templates.Length)
+                Interlocked.CompareExchange(ref templates[sequence], item, null);
+            trace.Add(item);
+        }
+
         void AddTrace(
             TransitionTraceEventKind kind,
             ExecutionNodeId node,
-            TransitionObservationAccess? access = null,
             FieldPath? path = null,
             ExecutionNodeId? selectedCase = null,
             PortableValue? before = null,
@@ -1524,7 +1555,7 @@ public static class TransitionReferenceInterpreter
             trace.Count,
             kind,
             node,
-            access,
+            access: null,
             path,
             selectedCase,
             before,

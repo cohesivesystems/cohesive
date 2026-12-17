@@ -274,6 +274,13 @@ unobserved access, represented by no entry, from an observed `Absent`, `Null`, `
 Full-state evaluation resolves the same semantic field accesses from the supplied aggregate value, so both modes
 produce path-level actual-read evidence.
 
+The interpreter records every occurrence in a decision-local immutable array builder.
+For each live compiled plan it can reuse one immutable metadata event at each of the first
+16 positions. The sequence, kind, node, access path and detail must match. Different branches
+and longer traces still append their exact events. A no-op replaces the local outcome entry.
+Initialization, writes, routing and emission events remain local to the decision. The weak
+plan key lets the templates expire with the plan.
+
 Empty frames share immutable storage. Frames with one entry resolve by exact access equality, and larger
 frames retain sorted entries and an index. The compiler reserves the input binding, so it resolves directly
 from the activation even in nested scopes. Each decision engine resolves its expressions directly. Expressions run
