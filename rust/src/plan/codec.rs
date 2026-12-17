@@ -61,6 +61,8 @@ pub(crate) enum Capability {
     AtomicReceipts,
     #[serde(rename = "atomic-workflows")]
     AtomicWorkflows,
+    #[serde(rename = "cardinality-handlers")]
+    CardinalityHandlers,
     #[serde(rename = "catalog-query")]
     CatalogQuery,
     #[serde(rename = "checked-i64")]
@@ -117,6 +119,7 @@ impl TryFrom<String> for Capability {
             "atomic-entity" => Ok(Self::AtomicEntity),
             "atomic-receipts" => Ok(Self::AtomicReceipts),
             "atomic-workflows" => Ok(Self::AtomicWorkflows),
+            "cardinality-handlers" => Ok(Self::CardinalityHandlers),
             "catalog-query" => Ok(Self::CatalogQuery),
             "checked-i64" => Ok(Self::CheckedI64),
             "create-if-absent" => Ok(Self::CreateIfAbsent),
@@ -1246,6 +1249,8 @@ pub(in crate::plan) mod process {
         ),
         #[serde(rename = "match")]
         Match(String, String, Box<Self>, Box<Self>),
+        #[serde(rename = "matchOne")]
+        MatchOne(String, Box<Self>, Box<Self>, Box<Self>),
         #[serde(rename = "nonempty")]
         Nonempty(String, String, Box<Self>),
         #[serde(rename = "one")]

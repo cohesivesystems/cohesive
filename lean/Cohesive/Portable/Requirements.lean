@@ -19,6 +19,8 @@ inductive Capability where
   | «atomic-receipts»
   /-- Transactional execution of a whole attempt or an explicit block. -/
   | «atomic-workflows»
+  /-- Singleton cardinality mismatches have executable failure branches. -/
+  | «cardinality-handlers»
   /-- Queries can resolve named source catalogs. -/
   | «catalog-query»
   /-- Integer operations check the signed 64-bit range. -/
@@ -104,6 +106,9 @@ def Application.Definition.requirements (d : Application.Definition) : List Capa
   for w in d.workflows do
     tags := (tags.insert .workflows).insert .enums
     if w.definition.atomicIsolation.isSome || w.definition.entry.hasScopes then tags := tags.insert .«atomic-workflows»
+    if w.definition.entry.hasCardinalityHandlers ||
+        w.definition.continuations.any (·.2.hasCardinalityHandlers) then
+      tags := tags.insert .«cardinality-handlers»
     if w.definition.entry.hasSaga then tags := tags.insert .«saga-compensation»
     if w.definition.durability == .required then tags := tags.insert .«durable-workflows»
     if !w.definition.input.fields.isEmpty then tags := tags.insert .refinements

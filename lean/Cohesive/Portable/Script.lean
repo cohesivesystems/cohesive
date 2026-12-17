@@ -284,10 +284,12 @@ def Rows.iterate (rows : Rows i r db params row) (policy : Iteration (Path row t
 
 /-- Introduce a typed singleton for the remaining statements. Only the success
 branch has a row. Its terminal outcome completes the enclosing workflow. -/
-def Rows.requireOne (rows : Rows i r db params row) (empty multiple : Case r)
+def Rows.requireOne (rows : Rows i r db params row) (empty multiple : Script i r (Case r))
     (rest : Item i row → Script (Focus i row) r (Case r)) : Script i r (Case r) :=
   ⟨fun _ label => do
     let ((_, next), _) := ((rest ⟨⟩).lower Script.finish (label ++ "_one")).run {}
-    return (label, .one rows.name rows.query empty multiple next)⟩
+    let (_, onEmpty) ← empty.lower Script.finish (label ++ "_empty")
+    let (_, onMany) ← multiple.lower Script.finish (label ++ "_many")
+    return (label, .one rows.name rows.query onEmpty onMany next)⟩
 
 end Cohesive.Portable.Workflow

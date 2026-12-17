@@ -70,9 +70,7 @@ def cancelRemainder : Workflow Benchmark.Key Outcome :=
     workflow "orders/cancel" 1 fun input => do
       require exists summary(input.orderId) else .missing
       let rows ← fetch reservations { orderId := input.orderId }
-      let line ← require one rows
-        empty .conflict
-        many .conflict
+      let line ← require one rows else .conflict
       require line.cancelled == 0 else .ok
       require call cancel(input.orderId) { quantity := line.quantity } else abort .conflict
       require call Benchmark.putBack(line.sku) { quantity := line.remaining } else abort .conflict
@@ -83,8 +81,8 @@ The HTTP declaration adds a result query and a closed outcome mapping.
 Both the process and the query must take the same named text parameter.
 
 ```lean
-.transaction "cancel" .post "/orders/{id}/cancel-remainder" cancelRemainder
-  (respond { ok => 200, missing => 404, conflict => 409 }) balance
+.post "cancel" "/orders/{id}/cancel-remainder" (.transaction cancelRemainder balance)
+  (respond { ok => 200, missing => 404, conflict => 409 })
 ```
 
 - A bodyless request starts a fresh attempt. A GET can use the same binding
@@ -352,6 +350,13 @@ multiple blocks, follow the incomplete-claim rule above. A journal worker
 retries the unpublished block under the original invocation identity.
 
 ## C# reconciliation
+
+The C# [query cardinality contracts](../../src/Cohesive.Processes/README.md#exactly-one-relation-row)
+distinguish an empty result, an ambiguous result and an adapter fault.
+Lean selects `.empty` or `.many` from an already captured bag. A handler
+can return, abort, or run a terminal sequence of local steps. It cannot
+use the missing row. PostgreSQL currently acquires the bounded source
+snapshot, so no two-row SQL optimization is implied.
 
 The C# [process definition](../../src/Cohesive.Processes/IR/ProcessDefinition.cs),
 [atomic binding](../../src/Cohesive.Processes/Execution/AtomicProcessBinding.cs)

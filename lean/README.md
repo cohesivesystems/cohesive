@@ -98,6 +98,32 @@ nor `.call submit (path% order) () …` needs a response table. The private
 `release` command has no public binding. Rebuild linked applications with
 the matching Rust host when moving from operation-level status tables.
 
+### Choose the HTTP verb first
+
+Use `.get` and `.post` for single-route declarations. In
+[the remainder example](Examples/Remainder.lean) each route keeps its
+name, path, typed handler and response mapping together.
+
+```lean
+endpoints := [
+  .get "order" "/orders/{id}" summary,
+  .post "ship" "/orders/{id}/ship" (.action ship .json summary)
+    (respond { applied => 200, conflict => 409 }),
+  .post "cancel" "/orders/{id}/cancel-remainder" (.transaction cancelRemainder balance)
+    (respond { ok => 200, missing => 404, conflict => 409 }),
+  .get "balance" "/orders/{id}/reservation-balance" (.transaction lookupBalance balance)
+    (respond { found => 200, missing => 404 }) ]
+```
+
+The handler determines the response type. Supply a point read directly
+for GET, a named projection with `(.view orderDetails)`, or a catalog
+query directly for POST. An action is POST-only. Its last optional
+argument selects the error body, defaulting to `.code`.
+A transaction uses one path key for both the workflow and its final
+query. The linker checks every branch of a GET for writes.
+[Asynchronous workflows](Examples/Benchmark.lean) still use one
+`.asyncWorkflow` declaration for the paired admission and polling routes.
+
 ### Inspect a command before serialization
 
 Import `Examples.Store` and evaluate the following expression. This runs
@@ -204,6 +230,7 @@ import Examples.Store
     else match endpoint with
       | .http route => some (route.path, endpoint.target.revision)
       | .admission _ path _ _ | .view _ path _ _ => some (path, endpoint.target.revision)
+      | .transaction _ _ path .. => some (path, endpoint.target.revision)
       | .jsonLines method _ => some (method, endpoint.target.revision)
 -- Except.ok [("/fulfill", 2), ("fulfill", 2)]
 ```
@@ -352,8 +379,8 @@ def viewApi : Api where
   name := "orders"
   defaults := { viewLimits := { maxRows := 1000, maxBytes := 1_000_000 } }
   endpoints := [
-    .view "details" "/orders/{id}/details" orderDetails,
-    .view "availability" "/orders/{id}/availability" availability ]
+    .get "details" "/orders/{id}/details" (.view orderDetails),
+    .get "availability" "/orders/{id}/availability" (.view availability) ]
 ```
 
 The type of `orderDetails` is `OrderedView details`. Both named views
@@ -424,9 +451,9 @@ def ordersApi : Api where
   name := "orders"
   defaults := { viewLimits := { maxRows := 1000, maxBytes := 1_000_000 } }
   endpoints := [
-    .view "details" "/orders/{id}/details" orderDetails,
-    .view "availability" "/orders/{id}/availability" availability
-      (limits := { maxRows := 500 }) ]
+    .get "details" "/orders/{id}/details" (.view orderDetails),
+    .get "availability" "/orders/{id}/availability"
+      (.view availability (limits := { maxRows := 500 })) ]
 
 def exampleApp : Application :=
   { Benchmark.service with
@@ -760,8 +787,26 @@ source row supplies the partition. `Reference.same_partition` proves that a
 matching target has that partition. A reference denotes a typed key and
 makes no claim about whether the row exists.
 
-Declare the module with `entityModule Reservation references [reservationOrder, reservationItem] { … }`.
-Its seeds are rows. The exporter derives each ID and collects the root and
+Inside an entity module, declare references by field and target.
+
+```lean
+def lines := entityModule Reservation {
+  references {
+    orderId → Order
+    sku → InventoryItem
+  }
+  invariant := 1 <= entity.quantity && entity.quantity <= maxUnits
+  transitions := [Benchmark.recordLine]
+  queries := [Benchmark.byId]
+  creates := [Benchmark.initial]
+}
+```
+
+The block resolves direct text fields on `Reservation`. The partition field
+cannot serve as the referenced ID. Keep a named `Reservation.references`
+handle for use in other expressions or for the existing list form.
+Inline invariants use the transition expression language with only the
+`entity` binding. The module's seeds are rows. The exporter derives each ID and collects the root and
 its direct targets in canonical ID order. Both export and runtime admission
 reject key writes, including writes in branches. The portable target currently
 supports one root per module and no refinements on reference targets.
@@ -1156,8 +1201,9 @@ def markReleased : Transition Reservation MarkReleased ReleaseResult Reservation
     return .marked
   }
 
-def reservations := entityModule Reservation references [reservationOrder, reservationItem] {
-  invariant := transitionExpr% 1 <= entity.quantity && entity.quantity <= lit(Int32.maxValue.toInt)
+def reservations := entityModule Reservation {
+  references { orderId → Order, sku → InventoryItem }
+  invariant := 1 <= entity.quantity && entity.quantity <= lit(Int32.maxValue.toInt)
   seeds := [sample "west", sample "east"]
   transitions := [markReleased]
 }
@@ -1721,15 +1767,31 @@ with `fetch`. Lean infers the row shape from the declaration.
 def review : Workflow DemandFilter Review :=
   workflow "fulfillment/review" 1 fun request => do
     let lines ← fetch demand { orderId := request.orderId, minimum := request.minimum }
-    let line ← require one lines
-      empty .absent
-      many .multiple
+    let line ← require one lines else
+      | .empty => return .absent
+      | .many => return .multiple
     require line.units <= 4 else .bulk
     return .standard
 ```
 
-Choose the construct that expresses the business rule. These forms use the
-already fetched result without issuing another read.
+When both outcomes coincide, use `let line ← require one lines else .conflict`.
+Use `else abort .conflict` to roll back either mismatch in an atomic attempt.
+An explicit match must handle both cases exactly once. Only the success path
+can refer to `line`. A handler can run a local terminal program using the
+original request, for example
+
+```lean
+let line ← require one rows else
+  | .empty => abort .missing
+  | .many => do
+    require exists summary(input.orderId) else abort .missing
+    abort .conflict
+```
+
+Cardinality checks inspect the captured rows once. Adapter faults still
+propagate independently. The two-return form keeps the existing `one`
+encoding. Executable arms require the `cardinality-handlers` capability
+and use `matchOne`. See the [rollback test](Examples/Proofs/Remainder.lean).
 
 | Workflow statement | Effect |
 | --- | --- |
@@ -1737,7 +1799,7 @@ already fetched result without issuing another read.
 | `for line in lines do` | Run the body sequentially in result order, including duplicates. Skip it for zero rows. |
 | `parallel for line in lines limit 4 do` | Admit up to four independent rows together. Continue after all batches succeed. |
 | `parallel for line in lines partition by line.sku limit 4 do` | Run up to four distinct SKUs together. Process every occurrence of each SKU in result order. |
-| `let line ← require one lines empty .absent many .multiple` | Bind exactly one row for the rest of the block. Otherwise return the corresponding outcome. |
+| `let line ← require one lines else .conflict` | Bind exactly one row for the rest of the block. Otherwise return `.conflict`. |
 | `require line.units <= request.capacity else .oversized` | Return `.oversized` from the workflow if the predicate is false, even inside a loop. |
 
 The [picking walkthrough](../rust/DATABASES.md#use-query-rows-in-a-workflow)

@@ -92,12 +92,12 @@ fn lexical_scope_capabilities_follow_control_edges_only() {
     p["model"]["workflows"][0][1]["entry"]["choice"][2]["atomic"][0] = json!("serializable");
     assert_ne!(before, semantic(&p));
     let mut tags = BTreeSet::new();
-    scope_requirements(
+    workflow_requirements(
         &json!({"choice":[{"lit":{"atomic":1,"saga":1}},{"return":"ok"},{"fail":"ok"}]}),
         &mut tags,
     );
     assert!(tags.is_empty());
-    scope_requirements(
+    workflow_requirements(
         &json!({"choice":[{"lit":true},{"return":"ok"},{"saga":[]}]}),
         &mut tags,
     );
@@ -105,6 +105,19 @@ fn lexical_scope_capabilities_follow_control_edges_only() {
         tags,
         BTreeSet::from([Capability::AtomicWorkflows, Capability::SagaCompensation])
     );
+}
+
+#[test]
+fn cardinality_capability_follows_handlers_but_not_literals_or_simple_returns() {
+    let mut tags = BTreeSet::new();
+    let mut entry = json!({"fetch":["rows",{},{"matchOne":"literal"},
+        {"one":["rows","empty","many",{"return":"ok"}]}]});
+    workflow_requirements(&entry, &mut tags);
+    assert!(tags.is_empty());
+    entry["fetch"][3] =
+        json!({"matchOne":["rows",{"fail":"empty"},{"return":"many"},{"return":"ok"}]});
+    workflow_requirements(&entry, &mut tags);
+    assert_eq!(tags, BTreeSet::from([Capability::CardinalityHandlers]));
 }
 
 #[test]

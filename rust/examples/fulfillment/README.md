@@ -33,8 +33,8 @@ def entityApi : Api where
     .post "draft" "/orders" draft,
     .get "order" "/orders/{id}" orderSummary,
     .get "stock" "/inventory/{id}" stockSummary,
-    .action "submit" "/orders/{id}/submit" submit (.fixed ())
-      (respond { submitted => 200, notDraft => 409 }) orderSummary .code ]
+    .post "submit" "/orders/{id}/submit" (.action submit (.fixed ()) orderSummary)
+      (respond { submitted => 200, notDraft => 409 }) ]
 ```
 
 The [linker](../../../lean/Cohesive/Portable/Link.lean) checks exact

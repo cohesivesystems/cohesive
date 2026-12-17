@@ -78,9 +78,18 @@ fn condition(op: &Value) -> Check<Option<SubjectCondition>> {
         .transpose()
 }
 
-// Only visit control edges of the finite serial profile. Payload literals
+// Only visit workflow control edges. Payload literals
 // with a field named "atomic" must never manufacture a capability.
-fn scope_requirements(node: &Value, tags: &mut BTreeSet<Capability>) {
+fn workflow_requirements(node: &Value, tags: &mut BTreeSet<Capability>) {
+    if node.get("matchOne").is_some() {
+        tags.insert(Capability::CardinalityHandlers);
+        return;
+    }
+    if let Some(join) = node.pointer("/fork/join") {
+        workflow_requirements(&join["yes"], tags);
+        workflow_requirements(&join["no"], tags);
+        return;
+    }
     if node.get("saga").is_some() {
         tags.extend([Capability::AtomicWorkflows, Capability::SagaCompensation]);
         return;
@@ -88,11 +97,19 @@ fn scope_requirements(node: &Value, tags: &mut BTreeSet<Capability>) {
     if node.get("atomic").is_some() {
         tags.insert(Capability::AtomicWorkflows);
     }
-    for edge in ["choice", "perform", "match", "atomic", "rollback"] {
+    for (edge, count) in [
+        ("choice", 2),
+        ("perform", 2),
+        ("match", 2),
+        ("atomic", 2),
+        ("rollback", 1),
+        ("fetch", 1),
+        ("nonempty", 1),
+        ("forEach", 1),
+    ] {
         if let Some(parts) = node.get(edge).and_then(Value::as_array) {
-            let count = if edge == "rollback" { 1 } else { 2 };
             for child in parts.iter().rev().take(count) {
-                scope_requirements(child, tags);
+                workflow_requirements(child, tags);
             }
             return;
         }
@@ -168,7 +185,10 @@ fn normalize(model: &mut Value, results: &[(Target, EnumSchema)]) -> Check<BTree
             return Err(format!("workflow result mismatch for '{}'", target.id));
         }
         let body = pair.get_mut(1).ok_or("expected workflow body")?;
-        scope_requirements(&body["entry"], &mut tags);
+        workflow_requirements(&body["entry"], &mut tags);
+        for block in array(body, "continuations")? {
+            workflow_requirements(&block[1], &mut tags);
+        }
         if let Some(value) = body.get("atomicIsolation") {
             super::codec::Isolation::deserialize(value)
                 .map_err(|_| "invalid workflow isolation")?;

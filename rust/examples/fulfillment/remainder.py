@@ -29,15 +29,37 @@ def fixture():
     return data
 
 
+def package(tmp, raw):
+    digest = hashlib.sha256(raw.encode()).hexdigest()
+    path = tmp / digest
+    path.write_text('{"sha256":"' + digest + '","model":' + raw + '}')
+    return path
+
+
+def cardinality(args, tmp, url, sql):
+    # The very same Lean definition runs under Workflow.runAtomic. A
+    # provisional shipment exposes an accidental return in either error arm.
+    raw = subprocess.check_output(["lake", "env", "lean", "-DwarningAsError=true",
+                                   "Tests/Cardinality.lean"], cwd=ROOT / "lean", text=True).strip()
+    with serve(args, tmp, url, fixture(), package(tmp, raw)) as base:
+        before = sql("SELECT key,version,body FROM cohesive.entities ORDER BY ordinal")
+        assert send(base, "POST", "/orders/absent/probe", 404) == {"code": "OrderMissing"}
+        assert send(base, "POST", "/orders/many/probe", 409) == {"code": "OrderRemainderNotCancellable"}
+        assert sql("SELECT key,version,body FROM cohesive.entities ORDER BY ordinal") == before
+        assert sql("SELECT count(*) FROM cohesive.receipts") == "0"
+        assert send(base, "POST", "/orders/legacy/probe", 200) == dict(
+            id="legacy", status="Packed", shipped=2, cancelled=0, outstanding=1)
+        assert sql("SELECT count(*) FROM cohesive.receipts") == "1"
+    print("Cardinality handlers matched Lean for zero, one and many rows")
+
+
 def admission(args, tmp, url):
     # Replace the digest so the reader has to validate the actual policy.
     def reject(index, value, reason):
         model = json.loads(args.artifact.read_bytes())["model"]
         model["program"]["endpoints"][3]["transaction"][index] = value
         raw = json.dumps(model, ensure_ascii=False, separators=(",", ":"))
-        digest = hashlib.sha256(raw.encode()).hexdigest()
-        path = tmp / digest
-        path.write_text('{"sha256":"' + digest + '","model":' + raw + '}')
+        path = package(tmp, raw)
         result = subprocess.run([args.host, "inspect-infra", path], capture_output=True, timeout=15,
                                 env=dict(os.environ, COHESIVE_RESOURCE_primary=url))
         assert result.returncode and reason in result.stderr, result.stderr
@@ -161,3 +183,5 @@ if __name__ == "__main__":
                         args.artifact], cwd=ROOT / "lean", check=True)
         with temporary_postgres("postgres:17-alpine") as (url, sql):
             exercise(args, tmp, url, sql)
+        with temporary_postgres("postgres:17-alpine") as (url, sql):
+            cardinality(args, tmp, url, sql)

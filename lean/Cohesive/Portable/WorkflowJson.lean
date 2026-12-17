@@ -37,7 +37,11 @@ private def flow : Flow result → Json
   | .rollback reason handler => node (.rollback reason.wire (flow handler))
   | .fetch name q args next => node (.fetch name q (arguments args) (flow next))
   | .nonempty name empty next => node (.nonempty name empty.wire (flow next))
-  | .one name empty multiple next => node (.one name empty.wire multiple.wire (flow next))
+  | .one name empty multiple next =>
+    -- Keep the original bytes for two plain returns, regardless of syntax.
+    match empty, multiple with
+    | .done a, .done b => node (.one name a.wire b.wire (flow next))
+    | _, _ => node (.matchOne name (flow empty) (flow multiple) (flow next))
   | .forEach name policy body next => node (.forEach name policy (flow body) (flow next))
   | .invokeProcess child args accepted rejected =>
     node (.invokeProcess child (arguments args) accepted.value.wire rejected.wire)

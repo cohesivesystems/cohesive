@@ -76,6 +76,9 @@ inductive Flow (Next : Type) where
   | nonempty : String → String → Next → Flow Next
   /-- Empty and multiple exits followed by singleton scope. -/
   | one : String → String → String → Next → Flow Next
+  /-- Explicit empty and multiple programs run with the original request.
+  Only the last program receives a row. -/
+  | matchOne : String → Next → Next → Next → Flow Next
   /-- Iteration policy, row action and outer continuation. -/
   | forEach : String → Workflow.Iteration String → Next → Next → Flow Next
   /-- Child target and arguments, accepted child token and rejected parent token. -/

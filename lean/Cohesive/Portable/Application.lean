@@ -428,7 +428,7 @@ inductive Workflow.Body : Shape → EnumSchema → Type where
       (empty : Case result) (next : Body input result) : Body input result
   /-- Bind the only row for the remainder of the block. Both exceptions are explicit. -/
   | one {db : Catalog} {params row : Shape} (name : String) (query : CatalogQuery db params row)
-      (empty multiple : Case result) (next : Body (Workflow.Focus input row) result) : Body input result
+      (empty multiple : Body input result) (next : Body (Workflow.Focus input row) result) : Body input result
   /-- Visit each occurrence under the declared policy. Empty results skip to the next step. -/
   | forEach {db : Catalog} {params row : Shape} (name : String) (query : CatalogQuery db params row)
       (policy : Workflow.Iteration (Path row text)) (action : Body (Workflow.Focus input row) result)
@@ -493,7 +493,7 @@ private def Workflow.Body.isolations : Body i r → List IR.Isolation
   | .perform _ a b | .choice _ a b | .matchText _ _ a b | .parallel _ _ _ a b =>
     a.isolations ++ b.isolations
   | .rollback _ h | .fetch _ _ _ h | .nonempty _ _ _ h => h.isolations
-  | .one _ _ _ _ h => h.isolations
+  | .one _ _ empty many h => empty.isolations ++ many.isolations ++ h.isolations
   | .forEach _ _ _ a b => a.isolations ++ b.isolations
   | _ => []
 
@@ -534,7 +534,8 @@ private def Workflow.Body.serial (inside : Bool) (capture : Bool := false) : Bod
   | .rollback _ handler => inside && handler.serial false
   | .perform (.read _ _ (some _)) .. => false
   | .fetch _ _ _ next | .nonempty _ _ _ next => capture && next.serial inside true
-  | .one _ _ _ _ next => capture && next.serial inside false
+  | .one _ _ empty many next => capture && empty.serial inside false && many.serial inside false &&
+    next.serial inside false
   | .perform _ a b | .choice _ a b | .matchText _ _ a b =>
     a.serial inside capture && b.serial inside capture
   | _ => false
@@ -650,7 +651,9 @@ private def Workflow.checkBody {i : Shape} {result : EnumSchema} (request : Reco
     let child := args.eval request ()
     checkInput params child
     checkBody child true entry
-  | .one .. => pure [] -- The continuation is checked once its singleton is known.
+  | .one _ _ empty many _ => do
+    -- Only the success continuation depends on the observed row.
+    return (← checkBody request inParallelRow empty) ++ (← checkBody request inParallelRow many)
   | .effect _ => throw "workflow requires a process adapter"
   | .perform task yes no => do
     let access ← checkAccess request task
@@ -768,12 +771,12 @@ where
     | .one (row := row) name _ empty multiple next => do
       let data ← observation bags name
       match data with
-      | [] => return some ⟨empty, false⟩
+      | [] => go undo x bags empty
       | [item] =>
         let value ← ofExcept (decode row item)
         discard <| ofExcept (checkBody (value, x) false next)
         go undo (value, x) bags next
-      | _ => return some ⟨multiple, false⟩
+      | _ => go undo x bags multiple
     | .forEach (row := row) name _ policy action next => do
       let data ← observation bags name
       let rows ← ofExcept (data.mapM (decode row))
@@ -1039,7 +1042,8 @@ private def Workflow.Body.compatible (method : IR.Application.Method) (success :
   | .nonempty _ _ empty next =>
     (!issued || success empty) && next.compatible method success issued
   | .one _ _ empty many next =>
-    (!issued || (success empty && success many)) && next.compatible method success issued
+    empty.compatible method success issued && many.compatible method success issued &&
+      next.compatible method success issued
   | .perform task yes no =>
     let writes := task matches .invoke ..
     (!writes || method == .post) &&
@@ -1096,20 +1100,58 @@ inductive Endpoint where
   /-- Standard input/output method name and the definition to execute. -/
   | jsonLines (method : String) (handler : Handler)
 
-/-- Bind a named HTTP GET. Only a point read can supply the result. -/
-def Endpoint.get (name path : String) (q : IR.PointRead root) : Endpoint :=
-  .http name path (.query q) ()
+/-- A handler determines the supported verb and the type of its response
+mapping. Applying a route name and template immediately produces an Endpoint.
+Authoring functions never enter the linked application. -/
+structure HttpHandler (method : IR.Application.Method) where
+  private mk ::
+  /-- Exact response table required by this operation, or Unit. -/
+  Responses : Type
+  /-- Specialize the operation to a named route. -/
+  bind : String → String → Responses → Endpoint
+
+instance : CoeOut (IR.PointRead root) (HttpHandler .get) :=
+  ⟨fun q => ⟨Unit, fun name path _ => .http name path (.query q) ()⟩⟩
+
+instance : Coe Mutation (HttpHandler .post) :=
+  ⟨fun m => ⟨(Handler.mutation m).Responses, fun name path codes =>
+    .http name path (.mutation m) codes⟩⟩
+
+instance : CoeOut (CatalogQuery db params result) (HttpHandler .post) :=
+  ⟨fun q => ⟨Unit, fun name path _ => .http name path (.catalog q) ()⟩⟩
+
+/-- Return a point projection of the same entity on a successful POST. -/
+def HttpHandler.action (op : Transition root cmd result event) (input : HttpInput cmd)
+    (query : IR.PointRead root) (errors : ErrorBody := .code) : HttpHandler .post :=
+  ⟨ClosedResponses result, fun name path codes => .action name path op input codes query errors⟩
+
+/-- Return a single transactional query result. The verb is supplied by the
+route. The linker checks read-only execution for every GET branch. -/
+def HttpHandler.transaction (process : Workflow (Shape.field param text .nil) result)
+    (query : CatalogQuery db (.field param text .nil) row) : HttpHandler method :=
+  ⟨ClosedResponses result, fun name path codes => .transaction name method path process codes query⟩
+
+/-- Bind an ordered view with optional endpoint-specific limits. -/
+def HttpHandler.view {query : CatalogQuery db (.field param text .nil) result}
+    (projection : OrderedView query) (limits : ViewLimits := {}) : HttpHandler .get :=
+  ⟨Unit, fun name path _ => .view name path projection limits⟩
+
+/-- Bind a point read, ordered view or read-only transaction. -/
+def Endpoint.get (name path : String) (handler : HttpHandler .get)
+    (responses : handler.Responses := by
+      first | exact () | fail "a transaction GET requires respond { case => status, ... }") : Endpoint :=
+  handler.bind name path responses
+
+/-- Bind a named POST. Commands and transactions require the exact response
+table for their outcome. Creates, raw queries and ordinary workflows omit it. -/
+def Endpoint.post (name path : String) (handler : HttpHandler .post)
+    (responses : handler.Responses := by
+      first | exact () | fail "a command or transaction POST requires respond { case => status, ... }") : Endpoint :=
+  handler.bind name path responses
 
 /-- Bind a read-only POST with a JSON object of named query arguments. -/
 def Endpoint.query (name path : String) (q : CatalogQuery db params result) : Endpoint :=
-  .http name path (.catalog q) ()
-
-/-- Bind a named HTTP POST. A command requires an exhaustive response table
-for its exact enum. Creates and workflows take no extra argument. -/
-def Endpoint.post (name path : String) (action : Mutation)
-    (responses : (Handler.mutation action).Responses := by
-      first | exact () | fail "a command POST requires respond { case => status, ... }") : Endpoint :=
-  .http name path (.mutation action) responses
+  .post name path q
 
 /-- An ordered group of protocol bindings with its own policy scope.
 API names identify authoring scopes and never prefix methods or routes. -/

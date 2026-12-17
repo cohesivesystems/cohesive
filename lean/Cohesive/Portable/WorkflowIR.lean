@@ -118,7 +118,7 @@ inductive Flow (result : EnumSchema) where
   /-- Return the given case on an empty bag. -/
   | nonempty (name : String) (empty : Case result) (next : Flow result)
   /-- Enter singleton row scope or select the appropriate cardinality exit. -/
-  | one (name : String) (empty multiple : Case result) (next : Flow result)
+  | one (name : String) (empty multiple next : Flow result)
   /-- Execute the action per occurrence and resume outside its row scope. -/
   | forEach (name : String) (policy : Workflow.Iteration String) (action next : Flow result)
   /-- One partition child. The accepted case ID belongs to the linked child.
@@ -141,6 +141,16 @@ inductive Flow (result : EnumSchema) where
   /-- End the activation with an instruction and its named outgoing edges. -/
   | effect (instruction : Effect)
   deriving BEq
+
+/-- Plain returns use the original singleton instruction. A rollback or
+recovery path requires a reader that can execute cardinality handlers. -/
+def Flow.hasCardinalityHandlers : Flow result → Bool
+  | .one _ (.done _) (.done _) _ => false
+  | .one .. => true
+  | .perform _ a b | .choice _ a b | .matchText _ _ a b | .fork _ _ _ a b =>
+    a.hasCardinalityHandlers || b.hasCardinalityHandlers
+  | .fetch _ _ _ next | .nonempty _ _ next | .forEach _ _ _ next => next.hasCardinalityHandlers
+  | _ => false
 
 /-- Find lexical transactions in the serial profile, including handler paths. -/
 def Flow.hasScopes : Flow result → Bool

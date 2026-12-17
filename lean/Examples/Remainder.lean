@@ -66,9 +66,12 @@ def orders := entityModule Purchase {
   queries := [summary]
 }
 
-def lines := entityModule Reservation references [
-    Reservation.references (path% orderId) Purchase, reservationItem] {
-  invariant := transitionExpr% 1 <= entity.quantity && entity.quantity <= maxUnits
+def lines := entityModule Reservation {
+  references {
+    orderId → Purchase
+    sku → InventoryItem
+  }
+  invariant := 1 <= entity.quantity && entity.quantity <= maxUnits
   transitions := [Benchmark.recordLine]
   queries := [Benchmark.byId]
   creates := [Benchmark.initial]
@@ -124,9 +127,7 @@ def cancelRemainder : Workflow Benchmark.Key Outcome :=
     workflow "orders/cancel" 1 fun input => do
       require exists summary(input.orderId) else .missing
       let rows ← fetch reservations { orderId := input.orderId }
-      let line ← require one rows
-        empty .conflict
-        many .conflict
+      let line ← require one rows else .conflict
       require line.cancelled == 0 else .ok
       require call cancel(input.orderId) { quantity := line.quantity } else abort .conflict
       require call Benchmark.putBack(line.sku) { quantity := line.remaining } else abort .conflict
@@ -151,12 +152,12 @@ def service : Application where
   apis := [{ endpoints := [
     .get "order" "/orders/{id}" summary,
     .get "stock" "/inventory/{id}" stockSummary,
-    .action "ship" "/orders/{id}/ship" ship .json
-      (respond { applied => 200, conflict => 409 }) summary .code,
-    .transaction "cancel" .post "/orders/{id}/cancel-remainder" cancelRemainder
-      (respond { ok => 200, missing => 404, conflict => 409 }) balance,
-    .transaction "balance" .get "/orders/{id}/reservation-balance" lookupBalance
-      (respond { found => 200, missing => 404 }) balance ] }]
+    .post "ship" "/orders/{id}/ship" (.action ship .json summary)
+      (respond { applied => 200, conflict => 409 }),
+    .post "cancel" "/orders/{id}/cancel-remainder" (.transaction cancelRemainder balance)
+      (respond { ok => 200, missing => 404, conflict => 409 }),
+    .get "balance" "/orders/{id}/reservation-balance" (.transaction lookupBalance balance)
+      (respond { found => 200, missing => 404 }) ] }]
 
 def deployment := realize service { Benchmark.localInfra with
   entities := .keyedTransactions

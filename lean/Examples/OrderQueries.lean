@@ -36,9 +36,9 @@ branch reads the group total. -/
 def review : Workflow DemandFilter Review :=
   workflow "fulfillment/review" 1 fun request => do
     let lines ← fetch demand { orderId := request.orderId, minimum := request.minimum }
-    let line ← require one lines
-      empty .absent
-      many .multiple
+    let line ← require one lines else
+      | .empty => return .absent
+      | .many => return .multiple
     require line.units <= 4 else .bulk
     return .standard
 
@@ -70,8 +70,8 @@ def reads : Application where
   queries := [coverage, demand, reservations]
   workflows := [checkDemand, checkOrder, review, planPicks, packOrder]
   apis := [{ endpoints := [
-    .query "coverage" "/orders/coverage" coverage,
-    .query "demand" "/orders/demand" demand,
+    .post "coverage" "/orders/coverage" coverage,
+    .post "demand" "/orders/demand" demand,
     .post "packOrder" "/orders/pack" packOrder, .jsonLines "packOrder" packOrder,
     .post "planPicks" "/orders/pick" planPicks,
     .get "pick" "/picks/{id}" pickSummary,

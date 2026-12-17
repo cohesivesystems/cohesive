@@ -202,9 +202,11 @@ private def flow (symbols : Symbols) (scope : Scope) :
     return .nonempty name empty (← flow symbols scope next)
   | .one name q empty multiple next => do
     checkResult symbols scope name q
-    modify fun s => {s with outcomes := empty.id :: multiple.id :: s.outcomes}
-    let tail ← flow symbols {context := .singleton} next
-    return .one name empty multiple tail
+    -- Only the success input includes the row. Every arm must terminate
+    -- locally and cannot introduce a second capture or transaction.
+    let localScope : Scope := {context := .singleton}
+    return .one name (← flow symbols localScope empty) (← flow symbols localScope multiple)
+      (← flow symbols localScope next)
   | .forEach name q policy action next => do
     checkResult symbols scope name q
     let policy ← ofExcept policy.lower

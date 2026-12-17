@@ -140,7 +140,22 @@ scoped syntax:lead "checkpoint" : term
 scoped syntax:lead "fetch" ident projectionFields : term
 /-- Explicit guard on an already fetched result. -/
 scoped syntax:lead "require" &"nonempty" ident "else" "." ident : term
-/-- Bind the only row for the remainder of the workflow block. -/
+/-- Terminal handler for a cardinality mismatch. -/
+declare_syntax_cat rowFallback
+/-- Return normally. -/
+scoped syntax "return" "." ident : rowFallback
+private def abortKeyword := Parser.nonReservedSymbol "abort" (includeIdent := true)
+/-- Abort the current attempt. -/
+scoped syntax abortKeyword "." ident : rowFallback
+/-- Execute a local recovery program in the original request scope. -/
+scoped syntax "do" doSeq : rowFallback
+/-- Use the same normal return for both cardinality mismatches. -/
+scoped syntax:lead "require" &"one" ident "else" "." ident : term
+/-- Abort on either cardinality mismatch. -/
+scoped syntax:lead "require" &"one" ident "else" &"abort" "." ident : term
+/-- Handle empty and ambiguous results independently, in either order. -/
+scoped syntax:lead "require" &"one" ident "else" ("|" "." ident "=>" rowFallback)+ : term
+/-- Legacy spelling for two normal returns. -/
 scoped syntax:lead "require" &"one" ident &"empty" "." ident &"many" "." ident : term
 /-- Test a predicate over the input and the current row. -/
 scoped syntax:lead "require" cohesiveExpr "else" "." ident : term
@@ -193,7 +208,7 @@ private def elabRowsFor : Lean.Elab.Do.DoElab := fun stx cont => do
 
 -- A singleton adds a typed field to the symbolic input. Wrap the remaining
 -- statements in the matching row scope, preserving their lexical binders.
-private def script (seq : TSyntax ``doSeq) : MacroM Term := do
+private partial def script (seq : TSyntax ``doSeq) : MacroM Term := do
   let mut items : List (TSyntax ``doSeqItem) := []
   for elem in (Parser.Term.getDoElems seq).reverse do
     let item ← match elem with
@@ -201,12 +216,39 @@ private def script (seq : TSyntax ``doSeq) : MacroM Term := do
         unless items.isEmpty do Macro.throwErrorAt elem "saga must terminate the workflow"
         pure elem
       | `(doElem| return .$name:ident) => `(doElem| return $(← terminal name))
-      | `(doElem| let $x:ident ← require one $rows:ident empty .$zero:ident many .$many:ident) =>
-        if items.isEmpty then Macro.throwErrorAt elem "expected a continuation after require one"
-        let rest := items.toArray
-        items := []
-        withRef elem `(doElem| Workflow.Rows.requireOne $rows $(← terminal zero) $(← terminal many)
-          fun $x => do $rest:doSeqItem*)
+      | `(doElem| let $x:ident ← $rhs:term) => do
+        let lowerArm (arm : TSyntax `rowFallback) : MacroM Term := withRef arm do
+          match arm with
+          | `(rowFallback| return .$id:ident) => `(pure $(← terminal id))
+          | `(rowFallback| abort .$id:ident) => `(Workflow.Script.abort $(← terminal id))
+          | `(rowFallback| do $body:doSeq) => script body
+          | _ => Macro.throwUnsupported
+        let selection ← match rhs with
+          | `(require one $rows:ident else .$out:ident) => do
+            let both ← `(pure $(← terminal out))
+            pure (some (rows, both, both))
+          | `(require one $rows:ident else abort .$out:ident) => do
+            let both ← `(Workflow.Script.abort $(← terminal out))
+            pure (some (rows, both, both))
+          | `(require one $rows:ident else $[| .$tags:ident => $arms:rowFallback]*) => do
+            Schema.checkFieldNames tags "cardinality case"
+            for tag in tags do
+              unless ["empty", "many"].contains (Schema.label tag) do
+                Macro.throwErrorAt tag "expected .empty or .many"
+            let branch (name : String) : MacroM Term := do
+              let some (_, arm) := (tags.zip arms).find? (fun (t, _) => Schema.label t == name)
+                | Macro.throwErrorAt rhs s!"missing .{name} case"
+              lowerArm arm
+            pure (some (rows, ← branch "empty", ← branch "many"))
+          | `(require one $rows:ident empty .$zero:ident many .$many:ident) => do
+            pure (some (rows, ← `(pure $(← terminal zero)), ← `(pure $(← terminal many))))
+          | _ => pure none
+        if let some (rows, zero, many) := selection then
+          if items.isEmpty then Macro.throwErrorAt elem "expected a continuation after require one"
+          let rest := items.toArray
+          items := []
+          withRef elem `(doElem| Workflow.Rows.requireOne $rows $zero $many fun $x => do $rest:doSeqItem*)
+        else pure elem
       | _ => pure elem
     items := (← `(doSeqItem| $item:doElem)) :: items
   let body := items.toArray
@@ -246,6 +288,9 @@ private def sagaScript (seq : TSyntax ``doSeq) : MacroM Term := do
   let items := steps.toArray.push exit
   `(do $items:doSeqItem*)
 
+private def missingRowBinder : MacroM Term :=
+  Macro.throwError "use 'let row ← require one rows else .conflict' in a workflow"
+
 macro_rules
   | `(saga do $steps:doSeq) => sagaScript steps
   | `(compensate $[atomic $_:term]? do $_:doSeq) =>
@@ -258,8 +303,10 @@ macro_rules
   | `(fetch $q:ident $args:projectionFields) => do
     let arg ← expression (← `(cohesiveExpr| $args:projectionFields))
     `(Workflow.Script.fetch $q $arg)
-  | `(require one $_:ident empty .$_:ident many .$_:ident) =>
-    Macro.throwError "use 'let row ← require one rows empty .absent many .multiple' in a workflow"
+  | `(require one $_:ident empty .$_:ident many .$_:ident) => missingRowBinder
+  | `(require one $_:ident else .$_:ident) => missingRowBinder
+  | `(require one $_:ident else abort .$_:ident) => missingRowBinder
+  | `(require one $_:ident else $[| .$_:ident => $_:rowFallback]*) => missingRowBinder
   | `(require nonempty $rows:ident else .$empty:ident) => do
     `(Workflow.Rows.requireNonempty $rows $(← terminal empty))
   | `(require $test:cohesiveExpr else abort .$outcome:ident) => do

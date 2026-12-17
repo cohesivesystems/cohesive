@@ -51,8 +51,9 @@ def byId := query Reservation "fulfillment/by-id" 1 {
 }
 
 /-- Resolve both keys inside the reservation's own partition. -/
-def reservations := entityModule Reservation references [reservationOrder, reservationItem] {
-  invariant := transitionExpr% 1 <= entity.quantity && entity.quantity <= maxUnits
+def reservations := entityModule Reservation {
+  references { orderId → Order, sku → InventoryItem }
+  invariant := 1 <= entity.quantity && entity.quantity <= maxUnits
   transitions := [recordLine]
   queries := [byId]
   creates := [initial]
@@ -120,8 +121,8 @@ def entityApi : Api where
     .post "draft" "/orders" draft,
     .get "order" "/orders/{id}" orderSummary,
     .get "stock" "/inventory/{id}" stockSummary,
-    .action "submit" "/orders/{id}/submit" submit (.fixed ())
-      (respond { submitted => 200, notDraft => 409 }) orderSummary .code ]
+    .post "submit" "/orders/{id}/submit" (.action submit (.fixed ()) orderSummary)
+      (respond { submitted => 200, notDraft => 409 }) ]
 
 /-- Shared public fields. Missing inventory fails the projection. -/
 def reservationLine (idLabel : String) :=
@@ -149,8 +150,8 @@ def viewApi : Api where
   name := "orders"
   defaults := { viewLimits := { maxRows := 1000, maxBytes := 1_000_000 } }
   endpoints := [
-    .view "details" "/orders/{id}/details" orderDetails,
-    .view "availability" "/orders/{id}/availability" availability ]
+    .get "details" "/orders/{id}/details" (.view orderDetails),
+    .get "availability" "/orders/{id}/availability" (.view availability) ]
 
 /-- Public workflow admission and polling share the selected workflow revision.
 A failed compensation is an execution failure, never a published domain outcome. -/
@@ -235,8 +236,7 @@ private def probe (identity path : String) :=
 private def checkAction (input : HttpInput Adjustment)
     (codes : ClosedResponses ReserveResult := respond { reserved => 200, insufficient => 409 }) :=
   ({ service with apis := [{ endpoints := [
-    .action "take" "/inventory/{id}/take" takeStock input
-      codes stockSummary .problem] }] }
+    .post "take" "/inventory/{id}/take" (.action takeStock input stockSummary .problem) codes] }] }
     : Application).checkLinks
 
 #guard (checkAction .json).isOk

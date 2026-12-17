@@ -49,6 +49,10 @@ pub(in crate::plan) fn dependencies(
             Flow::Rollback(_, next) | Flow::Nonempty(_, _, next) | Flow::One(_, _, _, next) => {
                 return visit(*next, calls);
             }
+            Flow::MatchOne(_, empty, multiple, next) => {
+                visit(*next, calls);
+                (empty, multiple)
+            }
             Flow::Perform(action, yes, no) => {
                 calls.insert(task(action));
                 (yes, no)
@@ -168,8 +172,8 @@ enum Node {
     Fetch(usize, Box<Self>),
     One {
         slot: usize,
-        empty: String,
-        multiple: String,
+        empty: Box<Self>,
+        multiple: Box<Self>,
         rest: Box<Prepared>,
     },
     ForEach {
@@ -503,6 +507,18 @@ impl<'a> Compiler<'a> {
         })
     }
 
+    // Error arms keep the original argument layout and receipt slots.
+    // Like the row continuation they terminate locally, without access to
+    // captured bags or a second capture, suspension or nested transaction.
+    fn cardinality_arm(&mut self, flow: Flow) -> Check<Box<Node>> {
+        let outer = std::mem::replace(&mut self.scope, Scope::Singleton);
+        let bindings = std::mem::take(&mut self.bindings);
+        let arm = self.flow(flow);
+        self.bindings = bindings;
+        self.scope = outer;
+        arm.map(Box::new)
+    }
+
     fn flow(&mut self, flow: Flow) -> Check<Node> {
         let failed = matches!(flow, Flow::Fail(_));
         let (test, yes, no) = match flow {
@@ -565,13 +581,20 @@ impl<'a> Compiler<'a> {
                 Box::new(Flow::Return(empty)),
             ),
             Flow::One(name, empty, multiple, rest) => {
+                // The compact encoding of two returns has the same semantics.
+                return self.flow(Flow::MatchOne(
+                    name,
+                    Box::new(Flow::Return(empty)),
+                    Box::new(Flow::Return(multiple)),
+                    rest,
+                ));
+            }
+            Flow::MatchOne(name, empty, multiple, rest) => {
                 let slot = self.binding(&name)?;
-                self.outcomes.insert(empty.clone());
-                self.outcomes.insert(multiple.clone());
                 return Ok(Node::One {
                     slot,
-                    empty,
-                    multiple,
+                    empty: self.cardinality_arm(*empty)?,
+                    multiple: self.cardinality_arm(*multiple)?,
                     rest: self.row_program(slot, Scope::Singleton, *rest)?,
                 });
             }
@@ -1151,7 +1174,15 @@ impl Prepared {
                 Node::Decide(Test::Nonempty(_), yes, no) if self.atomic_isolation.is_some() => {
                     pending.extend([yes.as_ref(), no.as_ref()]);
                 }
-                Node::One { rest, .. } if self.atomic_isolation.is_some() => rest.check_serial()?,
+                Node::One {
+                    empty,
+                    multiple,
+                    rest,
+                    ..
+                } if self.atomic_isolation.is_some() => {
+                    pending.extend([empty.as_ref(), multiple.as_ref()]);
+                    rest.check_serial()?;
+                }
                 Node::Rollback(handler) => pending.push(handler),
                 Node::Advance | Node::Exit { .. } => (),
                 Node::Decide(Test::Task(_) | Test::Predicate(_), yes, no) => {
@@ -1217,8 +1248,10 @@ impl Prepared {
                     rest,
                     ..
                 } => {
-                    check(empty, false, issued)?;
-                    check(multiple, false, issued)?;
+                    pending.extend([
+                        (program, empty.as_ref(), issued),
+                        (program, multiple.as_ref(), issued),
+                    ]);
                     pending.push((rest, &rest.entry, issued));
                 }
                 Node::Decide(test, yes, no) => {
@@ -1353,11 +1386,13 @@ impl<'a> Request<'a> {
             Node::Fetch(_, next) | Node::ForEach { next, .. } => {
                 return self.check_groups(app, next);
             }
-            Node::Wait(_)
-            | Node::One { .. }
-            | Node::Advance
-            | Node::Exit { .. }
-            | Node::Child { .. } => {
+            Node::One {
+                empty, multiple, ..
+            } => {
+                self.check_groups(app, empty)?;
+                return self.check_groups(app, multiple);
+            }
+            Node::Wait(_) | Node::Advance | Node::Exit { .. } | Node::Child { .. } => {
                 return Ok(());
             }
         };
@@ -1571,10 +1606,10 @@ impl<'a> Request<'a> {
                     multiple,
                     rest,
                 } => {
-                    let row = match bags[slot].as_slice() {
-                        [] => return Ok(Stop::Finished(Some((empty, false)))),
-                        [row] => row,
-                        _ => return Ok(Stop::Finished(Some((multiple, false)))),
+                    let rows = &bags[slot];
+                    let [row] = rows.as_slice() else {
+                        node = if rows.is_empty() { empty } else { multiple };
+                        continue;
                     };
                     let mut input = self.input.clone();
                     input.extend_from_slice(row);
