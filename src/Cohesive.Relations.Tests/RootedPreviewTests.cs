@@ -31,6 +31,25 @@ public sealed class RootedPreviewTests
         .Add(prices);
 
     [Fact]
+    public async Task NestedFallbackUsesFirstPresentFieldAcrossOptionalRows()
+    {
+        var baskets = RelationQuery.Expression().Rooted<Basket>(b => b.Id);
+        var lines = baskets.Children<Line>(l => l.BasketId);
+        var product = lines.Optional<Product>(l => l.Sku);
+        var store = lines.Optional<Store>(l => l.Sku);
+        var plan = baskets.Project(b => new Receipt(b.Id, b.Id, lines.Select(l =>
+            new Entry(l.Id, product.Row.Default ?? store.Row.Name ?? l.Sku))))
+            .BuildRelation(new("Labels"));
+        var samples = new RootedSamples()
+            .Add(new Line("1","a","p"), new Line("2","a","q"), new Line("3","a","r"))
+            .Add(new Product("p",""))
+            .Add(new Store("p","masked"), new Store("q","shop"));
+        var page = await plan.PreviewAsync(Roots, samples);
+        var items = page.Rows.Single(row => row.Id == "a").Items;
+        Assert.Equal(["", "shop", "r"], items.OrderBy(item => item.Id).Select(item => item.Amount));
+    }
+
+    [Fact]
     public async Task InferredPreviewFillsDirectAndCompositeTablesOnlyWhenRequested()
     {
         var samples = new RootedSamples().Add(new Line("1","a","p"));

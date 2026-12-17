@@ -40,13 +40,14 @@ public sealed partial class RelationQueryExpressionAuthoring
         IReadOnlyList<RelationQueryExpressionValueBinding> bindings, LambdaExpression value)
     {
         RequireBindingsVisible(node, bindings, nameof(bindings));
-        Expr Lower(Expression body) => lowerer.LowerValue(Expression.Lambda(body, value.Parameters),
-            bindings, "nested-result/field").RequireValue().Value;
-        // Outer joins make even a required field nullable. Preserve lazy, null-only
-        // fallback in the portable projection instead of invoking a CLR delegate.
-        return value.Body is BinaryExpression { NodeType: ExpressionType.Coalesce, Conversion: null } fallback
-            ? Expr.Coalesce(Lower(fallback.Left), Lower(fallback.Right))
-            : Lower(value.Body);
+        // Outer joins make even a required field nullable. Preserve the entire
+        // null-only fallback chain, including its original grouping.
+        Expr Lower(Expression body) =>
+            body is BinaryExpression { NodeType: ExpressionType.Coalesce, Conversion: null } fallback
+                ? Expr.Coalesce(Lower(fallback.Left), Lower(fallback.Right))
+                : lowerer.LowerValue(Expression.Lambda(body, value.Parameters),
+                    bindings, "nested-result/field").RequireValue().Value;
+        return Lower(value.Body);
     }
 
     internal Expr ResultValue<T, TValue>(RelationQueryNodeHandle<LogicalQueryNode> node,
