@@ -861,6 +861,35 @@ public sealed class ProcessComputationGeneratorCompileTimeTests
     }
 
     [Theory]
+    [InlineData("return process.Unreachable<string>();")]
+    [InlineData("if (input) return process.Unreachable<string>(); return \"ok\";")]
+    [InlineData("if (input) { if (!input) { return process.Unreachable<string>(); } } return \"ok\";")]
+    [InlineData("if (input) return \"ok\"; return process.Unreachable<string>();")]
+    [InlineData("switch (input) { case true: return \"ok\"; default: break; } return process.Unreachable<string>();")]
+    public void Reachable_marker_is_rejected_at_the_return(string body)
+    {
+        var source = $$"""
+            using Cohesive.Processes.Authoring;
+            namespace Sample;
+            [GenerateProcessDefinition(nameof(Run))]
+            public static partial class Example
+            {
+                private static async ProcessTask<string> Run(ProcessContext process, bool input)
+                {
+                    {{body}}
+                }
+            }
+            """;
+        var run = RunGenerator(CreateCompilation(source), out _);
+        var diagnostic = Assert.Single(run.Results.SelectMany(x => x.Diagnostics));
+        Assert.Equal("COHPC003", diagnostic.Id);
+        Assert.Contains("path can reach process.Unreachable", diagnostic.GetMessage());
+        Assert.Equal("return process.Unreachable<string>();",
+            diagnostic.Location.SourceTree!.GetText().ToString(diagnostic.Location.SourceSpan));
+        Assert.Empty(run.Results.SelectMany(x => x.GeneratedSources));
+    }
+
+    [Theory]
     [InlineData(true)]
     [InlineData(false)]
     public void Enum_switch_requires_every_declared_outcome(bool complete)
@@ -3185,9 +3214,9 @@ public sealed class ProcessComputationGeneratorCompileTimeTests
             static diagnostic => diagnostic.Id == "COHPC003");
 
         Assert.All(runResult.Results, static result => Assert.Null(result.Exception));
-        Assert.Contains("neither returns the occurrence value nor terminates", diagnostic.GetMessage());
+        Assert.Contains("path can reach process.Unreachable", diagnostic.GetMessage());
         Assert.Contains(
-            "case Rejected(var failure)",
+            "return process.Unreachable<Observation>();",
             diagnostic.Location.SourceTree!.GetText().GetSubText(diagnostic.Location.SourceSpan).ToString());
     }
 

@@ -156,6 +156,19 @@ The generated `Define` factory materializes a canonical Process document. The an
 the generator and is never invoked as an application callback. No delegate, closure, suspended CLR state machine, or
 ambient service survives into the persisted definition.
 
+### When to use `process.Unreachable<T>()`
+
+Use this source-only marker to satisfy C# definite-return analysis **after every
+Process path has already terminated**, for example after an exhaustive request
+whose handlers all return. The generator erases it. A reachable marker produces
+`COHPC003`, even if the application expects the branch to be impossible.
+
+For a missing entity, decide the domain result explicitly. For example, if a
+missing setting must block admission, write `if (setting.Entity == null) return Admission.Conflict;`.
+If the row must always exist, initialize it before serving requests and use
+`process.RequireValue(setting.Entity)` to consume a required value. An assertion
+does not create the row.
+
 ## Handling a rejected command in an atomic Process
 
 Use `Transition` when a refusal must roll back prior writes. Use `TryTransition` for a refusal

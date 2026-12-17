@@ -726,6 +726,13 @@ public sealed class ProcessComputationSourceGenerator : IIncrementalGenerator
                         var strippedReturn = Strip(returnedOperation);
                         if (IsUnreachableMarker(strippedReturn))
                         {
+                            if (!EndsProcess(flows.LastOrDefault()))
+                            {
+                                return Failure(returned,
+                                    "this path can reach process.Unreachable. The marker is erased. " +
+                                    "Return a result or fail the Process here. Use the marker only after all paths terminate.",
+                                    out block);
+                            }
                             terminalObserved = true;
                             break;
                         }
@@ -799,10 +806,7 @@ public sealed class ProcessComputationSourceGenerator : IIncrementalGenerator
                             return false;
                         }
                         flows.Add(expressionFlow);
-                        terminalObserved = expressionFlow is ActionFlow
-                        {
-                            Kind: ActionKind.Succeed or ActionKind.Terminate or ActionKind.ContinueAt
-                        };
+                        terminalObserved = IsTerminalAction(expressionFlow);
                         break;
 
                     case BlockSyntax nested:
@@ -2083,6 +2087,28 @@ public sealed class ProcessComputationSourceGenerator : IIncrementalGenerator
 
             return true;
         }
+
+        static bool IsTerminalAction(FlowStatement statement) =>
+            statement is ActionFlow { Kind: ActionKind.Succeed or ActionKind.Terminate or ActionKind.ContinueAt };
+
+        // Roslyn cannot see the exits in Process handlers. Check the parsed, exhaustive
+        // alternatives before dropping a definite-return marker, including nested branches.
+        static bool EndsProcess(FlowStatement? tail) => tail switch
+        {
+            ReturnFlow => true,
+            ActionFlow action => IsTerminalAction(action),
+            IfFlow conditional => Ends(conditional.WhenTrue) && Ends(conditional.WhenFalse),
+            MatchFlow match => (match.Exhaustive || Ends(match.Fallback))
+                && match.Arms.All(static arm => Ends(arm.Body)),
+            ExplicitDecisionFlow decision => (decision.Fallback is null || Ends(decision.Fallback.Body))
+                && decision.Arms.All(static arm => Ends(arm.Body)),
+            RequestFlow request => request.Outcomes.All(static outcome => Ends(outcome.Body)),
+            AwaitMatchFlow wait => wait.Clauses.All(static clause => Ends(clause.Body)),
+            _ => false
+        };
+
+        static bool Ends(FlowBlock? block) =>
+            block is { Statements.IsEmpty: false } && EndsProcess(block.Statements[block.Statements.Length - 1]);
 
         bool IsUnreachableMarker(SyntaxNode expression)
         {
@@ -5431,7 +5457,7 @@ public sealed class ProcessComputationSourceGenerator : IIncrementalGenerator
                 loweredArms.Add((arm, armEntry));
             }
 
-            var exhaustive = match.Value.Type?.TypeKind == TypeKind.Enum && match.Fallback is null;
+            var exhaustive = match.Exhaustive;
             string? fallbackEntry = successor;
             if (match.Fallback is not null
                 && (!TryLowerBlock(match.Fallback, successor, out fallbackEntry) || fallbackEntry is null))
@@ -7020,7 +7046,10 @@ public sealed class ProcessComputationSourceGenerator : IIncrementalGenerator
         FlowBlock? Fallback,
         SourceReference Source,
         SyntaxNode Syntax)
-        : FlowStatement(Identity, Source, Syntax);
+        : FlowStatement(Identity, Source, Syntax)
+    {
+        public bool Exhaustive => Value.Type?.TypeKind == TypeKind.Enum && Fallback is null;
+    }
 
     sealed record DecisionArmFlow(
         FlowIdentity Identity,

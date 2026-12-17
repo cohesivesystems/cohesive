@@ -976,7 +976,8 @@ public sealed class ProcessContext
     /// <remarks>
     /// This source-only marker satisfies C# definite-return analysis after an explicit <see cref="Match{TValue}"/>
     /// or <see cref="Choice"/> whose every branch terminates the Process. The generator erases the marker; it does
-    /// not create an IR node or a runtime failure path.
+    /// not create an IR node or a runtime failure path. A marker on a path that can still
+    /// fall through is a compile-time error (COHPC003). Return a real result on such a path.
     /// </remarks>
     /// <typeparam name="TResult">Portable root Process result type required by the containing C# method.</typeparam>
     /// <returns>No value; the marker is erased by source generation.</returns>
