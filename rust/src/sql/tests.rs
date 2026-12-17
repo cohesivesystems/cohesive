@@ -1,0 +1,225 @@
+use super::*;
+use Dialect::{Postgres, Sqlite};
+use Expr::Count;
+
+#[test]
+fn nested_and_outer_queries_share_deterministic_slots() {
+    let child = Select::from(Table::new("items"))
+        .column(Count)
+        .filter(field("owner").eq(param("owner")));
+    let query = Select::from(Table::new("batch"))
+        .column(child.scalar())
+        .filter(field("id").eq(param("id")))
+        .filter(field("owner").eq(param("owner")));
+    for d in [Postgres, Sqlite] {
+        let template = query.compile(d).unwrap();
+        assert_eq!(template.parameters(), ["owner", "id"]);
+        assert_eq!(
+            template.text(),
+            r#"SELECT (SELECT COUNT(*) FROM "items" WHERE "owner" = $1) FROM "batch" WHERE "id" = $2 AND "owner" = $1"#
+        );
+        assert_eq!(template.dialect(), d);
+    }
+}
+
+#[test]
+fn names_are_indivisible_and_obey_dialect_limits() {
+    let query = Select::from(Table::new("n.x").in_schema("a.b"))
+        .column(field("c\"; -- $9"))
+        .filter(field("x").eq(param("x' OR 1")));
+    let sql = query.compile(Postgres).unwrap();
+    assert_eq!(
+        sql.text(),
+        r#"SELECT "c""; -- $9" FROM "a.b"."n.x" WHERE "x" = $1"#
+    );
+    assert_eq!(sql.parameters(), ["x' OR 1"]);
+    let long = "λ".repeat(32);
+    assert_eq!(
+        Postgres.identifier(&long).unwrap_err().code,
+        Code::Identifier
+    );
+    Sqlite.identifier(&long).unwrap();
+    for d in [Postgres, Sqlite] {
+        for bad in ["", "  ", "a\0b"] {
+            assert_eq!(d.identifier(bad).unwrap_err().code, Code::Identifier);
+        }
+        assert_eq!(
+            Select::from(Table::new("t"))
+                .column(param(""))
+                .compile(d)
+                .unwrap_err()
+                .code,
+            Code::Parameter
+        );
+    }
+}
+
+#[test]
+fn unsupported_features_never_disappear() {
+    let q = Select::from(Table::new("jobs"))
+        .column(field("id"))
+        .for_update_skip_locked();
+    assert!(
+        q.compile(Postgres)
+            .unwrap()
+            .text()
+            .ends_with(" FOR UPDATE SKIP LOCKED")
+    );
+    assert_eq!(q.compile(Sqlite).unwrap_err().code, Code::Unsupported);
+    assert_eq!(
+        q.clone()
+            .order_by(Count)
+            .compile(Postgres)
+            .unwrap_err()
+            .code,
+        Code::Shape
+    );
+    assert_eq!(
+        q.group_by(field("id")).compile(Postgres).unwrap_err().code,
+        Code::Shape
+    );
+    let q = Select::from(Table::new("jobs")).column(Expr::ClockTimestamp);
+    assert_eq!(q.compile(Sqlite).unwrap_err().code, Code::Unsupported);
+    let ctes = [Cte::Write("written".into(), upsert())];
+    let q = Select::from(Table::new("written")).column(Count);
+    assert_eq!(
+        q.compile_with(Sqlite, &ctes).unwrap_err().code,
+        Code::Unsupported
+    );
+    assert!(
+        q.compile_with(Postgres, &ctes)
+            .unwrap()
+            .text()
+            .contains("RETURNING")
+    );
+}
+
+#[test]
+fn reject_ambiguous_or_incomplete_mutations() {
+    let update = |set| Mutation::Update {
+        table: Table::new("notes"),
+        set,
+        from: vec![],
+        filter: field("id").eq(param("key")),
+    };
+    let duplicate = update(vec![
+        ("note".into(), param("a")),
+        ("NOTE".into(), param("b")),
+    ]);
+    assert_eq!(
+        duplicate.compile(Sqlite, &[]).unwrap_err().code,
+        Code::Duplicate
+    );
+    assert_eq!(
+        duplicate.compile(Postgres, &[]).unwrap().parameters(),
+        ["a", "b", "key"]
+    );
+    let missing = Mutation::Insert {
+        table: Table::new("notes"),
+        source: Box::new(Select::from(Table::new("a")).column(field("id"))),
+        on_conflict: None,
+        returning: vec![],
+    };
+    for d in [Postgres, Sqlite] {
+        assert_eq!(
+            update(vec![]).compile(d, &[]).unwrap_err().code,
+            Code::Shape
+        );
+        assert_eq!(missing.compile(d, &[]).unwrap_err().code, Code::Shape);
+    }
+}
+
+fn upsert() -> Mutation {
+    Mutation::Insert {
+        table: Table::new("notes"),
+        source: Box::new(
+            Select::from(Table::new("staged"))
+                .project("id", field("id"))
+                .project("body", param("value")),
+        ),
+        on_conflict: Some(("id".into(), "body".into())),
+        returning: vec![field("body")],
+    }
+}
+
+#[cfg(feature = "databases")]
+mod live {
+    use super::*;
+    use sqlx::{AssertSqlSafe, Connection};
+
+    // Execute exactly the same trees through each driver's binding implementation.
+    macro_rules! exercise {
+        ($db:expr,$dialect:expr) => {{
+            let mut db = $db;
+            for ddl in [
+                "CREATE TEMP TABLE notes (id TEXT PRIMARY KEY, body TEXT NOT NULL)",
+                "CREATE TEMP TABLE staged (id TEXT PRIMARY KEY)",
+                "INSERT INTO staged VALUES ('a')",
+            ] {
+                sqlx::query(ddl).execute(&mut db).await.unwrap();
+            }
+            let insert = upsert().compile($dialect, &[]).unwrap();
+            for value in ["new", "'updated; -- $2"] {
+                let observed: String = sqlx::query_scalar(AssertSqlSafe(insert.text()))
+                    .bind(value)
+                    .fetch_one(&mut db)
+                    .await
+                    .unwrap();
+                assert_eq!(observed, value);
+            }
+            let filter = col("t", "id").binary_text().eq(param("key"));
+            let table = Table::new("notes").alias("t");
+            let update = Mutation::Update {
+                table: table.clone(),
+                set: vec![("body".into(), param("edit"))],
+                from: vec![],
+                filter: filter.clone(),
+            };
+            let sql = update.compile($dialect, &[]).unwrap();
+            assert_eq!(sql.parameters(), ["edit", "key"]);
+            let changed = sqlx::query(AssertSqlSafe(sql.text()))
+                .bind("edited")
+                .bind("a")
+                .execute(&mut db)
+                .await
+                .unwrap();
+            assert_eq!(changed.rows_affected(), 1);
+            let read = Select::from(table.clone())
+                .column(col("t", "body"))
+                .filter(filter.clone())
+                .compile($dialect)
+                .unwrap();
+            let observed: String = sqlx::query_scalar(AssertSqlSafe(read.text()))
+                .bind("a")
+                .fetch_one(&mut db)
+                .await
+                .unwrap();
+            assert_eq!(observed, "edited");
+            let delete = Mutation::Delete { table, filter }
+                .compile($dialect, &[])
+                .unwrap();
+            let removed = sqlx::query(AssertSqlSafe(delete.text()))
+                .bind("a")
+                .execute(&mut db)
+                .await
+                .unwrap();
+            assert_eq!(removed.rows_affected(), 1);
+        }};
+    }
+
+    #[tokio::test]
+    async fn sqlite_commands() {
+        exercise!(
+            sqlx::SqliteConnection::connect("sqlite::memory:")
+                .await
+                .unwrap(),
+            Sqlite
+        );
+    }
+    #[tokio::test]
+    #[ignore = "requires a disposable PostgreSQL instance in COHESIVE_STORAGE_TEST_URL"]
+    async fn postgres_commands() {
+        let url = std::env::var("COHESIVE_STORAGE_TEST_URL").unwrap();
+        exercise!(sqlx::PgConnection::connect(&url).await.unwrap(), Postgres);
+    }
+}

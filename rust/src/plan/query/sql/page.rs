@@ -326,9 +326,9 @@ pub(in crate::plan::query) fn compile(
         table,
         alias: "l",
     };
-    let mut params = Slots::default();
     let arg = filter.map(|p| q.params.0[p.param].0.as_str());
-    let mut predicate = relation.predicate(dialect, &mut params, arg, flag);
+    let (mut predicate, mut params) =
+        relation.scoped(relation.scope(arg, flag).predicate(dialect), arg)?;
     let fixed = prefix.len();
     if fixed + page.order_by.len() > 32 {
         return Err(fail("native page index exceeds 32 keys"));

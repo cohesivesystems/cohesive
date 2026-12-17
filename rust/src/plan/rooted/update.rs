@@ -7,7 +7,7 @@ use crate::plan::{codec::UpdateSpec, query::sql::rooted};
 pub struct UpdatePlan {
     spec: UpdateSpec,
     revision: String,
-    sql: String,
+    sql: crate::sql::Template,
     physical: Vec<String>,
 }
 
@@ -43,7 +43,7 @@ impl UpdatePlan {
     /// Inspect the projected inputs, destination and prepared SQL without opening the file.
     pub fn explain(&self) -> Json {
         json!({"target":self.spec.target, "revision":self.revision, "source":self.spec.source,
-            "edit":self.spec.edit, "sqlite":self.spec.sqlite, "sql":self.sql, "columns":self.physical})
+            "edit":self.spec.edit, "sqlite":self.spec.sqlite, "sql":self.sql.text(), "parameters":self.sql.parameters(), "columns":self.physical})
     }
 }
 
@@ -75,7 +75,7 @@ mod sqlite {
             Ok(Writer { plan: self, db })
         }
 
-        fn parameters(&self) -> impl Iterator<Item = &str> {
+        fn physical_fields(&self) -> impl Iterator<Item = &str> {
             let edit = &self.spec.edit;
             std::iter::once(edit.key.as_str())
                 .chain(edit.columns.iter().map(|(_, field)| field.as_str()))
@@ -102,7 +102,9 @@ mod sqlite {
                 );
             }
             let edit = &self.spec.edit;
-            for (index, (name, field)) in self.physical.iter().zip(self.parameters()).enumerate() {
+            for (index, (name, field)) in
+                self.physical.iter().zip(self.physical_fields()).enumerate()
+            {
                 let (_, ty, required, pk) = columns
                     .iter()
                     .find(|c| name.eq_ignore_ascii_case(&c.0))
@@ -141,8 +143,8 @@ mod sqlite {
                 .await
                 .map_err(|_| "SQLite update unavailable")?;
             self.plan.check_table(&mut tx).await?;
-            let mut query = sqlx::query(AssertSqlSafe(self.plan.sql.as_str()));
-            for field in self.plan.parameters() {
+            let mut query = sqlx::query(AssertSqlSafe(self.plan.sql.text()));
+            for field in self.plan.sql.parameters() {
                 query = match &row[field] {
                     Json::String(s) => query.bind(s.as_str()),
                     Json::Null => query.bind(None::<&str>),

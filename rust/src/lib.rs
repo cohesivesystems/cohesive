@@ -23,6 +23,7 @@
 //! A local preview also requires the Wasm binary and the entire artifact,
 //! including seeds and rules. Only send artifacts safe for client inspection.
 mod plan;
+pub mod sql;
 use plan::Plan;
 #[cfg(feature = "databases")]
 pub use plan::rooted::MappingWriter;

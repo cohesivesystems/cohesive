@@ -5,11 +5,14 @@ use super::{
     Check, Kind, QueryPlan,
     sql::{literal, quoted},
 };
+use crate::plan::infra::BackfillPlan;
 use crate::plan::{application::Application, infra::ReadTable};
+use crate::sql::Expr::{ClockTimestamp, Count, Number};
+use crate::sql::{Cte, Dialect, Expr, Mutation, Op, Select, Table, col, field, param};
 use std::collections::BTreeSet;
 
 fn identifier(name: &str) -> bool {
-    !name.trim().is_empty() && name.len() <= 63 && !name.contains('\0')
+    Dialect::Postgres.identifier(name).is_ok()
 }
 
 pub(crate) fn validate<'a>(
@@ -138,7 +141,7 @@ fn pg_kind(kind: &Kind) -> Check<&'static str> {
 /// assignment before quoting the identifiers and preparing the worker.
 pub(crate) fn backfill(
     app: &Application,
-    b: &crate::plan::infra::BackfillPlan,
+    b: &BackfillPlan,
     tables: Option<&[ReadTable]>,
 ) -> Check<BackfillSql> {
     use crate::plan::{application::overlaps, model::check_target, validate_path};
@@ -187,8 +190,8 @@ pub(crate) fn backfill(
         columns,
     }];
     let tables = validate(app, tables)?;
-    let mut writes = String::new();
-    let mut complete = String::from("p.n > 0");
+    let mut inputs = claim(b);
+    let mut complete = col("p", "n").binary(Op::Gt, Number(0));
     for (i, (target, projection)) in b.outputs.iter().enumerate() {
         let table = tables
             .iter()
@@ -203,8 +206,7 @@ pub(crate) fn backfill(
             .ok_or("missing backfill contract")?;
         let mut names = BTreeSet::new();
         let mut columns = Vec::new();
-        let mut destinations = Vec::new();
-        let mut sources = Vec::new();
+        let mut source = Select::from(Table::new("tickets").alias("t"));
         for (dest, src) in projection {
             let kind = e.fields.resolve(dest)?.1;
             if !names.insert(dest)
@@ -216,8 +218,7 @@ pub(crate) fn backfill(
                 return Err(format!("invalid backfill assignment {}.{dest}", target.id));
             }
             columns.push((dest.clone(), pg_kind(&kind)?));
-            destinations.push(quoted(dest));
-            sources.push(format!("t.{}", quoted(src)));
+            source = source.project(dest, col("t", src));
         }
         if columns.is_empty()
             || e.fields
@@ -232,37 +233,27 @@ pub(crate) fn backfill(
             keys: table.keys.clone(),
             columns,
         });
-        writes.push_str(&format!(
-            "out{i} AS (INSERT INTO public.{} ({}) SELECT {} FROM tickets t RETURNING 1),\n",
-            quoted(&table.table),
-            destinations.join(","),
-            sources.join(",")
+        let name = format!("out{i}");
+        let count = Select::from(Table::new(&name)).column(Count).scalar();
+        complete = complete.and(col("p", "n").eq(count));
+        inputs.push(Cte::Write(
+            name,
+            Mutation::Insert {
+                table: Table::new(&table.table).in_schema("public"),
+                source: Box::new(source),
+                on_conflict: None,
+                returning: vec![Number(1)],
+            },
         ));
-        complete.push_str(&format!(" AND p.n=(SELECT count(*) FROM out{i})"));
     }
-    let (table, batch, ordinal) = (quoted(&b.table), quoted(&b.batch), quoted(&b.ordinal));
-    let start = format!(
-        "INSERT INTO cohesive.backfills(batch,total,rate)
-        SELECT $1,count(*),$2 FROM public.{table} WHERE {batch}=$1 HAVING count(*)>0
-        ON CONFLICT(batch) DO UPDATE SET rate=excluded.rate
-        RETURNING batch,paused,imported,total,rate"
-    );
-    // Claims and controls take the same row lock. Pay for actual rows
-    // relative to now, so paused or offline time never buys a burst.
-    // A skipped insert forces a NOT NULL violation and rolls back every CTE.
-    let advance = format!("WITH job AS MATERIALIZED (
-        SELECT * FROM cohesive.backfills WHERE NOT paused AND imported<total AND due<=clock_timestamp()
-        ORDER BY due,batch LIMIT 1 FOR UPDATE SKIP LOCKED
-    ), tickets AS MATERIALIZED (
-        SELECT h.* FROM job j JOIN public.{table} h ON h.{batch}=j.batch
-        WHERE j.cursor IS NULL OR h.{ordinal}>j.cursor ORDER BY h.{ordinal}
-        LIMIT (SELECT least(2,greatest(1,rate/8)) FROM job)
-    ), {writes} progress AS (
-        SELECT count(*) AS n,max({ordinal}) AS last FROM tickets
-    )
-    UPDATE cohesive.backfills j SET imported=CASE WHEN {complete} THEN j.imported+p.n END,
-        cursor=p.last, due=clock_timestamp()+interval '1 second'*p.n/j.rate
-    FROM job,progress p WHERE j.batch=job.batch");
+    inputs.push(Cte::Materialized(
+        "progress".into(),
+        Select::from(Table::new("tickets"))
+            .project("n", Count)
+            .project("last", Expr::Max(Box::new(field(&b.ordinal)))),
+    ));
+    let start = compile(start(b), &[], &["batch", "rate"])?;
+    let advance = compile(advance(complete), &inputs, &[])?;
     Ok(BackfillSql {
         start,
         advance,
@@ -270,4 +261,99 @@ pub(crate) fn backfill(
         max_rate: b.max_rate,
         tables: contracts,
     })
+}
+
+// The driver binds these static commands positionally. Check that contract once
+// at admission, including after changing a nested query or an output projection.
+fn compile(statement: Mutation, inputs: &[Cte], expected: &[&str]) -> Check<String> {
+    let template = statement
+        .compile(Dialect::Postgres, inputs)
+        .map_err(|e| e.to_string())?;
+    if template.parameters() != expected {
+        return Err("backfill binding mismatch".into());
+    }
+    Ok(template.into_parts().0)
+}
+
+fn jobs() -> Table {
+    Table::new("backfills").in_schema("cohesive")
+}
+
+fn start(b: &BackfillPlan) -> Mutation {
+    let source = Select::from(Table::new(&b.table).in_schema("public"))
+        .project("batch", param("batch"))
+        .project("total", Count)
+        .project("rate", param("rate"))
+        .filter(field(&b.batch).eq(param("batch")))
+        .having(Count.binary(Op::Gt, Number(0)));
+    Mutation::Insert {
+        table: jobs(),
+        source: Box::new(source),
+        on_conflict: Some(("batch".into(), "rate".into())),
+        returning: ["batch", "paused", "imported", "total", "rate"]
+            .map(field)
+            .into(),
+    }
+}
+
+// Claims and controls take the same row lock. At most two rows per claim,
+// so low rates also have a bounded pause latency.
+fn claim(b: &BackfillPlan) -> Vec<Cte> {
+    let job = Select::from(jobs())
+        .column(field("batch"))
+        .column(field("cursor"))
+        .column(field("rate"))
+        .filter(field("paused").eq(Expr::Flag(false)))
+        .filter(field("imported").binary(Op::Lt, field("total")))
+        .filter(field("due").binary(Op::Le, ClockTimestamp))
+        .order_by(field("due"))
+        .order_by(field("batch"))
+        .limit(Number(1))
+        .for_update_skip_locked();
+
+    let chunk = Expr::Greatest(
+        Box::new(Number(1)),
+        Box::new(field("rate").binary(Op::Div, Number(8))),
+    );
+    let limit = Select::from(Table::new("job"))
+        .column(Expr::Least(Box::new(Number(2)), Box::new(chunk)))
+        .scalar();
+    let tickets = Select::from(Table::new("job").alias("j"))
+        .column(Expr::All("h".into()))
+        .join(
+            Table::new(&b.table).in_schema("public").alias("h"),
+            col("h", &b.batch).eq(col("j", "batch")),
+        )
+        .filter(Expr::IsNull(Box::new(col("j", "cursor"))).binary(
+            Op::Or,
+            col("h", &b.ordinal).binary(Op::Gt, col("j", "cursor")),
+        ))
+        .order_by(col("h", &b.ordinal))
+        .limit(limit);
+    vec![
+        Cte::Materialized("job".into(), job),
+        Cte::Materialized("tickets".into(), tickets),
+    ]
+}
+
+// A short insert produces NULL for the NOT NULL checkpoint, rolling back all
+// sibling CTEs. Paused or offline time never earns a burst of future credits.
+fn advance(complete: Expr) -> Mutation {
+    let imported = col("j", "imported").binary(Op::Add, col("p", "n"));
+    let delay = Expr::OneSecond
+        .binary(Op::Mul, col("p", "n"))
+        .binary(Op::Div, col("j", "rate"));
+    Mutation::Update {
+        table: jobs().alias("j"),
+        set: vec![
+            (
+                "imported".into(),
+                Expr::When(Box::new(complete), Box::new(imported)),
+            ),
+            ("cursor".into(), col("p", "last")),
+            ("due".into(), ClockTimestamp.binary(Op::Add, delay)),
+        ],
+        from: vec![Table::new("job"), Table::new("progress").alias("p")],
+        filter: col("j", "batch").eq(col("job", "batch")),
+    }
 }

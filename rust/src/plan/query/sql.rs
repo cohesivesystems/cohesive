@@ -14,28 +14,15 @@ mod compose;
 pub(super) mod page;
 pub(in crate::plan) mod rooted;
 
-/// SQL grammar, parameter conventions and result encodings of a placed query.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Dialect {
-    /// PostgreSQL with signed bigint and native Boolean parameters.
-    Postgres,
-    /// SQLite with integer flags and signed integer parameters.
-    Sqlite,
-}
+use crate::sql as target;
+pub use crate::sql::Dialect;
+pub(crate) use crate::sql::quoted;
+type Slots = crate::sql::Slots<Parameter>;
 
 impl Dialect {
     fn check_identifier(self, name: &str, node: &str) -> Admission<()> {
-        if name.trim().is_empty()
-            || name.contains('\0')
-            || (self == Self::Postgres && name.len() > 63)
-        {
-            return Err(reject(
-                RejectionCode::Identifier,
-                node,
-                format!("invalid physical identifier {name:?}"),
-            ));
-        }
-        Ok(())
+        self.identifier(name)
+            .map_err(|e| reject(RejectionCode::Identifier, node, e.detail))
     }
 
     fn encoding(self, kind: &Kind) -> Option<Encoding> {
@@ -68,15 +55,11 @@ impl Dialect {
                 "ordering needs a non-null, partition-unique ordinal",
             ));
         }
-        let normalize = |name: &str| match self {
-            Self::Postgres => name.to_owned(),
-            Self::Sqlite => name.to_ascii_lowercase(),
-        };
-        let mut used = BTreeSet::from([normalize(&ordinal.column)]);
+        let mut used = BTreeSet::from([self.normalize(&ordinal.column)]);
         let mut logical = BTreeSet::new();
         for c in &table.columns {
             self.check_identifier(&c.column, node)?;
-            if !logical.insert(&c.field) || !used.insert(normalize(&c.column)) {
+            if !logical.insert(&c.field) || !used.insert(self.normalize(&c.column)) {
                 return Err(reject(
                     RejectionCode::ColumnCollision,
                     node,
@@ -111,19 +94,8 @@ impl Dialect {
         Ok(())
     }
 
-    fn flag(self, value: bool) -> String {
-        match self {
-            Self::Sqlite => u8::from(value).to_string(),
-            Self::Postgres => value.to_string(),
-        }
-    }
-
     fn binary(self, lhs: String) -> String {
-        let collation = match self {
-            Self::Postgres => "\"C\"",
-            Self::Sqlite => "BINARY",
-        };
-        format!("{lhs} COLLATE {collation}")
+        format!("{lhs}{}", self.collation())
     }
 
     fn equality(self, lhs: String, rhs: String) -> String {
@@ -226,11 +198,8 @@ impl Dialect {
             table,
             alias: "l",
         };
-        let mut slots = Slots::default();
-        let predicate = left.predicate(self, &mut slots, Some(plan.arg), plan.flag);
-        let mut from = left.table_name();
-        let mut order = left.ordinal();
-        let (node, select, probe) = if let Some((fields, rows)) = transfer {
+        let filter = left.scope(Some(plan.arg), plan.flag);
+        let (node, statement, slots) = if let Some((fields, rows)) = transfer {
             // A probe row proves overflow. A consumer must reject it, never
             // publish the prefix. The fixture executor charges before append.
             let n = i64::try_from(rows)
@@ -243,13 +212,23 @@ impl Dialect {
                         "row probe is outside signed 64-bit limits",
                     )
                 })?;
-            let select = fields
+            let source = target::Table::new(&plan.left.binding.relation)
+                .in_schema(&table.namespace)
+                .alias(left.alias);
+            let query = fields
                 .iter()
-                .map(|&i| left.column(i))
-                .collect::<Vec<_>>()
-                .join(", ");
-            ("root.left", select, format!(" LIMIT {n}"))
+                .fold(target::Select::from(source), |q, &i| {
+                    q.column(left.physical_column(i))
+                })
+                .filter(filter)
+                .order_by(target::col(left.alias, &table.ordinal.column))
+                .limit(target::Expr::Number(n));
+            let (text, slots) = left.scoped(query.compile(self), Some(plan.arg))?;
+            ("root.left", text, slots)
         } else {
+            let (predicate, mut slots) = left.scoped(filter.predicate(self), Some(plan.arg))?;
+            let mut from = left.table_name();
+            let mut order = left.ordinal();
             let mut fields = left.project(self, plan.required, None)?;
             if let Some(j) = &plan.join {
                 let (clause, ordinal, item) = self.left_join(&left, j, &mut slots)?;
@@ -257,10 +236,13 @@ impl Dialect {
                 order += &format!(", {ordinal}");
                 fields.push(item);
             }
-            ("root", self.object(fields)?, String::new())
+            let select = self.object(fields)?;
+            (
+                "root",
+                format!("SELECT {select} FROM {from} WHERE {predicate} ORDER BY {order}"),
+                slots,
+            )
         };
-        let statement =
-            format!("SELECT {select} FROM {from} WHERE {predicate} ORDER BY {order}{probe}");
         Ok(Stage {
             node: node.into(),
             location: plan.left.binding.domain.clone(),
@@ -273,28 +255,12 @@ impl Dialect {
     }
 }
 
-#[derive(Default)]
-struct Slots(Vec<Parameter>);
-impl Slots {
-    fn bind(&mut self, param: Parameter) -> String {
-        let position = self.0.iter().position(|p| p == &param).unwrap_or_else(|| {
-            self.0.push(param);
-            self.0.len() - 1
-        });
-        format!("${}", position + 1)
-    }
-}
-
 /// Only admitted schema metadata becomes syntax. Escape both delimiters
 /// explicitly so session string-literal settings cannot change the parse.
 /// Queries and DDL must have the same constants even in a generic plan.
 #[cfg(feature = "databases")]
 pub(crate) fn literal(value: &str) -> String {
     format!("E'{}'", value.replace('\\', "\\\\").replace('\'', "''"))
-}
-
-pub(crate) fn quoted(name: &str) -> String {
-    format!("\"{}\"", name.replace('"', "\"\""))
 }
 
 struct Relation<'a> {
@@ -332,28 +298,40 @@ impl Relation<'_> {
             .collect()
     }
 
-    fn predicate(
-        &self,
-        dialect: Dialect,
-        slots: &mut Slots,
-        arg: Option<&str>,
-        flag: Option<(usize, bool)>,
-    ) -> String {
-        let mut predicate = dialect.equality(
-            self.column(self.source.partition),
-            slots.bind(Parameter::Partition),
-        );
-        if let Some(arg) = arg {
-            let key = dialect.equality(
-                self.column(self.source.key),
-                slots.bind(Parameter::Argument(arg.into())),
-            );
-            predicate += &format!(" AND {key}");
+    // "key" and "partition" are local roles, never user-supplied argument names.
+    // This prevents an argument named "partition" from aliasing the scope guard.
+    fn scope(&self, arg: Option<&str>, flag: Option<(usize, bool)>) -> target::Expr {
+        let equal = |slot, role| {
+            self.physical_column(slot)
+                .binary_text()
+                .eq(target::param(role))
+        };
+        let mut guard = equal(self.source.partition, "partition");
+        if arg.is_some() {
+            guard = guard.and(equal(self.source.key, "key"));
         }
         if let Some((slot, value)) = flag {
-            predicate += &format!(" AND {} = {}", self.column(slot), dialect.flag(value));
+            guard = guard.and(self.physical_column(slot).eq(target::Expr::Flag(value)));
         }
-        predicate
+        guard
+    }
+
+    fn scoped(
+        &self,
+        template: Result<target::Template, target::Error>,
+        arg: Option<&str>,
+    ) -> Admission<(String, Slots)> {
+        let fail = |message| reject(RejectionCode::Predicate, &self.source.node, message);
+        let (text, names) = template.map_err(|e| fail(e.to_string()))?.into_parts();
+        let mut slots = Slots::default();
+        for name in names {
+            slots.0.push(match (name.as_str(), arg) {
+                ("partition", _) => Parameter::Partition,
+                ("key", Some(key)) => Parameter::Argument(key.into()),
+                _ => return Err(fail(format!("unbound scope parameter {name}"))),
+            });
+        }
+        Ok((text, slots))
     }
 
     fn field(&self, dialect: Dialect, name: &str, slot: usize) -> Admission<String> {
@@ -365,7 +343,15 @@ impl Relation<'_> {
         format!("{}.{}", self.alias, self.column_name(slot))
     }
 
+    fn physical_column(&self, slot: usize) -> target::Expr {
+        target::col(self.alias, self.physical_name(slot))
+    }
+
     fn column_name(&self, slot: usize) -> String {
+        quoted(self.physical_name(slot))
+    }
+
+    fn physical_name(&self, slot: usize) -> &str {
         let name = self.source.name(slot);
         let c = self
             .table
@@ -373,6 +359,6 @@ impl Relation<'_> {
             .iter()
             .find(|c| c.field == name)
             .expect("validated field");
-        quoted(&c.column)
+        &c.column
     }
 }

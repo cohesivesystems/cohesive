@@ -1,7 +1,6 @@
 //! One complete, tagged stream per resource. Grouping the tables into one
 //! SQLite statement keeps each file on one read snapshot. A target-side
 //! WHERE would hide missing relationships and change the public outcome.
-use super::{Dialect, quoted};
 use crate::plan::{
     Check,
     codec::{
@@ -9,6 +8,7 @@ use crate::plan::{
         placement::{Consistency, RootedTable},
     },
 };
+use crate::sql::{Dialect, Expr, Mutation, Select, Table, Template, col, param};
 use std::collections::HashSet;
 
 pub(in crate::plan) struct Scan {
@@ -67,28 +67,26 @@ fn branch(slot: usize, input: &MappingSource, table: &RootedTable) -> Check<Stri
         .collect::<Vec<_>>();
     let columns = binding(table, &names)?;
     // Qualification prevents SQLite from treating unknown quoted names as literals.
-    let column = |name: &String| format!("t.{}", quoted(name));
-    let ordinal = columns
-        .get(names.len())
-        .map(column)
-        .unwrap_or_else(|| "NULL".into());
-    let fields = columns[..names.len()]
-        .iter()
-        .map(column)
-        .collect::<Vec<_>>()
-        .join(",");
-    Ok(format!(
-        "SELECT json_array({slot},{ordinal},json_array({fields})) FROM main.{} AS t",
-        quoted(&table.table)
-    ))
+    let column = |name: &String| col("t", name);
+    let ordinal = columns.get(names.len()).map(column).unwrap_or(Expr::Null);
+    let fields = columns[..names.len()].iter().map(column).collect();
+    let query = Select::from(Table::new(&table.table).in_schema("main").alias("t"))
+        .column(Expr::JsonArray(vec![
+            Expr::Number(slot as i64),
+            ordinal,
+            Expr::JsonArray(fields),
+        ]))
+        .compile(Dialect::Sqlite)
+        .map_err(|e| e.to_string())?;
+    Ok(query.into_parts().0)
 }
 
-/// Resolve key first, then SET columns in projection order. The key is
-/// parameter one even though it occurs last in the statement.
+/// Keep the physical layout key-first for schema checks. Bind SQL parameters in
+/// the order produced by the renderer, independently of the layout.
 pub(in crate::plan) fn update(
     edit: &MappingSource,
     table: &RootedTable,
-) -> Check<(String, Vec<String>)> {
+) -> Check<(Template, Vec<String>)> {
     if edit.name != table.input || table.ordinal.is_some() || edit.columns.is_empty() {
         return Err("expected assignments to one bound table without an ordinal".into());
     }
@@ -96,17 +94,19 @@ pub(in crate::plan) fn update(
         .chain(edit.columns.iter().map(|(label, _)| label.as_str()))
         .collect::<Vec<_>>();
     let physical = binding(table, &fields)?;
-    let assignments = physical[1..]
+    let set = physical[1..]
         .iter()
-        .enumerate()
-        .map(|(i, name)| format!("{} = ?{}", quoted(name), i + 2))
-        .collect::<Vec<_>>()
-        .join(", ");
-    let sql = format!(
-        "UPDATE OR ABORT main.{} AS t SET {assignments} WHERE t.{} COLLATE BINARY = ?1",
-        quoted(&table.table),
-        quoted(&physical[0])
-    );
+        .zip(&edit.columns)
+        .map(|(name, (_, field))| (name.clone(), param(field)))
+        .collect();
+    let sql = Mutation::Update {
+        table: Table::new(&table.table).in_schema("main").alias("t"),
+        set,
+        from: vec![],
+        filter: col("t", &physical[0]).binary_text().eq(param(&edit.key)),
+    }
+    .compile(Dialect::Sqlite, &[])
+    .map_err(|e| e.to_string())?;
     Ok((sql, physical))
 }
 
