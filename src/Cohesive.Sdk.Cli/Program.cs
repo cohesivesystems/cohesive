@@ -25,6 +25,24 @@ internal static class Program
             return SdkCatalog.Read(example);
         });
 
+        if (File.Exists(DatabaseInspection.PathName))
+        {
+            var database = app.Command("database", new Dictionary<string, CliOption>
+            {
+                ["relation"] = CliOption.For<string>(description: "Exact qualified table or view name"),
+                ["fixture"] = CliOption.For<string>(description: "Exact fixture name"),
+                ["offset"] = CliOption.For(defaultValue: 0),
+                ["snapshot"] = CliOption.For<string>(description: "Require this database snapshot digest")
+            }, "Inspect exported PostgreSQL schema, triggers, views and fixture rows. Omit options for names");
+            database.OnExecute(context => Print(context.Io, () =>
+            {
+                var options = context.Configuration;
+                return JsonSerializer.Serialize(DatabaseInspection.Read(options.Get<string>("relation"),
+                    options.Get<string>("fixture"), options.Get<int>("offset"), options.Get<string>("snapshot")),
+                    JsonSerializerOptions.Web);
+            }));
+        }
+
         var trace = app.Command("trace-post", new Dictionary<string, CliOption>
         {
             ["route"] = CliOption.For<string>() with { Required = true },

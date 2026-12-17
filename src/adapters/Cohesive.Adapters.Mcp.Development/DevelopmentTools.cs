@@ -130,6 +130,11 @@ internal sealed class DevelopmentTools(SemanticWorkspace workspace, DevelopmentG
     public WorkspaceResult<WorkspaceComparison> Compare(string baselineSnapshot, string expectedSnapshot, int offset = 0, int limit = 20)
         => Invoke(() => workspace.Compare(baselineSnapshot, expectedSnapshot, offset, limit));
 
+    [McpServerTool(Name = "database", ReadOnly = true, OpenWorld = false, UseStructuredContent = true)]
+    [Description("Inspect the starting PostgreSQL schema and fixture rows offline. No arguments lists names. Use relation for columns, triggers, constraints, indexes or view SQL, or fixture for sample data. No live changes.")]
+    public DatabasePage Database(string? relation = null, string? fixture = null, int offset = 0, string? expectedSnapshot = null)
+        => Invoke(() => DatabaseInspection.Read(relation, fixture, offset, expectedSnapshot));
+
     [McpServerTool(Name = "learn", ReadOnly = true, OpenWorld = false, UseStructuredContent = true)]
     [Description("Use example for a focused SDK snippet. Preview a topic to see its example names, or search by query. Use full=true with a topic for the entire runnable guide. Omit all for host guidance.")]
     public DevelopmentGuide Learn(string? topic = null, string? query = null, bool full = false,

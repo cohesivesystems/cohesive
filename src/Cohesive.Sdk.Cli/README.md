@@ -45,3 +45,16 @@ pass it as an IExecutionDocumentSource to SemanticWorkspaceExport.ExecutionCatal
 Write the selected catalog using SemanticWorkspaceExport.Write. This CLI reader
 accepts execution documents. For mixed exports with custom domain readers use
 the configured MCP workspace.
+
+## Inspect a database export
+
+On a trusted development database run `psql -XAt -v ON_ERROR_STOP=1 -f src/Cohesive.Sdk.Discovery/postgres-inspection.sql > cohesive.database.json`.
+Review metadata for sensitive literals and remove unrelated entries. The script exports public schema metadata only.
+Optionally populate the top-level `fixtures` object with named arrays of approved synthetic rows, such as
+`{"demo":[{"id":"A","units":2}]}`. Set `source` to a short revision label. Everyone with tool access can read the export.
+
+Install the same reviewed file beside each CLI and development MCP entry assembly before startup. Use
+`cohesive database`, `cohesive database --relation public.stock` or `cohesive database --fixture demo`.
+MCP tool `database` accepts the same selectors. Use the returned nextOffset with offset to page.
+Pin snapshotId via CLI --snapshot or MCP expectedSnapshot. These tools never connect to a database or accept SQL.
+Re-export and restart after changes. Limits are 1 MiB per file, 16 KiB per detail and 24 names per page.
