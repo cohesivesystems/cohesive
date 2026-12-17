@@ -47,10 +47,13 @@ internal static class Program
         {
             var publication = app.Command("publication", new Dictionary<string, CliOption>
             {
-                ["id"] = CliOption.For<string>(description: "Optional publication id")
-            }, "Inspect live generation, pending inputs, unresolved changes and direct/indirect capture sources");
+                ["id"] = CliOption.For<string>(description: "Optional publication id"),
+                ["source"] = CliOption.For<string>(description: "Physical capture table"),
+                ["key"] = CliOption.For<string>(description: "Captured text value (page or foreign key)")
+            }, "Inspect live generation, queues and capture sources or explain a source key");
             publication.OnExecute(context => Print(context.Io, () => JsonSerializer.Serialize(
-                PublicationInspection.ReadAsync(context.Configuration.Get<string>("id")).GetAwaiter().GetResult(),
+                PublicationInspection.ReadAsync(context.Configuration.Get<string>("id"),
+                    context.Configuration.Get<string>("source"), context.Configuration.Get<string>("key")).GetAwaiter().GetResult(),
                 JsonSerializerOptions.Web)));
         }
 

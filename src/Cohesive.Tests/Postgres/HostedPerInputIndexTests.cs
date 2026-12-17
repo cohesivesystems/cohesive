@@ -538,6 +538,17 @@ public sealed class HostedPerInputIndexTests
         Assert.Contains(queued.IndirectSources, name => name.Contains("details"));
         Assert.Contains(queued.DirectSources, name => name.Contains("owner"));
         Assert.Equal(2, queued.PendingChanges);
+        async Task<PublicationExplanation> Explain(string table, string key) =>
+            (await PostgresPublicationInspection.ExplainAsync(db, target.Id.Value, table, key, ct)).Explanation!;
+        var path = await Explain("details", "x");
+        Assert.Equal("ref_id", path.CaptureColumn);
+        Assert.Equal("ref_id", queued.CaptureColumns[path.Source]);
+        Assert.Equal("A", path.Page);
+        Assert.True(path.PendingChange);
+        Assert.False(path.PagePending);
+        Assert.Equal("Replace", path.ExpectedOperation);
+        Assert.Null((await Explain("flags", "x' OR true --")).Page);
+        await Assert.ThrowsAsync<ArgumentException>(() => Explain("unknown", "x"));
         using var resumed = Tagged();
         await resumed.InitializeAsync(ct);
         while (await resumed.RunOnceAsync(ct)) { }
@@ -546,6 +557,15 @@ public sealed class HostedPerInputIndexTests
         var drained = await PostgresPublicationInspection.ReadAsync(db, target.Id.Value, ct);
         Assert.Equal(0, drained.PendingChanges);
         Assert.Equal(0, drained.PendingInputs);
+        Assert.False((await Explain("details", "x")).PendingChange);
+        await Sql($"UPDATE {schema}.owner SET site='B'");
+        Assert.True((await Explain("owner", "A")).PagePending);
+        Assert.True((await Explain("details", "x")).PagePending);
+        Assert.Equal("B", (await Explain("details", "x")).Page);
+        await Sql($"UPDATE {schema}.details SET units=units");
+        await Sql($"INSERT INTO {schema}.details SELECT 'extra-'||n, 1 FROM generate_series(1,1001) n");
+        Assert.Null((await Explain("details", "absent")).PendingChange);
+        Assert.True((await Explain("details", "x")).PendingChange);
         using var untagged = Index().WatchMappedThrough<MutableDetail, Owner>(parentKeyColumn: "ticket");
         await Assert.ThrowsAsync<InvalidOperationException>(() => untagged.InitializeAsync(ct));
 
@@ -712,6 +732,9 @@ public sealed class HostedPerInputIndexTests
         target.Values.Clear();
         await using var change = db.CreateCommand($"INSERT INTO {leaf} VALUES ('A'); UPDATE {leaf} SET parent_location='B'");
         await change.ExecuteNonQueryAsync();
+        var routed = await PostgresPublicationInspection.ExplainAsync(db, target.Id.Value, leaf, "B");
+        Assert.Equal("Fixed", routed.Explanation!.Route);
+        Assert.True(routed.Explanation.PagePending);
         await using var rollback = db.CreateCommand($"BEGIN; UPDATE {leaf} SET parent_location='U'; ROLLBACK");
         await rollback.ExecuteNonQueryAsync();
         while (await worker.RunOnceAsync()) { }

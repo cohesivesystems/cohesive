@@ -75,3 +75,30 @@ unresolved indirect edits, and neither includes baseline work. Each count stops 
 truncation flag. The source names describe registered physical dependencies. This does not check
 Elasticsearch health, worker liveness or trigger enablement. No application rows or edit payloads
 are returned. The database and fixture export remains static.
+
+### Explain a captured key
+
+On a trusted development database, set `COHESIVE_PUBLICATION_EXPLAIN=1` on the tool host
+to allow a parent lookup. Grant the read-only role access only to the publication metadata,
+queues and required parent key and page columns. Protect the retained configuration against
+untrusted writes. Key lookups expose the supplied key and the resulting page identifier.
+
+Read `captureColumns` in the summary first. Use a value of that column, which can differ from
+the row ID. For example, on the warehouse fixture the line table captures the order ID.
+
+```sh
+cohesive publication --source picking_line --key H0000
+cohesive publication --source public.picking_stock --key A
+```
+
+MCP accepts the same arguments, for example `publication({"source":"picking_line","key":"H0000"})`.
+Use a qualified source when names collide. Supply old and new values separately after a move.
+
+* Direct capture uses the given page key. Fixed routes resolve a parent at write time.
+  Mutable routes resolve the current parent when the worker drains the change queue.
+* The explanation uses the current snapshot. A missing parent yields no page. A mutable
+  queue can be shared by multiple tables. Its pendingChange is null for an inconclusive
+  miss beyond the first 1,000 entries. Direct and fixed routes have no such queue.
+* pagePending checks the dirty queue only. Replace describes the expected page operation
+  if processed. A lookup cannot establish that a source row exists, reconstruct historical
+  ownership, predict document contents or prove delivery.

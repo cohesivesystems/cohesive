@@ -131,10 +131,11 @@ internal sealed class DevelopmentTools(SemanticWorkspace workspace, DevelopmentG
         => Invoke(() => workspace.Compare(baselineSnapshot, expectedSnapshot, offset, limit));
 
     [McpServerTool(Name = "publication", ReadOnly = true, OpenWorld = false, UseStructuredContent = true)]
-    [Description("Inspect live committed PostgreSQL publication state, generation, target, pending queues and capture sources. Omit id for the configured publication. Counts cap at 1000.")]
-    public async Task<Cohesive.Adapters.Postgres.PublicationRuntime> Publication(string? id = null, CancellationToken ct = default)
+    [Description("Inspect live committed PostgreSQL publication state, generation, target, pending queues and capture sources. Omit id for the configured publication. Counts cap at 1000. Supply source table and key (page or foreign key) together to explain current routing and pending work.")]
+    public async Task<Cohesive.Adapters.Postgres.PublicationRuntime> Publication(string? id = null,
+        string? source = null, string? key = null, CancellationToken ct = default)
     {
-        try { return await PublicationInspection.ReadAsync(id, ct); }
+        try { return await PublicationInspection.ReadAsync(id, source, key, ct); }
         catch (Exception error) when (error is ArgumentException or InvalidOperationException)
         {
             throw new McpException(error.Message);
