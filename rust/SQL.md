@@ -28,8 +28,8 @@ assert_eq!(lite.parameters(), ["order"]);
 The comparison uses PostgreSQL `COLLATE "C"` or SQLite `COLLATE BINARY`.
 Native SUM here assumes that the adapter has already established the input
 domain, empty-group behavior and result type. The portable
-[exact integer aggregate compiler](src/plan/query/sql/aggregate.rs) still
-implements its own overflow checks and rounding.
+[exact integer aggregate compiler](src/plan/query/sql/aggregate.rs) builds
+checked arithmetic, overflow reporting and floor rounding from SQL expressions.
 
 ## Construction contract
 
@@ -62,14 +62,22 @@ implements its own overflow checks and rounding.
 | Consumer | What the shared tree constructs | Invariant |
 | --- | --- | --- |
 | [Scoped reads](src/plan/query/sql.rs) | Partition and lookup predicates, mixed-plan transfer SELECT | Partition and user arguments use distinct roles even when they have the same name. A probe row detects overflow. |
+| [Joins](src/plan/query/sql.rs) | Inner and left joins, JSON objects, optional projections | Right-side scope stays in ON. The admitted non-null ordinal distinguishes an absent row from a matched row with zero or false values. |
+| [Pages](src/plan/query/sql/page.rs) | Ordering, keyset predicates, LIMIT, OFFSET, index keys and grouped row numbering | The planner establishes total order and text comparison evidence. Grouped pages apply the boundary after reduction. |
+| [Composed queries](src/plan/query/sql/compose.rs) | CTEs, filtered measures, windows, correlated subqueries, JSON packing and failure selection | One bounded bag per materialized input. Parent occurrences stay distinct even when their keys repeat. |
+| [Read tables](src/plan/query/tables.rs) | PostgreSQL snapshot with tagged UNION ALL branches, JSON keys and declared fields | One read includes the ledger. The host binds the roots array before the limit, checked at admission. |
 | [Rooted SQLite](src/plan/query/sql/rooted.rs) | Tagged JSON scans and keyed updates | Each resource still has one UNION ALL snapshot. Physical columns are key-first for schema checks. SQL slots follow the SET fields and then the key. |
 | [PostgreSQL backfill](src/plan/query/tables.rs) | Admission upsert, row claim, ordered ticket selection, projected inserts and cursor update | All writes and progress share one statement. A short write fails the checkpoint constraint and rolls everything back. |
 
-Physical plans include SQL text in the digest. The [placement tests](../lean/Tests/Placement.py)
-retain the original v4 approvals. Render a lowercase single-letter alias
-without quotes and leave simple WHERE conjunctions unwrapped. Keep the
-grouping of nested arithmetic and disjunctions. A future formatting change
-must account for approvals and durable replay.
+### Compatibility with existing deployments
+
+SQL spelling contributes to the physical fingerprint. The
+[placement tests](../lean/Tests/Placement.py) retain the original approvals for
+direct reads, joins and transfers. Composed aggregate CTEs now quote generated
+names and use the renderer's expression formatting. Run `explain` again and
+approve changed fingerprints before deployment. Keep the previous runtime
+available for replay of histories pinned to the old statements. The logical
+artifact and deployment schema are unchanged.
 
 ## C# comparison and scope
 
@@ -81,12 +89,25 @@ inform the [Rust conformance suite](src/sql/tests.rs). Rust uses consuming
 builders, a closed dialect enum and an in-process template. The existing
 physical manifest remains the persisted representation.
 
-The first migration leaves JSON object projections, outer joins, exact
-aggregate and keyset lowering, external table snapshot unions, DDL and
-fixed storage commands in their current emitters. They share applicable
-identifier, collation and slot policy. Window functions, array and lateral
-sources, captured constant codecs, alias allocation and formatted output
-remain outside this subset. Document database adapters keep their own grammar.
+- [SqlJoinProjection](../src/adapters/Cohesive.Adapters.Sql/SqlJoinProjection.cs)
+  uses a presence witness for optional matches. Rust keeps that decision in
+  the planner so the renderer only needs the join, null test and projection.
+- [SqlOrdering](../src/adapters/Cohesive.Adapters.Sql/SqlOrdering.cs) and
+  [KeysetAfter](../src/adapters/Cohesive.Adapters.Sql/SqlConstruction.cs)
+  align ordering and continuation terms. C# additionally supports nullable
+  keys and explicit null placement. Rust admits required, uniquely ordered
+  keys. Uniform directions use tuple comparison. Mixed directions use an
+  inclusive first-key bound plus strict lexicographic comparisons. The same
+  terms supply the candidate index, with table qualifiers removed.
+- PostgreSQL uses exact numeric accumulation and ordered JSON aggregation.
+  SQLite uses bounded signed limbs, ordered input to JSON aggregation and
+  explicit JSON tagging across subqueries. Logical labels are literal keys.
+  The shared renderer quotes them independently from identifiers and rejects
+  duplicate labels and objects wider than 50 fields.
+
+Storage-specific DDL, the [indexed JSONB lookup](src/host/postgres/catalog.rs)
+paired with the partial index predicate, and fixed storage commands remain in
+the adapter. The DSL has no general lateral sources or alias allocator.
 
 ## Verification
 
@@ -115,7 +136,17 @@ names. At 64 distinct names, switching after 16 took about 3.7 µs against
 number of distinct names during compilation. Repeating one name never
 creates an index. The SQL writer starts with 128 bytes for small commands
 and appends escaped identifier spans, numbers and placeholders directly.
-The finished template still owns the text and each distinct binding name.
+One-digit positions append a single ASCII digit. Larger slot numbers use
+the integer formatter. The finished template owns the text and each distinct
+binding name.
+
+During the relational migration, a comparison against `0119ff55` found
+that formatting every repeated marker cost more after extending the
+expression renderer. With the single-digit path, 1,024 references to one
+parameter took 9.09 µs versus 14.95 µs at that revision. The 1,024 distinct
+case took 55.54 µs versus 56.22 µs. All ten cases emitted identical SQL and
+bindings with unchanged allocation counts. These timings measure the
+standalone renderer on the development machine.
 
 To compare the working tree against the original DSL, run from the repository
 root with that trusted commit available locally.

@@ -223,7 +223,14 @@ impl<'a> Writer<'a> {
                 if position > max {
                     return Err(self.dialect.error(Code::Parameter, "too many bindings"));
                 }
-                write!(self.text, "${position}").expect("writing to a String cannot fail");
+                // Most statements reuse a small set of slots. Emit the common
+                // one-digit placeholder without invoking the integer formatter.
+                self.text.push('$');
+                if position < 10 {
+                    self.text.push(char::from(b'0' + position as u8));
+                } else {
+                    write!(self.text, "{position}").expect("writing to a String cannot fail");
+                }
             }
             Flag(b) => self.text.push_str(self.dialect.flag(*b)),
             Null => self.text.push_str("NULL"),

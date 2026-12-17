@@ -28,6 +28,22 @@ impl Order {
 }
 
 impl Dialect {
+    // DDL and projections share the escaping of admitted, NUL-free metadata.
+    pub(crate) fn push_literal(self, out: &mut String, name: &str) {
+        let pg = self == Dialect::Postgres;
+        if pg {
+            out.push('E');
+        }
+        out.push('\'');
+        for ch in name.chars() {
+            if ch == '\'' || (pg && ch == '\\') {
+                out.push(ch);
+            }
+            out.push(ch);
+        }
+        out.push('\'');
+    }
+
     /// Render an index column list using the query's ordering and collation rules.
     /// Index keys must be independent of runtime bindings.
     pub fn index_keys(self, terms: &[Order]) -> Result<String> {
@@ -125,18 +141,7 @@ impl<'a> Writer<'a> {
         if name.contains('\0') {
             return Err(self.dialect.error(Code::Label, "NUL in SQL result label"));
         }
-        let pg = self.dialect == Dialect::Postgres;
-        if pg {
-            self.text.push('E');
-        }
-        self.text.push('\'');
-        for ch in name.chars() {
-            if ch == '\'' || (pg && ch == '\\') {
-                self.text.push(ch);
-            }
-            self.text.push(ch);
-        }
-        self.text.push('\'');
+        self.dialect.push_literal(&mut self.text, name);
         Ok(())
     }
 
@@ -151,6 +156,9 @@ impl<'a> Writer<'a> {
             Dialect::Sqlite => "json_object(",
         });
         for (i, (label, value)) in fields.iter().enumerate() {
+            if fields[..i].iter().any(|(other, _)| other == label) {
+                return Err(self.dialect.error(Code::Duplicate, "duplicate JSON label"));
+            }
             self.comma(i);
             self.label(label)?;
             self.text.push_str(", ");

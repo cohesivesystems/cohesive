@@ -64,7 +64,10 @@ Lean's JSON reader supports inspection. Rust admits the deployment and
 computes the physical pin. The host accepts only a fresh plan matching
 the approved pin. SQL text in a saved explanation is never execution input.
 
-Valid v4 reports retain their fingerprints. Omit `maxAggregateRows` to use
+The [SQL renderer migration](SQL.md#compatibility-with-existing-deployments)
+changes physical pins for composed aggregate statements within v4. Re-run
+`explain` and approve the new pins before deploying affected queries.
+Omit `maxAggregateRows` to use
 the planner bound. Explicit `null` is invalid. Supply consistency,
 guarantees and column encodings as string tokens.
 

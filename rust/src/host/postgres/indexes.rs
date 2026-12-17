@@ -2,9 +2,15 @@
 //! hash index avoids imposing a B-tree entry size limit on domain text.
 //! PostgreSQL rechecks collisions. The full logical predicate still runs.
 use super::{PostgresApplication, Result, database};
-use crate::plan::{fingerprint, query::sql::literal};
+use crate::{plan::fingerprint, sql::Dialect};
 use serde::Serialize;
 use sqlx::{AssertSqlSafe, Postgres, Transaction};
+
+fn literal(name: &str) -> String {
+    let mut text = String::with_capacity(name.len() + 3);
+    Dialect::Postgres.push_literal(&mut text, name);
+    text
+}
 
 pub(super) fn predicate(root: &str) -> String {
     format!("root={}", literal(root))

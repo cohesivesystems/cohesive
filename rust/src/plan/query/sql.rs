@@ -197,14 +197,6 @@ impl Dialect {
     }
 }
 
-/// Only admitted schema metadata becomes syntax. Escape both delimiters
-/// explicitly so session string-literal settings cannot change the parse.
-/// Queries and DDL must have the same constants even in a generic plan.
-#[cfg(feature = "databases")]
-pub(crate) fn literal(value: &str) -> String {
-    format!("E'{}'", value.replace('\\', "\\\\").replace('\'', "''"))
-}
-
 struct Relation<'a> {
     source: &'a Input<'a>,
     table: &'a Table,

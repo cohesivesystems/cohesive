@@ -3,6 +3,87 @@ use Dialect::{Postgres, Sqlite};
 use Expr::Count;
 
 #[test]
+fn continuation_and_index_use_the_same_terms() {
+    for d in [Postgres, Sqlite] {
+        for first in [Order::Desc(field("score")), Order::Asc(field("score"))] {
+            let keys = [first, Order::Asc(field("id").binary_text())];
+            let index = d.index_keys(&keys).unwrap();
+            let query = Select::from(Table::new("items"))
+                .column(field("id"))
+                .filter(field("region").eq(param("region")))
+                .ordered(keys)
+                .after(vec![param("score"), param("id")])
+                .limit(param("take"));
+            let t = query.compile(d).unwrap();
+            assert_eq!(t.parameters(), ["region", "score", "id", "take"]);
+            assert!(t.text().ends_with(&format!(" ORDER BY {index} LIMIT $4")));
+            if index.contains("DESC") {
+                assert!(
+                    t.text()
+                        .contains(r#""score" <= $2 AND ("score" < $2 OR ("score" = $2 AND "#)
+                );
+                assert!(t.text().contains(" > $3)) ORDER BY"));
+            } else {
+                assert!(t.text().contains(") > ($2, $3) ORDER BY"));
+            }
+        }
+    }
+}
+
+#[test]
+fn malformed_continuations_and_windows_fail_closed() {
+    let q = Select::from(Table::new("items"))
+        .column(field("id"))
+        .order_by(field("id"));
+    let page = q.clone().after(vec![param("id")]).limit(Expr::Number(2));
+    for d in [Postgres, Sqlite] {
+        for invalid in [
+            q.clone().after(vec![]),
+            q.clone().after(vec![param("a"), param("b")]),
+            q.clone().after(vec![Expr::Null]),
+            page.clone().offset(1),
+            page.clone().group_by(field("id")),
+            Select::values().column(Expr::RowNumber(None, vec![])),
+        ] {
+            assert_eq!(invalid.compile(d).unwrap_err().code, Code::Shape);
+        }
+        assert_eq!(
+            d.index_keys(&[Order::Asc(param("v"))]).unwrap_err().code,
+            Code::Parameter
+        );
+        assert_eq!(
+            Select::union_all(d, &[q.clone(), q.clone()])
+                .unwrap_err()
+                .code,
+            Code::Shape
+        );
+    }
+}
+
+#[test]
+fn json_projection_contracts_reject_ambiguous_labels_and_unsupported_order() {
+    let object = |fields| Select::values().column(Expr::JsonObject(fields));
+    for d in [Postgres, Sqlite] {
+        for (fields, code) in [
+            (vec![("bad\0label".into(), Expr::Null)], Code::Label),
+            (vec![("x".into(), Expr::Null); 2], Code::Duplicate),
+            (
+                (0..51).map(|i| (i.to_string(), Expr::Null)).collect(),
+                Code::ObjectWidth,
+            ),
+        ] {
+            assert_eq!(object(fields).compile(d).unwrap_err().code, code);
+        }
+        let invalid_order = (d == Sqlite).then(|| Box::new(field("n")));
+        let group = Expr::JsonGroup(Box::new(field("item")), invalid_order);
+        assert_eq!(
+            Select::values().column(group).compile(d).unwrap_err().code,
+            Code::Unsupported
+        );
+    }
+}
+
+#[test]
 fn indexed_bindings_keep_first_use_order_and_case_across_scopes() {
     let source = Select::from(Table::new("items"))
         .column(param("Sku"))
@@ -275,6 +356,25 @@ mod live {
                 .unwrap();
             let observed: String = sqlx::query_scalar(AssertSqlSafe(read.text()))
                 .bind("a")
+                .fetch_one(&mut db)
+                .await
+                .unwrap();
+            assert_eq!(observed, "edited");
+            // A label containing path delimiters and both quote forms is one data key.
+            let label = r#"quote.'"λ\path"#;
+            let projected = Select::from(table.clone()).project(
+                "doc",
+                Expr::JsonObject(vec![(label.into(), col("t", "body"))]),
+            );
+            let read = Select::derived(vec![projected], "docs")
+                .column(Expr::JsonMember(
+                    Box::new(field("doc")),
+                    label.into(),
+                    Scalar::Text,
+                ))
+                .compile($dialect)
+                .unwrap();
+            let observed: String = sqlx::query_scalar(AssertSqlSafe(read.text()))
                 .fetch_one(&mut db)
                 .await
                 .unwrap();
