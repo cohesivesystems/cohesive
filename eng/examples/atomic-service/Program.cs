@@ -115,8 +115,11 @@ sealed class LibraryStorage : StorageModel
     public LibraryStorage(string schema) =>
         Mappings = Storage.Postgres(new("library"), b =>
         {
+            #region initialForPartition
             b.Entity(Members, PostgresEntityRepositoryMapping.For(Members).Table(schema, "members")
-                .Identity(m => m.Id, "id").Partition(m => m.Campus, "campus").Column(m => m.Credits, "credits").Build());
+                .Identity(m => m.Id, "id").Partition(m => m.Campus, "campus").Column(m => m.Credits, "credits").Build(),
+                initialForPartition: campus => new Member("ada", campus, 2));
+            #endregion initialForPartition
             b.Entity(Cards, PostgresEntityRepositoryMapping.For(Cards).Table(schema, "cards")
                 .Identity(c => c.Id, "id").Partition(c => c.Campus, "campus").Column(c => c.Active, "active").Build());
         }, "library");
@@ -201,8 +204,7 @@ static class Program
             #region AddPostgresPartition
             // After schema setup, initialize each campus before serving requests.
             // Reopening the campus preserves the current credit balance.
-            builder.Services.AddPostgresPartition("north", p =>
-                p.Ensure(Members, new Member("ada", p.Key, 2)));
+            builder.Services.AddPostgresPartition("north");
             #endregion AddPostgresPartition
             #region AddCohesiveServices
             builder.Services.AddCohesiveServices(new CardApi(), (sp, _) =>

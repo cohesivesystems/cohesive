@@ -1,4 +1,7 @@
+using Cohesive.Adapters.AspNet.Services;
 using Cohesive.Adapters.Postgres;
+using Cohesive.Prelude;
+using Microsoft.AspNetCore.Builder;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using Npgsql;
@@ -8,14 +11,99 @@ namespace Cohesive.Tests.Postgres;
 
 public sealed class PostgresPartitionInitializationTests
 {
+    static PostgresPersistenceRegistration Mapped(NpgsqlDataSource db, string table, Func<string, Order> factory) =>
+        PostgresPersistenceBindings.Define(new("shop"), b =>
+            b.Entity(Orders, m => m.Table("public", table).Identity(o => o.Id, "id")
+                .Partition(o => o.Tenant, "tenant").Column(o => o.Reserved, "reserved"),
+                initialForPartition: factory)).Bind(db, "shop");
+
+    [Theory]
+    [InlineData("valid", null)]
+    [InlineData("wrong", "postgres.partitionKeyMismatch")]
+    [InlineData("explicit", "postgres.partitionKeyMismatch")]
+    [InlineData("duplicate", "postgres.partitionDuplicate")]
+    [InlineData("unmapped", "postgres.partitionInvalid")]
+    [InlineData("empty", "postgres.partitionInvalid")]
+    [InlineData("missing", "postgres.partitionInvalid")]
+    [InlineData("throws", "postgres.partitionInvalid")]
+    public async Task PreflightChecksDefaultsWithoutDatabaseOrKeyDisclosure(string mode, string? expected)
+    {
+        await using var db = NpgsqlDataSource.Create("Host=localhost;Port=1;Database=unreachable");
+        var builder = WebApplication.CreateSlimBuilder();
+        if (mode != "missing")
+            builder.Services.AddSingleton(mode is "empty" or "explicit"
+                ? PostgresAtomicProcessTests.Storage(db, "stock", "orders")
+                : Mapped(db, "orders", key => mode switch
+                {
+                    "wrong" => new("policy", "private-other", false),
+                    "throws" => throw new ArgumentException("private-secret"),
+                    _ => new("policy", key, false)
+                }));
+        builder.Services.AddPostgresPartition("private-key", p =>
+        {
+            if (mode == "duplicate") p.Ensure(Orders, new("policy", p.Key, true));
+            if (mode == "explicit") p.Ensure(Orders, new("policy", "private-other", true));
+            if (mode == "unmapped") p.Ensure(Stocks, new("stock", p.Key, 0));
+        });
+        await using var app = builder.Build();
+        var check = Assert.Single(await new WebApplicationPreflight(app).Checks.EvaluateAsync());
+        Assert.Equal("postgres.partition.1", check.Name);
+        Assert.Equal(expected is null ? "passed" : "failed", check.Status);
+        Assert.Equal(expected, check.Code);
+        Assert.DoesNotContain("private-", check.Message ?? "");
+    }
+
+    [PostgresRelationQueryCompilerTests.NativePostgresFact]
+    public async Task PreparedDefaultsAreSharedByPreflightAndHostAndPreserveOtherPartitions()
+    {
+        await using var db = Database();
+        var table = "defaults_" + Guid.NewGuid().ToString("N");
+        var calls = 0;
+        var store = Mapped(db, table, key =>
+        {
+            calls++;
+            return new Order("policy", key, false);
+        });
+        var builder = WebApplication.CreateSlimBuilder();
+        builder.Services.AddSingleton(store);
+        builder.Services.AddPostgresPartition("east");
+        builder.Services.AddPostgresPartition("west", p => p.Ensure(Orders, new("extra", p.Key, true)));
+        await using var app = builder.Build();
+        Assert.Equal(0, calls);
+        var results = await new WebApplicationPreflight(app).Checks.EvaluateAsync();
+        Assert.Equal(["postgres.partition.1", "postgres.partition.2"], results.Select(r => r.Name));
+        Assert.All(results, result => Assert.Equal("passed", result.Status));
+        Assert.Equal(2, calls);
+        await using var create = db.CreateCommand($"""
+            CREATE TABLE {table}(id text, tenant text, reserved boolean NOT NULL, observation_version bigint NOT NULL,
+                PRIMARY KEY(tenant,id));
+            INSERT INTO {table} VALUES ('policy','east',true,7)
+            """);
+        await create.ExecuteNonQueryAsync();
+        try
+        {
+            foreach (var service in app.Services.GetServices<IHostedService>().OfType<IHostedLifecycleService>())
+                await service.StartingAsync(default);
+            Assert.Equal(2, calls);
+            Assert.Equal(0, await store.InitializePartitionAsync("west"));
+            await using var check = db.CreateCommand($"SELECT tenant,id,reserved,observation_version FROM {table} ORDER BY tenant,id");
+            await using var rows = await check.ExecuteReaderAsync();
+            var observed = new List<(string, string, bool, long)>();
+            while (await rows.ReadAsync())
+                observed.Add((rows.GetString(0), rows.GetString(1), rows.GetBoolean(2), rows.GetInt64(3)));
+            Assert.Equal([("east", "policy", true, 7L), ("west", "extra", true, 1L), ("west", "policy", false, 1L)], observed);
+        }
+        finally { await Drop(db, table); }
+    }
+
     [Fact]
     public async Task ValidateDeclarationsBeforeOpeningAConnection()
     {
         await using var db = NpgsqlDataSource.Create("Host=localhost;Port=1;Database=unreachable");
         var store = PostgresAtomicProcessTests.Storage(db, "stock", "orders");
-        await Assert.ThrowsAsync<ArgumentException>(() => store.InitializePartitionAsync("west",
+        await Assert.ThrowsAsync<PreparationArgumentException>(() => store.InitializePartitionAsync("west",
             p => p.Ensure(Orders, new("policy", "east", false))));
-        await Assert.ThrowsAsync<ArgumentException>(() => store.InitializePartitionAsync("west",
+        await Assert.ThrowsAsync<PreparationArgumentException>(() => store.InitializePartitionAsync("west",
             p => p.Ensure(Orders, new("policy", p.Key, true)).Ensure(Orders, new("policy", p.Key, false))));
         await Assert.ThrowsAsync<InvalidOperationException>(() => store.InitializePartitionAsync("west", _ => { }));
         await Assert.ThrowsAsync<OperationCanceledException>(() =>

@@ -106,29 +106,35 @@ The existing constructor remains available; neither API owns schema creation or 
 
 ## Initialize a partition before serving requests
 
-A warehouse can come online after schema migration. Declare its initial policy alongside
-the host's existing singleton `PostgresPersistenceRegistration`.
+A new campus can open after the tables have been migrated. A point read on an absent
+row cannot lock it. For required settings, declare an initial row on the entity mapping.
 
 ```csharp
-builder.Services.AddPostgresPartition(site, p => p.Ensure(domain.Policies,
-    new WarehousePolicy("commitments", p.Key, Paused: false)));
+storage.Entity(domain.Policies, policyMapping,
+    initialForPartition: campus => new LibraryPolicy("loans", campus, Enabled: true));
+
+// Register one PostgresPersistenceRegistration and opt in for this trusted key.
+builder.Services.AddPostgresPartition(campus);
 ```
 
-After startup, `await store.ValidatePartitionRowAsync(domain.Policies, site, "commitments", ct)`
-performs a read-only, exact-key probe through the mapped repository. Check each expected site.
-A row in another site cannot satisfy this probe. Missing tables and connectivity errors remain
-separate from an absent row. The [CLI preflight](../../Cohesive.Sdk.Cli/README.md#check-atomic-refusals-and-partition-prerequisites)
-runs before startup, so use it against existing state after a separate bootstrap.
+The factory is host configuration. Keep it deterministic and free of I/O. It runs once
+per hosted plan and must return the mapped partition key. Registration alone never
+creates a table. A host that does not register a partition does not run its defaults.
+
+`WebApplicationPreflight` prepares registered partition plans without a connection or writes.
+It checks the store, mapping, key and duplicate initial identities, including any extra
+`p.Ensure(...)` rows. It cannot verify database contents. After startup use
+`await store.ValidatePartitionRowAsync(domain.Policies, campus, "loans", ct)` for that.
 
 The generic host awaits initialization during `StartingAsync`, before workers and HTTP
 listeners enter `StartAsync`. Complete migrations before starting the host. A migration-only
 process that never starts the host does not run this declaration. For explicit bootstrap or
-multiple stores use the chosen registration directly.
+multiple stores use the chosen registration directly. Both paths include mapping defaults.
+An optional callback adds rows to the same transaction.
 
 ```csharp
-var created = await store.InitializePartitionAsync(site, p => p
-    .Ensure(domain.Policies, new WarehousePolicy("commitments", p.Key, Paused: false))
-    .Ensure(domain.Policies, new WarehousePolicy("dispatch", p.Key, Paused: false)), ct);
+var created = await store.InitializePartitionAsync(campus, p =>
+    p.Ensure(domain.Policies, new LibraryPolicy("renewals", p.Key, Enabled: false)), ct);
 ```
 
 Use trusted host configuration for the partition and identical defaults on every replica.

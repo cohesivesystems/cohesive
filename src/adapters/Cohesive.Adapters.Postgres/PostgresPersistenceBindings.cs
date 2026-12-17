@@ -89,7 +89,39 @@ public sealed partial class PostgresPersistenceBindings : Cohesive.Storage.IStor
     /// <summary>Database identity covered by these mappings.</summary>
     public PostgresRelationQueryDatabaseId Database { get; }
 
+    readonly List<Action<PostgresPartitionInitialization>> partitionDefaults = [];
+
+    internal void ApplyDefaults(PostgresPartitionInitialization partition)
+    {
+        foreach (var declare in partitionDefaults)
+            declare(partition);
+    }
+
+    /// <summary>Map an entity with a required initial row for each trusted host partition.</summary>
+    /// <remarks>Call AddPostgresPartition(key) on the host after registering this store. The pure factory
+    /// runs during preparation, never during schema migration or per request. Existing rows are retained.</remarks>
+    public PostgresPersistenceBindings Entity<T>(DomainEntity<T> entity, PostgresEntityRepositoryMapping mapping,
+        Func<string, T> initialForPartition) where T : notnull
+    {
+        ArgumentNullException.ThrowIfNull(initialForPartition);
+        return state.Edit(() =>
+        {
+            Entity(entity, mapping);
+            partitionDefaults.Add(p => p.Ensure(entity, initialForPartition(p.Key)));
+            return this;
+        });
+    }
+
+    /// <summary>Configure an entity mapping and its initial row for AddPostgresPartition(key).</summary>
+    public PostgresPersistenceBindings Entity<T>(DomainEntity<T> entity,
+        Action<PostgresEntityRepositoryMappingBuilder<T>> configure, Func<string, T> initialForPartition) where T : notnull
+    {
+        ArgumentNullException.ThrowIfNull(initialForPartition);
+        return ConfigureEntity(entity, configure, initialForPartition);
+    }
+
     /// <summary>Validates and attaches the exact canonical entity and native mapping.</summary>
+    /// <remarks>For a required row per site, supply initialForPartition and call AddPostgresPartition(site).</remarks>
     /// <typeparam name="T">Canonical entity state.</typeparam>
     /// <param name="entity">Canonical entity authority.</param>
     /// <param name="mapping">Native table and field bindings.</param>
@@ -137,7 +169,11 @@ public sealed partial class PostgresPersistenceBindings : Cohesive.Storage.IStor
     /// <exception cref="ArgumentException">A mapping is invalid or duplicated.</exception>
     /// <exception cref="InvalidOperationException">The bindings are frozen or required mapping fields are missing.</exception>
     public PostgresPersistenceBindings Entity<T>(DomainEntity<T> entity,
-        Action<PostgresEntityRepositoryMappingBuilder<T>> configure) where T : notnull
+        Action<PostgresEntityRepositoryMappingBuilder<T>> configure) where T : notnull =>
+        ConfigureEntity(entity, configure, null);
+
+    PostgresPersistenceBindings ConfigureEntity<T>(DomainEntity<T> entity,
+        Action<PostgresEntityRepositoryMappingBuilder<T>> configure, Func<string, T>? initialForPartition) where T : notnull
     {
         ArgumentNullException.ThrowIfNull(entity);
         ArgumentNullException.ThrowIfNull(configure);
@@ -145,7 +181,8 @@ public sealed partial class PostgresPersistenceBindings : Cohesive.Storage.IStor
         {
             var builder = PostgresEntityRepositoryMapping.For(entity);
             configure(builder);
-            return Entity(entity, builder.Build());
+            var mapping = builder.Build();
+            return initialForPartition is null ? Entity(entity, mapping) : Entity(entity, mapping, initialForPartition);
         });
     }
 

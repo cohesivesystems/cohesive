@@ -189,6 +189,9 @@ public sealed class DiscoveryCommandTests
     [InlineData("ForServices", "atomic-service")]
     [InlineData("202 204", "atomic-service")]
     [InlineData("initialize partition", "atomic-service")]
+    [InlineData("PointRead absent", "atomic-service")]
+    [InlineData("per-site settings", "atomic-service")]
+    [InlineData("initialForPartition", "atomic-service")]
     [InlineData("seed required row", "atomic-service")]
     [InlineData("service composition", "atomic-service")]
     [InlineData("atomic commands", "atomic-service")]
@@ -364,7 +367,12 @@ public sealed class DiscoveryCommandTests
         var tools = new DevelopmentTools(new SemanticWorkspace(Path.GetTempPath(), "absent.json"), new("host", "guide"));
         var cli = await Run("snippet", "AddPostgresPartition");
         Assert.Equal(0, cli.Exit);
-        Assert.Contains("p.Ensure(Members", cli.Output);
+        var mapping = await Run("snippet", "initialForPartition");
+        Assert.Contains("initialForPartition: campus => new Member", mapping.Output);
+        Assert.Contains("AddPostgresPartition(\"north\")", cli.Output);
+        Assert.Equal(mapping.Output, tools.Learn(example: "initialForPartition").Content);
+        var services = PackageLookup(typeof(Cohesive.Adapters.AspNet.Services.ServiceApiDependencyInjection));
+        Assert.Contains("initialForPartition", services("AddCohesiveServices", 0).Guidance);
         Assert.Contains("preserves existing values", cli.Output);
         Assert.Equal(cli.Output, tools.Learn(example: "InitializePartitionAsync").Content);
         var lookup = PackageLookup(typeof(Cohesive.Processes.Authoring.ProcessContext));
@@ -374,6 +382,9 @@ public sealed class DiscoveryCommandTests
 
     [Theory]
     [InlineData("PostgresPersistenceBindings.Bind")]
+    [InlineData("PostgresPersistenceBindings.Entity")]
+    [InlineData("PostgresPersistenceBindings")]
+    [InlineData("PostgresPersistenceRegistration")]
     [InlineData("PostgresPersistenceRegistration.ValidatePartitionRowAsync")]
     [InlineData("PostgresPartitionInitialization.Ensure")]
     [InlineData("AddPostgresPartition")]

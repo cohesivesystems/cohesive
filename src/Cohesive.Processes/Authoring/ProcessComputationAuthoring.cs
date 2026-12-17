@@ -134,7 +134,8 @@ public sealed class ProcessContext
 
     /// <summary>Reads one declared entity by identity in its configured repository's trusted partition.
     /// Guard Entity before accessing its members, for example <c>if (read.Entity is null || read.Entity.Paused)</c>.
-    /// To supply a default for a required flag, use <c>read.Entity?.Paused ?? true</c>.</summary>
+    /// For a fallback use <c>read.Entity?.Paused ?? true</c>. This does not create a row.
+    /// If admission needs a row to lock, declare initial rows at partition startup.</summary>
     /// <typeparam name="TEntity">Entity state.</typeparam>
     /// <param name="entity">Canonical entity declaration; the generator derives and retains its read dependency.</param>
     /// <param name="key">Portable invocation-time entity key.</param>
