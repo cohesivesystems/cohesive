@@ -13,6 +13,32 @@ async fn main() -> Result<(), String> {
     let start = Instant::now();
     let args: Vec<_> = env::args().skip(1).collect();
     if let [cmd, path] = args.as_slice()
+        && matches!(cmd.as_str(), "mapping-update" | "mapping-update-explain")
+    {
+        let plan = cohesive_host::UpdatePlan::load(&read_file(path)?)?;
+        if cmd == "mapping-update-explain" {
+            println!("{}", plan.explain());
+            return Ok(());
+        }
+        #[cfg(not(feature = "databases"))]
+        return Err("mapping-update requires the databases feature".into());
+        #[cfg(feature = "databases")]
+        {
+            let file = env::var_os(format!("COHESIVE_RESOURCE_{}", plan.domain()))
+                .ok_or("missing SQLite update resource")?;
+            let mut writer = plan.open(std::path::Path::new(&file)).await?;
+            for line in std::io::stdin().lock().lines() {
+                println!(
+                    "{}",
+                    writer
+                        .execute(line.map_err(|e| e.to_string())?.as_bytes())
+                        .await?
+                );
+            }
+            return Ok(());
+        }
+    }
+    if let [cmd, path] = args.as_slice()
         && matches!(
             cmd.as_str(),
             "mapping" | "mapping-explain" | "mapping-live" | "mapping-serve"

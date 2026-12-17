@@ -24,11 +24,13 @@
 //! including seeds and rules. Only send artifacts safe for client inspection.
 mod plan;
 use plan::Plan;
+#[cfg(feature = "databases")]
+pub use plan::rooted::MappingWriter;
 pub use plan::{
     application::Application,
     package,
     query::{PhysicalPlan, QueryPlan},
-    rooted::RootedPlan,
+    rooted::{RootedPlan, UpdatePlan},
 };
 
 #[cfg(feature = "host")]

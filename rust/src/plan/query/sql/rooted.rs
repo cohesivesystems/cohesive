@@ -17,50 +17,97 @@ pub(in crate::plan) struct Scan {
     pub(in crate::plan) sql: String,
 }
 
-fn branch(slot: usize, input: &MappingSource, table: &RootedTable) -> Check<String> {
+// Resolve aliases once for either a read layout or the destination of an edit.
+// Check collisions after renaming, including the identity and hidden ordinal.
+fn binding(table: &RootedTable, fields: &[&str]) -> Check<Vec<String>> {
     let id = |name: &str| {
         Dialect::Sqlite
-            .check_identifier(name, &input.name)
-            .map_err(|_| format!("{}: invalid SQLite identifier", input.name))
+            .check_identifier(name, &table.input)
+            .map_err(|_| format!("{}: invalid SQLite identifier", table.input))
     };
     id(&table.table)?;
-    if table.ordinal.is_some() != (slot == 0) {
-        return Err("expected an ordinal only on the root".into());
+    if table.domain.trim().is_empty() || table.domain.contains(['=', '\0']) {
+        return Err(format!("{}: invalid resource name", table.input));
     }
     let mut aliases = std::collections::BTreeMap::new();
     for (field, physical) in &table.rename {
-        input.fields.resolve(field)?;
-        if aliases.insert(field.as_str(), physical.as_str()).is_some() {
-            return Err(format!("{}: duplicate column alias", input.name));
+        if !fields.contains(&field.as_str())
+            || aliases.insert(field.as_str(), physical.as_str()).is_some()
+        {
+            return Err(format!(
+                "{}: unknown or duplicate column alias",
+                table.input
+            ));
         }
     }
     let mut seen = HashSet::new();
-    // Qualify every column. In SQLite an unqualified double-quoted
-    // unknown column may otherwise evaluate as a string constant.
-    let mut column = |name: &str| -> Check<String> {
-        id(name)?;
-        if !seen.insert(name.to_ascii_lowercase()) {
-            return Err(format!("{}: ambiguous SQLite column", input.name));
-        }
-        Ok(format!("t.{}", quoted(name)))
-    };
-    let ordinal = table
-        .ordinal
-        .as_deref()
-        .map(&mut column)
-        .transpose()?
-        .unwrap_or_else(|| "NULL".into());
-    let fields = input
+    fields
+        .iter()
+        .map(|name| aliases.get(name).copied().unwrap_or(name))
+        .chain(table.ordinal.as_deref())
+        .map(|name| {
+            id(name)?;
+            if !seen.insert(name.to_ascii_lowercase()) {
+                return Err(format!("{}: ambiguous SQLite column", table.input));
+            }
+            Ok(name.to_owned())
+        })
+        .collect()
+}
+
+fn branch(slot: usize, input: &MappingSource, table: &RootedTable) -> Check<String> {
+    if table.ordinal.is_some() != (slot == 0) {
+        return Err("expected an ordinal only on the root".into());
+    }
+    let names = input
         .fields
         .0
         .iter()
-        .map(|(name, _)| column(aliases.get(name.as_str()).copied().unwrap_or(name)))
-        .collect::<Check<Vec<_>>>()?
+        .map(|(name, _)| name.as_str())
+        .collect::<Vec<_>>();
+    let columns = binding(table, &names)?;
+    // Qualification prevents SQLite from treating unknown quoted names as literals.
+    let column = |name: &String| format!("t.{}", quoted(name));
+    let ordinal = columns
+        .get(names.len())
+        .map(column)
+        .unwrap_or_else(|| "NULL".into());
+    let fields = columns[..names.len()]
+        .iter()
+        .map(column)
+        .collect::<Vec<_>>()
         .join(",");
     Ok(format!(
         "SELECT json_array({slot},{ordinal},json_array({fields})) FROM main.{} AS t",
         quoted(&table.table)
     ))
+}
+
+/// Resolve key first, then SET columns in projection order. The key is
+/// parameter one even though it occurs last in the statement.
+pub(in crate::plan) fn update(
+    edit: &MappingSource,
+    table: &RootedTable,
+) -> Check<(String, Vec<String>)> {
+    if edit.name != table.input || table.ordinal.is_some() || edit.columns.is_empty() {
+        return Err("expected assignments to one bound table without an ordinal".into());
+    }
+    let fields = std::iter::once(edit.key.as_str())
+        .chain(edit.columns.iter().map(|(label, _)| label.as_str()))
+        .collect::<Vec<_>>();
+    let physical = binding(table, &fields)?;
+    let assignments = physical[1..]
+        .iter()
+        .enumerate()
+        .map(|(i, name)| format!("{} = ?{}", quoted(name), i + 2))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let sql = format!(
+        "UPDATE OR ABORT main.{} AS t SET {assignments} WHERE t.{} COLLATE BINARY = ?1",
+        quoted(&table.table),
+        quoted(&physical[0])
+    );
+    Ok((sql, physical))
 }
 
 pub(in crate::plan) fn prepare(spec: &RootedSpec) -> Check<Vec<Scan>> {
@@ -77,9 +124,6 @@ pub(in crate::plan) fn prepare(spec: &RootedSpec) -> Check<Vec<Scan>> {
             .iter()
             .find(|t| t.input == input.name)
             .ok_or_else(|| format!("unbound input {}", input.name))?;
-        if t.domain.trim().is_empty() || t.domain.contains(['=', '\0']) {
-            return Err(format!("{}: invalid resource name", input.name));
-        }
         let sql = branch(slot, input, t)?;
         if let Some(scan) = scans.iter_mut().find(|s| s.domain == t.domain) {
             scan.sql.push_str(" UNION ALL ");

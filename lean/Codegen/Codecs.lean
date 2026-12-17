@@ -34,7 +34,7 @@ private def names : List Name :=
    ``Wire.Validation, ``Cohesive.Catalog.Direction, ``Cohesive.Catalog.PageColumn, ``Cohesive.Catalog.Page,
    ``Wire.Relational.Mode, ``Wire.Relational.Measure, ``Wire.Relational.Node,
    ``Wire.MappingSource, ``Wire.MappingLookup, ``Wire.MappingChildren,
-   ``Wire.PageError, ``Wire.PagePosition, ``Wire.HttpPage, ``Wire.RootedSpec,
+   ``Wire.PageError, ``Wire.PagePosition, ``Wire.HttpPage, ``Wire.RootedSpec, ``Wire.UpdateSpec,
    ``Wire.Relational.QuerySpec, ``Isolation, ``Concurrency, ``Process.WorkflowDurability, ``Repository, ``Application.SubjectCondition, ``Wire.SharedState, ``Wire.OperationSpec,
    ``Application.Method, ``Application.Status, ``Application.RequestBody, ``ErrorBody, ``Application.AdmissionPolicy,
    ``Traversal, ``Selector, ``Application.ViewPolicy, ``Wire.Endpoint, ``Wire.ModuleSpec, ``Wire.ApplicationSpec, ``Wire.ApplicationPayload]
@@ -132,6 +132,7 @@ private partial def rustType (e : Expr) (params : Array Expr := #[]) : MetaM Str
   if e.isConstOf ``Bool then return "bool"
   if e.isConstOf ``Wire.Program.Arguments then return "std::collections::BTreeMap<String, Arg>"
   if e.isAppOfArity ``Option 1 then return "Option<" ++ (← rustType e.appArg! params) ++ ">"
+  if e.isConstOf ``Wire.Placement.RootedTable then return "crate::plan::codec::placement::RootedTable"
   if e.isConstOf ``Wire.Placement.RootedSqlite then return "placement::RootedSqlite"
   if e.isConstOf ``Wire.Placement.QueryPins then return "super::QueryPins"
   if e.isConstOf ``Wire.Journal.Index || e.isConstOf ``Wire.Placement.Size then return "usize"

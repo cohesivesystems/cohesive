@@ -2,6 +2,10 @@
 //! Iterate only the driver's rows for output and failure precedence.
 #[cfg(feature = "host")]
 mod live;
+mod update;
+pub use update::UpdatePlan;
+#[cfg(feature = "databases")]
+pub use update::Writer as MappingWriter;
 
 pub(crate) use super::codec::PagePosition;
 #[cfg(feature = "databases")]
@@ -171,6 +175,26 @@ impl MappingSource {
         }
     }
 
+    fn check_row(&self, row: &Object, index: usize, references: &HashSet<&str>) -> Check<()> {
+        for (field, kind) in &self.fields.0 {
+            let valid = row.get(field).is_some_and(|v| match kind {
+                Kind::Text => {
+                    v.is_string()
+                        || (v.is_null()
+                            && (self.nullable.contains(field)
+                                || references.contains(field.as_str())))
+                }
+                Kind::Integer => v.is_i64(),
+                Kind::Flag => v.is_boolean(),
+                _ => false,
+            });
+            if !valid {
+                return Err(format!("{}[{index}]: invalid or absent {field}", self.name));
+            }
+        }
+        Ok(())
+    }
+
     // This is an input projection. A consumer may require just a subset of
     // the producer's fields. Missing and explicitly null remain distinct.
     fn rows<'a>(&self, snapshot: &'a Object, references: &HashSet<&str>) -> Check<Vec<&'a Object>> {
@@ -185,22 +209,7 @@ impl MappingSource {
                 let row = value
                     .as_object()
                     .ok_or_else(|| format!("{}[{i}]: expected object", self.name))?;
-                for (field, kind) in &self.fields.0 {
-                    let valid = row.get(field).is_some_and(|v| match kind {
-                        Kind::Text => {
-                            v.is_string()
-                                || (v.is_null()
-                                    && (self.nullable.contains(field)
-                                        || references.contains(field.as_str())))
-                        }
-                        Kind::Integer => v.is_i64(),
-                        Kind::Flag => v.is_boolean(),
-                        _ => false,
-                    });
-                    if !valid {
-                        return Err(format!("{}[{i}]: invalid or absent {field}", self.name));
-                    }
-                }
+                self.check_row(row, i, references)?;
                 Ok(row)
             })
             .collect()

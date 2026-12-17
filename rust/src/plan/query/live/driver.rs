@@ -39,6 +39,20 @@ pub(crate) fn postgres_options(url: &str) -> Result<PgConnectOptions, String> {
     Ok(options)
 }
 
+/// Both SQLite profiles require an existing host-bound file.
+pub(crate) fn sqlite_options(file: &Path) -> Result<SqliteConnectOptions, String> {
+    if !file.is_absolute() {
+        return Err("expected an absolute SQLite file path".into());
+    }
+    Ok(SqliteConnectOptions::new()
+        .filename(file)
+        .create_if_missing(false)
+        .pragma("trusted_schema", "OFF")
+        .busy_timeout(Duration::from_millis(250))
+        .row_buffer_size(8)
+        .disable_statement_logging())
+}
+
 enum Connections {
     Postgres(sqlx::PgPool),
     Sqlite(sqlx::SqlitePool),
@@ -76,18 +90,9 @@ impl SqlxDriver {
     /// writable handles, journal mode changes or URI configuration are required.
     pub fn sqlite(domain: &str, file: &Path, max_connections: u32) -> Result<Self, String> {
         validate(domain, max_connections)?;
-        if !file.is_absolute() {
-            return Err("expected an absolute SQLite file path".into());
-        }
-        let options = SqliteConnectOptions::new()
-            .filename(file)
+        let options = sqlite_options(file)?
             .read_only(true)
-            .create_if_missing(false)
-            .pragma("query_only", "ON")
-            .pragma("trusted_schema", "OFF")
-            .busy_timeout(Duration::from_millis(250))
-            .row_buffer_size(8)
-            .disable_statement_logging();
+            .pragma("query_only", "ON");
         let pool = SqlitePoolOptions::new()
             .max_connections(max_connections)
             .connect_lazy_with(options);

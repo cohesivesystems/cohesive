@@ -13,7 +13,8 @@ use `mapping-explain FILE` to inspect snapshot boundaries and local evaluation,
 then `mapping-live FILE` to send one argument object per line. The latter
 requires the databases feature. With that feature, use `mapping-serve FILE`
 to [serve the declared GET](../lean/design/Storage.md#publish-a-paged-get)
-over the same read-only drivers. [Cursor GETs](../lean/design/Storage.md#cursor-gets)
+over the same read-only drivers. For [single-row edits](../lean/design/Storage.md#update-one-existing-row)
+use a separate `mapping-update` artifact and a writable file binding. [Cursor GETs](../lean/design/Storage.md#cursor-gets)
 require a signing key. See [relational pagination](../lean/design/Storage.md#relational-pagination)
 for ordered windows and placement limits. For live PostgreSQL data, see
 [ranked picking](../lean/design/Storage.md#read-a-ranked-page-from-live-tables).

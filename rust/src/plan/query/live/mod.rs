@@ -7,7 +7,7 @@ mod driver;
 #[cfg(feature = "databases")]
 pub use driver::SqlxDriver;
 #[cfg(feature = "databases")]
-pub(crate) use driver::postgres_options;
+pub(crate) use driver::{postgres_options, sqlite_options};
 mod result;
 #[cfg(test)]
 mod tests;

@@ -589,6 +589,15 @@ pub(crate) struct RootedSpec {
 
 #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
+pub(crate) struct UpdateSpec {
+    pub(in crate::plan) target: Target,
+    pub(in crate::plan) source: String,
+    pub(in crate::plan) edit: MappingSource,
+    pub(in crate::plan) sqlite: crate::plan::codec::placement::RootedTable,
+}
+
+#[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct QuerySpec {
     pub(in crate::plan) query: Target,
     pub(in crate::plan) source: String,
@@ -2043,7 +2052,7 @@ pub(in crate::plan) mod placement {
     #[serde(deny_unknown_fields)]
     pub(crate) struct RootedSqlite {
         pub(in crate::plan) consistency: Consistency,
-        pub(in crate::plan) tables: Vec<RootedTable>,
+        pub(in crate::plan) tables: Vec<crate::plan::codec::placement::RootedTable>,
     }
 
     #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]

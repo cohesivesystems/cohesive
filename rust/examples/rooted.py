@@ -144,6 +144,65 @@ def pages(host, package, resources, ops, directory):
         assert request(status=503)["code"] == "queryUnavailable"
 
 
+def edits(host, package, tmp):
+    """Check the exact update boundary independently through Python SQLite."""
+    raw = subprocess.check_output(
+        ["lake", "env", "lean", "-DwarningAsError=true", "--run", "Tests/Rooted.lean", "update"],
+        cwd=ROOT / "lean").strip()
+    plan = package(raw)
+    info = json.loads(subprocess.check_output([host, "mapping-update-explain", plan]))
+    assert info["columns"] == ["id", "the note", "rank", "active"]
+    path = tmp / "write.db"
+    env = dict(os.environ, COHESIVE_RESOURCE_ops=str(path))
+    row = dict(id="Z", ref="  Gate '4' — ?1  ", rank=-7, active=True)
+
+    def invoke(*records, reject=False, artifact=plan, mode="mapping-update"):
+        """Use one process for a series of separately committed edits."""
+        body = "".join((r if isinstance(r, str) else json.dumps(r)) + "\n" for r in records)
+        result = subprocess.run([host, mode, artifact], input=body, text=True, env=env,
+                                capture_output=True, timeout=10)
+        if reject:
+            assert result.returncode and not result.stdout, result
+        else:
+            assert result.returncode == 0, result
+            return [json.loads(line) for line in result.stdout.splitlines()]
+
+    invoke(row, reject=True)
+    assert not path.exists()
+    with closing(sqlite3.connect(path, isolation_level=None)) as db:
+        db.executescript("""
+            CREATE TABLE roots(id TEXT PRIMARY KEY COLLATE NOCASE, "the note" TEXT,
+                               rank INTEGER CHECK(rank < 10), active INTEGER, untouched TEXT);
+            INSERT INTO roots VALUES ('Z','prior',1,0,'stay'), ('B','other',2,1,'keep');
+        """)
+        def stored():
+            return db.execute("SELECT * FROM roots ORDER BY id").fetchall()
+
+        before = stored()
+        assert invoke(row, row, row | dict(id="z"), row | dict(id="' OR 1=1 --")) == [True, True, False, False]
+        assert stored() == [before[0], ("Z", row["ref"], -7, 1, "stay")]
+        for note in [None, ""]:
+            assert invoke(row | dict(ref=note)) == [True]
+            assert stored()[-1][1] == note
+        after = stored()
+        for invalid in [row | dict(id=None), row | dict(rank=10), row | dict(active=1),
+                        row | dict(extra=1), dict(id="Z", rank=1, active=True),
+                        '{"id":"Z","id":"B","ref":null,"rank":1,"active":true}']:
+            invoke(invalid, reject=True)
+        invoke(row, mode="mapping-live", reject=True)
+        for binding in [dict(rename=[["note", "ID"]]), dict(ordinal="rank"), dict(input="wrong")]:
+            model = json.loads(raw)
+            model["sqlite"].update(binding)
+            invoke(row, artifact=package(json.dumps(model).encode()), mode="mapping-update-explain", reject=True)
+        assert stored() == after
+        db.execute("CREATE TRIGGER skip BEFORE UPDATE ON roots BEGIN SELECT RAISE(IGNORE); END")
+        invoke(row, reject=True)
+        db.execute("ALTER TABLE roots RENAME TO prior")
+        db.execute("CREATE TABLE roots AS SELECT * FROM prior")
+        invoke(row, reject=True)
+        assert stored() == after
+
+
 def exercise(host, tmp):
     """Check physical boundaries, exact selection, admission and joint transfer limits."""
     raw = subprocess.check_output(
@@ -157,6 +216,7 @@ def exercise(host, tmp):
         path.write_bytes(b'{"sha256":"' + digest.encode() + b'","model":' + model + b'}')
         return path
 
+    edits(host, package, tmp)
     plan = package(raw)
     ops, directory = tmp / "ops.sqlite", tmp / "directory.sqlite"
     resources = dict(os.environ, COHESIVE_RESOURCE_ops=str(ops), COHESIVE_RESOURCE_directory=str(directory))
@@ -233,4 +293,4 @@ if __name__ == "__main__":
     parser.add_argument("--bin", type=Path, default=ROOT / "rust/target/release")
     with tempfile.TemporaryDirectory() as folder:
         exercise(parser.parse_args().bin.resolve() / "cohesive-runtime", Path(folder))
-    print("Live SQLite mappings, offset, skip, page-number and signed cursor GETs passed")
+    print("Live SQLite edits, mappings, offset, skip, page-number and signed cursor GETs passed")

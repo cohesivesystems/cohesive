@@ -644,6 +644,62 @@ Rust preserves that distinction. This profile scans complete bounded inputs.
 Batching referenced customer IDs is a future optimization that must keep
 missing-key evidence and the per-domain snapshot guarantee.
 
+## Update one existing row
+
+The C# [DTO mapper](../../src/Cohesive.Relations/Mapping/RelationDtoMapping.cs)
+projects an edit into a stored DTO. In Load Search the caller then binds that
+DTO to a parameterized update. Here the projection supplies both the parameter
+sources and the logical destination labels. SQLite names belong to placement.
+
+```lean
+import Cohesive
+open Cohesive Cohesive.Rooted
+open scoped Cohesive.Entity Cohesive.ExpressionSyntax
+
+def LoadEdit := shape { id : text, dispatchLane : text, dispatchNote : text }
+
+def dispatch : Rooted.Update LoadEdit where
+  id := "load/dispatch"
+  revision := 1
+  source := location%
+  edit := {
+    name := "loads"
+    key := path% id
+    nullable := [path% dispatchNote]
+    columns := projection fun e => { lane := e.dispatchLane note := e.dispatchNote } }
+
+def main : IO Unit :=
+  dispatch.exportSqlite "operations" "loads" [("note", "dispatch_note")]
+```
+
+Compile from the Lean project. The host needs the `databases` feature and an
+existing file with a `loads(id TEXT PRIMARY KEY, lane TEXT NOT NULL, dispatch_note TEXT)`
+table. Other columns are left alone.
+
+```sh
+cohesive mapping-update Dispatch.lean /tmp/edit.cohesive
+cohesive-runtime mapping-update-explain /tmp/edit.cohesive
+export COHESIVE_RESOURCE_operations=/absolute/path/to/operations.db
+echo '{"id":"Z","dispatchLane":"ready","dispatchNote":null}' |
+  cohesive-runtime mapping-update /tmp/edit.cohesive
+```
+
+Each line is a complete request and commits independently. The writer returns
+`true` for a match, including an unchanged row, and `false` for an absent key.
+An explicit null clears the note. Empty strings and whitespace survive exactly.
+Missing, duplicate or unexpected fields fail. A failed invocation stops the
+stream and preserves earlier commits. A lost acknowledgement can leave the
+caller uncertain whether the edit committed.
+
+This profile requires a single text primary key with exact binary matching,
+TEXT for text and INTEGER for signed integers and flags. It checks the schema
+inside each write transaction to detect drift and rejects target triggers.
+Use a trusted schema without cascading side effects and grant write access only
+to reviewed artifacts. The artifact digest checks integrity, not authorization.
+This is a direct table update with last-writer-wins semantics. Use transitions
+for managed entities with invariants, version checks or effects. Read-only
+mapping commands cannot execute an update.
+
 ## Publish a paged GET
 
 Keep the lookup and its optional text argument on the mapping. Attach a

@@ -136,6 +136,19 @@ structure RootedSpec where
   page? : Option HttpPage := none
   deriving Lean.ToJson
 
+/-- A single keyed edit. The key selects the target and never participates
+in SET. Only the projection labels name writable logical columns. -/
+structure UpdateSpec where
+  /-- Exact operation identity. -/
+  target : IR.Ref
+  /-- Authoring location. -/
+  source : String
+  /-- One complete request with typed key, nullability and assignments. -/
+  edit : MappingSource
+  /-- Placement of the key and assignment labels, without an ordinal. -/
+  sqlite : Placement.RootedTable
+  deriving Lean.ToJson
+
 end Cohesive.Portable.Wire
 
 namespace Cohesive.Rooted
@@ -215,10 +228,13 @@ private def lowerInput {s : Shape} (i : Input s) : Except String Wire.MappingSou
     return (f.label, field)
   return ⟨i.name, fields, nullable, key, columns⟩
 
+private def checkIdentity (id : String) (revision : Nat) (source : String) : Except String Unit := do
+  if id.isEmpty || source.isEmpty || revision == 0 || revision >= 2^53 then
+    throw "invalid mapping identity"
+
 /-- Resolve typed paths and check every input and output name before export. -/
 def Mapping.lower (m : Mapping s) : Except String Wire.RootedSpec := do
-  if m.id.isEmpty || m.source.isEmpty || m.revision == 0 || m.revision >= 2^53 then
-    throw "invalid mapping identity"
+  checkIdentity m.id m.revision m.source
   let root ← lowerInput m.root
   let lookups ← m.lookups.mapM fun l => do
     let key ← direct l.via
@@ -246,7 +262,7 @@ def Mapping.exportModel (m : Mapping s) : IO Unit := do
 /-- Read-only SQLite realization of a rooted mapping. Default to a single snapshot. -/
 abbrev SqlitePlacement := Wire.Placement.RootedSqlite
 
-/-- Bind a named input to a read-only table. Physical names are validated
+/-- Bind a named input to a SQLite table. Physical names are validated
 against the complete lowered mapping, including fields used only by filters. -/
 def Input.sqlite (i : Input s) (domain table : String)
     (rename : List (String × String) := []) (ordinal : Option String := none) :
@@ -280,6 +296,50 @@ private def checkPage (p : HttpPage) (plan : Wire.RootedSpec) : Except String Un
     unless 400 <= e.status && e.status < 500 && Get.validPartition e.code do
       throw "invalid page error"
 
+private def checkTable (t : Wire.Placement.RootedTable) (name : String)
+    (fields : List String) (ordinal : Bool) : Except String Unit := do
+  unless validName t.domain && !t.domain.contains '=' && validName t.table do
+    throw s!"invalid SQLite binding for {name}"
+  unless t.ordinal?.isSome == ordinal do
+    throw "unexpected or missing SQLite ordinal"
+  let aliases := t.rename.map Prod.fst
+  if aliases.eraseDups != aliases || aliases.any (!fields.contains ·) then
+    throw s!"invalid column aliases for {name}"
+  let names := (fields.map fun n => (t.rename.lookup n).getD n) ++ t.ordinal?.toList
+  let folded := names.map String.toLower
+  if !names.all validName || folded.eraseDups != folded then
+    throw s!"empty or colliding SQLite column in {name}"
+
+/-- Update one existing row. Projected labels select the writable columns.
+An explicit null clears a nullable column. Missing fields are invalid. -/
+structure Update (s : Shape) where
+  /-- Stable operation name. -/
+  id : String
+  /-- Positive semantic revision. -/
+  revision : Nat
+  /-- Lean source location. -/
+  source : String
+  /-- The input key is the predicate. Columns are simultaneous assignments. -/
+  edit : Input s
+
+/-- Resolve a keyed edit against a single table. Aliases apply to the key
+and destination labels, independently of the incoming request spelling. -/
+def Update.placeSqlite (u : Update s) (domain table : String)
+    (rename : List (String × String) := []) : Except String Wire.UpdateSpec := do
+  checkIdentity u.id u.revision u.source
+  let edit ← lowerInput u.edit
+  let labels := edit.columns.map Prod.fst
+  if labels.isEmpty || labels.contains edit.key || labels.contains "" then
+    throw "expected nonempty assignments distinct from the update key"
+  let binding := u.edit.sqlite domain table rename
+  checkTable binding edit.name (edit.key :: labels) false
+  return ⟨⟨u.id, u.revision⟩, u.source, edit, binding⟩
+
+/-- Export an update for the explicitly writable SQLite host. -/
+def Update.exportSqlite (u : Update s) (domain table : String)
+    (rename : List (String × String) := []) : IO Unit := do
+  IO.println (Lean.toJson (← IO.ofExcept (u.placeSqlite domain table rename))).compress
+
 /-- Verify coverage, distinct physical slots and snapshot feasibility.
 A shared domain uses one statement even when its inputs are nonadjacent. -/
 def Mapping.placeSqlite (m : Mapping s) (deployment : SqlitePlacement)
@@ -290,18 +350,7 @@ def Mapping.placeSqlite (m : Mapping s) (deployment : SqlitePlacement)
   unless tables.length == inputs.length do throw "expected one table per input"
   for i in inputs do
     let some t := tables.find? (·.input == i.name) | throw s!"unbound input {i.name}"
-    unless validName t.domain && !t.domain.contains '=' && validName t.table do
-      throw s!"invalid SQLite binding for {i.name}"
-    unless t.ordinal?.isSome == (i.name == plan.root.name) do
-      throw "expected an ordinal only on the root"
-    let fields := i.fields.map Prod.fst
-    let aliases := t.rename.map Prod.fst
-    if aliases.eraseDups != aliases || aliases.any (!fields.contains ·) then
-      throw s!"invalid column aliases for {i.name}"
-    let names := (fields.map fun n => (t.rename.lookup n).getD n) ++ t.ordinal?.toList
-    let folded := names.map String.toLower
-    if !names.all validName || folded.eraseDups != folded then
-      throw s!"empty or colliding SQLite column in {i.name}"
+    checkTable t i.name (i.fields.map Prod.fst) (i.name == plan.root.name)
   if let .singleSnapshot := deployment.consistency then
     if (tables.map (·.domain)).eraseDups.length > 1 then
       throw "a single SQLite snapshot requires a single domain"

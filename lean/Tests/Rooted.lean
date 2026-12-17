@@ -40,7 +40,27 @@ def tables := [
   links.sqlite "directory" "links",
   items.sqlite "ops" "children"]
 
+def Edit := shape { id : text, ref : text, rank : integer, active : flag }
+
+def change : Rooted.Update Edit where
+  id := "demo/change"
+  revision := 1
+  source := location%
+  edit := {
+    name := "roots"
+    key := path% id
+    nullable := [path% ref]
+    columns := projection fun row => { note := row.ref rank := row.rank active := row.active } }
+
 def main (args : List String) : IO Unit := do
+  for aliases in [[("note", "ID")], [("ref", "invalid")], [("id", ""), ("note", "text")]] do
+    if let .ok _ := change.placeSqlite "ops" "roots" aliases then
+      throw (IO.userError "accepted invalid update alias")
+  let bad := { change with edit := { change.edit with columns := projection fun row => { id := row.ref } } }
+  if let .ok _ := bad.placeSqlite "ops" "roots" then
+    throw (IO.userError "accepted mutable identity")
+  if args == ["update"] then
+    return ← change.exportSqlite "ops" "roots" [("note", "the note")]
   for invalid in [
       { mappingSpec with root := { roots with nullable := [path% id] } },
       { mappingSpec with lookups := [{ name := "link", via := path% id, input := links }] },
