@@ -101,7 +101,7 @@ internal sealed class EphemeralProcessTrace(ProcessContinuationIdentity continua
     const int ChoiceBits = 2;
     const int Variants = 1 << ChoiceBits;
     const int PrefixLimit = sizeof(ulong) * 8 / ChoiceBits;
-    sealed class Template(Entry metadata)
+    internal sealed class Template(Entry metadata)
     {
         internal readonly Entry Metadata = metadata;
     }
@@ -172,6 +172,22 @@ internal sealed class EphemeralProcessTrace(ProcessContinuationIdentity continua
         Count++;
     }
 
+    internal ProcessTraceView ReadTrace(ProcessExecutionEvidence header)
+    {
+        // A decision is immutable on publication. Capture the write-once template array
+        // before a concurrent full reader releases it. Any local suffix (including
+        // protected fields) takes the original, lossless materialization path.
+        if (prefixLength == Count && Volatile.Read(ref prefix) is { } templates)
+            return new(header, this, templates);
+        return new(Materialize(header));
+    }
+
+    internal ProcessTraceView.Step ReadStep(ProcessExecutionEvidence header, Template?[] templates, int index)
+    {
+        int choice = (int)((selections >> (index * ChoiceBits)) & (Variants - 1));
+        return new(header, continuation, prefixToken, index, templates[index * Variants + choice]!);
+    }
+
     internal ProcessExecutionEvidence Materialize(ProcessExecutionEvidence header)
     {
         if (Volatile.Read(ref expanded) is { } ready)
@@ -182,11 +198,7 @@ internal sealed class EphemeralProcessTrace(ProcessContinuationIdentity continua
                 return expanded;
             var trace = ImmutableArray.CreateBuilder<ProcessTraceEvent>(Count);
             for (var i = 0; i < prefixLength; i++)
-            {
-                int choice = (int)((selections >> (i * ChoiceBits)) & (Variants - 1));
-                var entry = prefix![i * Variants + choice]!.Metadata with { Token = prefixToken };
-                new Slot(entry).Expand(trace, header, continuation);
-            }
+                trace.Add(ReadStep(header, prefix!, i).ToEvent());
             for (var block = first; block is not null; block = block.Next)
             {
                 for (var i = 0; i < block.Used; i++)
@@ -194,7 +206,7 @@ internal sealed class EphemeralProcessTrace(ProcessContinuationIdentity continua
             }
             var result = header with { Trace = trace.MoveToImmutable() };
             Volatile.Write(ref expanded, result);
-            prefix = null;
+            Volatile.Write(ref prefix, null);
             first = last = null;
             return result;
         }

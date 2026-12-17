@@ -119,6 +119,8 @@ public sealed class EphemeralProcessExecutorTests
         var decision = result.Decision;
         var copy = decision with { };
         var hash = decision.GetHashCode();
+        var before = decision.ReadTrace();
+        var views = Enumerable.Range(0, 16).Select(_ => Task.Run(() => copy.ReadTrace())).ToArray();
         var readers = await Task.WhenAll(Enumerable.Range(0, 16)
             .Select(i => Task.Run(() => (i % 2 == 0 ? decision : copy).Evidence)));
         Assert.All(readers, evidence => Assert.Same(decision.Evidence, evidence));
@@ -134,6 +136,56 @@ public sealed class EphemeralProcessExecutorTests
         var eager = await ProcessReferenceInterpreter.ActivateAsync(OperationContext.Create(), plan, state, activation, new Host());
         Assert.Equal(eager.Evidence with { Trace = decision.Evidence.Trace }, decision.Evidence);
         Assert.Equal<ProcessTraceEvent>(eager.Evidence.Trace, decision.Evidence.Trace);
+        AssertTrace(before, eager.Evidence.Trace);
+        AssertTrace(eager.ReadTrace(), eager.Evidence.Trace);
+        AssertTrace(decision.ReadTrace(), eager.Evidence.Trace);
+        foreach (var view in await Task.WhenAll(views))
+            AssertTrace(view, eager.Evidence.Trace);
+    }
+
+    static void AssertTrace(ProcessTraceView view, IReadOnlyList<ProcessTraceEvent> expected)
+    {
+        Assert.Equal(expected.Count, view.Count);
+        Assert.Throws<ArgumentOutOfRangeException>(() => view[-1]);
+        Assert.Throws<ArgumentOutOfRangeException>(() => view[view.Count]);
+        for (var i = 0; i < view.Count; i++)
+        {
+            var step = view[i];
+            Assert.Equal(expected[i], step.ToEvent());
+            Assert.Equal(expected[i].Sequence, step.Sequence);
+            Assert.Equal(expected[i].Node, step.Node);
+            Assert.Equal(expected[i].Kind, step.Kind);
+            Assert.Equal(expected[i].SourceReferences, step.SourceReferences);
+            Assert.Equal(expected[i].OperationOccurrence, step.OperationOccurrence);
+            Assert.Equal(expected[i].Detail, step.Detail);
+            Assert.Equal(expected[i].BranchOrClause, step.BranchOrClause);
+            Assert.Equal(expected[i].Definition, view.Definition);
+            Assert.Equal(expected[i].Activation, view.Activation);
+        }
+    }
+
+    [Fact]
+    public void CompactViewReadsAllThirtyTwoSelectionsWithoutAllocatingOrLosingTheSnapshot()
+    {
+        var plan = Plan();
+        ProcessContinuationIdentity id = new(new("instance"), new("attempt"));
+        ProcessExecutionEvidence header = new(Transition, new("activation"), ProcessActivationCause.Start, null, []);
+        var buffer = new EphemeralProcessTrace(id, plan);
+        for (int i = 0; i < 32; i++)
+            buffer.Append(new(ProcessTraceEventKind.OperationCompleted, new("root"), new("node"),
+                null, "completed", [], i));
+
+        long start = GC.GetAllocatedBytesForCurrentThread();
+        var view = buffer.ReadTrace(header);
+        long total = 0;
+        for (var i = 0; i < view.Count; i++)
+            total += view[i].OperationOccurrence!.Value;
+        long allocated = GC.GetAllocatedBytesForCurrentThread() - start;
+        Assert.Equal(496, total);
+        Assert.Equal(0, allocated);
+        var full = buffer.Materialize(header);
+        AssertTrace(view, full.Trace);
+        AssertTrace(buffer.ReadTrace(header), full.Trace);
     }
 
     [Fact]
@@ -176,6 +228,7 @@ public sealed class EphemeralProcessExecutorTests
                         e.SourceReferences, e.OperationOccurrence));
             }
             Assert.Equal(length, buffer.Count);
+            AssertTrace(buffer.ReadTrace(header), expected);
             var result = buffer.Materialize(header);
             Assert.Equal<ProcessTraceEvent>(expected, result.Trace);
             Assert.Same(result, buffer.Materialize(header));
@@ -248,6 +301,7 @@ public sealed class EphemeralProcessExecutorTests
 
         foreach (var (buffer, header, expected) in runs.Reverse())
         {
+            AssertTrace(buffer.ReadTrace(header), expected);
             var evidence = buffer.Materialize(header);
             Assert.Equal<ProcessTraceEvent>(expected, evidence.Trace);
             Assert.Same(evidence, buffer.Materialize(header));
