@@ -13,16 +13,19 @@ async fn main() -> Result<(), String> {
     let start = Instant::now();
     let args: Vec<_> = env::args().skip(1).collect();
     if let [cmd, path] = args.as_slice()
-        && matches!(cmd.as_str(), "mapping" | "mapping-explain" | "mapping-live")
+        && matches!(
+            cmd.as_str(),
+            "mapping" | "mapping-explain" | "mapping-live" | "mapping-serve"
+        )
     {
         let plan = cohesive_host::RootedPlan::load(&read_file(path)?)?;
         if cmd == "mapping-explain" {
             println!("{}", plan.explain());
             return Ok(());
         }
-        if cmd == "mapping-live" {
+        if matches!(cmd.as_str(), "mapping-live" | "mapping-serve") {
             #[cfg(not(feature = "databases"))]
-            return Err("mapping-live requires the databases feature".into());
+            return Err(format!("{cmd} requires the databases feature"));
             #[cfg(feature = "databases")]
             {
                 let limits = database::query_limits()?;
@@ -35,7 +38,10 @@ async fn main() -> Result<(), String> {
                     })
                     .collect::<Result<Vec<_>, String>>()?;
                 if drivers.is_empty() {
-                    return Err("mapping-live requires a SQLite placement".into());
+                    return Err(format!("{cmd} requires a SQLite placement"));
+                }
+                if cmd == "mapping-serve" {
+                    return plan.serve_pages(drivers, limits).await;
                 }
                 for line in std::io::stdin().lock().lines() {
                     let line = line.map_err(|e| e.to_string())?;

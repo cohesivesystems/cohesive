@@ -53,7 +53,18 @@ def main (args : List String) : IO Unit := do
       links.sqlite "ops" "links", items.sqlite "ops" "children"]] do
     if let .ok _ := filtered.placeSqlite { tables := bad, consistency := .independent } then
       throw (IO.userError "accepted invalid table bindings")
-  if args == ["sqlite"] then
+  let page : Rooted.HttpPage := {
+    path := "/results", offset := "skip", pageSize := "take", defaultSize := 1, maxSize := 2,
+    invalidQuery := ⟨400, "bad-query"⟩, invalidPageSize? := some ⟨400, "bad-count"⟩,
+    missingRelation := ⟨422, "missing"⟩ }
+  let deployment : SqlitePlacement := { tables, consistency := .independent }
+  for bad in [{ page with offset := "WANTED" }, { page with maxSize := 0 },
+      { page with path := "/../items" }, { page with invalidQuery := ⟨200, "oops"⟩ }] do
+    if let .ok _ := filtered.placeSqlite deployment (some bad) then
+      throw (IO.userError "accepted invalid page")
+  if args == ["http"] then
+    filtered.exportSqlite deployment (some page)
+  else if args == ["sqlite"] then
     filtered.exportSqlite { tables, consistency := .independent }
   else
     mappingSpec.exportModel

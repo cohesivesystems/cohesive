@@ -1,4 +1,7 @@
 //! Native HTTP listener and common revision-pinned replies.
+#[cfg(feature = "databases")]
+mod pages;
+
 use super::runtime::problem;
 use crate::plan::{runtime::REVISION_HEADER, valid_id};
 use crate::{
@@ -52,6 +55,11 @@ pub(super) fn reply_bytes(code: StatusCode, bytes: Vec<u8>, revision: &str) -> R
 // Split before decoding. An escaped separator belongs to the opaque key,
 // never to route syntax. The development profile uses ASCII keys throughout.
 fn opaque_segment(raw: &str) -> Option<String> {
+    let value = decode(raw)?;
+    (super::storage::opaque(&value) && !matches!(value.as_str(), "." | "..")).then_some(value)
+}
+
+fn decode(raw: &str) -> Option<String> {
     let mut bytes = raw.bytes();
     let mut decoded = Vec::with_capacity(raw.len());
     while let Some(b) = bytes.next() {
@@ -63,8 +71,7 @@ fn opaque_segment(raw: &str) -> Option<String> {
             b
         });
     }
-    let value = String::from_utf8(decoded).ok()?;
-    (super::storage::opaque(&value) && !matches!(value.as_str(), "." | "..")).then_some(value)
+    String::from_utf8(decoded).ok()
 }
 
 // Match complete segments only. The planner checks placeholder order and uniqueness.
@@ -106,6 +113,23 @@ pub(super) fn empty(status: StatusCode, revision: &str) -> Response {
         .into_response()
 }
 
+fn failure(code: ProblemCode, rev: &str) -> Response {
+    let (status, body) = problem(code);
+    reply(status, body, rev)
+}
+
+fn check_revision(rev: &str, headers: &HeaderMap) -> Result<(), Response> {
+    let mut pins = headers.get_all(REVISION_HEADER).iter();
+    let pin = pins.next();
+    if pins.next().is_some() {
+        return Err(failure(ProblemCode::DuplicateRevision, rev));
+    }
+    if pin.is_some_and(|value| value.as_bytes() != rev.as_bytes()) {
+        return Err(failure(ProblemCode::RevisionMismatch, rev));
+    }
+    Ok(())
+}
+
 // Only explicitly declared verbs participate, including when two verbs share a path.
 pub(super) fn select<'a>(
     app: &'a Application,
@@ -114,18 +138,7 @@ pub(super) fn select<'a>(
     uri: &Uri,
 ) -> Result<(&'a Route, String, String), Response> {
     let rev = &app.revision;
-    let fail = |code| {
-        let (status, body) = problem(code);
-        reply(status, body, rev)
-    };
-    let mut pins = headers.get_all(REVISION_HEADER).iter();
-    let pin = pins.next();
-    if pins.next().is_some() {
-        return Err(fail(ProblemCode::DuplicateRevision));
-    }
-    if pin.is_some_and(|value| value.as_bytes() != rev.as_bytes()) {
-        return Err(fail(ProblemCode::RevisionMismatch));
-    }
+    check_revision(rev, headers)?;
     let mut get = false;
     let mut post = false;
     for route in &app.routes {
@@ -143,7 +156,7 @@ pub(super) fn select<'a>(
         return Err(if app.receipts.is_some() {
             not_found(rev)
         } else {
-            fail(ProblemCode::UnknownRoute)
+            failure(ProblemCode::UnknownRoute, rev)
         });
     }
     let allow = if get && post {
@@ -153,9 +166,13 @@ pub(super) fn select<'a>(
     } else {
         "POST"
     };
-    let mut response = fail(ProblemCode::MethodNotAllowed);
+    Err(method_not_allowed(allow, rev))
+}
+
+fn method_not_allowed(allow: &'static str, rev: &str) -> Response {
+    let mut response = failure(ProblemCode::MethodNotAllowed, rev);
     response
         .headers_mut()
         .insert("allow", allow.parse().unwrap());
-    Err(response)
+    response
 }

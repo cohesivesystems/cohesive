@@ -3,22 +3,94 @@
 #[cfg(feature = "host")]
 mod live;
 
+#[cfg(feature = "databases")]
+pub(crate) use super::codec::{HttpPage, PageError};
 use super::{
     Artifact, Check, Kind, Object,
     codec::{MappingSource, RootedSpec},
     model::check_target,
     strict::{self, Exact},
+    valid_id, validate_path,
 };
 use serde_json::{Value as Json, json};
 use std::collections::{HashMap, HashSet};
+use std::ops::Range;
 
 /// Rooted snapshot mapping admitted independently of the input data.
 pub struct RootedPlan {
     spec: RootedSpec,
+    pub(crate) revision: String,
     scans: Vec<super::query::sql::rooted::Scan>,
 }
 
+/// A broken relationship invalidates the whole result, including already selected rows.
+pub(crate) enum Mapped {
+    Rows(Vec<Json>),
+    Missing {
+        relationship: String,
+        reference_id: Json,
+    },
+}
+
+impl Mapped {
+    fn into_json(self) -> Json {
+        match self {
+            Self::Rows(rows) => {
+                Json::Object(Object::from_iter([("rows".into(), Json::Array(rows))]))
+            }
+            Self::Missing {
+                relationship,
+                reference_id,
+            } => json!({"missing":{"relationship":relationship,"referenceId":reference_id}}),
+        }
+    }
+}
+
 impl RootedSpec {
+    fn parameters(&self) -> impl Iterator<Item = &str> {
+        self.lookups
+            .iter()
+            .filter_map(|l| l.where_eq.as_ref().map(|(arg, _)| arg.as_str()))
+    }
+
+    fn check_page(&self) -> Check<()> {
+        let Some(p) = &self.page else { return Ok(()) };
+        if self.sqlite.is_none() {
+            return Err("HTTP pages require a live placement".into());
+        }
+        if p.path.is_empty()
+            || p.path.ends_with('/')
+            || p.path.contains("//")
+            || validate_path("GET", &format!("{}/{{id}}", p.path), false).is_err()
+        {
+            return Err("invalid collection path".into());
+        }
+        let mut names = HashSet::new();
+        for name in [p.offset.as_str(), &p.page_size]
+            .into_iter()
+            .chain(self.parameters())
+        {
+            if !valid_id(name) || !names.insert(name.to_ascii_lowercase()) {
+                return Err("invalid or duplicate query parameter".into());
+            }
+        }
+        if !(1..=p.max_size).contains(&p.default_size)
+            || p.max_size > i32::MAX as u64
+            || p.max_offset > i32::MAX as u64
+        {
+            return Err("invalid page bounds".into());
+        }
+        for error in [&p.invalid_query, &p.missing_relation]
+            .into_iter()
+            .chain(&p.invalid_page_size)
+        {
+            if !(400..500).contains(&error.status) || !valid_id(&error.code) {
+                return Err("invalid page error".into());
+            }
+        }
+        Ok(())
+    }
+
     pub(in crate::plan) fn inputs(&self) -> impl Iterator<Item = &MappingSource> {
         std::iter::once(&self.root)
             .chain(self.lookups.iter().map(|l| &l.input))
@@ -148,8 +220,13 @@ impl RootedPlan {
             child.input.required(&child.owner, Kind::Text)?;
             child.input.required(&child.sequence, Kind::Integer)?;
         }
+        spec.check_page()?;
         let scans = super::query::sql::rooted::prepare(&spec)?;
-        Ok(Self { spec, scans })
+        Ok(Self {
+            spec,
+            scans,
+            revision: frame.sha256,
+        })
     }
 
     /// Inspect the physical read boundaries without opening a database.
@@ -167,14 +244,22 @@ impl RootedPlan {
             })
             .collect();
         json!({"target":self.spec.target,"source":self.spec.source,"sqlite":self.spec.sqlite,
-            "statements":statements,"evaluation":"local"})
+            "statements":statements,"evaluation":"local", "revision": self.revision,
+            "page": self.spec.page, "textParameters": self.spec.parameters().collect::<Vec<_>>()})
     }
 
     fn is_argument(&self, key: &str) -> bool {
-        self.spec
-            .lookups
-            .iter()
-            .any(|l| l.where_eq.as_ref().is_some_and(|(arg, _)| arg == key))
+        self.spec.parameters().any(|name| name == key)
+    }
+
+    #[cfg(feature = "databases")]
+    pub(crate) fn page(&self) -> Option<&HttpPage> {
+        self.spec.page.as_ref()
+    }
+
+    #[cfg(feature = "databases")]
+    pub(crate) fn parameters(&self) -> impl Iterator<Item = &str> {
+        self.spec.parameters()
     }
 
     fn arguments<'a>(&self, values: &'a Object) -> Check<Vec<Option<&'a str>>> {
@@ -210,10 +295,16 @@ impl RootedPlan {
         {
             return Err("unexpected mapping inputs".into());
         }
-        self.evaluate(&snapshot, &args)
+        self.evaluate(&snapshot, &args, 0..usize::MAX)
+            .map(Mapped::into_json)
     }
 
-    fn evaluate(&self, snapshot: &Object, args: &[Option<&str>]) -> Check<Json> {
+    fn evaluate(
+        &self,
+        snapshot: &Object,
+        args: &[Option<&str>],
+        window: Range<usize>,
+    ) -> Check<Mapped> {
         let spec = &self.spec;
         let refs = spec
             .lookups
@@ -262,7 +353,8 @@ impl RootedPlan {
             }
             groups.push(owners);
         }
-        let mut results = Vec::with_capacity(roots.len());
+        let mut results = Vec::with_capacity(roots.len().min(window.len()));
+        let mut eligible = 0;
         let mut matches = Vec::with_capacity(indexes.len());
         for root in roots {
             matches.clear();
@@ -278,9 +370,10 @@ impl RootedPlan {
                 if item.is_none()
                     && !(reference.is_null() && spec.root.nullable.contains(&link.foreign_key))
                 {
-                    return Ok(
-                        json!({"missing":{"relationship":link.relationship,"referenceId":reference}}),
-                    );
+                    return Ok(Mapped::Missing {
+                        relationship: link.relationship.clone(),
+                        reference_id: reference.clone(),
+                    });
                 }
                 matches.push(item);
             }
@@ -296,6 +389,12 @@ impl RootedPlan {
                     _ => false,
                 })
             {
+                continue;
+            }
+            // Count only matches. Keep checking references after the last page row.
+            let position = eligible;
+            eligible += 1;
+            if !window.contains(&position) {
                 continue;
             }
             let mut row = Object::new();
@@ -318,10 +417,7 @@ impl RootedPlan {
             }
             results.push(Json::Object(row));
         }
-        Ok(Json::Object(Object::from_iter([(
-            "rows".into(),
-            Json::Array(results),
-        )])))
+        Ok(Mapped::Rows(results))
     }
 }
 

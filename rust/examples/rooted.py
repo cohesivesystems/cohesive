@@ -1,5 +1,7 @@
 """Compare one Lean mapping over caller snapshots and independently updated SQLite files."""
 import argparse
+from contextlib import closing
+from http.client import HTTPConnection
 import hashlib
 import json
 import os
@@ -9,6 +11,70 @@ import subprocess
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[2]
+
+
+def pages(host, package, resources, ops, directory):
+    """Use renamed controls and mapped errors over an actual HTTP listener."""
+    raw = subprocess.check_output(
+        ["lake", "env", "lean", "-DwarningAsError=true", "--run", "Tests/Rooted.lean", "http"],
+        cwd=ROOT / "lean").strip()
+    plan = package(raw)
+    info = json.loads(subprocess.check_output([host, "mapping-explain", plan]))
+    assert info["textParameters"] == ["wanted"] and info["page"]["offset"] == "skip"
+    for overrides in [
+        dict(path="/a//b"), dict(path="/{id}"), dict(path="/../x"), dict(offset="WANTED"),
+        dict(pageSize="skip"), dict(maxSize=0), dict(defaultSize=3), dict(maxOffset=2**31),
+        dict(invalidQuery=dict(status=200, code="ok")), dict(missingRelation=dict(status=422, code="")),
+    ]:
+        model = json.loads(raw)
+        model["page"].update(overrides)
+        bad = package(json.dumps(model).encode())
+        result = subprocess.run([host, "mapping-explain", bad], capture_output=True, timeout=5)
+        assert result.returncode and not result.stdout, overrides
+    env = resources | {"COHESIVE_ADDR": "127.0.0.1:0"}
+    with subprocess.Popen([host, "mapping-serve", plan], env=env, stderr=subprocess.PIPE, text=True) as server:
+        try:
+            ready = server.stderr.readline()
+            assert ready.startswith("listening http://127.0.0.1:"), ready
+            address = ready.split()[1].removeprefix("http://")
+
+            def request(query="", status=200, *, method="GET", path="/results", headers=None):
+                """Require revision and cache headers on failures too."""
+                with closing(HTTPConnection(address, timeout=5)) as client:
+                    client.request(method, path + query, headers=headers or {})
+                    response = client.getresponse()
+                    assert response.status == status, (query, response.status)
+                    assert response.getheader("cache-control") == "no-store"
+                    assert response.getheader("x-cohesive-revision") == plan.name
+                    if status == 405:
+                        assert response.getheader("allow") == "GET"
+                    return json.load(response)
+
+            assert [r["key"] for r in request()] == ["z"]
+            assert [r["key"] for r in request("?WANTED=W%65st&Skip=01&take=2")] == ["a"]
+            assert request("?wanted") == request("?wanted=west") == request("?skip=2147483647") == []
+            for q in ("?skip=", "?skip=+1", "?skip=%2B1", "?skip=2147483648", "?skip=-0",
+                      "?wanted=%FF", "?wanted=%", "?wanted=a&%57anted=b", "?take=0&skip=x"):
+                assert request(q, 400) == {"code": "bad-query"}
+            for q in ("?take=0", "?take=3", "?take=1&TAKE=1", "?wanted=x&wanted=y&take=1.5"):
+                assert request(q, 400) == {"code": "bad-count"}
+            request(status=405, method="POST")
+            request(status=404, path="/results/extra")
+            request(status=412, headers={"x-cohesive-revision": "old"})
+            with sqlite3.connect(directory) as db:
+                db.execute("UPDATE links SET value='Å +&='")
+            assert len(request("?wanted=%C3%85+%2B%26%3D&take=2")) == 2
+            with sqlite3.connect(ops) as db:
+                db.execute("UPDATE roots SET link_id='gone' WHERE id='a'")
+            # The last root invalidates an already full page.
+            assert request(status=422) == {"code": "missing", "relationship": "link", "referenceId": "gone"}
+            with sqlite3.connect(directory) as db:
+                db.execute("DROP TABLE links")
+            assert request("?take=0", 400) == {"code": "bad-count"}
+            assert request(status=503)["code"] == "queryUnavailable"
+        finally:
+            server.terminate()
+            server.wait(timeout=5)
 
 
 def exercise(host, tmp):
@@ -88,6 +154,7 @@ def exercise(host, tmp):
             at = at[part]
         at[path[-1]] = value
         reject(reason, artifact=package(json.dumps(model).encode()))
+    pages(host, package, resources, ops, directory)
     with sqlite3.connect(ops) as db:
         db.execute("UPDATE roots SET ordinal=1 WHERE id='a'")
     reject("duplicate mapping root ordinal")
@@ -98,4 +165,4 @@ if __name__ == "__main__":
     parser.add_argument("--bin", type=Path, default=ROOT / "rust/target/release")
     with tempfile.TemporaryDirectory() as folder:
         exercise(parser.parse_args().bin.resolve() / "cohesive-runtime", Path(folder))
-    print("Live SQLite mappings agree with snapshots and enforce binding and transfer limits")
+    print("Live SQLite mappings and paged GETs passed snapshot, validation and failure checks")

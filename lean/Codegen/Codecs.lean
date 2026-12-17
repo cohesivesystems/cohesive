@@ -32,7 +32,8 @@ private def names : List Name :=
    ``Wire.Domain, ``Wire.Read, ``Wire.Expr, ``Wire.Outputs, ``Wire.Emission,
    ``Wire.Body, ``Transition.Trigger, ``Wire.Substitution, ``Wire.Test, ``Wire.Rule,
    ``Wire.Validation, ``Wire.Relational.Mode, ``Wire.Relational.Measure, ``Wire.Relational.Node,
-   ``Wire.MappingSource, ``Wire.MappingLookup, ``Wire.MappingChildren, ``Wire.RootedSpec,
+   ``Wire.MappingSource, ``Wire.MappingLookup, ``Wire.MappingChildren,
+   ``Wire.PageError, ``Wire.HttpPage, ``Wire.RootedSpec,
    ``Wire.Relational.QuerySpec, ``Isolation, ``Concurrency, ``Process.WorkflowDurability, ``Repository, ``Application.SubjectCondition, ``Wire.SharedState, ``Wire.OperationSpec,
    ``Application.Method, ``Application.Status, ``Application.RequestBody, ``ErrorBody, ``Application.AdmissionPolicy,
    ``Traversal, ``Selector, ``Application.ViewPolicy, ``Wire.Endpoint, ``Wire.ModuleSpec, ``Wire.ApplicationSpec, ``Wire.ApplicationPayload]
@@ -251,6 +252,7 @@ private def recordFields (env : Environment) (info : InductiveVal) : MetaM (Arra
     -- needs access to its unbound expressions and source layout.
     let vis := if journalNames.contains info.name || runtimeNames.contains info.name ||
         (infraNames.contains info.name && info.name != ``Cohesive.Storage.ImportPlan) ||
+        info.name == ``Wire.HttpPage || info.name == ``Wire.PageError ||
         realizationNames.contains info.name then "pub(crate) " else "pub(in crate::plan) "
     lines := lines.push (member info.name field ty vis)
   return lines

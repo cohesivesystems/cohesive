@@ -1,7 +1,7 @@
 import Cohesive.Portable.SchemaWire
 import Cohesive.Portable.PlacementWire
 import Cohesive.Portable.Navigation
-import Cohesive.Portable.IR
+import Cohesive.Portable.Application
 
 /-!
 # Rooted snapshot projections
@@ -73,6 +73,37 @@ structure Placement.RootedSqlite where
   tables : List Placement.RootedTable
   deriving Lean.ToJson
 
+/-- Public client error chosen by the API author. -/
+structure PageError where
+  /-- HTTP client error status. -/
+  status : Nat
+  /-- Stable machine-readable code. -/
+  code : String
+  deriving Lean.ToJson
+
+/-- A GET collection. The mapping supplies optional text parameters and their
+comparison semantics. Offset counts matches in root order. -/
+structure HttpPage where
+  /-- Literal absolute path without a trailing slash. -/
+  path : String
+  /-- Name of the zero-based offset parameter. -/
+  offset : String := "offset"
+  /-- Name of the positive result count parameter. -/
+  pageSize : String := "pageSize"
+  /-- Size when the count is omitted. -/
+  defaultSize : Nat := 20
+  /-- Inclusive upper bound for the count. -/
+  maxSize : Nat := 100
+  /-- Inclusive upper bound for the offset. -/
+  maxOffset : Nat := 2147483647
+  /-- Malformed or repeated scalar parameter. -/
+  invalidQuery : PageError
+  /-- Optional specialization for the count parameter only. -/
+  invalidPageSize? : Option PageError := none
+  /-- A required lookup failed anywhere in the snapshot. -/
+  missingRelation : PageError
+  deriving Lean.ToJson
+
 /-- Portable profile for one finite rooted projection. -/
 structure RootedSpec where
   /-- Exact operation identity. -/
@@ -87,6 +118,8 @@ structure RootedSpec where
   children : List MappingChildren
   /-- An optional realization for live execution. -/
   sqlite? : Option Placement.RootedSqlite := none
+  /-- Optional GET endpoint over the deployed mapping. -/
+  page? : Option HttpPage := none
   deriving Lean.ToJson
 
 end Cohesive.Portable.Wire
@@ -190,7 +223,7 @@ def Mapping.lower (m : Mapping s) : Except String Wire.RootedSpec := do
   let args := lookups.filterMap (fun l => l.whereEq?.map Prod.fst)
   for names in [inputs ++ args, outputs, lookups.map (·.relationship)] do
     if names.contains "" || names.eraseDups != names then throw "empty or duplicate mapping label"
-  return ⟨⟨m.id, m.revision⟩, m.source, root, lookups, children, none⟩
+  return ⟨⟨m.id, m.revision⟩, m.source, root, lookups, children, none, none⟩
 
 /-- Emit a checked rooted snapshot for packaging by the SDK. -/
 def Mapping.exportModel (m : Mapping s) : IO Unit := do
@@ -209,10 +242,26 @@ def Input.sqlite (i : Input s) (domain table : String)
 private def validName (s : String) : Bool :=
   !s.trimAscii.isEmpty && !s.contains '\x00'
 
+/-- Publish a live mapping as a paged GET with named scalar parameters. -/
+abbrev HttpPage := Wire.HttpPage
+
+private def checkPage (p : HttpPage) (plan : Wire.RootedSpec) : Except String Unit := do
+  unless Get.validPath (p.path ++ "/{id}") && !p.path.isEmpty &&
+      !p.path.endsWith "/" && !p.path.contains "//" do throw "invalid collection path"
+  let names := p.offset :: p.pageSize :: plan.lookups.filterMap (fun l => l.whereEq?.map Prod.fst)
+  let folded := names.map String.toLower
+  unless names.all Get.validPartition && folded.eraseDups == folded do
+    throw "invalid or duplicate query parameter"
+  unless 0 < p.defaultSize && p.defaultSize <= p.maxSize &&
+      p.maxSize < 2^31 && p.maxOffset < 2^31 do throw "invalid page bounds"
+  for e in p.invalidQuery :: p.missingRelation :: p.invalidPageSize?.toList do
+    unless 400 <= e.status && e.status < 500 && Get.validPartition e.code do
+      throw "invalid page error"
+
 /-- Verify coverage, distinct physical slots and snapshot feasibility.
 A shared domain uses one statement even when its inputs are nonadjacent. -/
-def Mapping.placeSqlite (m : Mapping s) (deployment : SqlitePlacement) :
-    Except String Wire.RootedSpec := do
+def Mapping.placeSqlite (m : Mapping s) (deployment : SqlitePlacement)
+    (page? : Option HttpPage := none) : Except String Wire.RootedSpec := do
   let plan ← m.lower
   let inputs := plan.root :: (plan.lookups.map (·.input) ++ plan.children.map (·.input))
   let tables := deployment.tables
@@ -234,10 +283,12 @@ def Mapping.placeSqlite (m : Mapping s) (deployment : SqlitePlacement) :
   if let .singleSnapshot := deployment.consistency then
     if (tables.map (·.domain)).eraseDups.length > 1 then
       throw "a single SQLite snapshot requires a single domain"
-  return { plan with sqlite? := some deployment }
+  if let some page := page? then checkPage page plan
+  return { plan with sqlite? := some deployment, page? }
 
 /-- Package the logical mapping with its checked SQLite realization. -/
-def Mapping.exportSqlite (m : Mapping s) (deployment : SqlitePlacement) : IO Unit := do
-  IO.println (Lean.toJson (← IO.ofExcept (m.placeSqlite deployment))).compress
+def Mapping.exportSqlite (m : Mapping s) (deployment : SqlitePlacement)
+    (page? : Option HttpPage := none) : IO Unit := do
+  IO.println (Lean.toJson (← IO.ofExcept (m.placeSqlite deployment page?))).compress
 
 end Cohesive.Rooted

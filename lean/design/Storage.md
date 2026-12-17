@@ -643,3 +643,52 @@ distinguishes missing edges and null fields. Keeping the keyed lookup in
 Rust preserves that distinction. This profile scans complete bounded inputs.
 Batching referenced customer IDs is a future optimization that must keep
 missing-key evidence and the per-domain snapshot guarantee.
+
+## Publish a paged GET
+
+Keep the lookup and its optional text argument on the mapping. Attach a
+`Rooted.HttpPage` when exporting the SQLite deployment. This standalone
+profile serves one declared GET per artifact. It does not register routes
+on an `Application` or generate a TypeScript client.
+
+```lean
+def loadsPage : Rooted.HttpPage where
+  path := "/loads"
+  defaultSize := 20
+  maxSize := 100
+  invalidQuery := ⟨400, "invalid-query"⟩
+  missingRelation := ⟨422, "missing-required-relation"⟩
+
+def main : IO Unit := regional.exportSqlite databases (some loadsPage)
+```
+
+Compile and bind resources as above. Run `cohesive-runtime mapping-serve /tmp/search.cohesive`
+and request `GET /loads?region=West&offset=2&pageSize=2`. The 200 body is
+an array of the third and fourth matches in root ordinal order, or fewer
+if exhausted. Every request takes fresh, bounded reads. Offsets are positions
+within one response's observations. Concurrent writes can move rows between
+requests. The interpreter skips projection outside the requested window
+and checks required references even beyond its end. A broken edge anywhere
+replaces the entire page with the declared error, including `relationship`
+and `referenceId`. Provider and budget failures use the host's redacted 503.
+This is local pagination over bounded inputs. Applying SQL LIMIT to roots
+would hide broken edges and change which matches occupy a page.
+
+`mapping-explain` shows the effective page, text parameters and model digest.
+Clients can pin that digest with `x-cohesive-revision`. Replies use `no-store`.
+Lean and the host both reject ambiguous parameter names, invalid paths,
+impossible bounds and errors outside the 4xx range.
+
+The [ASP.NET binder](../../src/adapters/Cohesive.Adapters.AspNet/HttpQueryRequestBinder.cs)
+supports general shape binding. Here the Load Search reference endpoint's
+scalar rules take precedence over the general binder's last-value behavior.
+Names are ASCII case-insensitive. Unknown names are ignored. Split before
+form decoding and require valid escapes and UTF-8 for bound values.
+Omitting a text argument disables its filter. An empty value matches only
+empty text. Validate offset first, then count, then text, rejecting repeated
+scalars even across alternate encodings. Numbers accept ASCII digits only.
+The offset defaults to zero and both numeric maxima fit signed 32 bits.
+Rename controls with `offset` and `pageSize`, lower `maxOffset`, or set
+`invalidPageSize? := some ⟨400, "invalid-page-size"⟩` to distinguish count
+errors. See the [renamed fixture](../Tests/Rooted.lean) and
+[live checks](../../rust/examples/rooted.py).

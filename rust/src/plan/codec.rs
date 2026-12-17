@@ -474,6 +474,39 @@ pub(crate) struct MappingChildren {
 
 #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
+pub(crate) struct PageError {
+    pub(crate) status: u64,
+    pub(crate) code: String,
+}
+
+#[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct HttpPage {
+    pub(crate) path: String,
+    pub(crate) offset: String,
+    #[serde(rename = "pageSize")]
+    pub(crate) page_size: String,
+    #[serde(rename = "defaultSize")]
+    pub(crate) default_size: u64,
+    #[serde(rename = "maxSize")]
+    pub(crate) max_size: u64,
+    #[serde(rename = "maxOffset")]
+    pub(crate) max_offset: u64,
+    #[serde(rename = "invalidQuery")]
+    pub(crate) invalid_query: PageError,
+    #[serde(rename = "invalidPageSize")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::plan::model::present"
+    )]
+    pub(crate) invalid_page_size: Option<PageError>,
+    #[serde(rename = "missingRelation")]
+    pub(crate) missing_relation: PageError,
+}
+
+#[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct RootedSpec {
     pub(in crate::plan) target: Target,
     pub(in crate::plan) source: String,
@@ -486,6 +519,12 @@ pub(crate) struct RootedSpec {
         deserialize_with = "crate::plan::model::present"
     )]
     pub(in crate::plan) sqlite: Option<placement::RootedSqlite>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::plan::model::present"
+    )]
+    pub(in crate::plan) page: Option<HttpPage>,
 }
 
 #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]

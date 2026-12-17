@@ -24,24 +24,24 @@ impl RootedPlan {
         limits: QueryLimits,
         bytes: &[u8],
     ) -> Check<Json> {
-        if drivers.is_empty()
-            || drivers.len() != self.scans.len()
-            || self
-                .domains()
-                .zip(drivers)
-                .any(|(domain, d)| d.domain() != domain || d.dialect() != QueryDialect::Sqlite)
-        {
-            return Err("expected one SQLite driver per declared domain".into());
-        }
-        if limits.max_rows == 0 || limits.max_bytes == 0 || limits.timeout.is_zero() {
-            return Err("positive database limits required".into());
-        }
-        let request: Object =
-            strict::request_object(bytes).map_err(|_| "expected mapping arguments")?;
+        let request = strict::request_object(bytes).map_err(|_| "expected mapping arguments")?;
+        self.read_live(drivers, limits, &request, 0..usize::MAX)
+            .await
+            .map(super::Mapped::into_json)
+    }
+
+    pub(crate) async fn read_live<D: QueryDriver>(
+        &self,
+        drivers: &[D],
+        limits: QueryLimits,
+        request: &Object,
+        window: std::ops::Range<usize>,
+    ) -> Check<super::Mapped> {
+        self.check_drivers(drivers, limits)?;
         if request.keys().any(|name| !self.is_argument(name)) {
             return Err("unexpected mapping argument".into());
         }
-        let args = self.arguments(&request)?;
+        let args = self.arguments(request)?;
         let inputs: Vec<_> = self.spec.inputs().collect();
         let mut bags = vec![Vec::new(); inputs.len()];
         let mut ordered = BTreeMap::new();
@@ -106,6 +106,26 @@ impl RootedPlan {
             .zip(bags)
             .map(|(i, bag)| (i.name.clone(), Json::Array(bag)))
             .collect();
-        self.evaluate(&snapshot, &args)
+        self.evaluate(&snapshot, &args, window)
+    }
+
+    pub(crate) fn check_drivers<D: QueryDriver>(
+        &self,
+        drivers: &[D],
+        limits: QueryLimits,
+    ) -> Check<()> {
+        if drivers.is_empty()
+            || drivers.len() != self.scans.len()
+            || self
+                .domains()
+                .zip(drivers)
+                .any(|(domain, d)| d.domain() != domain || d.dialect() != QueryDialect::Sqlite)
+        {
+            return Err("expected one SQLite driver per declared domain".into());
+        }
+        if limits.max_rows == 0 || limits.max_bytes == 0 || limits.timeout.is_zero() {
+            return Err("positive database limits required".into());
+        }
+        Ok(())
     }
 }
