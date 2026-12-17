@@ -23,10 +23,15 @@ public readonly record struct RootDependency(string Root, RelationQueryInputId I
 public sealed record RootedChangeRoute(RelationQueryInputId Input, QualifiedShapeId Shape,
     RelationshipTraversalDirection? Direction, FieldPath Key);
 
-/// <summary>Independent bounds on supplied roots, rows per acquired source, dependency pairs, execution
+/// <summary>Independent bounds on supplied roots, rows per acquired source and per derived path, dependency pairs, execution
 /// and simultaneous provider calls. Increase concurrency only for readers safe to overlap.</summary>
 public sealed record RootedPageLimits(int Roots, int SourceRows, int Dependencies,
-    int ExecutionRows = 100_000, int ConcurrentReads = 1);
+    int ExecutionRows = 100_000, int ConcurrentReads = 1)
+{
+    internal static InvalidOperationException SourceOverflow(Type type, int count, int limit) =>
+        new($"Reader for {type.Name} exceeded the source row limit. Matched {count} rows. " +
+            $"Reduce the page or set RootedPageLimits.SourceRows to at least {count} (currently {limit}).");
+}
 
 /// <summary>Successful mapped page and the lookup keys to replace alongside its documents.</summary>
 public sealed record RootedPage<TResult>(
@@ -51,7 +56,7 @@ public sealed class RootedPageSources
             var keys = requests.Single().Keys;
             T[] rows = keys.Length == 0 ? [] : await read(keys, token).ConfigureAwait(false);
             if (rows.Length > limit)
-                throw new InvalidOperationException($"Reader for {typeof(T)} exceeded the source row limit.");
+                throw RootedPageLimits.SourceOverflow(typeof(T), rows.Length, limit);
             return [sources => sources.Bind(rows)];
         });
         return this;

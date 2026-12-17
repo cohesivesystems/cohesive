@@ -129,21 +129,24 @@ CS
 
 ### Share samples across plans
 
-For two or more plans, start with `RootedSamples.Shared()` instead of
-`new RootedSamples()`. Register the union of their physical input tables once.
-For example, if a directory needs stores while receipts also need lines and
-prices, both previews can reuse the same data.
+Use one `new RootedSamples()` for multiple plans. Register the union of their
+physical tables once, including explicit empty tables such as `.Add<Price>()`.
+Each preview binds its own inputs. Unused tables cost no rows or lookups and
+changes to them affect no roots. Missing inputs and duplicate registrations
+still fail. Finish registration before previewing. `RootedSamples.Shared()`
+is equivalent. Use `RootedSamples.Strict()` to reject unused tables.
 
 ```csharp
-var samples = RootedSamples.Shared().Add(stores).Add(lines).Add(prices);
+var samples = new RootedSamples().Add(stores).Add(lines).Add(prices);
 var full = await receipts.PreviewAsync(baskets, samples, limits);
 var shortList = await directory.PreviewAsync(baskets, samples, limits);
 ```
 
-Each plan binds only its own inputs. Unused tables produce no lookups, consume
-no row budget and return no affected roots for changes. A missing table still
-fails. Use `.Add<Price>()` for a deliberately empty table. Finish registration
-before previewing. The default constructor still rejects unrelated tables.
+`SourceRows` limits both matching rows per table and rows per derived path.
+Two baskets referencing the same store can produce two Store path rows from
+one physical row. An optional miss can also contribute one row per parent.
+For a small preview, start with the normal application limits. When testing a
+tight bound, keep the other paths within that bound too.
 
 Use `PreviewAsync` on the same relation you pass to `Open`. It runs derived
 acquisition (including filters and composite joins), child correlation and

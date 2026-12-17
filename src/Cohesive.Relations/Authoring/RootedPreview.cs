@@ -4,17 +4,21 @@ using LookupKey = (string First, string? Second);
 
 namespace Cohesive.Relations.Authoring;
 
-/// <summary>Physical sample tables for offline pages. Supply empty tables explicitly.</summary>
+/// <summary>Sample tables shared across plans by default. Supply empty tables explicitly.</summary>
 public sealed class RootedSamples
 {
     internal readonly Dictionary<Type, ITable> Tables = [];
-    internal bool IsShared { get; private init; }
+    internal bool IsShared { get; private init; } = true;
 
     /// <summary>Create a dataset for multiple plans. Each preview selects its own physical
     /// inputs. Register each table once, including explicit empty tables for required inputs.
-    /// Use the default constructor to reject unrelated tables.</summary>
+    /// Equivalent to the default constructor.</summary>
     /// <returns>A sample set that accepts the union of the plans' inputs.</returns>
-    public static RootedSamples Shared() => new() { IsShared = true };
+    public static RootedSamples Shared() => new();
+
+    /// <summary>Reject sample tables unrelated to the plan, as in the original preview API.</summary>
+    /// <returns>A sample set for checking an exact table inventory.</returns>
+    public static RootedSamples Strict() => new() { IsShared = false };
 
     /// <summary>Register one table of immutable sample rows, including any unrelated rows.</summary>
     /// <typeparam name="T">Physical row type.</typeparam>
@@ -96,7 +100,7 @@ public sealed partial class RootedRelation<TResult>
     /// page and one sample table per physical input. No provider, SQL or persistence is exercised.</summary>
     /// <typeparam name="TRoot">Declared root type.</typeparam>
     /// <param name="roots">Selected root rows.</param>
-    /// <param name="samples">Physical rows keyed by their CLR type. Use <see cref="RootedSamples.Shared"/> across plans.</param>
+    /// <param name="samples">Physical rows keyed by their CLR type. Use <see cref="RootedSamples.Strict"/> to reject unrelated inputs.</param>
     /// <param name="limits">Bounds for the sample page and its evaluation.</param>
     /// <param name="cancellationToken">Cancels acquisition or evaluation.</param>
     /// <returns>Documents, requested keys and page-local change matching.</returns>
@@ -110,7 +114,8 @@ public sealed partial class RootedRelation<TResult>
         ArgumentNullException.ThrowIfNull(samples);
         ArgumentNullException.ThrowIfNull(limits);
         cancellationToken.ThrowIfCancellationRequested();
-        if (roots.Count > limits.Roots) throw new ArgumentException("Too many roots.", nameof(roots));
+        if (roots.Count > limits.Roots)
+            throw new ArgumentException($"Preview received {roots.Count} roots. RootedPageLimits.Roots is {limits.Roots}.", nameof(roots));
         var page = new SamplePage<TRoot>(roots, samples, limits, cancellationToken)
         { Identity = RootedJoinCompiler<TRoot>.Field<TRoot>(ChangeRoute<TRoot>().Key).Compile() };
         var graph = Operations.IsEmpty ? null : CompileInputs<TRoot>();
@@ -187,7 +192,8 @@ public sealed partial class RootedRelation<TResult>
                 }
                 var rows = ((RootedSamples.Table<T>)table).Rows.Where(row =>
                     exclude?.Invoke(row) != true && requested.Contains(source.identify(row))).ToArray();
-                if (rows.Length > RowLimit) throw new InvalidOperationException($"Too many rows for {typeof(T)}.");
+                if (rows.Length > RowLimit)
+                    throw RootedPageLimits.SourceOverflow(typeof(T), rows.Length, RowLimit);
                 return Task.FromResult(rows);
             };
         }

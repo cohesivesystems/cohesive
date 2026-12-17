@@ -142,7 +142,11 @@ public sealed class RootedInputs<TRoot> where TRoot : class
                         void Add(T? child)
                         {
                             if (rows.Count >= state.Page.RowLimit)
-                                throw new InvalidOperationException($"Path through {typeof(T)} exceeded the source row limit.");
+                                throw new InvalidOperationException(
+                                    $"Path {typeof(P).Name} -> {typeof(T).Name} exceeded the source row limit. " +
+                                    $"Derived rows count per parent, including repeated keys and optional misses. " +
+                                    $"Reduce the page or set RootedPageLimits.SourceRows to at least {rows.Count + 1} " +
+                                    $"(currently {state.Page.RowLimit}).");
                             rows.Add((root, select(row, child)));
                         }
                     }

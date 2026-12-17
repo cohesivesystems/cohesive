@@ -85,7 +85,7 @@ public sealed class RootedPreviewTests
     [Fact]
     public async Task SharedTablesAreSelectedPerPlanWithoutChangingTheDataset()
     {
-        var samples = RootedSamples.Shared().Add(new Store("x","shop"))
+        var samples = new RootedSamples().Add(new Store("x","shop"))
             .Add(new Line("1","a","p")).Add(West);
         var directory = DirectoryPlan();
         var receipts = Plan();
@@ -106,7 +106,8 @@ public sealed class RootedPreviewTests
     public async Task SharingStillRequiresExplicitInputsAndEnforcesLimits()
     {
         var directory = DirectoryPlan();
-        await Assert.ThrowsAsync<ArgumentException>(() => directory.PreviewAsync(Roots, Samples(West), new(2,2,32)));
+        await Assert.ThrowsAsync<ArgumentException>(() => directory.PreviewAsync(Roots,
+            RootedSamples.Strict().Add<Store>().Add(West), new(2,2,32)));
         var samples = RootedSamples.Shared().Add<Store>().Add(West, West);
         Assert.Throws<ArgumentException>(() => samples.Add<Store>());
         var page = await directory.PreviewAsync(Roots, samples, new(2,1,32));
@@ -116,6 +117,42 @@ public sealed class RootedPreviewTests
             RootedSamples.Shared().Add(West), new(2,2,32)));
         samples.Add(new Line("1","a","p"), new Line("2","b","p"));
         await Assert.ThrowsAsync<InvalidOperationException>(() => Plan().PreviewAsync(Roots, samples, new(2,1,32)));
+    }
+
+    [Fact]
+    public async Task PreviewIdentifiesTheOverflowingTableAndBound()
+    {
+        var error = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            Plan().PreviewAsync(Roots, Samples(West), new(2,1,32)));
+        Assert.Contains("Reader for Line", error.Message);
+        Assert.Contains("Matched 2 rows", error.Message);
+        Assert.Contains("RootedPageLimits.SourceRows", error.Message);
+        Assert.Contains("currently 1", error.Message);
+        var roots = await Assert.ThrowsAsync<ArgumentException>(() =>
+            Plan().PreviewAsync(Roots, Samples(West), new(1,2,32)));
+        Assert.Contains("2 roots", roots.Message);
+        Assert.Contains("RootedPageLimits.Roots is 1", roots.Message);
+    }
+
+    [Fact]
+    public async Task PreviewReportsRepeatedParentsEvenWithOneMatchingStore()
+    {
+        var baskets = RelationQuery.Expression().Rooted<Basket>(b => b.Id);
+        var store = baskets.Optional<Store>(b => b.StoreId);
+        var lines = baskets.Children<Line>(l => l.BasketId);
+        var price = baskets.Optional<Price>()
+            .On(store, s => s.Name, p => p.Region)
+            .On(lines, l => l.Sku, p => p.Sku)
+            .For(lines, l => l.Id);
+        var plan = baskets.Project(b => new Receipt(b.Id, store.Row.Name,
+            lines.Select(l => new Entry(l.Id, price.Row.Amount)))).BuildRelation(new("Repeated"));
+        var samples = new RootedSamples().Add(new Store("x","west")).Add<Line>().Add<Price>();
+        var error = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            plan.PreviewAsync(Roots, samples, new(2,1,32)));
+        Assert.Contains("Basket -> Store", error.Message);
+        Assert.Contains("SourceRows to at least 2", error.Message);
+        Assert.Contains("currently 1", error.Message);
+        Assert.Equal(2, (await plan.PreviewAsync(Roots, samples, new(2,2,32))).Rows.Count);
     }
 
     [Fact]
