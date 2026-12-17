@@ -143,7 +143,10 @@ public sealed class EphemeralProcessExecutor
             throw new ArgumentException("Ephemeral execution requires activation-local delivery.", nameof(activationContext));
         context.ThrowIfCancellationRequested();
         using var deadline = new CancellationTokenSource(timeout, context.TimeProvider);
-        using var cancellation = CancellationTokenSource.CreateLinkedTokenSource(context.CancellationToken, deadline.Token);
+        using var linked = context.CancellationToken.CanBeCanceled
+            ? CancellationTokenSource.CreateLinkedTokenSource(context.CancellationToken, deadline.Token)
+            : null;
+        var cancellation = linked ?? deadline;
         var scoped = context.WithCancellationToken(cancellation.Token);
         var state = ProcessReferenceInterpreter.Create(Plan, continuation, input);
         var activation = new ProcessActivation(new("ephemeral/0"), ProcessActivationCause.Start,
@@ -190,13 +193,16 @@ public sealed class EphemeralProcessExecutor
                 interrupted = node;
             }
             return new(Plan.DefinitionReference, continuation,
-                observedHost.Results.ToImmutableDictionary(), interrupted);
+                observedHost.Results.ToImmutable(), interrupted);
         }
     }
 
     sealed class ObservedHost(IAsyncProcessReferenceHost inner, ProcessControlCommandContext? attribution) : IAsyncProcessReferenceHost
     {
-        internal Dictionary<ExecutionNodeId, ProcessOperationResult> Results { get; } = [];
+        // Each attempt owns one builder. Freezing it publishes the immutable map
+        // without copying a second mutable dictionary into the evidence.
+        internal ImmutableDictionary<ExecutionNodeId, ProcessOperationResult>.Builder Results { get; }
+            = ImmutableDictionary.CreateBuilder<ExecutionNodeId, ProcessOperationResult>();
         internal ExecutionNodeId? InFlight { get; private set; }
 
         // Only the reducer consumes these private observations, once per
@@ -220,8 +226,14 @@ public sealed class EphemeralProcessExecutor
         {
             if (result is null || !result.IsValidOutcome())
                 throw new InvalidOperationException("The ephemeral host returned invalid operation evidence.");
-            if (replaceFailedRead && Results.TryGetValue(node, out var previous) && !previous.IsSuccessful)
+            // Builder.Add accepts an equal value twice. Preserve the host's
+            // duplicate-node rejection even when the outcomes compare equal.
+            if (Results.TryGetValue(node, out var previous))
+            {
+                if (!replaceFailedRead || previous.IsSuccessful)
+                    throw new ArgumentException("Duplicate operation evidence for the same Process node.");
                 Results[node] = result;
+            }
             else
                 Results.Add(node, result);
             InFlight = null;

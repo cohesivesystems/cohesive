@@ -407,8 +407,8 @@ public static partial class ProcessReferenceInterpreter
         readonly List<DocumentValidationDiagnostic> diagnostics = [];
         readonly List<ProcessTraceEvent>? trace;
         readonly EphemeralProcessTrace? deferredTrace;
-        readonly Dictionary<string, int> partitionStarts = new(StringComparer.Ordinal);
-        readonly Dictionary<string, int> forkStarts = new(StringComparer.Ordinal);
+        Dictionary<string, int>? partitionStarts;
+        Dictionary<string, int>? forkStarts;
         readonly CancellationFinalizerProcessNode? cancellationFinalizer;
         ExecutionTerminalOutcome terminal;
         ProcessCancellationFinalizationState? cancellationFinalization;
@@ -2307,7 +2307,7 @@ public static partial class ProcessReferenceInterpreter
             var active = partition.Work.Count(work =>
                 GetChild(work.ChildRegistrationId).Disposition == ProcessChildDisposition.Active);
             var capacity = node.Limits.MaximumParallelism - active;
-            var alreadyStarted = partitionStarts.GetValueOrDefault(partition.RegistrationId);
+            var alreadyStarted = partitionStarts?.GetValueOrDefault(partition.RegistrationId) ?? 0;
             var activationCapacity = node.Limits.MaximumStartsPerActivation - alreadyStarted;
             var startCount = Math.Min(capacity, activationCapacity);
             if (startCount <= 0)
@@ -2415,7 +2415,7 @@ public static partial class ProcessReferenceInterpreter
 
             if (prepared.Count > 0)
             {
-                partitionStarts[partition.RegistrationId] = alreadyStarted + prepared.Count;
+                (partitionStarts ??= new(StringComparer.Ordinal))[partition.RegistrationId] = alreadyStarted + prepared.Count;
                 AddTrace(
                     ProcessTraceEventKind.PartitionBatchChanged,
                     owner,
@@ -2752,7 +2752,7 @@ public static partial class ProcessReferenceInterpreter
 
                 var active = fork.Branches.Count(static branch => IsAdmittedAndNonterminal(branch.Disposition));
                 var parallelismCapacity = fork.AdmissionOperatingPoint.MaximumParallelism - active;
-                var alreadyStarted = forkStarts.GetValueOrDefault(fork.RegistrationId);
+                var alreadyStarted = forkStarts?.GetValueOrDefault(fork.RegistrationId) ?? 0;
                 var activationCapacity = node.Limits.MaximumStartsPerActivation - alreadyStarted;
                 var startCount = Math.Min(parallelismCapacity, activationCapacity);
                 if (startCount <= 0)
@@ -2810,7 +2810,7 @@ public static partial class ProcessReferenceInterpreter
                 }
                 if (admitted.Count > 0)
                 {
-                    forkStarts[fork.RegistrationId] = alreadyStarted + admitted.Count;
+                    (forkStarts ??= new(StringComparer.Ordinal))[fork.RegistrationId] = alreadyStarted + admitted.Count;
                     progressed = true;
                 }
             }
@@ -2829,7 +2829,7 @@ public static partial class ProcessReferenceInterpreter
                 if (fork.Branches.Any(static branch => IsAdmittedAndNonterminal(branch.Disposition)))
                     continue;
                 var node = (ForkProcessNode)plan.GetNode(fork.Fork);
-                if (forkStarts.GetValueOrDefault(fork.RegistrationId) < node.Limits.MaximumStartsPerActivation)
+                if ((forkStarts?.GetValueOrDefault(fork.RegistrationId) ?? 0) < node.Limits.MaximumStartsPerActivation)
                     continue;
 
                 AddTrace(

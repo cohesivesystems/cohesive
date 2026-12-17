@@ -430,6 +430,13 @@ Ordinary reference interpretation and durable execution construct every trace ev
 events share an empty immutable set of interaction fields. An event carrying any such field owns an
 additional record, including when the combination is invalid and must be diagnosed.
 
+Each ephemeral attempt owns a private immutable dictionary builder for operation outcomes.
+The executor freezes it when publishing a result or interruption. Only a retried failed read
+can replace an entry. A pending unconfirmed write is removed before reporting interruption.
+An activation without optional admission or cancellation observations needs no grouping or
+sorting. Fork and partition counters are created on the first admission. The v1 token derivation
+still hashes the same length-prefixed UTF-8 bytes, using bounded stack storage for short inputs.
+
 The ephemeral executor records the same ordered events as the reducer runs. Local entries store
 token, node, branch, detail, operation occurrence and resolved source references in small blocks.
 Their position supplies the sequence. Definition, continuation and activation are shared within the

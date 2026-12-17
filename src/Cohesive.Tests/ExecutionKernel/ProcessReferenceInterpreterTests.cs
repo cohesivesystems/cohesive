@@ -18,6 +18,48 @@ public sealed class ProcessReferenceInterpreterTests
     static readonly ValueContract StringContract =
         new(new ScalarTypeRef(ScalarTypeKind.String));
 
+    [Theory]
+    [InlineData("a:1;", "試行/😀", 1)]
+    [InlineData("é/測", "attempt:1", 400)]
+    public void RootIdentityMatchesVersionOneUtf8Framing(string unit, string attempt, int repetitions)
+    {
+        var instance = string.Concat(Enumerable.Repeat(unit, repetitions));
+        var fields = new[] { "cohesive.processes.reference-identities/v1", "root-token", instance, attempt };
+        var utf8 = System.Text.Encoding.UTF8;
+        var framed = string.Concat(fields.Select(field =>
+            FormattableString.Invariant($"{utf8.GetByteCount(field)}:{field};")));
+        var hash = System.Security.Cryptography.SHA256.HashData(utf8.GetBytes(framed));
+        var token = ProcessReferenceIdentities.RootToken(new(new(instance), new(attempt)));
+        Assert.Equal("process-token:v1:sha256:" + Convert.ToHexStringLower(hash), token.Value);
+    }
+
+    [Fact]
+    public void ActivationCanonicalizesOptionalObservationsAndRejectsAmbiguity()
+    {
+        var context = Activation("activation/start", ProcessActivationCause.Start).Context;
+        ProcessActivation Create(ImmutableArray<ProcessAdmissionOperatingPoint> points,
+            ImmutableArray<ProcessChildCancellationClosure> closures) =>
+            new(new("start"), ProcessActivationCause.Start, StartedAtUtc, context, [], null, points, closures);
+        var empty = Create(default, default);
+        Assert.True(empty.AdmissionOperatingPoints.IsEmpty);
+        Assert.True(empty.ChildCancellationClosures.IsEmpty);
+        var point = new ProcessAdmissionOperatingPoint(new("b"), 1, 0, "authority", "evidence");
+        var earlier = new ProcessAdmissionOperatingPoint(new("a"), 2, 0, "authority", "evidence");
+        var closure = new ProcessChildCancellationClosure("c", Continuation(), ExecutionTerminalOutcomeKind.Cancelled, StartedAtUtc);
+        var single = Create([point], [closure]);
+        Assert.Equal(point, Assert.Single(single.AdmissionOperatingPoints));
+        Assert.Equal(closure, Assert.Single(single.ChildCancellationClosures));
+        var multiple = Create([point, earlier], [closure, closure]);
+        Assert.Collection(multiple.AdmissionOperatingPoints,
+            first => Assert.Equal(earlier, first), second => Assert.Equal(point, second));
+        Assert.Equal(closure, Assert.Single(multiple.ChildCancellationClosures));
+        Assert.Throws<ArgumentException>(() => Create([null!], []));
+        Assert.Throws<ArgumentException>(() => Create([], [null!]));
+        Assert.Throws<ArgumentException>(() => Create([point, point], []));
+        Assert.Throws<ArgumentException>(() => Create([], [closure,
+            new("c", Continuation(), ExecutionTerminalOutcomeKind.Failed, StartedAtUtc)]));
+    }
+
     [Fact]
     public void TraceProjection_RetainsCompleteLineageWithoutProcessPayloads()
     {
