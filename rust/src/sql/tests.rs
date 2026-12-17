@@ -48,7 +48,6 @@ fn only_distinct_names_consume_the_target_parameter_budget() {
 fn escaped_names_and_signed_numbers_match_the_original_spelling() {
     for name in ["a", r#"""#, r#""""#, r#"a"λ""#, r#""a"#, "λ.表"] {
         let expected = format!("\"{}\"", name.replace('"', "\"\""));
-        assert_eq!(quoted(name), expected);
         let q = Select::from(Table::new(name)).column(Expr::Number(i64::MIN));
         assert_eq!(
             q.compile(Postgres).unwrap().text(),

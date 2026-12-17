@@ -8,7 +8,7 @@ use sqlx::{AssertSqlSafe, SqlSafeStr, SqlStr};
 use std::sync::Arc;
 
 const SNAPSHOT_ROWS: usize = 20_000;
-const FULL: &str = "SELECT root,key,route,body FROM cohesive.entities WHERE root=ANY($2) ORDER BY ordinal LIMIT $1";
+const FULL: &str = "SELECT root,key,route,body FROM cohesive.entities WHERE root=ANY($1) ORDER BY ordinal LIMIT $2";
 
 pub(super) struct Catalog {
     roots: Vec<usize>,
@@ -141,9 +141,10 @@ impl PostgresApplication {
             },
             |(sql, _)| sql.clone(),
         );
-        let mut query = sqlx::query_as::<_, (String, String, Vec<String>, Json)>(sql)
-            .bind(SNAPSHOT_ROWS as i64 + 1);
+        let mut query = sqlx::query_as::<_, (String, String, Vec<String>, Json)>(sql);
+        let limit = SNAPSHOT_ROWS as i64 + 1;
         if let Some((_, keys)) = selected {
+            query = query.bind(limit);
             for (&root, lookup) in names.iter().zip(keys) {
                 let arg = lookup.argument(&args).ok_or("expected text argument")?;
                 query = match &lookup.field {
@@ -152,7 +153,7 @@ impl PostgresApplication {
                 };
             }
         } else {
-            query = query.bind(&names);
+            query = query.bind(&names).bind(limit);
         }
         let mut stream = match conn {
             Some(c) => query.fetch(c),

@@ -55,7 +55,7 @@ fn binding(table: &RootedTable, fields: &[&str]) -> Check<Vec<String>> {
         .collect()
 }
 
-fn branch(slot: usize, input: &MappingSource, table: &RootedTable) -> Check<String> {
+fn branch(slot: usize, input: &MappingSource, table: &RootedTable) -> Check<Select> {
     if table.ordinal.is_some() != (slot == 0) {
         return Err("expected an ordinal only on the root".into());
     }
@@ -70,15 +70,14 @@ fn branch(slot: usize, input: &MappingSource, table: &RootedTable) -> Check<Stri
     let column = |name: &String| col("t", name);
     let ordinal = columns.get(names.len()).map(column).unwrap_or(Expr::Null);
     let fields = columns[..names.len()].iter().map(column).collect();
-    let query = Select::from(Table::new(&table.table).in_schema("main").alias("t"))
-        .column(Expr::JsonArray(vec![
+    let query = Select::from(Table::new(&table.table).in_schema("main").alias("t")).column(
+        Expr::JsonArray(vec![
             Expr::Number(slot as i64),
             ordinal,
             Expr::JsonArray(fields),
-        ]))
-        .compile(Dialect::Sqlite)
-        .map_err(|e| e.to_string())?;
-    Ok(query.into_parts().0)
+        ]),
+    );
+    Ok(query)
 }
 
 /// Keep the physical layout key-first for schema checks. Bind SQL parameters in
@@ -117,28 +116,34 @@ pub(in crate::plan) fn prepare(spec: &RootedSpec) -> Check<Vec<Scan>> {
     if placement.tables.len() != spec.inputs().count() {
         return Err("expected one table per mapping input".into());
     }
-    let mut scans: Vec<Scan> = Vec::new();
+    let mut scans: Vec<(&str, Vec<usize>, Vec<Select>)> = Vec::new();
     for (slot, input) in spec.inputs().enumerate() {
         let t = placement
             .tables
             .iter()
             .find(|t| t.input == input.name)
             .ok_or_else(|| format!("unbound input {}", input.name))?;
-        let sql = branch(slot, input, t)?;
-        if let Some(scan) = scans.iter_mut().find(|s| s.domain == t.domain) {
-            scan.sql.push_str(" UNION ALL ");
-            scan.sql.push_str(&sql);
-            scan.slots.push(slot);
+        let query = branch(slot, input, t)?;
+        if let Some((_, slots, queries)) = scans.iter_mut().find(|s| s.0 == t.domain) {
+            slots.push(slot);
+            queries.push(query);
         } else {
-            scans.push(Scan {
-                domain: t.domain.clone(),
-                slots: vec![slot],
-                sql,
-            });
+            scans.push((&t.domain, vec![slot], vec![query]));
         }
     }
     if scans.len() > 1 && placement.consistency == Consistency::SingleSnapshot {
         return Err("a single SQLite snapshot requires a single domain".into());
     }
-    Ok(scans)
+    scans
+        .into_iter()
+        .map(|(domain, slots, queries)| {
+            let template =
+                Select::union_all(Dialect::Sqlite, &queries).map_err(|e| e.to_string())?;
+            Ok(Scan {
+                domain: domain.to_owned(),
+                slots,
+                sql: template.into_parts().0,
+            })
+        })
+        .collect()
 }

@@ -1,146 +1,150 @@
-//! Set-based lowering. Every relation carries (ctx, pos): the invocation
-//! whose arguments it uses, and a unique ordered occurrence in that invocation.
-//! A binding gives each parent its own child context, even for repeated keys.
+//! Each occurrence carries a context and a position. Parent occurrences,
+//! including repeated keys, have independent child invocations. All CTEs
+//! share one rendering pass, parameter namespace and snapshot.
 use super::*;
 use crate::plan::codec::placement::{Accumulator, Correlation, ResultEncoding};
 use crate::plan::query::{aggregate::Plan, placement::AggregateContract, wire::Mode};
+use Sql::{Count, JsonObject, Number};
+use target::{Op, Scalar, Table as Source};
 
 pub(super) struct Rows {
     pub name: String,
     pub shape: Shape,
 }
-
-type Cells = Vec<(String, Kind)>;
-
+type Cells = Vec<(Sql, Kind)>;
 impl Rows {
-    pub fn cells(&self, alias: &str) -> Cells {
+    fn cells(&self, alias: &str) -> Cells {
         self.shape
             .0
             .iter()
             .enumerate()
-            .map(|(i, (_, k))| (format!("{alias}.c{i}"), k.clone()))
+            .map(|(i, (_, k))| (col(alias, &format!("c{i}")), k.clone()))
             .collect()
     }
 }
 
-/// All values are typed by the admitted IR. Keep required scalar records in
-/// JSON until a path selects one field, then restore its exact SQL type.
+/// Required nested records travel as JSON until a field is selected.
 pub(super) struct Env {
-    pub dialect: Dialect,
-    pub x: Cells,
-    pub y: Cells,
+    x: Cells,
+    y: Cells,
 }
 
-fn pg_type(kind: &Kind) -> &'static str {
+fn scalar(kind: &Kind) -> Scalar {
     match kind {
-        Kind::Integer => "bigint",
-        Kind::Flag => "boolean",
-        Kind::Text | Kind::Enum(_) => "text",
-        _ => "jsonb",
+        Kind::Integer => Scalar::BigInt,
+        Kind::Flag => Scalar::Boolean,
+        Kind::Text | Kind::Enum(_) => Scalar::Text,
+        _ => Scalar::Json,
     }
 }
-
 impl Env {
-    pub fn new(dialect: Dialect, input: &Rows, args: &Rows) -> Self {
+    pub fn new(input: &Rows, args: &Rows) -> Self {
         Self {
-            dialect,
             x: input.cells("x"),
             y: args.cells("a"),
         }
     }
-
-    fn field(&self, fields: &Cells, p: &Path) -> Admission<(String, Kind)> {
-        let (mut sql, mut kind) = fields[p[0]].clone();
+    fn field(fields: &Cells, p: &Path) -> (Sql, Kind) {
+        let (mut value, mut kind) = fields[p[0]].clone();
         for &slot in &p[1..] {
             let Kind::Object(shape) = kind else {
                 unreachable!("admitted required path")
             };
             let (label, k) = &shape.0[slot];
-            let key = self.dialect.label(label)?;
-            sql = match self.dialect {
-                Dialect::Postgres => format!("CAST(({sql} ->> {key}) AS {})", pg_type(k)),
-                // json_each compares the label as data, including quotes and dots.
-                Dialect::Sqlite => format!(
-                    "(SELECT j.value FROM json_each({sql}) AS j WHERE j.key = {key} COLLATE BINARY)"
-                ),
-            };
+            value = Sql::JsonMember(Box::new(value), label.clone(), scalar(k));
             kind = k.clone();
         }
         if matches!(kind, Kind::Text | Kind::Enum(_)) {
-            sql = self.dialect.binary(sql)
+            value = value.binary_text();
         }
-        Ok((sql, kind))
+        (value, kind)
     }
-
-    pub fn expr(&self, e: &Expr<Path>) -> Admission<(String, Kind)> {
-        let sql = match e {
-            Expr::Entity(p) => return self.field(&self.x, p),
-            Expr::Command(p) => return self.field(&self.y, p),
-            Expr::Lit(Value::Flag(v)) => self.dialect.flag(*v).into(),
-            Expr::Eq(a, b) | Expr::Le(a, b) | Expr::Both(a, b) => {
-                let op = match e {
-                    Expr::Eq(..) => "=",
-                    Expr::Le(..) => "<=",
-                    _ => "AND",
-                };
-                format!("({} {op} {})", self.expr(a)?.0, self.expr(b)?.0)
-            }
+    pub fn expr(&self, e: &Expr<Path>) -> (Sql, Kind) {
+        let value = match e {
+            Expr::Entity(p) => return Self::field(&self.x, p),
+            Expr::Command(p) => return Self::field(&self.y, p),
+            Expr::Lit(Value::Flag(v)) => Sql::Flag(*v),
+            Expr::Eq(a, b) => self.expr(a).0.eq(self.expr(b).0),
+            Expr::Le(a, b) => self.expr(a).0.binary(Op::Le, self.expr(b).0),
+            Expr::Both(a, b) => self.expr(a).0.and(self.expr(b).0),
             _ => unreachable!("validated expression"),
         };
-        Ok((sql, Kind::Flag))
+        (value, Kind::Flag)
     }
-
-    fn project(&self, cols: &Columns<Expr<Path>>) -> Admission<(Vec<String>, Shape)> {
-        let mut fields = vec![];
-        let mut shape = vec![];
-        for (name, e) in cols {
-            let (value, k) = self.expr(e)?;
-            fields.push(value);
-            shape.push((name.clone(), k));
-        }
-        Ok((fields, Shape(shape)))
+    fn project(&self, cols: &Columns<Expr<Path>>) -> (Vec<Sql>, Shape) {
+        let (fields, shape) = cols
+            .iter()
+            .map(|(name, e)| {
+                let (value, k) = self.expr(e);
+                (value, (name.clone(), k))
+            })
+            .unzip();
+        (fields, Shape(shape))
     }
 }
 
-// Internal column names depend only on slot positions. They cannot collide
-// with a physical name, a result label or an argument from the caller.
-fn select(values: &[String]) -> String {
+// The physical column namespace is positional. It cannot collide with
+// caller-supplied identifiers or output labels.
+fn project(query: Select, values: impl IntoIterator<Item = Sql>) -> Select {
     values
-        .iter()
+        .into_iter()
         .enumerate()
-        .map(|(i, v)| format!(", {v} AS c{i}"))
-        .collect()
+        .fold(query, |q, (i, value)| q.project(&format!("c{i}"), value))
+}
+fn record(shape: &Shape, values: Vec<Sql>) -> Sql {
+    JsonObject(
+        shape
+            .0
+            .iter()
+            .zip(values)
+            .map(|((name, k), value)| (name.clone(), json_value(value, k)))
+            .collect(),
+    )
+}
+pub(super) fn error(label: &str, value: Sql) -> Sql {
+    JsonObject(vec![(
+        "error".into(),
+        JsonObject(vec![(label.into(), value)]),
+    )])
+}
+fn numbered(partition: Option<Sql>, keys: Vec<Sql>) -> Sql {
+    Sql::RowNumber(
+        partition.map(Box::new),
+        keys.into_iter().map(Order::Natural).collect(),
+    )
+}
+fn joined(rows: &Rows, args: &Rows) -> Select {
+    Select::from(Source::new(&rows.name).alias("x")).join(
+        Source::new(&args.name).alias("a"),
+        col("a", "ctx").eq(col("x", "ctx")),
+    )
 }
 
 pub(super) struct Builder<'a> {
     pub dialect: Dialect,
     plan: &'a Plan<'a>,
-    ctes: Vec<String>,
+    ctes: Vec<Cte>,
     probes: Vec<(String, String)>,
-    partition: String,
     correlated: bool,
-    // Ordered in interpreter evaluation order. Each query returns ctx, pos, err.
-    pub errors: Vec<String>,
+    // Interpreter evaluation order. Every branch returns ctx, pos, err.
+    pub errors: Vec<Select>,
 }
-
 impl Builder<'_> {
-    pub fn cte(&mut self, sql: String) -> String {
+    pub fn cte(&mut self, query: Select) -> String {
         let name = format!("q{}", self.ctes.len());
-        self.ctes.push(format!("{name} AS ({sql})"));
+        self.ctes.push(Cte::Query(name.clone(), query));
         name
     }
-
-    // A probe and its consumer must see the exact same bounded bag.
-    fn bounded(&mut self, path: &str, sql: String) -> String {
+    // The probe and consumer must observe the same bounded bag.
+    fn bounded(&mut self, path: &str, query: Select) -> String {
         let name = format!("q{}", self.ctes.len());
-        self.ctes.push(format!(
-            "{name} AS MATERIALIZED ({sql} LIMIT {})",
-            self.plan.limit + 1
+        self.ctes.push(Cte::Materialized(
+            name.clone(),
+            query.limit(Number(self.plan.limit as i64 + 1)),
         ));
-        self.probes.push((path.to_owned(), name.clone()));
+        self.probes.push((path.into(), name.clone()));
         name
     }
-
     fn source(&self, path: &str) -> (Relation<'_>, Cells) {
         let scan = &self.plan.scans[path];
         let input = &scan.input;
@@ -150,7 +154,6 @@ impl Builder<'_> {
             table,
             alias: "s",
         };
-        // Keep stable logical slot positions without reading unused columns.
         let cells = input
             .shape
             .0
@@ -160,59 +163,46 @@ impl Builder<'_> {
                 let value = if scan.fields.contains(&i) {
                     relation.column(i)
                 } else {
-                    "NULL".into()
+                    Sql::Null
                 };
                 (value, k.clone())
             })
             .collect();
         (relation, cells)
     }
-
-    fn scope(&self, table: &Relation<'_>) -> String {
-        self.dialect
-            .equality(table.column(table.source.partition), self.partition.clone())
-    }
-
-    fn scan(&mut self, path: &str, pred: Option<&Expr<Path>>, args: &Rows) -> Admission<Rows> {
+    fn scan(&mut self, path: &str, pred: Option<&Expr<Path>>, args: &Rows) -> Rows {
         let (table, cells) = self.source(path);
-        let values = cells.iter().map(|(sql, _)| sql.clone()).collect::<Vec<_>>();
-        let mut on = self.scope(&table);
+        let mut on = table.partition();
+        let env = Env {
+            x: cells,
+            y: args.cells("a"),
+        };
         if let Some(p) = pred {
-            let env = Env {
-                dialect: self.dialect,
-                x: cells,
-                y: args.cells("a"),
-            };
-            on += &format!(" AND {}", env.expr(p)?.0);
+            on = on.and(env.expr(p).0);
         }
         let shape = table.source.shape.clone();
-        let name = self.bounded(
-            path,
-            format!(
-                "SELECT a.ctx, {} AS pos{} FROM {} a JOIN {} ON {on}",
-                table.ordinal(),
-                select(&values),
-                args.name,
-                table.table_name()
-            ),
-        );
-        Ok(Rows { name, shape })
+        let q = Select::from(Source::new(&args.name).alias("a"))
+            .column(col("a", "ctx"))
+            .project("pos", table.ordinal())
+            .join(table.table(), on);
+        let name = self.bounded(path, project(q, env.x.into_iter().map(|(value, _)| value)));
+        Rows { name, shape }
     }
-
     fn query(&mut self, n: &Prepared, path: &str, args: &Rows) -> Admission<Rows> {
         use Node::*;
         let input = format!("{path}.input");
         match n {
             Page(..) => Err(placement::unsupported_page(path)),
-            Scan(_) => self.scan(path, None, args),
-            Filter(x, p) if matches!(**x, Scan(_)) => self.scan(&input, Some(p), args),
+            Scan(_) => Ok(self.scan(path, None, args)),
+            Filter(x, p) if matches!(**x, Scan(_)) => Ok(self.scan(&input, Some(p), args)),
             Filter(x, p) => {
                 let rows = self.query(x, &input, args)?;
-                let pred = Env::new(self.dialect, &rows, args).expr(p)?.0;
-                let name = self.cte(format!(
-                    "SELECT x.* FROM {} x JOIN {} a ON a.ctx = x.ctx WHERE {pred}",
-                    rows.name, args.name
-                ));
+                let pred = Env::new(&rows, args).expr(p).0;
+                let name = self.cte(
+                    joined(&rows, args)
+                        .column(Sql::All("x".into()))
+                        .filter(pred),
+                );
                 Ok(Rows {
                     name,
                     shape: rows.shape,
@@ -220,18 +210,18 @@ impl Builder<'_> {
             }
             Project(x, cols) => {
                 let rows = self.query(x, &input, args)?;
-                let (values, shape) = Env::new(self.dialect, &rows, args).project(cols)?;
-                let name = self.cte(format!(
-                    "SELECT x.ctx, x.pos{} FROM {} x JOIN {} a ON a.ctx = x.ctx",
-                    select(&values),
-                    rows.name,
-                    args.name
-                ));
-                Ok(Rows { name, shape })
+                let (values, shape) = Env::new(&rows, args).project(cols);
+                let q = joined(&rows, args)
+                    .column(col("x", "ctx"))
+                    .column(col("x", "pos"));
+                Ok(Rows {
+                    name: self.cte(project(q, values)),
+                    shape,
+                })
             }
             Group(x, keys, measures) => {
                 let rows = self.query(x, &input, args)?;
-                self.group(&rows, args, keys, measures)
+                Ok(self.group(&rows, args, keys, measures))
             }
             LeftJoin(..) => self.join(n, path, args),
             Bind(..) => self.bind(n, path, args),
@@ -244,44 +234,45 @@ impl Builder<'_> {
         };
         let left = self.query(l, &format!("{path}.left"), args)?;
         let at = format!("{path}.right");
-        // A physical right input can use its scoped index in the ON clause.
-        // A derived input has its own context and its own observable failures.
+        // A direct right scan can seek the scoped index. A derived input has
+        // its own context and failures which must be evaluated first.
         let (table, scope, pos, y) = if matches!(**r, Node::Scan(_)) {
             let (s, y) = self.source(&at);
-            (s.table_name(), self.scope(&s), s.ordinal(), y)
+            (s.table(), s.partition(), s.ordinal(), y)
         } else {
             let right = self.query(r, &at, args)?;
             (
-                format!("{} y", right.name),
-                "x.ctx = y.ctx".into(),
-                "y.pos".into(),
+                Source::new(&right.name).alias("y"),
+                col("x", "ctx").eq(col("y", "ctx")),
+                col("y", "pos"),
                 right.cells("y"),
             )
         };
         let env = Env {
-            dialect: self.dialect,
             x: left.cells("x"),
             y,
         };
-        let (mut values, mut shape) = env.project(required)?;
-        let (cols, item) = env.project(matched)?;
-        let body = self.dialect.record(&item, cols)?;
-        values.insert(0, format!("CASE WHEN {pos} IS NOT NULL THEN {body} END"));
+        let (mut values, mut shape) = env.project(required);
+        let (cols, item) = env.project(matched);
+        values.insert(
+            0,
+            Sql::When(
+                Box::new(pos.clone().present()),
+                Box::new(record(&item, cols)),
+            ),
+        );
         shape
             .0
             .insert(0, (label.clone(), Kind::Optional(Box::new(item))));
-        let pairs = self.bounded(
-            path,
-            format!(
-                "SELECT x.ctx, x.pos AS lp, {pos} AS rp{} \
-            FROM {} x LEFT JOIN {table} ON {scope} AND {}",
-                select(&values),
-                left.name,
-                env.expr(p)?.0
-            ),
-        );
-        let name = self.cte(format!(
-            "SELECT *, ROW_NUMBER() OVER (PARTITION BY ctx ORDER BY lp,rp) AS pos FROM {pairs}"
+        let q = Select::from(Source::new(left.name).alias("x"))
+            .column(col("x", "ctx"))
+            .project("lp", col("x", "pos"))
+            .project("rp", pos)
+            .left_join(table, scope.and(env.expr(p).0));
+        let pairs = self.bounded(path, project(q, values));
+        let name = self.cte(Select::from(Source::new(pairs)).column(Sql::Star).project(
+            "pos",
+            numbered(Some(field("ctx")), vec![field("lp"), field("rp")]),
         ));
         Ok(Rows { name, shape })
     }
@@ -292,13 +283,15 @@ impl Builder<'_> {
         };
         self.correlated = true;
         let parent = self.query(outer, &format!("{path}.outer"), args)?;
-        let (values, _) = Env::new(self.dialect, &parent, args).project(params)?;
-        let ids = self.cte(format!(
-            "SELECT ROW_NUMBER() OVER (ORDER BY x.ctx,x.pos) AS ctx, \
-            x.ctx AS owner, x.pos AS ord{} FROM {} x JOIN {} a ON a.ctx = x.ctx",
-            select(&values),
-            parent.name,
-            args.name
+        let (values, _) = Env::new(&parent, args).project(params);
+        let ctx = col("x", "ctx");
+        let pos = col("x", "pos");
+        let ids = self.cte(project(
+            joined(&parent, args)
+                .project("ctx", numbered(None, vec![ctx.clone(), pos.clone()]))
+                .project("owner", ctx.clone())
+                .project("ord", pos.clone()),
+            values,
         ));
         let child_args = Rows {
             name: ids.clone(),
@@ -306,221 +299,243 @@ impl Builder<'_> {
         };
         let start = self.errors.len();
         let rows = self.query(child, &format!("{path}.child"), &child_args)?;
-        let result = self.pack(&rows, mode)?;
-        let count = "COALESCE(b.n,0)";
+        let result = self.pack(&rows, mode);
+        let count = col("b", "n").coalesce(Number(0));
+        let matches = col("a", "ctx").eq(col("b", "ctx"));
         let (value, kind) = match mode {
-            Mode::Exists => (format!("({count} > 0)"), Kind::Flag),
+            Mode::Exists => (count.binary(Op::Gt, Number(0)), Kind::Flag),
             Mode::Collect => (
-                format!("COALESCE(b.items,{})", self.dialect.empty()),
+                col("b", "items").coalesce(Sql::JsonArray(vec![])),
                 Kind::Collection(Box::new(rows.shape)),
             ),
             Mode::Scalar => {
-                let key = self.dialect.label(label)?;
-                let pair = match self.dialect {
-                    Dialect::Postgres => format!("jsonb_build_array({key},{count})"),
-                    Dialect::Sqlite => format!("json_array({key},{count})"),
-                };
-                let detail = self.dialect.object(vec![format!("'cardinality',{pair}")])?;
-                let err = self.dialect.object(vec![format!("'error',{detail}")])?;
-                self.errors.push(format!(
-                    "SELECT a.ctx, 0 AS pos, {err} AS err \
-                    FROM {ids} a LEFT JOIN {result} b ON a.ctx = b.ctx WHERE {count} <> 1"
-                ));
-                ("b.item".into(), Kind::Object(Box::new(rows.shape)))
+                let pair = Sql::JsonArray(vec![Sql::Text(label.clone()), count.clone()]);
+                self.errors.push(
+                    Select::from(Source::new(&ids).alias("a"))
+                        .column(col("a", "ctx"))
+                        .project("pos", Number(0))
+                        .project("err", error("cardinality", pair))
+                        .left_join(Source::new(&result).alias("b"), matches.clone())
+                        .filter(count.binary(Op::Ne, Number(1))),
+                );
+                (col("b", "item"), Kind::Object(Box::new(rows.shape)))
             }
         };
-        // For each parent the child runs to completion before cardinality is
-        // checked. An earlier parent's cardinality beats a later child's error.
+        // Finish each child before checking cardinality. An earlier parent's
+        // cardinality error beats a later child's evaluation error.
         if self.errors.len() > start {
             let errors = self.errors.split_off(start);
             let first = self.first(errors);
-            self.errors.push(format!(
-                "SELECT a.owner AS ctx,a.ord AS pos,e.err \
-                FROM {ids} a JOIN {first} e ON a.ctx=e.ctx"
-            ));
+            self.errors.push(
+                Select::from(Source::new(&ids).alias("a"))
+                    .project("ctx", col("a", "owner"))
+                    .project("pos", col("a", "ord"))
+                    .column(col("e", "err"))
+                    .join(
+                        Source::new(first).alias("e"),
+                        col("a", "ctx").eq(col("e", "ctx")),
+                    ),
+            );
         }
+        let query = Select::from(Source::new(parent.name).alias("x"))
+            .column(ctx.clone())
+            .column(pos.clone())
+            .join(
+                Source::new(ids).alias("a"),
+                ctx.eq(col("a", "owner")).and(pos.eq(col("a", "ord"))),
+            )
+            .left_join(Source::new(result).alias("b"), matches);
         let mut shape = parent.shape;
-        let mut fields = vec![value];
-        fields.extend((0..shape.0.len()).map(|i| format!("x.c{i}")));
+        let values =
+            std::iter::once(value).chain((0..shape.0.len()).map(|i| col("x", &format!("c{i}"))));
+        let name = self.cte(project(query, values));
         shape.0.insert(0, (label.clone(), kind));
-        let name = self.cte(format!(
-            "SELECT x.ctx,x.pos{} FROM {} x \
-            JOIN {ids} a ON x.ctx=a.owner AND x.pos=a.ord LEFT JOIN {result} b ON b.ctx=a.ctx",
-            select(&fields),
-            parent.name
-        ));
         Ok(Rows { name, shape })
     }
 
-    fn first(&mut self, errors: Vec<String>) -> String {
-        let union = errors
+    fn first(&mut self, errors: Vec<Select>) -> String {
+        let branches = errors
             .into_iter()
             .enumerate()
-            .map(|(i, s)| format!("SELECT {i} AS phase, f.* FROM ({s}) f"))
-            .collect::<Vec<_>>()
-            .join(" UNION ALL ");
-        self.cte(format!(
-            "SELECT ctx,err FROM (SELECT ctx,err, \
-            ROW_NUMBER() OVER (PARTITION BY ctx ORDER BY phase,pos) AS priority \
-            FROM ({union}) u) ranked WHERE priority=1"
-        ))
+            .map(|(i, q)| {
+                Select::derived(vec![q], "f")
+                    .project("phase", Number(i as i64))
+                    .column(Sql::All("f".into()))
+            })
+            .collect();
+        let ranked = Select::derived(branches, "u")
+            .column(field("ctx"))
+            .column(field("err"))
+            .project(
+                "priority",
+                numbered(Some(field("ctx")), vec![field("phase"), field("pos")]),
+            );
+        self.cte(
+            Select::derived(vec![ranked], "ranked")
+                .column(field("ctx"))
+                .column(field("err"))
+                .filter(field("priority").eq(Number(1))),
+        )
     }
 
-    fn pack(&mut self, rows: &Rows, mode: &Mode) -> Admission<String> {
+    fn pack(&mut self, rows: &Rows, mode: &Mode) -> String {
+        let source = Source::new(&rows.name);
         if matches!(mode, Mode::Exists) {
-            return Ok(self.cte(format!(
-                "SELECT ctx, COUNT(*) AS n FROM {} GROUP BY ctx",
-                rows.name
-            )));
+            return self.cte(
+                Select::from(source)
+                    .column(field("ctx"))
+                    .project("n", Count)
+                    .group_by(field("ctx")),
+            );
         }
-        let row = self.dialect.record(
+        let row = record(
             &rows.shape,
-            (0..rows.shape.0.len()).map(|i| format!("c{i}")).collect(),
-        )?;
-        // Scalar cardinality needs the full count but only one payload.
-        // Avoid constructing an array of every row on the error path.
+            (0..rows.shape.0.len())
+                .map(|i| field(&format!("c{i}")))
+                .collect(),
+        );
         if matches!(mode, Mode::Scalar) {
-            return Ok(self.cte(format!(
-                "SELECT ctx,n,CASE WHEN n=1 THEN {row} END AS item FROM \
-                (SELECT *,COUNT(*) OVER (PARTITION BY ctx) AS n, \
-                ROW_NUMBER() OVER (PARTITION BY ctx ORDER BY pos) AS rn FROM {}) s WHERE rn=1",
-                rows.name
-            )));
+            // Count the full result but only construct the single payload on success.
+            let ranked = Select::from(source)
+                .column(Sql::Star)
+                .project("n", Sql::PartitionCount(Box::new(field("ctx"))))
+                .project("rn", numbered(Some(field("ctx")), vec![field("pos")]));
+            return self.cte(
+                Select::derived(vec![ranked], "s")
+                    .column(field("ctx"))
+                    .column(field("n"))
+                    .project(
+                        "item",
+                        Sql::When(Box::new(field("n").eq(Number(1))), Box::new(row)),
+                    )
+                    .filter(field("rn").eq(Number(1))),
+            );
         }
-        let sql = match self.dialect {
-            Dialect::Postgres => format!(
-                "SELECT ctx,COUNT(*) AS n,jsonb_agg({row} ORDER BY pos) AS items FROM {} GROUP BY ctx",
-                rows.name
+        // SQLite needs an ordered subquery across the supported versions.
+        let (query, items) = match self.dialect {
+            Dialect::Postgres => (
+                Select::from(source),
+                Sql::JsonGroup(Box::new(row), Some(Box::new(field("pos")))),
             ),
-            Dialect::Sqlite => format!(
-                "SELECT ctx,COUNT(*) AS n,json_group_array(json(item)) AS items \
-                FROM (SELECT ctx,{row} AS item FROM {} ORDER BY ctx,pos) GROUP BY ctx",
-                rows.name
-            ),
+            Dialect::Sqlite => {
+                let sorted = Select::from(source)
+                    .column(field("ctx"))
+                    .project("item", row)
+                    .order_by(field("ctx"))
+                    .order_by(field("pos"));
+                (
+                    Select::derived(vec![sorted], "items"),
+                    Sql::JsonGroup(Box::new(field("item")), None),
+                )
+            }
         };
-        Ok(self.cte(sql))
+        self.cte(
+            query
+                .column(field("ctx"))
+                .project("n", Count)
+                .project("items", items)
+                .group_by(field("ctx")),
+        )
     }
 }
 
 impl Dialect {
-    fn record(self, shape: &Shape, values: Vec<String>) -> Admission<String> {
-        self.object(
-            shape
-                .0
-                .iter()
-                .zip(values)
-                .map(|((name, k), sql)| {
-                    Ok(format!(
-                        "{}, {}",
-                        self.label(name)?,
-                        self.json_value(sql, k)
-                    ))
-                })
-                .collect::<Admission<_>>()?,
-        )
-    }
-
-    fn empty(self) -> &'static str {
-        match self {
-            Self::Postgres => "'[]'::jsonb",
-            Self::Sqlite => "json('[]')",
-        }
-    }
-
     pub(in crate::plan::query) fn aggregate(
         self,
         q: &QueryPlan,
         plan: &Plan<'_>,
         domain: &str,
     ) -> Admission<Stage> {
-        let mut slots = Slots::default();
-        let scope = slots.partition();
         let mut b = Builder {
             dialect: self,
             plan,
             ctes: vec![],
             probes: vec![],
-            partition: scope.clone(),
             correlated: false,
             errors: vec![],
         };
-        let mut params = vec![];
-        for (i, (name, k)) in q.params.0.iter().enumerate() {
+        let params = q.params.0.iter().enumerate().map(|(i, (name, k))| {
             if !plan.params.contains(&i) {
-                params.push("NULL".into());
-                continue;
+                return Sql::Null;
             }
-            let arg = slots.argument(name);
-            params.push(match self {
-                Self::Postgres => format!("CAST({arg} AS {})", pg_type(k)),
+            let arg = argument(name);
+            match self {
+                Self::Postgres => arg.cast(scalar(k)),
                 Self::Sqlite => arg,
-            });
-        }
-        // SQLite assigns $N markers by first occurrence. Introduce the
-        // partition first, even when argument columns appear before a scan.
+            }
+        });
+        // Introduce the partition before all arguments in both dialects.
+        let scope = param(PARTITION);
+        let scope = if self == Self::Postgres {
+            scope.cast(Scalar::Text)
+        } else {
+            scope
+        };
+        let seed = Select::values()
+            .project("ctx", Number(0))
+            .project("scope", scope);
         let args = Rows {
-            name: b.cte(format!(
-                "SELECT 0 AS ctx, CAST({scope} AS text) AS scope{}",
-                select(&params)
-            )),
+            name: b.cte(project(seed, params)),
             shape: q.params.clone(),
         };
         let rows = if let Node::Page(input, spec) = &q.plan {
             let mut rows = b.query(input, "root.input", &args)?;
-            rows.name = b.cte(page::grouped::window(
-                q, spec, self, &rows.name, &mut slots,
-            )?);
+            rows.name = b.cte(page::grouped::window(q, spec, &rows.name)?);
             rows
         } else {
             b.query(&q.plan, "root", &args)?
         };
-        let result = b.pack(&rows, &Mode::Collect)?;
-        let items = format!("COALESCE((SELECT items FROM {result}),{})", self.empty());
-        let array = if self == Self::Sqlite {
-            format!("json({items})")
-        } else {
-            items
-        };
-        let mut answer = self.object(vec![format!("'rows',{array}")])?;
+        let result = b.pack(&rows, &Mode::Collect);
+        let items = Select::from(Source::new(result))
+            .column(field("items"))
+            .scalar()
+            .coalesce(Sql::JsonArray(vec![]));
+        let mut answer = JsonObject(vec![("rows".into(), Sql::Json(Box::new(items)))]);
         if !b.errors.is_empty() {
             let errors = std::mem::take(&mut b.errors);
             let first = b.first(errors);
-            answer = format!("COALESCE((SELECT err FROM {first}),{answer})");
+            answer = Select::from(Source::new(first))
+                .column(field("err"))
+                .scalar()
+                .coalesce(answer);
         }
-        let detail = self.object(vec![format!("'workLimit',{}", plan.limit)])?;
-        let failure = self.object(vec![format!("'error',{detail}")])?;
+        let limit = Number(plan.limit as i64);
         let (bounded_inputs, probes): (Vec<_>, Vec<_>) = b
             .probes
             .into_iter()
             .map(|(path, name)| {
-                (
-                    path,
-                    format!("(SELECT COUNT(*) FROM {name}) > {}", plan.limit),
-                )
+                let count = Select::from(Source::new(name)).column(Count).scalar();
+                (path, count.binary(Op::Gt, limit.clone()))
             })
             .unzip();
-        let statement = format!(
-            "WITH {} SELECT CASE WHEN {} THEN {failure} ELSE {answer} END",
-            b.ctes.join(", "),
-            probes.join(" OR ")
+        let exceeded = probes
+            .into_iter()
+            .reduce(|a, b| a.binary(Op::Or, b))
+            .expect("at least one bounded input");
+        let output = Sql::Case(
+            vec![(exceeded, error("workLimit", limit))],
+            Some(Box::new(answer)),
         );
+        let contract = AggregateContract {
+            max_input_rows: plan.limit,
+            bounded_inputs,
+            correlation: b.correlated.then_some(Correlation::ParentOccurrence),
+            accumulator: match self {
+                Self::Postgres => Accumulator::Numeric,
+                Self::Sqlite => Accumulator::SignedLimbs32,
+            },
+            result: ResultEncoding::QueryResult,
+        };
+        let sql = statement(
+            self,
+            Select::values().column(output),
+            &b.ctes,
+            Some(contract),
+        )?;
         Ok(Stage {
             node: "root".into(),
-            location: domain.to_owned(),
-            action: Action::Statement(Statement {
-                statement,
-                parameters: slots.parameters(),
-                aggregate: Some(AggregateContract {
-                    max_input_rows: plan.limit,
-                    bounded_inputs,
-                    correlation: b.correlated.then_some(Correlation::ParentOccurrence),
-                    accumulator: match self {
-                        Self::Postgres => Accumulator::Numeric,
-                        Self::Sqlite => Accumulator::SignedLimbs32,
-                    },
-                    result: ResultEncoding::QueryResult,
-                }),
-            }),
+            location: domain.into(),
+            action: Action::Statement(sql),
         })
     }
 }

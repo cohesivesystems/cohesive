@@ -1,5 +1,6 @@
 //! Render the tree directly into one buffer. Even nested queries share its slots.
 use super::*;
+mod relational;
 use std::{borrow::Cow, collections::BTreeSet, fmt::Write};
 
 type Result<T = ()> = std::result::Result<T, Error>;
@@ -67,15 +68,9 @@ fn push_quoted(out: &mut String, mut name: &str) {
     out.push('"');
 }
 
-// Earlier emitters need an owned fragment after validating table contracts.
-pub(crate) fn quoted(name: &str) -> String {
-    let mut out = String::with_capacity(name.len() + 2);
-    push_quoted(&mut out, name);
-    out
-}
-
 pub(super) enum Body<'a> {
-    Predicate(&'a Expr),
+    Order(&'a [Order]),
+    Union(&'a [Select]),
     Select(&'a Select),
     Mutation(&'a Mutation),
 }
@@ -93,13 +88,17 @@ pub(super) fn compile(dialect: Dialect, inputs: &[Cte], body: Body<'_>) -> Resul
         for (i, cte) in inputs.iter().enumerate() {
             w.comma(i);
             let name = match cte {
-                Cte::Materialized(n, _) | Cte::Write(n, _) => n,
+                Cte::Query(n, _) | Cte::Materialized(n, _) | Cte::Write(n, _) => n,
             };
             w.unique(&mut seen, name)?;
             w.id(name)?;
             match cte {
-                Cte::Materialized(_, q) => {
-                    w.text.push_str(" AS MATERIALIZED (");
+                Cte::Query(_, q) | Cte::Materialized(_, q) => {
+                    w.text.push_str(if matches!(cte, Cte::Query(..)) {
+                        " AS ("
+                    } else {
+                        " AS MATERIALIZED ("
+                    });
                     w.select(q, false)?;
                 }
                 Cte::Write(_, m) => {
@@ -118,7 +117,8 @@ pub(super) fn compile(dialect: Dialect, inputs: &[Cte], body: Body<'_>) -> Resul
         w.text.push(' ');
     }
     match body {
-        Body::Predicate(e) => w.expression(e, true)?,
+        Body::Order(terms) => w.order(terms)?,
+        Body::Union(q) => w.union(q)?,
         Body::Select(q) => w.select(q, false)?,
         Body::Mutation(m) => w.mutation(m)?,
     }
@@ -262,6 +262,9 @@ impl<'a> Writer<'a> {
                     Op::Gt => " > ",
                     Op::And => " AND ",
                     Op::Or => " OR ",
+                    Op::Ne => " <> ",
+                    Op::Rem => " % ",
+                    Op::Sub => " - ",
                     Op::Add => " + ",
                     Op::Mul => " * ",
                     Op::Div => " / ",
@@ -292,7 +295,7 @@ impl<'a> Writer<'a> {
                 self.text.push_str(" END");
             }
             Scalar(q) => {
-                if q.columns.len() != 1 || matches!(q.columns[0].0, All(_)) {
+                if q.columns.len() != 1 || matches!(q.columns[0].0, All(_) | Star) {
                     return Err(self
                         .dialect
                         .error(Code::Shape, "scalar query must project one field"));
@@ -309,6 +312,130 @@ impl<'a> Writer<'a> {
                 self.list(items)?;
                 self.text.push(')');
             }
+            Star => self.text.push('*'),
+            IsNotNull(x) => {
+                self.expr(x)?;
+                self.text.push_str(" IS NOT NULL");
+            }
+            Text(text) => self.label(text)?,
+            JsonObject(fields) => self.object(fields)?,
+            Json(x) | JsonFlag(x) => {
+                if self.dialect == Dialect::Postgres {
+                    self.expr(x)?;
+                } else if matches!(e, JsonFlag(_)) {
+                    self.text.push_str("json(CASE WHEN ");
+                    self.expr(x)?;
+                    self.text.push_str(" THEN 'true' ELSE 'false' END)");
+                } else {
+                    self.text.push_str("json(");
+                    self.expr(x)?;
+                    self.text.push(')');
+                }
+            }
+            JsonMember(value, label, kind) => self.member(value, label, *kind)?,
+            JsonGroup(value, order) => self.collect_json(value, order.as_deref())?,
+            CountDistinct(x) | Min(x) | BoolOr(x) | BoolAnd(x) => {
+                self.text.push_str(match e {
+                    CountDistinct(_) => "COUNT(DISTINCT ",
+                    Min(_) => "MIN(",
+                    BoolOr(_) if self.dialect == Dialect::Postgres => "BOOL_OR(",
+                    BoolAnd(_) if self.dialect == Dialect::Postgres => "BOOL_AND(",
+                    BoolOr(_) => "MAX(",
+                    _ => "MIN(",
+                });
+                self.expr(x)?;
+                self.text.push(')');
+            }
+            Filtered(aggregate, filter) => {
+                if !matches!(
+                    **aggregate,
+                    Count | Min(_) | Max(_) | Sum(_) | CountDistinct(_) | BoolOr(_) | BoolAnd(_)
+                ) {
+                    return Err(self
+                        .dialect
+                        .error(Code::Shape, "FILTER requires a direct aggregate"));
+                }
+                self.expr(aggregate)?;
+                self.text.push_str(" FILTER (WHERE ");
+                self.expr(filter)?;
+                self.text.push(')');
+            }
+            Coalesce(a, b) | NullIf(a, b) | NumericDiv(a, b) | NumericMod(a, b) => {
+                if matches!(e, NumericDiv(..) | NumericMod(..)) {
+                    self.dialect.postgres("numeric div/mod")?;
+                }
+                self.text.push_str(match e {
+                    Coalesce(..) => "COALESCE(",
+                    NullIf(..) => "NULLIF(",
+                    NumericDiv(..) => "div(",
+                    _ => "mod(",
+                });
+                self.expr(a)?;
+                self.text.push_str(", ");
+                self.expr(b)?;
+                self.text.push(')');
+            }
+            Cast(x, k) => {
+                self.dialect.postgres("PostgreSQL cast")?;
+                self.text.push_str("CAST(");
+                self.expr(x)?;
+                self.text.push_str(" AS ");
+                self.text.push_str(k.postgres());
+                self.text.push(')');
+            }
+            Between(x, lo, hi) => {
+                self.text.push('(');
+                self.expr(x)?;
+                self.text.push_str(" BETWEEN ");
+                self.expr(lo)?;
+                self.text.push_str(" AND ");
+                self.expr(hi)?;
+                self.text.push(')');
+            }
+            Case(branches, fallback) => {
+                if branches.is_empty() {
+                    return Err(self.dialect.error(Code::Shape, "empty CASE"));
+                }
+                self.text.push_str("CASE");
+                for (test, value) in branches {
+                    self.text.push_str(" WHEN ");
+                    self.expr(test)?;
+                    self.text.push_str(" THEN ");
+                    self.expr(value)?;
+                }
+                if let Some(value) = fallback {
+                    self.text.push_str(" ELSE ");
+                    self.expr(value)?;
+                }
+                self.text.push_str(" END");
+            }
+            PartitionCount(key) => {
+                self.text.push_str("COUNT(*) OVER (PARTITION BY ");
+                self.expr(key)?;
+                self.text.push(')');
+            }
+            RowNumber(partition, order) => {
+                self.text.push_str("ROW_NUMBER() OVER (");
+                if let Some(key) = partition {
+                    self.text.push_str("PARTITION BY ");
+                    self.expr(key)?;
+                    self.text.push(' ');
+                }
+                self.text.push_str("ORDER BY ");
+                self.order(order)?;
+                self.text.push(')');
+            }
+            EqualAny(x, array) => {
+                self.dialect.postgres("array membership")?;
+                self.expr(x)?;
+                self.text.push_str(" = ANY(");
+                self.expr(array)?;
+                self.text.push(')');
+            }
+            EmptyTextArray => {
+                self.dialect.postgres("text array")?;
+                self.text.push_str("ARRAY[]::text[]");
+            }
             ClockTimestamp | OneSecond => {
                 self.dialect.postgres("wall-clock interval scheduling")?;
                 self.text.push_str(if matches!(e, ClockTimestamp) {
@@ -317,6 +444,27 @@ impl<'a> Writer<'a> {
                     "interval '1 second'"
                 });
             }
+        }
+        Ok(())
+    }
+
+    fn union(&mut self, branches: &'a [Select]) -> Result {
+        if branches.is_empty() {
+            return Err(self.dialect.error(Code::Shape, "empty UNION ALL"));
+        }
+        for (i, branch) in branches.iter().enumerate() {
+            if branches.len() > 1
+                && (!branch.order.is_empty() || branch.limit.is_some() || branch.claim)
+            {
+                return Err(self.dialect.error(
+                    Code::Shape,
+                    "wrap an ordered or limited UNION ALL input in a derived table",
+                ));
+            }
+            if i > 0 {
+                self.text.push_str(" UNION ALL ");
+            }
+            self.select(branch, false)?;
         }
         Ok(())
     }
@@ -336,18 +484,49 @@ impl<'a> Writer<'a> {
                 self.id(name)?;
             }
         }
-        self.text.push_str(" FROM ");
-        self.table(&q.table)?;
-        for (t, on) in &q.joins {
-            self.text.push_str(" JOIN ");
+        match &q.source {
+            Some(Source::Table(table)) => {
+                self.text.push_str(" FROM ");
+                self.table(table)?;
+            }
+            Some(Source::Derived(branches, alias)) => {
+                self.text.push_str(" FROM (");
+                self.union(branches)?;
+                self.text.push_str(") AS ");
+                self.alias(alias)?;
+            }
+            None if !q.joins.is_empty() => {
+                return Err(self.dialect.error(Code::Shape, "JOIN requires a source"));
+            }
+            None => {}
+        }
+        for (kind, t, on) in &q.joins {
+            self.text.push_str(match kind {
+                Join::Inner => " JOIN ",
+                Join::Left => " LEFT JOIN ",
+            });
             self.table(t)?;
             self.text.push_str(" ON ");
-            self.expr(on)?;
+            self.expression(on, true)?;
         }
         if let Some(predicate) = &q.filter {
             self.text.push_str(" WHERE ");
             self.expression(predicate, true)?;
-        } else if upsert && self.dialect == Dialect::Sqlite {
+        }
+        if let Some(boundary) = &q.boundary {
+            if !q.groups.is_empty() || q.having.is_some() {
+                return Err(self.dialect.error(
+                    Code::Shape,
+                    "apply a continuation outside the grouped query",
+                ));
+            }
+            self.text.push_str(if q.filter.is_some() {
+                " AND "
+            } else {
+                " WHERE "
+            });
+            self.seek(&q.order, boundary)?;
+        } else if q.filter.is_none() && upsert && self.dialect == Dialect::Sqlite {
             // Disambiguate SQLite's INSERT ... SELECT ... ON (JOIN vs conflict).
             self.text.push_str(" WHERE 1");
         }
@@ -361,19 +540,28 @@ impl<'a> Writer<'a> {
         }
         if !q.order.is_empty() {
             self.text.push_str(" ORDER BY ");
-            self.list(&q.order)?;
+            self.order(&q.order)?;
         }
         if let Some(limit) = &q.limit {
             self.text.push_str(" LIMIT ");
             self.expr(limit)?;
         }
+        if q.offset != 0 {
+            if q.limit.is_none() || q.boundary.is_some() {
+                return Err(self
+                    .dialect
+                    .error(Code::Shape, "OFFSET requires LIMIT without a continuation"));
+            }
+            write!(self.text, " OFFSET {}", q.offset).expect("writing to a String cannot fail");
+        }
         if q.claim {
             self.dialect.postgres("FOR UPDATE SKIP LOCKED")?;
-            if !q.joins.is_empty()
+            if !matches!(q.source, Some(Source::Table(_)))
+                || !q.joins.is_empty()
                 || !q.groups.is_empty()
                 || q.having.is_some()
                 || q.columns.iter().any(|(e, _)| e.aggregate())
-                || q.order.iter().any(Expr::aggregate)
+                || q.order.iter().any(|k| k.expr().aggregate())
             {
                 return Err(self
                     .dialect
@@ -493,14 +681,33 @@ impl Expr {
     fn aggregate(&self) -> bool {
         use Expr::*;
         match self {
-            Count | Max(_) | Sum(_) => true,
-            IsNull(x) | BinaryText(x) => x.aggregate(),
-            Binary(a, _, b) | When(a, b) | Greatest(a, b) | Least(a, b) => {
-                a.aggregate() || b.aggregate()
+            Count | Max(_) | Sum(_) | Min(_) | CountDistinct(_) | Filtered(..) | BoolOr(_)
+            | BoolAnd(_) | JsonGroup(..) | PartitionCount(_) | RowNumber(..) => true,
+            JsonObject(fields) => fields.iter().any(|(_, e)| e.aggregate()),
+            Case(arms, fallback) => {
+                arms.iter().any(|(t, v)| t.aggregate() || v.aggregate())
+                    || fallback.as_deref().is_some_and(Self::aggregate)
             }
+            Between(e, a, b) => e.aggregate() || a.aggregate() || b.aggregate(),
+            Cast(x, _)
+            | Json(x)
+            | JsonFlag(x)
+            | JsonMember(x, ..)
+            | IsNotNull(x)
+            | IsNull(x)
+            | BinaryText(x) => x.aggregate(),
+            EqualAny(a, b)
+            | NullIf(a, b)
+            | NumericDiv(a, b)
+            | NumericMod(a, b)
+            | Coalesce(a, b)
+            | Binary(a, _, b)
+            | When(a, b)
+            | Greatest(a, b)
+            | Least(a, b) => a.aggregate() || b.aggregate(),
             JsonArray(xs) => xs.iter().any(Self::aggregate),
-            Flag(_) | Column(..) | All(_) | Scalar(_) | ClockTimestamp | OneSecond | Param(_)
-            | Number(_) | Null => false,
+            Star | EmptyTextArray | Text(_) | Flag(_) | Column(..) | All(_) | Scalar(_)
+            | ClockTimestamp | OneSecond | Param(_) | Number(_) | Null => false,
         }
     }
 }

@@ -23,31 +23,30 @@ fn evidence(table: &Table) -> Admission<&PageAccess> {
         .ok_or_else(|| fail("ordered pages require pageAccess evidence"))
 }
 
-fn argument<'a>(
-    q: &'a QueryPlan,
-    k: &PageColumn<Path>,
-    slots: &mut Slots<'a>,
-) -> Admission<Option<String>> {
+fn boundary(q: &QueryPlan, k: &PageColumn<Path>) -> Admission<Option<Sql>> {
     match k.boundary.as_deref() {
         None => Ok(None),
-        Some([i]) => Ok(Some(slots.argument(&q.params.0[*i].0))),
+        Some([i]) => Ok(Some(argument(&q.params.0[*i].0))),
         _ => Err(fail("page requires direct boundary parameters")),
     }
 }
 
-fn limit(page: &Window) -> String {
-    let mut clause = format!("LIMIT {}", page.limit);
-    if page.offset != 0 {
-        clause += &format!(" OFFSET {}", page.offset);
+// Page validation already checks complete boundaries and i32 frame bounds.
+fn window(query: Select, terms: &[Term], page: &Window) -> Select {
+    let query = query
+        .ordered(terms.iter().map(|k| k.order(true)))
+        .limit(Sql::Number(page.limit as i64))
+        .offset(page.offset);
+    if terms[0].bound.is_some() {
+        query.after(
+            terms
+                .iter()
+                .map(|k| k.bound.clone().expect("complete boundary"))
+                .collect(),
+        )
+    } else {
+        query
     }
-    clause
-}
-
-fn order(keys: &[Term]) -> String {
-    keys.iter()
-        .map(|k| k.sql("l."))
-        .collect::<Vec<_>>()
-        .join(", ")
 }
 
 fn prefix(source: &Input<'_>, flag: Option<(usize, bool)>) -> Vec<usize> {
@@ -62,21 +61,11 @@ fn prefix(source: &Input<'_>, flag: Option<(usize, bool)>) -> Vec<usize> {
 }
 
 impl Relation<'_> {
-    fn term(
-        &self,
-        dialect: Dialect,
-        slot: usize,
-        direction: Direction,
-        bound: Option<String>,
-    ) -> Term {
-        let column = self.column_name(slot);
+    fn term(&self, slot: usize, direction: Direction, bound: Option<Sql>) -> Term {
         Term {
             name: self.source.name(slot).into(),
-            column: if self.source.shape.0[slot].1 == Kind::Text {
-                dialect.binary(column)
-            } else {
-                column
-            },
+            column: self.physical_name(slot).into(),
+            text: self.source.shape.0[slot].1 == Kind::Text,
             direction,
             bound,
         }
@@ -85,35 +74,33 @@ impl Relation<'_> {
 
 // Equality-only probes can use the original scoped index. Other proposals
 // need field order, direction and collation evidence from the deployment.
-fn recommend(source: &Input<'_>, terms: &[Term], fixed: usize) -> PageIndex {
-    let (_, table) = source
+fn recommend(source: &Input<'_>, terms: &[Term], fixed: usize) -> Admission<PageIndex> {
+    let (dialect, table) = source
         .binding
         .adapter
         .native()
         .expect("validated SQL source");
-    PageIndex {
+    Ok(PageIndex {
         source: source.binding.id.clone(),
         keys: terms
             .iter()
             .map(|k| (k.name.clone(), k.direction))
             .collect(),
-        key_sql: terms
-            .iter()
-            .map(|k| k.sql(""))
-            .collect::<Vec<_>>()
-            .join(", "),
+        key_sql: dialect
+            .index_keys(&terms.iter().map(|k| k.order(false)).collect::<Vec<_>>())
+            .map_err(construction)?,
         covered: table
             .page_access
             .as_ref()
             .is_some_and(|a| a.ordered_indexes.iter().any(|i| covers(i, terms, fixed))),
-    }
+    })
 }
 
 fn supporting(source: &Input<'_>, slots: &[usize], fixed: usize) -> Admission<PageIndex> {
     if slots.len() > 32 {
         return Err(fail("native page index exceeds 32 keys"));
     }
-    let (dialect, table) = source
+    let (_, table) = source
         .binding
         .adapter
         .native()
@@ -125,9 +112,9 @@ fn supporting(source: &Input<'_>, slots: &[usize], fixed: usize) -> Admission<Pa
     };
     let terms = slots
         .iter()
-        .map(|&slot| relation.term(dialect, slot, Direction::Asc, None))
+        .map(|&slot| relation.term(slot, Direction::Asc, None))
         .collect::<Vec<_>>();
-    Ok(recommend(source, &terms, fixed))
+    recommend(source, &terms, fixed)
 }
 
 // A left row can be absent on the right or match once. More matches
@@ -158,63 +145,26 @@ fn probe(right: &Input<'_>, unique: bool, inputs: &mut Inputs) -> Admission<()> 
 struct Term {
     name: String,
     column: String,
+    text: bool,
     direction: Direction,
-    bound: Option<String>,
+    bound: Option<Sql>,
 }
 
 impl Term {
-    fn sql(&self, qualifier: &str) -> String {
-        let direction = match self.direction {
-            Direction::Asc => "ASC",
-            Direction::Desc => "DESC",
+    fn order(&self, qualified: bool) -> Order {
+        let mut key = if qualified {
+            col("l", &self.column)
+        } else {
+            field(&self.column)
         };
-        format!("{qualifier}{} {direction}", self.column)
-    }
-
-    fn comparison(&self) -> &'static str {
+        if self.text {
+            key = key.binary_text();
+        }
         match self.direction {
-            Direction::Asc => ">",
-            Direction::Desc => "<",
+            Direction::Asc => Order::Asc(key),
+            Direction::Desc => Order::Desc(key),
         }
     }
-}
-
-// The caller binds all arguments in forward order before building a suffix.
-// Row comparisons are strict and directly seekable for uniform directions.
-// For mixed directions expose the leading inclusive range to the optimizer
-// and resolve equal leading keys with the full strict predicate.
-fn seek(keys: &[Term]) -> Option<String> {
-    let first = &keys[0];
-    let start = first.bound.as_ref()?;
-    let op = first.comparison();
-    if keys.len() == 1 {
-        return Some(format!("l.{} {op} {start}", first.column));
-    }
-    if keys.iter().all(|k| k.direction == first.direction) {
-        let columns = keys
-            .iter()
-            .map(|k| format!("l.{}", k.column))
-            .collect::<Vec<_>>()
-            .join(", ");
-        let args = keys
-            .iter()
-            .map(|k| k.bound.as_deref().expect("complete boundary"))
-            .collect::<Vec<_>>()
-            .join(", ");
-        return Some(format!("({columns}) {op} ({args})"));
-    }
-    let mut suffix = String::new();
-    for k in keys.iter().rev() {
-        let arg = k.bound.as_ref().expect("complete boundary");
-        let col = &k.column;
-        let strict = format!("l.{col} {} {arg}", k.comparison());
-        suffix = if suffix.is_empty() {
-            strict
-        } else {
-            format!("({strict} OR (l.{col} = {arg} AND {suffix}))")
-        };
-    }
-    Some(format!("l.{} {op}= {start} AND {suffix}", first.column))
 }
 
 // An index may be scanned backwards, but every varying key must then
@@ -329,15 +279,13 @@ pub(in crate::plan::query) fn compile(
         alias: "l",
     };
     let arg = filter.map(|p| q.params.0[p.param].0.as_str());
-    let (mut predicate, mut params) =
-        relation.scoped(relation.scope(arg, flag).predicate(dialect), arg)?;
     let fixed = prefix.len();
     if fixed + page.order_by.len() > 32 {
         return Err(fail("native page index exceeds 32 keys"));
     }
     let mut terms = prefix
         .into_iter()
-        .map(|i| relation.term(dialect, i, Direction::Asc, None))
+        .map(|i| relation.term(i, Direction::Asc, None))
         .collect::<Vec<_>>();
     for k in &page.order_by {
         let [pos] = k.field.as_slice() else {
@@ -361,7 +309,7 @@ pub(in crate::plan::query) fn compile(
                 "text order needs ASCII evidence in pageAccess.asciiFields",
             ));
         }
-        terms.push(relation.term(dialect, slot, k.direction, argument(q, k, &mut params)?));
+        terms.push(relation.term(slot, k.direction, boundary(q, k)?));
     }
     let unique = &evidence.unique_within_partition;
     if unique.is_empty()
@@ -374,39 +322,24 @@ pub(in crate::plan::query) fn compile(
             "fixed and ordered fields must cover a nonempty uniqueWithinPartition key excluding the partition",
         ));
     }
-    *advice = Some(recommend(&source, &terms, fixed));
+    *advice = Some(recommend(&source, &terms, fixed)?);
     source.require_index()?;
-    let keys = &terms[fixed..];
-    if let Some(after) = seek(keys) {
-        predicate += &format!(" AND {after}");
-    }
-    let mut selected = fields
-        .iter()
-        .map(|(name, slot)| relation.field(dialect, name, *slot))
-        .collect::<Admission<Vec<_>>>()?;
-    let mut from = relation.table_name();
     if let Some(j) = &join {
         j.right.require_index()?;
-        let (clause, _, item) = dialect.left_join(&relation, j, &mut params)?;
-        from += &clause;
-        selected.push(item);
     }
-    let select = dialect.object(selected)?;
-    let statement = format!(
-        "SELECT {select} FROM {from} WHERE {predicate} ORDER BY {} {}",
-        order(keys),
-        limit(page)
-    );
+    let base = Select::from(relation.table()).filter(relation.scope(arg, flag));
+    let selected = fields
+        .iter()
+        .map(|(name, slot)| relation.field(name, *slot))
+        .collect();
+    let (query, _) = relation.project_join(base, selected, join.as_ref());
+    let query = window(query, &terms[fixed..], page);
     Ok((
         dialect,
         Stage {
             node: "root".into(),
             location: source.binding.domain.clone(),
-            action: Action::Statement(Statement {
-                statement,
-                parameters: params.parameters(),
-                aggregate: None,
-            }),
+            action: Action::Statement(statement(dialect, query, &[], None)?),
         },
     ))
 }

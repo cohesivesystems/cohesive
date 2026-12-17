@@ -143,36 +143,28 @@ pub(super) fn verify(
 // Limit the completed relation. The builder retains all upstream work
 // probes and failure CTEs, even if the requested page is empty. Reassign
 // positions so that result packing cannot restore first-occurrence order.
-pub(in crate::plan::query::sql) fn window<'a>(
-    q: &'a QueryPlan,
+pub(in crate::plan::query::sql) fn window(
+    q: &QueryPlan,
     page: &Window,
-    dialect: Dialect,
     from: &str,
-    slots: &mut Slots<'a>,
-) -> Admission<String> {
+) -> Admission<Select> {
     let mut terms = Vec::new();
     for k in &page.order_by {
         let i = k.field[0];
-        let mut column = format!("c{i}");
-        if q.result.0[i].1 == Kind::Text {
-            column = dialect.binary(column);
-        }
         terms.push(Term {
             name: q.result.0[i].0.clone(),
-            column,
+            column: format!("c{i}"),
+            text: q.result.0[i].1 == Kind::Text,
             direction: k.direction,
-            bound: argument(q, k, slots)?,
+            bound: boundary(q, k)?,
         });
     }
-    let predicate = seek(&terms)
-        .map(|p| format!(" WHERE {p}"))
-        .unwrap_or_default();
-    let order = order(&terms);
-    let columns = (0..q.result.0.len())
-        .map(|i| format!(", l.c{i}"))
-        .collect::<String>();
-    Ok(format!(
-        "SELECT l.ctx, ROW_NUMBER() OVER (ORDER BY {order}) AS pos{columns} FROM {from} l{predicate} ORDER BY {order} {}",
-        limit(page)
-    ))
+    let order = terms.iter().map(|k| k.order(true)).collect();
+    let mut query = Select::from(target::Table::new(from).alias("l"))
+        .column(col("l", "ctx"))
+        .project("pos", Sql::RowNumber(None, order));
+    for i in 0..q.result.0.len() {
+        query = query.column(col("l", &format!("c{i}")));
+    }
+    Ok(super::window(query, &terms, page))
 }

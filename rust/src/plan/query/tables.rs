@@ -1,14 +1,13 @@
 //! Bind coordinator tables from the admitted schema. A read observes the
 //! ledger and every external source at one PostgreSQL snapshot. Only a
 //! separate backfill grant can authorize writes to these tables.
-use super::{
-    Check, Kind, QueryPlan,
-    sql::{literal, quoted},
-};
+use super::{Check, Kind, QueryPlan};
 use crate::plan::infra::BackfillPlan;
 use crate::plan::{application::Application, infra::ReadTable};
 use crate::sql::Expr::{ClockTimestamp, Count, Number};
-use crate::sql::{Cte, Dialect, Expr, Mutation, Op, Select, Table, col, field, param};
+use crate::sql::{
+    Cte, Dialect, Expr, Mutation, Op, Order, Scalar, Select, Table, col, field, param,
+};
 use std::collections::BTreeSet;
 
 fn identifier(name: &str) -> bool {
@@ -78,36 +77,51 @@ pub(crate) fn statement(q: &QueryPlan, tables: &[ReadTable]) -> Check<Option<Str
         if names.iter().any(|name| !identifier(name)) || names.len() > 50 {
             return Err(format!("{}: invalid read table columns", e.id));
         }
-        let keys = t
-            .keys
-            .iter()
-            .map(|name| quoted(name))
-            .collect::<Vec<_>>()
-            .join(",");
-        let fields = names
-            .into_iter()
-            .map(|n| format!("{},{}", literal(n), quoted(n)))
-            .collect::<Vec<_>>()
-            .join(",");
-        let key = format!("jsonb_build_array({keys})::text");
+        let keys = t.keys.iter().map(|name| field(name)).collect();
+        let fields = names.into_iter().map(|n| (n.clone(), field(n))).collect();
         let order = t
             .keys
             .iter()
-            .map(|name| format!("{} COLLATE \"C\"", quoted(name)))
-            .collect::<Vec<_>>()
-            .join(",");
-        branches.push(format!("SELECT {}::text AS root,{key} AS key,ARRAY[]::text[] AS route,jsonb_build_object({fields}) AS body,row_number() OVER (ORDER BY {order}) AS ordinal FROM public.{}",literal(&e.id),quoted(&t.table)));
+            .map(|name| Order::Natural(field(name).binary_text()))
+            .collect();
+        branches.push(
+            Select::from(Table::new(&t.table).in_schema("public"))
+                .project("root", Expr::Text(e.id.clone()).cast(Scalar::Text))
+                .project("key", Expr::JsonArray(keys).cast(Scalar::Text))
+                .project("route", Expr::EmptyTextArray)
+                .project("body", Expr::JsonObject(fields))
+                .project("ordinal", Expr::RowNumber(None, order)),
+        );
     }
     if branches.is_empty() {
         return Ok(None);
     }
     branches.push(
-        "SELECT root,key,route,body,ordinal FROM cohesive.entities WHERE root=ANY($2)".into(),
+        Select::from(Table::new("entities").in_schema("cohesive"))
+            .column(field("root"))
+            .column(field("key"))
+            .column(field("route"))
+            .column(field("body"))
+            .column(field("ordinal"))
+            .filter(Expr::EqualAny(
+                Box::new(field("root")),
+                Box::new(param("roots")),
+            )),
     );
-    Ok(Some(format!(
-        "SELECT root,key,route,body FROM ({}) AS sources ORDER BY root COLLATE \"C\",ordinal LIMIT $1",
-        branches.join(" UNION ALL ")
-    )))
+    let template = Select::derived(branches, "sources")
+        .column(field("root"))
+        .column(field("key"))
+        .column(field("route"))
+        .column(field("body"))
+        .order_by(field("root").binary_text())
+        .order_by(field("ordinal"))
+        .limit(param("limit"))
+        .compile(Dialect::Postgres)
+        .map_err(|e| e.to_string())?;
+    if template.parameters() != ["roots", "limit"] {
+        return Err("snapshot binding mismatch".into());
+    }
+    Ok(Some(template.into_parts().0))
 }
 
 /// Prepared only for an explicit append grant. Existing read bindings by

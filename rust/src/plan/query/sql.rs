@@ -16,26 +16,60 @@ pub(in crate::plan) mod rooted;
 
 use crate::sql as target;
 pub use crate::sql::Dialect;
-pub(crate) use crate::sql::quoted;
+use target::{Cte, Expr as Sql, Order, Select, col, field, param};
 
-// None identifies the trusted partition. Even an argument literally
-// named "partition" must bind independently of that slot.
-type Slots<'a> = target::Slots<Option<&'a str>>;
+// Keep the trusted partition distinct from every user argument, including
+// an argument literally named "partition". One renderer owns all slot positions.
+const PARTITION: &str = "partition";
+const ARG: &str = "argument:";
+fn argument(name: &str) -> Sql {
+    Sql::Param(format!("{ARG}{name}"))
+}
 
-impl<'a> Slots<'a> {
-    fn partition(&mut self) -> String {
-        format!("${}", self.position(None))
-    }
-    fn argument(&mut self, name: &'a str) -> String {
-        format!("${}", self.position(Some(name)))
-    }
-    fn parameters(self) -> Vec<Parameter> {
-        self.into_keys()
-            .map(|key| match key {
-                None => Parameter::Partition,
-                Some(name) => Parameter::Argument(name.to_owned()),
-            })
-            .collect()
+fn construction(e: target::Error) -> placement::Issue {
+    let code = match e.code {
+        target::Code::Identifier => RejectionCode::Identifier,
+        target::Code::Label => RejectionCode::ResultLabel,
+        target::Code::ObjectWidth => RejectionCode::ObjectWidth,
+        target::Code::Parameter => RejectionCode::Predicate,
+        _ => RejectionCode::NativeUnavailable,
+    };
+    reject(code, "root", e.detail)
+}
+
+fn statement(
+    dialect: Dialect,
+    query: Select,
+    inputs: &[Cte],
+    aggregate: Option<placement::AggregateContract>,
+) -> Admission<Statement> {
+    let (statement, keys) = query
+        .compile_with(dialect, inputs)
+        .map_err(construction)?
+        .into_parts();
+    let parameters = keys
+        .into_iter()
+        .map(|key| {
+            if key == PARTITION {
+                return Ok(Parameter::Partition);
+            }
+            key.strip_prefix(ARG)
+                .map(|name| Parameter::Argument(name.to_owned()))
+                .ok_or_else(|| reject(RejectionCode::Predicate, "root", "unbound SQL argument"))
+        })
+        .collect::<Admission<_>>()?;
+    Ok(Statement {
+        statement,
+        parameters,
+        aggregate,
+    })
+}
+
+fn json_value(value: Sql, kind: &Kind) -> Sql {
+    match kind {
+        Kind::Optional(_) | Kind::Collection(_) | Kind::Object(_) => Sql::Json(Box::new(value)),
+        Kind::Flag => Sql::JsonFlag(Box::new(value)),
+        _ => value,
     }
 }
 
@@ -114,96 +148,6 @@ impl Dialect {
         Ok(())
     }
 
-    fn binary(self, lhs: String) -> String {
-        format!("{lhs}{}", self.collation())
-    }
-
-    fn equality(self, lhs: String, rhs: String) -> String {
-        format!("{} = {rhs}", self.binary(lhs))
-    }
-
-    fn json_value(self, value: String, kind: &Kind) -> String {
-        if self == Self::Sqlite
-            && matches!(
-                kind,
-                Kind::Optional(_) | Kind::Collection(_) | Kind::Object(_)
-            )
-        {
-            format!("json({value})")
-        } else if self == Self::Sqlite && *kind == Kind::Flag {
-            format!("json(CASE WHEN {value} THEN 'true' ELSE 'false' END)")
-        } else {
-            value
-        }
-    }
-
-    fn object(self, fields: Vec<String>) -> Admission<String> {
-        // Keep both profiles within the common 100-argument JSON constructor.
-        if fields.len() > 50 {
-            return Err(reject(
-                RejectionCode::ObjectWidth,
-                "root",
-                "JSON object argument limit exceeded",
-            ));
-        }
-        let name = match self {
-            Self::Postgres => "jsonb_build_object",
-            Self::Sqlite => "json_object",
-        };
-        Ok(format!("{name}({})", fields.join(", ")))
-    }
-
-    // Logical labels are text, never identifiers. Escape backslashes in
-    // PostgreSQL escape strings independently of standard_conforming_strings.
-    fn label(self, name: &str) -> Admission<String> {
-        if name.contains('\0') {
-            return Err(reject(
-                RejectionCode::ResultLabel,
-                "root",
-                "NUL in SQL result label",
-            ));
-        }
-        let text = name.replace('\'', "''");
-        Ok(match self {
-            Self::Postgres => format!("E'{}'", text.replace('\\', "\\\\")),
-            Self::Sqlite => format!("'{text}'"),
-        })
-    }
-
-    // Use the same partition guard and presence marker in both access paths.
-    fn left_join(
-        self,
-        left: &Relation<'_>,
-        j: &access::Join<'_>,
-        slots: &mut Slots,
-    ) -> Admission<(String, String, String)> {
-        let (_, table) = j
-            .right
-            .binding
-            .adapter
-            .native()
-            .expect("co-located native join");
-        let right = Relation {
-            source: &j.right,
-            table,
-            alias: "r",
-        };
-        let on = self.equality(right.column(j.right.partition), slots.partition());
-        let pair = self.equality(left.column(j.left_key), right.column(j.right.key));
-        let clause = format!(" LEFT JOIN {} ON {on} AND {pair}", right.table_name());
-
-        let body = self.object(left.project(self, j.matched, Some(&right))?)?;
-        let mut value = format!("CASE WHEN {} IS NOT NULL THEN {body} END", right.ordinal());
-        if self == Self::Sqlite {
-            value = format!("json({value})");
-        }
-        Ok((
-            clause,
-            right.ordinal(),
-            format!("{}, {value}", self.label(j.label)?),
-        ))
-    }
-
     pub(super) fn compile(
         self,
         table: &Table,
@@ -215,10 +159,9 @@ impl Dialect {
             table,
             alias: "l",
         };
-        let filter = left.scope(Some(plan.arg), plan.flag);
-        let (node, statement, slots) = if let Some((fields, rows)) = transfer {
-            // A probe row proves overflow. A consumer must reject it, never
-            // publish the prefix. The fixture executor charges before append.
+        let base = Select::from(left.table()).filter(left.scope(Some(plan.arg), plan.flag));
+        let (node, query) = if let Some((fields, rows)) = transfer {
+            // A probe row proves overflow. Never publish a truncated prefix.
             let n = i64::try_from(rows)
                 .ok()
                 .and_then(|n| n.checked_add(1))
@@ -229,45 +172,27 @@ impl Dialect {
                         "row probe is outside signed 64-bit limits",
                     )
                 })?;
-            let source = target::Table::new(&plan.left.binding.relation)
-                .in_schema(&table.namespace)
-                .alias(left.alias);
-            let query = fields
-                .iter()
-                .fold(target::Select::from(source), |q, &i| {
-                    q.column(left.physical_column(i))
-                })
-                .filter(filter)
-                .order_by(target::col(left.alias, &table.ordinal.column))
-                .limit(target::Expr::Number(n));
-            let (text, slots) = left.scoped(query.compile(self), Some(plan.arg))?;
-            ("root.left", text, slots)
-        } else {
-            let (predicate, mut slots) = left.scoped(filter.predicate(self), Some(plan.arg))?;
-            let mut from = left.table_name();
-            let mut order = left.ordinal();
-            let mut fields = left.project(self, plan.required, None)?;
-            if let Some(j) = &plan.join {
-                let (clause, ordinal, item) = self.left_join(&left, j, &mut slots)?;
-                from += &clause;
-                order += &format!(", {ordinal}");
-                fields.push(item);
-            }
-            let select = self.object(fields)?;
             (
-                "root",
-                format!("SELECT {select} FROM {from} WHERE {predicate} ORDER BY {order}"),
-                slots,
+                "root.left",
+                fields
+                    .iter()
+                    .fold(base, |q, &i| q.column(left.column(i)))
+                    .order_by(left.ordinal())
+                    .limit(Sql::Number(n)),
             )
+        } else {
+            let fields = left.project(plan.required, None);
+            let (mut q, ordinal) = left.project_join(base, fields, plan.join.as_ref());
+            q = q.order_by(left.ordinal());
+            if let Some(right) = ordinal {
+                q = q.order_by(right);
+            }
+            ("root", q)
         };
         Ok(Stage {
             node: node.into(),
             location: plan.left.binding.domain.clone(),
-            action: Action::Statement(Statement {
-                statement,
-                parameters: slots.parameters(),
-                aggregate: None,
-            }),
+            action: Action::Statement(statement(self, query, &[], None)?),
         })
     }
 }
@@ -286,23 +211,28 @@ struct Relation<'a> {
     alias: &'static str,
 }
 impl Relation<'_> {
-    fn table_name(&self) -> String {
-        format!(
-            "{}.{} AS {}",
-            quoted(&self.table.namespace),
-            quoted(&self.source.binding.relation),
-            self.alias
-        )
+    fn table(&self) -> target::Table {
+        target::Table::new(&self.source.binding.relation)
+            .in_schema(&self.table.namespace)
+            .alias(self.alias)
     }
-    fn ordinal(&self) -> String {
-        format!("{}.{}", self.alias, quoted(&self.table.ordinal.column))
+    fn ordinal(&self) -> Sql {
+        col(self.alias, &self.table.ordinal.column)
+    }
+    fn column(&self, slot: usize) -> Sql {
+        col(self.alias, self.physical_name(slot))
+    }
+    fn field(&self, name: &str, slot: usize) -> (String, Sql) {
+        (
+            name.to_owned(),
+            json_value(self.column(slot), &self.source.shape.0[slot].1),
+        )
     }
     fn project(
         &self,
-        dialect: Dialect,
         cols: &Columns<Expr<Path>>,
         right: Option<&Relation<'_>>,
-    ) -> Admission<Vec<String>> {
+    ) -> Vec<(String, Sql)> {
         cols.iter()
             .map(|(name, e)| {
                 let (source, slot) = match e {
@@ -310,62 +240,62 @@ impl Relation<'_> {
                     Expr::Command(p) => (right.expect("matched projection"), p[0]),
                     _ => unreachable!("direct projections only"),
                 };
-                source.field(dialect, name, slot)
+                source.field(name, slot)
             })
             .collect()
     }
-
-    // "key" and "partition" are local roles, never user-supplied argument names.
-    // This prevents an argument named "partition" from aliasing the scope guard.
-    fn scope(&self, arg: Option<&str>, flag: Option<(usize, bool)>) -> target::Expr {
-        let equal = |slot, role| {
-            self.physical_column(slot)
-                .binary_text()
-                .eq(target::param(role))
-        };
-        let mut guard = equal(self.source.partition, "partition");
-        if arg.is_some() {
-            guard = guard.and(equal(self.source.key, "key"));
+    fn partition(&self) -> Sql {
+        self.column(self.source.partition)
+            .binary_text()
+            .eq(param(PARTITION))
+    }
+    fn scope(&self, arg: Option<&str>, flag: Option<(usize, bool)>) -> Sql {
+        let mut guard = self.partition();
+        if let Some(name) = arg {
+            guard = guard.and(
+                self.column(self.source.key)
+                    .binary_text()
+                    .eq(argument(name)),
+            );
         }
         if let Some((slot, value)) = flag {
-            guard = guard.and(self.physical_column(slot).eq(target::Expr::Flag(value)));
+            guard = guard.and(self.column(slot).eq(Sql::Flag(value)));
         }
         guard
     }
 
-    fn scoped<'a>(
+    // A NULL ordinal witnesses a missing match, independently of the payload.
+    // The partition check stays inside ON so an unmatched left row survives.
+    fn project_join(
         &self,
-        template: Result<target::Template, target::Error>,
-        arg: Option<&'a str>,
-    ) -> Admission<(String, Slots<'a>)> {
-        let fail = |message| reject(RejectionCode::Predicate, &self.source.node, message);
-        let (text, names) = template.map_err(|e| fail(e.to_string()))?.into_parts();
-        let mut slots = Slots::default();
-        for name in names {
-            slots.position(match (name.as_str(), arg) {
-                ("partition", _) => None,
-                ("key", Some(key)) => Some(key),
-                _ => return Err(fail(format!("unbound scope parameter {name}"))),
-            });
+        mut q: Select,
+        mut fields: Vec<(String, Sql)>,
+        join: Option<&access::Join<'_>>,
+    ) -> (Select, Option<Sql>) {
+        let mut ordinal = None;
+        if let Some(j) = join {
+            let (_, table) = j
+                .right
+                .binding
+                .adapter
+                .native()
+                .expect("co-located native join");
+            let right = Relation {
+                source: &j.right,
+                table,
+                alias: "r",
+            };
+            let pair = self
+                .column(j.left_key)
+                .binary_text()
+                .eq(right.column(j.right.key));
+            q = q.left_join(right.table(), right.partition().and(pair));
+            let body = Sql::JsonObject(self.project(j.matched, Some(&right)));
+            let value = Sql::When(Box::new(right.ordinal().present()), Box::new(body));
+            fields.push((j.label.to_owned(), Sql::Json(Box::new(value))));
+            ordinal = Some(right.ordinal());
         }
-        Ok((text, slots))
-    }
-
-    fn field(&self, dialect: Dialect, name: &str, slot: usize) -> Admission<String> {
-        let value = dialect.json_value(self.column(slot), &self.source.shape.0[slot].1);
-        Ok(format!("{}, {value}", dialect.label(name)?))
-    }
-
-    fn column(&self, slot: usize) -> String {
-        format!("{}.{}", self.alias, self.column_name(slot))
-    }
-
-    fn physical_column(&self, slot: usize) -> target::Expr {
-        target::col(self.alias, self.physical_name(slot))
-    }
-
-    fn column_name(&self, slot: usize) -> String {
-        quoted(self.physical_name(slot))
+        (q.column(Sql::JsonObject(fields)), ordinal)
     }
 
     fn physical_name(&self, slot: usize) -> &str {
@@ -382,17 +312,18 @@ impl Relation<'_> {
 
 #[test]
 fn indexed_arguments_cannot_shadow_the_partition() {
-    let keys: Vec<_> = (0..64).map(|i| format!("key{i}")).collect();
-    let mut slots = Slots::default();
-    assert_eq!(slots.partition(), "$1");
-    assert_eq!(slots.argument("partition"), "$2");
-    for (i, key) in keys.iter().enumerate() {
-        assert_eq!(slots.argument(key), format!("${}", i + 3));
+    let mut query = Select::values()
+        .column(param(PARTITION))
+        .column(argument("partition"));
+    for i in 0..64 {
+        query = query.column(argument(&format!("key{i}")));
     }
-    assert_eq!(slots.partition(), "$1");
-    assert_eq!(slots.argument("partition"), "$2");
-    let parameters = slots.parameters();
-    assert_eq!(parameters.len(), 66);
-    assert_eq!(parameters[0], Parameter::Partition);
-    assert_eq!(parameters[1], Parameter::Argument("partition".into()));
+    let query = query.column(param(PARTITION)).column(argument("partition"));
+    let Ok(s) = statement(Dialect::Postgres, query, &[], None) else {
+        panic!("valid command")
+    };
+    assert!(s.statement.ends_with("$66, $1, $2"));
+    assert_eq!(s.parameters.len(), 66);
+    assert_eq!(s.parameters[0], Parameter::Partition);
+    assert_eq!(s.parameters[1], Parameter::Argument("partition".into()));
 }

@@ -13,11 +13,17 @@ def build(directory, revision=None):
     """Compile just the SQL module, once for timing and once for allocation counts."""
     (directory / "sql").mkdir(parents=True)
     (directory / "main.rs").write_bytes((HERE / "sql.rs").read_bytes())
-    for source in ("sql.rs", "sql/render.rs"):
-        path = "rust/src/" + source
-        data = (ROOT / path).read_bytes() if revision is None else subprocess.check_output(
-            ["git", "show", f"{revision}:{path}"], cwd=ROOT)
-        (directory / source).write_bytes(data)
+    if revision is None:
+        paths = [Path("rust/src/sql.rs"), *(p.relative_to(ROOT) for p in (ROOT / "rust/src/sql").rglob("*.rs"))]
+    else:
+        paths = map(Path, subprocess.check_output(
+            ["git", "ls-tree", "-r", "--name-only", revision, "--", "rust/src/sql.rs", "rust/src/sql"],
+            cwd=ROOT, text=True).splitlines())
+    for path in paths:
+        target = directory / path.relative_to("rust/src")
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes((ROOT / path).read_bytes() if revision is None else subprocess.check_output(
+            ["git", "show", f"{revision}:{path}"], cwd=ROOT))
     for binary, flags in (("time", []), ("count", ["--cfg", "count"])):
         subprocess.run(["rustc", "-O", "--edition=2024", "-A", "dead_code", "-A", "unused_imports",
                         *flags, "main.rs", "-o", binary], cwd=directory, check=True)

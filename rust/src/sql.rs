@@ -13,7 +13,7 @@
 //! ```
 #![deny(missing_docs)]
 mod render;
-pub(crate) use render::quoted;
+
 #[cfg(test)]
 mod tests;
 
@@ -37,6 +37,10 @@ pub enum Code {
     Shape,
     /// The target cannot preserve the requested operation.
     Unsupported,
+    /// JSON constructor exceeds the portable width.
+    ObjectWidth,
+    /// Text metadata cannot be represented exactly.
+    Label,
     /// Invalid parameter name or number of bindings.
     Parameter,
 }
@@ -174,12 +178,45 @@ pub enum Op {
     And,
     /// Disjunction.
     Or,
+    /// Inequality.
+    Ne,
+    /// Target subtraction.
+    Sub,
+    /// Integer remainder.
+    Rem,
     /// Target addition.
     Add,
     /// Target multiplication.
     Mul,
     /// Target division.
     Div,
+}
+
+/// Physical type restored after extracting JSON or binding a PostgreSQL argument.
+#[derive(Clone, Copy, Debug)]
+pub enum Scalar {
+    /// Signed 64-bit integer.
+    BigInt,
+    /// Boolean.
+    Boolean,
+    /// Text.
+    Text,
+    /// JSON document.
+    Json,
+    /// PostgreSQL exact decimal accumulator.
+    Numeric,
+}
+
+/// A single ordering term. Explicit directions are shared by ORDER BY,
+/// keyset comparisons, windows and index recommendations.
+#[derive(Clone, Debug)]
+pub enum Order {
+    /// Ascending by default, preserving existing SQL text.
+    Natural(Expr),
+    /// Increasing.
+    Asc(Expr),
+    /// Decreasing.
+    Desc(Expr),
 }
 
 /// Target expressions with closed grammar. Database types are checked by the planner.
@@ -219,6 +256,54 @@ pub enum Expr {
     Scalar(Box<Select>),
     /// Construct a JSON array of fields.
     JsonArray(Vec<Expr>),
+    /// A compiler-owned string literal. Use param for runtime data.
+    Text(String),
+    /// JSON object with ordered labels, limited to 50 pairs on both targets.
+    JsonObject(Vec<(String, Expr)>),
+    /// Reassert a nested JSON value across SQLite query boundaries.
+    Json(Box<Expr>),
+    /// Encode a required Boolean as JSON true or false.
+    JsonFlag(Box<Expr>),
+    /// Access a named JSON member as a typed scalar or document.
+    JsonMember(Box<Expr>, String, Scalar),
+    /// Aggregate a JSON row set. PostgreSQL orders locally, SQLite requires an ordered input.
+    JsonGroup(Box<Expr>, Option<Box<Expr>>),
+    /// Count distinct non-null values.
+    CountDistinct(Box<Expr>),
+    /// Minimum value.
+    Min(Box<Expr>),
+    /// Boolean disjunction over the group.
+    BoolOr(Box<Expr>),
+    /// Boolean conjunction over the group.
+    BoolAnd(Box<Expr>),
+    /// Filter a single aggregate without eliminating its group.
+    Filtered(Box<Expr>, Box<Expr>),
+    /// First non-null value.
+    Coalesce(Box<Expr>, Box<Expr>),
+    /// Replace the first operand with NULL on equality.
+    NullIf(Box<Expr>, Box<Expr>),
+    /// PostgreSQL exact truncating numeric division.
+    NumericDiv(Box<Expr>, Box<Expr>),
+    /// PostgreSQL numeric remainder.
+    NumericMod(Box<Expr>, Box<Expr>),
+    /// PostgreSQL explicit type conversion.
+    Cast(Box<Expr>, Scalar),
+    /// Inclusive range.
+    Between(Box<Expr>, Box<Expr>, Box<Expr>),
+    /// Presence check, including a right-side join witness.
+    IsNotNull(Box<Expr>),
+    /// First matching branch, with an optional fallback.
+    Case(Vec<(Expr, Expr)>, Option<Box<Expr>>),
+    /// Count all rows in a partition.
+    PartitionCount(Box<Expr>),
+    /// Number occurrences in an explicit order, optionally per partition.
+    RowNumber(Option<Box<Expr>>, Vec<Order>),
+    /// PostgreSQL membership in an array parameter.
+    EqualAny(Box<Expr>, Box<Expr>),
+    /// PostgreSQL empty text array.
+    EmptyTextArray,
+    /// Project every input column.
+    Star,
     /// PostgreSQL wall clock for physical worker scheduling.
     ClockTimestamp,
     /// PostgreSQL interval unit for physical worker scheduling.
@@ -239,9 +324,21 @@ pub fn param(name: &str) -> Expr {
 }
 
 impl Expr {
-    // Bridge for existing query projections that append seek arguments after the scope.
-    pub(crate) fn predicate(&self, dialect: Dialect) -> Result<Template, Error> {
-        render::compile(dialect, &[], render::Body::Predicate(self))
+    /// Apply a local filter to an aggregate.
+    pub fn filtered(self, predicate: Expr) -> Self {
+        Self::Filtered(Box::new(self), Box::new(predicate))
+    }
+    /// Provide a default for NULL.
+    pub fn coalesce(self, fallback: Expr) -> Self {
+        Self::Coalesce(Box::new(self), Box::new(fallback))
+    }
+    /// Convert to the requested PostgreSQL type.
+    pub fn cast(self, kind: Scalar) -> Self {
+        Self::Cast(Box::new(self), kind)
+    }
+    /// Test for a non-null value.
+    pub fn present(self) -> Self {
+        Self::IsNotNull(Box::new(self))
     }
     /// Combine two expressions with an explicit target operator.
     pub fn binary(self, op: Op, rhs: Expr) -> Self {
@@ -261,17 +358,30 @@ impl Expr {
     }
 }
 
+#[derive(Clone, Debug)]
+enum Source {
+    Table(Table),
+    Derived(Vec<Select>, String),
+}
+#[derive(Clone, Copy, Debug)]
+enum Join {
+    Inner,
+    Left,
+}
+
 /// One SELECT. Repeated filters are conjoined in declaration order.
 #[derive(Clone, Debug)]
 #[must_use]
 pub struct Select {
-    table: Table,
+    source: Option<Source>,
     columns: Vec<(Expr, Option<String>)>,
-    joins: Vec<(Table, Expr)>,
+    joins: Vec<(Join, Table, Expr)>,
     filter: Option<Expr>,
     groups: Vec<Expr>,
     having: Option<Expr>,
-    order: Vec<Expr>,
+    order: Vec<Order>,
+    boundary: Option<Vec<Expr>>,
+    offset: u64,
     limit: Option<Expr>,
     claim: bool,
 }
@@ -279,7 +389,16 @@ impl Select {
     /// Start a query on a single source.
     pub fn from(table: Table) -> Self {
         Self {
-            table,
+            source: Some(Source::Table(table)),
+            ..Self::values()
+        }
+    }
+    /// A scalar SELECT without a FROM clause.
+    pub fn values() -> Self {
+        Self {
+            source: None,
+            boundary: None,
+            offset: 0,
             columns: vec![],
             joins: vec![],
             filter: None,
@@ -288,6 +407,13 @@ impl Select {
             order: vec![],
             limit: None,
             claim: false,
+        }
+    }
+    /// Read one subquery or an ordered list of UNION ALL branches.
+    pub fn derived(branches: Vec<Select>, alias: &str) -> Self {
+        Self {
+            source: Some(Source::Derived(branches, alias.into())),
+            ..Self::values()
         }
     }
     /// Append a projection.
@@ -302,7 +428,12 @@ impl Select {
     }
     /// Append an inner join with its predicate.
     pub fn join(mut self, table: Table, on: Expr) -> Self {
-        self.joins.push((table, on));
+        self.joins.push((Join::Inner, table, on));
+        self
+    }
+    /// Join while preserving each unmatched left row. Include right-side guards in ON.
+    pub fn left_join(mut self, table: Table, on: Expr) -> Self {
+        self.joins.push((Join::Left, table, on));
         self
     }
     /// Restrict input rows.
@@ -325,7 +456,23 @@ impl Select {
     }
     /// Append an ascending ordering key.
     pub fn order_by(mut self, key: Expr) -> Self {
-        self.order.push(key);
+        self.order.push(Order::Natural(key));
+        self
+    }
+    /// Append ordered terms, including mixed directions.
+    pub fn ordered(mut self, keys: impl IntoIterator<Item = Order>) -> Self {
+        self.order.extend(keys);
+        self
+    }
+    /// Strict continuation on required, non-null keys in ORDER BY order.
+    /// The caller must establish a unique order and matching scalar types.
+    pub fn after(mut self, boundary: Vec<Expr>) -> Self {
+        self.boundary = Some(boundary);
+        self
+    }
+    /// Skip rows in a limited result with no continuation.
+    pub fn offset(mut self, n: u64) -> Self {
+        self.offset = n;
         self
     }
     /// Cap the result size.
@@ -345,6 +492,10 @@ impl Select {
     /// Render a standalone query and allocate its bindings.
     pub fn compile(&self, dialect: Dialect) -> Result<Template, Error> {
         self.compile_with(dialect, &[])
+    }
+    /// Compile one tagged stream with a single parameter namespace across branches.
+    pub fn union_all(dialect: Dialect, branches: &[Select]) -> Result<Template, Error> {
+        render::compile(dialect, &[], render::Body::Union(branches))
     }
     /// Render a query with ordered common table expressions.
     pub fn compile_with(&self, dialect: Dialect, inputs: &[Cte]) -> Result<Template, Error> {
@@ -389,6 +540,8 @@ pub enum Mutation {
 /// A named input to a command. Writable CTEs require PostgreSQL and a returned row set.
 #[derive(Debug)]
 pub enum Cte {
+    /// Name a query and leave materialization to the optimizer.
+    Query(String, Select),
     /// Materialize a shared read once.
     Materialized(String, Select),
     /// Expose inserted rows to sibling statements.
