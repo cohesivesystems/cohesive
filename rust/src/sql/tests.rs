@@ -3,6 +3,61 @@ use Dialect::{Postgres, Sqlite};
 use Expr::Count;
 
 #[test]
+fn indexed_bindings_keep_first_use_order_and_case_across_scopes() {
+    let source = Select::from(Table::new("items"))
+        .column(param("Sku"))
+        .column(param("sku"));
+    let mut query = Select::from(Table::new("visible")).column(param("sku"));
+    let mut keys = vec![String::from("Sku"), String::from("sku")];
+    for i in 0..64 {
+        let key = format!("k{i}");
+        query = query.column(param(&key)).column(param("Sku"));
+        keys.push(key);
+    }
+    let inputs = [Cte::Materialized("visible".into(), source)];
+    let query = query
+        .column(param("k0"))
+        .column(param("k63"))
+        .column(param("sku"));
+    for d in [Postgres, Sqlite] {
+        let t = query.compile_with(d, &inputs).unwrap();
+        assert_eq!(t.parameters(), keys);
+        assert!(t.text().contains("SELECT $2, $3, $1, $4, $1"));
+        assert!(t.text().ends_with(r#"$66, $1, $3, $66, $2 FROM "visible""#));
+    }
+}
+
+#[test]
+fn only_distinct_names_consume_the_target_parameter_budget() {
+    // Exercise the renderer in isolation from each engine's SELECT width limit.
+    let mut query = Select::from(Table::new("t"));
+    let mut width = 0;
+    for (d, max) in [(Sqlite, 32766), (Postgres, 65535)] {
+        for i in width..max {
+            query = query.column(param(&format!("v{i}")));
+        }
+        query = query.column(param("v0"));
+        assert_eq!(query.compile(d).unwrap().parameters().len(), max);
+        query = query.column(param(&format!("v{max}")));
+        assert_eq!(query.compile(d).unwrap_err().code, Code::Parameter);
+        width = max + 1;
+    }
+}
+
+#[test]
+fn escaped_names_and_signed_numbers_match_the_original_spelling() {
+    for name in ["a", r#"""#, r#""""#, r#"a"λ""#, r#""a"#, "λ.表"] {
+        let expected = format!("\"{}\"", name.replace('"', "\"\""));
+        assert_eq!(quoted(name), expected);
+        let q = Select::from(Table::new(name)).column(Expr::Number(i64::MIN));
+        assert_eq!(
+            q.compile(Postgres).unwrap().text(),
+            format!("SELECT -9223372036854775808 FROM {expected}")
+        );
+    }
+}
+
+#[test]
 fn nested_and_outer_queries_share_deterministic_slots() {
     let child = Select::from(Table::new("items"))
         .column(Count)

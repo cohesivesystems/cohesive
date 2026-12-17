@@ -23,12 +23,14 @@ fn evidence(table: &Table) -> Admission<&PageAccess> {
         .ok_or_else(|| fail("ordered pages require pageAccess evidence"))
 }
 
-fn argument(q: &QueryPlan, k: &PageColumn<Path>, slots: &mut Slots) -> Admission<Option<String>> {
+fn argument<'a>(
+    q: &'a QueryPlan,
+    k: &PageColumn<Path>,
+    slots: &mut Slots<'a>,
+) -> Admission<Option<String>> {
     match k.boundary.as_deref() {
         None => Ok(None),
-        Some([i]) => Ok(Some(
-            slots.bind(Parameter::Argument(q.params.0[*i].0.clone())),
-        )),
+        Some([i]) => Ok(Some(slots.argument(&q.params.0[*i].0))),
         _ => Err(fail("page requires direct boundary parameters")),
     }
 }
@@ -402,7 +404,7 @@ pub(in crate::plan::query) fn compile(
             location: source.binding.domain.clone(),
             action: Action::Statement(Statement {
                 statement,
-                parameters: params.0,
+                parameters: params.parameters(),
                 aggregate: None,
             }),
         },

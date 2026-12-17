@@ -1,6 +1,6 @@
 //! Render the tree directly into one buffer. Even nested queries share its slots.
 use super::*;
-use std::collections::BTreeSet;
+use std::{borrow::Cow, collections::BTreeSet, fmt::Write};
 
 type Result<T = ()> = std::result::Result<T, Error>;
 
@@ -35,10 +35,12 @@ impl Dialect {
         Ok(())
     }
 
-    pub(crate) fn normalize(self, name: &str) -> String {
+    pub(crate) fn normalize(self, name: &str) -> Cow<'_, str> {
         match self {
-            Self::Postgres => name.into(),
-            Self::Sqlite => name.to_ascii_lowercase(),
+            Self::Sqlite if name.bytes().any(|b| b.is_ascii_uppercase()) => {
+                Cow::Owned(name.to_ascii_lowercase())
+            }
+            _ => Cow::Borrowed(name),
         }
     }
 
@@ -53,9 +55,23 @@ impl Dialect {
     }
 }
 
-// Also used by earlier emitters after validating their table contracts.
+// Only the delimiter needs escaping. Copy whole UTF-8 spans between quotes.
+fn push_quoted(out: &mut String, mut name: &str) {
+    out.push('"');
+    while let Some((head, tail)) = name.split_once('"') {
+        out.push_str(head);
+        out.push_str("\"\"");
+        name = tail;
+    }
+    out.push_str(name);
+    out.push('"');
+}
+
+// Earlier emitters need an owned fragment after validating table contracts.
 pub(crate) fn quoted(name: &str) -> String {
-    format!("\"{}\"", name.replace('"', "\"\""))
+    let mut out = String::with_capacity(name.len() + 2);
+    push_quoted(&mut out, name);
+    out
 }
 
 pub(super) enum Body<'a> {
@@ -67,7 +83,8 @@ pub(super) enum Body<'a> {
 pub(super) fn compile(dialect: Dialect, inputs: &[Cte], body: Body<'_>) -> Result<Template> {
     let mut w = Writer {
         dialect,
-        text: String::new(),
+        // A scoped read or keyed edit usually fits in the initial buffer.
+        text: String::with_capacity(128),
         slots: Slots::default(),
     };
     if !inputs.is_empty() {
@@ -108,17 +125,17 @@ pub(super) fn compile(dialect: Dialect, inputs: &[Cte], body: Body<'_>) -> Resul
     Ok(Template {
         dialect,
         text: w.text,
-        parameters: w.slots.0,
+        parameters: w.slots.into_keys().map(str::to_owned).collect(),
     })
 }
 
-struct Writer {
+struct Writer<'a> {
     dialect: Dialect,
     text: String,
-    slots: Slots<String>,
+    slots: Slots<&'a str>,
 }
 
-impl Writer {
+impl<'a> Writer<'a> {
     fn comma(&mut self, i: usize) {
         if i != 0 {
             self.text.push_str(", ");
@@ -127,11 +144,11 @@ impl Writer {
 
     fn id(&mut self, name: &str) -> Result {
         self.dialect.identifier(name)?;
-        self.text.push_str(&quoted(name));
+        push_quoted(&mut self.text, name);
         Ok(())
     }
 
-    fn unique(&self, seen: &mut BTreeSet<String>, name: &str) -> Result {
+    fn unique(&self, seen: &mut BTreeSet<Cow<'a, str>>, name: &'a str) -> Result {
         if !seen.insert(self.dialect.normalize(name)) {
             return Err(self
                 .dialect
@@ -164,7 +181,7 @@ impl Writer {
         Ok(())
     }
 
-    fn list(&mut self, items: &[Expr]) -> Result {
+    fn list(&mut self, items: &'a [Expr]) -> Result {
         for (i, e) in items.iter().enumerate() {
             self.comma(i);
             self.expr(e)?;
@@ -172,13 +189,13 @@ impl Writer {
         Ok(())
     }
 
-    fn expr(&mut self, e: &Expr) -> Result {
+    fn expr(&mut self, e: &'a Expr) -> Result {
         self.expression(e, false)
     }
 
     // In WHERE, plain conjunctions of comparisons retain their pinned text.
     // Nested arithmetic and disjunctions always keep their parentheses.
-    fn expression(&mut self, e: &Expr, conjunct: bool) -> Result {
+    fn expression(&mut self, e: &'a Expr, conjunct: bool) -> Result {
         use Expr::*;
         match e {
             Column(table, name) => {
@@ -198,18 +215,19 @@ impl Writer {
                         .dialect
                         .error(Code::Parameter, "expected a named binding"));
                 }
-                self.text.push_str(&self.slots.bind(key.clone()));
+                let position = self.slots.position(key);
                 let max = match self.dialect {
                     Dialect::Postgres => 65535,
                     Dialect::Sqlite => 32766,
                 };
-                if self.slots.0.len() > max {
+                if position > max {
                     return Err(self.dialect.error(Code::Parameter, "too many bindings"));
                 }
+                write!(self.text, "${position}").expect("writing to a String cannot fail");
             }
             Flag(b) => self.text.push_str(self.dialect.flag(*b)),
             Null => self.text.push_str("NULL"),
-            Number(n) => self.text.push_str(&n.to_string()),
+            Number(n) => write!(self.text, "{n}").expect("writing to a String cannot fail"),
             Count => self.text.push_str("COUNT(*)"),
             BinaryText(x) if matches!(**x, Column(..)) => {
                 self.expr(x)?;
@@ -303,7 +321,7 @@ impl Writer {
         Ok(())
     }
 
-    fn select(&mut self, q: &Select, upsert: bool) -> Result {
+    fn select(&mut self, q: &'a Select, upsert: bool) -> Result {
         if q.columns.is_empty() {
             return Err(self.dialect.error(Code::Shape, "empty SELECT projection"));
         }
@@ -366,7 +384,7 @@ impl Writer {
         Ok(())
     }
 
-    fn mutation(&mut self, m: &Mutation) -> Result {
+    fn mutation(&mut self, m: &'a Mutation) -> Result {
         match m {
             Mutation::Insert {
                 table,

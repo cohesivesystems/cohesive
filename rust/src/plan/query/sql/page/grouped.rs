@@ -143,12 +143,12 @@ pub(super) fn verify(
 // Limit the completed relation. The builder retains all upstream work
 // probes and failure CTEs, even if the requested page is empty. Reassign
 // positions so that result packing cannot restore first-occurrence order.
-pub(in crate::plan::query::sql) fn window(
-    q: &QueryPlan,
+pub(in crate::plan::query::sql) fn window<'a>(
+    q: &'a QueryPlan,
     page: &Window,
     dialect: Dialect,
     from: &str,
-    slots: &mut Slots,
+    slots: &mut Slots<'a>,
 ) -> Admission<String> {
     let mut terms = Vec::new();
     for k in &page.order_by {

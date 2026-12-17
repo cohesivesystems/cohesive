@@ -17,7 +17,27 @@ pub(in crate::plan) mod rooted;
 use crate::sql as target;
 pub use crate::sql::Dialect;
 pub(crate) use crate::sql::quoted;
-type Slots = crate::sql::Slots<Parameter>;
+
+// None identifies the trusted partition. Even an argument literally
+// named "partition" must bind independently of that slot.
+type Slots<'a> = target::Slots<Option<&'a str>>;
+
+impl<'a> Slots<'a> {
+    fn partition(&mut self) -> String {
+        format!("${}", self.position(None))
+    }
+    fn argument(&mut self, name: &'a str) -> String {
+        format!("${}", self.position(Some(name)))
+    }
+    fn parameters(self) -> Vec<Parameter> {
+        self.into_keys()
+            .map(|key| match key {
+                None => Parameter::Partition,
+                Some(name) => Parameter::Argument(name.to_owned()),
+            })
+            .collect()
+    }
+}
 
 impl Dialect {
     fn check_identifier(self, name: &str, node: &str) -> Admission<()> {
@@ -168,10 +188,7 @@ impl Dialect {
             table,
             alias: "r",
         };
-        let on = self.equality(
-            right.column(j.right.partition),
-            slots.bind(Parameter::Partition),
-        );
+        let on = self.equality(right.column(j.right.partition), slots.partition());
         let pair = self.equality(left.column(j.left_key), right.column(j.right.key));
         let clause = format!(" LEFT JOIN {} ON {on} AND {pair}", right.table_name());
 
@@ -248,7 +265,7 @@ impl Dialect {
             location: plan.left.binding.domain.clone(),
             action: Action::Statement(Statement {
                 statement,
-                parameters: slots.0,
+                parameters: slots.parameters(),
                 aggregate: None,
             }),
         })
@@ -316,18 +333,18 @@ impl Relation<'_> {
         guard
     }
 
-    fn scoped(
+    fn scoped<'a>(
         &self,
         template: Result<target::Template, target::Error>,
-        arg: Option<&str>,
-    ) -> Admission<(String, Slots)> {
+        arg: Option<&'a str>,
+    ) -> Admission<(String, Slots<'a>)> {
         let fail = |message| reject(RejectionCode::Predicate, &self.source.node, message);
         let (text, names) = template.map_err(|e| fail(e.to_string()))?.into_parts();
         let mut slots = Slots::default();
         for name in names {
-            slots.0.push(match (name.as_str(), arg) {
-                ("partition", _) => Parameter::Partition,
-                ("key", Some(key)) => Parameter::Argument(key.into()),
+            slots.position(match (name.as_str(), arg) {
+                ("partition", _) => None,
+                ("key", Some(key)) => Some(key),
                 _ => return Err(fail(format!("unbound scope parameter {name}"))),
             });
         }
@@ -361,4 +378,21 @@ impl Relation<'_> {
             .expect("validated field");
         &c.column
     }
+}
+
+#[test]
+fn indexed_arguments_cannot_shadow_the_partition() {
+    let keys: Vec<_> = (0..64).map(|i| format!("key{i}")).collect();
+    let mut slots = Slots::default();
+    assert_eq!(slots.partition(), "$1");
+    assert_eq!(slots.argument("partition"), "$2");
+    for (i, key) in keys.iter().enumerate() {
+        assert_eq!(slots.argument(key), format!("${}", i + 3));
+    }
+    assert_eq!(slots.partition(), "$1");
+    assert_eq!(slots.argument("partition"), "$2");
+    let parameters = slots.parameters();
+    assert_eq!(parameters.len(), 66);
+    assert_eq!(parameters[0], Parameter::Partition);
+    assert_eq!(parameters[1], Parameter::Argument("partition".into()));
 }

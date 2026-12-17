@@ -84,19 +84,50 @@ impl Template {
     }
 }
 
-pub(crate) struct Slots<T>(pub(crate) Vec<T>);
+// Keep slot numbering independent of hash iteration. Small statements only
+// scan the ordered keys. A wide statement builds one index on first overflow.
+// Keys borrow the source tree until the final template takes ownership.
+const LINEAR_SLOTS: usize = 16;
+pub(crate) struct Slots<T> {
+    keys: Vec<T>,
+    positions: Option<std::collections::HashMap<T, usize>>,
+}
 impl<T> Default for Slots<T> {
     fn default() -> Self {
-        Self(Vec::new())
+        Self {
+            keys: Vec::new(),
+            positions: None,
+        }
     }
 }
-impl<T: PartialEq> Slots<T> {
-    pub(crate) fn bind(&mut self, value: T) -> String {
-        let pos = self.0.iter().position(|p| p == &value).unwrap_or_else(|| {
-            self.0.push(value);
-            self.0.len() - 1
-        });
-        format!("${}", pos + 1)
+impl<T: Copy + Eq + std::hash::Hash> Slots<T> {
+    /// Return the one-based marker number, preserving the first occurrence.
+    pub(crate) fn position(&mut self, key: T) -> usize {
+        if let Some(index) = &mut self.positions {
+            return *index.entry(key).or_insert_with(|| {
+                self.keys.push(key);
+                self.keys.len()
+            });
+        }
+        if let Some(i) = self.keys.iter().position(|&k| k == key) {
+            return i + 1;
+        }
+        self.keys.push(key);
+        if self.keys.len() == LINEAR_SLOTS + 1 {
+            self.positions = Some(
+                self.keys
+                    .iter()
+                    .copied()
+                    .enumerate()
+                    .map(|(i, k)| (k, i + 1))
+                    .collect(),
+            );
+        }
+        self.keys.len()
+    }
+
+    pub(crate) fn into_keys(self) -> impl Iterator<Item = T> {
+        self.keys.into_iter()
     }
 }
 

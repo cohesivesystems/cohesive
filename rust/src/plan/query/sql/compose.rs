@@ -434,7 +434,7 @@ impl Dialect {
         domain: &str,
     ) -> Admission<Stage> {
         let mut slots = Slots::default();
-        let scope = slots.bind(Parameter::Partition);
+        let scope = slots.partition();
         let mut b = Builder {
             dialect: self,
             plan,
@@ -450,7 +450,7 @@ impl Dialect {
                 params.push("NULL".into());
                 continue;
             }
-            let arg = slots.bind(Parameter::Argument(name.clone()));
+            let arg = slots.argument(name);
             params.push(match self {
                 Self::Postgres => format!("CAST({arg} AS {})", pg_type(k)),
                 Self::Sqlite => arg,
@@ -509,7 +509,7 @@ impl Dialect {
             location: domain.to_owned(),
             action: Action::Statement(Statement {
                 statement,
-                parameters: slots.0,
+                parameters: slots.parameters(),
                 aggregate: Some(AggregateContract {
                     max_input_rows: plan.limit,
                     bounded_inputs,
