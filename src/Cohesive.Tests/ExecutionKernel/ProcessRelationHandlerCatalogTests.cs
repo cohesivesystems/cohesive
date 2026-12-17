@@ -794,7 +794,7 @@ public sealed class ProcessAsyncReferenceInterpreterTests
     }
 
     [Fact]
-    public async Task AsyncActivation_ReentersPureReducerWithoutRepeatingMaterializedOccurrences()
+    public async Task AsyncActivation_ResumesInCanonicalOrderWithoutRepeatingOccurrences()
     {
         var query = ProcessRelationHandlerCatalogTests.Query();
         var process = AsyncHostedQueryProcess.Define(Metadata());

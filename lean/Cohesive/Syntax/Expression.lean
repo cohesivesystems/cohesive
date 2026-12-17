@@ -1,5 +1,6 @@
 import Lean
-import Cohesive.Model.Core
+import Cohesive.Model.Navigation
+import Cohesive.Syntax.Shape
 
 namespace Cohesive.ExpressionSyntax
 open Lean Elab Term Meta
@@ -27,14 +28,12 @@ private def findField (s : Lean.Expr) (field : String) : TermElabM (Term × Lean
   for _ in [:index] do p ← `(Path.next $p)
   return (p, k)
 
-/-- Resolve a dotted field name against the expected `Path` type. -/
-scoped elab "path% " id:ident : term <= expected => withRef id do
-  let ty ← instantiateMVars expected
+private def totalPath (id : Ident) (ty : Lean.Expr) : TermElabM Term := withRef id do
   unless ty.isAppOfArity ``Path 2 do throwError "expected a typed Cohesive path"
   -- A path denotes portable field labels. Its lexical receiver, if any,
   -- has already been separated by splitField and retains its scopes.
   let first :: rest := id.getId.eraseMacroScopes.components | unreachable!
-  let (p, k) ← findField ty.getAppArgs[0]! first.toString
+  let (p, k) ← findField ty.getAppArgs[0]! (Schema.label (mkIdent first))
   let mut result := p
   let mut contract := k
   for segment in rest do
@@ -45,9 +44,49 @@ scoped elab "path% " id:ident : term <= expected => withRef id do
       throwErrorAt id "cannot select '{segment}' directly from an optional record"
     unless obj.isAppOfArity ``Contract.object 1 do
       throwErrorAt id "cannot select '{segment}' from a scalar"
-    let (child, next) ← findField obj.appArg! segment.toString
+    let (child, next) ← findField obj.appArg! (Schema.label (mkIdent segment))
     result ← `(Path.down $result $child)
     contract := next
+  return result
+
+/-- Resolve a total selector or a read with explicit collection boundaries. -/
+scoped syntax (name := pathTerm) "path% " ident ("[" "*" "]" "." ident)* : term
+
+-- Lean parses ! and ? as trailing identifier characters. Only interpret
+-- these suffixes before a dot in a read, never inside a total Path.
+open scoped Cohesive.ExpressionSyntax
+private def navigation (first : Ident) (more : Array Ident) : TermElabM Term := do
+  let mut steps : Array (Ident × String) := #[]
+  let mut last := first
+  for id in #[first] ++ more, index in [:more.size + 1] do
+    let mut names := Name.anonymous
+    let parts := id.getId.eraseMacroScopes.components
+    for part in parts, i in [:parts.length] do
+      let .str _ raw := part | throwErrorAt id "expected a field name"
+      let marker := if i + 1 == parts.length then ""
+        else if raw.endsWith "?" then "?" else if raw.endsWith "!" then "!" else ""
+      names := .str names (if marker.isEmpty then raw else (raw.dropEnd 1).copy)
+      if !marker.isEmpty then
+        steps := steps.push (mkIdentFrom id names, marker)
+        names := .anonymous
+    last := mkIdentFrom id names
+    if index < more.size then steps := steps.push (last, "*")
+  let mut result ← `(Navigation.field (path% $last))
+  for (p, marker) in steps.reverse do
+    result ← match marker with
+      | "!" => `(Navigation.require (path% $p) $result)
+      | "?" => `(Navigation.optional (path% $p) $result)
+      | _ => `(Navigation.each (path% $p) $result)
+  return result
+
+/-- Resolve ordinary writable paths and read-only navigation from the expected type. -/
+@[term_elab pathTerm] private def elabPath : TermElab := fun stx expected? => do
+  let some expected := expected? | throwError "expected a typed Cohesive path"
+  let `(path% $id:ident $[ [*].$more:ident ]*) := stx | throwUnsupportedSyntax
+  let ty ← instantiateMVars expected
+  let result ← if ty.isAppOfArity ``Navigation 2 then navigation id more
+    else if more.isEmpty then totalPath id ty
+    else throwError "collection mapping requires a read-only Navigation"
   elabTermEnsuringType result expected
 
 /-- Expression grammar shared across declarations. The enclosing construct supplies the binding names. -/
@@ -102,9 +141,9 @@ scoped elab "scalarLit% " v:term:max : term => withRef v do
     else if ty.isAppOfArity ``Case 1 then pure (mkApp (Lean.mkConst ``enumeration) ty.appArg!, value)
     else throwError "expected a scalar constant, got {ty}"
   -- The enclosing transition, workflow or query supplies both row shapes.
-  let shape := Lean.mkConst ``Shape
-  return mkApp4 (Lean.mkConst ``Cohesive.Expr.lit) (← mkFreshExprMVar shape)
-    (← mkFreshExprMVar shape) kind arg
+  let shapeTy := Lean.mkConst ``Shape
+  return mkApp4 (Lean.mkConst ``Cohesive.Expr.lit) (← mkFreshExprMVar shapeTy)
+    (← mkFreshExprMVar shapeTy) kind arg
 
 /-- Lower an expression using the enclosing DSL's field resolution rule. -/
 partial def lowerWith (resolve : Ident → MacroM Term) (e : TSyntax `cohesiveExpr) :
@@ -114,10 +153,10 @@ partial def lowerWith (resolve : Ident → MacroM Term) (e : TSyntax `cohesiveEx
   | `(cohesiveExpr| { $[$names:ident := $values:cohesiveExpr],* }) => do
     let mut result ← `(Expr.lit (k := object .nil) ())
     for (name, value) in (names.zip values).reverse do
-      result ← `(Expr.cons (name := $(quote name.getId.eraseMacroScopes.toString)) $(← go value) $result)
+      result ← `(Expr.cons (name := $(quote (Schema.label name))) $(← go value) $result)
     return result
   | `(cohesiveExpr| .$id:ident) =>
-    `(Expr.lit (k := enumeration _) (EnumSchema.member _ $(quote id.getId.eraseMacroScopes.toString)))
+    `(Expr.lit (k := enumeration _) (EnumSchema.member _ $(quote (Schema.label id))))
   | `(cohesiveExpr| true) => `(Expr.lit (k := flag) true)
   | `(cohesiveExpr| false) => `(Expr.lit (k := flag) false)
   | `(cohesiveExpr| $v:str) => `(Expr.lit (k := text) $v)

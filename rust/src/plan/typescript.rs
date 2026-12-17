@@ -54,7 +54,7 @@ fn check_events(body: &Body<usize>) -> Check<()> {
             check_events(a)?;
             check_events(b)
         }
-        Body::Emit(Emission::Record(fields), next) => {
+        Body::Emit(Emission::Record(fields) | Emission::Named(_, fields), next) => {
             for (name, value) in fields {
                 match value {
                     Expr::Lit(Value::Integer(n)) if n.unsigned_abs() > MAX_SAFE => {
@@ -153,7 +153,14 @@ impl Plan {
             .join("\n");
         let (event, outcomes) = match &self.outputs {
             Some(spec) => (
-                format!("{{ {} }}", shape(&spec.event, None, &[])),
+                match (&spec.event, &spec.events) {
+                    (Some(record), None) => format!("{{ {} }}", shape(record, None, &[])),
+                    (None, Some(events)) => events.iter().map(|(target, fields)| format!(
+                        "{{ readonly type: {}; readonly revision: {}; readonly payload: {{ {} }} }}",
+                        quote(&target.id), target.revision, shape(fields, None, &[]),
+                    )).collect::<Vec<_>>().join(" | "),
+                    _ => return Err("expected exactly one event contract form".into()),
+                },
                 format!("EnumValues[{}]", quote(&spec.outcome)),
             ),
             None => (
@@ -248,6 +255,63 @@ fn quote(s: &str) -> String {
     serde_json::to_string(s).unwrap()
 }
 
+fn field_type(k: &Kind, inline: Option<&super::Catalog>) -> String {
+    match k {
+        Kind::Flag => "boolean".to_owned(),
+        Kind::Integer => "number".to_owned(),
+        Kind::Text => "string".to_owned(),
+        Kind::Enum(id) if inline.is_some() => inline.unwrap()[id]
+            .cases
+            .iter()
+            .map(|(_, wire)| quote(wire))
+            .collect::<Vec<_>>()
+            .join(" | "),
+        Kind::Enum(id) => {
+            format!("EnumValues[{}]", serde_json::to_string(id).unwrap())
+        }
+        Kind::Object(item) => format!("{{ {} }}", fields(item, None, &[], inline)),
+        Kind::Optional(item) => {
+            format!("{{ {} }} | null", fields(item, None, &[], inline))
+        }
+        Kind::Collection(item) => {
+            format!("ReadonlyArray<{{ {} }}>", fields(item, None, &[], inline))
+        }
+    }
+}
+
+#[cfg(feature = "databases")]
+fn view_type(view: &super::view::View, enums: &super::Catalog) -> String {
+    use super::codec::Traversal;
+    let columns = |fields: &super::view::Columns| {
+        fields
+            .iter()
+            .map(|(label, select)| {
+                let mut ty = field_type(&select.kind, Some(enums));
+                for (op, _) in select.steps.iter().rev() {
+                    match op {
+                        Traversal::Each => ty = format!("ReadonlyArray<{ty}>"),
+                        Traversal::Optional => ty.push_str(" | null"),
+                        Traversal::Require => (),
+                    }
+                }
+                format!("readonly {}: {ty}", quote(label))
+            })
+            .collect::<Vec<_>>()
+            .join("; ")
+    };
+    let items = format!("ReadonlyArray<{{ {} }}>", columns(&view.items));
+    match &view.parent {
+        None => items,
+        Some((name, parent)) => {
+            let mut fields = columns(parent);
+            if !fields.is_empty() {
+                fields.push_str("; ");
+            }
+            format!("{{ {fields}readonly {}: {items} }}", quote(name))
+        }
+    }
+}
+
 fn fields(
     s: &Shape,
     input: Option<&validation::Prepared>,
@@ -260,27 +324,7 @@ fn fields(
             let ty = if let Some((_, id)) = refs.iter().find(|(field, _)| field == name) {
                 format!("RefinedValues[{}]", serde_json::to_string(id).unwrap())
             } else {
-                match k {
-                    Kind::Flag => "boolean".to_owned(),
-                    Kind::Integer => "number".to_owned(),
-                    Kind::Text => "string".to_owned(),
-                    Kind::Enum(id) if inline.is_some() => inline.unwrap()[id]
-                        .cases
-                        .iter()
-                        .map(|(_, wire)| quote(wire))
-                        .collect::<Vec<_>>()
-                        .join(" | "),
-                    Kind::Enum(id) => {
-                        format!("EnumValues[{}]", serde_json::to_string(id).unwrap())
-                    }
-                    Kind::Object(item) => format!("{{ {} }}", fields(item, None, &[], inline)),
-                    Kind::Optional(item) => {
-                        format!("{{ {} }} | null", fields(item, None, &[], inline))
-                    }
-                    Kind::Collection(item) => {
-                        format!("ReadonlyArray<{{ {} }}>", fields(item, None, &[], inline))
-                    }
-                }
+                field_type(k, inline)
             };
             let defaults = input.map(|v| &v.defaults[i]);
             let optional = if defaults.is_some_and(|d| d.missing.is_some()) {
@@ -313,6 +357,84 @@ struct Preview<'a> {
 }
 
 impl Application {
+    /// Export only the whitelisted fields. Query numbers have passed the
+    /// signed i32 view profile before a successful response can be sent.
+    #[cfg(feature = "databases")]
+    pub(crate) fn view_typescript(&self) -> Check<String> {
+        let mut out = format!(
+            "// Generated from admitted catalog views.\nimport {{ callEndpoint }} from \"./runtime.js\";\nexport const revision = {};\nexport const views = Object.freeze({{\n",
+            quote(&self.revision)
+        );
+        let mut found = false;
+        for route in &self.routes {
+            let super::application::HttpBinding::View(view) = &route.binding else {
+                continue;
+            };
+            let Action::Catalog(q) = &self.ops[route.operation].action else {
+                return Err("expected catalog view".into());
+            };
+            found = true;
+            let ty = view_type(view, &q.enums);
+            let name = quote(&route.name);
+            let path = quote(&route.path);
+            out.push_str(&format!("  [{name}]: (origin: string, id: string, signal?: AbortSignal) => callEndpoint<{ty} | undefined>(origin, revision, \"GET\", {path}, \"\", id, undefined, signal, \"view\"),\n"));
+        }
+        if !found {
+            return Err("no catalog view endpoints".into());
+        }
+        out.push_str("});\n");
+        Ok(out)
+    }
+
+    /// Only the paired workflow surface of a receipt deployment. Its input
+    /// profile bounds integers to i32 before admission. No private targets,
+    /// entity commands or unbounded model integers are projected.
+    #[cfg(feature = "databases")]
+    pub(crate) fn workflow_typescript(&self) -> Check<String> {
+        let mut out = format!(
+            "// Generated from the admitted workflow HTTP pairs.\nimport {{ callEndpoint }} from \"./runtime.js\";\nexport const revision = {};\nconst idChars = {};\nexport const workflows = Object.freeze({{\n",
+            quote(&self.revision),
+            quote(super::ID_CHARS)
+        );
+        let mut found = false;
+        for route in &self.routes {
+            let Some(pair) = route.admission() else {
+                continue;
+            };
+            found = true;
+            let Action::Workflow(w) = &self.ops[route.operation].action else {
+                return Err("expected workflow HTTP target".into());
+            };
+            let name = quote(&route.name);
+            let path = quote(&route.path);
+            if route.get {
+                // Preserve the correlation. A masked failure never inhabits
+                // the success union. null is pending, undefined is unknown.
+                let mut cases = vec!["null".into(), "undefined".into()];
+                for (token, status) in &pair.results {
+                    if let Some(s) = status {
+                        cases.push(format!(
+                            "{{ readonly status: {}; readonly outcome: {} }}",
+                            quote(s),
+                            quote(token)
+                        ));
+                    }
+                }
+                let result = cases.join(" | ");
+                out.push_str(&format!("  [{name}]: (origin: string, operationId: string, signal?: AbortSignal) => callEndpoint<{result}>(origin, revision, \"GET\", {path}, idChars, operationId, undefined, signal, \"poll\"),\n"));
+            } else {
+                let params = fields(&w.input, None, &[], None);
+                let identity = quote(&pair.identity);
+                out.push_str(&format!("  [{name}]: (origin: string, input: {{ readonly {identity}: string; {params} }}, signal?: AbortSignal) => callEndpoint<{{ readonly operationId: string; readonly resultUrl: string }}>(origin, revision, \"POST\", {path}, idChars, undefined, input, signal, \"admit\"),\n"));
+            }
+        }
+        if !found {
+            return Err("no workflow admission endpoints".into());
+        }
+        out.push_str("});\n");
+        Ok(out)
+    }
+
     fn preview(&self) -> Check<Preview<'_>> {
         let mut command = None;
         let mut read = None;
@@ -375,6 +497,10 @@ impl Application {
     /// Rejects unsafe JavaScript integers and unsupported combinations of
     /// preview and general application endpoints.
     pub fn typescript(&self) -> Check<String> {
+        #[cfg(feature = "host")]
+        if self.receipts.is_some() {
+            return Err("receipt HTTP clients are not supported yet".into());
+        }
         if self.requires_preview() {
             let preview = self.preview()?;
             return self.root(0).decision_client(

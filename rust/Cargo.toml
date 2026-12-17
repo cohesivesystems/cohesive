@@ -29,3 +29,11 @@ futures-util = { optional = true, version = "0.3", default-features = false, fea
 [[example]]
 name = "fulfillment"
 required-features = ["databases"]
+
+[[example]]
+name = "freight"
+required-features = ["host"]
+
+[[example]]
+name = "freight_http"
+required-features = ["host"]

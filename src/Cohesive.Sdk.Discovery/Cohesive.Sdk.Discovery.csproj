@@ -8,6 +8,8 @@
   </PropertyGroup>
   <ItemGroup>
     <ProjectReference Include="../Cohesive.Application/Cohesive.Application.csproj" />
+    <ProjectReference Include="../Cohesive.Api/Cohesive.Api.csproj" />
+    <ProjectReference Include="../Cohesive.Processes/Cohesive.Processes.csproj" />
     <ProjectReference Include="../Cohesive.Semantics/Cohesive.Semantics.csproj" />
     <PackageReference Include="Microsoft.CodeAnalysis.CSharp" Version="5.0.0" />
     <InternalsVisibleTo Include="Cohesive.Adapters.Mcp.Development" />
@@ -25,6 +27,10 @@
     <EmbeddedResource Include="../../eng/examples/external-postgres/writer.sql" LogicalName="writer.sql" />
     <EmbeddedResource Include="../../eng/examples/provider-requests/Program.cs" LogicalName="ProviderRequests.cs" />
     <EmbeddedResource Include="../../eng/examples/entity-delivery/Program.cs" LogicalName="EntityDelivery.cs" />
+    <EmbeddedResource Include="../Cohesive.Tests/Postgres/AtomicLambdaTests.cs" LogicalName="AtomicMatch.cs" />
+    <EmbeddedResource Include="../Cohesive.Tests/Postgres/AtomicRollbackTests.cs" LogicalName="AtomicRollback.cs" />
+    <EmbeddedResource Include="../../eng/examples/atomic-post/Program.cs" LogicalName="AtomicPost.cs" />
+    <EmbeddedResource Include="../../eng/examples/atomic-post/setup.sql" LogicalName="passes.sql" />
     <EmbeddedResource Include="../../eng/examples/atomic-service/Program.cs" LogicalName="AtomicService.cs" />
   </ItemGroup>
 </Project>

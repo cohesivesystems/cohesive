@@ -1,4 +1,5 @@
 using System.Collections.Immutable;
+using System.Runtime.CompilerServices;
 using Cohesive.Execution;
 using Cohesive.Model.Serialization;
 using Cohesive.Model;
@@ -142,7 +143,10 @@ public sealed class EphemeralProcessExecutor
             throw new ArgumentException("Ephemeral execution requires activation-local delivery.", nameof(activationContext));
         context.ThrowIfCancellationRequested();
         using var deadline = new CancellationTokenSource(timeout, context.TimeProvider);
-        using var cancellation = CancellationTokenSource.CreateLinkedTokenSource(context.CancellationToken, deadline.Token);
+        using var linked = context.CancellationToken.CanBeCanceled
+            ? CancellationTokenSource.CreateLinkedTokenSource(context.CancellationToken, deadline.Token)
+            : null;
+        var cancellation = linked ?? deadline;
         var scoped = context.WithCancellationToken(cancellation.Token);
         var state = ProcessReferenceInterpreter.Create(Plan, continuation, input);
         var activation = new ProcessActivation(new("ephemeral/0"), ProcessActivationCause.Start,
@@ -152,12 +156,15 @@ public sealed class EphemeralProcessExecutor
         var observedHost = new ObservedHost(session ?? host ?? throw new InvalidOperationException("Missing atomic session."), attribution);
         try
         {
-            var decision = await ProcessReferenceInterpreter.ReduceAsync(scoped, Plan, state, activation, observedHost).ConfigureAwait(false);
+            var decision = await ProcessReferenceInterpreter.ReduceAsync(
+                scoped, Plan, state, activation, observedHost, deferTrace: true).ConfigureAwait(false);
             if (!decision.Emissions.IsEmpty)
                 throw new InvalidOperationException("The ephemeral host produced interactions without a qualified delivery boundary; writes may already have committed.");
             if (decision.Disposition is not (ProcessActivationDisposition.Completed or ProcessActivationDisposition.Failed
                 or ProcessActivationDisposition.Cancelled or ProcessActivationDisposition.Rejected))
                 throw new InvalidOperationException("Ephemeral execution did not terminate; no background continuation was admitted.");
+            if (session is IStagedAtomicProcessSession { UnconfirmedWrite: not null } staged)
+                await staged.FlushAsync(scoped).ConfigureAwait(false);
             var evidence = Snapshot();
             if (session is not null && decision.Disposition == ProcessActivationDisposition.Completed)
             {
@@ -175,21 +182,39 @@ public sealed class EphemeralProcessExecutor
             throw new EphemeralProcessExecutionException(Snapshot(), exception);
         }
 
-        EphemeralProcessEvidence Snapshot() => new(Plan.DefinitionReference, continuation,
-            observedHost.Results.ToImmutableDictionary(), observedHost.InFlight);
+        EphemeralProcessEvidence Snapshot()
+        {
+            // A failed combined command never completed the earlier locked write,
+            // even though its provisional decision allowed the reducer to branch.
+            var interrupted = observedHost.InFlight;
+            if (session is IStagedAtomicProcessSession { UnconfirmedWrite: { } node })
+            {
+                observedHost.Results.Remove(node);
+                interrupted = node;
+            }
+            return new(Plan.DefinitionReference, continuation,
+                observedHost.Results.ToImmutable(), interrupted);
+        }
     }
 
     sealed class ObservedHost(IAsyncProcessReferenceHost inner, ProcessControlCommandContext? attribution) : IAsyncProcessReferenceHost
     {
-        internal Dictionary<ExecutionNodeId, ProcessOperationResult> Results { get; } = [];
+        // Each attempt owns one builder. Freezing it publishes the immutable map
+        // without copying a second mutable dictionary into the evidence.
+        internal ImmutableDictionary<ExecutionNodeId, ProcessOperationResult>.Builder Results { get; }
+            = ImmutableDictionary.CreateBuilder<ExecutionNodeId, ProcessOperationResult>();
         internal ExecutionNodeId? InFlight { get; private set; }
 
+        // Only the reducer consumes these private observations, once per
+        // invocation or read attempt. Published evidence never owns a suspension.
+        [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
         public async ValueTask<ProcessOperationResult> InvokeTransitionAsync(OperationContext context, ProcessTransitionInvocation invocation)
         {
             InFlight = invocation.Node;
             return Observe(invocation.Node, await inner.InvokeTransitionAsync(context, invocation).ConfigureAwait(false));
         }
 
+        [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
         public async ValueTask<ProcessOperationResult> EvaluateRelationAsync(OperationContext context, ProcessRelationEvaluation evaluation)
         {
             InFlight = evaluation.Node;
@@ -201,8 +226,14 @@ public sealed class EphemeralProcessExecutor
         {
             if (result is null || !result.IsValidOutcome())
                 throw new InvalidOperationException("The ephemeral host returned invalid operation evidence.");
-            if (replaceFailedRead && Results.TryGetValue(node, out var previous) && !previous.IsSuccessful)
+            // Builder.Add accepts an equal value twice. Preserve the host's
+            // duplicate-node rejection even when the outcomes compare equal.
+            if (Results.TryGetValue(node, out var previous))
+            {
+                if (!replaceFailedRead || previous.IsSuccessful)
+                    throw new ArgumentException("Duplicate operation evidence for the same Process node.");
                 Results[node] = result;
+            }
             else
                 Results.Add(node, result);
             InFlight = null;

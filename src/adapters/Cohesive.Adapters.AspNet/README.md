@@ -2,6 +2,44 @@
 
 ASP.NET Core endpoint and request-binding adapters for Cohesive APIs, entities, relations, processes, and identity context.
 
+## Accepted processes with a trusted request context
+
+For direct mapping, reuse the service authorization for both HTTP policies. With
+`using Cohesive.Adapters.AspNet.Services;` register before building the host.
+
+```csharp
+var policies = builder.Services.AddAcceptedProcessAuthorization(api, authorization);
+// After Build, run authentication and trusted request enrichment before authorization.
+app.UseAuthentication();
+app.UseRequestOperationContext();
+app.UseAuthorization();
+app.MapServiceAcceptedProcess(api, runtime, bind, project, policies);
+```
+
+Use the same authorization when binding the runtime. Register AddRequestOperationContext
+and configure the host's authentication and denial handling. The final request context
+supplies actor, scope and grants. Keep the original authenticated principal unchanged.
+A fixed local identity is for isolated demos only. Do not issue local permission claims
+to incoming callers. Admission and polling check their own declared requirements.
+
+## Secure service operations
+
+For service operations declared with `.Require(new("notes.write"))` and
+`.Require(new("notes.read"))`, register matching ASP.NET policies once before building the host.
+
+```csharp
+using Cohesive.Adapters.AspNet;
+
+builder.Services.AddCohesiveAuthorization()
+    .AddPolicy("notes.write", policy => policy.RequireClaim("permission", "notes.write"))
+    .AddPolicy("notes.read", policy => policy.RequireClaim("permission", "notes.read"));
+```
+
+Configure authentication and the trusted Cohesive operation context separately.
+`MapServiceAcceptedProcess` maps admission and result requirements independently.
+Missing names fail at mapping time. An explicit `authorizationPolicyResolver` overrides
+this convention, including for dynamic policies. Service grants still apply.
+
 ## Install
 
 ```bash
@@ -94,7 +132,7 @@ app.MapApiDefinition(
     });
 ```
 
-For secured operations, supply an `AspNetAuthorizationPolicyResolver`. Mapping fails closed before registering any
+For secured operations without the host convention, supply an `AspNetAuthorizationPolicyResolver`. Mapping fails closed before registering any
 route when a definition contains an authorization requirement without a valid ASP.NET policy projection.
 
 This surface previously lived in the `Cohesive.Api` assembly and namespace. Existing ASP.NET hosts must reference
@@ -541,6 +579,11 @@ runtime requires complete binding coverage. The multi-operation hosting follow-u
 
 `ServiceBuilder.AcceptedApi<TRequest, TResult>` declares a 202 native admission receipt and an independently
 authorized polling endpoint. `ServiceApiBindingsBuilder` binds the linked pair to a complete `ServiceRuntime`;
+For an existing runtime with protected operations, supply `authorizationPolicyResolver` to `Bind`.
+Register the mapped policies with ASP.NET. Missing mappings fail during contribution before host setup.
+`AcceptedProcessResponses.Location()` and `AcceptedProcessClient.PollAsync` provide a local receipt
+and deadline-bounded polling for the admission-only profile.
+
 For a public DTO with one retry key, bind the command with
 `AcceptedProcessIntent.FromRequestId(request.RequestId, input)`. This opt-in convention hashes the
 exact UTF-8 key into the command, idempotency and instance identities and selects the first attempt.
@@ -823,3 +866,56 @@ routing resumes regardless of the predicate. Later health and failover remain se
 The policy is host metadata and is not part of the portable Process or API definition.
 
 Run `cohesive snippet UseStartupReadiness` for the library example.
+
+## Direct atomic POST responses
+
+After registering AddRequestOperationContext and identity enrichment, install
+UseRequestOperationContext before invoking endpoints. Prepare the command
+once. MapAtomicPost obtains the current request context, requires identity
+and calls the host's admission policy before invoking the command.
+
+```csharp
+app.MapAtomicPost("/orders/{id}/cancel-remainder", cancel.ExecuteAsync,
+    admit: CanCancel, respond: r => r
+        .NotFound(Outcome.Missing)
+        .On(Outcome.Conflict, Conflict)
+        .OnCardinalityMismatch(Conflict)
+        .OnTransitionRejected(Conflict)
+        .OnSuccess(GetBalance, Outcome.Applied, Outcome.Replay));
+```
+
+CanCancel receives OperationContext and the route ID and returns ValueTask&lt;bool&gt;.
+Keep the binding's row and projection grants. Admission alone cannot authorize
+the transaction or guarantee current membership at commit. A missing identity
+returns 401 and failed admission returns 403. Registration requires a mapping
+for every enum value. Unmapped rollback causes and execution faults propagate.
+GetBalance receives the subject and cancellation token after commit. It must
+enforce its own read policy. A failed projection cannot undo committed writes.
+These direct host callbacks are outside canonical Process IR and Service API
+export. AtomicProcessExecution now lives in Cohesive.Api.Execution.Services
+so the HTTP adapter can use the result independently of a database provider.
+
+### Inspectable atomic subject POST
+
+Pass the prepared command itself for a fingerprinted Service operation.
+
+```csharp
+app.MapAtomicPost("/orders/{id}/cancel-remainder", cancel,
+    operation: "orders/cancel", revision: "1", policy: "orders.cancel", admit: CanCancel,
+    missing: Outcome.Missing, conflict: Outcome.Conflict, conflictCode: "NotCancellable",
+    projection: "reservation-balance", read: GetBalance, statuses: [200, 404, 409],
+    projected: [Outcome.Applied, Outcome.Replay]);
+```
+
+Read `endpoint.Metadata.GetRequiredMetadata<AtomicPostDocuments>()` from the route.
+Use ServiceDefinitionDocuments.ValidateAndProject on Service and follow the
+ServiceAtomicPostOperation.Process reference to Process.Reference. Serialize
+each document with ExecutionDefinitionJsonSerializer. The service revision is
+independent of the process revision. Include these documents explicitly in any
+catalog. Registering a route alone does not publish them to an external server.
+
+This profile shares one JSON code and 409 across the conflict decision, singleton
+mismatch and transition refusal. Only the latter two are rollbacks. The named
+read runs after commit and must return an explicit declared status. Any other
+status raises a host error after commit. The policy and read names identify
+host bindings. Their code and response body schemas are outside the document.

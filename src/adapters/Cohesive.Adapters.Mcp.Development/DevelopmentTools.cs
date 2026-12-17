@@ -91,6 +91,14 @@ internal sealed class DevelopmentTools(SemanticWorkspace workspace, DevelopmentG
         => Invoke(() => workspace.InspectInputs(expectedSnapshot, SdkLookup.IsPackageInput,
             (revision, paths, open) => lookup.Find(revision, paths, open, symbol, offset, limit)));
 
+    [McpServerTool(Name = "trace_post", ReadOnly = true, OpenWorld = false, UseStructuredContent = true)]
+    [Description("Trace an exact POST route template to its atomic process graph, rollback and response rules. Use workspace first for expectedSnapshot. Graph edges are possible paths, not observed execution.")]
+    public WorkspaceResult<JsonElement> TracePost(string route, string expectedSnapshot) => Invoke(() =>
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(expectedSnapshot);
+        return AtomicPostTrace.Read(workspace, route, expectedSnapshot);
+    });
+
     [McpServerTool(Name = "resolve", ReadOnly = true, OpenWorld = false, UseStructuredContent = true)]
     [Description("Find definition identities by identity, display name or owning source reference. Returns all matching candidates; never silently chooses an ambiguous name.")]
     public WorkspaceResult<WorkspacePage<WorkspaceSubject>> Resolve(string query, string expectedSnapshot, int offset = 0, int limit = 20)

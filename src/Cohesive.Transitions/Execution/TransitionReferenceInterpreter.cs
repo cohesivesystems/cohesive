@@ -1,4 +1,5 @@
 using System.Collections.Immutable;
+using System.Runtime.CompilerServices;
 using Cohesive.Execution;
 using Cohesive.Model.Expressions;
 using Cohesive.Model.Serialization;
@@ -157,23 +158,33 @@ public static class TransitionReferenceInterpreter
             TransitionObservationFrame.Sparse(observations),
             commitObservations is null ? null : TransitionObservationFrame.Sparse(commitObservations)));
 
-    sealed class Engine
+    sealed class Engine : PortableExpressionEvaluationContext
     {
         readonly CompiledTransitionPlan plan;
         readonly TransitionActivation activation;
         readonly bool subjectAbsent;
-        readonly PortableExpressionReferenceEvaluator evaluator = new(
+        static readonly PortableExpressionReferenceEvaluator evaluator = new(
             TransitionExpressionLanguage.Capabilities,
             interpreterName: "Transition reference interpreter");
         readonly Dictionary<ValueBindingId, PortableExpressionValue> bindings = [];
-        readonly Dictionary<FieldPath, PortableExpressionValue> candidate = [];
-        readonly Dictionary<TransitionObservationAccess, PortableValue> observedReads = [];
-        readonly List<TransitionObservationAccess> observedReadOrder = [];
-        readonly List<TransitionTraceEvent> trace = [];
-        readonly List<TransitionExecutedPatch> executedPatches = [];
-        readonly List<TransitionEmissionIntent> emissions = [];
-        readonly List<TransitionMachineMovement> movements = [];
-        readonly List<(ExecutionNodeId Node, TransitionMachineEdgeLink Link, Dictionary<ValueBindingId, PortableExpressionValue> Scope)> machineTargets = [];
+        ExecutionNodeId evaluationNode;
+        bool evaluatingCandidate;
+        Dictionary<ValueBindingId, PortableExpressionValue> evaluationScope;
+        // Bounded by plan lifetime and a short prefix. Only metadata goes here,
+        // never the activation, input, observed values, writes or emitted payloads.
+        const int SharedPositions = 16;
+        static readonly ConditionalWeakTable<CompiledTransitionPlan, TransitionTraceEvent?[]> metadata = new();
+        readonly TransitionTraceEvent?[] templates;
+        readonly ImmutableArray<TransitionTraceEvent>.Builder trace;
+
+        // A creation can return without a read, patch, emission or movement. Only
+        // the path that produces one needs storage. Trace every occurrence separately.
+        Dictionary<FieldPath, PortableExpressionValue>? candidateIndex;
+        OrderedDictionary<TransitionObservationAccess, PortableValue>? observedReads;
+        List<TransitionExecutedPatch>? changedPatches;
+        List<TransitionEmissionIntent>? emissions;
+        List<TransitionMachineMovement>? movements;
+        List<(ExecutionNodeId Node, TransitionMachineEdgeLink Link, Dictionary<ValueBindingId, PortableExpressionValue> Scope)>? machineTargets;
         Dictionary<FieldPath, ValueContract>? additionalObservationContracts;
         TransitionObservationFrame observation;
 
@@ -183,9 +194,14 @@ public static class TransitionReferenceInterpreter
             bool subjectAbsent)
         {
             this.plan = plan;
+            templates = metadata.GetValue(plan, static _ => new TransitionTraceEvent?[SharedPositions]);
+            // A simple creation records initialization and its outcome. When full,
+            // the builder can transfer the array directly to the decision.
+            trace = ImmutableArray.CreateBuilder<TransitionTraceEvent>(subjectAbsent ? 2 : 4);
             this.activation = activation;
             this.subjectAbsent = subjectAbsent;
             observation = activation.Observation;
+            evaluationScope = bindings;
         }
 
         public TransitionDecision Run()
@@ -196,7 +212,6 @@ public static class TransitionReferenceInterpreter
                 if (activationFailure is not null)
                     return Failure(TransitionDecisionKind.InfrastructureFailure, activationFailure);
 
-                bindings[TransitionBindingIds.Input] = PortableExpressionValue.FromPortable(activation.Input);
                 if (subjectAbsent)
                     InitializeSubject();
 
@@ -209,7 +224,7 @@ public static class TransitionReferenceInterpreter
                         precondition.Id,
                         candidateState: false,
                         operation: "Transition admission predicate");
-                    AddTrace(
+                    AddMetadata(
                         TransitionTraceEventKind.AdmissionEvaluated,
                         precondition.Id,
                         detail: admitted ? "true" : "false");
@@ -220,7 +235,7 @@ public static class TransitionReferenceInterpreter
                             plan.Definition.Outcome,
                             precondition.Id,
                             candidateState: false);
-                        AddTrace(
+                        AddMetadata(
                             TransitionTraceEventKind.OutcomeReturned,
                             precondition.Id,
                             detail: TransitionDecisionKind.AdmissionRejected.ToString());
@@ -258,7 +273,7 @@ public static class TransitionReferenceInterpreter
                         terminal.Kind,
                         terminal.Outcome,
                         retainedPatches: [],
-                        retainedEmissions: [.. emissions],
+                        retainedEmissions: emissions is null ? [] : [.. emissions],
                         retainedMovements: []);
                 }
 
@@ -270,9 +285,8 @@ public static class TransitionReferenceInterpreter
                     throw Invalid(TransitionExecutionDiagnosticCodes.MachinePreservationViolated,
                         "The operation declared preservation but changed the entity machine classification.", plan.Definition.Body.Id);
 
-                var changed = executedPatches.Where(static patch => patch.Changed).ToImmutableArray();
                 var kind = terminal.Kind;
-                if (kind == TransitionDecisionKind.NoChange && !changed.IsDefaultOrEmpty)
+                if (kind == TransitionDecisionKind.NoChange && changedPatches is not null)
                 {
                     throw Invalid(
                         TransitionExecutionDiagnosticCodes.NoChangeModifiedState,
@@ -280,14 +294,16 @@ public static class TransitionReferenceInterpreter
                         terminal.Node);
                 }
                 if (kind == TransitionDecisionKind.Applied
-                    && changed.IsDefaultOrEmpty
-                    && movements.Count == 0
+                    && changedPatches is null
+                    && movements is null
                     && !subjectAbsent)
                 {
                     kind = TransitionDecisionKind.NoChange;
                     // Receipt evidence describes the realized decision, including no-op normalization,
                     // rather than retaining the authored Applied category after it has changed.
-                    var outcomeIndex = trace.FindLastIndex(static item => item.Kind == TransitionTraceEventKind.OutcomeReturned);
+                    var outcomeIndex = trace.Count - 1;
+                    while (trace[outcomeIndex].Kind != TransitionTraceEventKind.OutcomeReturned)
+                        outcomeIndex--;
                     trace[outcomeIndex] = new(trace[outcomeIndex].Sequence, TransitionTraceEventKind.OutcomeReturned,
                         terminal.Node, detail: kind.ToString());
                 }
@@ -295,9 +311,9 @@ public static class TransitionReferenceInterpreter
                 return Complete(
                     kind,
                     terminal.Outcome,
-                    retainedPatches: changed,
-                    retainedEmissions: [.. emissions],
-                    retainedMovements: [.. movements]);
+                    retainedPatches: changedPatches is null ? [] : [.. changedPatches],
+                    retainedEmissions: emissions is null ? [] : [.. emissions],
+                    retainedMovements: movements is null ? [] : [.. movements]);
             }
             catch (TransitionRuntimeDecisionException exception)
             {
@@ -383,7 +399,7 @@ public static class TransitionReferenceInterpreter
             Dictionary<ValueBindingId, PortableExpressionValue> scope)
         {
             var value = Evaluate(let.Value, let.Id, candidateState: false, scope);
-            _ = ValidateTyped(value, let.Contract, let.Id);
+            CheckTyped(value, let.Contract, let.Id);
             scope.Add(let.Binding, value);
             AddTrace(TransitionTraceEventKind.BindingCreated, let.Id, detail: let.Binding.Value);
             return null;
@@ -432,7 +448,7 @@ public static class TransitionReferenceInterpreter
             Dictionary<ValueBindingId, PortableExpressionValue> scope)
         {
             var value = Evaluate(match.Value, match.Id, candidateState: false, scope);
-            _ = ValidateTyped(value, match.Contract, match.Id);
+            CheckTyped(value, match.Contract, match.Id);
             foreach (var matchCase in match.Cases)
             {
                 if (!RuntimeEquals(value, PortableExpressionValue.FromPortable(matchCase.Pattern)))
@@ -491,9 +507,7 @@ public static class TransitionReferenceInterpreter
                     $"Patch operation '{update.Operation.GetType().Name}' is unsupported.",
                     update.Id)
             };
-            WriteCandidate(executed.Path, PortableExpressionValue.FromPortable(executed.After));
-            executedPatches.Add(executed);
-            TracePatch(executed, TransitionTraceEventKind.PatchExecuted);
+            RecordPatch(executed, TransitionTraceEventKind.PatchExecuted);
             return null;
         }
 
@@ -729,7 +743,7 @@ public static class TransitionReferenceInterpreter
                 emit.Id,
                 TransitionExpressionSiteKind.EmissionPayload) ?? new ValueContract();
             var payload = EvaluateTyped(emit.Payload, contract, emit.Id, candidateState: false, scope);
-            emissions.Add(new(emit.Id, emit.Contract, payload));
+            (emissions ??= []).Add(new(emit.Id, emit.Contract, payload));
             AddTrace(
                 TransitionTraceEventKind.EmissionProduced,
                 emit.Id,
@@ -748,7 +762,7 @@ public static class TransitionReferenceInterpreter
                     $"Compiled Machine edge '{movement.Edge.Value}' is unavailable.",
                     movement.Id);
 
-            var evaluation = CreateEvaluationContext(movement.Id, candidateState: false, scope);
+            var evaluation = EvaluationContextFor(movement.Id, candidateState: false, scope);
             var admitted = PortableExpressionReferenceEvaluator.RequireBoolean(
                 evaluator.Evaluate(link.SourceConfiguration, evaluation), "Machine source configuration");
             if (admitted && !link.AdmissionGuards.IsEmpty)
@@ -775,7 +789,7 @@ public static class TransitionReferenceInterpreter
                     movement.Id,
                     candidateState: false,
                     scope);
-                AddTrace(
+                AddMetadata(
                     TransitionTraceEventKind.OutcomeReturned,
                     movement.Id,
                     detail: TransitionDecisionKind.AdmissionRejected.ToString());
@@ -794,14 +808,12 @@ public static class TransitionReferenceInterpreter
                     new EvaluatedSetTransitionPatch(assignment.Value),
                     before.ToPortable(assignment.Value.Contract),
                     assignment.Value);
-                WriteCandidate(assignment.Path, PortableExpressionValue.FromPortable(assignment.Value));
-                executedPatches.Add(executed);
                 assignments.Add(executed);
-                TracePatch(executed, TransitionTraceEventKind.PatchExecuted);
+                RecordPatch(executed, TransitionTraceEventKind.PatchExecuted);
             }
 
-            machineTargets.Add((movement.Id, link, scope));
-            movements.Add(new(
+            (machineTargets ??= []).Add((movement.Id, link, scope));
+            (movements ??= []).Add(new(
                 movement.Id,
                 movement.Machine,
                 movement.Edge,
@@ -818,12 +830,10 @@ public static class TransitionReferenceInterpreter
             OutcomeTransitionNode outcome,
             Dictionary<ValueBindingId, PortableExpressionValue> scope)
         {
-            var value = EvaluateTyped(
-                outcome.Value,
-                plan.Definition.Outcome,
-                outcome.Id,
-                candidateState: false,
-                scope);
+            // Keep expression capability checks and runtime validation on every return.
+            var result = Evaluate(outcome.Value, outcome.Id, candidateState: false, scope);
+            plan.LiteralOutcomes.TryGetValue(outcome.Value, out var literal);
+            var value = ValidateTyped(result, plan.Definition.Outcome, outcome.Id, literal);
             var kind = outcome.Disposition switch
             {
                 TransitionOutcomeDisposition.Applied => TransitionDecisionKind.Applied,
@@ -834,13 +844,16 @@ public static class TransitionReferenceInterpreter
                     $"Outcome '{outcome.Id.Value}' has no supported disposition.",
                     outcome.Id)
             };
-            AddTrace(TransitionTraceEventKind.OutcomeReturned, outcome.Id, detail: kind.ToString());
+            AddMetadata(TransitionTraceEventKind.OutcomeReturned, outcome.Id, detail: kind.ToString());
             return new(kind, value, outcome.Id);
         }
 
         void RecomputeAffectedDerivedFields()
         {
-            HashSet<FieldPath> changed = [.. executedPatches.Where(static patch => patch.Changed).Select(static patch => patch.Path)];
+            if (plan.DerivedFields.IsEmpty || changedPatches is null)
+                return;
+
+            HashSet<FieldPath> changed = [.. changedPatches.Select(static patch => patch.Path)];
             foreach (var derived in plan.DerivedFields)
             {
                 if (!derived.DirectDependencies.Any(dependency => changed.Any(path => path.Overlaps(dependency))))
@@ -860,11 +873,9 @@ public static class TransitionReferenceInterpreter
                     new EvaluatedSetTransitionPatch(after),
                     before.ToPortable(derived.Contract),
                     after);
-                WriteCandidate(derived.Path, PortableExpressionValue.FromPortable(after));
-                executedPatches.Add(executed);
                 if (executed.Changed)
                     changed.Add(executed.Path);
-                TracePatch(executed, TransitionTraceEventKind.DerivedFieldRecomputed);
+                RecordPatch(executed, TransitionTraceEventKind.DerivedFieldRecomputed);
             }
         }
 
@@ -873,7 +884,7 @@ public static class TransitionReferenceInterpreter
             if (plan.Definition.MachineBinding is not { } binding) return null;
             try
             {
-                return binding.Classify(evaluator, CreateEvaluationContext(plan.Definition.Body.Id, candidateState, scope: null));
+                return binding.Classify(evaluator, EvaluationContextFor(plan.Definition.Body.Id, candidateState, scope: null));
             }
             catch (InvalidOperationException error) when (error is not TransitionRuntimeDecisionException)
             {
@@ -883,6 +894,8 @@ public static class TransitionReferenceInterpreter
 
         void ValidateMachineTargets()
         {
+            if (machineTargets is null)
+                return;
             foreach (var target in machineTargets)
             {
                 if (!EvaluateBoolean(target.Link.TargetConfiguration, target.Node, candidateState: true,
@@ -904,7 +917,7 @@ public static class TransitionReferenceInterpreter
                     candidateState: true,
                     operation: "Transition invariant",
                     bindings);
-                AddTrace(
+                AddMetadata(
                     TransitionTraceEventKind.InvariantEvaluated,
                     invariant.Id,
                     detail: holds ? "true" : "false");
@@ -923,18 +936,17 @@ public static class TransitionReferenceInterpreter
             ExecutionNodeId node,
             bool candidateState,
             Dictionary<ValueBindingId, PortableExpressionValue>? scope = null) =>
-            evaluator.Evaluate(expression, CreateEvaluationContext(node, candidateState, scope));
+            evaluator.Evaluate(expression, EvaluationContextFor(node, candidateState, scope));
 
-        PortableExpressionEvaluationContext CreateEvaluationContext(ExecutionNodeId node, bool candidateState,
+        PortableExpressionEvaluationContext EvaluationContextFor(ExecutionNodeId node, bool candidateState,
             Dictionary<ValueBindingId, PortableExpressionValue>? scope)
         {
-            var visible = scope ?? bindings;
-            return new()
-            {
-                ResolveBinding = binding => ResolveBinding(binding, node, candidateState, visible),
-                ResolveField = (binding, path) => ResolveField(binding, path, node, candidateState, visible),
-                ResolveParameter = parameter => ResolveParameter(parameter)
-            };
+            // Evaluation is synchronous. Only this decision owns these resolvers, and
+            // each expression completes before the next node selects its scope.
+            evaluationNode = node;
+            evaluatingCandidate = candidateState;
+            evaluationScope = scope ?? bindings;
+            return this;
         }
 
         bool EvaluateBoolean(
@@ -955,10 +967,21 @@ public static class TransitionReferenceInterpreter
             Dictionary<ValueBindingId, PortableExpressionValue>? scope = null) =>
             ValidateTyped(Evaluate(expression, node, candidateState, scope), contract, node);
 
+        // Parameters, let bindings and match inputs stay in the evaluator. Only concrete
+        // observations bypass wrapping. Other states keep the ordinary terminal diagnostics.
+        void CheckTyped(PortableExpressionValue value, ValueContract contract, ExecutionNodeId node)
+        {
+            if (value.State == PortableValueState.Concrete)
+                RequireValid(PortableExecutionValidator.ValidateConcrete(contract, value.Observation, plan.ShapeGraph), node);
+            else
+                _ = ValidateTyped(value, contract, node);
+        }
+
         PortableValue ValidateTyped(
             PortableExpressionValue value,
             ValueContract contract,
-            ExecutionNodeId node)
+            ExecutionNodeId node,
+            PortableValue? literal = null)
         {
             if (value.State == PortableValueState.Failed && value.Failure is not null)
             {
@@ -976,8 +999,13 @@ public static class TransitionReferenceInterpreter
                     node);
             }
 
-            var portable = value.ToPortable(contract);
-            var validation = PortableExecutionValidator.Validate(portable, plan.ShapeGraph);
+            var portable = literal ?? value.ToPortable(contract);
+            RequireValid(PortableExecutionValidator.Validate(portable, plan.ShapeGraph), node);
+            return portable;
+        }
+
+        static void RequireValid(DocumentValidationResult validation, ExecutionNodeId node)
+        {
             if (!validation.IsValid)
             {
                 throw Invalid(
@@ -986,40 +1014,37 @@ public static class TransitionReferenceInterpreter
                     + string.Join("; ", validation.Diagnostics.Select(static diagnostic => diagnostic.Message)),
                     node);
             }
-            return portable;
         }
 
-        PortableExpressionValue ResolveBinding(
-            ValueBindingId binding,
-            ExecutionNodeId node,
-            bool candidateState,
-            IReadOnlyDictionary<ValueBindingId, PortableExpressionValue> scope)
+        public override PortableExpressionValue ResolveBinding(ValueBindingId binding)
         {
             if (binding == TransitionBindingIds.Observation)
-                return candidateState ? ReadCandidateWhole(node) : ReadOriginal(access: TransitionObservationAccess.Whole, node);
-            if (scope.TryGetValue(binding, out var value))
+                return evaluatingCandidate
+                    ? ReadCandidateWhole(evaluationNode)
+                    : ReadOriginal(access: TransitionObservationAccess.Whole, evaluationNode);
+            // The compiler reserves Input. Like Observation, it is never a local binding.
+            if (binding == TransitionBindingIds.Input)
+                return PortableExpressionValue.FromPortable(activation.Input);
+            if (evaluationScope.TryGetValue(binding, out var value))
                 return value;
             return PortableExpressionValue.Absent;
         }
 
-        PortableExpressionValue ResolveField(
-            ValueBindingId? binding,
-            FieldPath path,
-            ExecutionNodeId node,
-            bool candidateState,
-            IReadOnlyDictionary<ValueBindingId, PortableExpressionValue> scope)
+        public override PortableExpressionValue ResolveField(ValueBindingId? binding, FieldPath path)
         {
             var selected = binding ?? TransitionBindingIds.Observation;
             if (selected == TransitionBindingIds.Observation)
-                return candidateState ? ReadCandidate(path, node) : ReadOriginal(TransitionObservationAccess.At(path), node);
+                return evaluatingCandidate
+                    ? ReadCandidate(path, evaluationNode)
+                    : ReadOriginal(TransitionObservationAccess.At(path), evaluationNode);
             if (selected == TransitionBindingIds.Input)
                 return PortableExpressionValue.FromPortable(activation.Input).Project(path);
-            if (scope.TryGetValue(selected, out var value))
+            if (evaluationScope.TryGetValue(selected, out var value))
                 return value.Project(path);
             return PortableExpressionValue.Absent;
         }
 
-        PortableExpressionValue ResolveParameter(string parameter)
+        public override PortableExpressionValue ResolveParameter(string parameter)
         {
             // Metadata belongs to the compiled plan; values and validation remain invocation-local.
             if (!plan.Parameters.TryGetValue(parameter, out var prepared))
@@ -1028,12 +1053,37 @@ public static class TransitionReferenceInterpreter
                 prepared = (path, ResolveRelativeContract(plan.Definition.Input, path), new($"input/{parameter}"));
             }
             var value = PortableExpressionValue.FromPortable(activation.Input).Project(prepared.Path);
-            _ = ValidateTyped(value, prepared.Contract, prepared.Node);
+            CheckTyped(value, prepared.Contract, prepared.Node);
             return value;
         }
 
         PortableExpressionValue ReadCandidate(FieldPath path, ExecutionNodeId node)
         {
+            // The commit list already holds the candidate until a no-op or a
+            // reconstruction needs an index. Bound linear lookup to short patches.
+            const int scanLimit = 4;
+            if (candidateIndex is null)
+            {
+                if (changedPatches is null)
+                    return ReadOriginal(TransitionObservationAccess.At(path), node);
+                if (changedPatches.Count > scanLimit)
+                    return ReadIndexedCandidate(path, node);
+                for (var i = changedPatches.Count - 1; i >= 0; i--)
+                {
+                    var patch = changedPatches[i];
+                    if (patch.Path == path)
+                        return PortableExpressionValue.FromPortable(patch.After);
+                    if (patch.Path.Segments.Length != path.Segments.Length && patch.Path.Overlaps(path))
+                        return ReadIndexedCandidate(path, node);
+                }
+                return ReadOriginal(TransitionObservationAccess.At(path), node);
+            }
+            return ReadIndexedCandidate(path, node);
+        }
+
+        PortableExpressionValue ReadIndexedCandidate(FieldPath path, ExecutionNodeId node)
+        {
+            var candidate = IndexCandidate();
             if (candidate.TryGetValue(path, out var exact))
                 return exact;
 
@@ -1076,33 +1126,46 @@ public static class TransitionReferenceInterpreter
         {
             var original = ReadOriginal(TransitionObservationAccess.Whole, node);
             var aggregate = original.RequireObservation("candidate-state reconstruction");
-            foreach (var entry in candidate.OrderBy(
+            if (candidateIndex is null && changedPatches is null)
+                return PortableExpressionValue.FromObservation(aggregate);
+            foreach (var entry in IndexCandidate().OrderBy(
                          static entry => entry.Key,
                          TransitionStructuralOrdering.FieldPaths))
                 aggregate = aggregate.WithField(entry.Key, entry.Value.RequireObservation("candidate-state reconstruction"));
             return PortableExpressionValue.FromObservation(aggregate);
         }
 
-        void WriteCandidate(FieldPath path, PortableExpressionValue value) => candidate[path] = value;
+        Dictionary<FieldPath, PortableExpressionValue> IndexCandidate()
+        {
+            if (candidateIndex is not null)
+                return candidateIndex;
+
+            candidateIndex = new(changedPatches?.Count ?? 0);
+            if (changedPatches is not null)
+                foreach (var patch in changedPatches)
+                    candidateIndex[patch.Path] = PortableExpressionValue.FromPortable(patch.After);
+            return candidateIndex;
+        }
 
         PortableExpressionValue ReadOriginal(
             TransitionObservationAccess access,
             ExecutionNodeId node)
         {
-            if (!TryResolveFrame(observation, access, out var portable))
+            // Only the immutable original frame is shared within this decision. Candidate
+            // writes stay separate and fresh commit evidence must always be resolved anew.
+            if (observedReads is null || !observedReads.TryGetValue(access, out var portable))
             {
-                throw Infrastructure(
-                    TransitionExecutionDiagnosticCodes.ObservationUnavailable,
-                    $"Required aggregate observation '{access}' was not supplied.",
-                    node);
+                if (!TryResolveFrame(observation, access, out portable))
+                {
+                    throw Infrastructure(
+                        TransitionExecutionDiagnosticCodes.ObservationUnavailable,
+                        $"Required aggregate observation '{access}' was not supplied.",
+                        node);
+                }
+                (observedReads ??= []).Add(access, portable);
             }
 
-            AddTrace(TransitionTraceEventKind.ObservationRead, node, access: access);
-            if (!observedReads.ContainsKey(access))
-            {
-                observedReads.Add(access, portable);
-                observedReadOrder.Add(access);
-            }
+            AddMetadata(TransitionTraceEventKind.ObservationRead, node, access: access);
             return PortableExpressionValue.FromPortable(portable);
         }
 
@@ -1165,12 +1228,12 @@ public static class TransitionReferenceInterpreter
                 atomicPatchAndEmissions: commitRequired
                     && (subjectCreationCommitted || !retainedPatches.IsDefaultOrEmpty)
                     && !retainedEmissions.IsDefaultOrEmpty,
-                commitRequired && !subjectAbsent ? [.. observedReadOrder] : []);
+                commitRequired && !subjectAbsent && observedReads is not null ? [.. observedReads.Keys] : []);
 
-            if (commitRequired && activation.CommitObservation is not null)
+            if (commitRequired && activation.CommitObservation is not null && observedReads is not null)
             {
                 List<TransitionObservationConflict> conflicts = [];
-                foreach (var access in observedReadOrder)
+                foreach (var (access, expected) in observedReads)
                 {
                     if (!TryResolveFrame(activation.CommitObservation, access, out var fresh))
                     {
@@ -1198,7 +1261,6 @@ public static class TransitionReferenceInterpreter
                             TransitionDecisionKind.InfrastructureFailure,
                             fresh.Failure);
                     }
-                    var expected = observedReads[access];
                     if (expected != fresh)
                         conflicts.Add(new(access, expected, fresh));
                 }
@@ -1214,7 +1276,7 @@ public static class TransitionReferenceInterpreter
                         new(
                             commitRequired: false,
                             atomicPatchAndEmissions: false,
-                            concurrencyObservations: [.. observedReadOrder]),
+                            concurrencyObservations: [.. observedReads.Keys]),
                         conflicts: [.. conflicts],
                         diagnostics: [],
                         Evidence());
@@ -1252,7 +1314,7 @@ public static class TransitionReferenceInterpreter
         TransitionExecutionEvidence Evidence() => new(
             plan.DefinitionReference,
             activation.Id,
-            [.. trace], plan.Definition.MachineBinding);
+            trace.DrainToImmutable(), plan.Definition.MachineBinding);
 
         DocumentValidationDiagnostic? ValidateActivation()
         {
@@ -1447,18 +1509,41 @@ public static class TransitionReferenceInterpreter
         static FieldPath Suffix(FieldPath path, int skipped) =>
             new([.. path.Segments.Skip(skipped)]);
 
-        void TracePatch(TransitionExecutedPatch patch, TransitionTraceEventKind kind) => AddTrace(
-            kind,
-            patch.Node,
-            path: patch.Path,
-            before: patch.Before,
-            after: patch.After,
-            changed: patch.Changed);
+        void RecordPatch(TransitionExecutedPatch patch, TransitionTraceEventKind kind)
+        {
+            // Even an unchanged write must satisfy later candidate reads without
+            // adding another original read. It cannot live in the commit list.
+            var changed = patch.Changed;
+            if (!changed || candidateIndex is not null)
+                IndexCandidate()[patch.Path] = PortableExpressionValue.FromPortable(patch.After);
+            if (changed)
+                (changedPatches ??= []).Add(patch);
+            AddTrace(kind, patch.Node, path: patch.Path, before: patch.Before, after: patch.After, changed: changed);
+        }
+
+        // Sequence is the slot index. A different branch, read path or predicate
+        // result always gets its own event. A race can only cost an extra allocation.
+        void AddMetadata(TransitionTraceEventKind kind, ExecutionNodeId node,
+            TransitionObservationAccess? access = null, string? detail = null)
+        {
+            var sequence = trace.Count;
+            var prior = sequence < templates.Length ? Volatile.Read(ref templates[sequence]) : null;
+            if (prior is not null && prior.Kind == kind && prior.Node == node
+                && prior.Access == access && prior.Detail == detail)
+            {
+                trace.Add(prior);
+                return;
+            }
+
+            var item = new TransitionTraceEvent(sequence, kind, node, access, detail: detail);
+            if (prior is null && sequence < templates.Length)
+                Interlocked.CompareExchange(ref templates[sequence], item, null);
+            trace.Add(item);
+        }
 
         void AddTrace(
             TransitionTraceEventKind kind,
             ExecutionNodeId node,
-            TransitionObservationAccess? access = null,
             FieldPath? path = null,
             ExecutionNodeId? selectedCase = null,
             PortableValue? before = null,
@@ -1470,7 +1555,7 @@ public static class TransitionReferenceInterpreter
             trace.Count,
             kind,
             node,
-            access,
+            access: null,
             path,
             selectedCase,
             before,

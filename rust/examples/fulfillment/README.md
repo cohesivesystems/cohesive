@@ -4,6 +4,201 @@ The [Lean application](../../../lean/Examples/Benchmark.lean) runs on PostgreSQL
 through a native Rust host. This is a development baseline for
 [#725](https://github.com/cohesivesystems/cohesive/issues/725).
 The service runs without Aspire, .NET, Lean or an evaluator at runtime.
+This page describes the PostgreSQL-only profile. For inventory in Cosmos,
+see [mixed storage and external requests](../REALIZATION.md).
+
+The [reserve transition](../../../lean/Examples/Shared/StockEvents.lean)
+records `StockReserved` and, on depletion, `StockDepleted` in the same
+PostgreSQL receipt as the decision. The G0 HTTP contract is unchanged.
+Inspect the stored decisions after a run with
+
+```sql
+SELECT jsonb_array_length(decision->'emissions') AS events,
+       count(*) AS decisions, avg(pg_column_size(decision)) AS mean_bytes
+FROM cohesive.receipts
+WHERE operation = 'fulfillment/reserve'
+GROUP BY 1 ORDER BY 1;
+```
+
+This measures the JSONB decision column alone. It excludes indexes, other
+receipt fields, WAL and any future delivery mechanism. A later release
+compensates the stock change and leaves the reservation receipt intact.
+
+## Declaring entity HTTP routes
+
+```lean
+def entityApi : Api where
+  name := "entities"
+  endpoints := [
+    .post "draft" "/orders" draft,
+    .get "order" "/orders/{id}" orderSummary,
+    .get "stock" "/inventory/{id}" stockSummary,
+    .action "submit" "/orders/{id}/submit" submit (.fixed ())
+      (respond { submitted => 200, notDraft => 409 }) orderSummary .code ]
+```
+
+The [linker](../../../lean/Cohesive/Portable/Link.lean) checks exact
+operation references, the status table and the projection's root. The
+generated codec carries the `http-action` requirement. Rebuild the deployment
+before using this host. Existing database pins still require an explicit
+upgrade or a fresh database.
+
+* Use `.fixed ()` for an empty command, or a typed record such as
+  `.fixed row{ held := true }` for a bodyless action. The caller cannot
+  override it. Both Lean and Rust check fixed arguments before serving.
+* Use `.json` to bind the command schema including defaults and refinements.
+  Duplicate members and malformed JSON fail with 400, unsupported media
+  with 415, and structured input issues with 422. Model guards run later.
+* Each outcome has an explicit status. Success returns a point projection
+  of the committed row. A rejection returns only the wire code with `.code`
+  or the status and code with `.problem`. Missing subjects return an empty 404.
+* The [router](../../src/host/postgres/http.rs) uses a trusted deployment
+  partition and one fresh occurrence per direct command POST. A stale revision fails with
+  412 before execution. An uncertain write can have committed. Repeating a
+  direct command creates a new occurrence. Use the durable workflow admission endpoint
+  for retries that need a retained identity.
+* Mount `pg.http_router().await?` after verifying the deployment. In a mixed Axum
+  service this supplies the fallback. Explicit host routes win, so keep their
+  paths disjoint. No JSON Lines alias is needed for HTTP dispatch.
+
+The design follows [Cohesive.Api](../../../src/Cohesive.Api/README.md),
+[execution bindings](../../../src/Cohesive.Api.Execution/README.md) and the
+[ASP.NET transition adapter](../../../src/adapters/Cohesive.Adapters.AspNet/Entities/TransitionEntityApiOperationBinding.cs).
+The API owns presentation, the runtime owns the commit, and rejection never
+discloses a candidate. This first profile supports one entity key and a
+whole command or constant record. Composite request mapping, authorization,
+OpenAPI and receipt-backed entity clients remain separate work. The memory
+receipt adapter rejects HTTP bindings.
+
+## Order details and availability
+
+[Benchmark.viewApi](../../../lean/Examples/Benchmark.lean) binds two GETs
+to the same typed `details` catalog query. The HTTP adapter passes the
+decoded key directly to the query. No JSON Lines alias is needed.
+
+The [Lean declarations](../../../lean/README.md#project-a-catalog-query-over-http)
+reuse one reservation projection with different identity labels. Each view
+captures its query. Both endpoints inherit [response limits](../../../lean/README.md#api-defaults-and-overrides)
+from the orders API. Lean resolves per-field overrides before export.
+Named and inline GETs lower to the same ordered selectors and response limits. No
+projection function crosses the wire. The [client test](workflow_http.py)
+changes the routes and projections in Lean and exercises the generated
+TypeScript against the same Rust host.
+
+The [view syntax](../../../lean/README.md#how-paths-work) checks each
+receiver against its scope. The fulfillment projection selects
+`line.stock!.available`. A different view may choose `line.stock?.available`
+and receive a nullable number. A selection such as
+`order.reservations[*].stock?.available` preserves missing entries as null.
+The first projection uses the query's collected items, so it issues no
+additional stock reads.
+
+| GET | Existing order | Existing order with no reservations |
+|---|---|---|
+| `/orders/{id}/details` | Order ID, status and reservations with `id` | Order with `reservations: []` |
+| `/orders/{id}/availability` | Reservation array with `reservationId` | `[]` |
+
+A missing order gives an empty 404 for either route. Items include SKU,
+quantity and current available stock. The C# [reference endpoints](https://github.com/cohesivesystems/cohesive-evals/blob/2859341b0836965113c317177d35351e05facae5/cross-layer/order-fulfillment/conditions/cohesive/src/Fulfillment.Application/Program.cs)
+also build both replies from one details read. Querying availability
+directly would lose the distinction between absence and an empty order.
+
+* The [planner](../../src/plan/view.rs) resolves the text key, collection,
+  sort field and scalar slots before serving. A duplicate root, absent
+  required join partner or projected integer outside the signed 32-bit range
+  fails the read with 500 `ExecutionFailed`. No partial list is returned.
+* The C# [nested assembler tests](../../../src/Cohesive.Adapters.Aspire.Tests/NestedResultTests.cs)
+  cover grouping repeated join rows by identity and conflicting duplicates.
+  Here `collect` already supplies one bag per parent. Views retain duplicates
+  and sort stably by UTF-16 ordinal reservation ID in Rust. Any identity
+  grouping belongs in the relation.
+* The [reference response limits](https://github.com/cohesivesystems/cohesive-evals/blob/2859341b0836965113c317177d35351e05facae5/cross-layer/order-fulfillment/conditions/cohesive/src/Fulfillment.Application/ReadResults.cs)
+  apply independently to each final response. More than 1,000 items or
+  1,000,000 bytes of [compact web JSON](../../src/host/postgres/http/encoding.rs)
+  gives 422 `ReadResultTooLarge`. The row limit counts
+  all emitted collection elements, including any additional `[*]` maps.
+  These are materialized response limits.
+  They do not bound database work or peak memory.
+
+Generate a pinned client after building the deployment with the database feature.
+
+```sh
+mkdir -p rust/target/views
+rust/target/release/cohesive view-types rust/target/benchmark.cohesive > rust/target/views/views.ts
+cp rust/browser/runtime.ts rust/target/views/
+```
+
+```ts
+import { views } from "./views.js"
+
+const order = await views.details(origin, orderId)
+const lines = await views.availability(origin, orderId)
+```
+
+An empty 404 resolves to `undefined`. A failed projection throws
+`ViewHttpError` with its status and code. Each call observes a fresh
+snapshot, so a concurrent update may change the result between requests.
+
+## Workflow admission and polling
+
+[Benchmark.workflowApi](../../../lean/Examples/Benchmark.lean) binds
+one exact workflow to a POST, a GET and a result projection. The host owns
+the partition. The input profile accepts a flat JSON object with exactly
+the workflow fields plus a distinct nonblank text identity. Text must be
+nonblank without NUL. Integers must fit signed 32 bits. Flags are booleans.
+Malformed, duplicate, missing, extra or invalid fields return 400 before
+admission. Zero and negative quantities reach the domain. A non-JSON
+media type returns 415. A stale revision returns 412.
+
+| Request | Result |
+|---|---|
+| `POST /fulfillment` with `{"requestId":"R","orderId":"A","sku":"X","quantity":1}` | 202 with `operationId` and `resultUrl`. Repeat the same binding, identity and input to get the same receipt. |
+| Same identity with another binding or input | 409 `RequestIdentityConflict`, even at capacity |
+| New identity at capacity | Empty 503. Existing admissions remain visible. |
+| GET the returned URL | Empty 202 while pending, 200 with `status` and `outcome` for a public result, or 500 `ExecutionFailed` |
+| GET an unknown ID or use another binding's poll route | Empty 404. Polling cannot admit or resume work. |
+
+The [dispatcher](../../src/host/postgres/admission.rs) shares one worker
+across router mounts on the same application. Read results are never cached.
+A deployment selects local retention or [automatic recovery](../../RECOVERY.md).
+Storage errors are distinct from retained execution failures. On an uncertain
+admission retry the original input under its original key within the retention
+lifetime. Keep one active dispatcher per deployment.
+
+This follows the C# [start contracts](../../../src/Cohesive/Execution/ProcessStartContracts.cs)
+and [durable admission](../../../src/adapters/Cohesive.Adapters.DurableTask/DurableTaskProcessStartAdmission.cs)
+in resolving replays and conflicts before consuming quota. The G0 profile
+uses one caller identity key per deployment and the existing empty 503 for
+capacity. C# also distinguishes command, idempotency and instance conflicts,
+checks authority grants and supports quota policy changes. This host assumes
+a trusted local scope. Binding isolation alone does not authorize a caller.
+
+Generate the paired TypeScript methods from a verified deployment using
+the CLI built with `databases`. From the repository root after packaging, run
+
+```sh
+mkdir -p rust/target/workflows
+rust/target/release/cohesive workflow-types rust/target/benchmark.cohesive > rust/target/workflows/workflows.ts
+cp rust/browser/runtime.ts rust/target/workflows/
+```
+
+```ts
+import { workflows } from "./workflows.js"
+
+const receipt = await workflows.fulfill(origin, {
+  requestId: "R", orderId: "A", sku: "X", quantity: 1
+})
+const result = await workflows.poll(origin, receipt.operationId)
+// null means pending, undefined means unknown, otherwise inspect result.outcome
+```
+
+The generated client pins the program revision and only projects the
+admission pairs. Poll once per call. The caller owns the polling interval
+and retry policy. Transport errors throw. `WorkflowHttpError` exposes the HTTP
+status and any workflow error code. With Node and the repository TypeScript
+compiler installed, run `python3 -B rust/examples/fulfillment/workflow_http.py`
+to rebind workflows and views in Lean, compile both clients, check recovery
+and compare optional and required reads after removing a stock row.
 
 ## Reproduce the development check
 
@@ -15,22 +210,131 @@ for each suite and publishes PostgreSQL only on loopback.
 (cd lean && lake build Examples.Proofs.Benchmark)
 bash rust/package.sh
 docker pull postgres:17-alpine
-python3 -B rust/examples/fulfillment/check.py --evals ../cohesive-evals
+python3 -B rust/examples/fulfillment/check.py --storage --evals ../cohesive-evals
 ```
 
-Omit `--evals` for the independent CI smoke test. It includes an intentional
+The `--storage` flag runs the Rust conformance tests against disposable
+databases, including a restart after a lost reply and a workflow replay after
+the HTTP process exits. Omit `--evals` for the independent CI smoke test. It includes an intentional
 receipt constraint failure (SQLSTATE 23514). The failed insert must leave
 no reservation. The earlier stock decrement and order submission must survive.
 It also checks compensation, replay, setup gating and the stored model pin.
-Run `cargo test --manifest-path rust/Cargo.toml --features databases --locked --example fulfillment`
-for capacity and encoding tests.
+Run `cargo test --manifest-path rust/Cargo.toml --features databases --locked --lib`
+for the projection, encoding and dispatcher tests.
 
 With a local evaluator checkout, [check.py](check.py) reads only the shared
 [public suite](https://github.com/cohesivesystems/cohesive-evals/blob/2859341b0836965113c317177d35351e05facae5/cross-layer/order-fulfillment/conditions/conventional/tests/contract_tests.py)
 and its HTTP client and error module from commit
 `2859341b0836965113c317177d35351e05facae5`. It runs the suite unchanged against
-its own seed on a second database. The baseline produces 52 observations.
+its own seed on a separate database. The baseline produces 52 observations.
 The evaluator working tree is unused. No grader or task is packaged.
+
+## Declare and build the deployment
+
+[BenchmarkDeployment.lean](../../../lean/Examples/BenchmarkDeployment.lean)
+binds the [application](../../../lean/Examples/Benchmark.lean) to a versioned
+PostgreSQL resource, an entity publication protocol, a process executor and
+an admission queue. Evaluate `deployment.diagnostics` in Lean to see all
+static policy gaps together. Export also checks application linking and
+transition obligations. The Rust driver checks the entire nested application,
+including whether every workflow can run on the serial executor.
+
+From `lean/` with the packaged SDK on PATH, build the two projections independently.
+
+```sh
+cohesive build Examples/BenchmarkApplication.lean application.cohesive
+cohesive deployment Examples/BenchmarkDeployment.lean benchmark.cohesive
+```
+
+The fulfillment binary requires a `postgres-serial/4` deployment. Rebuild
+bundles with `bash rust/package.sh` and initialize fresh disposable stores.
+This profile carries [ordered partition components](../../../lean/design/Storage.md#executable-partitions).
+The durable example stores inventory by SKU and reservations by a tuple of
+literal tag, scope and ID while keeping the same PostgreSQL journal.
+The storage pin includes the coordinator, secondary resources and placements
+alongside the application and partition. Only the journal pins admission
+capacity. Bump the infrastructure revision when changing the declaration. Deploy reviewed artifacts through a trusted channel.
+Checksums detect changes but cannot authenticate approvals.
+
+The local profile requires PostgreSQL 17 with a read committed session
+default and synchronous acknowledgment. Setup checks settings before DDL.
+Inspection reports the declaration and its digest under `deployment`, the
+observed session under `settings`, and mismatches under `drift`. The database
+URL stays outside the declaration. The adapter assumes homogeneous sessions
+across its pool. It does not provision PostgreSQL or change cluster defaults.
+
+`admission.acceptLoss?` records who accepts losing pending requests, polling
+handles and duplicate suppression on restart, and why. It applies only to the
+local queue in this composition. Its lifetime capacity must be between 1 and
+100,000. A missing owner or rationale blocks deployment. Queue acceptance
+cannot waive a storage requirement, request exclusive turns or supply a
+recovery scheduler. The [Lean proof](../../../lean/Examples/Proofs/Benchmark.lean)
+covers the durability diagnostic. Live checks and adapter tests cover separate
+premises. Approval authentication, expiry and revocation remain external.
+
+## Recover after a host crash
+
+The default benchmark permits queue loss. The durable application separately
+requires `durability := .required` on `fulfillment/submit@3`. Inspection
+lists the exact targets under `deployment.durableWorkflows` and the chosen
+executor under `deployment.infrastructure.processes`. To retain
+HTTP identities and continue admitted work automatically, provision a fresh
+database and use `rust/target/durablefulfillment.cohesive` from the package
+build in place of `benchmark.cohesive`. The [recovery guide](../../RECOVERY.md)
+covers the Lean deployment, PostgreSQL permissions, crash tests and limitations.
+
+## Serialize commands on selected keys
+
+The default `concurrency := .optimistic` lets commands evaluate concurrently and fences
+publication with a version check. In [Serialized.lean](../../../lean/Examples/Serialized.lean),
+inventory and reservations also require successive commands for the same
+key to observe state under a live transaction lock. Orders keep the default.
+
+```lean
+def orderedService : Application := { service with
+  revision := 4
+  entities := [
+    orders,
+    { inventory with concurrency := .serialized },
+    { reservations with concurrency := .serialized }] }
+
+def orderedDeployment := realize orderedService { localInfra with
+  id := "fulfillment/serialized"
+  entities := .keyedTransactions }
+```
+
+Build with `bash rust/package.sh`. To exercise this profile, use
+`rust/target/serialized.cohesive` in place of `benchmark.cohesive` in the
+commands below, with a fresh database for the changed application pin.
+The standalone archive retains the default. With `--evals`, the runner
+checks both deployments against the same public suite in separate databases.
+
+Look for two `serialized-commands` witnesses under `deployment.witnesses`
+and the `transactionLocks` permission check under `decisions` in
+`--inspect-infra`. An optimistic deployment produces
+`serializedCommandsUnavailable`. The [Lean theorem](../../../lean/Cohesive/Assurance.lean)
+requires evidence on the named resource. A Cosmos conditional write cannot
+discharge this obligation.
+
+The [adapter](../../src/host/postgres/concurrency.rs) takes a transaction-scoped
+advisory lock before reading the receipt or state, including for an absent
+key. At Read Committed, a separate read after waiting sees the preceding
+commit. For example, if a holder changes five units to three, the next
+one-unit reservation leaves two. The same transaction keeps the version
+fence and publishes the decision and receipt. Rejections, replay and rollback
+release the lock too. Direct commands and each workflow step use this protocol.
+Queries and the whole workflow acquire no such lock.
+
+The [C# receipt adapter](../../../src/adapters/Cohesive.Adapters.Postgres/PostgresTransitionReceipts.cs)
+locks during publication. This stronger guarantee starts before observation
+and requires every writer to use the same protocol on one authoritative
+database. The lock key uses 64 bits of SHA-256 over a versioned prefix
+and length-prefixed partition, root and local key. Collisions add contention.
+Each waiter occupies a pool connection and the 15-second statement timeout
+applies. Retry an uncertain commit with the same occurrence and intent.
+There is no FIFO guarantee. Losing the session prevents a detached calculation
+from committing through it. The calculation itself can still run, so
+`.exclusiveTurns` across failover remains unsupported.
 
 ## Run the service
 
@@ -38,18 +342,26 @@ Extract `rust/target/cohesive-fulfillment.tar.gz` on the build platform.
 Set `COHESIVE_POSTGRES_URL` to a dedicated empty UTF-8 PostgreSQL 17 database.
 The setup user needs permission to create the `cohesive` schema. The serving
 role needs schema usage, table reads, entity inserts and updates, receipt
-inserts and access to the identity sequence. The SQLx profile requires verified
+inserts, invocation inserts and outcome updates, and sequence access. The SQLx profile requires verified
 TLS except for explicit `sslmode=disable` with a loopback IP.
 
 ```sh
 echo '{"orders":[],"inventory":[{"sku":"widget","available":5}],"reservations":[]}' > seed.json
 FULFILLMENT_SETUP=1 ./fulfillment benchmark.cohesive --seed seed.json
+./fulfillment benchmark.cohesive --inspect-infra
 COHESIVE_ADDR=127.0.0.1:8080 ./fulfillment benchmark.cohesive
 ```
 
 Setup validates rows and reservation references before publication. Repeating
-setup fails. The listener checks the artifact digest and insert-only bindings
-against the deployment record. Use a fresh database when changing the model.
+setup fails. The host verifies the artifact digest, partition and schema
+format, the required primary keys, and logged tables and synchronization for
+the durable profile. Use a fresh database for format 3 and the `postgres-receipts/2`
+qualification profile. There is no automatic migration of rows or receipts.
+The [local API](../../../lean/Examples/Benchmark.lean) supplies the `order`,
+`stock` and `reservation` method names used by the [seed importer](seed.rs).
+HTTP workflow dispatch is independent of these aliases. See the
+[scope and storage design](../../../lean/design/WorkflowHttp.md#application-scope-and-storage-realization).
+
 There is no HTTP setup path. This local host supplies one fixed partition and
 has no authentication layer.
 
@@ -73,33 +385,105 @@ curl -sS "$base/orders/$ORDER_ID/details"
   on immediate compensation with the same quantity and no intervening write.
   They concern the decisions, independent of delivery and database behavior.
 * The [PostgreSQL adapter](../../src/host/postgres.rs) interprets the same
-  prepared commands and serial workflow as the local host. Each existing
-  command row is locked during its decision. Its mutation and receipt commit
-  together. The reservation command gets a private initializer on a vacant key
-  and can only insert. The deployment pins this choice. A workflow step is
-  identified by admission ID and compiled task slot, so this profile rejects
-  loops, forks, waits and child calls. A receipt collision fails the transaction.
+  [prepared command protocol](../../src/host/storage.rs) as the in-memory
+  reference. The serial process interpreter identifies each step by its
+  compiled task slot within a durable invocation. It excludes loops, forks,
+  waits and child calls because those require richer occurrence identities.
 * Key lookups run in PostgreSQL. Catalog queries read one ordered statement
   snapshot per invocation and execute filters, joins and collection in Rust.
   This JSONB adapter has no SQL pushdown. It rejects snapshots over 20,000
   source rows and retains the interpreter work limit. These limits can fail
   small results over large datasets. They are separate from the public limits
   of 1,000 reservations and 1,000,000 encoded bytes per view.
-* [main.rs](main.rs) maps the eight [public routes](https://github.com/cohesivesystems/cohesive-evals/blob/2859341b0836965113c317177d35351e05facae5/cross-layer/order-fulfillment/conditions/cohesive/CONTRACT.md)
-  to named application methods. JSON Lines names serve as local handles.
-  There is no public JSON Lines listener. [views.rs](views.rs) sorts by UTF-16
-  ordinal ID and encodes each response for its own size check.
-* [queue.rs](queue.rs) retains the first 1,000 admitted request identities and
+* The [Lean application](../../../lean/Examples/Benchmark.lean) owns entity routes,
+  workflow admission and polling, and both view projections.
+  [main.rs](main.rs) mounts the shared router. There is no public JSON Lines listener.
+* In the default deployment [the dispatcher](../../src/host/postgres/admission.rs) uses the declared capacity of 1,000 admitted request identities and
   results for this host lifetime. A single worker survives caller disconnects.
   Duplicate input returns the same operation even after failure or at capacity.
   A conflicting reuse returns 409. Physical failures surface as execution
   failures and can leave earlier steps committed. No automatic retry, crash
   recovery or isolation across independent intents is promised.
 
+## Inspect the storage binding
+
+`--inspect-infra` opens the same database as the serving host. It issues only
+inspection queries, starts no workers and exits before binding a port. It prints
+a JSON report with the expected model digest, partition, profile revision and
+one decision per storage requirement. The [storage witnesses](../REALIZATION.md#inspect-the-storage-proof)
+map each entity and requirement to a named resource and construction. A missing check produces a nonzero exit
+status. Connection and query failures can prevent a report and also fail closed.
+
+The [Lean rules](../../../lean/Cohesive/Infra.lean) connect semantic demands
+from the linked catalog to PostgreSQL. Each decision lists the required
+observations in `rule.checks`, the protocol in `rule.adapter`, and external
+conditions in `rule.assumptions`. The `missing` array lists every check that
+failed. An empty array qualifies that rule under its stated assumptions.
+
+| Requirement | Example gap | Operator response |
+| --- | --- | --- |
+| `create-if-absent` and both receipt profiles | `entityKey` | Restore the immediate primary key on `(root, route, key)` after reconciling duplicates. |
+| Both receipt profiles | `deploymentPin` or `writable` | Select the matching initialized database and a read-write session. |
+| `durable-receipts` | `loggedReceipts`, `fsync` or `synchronousCommit` | Check for lost decisions before restoring logged storage and synchronous local commits. |
+
+A failed durability check blocks this benchmark. Switching the application to
+`atomicReceipts` changes the semantic contract and the model digest. An operator
+cannot waive a failed check by editing a saved report. Normal startup always
+[checks again](../../src/host/postgres/qualification.rs) on one transaction
+snapshot. The checks do not run on every order. They cover neither subsequent
+drift nor every table permission, trigger, writer or provider failure mode.
+
+Under the default local admission and optimistic policy, concurrent attempts can evaluate
+the same subject. A version check controls publication. Exclusive turns,
+durable HTTP admission, automatic workflow recovery, external delivery and
+replica failover each need their own evidence.
+
+## Storage and retries
+
+`PostgresApplication::prepare(bytes, url)` resolves the private reservation
+initializer from the Lean artifact. The deployment pin covers exact operation
+and entity revisions, the trusted partition and the creation condition.
+Initialize a fresh store or call `verify()` before serving. This profile assumes
+exclusive management of the schema, a single authoritative database, reliable
+storage and no writers bypassing the version protocol. Startup checks cannot
+establish provider failure behavior or detect subsequent configuration drift.
+
+Use `command_once(occurrence, method, key, input)` with a stable occurrence
+when the embedding service needs replay. `command` allocates a new occurrence
+on each call. The receipt lookup compares the operation, root, local key and
+normalized command within the pinned deployment. Replaying a matching
+occurrence returns the original decision even after other writes. Reuse with
+different intent fails. A different occurrence targeting an occupied
+creation key fails even when the inputs match.
+
+For an update the adapter compares the observed version. For creation it
+uses an insert protected by the primary key. A rejected decision leaves
+state unchanged. A failed receipt insert rolls back any tentative mutation.
+After a conditional conflict the runtime looks for a matching winning receipt.
+Unexpected database errors propagate without a blind retry. A lost reply can
+be resolved with the same occurrence. Retain receipts and invocation records
+for the entire retry horizon. This prototype has no automatic pruning.
+
+This follows the C# [operation identity](../../../src/Cohesive.Storage/EntityTransitionOperationRepository.cs)
+and [conditional conflict protocol](../../../src/Cohesive.Storage/EntityTransitionCommitProtocol.cs).
+The Rust profile stores normalized values in a dedicated deployment and
+checks for a receipt before execution. C# also supports additional authority
+scopes and creation-intent lookup across occurrences. This profile leaves
+cross-occurrence business matching to Lean. It offers no replacement mode,
+outbox delivery or cross-partition commit.
+
+In the default deployment a public polling ID is local to the HTTP process. The worker allocates a
+separate database invocation ID before executing the workflow. Reusing a
+completed invocation with identical input returns its stored outcome.
+An incomplete invocation fails closed, including after a crash between the
+last step and completion. Earlier steps remain committed. The example has
+no scheduler to resume it and no durable mapping from HTTP request IDs to
+invocation IDs. Do not infer cross-restart HTTP deduplication from step replay.
+
 ## Qualification still open
 
 The public run exercises HTTP behavior. It does not register a scored condition.
-The HTTP mapping, setup format and worker are example-specific Rust code.
-Follow-up work includes generated bindings, a pinned SDK and image digest,
+Only offline fixture import remains domain-specific in the Rust example.
+Follow-up work includes generated entity bindings, a pinned SDK and image digest,
 an isolated editable application outside the SDK source tree and qualification
 with the evaluation maintainers. Keep benchmark materials outside that workspace.

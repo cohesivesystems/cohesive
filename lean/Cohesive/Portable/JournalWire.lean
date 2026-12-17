@@ -4,7 +4,7 @@ import Cohesive.Portable.RuntimeWire
 import Lean.Data.Json.FromToJson.Extra
 
 /-!
-# Local durable execution records
+# Durable execution records
 
 The schedule journal records inputs. The application journal additionally
 retains ordered query rows and the consequences of each committed activation.
@@ -20,6 +20,19 @@ abbrev Object := Runtime.Object
 
 /-- Zero-based positions and counts must fit the executing host's address space. -/
 abbrev Index := Nat
+
+/-- A finite serial task observes just one branch choice. Full command
+decisions remain in the atomic receipt store. The deployment pin and input
+identify the meaning of every task slot. -/
+structure SerialObservation where
+  /-- Compiled once per occurrence in the admitted serial workflow. -/
+  slot : Index
+  /-- Whether to take the positive branch. -/
+  passed : Bool
+  deriving ToJson, FromJson, BEq
+
+/-- Changing the persisted slot convention requires a new deployment pin. -/
+def serialFormat := "serial-observations/1"
 
 /-- Observed inputs, classified into schedule edges only during replay. -/
 inductive Action where

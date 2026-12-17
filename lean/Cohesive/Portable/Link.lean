@@ -17,7 +17,7 @@ private abbrev Target := IR.Ref
 -- Compare portable semantics before erasing the typed reference to a Target.
 private inductive Definition where
   | catalog (model : IR.Query.Definition)
-  | command (model : IR.Transition.Definition)
+  | command (model : IR.Transition.Definition) (initial : Option IR.Initializer)
   | query (model : IR.ReadDefinition)
   | create (model : IR.Initializer)
   | workflow (definition : IR.Process.Definition)
@@ -44,10 +44,17 @@ private def resolve (symbols : Symbols) (sym : Symbol) : Except String Target :=
     throw s!"conflicting definition for '{ref.id}@{ref.revision}'"
   return declared.target
 
+-- Keep the full template through symbol comparison. A caller can otherwise
+-- substitute a different seed behind an unchanged ID and revision.
+private def initialDefinition : (root : Binding s) → root.Create → Except String IR.Initializer
+  | .external _, c => nomatch c
+  | .declared .., c => do return (← c.definition.run {}).1
+
 private def commandSymbol {s : Schema} {root : Binding s} (op : Command root cmd event result) :
     Except String Symbol := do
   let doc ← op.lower
-  return ⟨doc.target, .command doc.definition⟩
+  let initial ← op.createIfAbsent.mapM (initialDefinition root)
+  return ⟨doc.target, .command doc.definition initial⟩
 
 private def querySymbol (q : IR.PointRead root) : Except String Symbol := do
   let (d, _) ← q.definition.run {}
@@ -144,10 +151,14 @@ private def checkResult (symbols : Symbols) (scope : Scope) (name : String)
 -- Both a child call's linking evidence and the declared process go through
 -- this constructor. The call keeps only its exact reference after resolution.
 private def definition (input : Schema) (result : EnumSchema) (entry : IR.Process.Flow result)
-    (blocks : List (String × IR.Process.Flow result)) (recovery : IR.Process.Recovery)
+    (blocks : List (String × IR.Process.Flow result)) (durability : IR.Process.WorkflowDurability)
+    (recovery : IR.Process.Recovery)
     (finalizer : Option IR.Process.Child) : Except String IR.Process.Definition := do
   checkWorkflowInput input.shape
-  return ⟨← input.lower, result, entry, blocks, recovery, finalizer⟩
+  -- An accepted invocation must have a restart policy. A separately authored
+  -- restartAttempt remains visible for targets that can honor it.
+  let policy := if durability == .required && recovery == .ephemeral then .continueAttempt else recovery
+  return ⟨← input.lower, result, entry, blocks, durability, policy, finalizer⟩
 
 private def flow (symbols : Symbols) (scope : Scope) :
     Workflow.Body input result → FlowM (IR.Process.Flow result)
@@ -188,7 +199,7 @@ private def flow (symbols : Symbols) (scope : Scope) :
       unless usage.children.isEmpty do throw "nested child workflows are unsupported"
       pure (labels[i], body)
     let blocks := continuations.mergeSort (fun a b => a.1 ≤ b.1)
-    let model ← ofExcept (definition params out child blocks .continueAttempt none)
+    let model ← ofExcept (definition params out child blocks .optional .continueAttempt none)
     let expected : Symbol := ⟨ref, .workflow model⟩
     modify fun s => {s with children := expected :: s.children, outcomes := rejected.id :: s.outcomes}
     return .invokeProcess ref (← arguments args).1 ⟨out, accepted⟩ rejected
@@ -287,7 +298,7 @@ private def lowerWorkflow (symbols : Symbols) :
       throw s!"{w.id}: invalid workflow inputs"
     unless (result.cases.map Prod.fst).mergeSort == use.outcomes.eraseDups.mergeSort do
       throw s!"{w.id}: every workflow result case must occur in the body"
-    let body ← definition input result entry blocks.toList w.recovery w.finalizer
+    let body ← definition input result entry blocks.toList w.durability w.recovery w.finalizer
     return (⟨⟨w.id, w.revision⟩, w.source, body⟩, use.children)
 
 /-- Verify an exact typed dependency independently of declaration order. -/
@@ -321,20 +332,20 @@ private def handlerOperation (table : Symbols) (handler : Handler) (options : α
   return match sym.definition with
     | .query _ => .read target
     | .catalog _ => .catalog target
-    | .command _ => .command target options
+    | .command .. => .command target options
     | .create _ => .create target
     | .workflow _ => .workflow target
 
 -- Reject ambiguous bindings before paying for solver calls. An ID segment
 -- can overlap a literal only if that literal is a valid entity key.
-private def overlaps : List IR.Application.Segment → List IR.Application.Segment → Bool
+private def overlaps (opaqueKeys : Bool) : List IR.Application.Segment → List IR.Application.Segment → Bool
   | [], [] => true
   | x :: xs, y :: ys =>
     let compatible := match x, y with
       | .literal a, .literal b => a == b
-      | .literal value, _ | _, .literal value => Get.validPartition value
+      | .literal value, _ | _, .literal value => Get.validPartition value || (opaqueKeys && !value.isEmpty)
       | _, _ => true
-    compatible && overlaps xs ys
+    compatible && overlaps opaqueKeys xs ys
   | _, _ => false
 
 private def checkStatuses (id : String) (pairs : List (String × Nat)) :
@@ -349,7 +360,7 @@ private def closedStatuses (id : String) (table : ClosedResponses schema) :
 
 private def decisionStatuses (sym : Symbol) : (o : Contract) → Responses o → Except String (List IR.Application.Status)
   | .scalar .text, table => do
-    let .command model := sym.definition | throw "expected command"
+    let .command model _ := sym.definition | throw "expected command"
     unless model.outcomeIds == table.map Prod.fst do
       throw s!"{sym.target.id}: expected one status per distinct guard and return outcome in order"
     checkStatuses sym.target.id table
@@ -364,7 +375,7 @@ private def statuses : (h : Handler) → h.Responses → Except String (List IR.
 -- Projected commands expose a row only on success. Check all exits, even
 -- the branches that cannot be reached from the example seeds.
 private def checkProjection (sym : Symbol) (codes : List IR.Application.Status) : Except String Unit := do
-  let .command model := sym.definition | throw "expected command"
+  let .command model _ := sym.definition | throw "expected command"
   let hasClass := fun id category => codes.any fun s => s.outcome == id && s.code / 100 == category
   unless model.guards.all (fun (_, outcome) => hasClass outcome.id 4) &&
       model.body.exits.all (fun id => hasClass id 2) do
@@ -382,7 +393,72 @@ private def http (name path : String) (op : IR.Application.Operation IR.Applicat
   if name.isEmpty || !valid then throw s!"invalid HTTP binding '{name}' at '{path}'"
   return .http ⟨name, segments, op⟩
 
-private def binding (table : Symbols) : Endpoint → Except String IR.Application.Endpoint
+private def viewFields (name : String) (p : RecordProjection row) (reserved : List String := []) :
+    Except String (List (String × IR.Selector)) := do
+  (p.checkLabels reserved).mapError fun reason => s!"{name}: {reason}"
+  return p.fields.map fun field => (field.label, IR.Selector.lower field.source)
+
+/-- Resolve API scopes once, in declaration order. Keep one application-wide
+route namespace. Only the effective numeric limits cross the wire. -/
+private def Application.scopedEndpoints (app : Application) :
+    Except String (Array (Endpoint × ViewLimits EffectiveLimit)) := do
+  let base ← ViewLimits.framework.overlay app.defaults.viewLimits .application
+  let mut names : Std.TreeSet String := {}
+  let mut entries := #[]
+  for api in app.apis do
+    if api.name.trimAscii.isEmpty || names.contains api.name then
+      throw s!"empty or duplicate API name '{api.name}'"
+    names := names.insert api.name
+    let inherited ← base.overlay api.defaults.viewLimits (.api api.name)
+    for endpoint in api.endpoints do
+      let effective ← match endpoint with
+        | .view name _ _ limits => inherited.overlay limits (.endpoint name)
+        | _ => pure inherited
+      entries := entries.push (endpoint, effective)
+  return entries
+
+/-- Inspect effective limits and the winning source of each field without
+running the host. This checks policy scopes only. Use checkLinks to validate
+the full application, including route conflicts and target registration. -/
+def Application.explainViewLimits (app : Application) (name : String) :
+    Except String (ViewLimits EffectiveLimit) := do
+  let mut found := none
+  for (endpoint, limits) in ← app.scopedEndpoints do
+    if let .view key .. := endpoint then
+      if key == name then
+        if found.isSome then throw s!"ambiguous view '{name}'"
+        found := some limits
+  let some limits := found | throw s!"unknown view '{name}'"
+  return limits
+
+private def binding (table : Symbols) (limits : ViewLimits EffectiveLimit) : Endpoint → Except String IR.Application.Endpoint
+  | .view name path projection _ => do
+    let op ← handlerOperation table (.catalog projection.query) ()
+    unless Get.validPartition name && Get.validPath path && !path.contains "//" do
+      throw s!"{name}: expected one view ID in '{path}'"
+    if projection.columns.fields.isEmpty then throw s!"{name}: empty item projection"
+    let parent ← projection.parent.mapM fun (label, fields) => do
+      if label.isEmpty then throw s!"{name}: empty view collection label"
+      return (label, ← viewFields name fields [label])
+    return .view name path op.target ⟨projection.collection.segments, projection.orderBy.segments,
+      ← viewFields name projection.columns, parent, limits.maxRows.value, limits.maxBytes.value⟩
+  | .asyncWorkflow (input := input) (result := result) name path process policy => do
+    let ⟨identity, pollName, pollPath, status⟩ := policy
+    let op ← handlerOperation table (.mutation (.workflow (.pack process))) ()
+    let target := op.target
+    discard <| http name path (.workflow target)
+    unless Get.validPartition name && Get.validPartition pollName do
+      throw s!"{name}: invalid workflow HTTP method name"
+    unless Get.validPartition identity && !input.shape.names.contains identity do
+      throw s!"{name}: expected a separate request identity field"
+    unless !pollName.isEmpty && Get.validPath pollPath && !pollPath.contains "//" do
+      throw s!"{name}: expected one polling ID in '{pollPath}'"
+    let results := (List.finRange result.cases.length).map fun i =>
+      let c : Case result := ⟨i⟩
+      (c.wire, status c)
+    if results.any (fun (_, s) => s.any (·.trimAscii.isEmpty)) then
+      throw s!"{name}: empty public workflow status"
+    return .admission name path target ⟨identity, pollName, pollPath, results⟩
   | .decision (root := root) (outcome := outcome) name path op responses => do
     let sym ← commandSymbol op
     let target ← resolve table sym
@@ -395,6 +471,19 @@ private def binding (table : Symbols) : Endpoint → Except String IR.Applicatio
     let codes ← closedStatuses op.id responses
     checkProjection sym codes
     http name path (.command target ⟨.projected projection, codes⟩)
+  | .action (cmd := cmd) name path op input responses query errors => do
+    let sym ← commandSymbol op
+    let target ← resolve table sym
+    if op.createIfAbsent.isSome then throw s!"{name}: an HTTP action requires a present subject"
+    let projection ← resolve table (← querySymbol query)
+    let codes ← closedStatuses op.id responses
+    checkProjection sym codes
+    let body : IR.Application.RequestBody ← match input with
+      | .json => pure .json
+      | .fixed value => do
+        unless (op.input.violations value).isEmpty do throw s!"{name}: invalid fixed command"
+        pure (.fixed (encode cmd.shape value))
+    http name path (.command target ⟨.action projection body errors, codes⟩)
   | .jsonLines method handler => do
     if method.isEmpty then throw "empty JSON Lines method"
     return .jsonLines method (← handlerOperation table handler ())
@@ -403,23 +492,38 @@ private def binding (table : Symbols) : Endpoint → Except String IR.Applicatio
     let op ← handlerOperation table handler options
     http name path op
 
-private def bindings (table : Symbols) (entries : List Endpoint) :
+private def bindings (opaqueKeys : Bool) (table : Symbols)
+    (entries : Array (Endpoint × ViewLimits EffectiveLimit)) :
     Except String (Array IR.Application.Endpoint) := do
-  let mut routes : List IR.Application.Http := []
+  let mut routes : List (String × IR.Application.Method × List IR.Application.Segment) := []
   let mut methods : Std.TreeSet String := {}
   let mut result := #[]
-  for entry in entries do
-    let endpoint ← binding table entry
+  for (entry, limits) in entries do
+    let endpoint ← binding table limits entry
+    let paths : List (String × IR.Application.Method × String × List IR.Application.Segment) := match endpoint with
+      | .http route => [(route.name, route.method, route.path, route.segments)]
+      | .view name path .. => [(name, .get, path, IR.Application.Segment.parse path)]
+      | .admission name path _ policy =>
+        [(name, .post, path, IR.Application.Segment.parse path),
+         (policy.pollName, .get, policy.pollPath, IR.Application.Segment.parse policy.pollPath)]
+      | .jsonLines .. => []
+    for (name, verb, path, parts) in paths do
+      if routes.any (fun (other, method, segments) => other == name ||
+          (method == verb && overlaps opaqueKeys segments parts)) then
+        throw s!"duplicate name or ambiguous route '{name}' at '{path}'"
+      routes := (name, verb, parts) :: routes
     match endpoint with
-    | .http route =>
-      if routes.any (fun r => r.name == route.name ||
-          (r.method == route.method && overlaps r.segments route.segments)) then
-        throw s!"duplicate name or ambiguous route '{route.name}' at '{route.path}'"
-      routes := route :: routes
+    | .http .. | .view .. | .admission .. => pure ()
     | .jsonLines method _ =>
       if methods.contains method then throw s!"duplicate JSON Lines method '{method}'"
       methods := methods.insert method
     result := result.push endpoint
+  -- The journal stores the binding, including when no line method exists.
+  -- Check the entire method namespace so declaration order cannot hide a collision.
+  for endpoint in result do
+    if let .admission name _ _ _ := endpoint then
+      if methods.contains ("http:" ++ name) then
+        throw s!"{name}: reserved workflow dispatch key 'http:{name}'"
   return result
 
 -- Check shared enum contracts across independently lowered commands and
@@ -432,14 +536,18 @@ private def mergeEnums (catalog localEnums : Std.TreeMap String EnumSchema) :
 /-- Resolve and validate the complete application without invoking a solver,
 encoding the result or starting a host. Only explicitly bound targets are public. -/
 def Application.lower (app : Application) : Except String IR.Application.Definition := do
+  let entries ← app.scopedEndpoints
   if app.id.isEmpty || app.revision == 0 || app.revision >= 2^53 ||
-      (app.entities.isEmpty && app.queries.isEmpty) || app.endpoints.isEmpty then
+      (app.entities.isEmpty && app.queries.isEmpty) || entries.isEmpty then
     throw "expected a named, versioned application with entities or queries and endpoints"
+  if app.entities.isEmpty && app.repository.receipts then
+    throw "state and receipt publication requires an entity"
   let mut result := ({} : Symbols)
   let mut roots : Std.TreeSet String := {}
   let mut contracts : Std.TreeMap String IR.EntityContract := {}
   let mut entities := #[]
   let mut enums := ({} : Std.TreeMap String EnumSchema)
+  let mut events := ({} : Std.TreeMap String EventContract)
   let mut refinements := ({} : Std.TreeMap String Refinement)
   for group in app.entities do
     if roots.contains group.root.id then throw s!"duplicate entity '{group.root.id}'"
@@ -449,17 +557,32 @@ def Application.lower (app : Application) : Except String IR.Application.Definit
     let mut transitions := #[]
     contracts ← d.register contracts
     refinements ← d.root.schema.register refinements
+    for c in d.creates do result ← register result ⟨c.target, .create c⟩
     for .pack op in group.transitions do
       if op.source.isEmpty then throw s!"{op.id}: missing transition source"
       let (doc, localEnums) ← (op.lowerIn.run stateEnums).mapError fun err => s!"{op.source}: {err}"
+      if let .closed (.named specs) _ := doc.definition.outputs then
+        for spec in specs do
+          if let some old := events[spec.id]? then
+            unless old == spec do throw s!"{op.source}: conflicting event contract {spec.id}"
+          events := events.insert spec.id spec
       enums ← mergeEnums enums localEnums
-      transitions := transitions.push (⟨doc, localEnums, (Arithmetic.safety op.action).isSome⟩ :
+      let initial ← op.createIfAbsent.mapM (initialDefinition group.root.owner)
+      let subject : Option IR.Application.SubjectCondition ← match initial with
+        | none => pure (if app.repository.receipts then some .present else none)
+        | some c => do
+          unless app.repository.receipts do
+            throw s!"{op.id}: creation requires atomic state and receipt publication"
+          let target ← resolve result ⟨c.target, .create c⟩
+          pure (some (.absent target))
+      transitions := transitions.push (⟨doc, localEnums, (Arithmetic.safety op.action).isSome, subject⟩ :
         IR.Application.LinkedCommand)
       refinements ← doc.definition.input.register refinements
-      result ← register result ⟨doc.target, .command doc.definition⟩
+      result ← register result ⟨doc.target, .command doc.definition initial⟩
     for q in d.queries do result ← register result ⟨q.target, .query q⟩
-    for c in d.creates do result ← register result ⟨c.target, .create c⟩
-    entities := entities.push (⟨d, transitions⟩ : IR.Application.Module)
+    if group.concurrency == .serialized && !app.repository.receipts then
+      throw s!"{group.root.id}: serialized commands require a receipt repository"
+    entities := entities.push (⟨d, transitions, group.concurrency⟩ : IR.Application.Module)
   let mut queries := #[]
   for .pack q in app.queries do
     let doc ← q.lower
@@ -479,8 +602,14 @@ def Application.lower (app : Application) : Except String IR.Application.Definit
     result ← register result (workflowSymbol doc)
     workflows := workflows.push doc
   checkChildren result dependencies
+  if !app.repository.receipts && entries.any (·.1 matches .asyncWorkflow ..) then
+    throw "workflow HTTP admission requires a receipt repository"
+  if !app.repository.receipts && entries.any (·.1 matches .view ..) then
+    throw "HTTP views require a receipt repository"
+  if !app.repository.receipts && entries.any (·.1 matches .action ..) then
+    throw "HTTP actions require a receipt repository"
   return ⟨⟨app.id, app.revision⟩, app.partition, app.repository, entities, queries, workflows,
-    ← bindings result app.endpoints⟩
+    ← bindings app.repository.receipts result entries⟩
 
 /-- Check exact declarations, seeds, initializers, workflow contracts and
 route conflicts without a solver. Export additionally verifies transitions.

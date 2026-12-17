@@ -43,7 +43,6 @@ impl Index {
             .ok_or_else(|| format!("unknown {kind:?} definition '{id}'"))
     }
 
-    #[cfg(feature = "host")]
     fn resolve(&self, kind: Kind, target: &Target) -> Check<&DefinitionRef> {
         let found = self.get(kind, &target.id)?;
         if &found.target != target {
@@ -107,18 +106,31 @@ impl Index {
                 }
             }
         }
+        // Event pins depend only on their own payload and referenced enums.
+        // The producing transition depends on the complete event pin.
+        if let Some(events) = doc["outputs"].get("events") {
+            for spec in list(events)? {
+                let enums = self.field_dependencies(&spec[1])?;
+                edges.insert(self.define(Kind::Event, target(&spec[0], "id")?, &spec[1], enums)?);
+            }
+        }
+        Ok(edges)
+    }
+
+    fn field_dependencies(&self, fields: &Value) -> Check<Edges> {
+        let mut edges = Edges::new();
+        for field in list(fields)? {
+            if let Some(id) = field[1]["enum"].as_str() {
+                edges.insert(self.get(Kind::Enumeration, id)?.clone());
+            }
+        }
         Ok(edges)
     }
 
     // Reference targets and relation sources carry unrefined contracts.
     // The root's field refinements live alongside each command on this wire.
     fn entity(&mut self, spec: &Value, bindings: &[Value]) -> Check<DefinitionRef> {
-        let mut edges = Edges::new();
-        for field in list(&spec["fields"])? {
-            if let Some(id) = field[1]["enum"].as_str() {
-                edges.insert(self.get(Kind::Enumeration, id)?.clone());
-            }
-        }
+        let mut edges = self.field_dependencies(&spec["fields"])?;
         for binding in bindings {
             let id = binding[1].as_str().ok_or("missing state refinement")?;
             edges.insert(self.get(Kind::Refinement, id)?.clone());
@@ -161,11 +173,27 @@ impl Index {
         }
         // External subjects have no independent revision. Embed their shape
         // rather than inventing an entity ID or coupling the pin to seed rows.
-        let subject = json!({
+        let mut subject = json!({
             "entity":state["entity"], "external":state["state"],
             "references":state["domain"]["references"], "invariant":state["invariant"]
         });
+        // Changing command concurrency invalidates mutations and their dependents.
+        // Point reads and the underlying entity schema are unaffected.
+        if let Some(concurrency) = group.get("concurrency") {
+            subject["concurrency"] = concurrency.clone();
+        }
+        for create in list(&group["creates"])? {
+            self.define(
+                Kind::Initializer,
+                target(&create[0], "id")?,
+                &json!({"subject":subject,"initial":create[1]}),
+                subjects.clone(),
+            )?;
+        }
         for (op, mut edges) in commands.iter().zip(contracts) {
+            if let Some(super::SubjectCondition::Absent(initial)) = super::condition(op)? {
+                edges.insert(self.resolve(Kind::Initializer, &initial)?.clone());
+            }
             edges.extend(subjects.iter().cloned());
             self.define(
                 Kind::Transition,
@@ -176,14 +204,6 @@ impl Index {
         }
         for read in list(&group["queries"])? {
             self.define(Kind::Read, target(read, "id")?, read, owner.clone())?;
-        }
-        for create in list(&group["creates"])? {
-            self.define(
-                Kind::Initializer,
-                target(&create[0], "id")?,
-                &json!({"subject":subject,"initial":create[1]}),
-                subjects.clone(),
-            )?;
         }
         Ok(())
     }

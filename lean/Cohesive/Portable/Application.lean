@@ -1,4 +1,5 @@
 import Cohesive.Portable.IR
+import Cohesive.Portable.Navigation
 import Cohesive.Portable.RuntimeWire
 import Cohesive.Portable.WorkflowIR
 import Cohesive.Relations.Plan
@@ -16,7 +17,16 @@ inductive Repository where
   | atomicEntity
   /-- Require recovery across restart. The in-memory host rejects this requirement. -/
   | durableAtomicEntity
+  /-- Commit state and an immutable operation receipt together, for this host lifetime. -/
+  | atomicReceipts
+  /-- Retain both state and operation receipts across host restarts. -/
+  | durableReceipts
   deriving Lean.ToJson
+
+/-- Receipt profiles require an explicit subject condition on every command. -/
+def Repository.receipts : Repository → Bool
+  | .atomicReceipts | .durableReceipts => true
+  | .atomicEntity | .durableAtomicEntity => false
 
 /-- One HTTP code per case in declaration order. A change in case IDs or order invalidates stale tables. -/
 structure ClosedResponses (e : EnumSchema) where
@@ -135,7 +145,7 @@ def Get.eval {root : Entity s} (binding : Get root) (rows : List (Record s.shape
 
 /-- A transition with the state, seeds and guarantees required for verification.
 The linker assembles it from a command and the owning entity module. -/
-structure TransitionModel (s c : Schema) (event outcome : Contract) where
+structure TransitionModel (s c : Schema) (event : Events) (outcome : Contract) where
   /-- Select the root schema and how the host locates one mutable row. -/
   entity : Binding s
   /-- Logical name of the transition, independent of the POST route. -/
@@ -175,6 +185,11 @@ def TransitionModel.counterexample (app : TransitionModel s c e o) (commands : L
       | .error _ => none
       | .ok a => (app.counterexample commands depth a.after).map (cmd :: ·)
 
+private def encodeEmission : (e : Events) → e.Value → Json
+  | .plain k, v => encodeValue k v
+  | .named _, v => toJson (Wire.Runtime.NamedEvent.mk v.contract.id v.contract.revision
+      (encode v.contract.fields v.payload))
+
 /-- Produce a differential test case for a typed snapshot and normalized command.
 This runs the transition directly. The caller supplies valid inputs. Rejection retains
 the original row and produces no events. Reference keys describe the resulting row. -/
@@ -189,12 +204,12 @@ def TransitionModel.fixture (app : TransitionModel s c e o) (x : Record s.shape)
       let key := r.key result.2.1
       (r.field.directName.get r.valid.1, Wire.Runtime.Address.mk r.target.id r.target.revision key.partition key.id)
   let decision := Wire.Runtime.Decision.mk result.1 (encode s.shape result.2.1)
-    (result.2.2.1.map (encodeValue e)) (encodeValue o result.2.2.2) links
+    (result.2.2.1.map (encodeEmission e)) (encodeValue o result.2.2.2) links
   (toJson decision).mergeObj (Json.mkObj [("before", encode s.shape x), ("command", encode c.shape y)])
 
 /-- A named transition with the state owner and command, event and outcome
 contracts required to resolve references before execution. -/
-structure Command (root : Binding s) (command : Schema) (event outcome : Contract := text) where
+structure Command (root : Binding s) (command : Schema) (event : Events := .plain text) (outcome : Contract := text) where
   /-- Unique application-wide symbol, independent of any route. -/
   id : String
   /-- Exact revision used by endpoint and workflow references. -/
@@ -205,11 +220,78 @@ structure Command (root : Binding s) (command : Schema) (event outcome : Contrac
   action : Cohesive.Transition s.shape command.shape event outcome
   /-- Defaults and predicates evaluated before the first guard. -/
   input : InputContract command := {}
+  /-- None requires a present row. A creation command evaluates on this root's
+  template and may publish only while the addressed identity is absent. -/
+  createIfAbsent : Option root.Create := none
 
-/-- The usual command on a declared entity has record events and a closed outcome. -/
+/-- Declare an insert-only transition. Its initializer must also be declared
+by the owning module. Rejection never persists the candidate. -/
+def createIfAbsent {root : Entity s} (initial : IR.Create root)
+    (op : Command (.declared root) cmd event result) :
+    Command (.declared root) cmd event result :=
+  { op with createIfAbsent := some initial }
+
+/-- One logical responder must settle with a success or a declared failure.
+The deployment supplies routing, never the payload or response definitions. -/
+structure RequestContract where
+  /-- Stable interaction identity. -/
+  id : String
+  /-- Exact contract revision. -/
+  revision : Nat
+  /-- Outbound payload. -/
+  input : Shape
+  /-- Successful reply fields. -/
+  output : Shape
+  /-- Domain failure fields. Transport failures do not synthesize these. -/
+  errors : Shape
+  /-- Same identity bounds as other portable definitions. -/
+  valid : id ≠ "" ∧ 0 < revision ∧ revision < 2^53 := by decide
+
+/-- A statically selected same-entity transition. Its input is built from
+the captured original command and the validated reply, never a caller-selected target. -/
+structure ResponseRoute (root : Entity s) (capture response : Shape) where
+  /-- Command schema including refinements. -/
+  command : Schema
+  /-- Closed domain outcome of this continuation. -/
+  result : EnumSchema
+  /-- Events the continuation can publish. -/
+  publishes : Events
+  /-- Exact local handler. -/
+  handler : Command (.declared root) command publishes (enumeration result)
+  /-- Closed expression over the two immutable bindings. -/
+  arguments : Expr capture response (object command.shape)
+
+/-- Which entity version the receiving transition may observe. -/
+inductive Settlement where
+  /-- The original guard and the continuation share one version. No earlier commit. -/
+  | inlineReply
+  /-- Commit before dispatch. The handler sees the latest committed row. -/
+  | deferred
+  deriving Lean.ToJson, BEq
+
+/-- One request boundary with two exhaustive continuations. This deliberately
+cannot be passed to a command-only host that would silently drop the request. -/
+structure Interaction (root : Entity s) (cmd : Schema) (result : EnumSchema)
+    (publishes : Events) (contract : RequestContract) where
+  /-- Guard-only admission for inline execution, or the initiating commit. -/
+  start : Command (.declared root) cmd publishes (enumeration result)
+  /-- Evaluate on the original state and normalized command. -/
+  payload : Expr s.shape cmd.shape (object contract.input)
+  /-- Controls the publication boundary, independently of elapsed time. -/
+  settlement : Settlement
+  /-- Selected only by a validated success. -/
+  success : ResponseRoute root cmd.shape contract.output
+  /-- Selected only by a validated failure. -/
+  failure : ResponseRoute root cmd.shape contract.errors
+
+/-- A plain transition can publish any number of declared events. The bounded
+request profile admits one request site with a mandatory reply channel. -/
 abbrev Transition (root : Entity s) (command : Schema) (outcome : EnumSchema)
-    (event : Shape := .nil) :=
-  Command (.declared root) command (object event) (enumeration outcome)
+    (publishes : Events := .named []) (requests : List RequestContract := []) : Type :=
+  match requests with
+  | [] => Command (.declared root) command publishes (enumeration outcome)
+  | [r] => Interaction root command outcome publishes r
+  | _ => Empty
 
 /-- A selector for one symbolic row in a two-input expression. The source
 shape determines the available paths, even if the two rows share labels. -/
@@ -218,19 +300,28 @@ abbrev Transition.Binding (row state payload : Shape) :=
 
 /-- Supply lexical selectors for the snapshot and command at elaboration.
 Only the materialized decision survives in the portable definition. -/
-def Transition.define {root : Entity s} {cmd : Schema} {result : EnumSchema} {event : Shape}
+def Transition.define {root : Entity s} {cmd : Schema} {result : EnumSchema} {event : Events}
     (id : String) (revision : Nat) (source : String)
     (build : Binding s.shape s.shape cmd.shape → Binding cmd.shape s.shape cmd.shape →
-      Cohesive.Transition s.shape cmd.shape (object event) (enumeration result)) :
+      Cohesive.Transition s.shape cmd.shape event (enumeration result)) :
     Transition root cmd result event :=
   { id, revision, source, action := build (fun ⦃_⦄ p => .left p) (fun ⦃_⦄ p => .right p) }
 
 /-- Keep each command's indices when collecting transitions on a single root. -/
 inductive Command.Packed (root : Binding s) where
   /-- Carry the exact command contract through heterogeneous lists. -/
-  | pack {cmd : Schema} {event result : Contract} (definition : Command root cmd event result)
+  | pack {cmd : Schema} {event : Events} {result : Contract} (definition : Command root cmd event result)
 
 instance : CoeOut (Command root cmd event result) (Command.Packed root) := ⟨.pack⟩
+
+/-- Concurrency policy for cooperating commands on one root, partition and key.
+Neither case requires FIFO delivery or forbids detached computation after authority loss. -/
+inductive Concurrency where
+  /-- Competing evaluations may observe the same version and race to publish. -/
+  | optimistic
+  /-- Serialize live command transactions from authoritative read through publication. -/
+  | serialized
+  deriving BEq, Lean.ToJson
 
 /-- Package a root and its typed operations without erasing their relationship.
 All transitions see the same seeds, invariant and repository. -/
@@ -249,6 +340,8 @@ structure EntityModule where
   queries : List root.Query := []
   /-- Optional server-generated identity initializers for this root. -/
   creates : List root.Create := []
+  /-- Command concurrency policy for this root, including workflow steps. -/
+  concurrency : Concurrency := .optimistic
 
 /-- Materialize the same model for export, bounded checks and reference fixtures. -/
 def EntityModule.model (group : EntityModule) (op : Command group.root.owner cmd event result)
@@ -299,7 +392,7 @@ inductive Workflow.Task (input : Shape) where
   | someRows {db : Catalog} {params result : Shape} (query : CatalogQuery db params result)
       (args : Expr input .nil (object params))
   /-- Apply one transition with a named argument expression. -/
-  | invoke {s : Schema} {root : Entity s} {cmd : Schema} {result : EnumSchema} {event : Shape}
+  | invoke {s : Schema} {root : Entity s} {cmd : Schema} {result : EnumSchema} {event : Events}
       (op : Transition root cmd result event) (key : Path input text)
       (command : Expr input .nil (object cmd.shape))
 
@@ -370,7 +463,9 @@ structure Workflow (input : Schema) (result : EnumSchema) where
   body : Workflow.Body input.shape result
   /-- Resumption bodies for external instructions and cancellation. -/
   continuations : List (String × Workflow.Body input.shape result) := []
-  /-- Requested behavior on interruption. -/
+  /-- Retention and rediscovery of the public invocation across a host restart. -/
+  durability : IR.Process.WorkflowDurability := .optional
+  /-- Attempt policy on interruption, including caller-driven resumption. -/
   recovery : IR.Process.Recovery := .ephemeral
   /-- Optional cancellation cleanup process. -/
   finalizer : Option IR.Process.Child := none
@@ -382,7 +477,7 @@ inductive Workflow.Step where
   /-- Test for a row in the supplied scope. -/
   | existsRow {s : Schema} {root : Entity s} (query : IR.PointRead root) (key : EntityKey root)
   /-- Evaluate and commit one typed command. -/
-  | call {s : Schema} {root : Entity s} {cmd : Schema} {result : EnumSchema} {event : Shape}
+  | call {s : Schema} {root : Entity s} {cmd : Schema} {result : EnumSchema} {event : Events}
       (op : Transition root cmd result event) (key : EntityKey root)
       (command : Record cmd.shape)
 
@@ -494,7 +589,7 @@ private def Workflow.checkBody {i : Shape} {result : EnumSchema} (request : Reco
 without invoking any adapter. Local forks may share read-only rows. -/
 def Workflow.preflight (w : Workflow input result) (request : Record input.shape) : Except String Unit := do
   checkInput input request
-  unless w.recovery == .ephemeral && w.finalizer.isNone && w.continuations.isEmpty do
+  unless w.durability == .optional && w.recovery == .ephemeral && w.finalizer.isNone && w.continuations.isEmpty do
     throw "workflow requires a scheduler"
   discard <| checkBody request false w.body
 
@@ -643,7 +738,7 @@ inductive Mutation where
   /-- Initialize a fresh identity under the application scope. -/
   | create {s : Schema} {root : Entity s} (definition : IR.Create root)
   /-- Invoke a single transition on the selected root. -/
-  | command {s : Schema} {root : Entity s} {cmd : Schema} {result : EnumSchema} {event : Shape}
+  | command {s : Schema} {root : Entity s} {cmd : Schema} {result : EnumSchema} {event : Events}
       (definition : Transition root cmd result event)
   /-- Execute an entire finite workflow. -/
   | workflow (definition : Workflow.Packed)
@@ -671,16 +766,157 @@ abbrev Handler.Responses : Handler → Type
   | .mutation (.command (result := result) _) => ClosedResponses result
   | _ => Unit
 
+/-- A resource command either consumes a JSON command object or accepts
+no body and supplies this complete, statically typed record. -/
+inductive HttpInput (cmd : Schema) where
+  /-- Admit a request object against the command schema. -/
+  | json
+  /-- Reject any request body and use the authored command. -/
+  | fixed (value : Record cmd.shape)
+
+/-- Domain rejections disclose the outcome code alone or include the
+HTTP status in the body. Neither form discloses the rejected state. -/
+inductive ErrorBody where
+  /-- Return only the outcome code. -/
+  | code
+  /-- Include the HTTP status alongside the outcome code. -/
+  | problem
+  deriving BEq, Lean.ToJson
+
+/-- A public request identity and its observation contract. The request
+identity travels alongside the workflow input and never enters its body. -/
+structure HttpAdmission (result : EnumSchema) where
+  /-- Required request field for retry identity in the deployment scope. -/
+  identity : String
+  /-- Generated client method for the read-only operation. -/
+  pollName : String
+  /-- A single {id} captures the operation ID returned at admission. -/
+  pollPath : String
+  /-- Publish a status for this outcome or mask it as an execution failure. -/
+  status : Case result → Option String
+
+/-- Result shape for reusable projections, derived from the query declaration. -/
+abbrev CatalogQuery.output (_ : CatalogQuery db params result) := result
+
+/-- A projection of one ordered collection, optionally nested in a record.
+The exact catalog query is a type index, so two queries with identical
+output shapes cannot be substituted at the endpoint. The collection is
+already present in the result. This introduces no additional read. -/
+structure OrderedView (query : CatalogQuery db params root) where
+  /-- Element shape inferred from the collection selector. -/
+  {item : Shape}
+  /-- Collection on the root, possibly under required objects. -/
+  collection : Path root (.collection item)
+  /-- Stable ascending UTF-16 ordinal order. Preserve bag multiplicity. -/
+  orderBy : Path item text
+  /-- Projection applied to each occurrence. -/
+  columns : RecordProjection item
+  /-- A named collection alongside root fields, or just the array if absent. -/
+  parent : Option (String × RecordProjection root) := none
+
+/-- Inspect the captured declaration before linking it to a versioned target. -/
+def OrderedView.query {q : CatalogQuery db params root} (_ : OrderedView q) := q
+
+/-- A supplied response budget or an instruction to inherit this field.
+Numeric literals include zero, which linking diagnoses as invalid. -/
+inductive ViewLimit where
+  /-- Use the next enclosing policy. -/
+  | inheritDefault
+  /-- Inclusive cap, validated as a positive unsigned 64-bit value. -/
+  | cap (value : Nat)
+  deriving Inhabited, Repr
+
+instance : OfNat ViewLimit n := ⟨.cap n⟩
+instance : Coe Nat ViewLimit := ⟨.cap⟩
+
+/-- Independent HTTP response budgets. Omitted fields inherit separately.
+Exceeding either rejects the complete reply. Query acquisition has its own limits. -/
+structure ViewLimits (α : Type := ViewLimit) [Inhabited α] where
+  /-- Inclusive total across the sorted collection and any mapped items. -/
+  maxRows : α := default
+  /-- Inclusive maximum compact web JSON size in UTF-8 bytes. -/
+  maxBytes : α := default
+  deriving Repr
+
+/-- Defaults shared by application and API declarations. Only views consume
+these budgets. A query's revision always comes from its typed declaration. -/
+structure ApiDefaults where
+  /-- Omit either budget to retain the enclosing value. -/
+  viewLimits : ViewLimits := {}
+
+/-- The declaration that supplied one effective response budget. -/
+inductive LimitSource where
+  /-- Built-in HTTP profile. -/
+  | framework
+  /-- Application-wide default. -/
+  | application
+  /-- Default on the containing API. -/
+  | api (name : String)
+  /-- Local override on the named endpoint. -/
+  | endpoint (name : String)
+  deriving Inhabited, Repr, BEq
+
+private def LimitSource.describe : LimitSource → String
+  | .framework => "framework"
+  | .application => "application"
+  | .api name => s!"API '{name}'"
+  | .endpoint name => s!"endpoint '{name}'"
+
+/-- An effective budget with authoring provenance, available before encoding. -/
+structure EffectiveLimit where
+  /-- Inclusive count or size in UTF-8 bytes. -/
+  value : Nat
+  /-- Highest-precedence declaration for this field. -/
+  source : LimitSource
+  deriving Inhabited, Repr, BEq
+
+/-- Default HTTP response profile. This counts emitted items and encoded
+bytes, independent of the storage adapter's decoded-value budget. -/
+def ViewLimits.framework : ViewLimits EffectiveLimit :=
+  { maxRows := ⟨1000, .framework⟩, maxBytes := ⟨1_000_000, .framework⟩ }
+
+/-- Apply one scope without mutating siblings. Validate every explicit
+setting, including defaults shadowed by more specific declarations. -/
+def ViewLimits.overlay (base : ViewLimits EffectiveLimit) (settings : ViewLimits)
+    (source : LimitSource) : Except String (ViewLimits EffectiveLimit) := do
+  let select (field : String) (setting : ViewLimit) (inherited : EffectiveLimit) := do
+    match setting with
+    | .inheritDefault => pure inherited
+    | .cap value =>
+      unless 0 < value && value < 2^64 do
+        throw s!"{source.describe}: {field} must be a positive 64-bit view limit, got {value}"
+      pure ⟨value, source⟩
+  return { maxRows := ← select "maxRows" settings.maxRows base.maxRows
+           maxBytes := ← select "maxBytes" settings.maxBytes base.maxBytes }
+
 /-- Explicitly expose a typed definition through one protocol. -/
 inductive Endpoint where
   /-- Expose a full decision including the resulting state, events and references.
   Declared entities take the partition from the URL on this explicit binding only. -/
-  | decision {s : Schema} {root : Binding s} {cmd : Schema} {event outcome : Contract}
+  | decision {s : Schema} {root : Binding s} {cmd : Schema} {event : Events} {outcome : Contract}
       (name path : String) (op : Command root cmd event outcome) (responses : Responses outcome)
   /-- A bodyless command returning the projected row on success in the application scope. -/
-  | projected {s : Schema} {root : Entity s} {result : EnumSchema} {event : Shape}
+  | projected {s : Schema} {root : Entity s} {result : EnumSchema} {event : Events}
       (name path : String) (op : Transition root Shape.nil result event)
       (responses : ClosedResponses result) (query : IR.PointRead root)
+  /-- POST to an existing entity. Project the committed snapshot using a
+  query on that exact root. The request never selects the partition. -/
+  | action {s : Schema} {root : Entity s} {cmd : Schema} {result : EnumSchema} {event : Events}
+      (name path : String) (op : Transition root cmd result event) (input : HttpInput cmd)
+      (responses : ClosedResponses result) (query : IR.PointRead root) (errors : ErrorBody)
+  /-- Admit a flat JSON request under a separate text identity and expose one
+  read-only polling route. The HTTP profile accepts nonblank text and signed
+  32-bit integers. Lowering evaluates the projection once per result case.
+  A missing status masks the case as an execution failure. -/
+  | asyncWorkflow {input : Schema} {result : EnumSchema}
+      (name path : String) (process : Workflow input result)
+      (policy : HttpAdmission result)
+  /-- GET the view's own single-root query. The path ID supplies its sole
+  text parameter. Missing roots return 404. Projected integers must fit
+  the signed 32-bit HTTP profile. -/
+  | view {db : Catalog} {param : String} {result : Shape}
+      {query : CatalogQuery db (.field param text .nil) result}
+      (name path : String) (projection : OrderedView query) (limits : ViewLimits := {})
   /-- HTTP derives the method from the definition. Prefer the checked get/post helpers. -/
   | http (name path : String) (handler : Handler) (responses : handler.Responses)
   /-- Standard input/output method name and the definition to execute. -/
@@ -701,6 +937,16 @@ def Endpoint.post (name path : String) (action : Mutation)
       first | exact () | fail "a command POST requires respond { case => status, ... }") : Endpoint :=
   .http name path (.mutation action) responses
 
+/-- An ordered group of protocol bindings with its own policy scope.
+API names identify authoring scopes and never prefix methods or routes. -/
+structure Api where
+  /-- Unique within an application. A single API may omit its name. -/
+  name : String := "default"
+  /-- Overrides on the application's defaults, resolved per field. -/
+  defaults : ApiDefaults := {}
+  /-- Protocol projections. Several endpoints may bind the same target. -/
+  endpoints : List Endpoint
+
 /-- One revision of a linked application. Entity state is scoped to this
 application. Only explicitly bound operations are externally reachable. -/
 structure Application where
@@ -708,10 +954,12 @@ structure Application where
   id : String
   /-- Positive semantic revision, distinct from the digest of the artifact. -/
   revision : Nat
-  /-- Fixed scope for workflows, reads and ordinary mutations. A full decision on a declared
-  entity takes its partition explicitly from the HTTP path. -/
+  /-- Trusted logical scope for workflows, reads and ordinary mutations. Creation
+  templates must agree with this value. A full decision on a declared entity
+  takes its partition explicitly from the HTTP path. Physical placement is separate. -/
   partition : String
-  /-- Minimum guarantee required for each individual commit. -/
+  /-- Required atomicity, receipt and restart guarantees for each entity commit.
+  Deployment selects the storage provider. Workflow durability is independent. -/
   repository : Repository
   /-- Each root is declared once. -/
   entities : List EntityModule := []
@@ -719,8 +967,10 @@ structure Application where
   queries : List CatalogQuery.Packed := []
   /-- Named control-flow trees over the operation catalog. -/
   workflows : List Workflow.Packed := []
-  /-- Protocol projections. Several endpoints may bind the same target. -/
-  endpoints : List Endpoint
+  /-- Defaults inherited independently by every API in this application. -/
+  defaults : ApiDefaults := {}
+  /-- Ordered API declarations sharing one dispatch namespace. -/
+  apis : List Api
   /-- Reject keys the local adapter cannot address. -/
   partitionValid : Get.validPartition partition = true := by decide
 

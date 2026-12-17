@@ -55,6 +55,58 @@ var workflow = ProcessAuthoring.Create<string, string>(metadata, process =>
 Console.WriteLine(workflow.IsValid);
 ```
 
+## Declare atomic processes together
+
+Use `Process.Atomic` from `Cohesive.Processes.Authoring` to declare several commands
+on one top-level, non-generic partial class. Here the class owns the typed
+`Lines`, `Cancel` and `Credit` declarations. The [executable cancellation example](../Cohesive.Tests/Postgres/AtomicLambdaTests.cs)
+includes their definitions and PostgreSQL bindings.
+
+```csharp
+internal sealed partial class OrderCommands
+{
+    void Declare()
+    {
+        Process.Atomic<string, Admission>("CancelRemainder", async (process, id) =>
+        {
+            var line = await process.PointRead(Lines, id);
+            if (line.Entity == null)
+                return Admission.Missing;
+            var outcome = await process.TryTransition(Cancel, id);
+            if (outcome == Cancellation.Replay)
+                return Admission.Accepted;
+            if (outcome != Cancellation.Applied)
+                return Admission.Conflict;
+            await process.Transition(Credit, process.RequireValue(line.Entity.Sku), process.RequireValue(line.Entity));
+            return Admission.Accepted;
+        }, id: "shop/cancel-remainder");
+    }
+}
+
+```
+
+Read `new OrderCommands().CancelRemainder` for the generated, cached
+`ProcessModel<string, Admission>`. Bind its `Definition` and `Dependencies` as for
+a class-based model. The private parameterless instance method is syntax only.
+Calling it throws. The generator reads each direct declaration statement and
+lowers the inline async block through the same parser and IR builder as
+`ProcessModel.Execute`. Use immutable declaration members for dependencies.
+Invocation data belongs in the second lambda parameter.
+
+The first argument names the generated public property. Use a unique constant
+C# identifier. The semantic ID defaults to the namespace-qualified class and
+property name. Give it an explicit `id` to preserve identity across renames.
+The default revision is `"1"`, isolation is `ProcessIsolation.ReadCommitted`
+and recovery is `ContinueAttempt`. Override `revision` and `isolation` with
+constants. The binding must support the requested atomic scope.
+
+This example stores the SKU and remaining quantity on one order line.
+PostgreSQL locks that line during the point read. The transition records
+the remainder, or returns a replay or conflict outcome. Only a fresh
+cancellation credits the locked quantity. A rejected credit aborts the whole
+transaction. A separate reservation collection would require a different
+read plan.
+
 ## One process per instance
 
 Tag a partial `ProcessModel<TInput, TResult>` subtype with `[Process(id: "orders/fulfill", revision: "1")]`
@@ -609,6 +661,18 @@ failure; an in-flight node without returned evidence remains uncertain. This sha
 and not durable audit storage. Success, semantic failure, cancellation and physical failure never authorize
 an automatic mutation retry.
 
+Use `decision.ReadTrace()` to inspect ordered steps by index. On compact ephemeral paths
+the view reads recorded selections directly. Each step exposes its identity, source references,
+branch and operation metadata. Call `step.ToEvent()` for the complete event including receipts
+and interaction data. Longer paths and traces with a private suffix use the same full evidence
+as `decision.Evidence`. Reading either form leaves previously acquired views valid.
+
+For a known operation, call `result.Evidence.CompletedOperations[node].RequireValue<T>()`
+to read its concrete domain result. The reader prepares the plain JSON projection by CLR type.
+It preserves the portable payload and any receipt reference. Failed or undisclosed results
+throw. A successful point read with no matching entity still returns a wrapper whose
+`Entity` is null. A decoded step alone cannot confirm a transaction commit.
+
 Ephemeral admission uses `ProcessInterpreterRealizationCompiler`, with its report retained on the executor.
 `ProcessExecutionLifetime` is shared by service policy and interpreter inventory; there is no service-local
 copy of the lifetime enum. The default inventory remains durable. An ephemeral inventory omits only persistent
@@ -712,3 +776,46 @@ operation belongs in Cohesive; product root policy and runtime adapter admission
 `ProcessQuery<TInput, TResult>` attaches an existing `RelationQuery<TInput, TResult>` to generated process authoring. It requires a projection revision, positive complete-result row/byte bounds and explicit consistency. Its derived observational hosted contract retains the exact native-query dependency and portable acquisition configuration. The typed result projection stays attached to the original native query.
 
 Use `await process.Query(read, input)` in a process computation. Generated dependencies contribute the native query to service storage admission. Hosts bind through `IServicePersistence` so existing adapter preparation owns placement, result completeness, consistency and limits. A repository-only binding fails explicitly for a process that requires a native query. Preparation rejects a foreign reader definition or a weaker consistency guarantee, and invocation forwards cancellation to the reader.
+
+## Exactly one relation row
+
+Use a direct array query for flat rows. Declare cardinality on the dependency
+and consume a scalar row in the generated process.
+
+```csharp
+ProcessQuery<string, ReservationRow> reservation =
+    ProcessQuery.ExactlyOne(queries.Reservations, new("1"), maximumBytes: 65536);
+// Inside the async process block
+var row = await process.Query(reservation, orderId);
+```
+
+The hosted contract records a distinct exactly-one implementation, the scalar
+output, query fingerprint and one-row budget. PostgreSQL checks for overflow
+and aborts the transaction on a missing or duplicate row. The prepared result
+reports IsCardinalityMismatch. A byte limit or authorization failure remains
+a fault. Use a point read when competing writers must serialize on the parent.
+
+### Distinguish missing and ambiguous rows
+
+Use a filtered direct array query without paging. PostgreSQL requests at most
+two rows. No sort is necessary since a duplicate never yields a selected row.
+The decoded byte limit applies even when the second row proves ambiguity.
+
+```csharp
+ProcessQuery<string, QueryMatch<ReservationRow>> matches = ProcessQuery.Match(queries.Reservations, new("1"), maximumBytes: 65536);
+// Inside Process.Atomic, capture the dependency as a field on the declaring type.
+var match = await process.Query(matches, orderId);
+if (match.IsAmbiguous)
+    return Outcome.Ambiguous;
+if (match.Row == null)
+    return Outcome.Missing;
+var quantity = match.Row.Quantity;
+```
+
+After a direct null check on a local result's Row or Entity, the generator
+requires presence for non-nullable fields on the proven branch, including
+after an early return. For nullable fields or indirect checks, handle absence
+explicitly. Use process.RequireValue only when absence should fail. A normal return
+commits preceding writes. Check cardinality before writing when a business
+refusal must leave state unchanged. Access denial or an exceeded byte limit
+aborts the atomic process. See AtomicLambdaTests for a live PostgreSQL example.

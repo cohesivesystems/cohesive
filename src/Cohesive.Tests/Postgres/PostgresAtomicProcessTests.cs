@@ -68,6 +68,23 @@ internal sealed partial class AdmitOrder : ProcessModel<string, Admission>
     }
 }
 
+[Process("shop/reserve-twice", "1", AtomicIsolation = ProcessIsolation.ReadCommitted)]
+internal sealed partial class ReserveTwice : ProcessModel<string, Admission>
+{
+    protected override async ProcessTask<Admission> Execute(ProcessContext process, string input)
+    {
+        var source = await process.PointRead(Stocks, input);
+        if (source.Entity == null)
+            return Admission.Missing;
+        var existing = await process.PointRead(Orders, input);
+        if (existing.Entity != null)
+            return Admission.Conflict;
+        var first = await process.Transition(Reserve, "sku");
+        var second = await process.Transition(Reserve, "sku");
+        return Admission.Accepted;
+    }
+}
+
 [Process("shop/inspect", "1")]
 internal sealed partial class InspectOrder : ProcessModel<string, Admission>
 {
@@ -109,6 +126,51 @@ internal sealed partial class OpenOrder : ProcessModel<Stock, bool>
     {
         var created = await process.TryTransition(CreateOrder.Create, "direct", input);
         return created;
+    }
+}
+
+[Process("shop/open-pair", "1", AtomicIsolation = ProcessIsolation.ReadCommitted)]
+internal sealed partial class OpenPair : ProcessModel<Stock, bool>
+{
+    static readonly Transition<Stock, Stock, bool> AddStock = Stocks.Transition<Stock, bool>(
+        new("shop/open-stock"), new("1"), t => t
+            .CreatesFrom(new("initial"), input => new Stock(input.Id, input.Tenant, input.Units))
+            .Return(true));
+
+    protected override async ProcessTask<bool> Execute(ProcessContext process, Stock input)
+    {
+        await process.Transition(AddStock, input.Id, input);
+        await process.Transition(CreateOrder.Create, input.Id, input);
+        return true;
+    }
+}
+
+[Process("shop/locked-pair", "1", AtomicIsolation = ProcessIsolation.ReadCommitted)]
+internal sealed partial class LockedPair : ProcessModel<Stock, bool>
+{
+    public sealed record Notice(string Id, string Tenant, int Quantity);
+    public static readonly DomainEntity<Notice> Notices = new DomainModelBuilder().Entity<Notice>("shop/notice");
+    static readonly Transition<Notice, Stock, bool> Notify = Notices.Transition<Stock, bool>(
+        new("shop/notify"), new("1"), t => t
+            .CreatesFrom(new("notice"), input => new Notice(input.Id, input.Tenant, input.Units))
+            .Return(true));
+
+    protected override async ProcessTask<bool> Execute(ProcessContext process, Stock input)
+    {
+        var row = await process.PointRead(Stocks, input.Id);
+        if (row.Entity == null) return false;
+        var reserved = await process.TryTransition(Reserve, input.Id);
+        if (!reserved) return false;
+        if (input.Units == 0) return true;
+        if (input.Units == 2)
+        {
+            var after = await process.PointRead(Stocks, input.Id);
+            if (after.Entity == null) return false;
+            return after.Entity.Units == 0;
+        }
+        await process.Transition(CreateOrder.Create, input.Id, input);
+        await process.Transition(Notify, input.Id, input);
+        return true;
     }
 }
 
@@ -169,6 +231,126 @@ public sealed class PostgresAtomicProcessTests
     }
 
     [PostgresRelationQueryCompilerTests.NativePostgresFact]
+    public async Task LockedReadSurvivesAnUnrelatedMissButAuthorizesAgainAndExpiresBeforeWrites()
+    {
+        await using var db = NpgsqlDataSource.Create(Environment.GetEnvironmentVariable("COHESIVE_POSTGRES_TEST_CONNECTION_STRING")!);
+        var stock = "stock_" + Guid.NewGuid().ToString("N");
+        var orders = "orders_" + Guid.NewGuid().ToString("N");
+        var storage = Storage(db, stock, orders);
+        var model = new ReserveTwice();
+        var seen = new List<EntitySnapshot>();
+        var denyDebit = true;
+        var binding = storage.BindAtomic(model.Definition, Scope, model.Dependencies, (_, row) =>
+        {
+            seen.Add(row);
+            return ValueTask.FromResult(!denyDebit || seen.Count != 2);
+        });
+        var executor = EphemeralProcessExecutor.BindAtomic(binding);
+        async Task<EphemeralProcessResult> Run(string id) =>
+            await executor.ExecuteAtomicAsync(OperationContext.Create(), Attempt,
+                PortableValue.Concrete(model.Definition.Definition.Input, ObservationValue.FromString(id)),
+                new(Scope, new("correlation"),
+                    new(InteractionDurabilityDemand.ActivationLocal, InteractionVisibilityDemand.ActivationLocal), model.Provenance),
+                TimeSpan.FromSeconds(5));
+
+        try
+        {
+            await using var setup = db.CreateCommand($"""
+                CREATE TABLE {stock}(id text, tenant text, units integer, observation_version bigint NOT NULL, PRIMARY KEY(tenant,id));
+                CREATE TABLE {orders}(id text, tenant text, reserved boolean, observation_version bigint NOT NULL, PRIMARY KEY(tenant,id));
+                INSERT INTO {stock} VALUES ('sku','local',5,0), ('other','local',9,0);
+                """);
+            await setup.ExecuteNonQueryAsync();
+            var failure = await Assert.ThrowsAsync<EphemeralProcessExecutionException>(() => Run("sku"));
+            Assert.IsType<UnauthorizedAccessException>(failure.InnerException);
+            Assert.Equal(2, seen.Count);
+            Assert.Same(seen[0], seen[1]);
+
+            var denied = seen[0];
+            seen.Clear();
+            denyDebit = false;
+            Assert.Equal(ProcessActivationDisposition.Completed, (await Run("sku")).Decision.Disposition);
+            Assert.NotSame(denied, seen[0]);
+            Assert.Same(seen[0], seen[1]);
+            Assert.Equal([5, 5, 4], seen.Select(row => row.Entity.Observation.Value.Deserialize<Stock>()!.Units));
+
+            seen.Clear();
+            Assert.Equal(ProcessActivationDisposition.Completed, (await Run("other")).Decision.Disposition);
+            Assert.Equal([9, 3, 2], seen.Select(row => row.Entity.Observation.Value.Deserialize<Stock>()!.Units));
+            await using var result = db.CreateCommand($"SELECT units FROM {stock} WHERE id = 'sku'");
+            Assert.Equal(1, await result.ExecuteScalarAsync());
+        }
+        finally
+        {
+            await using var drop = db.CreateCommand($"DROP TABLE IF EXISTS {orders}, {stock}");
+            await drop.ExecuteNonQueryAsync();
+        }
+    }
+
+    [Fact]
+    public void UnwrittenRollbackRequiresReadCommittedAndExclusiveControlOfTheTransaction()
+    {
+        using var db = NpgsqlDataSource.Create("Host=localhost;Port=1;Database=unreachable");
+        var storage = Storage(db, "stock", "orders");
+        var model = new AdmitOrder();
+        const PostgresAtomicCompletionMode mode = PostgresAtomicCompletionMode.RollbackIfUnwritten;
+        foreach (var isolation in new[] { ProcessIsolation.Snapshot, ProcessIsolation.Serializable })
+            Assert.Throws<ArgumentException>(() => storage.BindAtomic(Define(Metadata.RequireAtomicity(isolation)),
+                Scope, Participants(), Allow, mode));
+        Assert.Throws<ArgumentOutOfRangeException>(() => storage.BindAtomic(model.Definition,
+            Scope, model.Dependencies, Allow, (PostgresAtomicCompletionMode)99));
+        Assert.Throws<ArgumentException>(() => storage.BindAtomicCore(model.Definition, Scope, model.Dependencies,
+            Allow, null, null, (_, _) => ValueTask.CompletedTask, completionMode: mode));
+    }
+
+    [PostgresRelationQueryCompilerTests.NativePostgresFact]
+    public async Task UnwrittenRollbackEndsLockedReadWithoutChangingTheCompletedDecision()
+    {
+        await using var db = NpgsqlDataSource.Create(Environment.GetEnvironmentVariable("COHESIVE_POSTGRES_TEST_CONNECTION_STRING")!);
+        var orders = "orders_" + Guid.NewGuid().ToString("N");
+        var storage = Storage(db, "stock", orders);
+        var model = new AdmitOrder();
+        var original = storage.BindAtomic(model.Definition, Scope, model.Dependencies, Allow);
+        var optimized = storage.BindAtomic(model.Definition, Scope, model.Dependencies, Allow,
+            PostgresAtomicCompletionMode.RollbackIfUnwritten);
+
+        async Task<EphemeralProcessResult> Run(IAtomicProcessBinding target, string expected)
+        {
+            var result = await EphemeralProcessExecutor.BindAtomic(target).ExecuteAtomicAsync(OperationContext.Create(),
+                Attempt, PortableValue.Concrete(model.Definition.Definition.Input, ObservationValue.FromString("one")),
+                new(Scope, new("correlation"), new(InteractionDurabilityDemand.ActivationLocal,
+                    InteractionVisibilityDemand.ActivationLocal), model.Provenance), TimeSpan.FromSeconds(5));
+            Assert.Equal(ProcessActivationDisposition.Completed, result.Decision.Disposition);
+            Assert.Equal(Admission.Conflict, result.Decision.State.Terminal!.RequireOutput<Admission>());
+            // An uncontended FOR UPDATE leaves the locker's XID on this fresh tuple.
+            // Inspect the physical outcome independently of the process result.
+            await using var status = db.CreateCommand($"SELECT pg_xact_status(xmax::text::xid8) FROM {orders}");
+            Assert.Equal(expected, await status.ExecuteScalarAsync());
+            return result;
+        }
+
+        try
+        {
+            await using var setup = db.CreateCommand($"""
+                CREATE TABLE {orders}(id text, tenant text, reserved boolean, observation_version bigint NOT NULL, PRIMARY KEY(tenant,id));
+                INSERT INTO {orders} VALUES ('one','local',true,0);
+                """);
+            await setup.ExecuteNonQueryAsync();
+            var baseline = await Run(original, "committed");
+            var candidate = await Run(optimized, "aborted");
+            Assert.Equal(System.Text.Json.JsonSerializer.Serialize(baseline.Decision.Evidence),
+                System.Text.Json.JsonSerializer.Serialize(candidate.Decision.Evidence));
+            Assert.Equal(Assert.Single(baseline.Evidence.CompletedOperations).Value.Value,
+                Assert.Single(candidate.Evidence.CompletedOperations).Value.Value);
+        }
+        finally
+        {
+            await using var drop = db.CreateCommand($"DROP TABLE IF EXISTS {orders}");
+            await drop.ExecuteNonQueryAsync();
+        }
+    }
+
+    [PostgresRelationQueryCompilerTests.NativePostgresFact]
     public async Task TryTransitionReturnsDeclaredOutcomeButMissingOrDeniedSubjectsRollback()
     {
         await using var db = NpgsqlDataSource.Create(Environment.GetEnvironmentVariable("COHESIVE_POSTGRES_TEST_CONNECTION_STRING")!);
@@ -177,7 +359,9 @@ public sealed class PostgresAtomicProcessTests
         var storage = Storage(db, stock, orders);
         var model = new TryConfirm();
         var process = model.Definition;
-        var binding = storage.BindAtomic(process, Scope, model.Dependencies, Allow);
+        // The second invocation still owes its first debit when confirmation refuses.
+        var binding = storage.BindAtomic(process, Scope, model.Dependencies, Allow,
+            PostgresAtomicCompletionMode.RollbackIfUnwritten);
         async Task<EphemeralProcessResult> Run(string order, IAtomicProcessBinding target) =>
             await EphemeralProcessExecutor.BindAtomic(target).ExecuteAtomicAsync(OperationContext.Create(),
                 Attempt, PortableValue.Concrete(process.Definition.Input, ObservationValue.FromString(order)),
@@ -287,6 +471,265 @@ public sealed class PostgresAtomicProcessTests
     }
 
     [PostgresRelationQueryCompilerTests.NativePostgresFact]
+    public async Task LockedUpdateAndCreatesRetainBranchOrderRollbackAndEvidence() =>
+        await CheckLockedPrefix(PostgresAtomicWriteMode.LockedUpdateAndCreations);
+
+    [PostgresRelationQueryCompilerTests.NativePostgresFact]
+    public async Task PrimaryKeyWritesRetainBranchOrderRollbackAndEvidence() =>
+        await CheckLockedPrefix(PostgresAtomicWriteMode.LockedUpdateAndPrimaryKeyCreations);
+
+    static async Task CheckLockedPrefix(PostgresAtomicWriteMode fused)
+    {
+        await using var db = NpgsqlDataSource.Create(Environment.GetEnvironmentVariable("COHESIVE_POSTGRES_TEST_CONNECTION_STRING")!);
+        var suffix = Guid.NewGuid().ToString("N");
+        var stock = $"stock_{suffix}";
+        var orders = $"orders_{suffix}";
+        var notices = $"notices_{suffix}";
+        var model = new LockedPair();
+        var storage = PostgresPersistenceBindings.Define(new("shop"), b =>
+        {
+            b.Entity(Stocks, PostgresEntityRepositoryMapping.For(Stocks).Table("public", stock)
+                .Identity(s => s.Id, "id").Partition(s => s.Tenant, "tenant").Column(s => s.Units, "units").Build());
+            b.Entity(Orders, PostgresEntityRepositoryMapping.For(Orders).Table("public", orders)
+                .Identity(o => o.Id, "id").Partition(o => o.Tenant, "tenant").Column(o => o.Reserved, "reserved").Build());
+            b.Entity(LockedPair.Notices, PostgresEntityRepositoryMapping.For(LockedPair.Notices).Table("public", notices)
+                .Identity(n => n.Id, "id").Partition(n => n.Tenant, "tenant").Column(n => n.Quantity, "quantity").Build());
+        }).Bind(db, authority: "shop");
+
+
+        async Task Execute(string sql)
+        {
+            await using var command = db.CreateCommand(sql);
+            await command.ExecuteNonQueryAsync();
+        }
+
+        async Task<EphemeralProcessResult> Run(PostgresAtomicWriteMode mode, int units)
+        {
+            var binding = storage.BindAtomic(model.Definition, Scope, model.Dependencies, Allow,
+                mode == PostgresAtomicWriteMode.Sequential ? PostgresAtomicCompletionMode.Commit :
+                    PostgresAtomicCompletionMode.RollbackIfUnwritten, mode);
+            return await EphemeralProcessExecutor.BindAtomic(binding).ExecuteAtomicAsync(OperationContext.Create(),
+                Attempt, PortableValue.Concrete(model.Definition.Definition.Input,
+                    ObservationValue.FromObject(new Stock("pair", "local", units))),
+                new(Scope, new("correlation"), new(InteractionDurabilityDemand.ActivationLocal,
+                    InteractionVisibilityDemand.ActivationLocal), model.Provenance), TimeSpan.FromSeconds(5));
+        }
+
+        try
+        {
+            await Execute($"""
+                CREATE TABLE {stock}(id text, tenant text, units int, observation_version bigint NOT NULL, PRIMARY KEY(tenant,id));
+                CREATE TABLE {orders}(id text, tenant text, reserved boolean, observation_version bigint NOT NULL, PRIMARY KEY(tenant,id));
+                CREATE TABLE {notices}(id text, tenant text, quantity int, observation_version bigint NOT NULL, CONSTRAINT pk_{suffix} PRIMARY KEY(tenant,id))
+                """);
+            foreach (var (units, available, conflict, count) in new[]
+            {
+                (1, 1, "", 4), (1, 0, "", 2), (0, 1, "", 2), (2, 1, "", 3),
+                (1, 1, orders, 3), (1, 1, notices, 4)
+            })
+            {
+                async Task<EphemeralProcessResult> Check(PostgresAtomicWriteMode mode)
+                {
+                    await Execute($"""
+                        TRUNCATE {stock}, {orders}, {notices};
+                        INSERT INTO {stock} VALUES ('pair','local',{available},0)
+                        """);
+                    if (conflict == orders) await Execute($"INSERT INTO {orders} VALUES ('pair','local',true,0)");
+                    if (conflict == notices) await Execute($"INSERT INTO {notices} VALUES ('pair','local',9,0)");
+                    var result = await Run(mode, units);
+                    if (available == 0)
+                    {
+                        // A refused TryTransition produced no update after the locked read.
+                        await using var status = db.CreateCommand($"SELECT pg_xact_status(xmax::text::xid8) FROM {stock}");
+                        Assert.Equal(mode == PostgresAtomicWriteMode.Sequential ? "committed" : "aborted",
+                            await status.ExecuteScalarAsync());
+                    }
+                    Assert.Equal(count, result.Evidence.CompletedOperations.Count);
+                    if (conflict.Length > 0)
+                    {
+                        Assert.Equal(ProcessActivationDisposition.Failed, result.Decision.Disposition);
+                        Assert.Equal("processes.atomic.conflict",
+                            Assert.Single(result.Evidence.CompletedOperations.Values, x => !x.IsSuccessful).Failure!.Code);
+                    }
+                    else
+                        Assert.Equal(available > 0, result.Decision.State.Terminal!.Detail!.Value!.Value!.Value.GetBoolean());
+                    var debit = available > 0 && conflict.Length == 0 ? 1 : 0;
+                    var created = units == 1 && debit == 1;
+                    await using var query = db.CreateCommand($"""
+                        SELECT (SELECT units={available - debit} AND observation_version={debit} FROM {stock})
+                            AND (SELECT count(*) FROM {orders})={(created || conflict == orders ? 1 : 0)}
+                            AND (SELECT count(*) FROM {notices})={(created || conflict == notices ? 1 : 0)}
+                        """);
+                    Assert.Equal(true, await query.ExecuteScalarAsync());
+                    return result;
+                }
+
+                var baseline = await Check(PostgresAtomicWriteMode.Sequential);
+                var candidate = await Check(fused);
+                Assert.Equal(System.Text.Json.JsonSerializer.Serialize(baseline.Decision.Evidence),
+                    System.Text.Json.JsonSerializer.Serialize(candidate.Decision.Evidence));
+                foreach (var (node, value) in baseline.Evidence.CompletedOperations)
+                    Assert.Equal(value.Value, candidate.Evidence.CompletedOperations[node].Value);
+            }
+
+            if (fused == PostgresAtomicWriteMode.LockedUpdateAndPrimaryKeyCreations)
+            {
+                // Refuse ambiguous uniqueness even when the correct primary key also exists.
+                await Execute($"CREATE UNIQUE INDEX extra_{suffix} ON {orders}(reserved)");
+                var invalid = await Assert.ThrowsAsync<EphemeralProcessExecutionException>(() => Run(fused, 1));
+                Assert.IsType<PostgresSchemaValidationException>(invalid.InnerException);
+                await Execute($"DROP INDEX extra_{suffix}");
+
+                // A different SQL error must never become an identity conflict.
+                await Execute($"TRUNCATE {notices}; ALTER TABLE {notices} ADD CONSTRAINT refuse CHECK (quantity < 0)");
+                var fault = await Assert.ThrowsAsync<EphemeralProcessExecutionException>(() => Run(fused, 1));
+                Assert.Equal(PostgresErrorCodes.CheckViolation, Assert.IsType<PostgresException>(fault.InnerException).SqlState);
+                Assert.Single(fault.Evidence.CompletedOperations);
+                await Execute($"ALTER TABLE {notices} DROP CONSTRAINT refuse");
+            }
+
+            // An update policy can suppress a row even under FOR UPDATE. No create
+            // may run, and the interrupted operation must be the original debit.
+            await Execute($"""
+                TRUNCATE {orders}, {notices};
+                CREATE FUNCTION skip_{suffix}() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN NULL; END';
+                CREATE TRIGGER veto BEFORE UPDATE ON {stock} FOR EACH ROW EXECUTE FUNCTION skip_{suffix}()
+                """);
+            var error = await Assert.ThrowsAsync<EphemeralProcessExecutionException>(() => Run(fused, 1));
+            Assert.IsType<ObservationConcurrencyConflictException>(error.InnerException);
+            Assert.Single(error.Evidence.CompletedOperations);
+            var debitNode = model.Definition.Definition.Nodes.OfType<InvokeTransitionProcessNode>()
+                .Single(n => n.Transition == Reserve.Reference);
+            Assert.Equal(debitNode.Id, error.Evidence.InterruptedOperation);
+            await using var empty = db.CreateCommand($"SELECT (SELECT count(*) FROM {orders}) + (SELECT count(*) FROM {notices})");
+            Assert.Equal(0L, await empty.ExecuteScalarAsync());
+        }
+        finally
+        {
+            await Execute($"DROP TABLE IF EXISTS {stock}, {orders}, {notices}; DROP FUNCTION IF EXISTS skip_{suffix}()");
+        }
+    }
+
+    [PostgresRelationQueryCompilerTests.NativePostgresFact]
+    public async Task IndependentCreationsPreserveTheOrderedPrefixAndFullTrace() =>
+        await CheckCreationPrefix(PostgresAtomicWriteMode.IndependentCreations);
+
+    [PostgresRelationQueryCompilerTests.NativePostgresFact]
+    public async Task FinalInsertConfirmsPrimaryKeyChainWithoutParentUpdate() =>
+        await CheckCreationPrefix(PostgresAtomicWriteMode.LockedUpdateAndPrimaryKeyCreations);
+
+    static async Task CheckCreationPrefix(PostgresAtomicWriteMode mode)
+    {
+        await using var db = NpgsqlDataSource.Create(Environment.GetEnvironmentVariable("COHESIVE_POSTGRES_TEST_CONNECTION_STRING")!);
+        var stock = "stock_" + Guid.NewGuid().ToString("N");
+        var orders = "orders_" + Guid.NewGuid().ToString("N");
+        var storage = Storage(db, stock, orders);
+        var model = new OpenPair();
+        var statements = new System.Collections.Concurrent.ConcurrentQueue<string>();
+        using var listener = new System.Diagnostics.ActivityListener
+        {
+            ShouldListenTo = source => source.Name == "Npgsql",
+            Sample = (ref System.Diagnostics.ActivityCreationOptions<System.Diagnostics.ActivityContext> _) =>
+                System.Diagnostics.ActivitySamplingResult.AllData,
+            ActivityStopped = activity =>
+            {
+                if (activity.GetTagItem("db.query.text") is string sql && sql.Contains(stock) && sql.Contains(orders)
+                    && sql.StartsWith("WITH ", StringComparison.Ordinal))
+                    statements.Enqueue(sql);
+            }
+        };
+        System.Diagnostics.ActivitySource.AddActivityListener(listener);
+
+        async Task Execute(string sql)
+        {
+            await using var command = db.CreateCommand(sql);
+            await command.ExecuteNonQueryAsync();
+        }
+
+        async Task<EphemeralProcessResult> Run(bool batch, int units = 1,
+            Func<OperationContext, EntitySnapshot, ValueTask<bool>>? authorize = null)
+        {
+            var binding = storage.BindAtomic(model.Definition, Scope, model.Dependencies, authorize ?? Allow,
+                completionMode: batch ? PostgresAtomicCompletionMode.RollbackIfUnwritten : PostgresAtomicCompletionMode.Commit,
+                writeMode: batch ? mode : PostgresAtomicWriteMode.Sequential);
+            return await EphemeralProcessExecutor.BindAtomic(binding).ExecuteAtomicAsync(OperationContext.Create(),
+                Attempt, PortableValue.Concrete(model.Definition.Definition.Input,
+                    ObservationValue.FromObject(new Stock("pair", "local", units))),
+                new(Scope, new("correlation"), new(InteractionDurabilityDemand.ActivationLocal,
+                    InteractionVisibilityDemand.ActivationLocal), model.Provenance), TimeSpan.FromSeconds(5));
+        }
+
+        try
+        {
+            await Execute($"""
+                CREATE TABLE {stock}(id text, tenant text, units int, observation_version bigint NOT NULL, PRIMARY KEY(tenant,id));
+                CREATE TABLE {orders}(id text, tenant text, reserved boolean, observation_version bigint NOT NULL, PRIMARY KEY(tenant,id))
+                """);
+            // The second transition rejects negative units. A preceding identity conflict must still win.
+            foreach (var (seed, units, expected) in new[]
+            {
+                ("", 1, 2),
+                ($"INSERT INTO {stock} VALUES ('pair','local',9,0)", 1, 1),
+                ($"INSERT INTO {orders} VALUES ('pair','local',true,0)", 1, 2),
+                ("", -1, 2),
+                ($"INSERT INTO {stock} VALUES ('pair','local',9,0)", -1, 1)
+            })
+            {
+                async Task<EphemeralProcessResult> Check(bool batch)
+                {
+                    await Execute($"TRUNCATE {stock}, {orders}; {seed}");
+                    var result = await Run(batch, units);
+                    var success = seed.Length == 0 && units > 0;
+                    Assert.Equal(success ? ProcessActivationDisposition.Completed : ProcessActivationDisposition.Failed,
+                        result.Decision.Disposition);
+                    Assert.Equal(expected, result.Evidence.CompletedOperations.Count);
+                    if (!success)
+                        Assert.Equal(seed.Length == 0 ? PostgresPersistenceRegistration.TransitionRejectedCode : "processes.atomic.conflict",
+                            Assert.Single(result.Evidence.CompletedOperations.Values, x => !x.IsSuccessful).Failure!.Code);
+                    await using var query = db.CreateCommand($"SELECT (SELECT count(*) FROM {stock}) + (SELECT count(*) FROM {orders})");
+                    Assert.Equal(success ? 2L : seed.Length == 0 ? 0L : 1L, await query.ExecuteScalarAsync());
+                    return result;
+                }
+
+                var baseline = await Check(false);
+                var candidate = await Check(true);
+                // Source references use ImmutableArray, whose default equality compares backing storage.
+                Assert.Equal(System.Text.Json.JsonSerializer.Serialize(baseline.Decision.Evidence),
+                    System.Text.Json.JsonSerializer.Serialize(candidate.Decision.Evidence));
+                foreach (var (node, operation) in baseline.Evidence.CompletedOperations)
+                {
+                    var actual = candidate.Evidence.CompletedOperations[node];
+                    Assert.Equal(operation.Value, actual.Value);
+                    Assert.Equal(operation.Failure?.Code, actual.Failure?.Code);
+                }
+            }
+            Assert.Equal(3, statements.Count);
+            Assert.All(statements, sql =>
+            {
+                if (mode == PostgresAtomicWriteMode.LockedUpdateAndPrimaryKeyCreations)
+                {
+                    Assert.DoesNotContain("count(*)", sql);
+                    Assert.EndsWith("FROM w0", sql);
+                }
+                else
+                    Assert.Contains("ON CONFLICT", sql);
+            });
+            await Execute($"TRUNCATE {stock}, {orders}");
+            var denied = await Assert.ThrowsAsync<EphemeralProcessExecutionException>(() =>
+                Run(true, authorize: (context, row) => new(row.Entity.Observation.Value.TryGetProperty("Units", out _))));
+            Assert.IsType<UnauthorizedAccessException>(denied.InnerException);
+            Assert.Single(denied.Evidence.CompletedOperations);
+            Assert.NotNull(denied.Evidence.InterruptedOperation);
+            await using var empty = db.CreateCommand($"SELECT count(*) FROM {stock}");
+            Assert.Equal(0L, await empty.ExecuteScalarAsync());
+        }
+        finally
+        {
+            await Execute($"DROP TABLE IF EXISTS {stock}, {orders}");
+        }
+    }
+
+    [PostgresRelationQueryCompilerTests.NativePostgresFact]
     public async Task CreationFencesSubjectAndPartitionEvenWithoutALockedParent()
     {
         await using var db = NpgsqlDataSource.Create(Environment.GetEnvironmentVariable("COHESIVE_POSTGRES_TEST_CONNECTION_STRING")!);
@@ -362,16 +805,28 @@ public sealed class PostgresAtomicProcessTests
         {
             await using var setup = db.CreateCommand($"""
                 CREATE TABLE {stock}(id text, tenant text, units integer, observation_version bigint NOT NULL, PRIMARY KEY(tenant,id));
-                CREATE TABLE {orders}(id text, tenant text, reserved boolean, observation_version bigint NOT NULL, PRIMARY KEY(tenant,id));
-                INSERT INTO {stock} VALUES ('invalid','local',-1,0), ('empty','local',0,0), ('ready','local',5,0);
+                CREATE TABLE {orders}(id text CHECK (id <> 'blocked'), tenant text, reserved boolean, observation_version bigint NOT NULL, PRIMARY KEY(tenant,id));
+                INSERT INTO {stock} VALUES ('blocked','local',2,0), ('invalid','local',-1,0), ('empty','local',0,0), ('ready','local',5,0);
                 """);
             await setup.ExecuteNonQueryAsync();
 
+            // An unrelated SQL failure must escape the process, not become a duplicate.
+            var rejected = await Assert.ThrowsAsync<EphemeralProcessExecutionException>(() => Run("blocked", binding));
+            Assert.Equal(PostgresErrorCodes.CheckViolation, Assert.IsType<PostgresException>(rejected.InnerException).SqlState);
+
             var calls = 0;
-            var denied = storage.BindAtomic(process, Scope, model.Dependencies, (_, _) => ValueTask.FromResult(++calls == 1));
+            // Suspend both participant kinds. The read succeeds, then creation
+            // fails after suspension. Later attempts must see only their own evidence.
+            var denied = storage.BindAtomic(process, Scope, model.Dependencies, async (_, _) =>
+            {
+                await Task.Yield();
+                return ++calls == 1;
+            });
             var failure = await Assert.ThrowsAsync<EphemeralProcessExecutionException>(() => Run("ready", denied));
             Assert.IsType<UnauthorizedAccessException>(failure.InnerException);
             Assert.Equal(2, calls);
+            Assert.Single(failure.Evidence.CompletedOperations);
+            Assert.NotNull(failure.Evidence.InterruptedOperation);
 
             // Reject at creation, then reject after both the insert and its first update.
             foreach (var (id, steps) in new[] { ("invalid", 2), ("empty", 4) })

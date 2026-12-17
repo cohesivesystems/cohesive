@@ -49,10 +49,19 @@ public sealed record TransitionObservationEntry
 /// </remarks>
 public sealed class TransitionObservationFrame
 {
-    readonly Dictionary<TransitionObservationAccess, PortableValue> values;
+    static readonly TransitionObservationFrame Empty = new([]);
+    readonly Dictionary<TransitionObservationAccess, PortableValue>? values;
 
     TransitionObservationFrame(ImmutableArray<TransitionObservationEntry> entries)
     {
+        // Creation starts empty. Full state and one-path sparse evidence are already
+        // ordered, and a single equality check suffices for exact lookup.
+        if (entries.Length <= 1)
+        {
+            Entries = entries;
+            return;
+        }
+
         var normalized = entries
             .OrderBy(static entry => entry.Access, TransitionStructuralOrdering.ObservationAccesses)
             .ToImmutableArray();
@@ -99,6 +108,8 @@ public sealed class TransitionObservationFrame
     {
         ArgumentNullException.ThrowIfNull(entries);
         var values = entries.ToImmutableArray();
+        if (values.IsEmpty)
+            return Empty;
         if (values.Any(static entry => entry is null))
             throw new ArgumentException("A sparse observation frame cannot contain null entries.", nameof(entries));
         if (values.Any(static entry => entry.Access.IsWhole))
@@ -125,7 +136,18 @@ public sealed class TransitionObservationFrame
 
     internal bool TryGetExact(
         TransitionObservationAccess access,
-        out PortableValue value) => values.TryGetValue(access, out value!);
+        out PortableValue value)
+    {
+        if (values is not null)
+            return values.TryGetValue(access, out value!);
+        if (!Entries.IsEmpty && Entries[0].Access == access)
+        {
+            value = Entries[0].Value;
+            return true;
+        }
+        value = null!;
+        return false;
+    }
 }
 
 /// <summary>

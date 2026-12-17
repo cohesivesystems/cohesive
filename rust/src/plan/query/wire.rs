@@ -1,45 +1,11 @@
 //! Check a logical tree once. The generic parameters change from path segments
 //! and source targets on the wire to dense row paths and table indices.
-use super::super::expressions::{Field, Read};
+use super::super::expressions::Field;
 use super::*;
 pub(super) use crate::plan::codec::{Measure, Mode, Node};
 
-pub(super) type Path = Vec<usize>;
+pub(super) use super::super::navigation::Path;
 pub(super) type Columns<T> = Vec<(String, T)>;
-
-impl Field for Vec<String> {
-    type Slot = Path;
-    fn resolve(self, shape: &Shape) -> Check<(Path, Kind)> {
-        let mut path = Vec::with_capacity(self.len());
-        let mut names = self.into_iter();
-        let first = names.next().ok_or("empty path")?;
-        let (slot, mut kind) = shape.resolve(&first)?;
-        path.push(slot);
-        for name in names {
-            let Kind::Object(child) = kind else {
-                return Err(format!(
-                    "cannot select '{name}' through a non-required record"
-                ));
-            };
-            let (slot, next) = child.resolve(&name)?;
-            path.push(slot);
-            kind = next;
-        }
-        Ok((path, kind))
-    }
-}
-impl Read for Path {
-    fn read<'a>(&self, row: &'a [Value]) -> &'a Value {
-        let mut value = &row[self[0]];
-        for slot in &self[1..] {
-            let Value::Object(child) = value else {
-                unreachable!("admitted required object")
-            };
-            value = &child[*slot];
-        }
-        value
-    }
-}
 
 /// Evaluation, placement and SQL generation consume the same bound tree.
 pub(super) type Prepared = Node<Path, usize>;

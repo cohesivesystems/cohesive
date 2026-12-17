@@ -123,6 +123,56 @@ public sealed class KeyedAsyncLockTests
         Assert.Equal(0, keyedLock.RegisteredLeaseCount);
     }
 
+    [Fact]
+    public async Task CancelledWaiterCannotPassOrConsumeTheOwnersPermit()
+    {
+        var gate = new KeyedAsyncLock<string>();
+        using var owner = await gate.AcquireAsync("stock");
+        using var cancellation = new CancellationTokenSource();
+        var cancelled = gate.AcquireAsync("stock", cancellation.Token).AsTask();
+        var next = gate.AcquireAsync("stock").AsTask();
+        cancellation.Cancel();
+        await Assert.ThrowsAsync<OperationCanceledException>(() => cancelled);
+        Assert.False(next.IsCompleted);
+
+        owner.Dispose();
+        using var successor = await next.WaitAsync(TimeSpan.FromSeconds(5));
+        owner.Dispose();
+        var last = gate.AcquireAsync("stock").AsTask();
+        Assert.False(last.IsCompleted);
+        successor.Dispose();
+        (await last.WaitAsync(TimeSpan.FromSeconds(5))).Dispose();
+        Assert.Equal(0, gate.RetainedKeyCount);
+        Assert.Equal(0, gate.RegisteredLeaseCount);
+    }
+
+    [Fact]
+    public async Task AdmissionCoversVersionReadButCannotExcludeExternalUpdates()
+    {
+        var gate = new KeyedAsyncLock<(string Tenant, string Sku)>();
+        var key = ("local", "sku");
+        var version = 0;
+        using var first = await gate.AcquireAsync(key);
+        var queued = Attempt();
+        using var other = await gate.AcquireAsync(("other", "sku"));
+        Assert.False(queued.IsCompleted);
+        version++;
+        first.Dispose();
+        Assert.True(await queued.WaitAsync(TimeSpan.FromSeconds(5)));
+        Assert.False(await Attempt(externalWrite: true));
+        Assert.True(await Attempt());
+        Assert.Equal(4, version);
+
+        async Task<bool> Attempt(bool externalWrite = false)
+        {
+            using var lease = await gate.AcquireAsync(key);
+            var expected = version;
+            if (externalWrite)
+                version++;
+            return Interlocked.CompareExchange(ref version, expected + 1, expected) == expected;
+        }
+    }
+
     static void UpdateMaximum(ref int location, int value)
     {
         var current = Volatile.Read(ref location);

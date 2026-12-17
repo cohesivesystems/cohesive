@@ -5,7 +5,7 @@ mod definitions;
 pub use super::codec::APPLICATION_PROFILE;
 use super::codec::{
     ApplicationPayload, Capability, Endpoint, FRAME_FORMAT, FRAME_LIMIT, FRAME_MAGIC, INDEX_SUFFIX,
-    Manifest, Repository,
+    Manifest, Repository, SubjectCondition,
 };
 use super::strict;
 #[cfg(all(test, feature = "host"))]
@@ -70,6 +70,14 @@ fn dependencies(v: &Value, tags: &mut BTreeSet<Capability>) -> Check<()> {
     Ok(())
 }
 
+fn condition(op: &Value) -> Check<Option<SubjectCondition>> {
+    op.get("subject")
+        .map(|v| {
+            SubjectCondition::deserialize(v).map_err(|e| format!("invalid subject condition: {e}"))
+        })
+        .transpose()
+}
+
 fn normalize(model: &mut Value, results: &[(Target, EnumSchema)]) -> Check<BTreeSet<Capability>> {
     let mut tags = BTreeSet::new();
     for group in array(model, "entities")? {
@@ -79,7 +87,20 @@ fn normalize(model: &mut Value, results: &[(Target, EnumSchema)]) -> Check<BTree
         tags.insert(match repository {
             Repository::AtomicEntity => Capability::AtomicEntity,
             Repository::DurableAtomicEntity => Capability::DurableAtomicEntity,
+            Repository::AtomicReceipts => Capability::AtomicReceipts,
+            Repository::DurableReceipts => Capability::DurableReceipts,
         });
+        if let Some(concurrency) = group.get("concurrency") {
+            if !matches!(
+                repository,
+                Repository::AtomicReceipts | Repository::DurableReceipts
+            ) || super::codec::Concurrency::deserialize(concurrency).ok()
+                != Some(super::codec::Concurrency::Serialized)
+            {
+                return Err("invalid command concurrency requirement".into());
+            }
+            tags.insert(Capability::SerializedCommands);
+        }
         catalog(&group["state"]["domain"]["entities"])?;
         if !array(group, "queries")?.is_empty() {
             tags.insert(Capability::PointReads);
@@ -89,10 +110,16 @@ fn normalize(model: &mut Value, results: &[(Target, EnumSchema)]) -> Check<BTree
         }
         for op in array(group, "transitions")? {
             definition(op)?;
+            if matches!(condition(op)?, Some(SubjectCondition::Absent(_))) {
+                tags.insert(Capability::CreateIfAbsent);
+            }
             op.as_object_mut()
                 .ok_or("expected command")?
                 .remove("verification");
             dependencies(op, &mut tags)?;
+            if op["outputs"].get("events").is_some() {
+                tags.insert(Capability::NamedEvents);
+            }
             if op["version"] == 7 {
                 tags.insert(Capability::CheckedI64);
             }
@@ -120,6 +147,14 @@ fn normalize(model: &mut Value, results: &[(Target, EnumSchema)]) -> Check<BTree
             return Err(format!("workflow result mismatch for '{}'", target.id));
         }
         let body = pair.get_mut(1).ok_or("expected workflow body")?;
+        if let Some(value) = body.get("durability") {
+            if super::codec::WorkflowDurability::deserialize(value).ok()
+                != Some(super::codec::WorkflowDurability::Required)
+            {
+                return Err("invalid workflow durability".into());
+            }
+            tags.insert(Capability::DurableWorkflows);
+        }
         definition(body)?;
         dependencies(body, &mut tags)?;
     }
@@ -133,6 +168,17 @@ fn normalize(model: &mut Value, results: &[(Target, EnumSchema)]) -> Check<BTree
             Endpoint::Http(..) => {
                 tags.insert(Capability::Http);
             }
+            Endpoint::View(..) => tags.extend([
+                Capability::Http,
+                Capability::HttpView,
+                Capability::Navigation,
+            ]),
+            Endpoint::Admission(..) => tags.extend([Capability::Http, Capability::HttpAdmission]),
+            Endpoint::Action(..) => tags.extend([
+                Capability::Http,
+                Capability::Decision,
+                Capability::HttpAction,
+            ]),
             Endpoint::Decision(..) => tags.extend([Capability::Http, Capability::Decision]),
         }
     }
@@ -141,7 +187,7 @@ fn normalize(model: &mut Value, results: &[(Target, EnumSchema)]) -> Check<BTree
 
 // Canonical JSON is a versioned hashing language, independent of the frame
 // codec. String keys sort by UTF-8 bytes. Integers never pass through f64.
-fn semantic_hash(domain: &[u8], mut value: Value) -> Check<String> {
+pub(super) fn semantic_hash(domain: &[u8], mut value: Value) -> Check<String> {
     value.sort_all_objects();
     let mut hash = Sha256::new();
     hash.update(domain);

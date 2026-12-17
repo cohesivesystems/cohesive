@@ -41,8 +41,13 @@ def expression : Expr s c k → Check s c
   | .choose p a b => all (expression p) (selected p (expression a) (expression b))
   | .lit _ | .left _ | .right _ | .snapshot => none
 
+private def emission : {e : Events} → e.Term s c → Check s c
+  | .plain _, v => expression v
+  | .named _, v => expression v.payload
+
 private def body : Body s c e o → Check s c
-  | .set _ v rest | .emit v rest => all (expression v) (body rest)
+  | .set _ v rest => all (expression v) (body rest)
+  | .emit v rest => all (emission (e := e) v) (body rest)
   | .branch p a b => all (expression p) (selected p (body a) (body b))
   | .ret v => expression v
 

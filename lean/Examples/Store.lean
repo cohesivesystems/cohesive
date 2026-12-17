@@ -54,7 +54,7 @@ def store : Application where
   repository := .atomicEntity
   entities := [orders, stock]
   workflows := [check, fulfill, ready]
-  endpoints := [
+  apis := [{ endpoints := [
     .post "createOrder" "/orders" draft,
     .get "order" "/orders/{id}" orderSummary,
     .post "submit" "/orders/{id}/submit" submit
@@ -66,7 +66,7 @@ def store : Application where
     .post "fulfill" "/fulfill" fulfill,
     .jsonLines "create" draft, .jsonLines "order" orderSummary,
     .jsonLines "stock" stockSummary, .jsonLines "fulfill" fulfill,
-    .post "ready" "/ready" ready, .jsonLines "ready" ready ]
+    .post "ready" "/ready" ready, .jsonLines "ready" ready ] }]
 
 -- A finite test adapter with one row per entity. Only storage erases the
 -- schema. Both key lookup and the actual decision use the supplied definition.

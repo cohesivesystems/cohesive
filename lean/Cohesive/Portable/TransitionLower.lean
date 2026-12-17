@@ -50,7 +50,8 @@ def lowerDefault : InputDefault c → Lower Default
   | .missing (k := k) p v => do return ⟨← direct p, .missing, k, v⟩
   | .nullValue (k := k) p v => do return ⟨← direct p, .nullValue, k, v⟩
 
-private def eventFields : {shape : Shape} → Expr s c (object shape) → Lower (Projection Column shape)
+/-- Lower a flat record in declaration order for publication or interaction bindings. -/
+def eventFields : {shape : Shape} → Expr s c (object shape) → Lower (Projection Column shape)
   | .nil, .lit _ => pure .nil
   | .field _ (.scalar _) _, .cons v rest => do return .cons (.scalar (← term v)) (← eventFields rest)
   | _, _ => throw "expected a flat event record"
@@ -79,7 +80,7 @@ private def write (s c : Schema) (owner : Subject) (name : String)
   return ⟨name, k, v⟩
 
 private def body (s c : Schema) (owner : Subject)
-    (emit : Expr s.shape c.shape e → Lower (Emission out))
+    (emit : Events.Term s.shape c.shape e → Lower (Emission out))
     (exit : Expr s.shape c.shape o → Lower (Outcome out)) :
     Cohesive.Body s.shape c.shape e o → Lower (Body out)
   | .set (k := .scalar k) p v rest => do
@@ -93,7 +94,7 @@ private def body (s c : Schema) (owner : Subject)
 
 private def build (s c : Schema) (owner : Subject) (input : InputContract c)
     (action : Cohesive.Transition s.shape c.shape e o) (out : Outputs)
-    (emit : Expr s.shape c.shape e → Lower (Emission out))
+    (emit : Events.Term s.shape c.shape e → Lower (Emission out))
     (exit : Expr s.shape c.shape o → Lower (Outcome out)) : Lower Definition := do
   let guards ← action.guards.mapM fun (p, r) => do pure (← term p, ← exit r)
   let program ← body s c owner emit exit action.body
@@ -104,17 +105,25 @@ private def build (s c : Schema) (owner : Subject) (input : InputContract c)
     out, guards, program⟩
 
 private def action (s c : Schema) (owner : Subject) (input : InputContract c) :
-    {e o : Contract} → Cohesive.Transition s.shape c.shape e o → Lower Definition
-  | .scalar .text, .scalar .text, t =>
+    {e : Events} → {o : Contract} → Cohesive.Transition s.shape c.shape e o → Lower Definition
+  | .plain (.scalar .text), .scalar .text, t =>
     build s c owner input t .text (fun v => Emission.text <$> term v) fun
       | .lit value => pure (.text value)
       | _ => throw "portable transitions require literal outcomes"
-  | .object event, .scalar (.enumeration result), t => do
+  | .plain (.object event), .scalar (.enumeration result), t => do
     admit false event
     useEnum result
-    build s c owner input t (.closed event result) (fun v => Emission.record <$> eventFields v) fun
+    build s c owner input t (.closed (.plain (object event)) result) (fun v => Emission.record <$> eventFields v) fun
       | .lit value => pure (.closed value)
       | _ => throw "portable transitions require literal outcomes"
+  | .named es, .scalar (.enumeration result), t => do
+    unless (es.map (·.id)).Nodup do throw "duplicate event contract ID"
+    for spec in es do admit false spec.fields
+    useEnum result
+    build s c owner input t (.closed (.named es) result)
+      (fun v => do return .named ⟨v.contract, ← eventFields v.payload, v.declared⟩) fun
+        | .lit value => pure (.closed value)
+        | _ => throw "portable transitions require literal outcomes"
   | _, _, _ => throw "expected a record event and closed outcome, or text outputs"
 
 /-- Resolve the entire command, including declarations never reached at run

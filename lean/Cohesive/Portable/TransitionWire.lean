@@ -51,23 +51,30 @@ inductive Expr (F : Type) where
 /-- Ordered record event and exact outcome enum ID for closed commands. -/
 structure Outputs where
   /-- Emitted field names and kinds in declaration order. -/
-  event : Layout
+  event? : Option Layout
+  /-- Named alternatives use exact references and ordered payload fields.
+  Exactly one of the anonymous and named forms must be present. -/
+  events? : Option (List (IR.Ref × Layout))
   /-- Catalog ID of the closed outcome. -/
   outcome : String
   deriving Lean.ToJson
 
-/-- The existing profile distinguishes a single expression object from an
-ordered array of event columns by shape, without an outer tag. -/
+/-- The text form is an expression object. An anonymous projection starts
+with a field pair or is empty. A named projection starts with a reference
+object, so these three shapes are disjoint even with no payload fields. -/
 inductive Emission (F : Type) where
   /-- Legacy text intent. -/
   | text : Expr F → Emission F
   /-- One expression per event field. -/
   | record : List (String × Expr F) → Emission F
+  /-- A reference object followed by the exact projection for that event. -/
+  | named : IR.Ref → List (String × Expr F) → Emission F
 
 instance [Lean.ToJson F] : Lean.ToJson (Emission F) where
   toJson
     | .text e => toJson e
     | .record columns => toJson columns
+    | .named target columns => toJson (target, columns)
 
 /-- Finite transition program. Writes target a private candidate. All
 expressions continue to read the original bindings. -/

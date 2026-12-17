@@ -58,9 +58,9 @@ def stockApp : Application where
   partition := "local"
   repository := .atomicEntity
   entities := [limitsModule]
-  endpoints := [
+  apis := [{ endpoints := [
     .decision "stock" "/stock/{id}/limits" stock
-      [("locked", 409), ("ok", 200)]]
+      [("locked", 409), ("ok", 200)]] }]
 
 /-- Every admitted command supplies an ordered, positive interval. -/
 theorem admitted_limits (cmd : Record SetLimits.shape) (h : limits.Valid cmd) :

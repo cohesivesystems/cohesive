@@ -215,20 +215,17 @@ impl QueryPlan {
     }
 
     #[cfg(feature = "databases")]
-    pub(crate) fn evaluate_rows(&self, args: &Row, tables: &[Vec<Row>]) -> Check<Vec<Json>> {
-        self.plan
-            .run(tables, args)
-            .map(|rows| self.normalized_rows(rows))
-            .map_err(|failure| {
-                let reason = match failure {
-                    eval::Failure::Runtime(reason) => reason,
-                    eval::Failure::Semantic(domain) => json!(domain).to_string(),
-                };
-                format!("{}: {reason}", self.source)
-            })
+    pub(crate) fn evaluate_rows(&self, args: &Row, tables: &[Vec<Row>]) -> Check<Vec<Row>> {
+        self.plan.run(tables, args).map_err(|failure| {
+            let reason = match failure {
+                eval::Failure::Runtime(reason) => reason,
+                eval::Failure::Semantic(domain) => json!(domain).to_string(),
+            };
+            format!("{}: {reason}", self.source)
+        })
     }
 
-    fn normalized_rows(&self, rows: Vec<Row>) -> Vec<Json> {
+    pub(crate) fn normalized_rows(&self, rows: Vec<Row>) -> Vec<Json> {
         rows.into_iter()
             .map(|row| Json::Object(self.result.normalized(row)))
             .collect()

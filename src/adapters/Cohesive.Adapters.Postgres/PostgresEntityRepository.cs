@@ -154,9 +154,12 @@ public sealed partial class PostgresEntityRepository : IEntityTransitionOperatio
     readonly PostgresNpgsqlRuntimeBinding runtime;
     readonly PostgresEntityRepositoryMapping mapping;
     readonly PostgresEntityRepositorySql sql;
-    readonly PostgresEntityWriteCommand upsert;
-    readonly PostgresEntityWriteCommand create;
-    readonly PostgresEntityWriteCommand replace;
+    readonly PostgresEntityCommand readById;
+    readonly PostgresEntityCommand readByPartition;
+    readonly PostgresEntityCommand lockByPartition;
+    readonly PostgresEntityCommand upsert;
+    readonly PostgresEntityCommand create;
+    readonly PostgresEntityCommand replace;
     readonly ObservationLayout layout;
     readonly int identityOrdinal;
     readonly int partitionOrdinal;
@@ -194,6 +197,9 @@ public sealed partial class PostgresEntityRepository : IEntityTransitionOperatio
         partitionOrdinal = layout.GetOrdinal(mapping.PartitionField);
         ValidateMapping(entityDefinition, mapping);
         sql = PostgresEntityRepositorySql.Create(mapping);
+        readById = new(sql.ReadByIdentity, runtime.DataSource);
+        readByPartition = new(sql.ReadByIdentityAndPartition, runtime.DataSource);
+        lockByPartition = new(sql.LockByIdentityAndPartition);
         upsert = new(sql.Upsert);
         create = new(sql.CreateIfAbsent);
         replace = new(sql.Replace);
@@ -228,22 +234,29 @@ public sealed partial class PostgresEntityRepository : IEntityTransitionOperatio
 
         if (history?.Authority == EntityStateAuthority.Events)
             return await ReadHistory(context, id, options).ConfigureAwait(false);
-        var template = options?.PartitionKey is null ? sql.ReadByIdentity : sql.ReadByIdentityAndPartition;
-        await using var command = runtime.DataSource.CreateCommand(template.Text);
-        AddReadParameters(command, template, id, options?.PartitionKey);
-
-        await using var reader = await command.ExecuteReaderAsync(context.CancellationToken).ConfigureAwait(false);
-        if (!await reader.ReadAsync(context.CancellationToken).ConfigureAwait(false))
-            return null;
-
-        var snapshot = ReadSnapshot(reader, options?.Fields);
-        if (await reader.ReadAsync(context.CancellationToken).ConfigureAwait(false))
+        var plan = options?.PartitionKey is null ? readById : readByPartition;
+        var command = plan.Take();
+        EntitySnapshot? snapshot;
+        try
         {
-            throw new InvalidOperationException(
-                $"Observation '{EntityType}:{id}' exists in multiple partitions and cannot be loaded by id alone.");
+            BindReadParameters(command, plan.Template, id, options?.PartitionKey);
+            await using var reader = await command.ExecuteReaderAsync(context.CancellationToken).ConfigureAwait(false);
+            snapshot = await reader.ReadAsync(context.CancellationToken).ConfigureAwait(false)
+                ? ReadSnapshot(reader, options?.Fields) : null;
+            if (snapshot is not null)
+            {
+                if (await reader.ReadAsync(context.CancellationToken).ConfigureAwait(false))
+                    throw new InvalidOperationException(
+                        $"Observation '{EntityType}:{id}' exists in multiple partitions and cannot be loaded by id alone.");
+                ValidateReadPreconditions(id, snapshot, options);
+            }
         }
-
-        ValidateReadPreconditions(id, snapshot, options);
+        catch
+        {
+            command.Dispose();
+            throw;
+        }
+        plan.Return(command);
         return snapshot;
     }
 
@@ -401,26 +414,23 @@ public sealed partial class PostgresEntityRepository : IEntityTransitionOperatio
         return snapshot;
     }
 
-    static void AddReadParameters(
+    static void BindReadParameters(
         NpgsqlCommand command,
         SqlCommandTemplate template,
         string identity,
         string? partition)
     {
+        var index = 0;
         foreach (var slot in template.Parameters)
         {
-            switch (slot.Binding)
+            var value = slot.Binding switch
             {
-                case PostgresEntityRepositorySql.IdentityBinding:
-                    AddTextParameter(command, binding: slot.Binding, value: identity);
-                    break;
-                case PostgresEntityRepositorySql.PartitionBinding when partition is not null:
-                    AddTextParameter(command, binding: slot.Binding, value: partition);
-                    break;
-                default:
-                    throw new InvalidOperationException(
-                        $"PostgreSQL entity read template contains unsupported binding '{slot.Binding}'.");
-            }
+                PostgresEntityRepositorySql.IdentityBinding => identity,
+                PostgresEntityRepositorySql.PartitionBinding when partition is not null => partition,
+                _ => throw new InvalidOperationException(
+                    $"PostgreSQL entity read template contains unsupported binding '{slot.Binding}'.")
+            };
+            Bind<string?>(command.Parameters, index++, NpgsqlDbType.Text, SqlUtf8.RequireText(value, slot.Binding));
         }
     }
 
@@ -671,15 +681,6 @@ public sealed partial class PostgresEntityRepository : IEntityTransitionOperatio
         return PostgresRelationQueryScalarCatalog.ToObservationValue(value, scalarType);
     }
 
-    static void AddTextParameter(NpgsqlCommand command, string binding, string value)
-    {
-        command.Parameters.Add(new NpgsqlParameter
-        {
-            NpgsqlDbType = NpgsqlDbType.Text,
-            Value = SqlUtf8.RequireText(value, binding)
-        });
-    }
-
     static uint ParseXid(string binding, string value)
     {
         if (!uint.TryParse(value, NumberStyles.None, CultureInfo.InvariantCulture, out var transactionId))
@@ -756,7 +757,16 @@ internal sealed record PostgresEntityRepositorySql(
                 .ToImmutableDictionary(StringComparer.Ordinal));
     }
 
-    static SqlCommandTemplate CreateInsert(PostgresEntityRepositoryMapping mapping, bool createOnly)
+    internal static SqlCommandTemplate CreateLocalInsert(PostgresEntityRepositoryMapping mapping) =>
+        Insert(mapping, createOnly: true, version: SqlExpression.Intrinsic(PostgresSqlDialect.InitialObservationVersion))
+            .BuildTemplate(PostgresSqlDialect.Instance);
+
+    static SqlCommandTemplate CreateInsert(PostgresEntityRepositoryMapping mapping, bool createOnly) =>
+        Insert(mapping, createOnly, SqlExpression.RuntimeParameter(ObservationVersionBinding))
+            .Returning(SqlExpression.UnqualifiedColumn(ConcurrencyColumn), ConcurrencyResultAlias)
+            .BuildTemplate(PostgresSqlDialect.Instance);
+
+    static SqlInsertBuilder Insert(PostgresEntityRepositoryMapping mapping, bool createOnly, SqlExpression version)
     {
         var identity = mapping.FieldByName[mapping.IdentityField];
         var partition = mapping.FieldByName[mapping.PartitionField];
@@ -767,9 +777,7 @@ internal sealed record PostgresEntityRepositorySql(
                 columnName: mapping.Fields[index].Column.Value,
                 value: SqlExpression.RuntimeParameter(FieldBinding(index)));
         }
-        insert.Value(
-            columnName: mapping.VersionColumn.Value,
-            value: SqlExpression.RuntimeParameter(ObservationVersionBinding));
+        insert.Value(mapping.VersionColumn.Value, version);
         var conflictColumns = partition.Column == identity.Column
             ? new[] { partition.Column.Value }
             : [partition.Column.Value, identity.Column.Value];
@@ -782,11 +790,7 @@ internal sealed record PostgresEntityRepositorySql(
                 .. mapping.Fields.Select(static field => field.Column.Value),
                 mapping.VersionColumn.Value
             ]);
-        insert.Returning(
-            expression: SqlExpression.UnqualifiedColumn(ConcurrencyColumn),
-            alias: ConcurrencyResultAlias);
-
-        return insert.BuildTemplate(PostgresSqlDialect.Instance);
+        return insert;
     }
 
     static SqlCommandTemplate CreateRead(

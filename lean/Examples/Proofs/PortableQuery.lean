@@ -31,7 +31,7 @@ private def inspect : Except String Bool := do
 
 -- A use site can move. Only the registered declaration supplies provenance.
 private def endpoint (q : CatalogQuery db p r) : Application :=
-  { reads with endpoints := [.query "coverage" "/orders/coverage" q] }
+  { reads with apis := [{ endpoints := [.query "coverage" "/orders/coverage" q] }] }
 
 private def moved := { coverage with source := "Moved.lean:12" }
 #guard ((endpoint moved).queryDefinitions.map fun docs =>

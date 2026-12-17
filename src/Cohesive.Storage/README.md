@@ -526,3 +526,53 @@ The PostgreSQL adapter's `PostgresPerInputIndex<TResult>` is a hosted service. U
 First startup installs capture before scanning and serves only after first promotion. The initial target namespace must be empty or exclusively owned with its retained PostgreSQL state. The reader and baseline enumerator must use connections independent of the worker transaction. Size the pool for both. `BeginAsync(pagesPerSecond)` starts another generation; `SetRateAsync(0)` pauses baseline work at a committed boundary. Dirty-key publication continues to both generations. `StatusAsync()` reports committed progress. An optional shared index-sync admission gate can reserve downstream capacity for live work across indexes. The pages/s ceiling is specific to this hosted realization.
 
 Replacement is idempotent per generation and key. The worker serializes target writes through a PostgreSQL control row, persists a promotion intent and fences all watched tables before the final queue check and external swap. Lost acknowledgments can repeat a replacement or a promotion. The Elastic target verifies the active alias and treats a repeated successful swap as success. Run cooperating workers against the same source database and keep generation indexes and the alias exclusive to the publication. Independent writers to the target and split-brain database failover are outside the fence.
+
+### Direct commands with PostgreSQL
+
+For a flat entity with Id and Tenant, the following composition uses snake-case columns,
+transition receipts and an atomic direct outbox. Supply the authorization policy even
+for replays. The host chooses the public response and operation key.
+
+```csharp
+var orders = new DomainModelBuilder().Version("1").Entity<Order>("orders");
+var ship = orders.Command<Ship, string>(t => t
+    .Requires((o, c) => c.Quantity > 0 && c.Quantity <= o.Remaining, (_, _) => "NotShippable")
+    .Set(o => o.Remaining, (o, c) => o.Remaining - c.Quantity)
+    .Emit((_, c) => new Shipped(c.Key, c.Quantity))
+    .Return("ok"));
+var store = await PostgresCommandStore.OpenAsync(orders, app.Services, db, "orders", "shipping", "local");
+var command = new PreparedEntityCommand<Order, Ship, string>(ship, store.Repository,
+    new("shipping", "local"), authorize);
+app.MapGroup("/orders").MapCommand(command, c => c.Key, respond);
+await store.SubscribeAsync("carrier", deliver, stoppingToken);
+```
+
+The transition and its Events are canonical exportable documents. IDs derive from the
+entity shape and kebab-case CLR names. Pin command and typed event IDs before renaming
+types and pin node IDs when changing step order across durable versions. A reused key is
+scoped to the command and subject. A changed revision conflicts with an old receipt by default.
+Pass replayFrom with an exact prior transition reference only when the input contract and
+response projection are compatible. The old receipt requires separate permission. The
+lookup never executes old logic or writes a new receipt.
+
+Open validates existing tables by default. Opt into CreateIfMissing for a fresh database.
+Reserve a dedicated table prefix for each authority and partition. Use the partition as
+the interaction tenant. Publication starts with new direct commits only. Process-owned
+receipts keep their existing publication path. Avoid a second dispatcher for returned events.
+
+Run one worker per subscription name. Each starts scanning retained history on restart,
+skips acknowledged commits per subject and delivers all envelopes at least once until
+acknowledged. Bound calls, deduplicate downstream, and return false for temporary failures.
+An exception stops the worker. Slow handlers can delay the next page. Retention, leader
+election and poison-message handling remain application responsibilities.
+
+### Process transition contention
+
+When two Process occurrences update the same subject, a confirmed conditional write
+conflict permits a new decision against current state. The adapter starts again at
+receipt lookup with the same occurrence and input. Only the winning receipt can
+publish envelopes. Request target factories must tolerate repeated lowering.
+The adapter allows up to 16 attempts including the first, then returns the last
+conflict. Cancellation interrupts retries. Creation, captured concurrency tokens,
+direct calls, identity conflicts and exceptions (including unknown commit outcomes)
+retain their single-attempt behavior. Redelivery still checks the durable receipt.

@@ -100,7 +100,7 @@ public static class DevelopmentMcpServer
             ServerInstructions = "Use learn for guidance without a snapshot. Use learn(example: API name) for focused snippets. Filter workspace by kind and retain snapshotId. Use explain for a bounded summary. Use inspect sourceMappings to locate declarations and references to find direct consumers and impact for bounded transitive evidence paths. Edit owning source and re-export. ChangedInputs means the model is stale. Use compatibility with both snapshots for directional portable HTTP/JSON contract findings. Read limitations; this server never edits IR or executes application code.",
             ToolCollection =
             [
-                Tool(tools.Workspace), Tool(tools.Lookup), Tool(tools.Resolve),
+                Tool(tools.Workspace), Tool(tools.Lookup), Tool(tools.Resolve), Tool(tools.TracePost),
                 Tool(tools.Explain), Tool(tools.Inspect), Tool(tools.Check),
                 Tool(tools.Compare), Tool(tools.Learn), Tool(tools.References), Tool(tools.Impact), Tool(tools.Compatibility)
             ]

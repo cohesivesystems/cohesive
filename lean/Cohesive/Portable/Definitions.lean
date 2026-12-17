@@ -16,6 +16,8 @@ inductive DefinitionKind where
   | entity
   /-- Stable enum case IDs and wire tokens. -/
   | enumeration
+  /-- Versioned event payload independent of the producing transition. -/
+  | event
   /-- Validation bounds and diagnostic contract. -/
   | refinement
   /-- One command with its owning state contract. -/

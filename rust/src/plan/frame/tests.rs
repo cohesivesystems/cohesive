@@ -52,6 +52,36 @@ fn semantic_changes_distinguish_ids_tokens_order_and_data_named_source() {
 }
 
 #[test]
+fn durable_workflows_require_an_exact_manifest_and_change_the_semantic_pin() {
+    let mut p = sample();
+    let original = semantic(&p);
+    p["model"]["workflows"][0][1]["durability"] = json!("required");
+    assert!(
+        package_application(&p.to_string())
+            .unwrap_err()
+            .contains("capability mismatch")
+    );
+    p["requires"]
+        .as_array_mut()
+        .unwrap()
+        .insert(1, json!("durable-workflows"));
+    assert_ne!(semantic(&p), original);
+    for bad in [
+        Value::Null,
+        json!("optional"),
+        json!({"required":null}),
+        json!("unknown"),
+    ] {
+        p["model"]["workflows"][0][1]["durability"] = bad;
+        assert!(
+            package_application(&p.to_string())
+                .unwrap_err()
+                .contains("invalid workflow durability")
+        );
+    }
+}
+
+#[test]
 fn frame_rejects_header_payload_and_capability_drift() {
     let payload = sample().to_string();
     let frame = package_application(&payload).unwrap();

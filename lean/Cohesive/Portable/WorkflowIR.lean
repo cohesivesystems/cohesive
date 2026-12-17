@@ -146,6 +146,8 @@ structure Definition where
   entry : Flow result
   /-- Named resumption blocks in canonical label order. -/
   continuations : List (String × Flow result)
+  /-- Admission and result retention, separate from the policy for individual attempts. -/
+  durability : WorkflowDurability
   /-- Policy for interrupted activations. -/
   recovery : Recovery
   /-- Optional cancellation cleanup. -/
@@ -154,7 +156,7 @@ structure Definition where
 instance : BEq Definition where
   beq a b :=
     a.input == b.input &&
-    a.recovery == b.recovery && a.finalizer == b.finalizer &&
+    a.durability == b.durability && a.recovery == b.recovery && a.finalizer == b.finalizer &&
     if h : b.result = a.result then
       a.entry == (h ▸ b.entry) && a.continuations == (h ▸ b.continuations)
     else false

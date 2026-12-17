@@ -43,9 +43,9 @@ def markReleasedApp : Application where
   partition := "west"
   repository := .atomicEntity
   entities := [reservations]
-  endpoints := [
+  apis := [{ endpoints := [
     .decision "markReleased" "/partitions/{partition}/reservations/{id}/mark-released" markReleased
-      (respond { marked => 200, alreadyMarked => 409 })]
+      (respond { marked => 200, alreadyMarked => 409 })] }]
 
 private def markReleasedModel := reservations.model markReleased markReleasedApp.repository
 

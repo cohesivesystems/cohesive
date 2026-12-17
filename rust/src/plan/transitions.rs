@@ -1,6 +1,9 @@
 //! Admission, ordered execution over a snapshot, and candidate decisions.
 use super::codec::Status;
-use super::{Bindings, Catalog, Check, Kind, Plan, Row, Value};
+use super::{
+    Bindings, Catalog, Check, Expr, Kind, Plan, Row, Shape, Value, model::check_target,
+    runtime::NamedEvent,
+};
 use serde::Serialize;
 use std::collections::BTreeMap;
 
@@ -23,9 +26,24 @@ pub(super) fn outcomes(
         return Err("expected exactly one output contract".into());
     }
     if let Some(spec) = outputs {
-        spec.event
-            .validate(enums, false)
-            .map_err(|e| format!("event: {e}"))?;
+        match (&spec.event, &spec.events) {
+            (Some(shape), None) => shape
+                .validate(enums, false)
+                .map_err(|e| format!("event: {e}"))?,
+            (None, Some(events)) if !events.is_empty() => {
+                let mut ids = std::collections::BTreeSet::new();
+                for (target, shape) in events {
+                    check_target(target)?;
+                    if !ids.insert(&target.id) {
+                        return Err(format!("duplicate event contract '{}'", target.id));
+                    }
+                    shape
+                        .validate(enums, false)
+                        .map_err(|e| format!("event '{}': {e}", target.id))?;
+                }
+            }
+            _ => return Err("expected exactly one event contract form".into()),
+        }
         let schema = enums
             .get(&spec.outcome)
             .ok_or_else(|| format!("unknown outcome enum '{}'", spec.outcome))?;
@@ -82,6 +100,30 @@ pub(super) fn statuses(
 }
 
 impl Bindings<'_> {
+    // Resolve references and check the entire projection once, including
+    // emissions on branches that a particular input will never take.
+    pub(super) fn projection(
+        &self,
+        role: &str,
+        fields: Vec<(String, Expr<String>)>,
+        shape: &Shape,
+    ) -> Check<Vec<(String, Expr<usize>)>> {
+        if fields.len() != shape.0.len() {
+            return Err(format!("{role} field count does not match contract"));
+        }
+        let mut bound = Vec::with_capacity(fields.len());
+        for ((name, expr), (expected, kind)) in fields.into_iter().zip(&shape.0) {
+            if &name != expected {
+                return Err(format!("{role}: expected field '{expected}', got '{name}'"));
+            }
+            let expr = self
+                .checked(expr, kind.clone())
+                .map_err(|e| format!("{role}.{name}: {e}"))?;
+            bound.push((name, expr));
+        }
+        Ok(bound)
+    }
+
     pub(super) fn body(
         &self,
         b: Body<String>,
@@ -103,24 +145,19 @@ impl Bindings<'_> {
                 let event = match (v, outputs) {
                     (Emission::Text(expr), None) => Emission::Text(self.checked(expr, Kind::Text)?),
                     (Emission::Record(fields), Some(spec)) => {
-                        if fields.len() != spec.event.0.len() {
-                            return Err("event field count does not match contract".into());
-                        }
-                        let mut bound = Vec::with_capacity(fields.len());
-                        for ((name, expr), (expected, kind)) in
-                            fields.into_iter().zip(&spec.event.0)
-                        {
-                            if &name != expected {
-                                return Err(format!(
-                                    "event: expected field '{expected}', got '{name}'"
-                                ));
-                            }
-                            let expr = self
-                                .checked(expr, kind.clone())
-                                .map_err(|e| format!("event.{name}: {e}"))?;
-                            bound.push((name, expr));
-                        }
-                        Emission::Record(bound)
+                        let shape = spec.event.as_ref().ok_or("expected a named event")?;
+                        Emission::Record(self.projection("event", fields, shape)?)
+                    }
+                    (Emission::Named(target, fields), Some(spec)) => {
+                        let (_, shape) = spec
+                            .events
+                            .iter()
+                            .flatten()
+                            .find(|(t, _)| t == &target)
+                            .ok_or_else(|| {
+                            format!("undeclared event '{}@{}'", target.id, target.revision)
+                        })?;
+                        Emission::Named(target, self.projection("event", fields, shape)?)
                     }
                     _ => return Err("emission does not match event contract".into()),
                 };
@@ -146,6 +183,18 @@ pub(super) fn check_outcome(r: &str, outcomes: &BTreeMap<String, Outcome>) -> Ch
 enum Event<'a> {
     Text(Value),
     Record(BTreeMap<&'a str, Value>),
+    Named(NamedEvent<&'a str, BTreeMap<&'a str, Value>>),
+}
+
+pub(super) fn payload<'a>(
+    fields: &'a [(String, Expr<usize>)],
+    x: &Row,
+    y: &Row,
+) -> Check<BTreeMap<&'a str, Value>> {
+    fields
+        .iter()
+        .map(|(name, expr)| Ok((name.as_str(), expr.eval(x, y)?)))
+        .collect()
 }
 
 /// A completed domain decision. On rejection, `after` is the input row and
@@ -186,12 +235,12 @@ impl Plan {
                 Body::Emit(v, next) => {
                     emissions.push(match v {
                         Emission::Text(v) => Event::Text(v.eval(x, y)?),
-                        Emission::Record(fields) => Event::Record(
-                            fields
-                                .iter()
-                                .map(|(name, expr)| Ok((name.as_str(), expr.eval(x, y)?)))
-                                .collect::<Check<_>>()?,
-                        ),
+                        Emission::Record(fields) => Event::Record(payload(fields, x, y)?),
+                        Emission::Named(target, fields) => Event::Named(NamedEvent {
+                            r#type: &target.id,
+                            revision: target.revision,
+                            payload: payload(fields, x, y)?,
+                        }),
                     });
                     next
                 }

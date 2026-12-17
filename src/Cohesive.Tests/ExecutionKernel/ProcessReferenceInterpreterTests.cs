@@ -18,6 +18,48 @@ public sealed class ProcessReferenceInterpreterTests
     static readonly ValueContract StringContract =
         new(new ScalarTypeRef(ScalarTypeKind.String));
 
+    [Theory]
+    [InlineData("a:1;", "試行/😀", 1)]
+    [InlineData("é/測", "attempt:1", 400)]
+    public void RootIdentityMatchesVersionOneUtf8Framing(string unit, string attempt, int repetitions)
+    {
+        var instance = string.Concat(Enumerable.Repeat(unit, repetitions));
+        var fields = new[] { "cohesive.processes.reference-identities/v1", "root-token", instance, attempt };
+        var utf8 = System.Text.Encoding.UTF8;
+        var framed = string.Concat(fields.Select(field =>
+            FormattableString.Invariant($"{utf8.GetByteCount(field)}:{field};")));
+        var hash = System.Security.Cryptography.SHA256.HashData(utf8.GetBytes(framed));
+        var token = ProcessReferenceIdentities.RootToken(new(new(instance), new(attempt)));
+        Assert.Equal("process-token:v1:sha256:" + Convert.ToHexStringLower(hash), token.Value);
+    }
+
+    [Fact]
+    public void ActivationCanonicalizesOptionalObservationsAndRejectsAmbiguity()
+    {
+        var context = Activation("activation/start", ProcessActivationCause.Start).Context;
+        ProcessActivation Create(ImmutableArray<ProcessAdmissionOperatingPoint> points,
+            ImmutableArray<ProcessChildCancellationClosure> closures) =>
+            new(new("start"), ProcessActivationCause.Start, StartedAtUtc, context, [], null, points, closures);
+        var empty = Create(default, default);
+        Assert.True(empty.AdmissionOperatingPoints.IsEmpty);
+        Assert.True(empty.ChildCancellationClosures.IsEmpty);
+        var point = new ProcessAdmissionOperatingPoint(new("b"), 1, 0, "authority", "evidence");
+        var earlier = new ProcessAdmissionOperatingPoint(new("a"), 2, 0, "authority", "evidence");
+        var closure = new ProcessChildCancellationClosure("c", Continuation(), ExecutionTerminalOutcomeKind.Cancelled, StartedAtUtc);
+        var single = Create([point], [closure]);
+        Assert.Equal(point, Assert.Single(single.AdmissionOperatingPoints));
+        Assert.Equal(closure, Assert.Single(single.ChildCancellationClosures));
+        var multiple = Create([point, earlier], [closure, closure]);
+        Assert.Collection(multiple.AdmissionOperatingPoints,
+            first => Assert.Equal(earlier, first), second => Assert.Equal(point, second));
+        Assert.Equal(closure, Assert.Single(multiple.ChildCancellationClosures));
+        Assert.Throws<ArgumentException>(() => Create([null!], []));
+        Assert.Throws<ArgumentException>(() => Create([], [null!]));
+        Assert.Throws<ArgumentException>(() => Create([point, point], []));
+        Assert.Throws<ArgumentException>(() => Create([], [closure,
+            new("c", Continuation(), ExecutionTerminalOutcomeKind.Failed, StartedAtUtc)]));
+    }
+
     [Fact]
     public void TraceProjection_RetainsCompleteLineageWithoutProcessPayloads()
     {
@@ -585,6 +627,8 @@ public sealed class ProcessReferenceInterpreterTests
         Assert.Equal(StringValue("command"), query.Input);
         Assert.Equal([0L, 1L], host.Transitions.Select(static invocation => invocation.Occurrence));
         Assert.Equal(2L, query.Occurrence);
+        Assert.Equal(new ExecutionNodeId("return"), decision.Evidence.SafePointNode);
+        Assert.True(decision.State.Waits.IsEmpty);
         Assert.All(host.Transitions, invocation =>
         {
             Assert.Equal(activation.ObservedAtUtc, invocation.ObservedAtUtc);
@@ -599,6 +643,47 @@ public sealed class ProcessReferenceInterpreterTests
                 Assert.Equal(StringValue("command"), binding.Value);
             });
         Assert.Equal(StringValue("coordinated"), decision.State.Terminal.Detail?.Value);
+    }
+
+    [Fact]
+    public void RepeatedSubjectSharesOnlyTheWrapperWithinOneActivation()
+    {
+        var transition = DefinitionReference("transition/apply", '1');
+        var input = Expr.BoundValue(ProcessBindingIds.Input);
+        InvokeTransitionProcessNode Call(string id, Expr subject, string next) =>
+            new(new(id), transition, subject, input, new(Edge("edge/" + id, next)));
+        var plan = Compile(Definition("first",
+            Call("first", input, "second"),
+            Call("second", input, "other"),
+            Call("other", Expr.Const("account/1"), "number"),
+            Call("number", Expr.Const(1L), "last"),
+            Call("last", input, "return"),
+            new ReturnProcessNode(new("return"), input)),
+            definitions: [new(transition, ProcessDefinitionLinkKind.Transition, StringContract, StringContract)]);
+
+        // A distinct string with the same text must not replace the exact input object.
+        var text = new string("account/1".ToCharArray());
+        var initial = ProcessReferenceInterpreter.Create(plan, Continuation(), StringValue(text));
+        PortableValue Run(string id)
+        {
+            var host = new RecordingHost();
+            var decision = ProcessReferenceInterpreter.Activate(
+                plan, initial, Activation(id, ProcessActivationCause.Start), host);
+            Assert.Equal(ProcessActivationDisposition.Completed, decision.Disposition);
+            Assert.Equal([0L, 1L, 2L, 3L, 4L], host.Transitions.Select(call => call.Occurrence));
+            Assert.Equal(5, decision.Evidence.Trace.Count(item => item.Kind == ProcessTraceEventKind.OperationCompleted));
+            var subjects = host.Transitions.Select(call => call.Subject).ToArray();
+            Assert.Same(text, subjects[0].Value?.String);
+            Assert.NotEqual(StringContract, subjects[0].Contract);
+            Assert.Same(subjects[0], subjects[1]);
+            Assert.Equal(subjects[0], subjects[2]);
+            Assert.NotSame(subjects[0], subjects[2]);
+            Assert.Equal(ObservationValue.FromInt64(1), subjects[3].Value);
+            Assert.Same(text, subjects[4].Value?.String);
+            return subjects[0];
+        }
+
+        Assert.NotSame(Run("first-activation"), Run("second-activation"));
     }
 
     [Fact]
@@ -672,6 +757,7 @@ public sealed class ProcessReferenceInterpreterTests
             RejectingHost.Instance);
 
         Assert.Equal(ProcessActivationDisposition.Quiescent, early.Disposition);
+        Assert.Equal(wait.Node, early.Evidence.SafePointNode);
         Assert.True(Assert.Single(early.State.Waits).Active);
         Assert.Equal(ExecutionTokenDisposition.Waiting, Assert.Single(early.State.Tokens).Disposition);
 
@@ -683,6 +769,7 @@ public sealed class ProcessReferenceInterpreterTests
 
         Assert.Equal(ProcessActivationDisposition.Completed, due.Disposition);
         Assert.False(Assert.Single(due.State.Waits).Active);
+        Assert.Equal(new ExecutionNodeId("return"), due.Evidence.SafePointNode);
         Assert.Equal(StringValue("due"), due.State.Terminal.Detail?.Value);
         Assert.Contains(
             due.Evidence.Trace,

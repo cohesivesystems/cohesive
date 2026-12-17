@@ -2,6 +2,12 @@
 
 [Atomic changes across mapped PostgreSQL rows](postgres-transactions.md)
 
+For an existing-row change on a registration that also declares transition receipts,
+choose `storage.PrepareStateOnlyTransition(entity, transition)` only if this command
+needs no receipt or replay. Keep the existing repository for receipt-backed operations.
+Call `ApplyAsync(tx, context, partition: partition, id: id, input: input, invocation: activation)`.
+See the runnable mixed-registration example in [postgres-transactions.md](postgres-transactions.md).
+
 ## Instance composition
 
 `PostgresPersistenceBindings.Define(databaseId, configure)` accepts inline or extracted configuration through the existing native builder and freezes the result. `bindings.Entity(entity, mapping => mapping.Table(...).Identity(...).Partition(...))` removes the need for a parallel mapping-property catalog. `Mapping(entity)` exposes a declared immutable mapping and rejects a foreign entity authority. Runtime `Bind` still attaches a caller-owned Npgsql data source and shares the frozen mappings.
@@ -1119,6 +1125,30 @@ the declared null placement.
 
 ### Local transactions across mapped entities
 
+By default a completed PostgreSQL process commits, including when its terminal
+value is a business refusal. For a Read Committed binding whose locked reads have
+no effects requiring commit, opt into releasing unused locks by rolling back:
+
+```csharp
+var binding = storage.BindAtomic(place.Definition, scope, place.Dependencies, authorize,
+    completionMode: PostgresAtomicCompletionMode.RollbackIfUnwritten,
+    writeMode: PostgresAtomicWriteMode.LockedUpdateAndPrimaryKeyCreations);
+```
+
+For example, finding a duplicate order with a different quantity can return a
+completed conflict with its full evidence. If the process has only locked rows
+and evaluated transitions without writes, the adapter awaits rollback before
+returning. A previous debit, even if staged, still commits when a later transition
+returns a handled refusal. A creation, batch or general relation query also
+requires commit for the remainder of that session. Failed executions still abort.
+
+Use this only when database policies, functions and other effects of point reads
+do not require commit and no observer relies on a physical commit for a read.
+Revisit that guarantee after schema or policy changes. Transaction admission
+callbacks and stronger isolation are excluded. In particular a Serializable
+transaction can fail at commit. The provider cannot safely report success by
+skipping that check. The policy changes no process definition or receipt semantics.
+
 An atomic Process bound with `BindAtomic` can create a mapped entity inside the same
 transaction as its point reads and updates. Declare creation once on the transition
 with `CreatesFrom`. For example, after checking that a locked source row exists:
@@ -1136,6 +1166,75 @@ Higher isolation can also produce serialization failures. To accept matching rep
 lock a stable parent first and check for an existing child in the Process. The insert
 never replaces an existing row or infers replay from a duplicate key. Only state-only
 mappings without history, receipt or outbox attachments are supported.
+
+For independent tables, opt in with
+`storage.BindAtomic(model.Definition, scope, model.Dependencies, authorize, batchIndependentCreations: true)`.
+For example, a stock debit can determine whether to create an order, reservation and
+outbox row. The debit and decision stay separate. Adjacent creations on distinct
+tables with the same input and subject field can share a single PostgreSQL statement.
+Each insert consumes its predecessor's returned row. A reservation collision leaves
+the order provisional, suppresses the outbox insert and fails at the reservation node.
+The executor retains the completed prefix and rolls the transaction back.
+The reducer still consumes each result in process order and produces its ordinary trace.
+
+Only opt in when the creates can share one statement snapshot. Keep the default
+for tables with interdependent visibility, statement triggers, rules, or constraints
+whose behavior depends on separate statements. Authorization must be pure and
+repeatable because preflight may inspect later candidates before a conflict or
+repeat checks during sequential fallback. A physical SQL error aborts the whole
+statement, with the first undelivered operation in flight and no successful
+results from that statement. There is no retry after dispatch.
+
+To include a locked update, use the explicit write policy on the binding.
+
+```csharp
+var binding = storage.BindAtomic(place.Definition, scope, place.Dependencies, authorize,
+    writeMode: PostgresAtomicWriteMode.LockedUpdateAndCreations);
+var executor = EphemeralProcessExecutor.BindAtomic(binding);
+```
+
+The same independence and preflight requirements apply to **all** combined tables.
+For example, the reducer can use a validated stock debit to choose between returning
+a rejection and creating the order, reservation and outbox row. Only an applied
+update to a previously read, still-locked row can be staged. Its original partition,
+key, observation version and `xmin` fence are retained. The first insert consumes
+the updated row's `RETURNING` output, so a lost update cannot create any children.
+The reducer still advances once per logical operation.
+
+A read, another update, an incompatible create or the end of reduction flushes the
+staged write separately. A SQL fault leaves the first unconfirmed operation in flight
+and excludes it from completed evidence. A creation conflict still reports the
+successful provisional prefix and rolls back the transaction. The ephemeral executor
+handles flushing. Direct users of `IStagedAtomicProcessSession` must flush a remaining
+write before committing. Use `IndependentCreations` to keep the update separate,
+or leave batching off to execute each write independently.
+
+For stable schemas with infrequent conflicts, opt into
+`PostgresAtomicWriteMode.LockedUpdateAndPrimaryKeyCreations` to use ordinary
+inserts in the same dependent chain. This avoids speculative insertion and its
+extra unique-index probes. On first use of each batch the adapter checks the
+creation tables inside the transaction and caches their actual key names for
+the binding lifetime. Use schema-qualified ordinary tables with an immediate
+primary key on the mapped partition and identity, no other unique or exclusion
+indexes, no rules or user triggers, and no partition routing. Incompatible
+creation keys fail admission. Keep all mappings, constraints and tables stable
+across the data source. Drain and rebind around schema changes. Use the preceding
+policy instead when that lifetime cannot be guaranteed.
+
+The last insert consumes its predecessor's returned row and reports its affected
+row count directly. One affected row confirms every preceding operation. With
+the verified keys and no triggers or rules on the creation tables, only a lost
+update fence can supply an empty source. Unexpected counts abort the attempt.
+The `ON CONFLICT` policy still needs the exact prefix count because any of
+its inserts can silently skip a duplicate.
+
+For example, an existing reservation raises PostgreSQL 23505. Only a direct
+violation naming the verified schema, table and key is a creation conflict.
+The dependency chain proves that the debit and order produced rows before
+the reservation was attempted. The transaction is aborted, the reducer
+receives that provisional prefix and the reservation conflict, and the outbox
+cannot commit. Other database faults interrupt the attempt. The ordinary
+single-write fallback and sequential default are unchanged.
 
 Prepare state-only transitions once using `storage.PrepareTransition(entity, transition)`.
 Inside `storage.InTransactionAsync(async tx => ...)`, call
@@ -1209,3 +1308,27 @@ invalidation strategy.
 ### Check a migrated database
 
 Call `PostgresPersistenceRegistration.ValidateMappingsAsync(ct)` before startup to read catalog metadata without applying DDL. An owned schema uses its existing validation policy. For ordinary entity registrations this checks projected columns, version and keys while allowing extra columns. Check external read tables and worker attachments separately. See [CLI preflight](../../Cohesive.Sdk.Cli/README.md#check-an-application-before-startup).
+
+## Transactional relation queries in an atomic process
+
+Attach a bounded `ProcessQuery<TInput, TResult>` and use
+`var rows = await process.Query(balance, sku);` in the async block.
+The [atomic example](../../Cohesive.Tests/Postgres/AtomicLambdaTests.cs) reads the
+updated stock before commit. Bind the generated model with an explicit grant
+for the exact projection, including its revision and acquisition bounds.
+
+```csharp
+var read = commands.ReserveAndRead;
+var binding = storage.BindAtomic(read.Definition, scope, read.Dependencies,
+    authorizeResource, authorizeQuery: (context, reference, input) =>
+        ValueTask.FromResult(reference == commands.Balance.Reference &&
+            CanReadStock(context, scope, input.Value!.GetRequiredString())));
+```
+
+The host supplies the stock access policy. Only approve declarations whose
+source filters enforce the trusted partition for every projected row.
+The adapter cannot infer per-row authorization from a joined result.
+Omitting the grant fails binding. A denied invocation aborts the transaction.
+The query uses the existing transaction and enforces its declared row and
+byte limits. ReadCommitted gives a snapshot per statement. Use PointRead to
+lock mutable inputs before deciding a write, or select stronger isolation.

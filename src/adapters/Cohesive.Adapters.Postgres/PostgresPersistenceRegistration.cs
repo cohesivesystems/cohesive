@@ -126,7 +126,7 @@ public sealed partial class PostgresPersistenceRegistration
     {
         ArgumentNullException.ThrowIfNull(query);
         var rows = new PostgresQueryRowsReader(bindings.Prepare(query.CompilationRequest), runtime, maximumRows, maximumBytes,
-            temporalSemantics);
+            temporalSemantics, query.ClassifiesMatches);
         return new(this, query, rows);
     }
 

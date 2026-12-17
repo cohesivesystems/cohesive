@@ -184,6 +184,8 @@ public sealed class DiscoveryCommandTests
     [InlineData("GetMany", "atomic-service")]
     [InlineData("handle a rejected transition", "atomic-service")]
     [InlineData("return a collection with a GET endpoint", "atomic-service")]
+    [InlineData("Process.Atomic", "atomic-post")]
+    [InlineData("MapAtomicPost", "atomic-post")]
     [InlineData("transactional entity creation", "atomic-service")]
     [InlineData("existing ASP.NET host", "atomic-service")]
     [InlineData("ForServices", "atomic-service")]
@@ -413,6 +415,9 @@ public sealed class DiscoveryCommandTests
         var lookup = PackageLookup(typeof(Cohesive.Transitions.Authoring.DomainModelBuilder));
         SdkSearch Find(string symbol, int offset = 0) => lookup(symbol, offset);
 
+        Assert.Contains("using Cohesive.Transitions.Authoring;", Find("DomainModelDsl.Source").Guidance);
+        Assert.Null(Find("Unknown.Source").Guidance);
+        Assert.Contains("q.Source(Passes) needs using Cohesive.Transitions.Authoring;", SdkCatalog.Read("AtomicPost.cs"));
         var first = Find("TransitionBuilder.Requires");
         Assert.Contains("atomic-service", first.Guidance);
         Assert.NotNull(first.NextOffset);

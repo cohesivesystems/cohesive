@@ -101,7 +101,35 @@ def test(directory):
     payload["model"]["entities"][0]["transitions"][0]["verification"] = "pending"
     reissue(path, first["manifest"], payload)
     run(CLI, "inspect", path, error="unsupported verification")
-    for example in ["Store", "Benchmark", "DurablePacking"]:
+    # Change only the workflow lifetime. Keep the same target revision here to
+    # prove that the requirement itself affects its semantic fingerprint.
+    run("lake", "build", "Examples.Benchmark")
+    def fulfillment(demand):
+        source.write_text("import Examples.Benchmark\nopen Benchmark\n"
+                          f"def main : IO Unit := (serviceFor 3 {{ fulfill with durability := .{demand} }}).exportVerified\n")
+        run(CLI, "build", "--framed", source, path)
+        report, payload = check(path)
+        pins = report["manifest"]["definitions"]
+        return payload, next(p["reference"] for p in pins if p["reference"]["kind"] == "workflow")
+
+    local, before = fulfillment("optional")
+    assert {"http-view", "http-admission", "navigation"} <= set(local["requires"])
+    details, availability = [e["view"] for e in local["model"]["endpoints"] if "view" in e]
+    assert details[2] == availability[2] == {"id": "fulfillment/details", "revision": 1}
+    assert details[3]["parent"] == ["reservations", [
+        ["id", {"steps": [], "leaf": ["id"]}], ["status", {"steps": [], "leaf": ["status"]}]]]
+    assert availability[3]["parent"] is None
+    assert availability[3]["columns"][-1] == [
+        "availableStock", {"steps": [["require", ["stock"]]], "leaf": ["available"]}]
+    durable, after = fulfillment("required")
+    assert before["target"] == after["target"] and before["fingerprint"] != after["fingerprint"]
+    assert set(durable["requires"]) - set(local["requires"]) == {"durable-workflows"}
+    body = durable["model"]["workflows"][0][1]
+    assert body["durability"] == "required" and body["recovery"] == "continueAttempt"
+    assert "durability" not in local["model"]["workflows"][0][1]
+    run(RUNTIME, "stdio", path, error="requires a durable workflow deployment")
+
+    for example in ["Store", "BenchmarkApplication", "DurablePacking"]:
         run(CLI, "build", "--framed", f"Examples/{example}.lean", path)
         report, payload = check(path)
         assert "workflows" in payload["requires"] and payload["results"]

@@ -76,7 +76,7 @@ public static class PostgresServicePersistenceExtensions
                     (_, snapshot) => ValueTask.FromResult(policy.Owns(snapshot, scope.Tenant!)), null,
                     entity => policy.ValidateResource(operation, entity),
                     (context, tx) => postgres.AdmitAsync(context, tx, policy, operation, scope.Tenant!),
-                    participant?.Transition, participant is null ? null :
+                    guarded: participant?.Transition, check: participant is null ? null :
                         (context, tx, row) => PostgresMembershipDirectory.RequireParticipantAsync(context, tx, policy, participant, row));
             }
             return persistence.BindAtomic(model.Definition, scope, model.Dependencies,

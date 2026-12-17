@@ -350,3 +350,22 @@ Pass `offset: nextOffset` with the same snapshot for more facts, or raise `bytes
 16,384 for an oversized fact. Use `inspect` for omitted details and re-export stale
 inputs. Unavailable sources and incomplete reference coverage are explicit. A summary
 cannot establish what unexported handlers, database bindings or running services do.
+
+### Trace an atomic POST
+
+After registering routes, include both documents in the trusted exporter.
+
+```csharp
+var posts = ((IEndpointRouteBuilder)app).DataSources.SelectMany(source => source.Endpoints)
+    .Select(endpoint => endpoint.Metadata.GetMetadata<AtomicPostDocuments>())
+    .OfType<AtomicPostDocuments>();
+SemanticWorkspaceExport.Write(root, "workspace.json", inputs, version,
+    _ => SemanticWorkspaceExport.ExecutionCatalog(domain, [], posts));
+```
+
+Call workspace, then trace_post with its expectedSnapshot and the exact route
+template. Check changedInputs. Start at entry and follow next, cases and fallback
+by node index. Use inspect on the process ID at /definition/nodes/{index} for
+predicates and values. The compact view supports relation reads, transition
+invocations, choices, returns and failures up to 16 KiB. It describes possible
+paths. It cannot reveal which path a request took or inspect host callback code.

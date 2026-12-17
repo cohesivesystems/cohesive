@@ -1,3 +1,4 @@
+using System.Runtime.CompilerServices;
 using Cohesive.Execution;
 using Cohesive.Model;
 using Cohesive.Storage;
@@ -13,26 +14,62 @@ namespace Cohesive.Adapters.Postgres;
 public sealed partial class PostgresPersistenceRegistration
 {
     /// <summary>Prepare an existing-row state transition for application inside a local PostgreSQL transaction.</summary>
+    /// <typeparam name="TEntity">Mapped state.</typeparam>
+    /// <typeparam name="TInput">Command input.</typeparam>
+    /// <typeparam name="TOutcome">Business outcome.</typeparam>
+    /// <param name="entity">Existing entity on this registration.</param>
+    /// <param name="transition">State-only change with no emitted interactions.</param>
+    /// <returns>A prepared change scoped to this registration.</returns>
+    /// <exception cref="ArgumentNullException">Either argument is null.</exception>
+    /// <exception cref="ArgumentException">Invalid transition, entity or creation operation.</exception>
+    /// <exception cref="NotSupportedException">An incompatible attachment or emission requires durable execution.</exception>
     public PostgresLocalTransition<TEntity, TInput, TOutcome> PrepareTransition<TEntity, TInput, TOutcome>(
-        DomainEntity<TEntity> entity, Transition<TEntity, TInput, TOutcome> transition) where TEntity : notnull
+        DomainEntity<TEntity> entity, Transition<TEntity, TInput, TOutcome> transition) where TEntity : notnull =>
+        PrepareExisting(entity, transition, allowReceiptRegistration: false);
+
+    /// <summary>Prepare a local change that neither writes nor replays a receipt, even when other
+    /// commands on this registration use receipts. History and outbox bindings remain unsupported.</summary>
+    /// <remarks>The caller must provide idempotency when needed. Returning a rejection from the
+    /// transaction callback commits earlier writes. Throw to roll them back.</remarks>
+    /// <typeparam name="TEntity">Mapped state.</typeparam>
+    /// <typeparam name="TInput">Command input.</typeparam>
+    /// <typeparam name="TOutcome">Business outcome.</typeparam>
+    /// <param name="entity">Existing entity on this registration.</param>
+    /// <param name="transition">State-only change with no emitted interactions.</param>
+    /// <returns>A prepared change scoped to this registration.</returns>
+    /// <exception cref="ArgumentNullException">Either argument is null.</exception>
+    /// <exception cref="ArgumentException">Invalid transition, entity or creation operation.</exception>
+    /// <exception cref="NotSupportedException">An incompatible attachment or emission requires durable execution.</exception>
+    public PostgresLocalTransition<TEntity, TInput, TOutcome> PrepareStateOnlyTransition<TEntity, TInput, TOutcome>(
+        DomainEntity<TEntity> entity, Transition<TEntity, TInput, TOutcome> transition) where TEntity : notnull =>
+        PrepareExisting(entity, transition, allowReceiptRegistration: true);
+
+    PostgresLocalTransition<TEntity, TInput, TOutcome> PrepareExisting<TEntity, TInput, TOutcome>(
+        DomainEntity<TEntity> entity, Transition<TEntity, TInput, TOutcome> transition, bool allowReceiptRegistration) where TEntity : notnull
     {
         ArgumentNullException.ThrowIfNull(entity);
         ArgumentNullException.ThrowIfNull(transition);
         if (!tables.TryGetValue(entity.Definition.StateShape.QualifiedId, out var attachment)
             || !ReferenceEquals(attachment.Entity, entity.Definition))
             throw new ArgumentException("The entity must belong to this persistence registration.", nameof(entity));
-        var plan = PrepareLocalPlan(entity.Definition, transition);
+        var plan = PrepareLocalPlan(entity.Definition, transition, allowReceiptRegistration);
         if (plan.Definition.SubjectCreation is not null)
             throw new ArgumentException("PrepareTransition requires an existing entity. Bind creation through an atomic Process.", nameof(transition));
         return new(this, new(entity.Definition, runtime, attachment.Mapping), plan);
     }
 
     CompiledTransitionPlan PrepareLocalPlan<TEntity, TInput, TOutcome>(
-        Cohesive.Transitions.Model.EntityDefinition entity, Transition<TEntity, TInput, TOutcome> transition)
+        Cohesive.Transitions.Model.EntityDefinition entity, Transition<TEntity, TInput, TOutcome> transition, bool allowReceiptRegistration = false)
         where TEntity : notnull
     {
-        if (bindings.HistoryConfiguration is not null || bindings.OutboxOptions is not null || bindings.ReceiptOptions is not null)
-            throw new NotSupportedException("Local state transitions require mappings without history, receipt or outbox attachments.");
+        if (bindings.HistoryConfiguration is not null)
+            throw new NotSupportedException("Local state changes cannot maintain history. Use a history-enabled repository.");
+        if (bindings.OutboxOptions is not null)
+            throw new NotSupportedException("Local state changes cannot maintain an outbox. Use an outbox-enabled execution binding.");
+        if (bindings.ReceiptOptions is not null && !allowReceiptRegistration)
+            throw new NotSupportedException("This registration declares transition receipts. For an existing-row command " +
+                "that needs no receipt or replay, use PrepareStateOnlyTransition(entity, transition). " +
+                "Keep receipt-backed commands on the repository. See postgres-transactions.md.");
         var compiled = transition.Compile();
         if (!compiled.IsSuccessful) throw new ArgumentException(string.Join("; ", compiled.Validation.Diagnostics), nameof(transition));
         var plan = compiled.Plan!;
@@ -110,9 +147,12 @@ public sealed class PostgresLocalTransition<TEntity, TInput, TOutcome> where TEn
         ArgumentNullException.ThrowIfNull(context);
         ArgumentException.ThrowIfNullOrWhiteSpace(partition);
         ArgumentException.ThrowIfNullOrWhiteSpace(id);
-        var applied = await repository.ApplyLocalAsync(scope.Borrow(registration), context, partition, id,
+        var tx = scope.Borrow(registration);
+        var applied = await repository.PrepareLocalAsync(tx, context, partition, id,
             plan, PortableValue.Concrete(plan.Definition.Input, ObservationValue.FromObject(input)), invocation, expected: expected).ConfigureAwait(false);
         if (applied is not { } result) return null;
+        if (result.Write is { } write)
+            await repository.WriteLocalRow(context, tx, write).ConfigureAwait(false);
         var state = result.State.Deserialize<TEntity>()!;
         var outcome = (result.Decision.Outcome?.Value ?? throw new InvalidOperationException("Missing transition outcome.")).Deserialize<TOutcome>()!;
         return new(state, outcome, result.Decision.Kind);
@@ -121,12 +161,17 @@ public sealed class PostgresLocalTransition<TEntity, TInput, TOutcome> where TEn
 
 public sealed partial class PostgresEntityRepository
 {
-    internal async Task<(TransitionDecision Decision, ObservationValue State)?> ApplyLocalAsync(
+    // Each internal operation is awaited exactly once by its immediate caller.
+    // Pool only suspended continuations. Public transaction APIs still expose reusable Tasks.
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+    internal async ValueTask<(TransitionDecision Decision, ObservationValue State, EntityWriteRequest? Write)?> PrepareLocalAsync(
         NpgsqlTransaction transaction, OperationContext context, string partition, string id,
         CompiledTransitionPlan plan, PortableValue input, ActivationId invocation,
-        Func<OperationContext, EntitySnapshot, ValueTask<bool>>? authorize = null, EntityConcurrencyToken? expected = null)
+        Func<OperationContext, EntitySnapshot, ValueTask<bool>>? authorize = null, EntityConcurrencyToken? expected = null,
+        EntitySnapshot? locked = null)
     {
-        var before = await LockLocalRow(transaction, partition, id, context.CancellationToken).ConfigureAwait(false);
+        context.CancellationToken.ThrowIfCancellationRequested();
+        var before = locked ?? await LockLocalRow(transaction, partition, id, context.CancellationToken).ConfigureAwait(false);
         // Compare under the same row lock as the transition. A later claim or business write supersedes this reply.
         if (before is null || (expected.HasValue && before.ConcurrencyToken != expected.Value)) return null;
         if (authorize is not null && !await authorize(context, before).ConfigureAwait(false))
@@ -135,56 +180,129 @@ public sealed partial class PostgresEntityRepository
             PortableValue.Concrete(plan.Definition.Observation, before.Entity.Observation.Value));
         if (!decision.Emissions.IsEmpty) throw new NotSupportedException("Local state transitions cannot dispatch emitted interactions.");
         var projected = TransitionStateProjector.ApplyToEntity(EntityDefinition, id, decision, before.Entity);
+        EntityWriteRequest? write = null;
         if (decision.GuaranteeDemands.CommitRequired)
-            await WriteLocalRow(context, transaction, partition, new(projected.Snapshot, before.ConcurrencyToken)).ConfigureAwait(false);
-        return (decision, projected.Snapshot.Observation.Value);
+        {
+            write = new(projected.Snapshot, before.ConcurrencyToken);
+            ValidateLocalWrite(partition, write);
+        }
+        return (decision, projected.Snapshot.Observation.Value, write);
     }
 
-    internal async Task<EntitySnapshot?> LockLocalRow(NpgsqlTransaction transaction, string partition, string id, CancellationToken token)
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+    internal async ValueTask<EntitySnapshot?> LockLocalRow(NpgsqlTransaction transaction, string partition, string id, CancellationToken token)
     {
-        var template = sql.LockByIdentityAndPartition;
-        await using var command = new NpgsqlCommand(template.Text, transaction.Connection, transaction);
-        AddReadParameters(command, template, id, partition);
-        await using var reader = await command.ExecuteReaderAsync(token).ConfigureAwait(false);
-        return await reader.ReadAsync(token).ConfigureAwait(false) ? ReadSnapshot(reader, null) : null;
-    }
-
-    // A null decision means another creation won the identity fence. There is no
-    // operation receipt in this binding, so identical input alone cannot prove replay.
-    internal async Task<TransitionDecision?> CreateLocalAsync(
-        NpgsqlTransaction transaction, OperationContext context, string partition, string id,
-        CompiledTransitionPlan plan, PortableValue input, ActivationId invocation,
-        Func<OperationContext, EntitySnapshot, ValueTask<bool>> authorize)
-    {
-        var decision = TransitionReferenceInterpreter.DecideCreation(plan, invocation, input);
-        if (!decision.Emissions.IsEmpty)
-            throw new NotSupportedException("Local creation cannot dispatch emitted interactions.");
-        if (decision.Kind != TransitionDecisionKind.Applied)
-            return decision;
-
-        var candidate = TransitionStateProjector.ApplyToEntity(EntityDefinition, id, decision).Snapshot;
-        var write = new EntityWriteRequest(candidate);
-        ValidateLocalWrite(partition, write);
-        // Authorization sees the complete candidate before any SQL. Only a persisted
-        // row has a PostgreSQL concurrency token.
-        if (!await authorize(context, new(candidate, partition, default)).ConfigureAwait(false))
-            throw new UnauthorizedAccessException("Access to the proposed entity was denied.");
+        var command = lockByPartition.Take();
+        EntitySnapshot? snapshot;
         try
         {
-            await UpsertCore(context, transaction.Connection!, transaction, write, createOnly: true).ConfigureAwait(false);
-            return decision;
+            command.Connection = transaction.Connection;
+            command.Transaction = transaction;
+            BindReadParameters(command, lockByPartition.Template, id, partition);
+            await using var reader = await command.ExecuteReaderAsync(token).ConfigureAwait(false);
+            snapshot = await reader.ReadAsync(token).ConfigureAwait(false) ? ReadSnapshot(reader, null) : null;
         }
-        catch (ObservationConcurrencyConflictException)
+        catch
         {
-            return null;
+            command.Dispose();
+            throw;
+        }
+        lockByPartition.Return(command);
+        return snapshot;
+    }
+
+    internal LocalCreation PrepareLocalCreation()
+    {
+        CreationCapabilities.Require(EntityCreationPolicy.IfAbsent);
+        return new(this);
+    }
+
+    // The atomic binding consumes only the decision. Keep the count-only command
+    // on that binding, separate from repository creates that must return xmin.
+    internal sealed class LocalCreation(PostgresEntityRepository repository)
+    {
+        readonly PostgresEntityCommand insert = new(PostgresEntityRepositorySql.CreateLocalInsert(repository.mapping));
+
+        internal PostgresEntityRepositoryMapping Mapping => repository.mapping;
+
+        [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+        internal async ValueTask<(TransitionDecision Decision, EntityObservationSnapshot? Candidate)> PrepareAsync(
+            OperationContext context, string partition, string id, CompiledTransitionPlan plan, PortableValue input,
+            ActivationId invocation, Func<OperationContext, EntitySnapshot, ValueTask<bool>> authorize)
+        {
+            var decision = TransitionReferenceInterpreter.DecideCreation(plan, invocation, input);
+            if (!decision.Emissions.IsEmpty)
+                throw new NotSupportedException("Local creation cannot dispatch emitted interactions.");
+            if (decision.Kind != TransitionDecisionKind.Applied)
+                return (decision, null);
+
+            var candidate = TransitionStateProjector.ApplyToEntity(repository.EntityDefinition, id, decision).Snapshot;
+            // ApplyToEntity creates absent subjects at version zero. Never discard
+            // a different version if that contract changes.
+            if (candidate.Version != 0)
+                throw new InvalidOperationException("Local creation requires an initial observation version of zero.");
+            repository.ValidateLocalWrite(partition, new(candidate));
+            // Authorization sees the complete candidate before any SQL. Only a persisted
+            // row has a PostgreSQL concurrency token.
+            if (!await authorize(context, new(candidate, partition, default)).ConfigureAwait(false))
+                throw new UnauthorizedAccessException("Access to the proposed entity was denied.");
+
+            return (decision, candidate);
+        }
+
+        internal void Bind(NpgsqlParameterCollection parameters, int offset, EntityObservationSnapshot candidate)
+        {
+            // Both paths use positional fields in mapping order and a literal initial version.
+            var fields = Mapping.Fields;
+            for (var i = 0; i < fields.Length; i++)
+            {
+                var field = fields[i];
+                BindField(parameters, offset + i, candidate.Observation.GetField(field.FieldName), field);
+            }
+        }
+
+        // A null decision means another creation won the identity fence. There is no
+        // operation receipt in this binding, so identical input alone cannot prove replay.
+        [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+        internal async ValueTask<TransitionDecision?> ExecuteAsync(
+            NpgsqlTransaction transaction, OperationContext context, string partition, string id,
+            CompiledTransitionPlan plan, PortableValue input, ActivationId invocation,
+            Func<OperationContext, EntitySnapshot, ValueTask<bool>> authorize)
+        {
+            var (decision, candidate) = await PrepareAsync(context, partition, id, plan, input, invocation, authorize)
+                .ConfigureAwait(false);
+            if (candidate is null) return decision;
+            var command = insert.Take();
+            int affected;
+            try
+            {
+                command.Connection = transaction.Connection;
+                command.Transaction = transaction;
+                Bind(command.Parameters, 0, candidate);
+                affected = await command.ExecuteNonQueryAsync(context.CancellationToken).ConfigureAwait(false);
+            }
+            catch
+            {
+                command.Dispose();
+                throw;
+            }
+            insert.Return(command);
+            return affected switch
+            {
+                1 => decision,
+                0 => null,
+                _ => throw new InvalidOperationException($"Unexpected local insert count {affected}.")
+            };
         }
     }
 
-    ValueTask<EntitySnapshot> WriteLocalRow(OperationContext context, NpgsqlTransaction transaction, string partition, EntityWriteRequest write)
-    {
-        ValidateLocalWrite(partition, write);
-        return UpsertCore(context, transaction.Connection!, transaction, write);
-    }
+    internal ValueTask<EntitySnapshot> WriteLocalRow(OperationContext context, NpgsqlTransaction transaction, EntityWriteRequest write) =>
+        UpsertCore(context, transaction.Connection!, transaction, write);
+
+    internal PostgresEntityRepositoryMapping LocalMapping => mapping;
+    internal Cohesive.Adapters.Sql.SqlCommandTemplate LocalReplace => replace.Template;
+    internal void BindLocalReplace(NpgsqlParameterCollection parameters, EntityWriteRequest write) =>
+        BindWriteParameters(parameters, replace.Template, write);
 
     void ValidateLocalWrite(string partition, EntityWriteRequest write)
     {

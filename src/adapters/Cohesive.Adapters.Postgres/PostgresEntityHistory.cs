@@ -81,7 +81,7 @@ public sealed partial class PostgresEntityRepository
         if (action is null && history.Authority == EntityStateAuthority.Events)
         {
             await using var row = new NpgsqlCommand(sql.ReadByIdentityAndPartition.Text, connection, transaction);
-            AddReadParameters(row, sql.ReadByIdentityAndPartition, id, partition);
+            BindReadParameters(row, sql.ReadByIdentityAndPartition, id, partition);
             await using var reader = await row.ExecuteReaderAsync(context.CancellationToken).ConfigureAwait(false);
             if (await reader.ReadAsync(context.CancellationToken).ConfigureAwait(false))
                 throw new InvalidOperationException("An existing state row has no authoritative history; migrate explicitly.");

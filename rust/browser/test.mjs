@@ -1,5 +1,6 @@
 import { app as store, workflowInputs, revision as storeRevision } from "./store.js";
 import { app as service } from "./orderservice.js";
+import { app as events } from "./events.js";
 import { app as inventory } from "./inventory.js";
 import { app as reservations } from "./fulfillment.js";
 import { app } from "./application.js";
@@ -116,6 +117,16 @@ async function run() {
     check(canonical(await service.read(location.origin, id)) === canonical({id, status: before.status}), "order read");
     const expected = decision.applied ? {id, status: decision.after.status} : {code: decision.outcome};
     check(canonical(await service.invoke(location.origin, id)) === canonical(expected), "projected submit");
+  }
+  const eventRuntime = await events.load(wasm, await bytes("events.cohesive"));
+  const eventTrace = await (await fetch("events.json")).json();
+  check(eventTrace.map(d => d.emissions.length).join() === "1,0,2", "event fixtures");
+  for (const {before, command, ...expected} of eventTrace) {
+    const preview = eventRuntime.preview(before, command);
+    const key = {partition: before.partition, id: before.sku};
+    const committed = await events.invoke(location.origin, key, command);
+    check(canonical(preview) === canonical(expected), "event preview " + canonical(preview));
+    check(canonical(committed) === canonical(expected), "event HTTP " + canonical(committed));
   }
   const stockRuntime = await inventory.load(wasm, await bytes("inventory.cohesive"));
   const trace = await (await fetch("inventory.json")).json();

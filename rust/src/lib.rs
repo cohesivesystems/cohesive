@@ -37,16 +37,24 @@ pub use plan::{
 };
 #[cfg(feature = "host")]
 mod host;
-#[cfg(feature = "host")]
-pub use host::Runtime;
 #[cfg(feature = "databases")]
-pub use host::postgres::PostgresApplication;
+pub use host::postgres::{
+    Admission, PostgresApplication, PostgresDeployment, StorageQualification, WorkflowStatus,
+};
+#[cfg(feature = "host")]
+pub use host::{Runtime, storage::MemoryCommands};
+#[cfg(feature = "host")]
+pub use plan::interaction::{
+    InteractionPlan, InteractionRuntime, Receiver, RequestPin, RequestTicket, Resolution, Turn,
+};
 #[cfg(feature = "databases")]
 pub use plan::query::live::SqlxDriver;
 #[cfg(feature = "host")]
 pub use plan::query::live::{
     LiveQuery, QueryCommand, QueryDialect, QueryDriver, QueryLimits, QueryParameter,
 };
+#[cfg(feature = "host")]
+pub use plan::realization::HttpInteraction;
 #[cfg(feature = "host")]
 pub use plan::schedule::Schedule;
 

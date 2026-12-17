@@ -17,6 +17,8 @@ open Lean (Json toJson)
 
 private def endpoint : IR.Application.Endpoint → Wire.Endpoint
   | .jsonLines method op => .jsonLines method op.target
+  | .view name path target policy => .view name path target policy
+  | .admission name path target policy => .admission name path target policy
   | .http route =>
     let (reply, statuses) := match route.operation with
       | .command _ options => (options.reply, options.statuses)
@@ -25,6 +27,7 @@ private def endpoint : IR.Application.Endpoint → Wire.Endpoint
     match reply with
     | .standard => .http route.name route.path target statuses
     | .decision => .decision route.name route.path target statuses none
+    | .action query input errors => .action route.name route.path target statuses query input errors
     | .projected query => .decision route.name route.path target statuses (some query)
 
 private def moduleSpec (repository : Repository) (group : IR.Application.Module) :
@@ -33,9 +36,10 @@ private def moduleSpec (repository : Repository) (group : IR.Application.Module)
   let transitions ← group.transitions.mapM fun command => do
     let doc := command.document
     let fields ← Wire.operation doc.source doc.target.id doc.definition command.requiresArithmetic command.enums
-    return (⟨⟨fields, Wire.verification⟩, doc.target.revision⟩ : Wire.OperationSpec)
+    return (⟨⟨fields, Wire.verification⟩, doc.target.revision, command.subject⟩ : Wire.OperationSpec)
   let queries ← group.state.queries.mapM Wire.readDefinition
-  return ⟨state, transitions, queries, group.state.creates.map Wire.initializer⟩
+  return ⟨state, transitions, queries, group.state.creates.map Wire.initializer,
+    if group.concurrency == .optimistic then none else some group.concurrency⟩
 
 -- This projection emits solver assertions. Keep it private so callers cannot
 -- replace a linked definition between verification and publication.
@@ -66,9 +70,14 @@ private def verifyApplication (app : Application) : IO IR.Application.Definition
       (group.model op app.repository).verifyObligations
   return linked
 
+/-- Inspect the verified definition and its exact encoding without linking twice. -/
+def Application.verifiedDefinition (app : Application) : IO (IR.Application.Definition × Json) := do
+  let d ← verifyApplication app
+  return (d, toJson (← IO.ofExcept (encodeApplication d)))
+
 /-- Publish the original JSON profile with the same verification gate as framed builds. -/
 def Application.verifiedModel (app : Application) : IO Json := do
-  return toJson (← IO.ofExcept (encodeApplication (← verifyApplication app)))
+  return (← app.verifiedDefinition).2
 
 /-- Supply the driver with the complete linked result contracts. A workflow
 token alone cannot distinguish changes to its enum revision or semantic case. -/

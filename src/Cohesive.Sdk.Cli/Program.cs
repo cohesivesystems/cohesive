@@ -55,6 +55,21 @@ internal static class Program
             return JsonSerializer.Serialize(page, JsonSerializerOptions.Web);
         }));
 
+        var trace = app.Command("trace-post", new Dictionary<string, CliOption>
+        {
+            ["route"] = CliOption.For<string>() with { Required = true },
+            ["bundle"] = CliOption.For(defaultValue: "workspace.json", description: "Relative semantic workspace export"),
+            ["snapshot"] = CliOption.For<string>(description: "Require this exact snapshot")
+        }, "Trace a POST route template to its atomic process graph and HTTP outcomes");
+        trace.Argument("route");
+        trace.OnExecute(context => Print(context.Io, () =>
+        {
+            var options = context.Configuration;
+            var workspace = new Cohesive.Semantics.SemanticWorkspace(Directory.GetCurrentDirectory(), Required(options, "bundle"));
+            return JsonSerializer.Serialize(AtomicPostTrace.Read(workspace, Required(options, "route"),
+                options.Get<string>("snapshot")), JsonSerializerOptions.Web);
+        }));
+
         var lookup = app.Command("lookup", new Dictionary<string, CliOption>
         {
             ["symbol"] = CliOption.For<string>() with { Required = true },

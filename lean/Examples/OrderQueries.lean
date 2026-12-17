@@ -69,7 +69,7 @@ def reads : Application where
   entities := [picks]
   queries := [coverage, demand, reservations]
   workflows := [checkDemand, checkOrder, review, planPicks, packOrder]
-  endpoints := [
+  apis := [{ endpoints := [
     .query "coverage" "/orders/coverage" coverage,
     .query "demand" "/orders/demand" demand,
     .post "packOrder" "/orders/pack" packOrder, .jsonLines "packOrder" packOrder,
@@ -79,7 +79,7 @@ def reads : Application where
     .post "review" "/orders/review" review,
     .post "checkDemand" "/orders/check" checkDemand,
     .post "checkOrder" "/orders/check-both" checkOrder,
-    .jsonLines "coverage" coverage, .jsonLines "checkDemand" checkDemand ]
+    .jsonLines "coverage" coverage, .jsonLines "checkDemand" checkDemand ] }]
 
 #guard reads.checkLinks.isOk
 

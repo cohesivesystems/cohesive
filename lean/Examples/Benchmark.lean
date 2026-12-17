@@ -1,8 +1,8 @@
-import Examples.Shared.Store
+import Examples.Shared.StockEvents
 import Examples.Availability
-
-/-! Order fulfillment in a fixed local scope. The host supplies admission identity,
-receipt storage and the public HTTP envelopes. All business branches live here. -/
+import Cohesive.Realization
+/-! Order fulfillment in a fixed local scope. The application owns the admission
+contract. The host supplies operation IDs, receipt storage and scheduling. -/
 open Cohesive Cohesive.Portable
 open scoped Cohesive.Entity Cohesive.ExpressionSyntax Cohesive.TransitionSyntax Cohesive.WorkflowSyntax
 
@@ -15,24 +15,6 @@ def Outcome := enum "fulfillment/outcome" 1 {
   invalid => "InvalidQuantity", insufficient => "InsufficientStock",
   rejected => "OrderRejected", failed => "ExecutionFailed"
 }
-
--- Signed input is intentional. Nonpositive quantities are domain rejections
--- after the existence checks, so they must survive request admission.
-abbrev Quantity : Refinement where
-  id := "fulfillment/quantity"
-  revision := 1
-  code := "quantity.range"
-  message := "Expected a signed 32-bit quantity."
-  bounds := .range Int32.minValue.toInt maxUnits
-
-open scoped Cohesive.Schema in
-def Adjustment := schema { quantity : Quantity }
-
-def takeStock : Transition InventoryItem Adjustment ReserveResult :=
-  transition "fulfillment/reserve" 1 fun item cmd => do
-    require 1 <= cmd.quantity && cmd.quantity <= item.available else .insufficient
-    set available := item.available - cmd.quantity
-    return .reserved
 
 def putBack : Transition InventoryItem Adjustment ReleaseResult :=
   transition "fulfillment/release" 1 fun item cmd => do
@@ -48,7 +30,7 @@ def inventory := entityModule InventoryItem {
 
 def Created := enum "fulfillment/created" 1 { created => "Created", invalid => "InvalidQuantity" }
 
--- The PostgreSQL binding supplies a vacant candidate only on an absent key.
+-- Supply a candidate only for an absent key in the application's partition.
 -- Its placeholder values are overwritten before the insert, never persisted.
 def initial : IR.Create Reservation where
   id := "fulfillment/initial"
@@ -57,7 +39,7 @@ def initial : IR.Create Reservation where
                   sku := "pending", quantity := 1, released := false }
 
 def recordLine : Transition Reservation Request Created :=
-  transition "fulfillment/record" 1 fun _ input => do
+  createIfAbsent initial <| transition "fulfillment/record" 2 fun _ input => do
     require 1 <= input.quantity && input.quantity <= maxUnits else .invalid
     set orderId := input.orderId
     set sku := input.sku
@@ -111,7 +93,7 @@ def details := CatalogQuery.mk "fulfillment/details" 1 location% detailsPlan
 /-- A failed compensation is an execution failure. A confirmed rejection
 only returns OrderRejected once the release has committed. -/
 def fulfill : Workflow Request Outcome :=
-  workflow "fulfillment/submit" 1 fun input => do
+  workflow "fulfillment/submit" 2 fun input => do
     require exists orderSummary(input.orderId) else .missing
     require exists byId(input.orderId) else do
       require exists stockSummary(input.sku) else .unknown
@@ -130,25 +112,150 @@ def fulfill : Workflow Request Outcome :=
     require exists submitted { orderId := input.orderId } else .conflict
     return .reserved
 
-/-- Named methods are local bindings for the example host. Only its HTTP
-adapter is public. No caller can invoke the initializer or set a partition. -/
-def service : Application where
-  id := "fulfillment/service"
-  revision := 1
-  partition := "local"
-  repository := .atomicEntity
-  entities := [orders, inventory, reservations]
-  queries := [matching, submitted, details]
-  workflows := [fulfill]
+/-- Public entity routes. The POST result uses this commit's snapshot even
+when a subsequent workflow step has already changed the order. -/
+def entityApi : Api where
+  name := "entities"
   endpoints := [
-    .jsonLines "draft" draft, .jsonLines "order" orderSummary,
-    .jsonLines "submit" submit, .jsonLines "stock" stockSummary,
-    .jsonLines "details" details, .jsonLines "fulfill" fulfill,
-    .jsonLines "record" recordLine, .jsonLines "initial" initial,
+    .post "draft" "/orders" draft,
+    .get "order" "/orders/{id}" orderSummary,
+    .get "stock" "/inventory/{id}" stockSummary,
+    .action "submit" "/orders/{id}/submit" submit (.fixed ())
+      (respond { submitted => 200, notDraft => 409 }) orderSummary .code ]
+
+/-- Shared public fields. Missing inventory fails the projection. -/
+def reservationLine (idLabel : String) :=
+  projection lines fun line => {
+    [idLabel] := line.id
+    sku := line.sku
+    quantity := line.quantity
+    availableStock := line.stock!.available
+  }
+
+def orderDetails :=
+  view details fun order => {
+    id := order.id
+    status := order.status
+    reservations := for line in order.reservations orderBy line.id =>
+      reservationLine "id" line
+  }
+
+def availability :=
+  view details fun order =>
+    for line in order.reservations orderBy line.id =>
+      reservationLine "reservationId" line
+
+def viewApi : Api where
+  name := "orders"
+  defaults := { viewLimits := { maxRows := 1000, maxBytes := 1_000_000 } }
+  endpoints := [
+    .view "details" "/orders/{id}/details" orderDetails,
+    .view "availability" "/orders/{id}/availability" availability ]
+
+/-- Public workflow admission and polling share the selected workflow revision.
+A failed compensation is an execution failure, never a published domain outcome. -/
+def workflowApi (process : Workflow Request Outcome) : Api where
+  name := "workflow"
+  endpoints := [
+    .asyncWorkflow "fulfill" "/fulfillment" process {
+      identity := "requestId"
+      pollName := "poll"
+      pollPath := "/fulfillment/results/{id}"
+      status := fun outcome =>
+        if outcome == Outcome.member "failed" then none
+        else if outcome == Outcome.member "reserved" then some "Submitted"
+        else some "Rejected"
+    } ]
+
+/-- JSON Lines methods for offline seeding and direct adapter tests.
+HTTP dispatch resolves typed targets independently of these names. -/
+def localApi (process : Workflow Request Outcome) : Api where
+  name := "local"
+  endpoints := [
+    .jsonLines "draft" draft,
+    .jsonLines "order" orderSummary,
+    .jsonLines "submit" submit,
+    .jsonLines "stock" stockSummary,
+    .jsonLines "fulfill" process,
     .jsonLines "reservation" byId ]
 
+/-- Both transports bind the exact workflow registered by this application. -/
+def serviceFor (revision : Nat) (process : Workflow Request Outcome) : Application where
+  id := "fulfillment/service"
+  revision := revision
+  partition := "local"
+  repository := .durableReceipts
+  entities := [orders, inventory, reservations]
+  queries := [matching, submitted, details]
+  workflows := [process]
+  apis := [entityApi, viewApi, workflowApi process, localApi process]
+
+def service := serviceFor 17 fulfill
+
+/-- Same business steps, with durable acceptance as part of the workflow contract. -/
+def durableFulfill : Workflow Request Outcome :=
+  { fulfill with revision := 3, durability := .required }
+
+def durableService := serviceFor 18 durableFulfill
+
 #guard service.checkLinks.isOk
+#guard service.lower.toOption.any (·.requirements.contains .«http-admission»)
+
+private def checkView (path : String) (v : OrderedView details)
+    (limits : ViewLimits := {}) :=
+  ({ service with apis := [entityApi, { endpoints := [.view "test" path v limits] }] } : Application).checkLinks
+
+#guard !(checkView "/bad" orderDetails).isOk
+#guard !(checkView "/orders/{id}" orderDetails).isOk
+#guard !(checkView "/test/{id}" { availability with columns := ⟨[]⟩ }).isOk
+#guard !(checkView "/test/{id}" { availability with columns := reservationLine "sku" }).isOk
+#guard !(checkView "/test/{id}" orderDetails { maxBytes := 0 }).isOk
+#guard !(checkView "/test/{id}" orderDetails { maxRows := 0 }).isOk
+#guard !(checkView "/test/{id}" { orderDetails with
+  parent := some ("reservations", projection details fun o => { reservations := o.id }) }).isOk
+
+private def probe (identity path : String) :=
+  ({ service with apis := [entityApi, { endpoints := [
+    .asyncWorkflow "start" "/start" fulfill {
+      identity, pollName := "result", pollPath := path, status := fun _ => some "Done" }] }] }
+    : Application).checkLinks
+
+#guard (probe "key" "/jobs/{id}").isOk
+#guard !({ service with apis := [workflowApi fulfill,
+    { name := "local", endpoints := [.jsonLines "http:fulfill" fulfill] }] }
+  : Application).checkLinks.isOk
+#guard !(probe "sku" "/jobs/{id}").isOk
+#guard !(probe "key" "/jobs").isOk
+#guard !(probe "key" "/orders/{id}").isOk
+#guard !(probe "key" "/jobs/../{id}").isOk
+#guard !({ service with apis := [workflowApi durableFulfill] } : Application).checkLinks.isOk
+
+-- None of these probes publish an inventory write route. Exercise the
+-- linker on a separately assembled API including the command refinement.
+private def checkAction (input : HttpInput Adjustment)
+    (codes : ClosedResponses ReserveResult := respond { reserved => 200, insufficient => 409 }) :=
+  ({ service with apis := [{ endpoints := [
+    .action "take" "/inventory/{id}/take" takeStock input
+      codes stockSummary .problem] }] }
+    : Application).checkLinks
+
+#guard (checkAction .json).isOk
+#guard (checkAction (.fixed row{ quantity := 2 })).isOk
+#guard !(checkAction (.fixed row{ quantity := maxUnits + 1 })).isOk
+#guard !(checkAction .json (respond { reserved => 200, insufficient => 200 })).isOk
+#guard !({ service with apis := [entityApi, { entityApi with name := "copy" }] } : Application).checkLinks.isOk
+#guard durableService.checkLinks.isOk
+#guard durableService.lower.toOption.any fun model =>
+  model.requirements.contains .«durable-workflows» &&
+    model.workflows[0]?.any (·.definition.recovery == .continueAttempt)
+#guard !(service.lower.toOption.any (·.requirements.contains .«durable-workflows»))
+-- Keep the same linked attempt policy to isolate a mismatch in lifetime alone.
+#guard !({ durableService with workflows := [
+  .pack { durableFulfill with durability := .optional, recovery := .continueAttempt }] }
+  : Application).checkLinks.isOk
+
+/-- Only the display query may combine independently observed order and stock data.
+The workflow guards require a single source. -/
+def independentReads := [Realization.independent details]
 
 end Benchmark
-
-def main : IO Unit := Benchmark.service.exportVerified
