@@ -1,5 +1,6 @@
 import Lean
 import Cohesive.Deployment
+import Cohesive.IndexAdvice
 import Cohesive.Portable.FrameWire
 import Cohesive.Portable.RuntimeWire
 import Cohesive.Portable.RuntimeStatus
@@ -93,7 +94,9 @@ private def realizationNames : List Name :=
    ``Cohesive.Realization.Rejection, ``Cohesive.Realization.HttpSpec]
 
 private def infraNames : List Name :=
-  [``Cohesive.Storage.ImportUnit, ``Cohesive.Storage.ImportScope, ``Cohesive.Storage.ImportCall, ``Cohesive.Storage.ImportMode, ``Cohesive.Storage.ImportField, ``Cohesive.Storage.ImportPlan,
+  [``Cohesive.Storage.IndexSample, ``Cohesive.Storage.IndexObservation, ``Cohesive.Storage.IndexEstimate,
+   ``Cohesive.Storage.IndexUse, ``Cohesive.Storage.IndexRecommendation, ``Cohesive.Storage.IndexAdvice,
+   ``Cohesive.Storage.ImportUnit, ``Cohesive.Storage.ImportScope, ``Cohesive.Storage.ImportCall, ``Cohesive.Storage.ImportMode, ``Cohesive.Storage.ImportField, ``Cohesive.Storage.ImportPlan,
    ``Cohesive.Storage.Component, ``Cohesive.Realization.Cosmos, ``Cohesive.Infra.Resource, ``Cohesive.Infra.Placement,
    ``Cohesive.Infra.Obligation, ``Cohesive.Infra.Strategy, ``Cohesive.Infra.Witness,
    ``Cohesive.Infra.ItemRule, ``Cohesive.Infra.Check, ``Cohesive.Infra.Rule, ``Cohesive.Infra.Decision,
@@ -148,7 +151,7 @@ private def derives (n : Name) : String :=
   let extra :=
     if [``Capability, ``DefinitionKind, ``Schedule.Observation,
         ``Wire.Placement.Guarantee, ``Wire.Placement.Feature].contains n then "Clone, Copy, PartialOrd, Ord, "
-    else if [``Ref, ``DefinitionRef, ``DefinitionPin].contains n then "Clone, PartialOrd, Ord, "
+    else if [``Ref, ``DefinitionRef, ``DefinitionPin, ``Cohesive.Storage.IndexUse].contains n then "Clone, PartialOrd, Ord, "
     else if [``Wire.Refinements, ``Wire.Validation, ``Wire.Runtime.Issues,
         ``Wire.Runtime.Observed, ``Wire.Journal.ParentStatus].contains n then "Default, "
     else if [``Cohesive.Infra.Check, ``Isolation, ``Repository, ``Wire.Runtime.ProblemCode, ``Wire.Runtime.InputCode,

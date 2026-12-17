@@ -175,6 +175,80 @@ validity. No name-only acceptance, uniqueness, range or covering promise
 is implied. The check establishes availability. PostgreSQL chooses each
 physical plan using its own statistics.
 
+### Review missing indexes before deployment
+
+With the databases feature, run either CLI on a verified deployment file.
+This needs no resource URLs, PostgreSQL instance or setup permission.
+
+```sh
+cohesive-runtime recommend-indexes baseline.cohesive
+cohesive-runtime recommend-indexes baseline.cohesive observations.json
+```
+
+Try removing the `indexes` argument from the remainder example and
+recompiling it. The first command reports one candidate for
+`example/reservation@4.orderId` on `primary`. Its `textEqualityQueries`
+point to the Lean declarations of `orders/balance@1` and
+`orders/candidates@1`. An order ID lookup already uses the primary key.
+Restore the argument and rebuild to get an empty recommendation list.
+Only the declaration changes the deployment. Use `inspect-infra` to
+detect a missing physical index even when that list is empty.
+
+[Lean](../Cohesive/IndexAdvice.lean) defines the report and measurement
+contracts. The [PostgreSQL compiler](../../rust/src/host/postgres/deployment/advice.rs)
+groups the [prepared acquisition predicates](../../rust/src/host/postgres/catalog.rs)
+by exact owner and field. Each must pass storage admission for a direct
+secondary text field. The same correlated equality proof drives execution.
+Scope fields, declared paths, full snapshots and mixed-authority reads
+are excluded. A local query can still qualify in a mixed deployment.
+An argument containing NUL falls back to a snapshot at execution time.
+The report covers linked queries regardless of invocation frequency.
+PostgreSQL may still choose a sequential scan.
+
+The C# [query compiler](../../src/adapters/Cohesive.Adapters.Postgres/PostgresRelationQueryCompiler.cs)
+consults declared paths for inverse relationship equality. Its
+[explain projection](../../src/adapters/Cohesive.Adapters.Postgres/PostgresRelationQueryExplainProjector.cs)
+retains compilation provenance. Here the JSONB adapter can also suggest an
+undeclared path because it already emits an index-compatible predicate.
+Cosmos container policies, SQLite outbox indexes and normalized SQL
+table bindings have separate access rules. This profile makes no
+recommendations for them.
+
+#### Optional paired measurements
+
+The second invocation accepts a JSON array with at most one observation
+per candidate. Copy `deployment`, `resource`, `subject` and `field` from
+the baseline report. The following example only applies to the pinned
+[12,801-order benchmark](https://github.com/cohesivesystems/cohesive-evals/blob/2110928d287215a09cd24809f10b1bad0449c1ca/benchmarks/order-fulfillment/tasks/remainder/matched/INDEXES.md).
+
+```json
+[{
+  "deployment": "fafdadf5ea3e3c369dfc56a183020933b563ee38637cee96dd3ca2a62b847935",
+  "resource": "primary",
+  "subject": {"id": "example/reservation", "revision": 4},
+  "field": "orderId",
+  "evidence": "cohesive-evals@2110928d/indexes/12801",
+  "baseline": {"lookupMicros": 21837741, "writeMicros": 708197, "storageBytes": 0},
+  "indexed": {"lookupMicros": 5716568, "writeMicros": 777416, "storageBytes": 630784}
+}]
+```
+
+Use equal workloads with just that index changed. Count each mixed
+operation once, even if it calls several affected queries. Here each arm
+sums the elapsed times of four timed HTTP phases across six launches
+and separately sums six fixture insertion times. Storage is the median
+secondary index size after loading. The estimate subtracts 69,219 µs
+of extra insertion time from 16,121,173 µs of HTTP savings. The result
+is 16,051,954 µs saved across those phases with 616 KiB of extra storage.
+This excludes index creation, warmup and insertion commit time.
+
+Durations and byte counts are unsigned 64-bit integers. Signed 64-bit
+differences preserve regressions. Duplicate, stale, unrelated or
+out-of-range evidence fails the advisory command. The operator owns
+measurement quality and comparability. Without a matching observation
+the candidate has no estimate. Never add estimates for overlapping
+workloads or treat a historical result as a deployment guarantee.
+
 ### Installation
 
 Fresh `seed` installs and checks indexes in the local initialization

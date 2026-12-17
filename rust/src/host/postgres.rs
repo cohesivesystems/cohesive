@@ -82,11 +82,14 @@ impl PostgresApplication {
         if app.has_serialized_roots() {
             return Err("serialized commands require a keyed transaction deployment".into());
         }
-        let sources = Self::sources(&app)?;
+        let sources = Self::sources(&app, &[])?;
         Self::connect(url, app, rules, sources, None)
     }
 
-    fn sources(app: &Application) -> Result<Sources> {
+    fn sources(
+        app: &Application,
+        remotes: &[crate::plan::realization::RemotePlan],
+    ) -> Result<Sources> {
         for op in &app.ops {
             if let Action::Workflow(w) = &op.action {
                 w.check_serial()?;
@@ -96,7 +99,7 @@ impl PostgresApplication {
             .map(|(i, q)| {
                 Ok((
                     i,
-                    catalog::Catalog::prepare(q.storage_sources(app)?, q, app),
+                    catalog::Catalog::prepare(q.storage_sources(app)?, q, app, remotes),
                 ))
             })
             .collect()

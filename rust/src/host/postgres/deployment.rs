@@ -1,5 +1,7 @@
 //! Independent admission of the Lean deployment export. Inspect the application
 //! using its original bytes so infrastructure edits do not change its digest.
+mod advice;
+
 use super::{Application, PostgresApplication, Result, database, infra, json, qualification};
 use crate::plan::{Artifact, realization::RemotePlan, strict::Exact};
 use infra::{
@@ -227,7 +229,7 @@ impl PostgresDeployment {
         if expected != binding.witnesses {
             return Err("deployment storage witness mismatch".into());
         }
-        let sources = PostgresApplication::sources(&app)?;
+        let sources = PostgresApplication::sources(&app, &remotes)?;
         Ok(Self {
             binding,
             app,

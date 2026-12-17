@@ -13,7 +13,7 @@ pub(super) async fn deployment(args: &[String]) -> Result<bool, String> {
     };
     if !matches!(
         cmd,
-        "seed" | "import" | "prepare-indexes" | "inspect-infra" | "serve"
+        "seed" | "import" | "recommend-indexes" | "prepare-indexes" | "inspect-infra" | "serve"
     ) {
         return Ok(false);
     }
@@ -21,8 +21,10 @@ pub(super) async fn deployment(args: &[String]) -> Result<bool, String> {
     return Err(format!("{cmd} requires the databases feature"));
     #[cfg(feature = "databases")]
     {
+        let advice = cmd == "recommend-indexes";
         let writes = matches!(cmd, "seed" | "import");
         let (path, document) = match args {
+            [_, path, file] if advice => (path, Some(file)),
             [_, path, file] if writes => {
                 if env::var("COHESIVE_SETUP").as_deref() != Ok("1") {
                     return Err(format!("{cmd} requires COHESIVE_SETUP=1"));
@@ -32,12 +34,18 @@ pub(super) async fn deployment(args: &[String]) -> Result<bool, String> {
             [_, path] if !writes => (path, None),
             _ => {
                 return Err(
-                    "usage: seed DEPLOYMENT FILE | import DEPLOYMENT FILE | prepare-indexes DEPLOYMENT | inspect-infra DEPLOYMENT | serve DEPLOYMENT"
+                    "usage: seed DEPLOYMENT FILE | import DEPLOYMENT FILE | recommend-indexes DEPLOYMENT [OBSERVATIONS] | prepare-indexes DEPLOYMENT | inspect-infra DEPLOYMENT | serve DEPLOYMENT"
                         .into(),
                 );
             }
         };
         let deployment = cohesive_host::PostgresDeployment::load(&read_file(path)?)?;
+        if advice {
+            let observations = document.map(|path| read_file(path)).transpose()?;
+            let report = deployment.recommend_indexes(observations.as_deref())?;
+            println!("{}", serde_json::json!(report));
+            return Ok(true);
+        }
         let pg = std::sync::Arc::new(connect(deployment)?);
         if let Some(file) = document {
             let data = read_file(file)?;

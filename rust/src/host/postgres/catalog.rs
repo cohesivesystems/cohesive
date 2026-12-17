@@ -16,7 +16,23 @@ pub(super) struct Catalog {
 }
 
 impl Catalog {
-    pub(super) fn prepare(roots: Vec<usize>, q: &QueryPlan, app: &super::Application) -> Self {
+    pub(super) fn prepare(
+        roots: Vec<usize>,
+        q: &QueryPlan,
+        app: &super::Application,
+        remotes: &[crate::plan::realization::RemotePlan],
+    ) -> Self {
+        // Mixed-authority queries always acquire snapshots. Make that decision
+        // once so the explanation and execution see the same eligible paths.
+        if roots
+            .iter()
+            .any(|&r| remotes.iter().any(|m| m.root == app.root(r).entity))
+        {
+            return Self {
+                roots,
+                selective: None,
+            };
+        }
         // One LIMIT plus at most three bound parameters per scan. PostgreSQL encodes
         // the count in an unsigned 16-bit field.
         let selective = q
@@ -33,6 +49,14 @@ impl Catalog {
             })
             .map(|keys| (statement(&keys, &roots, app), keys));
         Self { roots, selective }
+    }
+
+    /// Only predicates in the prepared SQL can benefit from a secondary index.
+    pub(super) fn secondary_lookups(&self) -> impl Iterator<Item = (usize, &str)> {
+        self.selective
+            .iter()
+            .flat_map(|(_, keys)| keys.iter().enumerate())
+            .filter_map(|(slot, key)| Some((slot, key.field.as_deref()?)))
     }
 }
 
@@ -81,13 +105,11 @@ impl PostgresApplication {
             .filter(|id| !self.remotes.contains_key(*id))
             .collect();
         let mut tables = vec![Vec::new(); roots.len()];
-        // Keep mixed authorities and arguments outside PostgreSQL text's
-        // domain on the snapshot path. Never retry after a provider failure.
+        // Arguments outside PostgreSQL text's domain require a snapshot.
+        // Never retry after a provider failure.
         let selected = catalog.selective.as_ref().filter(|(_, keys)| {
-            names.len() == roots.len()
-                && keys
-                    .iter()
-                    .all(|k| k.argument(&args).is_some_and(|v| !v.contains('\0')))
+            keys.iter()
+                .all(|k| k.argument(&args).is_some_and(|v| !v.contains('\0')))
         });
         let sql = selected.map_or_else(|| FULL.into_sql_str(), |(sql, _)| sql.clone());
         let mut query = sqlx::query_as::<_, (String, String, Vec<String>, Json)>(sql)

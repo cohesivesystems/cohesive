@@ -71,6 +71,63 @@ def admission(args, tmp, url):
     reject(5, dict(id="orders/ship", revision=3), b"requires a workflow and a result query")
 
 
+def advice(args, tmp):
+    """Exercise real Lean declarations before a database or resource URL exists."""
+    raw, local, split, expected = subprocess.check_output(
+        ["lake", "env", "lean", "-DwarningAsError=true", "Tests/IndexAdvice.lean"],
+        cwd=ROOT / "lean", text=True).splitlines()
+    baseline = package(tmp, raw)
+    observation = tmp / "observations.json"
+
+    def report(path, samples=None, error=None, host=args.host):
+        command = [host, "recommend-indexes", path]
+        if samples is not None:
+            observation.write_text(json.dumps(samples))
+            command.append(observation)
+        result = subprocess.run(command, capture_output=True, timeout=15, env={})
+        if error:
+            assert result.returncode and error in result.stderr and not result.stdout, result
+            return
+        assert result.returncode == 0, result.stderr
+        return json.loads(result.stdout)
+
+    actual = report(baseline)
+    candidate = json.loads(expected)
+    assert actual == dict(deployment=baseline.name, resource="primary", recommendations=[candidate])
+    assert report(baseline, host=args.host.with_name("cohesive")) == actual
+    assert report(args.artifact)["recommendations"] == []
+    # Only the correlated lookup moves off PostgreSQL. The identity, scope,
+    # unsupported join and mixed-source snapshot all stay out of the report.
+    order, stock = report(package(tmp, local))["recommendations"]
+    assert order["field"] == "orderId"
+    assert stock["field"] == "sku" and stock["subject"] == candidate["subject"]
+    [usage] = stock["textEqualityQueries"]
+    assert usage["query"] == dict(id="test/stock", revision=3)
+    assert usage["source"].startswith("IndexAdvice.lean:")
+    assert report(package(tmp, split))["recommendations"] == [order]
+
+    sample = dict(deployment=baseline.name, resource="primary", evidence="synthetic/write-heavy",
+                  field=candidate["field"], subject=candidate["subject"],
+                  baseline=dict(lookupMicros=100, writeMicros=50, storageBytes=200),
+                  indexed=dict(lookupMicros=60, writeMicros=110, storageBytes=320))
+    estimate = dict(evidence=sample["evidence"], lookupSavedMicros=40, writeAddedMicros=60,
+                    netSavedMicros=-20, addedBytes=120)
+    assert report(baseline, [sample])["recommendations"] == [dict(candidate, estimate=estimate)]
+    report(args.artifact, [sample], b"deployment and resource")
+    report(baseline, [sample, sample], b"duplicate")
+    for change, reason in [
+        (dict(resource="elsewhere"), b"deployment and resource"),
+        (dict(subject=dict(candidate["subject"], revision=5)), b"recommendation"),
+        (dict(field="id"), b"recommendation"),
+        (dict(evidence=" "), b"evidence"),
+        (dict(extra=True), b"unknown field"),
+        (dict(indexed=dict(sample["indexed"], storageBytes=-1)), b"index observations"),
+        (dict(indexed=dict(sample["indexed"], storageBytes=2**64-1)), b"exceeds i64"),
+    ]:
+        report(baseline, [dict(sample, **change)], reason)
+    print("Offline index advice matched Lean, placement, declared coverage and paired workload costs")
+
+
 def indexes(args, url, sql):
     """Compare compiled index requirements with the installed catalog, including drift."""
     env = dict(os.environ, COHESIVE_RESOURCE_primary=url)
@@ -246,6 +303,7 @@ if __name__ == "__main__":
         args.host = args.bin.resolve() / "cohesive-runtime"
         subprocess.run([args.bin.resolve() / "cohesive", "deployment", "Examples/Remainder.lean",
                         args.artifact], cwd=ROOT / "lean", check=True)
+        advice(args, tmp)
         with temporary_postgres("postgres:17-alpine") as (url, sql):
             exercise(args, tmp, url, sql)
         with temporary_postgres("postgres:17-alpine") as (url, sql):

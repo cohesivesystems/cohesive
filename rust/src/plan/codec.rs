@@ -2970,6 +2970,73 @@ pub(crate) mod infra {
     pub(crate) const PROFILE: &str = "postgres-receipts/2";
     pub(crate) const RULES: &str = "[{\"adapter\":[\"Validate the observed subject version and publish the decision and receipt in one transaction.\",\"Match retries by occurrence and compare the original intent.\"],\"assumptions\":[\"All writers use this protocol on one authoritative database with a stable dedicated schema.\",\"Retain invocation records and receipts throughout the retry horizon.\"],\"checks\":[\"deploymentPin\",\"writable\",\"entityKey\",\"receiptKey\",\"invocationKey\"],\"requirement\":\"atomic-receipts\"},{\"adapter\":[\"Validate the observed subject version and publish the decision and receipt in one transaction.\",\"Match retries by occurrence and compare the original intent.\"],\"assumptions\":[\"All writers use this protocol on one authoritative database with a stable dedicated schema.\",\"Retain invocation records and receipts throughout the retry horizon.\",\"The storage stack honors PostgreSQL WAL flushes across restart.\"],\"checks\":[\"deploymentPin\",\"writable\",\"entityKey\",\"receiptKey\",\"invocationKey\",\"loggedDeployment\",\"loggedEntities\",\"loggedReceipts\",\"loggedInvocations\",\"fsync\",\"synchronousCommit\"],\"requirement\":\"durable-receipts\"},{\"adapter\":[\"Insert on the subject key and roll back on conflict.\"],\"assumptions\":[],\"checks\":[\"entityKey\"],\"requirement\":\"create-if-absent\"},{\"adapter\":[\"Lock the root, partition and key before reading the receipt or subject.\",\"Evaluate and publish on the same transaction, including absent subjects and rejections.\"],\"assumptions\":[\"Every writer uses the same key protocol on one authoritative PostgreSQL database.\",\"Session loss aborts the transaction. Detached calculations cannot publish through another session.\"],\"checks\":[\"deploymentPin\",\"writable\",\"transactionLocks\"],\"requirement\":\"serialized-commands\"}]";
     #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
+    pub(crate) struct IndexSample {
+        #[serde(rename = "lookupMicros")]
+        pub(crate) lookup_micros: u64,
+        #[serde(rename = "writeMicros")]
+        pub(crate) write_micros: u64,
+        #[serde(rename = "storageBytes")]
+        pub(crate) storage_bytes: u64,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
+    pub(crate) struct IndexObservation {
+        pub(crate) deployment: String,
+        pub(crate) resource: String,
+        pub(crate) subject: Target,
+        pub(crate) field: String,
+        pub(crate) evidence: String,
+        pub(crate) baseline: IndexSample,
+        pub(crate) indexed: IndexSample,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
+    pub(crate) struct IndexEstimate {
+        pub(crate) evidence: String,
+        #[serde(rename = "lookupSavedMicros")]
+        pub(crate) lookup_saved_micros: i64,
+        #[serde(rename = "writeAddedMicros")]
+        pub(crate) write_added_micros: i64,
+        #[serde(rename = "netSavedMicros")]
+        pub(crate) net_saved_micros: i64,
+        #[serde(rename = "addedBytes")]
+        pub(crate) added_bytes: i64,
+    }
+
+    #[derive(Clone, PartialOrd, Ord, Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
+    pub(crate) struct IndexUse {
+        pub(crate) query: Target,
+        pub(crate) source: String,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
+    pub(crate) struct IndexRecommendation {
+        pub(crate) subject: Target,
+        pub(crate) field: String,
+        #[serde(rename = "textEqualityQueries")]
+        pub(crate) text_equality_queries: Vec<IndexUse>,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::plan::model::present"
+        )]
+        pub(crate) estimate: Option<IndexEstimate>,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
+    pub(crate) struct IndexAdvice {
+        pub(crate) deployment: String,
+        pub(crate) resource: String,
+        pub(crate) recommendations: Vec<IndexRecommendation>,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
     pub(crate) enum ImportUnit {
         #[serde(rename = "batch")]
         Batch(u64),

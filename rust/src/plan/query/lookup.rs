@@ -20,6 +20,27 @@ impl TextLookup {
 }
 
 impl QueryPlan {
+    /// Recover the exact entity and declaration behind a prepared predicate.
+    pub(crate) fn secondary_lookup(
+        &self,
+        slot: usize,
+        field: &str,
+    ) -> Option<(super::Target, crate::plan::infra::IndexUse)> {
+        let entity = &self.sources.get(slot)?.entity;
+        entity.supports_secondary_index(field).then(|| {
+            (
+                super::Target {
+                    id: entity.id.clone(),
+                    revision: entity.revision,
+                },
+                crate::plan::infra::IndexUse {
+                    query: self.target.clone(),
+                    source: self.source.clone(),
+                },
+            )
+        })
+    }
+
     /// Require exactly one independently constrained scan per source. A shared
     /// source could otherwise be narrowed for one use and lose rows for another.
     pub(crate) fn text_lookups(&self) -> Option<Vec<TextLookup>> {

@@ -7,7 +7,10 @@ Azure or application-specific Rust code. The [standalone G0 example](examples/fu
 uses Lean-defined imports, HTTP routes and PostgreSQL process-step receipts.
 With `--features databases`, both `cohesive` and `cohesive-runtime` accept
 `seed DEPLOYMENT FILE`, [`import DEPLOYMENT FILE`](examples/fulfillment/README.md#write-to-an-installed-store),
-`inspect-infra DEPLOYMENT` and `serve DEPLOYMENT`.
+[`recommend-indexes DEPLOYMENT [OBSERVATIONS]`](../lean/design/Storage.md#review-missing-indexes-before-deployment),
+`prepare-indexes DEPLOYMENT`, `inspect-infra DEPLOYMENT` and `serve DEPLOYMENT`.
+Index recommendations use the compiled deployment offline. Provisioning and
+live schema inspection remain separate commands.
 See the [fresh-store example](examples/fulfillment/README.md#run-the-service)
 for resource names and the offline setup gate.
 

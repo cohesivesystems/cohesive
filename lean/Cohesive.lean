@@ -1,6 +1,7 @@
 -- Public SDK. Keep examples and the C# importer in their own build targets.
 import Cohesive.Portable
 import Cohesive.Deployment
+import Cohesive.IndexAdvice
 import Cohesive.Syntax.Process
 import Cohesive.Syntax.Relation
 import Cohesive.Relations.Parallel

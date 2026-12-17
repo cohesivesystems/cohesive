@@ -166,6 +166,18 @@ use super::{
 };
 
 #[cfg(feature = "databases")]
+impl super::entities::Entity {
+    // Both admission and advisory compilation must accept the same paths.
+    pub(super) fn supports_secondary_index(&self, field: &str) -> bool {
+        !field.trim_ascii().is_empty()
+            && !field.contains('\0')
+            && field != self.identity
+            && field != self.partition
+            && matches!(self.fields.resolve(field), Ok((_, super::Kind::Text)))
+    }
+}
+
+#[cfg(feature = "databases")]
 impl infra::Placement {
     pub(crate) fn root_id(&self) -> &str {
         &self.subject.id
@@ -252,12 +264,7 @@ impl Application {
                     ));
                 }
                 for field in fields {
-                    if field.trim_ascii().is_empty()
-                        || field.contains('\0')
-                        || field == &entity.identity
-                        || field == &entity.partition
-                        || !matches!(entity.fields.resolve(field), Ok((_, super::Kind::Text)))
-                    {
+                    if !entity.supports_secondary_index(field) {
                         return Err(format!("{id}: invalid secondary index field {field:?}"));
                     }
                 }
