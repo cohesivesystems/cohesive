@@ -88,7 +88,9 @@ as `Field` and `Collection`. No projection delegate runs on each document.
 
 Copy [preview.sh](../../eng/examples/rooted-preview/preview.sh) to your project directory.
 The script uses a temporary .NET 10 project with local build outputs and no package downloads.
-Pass a custom output directory as its first argument if you build outside `bin/Debug/net10.0`.
+The default runner rebuilds the project with `--no-restore -p:CopyLocalLockFileAssemblies=true`
+so checks can reference driver packages even for class libraries. For a custom output directory,
+build with that property yourself and pass the directory as the first argument to skip the rebuild.
 
 After `dotnet build`, run your own top-level C# checks without creating a project.
 Use `sh preview.sh < /tmp/check.cs` or a here-document. It references the current
