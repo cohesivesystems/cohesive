@@ -1066,6 +1066,30 @@ the declared null placement.
 
 ### Local transactions across mapped entities
 
+By default a completed PostgreSQL process commits, including when its terminal
+value is a business refusal. For a Read Committed binding whose locked reads have
+no effects requiring commit, opt into releasing unused locks by rolling back:
+
+```csharp
+var binding = storage.BindAtomic(place.Definition, scope, place.Dependencies, authorize,
+    completionMode: PostgresAtomicCompletionMode.RollbackIfUnwritten,
+    writeMode: PostgresAtomicWriteMode.LockedUpdateAndPrimaryKeyCreations);
+```
+
+For example, finding a duplicate order with a different quantity can return a
+completed conflict with its full evidence. If the process has only locked rows
+and evaluated transitions without writes, the adapter awaits rollback before
+returning. A previous debit, even if staged, still commits when a later transition
+returns a handled refusal. A creation, batch or general relation query also
+requires commit for the remainder of that session. Failed executions still abort.
+
+Use this only when database policies, functions and other effects of point reads
+do not require commit and no observer relies on a physical commit for a read.
+Revisit that guarantee after schema or policy changes. Transaction admission
+callbacks and stronger isolation are excluded. In particular a Serializable
+transaction can fail at commit. The provider cannot safely report success by
+skipping that check. The policy changes no process definition or receipt semantics.
+
 An atomic Process bound with `BindAtomic` can create a mapped entity inside the same
 transaction as its point reads and updates. Declare creation once on the transition
 with `CreatesFrom`. For example, after checking that a locked source row exists:

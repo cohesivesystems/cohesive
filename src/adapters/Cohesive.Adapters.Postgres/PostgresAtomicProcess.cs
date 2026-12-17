@@ -26,6 +26,16 @@ public enum AtomicReceiptPolicy
     StateOnly
 }
 
+/// <summary>Physical transaction ending for a successfully completed PostgreSQL process.</summary>
+public enum PostgresAtomicCompletionMode
+{
+    /// <summary>Commit every completed process, including observations without changes.</summary>
+    Commit,
+    /// <summary>Release locks with rollback when only side-effect-free point reads and
+    /// transition evaluations without writes ran. Requires Read Committed isolation.</summary>
+    RollbackIfUnwritten
+}
+
 /// <summary>How an atomic session sends independent changes to PostgreSQL.</summary>
 public enum PostgresAtomicWriteMode
 {
@@ -88,13 +98,29 @@ public sealed partial class PostgresPersistenceRegistration
         BindAtomicCore(process, scope, dependencies, authorizeResource, shapeGraph, validateResource,
             admit: null, authorizeQuery, receipts, writeMode);
 
+    /// <summary>Bind a process with an explicit policy for ending unwritten transactions.</summary>
+    /// <remarks>RollbackIfUnwritten requires Read Committed and a guarantee from the caller
+    /// that locked entity reads (including database policies and functions) have no effects
+    /// requiring commit. A query, creation or write requires commit for the rest of the
+    /// session. The process still completes with its full result and evidence.</remarks>
+    public IAtomicProcessBinding BindAtomic<TInput, TResult>(Process<TInput, TResult> process,
+        InteractionAuthorityScope scope, IEnumerable<ProcessDependency> dependencies,
+        Func<OperationContext, EntitySnapshot, ValueTask<bool>> authorizeResource, PostgresAtomicCompletionMode completionMode,
+        PostgresAtomicWriteMode writeMode = PostgresAtomicWriteMode.Sequential,
+        ShapeGraph? shapeGraph = null, Action<EntityDefinition>? validateResource = null,
+        Func<OperationContext, ExecutionDefinitionReference, PortableValue, ValueTask<bool>>? authorizeQuery = null,
+        AtomicReceiptPolicy receipts = AtomicReceiptPolicy.Reject) =>
+        BindAtomicCore(process, scope, dependencies, authorizeResource, shapeGraph, validateResource,
+            admit: null, authorizeQuery, receipts, writeMode, completionMode);
+
     internal IAtomicProcessBinding BindAtomicCore<TInput, TResult>(Process<TInput, TResult> process,
         InteractionAuthorityScope scope, IEnumerable<ProcessDependency> dependencies,
         Func<OperationContext, EntitySnapshot, ValueTask<bool>> authorizeResource, ShapeGraph? shapeGraph,
         Action<EntityDefinition>? validateResource, Func<OperationContext, NpgsqlTransaction, ValueTask>? admit,
         Func<OperationContext, ExecutionDefinitionReference, PortableValue, ValueTask<bool>>? authorizeQuery = null,
         AtomicReceiptPolicy receipts = AtomicReceiptPolicy.Reject,
-        PostgresAtomicWriteMode writeMode = PostgresAtomicWriteMode.Sequential)
+        PostgresAtomicWriteMode writeMode = PostgresAtomicWriteMode.Sequential,
+        PostgresAtomicCompletionMode completionMode = PostgresAtomicCompletionMode.Commit)
     {
         ArgumentNullException.ThrowIfNull(process);
         ArgumentNullException.ThrowIfNull(scope);
@@ -105,6 +131,10 @@ public sealed partial class PostgresPersistenceRegistration
             throw new ArgumentException("Require atomicity on the Process before binding.", nameof(process));
         if (!Enum.IsDefined(receipts)) throw new ArgumentOutOfRangeException(nameof(receipts));
         if (!Enum.IsDefined(writeMode)) throw new ArgumentOutOfRangeException(nameof(writeMode));
+        if (!Enum.IsDefined(completionMode)) throw new ArgumentOutOfRangeException(nameof(completionMode));
+        if (completionMode == PostgresAtomicCompletionMode.RollbackIfUnwritten &&
+            (process.Definition.AtomicIsolation != ProcessIsolation.ReadCommitted || admit is not null))
+            throw new ArgumentException("RollbackIfUnwritten requires Read Committed and no transaction admission callback.", nameof(completionMode));
         var operations = new Participants(this, scope.Tenant, authorizeResource, validateResource, authorizeQuery, receipts, writeMode);
         var participants = new HashSet<ExecutionDefinitionReference>();
         foreach (var dependency in dependencies)
@@ -120,7 +150,7 @@ public sealed partial class PostgresPersistenceRegistration
             throw new PostgresAtomicProcessException(compilation.Validation);
         if (writeMode != PostgresAtomicWriteMode.Sequential)
             operations.PrepareBatches(compilation.Plan!);
-        var binding = new AtomicBinding(runtime.DataSource, scope, operations, compilation.Plan!, admit);
+        var binding = new AtomicBinding(runtime.DataSource, scope, operations, compilation.Plan!, admit, completionMode);
         // Fail at registration, even for consumers that defer constructing their executor.
         _ = EphemeralProcessExecutor.BindAtomic(binding);
         return binding;
@@ -185,7 +215,6 @@ public sealed partial class PostgresPersistenceRegistration
             async ValueTask<ProcessOperationResult> Apply(Session session, OperationContext context, ProcessTransitionInvocation invocation)
             {
                 using var operation = session.Enter();
-                var tx = session.Transaction;
                 var prior = session.TakeLock();
                 var id = invocation.Subject.Value?.GetRequiredString();
                 ArgumentException.ThrowIfNullOrWhiteSpace(id);
@@ -205,7 +234,7 @@ public sealed partial class PostgresPersistenceRegistration
                         return results.Take(session, invocation, id);
                     }
                     await session.FlushUpdate(context).ConfigureAwait(false);
-                    decision = await creation.ExecuteAsync(tx, context, partition, id, plan,
+                    decision = await creation.ExecuteAsync(session.RequireCommit(), context, partition, id, plan,
                         invocation.Input, invocation.Activation, authorize).ConfigureAwait(false);
                     if (decision is null)
                         return CreationConflict(invocation.Node);
@@ -214,13 +243,14 @@ public sealed partial class PostgresPersistenceRegistration
                 {
                     await session.FlushUpdate(context).ConfigureAwait(false);
                     var locked = prior.Match(repository.EntityDefinition, partition, id);
-                    var applied = await repository.PrepareLocalAsync(tx, context, partition, id, plan,
-                        invocation.Input, invocation.Activation, authorize, locked: locked).ConfigureAwait(false);
+                    var applied = await repository.PrepareLocalAsync(session.LockedReadTransaction, context, partition,
+                        id, plan, invocation.Input, invocation.Activation, authorize, locked: locked).ConfigureAwait(false);
                     if (applied is not { } result)
                         return Failure("processes.atomic.subjectMissing", "The subject does not exist in the admitted partition.");
                     decision = result.Decision;
                     if (result.Write is { } write)
                     {
+                        var tx = session.RequireCommit();
                         if (writeMode is PostgresAtomicWriteMode.LockedUpdateAndCreations
                                 or PostgresAtomicWriteMode.LockedUpdateAndPrimaryKeyCreations
                             && locked is not null
@@ -256,7 +286,7 @@ public sealed partial class PostgresPersistenceRegistration
                 TResult result;
                 try
                 {
-                    result = await reader.ReadAsync(session.Transaction, input, context.CancellationToken).ConfigureAwait(false);
+                    result = await reader.ReadAsync(session.RequireCommit(), input, context.CancellationToken).ConfigureAwait(false);
                 }
                 catch (Exception error) when (query.Query.RequiresExactlyOne &&
                     error is Cohesive.Relations.Authoring.QueryCardinalityException or PostgresNpgsqlResultRowLimitExceededException)
@@ -290,7 +320,7 @@ public sealed partial class PostgresPersistenceRegistration
                 var input = value.Deserialize<TInput>()!;
                 var key = read.Key(input);
                 ArgumentException.ThrowIfNullOrWhiteSpace(key);
-                var row = await repository.LockLocalRow(session.Transaction, partition, key, context.CancellationToken).ConfigureAwait(false);
+                var row = await repository.LockLocalRow(session.LockedReadTransaction, partition, key, context.CancellationToken).ConfigureAwait(false);
                 if (row is not null && !await authorize(context, row).ConfigureAwait(false))
                     throw new UnauthorizedAccessException("Access to the locked entity was denied.");
                 var projected = read.Result(row?.Entity.Observation.Value.Deserialize<TEntity>());
@@ -303,7 +333,8 @@ public sealed partial class PostgresPersistenceRegistration
     }
 
     sealed class AtomicBinding(NpgsqlDataSource source, InteractionAuthorityScope scope, Participants operations,
-        CompiledProcessPlan plan, Func<OperationContext, NpgsqlTransaction, ValueTask>? admit) : IAtomicProcessBinding
+        CompiledProcessPlan plan, Func<OperationContext, NpgsqlTransaction, ValueTask>? admit,
+        PostgresAtomicCompletionMode completionMode) : IAtomicProcessBinding
     {
         public CompiledProcessPlan Plan => plan;
         public InteractionAuthorityScope Scope => scope;
@@ -337,7 +368,7 @@ public sealed partial class PostgresPersistenceRegistration
                 var tx = await connection.BeginTransactionAsync(isolation, context.CancellationToken).ConfigureAwait(false);
                 if (admit is not null)
                     await admit(context, tx).ConfigureAwait(false);
-                return new Session(connection, tx, operations);
+                return new Session(connection, tx, operations, completionMode == PostgresAtomicCompletionMode.RollbackIfUnwritten);
             }
             catch
             {
@@ -357,7 +388,8 @@ public sealed partial class PostgresPersistenceRegistration
 
     sealed record LockedUpdate(ExecutionNodeId Node, PostgresEntityRepository Repository, EntityWriteRequest Write);
 
-    sealed class Session(NpgsqlConnection connection, NpgsqlTransaction transaction, Participants operations) : IStagedAtomicProcessSession
+    sealed class Session(NpgsqlConnection connection, NpgsqlTransaction transaction, Participants operations,
+        bool mayRollback) : IStagedAtomicProcessSession
     {
         internal LockedUpdate? Update;
         public ExecutionNodeId? UnconfirmedWrite => Update?.Node;
@@ -382,7 +414,15 @@ public sealed partial class PostgresPersistenceRegistration
         LockedRow lastLock;
         const int Idle = 0, Busy = 1, Closed = 2;
         int state;
-        internal NpgsqlTransaction Transaction => transaction;
+        internal NpgsqlTransaction LockedReadTransaction => transaction;
+
+        // Monotone under Enter(). Draining a batch or rejecting a later transition
+        // cannot undo the obligation to publish an earlier write.
+        internal NpgsqlTransaction RequireCommit()
+        {
+            mayRollback = false;
+            return transaction;
+        }
 
         // The transaction must stay exclusive even while an authorization callback awaits.
         internal Operation Enter()
@@ -436,7 +476,9 @@ public sealed partial class PostgresPersistenceRegistration
                 throw new InvalidOperationException("Atomic session is busy or closed.");
             lastLock = default;
             RequireDrained();
-            return new(transaction.CommitAsync(cancellationToken));
+            return new(mayRollback
+                ? transaction.RollbackAsync(cancellationToken)
+                : transaction.CommitAsync(cancellationToken));
         }
 
         public async ValueTask DisposeAsync()
