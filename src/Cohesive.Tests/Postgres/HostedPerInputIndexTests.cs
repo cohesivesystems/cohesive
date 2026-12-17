@@ -224,6 +224,142 @@ public sealed class HostedPerInputIndexTests
         Assert.Equal(1, (await restart.StatusAsync(ct)).Active);
     }
 
+    [NativeFact]
+    public async Task ObservedPublicationPairsOneSnapshotWithDurableRetryAndReceipt()
+    {
+        await using var db = NpgsqlDataSource.Create(Environment.GetEnvironmentVariable("COHESIVE_POSTGRES_TEST_CONNECTION_STRING")!);
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        var ct = deadline.Token;
+        var table = "observed_" + Guid.NewGuid().ToString("N");
+        async Task Sql(string statement)
+        {
+            await using var cmd = db.CreateCommand(statement);
+            await cmd.ExecuteNonQueryAsync(ct);
+        }
+        await Sql($"""
+            CREATE TABLE {table}(location text PRIMARY KEY, units int NOT NULL, version text);
+            INSERT INTO {table} VALUES ('A',1,NULL),('B',1,NULL);
+            CREATE TABLE {table}_outbox(version text PRIMARY KEY, retries int NOT NULL);
+            """);
+        var keys = new Reader(db, table);
+        var text = new PostgresRelationQueryColumnOptions(scalarType: PostgresRelationQueryScalarType.Text,
+            textSemantics: new("C", PostgresRelationQueryTextEqualitySemantics.Ordinal));
+        var storage = PostgresPersistenceBindings.Define(new("stock"), tables =>
+            tables.ReadTable<Stock>(table, t => t.Identity(x => x.Location, text)));
+        var reader = storage.Bind(db, "test").Query(keys.Definition, 10, 1024);
+        var target = new Target();
+        var binding = Materialization.DefinePerInput(new("observed"), keys.Definition).PrepareIndex(reader, keys.Keys, target);
+        var failEnqueue = false;
+        var snapshotRead = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var resume = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        async Task<PublicationEdit<string>?> Read(NpgsqlTransaction tx, string key, CancellationToken token)
+        {
+            Assert.Equal(System.Data.IsolationLevel.RepeatableRead, tx.IsolationLevel);
+            await using var cmd = new NpgsqlCommand($"SELECT version FROM {table} WHERE location=$1", tx.Connection, tx);
+            cmd.Parameters.AddWithValue(key);
+            if (await cmd.ExecuteScalarAsync(token) is not string version) return null;
+            if (version == "race")
+            {
+                snapshotRead.TrySetResult();
+                await resume.Task.WaitAsync(token);
+            }
+            return new(version, DateTimeOffset.UtcNow, key);
+        }
+        async Task Enqueue(NpgsqlTransaction tx, PublicationReceipt<string> receipt, CancellationToken token)
+        {
+            Assert.Equal(receipt.Input, receipt.Source.Context);
+            Assert.Equal("g1", receipt.Generation.Value);
+            Assert.True(receipt.Lag >= TimeSpan.Zero);
+            await using var cmd = new NpgsqlCommand($"INSERT INTO {table}_outbox VALUES ($1,$2)", tx.Connection, tx);
+            cmd.Parameters.AddWithValue(receipt.Source.Id);
+            cmd.Parameters.AddWithValue(receipt.Retries);
+            await cmd.ExecuteNonQueryAsync(token);
+            if (failEnqueue) throw new InvalidOperationException("outbox unavailable");
+        }
+        PostgresPerInputIndex<Row[]> Build() => new PostgresPerInputIndex<Row[]>(db, binding)
+            .WatchMapped<Stock>().PublishOnDemand(e => e is IOException);
+        using (var original = Build())
+        {
+            await original.InitializeAsync(ct);
+            await original.RequestPublicationAsync(ct);
+            while (await original.RunOnceAsync(ct)) { }
+            Assert.Throws<InvalidOperationException>(() => original.ObservePublication<string>(Read, Enqueue));
+        }
+        using (var first = Build().ObservePublication<string>(Read, Enqueue))
+        {
+            Assert.Throws<InvalidOperationException>(() => first.ObservePublication<string>(Read, Enqueue));
+            await first.InitializeAsync(ct);
+            await Sql($"UPDATE {table} SET units=2,version='first' WHERE location='A'");
+            target.LoseReplaceAck = true;
+            await Assert.ThrowsAsync<IOException>(() => first.RunOnceAsync(ct));
+        }
+        using var worker = Build().ObservePublication<string>(Read, Enqueue);
+        await worker.InitializeAsync(ct);
+        failEnqueue = true;
+        await Assert.ThrowsAsync<InvalidOperationException>(() => worker.RunOnceAsync(ct));
+        failEnqueue = false;
+        Assert.True(await worker.RunOnceAsync(ct));
+        await Sql($"UPDATE {table} SET units=3,version='obsolete' WHERE location='B'");
+        target.LoseReplaceAck = true;
+        await Assert.ThrowsAsync<IOException>(() => worker.RunOnceAsync(ct));
+        await Sql($"UPDATE {table} SET units=4,version='race' WHERE location='B'");
+        var step = worker.RunOnceAsync(ct);
+        await snapshotRead.Task.WaitAsync(ct);
+        var writer = Sql($"UPDATE {table} SET units=5,version='later' WHERE location='B'");
+        resume.SetResult();
+        Assert.True(await step);
+        Assert.Equal(4, Assert.Single(target.Values[("g1", "B")]).Units);
+        await writer;
+        Assert.True(await worker.RunOnceAsync(ct));
+        Assert.Equal(5, Assert.Single(target.Values[("g1", "B")]).Units);
+        await Sql($"UPDATE {table} SET version=NULL WHERE location='A'");
+        Assert.True(await worker.RunOnceAsync(ct));
+        Assert.False(await worker.RunOnceAsync(ct));
+        await using var audit = db.CreateCommand($"SELECT string_agg(version||retries, ',' ORDER BY version) FROM {table}_outbox");
+        Assert.Equal("first1,later0,race0", await audit.ExecuteScalarAsync(ct));
+    }
+
+    [NativeFact]
+    public async Task VenueExampleStagesOnlyActiveCorrections()
+    {
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        var ct = deadline.Token;
+        var schema = "venue_" + Guid.NewGuid().ToString("N");
+        var connection = new NpgsqlConnectionStringBuilder(Environment.GetEnvironmentVariable("COHESIVE_POSTGRES_TEST_CONNECTION_STRING"))
+            { SearchPath = schema + ",public" };
+        await using var db = NpgsqlDataSource.Create(connection.ConnectionString);
+        await using var setup = db.CreateCommand($"""
+            CREATE SCHEMA {schema};
+            CREATE TABLE {schema}.stock(location text PRIMARY KEY, units int NOT NULL);
+            INSERT INTO stock VALUES ('A',1);
+            CREATE TABLE venue_edit(venue text PRIMARY KEY, id text NOT NULL, started_at timestamptz NOT NULL, origin text NOT NULL);
+            CREATE TABLE venue_outbox(venue text, id text, origin text, lag_ms double precision, retries integer, PRIMARY KEY(venue,id));
+            """);
+        await setup.ExecuteNonQueryAsync(ct);
+        var keys = new Reader(db, "stock");
+        var text = new PostgresRelationQueryColumnOptions(scalarType: PostgresRelationQueryScalarType.Text,
+            textSemantics: new("C", PostgresRelationQueryTextEqualitySemantics.Ordinal));
+        var storage = PostgresPersistenceBindings.Define(new("stock"), tables =>
+            tables.ReadTable<Stock>("stock", t => t.Identity(x => x.Location, text), schema));
+        var reader = storage.Bind(db, "test").Query(keys.Definition, 10, 1024);
+        var target = new Target();
+        var binding = Materialization.DefinePerInput(new("venue"), keys.Definition).PrepareIndex(reader, keys.Keys, target);
+        using var index = new PostgresPerInputIndex<Row[]>(db, binding).WatchMapped<Stock>();
+        global::Examples.VenueCapture.Observe(index);
+        await index.InitializeAsync(ct);
+        await using var change = db.CreateCommand("""
+            UPDATE stock SET units=2;
+            INSERT INTO venue_edit VALUES ('A','revision-7',clock_timestamp(),'desk');
+            """);
+        await change.ExecuteNonQueryAsync(ct);
+        Assert.True(await index.RunOnceAsync(ct));
+        await using var read = db.CreateCommand("""
+            SELECT origin FROM venue_outbox WHERE venue='A' AND id='revision-7' AND retries=0 AND lag_ms>=0
+            AND NOT EXISTS (SELECT 1 FROM venue_edit)
+            """);
+        Assert.Equal("desk", await read.ExecuteScalarAsync(ct));
+    }
+
     public sealed record Owner(string Id, string Location);
 
     public sealed record MutableDetail(string OwnerId, int Units);

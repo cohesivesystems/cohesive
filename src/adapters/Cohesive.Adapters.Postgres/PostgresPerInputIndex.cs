@@ -177,6 +177,14 @@ public sealed partial class PostgresPerInputIndex<TResult> : BackgroundService
             var pinned = await inspect.ExecuteScalarAsync(ct) as string;
             if (pinned != null && pinned != config)
                 throw new InvalidOperationException("Retained index definition or physical source bindings differ.");
+            if (publishObserved is not null)
+            {
+                await using var extend = new NpgsqlCommand($"""
+                    ALTER TABLE {schema}.dirty ADD COLUMN IF NOT EXISTS failed_source text,
+                        ADD COLUMN IF NOT EXISTS failures integer NOT NULL DEFAULT 0
+                    """, conn, tx);
+                await extend.ExecuteNonQueryAsync(ct);
+            }
             var sequence = 0;
             var lookup = 0;
             foreach (var (shape, feed) in sources)
@@ -333,7 +341,7 @@ public sealed partial class PostgresPerInputIndex<TResult> : BackgroundService
             }
             catch (Exception error) when (!ct.IsCancellationRequested && retryWhen?.Invoke(error) == true)
             {
-                // The failed step rolled back its claims. Retry against the same durable generation.
+                // The failed step retained its work. Retry against the same durable generation.
                 await Task.Delay(retryDelay, ct);
             }
         }
@@ -370,13 +378,20 @@ public sealed partial class PostgresPerInputIndex<TResult> : BackgroundService
         // Lock a dirty row before reading the source. Concurrent writers must re-enqueue after deletion.
         // The trigger upsert also takes a row lock, so a writer cannot slip an uncommitted change past the claim.
         var resolved = mutable.Count > 0 && await ResolveMutable(conn, tx, ct);
-        var live = await Claim("dirty", "queued,key");
+        var observe = active != 0 ? publishObserved : null;
+        var observed = observe is null ? null : await LockObserved(tx, ct);
+        var live = observe is null ? await Claim("dirty", "queued,key") : observed?.Key;
         if (live is not null)
         {
             using var permit = await admission.AcquireAsync(resource, MaterializationIndexSyncWorkloadKind.Realtime, limits, ct);
-            var result = await binding.Reader.ReadAsync(live, ct);
-            if (active != 0) await binding.Target.ReplaceAsync(Generation(active), live, result, ct);
-            if (building.HasValue) await binding.Target.ReplaceAsync(Generation(building.Value), live, result, ct);
+            if (observe is not null)
+                await observe(tx, observed!, Generation(active), building, ct);
+            else
+            {
+                var result = await binding.Reader.ReadAsync(live, ct);
+                if (active != 0) await binding.Target.ReplaceAsync(Generation(active), live, result, ct);
+                if (building.HasValue) await binding.Target.ReplaceAsync(Generation(building.Value), live, result, ct);
+            }
         }
         var worked = resolved || live is not null;
         if (building is int next && due)

@@ -106,6 +106,7 @@ public sealed class DiscoveryCommandTests
     [InlineData("Process.Atomic", "atomic-post")]
     [InlineData("Elasticsearch publication cutover", "typed-capture")]
     [InlineData("mutable view dependencies", "typed-capture")]
+    [InlineData("publication telemetry lag retries", "typed-capture")]
     [InlineData("WatchMappedThrough", "typed-capture")]
     [InlineData("MapAtomicPost", "atomic-post")]
     [InlineData("transactional entity creation", "atomic-service")]
