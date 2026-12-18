@@ -62,7 +62,7 @@ public sealed partial class PostgresPersistenceRegistration
         if (!tables.TryGetValue(entity.Definition.StateShape.QualifiedId, out var attachment)
             || !ReferenceEquals(attachment.Entity, entity.Definition))
             throw new InvalidOperationException("Register this exact entity before creating its repository.");
-        return new TypedEntityRepository<T>(new PostgresEntityRepository(attachment.Entity, runtime, attachment.Mapping, transitionReceipts, stateHistory),
+        return new TypedEntityRepository<T>(new PostgresEntityRepository(attachment.Entity, runtime, attachment.Mapping, transitionReceipts, HistoryFor(attachment.Entity.StateShape.QualifiedId, stateHistory)),
             selectEntityId, selectVersion);
     }
 
@@ -83,7 +83,7 @@ public sealed partial class PostgresPersistenceRegistration
         if (matches.Length != 1)
             throw new InvalidOperationException("Exactly one registered entity mapping must match the observation contract.");
         var attachment = matches[0];
-        return new PostgresEntityRepository(attachment.Entity, runtime, attachment.Mapping, transitionReceipts, stateHistory);
+        return new PostgresEntityRepository(attachment.Entity, runtime, attachment.Mapping, transitionReceipts, HistoryFor(attachment.Entity.StateShape.QualifiedId, stateHistory));
     }
 
     /// <summary>Prepare a direct array ending in Take, using its canonical limit as the result row budget.</summary>

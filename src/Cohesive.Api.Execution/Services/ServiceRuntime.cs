@@ -431,7 +431,7 @@ public sealed partial class ServiceRuntime
             context.ThrowIfCancellationRequested();
             try
             {
-                var committed = await repository.Upsert(context, new(next.Snapshot, snapshot.ConcurrencyToken)).ConfigureAwait(false);
+                var committed = await repository.Upsert(context, new(next.Snapshot, snapshot.ConcurrencyToken) { Decision = decision, CommandInput = input }).ConfigureAwait(false);
 
                 evidence.Record("commitCompleted");
                 return Complete(ApiResultKind.Success, committed, decision, []);

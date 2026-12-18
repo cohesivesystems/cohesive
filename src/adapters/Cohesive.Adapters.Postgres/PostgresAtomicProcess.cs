@@ -150,6 +150,8 @@ public sealed partial class PostgresPersistenceRegistration
         if (completionMode == PostgresAtomicCompletionMode.RollbackIfUnwritten &&
             (process.Definition.AtomicIsolation != ProcessIsolation.ReadCommitted || admit is not null))
             throw new ArgumentException("RollbackIfUnwritten requires Read Committed and no transaction admission callback.", nameof(completionMode));
+        if (streams?.Count > 0 && writeMode != PostgresAtomicWriteMode.Sequential)
+            throw new NotSupportedException("Event-owned entities require sequential atomic writes.");
         var operations = new Participants(this, scope.Tenant, authorizeResource, validateResource, authorizeQuery, receipts, writeMode, guarded, check);
         var participants = new HashSet<ExecutionDefinitionReference>();
         foreach (var dependency in dependencies)
@@ -359,7 +361,8 @@ public sealed partial class PostgresPersistenceRegistration
                 || !ReferenceEquals(mapping.Entity, read.Entity.Definition))
                 throw new ArgumentException("An atomic point read requires its exact registered entity.", nameof(read));
             validateResource?.Invoke(mapping.Entity);
-            var repository = new PostgresEntityRepository(mapping.Entity, storage.runtime, mapping.Mapping);
+            var repository = new PostgresEntityRepository(mapping.Entity, storage.runtime, mapping.Mapping,
+                stateHistory: storage.HistoryFor(mapping.Entity.StateShape.QualifiedId));
             Links.Add(read.Query.CreateProcessDefinitionLink());
             Reads.Add(read.Reference, Read);
 

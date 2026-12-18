@@ -6,8 +6,11 @@ namespace Cohesive.Storage;
 /// <summary>Immutable, placement-independent conventions for one canonical entity.</summary>
 public abstract class EntityRuntime
 {
-    private protected EntityRuntime(EntityDefinition definition, EntityAuditPolicy? auditPolicy, bool recoverable) =>
-        (Definition, AuditPolicy, RequiresRecovery) = (definition, auditPolicy, recoverable);
+    private protected EntityRuntime(EntityDefinition definition, EntityAuditPolicy? auditPolicy, bool recoverable, EntityEventPolicy? events) =>
+        (Definition, AuditPolicy, RequiresRecovery, Events) = (definition, auditPolicy, recoverable, events);
+
+    /// <summary>Authoritative stream requirement, or null for ordinary storage.</summary>
+    public EntityEventPolicy? Events { get; }
 
     /// <summary>Require private, transactionally retained replacements and offline projection repair.</summary>
     public bool RequiresRecovery { get; }
@@ -31,13 +34,28 @@ public abstract class EntityRuntime
 /// <typeparam name="T">Entity state.</typeparam>
 public sealed class EntityRuntime<T> : EntityRuntime where T : notnull
 {
-    internal EntityRuntime(DomainEntity<T> entity, EntityAuditPolicy? policy = null, bool recoverable = false)
-        : base(entity.Definition, policy, recoverable) => Entity = entity;
+    internal EntityRuntime(DomainEntity<T> entity, EntityAuditPolicy? policy = null, bool recoverable = false, EntityEventPolicy? events = null)
+        : base(entity.Definition, policy, recoverable, events) => Entity = entity;
 
     /// <summary>Retain complete private state in commit order independently of any public audit fields.</summary>
     /// <remarks>Enroll existing subjects before serving writes. Protect retained data as strictly as current state.</remarks>
     /// <returns>An immutable runtime requiring a recovery-capable placement.</returns>
-    public EntityRuntime<T> Recoverable() => new(Entity, AuditPolicy, recoverable: true);
+    public EntityRuntime<T> Recoverable() => Events is null
+        ? new(Entity, AuditPolicy, recoverable: true)
+        : throw new InvalidOperationException("Event authority already provides recovery.");
+
+    /// <summary>Use a private ordered stream. Unmapped applied transitions retain their executed changes.</summary>
+    public EntityRuntime<T> EventSourced() => !RequiresRecovery && Events is null
+        ? new(Entity, AuditPolicy, events: new(Entity.Definition))
+        : throw new InvalidOperationException("Select a single event or recovery convention.");
+
+    /// <summary>Record a typed business fact from prior state and command input in place of the derived changes.
+    /// The pure evolution must reproduce the entire committed result.</summary>
+    public EntityRuntime<T> Record<TInput, TOutcome, TFact, TResult>(
+        Transition<T, TInput, TOutcome> command, System.Linq.Expressions.Expression<Func<T, TInput, TFact>> select,
+        Transition<T, TFact, TResult> evolution) =>
+        new(Entity, AuditPolicy, events: (Events ?? throw new InvalidOperationException("Select EventSourced first."))
+            .Add(Entity, command, select, evolution));
 
     /// <summary>The entity used to resolve typed selectors.</summary>
     public DomainEntity<T> Entity { get; }
@@ -57,6 +75,6 @@ public sealed class EntityRuntime<T> : EntityRuntime where T : notnull
         if (selected is null || !ReferenceEquals(selected.Entity.Definition, Definition))
             throw new ArgumentException("Audit must target the runtime entity.", nameof(configure));
         selected.Policy.ValidateDeclaration();
-        return new(Entity, selected.Policy, RequiresRecovery);
+        return new(Entity, selected.Policy, RequiresRecovery, Events);
     }
 }
