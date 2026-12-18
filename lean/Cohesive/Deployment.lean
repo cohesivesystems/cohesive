@@ -15,7 +15,7 @@ namespace Cohesive.Infra
 open Portable
 
 /-- Changes to the executable deployment contract require a new profile. -/
-def deploymentProfile := "postgres-serial/11"
+def deploymentProfile := "postgres-serial/12"
 
 /-- Bound the number of ordered inputs expanded for one physical address. -/
 def partitionLimit : Nat := 8
@@ -484,7 +484,7 @@ private def Deployment.prepare (d : Deployment) : Except String (DeploymentSpec 
       unless table.resource == pg.connection && pg.durability == .synchronous &&
           (choice.components == [.scope] || choice.components == [.fixed choice.scope]) &&
           !routes.any (fun (_, r) => r matches .cosmos _) do
-        throw s!"{binding.source}: transactional materialization requires the synchronous source coordinator"
+        throw s!"{binding.source}: materialization requires the synchronous source coordinator"
       if materializations.any (·.target.id == table.target.id) then
         throw s!"duplicate materialization '{table.target.id}'"
       if materializations.any (·.table == table.table) ||

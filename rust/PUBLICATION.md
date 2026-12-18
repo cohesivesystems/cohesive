@@ -1,4 +1,4 @@
-# Transactional query materialization
+# Query materialization
 
 [Lean source](../lean/Cohesive/Publication.lean) · [Checked example](../lean/Tests/Publication.lean) · [Planner](src/plan/publication.rs) · [PostgreSQL adapter](src/host/postgres/publication.rs)
 
@@ -65,8 +65,8 @@ intact. The pin includes the maintained queries and their table layouts.
 The C# [reader selection](../src/Cohesive.Api.Execution/Services/ServiceMaterializedReadSelection.cs)
 and [PostgreSQL routing](../src/adapters/Cohesive.Adapters.Postgres/PostgresMaterializationBackendRouter.cs)
 also separate reader admission from backend placement. C# supports eventual
-readers with additional evidence. This profile accepts only synchronous
-maintenance on one PostgreSQL authority. Column names default to the query
+readers with additional evidence. This profile requires one synchronous
+PostgreSQL authority even when maintenance is asynchronous. Column names default to the query
 labels. Use explicit mappings for physical naming conventions such as
 snake case.
 
@@ -83,13 +83,64 @@ The key must directly select the entity identity. The adapter quotes
 physical names and creates columns of type text (including
 enum tokens), boolean or bigint. The PostgreSQL JSON projection admits
 2–50 fields including the key. The published GET pins the deployment and
-reads only this table. Removing a target row gives 404 until repair or
+reads the published value from this table. Without pending work, removing
+a target row gives 404 until repair or
 another source write, even while a direct read can still return the row.
 
-Re-export deployments for `postgres-serial/11`. An existing unmaterialized
+Re-export deployments for `postgres-serial/12`. An existing unmaterialized
 source with the exact base pin can install the declared set in one step.
-Changing an installed set or upgrading a stored view from profile 10
+Changing an installed set, including the maintenance policy,
 requires an explicit migration or a fresh store.
+
+## Asynchronous maintenance
+
+Keep the same query, API and store. Choose how long a read may observe the
+previous result after a source change.
+
+```lean
+def published := materialize available {
+  key := id
+  maintenance := .asynchronous (.bounded 3000)
+}
+```
+
+| Maintenance | A GET for a changed key |
+| --- | --- |
+| `.transactional` | The commit publishes the new result. |
+| `.asynchronous .eventual` | Returns the last published row or 404 until catch-up. |
+| `.asynchronous (.bounded 3000)` | Allows that result for up to 3,000 ms, then returns HTTP 503 with code `materializationStale` until catch-up. |
+
+The bound is an inclusive read safety condition. It cannot guarantee that
+a worker finishes by the deadline. Lean and Rust require 1–2,147,483,647 ms.
+[Lean's reference decision](../lean/Cohesive/Storage/Materialization.lean)
+treats an idle key as current regardless of its last update time.
+
+The database checks the oldest outstanding change and the stored result
+in one statement snapshot, including for missing rows. It uses the database
+clock at capture, which can precede commit and conservatively reject a read
+early. A future marker also fails closed. This requires a reliable primary
+clock and uninterrupted change capture. The bound applies at observation
+time, excluding network transit. Every alias shares that policy.
+
+### Progress and recovery
+
+1. A source trigger records the affected keys in the logged
+   `cohesive.publication_work` table, even while the host is down.
+   Repeated changes keep the earliest pending timestamp. Each view has one
+   marker per outstanding key. Moves record both identities.
+2. Each serving host runs a [worker](src/host/postgres/publication/deferred.rs)
+   that claims up to 64 keys per view with `FOR UPDATE SKIP LOCKED`.
+   It reads the latest committed source rows, replaces changed outputs and
+   removes deleted ones. Intermediate versions can coalesce.
+3. The claim, publication and removal of work commit together. Concurrent
+   source writers for those keys may wait and enqueue again. A crash or
+   target failure rolls back the batch and preserves its original ages.
+   Hosts retry from the database. A persistent error can stall a batch
+   until the operator fixes it. Monitor the oldest pending time per target.
+4. Seed and resync build the full baseline before commit. Repair locks the
+   source and queue, reconciles all targets and settles outstanding work
+   atomically. Idle polling takes place every 50 ms. At least one serving
+   host must be running for incremental catch-up.
 
 ## Install and repair
 
@@ -118,11 +169,13 @@ default scope partition and a dedicated public target table. Supply the same
 
 The PostgreSQL adapter uses an AFTER ROW trigger on the entity ledger.
 INSERT, UPDATE and DELETE maintain the affected keys, including the prior key
-on a move. A target error aborts the source transaction. Rolled-back writes
+on a move. Failure of transactional maintenance or asynchronous capture
+aborts the source transaction. A later worker failure leaves the source
+committed. Rolled-back writes
 publish nothing. External writers must preserve the admitted schema, identity
 and route, fire ordinary triggers and have the required table privileges.
 Use exclusive schema management. TRUNCATE, disabling triggers, replica-mode
-writers and independent edits to the target break the change contract.
+writers and independent edits to the queue or target break the change contract.
 Restore the trigger configuration and resync before relying on the view.
 
 The SQL DSL constructs the scoped source projection and point read. PostgreSQL
@@ -134,12 +187,16 @@ The C# [per-input contract](../src/Cohesive.Storage/Materialization/Authoring/Pe
 also requires complete keyed replacement and handling of both images.
 [C# async rows](../src/adapters/Cohesive.Adapters.Postgres/PostgresAsyncRows.cs)
 and the [logical replication source](../src/adapters/Cohesive.Adapters.Postgres/PostgresLogicalReplicationMaterializationChangeSource.cs)
-separate baseline, catch-up, durable progress and source settlement. In this
-profile one database commit provides atomic visibility and recovery, including
-while the host is offline. It adds work and failure coupling to source writes.
-There is no replication slot or asynchronous consumer. Cross-store delivery,
-joined views, reverse dependencies, concurrent rebuild generations, and arithmetic remain outside this profile.
+separate baseline, catch-up, durable progress and source settlement.
+The [C# convergence contracts](../src/Cohesive.Storage/Materialization/MaterializationConvergenceContracts.cs)
+evaluate feed coverage, settlement and evidence age. Here the source and
+queue share a commit, and each point projection depends on one key.
+A pending marker therefore covers the complete impact of that key without
+a replication slot or a separate feed checkpoint. This evidence does not
+extend to independent authorities, joins or whole-result snapshots.
+Shadow comparison, progressive promotion and asynchronous rebuild generations
+remain outside this profile.
 
-The [live tests](examples/fulfillment/remainder.py) exercise a fresh install,
-transaction rollback, key moves, deletes, repair, wrong bindings, aliases, a private store,
-route-only redeployment and drift.
+The [live tests](examples/fulfillment/remainder.py) cover aliases, private
+views, source and worker failure, stale presence and absence, clock anomalies,
+multi-batch catch-up, key moves, competing hosts, restart, repair and drift.

@@ -10,6 +10,7 @@ from pathlib import Path
 import subprocess
 import tempfile
 import threading
+import time
 
 from check import ROOT, send, serve, temporary_postgres
 
@@ -40,8 +41,9 @@ def package(tmp, raw):
 
 def publication(args, tmp, url, sql):
     """Exercise installed publication, writer failures, moves and operator recovery."""
-    raw = subprocess.check_output(["lake", "env", "lean", "-DwarningAsError=true",
-                                   "Tests/Publication.lean"], cwd=ROOT / "lean", text=True).strip()
+    raw, bounded, eventual = subprocess.check_output(
+        ["lake", "env", "lean", "-DwarningAsError=true", "Tests/Publication.lean"],
+        cwd=ROOT / "lean", text=True).splitlines()
     artifact = package(tmp, raw)
     env = dict(os.environ, COHESIVE_RESOURCE_primary=url, COHESIVE_SETUP="1")
 
@@ -149,6 +151,79 @@ def publication(args, tmp, url, sql):
         sql("ALTER TABLE cohesive.entities DISABLE TRIGGER publish_row")
         run("inspect-infra", reason="publication trigger")
     print("Keyed publication passed admission, source rollback, moves, deletion, resync and drift checks")
+    return bounded, eventual
+
+
+def deferred(args, tmp, url, sql, raw, bounded):
+    """Force a pending change through rollback, retry, downtime and competing hosts."""
+    artifact = package(tmp, raw)
+    path = "/available/legacy"
+    pending = "SELECT count(*) FROM cohesive.publication_work"
+    change = """UPDATE cohesive.entities SET body=body || '{"held":false,"released":0}' WHERE key='legacy'"""
+
+    def drained():
+        deadline = time.monotonic() + 5
+        while sql(pending) != "0":
+            assert time.monotonic() < deadline, "publication did not catch up"
+            time.sleep(.05)
+
+    with serve(args, tmp, url, fixture(), artifact, crash=True) as base:
+        assert send(base, "GET", path, 200)["units"] == 1
+        sql(f"BEGIN; {change}; ROLLBACK;")
+        assert sql(pending) == "0"
+        # Induce a target failure only. The independent synchronous view remains usable.
+        sql("ALTER TABLE available_orders ADD CONSTRAINT forced CHECK (count_units < 2) NOT VALID")
+        sql(change)
+        assert send(base, "GET", "/direct/legacy", 200)["units"] == 2
+        assert send(base, "GET", path, 200)["units"] == 1
+        # Deterministically age the durable marker. Another source update must not reset it.
+        sql("UPDATE cohesive.publication_work SET pending_since=clock_timestamp()-interval '1 hour'")
+        sql(change)
+        assert sql(pending) == "1"
+        assert send(base, "GET", "/available/first", 200)["units"] == 1
+        if bounded:
+            assert send(base, "GET", path, 503)["code"] == "materializationStale"
+            sql("DELETE FROM available_orders WHERE order_key='legacy'")
+            assert send(base, "GET", path, 503)["code"] == "materializationStale"
+            sql("UPDATE cohesive.publication_work SET pending_since=clock_timestamp()+interval '1 hour'")
+            assert send(base, "GET", path, 503)["code"] == "materializationStale"
+        else:
+            assert send(base, "GET", path, 200)["units"] == 1
+    assert sql(pending) == "1"
+    sql("ALTER TABLE available_orders DROP CONSTRAINT forced")
+    sql("""UPDATE cohesive.entities SET key='moved', body=body || '{"id":"moved"}'
+           WHERE key='legacy'""")
+    assert sql(pending) == "2"
+    assert sql("SELECT count(*) FROM internal_state WHERE ref='moved'") == "1"
+    # More than two claim batches. Race worker catch-up with a new committed value.
+    sql("""INSERT INTO cohesive.entities(root,key,route,body)
+           SELECT root,'bulk-'||n,route,body || jsonb_build_object('id','bulk-'||n)
+           FROM cohesive.entities CROSS JOIN generate_series(1,150) n WHERE key='moved'""")
+    assert sql(pending) == "152"
+    with serve(args, tmp, url, None, artifact) as base, serve(args, tmp, url, None, artifact) as peer:
+        sql("""UPDATE cohesive.entities SET body=body || '{"remaining":3}'
+               WHERE key LIKE 'bulk-%'""")
+        drained()
+        assert sql("""SELECT count(*) FROM available_orders WHERE order_key LIKE 'bulk-%'
+                      AND count_units=3""") == "150"
+        send(base, "GET", path, 404)
+        assert send(peer, "GET", "/available/moved", 200)["units"] == 2
+        sql("""UPDATE cohesive.entities SET body=body || '{"held":true,"released":1}' WHERE key='moved';
+               DELETE FROM cohesive.entities WHERE key='first';""")
+        drained()
+        assert send(base, "GET", "/available/moved", 200)["units"] == 1
+        send(peer, "GET", "/available/first", 404)
+    sql("DELETE FROM cohesive.entities WHERE key='moved'")
+    assert sql(pending) == "1"
+    env = dict(os.environ, COHESIVE_RESOURCE_primary=url, COHESIVE_SETUP="1")
+    subprocess.run([args.host, "resync", artifact], env=env, check=True, timeout=20)
+    assert sql(pending) == "0"
+    assert sql("SELECT count(*) FROM available_orders WHERE order_key='moved'") == "0"
+    sql("ALTER TABLE cohesive.publication_work SET UNLOGGED")
+    check = subprocess.run([args.host, "inspect-infra", artifact], env=env,
+                           capture_output=True, text=True, timeout=15)
+    assert check.returncode and "publication_work" in check.stderr, check.stderr
+    print("Deferred materialization passed", "bounded" if bounded else "eventual")
 
 
 def cardinality(args, tmp, url, sql):
@@ -464,4 +539,7 @@ if __name__ == "__main__":
         with temporary_postgres("postgres:17-alpine") as (url, sql):
             cardinality(args, tmp, url, sql)
         with temporary_postgres("postgres:17-alpine") as (url, sql):
-            publication(args, tmp, url, sql)
+            policies = publication(args, tmp, url, sql)
+        for raw, bounded in zip(policies, (True, False), strict=True):
+            with temporary_postgres("postgres:17-alpine") as (url, sql):
+                deferred(args, tmp, url, sql, raw, bounded)

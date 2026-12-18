@@ -62,6 +62,7 @@ impl PostgresApplication {
                 .get_or_try_init(|| super::admission::Dispatcher::start(self))
                 .await?;
         }
+        self.start_publication()?;
         self.start_backfill();
         Ok(Router::new().fallback(request).with_state(self.clone()))
     }
@@ -109,7 +110,11 @@ impl PostgresApplication {
             return Ok(Some(problem(ProblemCode::UnexpectedBody)));
         }
         if let HttpBinding::Materialized { index, .. } = route.binding {
-            return Ok(self.published(index, key).await?.map(|v| (Status::OK, v)));
+            use super::publication::PublishedRead;
+            return Ok(match self.published(index, key).await? {
+                PublishedRead::Snapshot(row) => row.map(|v| (Status::OK, v)),
+                PublishedRead::Stale => Some(problem(ProblemCode::MaterializationStale)),
+            });
         }
         if let HttpBinding::Transaction { query } = route.binding {
             let (code, body) = self.transaction_response(route, query, key).await?;

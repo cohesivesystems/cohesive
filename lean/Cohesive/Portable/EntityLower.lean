@@ -37,6 +37,9 @@ private def selectsIdentity (key identity : String) :
 /-- Resolve a materialization from either a typed endpoint or a store binding.
 A computed key would need impact analysis for moves and collisions. -/
 def Materialization.lower (m : Storage.Materialization) : Except String Materialization := do
+  if let .asynchronous (.bounded ms) := m.maintenance then
+    unless 0 < ms && ms ≤ 2147483647 do
+      throw "materialization lag must be between 1 and 2147483647 milliseconds"
   let (q, _) ← m.projection.definition.run {}
   let some key := m.key.directName | throw "expected a direct materialization key"
   let .declared _ identity _ := q.owner.subject | throw "expected declared materialization source"

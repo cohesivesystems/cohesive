@@ -34,6 +34,14 @@ fn database(error: sqlx::Error) -> String {
     )
 }
 
+// The database owns progress. Dropping the last host cancels local polling.
+struct Worker(tokio::task::JoinHandle<()>);
+impl Drop for Worker {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 mod admission;
 mod atomic;
 #[cfg(test)]
@@ -69,7 +77,8 @@ mod tests;
 /// The embedding service controls the named methods exposed to callers.
 pub struct PostgresApplication {
     app: Application,
-    backfill_worker: std::sync::OnceLock<backfill::Worker>,
+    backfill_worker: std::sync::OnceLock<Worker>,
+    publication_worker: std::sync::OnceLock<Worker>,
     dispatcher: tokio::sync::OnceCell<admission::Dispatcher>,
     pool: PgPool,
     rules: Vec<infra::Rule>,
@@ -141,6 +150,7 @@ impl PostgresApplication {
             .connect_lazy_with(options);
         Ok(Self {
             backfill_worker: Default::default(),
+            publication_worker: Default::default(),
             dispatcher: tokio::sync::OnceCell::new(),
             app,
             pool,
@@ -350,6 +360,7 @@ impl PostgresApplication {
         .execute(&mut *tx)
         .await
         .map_err(database)?;
+        self.initialize_deferred(&mut tx).await?;
         self.create_indexes(&mut tx).await?;
         if self
             .inspect_indexes(&mut tx)

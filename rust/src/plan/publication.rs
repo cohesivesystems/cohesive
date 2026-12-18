@@ -4,7 +4,7 @@ use super::{
     Check, ErrorBody, Expr, Plan, Value,
     application::{Action, Application, HttpBinding, Operation, Projection, Route, register_route},
     infra::{
-        BackfillPlan, Component, Durability, ImportPlan, Infrastructure, Maintenance,
+        BackfillPlan, Component, Durability, Freshness, ImportPlan, Infrastructure, Maintenance,
         MaterializedGet, MaterializedTable, Placement, PublicationPlan,
     },
     query::sql::scalar as sql_type,
@@ -22,6 +22,7 @@ pub(crate) struct Published {
     operation: usize,
     pub(crate) source: String,
     pub(crate) read: String,
+    pub(crate) maintenance: Maintenance,
     /// Non-key columns and PostgreSQL catalog types, in projection order.
     pub(crate) values: Vec<(String, &'static str)>,
 }
@@ -109,7 +110,11 @@ impl Published {
         store: &MaterializedTable,
     ) -> Check<Self> {
         let q = &p.query;
-        let Maintenance::Transactional = p.maintenance;
+        if let Maintenance::Asynchronous(Freshness::Bounded(ms)) = p.maintenance
+            && !(1..=2147483647).contains(&ms)
+        {
+            return Err("materialization lag must be between 1 and 2147483647 milliseconds".into());
+        }
         if q.target.contains('\0') || store.resource != pg.connection {
             return Err("materialization requires the source coordinator".into());
         }
@@ -212,13 +217,24 @@ impl Published {
             });
             id
         });
+        let mut read = compile(read, &["id"])?;
+        if let Maintenance::Asynchronous(Freshness::Bounded(_)) = p.maintenance {
+            // One MVCC snapshot covers the pending marker and the possibly
+            // absent row. A stale absence must not escape as a fresh 404.
+            read = format!(
+                "SELECT COALESCE((SELECT EXTRACT(EPOCH FROM (clock_timestamp() - pending_since)) * 1000
+                  BETWEEN 0 AND $3::bigint FROM cohesive.publication_work
+                  WHERE target=$2 AND key=$1), true), ({read})"
+            );
+        }
         Ok(Self {
             root: q.target.clone(),
             table: store.table.clone(),
             key_column: key_column.clone(),
             operation,
             source: compile(source, &[])?,
-            read: compile(read, &["id"])?,
+            read,
+            maintenance: p.maintenance.clone(),
             values,
         })
     }

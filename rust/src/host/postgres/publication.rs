@@ -1,31 +1,53 @@
-//! Synchronous publication on a single PostgreSQL authority. The trigger
-//! covers external writers and host downtime. Readers see the previous
-//! committed table until an installation or repair commits in full.
-use super::{Json, Postgres, PostgresApplication, Result, Transaction, database};
+//! One PostgreSQL authority captures OLD and NEW identities for each view.
+//! Synchronous views publish in the source transaction. Deferred views record
+//! pending keys there and publish later, with per-key freshness checks.
+use super::{
+    Json, Postgres, PostgresApplication, Result, Transaction, database,
+    infra::{Freshness, Maintenance as Policy},
+    literal,
+};
 use crate::{plan::publication::Published, sql::Dialect::Postgres as Pg};
 use sqlx::AssertSqlSafe;
+
+mod deferred;
+
+pub(super) enum PublishedRead {
+    Snapshot(Option<Json>),
+    Stale,
+}
 
 struct Maintenance {
     create: String,
     trigger: String,
     repair: String,
+    batches: Vec<deferred::Batch>,
 }
-
-use super::literal;
 
 impl Maintenance {
     // Only quoted schema metadata enters DDL. The expression and both
     // scope predicates come from the admitted projection, never request data.
     fn prepare(stores: &[Published], scope: &str) -> Result<Self> {
-        // One trigger on the ledger maintains every subscribed table in the
-        // source transaction. Routing aliases never add maintenance work.
+        // One ledger trigger captures each subscribed view exactly once.
+        // Routing aliases never add maintenance work.
         let mut ddl = Self {
             create: String::new(),
             trigger: String::from("BEGIN"),
             repair: String::new(),
+            batches: Vec::new(),
         };
         for store in stores {
             ddl.append(store, scope)?;
+        }
+        if !ddl.batches.is_empty() {
+            ddl.create.push_str(deferred::INSTALL);
+            // Take locks in the same order as the worker. Writers are already
+            // fenced by the ledger lock. Baseline and settlement commit together.
+            ddl.repair.insert_str(
+                0,
+                "LOCK TABLE cohesive.publication_work IN SHARE ROW EXCLUSIVE MODE;",
+            );
+            ddl.repair
+                .push_str("DELETE FROM cohesive.publication_work;");
         }
         ddl.trigger.push_str(" RETURN NULL; END;");
         ddl.create.push_str(&format!(
@@ -68,18 +90,37 @@ impl Maintenance {
              WHERE {changes}"
             )
         };
+        let (old, new) = match sql.maintenance {
+            Policy::Transactional => (
+                format!("DELETE FROM {table} AS dest WHERE dest.{key}=OLD.key"),
+                upsert("src.id=NEW.key"),
+            ),
+            Policy::Asynchronous(_) => {
+                self.batches.push(deferred::Batch {
+                    target: sql.table.clone(),
+                    upsert: upsert("src.id=ANY($1::text[])"),
+                    remove: format!(
+                        "DELETE FROM {table} AS dest WHERE dest.{key}=ANY($1::text[])
+                        AND NOT EXISTS (SELECT FROM ({source}) AS src WHERE src.id=dest.{key})"
+                    ),
+                });
+                (
+                    deferred::capture(&sql.table, "OLD"),
+                    deferred::capture(&sql.table, "NEW"),
+                )
+            }
+        };
         // A move invalidates the old key. On an ordinary update the conditional
         // upsert preserves an unchanged tuple. No other root is touched.
         self.trigger.push_str(&format!(
             "
                IF TG_OP <> 'INSERT' AND OLD.root={root} AND OLD.route=ARRAY[{route}]::text[]
                   AND (TG_OP='DELETE' OR (OLD.root,OLD.route,OLD.key) IS DISTINCT FROM (NEW.root,NEW.route,NEW.key)) THEN
-                 DELETE FROM {table} AS dest WHERE dest.{key}=OLD.key;
+                 {old};
                END IF;
                IF TG_OP <> 'DELETE' AND NEW.root={root} AND NEW.route=ARRAY[{route}]::text[] THEN
-                 {};
-               END IF;",
-            upsert("src.id=NEW.key")
+                 {new};
+               END IF;"
         ));
         self.create
             .push_str(&format!("CREATE TABLE {table} ({definitions});"));
@@ -97,12 +138,28 @@ impl PostgresApplication {
         self.deployment.as_ref().map_or(&[], |b| &b.readers)
     }
 
-    pub(super) async fn published(&self, index: usize, key: &str) -> Result<Option<Json>> {
+    pub(super) async fn published(&self, index: usize, key: &str) -> Result<PublishedRead> {
         let sql = self.stores().get(index).ok_or("unbound materialized GET")?;
+        if let Policy::Asynchronous(Freshness::Bounded(limit)) = sql.maintenance {
+            let (fresh, row): (bool, Option<Json>) =
+                sqlx::query_as(AssertSqlSafe(sql.read.as_str()))
+                    .bind(key)
+                    .bind(&sql.table)
+                    .bind(limit as i64)
+                    .fetch_one(&self.pool)
+                    .await
+                    .map_err(database)?;
+            return Ok(if fresh {
+                PublishedRead::Snapshot(row)
+            } else {
+                PublishedRead::Stale
+            });
+        }
         sqlx::query_scalar(AssertSqlSafe(sql.read.as_str()))
             .bind(key)
             .fetch_optional(&self.pool)
             .await
+            .map(PublishedRead::Snapshot)
             .map_err(database)
     }
 
@@ -126,6 +183,20 @@ impl PostgresApplication {
             .await?;
         }
         let ddl = Maintenance::prepare(self.stores(), self.partition())?;
+        if !ddl.batches.is_empty() {
+            super::qualification::verify_table(
+                tx,
+                "cohesive",
+                "publication_work",
+                vec!["target".into(), "key".into()],
+                vec![
+                    ("target".into(), "text"),
+                    ("key".into(), "text"),
+                    ("pending_since".into(), "timestamptz"),
+                ],
+            )
+            .await?;
+        }
         // tgtype = row + insert + delete + update, AFTER, with no filter.
         let active: bool = sqlx::query_scalar(
             "SELECT EXISTS (SELECT FROM pg_trigger t JOIN pg_proc f ON f.oid=t.tgfoid
@@ -198,11 +269,31 @@ impl PostgresApplication {
                 .map_err(database)?;
         }
         self.inspect_transaction(&mut tx).await?.verify()?;
+        self.rebuild_publication(&mut tx).await?;
+        tx.commit().await.map_err(database)
+    }
+
+    // Even deferred views have a complete baseline before the first GET.
+    pub(super) async fn initialize_deferred(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+    ) -> Result<()> {
+        if self
+            .stores()
+            .iter()
+            .any(|s| matches!(s.maintenance, Policy::Asynchronous(_)))
+        {
+            self.rebuild_publication(tx).await?;
+        }
+        Ok(())
+    }
+
+    async fn rebuild_publication(&self, tx: &mut Transaction<'_, Postgres>) -> Result<()> {
         let ddl = Maintenance::prepare(self.stores(), self.partition())?;
         sqlx::raw_sql(AssertSqlSafe(ddl.repair.as_str()))
-            .execute(&mut *tx)
+            .execute(&mut **tx)
             .await
             .map_err(database)?;
-        tx.commit().await.map_err(database)
+        Ok(())
     }
 }

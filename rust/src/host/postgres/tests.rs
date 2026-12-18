@@ -88,7 +88,18 @@ fn stored_readers_link_by_exact_target_independently_of_route_and_table_order() 
         {"name":"second","path":"/alias/{id}","target":inventory}
     ]);
     load(&spec).unwrap();
+    spec["publications"][0]["maintenance"] = json!({"asynchronous":"eventual"});
+    spec["publications"][1]["maintenance"] = json!({"asynchronous":{"bounded":3000}});
+    load(&spec).unwrap();
     for (pointer, value) in [
+        (
+            "/publications/1/maintenance",
+            json!({"asynchronous":{"bounded":0}}),
+        ),
+        (
+            "/publications/1/maintenance",
+            json!({"asynchronous":{"bounded":2147483648u64}}),
+        ),
         ("/materializedGets/0/target/revision", json!(99)),
         ("/materializedGets/1/path", json!("/items/{id}")),
         (

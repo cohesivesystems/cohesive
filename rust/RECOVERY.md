@@ -39,7 +39,7 @@ can redeliver an activation. That journal has no automatic startup dispatcher.
 The serial profile accepts an explicit continuation policy only with required
 admission. Unsupported policies fail before dispatch.
 
-The `postgres-serial/11` deployment names the journal connection. Rust
+The `postgres-serial/12` deployment names the journal connection. Rust
 reconstructs `deployment.durableWorkflows` from the linked program for
 `inspect-infra`. Selecting a different executor changes the deployment
 digest. Changing a workflow's demand changes its definition fingerprint too.

@@ -1,7 +1,7 @@
 //! One worker per serving application. The database row lock is the
 //! authority even across hosts. No ticket or progress lives in the task.
 use super::{
-    PostgresApplication, Result, database,
+    PostgresApplication, Result, Worker, database,
     infra::{BatchRate, BatchState, BatchStatus},
 };
 use crate::plan::{query::tables::BackfillSql, strict};
@@ -15,13 +15,6 @@ pub(super) enum Control {
     Start(i32),
     Pause,
     Resume,
-}
-
-pub(super) struct Worker(tokio::task::JoinHandle<()>);
-impl Drop for Worker {
-    fn drop(&mut self) {
-        self.0.abort();
-    }
 }
 
 pub(super) fn rate(bytes: &[u8], max: u64) -> Option<i32> {

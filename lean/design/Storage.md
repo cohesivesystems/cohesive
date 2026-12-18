@@ -109,7 +109,7 @@ row check, lock identity and storage pin even for an identity-only route.
 A separate full decision route can carry a path partition. This model
 does not authenticate callers.
 
-The `postgres-serial/11` deployment carries the ordered components on each
+The `postgres-serial/12` deployment carries the ordered components on each
 explicit placement. A default coordinator scope route can be omitted.
 The [generated codec](../Codegen/Codecs.lean) projects the same closed
 component type and arity limit into Rust. The [host](../../rust/src/plan/realization.rs)
@@ -456,7 +456,7 @@ limit. Optional input records, nested lists, collection-valued results
 and partially observed extents remain outside this profile. Stored entity
 fields stay scalar.
 
-Rebuild deployment artifacts for `postgres-serial/11` so each mapping
+Rebuild deployment artifacts for `postgres-serial/12` so each mapping
 carries an explicit write mode. Existing `seedFrom` and `seedWith`
 declarations remain seed operations.
 
@@ -1082,3 +1082,13 @@ These modes preserve the existing array response. Alternate positions
 reject a simultaneous `offset` argument. The signed cursor envelope is
 currently available on the standalone rooted GET. The catalog node uses
 typed arguments for its boundary independently of HTTP.
+
+## Stored point projections
+
+The [maintenance contract](../Cohesive/Storage/Materialization.lean) selects
+transactional publication or asynchronous catch-up. The latter accepts
+`.eventual` or an inclusive freshness bound in milliseconds, such as
+`.bounded 3000`. The [PostgreSQL realization](../../rust/PUBLICATION.md)
+checks pending changes per key at read time. A missed bound makes that
+key unavailable until catch-up. API routes and physical column names stay
+independent of this policy.

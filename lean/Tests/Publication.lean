@@ -88,5 +88,24 @@ example : available.eval [row{ id := "k", partition := "local", status := Status
     held := true, remaining := 3, released := 1, cancelledQuantity := 0 }] ⟨"local", "k"⟩ =
     some ("k", 1, true, Status.member "packed", "held", ()) := rfl
 
+#guard (Freshness.bounded 3000).admits none
+#guard (Freshness.bounded 3000).admits (some 3000)
+#guard !(Freshness.bounded 3000).admits (some 3001)
+#guard !(Freshness.bounded 3000).admits (some (-1))
+#guard Freshness.eventual.admits (some 3001)
+
+def deferred (policy : Freshness) : Deployment :=
+  let m := materialize available { key := id maintenance := .asynchronous policy }
+  let api : Api := { name := "dispatch", endpoints := [
+    .get "available" "/available/{id}" m, .get "direct" "/direct/{id}" available] }
+  withViews [{ output with model := m }, privateStore] api
+
+#guard !(deferred (.bounded 0)).assurance.isOk
+#guard !(deferred (.bounded 2147483648)).assurance.isOk
+#guard (deferred .eventual).assurance.isOk
+#guard (deferred (.bounded 500)).assurance.isOk
+
 #eval (withViews [output, privateStore]).exportVerified
+#eval (deferred (.bounded 3000)).exportVerified
+#eval (deferred .eventual).exportVerified
 end PublicationTests

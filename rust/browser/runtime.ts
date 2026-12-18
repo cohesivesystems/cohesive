@@ -17,6 +17,7 @@ export const problemStatus = Object.freeze({
   executionFailed: 500,
   repositoryUnavailable: 503,
   queryUnavailable: 503,
+  materializationStale: 503,
 } as const);
 export type ProblemCode = keyof typeof problemStatus;
 // End generated diagnostics

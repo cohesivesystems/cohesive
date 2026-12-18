@@ -2854,6 +2854,8 @@ pub(crate) mod runtime {
         InvalidQueryArguments,
         #[serde(rename = "malformedRequest")]
         MalformedRequest,
+        #[serde(rename = "materializationStale")]
+        MaterializationStale,
         #[serde(rename = "methodNotAllowed")]
         MethodNotAllowed,
         #[serde(rename = "queryUnavailable")]
@@ -2887,6 +2889,7 @@ pub(crate) mod runtime {
                 "invalidKey" => Ok(Self::InvalidKey),
                 "invalidQueryArguments" => Ok(Self::InvalidQueryArguments),
                 "malformedRequest" => Ok(Self::MalformedRequest),
+                "materializationStale" => Ok(Self::MaterializationStale),
                 "methodNotAllowed" => Ok(Self::MethodNotAllowed),
                 "queryUnavailable" => Ok(Self::QueryUnavailable),
                 "repositoryUnavailable" => Ok(Self::RepositoryUnavailable),
@@ -3155,6 +3158,7 @@ pub(crate) mod runtime {
                 Self::ExecutionFailed => 500,
                 Self::RepositoryUnavailable => 503,
                 Self::QueryUnavailable => 503,
+                Self::MaterializationStale => 503,
             }
         }
         pub(crate) const fn message(self) -> &'static str {
@@ -3176,6 +3180,7 @@ pub(crate) mod runtime {
                 Self::ExecutionFailed => "execution failed",
                 Self::RepositoryUnavailable => "repository unavailable",
                 Self::QueryUnavailable => "database query unavailable",
+                Self::MaterializationStale => "materialized result exceeds the freshness bound",
             }
         }
     }
@@ -3252,7 +3257,7 @@ pub(crate) mod infra {
     };
     use serde::{Deserialize, Serialize};
     pub(crate) const ITEM_RULES: &str = "[{\"assumptions\":[\"Each partition has one conditional item with its receipts retained throughout the retry horizon. Seed membership is immutable and point reads observe current versions.\"],\"features\":[\"conditionalReceipt\",\"boundedRead\"],\"requirement\":\"atomic-receipts\"},{\"assumptions\":[\"Each partition has one conditional item with its receipts retained throughout the retry horizon. Seed membership is immutable and point reads observe current versions.\",\"The account preserves acknowledged state and receipts across restart.\"],\"features\":[\"conditionalReceipt\",\"boundedRead\",\"retainedReceipts\"],\"requirement\":\"durable-receipts\"}]";
-    pub(crate) const DEPLOYMENT: &str = "postgres-serial/11";
+    pub(crate) const DEPLOYMENT: &str = "postgres-serial/12";
     pub(crate) const PARTITION_LIMIT: usize = 8;
     pub(crate) const ADMISSION_LIMIT: u64 = 100000;
     pub(crate) const PROFILE: &str = "postgres-receipts/2";
@@ -3573,7 +3578,17 @@ pub(crate) mod infra {
     }
 
     #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+    pub(crate) enum Freshness {
+        #[serde(rename = "bounded")]
+        Bounded(u64),
+        #[serde(rename = "eventual")]
+        Eventual,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
     pub(crate) enum Maintenance {
+        #[serde(rename = "asynchronous")]
+        Asynchronous(Freshness),
         #[serde(rename = "transactional")]
         Transactional,
     }
