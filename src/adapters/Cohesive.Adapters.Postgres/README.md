@@ -1236,6 +1236,22 @@ receives that provisional prefix and the reservation conflict, and the outbox
 cannot commit. Other database faults interrupt the attempt. The ordinary
 single-write fallback and sequential default are unchanged.
 
+Use `PipelinedPrimaryKeyWrites` to keep the lock pipeline and send a staged
+update followed by independent projected creations in one ordered Npgsql batch.
+This reduces planning of the dependent insert chain after plan invalidation.
+The primary-key admission and authorization requirements above still apply.
+Each statement can see a fresh snapshot under Read Committed. Choose this mode
+only when separate statement visibility is safe. Use `PipelinedLockedUpdates`
+when the combined final write must share a single statement snapshot.
+
+The first statement checks the exact fenced update count on the server. It
+uses a negative OFFSET on mismatch to abort the batch before any INSERT.
+The adapter reserves SQLSTATE 2201X on that statement for a lost update.
+Avoid policies or expressions which can independently raise that error.
+Every INSERT confirms one result, so a direct primary-key violation identifies
+the exact failing node even with repeated table names. A failed batch never
+returns to the pool. All work still belongs to one transaction.
+
 Prepare state-only transitions once using `storage.PrepareTransition(entity, transition)`.
 Inside `storage.InTransactionAsync(async tx => ...)`, call
 `prepared.ApplyAsync(tx, context, partition, id, input, invocation)`.

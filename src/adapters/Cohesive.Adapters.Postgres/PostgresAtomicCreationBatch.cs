@@ -33,8 +33,9 @@ public sealed partial class PostgresPersistenceRegistration
         readonly Dictionary<ExecutionNodeId, CreationBatch> beforeProjectedBatch = [];
 
         readonly Dictionary<ExecutionNodeId, ExecutionNodeId> pipelinedEdges = [];
-        bool ValidateCreationKeys => writeMode is PostgresAtomicWriteMode.LockedUpdateAndPrimaryKeyCreations
-            or PostgresAtomicWriteMode.PipelinedLockedUpdates;
+        bool PipelineUpdates => writeMode is PostgresAtomicWriteMode.PipelinedLockedUpdates
+            or PostgresAtomicWriteMode.PipelinedPrimaryKeyWrites;
+        bool ValidateCreationKeys => PipelineUpdates || writeMode == PostgresAtomicWriteMode.LockedUpdateAndPrimaryKeyCreations;
 
         static bool InputField(Expr expression) =>
             expression is FieldExpr field && (field.Binding is null || field.Binding == ProcessBindingIds.Input)
@@ -72,7 +73,7 @@ public sealed partial class PostgresPersistenceRegistration
                 }
                 if (steps.Count < 2) continue;
                 batches.Add(first.Id, new([.. steps], ValidateCreationKeys,
-                    projected ? plan : null));
+                    projected ? plan : null, projected && writeMode == PostgresAtomicWriteMode.PipelinedPrimaryKeyWrites));
                 foreach (var step in steps) assigned.Add(step.Node.Id);
             }
             // PrepareLocalAsync already holds this update's row lock, even without an
@@ -84,7 +85,7 @@ public sealed partial class PostgresPersistenceRegistration
                     beforeProjectedBatch.Add(node.Id, next);
                 // A direct repeat uses the same repository and templates. Do not
                 // predict the next key or cross a choice, receipt or read.
-                if (writeMode == PostgresAtomicWriteMode.PipelinedLockedUpdates
+                if (PipelineUpdates
                     && !creations.ContainsKey(node.Transition) && node.Receipt is null
                     && plan.GetNode(target) is InvokeTransitionProcessNode { Receipt: null } successor
                     && successor.Transition == node.Transition)
@@ -102,15 +103,21 @@ public sealed partial class PostgresPersistenceRegistration
 
     readonly record struct Preview(CreationBatch Batch, ActivationId Activation, Arguments[] Items);
 
-    sealed class CreationBatch(Step[] steps, bool validateKeys, CompiledProcessPlan? projection)
+    sealed class CreationBatch(Step[] steps, bool validateKeys, CompiledProcessPlan? projection, bool ordered)
     {
         internal bool Projected => projection is not null;
+
+        // A scheduling hint for this bound batch only. Concurrent outcomes may
+        // overwrite each other. No key, candidate or permission crosses attempts.
+        internal volatile bool DeferPreview;
         bool UseCommandTag => validateKeys && !Projected;
         internal Step[] Steps { get; } = steps;
         readonly PostgresCommandPool inserts = new(BuildSql(steps, validateKeys, validateKeys && projection is null));
         // Keys come only from this binding's finite registration, never from user values.
         readonly ConcurrentDictionary<PostgresEntityRepository, PostgresCommandPool> combined = new();
         readonly int parameterCount = steps.Sum(step => step.Creation.Writer.Mapping.Fields.Length);
+
+        readonly ConcurrentDictionary<PostgresEntityRepository, OrderedWrites>? orderedWrites = ordered ? new() : null;
 
         bool CanCombine(PostgresEntityRepository repository)
         {
@@ -267,17 +274,24 @@ public sealed partial class PostgresPersistenceRegistration
             if (session.Update is { } prior && !CanCombine(prior.Repository))
                 await session.FlushUpdate(context).ConfigureAwait(false);
             var update = session.Update;
-            var commands = update is null ? inserts : combined.GetOrAdd(update.Repository,
+            var writes = update is null ? null : orderedWrites?.GetOrAdd(update.Repository,
+                static (repo, steps) => new OrderedWrites(repo, steps), Steps);
+            var commands = writes is not null ? null
+                : update is null ? inserts
+                : combined.GetOrAdd(update.Repository,
                 static (repo, args) => new PostgresCommandPool(BuildSql(args.Steps, args.validateKeys,
                     args.UseCommandTag, repo.LocalReplace)), (Steps, validateKeys, UseCommandTag));
-            var command = commands.Take();
+            var command = commands?.Take();
+            var batch = writes?.Take();
             var results = new ProcessOperationResult[Steps.Length];
+            IDisposable lease = (IDisposable?)batch ?? command
+                ?? throw new InvalidOperationException("Missing atomic write command.");
             try
             {
                 var offset = 0;
                 if (update is not null)
                 {
-                    update.Repository.BindLocalReplace(command.Parameters, update.Write);
+                    update.Repository.BindLocalReplace(command?.Parameters ?? batch!.BatchCommands[0].Parameters, update.Write);
                     offset = update.Repository.LocalReplace.Parameters.Length;
                 }
                 for (var i = 0; i < Steps.Length; i++)
@@ -290,10 +304,13 @@ public sealed partial class PostgresPersistenceRegistration
                             creation.Plan, argument.Input, invocation.Activation, authorize, argument.Prepared).ConfigureAwait(false);
                         if (candidate is null)
                         {
-                            command.Dispose();
+                            lease.Dispose();
                             return null;
                         }
-                        creation.Writer.Bind(command.Parameters, offset, candidate);
+                        if (batch is null)
+                            creation.Writer.Bind(command!.Parameters, offset, candidate);
+                        else
+                            creation.Writer.Bind(batch.BatchCommands[i + 1].Parameters, 0, candidate);
                         offset += creation.Writer.Mapping.Fields.Length;
                         results[i] = ProjectAtomicTransition(decision, true, false, node.Id.Value);
                     }
@@ -306,7 +323,7 @@ public sealed partial class PostgresPersistenceRegistration
                         }
                         // Execute the prefix ordinarily so an earlier conflict still wins.
                         // Never retry a failed authorization or report it against the first node.
-                        command.Dispose();
+                        lease.Dispose();
                         session.DeferredFault = (node.Id, ExceptionDispatchInfo.Capture(error));
                         return null;
                     }
@@ -314,7 +331,16 @@ public sealed partial class PostgresPersistenceRegistration
                 var transaction = session.RequireCommit();
                 if (validateKeys && constraintNames is null)
                     await ValidateKeysAsync(transaction, context.CancellationToken).ConfigureAwait(false);
-                command.Connection = transaction.Connection;
+                if (batch is not null)
+                {
+                    if (writes is null || constraintNames is null)
+                        throw new InvalidOperationException("Ordered writes require admitted creation keys.");
+                    var completed = await writes.ExecuteAsync(batch, transaction, constraintNames, context.CancellationToken)
+                        .ConfigureAwait(false);
+                    session.Update = null;
+                    return new(this, invocation, id, arguments, results, completed);
+                }
+                command!.Connection = transaction.Connection;
                 command.Transaction = transaction;
                 var length = Steps.Length + (update is null ? 0 : 1);
                 long count;
@@ -342,23 +368,23 @@ public sealed partial class PostgresPersistenceRegistration
                     session.Update = null;
                     count--;
                 }
-                commands.Return(command);
+                commands!.Return(command);
                 return new(this, invocation, id, arguments, results, (int)count);
             }
             catch (PostgresException error) when (validateKeys && error.SqlState == PostgresErrorCodes.UniqueViolation && error.Where is null
-                && command.Transaction is not null && constraintNames is { } names
+                && command?.Transaction is not null && constraintNames is { } names
                 && ConflictIndex(error, names) is var index && index >= 0)
             {
                 // Only this table's INSERT could reach its admitted key. Every preceding
                 // RETURNING produced a row. Deliver that provisional prefix to the reducer.
                 // PostgreSQL aborted the transaction and Pending blocks any commit.
-                command.Dispose();
+                lease.Dispose();
                 session.Update = null;
                 return new(this, invocation, id, arguments, results, index);
             }
             catch
             {
-                command.Dispose();
+                lease.Dispose();
                 throw;
             }
         }

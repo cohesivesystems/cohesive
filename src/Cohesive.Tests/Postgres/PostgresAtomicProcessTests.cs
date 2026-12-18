@@ -793,7 +793,78 @@ public sealed class PostgresAtomicProcessTests
     public async Task PipelinedEvaluationPreservesEvidenceAndRollsBackBothDebits() =>
         await CheckProjectedLines(true);
 
-    static async Task CheckProjectedLines(bool pipeline)
+    [PostgresRelationQueryCompilerTests.NativePostgresFact]
+    public async Task RejectedSecondDebitDoesNotChangeLaterAuthorizationOrExecutionEvidence()
+    {
+        await using var db = NpgsqlDataSource.Create(Environment.GetEnvironmentVariable("COHESIVE_POSTGRES_TEST_CONNECTION_STRING")!);
+        var stock = "stock_" + Guid.NewGuid().ToString("N");
+        var orders = "orders_" + Guid.NewGuid().ToString("N");
+        var storage = Storage(db, stock, orders);
+        var model = new OpenAfterTwo();
+        var seen = new List<string>();
+        EphemeralProcessExecutor Bind(PostgresAtomicWriteMode mode) =>
+            EphemeralProcessExecutor.BindAtomic(storage.BindAtomic(model.Definition, Scope, model.Dependencies, (_, row) =>
+            {
+                seen.Add(row.Entity.EntityId.Value);
+                return ValueTask.FromResult(true);
+            }, mode));
+        var pipeline = Bind(PostgresAtomicWriteMode.PipelinedLockedUpdates);
+        var sequential = Bind(PostgresAtomicWriteMode.Sequential);
+        var input = PortableValue.Concrete(model.Definition.Definition.Input,
+            ObservationValue.FromObject(new InputLines("sku", new("a", "local", 1), new("b", "local", 1))));
+
+        async Task Execute(string sql)
+        {
+            await using var command = db.CreateCommand(sql);
+            await command.ExecuteNonQueryAsync();
+        }
+
+        try
+        {
+            await Execute($"""
+                CREATE TABLE {stock}(id text, tenant text, units int, observation_version bigint NOT NULL, PRIMARY KEY(tenant,id));
+                CREATE TABLE {orders}(id text, tenant text, reserved boolean, observation_version bigint NOT NULL, PRIMARY KEY(tenant,id))
+                """);
+            // Keep a single binding through repeated rejections, recovery and another rejection.
+            foreach (var units in new[] { 1, 1, 2, 2, 1 })
+            {
+                async Task<EphemeralProcessResult> Check(EphemeralProcessExecutor executor)
+                {
+                    await Execute($"TRUNCATE {stock},{orders}; INSERT INTO {stock} VALUES ('sku','local',{units},0)");
+                    seen.Clear();
+                    var result = await executor.ExecuteAtomicAsync(OperationContext.Create(), Attempt, input,
+                        new(Scope, new("correlation"), new(InteractionDurabilityDemand.ActivationLocal,
+                            InteractionVisibilityDemand.ActivationLocal), model.Provenance), TimeSpan.FromSeconds(5));
+                    var placed = units == 2;
+                    Assert.Equal(placed ? new[] { "sku", "sku", "a", "b" } : new[] { "sku", "sku" }, seen);
+                    Assert.Equal(placed ? 4 : 2, result.Evidence.CompletedOperations.Count);
+                    Assert.Equal(placed ? ProcessActivationDisposition.Completed : ProcessActivationDisposition.Failed,
+                        result.Decision.Disposition);
+                    await using var query = db.CreateCommand($"""
+                        SELECT (SELECT units={(placed ? 0 : 1)} AND observation_version={(placed ? 2 : 0)} FROM {stock})
+                            AND (SELECT count(*) FROM {orders})={(placed ? 2 : 0)}
+                        """);
+                    Assert.Equal(true, await query.ExecuteScalarAsync());
+                    return result;
+                }
+
+                var baseline = await Check(sequential);
+                var candidate = await Check(pipeline);
+                Assert.Equal(System.Text.Json.JsonSerializer.Serialize(baseline.Decision.Evidence),
+                    System.Text.Json.JsonSerializer.Serialize(candidate.Decision.Evidence));
+            }
+        }
+        finally
+        {
+            await Execute($"DROP TABLE IF EXISTS {stock},{orders}");
+        }
+    }
+
+    [PostgresRelationQueryCompilerTests.NativePostgresFact]
+    public async Task OrderedPrimaryKeyCommandsPreserveRepeatedTableConflicts() =>
+        await CheckProjectedLines(true, ordered: true);
+
+    static async Task CheckProjectedLines(bool pipeline, bool ordered = false)
     {
         await using var db = NpgsqlDataSource.Create(Environment.GetEnvironmentVariable("COHESIVE_POSTGRES_TEST_CONNECTION_STRING")!);
         var stock = "stock_" + Guid.NewGuid().ToString("N");
@@ -840,7 +911,8 @@ public sealed class PostgresAtomicProcessTests
                     InteractionVisibilityDemand.ActivationLocal), provenance), TimeSpan.FromSeconds(5));
         }
 
-        var combined = pipeline ? PostgresAtomicWriteMode.PipelinedLockedUpdates
+        var combined = ordered ? PostgresAtomicWriteMode.PipelinedPrimaryKeyWrites
+            : pipeline ? PostgresAtomicWriteMode.PipelinedLockedUpdates
             : PostgresAtomicWriteMode.LockedUpdateAndPrimaryKeyCreations;
         try
         {
@@ -884,11 +956,14 @@ public sealed class PostgresAtomicProcessTests
                     Assert.Equal(operation.Failure?.Code, actual.Failure?.Code);
                 }
             }
-            Assert.Equal(4, fused);
-            Assert.NotNull(lastCommand);
-            Assert.Equal(2, lastCommand.Split("ON CONFLICT").Length);
-            Assert.DoesNotContain("count(*)", lastCommand);
-            Assert.Contains("COALESCE", lastCommand);
+            if (!ordered)
+            {
+                Assert.Equal(4, fused);
+                Assert.NotNull(lastCommand);
+                Assert.Equal(2, lastCommand.Split("ON CONFLICT").Length);
+                Assert.DoesNotContain("count(*)", lastCommand);
+                Assert.Contains("COALESCE", lastCommand);
+            }
             await Execute($"TRUNCATE {orders}");
             if (pipeline)
             {
@@ -914,10 +989,41 @@ public sealed class PostgresAtomicProcessTests
             await using var rolledBack = db.CreateCommand(
                 $"SELECT (SELECT units=2 AND observation_version=0 FROM {stock}) AND NOT EXISTS (TABLE {orders})");
             Assert.Equal(true, await rolledBack.ExecuteScalarAsync());
+            if (ordered)
+            {
+                // Simulate a lost write fence by suppressing just the second UPDATE.
+                // A sequence is not transactional, so it witnesses even a rolled-back INSERT.
+                await Execute($"""
+                    TRUNCATE {orders}, {stock};
+                    INSERT INTO {stock} VALUES ('sku','local',2,0);
+                    CREATE SEQUENCE {orders}_attempt;
+                    ALTER TABLE {orders} ADD COLUMN attempt bigint DEFAULT nextval('{orders}_attempt');
+                    CREATE FUNCTION {stock}_suppress() RETURNS trigger LANGUAGE plpgsql AS $$
+                    BEGIN
+                        IF NEW.units = 0 THEN RETURN NULL; END IF;
+                        RETURN NEW;
+                    END $$;
+                    CREATE TRIGGER suppress BEFORE UPDATE ON {stock} FOR EACH ROW EXECUTE FUNCTION {stock}_suppress();
+                    """);
+                var input = new InputLines("sku", new("a", "local", 1), new("b", "local", 1));
+                var lost = await Assert.ThrowsAsync<EphemeralProcessExecutionException>(() => Run(input, combined));
+                Assert.IsType<ObservationConcurrencyConflictException>(lost.InnerException);
+                await using var untouched = db.CreateCommand(
+                    $"SELECT NOT is_called AND (SELECT units = 2 FROM {stock}) FROM {orders}_attempt");
+                Assert.Equal(true, await untouched.ExecuteScalarAsync());
+                await Execute($"""
+                    DROP TRIGGER suppress ON {stock};
+                    ALTER TABLE {stock} ADD CHECK (1 / units >= 0);
+                    """);
+                var failed = await Assert.ThrowsAsync<EphemeralProcessExecutionException>(() => Run(input, combined));
+                Assert.Equal(PostgresErrorCodes.DivisionByZero, Assert.IsType<PostgresException>(failed.InnerException).SqlState);
+                Assert.Equal(true, await untouched.ExecuteScalarAsync());
+            }
         }
         finally
         {
             await Execute($"DROP TABLE IF EXISTS {stock},{orders}");
+            if (ordered) await Execute($"DROP SEQUENCE IF EXISTS {orders}_attempt; DROP FUNCTION IF EXISTS {stock}_suppress()");
         }
     }
 
