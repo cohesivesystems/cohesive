@@ -365,7 +365,7 @@ public sealed partial class InMemoryEntityOutboxRepository : IEntityOutboxReposi
                 return Task.FromResult(EntityTransitionCommitProtocol.Conflict(commit));
             var snapshot = new EntitySnapshot(commit.Write.Entity, partitionKey, new(CreateConcurrencyToken()));
             receipt = new(commit, snapshot, context.UtcNow);
-            audit?.Append(snapshot);
+            audit?.Append(snapshot, context.GetAuditAttribution());
             snapshotsByKey[key] = snapshot;
             transitionOperationReceipts.Add(commit.Request.Operation, receipt);
             if (commit.SubjectCondition == EntityTransitionSubjectCondition.MustBeAbsent)
@@ -391,7 +391,7 @@ public sealed partial class InMemoryEntityOutboxRepository : IEntityOutboxReposi
             Entity: write.Entity,
             PartitionKey: partitionKey,
             ConcurrencyToken: new(CreateConcurrencyToken()));
-        audit?.Append(snapshot);
+        audit?.Append(snapshot, context.GetAuditAttribution());
         snapshotsByKey[key] = snapshot;
         TrackObservation(snapshot.Entity.EntityId.Value, partitionKey);
         return snapshot;

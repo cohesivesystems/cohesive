@@ -131,7 +131,7 @@ public sealed class PostgresEntityAudit : IEntityAuditReader
     // Identifier quoting and string-literal escaping are separate SQL contexts.
     static string Literal(string value) => "E'" + value.Replace("\\", "\\\\").Replace("'", "''") + "'";
 
-    string CaptureBody() => $"""
+    string CaptureBody(bool attributed = false) => $"""
         BEGIN
             IF TG_OP = 'DELETE' THEN
                 RAISE EXCEPTION 'Audited subjects require stable identities. Use a logical deletion.';
@@ -144,9 +144,16 @@ public sealed class PostgresEntityAudit : IEntityAuditReader
             END IF;
             INSERT INTO {history} (scope, subject, writer, snapshot)
             VALUES (NEW.{partition}, NEW.{identity}, pg_current_xact_id()::text, {Snapshot("NEW")})
-            ON CONFLICT (scope, subject, writer) DO UPDATE SET snapshot = excluded.snapshot;
+            ON CONFLICT (scope, subject, writer) DO UPDATE SET snapshot = excluded.snapshot{(attributed ? AttributionGuard() : ";")}
             RETURN NULL;
         END;
+        """;
+
+    // A single committed change cannot truthfully represent two different actors.
+    string AttributionGuard() => $"""
+
+            WHERE {history}.attribution IS NOT DISTINCT FROM excluded.attribution;
+            IF NOT FOUND THEN RAISE EXCEPTION 'Conflicting audit actions for one subject'; END IF;
         """;
 
     internal static async Task InstallAsync(NpgsqlDataSource database, IEnumerable<PostgresEntityAudit> readers, CancellationToken ct)
@@ -177,13 +184,15 @@ public sealed class PostgresEntityAudit : IEntityAuditReader
                     SELECT FROM pg_trigger t JOIN pg_proc p ON p.oid = t.tgfoid
                     WHERE t.tgrelid = to_regclass($3) AND t.tgname = 'cohesive_entity_audit'
                       AND t.tgenabled IN ('O','A') AND t.tgtype = 29 AND t.tgqual IS NULL
-                      AND t.tgattr = ''::int2vector AND p.prosrc = $4
+                      AND t.tgattr = ''::int2vector AND p.prosrc IN ($4, $5)
                 ) THEN 'ready' ELSE 'incompatible' END
             """, connection, transaction);
         lookup.Parameters.AddWithValue(history);
         lookup.Parameters.AddWithValue(layout);
         lookup.Parameters.AddWithValue(source);
         lookup.Parameters.AddWithValue(body);
+        var attributedBody = CaptureBody(attributed: true);
+        lookup.Parameters.AddWithValue(Policy.IncludeAttribution ? attributedBody : body);
         switch (await lookup.ExecuteScalarAsync(ct).ConfigureAwait(false))
         {
             case "new":
@@ -207,6 +216,17 @@ public sealed class PostgresEntityAudit : IEntityAuditReader
             default:
                 throw new InvalidOperationException($"Incompatible audit layout or trigger on {source}. Migrate explicitly.");
         }
+        if (Policy.IncludeAttribution)
+        {
+            // Add the nullable column first. A default during ADD would incorrectly label old snapshots.
+            await Execute($"""
+                ALTER TABLE {history} ADD COLUMN IF NOT EXISTS attribution jsonb;
+                ALTER TABLE {history} ALTER COLUMN attribution SET DEFAULT
+                    NULLIF(current_setting('cohesive.audit_action', true), '')::jsonb;
+                CREATE OR REPLACE FUNCTION {history}() RETURNS trigger LANGUAGE plpgsql
+                    SET search_path = pg_catalog SET timezone = 'UTC' AS {Literal(attributedBody)};
+                """).ConfigureAwait(false);
+        }
     }
 
     /// <summary>Read one subject's complete visible history within a trusted partition.</summary>
@@ -223,20 +243,23 @@ public sealed class PostgresEntityAudit : IEntityAuditReader
         ArgumentException.ThrowIfNullOrWhiteSpace(partitionKey);
         ArgumentException.ThrowIfNullOrWhiteSpace(id);
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maximumSnapshots);
+        var projection = Policy.IncludeAttribution ? "snapshot, attribution" : "snapshot";
         await using var command = database.CreateCommand($"""
-            SELECT snapshot FROM {history} WHERE scope = $1 AND subject = $2 ORDER BY position LIMIT $3
+            SELECT {projection} FROM {history} WHERE scope = $1 AND subject = $2 ORDER BY position LIMIT $3
             """);
         command.Parameters.AddWithValue(partitionKey);
         command.Parameters.AddWithValue(id);
         command.Parameters.AddWithValue((long)maximumSnapshots + 1);
         await using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
-        List<JsonElement> snapshots = [];
+        List<AuditSnapshot> snapshots = [];
         while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
         {
             if (snapshots.Count == maximumSnapshots)
                 throw new InvalidOperationException("Audit snapshot limit exceeded.");
-            snapshots.Add(reader.GetFieldValue<JsonElement>(0));
+            var action = Policy.IncludeAttribution && !reader.IsDBNull(1)
+                ? JsonSerializer.Deserialize<AuditAttribution>(reader.GetString(1)) : null;
+            snapshots.Add(new(reader.GetFieldValue<JsonElement>(0), action));
         }
-        return Policy.Project(id, snapshots);
+        return Policy.ProjectSnapshots(id, snapshots);
     }
 }

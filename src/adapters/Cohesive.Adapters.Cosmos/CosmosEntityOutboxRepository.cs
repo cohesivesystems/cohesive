@@ -148,7 +148,7 @@ public sealed partial class CosmosEntityOutboxRepository : IEntityOutboxReposito
         {
             var batch = container.CreateTransactionalBatch(new(partitionKey));
             var current = await LoadForWrite(context, write, partitionKey).ConfigureAwait(false);
-            Stage(batch, document, current);
+            Stage(context, batch, document, current);
             using var result = await batch.ExecuteAsync(context.CancellationToken).ConfigureAwait(false);
             if (result.StatusCode is HttpStatusCode.PreconditionFailed or HttpStatusCode.Conflict)
                 throw new ObservationConcurrencyConflictException($"Audited write conflicted for '{document.ObservationId}'.");
@@ -232,7 +232,7 @@ public sealed partial class CosmosEntityOutboxRepository : IEntityOutboxReposito
             }
             if (commit.Write.ExpectedConcurrencyToken is { } expected)
                 RequireExpectedConcurrencyToken(current, expected, commit.Write.Entity.EntityId.Value);
-            Stage(batch, entityDocument, current);
+            Stage(context, batch, entityDocument, current);
         }
         else
         {
@@ -367,11 +367,11 @@ public sealed partial class CosmosEntityOutboxRepository : IEntityOutboxReposito
             {
                 return EntityTransitionCommitProtocol.Conflict(commit, current is null ? "Cosmos preflight subject missing." : "Cosmos preflight concurrency token changed.");
             }
-            Stage(batch, entityDocument, current);
+            Stage(context, batch, entityDocument, current);
         }
         else
         {
-            Stage(batch, entityDocument, null);
+            Stage(context, batch, entityDocument, null);
         }
         batch.CreateItem(receiptDocument);
         if (commit.SubjectCondition == EntityTransitionSubjectCondition.MustBeAbsent)

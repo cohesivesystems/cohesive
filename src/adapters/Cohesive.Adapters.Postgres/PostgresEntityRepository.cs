@@ -361,10 +361,52 @@ public sealed partial class PostgresEntityRepository : IEntityTransitionOperatio
     ValueTask<EntitySnapshot> UpsertCore(OperationContext context, NpgsqlConnection connection,
         NpgsqlTransaction? transaction, EntityWriteRequest write, bool createOnly = false)
     {
+        if (context.GetAuditAttribution() is { } action)
+            return new(UpsertAttributed(context, connection, transaction, write, createOnly, action));
         if (history is null) return UpsertMapped(context, connection, transaction, write, createOnly);
         return new(transaction is null
             ? UpsertInHistoryTransaction(context, connection, write, createOnly)
             : UpsertWithHistory(context, connection, transaction, write, createOnly));
+    }
+
+    async Task<EntitySnapshot> UpsertAttributed(OperationContext context, NpgsqlConnection connection,
+        NpgsqlTransaction? transaction, EntityWriteRequest write, bool createOnly, AuditAttribution action)
+    {
+        var ct = context.CancellationToken;
+        await using var owned = transaction is null
+            ? await connection.BeginTransactionAsync(ct).ConfigureAwait(false) : null;
+        var tx = transaction ?? owned!;
+        // The setting lives only for this transaction, including the trigger on the actual write.
+        // An outer transaction may perform more writes, so restore its prior setting after this one.
+        await using var setting = new NpgsqlCommand("""
+            WITH prior AS MATERIALIZED (SELECT current_setting('cohesive.audit_action', true) AS value)
+            SELECT value, set_config('cohesive.audit_action', $1, true) FROM prior
+            """, connection, tx);
+        var parameter = setting.Parameters.AddWithValue(System.Text.Json.JsonSerializer.Serialize(action));
+        var previous = await setting.ExecuteScalarAsync(ct).ConfigureAwait(false);
+        var restore = owned is null;
+        try
+        {
+            var result = history is null
+                ? await UpsertMapped(context, connection, tx, write, createOnly).ConfigureAwait(false)
+                : await UpsertWithHistory(context, connection, tx, write, createOnly).ConfigureAwait(false);
+            if (owned is not null) await owned.CommitAsync(ct).ConfigureAwait(false);
+            return result;
+        }
+        catch (NpgsqlException)
+        {
+            // An aborted transaction rejects commands until rollback, which also resets SET LOCAL.
+            restore = false;
+            throw;
+        }
+        finally
+        {
+            if (restore)
+            {
+                parameter.Value = previous as string ?? string.Empty;
+                await setting.ExecuteNonQueryAsync(CancellationToken.None).ConfigureAwait(false);
+            }
+        }
     }
 
     async Task<EntitySnapshot> UpsertInHistoryTransaction(OperationContext context, NpgsqlConnection connection,
