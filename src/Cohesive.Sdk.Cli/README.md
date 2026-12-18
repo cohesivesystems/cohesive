@@ -46,6 +46,16 @@ Write the selected catalog using SemanticWorkspaceExport.Write. This CLI reader
 accepts execution documents. For mixed exports with custom domain readers use
 the configured MCP workspace.
 
+## Publication development quick start
+
+Use the local Cohesive CLI or equivalent MCP tools. Before building a probe, check the available read-only views.
+
+- `cohesive database` lists the starting schema and any configured fixture overview. Use `--relation NAME` for triggers, indexes and constraints or `--fixture NAME` for a named sample. These are static exports.
+- `cohesive publication` shows live generation, queues and sources. Add `--source TABLE --key KEY` to explain a capture route. `cohesive performance --relation TABLE` shows cumulative scan counters. Live tools require host configuration.
+- `cohesive snippet NAME` gives a focused example. Start with CaptureContext for source settings, ExecuteTaggedAsync for transactions, PublicationOutbox for delivery or ElasticPublicationFixture for retry and scan assertions. Use `cohesive lookup SYMBOL` for missing signatures.
+
+Use a custom query only for information these views lack, such as current joined rows.
+
 ## Inspect a database export
 
 On a trusted development database run `psql -XAt -v ON_ERROR_STOP=1 -f src/Cohesive.Sdk.Discovery/postgres-inspection.sql > cohesive.database.json`.
