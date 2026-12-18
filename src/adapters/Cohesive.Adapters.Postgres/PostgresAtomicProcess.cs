@@ -46,8 +46,14 @@ public enum PostgresAtomicWriteMode
     /// <summary>Also allow a locked update to supply the first fence of an independent creation batch.</summary>
     LockedUpdateAndCreations,
     /// <summary>Use ordinary inserts for combined batches with verified primary keys. Requires
-    /// stable, qualified tables with no other unique indexes or user triggers. Rebind after DDL.</summary>
-    LockedUpdateAndPrimaryKeyCreations
+    /// stable, qualified tables with no other unique indexes or user triggers. Independent
+    /// input-field creations may target the same table with ordered identity fences.
+    /// Rebind after DDL.</summary>
+    LockedUpdateAndPrimaryKeyCreations,
+    /// <summary>Also send a locked update and the next locking read of the same transition
+    /// in one ordered provider batch. Requires the primary-key mode guarantees and permits
+    /// the next lock to be requested before the client verifies the update result.</summary>
+    PipelinedLockedUpdates
 }
 
 public sealed partial class PostgresPersistenceRegistration
@@ -203,6 +209,13 @@ public sealed partial class PostgresPersistenceRegistration
         internal readonly Dictionary<ExecutionDefinitionReference,
             Func<Session, OperationContext, ProcessRelationEvaluation, ValueTask<ProcessOperationResult>>> Reads = [];
 
+        bool StageUpdate(ExecutionNodeId node, bool reusedLock)
+        {
+            if (pipelinedEdges.ContainsKey(node)) return true;
+            if (!ValidateCreationKeys && writeMode != PostgresAtomicWriteMode.LockedUpdateAndCreations) return false;
+            return batches.Count != 0 && (reusedLock || beforeProjectedBatch.Contains(node));
+        }
+
         public void Transition<TEntity, TInput, TResult>(Transition<TEntity, TInput, TResult> transition) where TEntity : notnull
         {
             var repository = storage.ResolveRepository(transition.Definition.Observation);
@@ -214,6 +227,8 @@ public sealed partial class PostgresPersistenceRegistration
             if (plan.Definition.SubjectCreation is not null && guarded == transition.Reference)
                 throw new ArgumentException("A participant must come from existing locked state.", nameof(guarded));
             var creation = plan.Definition.SubjectCreation is null ? null : repository.PrepareLocalCreation();
+            var pipeline = writeMode == PostgresAtomicWriteMode.PipelinedLockedUpdates && creation is null
+                ? new PostgresEntityRepository.UpdateAndLock(repository) : null;
             if (creation is not null)
                 creations.Add(transition.Reference, new(creation, plan));
             Links.Add(new(transition.Reference, ProcessDefinitionLinkKind.Transition, plan.Definition.Input, plan.Definition.Outcome));
@@ -255,21 +270,28 @@ public sealed partial class PostgresPersistenceRegistration
                         await check!(ctx, session.LockedReadTransaction, row).ConfigureAwait(false);
                         return true;
                     }
-                    await session.FlushUpdate(context).ConfigureAwait(false);
                     var locked = prior.Match(repository.EntityDefinition, partition, id);
+                    if (pipeline is not null && session.Update is { } pendingUpdate
+                        && pipelinedEdges.TryGetValue(pendingUpdate.Node, out var target) && target == invocation.Node
+                        && ReferenceEquals(repository, pendingUpdate.Repository))
+                    {
+                        locked = await session.UpdateThenLock(pipeline, pendingUpdate, partition, id, context.CancellationToken)
+                            .ConfigureAwait(false);
+                        if (locked is null)
+                            return Missing();
+                    }
+                    else
+                        await session.FlushUpdate(context).ConfigureAwait(false);
                     var applied = await repository.PrepareLocalAsync(session.LockedReadTransaction, context, partition,
                         id, plan, invocation.Input, invocation.Activation,
                         guarded == transition.Reference ? AuthorizeParticipant : authorize, locked: locked).ConfigureAwait(false);
                     if (applied is not { } result)
-                        return Failure("processes.atomic.subjectMissing", "The subject does not exist in the admitted partition.");
+                        return Missing();
                     decision = result.Decision;
                     if (result.Write is { } write)
                     {
                         var tx = session.RequireCommit();
-                        if (writeMode is PostgresAtomicWriteMode.LockedUpdateAndCreations
-                                or PostgresAtomicWriteMode.LockedUpdateAndPrimaryKeyCreations
-                            && locked is not null
-                            && decision.Kind == TransitionDecisionKind.Applied && batches.Count != 0)
+                        if (decision.Kind == TransitionDecisionKind.Applied && StageUpdate(invocation.Node, locked is not null))
                             session.Update = new(invocation.Node, repository, write);
                         else
                             await repository.WriteLocalRow(context, tx, write).ConfigureAwait(false);
@@ -277,8 +299,9 @@ public sealed partial class PostgresPersistenceRegistration
                 }
                 return ProjectAtomicTransition(decision, creation is not null, invocation.ReturnRejection, invocation.Node.Value);
 
-                ProcessOperationResult Failure(string code, string message) =>
-                    ProcessOperationResult.Failed(new(code, DiagnosticSeverity.Error, message, invocation.Node.Value));
+                ProcessOperationResult Missing() =>
+                    ProcessOperationResult.Failed(new("processes.atomic.subjectMissing", DiagnosticSeverity.Error,
+                        "The subject does not exist in the admitted partition.", invocation.Node.Value));
             }
         }
 
@@ -373,7 +396,11 @@ public sealed partial class PostgresPersistenceRegistration
                     [new("postgres/single-registration"), new("postgres/tenant-partition"),
                      new($"postgres/isolation/{plan.Definition.AtomicIsolation}")])]);
 
-        public async ValueTask<IAtomicProcessSession> BeginAsync(OperationContext context, ProcessActivationContext activation)
+        public ValueTask<IAtomicProcessSession> BeginAsync(OperationContext context, ProcessActivationContext activation) =>
+            BeginAsync(context, activation, null);
+
+        public async ValueTask<IAtomicProcessSession> BeginAsync(OperationContext context,
+            ProcessActivationContext activation, PortableValue? input)
         {
             if (activation.AuthorityScope != scope)
                 throw new UnauthorizedAccessException("The invocation is outside the bound authority or tenant.");
@@ -383,7 +410,7 @@ public sealed partial class PostgresPersistenceRegistration
                 var tx = await connection.BeginTransactionAsync(isolation, context.CancellationToken).ConfigureAwait(false);
                 if (admit is not null)
                     await admit(context, tx).ConfigureAwait(false);
-                return new Session(connection, tx, operations, completionMode == PostgresAtomicCompletionMode.RollbackIfUnwritten);
+                return new Session(connection, tx, operations, input, completionMode == PostgresAtomicCompletionMode.RollbackIfUnwritten);
             }
             catch
             {
@@ -404,8 +431,9 @@ public sealed partial class PostgresPersistenceRegistration
     sealed record LockedUpdate(ExecutionNodeId Node, PostgresEntityRepository Repository, EntityWriteRequest Write);
 
     sealed class Session(NpgsqlConnection connection, NpgsqlTransaction transaction, Participants operations,
-        bool mayRollback) : IStagedAtomicProcessSession
+        PortableValue? input, bool mayRollback) : IStagedAtomicProcessSession
     {
+        internal PortableValue? Input => input;
         internal LockedUpdate? Update;
         public ExecutionNodeId? UnconfirmedWrite => Update?.Node;
 
@@ -422,6 +450,36 @@ public sealed partial class PostgresPersistenceRegistration
             if (Update is not { } update) return;
             await update.Repository.WriteLocalRow(context, transaction, update.Write).ConfigureAwait(false);
             Update = null;
+        }
+
+        [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+        internal async ValueTask<EntitySnapshot?> UpdateThenLock(PostgresEntityRepository.UpdateAndLock pipeline,
+            LockedUpdate update, string partition, string id, CancellationToken token)
+        {
+            var batch = pipeline.Rent(transaction, update.Write, partition, id);
+            EntitySnapshot? snapshot;
+            try
+            {
+                await using var reader = await batch.ExecuteReaderAsync(token).ConfigureAwait(false);
+                if (!await reader.ReadAsync(token).ConfigureAwait(false) || reader.IsDBNull(0))
+                    throw new ObservationConcurrencyConflictException(
+                        $"Observation '{update.Repository.EntityType}:{update.Write.Entity.EntityId.Value}' failed optimistic concurrency validation.");
+                // The update returned its xmin. A deadlock during the following lock
+                // interrupts the second node, while the transaction still rolls back both.
+                _ = reader.GetFieldValue<uint>(0);
+                Update = null;
+                if (!await reader.NextResultAsync(token).ConfigureAwait(false))
+                    throw new InvalidOperationException("Missing locking read after atomic update.");
+                snapshot = await reader.ReadAsync(token).ConfigureAwait(false)
+                    ? update.Repository.ReadSnapshot(reader, null) : null;
+            }
+            catch
+            {
+                batch.Dispose();
+                throw;
+            }
+            pipeline.Return(batch);
+            return snapshot;
         }
 
         internal BatchResults? Pending;

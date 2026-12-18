@@ -12,18 +12,11 @@ internal sealed class PostgresEntityCommand(SqlCommandTemplate template, NpgsqlD
 
 internal class PostgresCommandPool(string text, NpgsqlDataSource? source = null)
 {
-    // Bound retained commands independently of caller concurrency and connection pool size.
-    // Only the references are allocated up front. A miss never waits for an active caller.
-    internal const int Capacity = 16;
-    readonly NpgsqlCommand?[] idle = new NpgsqlCommand?[Capacity];
+    readonly PostgresIdlePool<NpgsqlCommand> idle = new();
+    internal const int Capacity = PostgresIdlePool<NpgsqlCommand>.Capacity;
 
-    internal NpgsqlCommand Take()
-    {
-        foreach (ref var slot in idle.AsSpan())
-            if (Volatile.Read(ref slot) is not null && Interlocked.Exchange(ref slot, null) is { } command)
-                return command;
-        return source?.CreateCommand(text) ?? new NpgsqlCommand(text);
-    }
+    internal NpgsqlCommand Take() =>
+        idle.Take() ?? source?.CreateCommand(text) ?? new NpgsqlCommand(text);
 
     // Only successful executions return here, after the reader has closed. A data-source
     // command owns its own connection lifecycle. Other commands borrow the caller's.
@@ -37,6 +30,27 @@ internal class PostgresCommandPool(string text, NpgsqlDataSource? source = null)
         }
         // Detach auto-preparation state before reuse on a different connector.
         command.CommandText = text;
+        idle.Return(command);
+    }
+}
+
+// Reuse only detached, fully drained commands. Each borrower owns its instance
+// exclusively. A full pool drops the excess instead of delaying a transaction.
+internal sealed class PostgresIdlePool<T> where T : class, IDisposable
+{
+    internal const int Capacity = 16;
+    readonly T?[] idle = new T?[Capacity];
+
+    internal T? Take()
+    {
+        foreach (ref var slot in idle.AsSpan())
+            if (Volatile.Read(ref slot) is not null && Interlocked.Exchange(ref slot, null) is { } command)
+                return command;
+        return null;
+    }
+
+    internal void Return(T command)
+    {
         foreach (ref var slot in idle.AsSpan())
             if (Interlocked.CompareExchange(ref slot, command, null) is null)
                 return;

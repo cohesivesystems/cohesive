@@ -23,6 +23,11 @@ public interface IAtomicProcessBinding
 
     /// <summary>Open a fresh isolated host for the admitted authority. Never reuse a transaction across attempts.</summary>
     ValueTask<IAtomicProcessSession> BeginAsync(OperationContext context, ProcessActivationContext activation);
+
+    /// <summary>Open an attempt with its admitted input for providers that can prepare independent
+    /// operations from immutable input fields. Ordinary bindings need only implement the two-argument overload.</summary>
+    ValueTask<IAtomicProcessSession> BeginAsync(OperationContext context, ProcessActivationContext activation,
+        PortableValue input) => BeginAsync(context, activation);
 }
 
 /// <summary>One transaction-bound set of physical operations. Disposing without commit aborts the transaction.</summary>

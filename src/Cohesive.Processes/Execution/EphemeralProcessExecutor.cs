@@ -152,7 +152,7 @@ public sealed class EphemeralProcessExecutor
         var activation = new ProcessActivation(new("ephemeral/0"), ProcessActivationCause.Start,
             context.UtcNow, activationContext);
         await using var session = atomic is null ? null
-            : await atomic.BeginAsync(scoped, activationContext).ConfigureAwait(false);
+            : await atomic.BeginAsync(scoped, activationContext, input).ConfigureAwait(false);
         var observedHost = new ObservedHost(session ?? host ?? throw new InvalidOperationException("Missing atomic session."), attribution);
         try
         {
