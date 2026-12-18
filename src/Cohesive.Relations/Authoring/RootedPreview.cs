@@ -120,9 +120,9 @@ public sealed class RootedPreview<TResult> where TResult : class
         if (histories.TryGetValue(typeof(T), out var version))
         {
             // A later current winner closes the changed interval before the requested instant.
-            var changes = new[] { before, after }.OfType<T>().Select(image => version(image)).ToArray();
+            var changes = HistoryKey.Windows(before, after, version);
             return Lookups.Where(l => l.Source == typeof(T) && changes.Any(v =>
-                l.Key == (v.First, v.Second) && l.AsOf >= v.At && !(l.EffectiveFrom > v.At)))
+                l.Key == (v.First, v.Second) && l.AsOf >= v.At && !(l.AsOf >= v.End) && !(l.EffectiveFrom > v.At)))
                 .Select(l => l.Root).Distinct().Order(StringComparer.Ordinal).ToArray();
         }
         var oldKey = before == null ? null : key(before);
@@ -272,7 +272,10 @@ public sealed partial class RootedRelation<TResult>
                         if (lo > 0)
                         {
                             start = entries.Keys[lo - 1];
-                            winners[key] = entries.Values[lo - 1];
+                            // Keep the predecessor start even for a gap so it still masks older changes.
+                            var candidate = entries.Values[lo - 1];
+                            if (!(key.At >= history.Version(candidate).End))
+                                winners[key] = candidate;
                         }
                     }
                     Requests.Add(new(Identity(root), typeof(T), (key.First, key.Second))

@@ -8,7 +8,10 @@ using Npgsql;
 
 namespace Cohesive.Adapters.Postgres;
 
-internal sealed record PageRoute(string Id, Func<object, string?> ChangeKey);
+internal sealed record PageRoute(string Id, Func<object, string?> ChangeKey)
+{
+    internal Func<object, HistoryKey>? History { get; init; }
+}
 
 /// <summary>A source whose lookup and change keys have the same meaning. Created by a page plan.</summary>
 public sealed class PostgresPageInput<T, TKey> where T : class where TKey : notnull

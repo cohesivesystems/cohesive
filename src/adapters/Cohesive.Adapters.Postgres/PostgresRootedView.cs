@@ -109,13 +109,7 @@ public sealed class PostgresRootedView<TRoot, TDocument> : IMaterializedView<TDo
     public bool HandlesChange<T>() where T : class => typeof(T) == typeof(TRoot) ||
         sources.Readers.ContainsKey(typeof(T)) || composition?.Routes.ContainsKey(typeof(T)) == true;
 
-    // Broadcast delivery is opt-in. The concrete writer still rejects misrouted changes.
-    Task<long> IMaterializedView<TDocument>.ApplyAsync<T>(T? before, T? after, CancellationToken ct)
-        where T : class
-    {
-        if (ct.IsCancellationRequested) return Task.FromCanceled<long>(ct);
-        return HandlesChange<T>() ? ApplyAsync(before, after, ct) : Task.FromResult(0L);
-    }
+
 
     readonly Func<NpgsqlDataReader, TRoot> read;
     readonly Func<TDocument, string> documentId;
@@ -531,6 +525,8 @@ public sealed class PostgresRootedView<TRoot, TDocument> : IMaterializedView<TDo
     /// Rebind to the indicated revision and retry the unacknowledged delivery.</exception>
     public async Task<long> ApplyAsync<T>(T? before, T? after, CancellationToken ct = default) where T : class
     {
+        ct.ThrowIfCancellationRequested();
+        if (!HandlesChange<T>()) return 0;
         await using var transaction = await sql.BeginTransactionAsync(System.Data.IsolationLevel.ReadCommitted, ct);
         var count = await ApplyInTransactionAsync(transaction, before, after, ct);
         await transaction.CommitAsync(ct);
@@ -545,6 +541,7 @@ public sealed class PostgresRootedView<TRoot, TDocument> : IMaterializedView<TDo
         CancellationToken ct = default) where T : class
     {
         var batch = Snapshot(changes, ct);
+        if (!HandlesChange<T>()) return 0;
         await using var transaction = await sql.BeginTransactionAsync(System.Data.IsolationLevel.ReadCommitted, ct);
         var count = await ApplyCore(transaction, null, null, batch, ct);
         await transaction.CommitAsync(ct);
@@ -594,6 +591,8 @@ public sealed class PostgresRootedView<TRoot, TDocument> : IMaterializedView<TDo
         // Validate every pair before deduplicating, even when a previous pair has the same owner.
         PageRoute? pageRoute = null;
         composition?.Routes.TryGetValue(typeof(T), out pageRoute);
+        ct.ThrowIfCancellationRequested();
+        if (!HandlesChange<T>()) return 0;
         var keys = pageRoute != null ? PageKeys(pageRoute, before, after, batch, ct)
             : batch is null ? relation.ChangeKeys(before, after) : BatchKeys(batch, null, ct);
         RelationQueryTraversalInputContract? edge = null;
@@ -679,6 +678,12 @@ public sealed class PostgresRootedView<TRoot, TDocument> : IMaterializedView<TDo
         {
             ct.ThrowIfCancellationRequested();
             if (oldRow == null && newRow == null) throw new ArgumentException("Supply a change image.");
+            if (route.History is { } version)
+            {
+                foreach (var window in HistoryKey.Windows(oldRow, newRow, version))
+                    keys.Add(JsonSerializer.Serialize(window));
+                return;
+            }
             if (oldRow != null && route.ChangeKey(oldRow) is { } oldKey) keys.Add(oldKey);
             if (newRow != null && route.ChangeKey(newRow) is { } newKey) keys.Add(newKey);
         }

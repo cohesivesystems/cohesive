@@ -4,7 +4,7 @@ public sealed class RootedTemporalTests
 {
     public sealed record Order(string Id, string Region);
     public sealed record Line(string Id, string OrderId, string? Code, string Region, long? At, bool Hidden = false);
-    public sealed record Price(string Id, string Code, string Region, long Start, string Amount);
+    public sealed record Price(string Id, string Code, string Region, long Start, string Amount, long? End = null);
     public sealed record Offer(string Region, string Code, string Amount);
     public sealed record Item(string Id, string? Amount);
     public sealed record Receipt(string Id, IReadOnlyList<Item> Items);
@@ -19,7 +19,7 @@ public sealed class RootedTemporalTests
         var lines = orders.Children<Line>(l => l.OrderId).Where(l => !l.Hidden);
         var offer = lines.Include(orders.Root, Offers);
         var price = lines.Optional<Price>().On(l => l.Code, p => p.Code)
-            .On(l => l.Region, p => p.Region).AsOf(l => l.At, p => p.Start);
+            .On(l => l.Region, p => p.Region).AsOf(l => l.At, p => p.Start, p => p.End);
         return orders.Project(o => new Receipt(o.Id, lines.Select(l =>
             new Item(l.Id, price.Row.Amount ?? offer.Row.Amount)))).BuildRelation(new("Temporal"));
     }
@@ -59,5 +59,23 @@ public sealed class RootedTemporalTests
         var a = RelationQuery.Expression().Rooted<Order>(o => o.Id);
         var b = RelationQuery.Expression().Rooted<Order>(o => o.Id);
         Assert.Throws<ArgumentException>(() => a.Children<Line>(l => l.OrderId).Include(b.Root, Offers));
+    }
+
+    [Fact]
+    public async Task ExpiredWinnerShadowsOlderVersionsAndOnlyStableCorrectionsClipGaps()
+    {
+        var expired = Early with { End = 8 };
+        var older = Early with { Start = 3, Id = "older" };
+        var samples = new RootedSamples().Add(new Line("1", "a", "x", "w", 8))
+            .Add(new Offer("w", "x", "fallback")).Add(older, expired);
+        var page = await Plan().PreviewAsync(Roots, samples);
+        Assert.Equal("fallback", Assert.Single(page.Rows.Single(r => r.Id == "a").Items).Amount);
+        Assert.Empty(page.AffectedRoots(expired, expired with { Amount = "changed" }));
+        Assert.Empty(page.AffectedRoots(older, older with { Amount = "changed" }));
+        Assert.Equal(["a"], page.AffectedRoots(expired, expired with { End = 9 }));
+        Assert.Equal(["a"], page.AffectedRoots(Early, expired));
+        Assert.Equal(["a"], page.AffectedRoots(null, expired));
+        Assert.Equal(["a"], page.AffectedRoots(expired, null));
+        Assert.Equal(["a"], page.AffectedRoots(expired, expired with { Region = "e" }));
     }
 }

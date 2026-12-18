@@ -1169,8 +1169,8 @@ var order = await search.GetAsync(orderId, ct);
 ```
 
 Dispatch uses the generic physical type. Pass typed images, including the old image
-of a move. Cancellation still applies to unrelated changes. The concrete
-`PostgresRootedView` writer keeps strict routing and exposes batching and operator APIs.
+of a move. Cancellation still applies to unrelated changes. Both concrete and interface writers return zero for unrelated changes.
+Use HandlesChange<T>() to enforce strict routing in a caller. The concrete writer also supports batches and operator APIs.
 Use one session at a time per connection. The caller owns connections and data sources.
 
 `ForIndexedSources` opts into grouped dependency storage and indexed reverse lookups.

@@ -36,6 +36,10 @@ public sealed partial class PostgresRootedTables<TRoot>
 
             // The ordinality relates each winner to a request, even when several instants
             // select the same version. Ties violate the unique (partition, start) contract.
+            var active = join.End == null ? "" :
+                $" where w.{Field(join.End)} is null or q.at_time<w.{Field(join.End)}";
+            var cutoff = join.End == null ? "" : $", (x->>'End')::bigint as end_time";
+            var within = join.End == null ? "" : $" and (q.end_time is null or c.{instant}<q.end_time)";
             var forward = $"""
                 select w.*,q.ord from unnest($1::text[], $2::text[], $3::bigint[])
                 with ordinality as q(k1,k2,at_time,ord)
@@ -43,7 +47,7 @@ public sealed partial class PostgresRootedTables<TRoot>
                     select {string.Join(",", reader.Columns.Select(Quote))} from {versions} v
                     where {partition} and v.{start}<=q.at_time
                     order by v.{start} desc fetch first 1 row with ties
-                ) w limit $4
+                ) w{active} limit $4
                 """;
 
             // Check the successor against current history, including when the image was
@@ -51,15 +55,18 @@ public sealed partial class PostgresRootedTables<TRoot>
             string Reverse(string images) => $"""
                 select distinct r.{Quote(tables.key)} collate "C" as root
                 from {Table(childTable)} c join {Table(tables.table)} r on r.{Quote(tables.key)}=c.{owner}
-                join (select x->>'First' as k1,x->>'Second' as k2,(x->>'At')::bigint as at_time
+                join (select x->>'First' as k1,x->>'Second' as k2,(x->>'At')::bigint as at_time{cutoff}
                       from ({images}) images) q on {sameKey} and c.{instant}>=q.at_time
-                where r.{Quote(tables.key)} collate "C">$1{visible} and not exists (
+                where r.{Quote(tables.key)} collate "C">$1{visible}{within} and not exists (
                     select 1 from {versions} v where {partition}
                     and v.{start}>q.at_time and v.{start}<=c.{instant})
                 order by root limit $3
                 """;
             var id = "page/" + JsonSerializer.Serialize((string[])["as-of/v1", versionTable, join.Start, ..join.Columns]);
-            var route = new PageRoute(id, image => JsonSerializer.Serialize(history.Version((T)image)));
+            var route = new PageRoute(id, image => JsonSerializer.Serialize(history.Version((T)image)))
+            {
+                History = join.End == null ? null : image => history.Version((T)image)
+            };
             HistoryQueries.Add(id, new(Reverse("select $2::jsonb as x"),
                 Reverse("select unnest($2::text[])::jsonb as x")));
             routes.Add(typeof(T), route);

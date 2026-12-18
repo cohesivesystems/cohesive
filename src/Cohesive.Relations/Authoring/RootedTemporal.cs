@@ -1,4 +1,5 @@
 using System.Linq.Expressions;
+using System.Text.Json.Serialization;
 using Cohesive.Relations.IR;
 using Cohesive.Relations.Model;
 
@@ -56,6 +57,25 @@ public static class RootedChildLookups
         Expression<Func<C, long?>> instant, Expression<Func<T, long>> start)
         where R : notnull where C : class where T : class
     {
+        return Bind(lookup, instant, start, null);
+    }
+
+    /// <summary>Check the exclusive end only after selecting the latest start. A null end
+    /// is open. An expired version produces a gap even if an older version was open.</summary>
+    public static RootedBinding<R, T> AsOf<R, C, T>(this ChildLookup<R, C, T> lookup,
+        Expression<Func<C, long?>> instant, Expression<Func<T, long>> start,
+        Expression<Func<T, long?>> expiresAt) where R : notnull where C : class where T : class
+    {
+        ArgumentNullException.ThrowIfNull(expiresAt);
+        var body = expiresAt.Body is UnaryExpression { NodeType: ExpressionType.Convert } cast &&
+            cast.Operand.Type == typeof(long) ? cast.Operand : expiresAt.Body;
+        return Bind(lookup, instant, start, RootedOperation.Member(Expression.Lambda(body, expiresAt.Parameters)));
+    }
+
+    static RootedBinding<R, T> Bind<R, C, T>(ChildLookup<R, C, T> lookup,
+        Expression<Func<C, long?>> instant, Expression<Func<T, long>> start, string? end)
+        where R : notnull where C : class where T : class
+    {
         if (lookup.Keys.Length == 0) throw new ArgumentException("Specify a history partition with On.");
         var children = lookup.Children;
         var id = ProjectionBindings.ChildIdentity(children.Binding);
@@ -66,19 +86,35 @@ public static class RootedChildLookups
         var result = children.Branch.Optional<C, T>(children, Expression.Lambda<Func<C, object?>>(id.Body, id.Parameters));
         children.Branch.Operations.Add(new TemporalJoin<C, T>(children.Binding.Structural.Id,
             lookup.Keys.Select(k => k.Source).ToArray(), lookup.Keys.Select(k => k.Target).ToArray(),
-            at, from, result.Binding.Structural.Id));
+            at, from, result.Binding.Structural.Id, end));
         return result;
     }
 }
 
 internal sealed record TemporalJoin<C, T>(ValueBindingId Child, string[] Keys, string[] Columns,
-    string Instant, string Start, ValueBindingId Result) : RootedOperation where C : class where T : class
+    string Instant, string Start, ValueBindingId Result,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? End) : RootedOperation where C : class where T : class
 {
     internal override ValueBindingId? Scope => Child;
     internal override void Lower<R>(RootedJoinCompiler<R> compiler) => compiler.Temporal(this);
 }
 
-internal readonly record struct HistoryKey(string First, string? Second, long At);
+internal readonly record struct HistoryKey(string First, string? Second, long At,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] long? End = null)
+{
+    // Removing or inserting a start changes which predecessor can win even in an expired gap.
+    // Only a stable start and partition allow clipping to the union of the two validity windows.
+    internal static HistoryKey[] Windows(object? before, object? after, Func<object, HistoryKey> version)
+    {
+        if (before == null || after == null)
+            return [version((before ?? after)!) with { End = null }];
+        var old = version(before);
+        var next = version(after);
+        if (old.First != next.First || old.Second != next.Second || old.At != next.At)
+            return [old with { End = null }, next with { End = null }];
+        return [old with { End = old.End is long a && next.End is long b ? Math.Max(a, b) : null }];
+    }
+}
 
 internal sealed record History<C, T>(TemporalJoin<C, T> Join, Func<C, HistoryKey?> Request, Func<T, HistoryKey> Version)
     where C : class where T : class;
@@ -106,8 +142,15 @@ internal sealed partial class RootedJoinCompiler<R>
             if (keys.Length == 1) return new(first, null, at);
             return keys[1](child) is string second ? new(first, second, at) : null;
         }
+        Func<T, long?>? end = null;
+        if (join.End != null)
+        {
+            var v = Expression.Parameter(typeof(T));
+            end = Expression.Lambda<Func<T, long?>>(
+                Expression.Convert(Expression.Property(v, join.End), typeof(long?)), v).Compile();
+        }
         HistoryKey Version(T version) => new(columns[0](version),
-            columns.Length == 2 ? columns[1](version) : null, start(version));
+            columns.Length == 2 ? columns[1](version) : null, start(version), end?.Invoke(version));
 
         Graph.HistoryMatches(Children<C>(join.Child), RootKey, identity, new History<C, T>(join, Request, Version));
     }
