@@ -1,0 +1,203 @@
+namespace Cohesive.Relations.Execution;
+
+/// <summary>
+/// Maintains grouped counts over replaceable sets of rows. Use one instance per serial consumer.
+/// Owner, group and selected distinct keys must have stable equality and hash codes.
+/// Selectors must be pure. Only selected values are retained, never the input collection.
+/// </summary>
+public sealed class IncrementalGroups<TOwner, TRow, TKey>(Func<TRow, TKey> groupBy)
+    where TOwner : notnull
+{
+    readonly Func<TRow, TKey> selectKey = groupBy ?? throw new ArgumentNullException(nameof(groupBy));
+    readonly Dictionary<TOwner, Contribution> owners = [];
+    readonly Dictionary<Key, Bucket> groups = [];
+    readonly List<Measure> measures = [];
+    bool started;
+    bool busy;
+
+    // Wrap nullable keys so null never needs a sentinel in the user's value domain.
+    readonly record struct Key(TKey Value);
+    sealed record Contribution(Key[] Keys, object?[] Values);
+
+    sealed class Bucket(int width)
+    {
+        public int Rows;
+        public readonly int[] Counts = new int[width];
+        public readonly Dictionary<(int Column, object Value), int> Frequencies = [];
+    }
+
+    /// <summary>A count declared on a particular accumulator before its first replacement.</summary>
+    public sealed class Measure
+    {
+        internal Measure(IncrementalGroups<TOwner, TRow, TKey> owner, int index, Func<TRow, object?> select, bool distinct)
+            => (Owner, Index, Select, Distinct) = (owner, index, select, distinct);
+
+        internal IncrementalGroups<TOwner, TRow, TKey> Owner { get; }
+        internal int Index { get; }
+        internal Func<TRow, object?> Select { get; }
+        internal bool Distinct { get; }
+    }
+
+    /// <summary>Read counts only during the snapshot projection.</summary>
+    public readonly ref struct Counts
+    {
+        readonly IncrementalGroups<TOwner, TRow, TKey> owner;
+        readonly ReadOnlySpan<int> values;
+
+        internal Counts(IncrementalGroups<TOwner, TRow, TKey> owner, int rows, int[] values)
+        {
+            this.owner = owner;
+            Count = rows;
+            this.values = values;
+        }
+
+        /// <summary>Number of rows, including duplicates.</summary>
+        public int Count { get; }
+
+        /// <summary>Get a declared count. A measure from another instance is invalid.</summary>
+        public int this[Measure measure] => measure.Owner == owner
+            ? values[measure.Index]
+            : throw new ArgumentException("Measure belongs to another accumulator.", nameof(measure));
+    }
+
+    /// <summary>Count distinct non-null values per group using object equality. Empty strings count.</summary>
+    public Measure CountDistinct<TValue>(Func<TRow, TValue> select)
+    {
+        ArgumentNullException.ThrowIfNull(select);
+        return Declare(row => select(row), distinct: true);
+    }
+
+    /// <summary>Count each matching row, including duplicates.</summary>
+    public Measure CountWhere(Func<TRow, bool> predicate)
+    {
+        ArgumentNullException.ThrowIfNull(predicate);
+        return Declare(row => predicate(row) ? string.Empty : null, distinct: false);
+    }
+
+    Measure Declare(Func<TRow, object?> select, bool distinct)
+    {
+        if (started || busy)
+            throw new InvalidOperationException("Declare counts before replacing rows.");
+        var measure = new Measure(this, measures.Count, select, distinct);
+        measures.Add(measure);
+        return measure;
+    }
+
+    /// <summary>
+    /// Replace all rows for one owner. Null or empty removes it. Selection failures leave totals unchanged.
+    /// Work is proportional to the old and new rows times the number of declared measures.
+    /// </summary>
+    public void Replace(TOwner owner, IReadOnlyList<TRow>? rows)
+    {
+        ArgumentNullException.ThrowIfNull(owner);
+        Enter();
+        try
+        {
+            // Capture before retracting. An input buffer may be reused immediately after this call.
+            int length = rows?.Count ?? 0;
+            Contribution? next = null;
+            if (length > 0)
+            {
+                next = new(new Key[length], new object?[checked(length * measures.Count)]);
+                int offset = 0;
+                for (int i = 0; i < length; i++)
+                {
+                    var row = rows![i];
+                    next.Keys[i] = new(selectKey(row));
+                    foreach (var measure in measures)
+                        next.Values[offset++] = measure.Select(row);
+                }
+            }
+
+            started = true;
+            if (owners.Remove(owner, out var prior))
+                Apply(prior, delta: -1);
+            if (next is null)
+                return;
+            owners.Add(owner, next);
+            Apply(next, delta: 1);
+        }
+        finally
+        {
+            busy = false;
+        }
+    }
+
+    void Apply(Contribution contribution, int delta)
+    {
+        int offset = 0;
+        foreach (var key in contribution.Keys)
+        {
+            if (!groups.TryGetValue(key, out var bucket))
+                groups.Add(key, bucket = new(measures.Count));
+            bucket.Rows += delta;
+            foreach (var measure in measures)
+            {
+                var value = contribution.Values[offset++];
+                if (value is null)
+                    continue;
+                if (measure.Distinct)
+                {
+                    // Only transitions into or out of membership change the distinct count.
+                    var member = (measure.Index, value);
+                    int previous = bucket.Frequencies.GetValueOrDefault(member);
+                    int next = previous + delta;
+                    if (next == 0)
+                        bucket.Frequencies.Remove(member);
+                    else
+                        bucket.Frequencies[member] = next;
+                    if (previous != 0 && next != 0)
+                        continue;
+                }
+                bucket.Counts[measure.Index] += delta;
+            }
+            if (bucket.Rows == 0)
+                groups.Remove(key);
+        }
+    }
+
+    /// <summary>
+    /// Project one fresh result per nonempty group without scanning owners or distinct members.
+    /// Order by key ascending, null last, ordinal for strings. Supply a comparer for other orders.
+    /// </summary>
+    public IReadOnlyList<TResult> Snapshot<TResult>(Func<TKey, Counts, TResult> project, IComparer<TKey>? order = null)
+    {
+        ArgumentNullException.ThrowIfNull(project);
+        Enter();
+        try
+        {
+            var keys = new Key[groups.Count];
+            groups.Keys.CopyTo(keys, 0);
+            Array.Sort(keys, (left, right) => order is null
+                ? Compare(left.Value, right.Value) : order.Compare(left.Value, right.Value));
+            var result = new TResult[keys.Length];
+            for (int i = 0; i < keys.Length; i++)
+            {
+                var key = keys[i];
+                var bucket = groups[key];
+                result[i] = project(key.Value, new(this, bucket.Rows, bucket.Counts));
+            }
+            return result;
+        }
+        finally
+        {
+            busy = false;
+        }
+    }
+
+    static int Compare(TKey left, TKey right)
+    {
+        if (left is null) return right is null ? 0 : 1;
+        if (right is null) return -1;
+        return left is string a && right is string b
+            ? string.CompareOrdinal(a, b)
+            : Comparer<TKey>.Default.Compare(left, right);
+    }
+
+    void Enter()
+    {
+        if (busy)
+            throw new InvalidOperationException("A selector cannot reenter this accumulator.");
+        busy = true;
+    }
+}
