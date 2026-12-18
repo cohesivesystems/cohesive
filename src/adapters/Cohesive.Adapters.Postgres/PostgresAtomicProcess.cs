@@ -56,7 +56,11 @@ public enum PostgresAtomicWriteMode
     /// A pending read may overlap pure evaluation of the next input-only creation batch.
     /// A rejected predecessor pauses this speculation until a later successful
     /// predecessor. Authorization and writes still follow the reducer.</summary>
-    PipelinedLockedUpdates
+    PipelinedLockedUpdates,
+    /// <summary>Also send projected primary-key creations as ordered statements after a
+    /// staged update. Requires independent statements to be safe under the configured
+    /// transaction isolation, including separate snapshots under Read Committed.</summary>
+    PipelinedPrimaryKeyWrites
 }
 
 public sealed partial class PostgresPersistenceRegistration
@@ -230,7 +234,7 @@ public sealed partial class PostgresPersistenceRegistration
             if (plan.Definition.SubjectCreation is not null && guarded == transition.Reference)
                 throw new ArgumentException("A participant must come from existing locked state.", nameof(guarded));
             var creation = plan.Definition.SubjectCreation is null ? null : repository.PrepareLocalCreation();
-            var pipeline = writeMode == PostgresAtomicWriteMode.PipelinedLockedUpdates && creation is null
+            var pipeline = PipelineUpdates && creation is null
                 ? new PostgresEntityRepository.UpdateAndLock(repository) : null;
             if (creation is not null)
                 creations.Add(transition.Reference, new(creation, plan));
