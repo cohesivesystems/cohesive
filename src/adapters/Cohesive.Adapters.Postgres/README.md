@@ -1272,6 +1272,15 @@ Each statement can see a fresh snapshot under Read Committed. Choose this mode
 only when separate statement visibility is safe. Use `PipelinedLockedUpdates`
 when the combined final write must share a single statement snapshot.
 
+A compatible staged update can carry up to 32 independent creations in
+this mode. For example, the header, 15 reservations and event for a 15-item
+order can follow the stock update in one dispatch. The adapter still bounds
+dependent SQL chains to 16 creations. If the update is absent or incompatible
+with the longer group, the ordinary group remains available. The parameter
+limit, process edges, authorization and primary-key checks still apply.
+The larger dispatch can prepare more candidates before an early conflict.
+Only the completed prefix and the failing operation enter the evidence.
+
 The first statement checks the exact fenced update count on the server. It
 uses a negative OFFSET on mismatch to abort the batch before any INSERT.
 The adapter reserves SQLSTATE 2201X on that statement for a lost update.
