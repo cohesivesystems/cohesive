@@ -107,6 +107,8 @@ public sealed class DiscoveryCommandTests
     [InlineData("Elasticsearch publication cutover", "typed-capture")]
     [InlineData("mutable view dependencies", "typed-capture")]
     [InlineData("publication telemetry lag retries", "typed-capture")]
+    [InlineData("PublicationOutbox", "typed-capture")]
+    [InlineData("ReadByTableAsync", "typed-capture")]
     [InlineData("PublicationScanMeter", "typed-capture")]
     [InlineData("TryParseTraceparent", "typed-capture")]
     [InlineData("WaitUntilReadyAsync", "typed-capture")]

@@ -375,6 +375,47 @@ public sealed class HostedPerInputIndexTests
     }
 
     [NativeFact]
+    public async Task OutboxStagesOnCommitAndReplaysExactBytesFromAnotherHost()
+    {
+        await using var db = NpgsqlDataSource.Create(Environment.GetEnvironmentVariable("COHESIVE_POSTGRES_TEST_CONNECTION_STRING")!);
+        await using var fixture = new Cohesive.Adapters.Elastic.Testing.ElasticPublicationFixture("venues", "venues-g1");
+        var queue = "t_" + Guid.NewGuid().ToString("N");
+        using var writer = new PublicationOutbox(db, queue, fixture.CollectorUrl);
+        using var disabled = new PublicationOutbox(db, queue, null);
+        using var reader = new PublicationOutbox(db, queue, fixture.CollectorUrl);
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var ct = deadline.Token;
+        await writer.InitializeAsync(ct);
+        try
+        {
+            await using var conn = await db.OpenConnectionAsync(ct);
+            await using (var rolled = await conn.BeginTransactionAsync(ct))
+                await writer.StageAsync(rolled, new { Value = "rolled back" }, ct);
+            await using (var tx = await conn.BeginTransactionAsync(ct))
+            {
+                await disabled.StageAsync(tx, new { Value = "ignored" }, ct);
+                await writer.StageAsync(tx, new { Value = "committed" }, ct);
+                await tx.CommitAsync(ct);
+            }
+            fixture.FailExports();
+            await reader.StartAsync(ct);
+            await fixture.WaitForDeliveryAsync(1, ct: ct);
+            await using var count = db.CreateCommand($"SELECT count(*) FROM public.cohesive_delivery_{queue}");
+            while ((long)(await count.ExecuteScalarAsync(ct))! != 0) await Task.Delay(25, ct);
+            await reader.StopAsync(ct);
+            var exports = fixture.Exports.ToArray();
+            Assert.Equal(new[] { 503, 204 }, exports.Select(e => e.Status));
+            Assert.Equal("""{"value":"committed"}""", exports[0].Body);
+            Assert.Equal(exports[0].Body, exports[1].Body);
+        }
+        finally
+        {
+            await using var drop = db.CreateCommand($"DROP TABLE public.cohesive_delivery_{queue}");
+            await drop.ExecuteNonQueryAsync();
+        }
+    }
+
+    [NativeFact]
     public async Task MeasuresPublicationReadsAndRejectsDroppedTables()
     {
         var settings = new NpgsqlConnectionStringBuilder(Environment.GetEnvironmentVariable("COHESIVE_POSTGRES_TEST_CONNECTION_STRING")!) { Pooling = false };
@@ -390,7 +431,13 @@ public sealed class HostedPerInputIndexTests
             await scan.ExecuteScalarAsync();
             await connection.CloseAsync();
             using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(5));
-            while (await meter.ReadAsync(deadline.Token) < 20) await Task.Delay(50, deadline.Token);
+            while (!(await meter.ReadByTableAsync(deadline.Token)).Any(row => row.Table == table && row.Sequential >= 20))
+                await Task.Delay(50, deadline.Token);
+            var reads = await meter.ReadByTableAsync(deadline.Token);
+            var delta = Assert.Single(reads, row => row.Schema == "public" && row.Table == table);
+            Assert.Equal(0, delta.Index);
+            Assert.Equal(delta.Sequential, delta.Total);
+            Assert.True(await meter.ReadAsync(deadline.Token) >= delta.Total);
         }
         finally
         {

@@ -1305,3 +1305,33 @@ In an isolated test database use `Cohesive.Adapters.Postgres.Testing.Publication
 after setup. Stop the host and close its connections before awaiting `meter.ReadAsync()`.
 The result includes sequential rows and index entries across all user tables, including
 other sessions. Statistics can lag. Reset or lost counters invalidate the measurement.
+
+### Send JSON after an active page replacement
+
+Register one PublicationOutbox instance per stable queue and trusted collector address.
+Host it before the index. Call InitializeAsync during explicit migrations, including
+when the endpoint is absent. With a configured endpoint, StartAsync also ensures storage.
+The database role needs DDL permission in public for setup.
+
+```csharp
+services.AddSingleton(sp => new PublicationOutbox(
+    sp.GetRequiredService<NpgsqlDataSource>(), "venues", collectorUrl,
+    sp.GetRequiredService<ILogger<PublicationOutbox>>()));
+services.AddHostedService(sp => sp.GetRequiredService<PublicationOutbox>());
+
+// In index setup, after CaptureContext, using the injected singleton
+index.ObservePublication("venue", "terminal", (tx, receipt, ct) =>
+    outbox.StageAsync(tx, new { receipt.Source.Id, receipt.Input, receipt.Retries }, ct));
+```
+
+The application chooses the payload. StageAsync serializes it once with web JSON defaults.
+A rollback removes the pending send. A missing endpoint skips new deliveries and leaves old
+records queued. Each worker locks one due row in a separate transaction during a bounded
+two-second POST. Other workers can claim other rows. HTTP 204 deletes the row. All other
+statuses and transport failures retry with backoff from 100 ms to 51.2 seconds. Monitor
+persistent failures and queue growth. Delivery is at least once and can reorder. Include
+a stable event identity when the recipient needs deduplication after ambiguous success.
+
+For a test budget and per-relation diagnostics from the same sample, use
+`var rows = await meter.ReadByTableAsync();` and `rows.Sum(row => row.Total)`.
+The meter returns only changed tables with schema, name, sequential and index counts.

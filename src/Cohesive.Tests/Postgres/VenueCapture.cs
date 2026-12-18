@@ -39,7 +39,7 @@ internal static class VenueCapture
         // in the supplied claim transaction. Source.Context has Writer, Kind, Traceparent, Version.
         index.CaptureContext<Capacity>("capacity").CaptureContext<Booking>("booking")
             .ObservePublication("venue", "terminal", stage);
-        // Use receipt.Source.Context.IsSampled() to decide whether to include trace fields.
+        // See snippet PublicationOutbox for durable JSON delivery. Use receipt.Source.Context.IsSampled() to decide whether to include trace fields.
         // See snippet ExecuteTaggedAsync for PublicationTag.FromHeaders and transactional writes.
         // External writers can SET LOCAL venue.traceparent and venue.source_version (writer defaults to terminal).
         #endregion CaptureContext
@@ -76,13 +76,25 @@ internal static class VenueCapture
             await fixture.WaitForDeliveryAsync(expected: 1);
         }
         finally { await stop(); } // close app connections to flush statistics
-        var entries = await meter.ReadAsync(); // sequential rows + index entries since StartAsync
+        var reads = await meter.ReadByTableAsync(); // Schema, Table, Sequential, Index, Total
+        var entries = reads.Sum(row => row.Total); // or await meter.ReadAsync() for total only
         fixture.AssertReplacement("A");
         fixture.AssertRetries("A", expected: 2);
         fixture.AssertDelivered(expected: 1);
         // Inspect fixture.Writes (Location, Status, At), Exports (Body, Status, At),
         // Documents[id] and Unexpected. At uses Stopwatch.GetTimestamp().
         #endregion ElasticPublicationFixture
+    }
+
+    internal static void Export<TResult>(PostgresPerInputIndex<TResult> index, PublicationOutbox outbox)
+    {
+        #region PublicationOutbox
+        // Register one singleton new PublicationOutbox(db, "venues", collectorUrl) and host that
+        // same instance before the index. StartAsync installs storage. For migrations await outbox.InitializeAsync().
+        // After CaptureContext, stage the JSON payload inside the claim. The worker retries until HTTP 204.
+        index.ObservePublication("venue", "terminal", (tx, receipt, ct) =>
+            outbox.StageAsync(tx, new { receipt.Source.Id, receipt.Input, receipt.Retries }, ct));
+        #endregion PublicationOutbox
     }
 
     // After PrepareIndex with a PostgreSQL reader, before starting the hosted index.

@@ -95,11 +95,15 @@ internal sealed class SdkLookup
             hit.Member is IMethodSymbol { Name: "Source", ContainingType.Name: "DomainModelDsl" }))
             return source;
         if (page.Any(hit => hit.Library.Pin.Id == "Cohesive.Adapters.Postgres" &&
+            (hit.Member.ContainingType?.Name == "PublicationOutbox" || hit.Member.Name == "PublicationOutbox")))
+            return "See cohesive learn typed-capture for at-least-once JSON export. " +
+                SdkCatalog.FindExample("PublicationOutbox").Code;
+        if (page.Any(hit => hit.Library.Pin.Id == "Cohesive.Adapters.Postgres" &&
             hit.Member.Name is "ExecuteTaggedAsync" or "PublicationTag" or "FromHeaders" or "TryParseTraceparent" or "IsSampled"))
             return "See cohesive learn typed-capture and snippet CaptureContext for source enrollment. " +
                 SdkCatalog.FindExample("ExecuteTaggedAsync").Code;
         if (page.Any(hit => (hit.Library.Pin.Id, hit.Member.Name) is
-            ("Cohesive.Adapters.Postgres", "PublicationScanMeter")
+            ("Cohesive.Adapters.Postgres", "PublicationScanMeter" or "ReadByTableAsync")
             or ("Cohesive.Adapters.Elastic", "WaitUntilReadyAsync" or "WaitForDeliveryAsync")))
             return "See cohesive learn typed-capture for publication setup and testing. " +
                 SdkCatalog.FindExample("ElasticPublicationFixture").Code;
