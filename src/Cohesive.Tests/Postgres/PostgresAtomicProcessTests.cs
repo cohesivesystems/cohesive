@@ -12,6 +12,7 @@ using Cohesive.Execution;
 using Cohesive.Identity;
 using Cohesive.Model;
 using Cohesive.Model.Serialization;
+using Cohesive.Prelude;
 using Cohesive.Processes.Authoring;
 using Cohesive.Processes.Compilation;
 using Cohesive.Processes.Execution;
@@ -59,7 +60,8 @@ internal sealed partial class AdmitOrder : ProcessModel<string, Admission>
         var found = await process.PointRead(Orders, input);
         if (found.Entity == null)
             return Admission.Missing;
-        if (found.Entity.Reserved == true)
+        var order = process.RequireValue(found.Entity);
+        if (order.Reserved)
             return Admission.Conflict;
         var confirmed = await process.Transition(Confirm, input);
         return Admission.Accepted;
@@ -109,7 +111,8 @@ internal sealed partial class CreateOrder : ProcessModel<string, Admission>
         var source = await process.PointRead(Stocks, input);
         if (source.Entity == null)
             return Admission.Missing;
-        var created = await process.Transition(Create, input, process.RequireValue(source.Entity));
+        var created = await process.Transition(Create, process.RequireValue(source.Entity).Id,
+            process.RequireValue(source.Entity), onRejection: TransitionRejection.Abort);
         var confirmed = await process.Transition(Confirm, input);
         var reserved = await process.Transition(Reserve, input);
         return Admission.Accepted;
@@ -202,7 +205,7 @@ internal sealed partial class TryConfirm : ProcessModel<string, bool>
     protected override async ProcessTask<bool> Execute(ProcessContext process, string input)
     {
         var reserved = await process.Transition(Reserve, "sku");
-        var confirmed = await process.TryTransition(Confirm, input);
+        var confirmed = await process.Transition(Confirm, input, onRejection: TransitionRejection.ReturnOutcome);
         return confirmed;
     }
 }
@@ -663,9 +666,13 @@ public sealed class PostgresAtomicProcessTests
         }
 
         async Task<EphemeralProcessResult> Run(string second, PostgresAtomicWriteMode mode,
-            Func<OperationContext, EntitySnapshot, ValueTask<bool>>? authorize = null)
+            Func<OperationContext, EntitySnapshot, ValueTask<bool>>? authorize = null,
+            Func<OperationContext, NpgsqlTransaction, EntitySnapshot, ValueTask>? check = null)
         {
-            var binding = storage.BindAtomic(model.Definition, Scope, model.Dependencies, authorize ?? Allow, mode);
+            var binding = check is null
+                ? storage.BindAtomic(model.Definition, Scope, model.Dependencies, authorize ?? Allow, mode)
+                : storage.BindAtomicCore(model.Definition, Scope, model.Dependencies, authorize ?? Allow,
+                    null, null, null, writeMode: mode, guarded: Reserve.Reference, check: check);
             return await EphemeralProcessExecutor.BindAtomic(binding).ExecuteAtomicAsync(OperationContext.Create(),
                 Attempt, PortableValue.Concrete(model.Definition.Definition.Input,
                     ObservationValue.FromObject(new Stock(second, "local", 1))),
@@ -718,6 +725,26 @@ public sealed class PostgresAtomicProcessTests
             Assert.IsType<UnauthorizedAccessException>(denied.InnerException);
             Assert.Single(denied.Evidence.CompletedOperations);
             Assert.NotNull(denied.Evidence.InterruptedOperation);
+
+            // The second guard runs in the same transaction after the batch has
+            // applied the first debit. Its refusal must undo that debit too.
+            var guardedRows = new List<string>();
+            var refused = await Assert.ThrowsAsync<EphemeralProcessExecutionException>(() =>
+                Run("b", pipeline, check: async (_, tx, row) =>
+                {
+                    guardedRows.Add(row.Entity.EntityId.Value);
+                    if (row.Entity.EntityId.Value == "b")
+                    {
+                        await using var read = new NpgsqlCommand(
+                            $"SELECT units FROM {table} WHERE tenant='local' AND id='a'", tx.Connection, tx);
+                        Assert.Equal(1, await read.ExecuteScalarAsync());
+                        throw new UnauthorizedAccessException();
+                    }
+                }));
+            Assert.IsType<UnauthorizedAccessException>(refused.InnerException);
+            Assert.Equal(["a", "b"], guardedRows);
+            Assert.Equal(denied.Evidence.InterruptedOperation, refused.Evidence.InterruptedOperation);
+            Assert.Single(refused.Evidence.CompletedOperations);
 
             // Simulate a lost fence even though the row was locked. The second
             // result must never be authorized or reported as an interrupted debit.
@@ -1194,6 +1221,7 @@ public sealed class PostgresAtomicProcessTests
             Assert.Equal(4, success.Outcome!.Decision.State.Terminal.RequireOutput<int>());
             Assert.Equal("4/1/true/1", await State());
 
+            await AssertPointReadGuards(storage, context, policy);
             await AssertAdmissionRoute(storage, context, policy);
             await AssertSubjectRoute(db, storage, orders, context, policy);
         }
@@ -1226,11 +1254,11 @@ public sealed class PostgresAtomicProcessTests
 
         var projection = Project();
         outcomes[Admission.Conflict] = ApiResultKind.NoContent;
-        Assert.Throws<ArgumentException>(Project);
+        Assert.Equal("services.subjectSuccessConflict", Assert.Throws<PreparationArgumentException>(Project).Code);
         outcomes.Remove(Admission.Conflict);
-        Assert.Throws<ArgumentException>(Project);
+        Assert.Equal("services.outcomeCoverage", Assert.Throws<PreparationArgumentException>(Project).Code);
         outcomes[(Admission)99] = ApiResultKind.Conflict;
-        Assert.Throws<ArgumentException>(Project);
+        Assert.Equal("services.outcomeCoverage", Assert.Throws<PreparationArgumentException>(Project).Code);
         Assert.Throws<InvalidOperationException>(() => projection.Status((Admission)99));
         foreach (var (value, kind) in Responses())
         {
@@ -1254,7 +1282,9 @@ public sealed class PostgresAtomicProcessTests
     {
         var model = new AdmitOrder();
         var operation = Operation(model);
-        Assert.Throws<ArgumentException>(() => operation.PostSubject("/{id}", r => r.Accepted(Admission.Accepted)));
+        var incomplete = Assert.Throws<PreparationArgumentException>(() =>
+            operation.PostSubject("/{id}", r => r.Accepted(Admission.Accepted)));
+        Assert.Equal("services.outcomeCoverage", incomplete.Code);
         var duplicate = Assert.Throws<ArgumentException>(() => operation.PostSubject("/{id}",
             r => r.Conflict(Admission.Missing).NotFound(Admission.Missing)));
         Assert.Contains("Missing", duplicate.Message);
@@ -1327,6 +1357,22 @@ public sealed class PostgresAtomicProcessTests
         await using var app = WebApplication.CreateSlimBuilder().Build();
         Assert.Throws<ArgumentException>(() => app.MapServiceSubjectProcess(AdmissionApi(new AdmitOrder()), runtime));
         app.MapServiceSubjectProcess(api, runtime, (_, requirement) => requirement.Id);
+    }
+
+    static async Task AssertPointReadGuards(PostgresPersistenceRegistration storage,
+        OperationContext context, IServiceInvocationAuthorization policy)
+    {
+        foreach (var (process, missing) in PointReadGuardTests.Supported())
+        {
+            var api = AdmissionApi(process);
+            var runtime = api.BindAtomic(storage.ForServices(), Scope, policy);
+            foreach (var (id, expected) in new[] { ("missing", missing), ("pending", Admission.Accepted), ("done", Admission.Conflict) })
+            {
+                var result = await runtime.ExecuteProcessAsync(context, api.OperationId, Attempt, ObservationValue.FromString(id));
+                Assert.Equal(ApiResultKind.Success, result.Kind);
+                Assert.Equal(expected, result.Outcome!.Decision.State.Terminal.RequireOutput<Admission>());
+            }
+        }
     }
 
     static async Task AssertAdmissionRoute(PostgresPersistenceRegistration storage,

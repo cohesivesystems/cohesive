@@ -1,6 +1,8 @@
 using Cohesive.Api.Services;
 using Cohesive.Execution;
 using Cohesive.Model;
+using Cohesive.Processes.IR;
+using Cohesive.Identity;
 
 namespace Cohesive.Api.Execution.Services;
 
@@ -188,6 +190,7 @@ public static class ServiceApiProjection
 
     /// <summary>Declare empty HTTP alternatives from every terminal enum value of a subject command.</summary>
     /// <remarks>The semantic result kinds supply both the route metadata and the runtime status table.
+    /// With both 202 and 204 declared, each Process must return one statically identifiable success kind.
     /// This does not start a durable worker. Accepted means the application recorded the request.</remarks>
     public static SubjectProcessResponses<TOutcome> ProjectSubjectResponses<TOutcome>(
         ExecutionDefinitionDocument declaration, string operationId,
@@ -199,14 +202,15 @@ public static class ServiceApiProjection
         ExecutionDefinitionDocument declaration, string operationId,
         Cohesive.Processes.Authoring.Process<TInput, TOutcome> process, HttpBinding http,
         IReadOnlyDictionary<TOutcome, ApiResultKind> outcomes, Func<string, TBody, TInput>? input,
-        Func<TBody, bool>? validate = null)
+        Func<TBody, bool>? validate = null,
+        Func<SubjectRouteValues, PrincipalRef, TBody, TInput>? asActor = null)
         where TOutcome : struct, Enum where TBody : notnull where TInput : notnull
     {
         ArgumentNullException.ThrowIfNull(http);
         ArgumentNullException.ThrowIfNull(outcomes);
-        if ((http.Body is null) != (input is null) || http.Query is not null || http.Method != "POST"
-            || http.Parameters is not [{ Source: HttpParameterSource.Route, IsOptional: false } subject]
-            || subject.Type != typeof(string))
+        if ((http.Body is null) != (input is null && asActor is null) || http.Query is not null || http.Method != "POST"
+            || (asActor is null && http.Parameters.Count != 1)
+            || http.Parameters.Any(p => p.Source != HttpParameterSource.Route || p.IsOptional || p.Type != typeof(string)))
             throw new ArgumentException("Expected a subject POST with a matching body projection.", nameof(http));
         var original = ProjectEphemeralProcess<TBody, TOutcome, TInput, TOutcome>(
             declaration, operationId, process, http).Operation;
@@ -214,25 +218,79 @@ public static class ServiceApiProjection
             throw new ArgumentException("The enum mapping must be the only classifier for this operation.", nameof(operationId));
         var frozen = new Dictionary<TOutcome, ApiResultKind>(outcomes);
         if (!Enum.GetValues<TOutcome>().ToHashSet().SetEquals(frozen.Keys))
-            throw new ArgumentException("Map every declared outcome and no undefined values.", nameof(outcomes));
+            throw new Prelude.PreparationArgumentException("services.outcomeCoverage",
+                $"Operation '{operationId}' must map every {typeof(TOutcome).Name} value and no others. " +
+                $"Missing [{string.Join(", ", Enum.GetValues<TOutcome>().Except(frozen.Keys))}], " +
+                $"undefined [{string.Join(", ", frozen.Keys.Except(Enum.GetValues<TOutcome>()))}].", nameof(outcomes));
         var kinds = frozen.Values.Distinct().Order().ToArray();
         if (kinds.Any(k => k is not (ApiResultKind.Accepted or ApiResultKind.NoContent or
-            ApiResultKind.NotFound or ApiResultKind.Conflict or ApiResultKind.PreconditionFailed))
-            || kinds.Count(k => k is ApiResultKind.Accepted or ApiResultKind.NoContent) != 1)
-            throw new ArgumentException("Declare one empty success kind and only supported business rejections.", nameof(outcomes));
+            ApiResultKind.NotFound or ApiResultKind.Forbidden or ApiResultKind.Conflict or ApiResultKind.PreconditionFailed)))
+            throw new Prelude.PreparationArgumentException("services.unsupportedSubjectOutcome",
+                $"Operation '{operationId}' maps [{string.Join(", ", kinds)}]. Use Accepted or NoContent with " +
+                "NotFound, Forbidden, Conflict or PreconditionFailed.", nameof(outcomes));
+        var success = SelectSubjectSuccess(operationId, process.Definition, frozen);
+        kinds = kinds.Where(k => !IsSubjectSuccess(k) || k == success).ToArray();
 
         var empty = kinds.Select(k => new ApiResultDefinition(k, typeof(void),
-            isPrimary: k is ApiResultKind.Accepted or ApiResultKind.NoContent,
+            isPrimary: k == success,
             http: new(ApiHttpResultConventions.DefaultStatusCode(k, typeof(void)), null))).ToArray();
-        var problems = original.Results.Where(r => r.Kind is ApiResultKind.Forbidden or ApiResultKind.ValidationFailed
+        var problems = original.Results.Where(r => !kinds.Contains(r.Kind)).Where(r => r.Kind is ApiResultKind.Forbidden or ApiResultKind.ValidationFailed
             or ApiResultKind.DomainError or ApiResultKind.InfrastructureError);
         var operation = new ApiOperation(original.Name, original.Kind, original.RequestType, typeof(void),
             http, original.Id, authorizationRequirements: original.AuthorizationRequirements,
             results: [.. empty, .. problems]);
         var statuses = empty.ToDictionary(r => r.Kind, r => r.Http!.StatusCode);
-        return new(new ApiEndpoint(operation), frozen.ToDictionary(pair => pair.Key, pair => statuses[pair.Value]),
+        return new(new ApiEndpoint(operation), frozen.Where(pair => statuses.ContainsKey(pair.Value))
+            .ToDictionary(pair => pair.Key, pair => statuses[pair.Value]),
             input is null ? static (id, _) => id : (id, body) => input(id, (TBody)body!),
-            validate is null ? null : body => body is TBody typed && validate(typed));
+            validate is null ? null : body => body is TBody typed && validate(typed),
+            asActor is null ? null : (route, actor, body) => asActor(route, actor, (TBody)body!));
+    }
+
+    static bool IsSubjectSuccess(ApiResultKind kind) => kind is ApiResultKind.Accepted or ApiResultKind.NoContent;
+
+    // The group maps the whole enum. Each route still needs one primary result. Only specialize
+    // mixed success tables and retain refusals, which may also be issued by service authorization.
+    static ApiResultKind SelectSubjectSuccess<T>(string operationId, ProcessDefinition process,
+        IReadOnlyDictionary<T, ApiResultKind> outcomes) where T : struct, Enum
+    {
+        var successes = outcomes.Values.Where(IsSubjectSuccess).Distinct().ToArray();
+        if (successes.Length == 1) return successes[0];
+        if (successes.Length == 0) throw Conflict("No success mapping was declared.");
+
+        var declared = outcomes.ToDictionary(pair => ObservationValue.FromObject(pair.Key), pair => pair.Value);
+        ApiResultKind? selected = null;
+        foreach (var terminal in process.Nodes.OfType<ReturnProcessNode>())
+            Inspect(terminal.Result);
+        return selected ?? throw Conflict("No return selects a success mapping.");
+
+        void Inspect(Expr result)
+        {
+            // Never evaluate a condition with sample data. Both branches must agree on success.
+            if (result is ConditionalExpr choice)
+            {
+                Inspect(choice.IfTrue);
+                Inspect(choice.IfFalse);
+                return;
+            }
+            var value = result switch
+            {
+                ConstantExpr constant => constant.Value,
+                LiteralExpr literal => literal.Value,
+                _ => default
+            };
+            if (!declared.TryGetValue(value, out var kind))
+                throw Conflict("A return value cannot be determined statically.");
+            if (!IsSubjectSuccess(kind)) return;
+            if (selected is not null && selected != kind)
+                throw Conflict("This Process can return both success kinds.");
+            selected = kind;
+        }
+
+        Prelude.PreparationArgumentException Conflict(string reason) => new("services.subjectSuccessConflict",
+            $"Operation '{operationId}' maps {typeof(T).Name}. {reason} " +
+            "Use one success kind per operation. With both Accepted (202) and NoContent (204) in a shared enum, " +
+            "return explicit enum members or use separate outcome types.", nameof(outcomes));
     }
 
     static ServiceOperation GetOperation(ExecutionDefinitionDocument declaration, string operationId)
@@ -296,15 +354,30 @@ public sealed class SubjectProcessResponses<TOutcome> where TOutcome : struct, E
     readonly Dictionary<TOutcome, int> statuses;
 
     readonly Func<string, object?, object> bind;
+    readonly Func<SubjectRouteValues, PrincipalRef, object?, object>? asActor;
+    /// <summary>Whether the binding requires an authenticated principal as an input source.</summary>
+    public bool RequiresActor => asActor is not null;
+
+    /// <summary>Bind trusted identity independently of any client-supplied fields.</summary>
+    public bool TryBindActor(SubjectRouteValues route, PrincipalRef actor, object? body, out object? input)
+    {
+        if (asActor is null) throw new InvalidOperationException("This command does not bind an actor.");
+        input = null;
+        if (validate is not null && !validate(body)) return false;
+        input = asActor(route, actor, body) ?? throw new InvalidOperationException("A Process input projection returned null.");
+        return true;
+    }
 
     readonly Func<object?, bool>? validate;
 
     internal SubjectProcessResponses(ApiEndpoint endpoint, Dictionary<TOutcome, int> statuses,
-        Func<string, object?, object> bind, Func<object?, bool>? validate)
+        Func<string, object?, object> bind, Func<object?, bool>? validate,
+        Func<SubjectRouteValues, PrincipalRef, object?, object>? asActor)
     {
         Endpoint = endpoint;
         this.statuses = statuses;
         this.bind = bind;
+        this.asActor = asActor;
         this.validate = validate;
     }
 
@@ -320,6 +393,7 @@ public sealed class SubjectProcessResponses<TOutcome> where TOutcome : struct, E
     public bool TryBindInput(string subject, object? body,
         [System.Diagnostics.CodeAnalysis.NotNullWhen(true)] out object? input)
     {
+        if (RequiresActor) throw new InvalidOperationException("Use TryBindActor for this command.");
         if (validate is not null && !validate(body))
         {
             input = null;

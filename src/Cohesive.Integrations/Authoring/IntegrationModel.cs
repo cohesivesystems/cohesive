@@ -17,6 +17,12 @@ public abstract class IntegrationModel<TSelection> : IExecutionDocumentSource wh
     public IReadOnlyList<ExecutionDefinitionDocument> ExecutionDocuments =>
         [.. Context.LowerRequests().SelectMany(request => request.Documents)];
 
+    /// <summary>Freeze authoring and collect the exact request contracts in declaration-name order.</summary>
+    /// <remarks>Includes every request regardless of provider or deployment. Selection declarations are excluded.</remarks>
+    /// <exception cref="InvalidOperationException">A request declaration is incomplete.</exception>
+    public ImmutableArray<RequestContractReference> RequestContracts =>
+        [.. Context.LowerRequests().Select(request => request.Request)];
+
     /// <summary>Creates a declaration namespace and explicit semantic revision.</summary>
     /// <param name="id">Stable model identity.</param>
     /// <param name="revision">Explicit semantic revision.</param>

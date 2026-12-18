@@ -591,7 +591,10 @@ public sealed partial class PostgresEntityRepository : IEntityTransitionOperatio
             PostgresEntityRepositoryMapping mapping)
         {
             if (!mapping.FieldByName.TryGetValue(fieldName, out var binding))
-                throw new ArgumentException($"PostgreSQL {role} field '{fieldName}' is not bound.", nameof(mapping));
+                throw new Prelude.PreparationArgumentException("postgres.mapping.unboundKey",
+                    $"PostgreSQL {role} field '{fieldName}' is not bound for table '{mapping.Table.TableName.Value}'. " +
+                    $"Use a canonical entity field name from [{string.Join(", ", mapping.FieldByName.Keys.Order(StringComparer.Ordinal))}], " +
+                    "including any serialized name override.", nameof(mapping));
             var field = definition.Fields.Single(candidate => candidate.MatchesName(fieldName));
             if (binding.ScalarType != PostgresRelationQueryScalarType.Text
                 || field.Presence != FieldPresence.Required

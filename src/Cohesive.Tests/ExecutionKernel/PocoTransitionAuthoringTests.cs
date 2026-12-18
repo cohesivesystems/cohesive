@@ -302,6 +302,50 @@ public sealed class PocoTransitionAuthoringTests
         Assert.Empty(original.Events);
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void InputSetUsesTheSamePatchAndIdentityAsAnExplicitAssignment(bool approved)
+    {
+        var definition = ObjectEntityDefinition.For<Run>(new("run-control"));
+        var authored = TransitionAuthoring.Create<Run, Approve, string>(definition.Shape, Metadata(), t => t
+            .Set(row => row.Eligible, (_, input) => input.Approved)
+            .Set(row => row.Status, "processed")
+            .Return(new("result"), TransitionOutcomeDisposition.Applied, "done"));
+        var expected = TransitionAuthoring.Create<Run, Approve, string>(definition.Shape, Metadata(), t => t
+            .Set(new("body/auto/set/1"), row => row.Eligible, (_, input) => input.Approved)
+            .Set(new("body/auto/set/2"), row => row.Status, "processed")
+            .Return(new("result"), TransitionOutcomeDisposition.Applied, "done"));
+        Assert.Equal(expected.Reference.Fingerprint, authored.Reference.Fingerprint);
+
+        var state = ObservationValue.FromObject(new Run(!approved, "pending"));
+        var decision = Decide(Compile(authored), new Approve(approved), state);
+        var next = Observation.Create(definition.StateShape, TransitionStateProjector.Apply(state, decision));
+        Assert.Equal(new Run(approved, "processed"),
+            ObservationMaterializer.For<Run>(definition.StateShape).Compile().Materialize(next));
+    }
+
+    [Fact]
+    public void InputSetDoesNotCaptureDefaultOrNullConstants()
+    {
+        var flag = TransitionAuthoring.Create<Run, Approve, string>(
+            ObjectEntityDefinition.For<Run>(new("run-control")).Shape, Metadata(), t => t
+                .Set(row => row.Eligible, default).Return("done"));
+        var state = ObservationValue.FromObject(new Run(true, "pending"));
+        var next = TransitionStateProjector.Apply(state, Decide(Compile(flag), new Approve(true), state));
+        Assert.True(next.TryGetField(FieldPath.FromField("Eligible"), out var value));
+        Assert.Equal(ObservationValue.FromObject(false), value);
+
+        EntityDefinition definition = new(new("notes"),
+        [new(new("Note"), new ScalarTypeRef(ScalarTypeKind.String), presence: FieldPresence.Required, nullability: FieldNullability.Nullable)]);
+        var clear = TransitionAuthoring.Create<RunNote, Approve, string>(definition.Shape, Metadata(), t => t
+            .Set(row => row.Note, null).Return("done"));
+        var noted = ObservationValue.FromObject(new RunNote("old"));
+        var cleared = TransitionStateProjector.Apply(noted, Decide(Compile(clear), new Approve(true), noted));
+        Assert.True(cleared.TryGetField(FieldPath.FromField("Note"), out var note));
+        Assert.Equal(ObservationValueKind.Null, note.Kind);
+    }
+
     [Fact]
     public void PresenceAndNullabilityRemainIndependentCanonicalConstraints()
     {

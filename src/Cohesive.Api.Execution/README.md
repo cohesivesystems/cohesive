@@ -580,3 +580,38 @@ contract passes. A rejected decoded body yields the declared 400 problem with co
 `services.input.invalid` before projecting the Process input. Neither HTTP predicates nor claims
 mapping are part of the portable Process. Keep business invariants inside transitions or Processes
 for callers that bypass HTTP.
+
+### A second current grant on an atomic command
+
+Use a directory-backed subject group and an input implementing `IActorCommand` with a required
+`string Actor`. The service checks that field against the authenticated principal even for
+direct invocations. A literal command path can bind just the authenticated caller.
+It still requires a JSON object and current directory membership. Extra fields cannot replace the actor.
+
+```csharp
+.PostAs("close", "/desk/close", new CloseDesk(domain),
+    actor => new CloseDeskCommand(actor.Id), requireEmptyObject: true, write: new("desk.control"))
+```
+
+The optional `requireEmptyObject: true` accepts `{}` and rejects unknown fields before executing the command. Omit it to ignore extra fields. Both forms require a JSON object. Neither needs a request DTO or converter.
+
+For typed JSON on a literal path pass `[]` and use the route, caller and body overload.
+When the route identifies a subject, declare the required parameter names.
+
+```csharp
+.PostAs("approve", "/orders/{id}/requests/{reference}", new Approve(domain),
+    ["id", "reference"],
+    (route, caller) =>
+        new Approval(route["id"], route["reference"], caller.Id),
+    write: new("requests.approve"),
+    participant: ParticipantGrant.On(domain.Requests, domain.Approve,
+        row => row.ProposedBy, new("requests.write")))
+```
+
+The two-argument mapping accepts a JSON object and ignores its fields. To use validated body fields,
+add a typed third argument to the mapping. PostgreSQL checks the caller on every attempt. Immediately before applying the selected
+transition it reads the other user from the locked entity and holds both local membership
+locks until commit. By default the users must differ. A replay path that returns before
+that transition rechecks only the caller. Route every first acceptance through the guarded
+transition. The policy is local to this service binding and covers one existing subject,
+one direct, required text field and one grant. It cannot protect writes made outside this binding.

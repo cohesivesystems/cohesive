@@ -110,6 +110,65 @@ An immutable mapping snapshot is independent of subsequent builder edits. The bu
 and not thread-safe. Custom version columns and batch bounds are optional `Build` arguments.
 The existing constructor remains available; neither API owns schema creation or migration.
 
+## Initialize a partition before serving requests
+
+A new campus can open after the tables have been migrated. A point read on an absent
+row cannot lock it. For required settings, declare an initial row on the entity mapping.
+
+```csharp
+storage.Entity(domain.Policies, policyMapping,
+    initialForPartition: campus => new LibraryPolicy("loans", campus, Enabled: true));
+
+// Register one PostgresPersistenceRegistration and opt in for this trusted key.
+builder.Services.AddPostgresPartition(campus);
+```
+
+Startup normally fails if PostgreSQL is unavailable. If a host can serve an independent
+published index during an outage, use `AddPostgresPartition(campus, retryTransientStartup: true)`.
+ASP.NET Core hosts can use [startup read policies](../Cohesive.Adapters.AspNet/README.md#startup-read-policies)
+to include every hosted partition and entity delivery worker automatically. Otherwise keep
+dependent operations closed until `app.Services.IsPostgresPartitionReady(campus)` is true.
+This flag records a committed startup transaction only. It cannot authorize a request or detect
+a later outage. Other hosted services have their own dependencies. For entity delivery,
+set `PostgresDeliveryOptions.RetryTransientStartup` on every affected worker.
+
+The first attempt still runs before listening. Only transient Npgsql failures defer work.
+A background service retries after 1, 2, 4, 8, 16 and then 30 seconds until success or shutdown.
+Invalid declarations fail immediately. Permanent errors found on reconnect fault the background
+service and stop the host under the default .NET policy.
+
+The factory is host configuration. Keep it deterministic and free of I/O. It runs once
+per hosted plan and must return the mapped partition key. Registration alone never
+creates a table. A host that does not register a partition does not run its defaults.
+
+`WebApplicationPreflight` prepares registered partition plans without a connection or writes.
+It checks the store, mapping, key and duplicate initial identities, including any extra
+`p.Ensure(...)` rows. It cannot verify database contents. After startup use
+`await store.ValidatePartitionRowAsync(domain.Policies, campus, "loans", ct)` for that.
+
+The generic host awaits initialization during `StartingAsync`, before workers and HTTP
+listeners enter `StartAsync`. Complete migrations before starting the host. A migration-only
+process that never starts the host does not run this declaration. For explicit bootstrap or
+multiple stores use the chosen registration directly. Both paths include mapping defaults.
+An optional callback adds rows to the same transaction.
+
+```csharp
+var created = await store.InitializePartitionAsync(campus, p =>
+    p.Ensure(domain.Policies, new LibraryPolicy("renewals", p.Key, Enabled: false)), ct);
+```
+
+Use trusted host configuration for the partition and identical defaults on every replica.
+The mapped identity and partition form the conflict key. One read-committed transaction
+creates absent rows at observation version 1 and checks the stored keys. A concurrent
+winner or an existing policy keeps its state and version, even if defaults change.
+A failure rolls back the group and prevents startup. Different partition declarations
+commit independently. This uses the repository's create-only SQL and requires ordinary
+mapped tables with a matching unique key. PostgreSQL insert triggers can still run.
+
+This API initializes configuration data without invoking a command. Do not use it for
+business actions that need authorization, creation transitions or emitted effects.
+History, receipt and outbox attachments are rejected. No DDL runs here.
+
 ## Reuse repository mappings for native queries
 
 `PostgresEntityRepositoryMapping.For(domainEntity)` accepts a typed domain handle. Once a canonical
@@ -1245,6 +1304,10 @@ Serve from the source until StatusAsync reports a nonzero Active. Applications t
 during source outages should retain the active routing decision or read the published alias directly.
 A fixed parent is still required for WatchThrough. A changing assignment table needs its own
 invalidation strategy.
+
+### Check a migrated database
+
+Call `PostgresPersistenceRegistration.ValidateMappingsAsync(ct)` before startup to read catalog metadata without applying DDL. An owned schema uses its existing validation policy. For ordinary entity registrations this checks projected columns, version and keys while allowing extra columns. Check external read tables and worker attachments separately. See [CLI preflight](../../Cohesive.Sdk.Cli/README.md#check-an-application-before-startup).
 
 ## Transactional relation queries in an atomic process
 

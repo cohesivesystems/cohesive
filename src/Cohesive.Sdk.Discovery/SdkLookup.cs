@@ -115,6 +115,7 @@ internal sealed class SdkLookup
                 "PostgreSQL example from AtomicLambdaTests:\n" +
                 SdkCatalog.Excerpt(SdkCatalog.Read("AtomicMatch.cs"), "Match");
 
+        var service = page.Select(hit => ServiceGuidance(hit.Library.Pin.Id, hit.Member)).FirstOrDefault(hint => hint is not null);
         // Concept searches can have zero hits. Keep the metadata counts exact and verify both APIs first.
         if ((owner is null or "ProcessContext" or "Cohesive.Processes.Authoring.ProcessContext") &&
             (name.ToLowerInvariant() is "abort" or "abortatomic" or "rollback" or "trytransition" or "transition") &&
@@ -122,22 +123,45 @@ internal sealed class SdkLookup
                 catalog.Compilation.GetAssemblyOrModuleSymbol(l.Metadata) is IAssemblySymbol assembly &&
                 assembly.GetTypeByMetadataName("Cohesive.Processes.Authoring.ProcessContext") is { } context &&
                 HasMethod(context, "Transition") && HasMethod(context, "TryTransition")))
-            return Rollback.Value;
+            return service is null ? Rollback.Value : service + "\n" + Rollback.Value;
 
-        return page.Any(hit => SuggestService(hit.Library.Pin.Id, hit.Member)) ? SdkCatalog.ServiceHint : null;
+        return service;
 
         static bool HasMethod(INamedTypeSymbol type, string method) =>
             type.GetMembers(method).Any(m => m is IMethodSymbol { DeclaredAccessibility: Accessibility.Public });
     }
 
     // Suggest the service only on verified hits, never on arbitrary query text or later pages.
+    static string? ServiceGuidance(string package, ISymbol member)
+    {
+        if ((package, member.Name) is
+            ("Cohesive.Adapters.AspNet", "UseStartupReadiness" or "StartupReadPolicy" or "AllowDuringStartup") or
+            ("Cohesive.Adapters.Postgres", "IsPostgresPartitionReady") or
+            ("Cohesive.Adapters.Postgres.Integrations", "IsSchemaValidated" or "RetryTransientStartup"))
+            return $"See cohesive snippet UseStartupReadiness. {SdkCatalog.FindExample("UseStartupReadiness").Guidance}";
+        if (package == "Cohesive.Processes" && member.ContainingType?.Name == "ProcessContext"
+            && member.Name is "Transition" or "TryTransition" or "PointRead")
+            return $"{SdkCatalog.ServiceHint} {SdkCatalog.FindExample(member.Name).Guidance}";
+        if ((package, member.ContainingType?.Name, member.Name) is
+            ("Cohesive.Adapters.AspNet", "ServiceApiDependencyInjection", "AddCohesiveServices") or
+            ("Cohesive.Adapters.Postgres", _, "PostgresPersistenceRegistration" or "PostgresPersistenceBindings") or
+            ("Cohesive.Adapters.Postgres", "PostgresPersistenceBindings", "Bind" or "Entity") or
+            ("Cohesive.Adapters.Postgres", "PostgresPartitionServiceExtensions", "AddPostgresPartition") or
+            ("Cohesive.Adapters.Postgres", "PostgresPartitionInitialization", "Ensure") or
+            ("Cohesive.Adapters.Postgres", "PostgresPersistenceRegistration", "InitializePartitionAsync" or "ValidatePartitionRowAsync") or
+            ("Cohesive.Processes", "ProcessContext", "RequireValue"))
+            return $"See cohesive snippet AddPostgresPartition (atomic-service). {SdkCatalog.FindExample("AddPostgresPartition").Guidance}";
+        return SuggestService(package, member) ? SdkCatalog.ServiceHint : null;
+    }
+
     static bool SuggestService(string package, ISymbol member) => (package, member.Name) switch
     {
         ("Cohesive.Integrations", "BindIdempotentJson" or "RequestEffect") => true,
         ("Cohesive.Adapters.Postgres.Integrations", "DeliverFrom") => true,
         ("Cohesive.Transitions", "Requires" or "CreatesFrom") => true,
-        ("Cohesive.Processes", "Transition" or "TryTransition") => member.ContainingType?.Name == "ProcessContext",
-        ("Cohesive.Api.Execution", "Get" or "GetMany") => member.ContainingType?.Name == "ServiceSubjectBuilder",
+        ("Cohesive.Adapters.Postgres.Services", "PostgresMembershipDirectory") => true,
+        ("Cohesive.Api.Execution", "ParticipantGrant" or "IActorCommand" or "IdentityServiceInvocationAuthorization") => true,
+        ("Cohesive.Api.Execution", "Get" or "GetMany" or "Post" or "PostAs") => member.ContainingType?.Name == "ServiceSubjectBuilder",
         ("Cohesive.Adapters.Postgres", "InTransactionAsync" or "PrepareTransition" or "PostgresLocalTransaction") => true,
         ("Cohesive.Adapters.Postgres", "ApplyAsync") => member.ContainingType?.Name == "PostgresLocalTransition",
         _ => false

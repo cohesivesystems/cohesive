@@ -26,6 +26,14 @@ internal sealed class PostgresCatalogSchema(ImmutableArray<PostgresCatalogSchema
         return await ValidateAsync(batch, policy, Scope.OwnedTable, token).ConfigureAwait(false);
     }
 
+    internal async Task ValidateProjectionAsync(NpgsqlDataSource database, CancellationToken token)
+    {
+        await using var connection = await database.OpenConnectionAsync(token).ConfigureAwait(false);
+        await using var transaction = await connection.BeginTransactionAsync(token).ConfigureAwait(false);
+        await ValidateProjectionAsync(transaction, token).ConfigureAwait(false);
+        await transaction.CommitAsync(token).ConfigureAwait(false);
+    }
+
     // A read projection owns only its referenced columns. Leave caller transaction settings untouched.
     internal async Task ValidateProjectionAsync(NpgsqlTransaction transaction, CancellationToken token)
     {
@@ -145,8 +153,13 @@ internal sealed class PostgresCatalogSchema(ImmutableArray<PostgresCatalogSchema
                     !reader.IsDBNull(7) && reader.GetBoolean(7)));
             foreach (var column in table.Columns)
             {
-                if (!found.TryGetValue(column.Name, out var actual) || actual.Type != column.Type || actual.Required != column.Required)
-                    throw Failure(Diagnostic.ColumnMismatch, table.Sql, column.Name);
+                if (!found.TryGetValue(column.Name, out var actual))
+                    throw new PostgresSchemaValidationException(PostgresSchemaDiagnosticCodes.ColumnMismatch, table.Sql,
+                        $"Missing column {table.Sql}.{column.Name}. Add {Describe(column.Type, column.Required)} in a reviewed migration.", column.Name);
+                if (actual.Type != column.Type || actual.Required != column.Required)
+                    throw new PostgresSchemaValidationException(PostgresSchemaDiagnosticCodes.ColumnMismatch, table.Sql,
+                        $"Column {table.Sql}.{column.Name} requires {Describe(column.Type, column.Required)}, " +
+                        $"found {Describe(actual.Type, actual.Required)}. Review the mapping and migration.", column.Name);
                 // A deterministic text collation breaks ties by bytes, even under a linguistic locale.
                 if (table.RequireDeterministicText && column.Type == "text" && !actual.Deterministic)
                     throw new PostgresSchemaValidationException(PostgresSchemaDiagnosticCodes.ColumnMismatch, table.Sql,
@@ -234,6 +247,8 @@ internal sealed class PostgresCatalogSchema(ImmutableArray<PostgresCatalogSchema
         internal static readonly Diagnostic ReferenceMismatch = new(PostgresSchemaDiagnosticCodes.ReferenceMismatch, "Restore the validated, non-deferrable foreign key with the declared target columns and NO ACTION behavior.");
         internal static readonly Diagnostic CheckMismatch = new(PostgresSchemaDiagnosticCodes.CheckMismatch, "Restore and validate the declared CHECK predicate using a reviewed migration.");
     }
+
+    static string Describe(string type, bool required) => type + (required ? " NOT NULL" : " NULL");
 
     static PostgresSchemaValidationException Failure(Diagnostic diagnostic, string table, string? column = null) =>
         new(diagnostic.Code, table,
