@@ -15,7 +15,7 @@ namespace Cohesive.Infra
 open Portable
 
 /-- Changes to the executable deployment contract require a new profile. -/
-def deploymentProfile := "postgres-serial/10"
+def deploymentProfile := "postgres-serial/11"
 
 /-- Bound the number of ordered inputs expanded for one physical address. -/
 def partitionLimit : Nat := 8
@@ -79,6 +79,28 @@ def store (entity : Entity s) (resource : Resource)
     (partitionBy : Storage.Partition s.shape := .field entity.partition)
     (independent : List IR.Ref := []) (indexes : List (Path s.shape text) := []) : Storage.Binding :=
   { entity, resource := resource.name, partitionBy, independent, indexes }
+
+/-- Place a materialization on a named authority. Unmapped labels are preserved. -/
+def ViewStore.bind (m : Storage.Materialization) (resource : Resource) (table : String)
+    (columns : List (String × String)) (source : String) : ViewStore :=
+  ⟨m, resource.name, table, columns, source⟩
+
+/-- Resolve an override against the result shape, including renamed fields. -/
+def ViewStore.column (m : Storage.Materialization) (p : Path m.projection.result k) (name : String) :
+    String × String := (p.directName.getD "", name)
+
+/-- Bind query fields to physical column names. All overrides are checked at admission. -/
+scoped syntax "storeView" term:max term:max "{" &"table" ":=" str
+    (&"columns" ":=" "{" (ident ":=" str),* "}")? "}" : term
+open scoped Cohesive.ExpressionSyntax in
+macro_rules
+  | `(storeView $m:term $resource:term { table := $table:str }) =>
+    `(ViewStore.bind $m $resource $table [] location%)
+  | `(storeView $m:term $resource:term { table := $table:str columns := { $[$names:ident := $values:str],* } }) => do
+    Schema.checkFieldNames names
+    let fields ← (names.zip values).mapM fun (name, value) =>
+      `(ViewStore.column $m (path% $name) $value)
+    `(ViewStore.bind $m $resource $table [$[$fields],*] location%)
 
 /-- Execution protocol for writers of a single entity. -/
 inductive EntityExecution where
@@ -148,7 +170,7 @@ def readTable (entity : Entity s) (table : String) (keys : List (Path s.shape te
 
 /-- One versioned composition. Source declarations retain typed storage bindings.
 Only a checked deployment projects them into host placements. -/
-structure Infrastructure (P : Type := Storage.Binding) (I : Type := Storage.Import) (B : Type := Backfill) (M : Type := Publication) where
+structure Infrastructure (P : Type := Storage.Binding) (I : Type := Storage.Import) (B : Type := Backfill) (M : Type := ViewStore) where
   /-- Stable identity scoped by the operator. -/
   id : String
   /-- Positive exact revision of this composition. -/
@@ -163,8 +185,8 @@ structure Infrastructure (P : Type := Storage.Binding) (I : Type := Storage.Impo
   imports : List I := []
   /-- Optional controlled writer on the coordinator, independent of document imports. -/
   backfill? : Option B := none
-  /-- A projection maintained by the same PostgreSQL transaction as its source. -/
-  publication? : Option M := none
+  /-- One physical placement per maintained query. Routing is owned by APIs. -/
+  materializations : List M := []
   /-- How entity writes are serialized. -/
   entities : EntityExecution
   /-- How workflow progress is recovered. -/
@@ -378,9 +400,26 @@ private def checkAuthorities (items : List IR.Ref) (position : BlockPosition) :
   | .advance | .done _ | .fail _ => pure ()
   | _ => throw "mixed atomic blocks require a finite serial workflow"
 
+/-- Exact nested model bytes preserve the application's independent digest.
+The driver fingerprints the entire composition separately. -/
+structure DeploymentSpec (M : Type) where
+  /-- Versioned deployment protocol. -/
+  profile : String
+  /-- Binding and scoped acceptance. -/
+  infrastructure : Infrastructure Placement Storage.ImportPlan BackfillPlan MaterializedTable
+  /-- Checked resource and rule for every entity obligation, in application order. -/
+  witnesses : List Witness
+  /-- Query contracts independent of placement. -/
+  publications : List PublicationPlan
+  /-- GET aliases, possibly empty, in API declaration order. -/
+  materializedGets : List MaterializedGet
+  /-- Verified application model. -/
+  program : M
+  deriving Lean.ToJson
+
 /-- Project checked decisions into the existing host profile. Explicit and
 inherited coordinator placements share the same transaction and journal. -/
-private def Deployment.prepare (d : Deployment) : Except String (Infrastructure Placement Storage.ImportPlan BackfillPlan PublicationPlan × List Witness) := do
+private def Deployment.prepare (d : Deployment) : Except String (DeploymentSpec Unit) := do
   unless d.diagnostics.isEmpty do throw s!"deployment blocked {(Lean.toJson d.diagnostics).compress}"
   let backfill? ← d.infrastructure.backfill?.mapM Backfill.lower
   if let some b := backfill? then
@@ -430,28 +469,36 @@ private def Deployment.prepare (d : Deployment) : Except String (Infrastructure 
     let some (_, resource) := routes.find? (fun (c, _) => c.subject == need.subject)
       | throw s!"{need.subject.id}: unresolved storage obligation"
     resource.discharge need
-  let publication? ← d.infrastructure.publication?.mapM fun binding => do
+  let mut models := #[]
+  let mut materializations : Array MaterializedTable := #[]
+  let mut gets := #[]
+  -- Keep entity-only assurance independent of endpoint and workflow lowering.
+  if !d.infrastructure.materializations.isEmpty ||
+      d.application.apis.any (fun api => api.endpoints.any (· matches .materialized ..)) then
     let linked ← d.application.lower
-    let v ← Publication.lower linked binding
-    if routes.any (fun (_, r) => r matches .cosmos _) then
-      throw "publication requires a single PostgreSQL authority"
-    let some (choice, .postgres pg) := routes.find? (fun (c, _) => c.subject == v.subject)
-      | throw "publication requires a local PostgreSQL source"
-    unless pg.durability == .synchronous &&
-        (choice.components == [.scope] || choice.components == [.fixed choice.scope]) do
-      throw "publication requires synchronous scope partitioning"
-    if (d.infrastructure.readTables?.getD []).any (·.table == v.table) then
-      throw "publication requires a dedicated table"
-    let overlaps := fun path => IR.Application.Segment.overlaps true
-      (IR.Application.Segment.parse v.path) (IR.Application.Segment.parse path)
-    if let some b := backfill? then
-      if v.table == b.table || [b.path, b.path ++ "/pause", b.path ++ "/resume"].any overlaps then
-        throw "publication conflicts with backfill"
+    for binding in d.infrastructure.materializations do
+      let (m, table) ← (binding.lower linked).mapError fun e => s!"{binding.source}: {e}"
+      let .declared subject .. := m.projection.owner.subject | throw "expected local source"
+      let some (choice, .postgres pg) := routes.find? (fun (c, _) => c.subject == subject)
+        | throw "materialization requires a local PostgreSQL source"
+      unless table.resource == pg.connection && pg.durability == .synchronous &&
+          (choice.components == [.scope] || choice.components == [.fixed choice.scope]) &&
+          !routes.any (fun (_, r) => r matches .cosmos _) do
+        throw s!"{binding.source}: transactional materialization requires the synchronous source coordinator"
+      if materializations.any (·.target.id == table.target.id) then
+        throw s!"duplicate materialization '{table.target.id}'"
+      if materializations.any (·.table == table.table) ||
+         (d.infrastructure.readTables?.getD []).any (·.table == table.table) ||
+         backfill?.any (·.table == table.table) then
+        throw s!"materialization requires a dedicated table '{table.table}'"
+      models := models.push m
+      materializations := materializations.push table
     for endpoint in linked.endpoints do
-      for (_, _, _, parts) in endpoint.routes do
-        if IR.Application.Segment.overlaps true parts (IR.Application.Segment.parse v.path) then
-          throw s!"ambiguous publication route {v.path}"
-    return v
+      if let .materialized name path required := endpoint then
+        unless models.contains required do throw s!"{name}: missing matching materialization store"
+        gets := gets.push (MaterializedGet.mk name path required.projection.target)
+  let publications ← models.toList.mapM fun m => do
+    return PublicationPlan.mk (← Wire.readDefinition m.projection) m.key m.maintenance
   let placements := routes.filterMap fun
     | (c, r) =>
       let parts := if c.components == [.fixed c.scope] then [.scope] else c.components
@@ -477,11 +524,13 @@ private def Deployment.prepare (d : Deployment) : Except String (Infrastructure 
   -- batch requires one transaction for both references and writes.
   if imports.any (·.mode != .seed) && routes.any (fun (_, r) => r matches .cosmos _) then
     throw "insert, upsert and invoke require a single PostgreSQL authority"
-  return ({ d.infrastructure with placements, imports, backfill?, publication? }, ws)
+  let infra := { d.infrastructure with
+    placements, imports, backfill?, materializations := materializations.toList }
+  return ⟨deploymentProfile, infra, ws, publications, gets.toList, ()⟩
 
 /-- Compile the static part of the assurance report independently of live observations. -/
 def Deployment.assurance (d : Deployment) : Except String (List Witness) :=
-  d.prepare.map Prod.snd
+  d.prepare.map (·.witnesses)
 
 /-- Conditional storage satisfaction. The exact witnesses must cover all obligations
 in order and their runtime checks and residual premises must hold. This makes no
@@ -490,29 +539,17 @@ def Satisfies (d : Deployment) (e : Evidence) : Prop :=
   ∃ ws, d.assurance = .ok ws ∧ obligations d.application = .ok (ws.map Witness.obligation) ∧
     ∀ w ∈ ws, w.Supported e
 
-/-- Exact nested model bytes preserve the application's independent digest.
-The driver fingerprints the entire composition separately. -/
-structure DeploymentSpec (M : Type) where
-  /-- Versioned deployment protocol. -/
-  profile : String
-  /-- Binding and scoped acceptance. -/
-  infrastructure : Infrastructure Placement Storage.ImportPlan BackfillPlan PublicationPlan
-  /-- Checked resource and rule for every entity obligation, in application order. -/
-  witnesses : List Witness
-  /-- Verified application model. -/
-  program : M
-  deriving Lean.ToJson
-
 /-- Export only after deployment diagnostics, linking and verification succeed. -/
 def Deployment.exportVerified (d : Deployment) : IO Unit := do
-  let (infra, ws) ← IO.ofExcept d.prepare
-  let (linked, program) ← d.application.verifiedDefinition
+  let spec ← IO.ofExcept d.prepare
+  let infra := spec.infrastructure
+  let (linked, program) ← d.application.verifiedDeployment
   for p in infra.placements do
     if infra.coordinator?.any (·.connection == p.resource) then continue
     let actual := linked.queries.toList.filterMap fun q =>
       if scans p.subject q.definition.plan then some q.target else none
     unless actual.length == p.independent.length && actual.all (p.independent.contains ·) do
       throw (IO.userError s!"{p.subject.id}: expected exact independent read consent")
-  IO.println (Lean.toJson (DeploymentSpec.mk deploymentProfile infra ws program)).compress
+  IO.println (Lean.toJson ({ spec with program } : DeploymentSpec Lean.Json)).compress
 
 end Cohesive.Infra

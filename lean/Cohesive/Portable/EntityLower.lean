@@ -28,6 +28,22 @@ private def columns : {t : Shape} → Project s .nil t → Lower (Projection (Sc
 def PointRead.definition {root : Entity s} (q : PointRead root) : Lower ReadDefinition := do
   return ⟨⟨q.id, q.revision⟩, ← entityContract root, q.result, ← columns q.project⟩
 
+private def selectsIdentity (key identity : String) :
+    {s : Shape} → Projection (ScalarColumn String) s → Bool
+  | .nil, .nil => false
+  | .field label _ _, .cons (.scalar e) xs =>
+    if label == key then e == .field identity else selectsIdentity key identity xs
+
+/-- Resolve a materialization from either a typed endpoint or a store binding.
+A computed key would need impact analysis for moves and collisions. -/
+def Materialization.lower (m : Storage.Materialization) : Except String Materialization := do
+  let (q, _) ← m.projection.definition.run {}
+  let some key := m.key.directName | throw "expected a direct materialization key"
+  let .declared _ identity _ := q.owner.subject | throw "expected declared materialization source"
+  unless selectsIdentity key identity q.columns do
+    throw "materialization key must select the source identity"
+  return ⟨q, key, m.maintenance⟩
+
 private def checkRow : (s : Shape) → Record s → Except String Unit
   | .nil, _ => pure ()
   | .field _ (.scalar .integer) rest, r => checkInteger r.1 *> checkRow rest r.2

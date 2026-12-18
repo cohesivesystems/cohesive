@@ -14,12 +14,12 @@ pub(super) fn storage_with_serialized_roots(roots: &[&str]) -> Json {
     let mut spec = json!({
         "profile": infra::DEPLOYMENT,
         "program": payload["model"],
-        "witnesses": [],
+        "witnesses": [], "publications": [], "materializedGets": [],
         "infrastructure": {
             "id": "local/test", "revision": 1,
             "resources": [{"postgres": {"connection":"primary","version": 17,
                     "isolation": "readCommitted", "durability": "asynchronous"}}],
-            "placements": [], "imports": [],
+            "placements": [], "imports": [], "materializations": [],
             "entities": "optimistic", "processes": "hostLocal",
             "admission": {"capacity": 2, "acceptLoss": {"owner": "test", "reason": "disposable"}}
         }
@@ -63,6 +63,46 @@ pub(super) fn storage_with_serialized_roots(roots: &[&str]) -> Json {
 pub(super) fn load(value: &Json) -> Result<PostgresDeployment> {
     let bytes = crate::package(&value.to_string()).unwrap();
     PostgresDeployment::load(bytes.as_bytes())
+}
+
+#[test]
+fn stored_readers_link_by_exact_target_independently_of_route_and_table_order() {
+    let mut spec = storage_fixture();
+    let order = spec["program"]["entities"][0]["queries"][0].clone();
+    let stock = spec["program"]["entities"][1]["queries"][0].clone();
+    let orders = json!({"id": order["id"], "revision": order["revision"]});
+    let inventory = json!({"id": stock["id"], "revision": stock["revision"]});
+    spec["publications"] = json!([
+        {"query":order, "key":"id", "maintenance":"transactional"},
+        {"query":stock, "key":"sku", "maintenance":"transactional"}
+    ]);
+    spec["infrastructure"]["materializations"] = json!([
+        {"target":inventory,"resource":"primary","table":"items","columns":[["sku","code"],["available","qty"]]},
+        {"target":orders,"resource":"primary","table":"orders","columns":[["id","id"],["status","status"]]}
+    ]);
+    assert!(load(&spec).err().unwrap().contains("synchronous"));
+    spec["infrastructure"]["resources"][0]["postgres"]["durability"] = json!("synchronous");
+    load(&spec).unwrap();
+    spec["materializedGets"] = json!([
+        {"name":"first","path":"/items/{id}","target":inventory},
+        {"name":"second","path":"/alias/{id}","target":inventory}
+    ]);
+    load(&spec).unwrap();
+    for (pointer, value) in [
+        ("/materializedGets/0/target/revision", json!(99)),
+        ("/materializedGets/1/path", json!("/items/{id}")),
+        (
+            "/infrastructure/materializations/0/resource",
+            json!("missing"),
+        ),
+        ("/infrastructure/materializations/1/target", inventory),
+        ("/publications/0/maintenance", json!("eventual")),
+        ("/publications/1/key", json!("available")),
+    ] {
+        let mut bad = spec.clone();
+        *bad.pointer_mut(pointer).unwrap() = value;
+        assert!(load(&bad).is_err(), "{pointer}");
+    }
 }
 
 #[test]

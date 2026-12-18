@@ -7,8 +7,6 @@ use super::{Bindings, Catalog, Check, Expr, Shape, entities};
 #[derive(PartialEq, Eq)]
 pub(crate) struct Prepared {
     pub(super) result: Shape,
-    #[cfg(feature = "databases")]
-    pub(super) id: String,
     #[cfg(feature = "host")]
     pub(super) fields: Vec<Expr<usize>>,
 }
@@ -63,8 +61,6 @@ impl Query {
         result.validate(enums, false)?;
         Ok(Prepared {
             result,
-            #[cfg(feature = "databases")]
-            id: q.id,
             #[cfg(feature = "host")]
             fields,
         })

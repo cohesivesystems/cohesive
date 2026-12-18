@@ -118,6 +118,7 @@ def Application.Definition.requirements (d : Application.Definition) : List Capa
   for endpoint in d.endpoints do
     match endpoint with
     | .jsonLines .. => tags := tags.insert .«json-lines»
+    | .materialized .. => tags := (tags.insert .http).insert .«point-reads»
     | .view .. => tags := ((tags.insert .http).insert .«http-view»).insert .navigation
     | .transaction .. => tags := (tags.insert .http).insert .«http-transaction»
     | .admission .. => tags := (tags.insert .http).insert .«http-admission»

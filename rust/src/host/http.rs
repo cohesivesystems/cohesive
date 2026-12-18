@@ -139,21 +139,23 @@ pub(super) fn select<'a>(
     method: &Method,
     uri: &Uri,
 ) -> Result<(&'a Route, String, String), Response> {
-    let rev = &app.revision;
-    check_revision(rev, headers)?;
+    let mut rev = app.revision.as_str();
     let mut get = false;
     let mut post = false;
     for route in &app.routes {
         let Some((partition, id)) = key(&route.path, uri.path(), app.receipts.is_some()) else {
             continue;
         };
+        rev = route.revision(app);
         get |= route.get;
         post |= !route.get;
         if method != if route.get { Method::GET } else { Method::POST } {
             continue;
         }
+        check_revision(rev, headers)?;
         return Ok((route, partition, id));
     }
+    check_revision(rev, headers)?;
     if !get && !post {
         return Err(if app.receipts.is_some() {
             not_found(rev)

@@ -1,4 +1,5 @@
 import Cohesive.Portable.Expression
+import Cohesive.Storage.Materialization
 import Cohesive.Portable.SchemaIR
 
 /-!
@@ -71,6 +72,16 @@ structure ReadDefinition where
 instance : BEq ReadDefinition where
   beq a b := a.target == b.target && a.owner == b.owner &&
     sameFields (fun | .scalar x, .scalar y => x == y) a.columns b.columns
+
+/-- Resolved query, identity field and required visibility. The key is logical. -/
+structure Materialization where
+  /-- The query determines both the result layout and the stable identity. -/
+  projection : ReadDefinition
+  /-- Direct result label selecting the source entity identity. -/
+  key : String
+  /-- Guarantee independent of the realizing store. -/
+  maintenance : Storage.Maintenance
+  deriving BEq
 
 /-- A typed creation template for an absent subject. Only the identity field
 is supplied by the host. The owner schema determines every value's type. -/

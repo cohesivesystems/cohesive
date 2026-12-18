@@ -204,7 +204,7 @@ impl Application {
             infra::Placement,
             infra::ImportPlan,
             infra::BackfillPlan,
-            infra::PublicationPlan,
+            infra::MaterializedTable,
         >,
         pg: &infra::Postgres,
         rules: &[infra::Rule],

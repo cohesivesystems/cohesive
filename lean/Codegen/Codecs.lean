@@ -111,7 +111,8 @@ private def infraNames : List Name :=
    ``Cohesive.Infra.Durability, ``Cohesive.Infra.Postgres,
    ``Cohesive.Infra.EntityExecution, ``Cohesive.Infra.ProcessExecution,
    ``Cohesive.Infra.AcceptAdmissionLoss, ``Cohesive.Infra.Admission,
-   ``Cohesive.Infra.Maintenance, ``Cohesive.Infra.PublicationPlan, ``Cohesive.Infra.BackfillPlan, ``Cohesive.Infra.BatchRate, ``Cohesive.Infra.BatchState, ``Cohesive.Infra.BatchStatus,
+   ``Cohesive.Storage.Maintenance, ``Cohesive.Infra.PublicationPlan, ``Cohesive.Infra.MaterializedTable,
+   ``Cohesive.Infra.MaterializedGet, ``Cohesive.Infra.BackfillPlan, ``Cohesive.Infra.BatchRate, ``Cohesive.Infra.BatchState, ``Cohesive.Infra.BatchStatus,
    ``Cohesive.Infra.Infrastructure, ``Cohesive.Infra.DeploymentSpec, ``Cohesive.Infra.Gap]
 
 private def nativeName (n : Name) := processNames.contains n || journalNames.contains n

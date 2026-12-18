@@ -54,6 +54,8 @@ pub(crate) struct Receipts {
 }
 
 pub(crate) struct Operation {
+    #[cfg(feature = "databases")]
+    pub(super) id: String,
     // Deployment imports link after the endpoint linker has been dropped.
     #[cfg(feature = "databases")]
     pub(super) revision: u64,
@@ -85,6 +87,9 @@ pub(crate) enum HttpBinding {
     Direct,
     Workflow(Arc<WorkflowHttp>),
     View(Box<super::view::View>),
+    // The execution program retains its own digest. These routes are pinned
+    // to the deployment that introduced the physical reader.
+    Materialized { index: usize, revision: String },
     Transaction { query: usize },
 }
 
@@ -113,6 +118,17 @@ pub(crate) struct Route {
     pub(crate) fixed: Option<super::Row>,
     #[cfg(feature = "databases")]
     pub(crate) errors: ErrorBody,
+}
+
+#[cfg(feature = "host")]
+impl Route {
+    pub(crate) fn revision<'a>(&'a self, app: &'a Application) -> &'a str {
+        #[cfg(feature = "databases")]
+        if let HttpBinding::Materialized { revision, .. } = &self.binding {
+            return revision;
+        }
+        &app.revision
+    }
 }
 
 /// A verified application catalog with resolved operations and HTTP projections.
@@ -156,6 +172,8 @@ impl Linker {
             return Err(format!("duplicate operation '{}'", target.id));
         }
         self.ops.push(Operation {
+            #[cfg(feature = "databases")]
+            id: target.id,
             root,
             action,
             #[cfg(feature = "databases")]
@@ -189,7 +207,7 @@ pub(crate) fn overlaps(a: &str, b: &str, opaque: bool) -> bool {
             .all(|(a, b)| a == b || (key(a) && (key(b) || literal(b))) || (key(b) && literal(a)))
 }
 
-fn register_route(routes: &mut Vec<Route>, route: Route, receipts: bool) -> Check<()> {
+pub(super) fn register_route(routes: &mut Vec<Route>, route: Route, receipts: bool) -> Check<()> {
     if route.name.is_empty()
         || routes.iter().any(|r| {
             r.name == route.name || (route.get == r.get && overlaps(&r.path, &route.path, receipts))

@@ -173,8 +173,10 @@ impl PostgresApplication {
             // Changes to queue settings do not invalidate durable rows. Changes to
             // an authority, its connection or its placements require fresh storage.
             let i = &binding.infrastructure;
-            if let Some(plan) = &i.publication {
-                pin["publication"] = json!(plan);
+            if !binding.publications.is_empty() {
+                // Routing aliases and API paths can evolve without moving data.
+                pin["publication"] =
+                    json!({"queries":binding.publications,"tables":i.materializations});
             }
             if let Some(plan) = &i.backfill {
                 pin["backfill"] = json!(plan);

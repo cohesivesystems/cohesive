@@ -1,4 +1,5 @@
 import Cohesive.Portable.Link
+import Cohesive.Syntax.Expression
 import Cohesive.Portable.EntityLower
 import Cohesive.Portable.TransitionJson
 import Cohesive.Relations.MultiEnrichment
@@ -13,6 +14,12 @@ The deployment adapter decides which of the resulting routes it can execute.
 -/
 namespace Cohesive.Storage
 open Portable
+open scoped Cohesive.ExpressionSyntax
+
+/-- Select the logical key from the projection, without naming a table or route. -/
+scoped macro "materialize" q:term:max "{" &"key" ":=" key:ident ","?
+    &"maintenance" ":=" policy:term "}" : term =>
+  `(Materialization.define $q (path% $key) $policy)
 
 /-- Nonempty physical key expression. Component boundaries survive composition. -/
 inductive Partition (s : Shape) where

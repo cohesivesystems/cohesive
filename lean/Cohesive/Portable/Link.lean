@@ -463,6 +463,13 @@ def Application.explainViewLimits (app : Application) (name : String) :
   return limits
 
 private def binding (table : Symbols) (limits : ViewLimits EffectiveLimit) : Endpoint → Except String IR.Application.Endpoint
+  | .materialized name path stored => do
+    unless Get.validPartition name && Get.validPath path && !path.contains "//" && !path.endsWith "/" do
+      throw s!"{name}: expected one materialized ID in '{path}'"
+    let m ← IR.Materialization.lower stored
+    if table.contains m.projection.target.id then
+      let _ ← resolve table ⟨m.projection.target, .query m.projection⟩
+    return .materialized name path m
   | .view name path projection _ => do
     let op ← handlerOperation table (.catalog projection.query) ()
     unless Get.validPartition name && Get.validPath path && !path.contains "//" do
@@ -540,7 +547,7 @@ private def binding (table : Symbols) (limits : ViewLimits EffectiveLimit) : End
 def IR.Application.Endpoint.routes (endpoint : IR.Application.Endpoint) : List (String × IR.Application.Method × String × List IR.Application.Segment) := match endpoint with
       | .http route => [(route.name, route.method, route.path, route.segments)]
       | .transaction name method path .. => [(name, method, path, IR.Application.Segment.parse path)]
-      | .view name path .. => [(name, .get, path, IR.Application.Segment.parse path)]
+      | .materialized name path .. | .view name path .. => [(name, .get, path, IR.Application.Segment.parse path)]
       | .admission name path _ policy =>
         [(name, .post, path, IR.Application.Segment.parse path),
          (policy.pollName, .get, policy.pollPath, IR.Application.Segment.parse policy.pollPath)]
@@ -560,7 +567,7 @@ private def bindings (opaqueKeys : Bool) (table : Symbols)
         throw s!"duplicate name or ambiguous route '{name}' at '{path}'"
       routes := (name, verb, parts) :: routes
     match endpoint with
-    | .http .. | .view .. | .transaction .. | .admission .. => pure ()
+    | .http .. | .materialized .. | .view .. | .transaction .. | .admission .. => pure ()
     | .jsonLines method _ =>
       if methods.contains method then throw s!"duplicate JSON Lines method '{method}'"
       methods := methods.insert method
@@ -655,6 +662,8 @@ def Application.lower (app : Application) : Except String IR.Application.Definit
     throw "HTTP transactions require a receipt repository"
   if !app.repository.receipts && entries.any (·.1 matches .asyncWorkflow ..) then
     throw "workflow HTTP admission requires a receipt repository"
+  if !app.repository.receipts && entries.any (·.1 matches .materialized ..) then
+    throw "materialized reads require a receipt repository"
   if !app.repository.receipts && entries.any (·.1 matches .view ..) then
     throw "HTTP views require a receipt repository"
   if !app.repository.receipts && entries.any (·.1 matches .action ..) then

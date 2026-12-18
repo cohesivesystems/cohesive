@@ -9,8 +9,8 @@ hold and the remaining units otherwise. Every other status contributes
 zero. A missing source has no result.
 
 ```lean
-open Cohesive Cohesive.Infra
-open scoped Cohesive.Entity
+open Cohesive Cohesive.Storage Cohesive.Infra Cohesive.Portable Remainder
+open scoped Cohesive.Entity Cohesive.ExpressionSyntax
 
 def available := query Purchase "example/available" 1 {
   select {
@@ -24,21 +24,51 @@ def available := query Purchase "example/available" 1 {
   }
 }
 
-def output := materialize available {
-  table := "available_orders"
-  key := "id"
-  keyColumn := "order_key"
+def published := materialize available {
+  key := id
   maintenance := .transactional
-  path := "/available/{id}"
+}
+
+def dispatchApi : Api where
+  name := "dispatch"
+  endpoints := [
+    .get "direct" "/direct/{id}" available,
+    .get "available" "/available/{id}" published,
+    .get "alias" "/alias/{id}" published
+  ]
+
+def output := storeView published (.postgres Benchmark.database) {
+  table := "available_orders"
+  columns := { id := "order_key", units := "count_units" }
 }
 ```
 
-Register the direct query in the entity module and reference it from an API
-when a direct read is wanted. Attach the stored view with
-`publication? := some output` in the infrastructure declaration. A standalone
-materialization can extend an installed service without changing its application
-pin. A point query already registered under the same ID must agree in revision,
-source and projection.
+## Binding the result
+
+1. [`materialize`](../lean/Cohesive/Storage/Materialization.lean) declares
+   the text result field that identifies each row. With `.transactional`,
+   a source write and all its maintained results must commit together.
+2. Append `dispatchApi` to `service.apis`. Both stored GETs reference the
+   same declaration. Register `available` in the entity module for the
+   direct GET. Stored reads need no direct endpoint or direct registration.
+3. Set `materializations := [output]` on the infrastructure passed to
+   `realize`. A store can also remain private. The checked example maintains
+   a second table from the same root without exposing it over HTTP.
+
+Lean and Rust check the query identity, revision and projection. A stored
+GET needs exactly one matching store on the coordinator. Missing bindings,
+duplicate tables and conflicting operations fail deployment. Stored routes
+use the usual API namespace and route checks. Adding an alias or changing
+a stored route changes the deployment revision and leaves the database pin
+intact. The pin includes the maintained queries and their table layouts.
+
+The C# [reader selection](../src/Cohesive.Api.Execution/Services/ServiceMaterializedReadSelection.cs)
+and [PostgreSQL routing](../src/adapters/Cohesive.Adapters.Postgres/PostgresMaterializationBackendRouter.cs)
+also separate reader admission from backend placement. C# supports eventual
+readers with additional evidence. This profile accepts only synchronous
+maintenance on one PostgreSQL authority. Column names default to the query
+labels. Use explicit mappings for physical naming conventions such as
+snake case.
 
 The [C# expression lowerer](../src/Cohesive/Authoring/ExpressionLowerer.cs)
 and [PostgreSQL compiler](../src/adapters/Cohesive.Adapters.Postgres/PostgresRelationQueryCompiler.cs)
@@ -49,16 +79,17 @@ takes only the selected branch. PostgreSQL uses CASE and compares text using
 ordinal equality. The current profile admits required scalars only. It has
 no optional-field presence rules or SQLite maintenance adapter.
 
-The key must directly select the entity identity. `keyColumn` defaults to
-the key label. Other labels become quoted columns of type text (including
+The key must directly select the entity identity. The adapter quotes
+physical names and creates columns of type text (including
 enum tokens), boolean or bigint. The PostgreSQL JSON projection admits
 2–50 fields including the key. The published GET pins the deployment and
 reads only this table. Removing a target row gives 404 until repair or
 another source write, even while a direct read can still return the row.
 
-Re-export deployments for `postgres-serial/10`. Existing direct field
-selectors retain their compact wire encoding. Upgrading an already published
-integer measure requires an explicit migration or a fresh store.
+Re-export deployments for `postgres-serial/11`. An existing unmaterialized
+source with the exact base pin can install the declared set in one step.
+Changing an installed set or upgrading a stored view from profile 10
+requires an explicit migration or a fresh store.
 
 ## Install and repair
 
@@ -107,8 +138,8 @@ separate baseline, catch-up, durable progress and source settlement. In this
 profile one database commit provides atomic visibility and recovery, including
 while the host is offline. It adds work and failure coupling to source writes.
 There is no replication slot or asynchronous consumer. Cross-store delivery,
-joined views, reverse dependencies, concurrent rebuild generations, arithmetic
-and multiple publications per deployment remain outside this profile.
+joined views, reverse dependencies, concurrent rebuild generations, and arithmetic remain outside this profile.
 
 The [live tests](examples/fulfillment/remainder.py) exercise a fresh install,
-transaction rollback, key moves, deletes, repair, wrong bindings and drift.
+transaction rollback, key moves, deletes, repair, wrong bindings, aliases, a private store,
+route-only redeployment and drift.

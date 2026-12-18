@@ -3252,7 +3252,7 @@ pub(crate) mod infra {
     };
     use serde::{Deserialize, Serialize};
     pub(crate) const ITEM_RULES: &str = "[{\"assumptions\":[\"Each partition has one conditional item with its receipts retained throughout the retry horizon. Seed membership is immutable and point reads observe current versions.\"],\"features\":[\"conditionalReceipt\",\"boundedRead\"],\"requirement\":\"atomic-receipts\"},{\"assumptions\":[\"Each partition has one conditional item with its receipts retained throughout the retry horizon. Seed membership is immutable and point reads observe current versions.\",\"The account preserves acknowledged state and receipts across restart.\"],\"features\":[\"conditionalReceipt\",\"boundedRead\",\"retainedReceipts\"],\"requirement\":\"durable-receipts\"}]";
-    pub(crate) const DEPLOYMENT: &str = "postgres-serial/10";
+    pub(crate) const DEPLOYMENT: &str = "postgres-serial/11";
     pub(crate) const PARTITION_LIMIT: usize = 8;
     pub(crate) const ADMISSION_LIMIT: u64 = 100000;
     pub(crate) const PROFILE: &str = "postgres-receipts/2";
@@ -3582,13 +3582,25 @@ pub(crate) mod infra {
     #[serde(deny_unknown_fields)]
     pub(crate) struct PublicationPlan {
         pub(in crate::plan) query: Read,
-        pub(crate) source: String,
-        pub(crate) table: String,
-        #[serde(rename = "keyColumn")]
-        pub(crate) key_column: String,
         pub(crate) key: String,
         pub(crate) maintenance: Maintenance,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
+    pub(crate) struct MaterializedTable {
+        pub(crate) target: Target,
+        pub(crate) resource: String,
+        pub(crate) table: String,
+        pub(crate) columns: Vec<(String, String)>,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
+    pub(crate) struct MaterializedGet {
+        pub(crate) name: String,
         pub(crate) path: String,
+        pub(crate) target: Target,
     }
 
     #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -3659,12 +3671,7 @@ pub(crate) mod infra {
             deserialize_with = "crate::plan::model::present"
         )]
         pub(crate) backfill: Option<L>,
-        #[serde(
-            default,
-            skip_serializing_if = "Option::is_none",
-            deserialize_with = "crate::plan::model::present"
-        )]
-        pub(crate) publication: Option<T>,
+        pub(crate) materializations: Vec<T>,
         pub(crate) entities: EntityExecution,
         pub(crate) processes: ProcessExecution,
         pub(crate) admission: Admission,
@@ -3676,8 +3683,11 @@ pub(crate) mod infra {
     pub(crate) struct DeploymentSpec<F> {
         pub(crate) profile: String,
         pub(crate) infrastructure:
-            Infrastructure<Placement, ImportPlan, BackfillPlan, PublicationPlan>,
+            Infrastructure<Placement, ImportPlan, BackfillPlan, MaterializedTable>,
         pub(crate) witnesses: Vec<Witness>,
+        pub(crate) publications: Vec<PublicationPlan>,
+        #[serde(rename = "materializedGets")]
+        pub(crate) materialized_gets: Vec<MaterializedGet>,
         pub(crate) program: F,
     }
 

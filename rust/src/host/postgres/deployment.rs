@@ -19,10 +19,13 @@ pub(super) struct Binding {
         infra::Placement,
         infra::ImportPlan,
         infra::BackfillPlan,
-        infra::PublicationPlan,
+        infra::MaterializedTable,
     >,
+    pub(super) publications: Vec<infra::PublicationPlan>,
+    #[serde(rename = "materializedGets")]
+    materialized_gets: Vec<infra::MaterializedGet>,
     #[serde(skip)]
-    pub(super) publication: Option<crate::plan::publication::Published>,
+    pub(super) readers: Vec<crate::plan::publication::Published>,
     #[serde(skip)]
     pub(super) backfill: Option<crate::plan::query::tables::BackfillSql>,
     witnesses: Vec<infra::Witness>,
@@ -206,24 +209,22 @@ impl PostgresDeployment {
             .ok_or_else(|| format!("deployment blocked {}", json!([Gap::InvalidCoordinator])))?
             .clone();
         let program = crate::plan::package_raw(spec.program)?;
-        let app = Application::load(program.as_bytes())?;
+        let mut app = Application::load(program.as_bytes())?;
+        let readers = crate::plan::publication::Published::link(
+            &mut app,
+            &spec.infrastructure,
+            &primary,
+            &spec.publications,
+            &spec.materialized_gets,
+            &fingerprint,
+        )?;
         let mut binding = Binding {
             atomic_resources: Vec::new(),
             durable_workflows: app.durable_workflows.clone(),
             atomic_workflows: app.atomic_workflows.clone(),
-            publication: spec
-                .infrastructure
-                .publication
-                .as_ref()
-                .map(|p| {
-                    crate::plan::publication::Published::prepare(
-                        &app,
-                        &spec.infrastructure,
-                        &primary,
-                        p,
-                    )
-                })
-                .transpose()?,
+            readers,
+            publications: spec.publications,
+            materialized_gets: spec.materialized_gets,
             primary,
             witnesses: spec.witnesses,
             profile: infra::DEPLOYMENT,
@@ -252,7 +253,7 @@ impl PostgresDeployment {
         }) {
             return Err("whole-attempt atomic workflows require host-local admission".into());
         }
-        if binding.publication.is_some() && !remotes.is_empty() {
+        if !binding.publications.is_empty() && !remotes.is_empty() {
             return Err("publication requires a single PostgreSQL authority".into());
         }
         if !binding.atomic_workflows.is_empty() && !remotes.is_empty() {
@@ -406,7 +407,7 @@ impl Settings {
             gaps.push(Gap::TransactionIsolation);
         }
         if self.synchronous_commit != binding.commit()
-            || ((binding.backfill.is_some() || binding.publication.is_some()) && !self.fsync)
+            || ((binding.backfill.is_some() || !binding.publications.is_empty()) && !self.fsync)
         {
             gaps.push(Gap::CommitMode);
         }

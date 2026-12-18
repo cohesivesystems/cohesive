@@ -17,36 +17,76 @@ def available := query Purchase "example/available" 1 {
   }
 }
 
-def output := materialize available {
-  table := "available_orders"
-  key := "id"
-  keyColumn := "order_key"
+def published := materialize available {
+  key := id
   maintenance := .transactional
-  path := "/available/{id}"
 }
 
-def direct : Application := { service with
-  entities := [{ Remainder.orders with concurrency := .serialized, queries := [summary, available] },
-               Benchmark.inventory, lines]
-  apis := service.apis ++ [{ name := "direct", endpoints := [.get "direct" "/direct/{id}" available] }] }
+def dispatchApi : Api where
+  name := "dispatch"
+  endpoints := [
+    .get "direct" "/direct/{id}" available,
+    .get "available" "/available/{id}" published,
+    .get "alias" "/alias/{id}" published
+  ]
 
-def withView (view : Publication) : Deployment := { Remainder.deployment with
-  application := direct
-  infrastructure := { Remainder.deployment.infrastructure with publication? := some view } }
+def output := storeView published (.postgres Benchmark.database) {
+  table := "available_orders"
+  columns := { id := "order_key", units := "count_units" }
+}
 
-#guard !(withView { output with path := "/orders/{id}" }).assurance.isOk
-#guard !(withView { output with key := "units" }).assurance.isOk
-#guard !(withView { output with keyColumn := "units" }).assurance.isOk
-#guard !(withView { output with path := "/bad/../{id}" }).assurance.isOk
+-- A second, private result from the same root. The source update maintains both.
+def statusOnly := query Purchase "example/hidden" 1 {
+  select { state := entity.status, ref := entity.id }
+}
+def hidden := materialize statusOnly { key := ref, maintenance := .transactional }
+def privateStore := storeView hidden (.postgres Benchmark.database) { table := "internal_state" }
+
+def withViews (stores : List ViewStore) (api := dispatchApi) : Deployment := { Remainder.deployment with
+  application := { service with
+    entities := [{ Remainder.orders with concurrency := .serialized, queries := [summary, available] },
+                 Benchmark.inventory, lines]
+    apis := service.apis ++ [api] }
+  infrastructure := { Remainder.deployment.infrastructure with materializations := stores } }
+
+#guard !(withViews []).assurance.isOk
+#guard !(withViews [output, output]).assurance.isOk
+#guard !(withViews [output, { privateStore with table := output.table }]).assurance.isOk
+#guard !(withViews [{ output with resource := "wrong" }]).assurance.isOk
+#guard !(withViews [{ output with columns := [("id", "units")] }]).assurance.isOk
+#guard !(withViews [{ output with columns := [("bad", "test")] }]).assurance.isOk
+#guard !(withViews [output] { name := "invalid", endpoints := [.get "dup" "/orders/{id}" published] }).assurance.isOk
+#guard !(withViews [output] { name := "invalid", endpoints := [.get "bad" "/bad/../{id}" published] }).assurance.isOk
 private def conflict := query Purchase "example/available" 1 {
   select { id := entity.id, units := entity.remaining }
 }
-#guard !(withView { output with «query» := conflict }).assurance.isOk
-#guard (withView output).assurance.isOk
+private def other := materialize conflict { key := id maintenance := .transactional }
+#guard !(withViews [{ output with model := other }]).assurance.isOk
+private def collision := query Purchase "orders/cancel" 1 {
+  select { id := entity.id, units := entity.remaining }
+}
+#guard !(withViews [{ privateStore with model := materialize collision {
+  key := id maintenance := .transactional } }] { name := "private", endpoints := [] }).assurance.isOk
+#guard (withViews [privateStore] { name := "private", endpoints := [] }).assurance.isOk
+#guard (withViews [output, privateStore]).assurance.isOk
+
+example : True := by
+  fail_if_success
+    let _ := materialize available { key := units maintenance := .transactional }
+  fail_if_success
+    let _ := materialize available { key := unknown maintenance := .transactional }
+  fail_if_success
+    let _ := storeView published (.postgres Benchmark.database) {
+      table := "test"
+      columns := { missing := "does_not_exist" }
+    }
+  fail_if_success
+    let _ := Endpoint.post "bad" "/bad/{id}" published
+  trivial
 
 example : available.eval [row{ id := "k", partition := "local", status := Status.member "packed",
     held := true, remaining := 3, released := 1, cancelledQuantity := 0 }] ⟨"local", "k"⟩ =
     some ("k", 1, true, Status.member "packed", "held", ()) := rfl
 
-#eval (withView output).exportVerified
+#eval (withViews [output, privateStore]).exportVerified
 end PublicationTests

@@ -132,6 +132,8 @@ structure ViewPolicy where
 
 /-- The protocol boundary. Private operations have no entry here. -/
 inductive Endpoint where
+  /-- A point GET with an exact stored-result requirement. -/
+  | materialized (name path : String) (view : Materialization)
   /-- Named route, including command response policy when applicable. -/
   | http (route : Http)
   /-- A read-only projection of an exact catalog query. -/
@@ -147,6 +149,7 @@ inductive Endpoint where
 
 /-- Exact operation exposed by this endpoint. -/
 def Endpoint.target : Endpoint → Ref
+  | .materialized _ _ m => m.projection.target
   | .http route => route.operation.target
   | .transaction _ _ _ target _ _ => target
   | .view _ _ target _ | .admission _ _ target _ => target

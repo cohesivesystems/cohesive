@@ -1,7 +1,9 @@
 """Run the keyed HTTP transaction contract against a disposable PostgreSQL 17."""
 import argparse
+import contextlib
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
+import http.client
 import json
 import os
 from pathlib import Path
@@ -52,21 +54,31 @@ def publication(args, tmp, url, sql):
         else:
             assert result.returncode != 0 and reason in result.stderr, result.stderr
 
-    def modified(**fields):
-        """Repackage to force independent Rust admission of the altered contract."""
+    def modified(section, **fields):
+        """Repackage after altering one contract, forcing independent Rust admission."""
         model = json.loads(raw)
-        model["infrastructure"]["publication"].update(fields)
+        owner = model["infrastructure"] if section == "materializations" else model
+        owner[section][0].update(fields)
         return package(tmp, json.dumps(model, separators=(",", ":")))
 
-    run("inspect-infra", modified(path="/orders/{id}"), "conflicting publication")
     def query(**fields):
-        """Keep the signed application unchanged while replacing its deployment query."""
-        definition = json.loads(raw)["infrastructure"]["publication"]["query"]
-        return modified(query={**definition, **fields})
+        """Keep the execution program unchanged while replacing its stored projection."""
+        definition = json.loads(raw)["publications"][0]["query"]
+        return modified("publications", query={**definition, **fields})
 
+    run("inspect-infra", modified("materializedGets", path="/orders/{id}"), "ambiguous route")
+    run("inspect-infra", modified("materializedGets", name="alias"), "duplicate name")
+    run("inspect-infra", modified("materializedGets", target=dict(id="example/available", revision=2)),
+        "unresolved materialized GET")
+    run("inspect-infra", modified("materializations", resource="absent"), "source coordinator")
+    run("inspect-infra", modified("materializations", target=dict(id="example/available", revision=2)),
+        "missing exact materialization store")
+    run("inspect-infra", modified("materializations", table="internal_state"), "dedicated table")
+    run("inspect-infra", modified("materializations", columns=[["id","a"],["units","a"]]),
+        "duplicate materialized column")
+    run("inspect-infra", modified("materializations", columns=[["id","a"]]), "query layout")
     run("inspect-infra", query(targetRevision=6), "unresolved root")
-    run("inspect-infra", modified(key="held"), "source identity")
-    run("inspect-infra", modified(keyColumn="state"), "duplicate publication column")
+    run("inspect-infra", modified("publications", key="held"), "source identity")
     run("inspect-infra", query(columns=[["id", "id"]]), "exactly one")
     for expression, problem in [
         (dict(entity="noSuchField"), "noSuchField"),
@@ -85,8 +97,22 @@ def publication(args, tmp, url, sql):
                             label="held" if held else "free")
             assert send(base, "GET", f"/direct/{key}", 200) == expected
             assert send(base, "GET", f"/available/{key}", 200) == expected
+            assert send(base, "GET", f"/alias/{key}", 200) == expected
 
         compare("legacy", 1, True, "Packed")
+        assert sql("SELECT count_units FROM available_orders WHERE order_key='legacy'") == "1"
+        assert sql("SELECT state FROM internal_state WHERE ref='legacy'") == "Packed"
+        send(base, "GET", "/internal_state/legacy", 404)
+        # A route-only redeployment must reopen the same installation. The old
+        # deployment revision is stale even though the storage contract matches.
+        moved = package(tmp, raw.replace("/alias/{id}", "/renamed/{id}"))
+        with serve(args, tmp, url, None, moved) as other:
+            send(other, "GET", "/alias/legacy", 404)
+            assert send(other, "GET", "/renamed/legacy", 200)["units"] == 1
+            with contextlib.closing(http.client.HTTPConnection(other.removeprefix("http://"), timeout=10)) as conn:
+                conn.request("GET", path, headers={"x-cohesive-revision": artifact.name})
+                response = conn.getresponse()
+                assert response.status == 412 and response.getheader("x-cohesive-revision") == moved.name
         compare("unpacked", 0, False, "Submitted")
         sql("""UPDATE cohesive.entities SET body=body || '{"held":false,"released":0}'
                WHERE key='race0'""")
@@ -94,7 +120,7 @@ def publication(args, tmp, url, sql):
         send(base, "POST", path, 405)
         send(base, "GET", path, 400, {})
         # A target write failure rolls back the source and its receipt.
-        sql("ALTER TABLE available_orders ADD CONSTRAINT forced CHECK (units > 0) NOT VALID")
+        sql("ALTER TABLE available_orders ADD CONSTRAINT forced CHECK (count_units > 0) NOT VALID")
         send(base, "POST", "/orders/legacy/ship", 503, dict(quantity=1))
         assert sql("SELECT body->>'released' FROM cohesive.entities WHERE key='legacy'") == "1"
         assert sql("SELECT count(*) FROM cohesive.receipts") == "0"
@@ -105,14 +131,19 @@ def publication(args, tmp, url, sql):
                WHERE key='legacy'""")
         send(base, "GET", path, 404)
         assert send(base, "GET", "/available/moved", 200)["units"] == 0
+        assert sql("SELECT count(*) FROM internal_state WHERE ref='legacy'") == "0"
+        assert sql("SELECT state FROM internal_state WHERE ref='moved'") == "Packed"
         sql("DELETE FROM cohesive.entities WHERE key='moved'")
+        assert sql("SELECT count(*) FROM internal_state WHERE ref='moved'") == "0"
         send(base, "GET", "/available/moved", 404)
         sql("DELETE FROM available_orders WHERE order_key='first'; INSERT INTO available_orders VALUES ('stale',42,false,'Packed','free')")
         send(base, "GET", "/available/first", 404)
         assert send(base, "GET", "/direct/first", 200)["units"] == 1
-        run("resync", modified(table="elsewhere"), "deployment mismatch")
+        run("resync", modified("materializations", table="elsewhere"), "deployment mismatch")
         assert sql("SELECT to_regclass('public.elsewhere') IS NULL") == "t"
+        sql("DELETE FROM internal_state WHERE ref='first'")
         run("resync")
+        assert sql("SELECT state FROM internal_state WHERE ref='first'") == "Packed"
         send(base, "GET", "/available/stale", 404)
         compare("first", 1, True, "Packed")
         sql("ALTER TABLE cohesive.entities DISABLE TRIGGER publish_row")
