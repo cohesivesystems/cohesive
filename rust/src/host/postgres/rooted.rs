@@ -7,7 +7,7 @@ use super::{
 use crate::BackfillPlan;
 #[cfg(feature = "mongodb")]
 use crate::host::mongo;
-use sqlx::{AssertSqlSafe, Connection, PgConnection};
+use sqlx::{AssertSqlSafe, Connection, PgConnection, Postgres, Transaction};
 use std::collections::BTreeMap;
 
 const INSTALL: &str = r#"
@@ -65,6 +65,136 @@ impl BackfillPlan {
         .ok_or_else(|| "no published generation for this revision".into())
     }
 
+    fn validate_refresh(
+        &self,
+        _resources: &BTreeMap<String, String>,
+        name: &str,
+        size: i64,
+    ) -> Result<()> {
+        if name.trim().is_empty() || !(1..=self.max_roots).contains(&size) {
+            return Err("expected a named view and a page size within maxRoots".into());
+        }
+        #[cfg(not(feature = "mongodb"))]
+        if !_resources.is_empty() || !self.documents.is_empty() {
+            return Err("document lookups require the mongodb feature".into());
+        }
+        Ok(())
+    }
+
+    async fn verify_root(&self, tx: &mut Transaction<'_, Postgres>) -> Result<()> {
+        // A non-unique ordering key could silently skip roots across LIMIT.
+        verify_table(
+            tx,
+            "public",
+            &self.table,
+            vec![self.key.clone()],
+            vec![(self.key.clone(), "text")],
+        )
+        .await
+    }
+
+    /// Refresh direct roots from current committed inputs. The caller delivers
+    /// complete logical images after the source commit and retries failures.
+    /// One delivery owns the published generation across all acquisition pages.
+    /// A pending rebuild must finish first. MongoDB reads are independent.
+    /// # Errors
+    /// Invalid changes, missing publication, bad bindings or failed acquisition
+    /// abort the transaction. A lost commit acknowledgement is safe to retry.
+    pub async fn apply_change(
+        &self,
+        resources: &BTreeMap<String, String>,
+        url: &str,
+        name: &str,
+        size: i64,
+        bytes: &[u8],
+    ) -> Result<()> {
+        let keys = self.affected(bytes)?;
+        self.validate_refresh(resources, name, size)?;
+        #[cfg(feature = "mongodb")]
+        return mongo::with_readers(&self.documents, resources, async |readers| {
+            self.refresh(url, name, size, &keys, readers).await
+        })
+        .await;
+        #[cfg(not(feature = "mongodb"))]
+        self.refresh(url, name, size, &keys).await
+    }
+
+    async fn refresh(
+        &self,
+        url: &str,
+        name: &str,
+        size: i64,
+        keys: &[String],
+        #[cfg(feature = "mongodb")] readers: &[mongo::Reader<'_>],
+    ) -> Result<()> {
+        let mut db = connect(url).await?;
+        let mut tx = db.begin().await.map_err(database)?;
+        // A fresh statement snapshot *after* acquiring the gate prevents a
+        // queued, older delivery from publishing a pre-lock source snapshot.
+        sqlx::query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+            .execute(&mut *tx)
+            .await
+            .map_err(database)?;
+        let generation: i64 = sqlx::query_scalar(
+            "SELECT id FROM public.cohesive_paged_generations
+             WHERE name=$1 AND revision=$2 AND last_root IS NULL FOR UPDATE",
+        )
+        .bind(name)
+        .bind(self.revision())
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(database)?
+        .ok_or("no published generation for this revision")?;
+        let pending: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM public.cohesive_paged_generations
+             WHERE name=$1 AND revision=$2 AND last_root IS NOT NULL)",
+        )
+        .bind(name)
+        .bind(self.revision())
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(database)?;
+        if pending {
+            return Err("rebuild in progress for this revision".into());
+        }
+        self.verify_root(&mut tx).await?;
+        for page in keys.chunks(size as usize) {
+            let roots: Vec<Json> = sqlx::query_scalar(AssertSqlSafe(self.by_keys.as_str()))
+                .bind(page)
+                .bind(page.len() as i64 + 1)
+                .fetch_all(&mut *tx)
+                .await
+                .map_err(database)?;
+            let ids = self.keys(&roots)?;
+            if ids.iter().any(|id| !page.contains(id)) || ids.windows(2).any(|w| w[0] >= w[1]) {
+                return Err("unexpected or repeated root in refresh".into());
+            }
+            let missing: Vec<_> = page.iter().filter(|id| !ids.contains(id)).collect();
+            if !missing.is_empty() {
+                sqlx::query(
+                    "DELETE FROM public.cohesive_paged_documents WHERE scope=$1 AND root=ANY($2)",
+                )
+                .bind(generation)
+                .bind(missing)
+                .execute(&mut *tx)
+                .await
+                .map_err(database)?;
+            }
+            if !ids.is_empty() {
+                self.replace(
+                    &mut tx,
+                    generation,
+                    &ids,
+                    roots,
+                    #[cfg(feature = "mongodb")]
+                    readers,
+                )
+                .await?;
+            }
+        }
+        tx.commit().await.map_err(database)
+    }
+
     /// Build or continue a named view with stable inputs. Each nonempty page
     /// commits its documents and cursor together. A final empty scan promotes
     /// the candidate and retires its predecessor in one transaction.
@@ -80,26 +210,26 @@ impl BackfillPlan {
         name: &str,
         size: i64,
     ) -> Result<()> {
-        if name.trim().is_empty() || !(1..=self.max_roots).contains(&size) {
-            return Err("expected a named view and a page size within maxRoots".into());
-        }
-        #[cfg(not(feature = "mongodb"))]
-        if !resources.is_empty() || !self.documents.is_empty() {
-            return Err("document lookups require the mongodb feature".into());
-        }
+        self.validate_refresh(resources, name, size)?;
         #[cfg(feature = "mongodb")]
-        let readers = mongo::prepare(&self.documents, resources).await?;
+        return mongo::with_readers(&self.documents, resources, async |readers| {
+            self.build(url, name, size, readers).await
+        })
+        .await;
+        #[cfg(not(feature = "mongodb"))]
+        self.build(url, name, size).await
+    }
+
+    async fn build(
+        &self,
+        url: &str,
+        name: &str,
+        size: i64,
+        #[cfg(feature = "mongodb")] readers: &[mongo::Reader<'_>],
+    ) -> Result<()> {
         let mut db = connect(url).await?;
         let mut tx = db.begin().await.map_err(database)?;
-        // A non-unique ordering key could silently skip roots across LIMIT.
-        verify_table(
-            &mut tx,
-            "public",
-            &self.table,
-            vec![self.key.clone()],
-            vec![(self.key.clone(), "text")],
-        )
-        .await?;
+        self.verify_root(&mut tx).await?;
         let generation: i64 = sqlx::query_scalar(
             "INSERT INTO public.cohesive_paged_generations(name,revision,last_root) VALUES($1,$2,'')
              ON CONFLICT (name,revision) WHERE last_root IS NOT NULL
@@ -112,7 +242,7 @@ impl BackfillPlan {
                 generation,
                 size,
                 #[cfg(feature = "mongodb")]
-                &readers,
+                readers,
             )
             .await?
         {}
@@ -170,12 +300,41 @@ impl BackfillPlan {
             return Ok(false);
         }
         let ids = self.keys(&roots)?;
+        self.replace(
+            &mut tx,
+            generation,
+            &ids,
+            roots,
+            #[cfg(feature = "mongodb")]
+            readers,
+        )
+        .await?;
+        sqlx::query("UPDATE public.cohesive_paged_generations SET last_root=$2 WHERE id=$1")
+            .bind(generation)
+            .bind(ids.last())
+            .execute(&mut *tx)
+            .await
+            .map_err(database)?;
+        tx.commit().await.map_err(database)?;
+        Ok(true)
+    }
+
+    // Pages and deliveries have different transaction boundaries, but hydration,
+    // row limits, ordering, optional joins and document writes must agree.
+    async fn replace(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        generation: i64,
+        ids: &[String],
+        roots: Vec<Json>,
+        #[cfg(feature = "mongodb")] readers: &[mongo::Reader<'_>],
+    ) -> Result<()> {
         let mut children = Vec::with_capacity(self.children.len());
         for sql in &self.children {
             let rows: Vec<Json> = sqlx::query_scalar(AssertSqlSafe(sql.as_str()))
-                .bind(&ids)
+                .bind(ids)
                 .bind(self.source_rows + 1)
-                .fetch_all(&mut *tx)
+                .fetch_all(&mut **tx)
                 .await
                 .map_err(database)?;
             if rows.len() > self.source_rows as usize {
@@ -197,21 +356,16 @@ impl BackfillPlan {
         let rows = self.project(roots, children, snapshot)?;
         sqlx::query(
             "INSERT INTO public.cohesive_paged_documents(scope,root,body)
-                     SELECT $1,root,body FROM unnest($2::text[],$3::jsonb[]) AS docs(root,body)",
+                     SELECT $1,root,body FROM unnest($2::text[],$3::jsonb[]) AS docs(root,body)
+                     ON CONFLICT(scope,root) DO UPDATE SET body=EXCLUDED.body
+                     WHERE cohesive_paged_documents.body IS DISTINCT FROM EXCLUDED.body",
         )
         .bind(generation)
-        .bind(&ids)
+        .bind(ids)
         .bind(rows)
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await
         .map_err(database)?;
-        sqlx::query("UPDATE public.cohesive_paged_generations SET last_root=$2 WHERE id=$1")
-            .bind(generation)
-            .bind(ids.last())
-            .execute(&mut *tx)
-            .await
-            .map_err(database)?;
-        tx.commit().await.map_err(database)?;
-        Ok(true)
+        Ok(())
     }
 }

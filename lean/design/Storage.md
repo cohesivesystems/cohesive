@@ -711,10 +711,50 @@ stable sources across the entire scan and retries. Use a fresh instance
 if previously scanned inputs changed during an interrupted build.
 
 The [impact compiler](../../src/Cohesive.Storage/Materialization/MaterializationImpactPlanCompiler.cs)
-also derives inverse routes and history needs. Here the collection owner
-comes from the mapping itself. Incremental delivery, old and new owner
-invalidation, dependency indexes, concurrent change
-catch-up and generation administration remain outside this rebuild profile.
+also derives inverse routes and history needs. Here the compiler admits
+direct owner paths. For a Stop move, both sides of the update are required.
+The [Lean reference](../Tests/Nested.lean) and Rust use the mapping's
+identity and owner paths, including when physical column names differ.
+
+## Refresh a published rooted projection
+
+After committing a source change, send a single JSON object on stdin (up to
+2 MiB). Use logical input and field names. An insert carries `after`, a
+delete carries `before` and an update carries both. The producer must supply
+complete images. Omitting a previous owner makes a move indistinguishable
+from an insert. Use `Rooted.Change.update` in Lean to require both rows.
+
+```json
+{"input":"stops",
+ "before":{"id":"x","loadId":"Z","sequence":10,"facilityId":"east"},
+ "after":{"id":"x","loadId":"Q","sequence":-2,"facilityId":"shared"}}
+```
+
+```sh
+cohesive-runtime mapping-backfill documents.cohesive affected < move.json
+cohesive-runtime mapping-backfill documents.cohesive apply search 1 < move.json
+```
+
+For the [nested example](../Tests/Nested.lean), `affected` returns
+`["Z","Q"]` offline. Equal keys collapse to one entry. A Load image routes
+by its own ID. A Stop routes by its owner even when that owner no longer
+exists. Unknown sources and malformed images fail before source acquisition.
+
+`apply` locks the published generation of the exact revision before reading
+current PostgreSQL rows at READ COMMITTED. It uses the point query shown as
+`byKeys` in `explain`, deletes absent roots and hydrates present roots through
+the same bounded acquisition and projection as a rebuild. With size one
+the move requires two pages. Both commit together. Failure on the second
+page rolls back the first. Acknowledge only after success. Duplicate or
+out-of-order deliveries recompute current data, including current optional
+lookups. Unchanged documents skip the update.
+
+This is caller-driven delivery. No feed, durable receipt or automatic
+retry is installed. Keep sources stable during a rebuild and its retries.
+An unpublished or pending generation blocks refresh, so retry after
+publication. C# can track changes during a private rebuild. This adapter
+does not yet maintain that catch-up history or a reverse index for
+Facility changes.
 
 ## Enrich a child collection from MongoDB
 
@@ -764,7 +804,7 @@ both published forms for globally unique IDs after dropping the Load table.
 Like [RootedPage](../../src/Cohesive.Relations/Authoring/RootedPage.cs),
 the host finishes the owner batch before deriving distinct lookup keys.
 The [reader](../../rust/src/host/mongo.rs) validates the collection once
-per build and issues one projected `$in` find per nonempty input key set
+per build or delivery and issues one projected `$in` find per nonempty input key set
 under simple collation. A cursor may require multiple network exchanges.
 It drains that cursor with the same extra-row sentinel as the SQL reader.
 Empty key sets skip the find. The shared snapshot evaluator indexes matches
@@ -776,7 +816,7 @@ PostgreSQL holds the generation lock across these reads. Publication is
 atomic in PostgreSQL only. Keep both stores and their bindings stable across
 the whole build and any retry. There is no distributed snapshot, change
 catch-up or persistent reverse dependency index yet. In particular, an absent
-Facility that arrives later needs a fresh build. The C# dependency tracking
+Facility that arrives later needs a rebuild or explicit owner refresh. The C# dependency tracking
 for absent keys remains a requirement for incremental maintenance.
 
 To check source errors and restart locally, pull `mongo:8.0` and

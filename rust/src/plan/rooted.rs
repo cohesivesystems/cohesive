@@ -612,6 +612,18 @@ mod tests {
         assert_eq!(plan.children.len(), 2);
         assert!(plan.children[1].contains("owner"));
         assert!(plan.children.iter().all(|sql| sql.ends_with("LIMIT $2")));
+        #[cfg(feature = "host")]
+        {
+            // The second collection still routes via its logical owner field.
+            let change = br#"{"input":"extras","before":{"id":"a","fk":"Z","n":1},
+                              "after":{"id":"a","fk":"A","n":2}}"#;
+            assert_eq!(plan.affected(change).unwrap(), ["Z", "A"]);
+            assert!(
+                plan.affected(br#"{"input":"extras","after":{"id":"a","owner":"A","n":2}}"#)
+                    .is_err()
+            );
+            assert!(plan.by_keys.contains("= ANY($1)"));
+        }
     }
 
     #[test]

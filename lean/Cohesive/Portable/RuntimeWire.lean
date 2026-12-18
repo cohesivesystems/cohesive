@@ -20,6 +20,16 @@ abbrev Payload := Json
 /-- An object whose field types are supplied by a linked shape. -/
 abbrev Object := Std.TreeMap String Json
 
+/-- Direct rooted refresh. Supply at least one complete logical row. -/
+structure RootedChange where
+  /-- Logical root or child collection in the mapping. -/
+  input : String
+  /-- Required for updates and deletes, omitted on insert. -/
+  before? : Option Payload := none
+  /-- Required for updates and inserts, omitted on delete. -/
+  after? : Option Payload := none
+  deriving ToJson
+
 /-- HTTP uses this header for the optional request pin and actual response revision. -/
 def revisionHeader := "x-cohesive-revision"
 

@@ -2984,6 +2984,25 @@ pub(crate) mod runtime {
         pub(crate) args: Object,
     }
 
+    #[cfg(feature = "host")]
+    #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
+    pub(crate) struct RootedChange {
+        pub(crate) input: String,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::plan::model::present"
+        )]
+        pub(crate) before: Option<serde_json::Value>,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::plan::model::present"
+        )]
+        pub(crate) after: Option<serde_json::Value>,
+    }
+
     #[cfg(any(test, not(feature = "host")))]
     #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
     pub(crate) struct Preview(pub(crate) Object, pub(crate) serde_json::Value);

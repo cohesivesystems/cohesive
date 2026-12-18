@@ -19,9 +19,28 @@ pub(crate) struct Reader<'a> {
     projection: Document,
 }
 
-pub(crate) async fn prepare<'a>(
+// A short-lived CLI can drop Tokio while the driver is still returning
+// sessions to its pool. Drain every client, including partial setup failures.
+pub(crate) async fn with_readers(
+    edges: &[DocumentLookup],
+    resources: &BTreeMap<String, String>,
+    run: impl AsyncFnOnce(&[Reader<'_>]) -> Result<()>,
+) -> Result<()> {
+    let mut clients = Vec::new();
+    let result = match prepare(edges, resources, &mut clients).await {
+        Ok(readers) => run(&readers).await,
+        Err(error) => Err(error),
+    };
+    for client in clients {
+        client.shutdown().await;
+    }
+    result
+}
+
+async fn prepare<'a>(
     edges: &'a [DocumentLookup],
     resources: &BTreeMap<String, String>,
+    clients: &mut Vec<Client>,
 ) -> Result<Vec<Reader<'a>>> {
     let mut databases = BTreeMap::new();
     let mut readers = Vec::new();
@@ -34,6 +53,7 @@ pub(crate) async fn prepare<'a>(
             let client = Client::with_uri_str(url)
                 .await
                 .map_err(|_| format!("invalid MongoDB resource {domain}"))?;
+            clients.push(client.clone());
             let db = client
                 .default_database()
                 .ok_or_else(|| format!("{domain}: expected a database name"))?;

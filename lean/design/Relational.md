@@ -151,6 +151,10 @@ projection checks the groups it actually selects. Compare the interpreters on
 admitted snapshots. PostgreSQL acquires only children of the current page.
 Its stable-input assumption and publication protocol are described in
 [Storage](Storage.md#publish-a-rooted-projection-in-postgresql).
+For [incremental refresh](Storage.md#refresh-a-published-rooted-projection),
+`Rooted.Mapping.affected` interprets the same key and collection predicate
+over before and after images. A direct child change names its owners.
+A lookup change needs a reverse dependency route and is rejected.
 
 Catalog scans carry entity revisions and trusted partition filters. Snapshot
 bags carry no such authority. Keep this boundary explicit. The rooted profile

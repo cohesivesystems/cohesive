@@ -154,8 +154,37 @@ def tables := [
 ]
 def directory := search.mongo (path% facilities) "directory" "facilities" [("id","_id"),("name","Name")]
 
-def main : IO Unit := do
+def stopRows : Path Inputs (.collection Stop) := path% stops
+def loadRows : Path Inputs (.collection Load) := path% loads
+def a : Record Stop := ("x","Z",10,"east",())
+def b : Record Stop := ("x","Q",-2,"shared",())
+
+#guard (do
+  let m ← search.mapping "load/search" 2 "test"
+  m.affected stopRows (.update a b)) matches .ok ["Z", "Q"]
+
+#guard (do
+  let m ← search.mapping "load/search" 2 "test"
+  m.affected (db := Inputs) (row := Facility) (path% facilities) (.delete ("east","Pier",())))
+  matches .error _
+
+private def delivery (m : Rooted.Mapping Load) (source : Path Inputs (.collection row))
+    (c : Rooted.Change row) : IO Unit := do
+  let wire ← IO.ofExcept (c.toWire source)
+  let keys ← IO.ofExcept (m.affected source c)
+  IO.println (Lean.toJson (wire, keys)).compress
+
+def main (args : List String) : IO Unit := do
   let m ← IO.ofExcept (search.mapping "load/search" 2 "test")
+  if args == ["changes"] then
+    for change in [Rooted.Change.insert a, .delete b, .update a b, .update b a,
+        .update a ("x","Z",-2,"shared",())] do
+      delivery m stopRows change
+    let first : Record Load := ("A","first",())
+    for change in [Rooted.Change.insert first, .delete first,
+        .update first ("A","edited",()), .update first ("B","moved",())] do
+      delivery m loadRows change
+    return
   for invalid in [[], [directory, directory], [{directory with domain := "ops"}],
       [{directory with rename := []}], [{directory with rename := [("id","_id"),("name","a.b")]}]] do
     if (m.backfill tables 5 20 invalid).isOk then throw (IO.userError "invalid binding admitted")

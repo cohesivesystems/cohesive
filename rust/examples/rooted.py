@@ -212,9 +212,9 @@ def backfill(host, package):
         cwd=ROOT / "lean").strip()
     plan = package(raw)
     with temporary_postgres("postgres:17-alpine") as (url, sql):
-        def call(*args, artifact=plan, error=None):
+        def call(*args, artifact=plan, error=None, message=None):
             """Launch a fresh process for every request, including retries."""
-            result = subprocess.run([host, "mapping-backfill", artifact, *args], timeout=15,
+            result = subprocess.run([host, "mapping-backfill", artifact, *args], timeout=15, input=message,
                                     env=dict(os.environ, COHESIVE_RESOURCE_ops=url),
                                     capture_output=True, text=True)
             if error:
@@ -272,8 +272,11 @@ def backfill(host, package):
         sql("delete from roots where id='A'; insert into items select i::text,'E',i from generate_series(1,5) i")
         call("build", "v", "1", error="source row limit")
         assert sql(progress) == "D" and call("get", "v", "A") == expected
+        stale = json.dumps({"input": "roots", "after": {"id": "A", "ref": None}})
+        call("apply", "v", "1", message=stale, error="rebuild in progress")
         sql("delete from items where id='5'")
         call("build", "v", "1")
+        call("apply", "v", "1", message=stale)
         sql("drop table roots,items")
         assert call("get", "v", "A") is None
         assert len(call("get", "v", "E")["items"]) == 4
@@ -316,13 +319,13 @@ def mongo_failure(host, plan, standalone):
             port = docker("port", cid, "27017/tcp").rsplit(":", 1)[1]
             directory = f"mongodb://127.0.0.1:{port}/fixture?directConnection=true&serverSelectionTimeoutMS=5000"
 
-            def invoke(*args, error=None, artifact=plan):
+            def invoke(*args, error=None, artifact=plan, message=None):
                 """Cold reads and initialization omit the directory resource entirely."""
                 env = dict(os.environ, COHESIVE_RESOURCE_ops=url)
                 env.pop("COHESIVE_RESOURCE_directory", None)
-                if args[0] == "build":
+                if args[0] in ("build", "apply"):
                     env["COHESIVE_RESOURCE_directory"] = directory
-                run = subprocess.run([host, "mapping-backfill", artifact, *args], env=env,
+                run = subprocess.run([host, "mapping-backfill", artifact, *args], env=env, input=message,
                                      timeout=15, capture_output=True, text=True)
                 if error:
                     assert run.returncode and error in run.stderr, run
@@ -345,19 +348,60 @@ def mongo_failure(host, plan, standalone):
             assert sql("select last_root from cohesive_paged_generations") == "A"
             assert sql("select root from cohesive_paged_documents") == "A"
             invoke("get", "v", "A", error="no published generation")
+            before = {"id": "a", "loadId": "A", "sequence": 1, "facilityId": "east"}
+            move = json.dumps({"input": "stops", "before": before, "after": dict(before, loadId="B")})
+            invoke("apply", "v", "1", message=move, error="no published generation")
             docker(*shell, 'db.facilities.deleteOne({_id:"late"})')
             # Only the uncommitted page changed. Its missing target now yields null.
             invoke("build", "v", "1")
             # The same projection can also drive publication, without any Load input.
-            sql("drop table loads")
+            sql("alter table loads rename to saved_loads")
             invoke("build", "visits", "2", artifact=standalone)
             for load, stop in [("A", "a"), ("B", "b")]:
                 item = invoke("get", "visits", stop, artifact=standalone)
                 assert invoke("get", "v", load)["Stops"] == [item]
             assert invoke("get", "v", "A")["Stops"][0]["FacilityName"] == "East"
             assert invoke("get", "v", "B")["Stops"] == [{"Id": "b", "Sequence": 1, "FacilityName": None}]
+            # A would lose its last child on page one. Fail page two after that write.
+            sql("alter table saved_loads rename to loads; update stops set load_id='B' where id='a'")
+            docker(*shell, 'db.facilities.insertOne({_id:"late",Name:null})')
+            invoke("apply", "v", "1", message=move, error="malformed or missing BSON field")
+            assert [item["Id"] for item in invoke("get", "v", "A")["Stops"]] == ["a"]
+            assert [item["Id"] for item in invoke("get", "v", "B")["Stops"]] == ["b"]
+            docker(*shell, 'db.facilities.deleteOne({_id:"late"})')
+            for size in ("1", "2"):
+                invoke("apply", "v", size, message=move)
+                assert invoke("get", "v", "A")["Stops"] == []
+                assert [item["Id"] for item in invoke("get", "v", "B")["Stops"]] == ["a", "b"]
+            sql("delete from loads where id='B'")
+            invoke("apply", "v", "1", message=move)
+            assert invoke("get", "v", "B") is None
         finally:
             docker("rm", "-f", cid)
+
+
+def changes(host, plan):
+    """Compare direct impact against Lean and reject incomplete or ambiguous images offline."""
+    vectors = subprocess.check_output(
+        ["lake", "env", "lean", "-DwarningAsError=true", "--run", "Tests/Nested.lean", "changes"],
+        cwd=ROOT / "lean").splitlines()
+    command = [host, "mapping-backfill", plan, "affected"]
+    assert len(vectors) == 9
+    for vector in vectors:
+        request, expected = json.loads(vector)
+        result = subprocess.check_output(command, input=json.dumps(request).encode())
+        assert json.loads(result) == expected
+    row = json.loads(vectors[0])[0]["after"]
+    invalid = [{"input": "stops"}, {"input": "facilities", "after": {"id": "a", "name": "X"}},
+               {"input": "stops", "after": row, "before": None},
+               {"input": "stops", "after": row, "extra": 1}]
+    for bad in [{}, [], dict(row, sequence=True), dict(row, extra="x"),
+                dict(row, loadId=""), dict(row, id="")]:
+        invalid.append({"input": "stops", "before": bad, "after": row})
+    for raw in [json.dumps(value) for value in invalid] + [
+            '{"input":"stops","before":{"id":"a","id":"b","loadId":"A","sequence":0,"facilityId":"f"}}']:
+        result = subprocess.run(command, input=raw, capture_output=True, text=True)
+        assert result.returncode and not result.stdout, raw
 
 
 def nested(host, package, mongo):
@@ -369,9 +413,10 @@ def nested(host, package, mongo):
     raw, *vectors = grouped.splitlines()
     standalone, *own = driver.splitlines()
     assert len(vectors) == 10 and len(own) == 8
+    changes(host, package(raw))
     if mongo:
         mongo_failure(host, package(raw), package(standalone))
-        print("MongoDB missing source, page rollback, standalone and collected reads passed")
+        print("MongoDB missing source, move rollback, retry, standalone and collected reads passed")
     plan = package(json.dumps(json.loads(raw)["mapping"]).encode())
     compare_rows(host, plan, vectors)
     compare_rows(host, package(json.dumps(json.loads(standalone)["mapping"]).encode()), own)

@@ -1,3 +1,5 @@
+import Cohesive.Portable.RuntimeWire
+import Cohesive.Model.Json
 import Cohesive.Portable.SchemaWire
 import Cohesive.Relations.RootedProjection
 import Cohesive.Portable.PlacementWire
@@ -149,7 +151,7 @@ structure RootedBackfill where
   mapping : RootedSpec
   /-- Tables in the same resource as the published generation. -/
   tables : List Placement.RootedTable
-  /-- Largest permitted number of roots in a single commit. -/
+  /-- Maximum roots per acquisition page. One change may span two pages. -/
   maxRoots : Nat
   /-- Maximum rows from each related input before the page fails. -/
   sourceRows : Nat
@@ -281,6 +283,53 @@ def Relation.mapping (q : Relation db result) (id : String) (revision : Nat) (so
   let (fields, optional, children) ← mappingFields q.key none (ChildProjection.ofFields q.projection)
   let name ← direct q.root
   return { id, revision, source, root := { name, key := q.key, columns := ⟨fields⟩ }, optional, children }
+
+/-- A complete image on each applicable side of a committed source change.
+Images identify work. Projection always reads current rows. -/
+inductive Change (row : Shape) where
+  /-- Newly present row. -/
+  | insert (after : Record row)
+  /-- Previous and current row, including both owners on a move. -/
+  | update (before after : Record row)
+  /-- Last known row before removal. -/
+  | delete (before : Record row)
+
+private def Change.images : Change row → Option (Record row) × Option (Record row)
+  | .insert a => (none, some a)
+  | .update b a => (some b, some a)
+  | .delete b => (some b, none)
+
+/-- Encode a delivery using logical field names, independent of storage aliases. -/
+def Change.toWire (c : Change row) (source : Path db (.collection row)) :
+    Except String Wire.Runtime.RootedChange := do
+  let (b, a) := c.images
+  return ⟨← direct source, b.map (encode row), a.map (encode row)⟩
+
+private def Change.keys (c : Change row) (key owner : Path row text) :
+    Except String (List String) := do
+  let (b, a) := c.images
+  let mut keys := []
+  for image in b.toList ++ a.toList do
+    let id := key.read image
+    let root := owner.read image
+    if id.isEmpty || root.isEmpty then throw "empty identity or owner"
+    keys := root :: keys
+  return keys.reverse.eraseDups
+
+/-- Derive distinct refresh keys in before/after order from the admitted
+mapping. Lookup changes would need a reverse index and have no direct route. -/
+def Mapping.affected (m : Mapping s) (source : Path db (.collection row)) (c : Change row) :
+    Except String (List String) := do
+  let name ← direct source
+  if name == m.root.name then
+    if h : s = row then
+      let key : Path row text := h ▸ m.root.key
+      return ← c.keys key key
+  for child in m.children do
+    if name == child.input.name then
+      if h : child.row = row then
+        return ← c.keys (h ▸ child.input.key) (h ▸ child.owner)
+  throw s!"{name}: expected root or direct child input"
 
 /-- Resolve a flat, named projection for either a read or a relational write. -/
 def directColumns (columns : RecordProjection s) : Except String (List (String × String)) := do

@@ -8,6 +8,20 @@ use database::read_file;
 use std::io::BufRead;
 use std::{env, time::Instant};
 
+fn delivery() -> Result<Vec<u8>, String> {
+    use std::io::Read;
+    let mut input = Vec::new();
+    const LIMIT: u64 = 2 * 1024 * 1024;
+    std::io::stdin()
+        .take(LIMIT + 1)
+        .read_to_end(&mut input)
+        .map_err(|e| e.to_string())?;
+    if input.len() as u64 > LIMIT {
+        return Err("oversize delivery".into());
+    }
+    Ok(input)
+}
+
 #[tokio::main]
 async fn main() -> Result<(), String> {
     let start = Instant::now();
@@ -16,6 +30,10 @@ async fn main() -> Result<(), String> {
         && cmd == "mapping-backfill"
     {
         let plan = cohesive_host::BackfillPlan::load(&read_file(path)?)?;
+        if rest == ["affected"] {
+            println!("{}", serde_json::json!(plan.affected(&delivery()?)?));
+            return Ok(());
+        }
         if rest == ["explain"] {
             println!("{}", plan.explain());
             return Ok(());
@@ -28,7 +46,7 @@ async fn main() -> Result<(), String> {
                 .map_err(|_| "missing PostgreSQL resource")?;
             match rest {
                 [op] if op == "init" => plan.initialize(&url).await?,
-                [op, name, size] if op == "build" => {
+                [op, name, size] if op == "build" || op == "apply" => {
                     let resources = plan
                         .lookup_domains()
                         .map(|domain| {
@@ -37,13 +55,12 @@ async fn main() -> Result<(), String> {
                             Ok::<_, String>((domain.to_owned(), url))
                         })
                         .collect::<Result<_, _>>()?;
-                    plan.rebuild(
-                        &resources,
-                        &url,
-                        name,
-                        size.parse().map_err(|_| "expected integer page size")?,
-                    )
-                    .await?
+                    let size = size.parse().map_err(|_| "expected integer page size")?;
+                    if op == "apply" {
+                        plan.apply_change(&resources, &url, name, size, &delivery()?).await?
+                    } else {
+                        plan.rebuild(&resources, &url, name, size).await?
+                    }
                 }
                 [op, name, key] if op == "get" => println!(
                     "{}",
@@ -51,7 +68,7 @@ async fn main() -> Result<(), String> {
                         .await?
                         .unwrap_or(serde_json::Value::Null)
                 ),
-                _ => return Err("expected init, build NAME SIZE, get NAME KEY or explain".into()),
+                _ => return Err("expected init, build NAME SIZE, apply NAME SIZE, affected, get NAME KEY or explain".into()),
             }
             return Ok(());
         }
@@ -173,17 +190,8 @@ async fn main() -> Result<(), String> {
         && cmd == "resume"
         && files.len() == 2
     {
-        use std::io::Read;
         let runtime = database::bind(Runtime::load(&read_file(path)?)?, files)?;
-        let mut input = Vec::new();
-        const LIMIT: u64 = 2 * 1024 * 1024;
-        std::io::stdin()
-            .take(LIMIT + 1)
-            .read_to_end(&mut input)
-            .map_err(|e| e.to_string())?;
-        if input.len() as u64 > LIMIT {
-            return Err("oversize delivery".into());
-        }
+        let input = delivery()?;
         println!(
             "{}",
             runtime

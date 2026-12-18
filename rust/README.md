@@ -10,8 +10,11 @@ For an ordered collection with optional lookups, compile a
 `cohesive mapping ENTRY FILE`. The command `cohesive-runtime mapping FILE`
 reads one complete JSON snapshot per line. For [paged PostgreSQL publication](../lean/design/Storage.md#publish-a-rooted-projection-in-postgresql),
 use `mapping-backfill` to prepare, rebuild and read a named view.
+For [incremental maintenance](../lean/design/Storage.md#refresh-a-published-rooted-projection),
+`mapping-backfill FILE affected` explains one logical change from stdin and
+`mapping-backfill FILE apply NAME SIZE` refreshes both owners atomically.
 Build with `--features mongodb` to [enrich a child collection](../lean/design/Storage.md#enrich-a-child-collection-from-mongodb)
-from a separate MongoDB database during a PostgreSQL rebuild.
+from a separate MongoDB database during a PostgreSQL rebuild or refresh.
 For [live SQLite mappings](../lean/design/Storage.md#filter-a-lookup-across-sqlite-databases),
 use `mapping-explain FILE` to inspect snapshot boundaries and local evaluation,
 then `mapping-live FILE` to send one argument object per line. The latter

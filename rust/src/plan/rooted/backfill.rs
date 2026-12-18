@@ -28,6 +28,7 @@ pub struct BackfillPlan {
     domain: String,
     pub(crate) table: String,
     pub(crate) key: String,
+    pub(crate) by_keys: String,
     pub(crate) first: String,
     pub(crate) after: String,
     pub(crate) children: Vec<String>,
@@ -46,6 +47,12 @@ fn bounded(query: Select, slots: &[&str]) -> Check<String> {
         return Err("unexpected backfill parameter layout".into());
     }
     Ok(sql.into_parts().0)
+}
+
+// Both point refresh and child acquisition bind the whole page as one array.
+fn keyed(query: Select, key: Expr) -> Check<String> {
+    let predicate = Expr::EqualAny(Box::new(key), Box::new(param("owners")));
+    bounded(query.filter(predicate), &["owners", "limit"])
 }
 
 impl BackfillPlan {
@@ -88,6 +95,7 @@ impl BackfillPlan {
         let (key, scan) = acquisition(root, &spec.root, None)?;
         let id = col("t", &key).binary_text();
         let scan = scan.order_by(id.clone());
+        let by_keys = keyed(scan.clone(), id.clone())?;
         let first = bounded(scan.clone(), &["limit"])?;
         let after = bounded(
             scan.filter(id.binary(Op::Gt, param("after"))),
@@ -152,11 +160,7 @@ impl BackfillPlan {
                 &child.input,
                 Some(&child.owner),
             )?;
-            let predicate = Expr::EqualAny(
-                Box::new(col("t", &owner).binary_text()),
-                Box::new(param("owners")),
-            );
-            children.push(bounded(query.filter(predicate), &["owners", "limit"])?);
+            children.push(keyed(query, col("t", &owner).binary_text())?);
         }
         if mongo.as_ref().map(Vec::len) != (!documents.is_empty()).then_some(documents.len()) {
             return Err("unexpected MongoDB bindings".into());
@@ -167,6 +171,7 @@ impl BackfillPlan {
             domain: root.domain.clone(),
             table: root.table.clone(),
             key,
+            by_keys,
             first,
             after,
             children,
@@ -175,7 +180,52 @@ impl BackfillPlan {
         })
     }
 
-    /// Additional named resources required only while rebuilding.
+    /// Compute the ordered, distinct roots named by complete logical images.
+    /// This is also the offline explanation of a delivery. No image supplies output data.
+    /// # Errors
+    /// Rejects malformed images, missing identities and sources without a direct route.
+    #[cfg(feature = "host")]
+    pub fn affected(&self, bytes: &[u8]) -> Check<Vec<String>> {
+        let change: crate::plan::codec::runtime::RootedChange =
+            super::strict::request_object(bytes).map_err(|e| format!("rooted change: {e}"))?;
+        let spec = &self.mapping.spec;
+        let (source, owner) = if change.input == spec.root.name {
+            (&spec.root, &spec.root.key)
+        } else {
+            let child = spec
+                .children
+                .iter()
+                .find(|c| c.input.name == change.input)
+                .ok_or_else(|| format!("{}: expected root or direct child input", change.input))?;
+            (&child.input, &child.owner)
+        };
+        let mut keys = Vec::with_capacity(2);
+        for (index, image) in [change.before, change.after].into_iter().enumerate() {
+            let Some(image) = image else { continue };
+            let row = image.as_object().ok_or("expected a logical row")?;
+            source.check_row(row, index, &Default::default())?;
+            if row.len() != source.fields.0.len() {
+                return Err(format!("{}: unexpected image fields", source.name));
+            }
+            let text = |field: &str| {
+                image[field]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| format!("{}: invalid identity or owner {field}", source.name))
+            };
+            text(&source.key)?;
+            let key = text(owner)?;
+            if keys.first().is_none_or(|first| first != key) {
+                keys.push(key.to_owned());
+            }
+        }
+        if keys.is_empty() {
+            return Err("expected before or after image".into());
+        }
+        Ok(keys)
+    }
+
+    /// Additional named resources for rebuilds and incremental refresh.
     pub fn lookup_domains(&self) -> impl Iterator<Item = &str> {
         self.documents.iter().map(|t| t.domain.as_str())
     }
@@ -194,7 +244,7 @@ impl BackfillPlan {
     pub fn explain(&self) -> Json {
         json!({"mapping":self.mapping.spec,"revision":self.revision(),"domain":self.domain,
             "table":self.table,"key":self.key,"maxRoots":self.max_roots,"sourceRows":self.source_rows,
-            "mongodb":self.documents,"first":self.first,"after":self.after,"children":self.children})
+            "byKeys":self.by_keys,"mongodb":self.documents,"first":self.first,"after":self.after,"children":self.children})
     }
 
     #[cfg(feature = "databases")]
