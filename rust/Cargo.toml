@@ -19,7 +19,8 @@ name = "cohesive-runtime"
 required-features = ["host"]
 
 [dependencies]
-mongodb = { version = "3", optional = true, default-features = false, features = ["compat-3-3-0", "rustls-tls", "bson-2"] }
+# BSON 2 enables serde_json/preserve_order globally and changes query fingerprints.
+mongodb = { version = "3", optional = true, default-features = false, features = ["compat-3-3-0", "rustls-tls", "bson-3"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["raw_value"] }
 sha2 = "0.10"
