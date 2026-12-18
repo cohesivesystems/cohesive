@@ -23,10 +23,13 @@ public sealed partial class PostgresPersistenceRegistration
     sealed record Creation(PostgresEntityRepository.LocalCreation Writer, CompiledTransitionPlan Plan);
     sealed record Step(InvokeTransitionProcessNode Node, Creation Creation);
 
+    // Keep dependent SQL chains short. Ordered inserts are separate statements,
+    // so one dispatch can cover two groups without growing the SQL dependency chain.
+    const int MaxCreationChain = 16;
+    const int MaxOrderedCreations = 2 * MaxCreationChain;
+
     sealed partial class Participants
     {
-        // Bound query size separately from the PostgreSQL parameter limit.
-        const int MaxBatchLength = 16;
         readonly Dictionary<ExecutionDefinitionReference, Creation> creations = [];
         readonly Dictionary<ExecutionNodeId, CreationBatch> batches = [];
 
@@ -62,6 +65,11 @@ public sealed partial class PostgresPersistenceRegistration
         // across a condition, read, update, receipt, or dependent input.
         internal void PrepareBatches(CompiledProcessPlan plan)
         {
+            var orderedStarts = writeMode == PostgresAtomicWriteMode.PipelinedPrimaryKeyWrites
+                ? plan.Definition.Nodes.OfType<InvokeTransitionProcessNode>()
+                    .Where(node => !creations.ContainsKey(node.Transition))
+                    .Select(node => node.Continuation.Edge.Target).ToHashSet()
+                : null;
             HashSet<ExecutionNodeId> assigned = [];
             foreach (var first in InContinuationOrder(plan))
             {
@@ -71,10 +79,12 @@ public sealed partial class PostgresPersistenceRegistration
                 if (!InputField(first.Subject) || !projected &&
                     (first.Input is not BindingExpr input || input.Binding != ProcessBindingIds.Input))
                     continue;
+                var ordered = projected && orderedStarts?.Contains(first.Id) == true;
+                var limit = ordered ? MaxOrderedCreations : MaxCreationChain;
                 List<Step> steps = [];
                 HashSet<SqlQualifiedTable> tables = [];
                 var parameters = 0;
-                for (var node = first; node is not null && steps.Count < MaxBatchLength;
+                for (var node = first; node is not null && steps.Count < limit;
                      node = plan.GetNode(node.Continuation.Edge.Target) as InvokeTransitionProcessNode)
                 {
                     if (assigned.Contains(node.Id) || node.Receipt is not null || node.ReturnRejection
@@ -90,9 +100,15 @@ public sealed partial class PostgresPersistenceRegistration
                     steps.Add(new(node, creation));
                 }
                 if (steps.Count < 2) continue;
-                batches.Add(first.Id, new([.. steps], ValidateCreationKeys,
-                    projected ? plan : null, projected && writeMode == PostgresAtomicWriteMode.PipelinedPrimaryKeyWrites));
-                foreach (var step in steps) assigned.Add(step.Node.Id);
+                // Keep ordinary groups addressable for paths that enter without a
+                // staged update or cannot combine it. Pending results take priority
+                // over those groups when the longer ordered dispatch actually ran.
+                var prefix = steps.Take(MaxCreationChain).ToArray();
+                batches.Add(first.Id, new(prefix, ValidateCreationKeys, projected ? plan : null, ordered)
+                {
+                    Extended = steps.Count > MaxCreationChain ? new([.. steps], true, plan, true) : null
+                });
+                foreach (var step in prefix) assigned.Add(step.Node.Id);
             }
             // PrepareLocalAsync already holds this update's row lock, even without an
             // earlier point read. Only defer it across an edge directly into the batch.
@@ -100,7 +116,7 @@ public sealed partial class PostgresPersistenceRegistration
             {
                 var target = node.Continuation.Edge.Target;
                 if (batches.TryGetValue(target, out var next) && next.Projected)
-                    beforeProjectedBatch.Add(node.Id, next);
+                    beforeProjectedBatch.Add(node.Id, next.Extended ?? next);
                 // A direct repeat uses the same repository and templates. Do not
                 // predict the next key or cross a choice, receipt or read.
                 if (PipelineUpdates
@@ -130,7 +146,13 @@ public sealed partial class PostgresPersistenceRegistration
         internal volatile bool DeferPreview;
         bool UseCommandTag => validateKeys && !Projected;
         internal Step[] Steps { get; } = steps;
-        readonly PostgresCommandPool inserts = new(BuildSql(steps, validateKeys, validateKeys && projection is null));
+        internal CreationBatch? Extended { get; init; }
+
+        internal CreationBatch ForUpdate(LockedUpdate? update) =>
+            Extended is { } longer && update is not null && longer.CanCombine(update.Repository) ? longer : this;
+
+        readonly PostgresCommandPool? inserts = steps.Length > MaxCreationChain
+            ? null : new(BuildSql(steps, validateKeys, validateKeys && projection is null));
         // Keys come only from this binding's finite registration, never from user values.
         readonly ConcurrentDictionary<PostgresEntityRepository, PostgresCommandPool> combined = new();
         readonly int parameterCount = steps.Sum(step => step.Creation.Writer.Mapping.Fields.Length);

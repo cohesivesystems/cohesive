@@ -257,7 +257,7 @@ public sealed partial class PostgresPersistenceRegistration
                 {
                     if (session.DeferredFault is null && batches.TryGetValue(invocation.Node, out var batch)
                         && batch.Steps[0].Node.Transition == invocation.Definition
-                        && await batch.ExecuteAsync(session, context, partition, id, invocation, authorize)
+                        && await batch.ForUpdate(session.Update).ExecuteAsync(session, context, partition, id, invocation, authorize)
                             .ConfigureAwait(false) is { } results)
                     {
                         session.Pending = results;

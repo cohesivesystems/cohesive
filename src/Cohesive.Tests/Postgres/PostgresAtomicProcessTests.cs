@@ -176,9 +176,25 @@ internal sealed record LongOrder(
     Stock Line14,
     Stock Line15,
     Stock Line16,
-    Stock Line17);
+    Stock Line17,
+    Stock Line18,
+    Stock Line19,
+    Stock Line20,
+    Stock Line21,
+    Stock Line22,
+    Stock Line23,
+    Stock Line24,
+    Stock Line25,
+    Stock Line26,
+    Stock Line27,
+    Stock Line28,
+    Stock Line29,
+    Stock Line30,
+    Stock Line31,
+    Stock Line32,
+    Stock Line33);
 
-// Cross both the decimal node-ID boundary and the 16-creation command limit.
+// Cross both the decimal node-ID boundary and both the dependent and ordered write limits.
 [Process("shop/open-many", "1", AtomicIsolation = ProcessIsolation.ReadCommitted)]
 internal sealed partial class OpenMany : ProcessModel<LongOrder, bool>
 {
@@ -204,6 +220,22 @@ internal sealed partial class OpenMany : ProcessModel<LongOrder, bool>
         await process.Transition(CreateOrder.Create, input.Line15.Id, input.Line15);
         await process.Transition(CreateOrder.Create, input.Line16.Id, input.Line16);
         await process.Transition(CreateOrder.Create, input.Line17.Id, input.Line17);
+        await process.Transition(CreateOrder.Create, input.Line18.Id, input.Line18);
+        await process.Transition(CreateOrder.Create, input.Line19.Id, input.Line19);
+        await process.Transition(CreateOrder.Create, input.Line20.Id, input.Line20);
+        await process.Transition(CreateOrder.Create, input.Line21.Id, input.Line21);
+        await process.Transition(CreateOrder.Create, input.Line22.Id, input.Line22);
+        await process.Transition(CreateOrder.Create, input.Line23.Id, input.Line23);
+        await process.Transition(CreateOrder.Create, input.Line24.Id, input.Line24);
+        await process.Transition(CreateOrder.Create, input.Line25.Id, input.Line25);
+        await process.Transition(CreateOrder.Create, input.Line26.Id, input.Line26);
+        await process.Transition(CreateOrder.Create, input.Line27.Id, input.Line27);
+        await process.Transition(CreateOrder.Create, input.Line28.Id, input.Line28);
+        await process.Transition(CreateOrder.Create, input.Line29.Id, input.Line29);
+        await process.Transition(CreateOrder.Create, input.Line30.Id, input.Line30);
+        await process.Transition(CreateOrder.Create, input.Line31.Id, input.Line31);
+        await process.Transition(CreateOrder.Create, input.Line32.Id, input.Line32);
+        await process.Transition(CreateOrder.Create, input.Line33.Id, input.Line33);
         return true;
     }
 }
@@ -921,7 +953,9 @@ public sealed class PostgresAtomicProcessTests
         static Stock Line(int i) => new($"o{i}", "local", 1);
         var input = new LongOrder(Line(0), Line(1), Line(2), Line(3), Line(4), Line(5),
             Line(6), Line(7), Line(8), Line(9), Line(10), Line(11), Line(12), Line(13),
-            Line(14), Line(15), Line(16), Line(17));
+            Line(14), Line(15), Line(16), Line(17), Line(18), Line(19), Line(20), Line(21),
+            Line(22), Line(23), Line(24), Line(25), Line(26), Line(27), Line(28), Line(29),
+            Line(30), Line(31), Line(32), Line(33));
         var sizes = new System.Collections.Concurrent.ConcurrentQueue<int>();
         using var listener = new System.Diagnostics.ActivityListener
         {
@@ -956,12 +990,12 @@ public sealed class PostgresAtomicProcessTests
             bool success = conflict is null;
             Assert.Equal(success ? ProcessActivationDisposition.Completed : ProcessActivationDisposition.Failed,
                 result.Decision.Disposition);
-            Assert.Equal(conflict is int failed ? failed + 3 : 20, result.Evidence.CompletedOperations.Count);
+            Assert.Equal(conflict is int failed ? failed + 3 : 36, result.Evidence.CompletedOperations.Count);
             Assert.Null(result.Evidence.InterruptedOperation);
             await using var verify = db.CreateCommand($"""
                 SELECT (SELECT count(*) FROM {stock} WHERE units={(success ? 0 : 1)}
                     AND observation_version={(success ? 1 : 0)})=2
-                AND (SELECT count(*) FROM {orders})={(success ? 18 : 1)}
+                AND (SELECT count(*) FROM {orders})={(success ? 34 : 1)}
                 AND (SELECT count(*) FROM {orders} WHERE reserved)={(success ? 0 : 1)}
                 """);
             Assert.Equal(true, await verify.ExecuteScalarAsync());
@@ -974,7 +1008,7 @@ public sealed class PostgresAtomicProcessTests
                 CREATE TABLE {stock}(id text, tenant text, units int, observation_version bigint NOT NULL, PRIMARY KEY(tenant,id));
                 CREATE TABLE {orders}(id text, tenant text, reserved boolean, observation_version bigint NOT NULL, PRIMARY KEY(tenant,id))
                 """);
-            foreach (var conflict in new int?[] { null, 8, 15, 16, 17 })
+            foreach (var conflict in new int?[] { null, 8, 15, 16, 17, 31, 32, 33 })
             {
                 var baseline = await Run(PostgresAtomicWriteMode.Sequential, conflict);
                 foreach (var mode in new[] { PostgresAtomicWriteMode.LockedUpdateAndPrimaryKeyCreations,
@@ -991,7 +1025,9 @@ public sealed class PostgresAtomicProcessTests
                         Assert.Equal(operation.Failure?.Code, observed.Failure?.Code);
                     }
                     if (conflict is null && mode == PostgresAtomicWriteMode.LockedUpdateAndPrimaryKeyCreations)
-                        Assert.Equal(new[] { 16, 2 }, sizes);
+                        Assert.Equal(new[] { 16, 16, 2 }, sizes);
+                    if (conflict is null && mode == PostgresAtomicWriteMode.PipelinedPrimaryKeyWrites)
+                        Assert.Equal(new[] { 32, 2 }, sizes);
                 }
             }
         }
