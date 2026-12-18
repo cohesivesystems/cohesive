@@ -44,7 +44,7 @@ public sealed partial class InMemoryEntityOutboxRepository
             if (audit is not null)
             {
                 if (!audit.Policy.Fields.SequenceEqual(policy.Fields) || audit.Policy.Arrow != policy.Arrow
-                    || audit.Policy.Separator != policy.Separator)
+                    || audit.Policy.Separator != policy.Separator || audit.Policy.IncludeAttribution != policy.IncludeAttribution)
                     throw new InvalidOperationException("A different audit policy is installed.");
                 return audit;
             }
@@ -56,18 +56,18 @@ public sealed partial class InMemoryEntityOutboxRepository
 
     sealed class MemoryAudit(Lock gate, EntityAuditPolicy policy) : IEntityAuditReader
     {
-        readonly Dictionary<(string Partition, string Id), List<JsonElement>> histories = [];
+        readonly Dictionary<(string Partition, string Id), List<AuditSnapshot>> histories = [];
         public AuditWriterCoverage Coverage => AuditWriterCoverage.Repository;
         public EntityAuditPolicy Policy => policy;
 
-        public void Append(EntitySnapshot snapshot)
+        public void Append(EntitySnapshot snapshot, AuditAttribution? action = null)
         {
             var row = policy.Capture(snapshot.Entity.Observation.Fields);
             var key = (snapshot.PartitionKey, snapshot.Entity.EntityId.Value);
             if (!histories.TryGetValue(key, out var history))
-                histories.Add(key, [row]);
-            else if (!JsonElement.DeepEquals(history[^1], row))
-                history.Add(row);
+                histories.Add(key, [new(row, null)]);
+            else if (!JsonElement.DeepEquals(history[^1].Values, row))
+                history.Add(new(row, policy.IncludeAttribution ? action : null));
         }
 
         public Task<EntityTimeline?> ReadAsync(string partitionKey, string id, int maximumSnapshots = 1000,
@@ -77,14 +77,14 @@ public sealed partial class InMemoryEntityOutboxRepository
             ArgumentException.ThrowIfNullOrWhiteSpace(id);
             ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maximumSnapshots);
             cancellationToken.ThrowIfCancellationRequested();
-            JsonElement[] rows;
+            AuditSnapshot[] rows;
             lock (gate)
             {
                 if (!histories.TryGetValue((partitionKey, id), out var history)) return Task.FromResult<EntityTimeline?>(null);
                 if (history.Count > maximumSnapshots) throw new InvalidOperationException("Audit snapshot limit exceeded.");
                 rows = [.. history];
             }
-            return Task.FromResult(policy.Project(id, rows));
+            return Task.FromResult(policy.ProjectSnapshots(id, rows));
         }
     }
 }

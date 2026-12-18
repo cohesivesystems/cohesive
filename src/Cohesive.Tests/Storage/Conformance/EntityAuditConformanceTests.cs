@@ -14,7 +14,7 @@ public sealed class EntityAuditConformanceTests
     static readonly OperationContext Context = OperationContext.Create();
     static readonly DomainEntity<Stock> Item = new DomainModelBuilder().Entity<Stock>("test/stock");
     static readonly EntityRuntime<Stock> Runtime = EntityRuntime.For(Item)
-        .Audit(a => a.Field(x => x.Units, "Stock", "quantity"));
+        .Audit(a => a.Field(x => x.Units, "Stock", "quantity").WithAttribution());
     static readonly Stock Existing = new("x", "a", 5, "private");
 
     // Identical observations on a pre-enrollment row, a fresh partition, and a failed commit.
@@ -23,17 +23,26 @@ public sealed class EntityAuditConformanceTests
         Assert.Null(await reader.ReadAsync("b", "x"));
         Assert.Equal(5, (await reader.ReadAsync("a", "x"))!.Opening["quantity"].GetInt32());
         var start = await writer.Upsert(Context, Existing with { Units = 6 });
-        await writer.Upsert(Context, Existing with { Units = 6, Note = "private edit" });
+        var first = new AuditAttribution("operator-a", "console", "adjust", Guid.NewGuid());
+        var second = new AuditAttribution("auto", "import", "override", Guid.NewGuid());
+        await writer.Upsert(Context.WithAuditAttribution(first), Existing with { Units = 6, Note = "private edit" });
         await Assert.ThrowsAsync<ObservationConcurrencyConflictException>(() =>
             writer.Upsert(Context, Existing with { Units = 7 }, start.ConcurrencyToken));
         await writer.Upsert(Context, Existing with { Tenant = "b", Units = 9 });
         await abort();
         Assert.Equal(6, (await writer.TryGetEntity<Stock>(Context, "x", new(partitionKey: "a")))!.Units);
-        await writer.Upsert(Context, Existing with { Units = 8 });
+        await writer.Upsert(Context.WithAuditAttribution(second), Existing with { Units = 8 });
         var result = await reader.ReadAsync("a", "x");
         Assert.Single(result!.Opening);
         Assert.Equal(5, result.Opening["quantity"].GetInt32());
         Assert.Equal(["Stock 5 → 6", "Stock 6 → 8"], result.Changes.Select(c => c.Summary));
+        var activity = await reader.ReadActivityAsync("a", "x");
+        Assert.Null(activity![0].Attribution);
+        Assert.Equal(second, activity[1].Attribution);
+        var publicHistory = System.Text.Json.JsonSerializer.Serialize(result);
+        Assert.DoesNotContain(second.ChangeId.ToString(), publicHistory);
+        Assert.DoesNotContain("Attribution", publicHistory);
+        Assert.Null(await reader.ReadActivityAsync("missing", "x"));
         var delta = Assert.Single(result.Changes[1].Fields).Value;
         Assert.Equal(6, delta.Before.GetInt32());
         Assert.Equal(8, delta.After.GetInt32());
@@ -43,20 +52,38 @@ public sealed class EntityAuditConformanceTests
         await Assert.ThrowsAsync<InvalidOperationException>(() => reader.ReadAsync("a", "x", 2));
 
         var fence = (await writer.TryGet(Context, "x", new(partitionKey: "a")))!.ConcurrencyToken;
-        async Task<bool> Contend(int units)
+        async Task<bool> Contend(int units, AuditAttribution actor)
         {
             try
             {
-                await writer.Upsert(Context, Existing with { Units = units }, fence);
+                await writer.Upsert(Context.WithAuditAttribution(actor), Existing with { Units = units }, fence);
                 return true;
             }
             catch (ObservationConcurrencyConflictException) { return false; }
         }
-        var winners = await Task.WhenAll(Contend(10), Contend(11));
+        var winners = await Task.WhenAll(Contend(10, first), Contend(11, second));
         Assert.Single(winners, won => won);
         var changed = await reader.ReadAsync("a", "x");
         Assert.Equal(3, changed!.Changes.Count);
         Assert.Equal(winners[0] ? 10 : 11, changed.Changes.Last().Fields["quantity"].After.GetInt32());
+        Assert.Equal(winners[0] ? first : second, (await reader.ReadActivityAsync("a", "x"))!.Last().Attribution);
+    }
+
+    [Fact]
+    public async Task AttributionIsExplicitAndCannotBeReplaced()
+    {
+        var action = new AuditAttribution("driver", "console", "adjust", Guid.NewGuid());
+        var context = Context.WithAuditAttribution(action);
+        Assert.Null(Context.GetAuditAttribution());
+        Assert.Same(action, context.GetAuditAttribution());
+        Assert.Throws<InvalidOperationException>(() =>
+            context.WithAuditAttribution(new("other", "console", "adjust", action.ChangeId)));
+        Assert.Throws<ArgumentException>(() => new AuditAttribution("", "api", "adjust", Guid.NewGuid()));
+        Assert.Throws<ArgumentException>(() => new AuditAttribution("person", "api", "adjust", Guid.Empty));
+        var repo = new InMemoryEntityOutboxRepository(EntityRuntime.For(Item).Audit(a => a.Field(x => x.Units)),
+            EntityPartitionKeyPolicy.FromField(nameof(Stock.Tenant)));
+        await repo.Upsert(context, Existing);
+        await Assert.ThrowsAsync<InvalidOperationException>(() => repo.Audit.ReadActivityAsync("a", "x"));
     }
 
     [Fact]

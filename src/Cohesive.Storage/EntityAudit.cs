@@ -47,7 +47,11 @@ public sealed record AuditDelta(JsonElement Before, JsonElement After);
 /// <summary>Net public changes from one transaction.</summary>
 /// <param name="Summary">Description rendered in declaration order.</param>
 /// <param name="Fields">Only fields whose values changed.</param>
-public sealed record AuditChange(string Summary, IReadOnlyDictionary<string, AuditDelta> Fields);
+public sealed record AuditChange(string Summary, IReadOnlyDictionary<string, AuditDelta> Fields)
+{
+    // Never disclose actor metadata through existing public history endpoints.
+    internal AuditAttribution? Attribution { get; init; }
+}
 
 /// <summary>An entity timeline starting at enrollment or creation.</summary>
 /// <param name="Id">Identity within the requested partition.</param>
@@ -64,6 +68,9 @@ public sealed record EntityAuditPolicy(ImmutableArray<AuditField> Fields, string
 {
     /// <summary>Minimum capture coverage required by the application.</summary>
     public AuditWriterCoverage RequiredCoverage { get; init; }
+
+    /// <summary>Retain trusted action metadata for a separate authorized activity read.</summary>
+    public bool IncludeAttribution { get; init; }
 
     /// <summary>Reject empty declarations and insufficient writer coverage before accepting writes.</summary>
     /// <param name="available">Coverage supplied by the binding.</param>
@@ -110,18 +117,26 @@ public sealed record EntityAuditPolicy(ImmutableArray<AuditField> Fields, string
     /// <param name="snapshots">Arrays of visible JSON scalars in policy order, starting with the opening state.</param>
     /// <returns>The public timeline, or null for an absent subject.</returns>
     /// <exception cref="InvalidOperationException">A snapshot does not match the declared scalar layout.</exception>
-    public EntityTimeline? Project(string id, IEnumerable<JsonElement> snapshots)
+    public EntityTimeline? Project(string id, IEnumerable<JsonElement> snapshots) =>
+        ProjectSnapshots(id, snapshots.Select(row => new AuditSnapshot(row, null)));
+
+    /// <summary>Render snapshots with optional action metadata, excluding opening and net no-op actions.</summary>
+    /// <param name="id">Public subject identity.</param>
+    /// <param name="snapshots">Committed snapshots in order, beginning with opening state.</param>
+    /// <returns>Subject timeline or null when absent.</returns>
+    /// <exception cref="InvalidOperationException">A snapshot has an incompatible layout.</exception>
+    public EntityTimeline? ProjectSnapshots(string id, IEnumerable<AuditSnapshot> snapshots)
     {
         var changes = new List<AuditChange>();
         Dictionary<string, JsonElement>? opening = null;
         JsonElement prior = default;
-        foreach (var row in snapshots)
+        foreach (var (row, action) in snapshots)
         {
             ValidateSnapshot(row);
             if (opening is null)
                 opening = Fields.Select((field, i) => (field.Name, Value: row[i])).ToDictionary(x => x.Name, x => x.Value);
             else if (!JsonElement.DeepEquals(prior, row))
-                changes.Add(Compare(prior, row));
+                changes.Add(Compare(prior, row) with { Attribution = IncludeAttribution ? action : null });
             prior = row;
         }
         return opening is null ? null : new(id, opening, changes);
@@ -167,6 +182,10 @@ public sealed class EntityAudit<T> where T : notnull
 
     /// <summary>Inspectable audit convention in declaration order.</summary>
     public EntityAuditPolicy Policy { get; }
+
+    /// <summary>Retain action metadata supplied by trusted operation contexts. Earlier changes stay unattributed.</summary>
+    /// <returns>A convention with a separate activity projection.</returns>
+    public EntityAudit<T> WithAttribution() => new(Entity, Policy with { IncludeAttribution = true });
 
     /// <summary>Require capture of ordinary direct store writes as well as repository writes.</summary>
     /// <returns>A new convention checked when storage is bound.</returns>

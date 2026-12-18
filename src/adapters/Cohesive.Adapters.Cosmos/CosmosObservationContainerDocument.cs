@@ -78,7 +78,9 @@ sealed record CosmosObservationContainerDocument(
     [property: JsonPropertyName("auditLayout"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     string? AuditLayout = null,
     [property: JsonPropertyName("auditPosition"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
-    long? AuditPosition = null)
+    long? AuditPosition = null,
+    [property: JsonPropertyName("auditAction"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    Cohesive.Storage.AuditAttribution? AuditAction = null)
 {
     internal const string PartitionField = "partitionKey";
     internal const string PartitionPath = "/" + PartitionField;

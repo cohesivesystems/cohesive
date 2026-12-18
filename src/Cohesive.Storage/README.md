@@ -22,6 +22,29 @@ Append `.RequireAllWriters()` inside the audit recipe to require direct database
 PostgreSQL trigger supports this guarantee. A read exceeding the snapshot bound fails as a whole.
 Use repository history for reconstruction. This public timeline intentionally discards private values.
 
+### Actor and source
+
+Opt in on each participating runtime. Authenticate first, choose public identifiers at the host
+boundary, then pass one enriched context to all writes in the same action.
+
+```csharp
+var runtime = EntityRuntime.For(items).Audit(a => a.WithAttribution().Field(x => x.Units));
+var action = context.WithAuditAttribution(new(actorId, source, "adjust", Guid.NewGuid()));
+await repository.Upsert(action, updatedItem);
+var activity = await reader.ReadActivityAsync(tenant, id, cancellationToken: ct);
+```
+
+Authorize the activity read separately. The ordinary history JSON stays field-only. Older edits
+and writes without an enriched context have null attribution. An opening or unchanged visible
+state adds no activity. A change ID correlates entries and supplies no deduplication or authorization.
+
+PostgreSQL repository writes, including local transaction transitions, scope the action to the
+write. A second actor on the same subject in one transaction aborts the commit. Enabling the
+policy upgrades the trigger under lock. Keep the option enabled on subsequent bindings.
+Other writers can produce unattributed entries. Trusted database access is required because
+SQL clients can set session variables. Cosmos stores the action with the snapshot in the same
+logical partition batch. Only participating repository writers provide this guarantee.
+
 ## Implicit committed machine occurrences
 
 `EntityMachineOccurrence.FromReceipt(receipt)` projects named movements from an authoritative atomic

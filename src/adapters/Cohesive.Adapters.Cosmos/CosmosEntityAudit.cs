@@ -75,7 +75,7 @@ public sealed partial class CosmosEntityOutboxRepository
         EnsureEntityType(write.Entity);
         var key = GetPartitionKey(context, write.Entity);
         var current = await LoadForWrite(context, write, key).ConfigureAwait(false);
-        Stage(batch, CreateEntityDocument(context, write.Entity, key), current);
+        Stage(context, batch, CreateEntityDocument(context, write.Entity, key), current);
     }
 
     async Task<CosmosObservationContainerDocument?> LoadForWrite(OperationContext context, EntityWriteRequest write, string key)
@@ -86,12 +86,13 @@ public sealed partial class CosmosEntityOutboxRepository
         return current;
     }
 
-    void Stage(TransactionalBatch batch, CosmosObservationContainerDocument next, CosmosObservationContainerDocument? current)
+    void Stage(OperationContext context, TransactionalBatch batch, CosmosObservationContainerDocument next,
+        CosmosObservationContainerDocument? current)
     {
         if (current is not null && (next.Id != current.Id || string.IsNullOrEmpty(current.ETag)))
             throw new InvalidOperationException("An enlisted write needs a stable document ID and ETag.");
         if (Capture is not null)
-            next = Capture.Append(batch, next, current);
+            next = Capture.Append(batch, next, current, context.GetAuditAttribution());
         else if (current?.AuditLayout is not null)
             throw new InvalidOperationException("An enrolled document requires its audit policy.");
 
@@ -122,7 +123,7 @@ public sealed partial class CosmosEntityOutboxRepository
         }
 
         internal CosmosObservationContainerDocument Append(TransactionalBatch batch,
-            CosmosObservationContainerDocument next, CosmosObservationContainerDocument? current)
+            CosmosObservationContainerDocument next, CosmosObservationContainerDocument? current, AuditAttribution? action)
         {
             var position = current is null ? 0 : Position(current);
             var after = Snapshot(next);
@@ -132,18 +133,18 @@ public sealed partial class CosmosEntityOutboxRepository
                 // Lazy enrollment retains the actual opening even if the first operation is an edit.
                 var before = Snapshot(current);
                 if (position == 0) Add(before);
-                if (!JsonElement.DeepEquals(before, after)) Add(after);
+                if (!JsonElement.DeepEquals(before, after)) Add(after, policy.IncludeAttribution ? action : null);
             }
             return next with { AuditLayout = layout, AuditPosition = position };
 
-            void Add(JsonElement value)
+            void Add(JsonElement value, AuditAttribution? attribution = null)
             {
                 if (++position > MaximumExactObservationVersion)
                     throw new InvalidOperationException("Audit sequence exhausted.");
                 var hash = SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(new { next.ObservationType, next.ObservationId, position }));
                 batch.CreateItem(new CosmosObservationContainerDocument("audit-" + Convert.ToHexString(hash),
                     next.PartitionKey, Kind, next.ObservationType, next.ObservationId, next.ObservationVersion,
-                    Envelope: value, AuditLayout: layout, AuditPosition: position));
+                    Envelope: value, AuditLayout: layout, AuditPosition: position, AuditAction: attribution));
             }
         }
 
@@ -168,7 +169,7 @@ public sealed partial class CosmosEntityOutboxRepository
                     .WithParameter("@id", id).WithParameter("@end", end);
             using var pages = owner.container.GetItemQueryIterator<CosmosObservationContainerDocument>(query,
                 requestOptions: new() { PartitionKey = new(partitionKey) });
-            List<JsonElement> rows = [];
+            List<AuditSnapshot> rows = [];
             while (pages.HasMoreResults)
             {
                 var page = await pages.ReadNextAsync(cancellationToken).ConfigureAwait(false);
@@ -176,11 +177,11 @@ public sealed partial class CosmosEntityOutboxRepository
                 {
                     if (row.PartitionKey != partitionKey || Position(row) != rows.Count + 1 || row.Envelope is not { } value)
                         throw new InvalidOperationException("Invalid audit snapshot sequence.");
-                    rows.Add(value);
+                    rows.Add(new(value, row.AuditAction));
                 }
             }
             if (rows.Count != end) throw new InvalidOperationException("Incomplete audit history.");
-            return policy.Project(id, rows);
+            return policy.ProjectSnapshots(id, rows);
         }
     }
 }

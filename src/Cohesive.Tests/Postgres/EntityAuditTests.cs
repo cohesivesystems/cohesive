@@ -155,8 +155,24 @@ public sealed class EntityAuditTests
             await Assert.ThrowsAsync<ArgumentException>(() => storage.InstallAuditAsync(EntityAudit.For(item)));
             await Assert.ThrowsAsync<PostgresException>(() => Sql($"DELETE FROM {table} WHERE tenant='b'"));
             await Assert.ThrowsAsync<PostgresException>(() => Sql($"UPDATE {table} SET tenant='c' WHERE tenant='a'"));
+            var activity = await storage.InstallAuditAsync(policy.WithAttribution());
+            var action = new AuditAttribution("operator", "console", "adjust", Guid.NewGuid());
+            context = context.WithAuditAttribution(action);
+            var conflict = await Assert.ThrowsAsync<PostgresException>(() => storage.InTransactionAsync(async tx =>
+            {
+                await adjust.ApplyAsync(tx, context, "a", "x", new(1), new("first"));
+                await adjust.ApplyAsync(tx, OperationContext.Create(), "a", "x", new(1), new("second"));
+                return true;
+            }));
+            Assert.Contains("Conflicting audit actions", conflict.Message);
+            await Change(-1, 2);
+            await Sql($"UPDATE {table} SET units=11 WHERE tenant='a'");
+            var rebound = await storage.InstallAuditAsync(policy.WithAttribution());
+            Assert.Equal([null, null, action, null],
+                (await rebound.ReadActivityAsync("a", "x"))!.Select(change => change.Attribution));
+            Assert.Equal((await rebound.ReadActivityAsync("a", "x")), await activity.ReadActivityAsync("a", "x"));
             await Sql($"ALTER TABLE {table} DISABLE TRIGGER cohesive_entity_audit");
-            await Assert.ThrowsAsync<InvalidOperationException>(() => storage.InstallAuditAsync(policy));
+            await Assert.ThrowsAsync<InvalidOperationException>(() => storage.InstallAuditAsync(policy.WithAttribution()));
         }
         finally
         {
