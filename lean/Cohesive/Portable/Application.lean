@@ -1,4 +1,5 @@
 import Cohesive.Portable.IR
+import Cohesive.Storage.Materialization
 import Cohesive.Portable.Navigation
 import Cohesive.Portable.RuntimeWire
 import Cohesive.Portable.WorkflowIR
@@ -412,6 +413,14 @@ abbrev Workflow.Focus (input row : Shape) := Shape.field "$row" (object row) inp
 /-- Structured control flow. Each fork owns exactly one reciprocal join.
 External instructions resume through explicit labels in the same workflow. -/
 inductive Workflow.Body : Shape → EnumSchema → Type where
+  /-- Run the correction after a committed forward block if the remaining
+  program aborts. A refused correction stops recovery with its own result. -/
+  | saga (level : IR.Isolation) (body : Body input result) (undoLevel : IR.Isolation)
+      (undo next : Body input result) : Body input result
+  /-- Local transaction. Advancing commits before starting the continuation. -/
+  | atomic (isolation : IR.Isolation) (body next : Body input result) : Body input result
+  /-- Leave the transaction on a typed decline and run a terminal handler outside it. -/
+  | rollback (reason : Case result) (handler : Body input result) : Body input result
   /-- Acquire the complete ordered bag once and retain it for the continuation. -/
   | fetch {db : Catalog} {params row : Shape} (name : String) (query : CatalogQuery db params row)
       (args : Expr input .nil (object params)) (next : Body input result) : Body input result
@@ -420,7 +429,7 @@ inductive Workflow.Body : Shape → EnumSchema → Type where
       (empty : Case result) (next : Body input result) : Body input result
   /-- Bind the only row for the remainder of the block. Both exceptions are explicit. -/
   | one {db : Catalog} {params row : Shape} (name : String) (query : CatalogQuery db params row)
-      (empty multiple : Case result) (next : Body (Workflow.Focus input row) result) : Body input result
+      (empty multiple : Body input result) (next : Body (Workflow.Focus input row) result) : Body input result
   /-- Visit each occurrence under the declared policy. Empty results skip to the next step. -/
   | forEach {db : Catalog} {params row : Shape} (name : String) (query : CatalogQuery db params row)
       (policy : Workflow.Iteration (Path row text)) (action : Body (Workflow.Focus input row) result)
@@ -463,6 +472,8 @@ structure Workflow (input : Schema) (result : EnumSchema) where
   body : Workflow.Body input.shape result
   /-- Resumption bodies for external instructions and cancellation. -/
   continuations : List (String × Workflow.Body input.shape result) := []
+  /-- When present, every operation participates in one transaction. -/
+  atomicIsolation? : Option IR.Isolation := none
   /-- Retention and rediscovery of the public invocation across a host restart. -/
   durability : IR.Process.WorkflowDurability := .optional
   /-- Attempt policy on interruption, including caller-driven resumption. -/
@@ -471,6 +482,75 @@ structure Workflow (input : Schema) (result : EnumSchema) where
   finalizer : Option IR.Process.Child := none
   /-- Source location captured by the workflow syntax. -/
   source : String := ""
+
+/-- Require a single transaction per attempt. An ordinary return commits
+and an authored failure rolls back, independently of the outcome token. -/
+def Workflow.atomic (isolation : IR.Isolation) (w : Workflow input result) : Workflow input result :=
+  { w with atomicIsolation? := some isolation }
+
+private def Workflow.Body.isolations : Body i r → List IR.Isolation
+  | .saga level _ undoLevel _ next => level :: undoLevel :: next.isolations
+  | .atomic level body next => level :: (body.isolations ++ next.isolations)
+  | .perform _ a b | .choice _ a b | .matchText _ _ a b | .parallel _ _ _ a b =>
+    a.isolations ++ b.isolations
+  | .rollback _ h | .fetch _ _ _ h | .nonempty _ _ _ h => h.isolations
+  | .one _ _ empty many h => empty.isolations ++ many.isolations ++ h.isolations
+  | .forEach _ _ _ a b => a.isolations ++ b.isolations
+  | _ => []
+
+/-- Isolation demands of this invocation, including every possible branch. -/
+def Workflow.isolations (w : Workflow input result) : List IR.Isolation :=
+  w.atomicIsolation?.toList ++ w.body.isolations ++ w.continuations.flatMap (·.2.isolations)
+
+/-- A saga has durable ownership of its confirmed effects. -/
+def Workflow.Body.hasSaga : Body i r → Bool
+  | .saga .. => true
+  | .atomic _ a b | .perform _ a b | .choice _ a b | .matchText _ _ a b =>
+    a.hasSaga || b.hasSaga
+  | .rollback _ h => h.hasSaga
+  | _ => false
+
+-- A registered participant must execute a command on every successful
+-- path. A declined task must abort. An early return would skip registration.
+private def Workflow.Body.participant (wrote : Bool) : Body i r → Bool
+  | .advance => wrote
+  | .perform (.read _ _ none) (.fail _) no => no.participant wrote
+  | .perform task yes (.fail _) => yes.participant (wrote || (task matches .invoke ..))
+  | .choice _ yes (.fail _) | .matchText _ _ yes (.fail _) => yes.participant wrote
+  | _ => false
+
+-- Only a lexical block may fall through or transfer to a post-rollback handler.
+-- The invocation-wide transaction additionally owns the workflow claim.
+private def Workflow.Body.serial (inside : Bool) (capture : Bool := false) : Body i r → Bool
+  | .done _ | .fail _ => true
+  | .advance => inside
+  | .saga _ body _ undo next =>
+    !inside && body.participant false && undo.participant false &&
+      match next with
+      | .saga .. => next.serial false
+      | .done _ | .fail _ => true
+      | .atomic _ last (.done _) => last.participant false
+      | _ => false
+  | .atomic _ body next => !inside && body.serial true && next.serial false
+  | .rollback _ handler => inside && handler.serial false
+  | .perform (.read _ _ (some _)) .. => false
+  | .fetch _ _ _ next | .nonempty _ _ _ next => capture && next.serial inside true
+  | .one _ _ empty many next => capture && empty.serial inside false && many.serial inside false &&
+    next.serial inside false
+  | .perform _ a b | .choice _ a b | .matchText _ _ a b =>
+    a.serial inside capture && b.serial inside capture
+  | _ => false
+
+/-- Check all atomic paths before linking or exposing effects in the reference interpreter. -/
+def Workflow.checkScopes (w : Workflow input result) : Except String Unit := do
+  if w.isolations.isEmpty then return
+  let policy := match w.durability with
+    | .optional => w.recovery == .ephemeral && !w.body.hasSaga
+    | .required => w.atomicIsolation?.isNone && w.recovery != .restartAttempt
+  unless policy && w.continuations.isEmpty &&
+      w.finalizer.isNone && w.body.serial false w.atomicIsolation?.isSome &&
+      (w.atomicIsolation?.isNone || w.body.isolations.isEmpty) do
+    throw "expected finite serial atomic scopes with compatible durability and command-backed saga participants"
 
 /-- One effect requested from a Lean interpreter. -/
 inductive Workflow.Step where
@@ -555,6 +635,12 @@ private def Workflow.checkInput (s : Schema) (request : Record s.shape) : Except
 -- Row-derived keys and payloads become available only after a complete read.
 private def Workflow.checkBody {i : Shape} {result : EnumSchema} (request : Record i) (inParallelRow : Bool) :
     Workflow.Body i result → Except String (List Access)
+  | .saga _ body _ undo next => do
+    return (← checkBody request inParallelRow body) ++ (← checkBody request inParallelRow undo) ++
+      (← checkBody request inParallelRow next)
+  | .atomic _ body next => do
+    return (← checkBody request inParallelRow body) ++ (← checkBody request inParallelRow next)
+  | .rollback _ handler => checkBody request inParallelRow handler
   | .done _ | .fail _ | .advance => pure []
   | .fetch _ _ _ next | .nonempty _ _ _ next => checkBody request inParallelRow next
   | .forEach _ _ policy _ next => do
@@ -566,7 +652,9 @@ private def Workflow.checkBody {i : Shape} {result : EnumSchema} (request : Reco
     let child := args.eval request ()
     checkInput params child
     checkBody child true entry
-  | .one .. => pure [] -- The continuation is checked once its singleton is known.
+  | .one _ _ empty many _ => do
+    -- Only the success continuation depends on the observed row.
+    return (← checkBody request inParallelRow empty) ++ (← checkBody request inParallelRow many)
   | .effect _ => throw "workflow requires a process adapter"
   | .perform task yes no => do
     let access ← checkAccess request task
@@ -588,8 +676,10 @@ private def Workflow.checkBody {i : Shape} {result : EnumSchema} (request : Reco
 /-- Validate all local inputs and potential cross-branch write conflicts
 without invoking any adapter. Local forks may share read-only rows. -/
 def Workflow.preflight (w : Workflow input result) (request : Record input.shape) : Except String Unit := do
+  w.checkScopes
   checkInput input request
-  unless w.durability == .optional && w.recovery == .ephemeral && w.finalizer.isNone && w.continuations.isEmpty do
+  unless (!w.isolations.isEmpty || (w.durability == .optional && w.recovery == .ephemeral)) &&
+      w.finalizer.isNone && w.continuations.isEmpty do
     throw "workflow requires a scheduler"
   discard <| checkBody request false w.body
 
@@ -625,13 +715,17 @@ schedule. An adapter exception exits the process without taking a rejection edge
 The reference interpreter rejects durable instructions before executing them.
 `onKeyedBatch` observes the binding and original positions after a keyed
 batch drains, including a domain rejection. It does not run on a fault. -/
-def Workflow.run [Monad m] [MonadExceptOf String m] (w : Workflow input result) (partition : String)
+private def Workflow.interpret [Monad m] [MonadExceptOf String m] (beginScope : Option (m (m Unit))) (w : Workflow input result) (partition : String)
     (request : Record input.shape) (step : Step → m Bool)
     (read : Reader m := fun _ _ _ => throwThe String "missing workflow query reader")
     (onKeyedBatch : String → Array Nat → m Unit := fun _ _ => pure ()) :
     m (Terminal result) := do
+  if !w.isolations.isEmpty && beginScope.isNone then throwThe String "atomic workflow requires a transaction interpreter"
   ofExcept (w.preflight request)
-  let some result ← go request {} w.body | throwThe String "advance outside iteration"
+  let rollback ← match w.atomicIsolation?, beginScope with
+    | some _, some save => save
+    | _, _ => pure (pure ())
+  let some result ← go rollback request {} w.body | throwThe String "advance outside iteration"
   return result
 where
   perform {i : Shape} (x : Record i) : Task i → m Bool
@@ -641,30 +735,49 @@ where
     | .invoke op k expr => step (.call op ⟨partition, k.read x⟩ (expr.eval x ()))
   -- Only the heterogeneous store erases row types. The linker verifies every
   -- consumer refers to the exact producer. Reusing a name never re-runs SQL.
-  observation (bags : Std.TreeMap String (List Json)) (name : String) : m (List Json) := do
+  observation (bags : Std.TreeMap String (List Json) compare) (name : String) : m (List Json) := do
     let some data := bags[name]? | throwThe String s!"unbound query result '{name}'"
     return data
-  go {i : Shape} {result : EnumSchema} (x : Record i) (bags : Std.TreeMap String (List Json)) :
+  go {i : Shape} {result : EnumSchema} (undo : m Unit) (x : Record i) (bags : Std.TreeMap String (List Json) compare) :
       Body i result → m (Option (Terminal result))
     | .advance => pure none
     | .done value => pure (some ⟨value, false⟩)
-    | .fail value => pure (some ⟨value, true⟩)
+    | .fail value => do
+      undo
+      return some ⟨value, true⟩
+    | .saga _ body _ correction next => do
+      let some save := beginScope | throwThe String "missing saga interpreter"
+      if let some exit ← go (← save) x bags body then return some exit
+      let exit ← go undo x bags next
+      if exit.any (·.failed) then
+        if let some intervention ← go (← save) x bags correction then
+          -- A refused correction takes precedence and stops older corrections.
+          return some {intervention with failed := false}
+      return exit
+    | .atomic _ body next => do
+      let some save := beginScope | throwThe String "missing transaction interpreter"
+      if let some exit ← go (← save) x bags body then return some exit
+      go undo x bags next
+    | .rollback _ handler => do
+      if beginScope.isNone then throwThe String "rollback outside an atomic block"
+      undo
+      go (pure ()) x bags handler
     | .fetch (row := row) name q args next => do
       let rows ← read q partition (args.eval x ())
-      go x (bags.insert name (rows.map (encode row))) next
+      go undo x (bags.insert name (rows.map (encode row))) next
     | .nonempty name _ empty next => do
       let data ← observation bags name
       if data.isEmpty then return some ⟨empty, false⟩
-      go x bags next
+      go undo x bags next
     | .one (row := row) name _ empty multiple next => do
       let data ← observation bags name
       match data with
-      | [] => return some ⟨empty, false⟩
+      | [] => go undo x bags empty
       | [item] =>
         let value ← ofExcept (decode row item)
         discard <| ofExcept (checkBody (value, x) false next)
-        go (value, x) bags next
-      | _ => return some ⟨multiple, false⟩
+        go undo (value, x) bags next
+      | _ => go undo x bags multiple
     | .forEach (row := row) name _ policy action next => do
       let data ← observation bags name
       let rows ← ofExcept (data.mapM (decode row))
@@ -684,7 +797,7 @@ where
         let mut outcome := none
         let mut fault := none
         for value in batch do
-          let exit ← tryCatchThe String (Except.ok <$> go (value, x) bags action)
+          let exit ← tryCatchThe String (Except.ok <$> go undo (value, x) bags action)
             (fun error => pure (.error error))
           match exit with
           | .error error => fault := fault.orElse fun _ => some error
@@ -711,20 +824,43 @@ where
             if let some exit ← runBatch batch then return some exit
             batch := #[]
         if let some exit ← runBatch batch then return some exit
-      go x bags next
+      go undo x bags next
     | .invokeProcess _ entry _ _ args accepted rejected next => do
-      let some child ← go (args.eval x ()) {} entry | throwThe String "child did not terminate"
+      let some child ← go undo (args.eval x ()) {} entry | throwThe String "child did not terminate"
       if child.failed || child.outcome.wire != accepted.wire then return some ⟨rejected, false⟩
-      go x bags next
-    | .perform task yes no => do if ← perform x task then go x bags yes else go x bags no
-    | .choice test yes no => if test.eval x () then go x bags yes else go x bags no
-    | .matchText key pattern yes no => if key.read x == pattern then go x bags yes else go x bags no
+      go undo x bags next
+    | .perform task yes no => do if ← perform x task then go undo x bags yes else go undo x bags no
+    | .choice test yes no => if test.eval x () then go undo x bags yes else go undo x bags no
+    | .matchText key pattern yes no => if key.read x == pattern then go undo x bags yes else go undo x bags no
     | .effect _ => throwThe String "workflow requires a process adapter"
     | .parallel branches _ join yes no => do
       let mut count := 0
       for b in branches.mergeSort (fun a b => a.id ≤ b.id) do
         if (← b.tasks.allM (perform x)) then count := count + 1
-      if count >= join.mode.threshold branches.length then go x bags yes else go x bags no
+      if count >= join.mode.threshold branches.length then go undo x bags yes else go undo x bags no
+
+/-- Execute an unscoped workflow. A transactional program requires `runAtomic`. -/
+def Workflow.run [Monad m] [MonadExceptOf String m] (w : Workflow input result) (partition : String)
+    (request : Record input.shape) (step : Step → m Bool)
+    (read : Reader m := fun _ _ _ => throwThe String "missing workflow query reader")
+    (onKeyedBatch : String → Array Nat → m Unit := fun _ _ => pure ()) :
+    m (Terminal result) :=
+  interpret none w partition request step read onKeyedBatch
+
+/-- Each block takes a private snapshot of the state reached so far.
+An explicit abort restores that snapshot before its handler runs.
+This oracle reports adapter errors without a state. Live tests cover the
+persisted prefix after faults, cancellation and concurrent observations. -/
+def Workflow.runAtomic {σ : Type} (w : Workflow input result) (partition : String)
+    (request : Record input.shape) (initial : σ)
+    (step : Step → StateT σ (Except String) Bool)
+    (read : Reader (StateT σ (Except String)) := fun _ _ _ => throw "missing workflow query reader") :
+    Except String (Terminal result × σ) := do
+  if w.isolations.isEmpty then throw "expected an atomic workflow"
+  let save : StateT σ (Except String) (StateT σ (Except String) Unit) := do
+    let before ← get
+    return set before
+  (interpret (some save) w partition request step read).run initial
 
 /-- Keep each workflow's own indices when collecting heterogeneous definitions. -/
 inductive Workflow.Packed where
@@ -809,6 +945,10 @@ structure OrderedView (query : CatalogQuery db params root) where
   collection : Path root (.collection item)
   /-- Stable ascending UTF-16 ordinal order. Preserve bag multiplicity. -/
   orderBy : Path item text
+  /-- Optional leading numeric sort key, highest first. The text path breaks ties. -/
+  descending? : Option (Path item integer) := none
+  /-- Apply after sorting and before charging the response budget. -/
+  take? : Option Nat := none
   /-- Projection applied to each occurrence. -/
   columns : RecordProjection item
   /-- A named collection alongside root fields, or just the array if absent. -/
@@ -889,8 +1029,47 @@ def ViewLimits.overlay (base : ViewLimits EffectiveLimit) (settings : ViewLimits
   return { maxRows := ← select "maxRows" settings.maxRows base.maxRows
            maxBytes := ← select "maxBytes" settings.maxBytes base.maxBytes }
 
+/-- HTTP methods supported by the current portable profile. -/
+inductive IR.Application.Method where
+  /-- Fetch a projection without issuing commands. -/
+  | get
+  /-- Supply a request for a query, creation, command or workflow. -/
+  | post
+  deriving BEq, Repr, Lean.ToJson
+
+-- HTTP presentation must not reinterpret an authored transaction exit.
+-- A normal 4xx can only occur before the first command (including receipts).
+private def Workflow.Body.compatible (method : IR.Application.Method) (success : Case r → Bool)
+    (issued : Bool) : Body i r → Bool
+  | .done c => !issued || success c
+  | .fail c => !success c
+  | .fetch _ _ _ next => next.compatible method success issued
+  | .nonempty _ _ empty next =>
+    (!issued || success empty) && next.compatible method success issued
+  | .one _ _ empty many next =>
+    empty.compatible method success issued && many.compatible method success issued &&
+      next.compatible method success issued
+  | .perform task yes no =>
+    let writes := task matches .invoke ..
+    (!writes || method == .post) &&
+      yes.compatible method success (issued || writes) && no.compatible method success (issued || writes)
+  | .choice _ a b | .matchText _ _ a b =>
+    a.compatible method success issued && b.compatible method success issued
+  | _ => false
+
+/-- Require whole-attempt execution, read-only GET and explicit aborts
+for client errors after the first command. Checks every reachable exit. -/
+def Workflow.checkTransaction (w : Workflow input result) (method : IR.Application.Method)
+    (responses : ClosedResponses result) : Except String Unit := do
+  w.checkScopes
+  let success (c : Case result) := responses.entries.any fun (k, n) => k == c && n == 200
+  unless w.atomicIsolation?.isSome && w.body.compatible method success false do
+    throw "expected a whole atomic workflow, read-only GET and explicit aborts for command failures"
+
 /-- Explicitly expose a typed definition through one protocol. -/
 inductive Endpoint where
+  /-- Read a maintained query result by identity. Deployment must supply its store. -/
+  | materialized (name path : String) (view : Storage.Materialization)
   /-- Expose a full decision including the resulting state, events and references.
   Declared entities take the partition from the URL on this explicit binding only. -/
   | decision {s : Schema} {root : Binding s} {cmd : Schema} {event : Events} {outcome : Contract}
@@ -904,6 +1083,12 @@ inductive Endpoint where
   | action {s : Schema} {root : Entity s} {cmd : Schema} {result : EnumSchema} {event : Events}
       (name path : String) (op : Transition root cmd result event) (input : HttpInput cmd)
       (responses : ClosedResponses result) (query : IR.PointRead root) (errors : ErrorBody)
+  /-- Bind the path key to both the workflow and the final singleton query.
+  Only a successful terminal with one projected row can commit. -/
+  | transaction {db : Catalog} {param : String} {row : Shape} {result : EnumSchema}
+      (name : String) (method : IR.Application.Method) (path : String)
+      (process : Workflow (Shape.field param text .nil) result) (responses : ClosedResponses result)
+      (query : CatalogQuery db (.field param text .nil) row)
   /-- Admit a flat JSON request under a separate text identity and expose one
   read-only polling route. The HTTP profile accepts nonblank text and signed
   32-bit integers. Lowering evaluates the projection once per result case.
@@ -922,20 +1107,61 @@ inductive Endpoint where
   /-- Standard input/output method name and the definition to execute. -/
   | jsonLines (method : String) (handler : Handler)
 
-/-- Bind a named HTTP GET. Only a point read can supply the result. -/
-def Endpoint.get (name path : String) (q : IR.PointRead root) : Endpoint :=
-  .http name path (.query q) ()
+/-- A handler determines the supported verb and the type of its response
+mapping. Applying a route name and template immediately produces an Endpoint.
+Authoring functions never enter the linked application. -/
+structure HttpHandler (method : IR.Application.Method) where
+  private mk ::
+  /-- Exact response table required by this operation, or Unit. -/
+  Responses : Type
+  /-- Specialize the operation to a named route. -/
+  bind : String → String → Responses → Endpoint
+
+instance : Coe Storage.Materialization (HttpHandler .get) :=
+  ⟨fun v => ⟨Unit, fun name path _ => .materialized name path v⟩⟩
+
+instance : CoeOut (IR.PointRead root) (HttpHandler .get) :=
+  ⟨fun q => ⟨Unit, fun name path _ => .http name path (.query q) ()⟩⟩
+
+instance : Coe Mutation (HttpHandler .post) :=
+  ⟨fun m => ⟨(Handler.mutation m).Responses, fun name path codes =>
+    .http name path (.mutation m) codes⟩⟩
+
+instance : CoeOut (CatalogQuery db params result) (HttpHandler .post) :=
+  ⟨fun q => ⟨Unit, fun name path _ => .http name path (.catalog q) ()⟩⟩
+
+/-- Return a point projection of the same entity on a successful POST. -/
+def HttpHandler.action (op : Transition root cmd result event) (input : HttpInput cmd)
+    (query : IR.PointRead root) (errors : ErrorBody := .code) : HttpHandler .post :=
+  ⟨ClosedResponses result, fun name path codes => .action name path op input codes query errors⟩
+
+/-- Return a single transactional query result. The verb is supplied by the
+route. The linker checks read-only execution for every GET branch. -/
+def HttpHandler.transaction (process : Workflow (Shape.field param text .nil) result)
+    (query : CatalogQuery db (.field param text .nil) row) : HttpHandler method :=
+  ⟨ClosedResponses result, fun name path codes => .transaction name method path process codes query⟩
+
+/-- Bind an ordered view with optional endpoint-specific limits. -/
+def HttpHandler.view {query : CatalogQuery db (.field param text .nil) result}
+    (projection : OrderedView query) (limits : ViewLimits := {}) : HttpHandler .get :=
+  ⟨Unit, fun name path _ => .view name path projection limits⟩
+
+/-- Bind a point read, ordered view or read-only transaction. -/
+def Endpoint.get (name path : String) (handler : HttpHandler .get)
+    (responses : handler.Responses := by
+      first | exact () | fail "a transaction GET requires respond { case => status, ... }") : Endpoint :=
+  handler.bind name path responses
+
+/-- Bind a named POST. Commands and transactions require the exact response
+table for their outcome. Creates, raw queries and ordinary workflows omit it. -/
+def Endpoint.post (name path : String) (handler : HttpHandler .post)
+    (responses : handler.Responses := by
+      first | exact () | fail "a command or transaction POST requires respond { case => status, ... }") : Endpoint :=
+  handler.bind name path responses
 
 /-- Bind a read-only POST with a JSON object of named query arguments. -/
 def Endpoint.query (name path : String) (q : CatalogQuery db params result) : Endpoint :=
-  .http name path (.catalog q) ()
-
-/-- Bind a named HTTP POST. A command requires an exhaustive response table
-for its exact enum. Creates and workflows take no extra argument. -/
-def Endpoint.post (name path : String) (action : Mutation)
-    (responses : (Handler.mutation action).Responses := by
-      first | exact () | fail "a command POST requires respond { case => status, ... }") : Endpoint :=
-  .http name path (.mutation action) responses
+  .post name path q
 
 /-- An ordered group of protocol bindings with its own policy scope.
 API names identify authoring scopes and never prefix methods or routes. -/

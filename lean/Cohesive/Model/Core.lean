@@ -26,6 +26,8 @@ mutual
   inductive Contract where
     /-- A primitive leaf with no child fields. -/
     | scalar (k : Scalar)
+    /-- A projected scalar from a zero-or-one lookup. Absence is explicit JSON null. -/
+    | nullable (k : Scalar)
     /-- A required nested record with the given ordered fields. -/
     | object (fields : Shape)
     /-- One whole record when present. A missing join partner contributes `none`. -/
@@ -46,6 +48,7 @@ mutual
   /-- Interpret the contract as a Lean type, recursively through records and collections. -/
   abbrev Value : Contract → Type
     | .scalar k => k.Val
+    | .nullable k => Option k.Val
     | .object s => Record s
     | .optional s => Option (Record s)
     | .collection s => List (Record s)
@@ -112,7 +115,7 @@ def Shape.WellFormed : Shape → Prop
   | .nil => True
   | .field n k tail => n ∉ tail.names ∧ tail.WellFormed ∧
     match k with
-    | .scalar _ => True
+    | .scalar _ | .nullable _ => True
     | .object child | .optional child | .collection child => child.WellFormed
 
 /-- Two explicit bindings, used for entity/command and left/right join inputs. -/
@@ -139,8 +142,8 @@ inductive Expr (l r : Shape) : Contract → Type where
   | get : Path s k → Expr l r (.object s) → Expr l r k
   /-- Construct a new object by replacing one field in the supplied object expression. -/
   | put : Path s k → Expr l r k → Expr l r (.object s) → Expr l r (.object s)
-  /-- Evaluate the predicate and use only the selected Boolean branch. -/
-  | choose : Expr l r flag → Expr l r flag → Expr l r flag → Expr l r flag
+  /-- Evaluate the predicate and use only the selected scalar branch. -/
+  | choose : Expr l r flag → Expr l r (.scalar k) → Expr l r (.scalar k) → Expr l r (.scalar k)
   /-- Conjunction. A false first operand skips the second operand. -/
   | both : Expr l r flag → Expr l r flag → Expr l r flag
 

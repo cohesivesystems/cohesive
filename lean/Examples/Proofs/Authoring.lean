@@ -50,6 +50,34 @@ private def linked := entityModule Reservation references [reservationItem, rese
 }
 example : linked.root = .declared Reservation [reservationItem, reservationOrder] := rfl
 
+private def inlineLinks := entityModule Reservation {
+  references {
+    sku → InventoryItem
+    orderId → Order
+  }
+  invariant := true
+  transitions := []
+}
+example : inlineLinks = linked := rfl
+
+example : True := by
+  fail_if_success
+    let _ := entityModule Reservation {
+      references { quantity → InventoryItem }
+      invariant := true
+      transitions := [] }
+  fail_if_success
+    let _ := entityModule Reservation {
+      references { partition → Order }
+      invariant := true
+      transitions := [] }
+  fail_if_success
+    let _ := entityModule Reservation {
+      references { sku → Order, sku → InventoryItem }
+      invariant := true
+      transitions := [] }
+  trivial
+
 -- Bare names retain scope. Infer the scalar even when neither operand of
 -- equality is a field. Dotted identifiers still select a DSL binding.
 example (limit : Int) : (transitionExpr% limit == maxStock : Expr .nil .nil flag) =

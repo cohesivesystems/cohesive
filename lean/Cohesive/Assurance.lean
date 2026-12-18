@@ -74,7 +74,7 @@ def obligations (app : Application) : Except String (List Obligation) := do
 A catalog dependency alone does not acquire a remote observation. -/
 def scans (subject : IR.Ref) : {a r : Shape} → IR.Query.Node a r → Bool
   | _, _, .scan root => root == subject
-  | _, _, .filter node _ | _, _, .project node _ | _, _, .group node .. => scans subject node
+  | _, _, .page node _ | _, _, .filter node _ | _, _, .project node _ | _, _, .group node .. => scans subject node
   | _, _, .leftJoin _ l r .. | _, _, .bind _ l r .. => scans subject l || scans subject r
 
 /-- A satisfaction claim needs each physical premise at the selected connection.

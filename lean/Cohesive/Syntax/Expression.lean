@@ -28,12 +28,13 @@ private def findField (s : Lean.Expr) (field : String) : TermElabM (Term × Lean
   for _ in [:index] do p ← `(Path.next $p)
   return (p, k)
 
-private def totalPath (id : Ident) (ty : Lean.Expr) : TermElabM Term := withRef id do
-  unless ty.isAppOfArity ``Path 2 do throwError "expected a typed Cohesive path"
+/-- Resolve a required path once, returning its constructor term and terminal
+contract for syntax that infers a scalar kind from a field selection. -/
+def resolvePath (id : Ident) (root : Lean.Expr) : TermElabM (Term × Lean.Expr) := withRef id do
   -- A path denotes portable field labels. Its lexical receiver, if any,
   -- has already been separated by splitField and retains its scopes.
   let first :: rest := id.getId.eraseMacroScopes.components | unreachable!
-  let (p, k) ← findField ty.getAppArgs[0]! (Schema.label (mkIdent first))
+  let (p, k) ← findField root (Schema.label (mkIdent first))
   let mut result := p
   let mut contract := k
   for segment in rest do
@@ -47,7 +48,7 @@ private def totalPath (id : Ident) (ty : Lean.Expr) : TermElabM Term := withRef 
     let (child, next) ← findField obj.appArg! (Schema.label (mkIdent segment))
     result ← `(Path.down $result $child)
     contract := next
-  return result
+  return (result, contract)
 
 /-- Resolve a total selector or a read with explicit collection boundaries. -/
 scoped syntax (name := pathTerm) "path% " ident ("[" "*" "]" "." ident)* : term
@@ -85,7 +86,13 @@ private def navigation (first : Ident) (more : Array Ident) : TermElabM Term := 
   let `(path% $id:ident $[ [*].$more:ident ]*) := stx | throwUnsupportedSyntax
   let ty ← instantiateMVars expected
   let result ← if ty.isAppOfArity ``Navigation 2 then navigation id more
-    else if more.isEmpty then totalPath id ty
+    else if ty.isAppOfArity ``TextReference 1 && more.isEmpty then do
+      let (p, k) ← resolvePath id ty.getAppArgs[0]!
+      if (← whnf k).isAppOf ``Contract.nullable then `(TextReference.nullable $p)
+      else `(TextReference.required $p)
+    else if more.isEmpty then do
+      unless ty.isAppOfArity ``Path 2 do throwErrorAt id "expected a typed Cohesive path"
+      pure (← resolvePath id ty.getAppArgs[0]!).1
     else throwError "collection mapping requires a read-only Navigation"
   elabTermEnsuringType result expected
 
@@ -111,6 +118,8 @@ syntax "-" num : cohesiveExpr
 syntax &"true" : cohesiveExpr
 /-- The Boolean constant that rejects an unconditional guard. -/
 syntax &"false" : cohesiveExpr
+/-- Select one of two alternatives of the same scalar type. -/
+syntax:lead "if " cohesiveExpr " then " cohesiveExpr " else " cohesiveExpr : cohesiveExpr
 /-- Group an expression to override the default precedence. -/
 syntax "(" cohesiveExpr ")" : cohesiveExpr
 /-- Embed a Lean value with `lit(...)` or an existing typed expression with `expr(...)`. -/
@@ -150,6 +159,8 @@ partial def lowerWith (resolve : Ident → MacroM Term) (e : TSyntax `cohesiveEx
     MacroM Term := withRef e do
   let go := lowerWith resolve
   match e with
+  | `(cohesiveExpr| if $p:cohesiveExpr then $a:cohesiveExpr else $b:cohesiveExpr) =>
+    `(Expr.choose $(← go p) $(← go a) $(← go b))
   | `(cohesiveExpr| { $[$names:ident := $values:cohesiveExpr],* }) => do
     let mut result ← `(Expr.lit (k := object .nil) ())
     for (name, value) in (names.zip values).reverse do
@@ -186,6 +197,13 @@ def splitField (id : Ident) (expected : String) : MacroM (Ident × Ident) := do
     | Macro.throwErrorAt id expected
   return (mkIdentFrom id { scopes with name := root }.review,
           mkIdentFrom id (fields.foldl Name.append .anonymous))
+
+/-- Check the lexical owner before elaborating a required record path. -/
+def scopedPath (binder source : Ident) : MacroM Ident := do
+  let (receiver, path) ← splitField source "expected a scoped field selection"
+  unless binder.getId == receiver.getId do
+    Macro.throwErrorAt source s!"expected a field of '{binder.getId}'"
+  return path
 
 /-- Resolve the fixed left and optional right roots of a two-input expression. -/
 def lower (left : String) (right : Option String) (e : TSyntax `cohesiveExpr) :

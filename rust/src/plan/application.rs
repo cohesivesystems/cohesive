@@ -7,12 +7,14 @@ use super::{
     codec::{ApplicationSpec, Endpoint, ErrorBody, RequestBody, SubjectCondition},
     collection, frame, reads, valid_id, validate_path,
 };
-#[cfg(feature = "databases")]
-pub(crate) use process::StepExecutor;
+#[cfg(any(feature = "databases", all(unix, feature = "host")))]
+pub(crate) use process::Request;
+#[cfg(all(unix, feature = "host"))]
+pub(crate) use process::Work;
 #[cfg(feature = "host")]
 pub(super) use process::dependencies as workflow_dependencies;
-#[cfg(all(unix, feature = "host"))]
-pub(crate) use process::{Request, Work};
+#[cfg(feature = "databases")]
+pub(crate) use process::{StepExecutor, TransactionEnd};
 #[cfg(feature = "host")]
 use serde_json::Value as Json;
 use serde_json::value::RawValue;
@@ -52,6 +54,11 @@ pub(crate) struct Receipts {
 }
 
 pub(crate) struct Operation {
+    #[cfg(feature = "databases")]
+    pub(super) id: String,
+    // Deployment imports link after the endpoint linker has been dropped.
+    #[cfg(feature = "databases")]
+    pub(super) revision: u64,
     pub(crate) root: usize,
     pub(crate) action: Action,
 }
@@ -80,6 +87,10 @@ pub(crate) enum HttpBinding {
     Direct,
     Workflow(Arc<WorkflowHttp>),
     View(Box<super::view::View>),
+    // The execution program retains its own digest. These routes are pinned
+    // to the deployment that introduced the physical reader.
+    Materialized { index: usize, revision: String },
+    Transaction { query: usize },
 }
 
 #[cfg(feature = "databases")]
@@ -109,6 +120,17 @@ pub(crate) struct Route {
     pub(crate) errors: ErrorBody,
 }
 
+#[cfg(feature = "host")]
+impl Route {
+    pub(crate) fn revision<'a>(&'a self, app: &'a Application) -> &'a str {
+        #[cfg(feature = "databases")]
+        if let HttpBinding::Materialized { revision, .. } = &self.binding {
+            return revision;
+        }
+        &app.revision
+    }
+}
+
 /// A verified application catalog with resolved operations and HTTP projections.
 /// Native builds also support workflows and database queries.
 pub struct Application {
@@ -123,6 +145,9 @@ pub struct Application {
     /// Exact workflow contracts requiring retained admissions and automatic resumption.
     #[cfg(feature = "host")]
     pub(crate) durable_workflows: Vec<Target>,
+    /// Exact atomic participants for deployment diagnostics and inspection.
+    #[cfg(feature = "host")]
+    pub(crate) atomic_workflows: Vec<(Target, super::codec::Isolation)>,
     // One representative command per root provides the shared contract and seeds.
     pub(crate) roots: Vec<usize>,
     pub(crate) ops: Vec<Operation>,
@@ -146,7 +171,14 @@ impl Linker {
         {
             return Err(format!("duplicate operation '{}'", target.id));
         }
-        self.ops.push(Operation { root, action });
+        self.ops.push(Operation {
+            #[cfg(feature = "databases")]
+            id: target.id,
+            root,
+            action,
+            #[cfg(feature = "databases")]
+            revision: target.revision,
+        });
         Ok(())
     }
 
@@ -166,7 +198,7 @@ impl Linker {
     }
 }
 
-fn overlaps(a: &str, b: &str, opaque: bool) -> bool {
+pub(crate) fn overlaps(a: &str, b: &str, opaque: bool) -> bool {
     let key = |s: &str| matches!(s, "{id}" | "{partition}");
     let literal = |s: &str| valid_id(s) || opaque && !s.is_empty();
     a.split('/').count() == b.split('/').count()
@@ -175,7 +207,7 @@ fn overlaps(a: &str, b: &str, opaque: bool) -> bool {
             .all(|(a, b)| a == b || (key(a) && (key(b) || literal(b))) || (key(b) && literal(a)))
 }
 
-fn register_route(routes: &mut Vec<Route>, route: Route, receipts: bool) -> Check<()> {
+pub(super) fn register_route(routes: &mut Vec<Route>, route: Route, receipts: bool) -> Check<()> {
     if route.name.is_empty()
         || routes.iter().any(|r| {
             r.name == route.name || (route.get == r.get && overlaps(&r.path, &route.path, receipts))
@@ -269,6 +301,12 @@ impl Application {
     /// A standalone host has no admission ledger or startup dispatcher.
     #[cfg(feature = "host")]
     pub(crate) fn check_host_local(&self) -> Check<()> {
+        if let Some((target, _)) = self.atomic_workflows.first() {
+            return Err(format!(
+                "{}@{} requires a transaction-capable deployment",
+                target.id, target.revision
+            ));
+        }
         if let Some(target) = self.durable_workflows.first() {
             return Err(format!(
                 "{}@{} requires a durable workflow deployment",
@@ -356,6 +394,8 @@ impl Application {
         }
         #[cfg(feature = "host")]
         let mut durable_workflows = Vec::new();
+        #[cfg(feature = "host")]
+        let mut atomic_workflows = Vec::new();
         let mut linker = Linker::default();
         let mut roots = Vec::new();
         let mut seen = BTreeSet::new();
@@ -451,6 +491,7 @@ impl Application {
                     Endpoint::Http(..)
                     | Endpoint::Decision(..)
                     | Endpoint::Action(..)
+                    | Endpoint::Transaction(..)
                     | Endpoint::View(..)
                     | Endpoint::Admission(..) => None,
                 })
@@ -479,6 +520,19 @@ impl Application {
                 let prepared = body
                     .prepare(&linker, scope(&target))
                     .map_err(|e| format!("{}: {e}", target.id))?;
+                for isolation in prepared
+                    .atomic_isolation
+                    .into_iter()
+                    .chain(prepared.scopes.iter().copied())
+                {
+                    if !receipts {
+                        return Err(format!(
+                            "{}: atomic workflow requires a transaction-capable receipt repository",
+                            target.id
+                        ));
+                    }
+                    atomic_workflows.push((target.clone(), isolation));
+                }
                 linker.add(target, 0, Action::Workflow(Box::new(prepared)))?;
             }
         }
@@ -543,6 +597,50 @@ impl Application {
         let mut lines = BTreeMap::new();
         for endpoint in spec.endpoints {
             let (name, path, target, responses, projection, input, _errors) = match endpoint {
+                #[cfg(not(feature = "databases"))]
+                Endpoint::Transaction(..) => {
+                    return Err("HTTP transactions require the databases feature".into());
+                }
+                #[cfg(feature = "databases")]
+                Endpoint::Transaction(name, method, path, target, statuses, projection) => {
+                    let get = matches!(method, super::codec::Method::Get);
+                    validate_path(if get { "GET" } else { "POST" }, &path, false)?;
+                    let operation = linker.resolve(target)?;
+                    let query = linker.resolve(projection)?;
+                    let (Action::Workflow(w), Action::Catalog(q)) =
+                        (&linker.ops[operation].action, &linker.ops[query].action)
+                    else {
+                        return Err(format!(
+                            "{name}: transaction requires a workflow and a result query"
+                        ));
+                    };
+                    if !receipts
+                        || !valid_id(&name)
+                        || path.contains("//")
+                        || q.params.0 != w.input.0
+                        || !statuses.iter().map(|s| &s.0).eq(&w.outcomes)
+                        || statuses.iter().any(|s| !matches!(s.1, 200 | 400..=499))
+                    {
+                        return Err(format!("{name}: invalid transaction binding"));
+                    }
+                    w.check_transaction(get, &statuses)?;
+                    register_route(
+                        &mut routes,
+                        Route {
+                            name,
+                            path,
+                            operation,
+                            get,
+                            binding: HttpBinding::Transaction { query },
+                            statuses: statuses.into_iter().map(|s| s.1).collect(),
+                            projection: Projection::Standard,
+                            fixed: None,
+                            errors: ErrorBody::Code,
+                        },
+                        receipts,
+                    )?;
+                    continue;
+                }
                 #[cfg(not(feature = "databases"))]
                 Endpoint::View(..) => return Err("HTTP views require the databases feature".into()),
                 #[cfg(feature = "databases")]
@@ -733,6 +831,8 @@ impl Application {
             #[cfg(feature = "host")]
             durable_workflows,
             #[cfg(feature = "host")]
+            atomic_workflows,
+            #[cfg(feature = "host")]
             receipts: receipts.then_some(Receipts {
                 durable: repository == Repository::DurableReceipts,
                 creates,
@@ -762,7 +862,11 @@ impl Application {
     }
 
     pub(crate) fn root(&self, root: usize) -> &Plan {
-        let Action::Command(plan) = &self.ops[self.roots[root]].action else {
+        self.command(self.roots[root])
+    }
+
+    pub(super) fn command(&self, index: usize) -> &Plan {
+        let Action::Command(plan) = &self.ops[index].action else {
             unreachable!("root command")
         };
         plan

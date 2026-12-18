@@ -21,12 +21,19 @@ mod collection;
 mod entities;
 mod expressions;
 pub(crate) mod frame;
+#[cfg(feature = "databases")]
+pub(crate) mod import;
 #[cfg(feature = "host")]
 pub(crate) mod interaction;
 mod model;
 mod navigation;
+#[cfg(feature = "databases")]
+pub(crate) mod publication;
 pub(crate) mod query;
 mod reads;
+pub(crate) mod rooted;
+pub(crate) mod window;
+
 #[cfg(feature = "host")]
 pub(crate) mod realization;
 #[cfg(feature = "host")]
@@ -45,6 +52,11 @@ pub(crate) use model::{Object, Row};
 use transitions::{Body, Outcome, Outputs, check_outcome};
 
 type Check<T> = Result<T, String>;
+
+/// Ordinal string comparison across HTTP pages and rooted collections.
+fn ordinal(a: &str, b: &str) -> std::cmp::Ordering {
+    a.encode_utf16().cmp(b.encode_utf16())
+}
 
 /// Borrow the original model for digest checks and inner decoding.
 pub(crate) type Artifact<'a> = codec::ArtifactEnvelope<&'a RawValue>;

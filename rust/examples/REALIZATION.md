@@ -38,7 +38,7 @@ with native database clients misleading.
 
 ## Inspect the storage proof
 
-The `postgres-serial/4` deployment profile separates the list of resources
+The `postgres-serial/13` deployment profile separates the list of resources
 from entity placements. The application still owns its semantic demands.
 [Mixed.lean](../../lean/Examples/Mixed.lean) changes only the deployment.
 
@@ -63,12 +63,12 @@ point route before exporting the entity revision and connection. Inspect
 coordinator. Equivalent explicit coordinator placements are implicit on the wire. Each Cosmos
 resource owns exactly one pre-seeded root. The Rust library's
 `connect_resources(("primary", url), &[("inventory", port)])` resolves gateways by
-name. The fulfillment binary binds just these two names. Adding another account
-requires supplying its port in the host. The adapter checks for missing and
+name. The generic CLI binds the coordinator URL, each [projection database](../PUBLICATION.md) URL and each declared gateway port
+from the corresponding `COHESIVE_RESOURCE_<name>` variable. The adapter checks for missing and
 duplicate names before it creates a pool.
 
 Evaluate `mixed.assurance` in Lean or read `deployment.witnesses` in the
-`--inspect-infra` report. Each witness identifies an exact obligation, a named
+`inspect-infra` report. Each witness identifies an exact obligation, a named
 resource and the rule used to discharge it. Rust independently derives and
 compares the entire ordered list before opening connections.
 
@@ -106,7 +106,7 @@ alternative protocols, signed evidence or long-term evidence reuse.
 
 [Mixed.lean](../../lean/Examples/Mixed.lean) reuses the verified
 [application](../../lean/Examples/Benchmark.lean) and the local deployment defaults.
-Supply `COHESIVE_POSTGRES_URL` and `COHESIVE_INVENTORY_PORT` for
+Supply `COHESIVE_RESOURCE_primary` and `COHESIVE_RESOURCE_inventory` for
 `mixed.cohesive`. The PostgreSQL-only artifact rejects an extra inventory binding.
 
 * PostgreSQL owns orders, reservations, workflow invocations and their local
@@ -155,11 +155,15 @@ uses a transactional batch. The prototype requires pre-seeded remote rows
 and serializes updates within each physical partition. Initialization across stores
 can leave a remote item if the PostgreSQL commit fails. Recreate both disposable
 stores in that case. There is no distributed transaction, cross-source snapshot,
-remote foreign key enforcement or recovery scheduler.
+or remote foreign key enforcement. The host-local Mixed deployment loses
+pending admissions on restart. [DurableMixed](../../lean/Examples/DurableMixed.lean)
+uses the same placement with the [receipt-backed journal](../RECOVERY.md#recovery-across-independent-authorities)
+and a separate installation. [MixedSaga](../../lean/Examples/MixedSaga.lean)
+uses the same inventory placement for [recoverable compensation](../RECOVERY.md#independent-saga-participants).
 
 The Python gateway signs the [emulator REST requests](https://learn.microsoft.com/en-us/rest/api/cosmos-db/access-control-on-cosmosdb-resources)
 with its public development key and forwards [conditional replacements](https://learn.microsoft.com/en-us/rest/api/cosmos-db/replace-a-document).
-Rust owns decisions and replay. The host's `--inspect-infra` report distinguishes
+Rust owns decisions and replay. The host's `inspect-infra` report distinguishes
 live observations from the assumption that the provider retains acknowledged
 writes. The test does not establish durability across a provider outage.
 

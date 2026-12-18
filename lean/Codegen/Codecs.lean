@@ -1,5 +1,7 @@
 import Lean
 import Cohesive.Deployment
+import Cohesive.IndexAdvice
+import Cohesive.Relations.Rooted
 import Cohesive.Portable.FrameWire
 import Cohesive.Portable.RuntimeWire
 import Cohesive.Portable.RuntimeStatus
@@ -29,9 +31,12 @@ private def names : List Name :=
    ``Cohesive.Refinement, ``Wire.Refinements, ``Wire.Entity, ``Wire.Reference,
    ``Wire.Domain, ``Wire.Read, ``Wire.Expr, ``Wire.Outputs, ``Wire.Emission,
    ``Wire.Body, ``Transition.Trigger, ``Wire.Substitution, ``Wire.Test, ``Wire.Rule,
-   ``Wire.Validation, ``Wire.Relational.Mode, ``Wire.Relational.Measure, ``Wire.Relational.Node,
-   ``Wire.Relational.QuerySpec, ``Concurrency, ``Process.WorkflowDurability, ``Repository, ``Application.SubjectCondition, ``Wire.SharedState, ``Wire.OperationSpec,
-   ``Application.Status, ``Application.RequestBody, ``ErrorBody, ``Application.AdmissionPolicy,
+   ``Wire.Validation, ``Cohesive.Catalog.Direction, ``Cohesive.Catalog.PageColumn, ``Cohesive.Catalog.Page,
+   ``Wire.Relational.Mode, ``Wire.Relational.Measure, ``Wire.Relational.Node,
+   ``Wire.MappingSource, ``Wire.MappingLookup, ``Wire.MappingChildren,
+   ``Wire.PageError, ``Wire.PagePosition, ``Wire.HttpPage, ``Wire.RootedSpec, ``Wire.RootedBackfill, ``Wire.UpdateSpec,
+   ``Wire.Relational.QuerySpec, ``Isolation, ``Concurrency, ``Process.WorkflowDurability, ``Repository, ``Application.SubjectCondition, ``Wire.SharedState, ``Wire.OperationSpec,
+   ``Application.Method, ``Application.Status, ``Application.RequestBody, ``ErrorBody, ``Application.AdmissionPolicy,
    ``Traversal, ``Selector, ``Application.ViewPolicy, ``Wire.Endpoint, ``Wire.ModuleSpec, ``Wire.ApplicationSpec, ``Wire.ApplicationPayload]
 
 -- The native process reader shares the policy catalog with standalone
@@ -63,11 +68,13 @@ private def journalNames : List Name :=
 
 -- Placement is available offline, including in the portable planner.
 private def placementNames : List Name :=
-  [``Wire.Placement.Method, ``Wire.Placement.Feature, ``Wire.Placement.Candidate,
+  [``Wire.Placement.RootedTable, ``Wire.Placement.RootedSqlite,
+   ``Wire.Placement.Method, ``Wire.Placement.Feature, ``Wire.Placement.Candidate,
    ``Wire.Placement.Accumulator, ``Wire.Placement.Correlation, ``Wire.Placement.ResultEncoding,
    ``Wire.Placement.Limits, ``Wire.Placement.Policy, ``Wire.Placement.Consistency,
    ``Wire.Placement.Guarantee, ``Wire.Placement.Encoding, ``Wire.Placement.Column,
-   ``Wire.Placement.Ordinal, ``Wire.Placement.Table, ``Wire.Placement.Reader,
+   ``Wire.Placement.Ordinal, ``Wire.Placement.PageAccess, ``Wire.Placement.PageIndex,
+   ``Wire.Placement.PageInput, ``Wire.Placement.Table, ``Wire.Placement.Reader,
    ``Wire.Placement.Adapter, ``Wire.Placement.Binding, ``Wire.Placement.Deployment,
    ``Wire.Placement.Parameter, ``Wire.Placement.AggregateContract, ``Wire.Placement.Statement,
    ``Wire.Placement.Action, ``Wire.Placement.Stage, ``Wire.Placement.Decision,
@@ -79,11 +86,16 @@ private def placementNames : List Name :=
 private def dispatchNames : List Name :=
   [``Wire.Runtime.Message, ``Wire.Runtime.LineReply, ``Wire.Runtime.ProblemCode, ``Wire.Runtime.Problem,
    ``Wire.Runtime.Created, ``Wire.Runtime.CommandResult, ``Wire.Runtime.Rejection,
-   ``Wire.Runtime.WorkflowResult, ``Wire.Runtime.QueryRequest]
+   ``Wire.Runtime.WorkflowResult, ``Wire.Runtime.QueryRequest, ``Wire.Runtime.RootedChange,
+   ``Wire.Runtime.RootedImpact]
 
 private def browserNames : List Name := [``Wire.Runtime.Preview, ``Wire.Runtime.Validated]
 
-private def runtimeNames : List Name := dispatchNames ++ browserNames ++
+private def pageNames : List Name :=
+  [``Wire.Runtime.PageInfo, ``Wire.Runtime.CursorPage, ``Wire.Runtime.RootedCheckpoint,
+   ``Wire.Runtime.RootedStatus]
+
+private def runtimeNames : List Name := dispatchNames ++ browserNames ++ pageNames ++
   [``Wire.Runtime.InputCode, ``Wire.Runtime.IssueCode, ``Wire.Runtime.Issue, ``Wire.Runtime.Issues, ``Wire.Runtime.NamedEvent, ``Wire.Runtime.Address, ``Wire.Runtime.Decision,
    ``Wire.Runtime.Snapshot, ``Cohesive.Catalog.QueryError,
    ``Wire.Runtime.QueryFailure, ``Wire.Runtime.QueryResult, ``Wire.Runtime.Observed, ``Wire.Runtime.Simulation]
@@ -93,12 +105,17 @@ private def realizationNames : List Name :=
    ``Cohesive.Realization.Rejection, ``Cohesive.Realization.HttpSpec]
 
 private def infraNames : List Name :=
-  [``Cohesive.Storage.Component, ``Cohesive.Realization.Cosmos, ``Cohesive.Infra.Resource, ``Cohesive.Infra.Placement,
+  [``Cohesive.Storage.IndexSample, ``Cohesive.Storage.IndexObservation, ``Cohesive.Storage.IndexEstimate,
+   ``Cohesive.Storage.IndexUse, ``Cohesive.Storage.IndexRecommendation, ``Cohesive.Storage.IndexAdvice,
+   ``Cohesive.Storage.ImportUnit, ``Cohesive.Storage.ImportScope, ``Cohesive.Storage.ImportCall, ``Cohesive.Storage.ImportMode, ``Cohesive.Storage.ImportField, ``Cohesive.Storage.ImportPlan,
+   ``Cohesive.Storage.Component, ``Cohesive.Realization.Cosmos, ``Cohesive.Infra.Resource, ``Cohesive.Infra.ReadTable, ``Cohesive.Infra.Placement,
    ``Cohesive.Infra.Obligation, ``Cohesive.Infra.Strategy, ``Cohesive.Infra.Witness,
    ``Cohesive.Infra.ItemRule, ``Cohesive.Infra.Check, ``Cohesive.Infra.Rule, ``Cohesive.Infra.Decision,
-   ``Cohesive.Infra.Durability, ``Cohesive.Infra.Isolation, ``Cohesive.Infra.Postgres,
+   ``Cohesive.Infra.Durability, ``Cohesive.Infra.Postgres,
    ``Cohesive.Infra.EntityExecution, ``Cohesive.Infra.ProcessExecution,
    ``Cohesive.Infra.AcceptAdmissionLoss, ``Cohesive.Infra.Admission,
+   ``Cohesive.Storage.Freshness, ``Cohesive.Storage.Maintenance, ``Cohesive.Infra.PublicationPlan, ``Cohesive.Infra.MaterializedTable,
+   ``Cohesive.Infra.MaterializedGet, ``Cohesive.Infra.BackfillPlan, ``Cohesive.Infra.BatchRate, ``Cohesive.Infra.BatchState, ``Cohesive.Infra.BatchStatus,
    ``Cohesive.Infra.Infrastructure, ``Cohesive.Infra.DeploymentSpec, ``Cohesive.Infra.Gap]
 
 private def nativeName (n : Name) := processNames.contains n || journalNames.contains n
@@ -120,6 +137,8 @@ private partial def rustType (e : Expr) (params : Array Expr := #[]) : MetaM Str
   if e.isConstOf ``Bool then return "bool"
   if e.isConstOf ``Wire.Program.Arguments then return "std::collections::BTreeMap<String, Arg>"
   if e.isAppOfArity ``Option 1 then return "Option<" ++ (← rustType e.appArg! params) ++ ">"
+  if e.isConstOf ``Wire.Placement.RootedTable then return "crate::plan::codec::placement::RootedTable"
+  if e.isConstOf ``Wire.Placement.RootedSqlite then return "placement::RootedSqlite"
   if e.isConstOf ``Wire.Placement.QueryPins then return "super::QueryPins"
   if e.isConstOf ``Wire.Journal.Index || e.isConstOf ``Wire.Placement.Size then return "usize"
   if e.isAppOfArity ``Wire.Placement.ById 1 then
@@ -129,7 +148,7 @@ private partial def rustType (e : Expr) (params : Array Expr := #[]) : MetaM Str
   if e.isConstOf ``Nat then return "u64"
   if e.isConstOf ``Int then return "i64"
   -- Value only deserializes the three scalar cases. Row-only variants are skipped.
-  if e.isConstOf ``Wire.Literal then return "super::model::Value"
+  if e.isConstOf ``Wire.Literal then return "crate::plan::model::Value"
   if e.isConstOf ``Wire.RowValue then return "super::model::Object"
   if e.isAppOfArity ``List 1 || e.isAppOfArity ``Array 1 then
     return "Vec<" ++ (← rustType e.appArg! params) ++ ">"
@@ -146,16 +165,16 @@ private partial def rustType (e : Expr) (params : Array Expr := #[]) : MetaM Str
 private def derives (n : Name) : String :=
   let extra :=
     if [``Capability, ``DefinitionKind, ``Schedule.Observation,
-        ``Wire.Placement.Guarantee, ``Wire.Placement.Feature].contains n then "Clone, Copy, PartialOrd, Ord, "
-    else if [``Ref, ``DefinitionRef, ``DefinitionPin].contains n then "Clone, PartialOrd, Ord, "
+        ``Cohesive.Catalog.Direction, ``Wire.Placement.Guarantee, ``Wire.Placement.Feature].contains n then "Clone, Copy, PartialOrd, Ord, "
+    else if [``Ref, ``DefinitionRef, ``DefinitionPin, ``Cohesive.Storage.IndexUse].contains n then "Clone, PartialOrd, Ord, "
     else if [``Wire.Refinements, ``Wire.Validation, ``Wire.Runtime.Issues,
         ``Wire.Runtime.Observed, ``Wire.Journal.ParentStatus].contains n then "Default, "
-    else if [``Cohesive.Infra.Check, ``Repository, ``Wire.Runtime.ProblemCode, ``Wire.Runtime.InputCode,
+    else if [``Cohesive.Infra.Check, ``Isolation, ``Repository, ``Wire.Runtime.ProblemCode, ``Wire.Runtime.InputCode,
         ``Wire.Placement.Limits, ``Wire.Placement.Decision].contains n then "Clone, Copy, "
     else if [``Wire.Journal.Wait, ``Process.WaitObservation, ``Wire.Journal.Start, ``Wire.Journal.Ticket,
         ``Wire.Journal.ChildRequest, ``Wire.Journal.ChildStep, ``Wire.Journal.Delivery].contains n then "Clone, "
     else if realizationNames.contains n || infraNames.contains n || [``Wire.Kind, ``Wire.Layout, ``Wire.SharedState, ``Wire.Domain,
-        ``Wire.Entity, ``Wire.Reference, ``Wire.Expr].contains n then "Clone, "
+        ``Wire.Entity, ``Wire.Reference, ``Wire.Read, ``Wire.Expr, ``Cohesive.EnumSchema].contains n then "Clone, "
     else ""
   "#[derive(" ++ extra ++ "Debug, PartialEq, Eq, Deserialize, Serialize)]\n"
 
@@ -178,7 +197,7 @@ private def member (owner : Name) (name : Name) (ty : String) (vis : String) : S
       owner == ``Wire.Placement.Requirement && key == "demand" then
     attrs := attrs ++ "#[serde(flatten)]\n"
   let requiredNullable := (journalNames.contains owner || placementNames.contains owner ||
-      owner == ``Application.ViewPolicy) &&
+      owner == ``Application.ViewPolicy || owner == ``Wire.Runtime.PageInfo) &&
     ty.startsWith "Option<" && !name.getString!.endsWith "?" && owner != ``Wire.Journal.Action &&
     owner != ``Wire.Journal.ScheduleDelivery
   if requiredNullable ||
@@ -210,7 +229,8 @@ private def recordFields (env : Environment) (info : InductiveVal) : MetaM (Arra
       if ← isProp type then return none
       -- Deployment evidence is normalized before hashing. Index prefixes
       -- retain their inner order. Omitted grants are explicit denials.
-      if owner == ``Wire.Placement.Binding && [`indexes, `guarantees, `transfer?].contains field then
+      if owner == ``Wire.Placement.Binding && [`indexes, `guarantees, `transfer?].contains field ||
+          owner == ``Wire.Placement.PageAccess then
         let list := if type.isAppOfArity ``Option 1 then type.appArg! else type
         if list.isAppOfArity ``List 1 then
           return some ("std::collections::BTreeSet<" ++ (← rustType list.appArg!) ++ ">")
@@ -234,13 +254,18 @@ private def recordFields (env : Environment) (info : InductiveVal) : MetaM (Arra
       -- priority interval previously accepted for durable child waits.
       if info.name == ``Process.Clause && field == `priority && type.isConstOf ``Int then
         return some "i128"
-      -- Input Shape deliberately excludes inferred optional/object fields.
+      -- Input Shape deliberately excludes inferred optional fields.
       -- Compare the complete claim with the inferred output at admission.
       if info.name == ``Wire.Relational.QuerySpec && field == `result && type.isConstOf ``Wire.Layout then
         return some "serde_json::Value"
       return some (← rustType type (xs.extract 0 info.numParams))) | continue
+    -- The host retains import metadata for inspection. Only the planner
+    -- needs access to its unbound expressions and source layout.
     let vis := if journalNames.contains info.name || runtimeNames.contains info.name ||
-        infraNames.contains info.name || realizationNames.contains info.name then "pub(crate) " else "pub(in crate::plan) "
+        (infraNames.contains info.name && info.name != ``Cohesive.Storage.ImportPlan &&
+          !(info.name == ``Cohesive.Infra.PublicationPlan && field == `query)) ||
+        info.name == ``Wire.HttpPage || info.name == ``Wire.PageError ||
+        realizationNames.contains info.name then "pub(crate) " else "pub(in crate::plan) "
     lines := lines.push (member info.name field ty vis)
   return lines
 
@@ -290,7 +315,7 @@ private def variant (parent ctor : Name) : MetaM String := do
     if ctor == ``Transition.Trigger.nullValue then Wire.triggerTag .nullValue
     else if ctor == ``Transition.Trigger.missing then Wire.triggerTag .missing
     else ctor.getString!
-  let outputOnly := ctor == ``Wire.Kind.object || ctor == ``Wire.Kind.optional
+  let outputOnly := ctor == ``Wire.Kind.optional
   let attr := if outputOnly then ", skip_deserializing" else ""
   let annotation :=
     -- Only the semantic arm delegates to the catalog's existing tagged
@@ -365,7 +390,7 @@ private def declaration (n : Name) : MetaM String := do
   -- reflected constructors so adding a new enum cannot bypass strict decoding.
   let token ← if placementNames.contains n then
       ctors.allM fun ctor => do return (← getConstInfoCtor ctor).numFields == 0
-    else pure ([``Capability, ``Traversal, ``Concurrency, ``Process.WorkflowDurability, ``Process.Recovery,
+    else pure ([``Capability, ``Traversal, ``Concurrency, ``Isolation, ``Process.WorkflowDurability, ``Process.Recovery,
       ``Wire.Runtime.ProblemCode, ``Wire.Runtime.InputCode].contains n)
   let tagged := fun key => "#[serde(deny_unknown_fields, tag = " ++ reprStr key ++ ")]\n"
   let attr := if token then "#[serde(try_from = \"String\")]\n"
@@ -376,7 +401,8 @@ private def declaration (n : Name) : MetaM String := do
     else if n == ``Wire.Journal.Pending then "#[serde(untagged, deny_unknown_fields)]\n"
     else if nativeName n then "#[serde(deny_unknown_fields)]\n" else ""
   let reader ← if token then tokenReader n ctors else pure ""
-  return derives n ++ attr ++ "pub(crate) enum " ++ name ++ " {\n" ++
+  let vis := if n == ``Cohesive.Storage.ImportField then "pub(in crate::plan)" else "pub(crate)"
+  return derives n ++ attr ++ vis ++ " enum " ++ name ++ " {\n" ++
     String.intercalate "\n" (← ctors.mapM (variant n)) ++ "\n}\n" ++ reader
 
 -- Frame syntax and bounds cross the same generation boundary as JSON fields.
@@ -397,6 +423,7 @@ private def journalModule : MetaM String := do
   return "#[cfg(feature = \"host\")]\npub(crate) mod journal {\n" ++
     "use super::Target;\nuse crate::plan::Object;\nuse serde::{Deserialize, Serialize};\n" ++
     "#[cfg(feature = \"databases\")]\npub(crate) const SERIAL: &str = " ++ reprStr Wire.Journal.serialFormat ++ ";\n" ++
+    "#[cfg(feature = \"databases\")]\npub(crate) const SCOPED: &str = " ++ reprStr Wire.Journal.scopedFormat ++ ";\n" ++
     "#[cfg(unix)]\npub(crate) const FORMAT: &str = " ++ reprStr Wire.Journal.originalFormat ++ ";\n" ++
     "#[cfg(unix)]\npub(crate) const COMPACTED: &str = " ++ reprStr Wire.Journal.compactedFormat ++ ";\n\n" ++
     String.intercalate "\n" declarations ++ "}\n"
@@ -437,6 +464,7 @@ elab "browserProblems%" : term => do
 private def runtimeModule : MetaM String := do
   let decls ← runtimeNames.mapM fun n => do
     let guard := if dispatchNames.contains n then "#[cfg(feature = \"host\")]\n"
+      else if pageNames.contains n then "#[cfg(feature = \"databases\")]\n"
       else if browserNames.contains n then "#[cfg(any(test, not(feature = \"host\")))]\n"
       else ""
     return guard ++ (← declaration n)
@@ -460,7 +488,7 @@ private def infraModule : MetaM String := do
     "pub(crate) const REPEATABLE: &str = " ++ reprStr (toJson Cohesive.Realization.repeatable).compress ++ ";\n" ++
     String.intercalate "\n" common ++ "}\n" ++
     "#[cfg(feature = \"databases\")]\npub(crate) mod infra {\n" ++
-    "use super::{Capability,Target,realization::{Offer,Feature}};\nuse serde::{Deserialize, Serialize};\n" ++
+    "pub(crate) use super::Isolation;\nuse super::{Capability,Target,Shape,EnumSchema,Expr,Read,realization::{Offer,Feature}};\nuse serde::{Deserialize, Serialize};\n" ++
     "pub(crate) const ITEM_RULES: &str = " ++ reprStr (toJson Cohesive.Infra.itemRules).compress ++ ";\n" ++
     "pub(crate) const DEPLOYMENT: &str = " ++ reprStr Cohesive.Infra.deploymentProfile ++ ";\n" ++
     "pub(crate) const PARTITION_LIMIT: usize = " ++ toString Cohesive.Infra.partitionLimit ++ ";\n" ++
@@ -481,11 +509,11 @@ elab "rustCodecs%" : term => do
   let infra ← liftMetaM infraModule
   let placement ← liftMetaM (placementNames.mapM declaration)
   let planner := "pub(in crate::plan) mod placement {\n" ++
-    "use super::Target;\nuse serde::{Deserialize, Serialize};\n" ++
+    "use super::{Direction, Target};\nuse serde::{Deserialize, Serialize};\n" ++
     "pub(in crate::plan) const VERSION: &str = " ++ reprStr Wire.Placement.version ++ ";\n\n" ++
     String.intercalate "\n" placement ++ "}\n"
   let native := "#[cfg(feature = \"host\")]\npub(in crate::plan) mod process {\n" ++
-    "use super::{EnumSchema, Expr, Refinements, Shape, Target, WorkflowDurability};\nuse serde::{Deserialize, Serialize};\n\n" ++
+    "use super::{EnumSchema, Expr, Refinements, Shape, Target, Isolation, WorkflowDurability};\nuse serde::{Deserialize, Serialize};\n\n" ++
     "pub(in crate::plan) const REQUEST_PROFILE: &str = " ++ reprStr Wire.requestProfile ++ ";\n" ++
     "pub(in crate::plan) const REQUEST_STAGES: [&str; 3] = [" ++
     String.intercalate ", " ([Wire.startMethod, Wire.successMethod, Wire.failureMethod].map reprStr) ++

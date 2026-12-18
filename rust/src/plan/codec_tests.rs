@@ -53,7 +53,7 @@ fn lean_contracts_round_trip_and_resolve() {
 }
 
 #[test]
-fn inferred_layouts_serialize_but_cannot_be_declared_as_inputs() {
+fn inferred_layouts_cannot_be_declared_as_commands_or_state() {
     let data = vectors();
     let command: Shape = round_trip(&data["command"]);
     let Kind::Collection(item) = &command.0[3].1 else {
@@ -65,7 +65,10 @@ fn inferred_layouts_serialize_but_cannot_be_declared_as_inputs() {
     ]);
     assert_eq!(serde_json::to_value(inferred).unwrap(), data["inferred"]);
     for field in data["inferred"].as_array().unwrap() {
-        assert!(serde_json::from_value::<Shape>(json!([field])).is_err());
+        if let Ok(shape) = serde_json::from_value::<Shape>(json!([field])) {
+            assert!(shape.validate(&Default::default(), false).is_err());
+            assert!(shape.validate(&Default::default(), true).is_err());
+        }
     }
 }
 

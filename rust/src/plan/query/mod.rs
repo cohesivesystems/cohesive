@@ -1,15 +1,22 @@
 //! Read-only execution of catalog queries. Application and query loaders share
 //! the artifact envelope, source selectors, enum catalog and expression engine.
 mod access;
+#[cfg(feature = "databases")]
+mod lookup;
+#[cfg(feature = "databases")]
+pub(crate) mod tables;
+#[cfg(feature = "databases")]
+pub(crate) use lookup::TextLookup;
 mod adapter;
 mod aggregate;
 mod batch;
 mod eval;
 #[cfg(feature = "host")]
 pub(crate) mod live;
+mod page;
 mod placement;
 mod requirements;
-mod sql;
+pub(crate) mod sql;
 pub use placement::PhysicalPlan;
 mod wire;
 
@@ -34,6 +41,14 @@ pub(super) const REQUIREMENTS: [Capability; 3] = [
     Capability::OrderedBags,
     Capability::CheckedI64,
 ];
+
+pub(super) fn profile(paged: bool) -> Vec<Capability> {
+    let mut capabilities = REQUIREMENTS.to_vec();
+    if paged {
+        capabilities.push(Capability::Pagination);
+    }
+    capabilities
+}
 
 struct Source {
     entity: Entity,
@@ -67,7 +82,7 @@ pub struct QueryPlan {
 }
 
 impl QueryPlan {
-    /// Maximum combined scan rows, join candidates and outer bindings per invocation.
+    /// Maximum scan and index-build rows, probes, candidates and outer bindings per invocation.
     /// This limits repeated work, independently of input decoding or memory usage.
     pub const WORK_LIMIT: usize = 1_000_000;
 
@@ -94,7 +109,7 @@ impl QueryPlan {
 
     fn prepare(spec: QuerySpec, revision: String) -> Check<Self> {
         check_target(&spec.query)?;
-        if spec.source.is_empty() || spec.requires != REQUIREMENTS {
+        if spec.source.is_empty() || spec.requires != profile(spec.plan.paged()) {
             return Err("missing query source or unsupported capability profile".into());
         }
         let enums = enum_catalog(spec.enums)?;
@@ -193,12 +208,38 @@ impl QueryPlan {
     // A repository snapshot uses the same typed evaluator as a JSON fixture.
     // Match the full entity contract before reusing positional row slots.
     #[cfg(feature = "databases")]
+    pub(crate) fn source_ids(&self) -> impl ExactSizeIterator<Item = &str> {
+        self.sources.iter().map(|s| s.entity.id.as_str())
+    }
+
+    #[cfg(feature = "databases")]
+    fn source_slots(&self) -> impl Iterator<Item = &Entity> {
+        self.sources.iter().map(|s| &s.entity)
+    }
+
+    #[cfg(feature = "databases")]
+    pub(crate) fn read_table_row(
+        &self,
+        slot: usize,
+        mut raw: Object,
+        key: String,
+        scope: &str,
+    ) -> Check<Row> {
+        let entity = &self.sources[slot].entity;
+        raw.insert(entity.identity.clone(), Json::String(key));
+        raw.insert(entity.partition.clone(), Json::String(scope.into()));
+        entity.fields.read(raw, &self.enums)
+    }
+
+    #[cfg(feature = "databases")]
     pub(crate) fn storage_sources(
         &self,
         app: &super::application::Application,
+        tables: &[super::infra::ReadTable],
     ) -> Check<Vec<usize>> {
         self.sources
             .iter()
+            .filter(|s| !tables.iter().any(|t| t.subject.id == s.entity.id))
             .map(|source| {
                 (0..app.roots.len())
                     .find(|&i| {

@@ -238,7 +238,7 @@ and [reservation](../Examples/Benchmark.lean) creation templates contain
 `"local"`. Changing only the application partition to `"east"` fails
 [initializer validation](../Cohesive/Portable/EntityLower.lean). The
 [PostgreSQL host](../../rust/src/host/postgres.rs) includes the partition
-in its storage pin. The [offline importer](../../rust/examples/fulfillment/seed.rs)
+in its storage pin. The [offline importer](../../rust/src/plan/import.rs)
 gets it from the admitted host. A physical relocation must preserve all
 these logical addresses. A partition value alone grants no access.
 
@@ -290,8 +290,9 @@ verify that the local methods can be omitted without changing HTTP.
 The [generic dispatcher](../../rust/src/host/postgres/admission.rs) realizes
 local and durable admission. [Benchmark.viewApi](../Examples/Benchmark.lean)
 declares both composite reads. The [view planner](../../rust/src/plan/view.rs)
-orders the collected items locally. The [example](../../rust/examples/fulfillment/main.rs)
-mounts one router and retains the offline seed importer.
+orders the collected items locally. The [generic host](../../rust/src/bin/shared/database.rs)
+mounts the router. The [import declaration](../Examples/Shared/LocalInfra.lean)
+addresses roots directly, independently of local query methods.
 
 | Public operation | Required declaration | Runtime responsibility |
 |---|---|---|

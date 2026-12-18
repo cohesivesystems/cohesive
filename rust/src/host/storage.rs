@@ -170,7 +170,7 @@ impl Application {
 }
 
 /// Nonnegative steps are compiled workflow slots. Reserve disjoint addresses
-/// for direct calls and generated-key initializers.
+/// for direct calls, generated-key initializers and import occurrences.
 #[derive(Clone, Copy)]
 pub(super) struct Occurrence<'a> {
     pub instance: &'a str,
@@ -185,6 +185,12 @@ impl<'a> Occurrence<'a> {
             instance,
             step: Self::DIRECT,
         }
+    }
+
+    /// Import identities are unique across all documents in this store.
+    #[cfg(feature = "databases")]
+    pub fn imported(instance: &'a str) -> Self {
+        Self { instance, step: -3 }
     }
 
     #[cfg(feature = "databases")]

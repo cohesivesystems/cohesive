@@ -13,7 +13,7 @@ implementation and operating conditions that earned it.
 | --- | --- | --- |
 | [Native target](../src/adapters/Cohesive.Adapters.Postgres/PostgresRelationQueryTargetProfile.cs) and [source reader](../src/adapters/Cohesive.Adapters.Postgres/PostgresRelationQuerySourceTargetProfile.cs) | A tagged [adapter](src/plan/query/adapter.rs) couples its version to its own evidence. The planner distinguishes a statement compiler from a key reader. | A shared domain alone cannot qualify a join between different compilers. |
 | [Binding validator](../src/adapters/Cohesive.Adapters.Postgres/PostgresRelationQueryBindingSemanticValidator.cs) and [compiler tests](../src/Cohesive.Tests/Postgres/PostgresRelationQueryCompilerTests.cs) | Derive field demand from both sides of the predicate, scope, projections and correlation. Check SQL encoding and nullability for the selected fields. | An ID-only query requires ID, partition and order key. Dropping the predicate column fails. Omitting quantity and inventory succeeds. |
-| [SQL construction](../src/adapters/Cohesive.Adapters.Sql/README.md), [parameter slots](../src/adapters/Cohesive.Adapters.Sql/SqlParameterSlots.cs) and [PostgreSQL dialect](../src/adapters/Cohesive.Adapters.Postgres/PostgresSqlDialect.cs) | The [SQL renderer](src/plan/query/sql.rs) shares quoting, slot reuse, ordering and query construction. Dedicated typed partition and argument slots avoid name collisions. | Check quoted physical names, 63 versus 64 UTF-8 bytes, one reused partition slot and deterministic fingerprints after mapping reordering. |
+| [SQL construction](../src/adapters/Cohesive.Adapters.Sql/README.md), [parameter slots](../src/adapters/Cohesive.Adapters.Sql/SqlParameterSlots.cs) and [PostgreSQL dialect](../src/adapters/Cohesive.Adapters.Postgres/PostgresSqlDialect.cs) | The [SQL DSL](SQL.md) shares identifier validation, quoting and slot reuse across [query lowering](src/plan/query/sql.rs) and mutations. Dedicated typed partition and argument slots avoid name collisions. | Check quoted physical names, 63 versus 64 UTF-8 bytes, one reused partition slot and deterministic fingerprints after mapping reordering. |
 | [SQLite compiler](../src/adapters/Cohesive.Adapters.SQLite/SqliteRelationQueryCompiler.cs) and [target](../src/adapters/Cohesive.Adapters.SQLite/SqliteRelationQueryTargetProfile.cs) | Dialects own equality, Boolean representation, identifier comparison and JSON construction. A dedicated non-null ordinal witnesses right-side presence and preserves input occurrence order. | Execute both dialects. Compare missing inventory, zero stock, Boolean values, repeated matches and cross-partition keys with Lean. |
 | [Composed preparation](../src/adapters/Cohesive.Adapters.Postgres/PostgresComposedQueryPreparation.cs) and [prefix selection](../src/adapters/Cohesive.Adapters.Postgres/PostgresPersistenceBindings.Split.cs) | The [lookup planner](src/plan/query/access.rs) checks one closed split below the final join. It prepares the transferred fields once and prefers a complete statement. | Project only permitted columns. Reject a split under database-only or single-snapshot policy. |
 | [Reader policy](../src/adapters/Cohesive.Adapters.Postgres/PostgresRelationQuerySourcePolicy.cs) and [reader tests](../src/Cohesive.Tests/Postgres/PostgresRelationQuerySourceReaderTests.cs) | Validate requested batch width against reader capacity. Check each distinct key's UTF-8 length before lookup. Probe for one excess driver row. | Reject a multibyte oversized key and exhausted transfer, fan-out, result or trip budgets without partial results. |
@@ -229,8 +229,28 @@ quota. A failed automatic checkpoint fails publication of that delivery.
   completeness guarantees.
 - **Runtime qualification.** The Rust CLI trusts supplied storage evidence.
   Registration against actual metadata, connection affinity across registries,
-  keyset paging, continuation integrity and provider telemetry remain open.
+  provider continuation tokens and provider telemetry remain open.
+  [Native keyset paging](../lean/design/Storage.md#native-page-placement)
+  uses parameterized SQL on PostgreSQL and SQLite.
   The work guard and simulated payload counters do not measure provider
   memory, wire bytes or billed reads. The current SQL recipe requires
   non-null scalar inputs and a unique ordinal. Nullable operands, contributor
-  identity, wider joins, temporal values and paging need separate contracts.
+  identity, wider joins, temporal values and nested paging need separate contracts.
+
+## Joined and grouped page orders
+
+[SQLite join compilation](../src/adapters/Cohesive.Adapters.SQLite/SqliteRelationQueryCompiler.cs)
+retains left identity when the matched right fields cover a unique key.
+Its [multiplication tests](../src/Cohesive.Adapters.SQLite.Tests/SqliteRelationQueryCompilerTests.cs)
+show why a left ID alone can fail. Rust admits the same cardinality
+argument for a direct right lookup. The Lean optional right record has
+no required identity to break a one-to-many tie. A subsequent GROUP BY
+can recover a total key after counting every match.
+
+[PostgreSQL compilation](../src/adapters/Cohesive.Adapters.Postgres/PostgresRelationQueryCompiler.cs)
+requires an exact unique final order independent of outer absence and
+separates grouping from paging. Rust proves uniqueness across the tuple,
+including fixed equality fields and varying group keys. It retains the
+[whole-input checks](AGGREGATES.md) for both dialects. See the
+[worked plans](../lean/design/Storage.md#paging-joined-rows-and-totals)
+for the ASCII constraint and separate index recommendations.

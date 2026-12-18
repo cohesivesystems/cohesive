@@ -6,7 +6,7 @@ use super::{
 };
 use crate::host::connection::post;
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::{collections::HashSet, sync::OnceLock};
 use tokio::sync::OnceCell;
 
 pub(super) struct Remote {
@@ -17,7 +17,7 @@ pub(super) struct Remote {
     port: u16,
     address: Json,
     scope: String,
-    pin: Json,
+    pin: OnceLock<Json>,
     rows: usize,
     bytes: u64,
     components: Vec<infra::Component>,
@@ -41,12 +41,7 @@ struct Directory {
 }
 
 impl Remote {
-    pub fn new(
-        plan: crate::plan::realization::RemotePlan,
-        pin: Json,
-        partition: &str,
-        port: u16,
-    ) -> Self {
+    pub fn new(plan: crate::plan::realization::RemotePlan, partition: &str, port: u16) -> Self {
         let spec = plan.spec;
         let address = json!({"database":spec.database, "container":spec.container,
             "connection":spec.offer.connection,"provider":spec.offer.provider});
@@ -59,12 +54,29 @@ impl Remote {
             port,
             address,
             scope: partition.to_owned(),
-            pin: json!({"deployment":pin,"subject":plan.root}),
+            pin: OnceLock::new(),
             rows: spec.rows as usize,
             bytes: spec.bytes,
             components: plan.components,
             directory: keyed.then(OnceCell::new),
         }
+    }
+
+    // A recoverable split is bound only after observing the coordinator's
+    // installation. A different account seeded with identical application
+    // bytes cannot satisfy this identity, even after reconnect.
+    pub(super) fn bind(&self, deployment: &Json) -> Result<()> {
+        let expected = json!({"deployment":deployment,"subject":self.root});
+        if self.pin.get_or_init(|| expected.clone()) != &expected {
+            return Err("Cosmos installation changed".into());
+        }
+        Ok(())
+    }
+
+    fn pin(&self) -> Result<&Json> {
+        self.pin
+            .get()
+            .ok_or_else(|| "unverified Cosmos installation".into())
     }
 
     // The emulator uses one string partition path. Encode tuples as a
@@ -89,7 +101,7 @@ impl Remote {
     fn check(&self, key: &str, doc: &Document) -> Result<()> {
         let mut keys = HashSet::new();
         let mut occurrences = HashSet::new();
-        if doc.pin != self.pin
+        if &doc.pin != self.pin()?
             || doc.version < 1
             || doc.rows.len() > self.rows
             || (self.directory.is_some() && (doc.rows.len() != 1 || doc.rows[0].0 != key))
@@ -135,7 +147,7 @@ impl Remote {
                 let directory: Directory =
                     serde_json::from_value(value).map_err(|_| "malformed Cosmos directory")?;
                 let mut seen = HashSet::new();
-                if directory.pin != self.pin
+                if &directory.pin != self.pin()?
                     || directory.keys.len() > self.rows
                     || directory.keys.iter().any(|k| !opaque(k) || !seen.insert(k))
                 {
@@ -186,7 +198,7 @@ impl Remote {
 
     async fn seed(&self, key: &str, rows: Vec<(String, Json)>, limit: u64) -> Result<()> {
         let doc = Document {
-            pin: self.pin.clone(),
+            pin: self.pin()?.clone(),
             version: 1,
             rows,
             receipts: Vec::new(),
@@ -215,7 +227,7 @@ impl Remote {
                 self.directory_address(),
                 None,
                 Directory {
-                    pin: self.pin.clone(),
+                    pin: self.pin()?.clone(),
                     keys,
                 },
                 self.bytes,

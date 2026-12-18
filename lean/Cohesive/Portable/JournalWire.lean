@@ -27,12 +27,18 @@ identify the meaning of every task slot. -/
 structure SerialObservation where
   /-- Compiled once per occurrence in the admitted serial workflow. -/
   slot : Index
-  /-- Whether to take the positive branch. -/
+  /-- Task decision, or whether the enclosing block committed. -/
   passed : Bool
+  /-- An atomic block owns one indivisible sequence of observed task branches.
+  When present, slot indexes the block in the pinned workflow. -/
+  scope? : Option (List (Index × Bool)) := none
   deriving ToJson, FromJson, BEq
 
 /-- Changing the persisted slot convention requires a new deployment pin. -/
 def serialFormat := "serial-observations/1"
+
+/-- Scoped deployments require atomic publication of decisions with entity writes. -/
+def scopedFormat := "serial-scopes/1"
 
 /-- Observed inputs, classified into schedule edges only during replay. -/
 inductive Action where

@@ -154,6 +154,44 @@ async fn live_durable_admission() {
     assert!(
         matches!(pg.workflow_status(&next).await.unwrap(), Some(WorkflowStatus::Completed(s)) if s == "InventoryMissing")
     );
+    // Claim before a send, then reconnect without having received any
+    // provider response. The claim alone fences both route and intent.
+    let mut tx = pg.pool.begin().await.unwrap();
+    recovery::install_intents(&mut tx).await.unwrap();
+    tx.commit().await.unwrap();
+    let mut request = Request {
+        occurrence: Occurrence {
+            instance: &id,
+            step: 3,
+        },
+        root: "example/inventory",
+        key: "stock",
+        operation: "fulfillment/reserve",
+        payload: json!({"quantity":3}),
+    };
+    pg.claim_intent(&request).await.unwrap();
+    let reopened = open();
+    reopened.claim_intent(&request).await.unwrap();
+    request.key = "sibling";
+    assert!(
+        reopened
+            .claim_intent(&request)
+            .await
+            .unwrap_err()
+            .contains("different authority")
+    );
+    request.key = "stock";
+    request.payload = json!({"quantity":4});
+    assert!(
+        reopened
+            .claim_intent(&request)
+            .await
+            .unwrap_err()
+            .contains("different intent")
+    );
+    request.occurrence.step += 1;
+    reopened.claim_intent(&request).await.unwrap();
+
     sqlx::query("ALTER TABLE cohesive.invocations DROP COLUMN history")
         .execute(&pg.pool)
         .await

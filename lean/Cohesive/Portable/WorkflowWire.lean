@@ -64,12 +64,21 @@ structure Join (Next : Type) where
 Rust ties the recursive edges to the same node type and also admits selected
 named effects at activation boundaries. -/
 inductive Flow (Next : Type) where
+  /-- Forward isolation and body, correction isolation and body, remaining program. -/
+  | saga : IR.Isolation → Next → IR.Isolation → Next → Next → Flow Next
+  /-- Isolation, lexical body and successor after commit. -/
+  | atomic : IR.Isolation → Next → Next → Flow Next
+  /-- Declared abort token and post-rollback terminal program. -/
+  | rollback : String → Next → Flow Next
   /-- Capture ordered rows under a lexical name. -/
   | fetch : String → IR.Ref → Arguments → Next → Flow Next
   /-- Empty result exit and remaining program. -/
   | nonempty : String → String → Next → Flow Next
   /-- Empty and multiple exits followed by singleton scope. -/
   | one : String → String → String → Next → Flow Next
+  /-- Explicit empty and multiple programs run with the original request.
+  Only the last program receives a row. -/
+  | matchOne : String → Next → Next → Next → Flow Next
   /-- Iteration policy, row action and outer continuation. -/
   | forEach : String → Workflow.Iteration String → Next → Next → Flow Next
   /-- Child target and arguments, accepted child token and rejected parent token. -/
@@ -105,6 +114,8 @@ structure Process (Block : Type) where
   entry : Block
   /-- Blocks in canonical label order. -/
   continuations : List (String × Block)
+  /-- Absence preserves independent step publication. -/
+  atomicIsolation? : Option IR.Isolation
   /-- Omitted when host-local admission is permitted. -/
   durability? : Option WorkflowDurability
   /-- Required restart behavior. -/

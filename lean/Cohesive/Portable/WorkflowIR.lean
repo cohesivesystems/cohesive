@@ -106,12 +106,19 @@ instance : BEq ChildCase where
 /-- One activation. The result schema indexes every authored terminal,
 including failures, cardinality exits and child rejection mappings. -/
 inductive Flow (result : EnumSchema) where
+  /-- A committed forward block owns a correction until the remaining
+  program succeeds. Both blocks have independently declared isolation. -/
+  | saga (level : Isolation) (body : Flow result) (undoLevel : Isolation) (undo next : Flow result)
+  /-- Commit the body's normal fallthrough before entering the successor. -/
+  | atomic (isolation : Isolation) (body next : Flow result)
+  /-- Roll back before entering the handler specialized to this declared reason. -/
+  | rollback (reason : Case result) (handler : Flow result)
   /-- Bind a complete ordered query result once. -/
   | fetch (name : String) (query : Ref) (args : Arguments) (next : Flow result)
   /-- Return the given case on an empty bag. -/
   | nonempty (name : String) (empty : Case result) (next : Flow result)
   /-- Enter singleton row scope or select the appropriate cardinality exit. -/
-  | one (name : String) (empty multiple : Case result) (next : Flow result)
+  | one (name : String) (empty multiple next : Flow result)
   /-- Execute the action per occurrence and resume outside its row scope. -/
   | forEach (name : String) (policy : Workflow.Iteration String) (action next : Flow result)
   /-- One partition child. The accepted case ID belongs to the linked child.
@@ -135,6 +142,31 @@ inductive Flow (result : EnumSchema) where
   | effect (instruction : Effect)
   deriving BEq
 
+/-- Plain returns use the original singleton instruction. A rollback or
+recovery path requires a reader that can execute cardinality handlers. -/
+def Flow.hasCardinalityHandlers : Flow result → Bool
+  | .one _ (.done _) (.done _) _ => false
+  | .one .. => true
+  | .perform _ a b | .choice _ a b | .matchText _ _ a b | .fork _ _ _ a b =>
+    a.hasCardinalityHandlers || b.hasCardinalityHandlers
+  | .fetch _ _ _ next | .nonempty _ _ next | .forEach _ _ _ next => next.hasCardinalityHandlers
+  | _ => false
+
+/-- Find lexical transactions in the serial profile, including handler paths. -/
+def Flow.hasScopes : Flow result → Bool
+  | .atomic .. | .saga .. => true
+  | .perform _ a b | .choice _ a b | .matchText _ _ a b => a.hasScopes || b.hasScopes
+  | .rollback _ h => h.hasScopes
+  | _ => false
+
+/-- The compensation requirement includes all statically reachable branches. -/
+def Flow.hasSaga : Flow result → Bool
+  | .saga .. => true
+  | .atomic _ a b | .perform _ a b | .choice _ a b | .matchText _ _ a b =>
+    a.hasSaga || b.hasSaga
+  | .rollback _ h => h.hasSaga
+  | _ => false
+
 /-- Semantics compared when linking a workflow reference. No authoring
 closures, source locations, endpoint names or serialized nodes are retained. -/
 structure Definition where
@@ -146,6 +178,8 @@ structure Definition where
   entry : Flow result
   /-- Named resumption blocks in canonical label order. -/
   continuations : List (String × Flow result)
+  /-- Optional transaction spanning every participating read and command. -/
+  atomicIsolation : Option Isolation
   /-- Admission and result retention, separate from the policy for individual attempts. -/
   durability : WorkflowDurability
   /-- Policy for interrupted activations. -/
@@ -155,7 +189,7 @@ structure Definition where
 
 instance : BEq Definition where
   beq a b :=
-    a.input == b.input &&
+    a.input == b.input && a.atomicIsolation == b.atomicIsolation &&
     a.durability == b.durability && a.recovery == b.recovery && a.finalizer == b.finalizer &&
     if h : b.result = a.result then
       a.entry == (h ▸ b.entry) && a.continuations == (h ▸ b.continuations)

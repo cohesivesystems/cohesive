@@ -152,7 +152,179 @@ private def competingFailures : sources.Snapshot :=
      ("s", "west", "A", "A", Int64.maxValue.toInt, false, ()),
      ("t", "west", "A", "A", 1, false, ())], [], [], ())⟩
 
+private def pageLines := relation sources fun _p : DemandFilter => {
+  from r in Reservation
+  select { id := r.id, quantity := r.quantity }
+}
+
+private def firstPage := page pageLines fun row p => {
+  orderBy
+    row.quantity desc
+    row.id asc
+  limit 2
+}
+
+private def nextPage := page pageLines fun row p => {
+  orderBy
+    row.quantity desc after p.minimum
+    row.id asc after p.orderId
+  limit 2
+}
+
+private def offsetPage := page pageLines fun row p => {
+  orderBy
+    row.quantity desc
+    row.id asc
+  limit 2
+  offset 2
+}
+
+private def ties : sources.Snapshot :=
+  ⟨([("z", "west", "A", "X", 3, false, ()),
+     ("", "west", "A", "X", 3, false, ()),
+     ("😀", "west", "A", "X", 3, false, ()),
+     ("a", "west", "A", "X", 2, false, ())], [], [], ())⟩
+
+#guard (firstPage.eval ties "west" ("", 0, ())).toOption == some [("z", 3, ()), ("😀", 3, ())]
+#guard (nextPage.eval ties "west" ("😀", 3, ())).toOption == some [("", 3, ()), ("a", 2, ())]
+#guard (offsetPage.eval ties "west" ("", 0, ())).toOption == (nextPage.eval ties "west" ("😀", 3, ())).toOption
+
+-- The boundary splits a tie. Competing rows are out of scope, released
+-- or for another order. The physical order differs from the requested one.
+private def seekRows : sources.Snapshot :=
+  ⟨([("a", "west", "A", "X", 3, false, ()),
+     ("B", "west", "A", "X", 3, false, ()),
+     ("A", "west", "A", "X", 3, false, ()),
+     ("C", "west", "A", "X", 3, true, ()),
+     ("D", "west", "B", "X", 3, false, ()),
+     ("B", "east", "A", "X", 3, false, ()),
+     ("end", "west", "A", "X", Int64.minValue.toInt, false, ()),
+     ("top", "west", "A", "X", Int64.maxValue.toInt, false, ())], [], [], ())⟩
+
+#guard (seekLines.eval seekRows "west" ("A", 3, "A", ())).toOption ==
+  some [("B", 3, false, ()), ("a", 3, false, ())]
+
+-- The driver contains a tie across SKUs, an absent match, a zero match and
+-- competing rows in another partition. Physical order is deliberately unrelated.
+private def stockRows : sources.Snapshot :=
+  ⟨([("d", "west", "A", "Y", 2, false, ()), ("c", "west", "A", "a", 5, false, ()),
+     ("b", "west", "A", "Z", 5, false, ()), ("a", "west", "A", "Y", 3, false, ()),
+     ("e", "west", "A", "X", 1, false, ()), ("b", "east", "A", "Z", 5, false, ()),
+     ("f", "west", "A", "Y", 99, true, ()), ("g", "west", "B", "Y", 9, false, ())],
+    [("Z", "west", 0, ()), ("Z", "east", 8, ()), ("Y", "west", 4, ())], [], ())⟩
+
+private def overfull : sources.Snapshot :=
+  ⟨([("r1", "west", "A", "X", 4, false, ()),
+     ("r2", "west", "A", "Y", Int64.maxValue.toInt, false, ()),
+     ("r3", "west", "A", "Y", 1, false, ())], [], [], ())⟩
+
+private def enrichedDemand := relation sources fun _p : DemandSeek => {
+  from d of rankedDemand
+  leftJoin i in InventoryItem on d.product == i.sku
+  select { sku := d.product, units := d.total }
+  optional stock { available := i.available, covered := d.total <= i.available }
+}
+
+private def summedLines := relation sources fun _p : ReservationSeek => {
+  from l of linesWithStock
+  groupBy { sku := l.sku } into g
+  aggregate { sku := g.sku, units := sum(l.units), copies := count() }
+}
+
+#guard (seekDemand.eval stockRows "west" ("A", 0, 5, "Y", ())).toOption ==
+  some [("Z", 5, ()), ("a", 5, ())]
+example : seekDemand.eval overfull "west" ("A", 99, 0, "z", ()) =
+  .error (.overflow "total") := rfl
+
 def main : IO Unit := do
+  let lines : List (String × sources.Snapshot × Record ReservationSeek) :=
+    [("west", stockRows, "A", 6, "", ()), ("west", stockRows, "A", 5, "b", ()),
+     ("west", stockRows, "A", 5, "c", ()), ("west", stockRows, "A", 1, "e", ()),
+     ("east", stockRows, "A", 7, "", ()), ("west", stockRows, "missing", 6, "", ())]
+  suite "fulfillment/stock-page" seekStockLines lines
+  suite "stockFirst" (page linesWithStock fun row p => {
+      orderBy
+        row.units desc
+        row.line asc
+      limit 2
+    }) lines
+  suite "sumAfterJoin" (page summedLines fun row p => {
+      orderBy
+        row.units desc after p.afterQuantity
+        row.sku asc after p.afterId
+      limit 2
+    })
+    (lines.concat ("west", withItems, "A", 11, "", ()) |>.concat ("west", joinedMax, "A", 0, "", ()))
+  let totals : List (String × sources.Snapshot × Record DemandSeek) :=
+    [("west", stockRows, "A", 0, 6, "", ()), ("west", stockRows, "A", 0, 5, "Y", ()),
+     ("west", stockRows, "A", 0, 5, "Z", ()), ("west", stockRows, "A", 5, 5, "a", ()),
+     ("west", stockRows, "A", 0, 1, "X", ()), ("east", stockRows, "A", 0, 6, "", ()),
+     ("west", stockRows, "missing", 0, 7, "", ()), ("west", overfull, "A", 99, 0, "z", ())]
+  suite "fulfillment/demand-page" seekDemand totals
+  suite "demandFirst" (page rankedDemand fun row p => {
+      orderBy
+        row.total desc
+        row.product asc
+      limit 2
+    }) totals
+  suite "joinAfterSum" (page enrichedDemand fun row p => {
+      orderBy
+        row.units desc after p.afterUnits
+        row.sku asc after p.afterSku
+      limit 2
+    }) totals
+  suite "untiedDemand" (page rankedDemand fun row p => {
+      orderBy
+        row.total asc
+      limit 1
+    }) totals
+  let seeks : List (String × sources.Snapshot × Record ReservationSeek) :=
+    [("west", seekRows, "A", 3, "A", ()), ("west", seekRows, "A", 3, "B", ()),
+     ("west", seekRows, "A", 3, "Z", ()), ("west", seekRows, "A", 3, "a", ()),
+     ("west", seekRows, "A", Int64.maxValue.toInt, "", ()),
+     ("west", seekRows, "A", Int64.minValue.toInt, "end", ()),
+     ("east", seekRows, "A", 3, "A", ()), ("west", seekRows, "absent", 1, "'", ())]
+  suite "fulfillment/reservation-page" seekLines seeks
+  suite "startLines" (page scopedLines fun row p => {
+      orderBy
+        row.units desc
+        row.line asc
+      limit 2
+    }) seeks
+  suite "skipLines" (page scopedLines fun row p => {
+      orderBy
+        row.units desc
+        row.line asc
+      limit 2
+      offset 2
+    }) seeks
+  suite "ascendingLines" (page scopedLines fun row p => {
+      orderBy
+        row.units asc after p.afterQuantity
+        row.line asc after p.afterId
+      limit 2
+    }) seeks
+  suite "byLine" (page scopedLines fun row p => {
+      orderBy
+        row.line desc after p.afterId
+      limit 2
+    }) seeks
+  let pages : List (String × sources.Snapshot × Record DemandFilter) :=
+    [("west", ties, "😀", 3, ()), ("west", ties, "a", 2, ()), ("west", ties, "y", 3, ()),
+     ("west", ties, "b", 9, ()), ("east", ties, "z", 3, ()), ("west", fixture, "r2", 4, ())]
+  suite "firstPage" firstPage pages
+  suite "nextPage" nextPage pages
+  suite "offsetPage" offsetPage pages
+  suite "tiedPage" (page pageLines fun row p => {
+      orderBy
+        row.quantity asc
+      limit 1
+    }) pages
+  suite "pagedGroups" (page activeDemand fun row p => {
+      orderBy
+        row.sku asc
+      limit 2
+    }) matrix
   let edge : List (String × sources.Snapshot × Record DemandFilter) :=
     [[Int64.maxValue.toInt, 1, -1], [Int64.maxValue.toInt, 1],
      [Int64.minValue.toInt, -1], [-2, 1], [], [3, 3, 3]].map fun ns =>

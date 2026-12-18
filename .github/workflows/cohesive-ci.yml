@@ -15,6 +15,10 @@ on:
       - 'codex/keyed-iteration-*'
       - 'codex/durable-iteration-*'
       - 'codex/partition-*'
+      - 'codex/incremental-*'
+      - 'codex/fanout-*'
+      - 'codex/rooted-recovery-*'
+      - 'codex/carrier-*'
   push:
     branches:
       - main
@@ -62,10 +66,14 @@ jobs:
           diff -u ../rust/src/plan/process_vectors.json "$generated"
           lake env lean Tests/QueryCodecs.lean > "$generated"
           diff -u ../rust/src/plan/query_vectors.json "$generated"
+          lake env lean -DwarningAsError=true --run Tests/Rooted.lean > "$generated"
+          diff -u ../rust/src/plan/rooted_vector.json "$generated"
           lake env lean Tests/ApplicationCodecs.lean > "$generated"
           diff -u ../rust/src/plan/application_vectors.json "$generated"
           lake env lean Tests/StorageCodecs.lean > "$generated"
           diff -u ../rust/src/plan/storage_vectors.json "$generated"
+          lake env lean Tests/ImportCodecs.lean > "$generated"
+          diff -u ../rust/src/plan/import_vectors.json "$generated"
           lake env lean Tests/InteractionCodecs.lean > "$generated"
           diff -u ../rust/src/plan/interaction_vectors.json "$generated"
           lake env lean --run Tests/JournalCodecs.lean > "$generated"
@@ -78,8 +86,8 @@ jobs:
       - name: Check Lean SDK and Rust library documentation
         run: |
           export LEAN_PATH="$(lake env printenv LEAN_PATH)"
-          for module in Cohesive/Assurance.lean Cohesive/Realization.lean Cohesive/Deployment.lean Cohesive/Storage.lean Cohesive/Infra.lean Cohesive/Portable.lean Cohesive/{Portable,Model}/*.lean \
-            Cohesive/Transitions/{Events,Transition,Wp}.lean Cohesive/Processes/Process.lean Cohesive/Syntax/{Entity,Query,Shape,Transition,Workflow,Expression,View}.lean; do
+          for module in Cohesive/Backfill.lean Cohesive/Relations/Rooted.lean Cohesive/Assurance.lean Cohesive/Realization.lean Cohesive/Deployment.lean Cohesive/Storage.lean Cohesive/Infra.lean Cohesive/Portable.lean Cohesive/{Portable,Model}/*.lean \
+            Cohesive/Transitions/{Events,Transition,Wp}.lean Cohesive/Processes/Process.lean Cohesive/Syntax/{Entity,Query,Relation,Shape,Transition,Workflow,Expression,View}.lean; do
             lean -Dlinter.missingDocs=true -DwarningAsError=true "$module"
           done
           RUSTDOCFLAGS="-D warnings -D missing_docs" cargo doc --manifest-path ../rust/Cargo.toml --locked --features databases --lib --no-deps
@@ -88,13 +96,24 @@ jobs:
           cargo fmt --check --manifest-path ../rust/Cargo.toml
           cargo clippy --locked --manifest-path ../rust/Cargo.toml --all-targets -- -D warnings
           cargo clippy --locked --manifest-path ../rust/Cargo.toml --all-targets --features databases -- -D warnings
+          cargo clippy --locked --manifest-path ../rust/Cargo.toml --all-targets --features mongodb -- -D warnings
           cargo test --locked --manifest-path ../rust/Cargo.toml
           cargo test --locked --manifest-path ../rust/Cargo.toml --features databases
-          cargo test --locked --manifest-path ../rust/Cargo.toml --features databases --example fulfillment
+          cargo test --locked --manifest-path ../rust/Cargo.toml --features mongodb --lib
           bash ../rust/package.sh
           python3 -B ../rust/examples/realization.py
           docker pull postgres:17-alpine
-          python3 ../rust/examples/fulfillment/check.py --storage
+          python3 -B ../rust/examples/rooted.py --postgres
+          docker pull mongo:8.0
+          cargo build --locked --manifest-path ../rust/Cargo.toml --features mongodb --bin cohesive-runtime
+          python3 -B ../rust/examples/rooted.py --bin ../rust/target/debug --mongo
+          service=$(mktemp -d)
+          tar -xzf ../rust/target/cohesive-fulfillment.tar.gz -C "$service"
+          python3 -B ../rust/examples/fulfillment/imports.py
+          python3 -B ../rust/examples/fulfillment/scopes.py
+          python3 -B ../rust/examples/fulfillment/remainder.py
+          python3 -B ../rust/examples/mixed_saga.py
+          python3 ../rust/examples/fulfillment/check.py --storage --host "$service/cohesive-runtime" --artifact "$service/benchmark.cohesive"
           sdk=$(mktemp -d)
           tar -xzf ../rust/target/cohesive-sdk.tar.gz -C "$sdk"
           cd "$sdk"

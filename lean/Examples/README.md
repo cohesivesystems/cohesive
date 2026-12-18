@@ -10,7 +10,8 @@ reservation views for the [standalone G0 service](../../rust/examples/fulfillmen
 [BenchmarkApplication](BenchmarkApplication.lean) exports the application alone.
 [BenchmarkDeployment](BenchmarkDeployment.lean) composes it with PostgreSQL,
 serial replay and a bounded local queue. Run `cohesive deployment Examples/BenchmarkDeployment.lean benchmark.cohesive`
-to build the standalone host's input.
+to build the standalone host's input. [LocalInfra](Shared/LocalInfra.lean) declares
+[fixture imports](../../rust/examples/fulfillment/README.md#declare-the-import) for the shared Rust runtime.
 [DurableFulfillment](DurableFulfillment.lean) retains the same application and
 selects [automatic recovery on PostgreSQL](../../rust/RECOVERY.md).
 [Serialized](Serialized.lean) requests per-key command serialization for inventory
@@ -22,6 +23,10 @@ assumptions under which the selected resources discharge all five obligations.
 See [running both examples](../../rust/examples/REALIZATION.md) for prerequisites,
 verification commands and the limits of the local adapters.
 
+[History](History.lean) adds a [controlled PostgreSQL import](../design/Storage.md#import-an-immutable-batch)
+to the [ranked picking service](Picking.lean). Each staged ticket supplies one
+assignment and one line, with a shared checkpoint.
+
 For a typed query over the fulfillment entities, build
 [Availability](Availability.lean) with `lake build Examples.Proofs.Availability`.
 Try the [catalog example](../README.md#query-a-typed-entity-catalog) to inspect
@@ -32,6 +37,10 @@ groups to inventory and preserves missing items.
 Follow the [worked example](../README.md#group-rows-and-correlate-subqueries)
 or build its checks with `lake build Examples.Proofs.Demand`.
 [ActiveDemand](ActiveDemand.lean) exports the grouped query for [PostgreSQL and SQLite](../../rust/AGGREGATES.md).
+[ReservationPage](ReservationPage.lean), [StockPage](StockPage.lean) and
+[DemandPage](DemandPage.lean) export [keyset pages](../design/Storage.md#relational-pagination)
+over reservations, joined stock and grouped demand. Each ordering field
+is paired with its own typed `after` parameter in [Demand](Demand.lean).
 [ReservationAvailability](ReservationAvailability.lean) demonstrates [SQL and mixed placement](../../rust/PLACEMENT.md).
 [Queries](Queries.lean) exports order coverage for the [Rust query runner](../../rust/README.md#run-a-catalog-query).
 

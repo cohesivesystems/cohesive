@@ -88,6 +88,10 @@ impl Node<Names, Target> {
                     .ok_or_else(|| format!("unresolved source '{}@{}'", t.id, t.revision))?;
                 (Scan(slot), sources[slot].entity.fields.clone())
             }
+            Page(input, spec) => {
+                let (x, s) = prepare(input)?;
+                (Page(Box::new(x), spec.prepare(&s, params)?), s)
+            }
             Filter(input, p) => {
                 let (x, s) = prepare(input)?;
                 let test = bind(&s, params).checked(p, Kind::Flag)?;

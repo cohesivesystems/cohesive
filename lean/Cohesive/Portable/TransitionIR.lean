@@ -40,11 +40,8 @@ def Outcome.id : Outcome outputs → String
 
 instance : BEq (Outcome outputs) := ⟨fun a b => a.id == b.id⟩
 
-/-- A computed event column. The surrounding projection fixes its name,
-position and type and excludes nested objects from this target profile. -/
-inductive Column : Contract → Type where
-  /-- Scalar expression of the declared kind. -/
-  | scalar (value : Term k) : Column (.scalar k)
+/-- Each transition field can select from the original state and the command. -/
+abbrev Column := ScalarColumn (Selection String)
 
 /-- An emission is an intent. Interpreters preserve order and publish only
 the selected successful path's intents with its candidate. -/

@@ -8,10 +8,152 @@ use database::read_file;
 use std::io::BufRead;
 use std::{env, time::Instant};
 
+fn delivery() -> Result<Vec<u8>, String> {
+    use std::io::Read;
+    let mut input = Vec::new();
+    const LIMIT: u64 = 2 * 1024 * 1024;
+    std::io::stdin()
+        .take(LIMIT + 1)
+        .read_to_end(&mut input)
+        .map_err(|e| e.to_string())?;
+    if input.len() as u64 > LIMIT {
+        return Err("oversize delivery".into());
+    }
+    Ok(input)
+}
+
 #[tokio::main]
 async fn main() -> Result<(), String> {
     let start = Instant::now();
     let args: Vec<_> = env::args().skip(1).collect();
+    if let [cmd, path, rest @ ..] = args.as_slice()
+        && cmd == "mapping-backfill"
+    {
+        let plan = cohesive_host::BackfillPlan::load(&read_file(path)?)?;
+        if rest == ["impact"] {
+            println!("{}", plan.explain_change(&delivery()?)?);
+            return Ok(());
+        }
+        if rest == ["affected"] {
+            println!("{}", serde_json::json!(plan.affected(&delivery()?)?));
+            return Ok(());
+        }
+        if rest == ["explain"] {
+            println!("{}", plan.explain());
+            return Ok(());
+        }
+        #[cfg(not(feature = "databases"))]
+        return Err("mapping-backfill requires the databases feature".into());
+        #[cfg(feature = "databases")]
+        {
+            let url = env::var(format!("COHESIVE_RESOURCE_{}", plan.domain()))
+                .map_err(|_| "missing PostgreSQL resource")?;
+            match rest {
+                [op] if op == "init" => plan.initialize(&url).await?,
+                [op, name] if op == "status" => println!("{}", plan.status(&url, name).await?),
+                [op, name, size] if op == "build" || op == "apply" => {
+                    let resources = plan
+                        .lookup_domains()
+                        .map(|domain| {
+                            let url = env::var(format!("COHESIVE_RESOURCE_{domain}"))
+                                .map_err(|_| format!("missing lookup resource {domain}"))?;
+                            Ok::<_, String>((domain.to_owned(), url))
+                        })
+                        .collect::<Result<_, _>>()?;
+                    let size = size.parse().map_err(|_| "expected integer page size")?;
+                    if op == "apply" {
+                        plan.apply_change(&resources, &url, name, size, &delivery()?).await?
+                    } else {
+                        plan.rebuild(&resources, &url, name, size).await?
+                    }
+                }
+                [op, name, key] if op == "get" => println!(
+                    "{}",
+                    plan.get(&url, name, key)
+                        .await?
+                        .unwrap_or(serde_json::Value::Null)
+                ),
+                _ => return Err("expected init, status NAME, build NAME SIZE, apply NAME SIZE, impact, affected, get NAME KEY or explain".into()),
+            }
+            return Ok(());
+        }
+    }
+    if let [cmd, path] = args.as_slice()
+        && matches!(cmd.as_str(), "mapping-update" | "mapping-update-explain")
+    {
+        let plan = cohesive_host::UpdatePlan::load(&read_file(path)?)?;
+        if cmd == "mapping-update-explain" {
+            println!("{}", plan.explain());
+            return Ok(());
+        }
+        #[cfg(not(feature = "databases"))]
+        return Err("mapping-update requires the databases feature".into());
+        #[cfg(feature = "databases")]
+        {
+            let file = env::var_os(format!("COHESIVE_RESOURCE_{}", plan.domain()))
+                .ok_or("missing SQLite update resource")?;
+            let mut writer = plan.open(std::path::Path::new(&file)).await?;
+            for line in std::io::stdin().lock().lines() {
+                println!(
+                    "{}",
+                    writer
+                        .execute(line.map_err(|e| e.to_string())?.as_bytes())
+                        .await?
+                );
+            }
+            return Ok(());
+        }
+    }
+    if let [cmd, path] = args.as_slice()
+        && matches!(
+            cmd.as_str(),
+            "mapping" | "mapping-explain" | "mapping-live" | "mapping-serve"
+        )
+    {
+        let plan = cohesive_host::RootedPlan::load(&read_file(path)?)?;
+        if cmd == "mapping-explain" {
+            println!("{}", plan.explain());
+            return Ok(());
+        }
+        if matches!(cmd.as_str(), "mapping-live" | "mapping-serve") {
+            #[cfg(not(feature = "databases"))]
+            return Err(format!("{cmd} requires the databases feature"));
+            #[cfg(feature = "databases")]
+            {
+                let limits = database::query_limits()?;
+                let drivers = plan
+                    .domains()
+                    .map(|name| {
+                        let file = env::var_os(format!("COHESIVE_RESOURCE_{name}"))
+                            .ok_or_else(|| format!("missing SQLite resource {name}"))?;
+                        cohesive_host::SqlxDriver::sqlite(name, std::path::Path::new(&file), 1)
+                    })
+                    .collect::<Result<Vec<_>, String>>()?;
+                if drivers.is_empty() {
+                    return Err(format!("{cmd} requires a SQLite placement"));
+                }
+                if cmd == "mapping-serve" {
+                    return plan.serve_pages(drivers, limits).await;
+                }
+                for line in std::io::stdin().lock().lines() {
+                    let line = line.map_err(|e| e.to_string())?;
+                    println!(
+                        "{}",
+                        plan.execute_live(&drivers, limits, line.as_bytes()).await?
+                    );
+                }
+                return Ok(());
+            }
+        }
+        for line in std::io::stdin().lock().lines() {
+            let line = line.map_err(|e| e.to_string())?;
+            println!("{}", plan.execute(line.as_bytes())?);
+        }
+        return Ok(());
+    }
+    if database::deployment(&args).await? {
+        return Ok(());
+    }
     if let [cmd, path, rest @ ..] = args.as_slice()
         && (cmd == "explain" && rest.len() <= 1
             || matches!(cmd.as_str(), "simulate" | "live") && rest.len() == 3)
@@ -53,17 +195,8 @@ async fn main() -> Result<(), String> {
         && cmd == "resume"
         && files.len() == 2
     {
-        use std::io::Read;
         let runtime = database::bind(Runtime::load(&read_file(path)?)?, files)?;
-        let mut input = Vec::new();
-        const LIMIT: u64 = 2 * 1024 * 1024;
-        std::io::stdin()
-            .take(LIMIT + 1)
-            .read_to_end(&mut input)
-            .map_err(|e| e.to_string())?;
-        if input.len() as u64 > LIMIT {
-            return Err("oversize delivery".into());
-        }
+        let input = delivery()?;
         println!(
             "{}",
             runtime
