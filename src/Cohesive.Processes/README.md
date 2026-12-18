@@ -234,7 +234,7 @@ if (!changed)
 return Admission.Confirmed;
 ```
 
-This is equivalent to `await process.TryTransition(domain.Confirm, input.OrderId)`.
+This is equivalent to `await process.TryTransition(domain.Confirm, input.OrderId)`, including the generated node identity.
 Omitting the policy or specifying `TransitionRejection.Abort` stops on rejection, even if
 the author checks the result on the next line. The policy must be a compile-time constant.
 The result is the transition's own outcome. A Boolean result is tested directly with

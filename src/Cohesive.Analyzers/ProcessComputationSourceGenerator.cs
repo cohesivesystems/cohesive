@@ -1057,8 +1057,20 @@ public sealed partial class ProcessComputationSourceGenerator : IIncrementalGene
                 && !SymbolEqualityComparer.Default.Equals(local.Type, awaited.Type))
                 return StatementFailure(declaration, "retain the typed Transition result before selecting Outcome or Receipt");
 
+            // Normalize both spellings before assigning node IDs so the policy and the
+            // TryTransition shorthand produce the same durable execution definition.
+            if (kind == AwaitKind.Transition && Argument(invocation, "onRejection") is { } rejectionPolicy)
+            {
+                var mode = rejectionPolicy.Value.ConstantValue;
+                var name = mode.HasValue ? rejectionPolicy.Parameter?.Type.GetMembers().OfType<IFieldSymbol>()
+                    .FirstOrDefault(field => field.HasConstantValue && Equals(field.ConstantValue, mode.Value))?.Name : null;
+                if (name is not ("Abort" or "ReturnOutcome"))
+                    return StatementFailure(rejectionPolicy.Syntax, "onRejection must be a constant TransitionRejection.Abort or TransitionRejection.ReturnOutcome");
+                if (name == "ReturnOutcome") kind = AwaitKind.TryTransition;
+            }
+
             var authored = new AwaitFlow(
-                NextIdentity(kind == AwaitKind.Read ? "read" : invocation.TargetMethod.Name.ToLowerInvariant(), structuralPath, local.Name),
+                NextIdentity(kind.ToString().ToLowerInvariant(), structuralPath, local.Name),
                 local,
                 kind,
                 invocation,
@@ -5671,21 +5683,10 @@ public sealed partial class ProcessComputationSourceGenerator : IIncrementalGene
 
             transitionReference = AttachTransition(transition.Parameter?.Type, transitionReference);
 
-            var returnRejection = awaited.Kind == AwaitKind.TryTransition;
-            if (Argument(awaited.Invocation, "onRejection") is { } policy)
-            {
-                var mode = policy.Value.ConstantValue;
-                var name = mode.HasValue ? policy.Parameter?.Type.GetMembers().OfType<IFieldSymbol>()
-                    .FirstOrDefault(field => field.HasConstantValue && Equals(field.ConstantValue, mode.Value))?.Name : null;
-                if (name is not ("Abort" or "ReturnOutcome"))
-                    return StatementFailure(policy.Syntax, "onRejection must be a constant TransitionRejection.Abort or TransitionRejection.ReturnOutcome");
-                returnRejection = name == "ReturnOutcome";
-            }
-
             var withReceipt = awaited.Kind == AwaitKind.TransitionWithReceipt;
             var invocationMethod = withReceipt ? "InvokeTransitionWithReceipt" : "InvokeTransition";
             var receiptArgument = withReceipt ? $"receipt: {awaited.OutputVariable}_receipt, "
-                : returnRejection ? "returnRejection: true, " : string.Empty;
+                : awaited.Kind == AwaitKind.TryTransition ? "returnRejection: true, " : string.Empty;
             builderStatements.Add(
                 $"__builder.{invocationMethod}(id: {awaited.Identity.Variable}, transition: {transitionReference}, subject: {subjectValue}, input: {inputValue}, continuation: __builder.Continuation(edge: __builder.Edge(owner: {awaited.Identity.Variable}, role: {nextRole}, target: {successor}, {SourceArguments(awaited.Source, method.Name)}), output: {awaited.OutputVariable}, {SourceArguments(awaited.Source, method.Name)}), {receiptArgument}{SourceArguments(awaited.Source, method.Name)});");
             return true;
