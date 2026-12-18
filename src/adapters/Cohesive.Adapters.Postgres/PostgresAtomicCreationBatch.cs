@@ -167,7 +167,7 @@ public sealed partial class PostgresPersistenceRegistration
             if (admitted)
                 for (var i = 0; i < steps.Length; i++)
                     last[steps[i].Creation.Writer.Mapping.Table] = i;
-            var prefixes = new List<string>();
+            var prefixes = new List<int>();
             var slot = 0;
             if (update is not null)
             {
@@ -188,8 +188,11 @@ public sealed partial class PostgresPersistenceRegistration
                 var source = index == 0 ? "" : $" FROM w{index - 1}";
                 var plain = admitted && last[mapping.Table] == i;
                 if (!plain && index > 0)
-                    prefixes.Add($"(SELECT {index} FROM w{index - 1})");
-                var conflict = plain ? "" : $" WHERE TRUE ON CONFLICT ({string.Join(", ", keys)}) DO NOTHING";
+                    prefixes.Add(index);
+                // Admission excludes every other unique or exclusion index. There is
+                // no competing arbiter to infer for a repeated primary-key insert.
+                var conflict = plain ? "" : admitted ? " ON CONFLICT DO NOTHING"
+                    : $" WHERE TRUE ON CONFLICT ({string.Join(", ", keys)}) DO NOTHING";
                 var insert = $"INSERT INTO {mapping.Table.ToSql(dialect)} ({string.Join(", ", columns)}) " +
                     $"SELECT {string.Join(", ", values)}{source}{conflict}";
                 // Admitted primary-key inserts either write one row or throw. A final
@@ -198,12 +201,15 @@ public sealed partial class PostgresPersistenceRegistration
                     return $"WITH {string.Join(", ", writes)} {insert}";
                 writes.Add($"w{index} AS ({insert} RETURNING 1)");
             }
-            // Each source is empty or a singleton. Probe the terminal row first,
-            // then just the predecessors of fences that could silently stop it.
-            // Zero covers a stale update or a conflict at the very first insert.
-            prefixes.Add($"(SELECT {writes.Count} FROM w{writes.Count - 1})");
-            prefixes.Reverse();
-            return $"WITH {string.Join(", ", writes)} SELECT COALESCE({string.Join(", ", prefixes)}, 0)::bigint";
+            // A predecessor is empty or a singleton. Drive the query from the first
+            // possible stopping point instead of planning another scalar subquery.
+            // No row means zero confirmed writes. Otherwise probe the longest prefix first.
+            prefixes.Add(writes.Count);
+            var first = prefixes[0];
+            var probes = prefixes.Skip(1).Reverse().Select(n => $"(SELECT {n} FROM w{n - 1})");
+            var count = prefixes.Count == 1 ? first.ToString(System.Globalization.CultureInfo.InvariantCulture)
+                : $"COALESCE({string.Join(", ", probes)}, {first})";
+            return $"WITH {string.Join(", ", writes)} SELECT {count}::bigint FROM w{first - 1}";
         }
 
         // Resolve the entire independent chain before authorizing any candidate.
@@ -329,11 +335,15 @@ public sealed partial class PostgresPersistenceRegistration
                         _ => throw new InvalidOperationException("Invalid final atomic insert count.")
                     };
                 }
-                else if (await command.ExecuteScalarAsync(context.CancellationToken).ConfigureAwait(false) is long prefix
-                    && prefix >= 0 && prefix <= length)
-                    count = prefix;
                 else
-                    throw new InvalidOperationException("Invalid atomic write prefix.");
+                {
+                    count = await command.ExecuteScalarAsync(context.CancellationToken).ConfigureAwait(false) switch
+                    {
+                        null => 0,
+                        long prefix when prefix > 0 && prefix <= length => prefix,
+                        _ => throw new InvalidOperationException("Invalid atomic write prefix.")
+                    };
+                }
                 if (update is not null)
                 {
                     if (count == 0)

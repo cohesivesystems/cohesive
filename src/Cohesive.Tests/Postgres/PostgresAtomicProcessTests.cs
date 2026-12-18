@@ -888,7 +888,8 @@ public sealed class PostgresAtomicProcessTests
             Assert.NotNull(lastCommand);
             Assert.Equal(2, lastCommand.Split("ON CONFLICT").Length);
             Assert.DoesNotContain("count(*)", lastCommand);
-            Assert.Contains("COALESCE", lastCommand);
+            Assert.Contains("ON CONFLICT DO NOTHING", lastCommand);
+            Assert.EndsWith("SELECT COALESCE((SELECT 3 FROM w2), 1)::bigint FROM w0", lastCommand);
             await Execute($"TRUNCATE {orders}");
             if (pipeline)
             {
