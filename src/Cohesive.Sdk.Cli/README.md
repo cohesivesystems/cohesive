@@ -154,3 +154,17 @@ columns on that table only. No SQL or predicate values are accepted. The lookup 
 executed. The estimate can differ from an application's joins, collations or selective
 parameters. Planning is limited to 16 nodes and 64K characters, with a 500 ms lock timeout,
 two seconds per statement and five seconds for the database request.
+
+## Application navigation
+
+Run `cohesive navigate --query PUT` for route and handler locations or
+`cohesive navigate --query publication` for publication bindings and host references.
+Omit the case-insensitive substring for inventory. Pass `--offset` with the returned
+nextOffset. Results show 24 entries at most and include the snapshot digest.
+
+To enable this feature, the operator places reviewed, trusted, flat C# files in
+`application-source` beside the tool assembly. This exposes the files to local users.
+Use a read-only directory with up to 64 files totaling 1 MiB. Refresh it after edits.
+The tool parses source with Roslyn, without running the project. It recognizes conventional
+method names and follows local symbols where possible. Calls with similar names may appear,
+and generated code, dynamic routes and external dependencies can be absent.

@@ -25,6 +25,18 @@ internal static class Program
             return SdkCatalog.Read(example);
         });
 
+        if (ApplicationNavigation.Enabled)
+        {
+            var navigate = app.Command("navigate", new Dictionary<string, CliOption>
+            {
+                ["query"] = CliOption.For<string>(description: "Substring of route, file, symbol or dependency"),
+                ["offset"] = CliOption.For(defaultValue: 0)
+            }, "Locate starter routes, handlers, relations, publication bindings and host registration");
+            navigate.OnExecute(context => Print(context.Io, () => JsonSerializer.Serialize(
+                ApplicationNavigation.Read(context.Configuration.Get<string>("query"),
+                    context.Configuration.Get<int>("offset")), JsonSerializerOptions.Web)));
+        }
+
         if (File.Exists(DatabaseInspection.PathName))
         {
             var database = app.Command("database", new Dictionary<string, CliOption>

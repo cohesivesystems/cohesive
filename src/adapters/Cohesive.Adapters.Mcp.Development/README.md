@@ -356,3 +356,10 @@ by node index. Use inspect on the process ID at /definition/nodes/{index} for
 predicates and values. The compact view supports relation reads, transition
 invocations, choices, returns and failures up to 16 KiB. It describes possible
 paths. It cannot reveal which path a request took or inspect host callback code.
+
+## Starter source navigation
+
+Place the reviewed, read-only `application-source` folder beside the server assembly
+to enable `navigate`. See the [CLI guide](../../Cohesive.Sdk.Cli/README.md#application-navigation)
+for limits and coverage. Supply an optional substring query and offset. Compare the snapshot
+digest between pages and restart paging on changes. This view is separate from exported IR.

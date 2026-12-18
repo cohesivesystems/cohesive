@@ -165,6 +165,11 @@ internal sealed class DevelopmentTools(SemanticWorkspace workspace, DevelopmentG
         }
     }
 
+    [McpServerTool(Name = "navigate", ReadOnly = true, OpenWorld = false, UseStructuredContent = true)]
+    [Description("Find starter source routes, handlers, relation queries, publication bindings and host registration by substring. Omit query for inventory.")]
+    public ApplicationPage Navigate(string? query = null, int offset = 0)
+        => Invoke(() => ApplicationNavigation.Read(query, offset));
+
     [McpServerTool(Name = "database", ReadOnly = true, OpenWorld = false, UseStructuredContent = true)]
     [Description("Inspect the starting PostgreSQL schema and fixture rows offline. No arguments lists names. Use qualified or unique short relation names for columns, triggers, constraints, indexes or view SQL, or fixture for sample data. No live changes.")]
     public DatabasePage Database(string? relation = null, string? fixture = null, int offset = 0, string? expectedSnapshot = null)
