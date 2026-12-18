@@ -316,20 +316,39 @@ private def Change.keys (c : Change row) (key owner : Path row text) :
     keys := root :: keys
   return keys.reverse.eraseDups
 
-/-- Derive distinct refresh keys in before/after order from the admitted
-mapping. Lookup changes would need a reverse index and have no direct route. -/
-def Mapping.affected (m : Mapping s) (source : Path db (.collection row)) (c : Change row) :
-    Except String (List String) := do
+private def lookupImpact (edges : List (Lookup parent)) (name : String) (c : Change row) :
+    Except String (Option Wire.Runtime.RootedImpact) := do
+  for edge in edges do
+    if name == edge.input.name then
+      if h : edge.row = row then
+        let key : Path row text := h ▸ edge.input.key
+        return some ⟨← c.keys key key, some name⟩
+      throw s!"{name}: lookup shape mismatch"
+  return none
+
+/-- Route a delivery through a root identity, a collection owner or a
+reverse lookup. Lookup identities are scoped to the named input. -/
+def Mapping.impact (m : Mapping s) (source : Path db (.collection row)) (c : Change row) :
+    Except String Wire.Runtime.RootedImpact := do
   let name ← direct source
   if name == m.root.name then
     if h : s = row then
       let key : Path row text := h ▸ m.root.key
-      return ← c.keys key key
+      return ⟨← c.keys key key, none⟩
+  if let some impact ← lookupImpact m.optional name c then return impact
   for child in m.children do
     if name == child.input.name then
       if h : child.row = row then
-        return ← c.keys (h ▸ child.input.key) (h ▸ child.owner)
-  throw s!"{name}: expected root or direct child input"
+        return ⟨← c.keys (h ▸ child.input.key) (h ▸ child.owner), none⟩
+    if let some impact ← lookupImpact child.optional name c then return impact
+  throw s!"{name}: expected a mapped source with matching shape"
+
+/-- Offline direct keys. Resolving a lookup needs the published generation. -/
+def Mapping.affected (m : Mapping s) (source : Path db (.collection row)) (c : Change row) :
+    Except String (List String) := do
+  let impact ← m.impact source c
+  if let some name := impact.lookup? then throw s!"{name}: reverse lookup requires publication"
+  return impact.keys
 
 /-- Resolve a flat, named projection for either a read or a relational write. -/
 def directColumns (columns : RecordProjection s) : Except String (List (String × String)) := do

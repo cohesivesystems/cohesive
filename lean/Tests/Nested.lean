@@ -155,6 +155,7 @@ def tables := [
 def directory := search.mongo (path% facilities) "directory" "facilities" [("id","_id"),("name","Name")]
 
 def stopRows : Path Inputs (.collection Stop) := path% stops
+def facilityRows : Path Inputs (.collection Facility) := path% facilities
 def loadRows : Path Inputs (.collection Load) := path% loads
 def a : Record Stop := ("x","Z",10,"east",())
 def b : Record Stop := ("x","Q",-2,"shared",())
@@ -171,7 +172,7 @@ def b : Record Stop := ("x","Q",-2,"shared",())
 private def delivery (m : Rooted.Mapping Load) (source : Path Inputs (.collection row))
     (c : Rooted.Change row) : IO Unit := do
   let wire ← IO.ofExcept (c.toWire source)
-  let keys ← IO.ofExcept (m.affected source c)
+  let keys ← IO.ofExcept (m.impact source c)
   IO.println (Lean.toJson (wire, keys)).compress
 
 def main (args : List String) : IO Unit := do
@@ -184,6 +185,10 @@ def main (args : List String) : IO Unit := do
     for change in [Rooted.Change.insert first, .delete first,
         .update first ("A","edited",()), .update first ("B","moved",())] do
       delivery m loadRows change
+    let east : Record Facility := ("east", "Pier", ())
+    for change in [Rooted.Change.insert east, .delete east, .update east ("east","Bay",()),
+        .update east ("west","Bay",())] do
+      delivery m facilityRows change
     return
   for invalid in [[], [directory, directory], [{directory with domain := "ops"}],
       [{directory with rename := []}], [{directory with rename := [("id","_id"),("name","a.b")]}]] do

@@ -30,6 +30,14 @@ structure RootedChange where
   after? : Option Payload := none
   deriving ToJson
 
+/-- Offline routing for one change, before resolving any reverse dependencies. -/
+structure RootedImpact where
+  /-- Distinct identities in before/after order. -/
+  keys : List String
+  /-- When present, keys name this lookup's targets. Otherwise they name roots. -/
+  lookup? : Option String := none
+  deriving ToJson
+
 /-- HTTP uses this header for the optional request pin and actual response revision. -/
 def revisionHeader := "x-cohesive-revision"
 

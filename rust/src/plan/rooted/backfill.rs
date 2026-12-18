@@ -16,10 +16,36 @@ pub(crate) struct DocumentLookup {
     /// None selects the page of roots. Some selects a child batch by slot.
     pub(crate) child: Option<usize>,
     pub(crate) foreign_key: String,
+    pub(crate) owner: String,
     pub(crate) domain: String,
     pub(crate) input: String,
     pub(crate) collection: String,
     pub(crate) fields: Vec<(String, String)>,
+}
+
+#[cfg(feature = "mongodb")]
+impl DocumentLookup {
+    /// Collect requests before consulting the directory. Each request
+    /// survives even if the target is absent or selected by many rows.
+    pub(crate) fn requests<'a>(
+        &self,
+        roots: &'a [Json],
+        children: &'a [Vec<Json>],
+    ) -> Check<std::collections::BTreeSet<(&'a str, &'a str)>> {
+        let referring = self.child.map_or(roots, |slot| children[slot].as_slice());
+        referring
+            .iter()
+            .map(|row| {
+                let key = |field: &str| {
+                    row[field]
+                        .as_str()
+                        .filter(|v| !v.is_empty())
+                        .ok_or_else(|| format!("{}: invalid lookup key {field}", self.input))
+                };
+                Ok((key(&self.foreign_key)?, key(&self.owner)?))
+            })
+            .collect()
+    }
 }
 
 /// A checked rooted projection with bounded PostgreSQL acquisition.
@@ -146,6 +172,9 @@ impl BackfillPlan {
                 }
                 documents.push(DocumentLookup {
                     child: slot,
+                    owner: slot
+                        .map_or(&spec.root.key, |i| &spec.children[i].owner)
+                        .clone(),
                     foreign_key: edge.foreign_key.clone(),
                     domain: source.domain.clone(),
                     input: input.name.clone(),
@@ -186,18 +215,44 @@ impl BackfillPlan {
     /// Rejects malformed images, missing identities and sources without a direct route.
     #[cfg(feature = "host")]
     pub fn affected(&self, bytes: &[u8]) -> Check<Vec<String>> {
+        let impact = self.impact(bytes)?;
+        if let Some(name) = impact.lookup {
+            return Err(format!("{name}: reverse lookup requires publication"));
+        }
+        Ok(impact.keys)
+    }
+
+    /// Explain whether a change names roots or lookup keys, without connecting.
+    /// # Errors
+    /// Rejects invalid logical images and unknown inputs.
+    #[cfg(feature = "host")]
+    pub fn explain_change(&self, bytes: &[u8]) -> Check<Json> {
+        Ok(json!(self.impact(bytes)?))
+    }
+
+    #[cfg(feature = "host")]
+    pub(crate) fn impact(&self, bytes: &[u8]) -> Check<super::RootedImpact> {
         let change: crate::plan::codec::runtime::RootedChange =
             super::strict::request_object(bytes).map_err(|e| format!("rooted change: {e}"))?;
         let spec = &self.mapping.spec;
-        let (source, owner) = if change.input == spec.root.name {
-            (&spec.root, &spec.root.key)
+        let (source, owner, lookup) = if change.input == spec.root.name {
+            (&spec.root, &spec.root.key, None)
+        } else if let Some(child) = spec.children.iter().find(|c| c.input.name == change.input) {
+            (&child.input, &child.owner, None)
         } else {
-            let child = spec
-                .children
+            let input = spec
+                .optional
                 .iter()
-                .find(|c| c.input.name == change.input)
-                .ok_or_else(|| format!("{}: expected root or direct child input", change.input))?;
-            (&child.input, &child.owner)
+                .flatten()
+                .chain(
+                    spec.children
+                        .iter()
+                        .flat_map(|c| c.optional.iter().flatten()),
+                )
+                .map(|edge| &edge.input)
+                .find(|input| input.name == change.input)
+                .ok_or_else(|| format!("{}: unknown change input", change.input))?;
+            (input, &input.key, Some(change.input))
         };
         let mut keys = Vec::with_capacity(2);
         for (index, image) in [change.before, change.after].into_iter().enumerate() {
@@ -222,7 +277,7 @@ impl BackfillPlan {
         if keys.is_empty() {
             return Err("expected before or after image".into());
         }
-        Ok(keys)
+        Ok(super::RootedImpact { keys, lookup })
     }
 
     /// Additional named resources for rebuilds and incremental refresh.
@@ -282,5 +337,43 @@ impl BackfillPlan {
             Mapped::Rows { rows, .. } if rows.len() == count => Ok(rows),
             _ => Err("expected one document per root".into()),
         }
+    }
+}
+
+#[cfg(all(test, feature = "mongodb"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn requests_keep_shared_and_missing_owners_without_directory_rows() {
+        let edge = DocumentLookup {
+            child: Some(0),
+            owner: "load".into(),
+            foreign_key: "facility".into(),
+            input: "directory".into(),
+            domain: "remote".into(),
+            collection: "places".into(),
+            fields: Vec::new(),
+        };
+        let children = [vec![
+            json!({"load":"A","facility":"missing"}),
+            json!({"load":"A","facility":"missing"}),
+            json!({"load":"B","facility":"shared"}),
+            json!({"load":"A","facility":"shared"}),
+        ]];
+        let pairs = edge.requests(&[], &children).unwrap();
+        assert_eq!(
+            pairs.into_iter().collect::<Vec<_>>(),
+            [("missing", "A"), ("shared", "A"), ("shared", "B")]
+        );
+        let root = DocumentLookup {
+            child: None,
+            ..edge
+        };
+        assert_eq!(root.requests(&children[0], &[]).unwrap().len(), 3);
+        assert!(
+            root.requests(&[json!({"load":"A","facility":""})], &[])
+                .is_err()
+        );
     }
 }

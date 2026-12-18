@@ -86,22 +86,11 @@ async fn prepare<'a>(
 impl Reader<'_> {
     pub(crate) async fn acquire(
         &self,
-        roots: &[Json],
-        children: &[Vec<Json>],
+        mut keys: BTreeSet<&str>,
         limit: i64,
         snapshot: &mut Map<String, Json>,
     ) -> Result<()> {
         let edge = self.edge;
-        let mut keys = BTreeSet::new();
-        let referring = edge.child.map_or(roots, |slot| children[slot].as_slice());
-        for row in referring {
-            keys.insert(
-                row[&edge.foreign_key]
-                    .as_str()
-                    .filter(|s| !s.is_empty())
-                    .ok_or_else(|| format!("{}: invalid lookup key", edge.input))?,
-            );
-        }
         let mut rows = Vec::new();
         if !keys.is_empty() {
             let failed = |_| format!("{}: MongoDB lookup failed", edge.input);

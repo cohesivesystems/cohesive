@@ -334,6 +334,12 @@ def mongo_failure(host, plan, standalone):
                     if run.stdout:
                         return json.loads(run.stdout)
 
+            def edges():
+                """Read generation-scoped dependencies independently of the host."""
+                return sql("""select string_agg(root||':'||lookup, ',' order by root,lookup)
+                    from cohesive_paged_dependencies d join cohesive_paged_generations g on g.id=d.scope
+                    where g.name='v' and input_id='facilities'""")
+
             invoke("init")
             sql("""
                 create table loads(id text primary key, reference text);
@@ -347,6 +353,7 @@ def mongo_failure(host, plan, standalone):
             invoke("build", "v", "1", error="malformed or missing BSON field")
             assert sql("select last_root from cohesive_paged_generations") == "A"
             assert sql("select root from cohesive_paged_documents") == "A"
+            assert edges() == "A:east"
             invoke("get", "v", "A", error="no published generation")
             before = {"id": "a", "loadId": "A", "sequence": 1, "facilityId": "east"}
             move = json.dumps({"input": "stops", "before": before, "after": dict(before, loadId="B")})
@@ -362,10 +369,14 @@ def mongo_failure(host, plan, standalone):
                 assert invoke("get", "v", load)["Stops"] == [item]
             assert invoke("get", "v", "A")["Stops"][0]["FacilityName"] == "East"
             assert invoke("get", "v", "B")["Stops"] == [{"Id": "b", "Sequence": 1, "FacilityName": None}]
+            assert edges() == "A:east,B:late"
+            east = json.dumps({"input": "facilities", "before": {"id": "east", "name": "East"}})
+            invoke("apply", "visits", "1", artifact=standalone, message=east)
             # A would lose its last child on page one. Fail page two after that write.
             sql("alter table saved_loads rename to loads; update stops set load_id='B' where id='a'")
             docker(*shell, 'db.facilities.insertOne({_id:"late",Name:null})')
             invoke("apply", "v", "1", message=move, error="malformed or missing BSON field")
+            assert edges() == "A:east,B:late"
             assert [item["Id"] for item in invoke("get", "v", "A")["Stops"]] == ["a"]
             assert [item["Id"] for item in invoke("get", "v", "B")["Stops"]] == ["b"]
             docker(*shell, 'db.facilities.deleteOne({_id:"late"})')
@@ -373,26 +384,65 @@ def mongo_failure(host, plan, standalone):
                 invoke("apply", "v", size, message=move)
                 assert invoke("get", "v", "A")["Stops"] == []
                 assert [item["Id"] for item in invoke("get", "v", "B")["Stops"]] == ["a", "b"]
+            # Reassign a missing key to another missing key. Equal JSON must not
+            # leave the old dependency behind. A repeated visit adds no duplicate.
+            sql("""update stops set facility_id='next' where id='b';
+                   insert into stops values ('c','B',2,'next')""")
+            invoke("apply", "v", "1", message=move)
+            assert edges() == "B:east,B:next"
+            docker(*shell, 'db.facilities.insertOne({_id:"next",Name:"South"})')
+            change = json.dumps({"input": "facilities", "after": {"id": "next", "name": "stale"}})
+            invoke("apply", "v", "1", message=change)
+            assert [item["FacilityName"] for item in invoke("get", "v", "B")["Stops"]] == [
+                "East", "South", "South"]
+            # Both keys share B. The same delivery also reaches C on page two.
+            sql("""insert into loads values ('C','three');
+                   insert into stops values ('d','C',3,'next')""")
+            invoke("apply", "v", "1", message=json.dumps(
+                {"input": "loads", "after": {"id": "C", "reference": "three"}}))
+            docker(*shell, 'db.facilities.updateOne({_id:"next"},{$set:{Name:"New"}})')
+            rename = json.dumps({"input": "facilities", "before": {"id": "east", "name": "East"},
+                                 "after": {"id": "next", "name": "New"}})
+            sql("alter table cohesive_paged_documents add constraint fail_c check(root <> 'C') not valid")
+            invoke("apply", "v", "1", message=rename, error="23514")
+            assert invoke("get", "v", "B")["Stops"][1]["FacilityName"] == "South"
+            sql("alter table cohesive_paged_documents drop constraint fail_c")
+            invoke("apply", "v", "1", message=rename)
+            assert invoke("get", "v", "B")["Stops"][1]["FacilityName"] == "New"
+            assert invoke("get", "v", "C")["Stops"][0]["FacilityName"] == "New"
             sql("delete from loads where id='B'")
             invoke("apply", "v", "1", message=move)
             assert invoke("get", "v", "B") is None
+            assert edges() == "C:next"
+            sql("update cohesive_paged_generations set indexed=false where name='v'")
+            invoke("apply", "v", "1", message=change, error="rebuild required")
+            invoke("build", "v", "1")
+            invoke("apply", "v", "1", message=change)
+            assert edges() == "C:next"
         finally:
             docker("rm", "-f", cid)
 
 
 def changes(host, plan):
-    """Compare direct impact against Lean and reject incomplete or ambiguous images offline."""
+    """Compare direct and reverse impact against Lean and reject incomplete or ambiguous images offline."""
     vectors = subprocess.check_output(
         ["lake", "env", "lean", "-DwarningAsError=true", "--run", "Tests/Nested.lean", "changes"],
         cwd=ROOT / "lean").splitlines()
-    command = [host, "mapping-backfill", plan, "affected"]
-    assert len(vectors) == 9
+    command = [host, "mapping-backfill", plan, "impact"]
+    assert len(vectors) == 13
     for vector in vectors:
         request, expected = json.loads(vector)
         result = subprocess.check_output(command, input=json.dumps(request).encode())
         assert json.loads(result) == expected
+        direct = subprocess.run([*command[:-1], "affected"], input=json.dumps(request).encode(),
+                                capture_output=True)
+        if "lookup" in expected:
+            assert direct.returncode and b"requires publication" in direct.stderr
+        else:
+            assert not direct.returncode and json.loads(direct.stdout) == expected["keys"]
     row = json.loads(vectors[0])[0]["after"]
-    invalid = [{"input": "stops"}, {"input": "facilities", "after": {"id": "a", "name": "X"}},
+    invalid = [{"input": "stops"}, {"input": "unknown", "after": {"id": "a", "name": "X"}},
+               {"input": "facilities", "after": {"id": "a"}},
                {"input": "stops", "after": row, "before": None},
                {"input": "stops", "after": row, "extra": 1}]
     for bad in [{}, [], dict(row, sequence=True), dict(row, extra="x"),

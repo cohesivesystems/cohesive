@@ -4,9 +4,9 @@
 use super::{
     ConnectOptions, Json, Result, database, postgres_options, qualification::verify_table,
 };
-use crate::BackfillPlan;
 #[cfg(feature = "mongodb")]
 use crate::host::mongo;
+use crate::{BackfillPlan, plan::rooted::RootedImpact};
 use sqlx::{AssertSqlSafe, Connection, PgConnection, Postgres, Transaction};
 use std::collections::BTreeMap;
 
@@ -26,14 +26,79 @@ CREATE TABLE IF NOT EXISTS public.cohesive_paged_documents(
     root text COLLATE "C",
     body jsonb NOT NULL,
     PRIMARY KEY(scope,root)
-);"#;
+);
+ALTER TABLE public.cohesive_paged_generations
+    ADD COLUMN IF NOT EXISTS indexed boolean NOT NULL DEFAULT false;
+CREATE TABLE IF NOT EXISTS public.cohesive_paged_dependencies(
+    scope bigint NOT NULL,
+    input_id text COLLATE "C" NOT NULL,
+    lookup text COLLATE "C" NOT NULL,
+    root text COLLATE "C" NOT NULL,
+    PRIMARY KEY(scope,input_id,lookup,root),
+    FOREIGN KEY(scope,root) REFERENCES public.cohesive_paged_documents ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS cohesive_paged_owner
+    ON public.cohesive_paged_dependencies(scope,root);"#;
+
+// Reconcile even if the document JSON was unchanged. Two absent targets
+// project to the same null and still require different reverse entries.
+#[cfg(feature = "mongodb")]
+async fn reconcile(
+    tx: &mut Transaction<'_, Postgres>,
+    generation: i64,
+    ids: &[String],
+    dependencies: &[(&str, String, String)],
+) -> Result<()> {
+    let mut inputs = Vec::with_capacity(dependencies.len());
+    let mut keys = Vec::with_capacity(dependencies.len());
+    let mut owners = Vec::with_capacity(dependencies.len());
+    for (input, key, owner) in dependencies {
+        inputs.push(*input);
+        keys.push(key.as_str());
+        owners.push(owner.as_str());
+    }
+    sqlx::query(
+        r#"WITH wanted AS (
+             SELECT i COLLATE "C" AS input_id, k COLLATE "C" AS lookup, r COLLATE "C" AS root
+             FROM unnest($3::text[],$4::text[],$5::text[]) AS refs(i,k,r)
+           ), obsolete AS (
+             SELECT input_id,lookup,root FROM public.cohesive_paged_dependencies
+             WHERE scope=$1 AND root=ANY($2)
+             EXCEPT SELECT * FROM wanted
+           ), removed AS (
+             DELETE FROM public.cohesive_paged_dependencies d USING obsolete o
+             WHERE d.scope=$1 AND (d.input_id,d.lookup,d.root)=(o.input_id,o.lookup,o.root)
+           )
+           INSERT INTO public.cohesive_paged_dependencies(scope,input_id,lookup,root)
+           SELECT $1,input_id,lookup,root FROM wanted ON CONFLICT DO NOTHING"#,
+    )
+    .bind(generation)
+    .bind(ids)
+    .bind(inputs)
+    .bind(keys)
+    .bind(owners)
+    .execute(&mut **tx)
+    .await
+    .map_err(database)?;
+    Ok(())
+}
+
+// Seek each changed identity independently, then union at most two bounded
+// pages. A shared owner is visited once even if both identities match.
+const REVERSE: &str = "SELECT DISTINCT d.root FROM unnest($4::text[]) AS keys(lookup)
+    CROSS JOIN LATERAL (
+        SELECT root FROM public.cohesive_paged_dependencies
+        WHERE scope=$1 AND input_id=$5 AND lookup=keys.lookup AND root>$2
+        ORDER BY root LIMIT $3
+    ) AS d ORDER BY d.root LIMIT $3";
 
 async fn connect(url: &str) -> Result<PgConnection> {
     postgres_options(url)?.connect().await.map_err(database)
 }
 
 impl BackfillPlan {
-    /// Install the generation store in the bound PostgreSQL resource.
+    /// Install generation storage and mark pre-index generations for rebuild.
+    /// Upgrade all writers together before using reverse lookup delivery.
     /// # Errors
     /// Returns a diagnostic if connection or DDL fails.
     pub async fn initialize(&self, url: &str) -> Result<()> {
@@ -93,7 +158,7 @@ impl BackfillPlan {
         .await
     }
 
-    /// Refresh direct roots from current committed inputs. The caller delivers
+    /// Refresh direct or reverse-dependent roots from current committed inputs. The caller delivers
     /// complete logical images after the source commit and retries failures.
     /// One delivery owns the published generation across all acquisition pages.
     /// A pending rebuild must finish first. MongoDB reads are independent.
@@ -108,15 +173,15 @@ impl BackfillPlan {
         size: i64,
         bytes: &[u8],
     ) -> Result<()> {
-        let keys = self.affected(bytes)?;
+        let impact = self.impact(bytes)?;
         self.validate_refresh(resources, name, size)?;
         #[cfg(feature = "mongodb")]
         return mongo::with_readers(&self.documents, resources, async |readers| {
-            self.refresh(url, name, size, &keys, readers).await
+            self.refresh(url, name, size, &impact, readers).await
         })
         .await;
         #[cfg(not(feature = "mongodb"))]
-        self.refresh(url, name, size, &keys).await
+        self.refresh(url, name, size, &impact).await
     }
 
     async fn refresh(
@@ -124,7 +189,7 @@ impl BackfillPlan {
         url: &str,
         name: &str,
         size: i64,
-        keys: &[String],
+        impact: &RootedImpact,
         #[cfg(feature = "mongodb")] readers: &[mongo::Reader<'_>],
     ) -> Result<()> {
         let mut db = connect(url).await?;
@@ -135,8 +200,8 @@ impl BackfillPlan {
             .execute(&mut *tx)
             .await
             .map_err(database)?;
-        let generation: i64 = sqlx::query_scalar(
-            "SELECT id FROM public.cohesive_paged_generations
+        let (generation, indexed): (i64, bool) = sqlx::query_as(
+            "SELECT id,indexed FROM public.cohesive_paged_generations
              WHERE name=$1 AND revision=$2 AND last_root IS NULL FOR UPDATE",
         )
         .bind(name)
@@ -145,6 +210,9 @@ impl BackfillPlan {
         .await
         .map_err(database)?
         .ok_or("no published generation for this revision")?;
+        if !indexed && !self.documents.is_empty() {
+            return Err("rebuild required for lookup dependencies".into());
+        }
         let pending: bool = sqlx::query_scalar(
             "SELECT EXISTS(SELECT 1 FROM public.cohesive_paged_generations
              WHERE name=$1 AND revision=$2 AND last_root IS NOT NULL)",
@@ -158,7 +226,28 @@ impl BackfillPlan {
             return Err("rebuild in progress for this revision".into());
         }
         self.verify_root(&mut tx).await?;
-        for page in keys.chunks(size as usize) {
+        let mut direct = impact.keys.chunks(size as usize);
+        let mut cursor = String::new();
+        loop {
+            let batch: Vec<String>;
+            let page = if let Some(input) = &impact.lookup {
+                batch = sqlx::query_scalar(REVERSE)
+                    .bind(generation)
+                    .bind(&cursor)
+                    .bind(size)
+                    .bind(&impact.keys)
+                    .bind(input)
+                    .fetch_all(&mut *tx)
+                    .await
+                    .map_err(database)?;
+                let Some(last) = batch.last() else { break };
+                cursor.clone_from(last);
+                batch.as_slice()
+            } else if let Some(ids) = direct.next() {
+                ids
+            } else {
+                break;
+            };
             let roots: Vec<Json> = sqlx::query_scalar(AssertSqlSafe(self.by_keys.as_str()))
                 .bind(page)
                 .bind(page.len() as i64 + 1)
@@ -166,10 +255,22 @@ impl BackfillPlan {
                 .await
                 .map_err(database)?;
             let ids = self.keys(&roots)?;
-            if ids.iter().any(|id| !page.contains(id)) || ids.windows(2).any(|w| w[0] >= w[1]) {
+            // Direct pages have at most two keys in change order. Reverse
+            // pages and point results are both sorted under C collation.
+            let requested = |id| {
+                if impact.lookup.is_some() {
+                    page.binary_search(id).is_ok()
+                } else {
+                    page.contains(id)
+                }
+            };
+            if ids.iter().any(|id| !requested(id)) || ids.windows(2).any(|w| w[0] >= w[1]) {
                 return Err("unexpected or repeated root in refresh".into());
             }
-            let missing: Vec<_> = page.iter().filter(|id| !ids.contains(id)).collect();
+            let missing: Vec<_> = page
+                .iter()
+                .filter(|id| ids.binary_search(id).is_err())
+                .collect();
             if !missing.is_empty() {
                 sqlx::query(
                     "DELETE FROM public.cohesive_paged_documents WHERE scope=$1 AND root=ANY($2)",
@@ -230,11 +331,14 @@ impl BackfillPlan {
         let mut db = connect(url).await?;
         let mut tx = db.begin().await.map_err(database)?;
         self.verify_root(&mut tx).await?;
-        let generation: i64 = sqlx::query_scalar(
-            "INSERT INTO public.cohesive_paged_generations(name,revision,last_root) VALUES($1,$2,'')
+        let (generation, indexed): (i64, bool) = sqlx::query_as(
+            "INSERT INTO public.cohesive_paged_generations(name,revision,last_root,indexed) VALUES($1,$2,'',true)
              ON CONFLICT (name,revision) WHERE last_root IS NOT NULL
-             DO UPDATE SET name=excluded.name RETURNING id")
+             DO UPDATE SET name=excluded.name RETURNING id,indexed")
             .bind(name).bind(self.revision()).fetch_one(&mut *tx).await.map_err(database)?;
+        if !indexed && !self.documents.is_empty() {
+            return Err("legacy partial build requires a fresh view name".into());
+        }
         tx.commit().await.map_err(database)?;
         while self
             .page(
@@ -344,15 +448,23 @@ impl BackfillPlan {
         }
         let snapshot = serde_json::Map::new();
         #[cfg(feature = "mongodb")]
-        let snapshot = {
-            let mut snapshot = snapshot;
-            for reader in readers {
-                reader
-                    .acquire(&roots, &children, self.source_rows, &mut snapshot)
-                    .await?;
-            }
-            snapshot
-        };
+        let mut dependencies = Vec::new();
+        #[cfg(feature = "mongodb")]
+        let snapshot =
+            {
+                let mut snapshot = snapshot;
+                for (edge, reader) in self.documents.iter().zip(readers) {
+                    let requests = edge.requests(&roots, &children)?;
+                    let keys = requests.iter().map(|&(key, _)| key).collect();
+                    dependencies.extend(requests.into_iter().map(|(key, owner)| {
+                        (edge.input.as_str(), key.to_owned(), owner.to_owned())
+                    }));
+                    reader
+                        .acquire(keys, self.source_rows, &mut snapshot)
+                        .await?;
+                }
+                snapshot
+            };
         let rows = self.project(roots, children, snapshot)?;
         sqlx::query(
             "INSERT INTO public.cohesive_paged_documents(scope,root,body)
@@ -366,6 +478,10 @@ impl BackfillPlan {
         .execute(&mut **tx)
         .await
         .map_err(database)?;
+        #[cfg(feature = "mongodb")]
+        if !self.documents.is_empty() {
+            reconcile(tx, generation, ids, &dependencies).await?;
+        }
         Ok(())
     }
 }

@@ -30,6 +30,10 @@ async fn main() -> Result<(), String> {
         && cmd == "mapping-backfill"
     {
         let plan = cohesive_host::BackfillPlan::load(&read_file(path)?)?;
+        if rest == ["impact"] {
+            println!("{}", plan.explain_change(&delivery()?)?);
+            return Ok(());
+        }
         if rest == ["affected"] {
             println!("{}", serde_json::json!(plan.affected(&delivery()?)?));
             return Ok(());
@@ -68,7 +72,7 @@ async fn main() -> Result<(), String> {
                         .await?
                         .unwrap_or(serde_json::Value::Null)
                 ),
-                _ => return Err("expected init, build NAME SIZE, apply NAME SIZE, affected, get NAME KEY or explain".into()),
+                _ => return Err("expected init, build NAME SIZE, apply NAME SIZE, impact, affected, get NAME KEY or explain".into()),
             }
             return Ok(());
         }

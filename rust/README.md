@@ -11,8 +11,11 @@ For an ordered collection with optional lookups, compile a
 reads one complete JSON snapshot per line. For [paged PostgreSQL publication](../lean/design/Storage.md#publish-a-rooted-projection-in-postgresql),
 use `mapping-backfill` to prepare, rebuild and read a named view.
 For [incremental maintenance](../lean/design/Storage.md#refresh-a-published-rooted-projection),
-`mapping-backfill FILE affected` explains one logical change from stdin and
-`mapping-backfill FILE apply NAME SIZE` refreshes both owners atomically.
+`mapping-backfill FILE impact` explains a logical change from stdin and
+`mapping-backfill FILE apply NAME SIZE` refreshes the affected owners atomically.
+For [optional lookup changes](../lean/design/Storage.md#reverse-lookup-changes)
+the published index also tracks requests for missing targets. Run `init`
+and rebuild legacy lookup views before sending changes.
 Build with `--features mongodb` to [enrich a child collection](../lean/design/Storage.md#enrich-a-child-collection-from-mongodb)
 from a separate MongoDB database during a PostgreSQL rebuild or refresh.
 For [live SQLite mappings](../lean/design/Storage.md#filter-a-lookup-across-sqlite-databases),

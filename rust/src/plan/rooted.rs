@@ -4,6 +4,8 @@ mod backfill;
 #[cfg(feature = "host")]
 mod live;
 mod update;
+#[cfg(feature = "host")]
+pub(crate) use super::codec::runtime::RootedImpact;
 pub use backfill::BackfillPlan;
 #[cfg(feature = "mongodb")]
 pub(crate) use backfill::DocumentLookup;

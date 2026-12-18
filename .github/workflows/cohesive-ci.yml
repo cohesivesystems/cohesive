@@ -15,6 +15,8 @@ on:
       - 'codex/keyed-iteration-*'
       - 'codex/durable-iteration-*'
       - 'codex/partition-*'
+      - 'codex/incremental-*'
+      - 'codex/fanout-*'
   push:
     branches:
       - main
@@ -100,6 +102,9 @@ jobs:
           python3 -B ../rust/examples/realization.py
           docker pull postgres:17-alpine
           python3 -B ../rust/examples/rooted.py --postgres
+          docker pull mongo:8.0
+          cargo build --locked --manifest-path ../rust/Cargo.toml --features mongodb --bin cohesive-runtime
+          python3 -B ../rust/examples/rooted.py --bin ../rust/target/debug --mongo
           service=$(mktemp -d)
           tar -xzf ../rust/target/cohesive-fulfillment.tar.gz -C "$service"
           python3 -B ../rust/examples/fulfillment/imports.py

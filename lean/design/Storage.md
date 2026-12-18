@@ -712,7 +712,7 @@ if previously scanned inputs changed during an interrupted build.
 
 The [impact compiler](../../src/Cohesive.Storage/Materialization/MaterializationImpactPlanCompiler.cs)
 also derives inverse routes and history needs. Here the compiler admits
-direct owner paths. For a Stop move, both sides of the update are required.
+direct owners and optional lookup paths. For a Stop move, both sides of the update are required.
 The [Lean reference](../Tests/Nested.lean) and Rust use the mapping's
 identity and owner paths, including when physical column names differ.
 
@@ -753,8 +753,54 @@ This is caller-driven delivery. No feed, durable receipt or automatic
 retry is installed. Keep sources stable during a rebuild and its retries.
 An unpublished or pending generation blocks refresh, so retry after
 publication. C# can track changes during a private rebuild. This adapter
-does not yet maintain that catch-up history or a reverse index for
-Facility changes.
+does not yet maintain that catch-up history.
+
+### Reverse lookup changes
+
+The same [nested relation](../Tests/Nested.lean) accepts a change to an
+optional input. For example, save this as `facility.json` when a previously
+missing Facility arrives.
+
+```json
+{"input":"facilities","after":{"id":"late","name":"Pier 3"}}
+```
+
+```sh
+cohesive-runtime mapping-backfill documents.cohesive impact < facility.json
+cohesive-runtime mapping-backfill documents.cohesive apply search 2 < facility.json
+```
+
+`Rooted.Mapping.impact` and the offline command return
+`{"lookup":"facilities","keys":["late"]}`. Without `lookup`, the keys are
+already root IDs. The older `affected` command accepts only direct changes.
+Only the published generation can resolve a reverse route.
+
+As in [RootedPage](../../src/Cohesive.Relations/Authoring/RootedPage.cs),
+each owner contributes one dependency per distinct requested key **before**
+the lookup. Repeated visits from one Load count once. Distinct Loads sharing
+a Facility retain independent entries even when MongoDB returns no document.
+PostgreSQL stores one row per generation, logical input, lookup key and root.
+Reconciliation runs alongside document publication, including when a Stop
+moves between two absent Facilities and its JSON stays identical. A deleted
+document cascades to its dependencies. A generation switch retires both.
+
+The adapter uses the row strategy from
+[PostgresRootedView](../../src/adapters/Cohesive.Adapters.Postgres/PostgresRootedView.cs).
+For each distinct before/after key it seeks past the last owner under C
+collation and reads up to one page. The ordered union removes duplicate
+owners and returns at most one page. Refresh uses the usual root, child and
+directory readers. Unused keys require only an index probe after setup.
+Page memory is bounded by the root budget and each collection's row budget
+times its number of lookup edges. There is no separately configurable
+dependency budget or grouped-array strategy here. The transaction and
+generation lock span the full fan-out. Duration and write volume can grow
+with the number of affected roots.
+
+**Upgrade** all writers together. Run `init` before using the new host on
+existing storage. It adds the dependency tables and marks old generations
+as unindexed. They stay readable. Rebuild lookup-bearing views before
+applying changes. Start a fresh instance for a legacy interrupted build.
+An older writer cannot maintain these indexes.
 
 ## Enrich a child collection from MongoDB
 
@@ -814,10 +860,9 @@ committed cursor intact and any previous generation visible.
 
 PostgreSQL holds the generation lock across these reads. Publication is
 atomic in PostgreSQL only. Keep both stores and their bindings stable across
-the whole build and any retry. There is no distributed snapshot, change
-catch-up or persistent reverse dependency index yet. In particular, an absent
-Facility that arrives later needs a rebuild or explicit owner refresh. The C# dependency tracking
-for absent keys remains a requirement for incremental maintenance.
+the whole build and any retry. During refresh each store supplies independent
+observations. There is no distributed snapshot. Deliver changes to each
+mapped source, including [late arrivals](#reverse-lookup-changes).
 
 To check source errors and restart locally, pull `mongo:8.0` and
 `postgres:17-alpine`, then run

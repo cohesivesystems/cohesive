@@ -3003,6 +3003,19 @@ pub(crate) mod runtime {
         pub(crate) after: Option<serde_json::Value>,
     }
 
+    #[cfg(feature = "host")]
+    #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
+    pub(crate) struct RootedImpact {
+        pub(crate) keys: Vec<String>,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::plan::model::present"
+        )]
+        pub(crate) lookup: Option<String>,
+    }
+
     #[cfg(any(test, not(feature = "host")))]
     #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
     pub(crate) struct Preview(pub(crate) Object, pub(crate) serde_json::Value);
