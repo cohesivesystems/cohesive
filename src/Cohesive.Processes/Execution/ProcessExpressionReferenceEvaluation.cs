@@ -8,7 +8,8 @@ namespace Cohesive.Processes.Execution;
 /// <remarks>Owned by one reducer or validation pass. Evaluation is synchronous and non-reentrant.</remarks>
 internal sealed class ProcessExpressionReferenceEvaluation
 {
-    readonly Dictionary<ValueBindingId, PortableValue> values = [];
+    Dictionary<ValueBindingId, PortableValue>? values;
+    ProcessBindingValue? selected;
     readonly PortableExpressionEvaluationContext context;
 
     internal ProcessExpressionReferenceEvaluation()
@@ -16,17 +17,45 @@ internal sealed class ProcessExpressionReferenceEvaluation
         context = new PortableExpressionEvaluationContext.Callbacks
         {
             Binding = Resolve,
-            Field = (binding, path) => values.TryGetValue(binding ?? ProcessBindingIds.Input, out var value)
-                ? PortableExpressionValue.FromPortable(value).Project(path)
-                : PortableExpressionValue.Absent,
+            Field = (binding, path) => Resolve(binding ?? ProcessBindingIds.Input).Project(path),
             Parameter = static _ => PortableExpressionValue.Absent
         };
     }
 
     PortableExpressionValue Resolve(ValueBindingId binding) =>
-        values.TryGetValue(binding, out var value)
-            ? PortableExpressionValue.FromPortable(value)
-            : PortableExpressionValue.Absent;
+        selected is { } entry && entry.Binding == binding
+            ? PortableExpressionValue.FromPortable(entry.Value)
+            : values is not null && values.TryGetValue(binding, out var value)
+                ? PortableExpressionValue.FromPortable(value)
+                : PortableExpressionValue.Absent;
+
+    // A leaf needs at most one binding. Check the entire snapshot for strict
+    // ordering even after finding it, so unused duplicates still fail. Unordered
+    // snapshots take the normal index path, which also diagnoses null entries.
+    static bool TrySelect(Expr expression, ImmutableArray<ProcessBindingValue> bindings,
+        out ProcessBindingValue? match)
+    {
+        match = null;
+        ValueBindingId? key;
+        switch (expression)
+        {
+            case BindingExpr reference: key = reference.Binding; break;
+            case FieldExpr field: key = field.Binding ?? ProcessBindingIds.Input; break;
+            case FieldRefExpr: key = ProcessBindingIds.Input; break;
+            case ConstantExpr or LiteralExpr: key = null; break;
+            default: return false;
+        }
+        for (var i = 0; i < bindings.Length; i++)
+        {
+            var current = bindings[i];
+            if (current?.Value is null || (i > 0 &&
+                string.CompareOrdinal(bindings[i - 1].Binding.Value, current.Binding.Value) >= 0))
+                return false;
+            if (current.Binding == key)
+                match = current;
+        }
+        return true;
+    }
 
     /// <summary>Evaluates one expression with an optional local binding that overrides retained state.</summary>
     /// <param name="evaluator">Portable expression evaluator configured for the Process language closure.</param>
@@ -72,6 +101,14 @@ internal sealed class ProcessExpressionReferenceEvaluation
         // followed by a different token, a partition override or a suspended host call.
         try
         {
+            if (localBinding is null && TrySelect(expression, bindings, out var match))
+            {
+                selected = match;
+                direct = expression is BindingExpr ? match?.Value : null;
+                return evaluator.Evaluate(expression, context);
+            }
+
+            values ??= [];
             values.EnsureCapacity(checked(bindings.Length + (localBinding.HasValue ? 1 : 0)));
             foreach (var binding in bindings)
             {
@@ -102,7 +139,8 @@ internal sealed class ProcessExpressionReferenceEvaluation
         }
         finally
         {
-            values.Clear();
+            selected = null;
+            values?.Clear();
         }
     }
 }

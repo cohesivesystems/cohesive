@@ -12,6 +12,32 @@ namespace Cohesive.Tests.ExecutionKernel;
 
 public sealed class ProcessReferenceInterpreterTests
 {
+    [Fact]
+    public void LeafEvaluationUsesOnlyTheCurrentTokenAndPreservesBindingChecks()
+    {
+        var expressions = new ProcessExpressionReferenceEvaluation();
+        var evaluator = new PortableExpressionReferenceEvaluator(ProcessExpressionLanguage.Capabilities, "test");
+        var a = new ProcessBindingValue(new("a"), PortableValue.Concrete(StringContract, ObservationValue.FromString("first")));
+        var b = new ProcessBindingValue(new("b"), PortableValue.Concrete(StringContract, ObservationValue.FromString("second")));
+        var read = new BindingExpr(a.Binding);
+        Assert.Equal("first", expressions.Evaluate(evaluator, read, [a, b], out var direct).Observation.String);
+        Assert.Same(a.Value, direct);
+        Assert.Equal(PortableValueState.Absent, expressions.Evaluate(evaluator, read, [b]).State);
+        Assert.Equal("first", expressions.Evaluate(evaluator, read, [b, a]).Observation.String);
+        expressions.Evaluate(evaluator, read, [a, b], out direct, a.Binding, b.Value);
+        Assert.Same(b.Value, direct);
+        Assert.Throws<ArgumentException>(() => expressions.Evaluate(evaluator, read, [a, b, b]));
+        Assert.Throws<ArgumentException>(() => expressions.Evaluate(evaluator, read, [a, null!]));
+        Assert.Throws<ArgumentNullException>(() => expressions.Evaluate(evaluator, read, [a, b with { Value = null! }]));
+        var nested = a with { Value = PortableValue.Concrete(new(new JsonTypeRef(JsonTypeKind.Object)),
+            ObservationValue.FromObject(new { id = "nested" })) };
+        var field = new FieldExpr(FieldPath.FromField("id"), a.Binding);
+        Assert.Equal("nested", expressions.Evaluate(evaluator, field, [nested, b], out direct).Observation.String);
+        Assert.Null(direct);
+        Assert.Equal(PortableValueState.Absent, expressions.Evaluate(evaluator, field, [b]).State);
+        Assert.Equal("first", expressions.Evaluate(evaluator, read, [a]).Observation.String);
+    }
+
     static readonly DateTimeOffset StartedAtUtc =
         new(2026, 7, 29, 12, 0, 0, TimeSpan.Zero);
 
