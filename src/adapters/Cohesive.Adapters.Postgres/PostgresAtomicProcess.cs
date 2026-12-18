@@ -52,7 +52,9 @@ public enum PostgresAtomicWriteMode
     LockedUpdateAndPrimaryKeyCreations,
     /// <summary>Also send a locked update and the next locking read of the same transition
     /// in one ordered provider batch. Requires the primary-key mode guarantees and permits
-    /// the next lock to be requested before the client verifies the update result.</summary>
+    /// the next lock to be requested before the client verifies the update result.
+    /// A pending read may overlap pure evaluation of the next input-only creation batch.
+    /// Authorization and writes still follow the reducer.</summary>
     PipelinedLockedUpdates
 }
 
@@ -213,7 +215,7 @@ public sealed partial class PostgresPersistenceRegistration
         {
             if (pipelinedEdges.ContainsKey(node)) return true;
             if (!ValidateCreationKeys && writeMode != PostgresAtomicWriteMode.LockedUpdateAndCreations) return false;
-            return batches.Count != 0 && (reusedLock || beforeProjectedBatch.Contains(node));
+            return batches.Count != 0 && (reusedLock || beforeProjectedBatch.ContainsKey(node));
         }
 
         public void Transition<TEntity, TInput, TResult>(Transition<TEntity, TInput, TResult> transition) where TEntity : notnull
@@ -275,7 +277,9 @@ public sealed partial class PostgresPersistenceRegistration
                         && pipelinedEdges.TryGetValue(pendingUpdate.Node, out var target) && target == invocation.Node
                         && ReferenceEquals(repository, pendingUpdate.Repository))
                     {
-                        locked = await session.UpdateThenLock(pipeline, pendingUpdate, partition, id, context.CancellationToken)
+                        beforeProjectedBatch.TryGetValue(invocation.Node, out var upcoming);
+                        locked = await session.UpdateThenLock(pipeline, pendingUpdate, partition, id,
+                            upcoming, invocation.Activation, context.CancellationToken)
                             .ConfigureAwait(false);
                         if (locked is null)
                             return Missing();
@@ -435,6 +439,7 @@ public sealed partial class PostgresPersistenceRegistration
     {
         internal PortableValue? Input => input;
         internal LockedUpdate? Update;
+        internal Preview? Upcoming;
         public ExecutionNodeId? UnconfirmedWrite => Update?.Node;
 
         public async ValueTask FlushAsync(OperationContext context)
@@ -454,13 +459,18 @@ public sealed partial class PostgresPersistenceRegistration
 
         [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
         internal async ValueTask<EntitySnapshot?> UpdateThenLock(PostgresEntityRepository.UpdateAndLock pipeline,
-            LockedUpdate update, string partition, string id, CancellationToken token)
+            LockedUpdate update, string partition, string id, CreationBatch? upcoming, ActivationId activation, CancellationToken token)
         {
             var batch = pipeline.Rent(transaction, update.Write, partition, id);
             EntitySnapshot? snapshot;
             try
             {
-                await using var reader = await batch.ExecuteReaderAsync(token).ConfigureAwait(false);
+                var read = batch.ExecuteReaderAsync(token);
+                // Overlap only immutable input projections with the pending lock.
+                // The reader stays single-owner and is always consumed before authorization.
+                if (upcoming is not null && !read.IsCompleted)
+                    Upcoming = upcoming.TryPreview(input, partition, activation, token);
+                await using var reader = await read.ConfigureAwait(false);
                 if (!await reader.ReadAsync(token).ConfigureAwait(false) || reader.IsDBNull(0))
                     throw new ObservationConcurrencyConflictException(
                         $"Observation '{update.Repository.EntityType}:{update.Write.Entity.EntityId.Value}' failed optimistic concurrency validation.");
