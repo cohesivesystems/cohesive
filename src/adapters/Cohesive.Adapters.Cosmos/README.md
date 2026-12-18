@@ -12,12 +12,15 @@ dotnet add package Cohesive.Adapters.Cosmos
 ## Transactional entity audit
 
 ```csharp
-var writer = repository.WithAudit(EntityAudit.For(items).Field(x => x.Units, "Stock"));
+var runtime = EntityRuntime.For(items).Audit(a => a.Field(x => x.Units, "Stock"));
+var writer = new CosmosEntityOutboxRepository(runtime, container, partitionKeyPolicy);
 await writer.Upsert(context, item);
 var timeline = await writer.Audit.ReadAsync(tenant, id, cancellationToken: ct);
 ```
 
-Drain older writers and route **all** writes through the returned repository. External and
+For repository and query composition pass `runtime: runtime` to `CosmosEntityStorageBinding`.
+Both binding paths attach capture at construction and validate coverage before the first write.
+Drain older writers and route **all** writes through the bound repository. External and
 unenrolled writers bypass capture, so binding rejects `RequireAllWriters()`. Use stable identities,
 the observation serializer, an indexed `/partitionKey` container with no TTL and a single writer
 region. Reserve the `entity-audit-v1` discriminator and `audit-` ID prefix. Keep the same native

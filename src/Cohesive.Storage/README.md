@@ -6,17 +6,19 @@ Declare public scalar fields once. Each binding supplies an `IEntityAuditReader`
 opening state, committed changes and summaries. Authorize the subject and partition in the caller.
 
 ```csharp
-var policy = EntityAudit.For(items)
+var runtime = EntityRuntime.For(items).Audit(a => a
     .Field(x => x.Units, "In stock", name: "units")
-    .Format(" → ", " · ");
-IEntityAuditReader reader = memoryRepository.InstallAudit(policy);
+    .Format(" → ", " · "));
+var memory = new InMemoryEntityOutboxRepository(runtime, partitionKeyPolicy);
+IEntityAuditReader reader = memory.Audit;
 var timeline = await reader.ReadAsync(tenant, id, cancellationToken: ct);
 ```
 
-PostgreSQL installs on the mapped table with `await persistence.InstallAuditAsync(policy)`.
-Cosmos returns a new enrolled repository from `repository.WithAudit(policy)` and exposes
-`repository.Audit` on that instance. All bindings commit the visible snapshot with the state.
-Use `policy.RequireAllWriters()` to require capture of direct database writes too. Only the
+Pass the same immutable runtime to PostgreSQL's `storage.Entity(runtime, mapping)` or
+the Cosmos repository constructor. PostgreSQL's `BindAsync` and `PrepareAsync` install capture
+before returning. Read via `persistence.Audit(items)` or `repository.Audit` on Cosmos and memory.
+The domain model stays unchanged. Each binding commits the visible snapshot with the state.
+Append `.RequireAllWriters()` inside the audit recipe to require direct database writes too. Only the
 PostgreSQL trigger supports this guarantee. A read exceeding the snapshot bound fails as a whole.
 Use repository history for reconstruction. This public timeline intentionally discards private values.
 

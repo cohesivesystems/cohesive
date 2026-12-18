@@ -2,12 +2,71 @@ using System.Security.Cryptography;
 using System.Text.Json;
 using Cohesive.Adapters.Sql;
 using Cohesive.Storage;
+using Cohesive.Model;
+using Cohesive.Transitions.Authoring;
 using Npgsql;
 
 namespace Cohesive.Adapters.Postgres;
 
+public sealed partial class PostgresPersistenceBindings
+{
+    /// <summary>Bind prepared tables and install all declared audit conventions in one transaction.</summary>
+    /// <param name="database">Borrowed database with the mapped schema in place.</param>
+    /// <param name="authority">Repository authority.</param>
+    /// <param name="cancellationToken">Cancels setup before registration is returned.</param>
+    /// <returns>A registration ready for reads and writes. Unconfigured entities incur no audit IO.</returns>
+    /// <exception cref="ArgumentException">The authority or a mapped audit field is invalid.</exception>
+    /// <exception cref="InvalidOperationException">An existing installation is incompatible.</exception>
+    /// <exception cref="NpgsqlException">Schema access or installation failed.</exception>
+    public Task<PostgresPersistenceRegistration> BindAsync(NpgsqlDataSource database, string authority,
+        CancellationToken cancellationToken = default) =>
+        BindAsync(new PostgresNpgsqlRuntimeBinding(Database, database, authority), cancellationToken);
+
+    /// <summary>Bind an explicit native runtime, including any replication configuration.</summary>
+    /// <param name="runtime">Exact native runtime for this placement.</param>
+    /// <param name="cancellationToken">Cancels admission and uncommitted installation.</param>
+    /// <returns>Registration after every required convention is installed.</returns>
+    /// <exception cref="ArgumentException">The database or a mapped audit field is incompatible.</exception>
+    /// <exception cref="InvalidOperationException">An existing installation is incompatible.</exception>
+    /// <exception cref="NpgsqlException">Schema access or installation failed.</exception>
+    public async Task<PostgresPersistenceRegistration> BindAsync(PostgresNpgsqlRuntimeBinding runtime,
+        CancellationToken cancellationToken = default)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        var registration = Attach(runtime);
+        if (audits.Count != 0)
+        {
+            var readers = audits.ToDictionary(pair => pair.Key,
+                pair => new PostgresEntityAudit(runtime.DataSource, Tables[pair.Key].Mapping, pair.Value));
+            await registration.InstallAsync(readers, cancellationToken).ConfigureAwait(false);
+        }
+        return registration;
+    }
+}
+
 public sealed partial class PostgresPersistenceRegistration
 {
+    IReadOnlyDictionary<QualifiedShapeId, PostgresEntityAudit>? readers;
+
+    internal async Task InstallAsync(Dictionary<QualifiedShapeId, PostgresEntityAudit> configured, CancellationToken ct)
+    {
+        await PostgresEntityAudit.InstallAsync(runtime.DataSource, configured.Values, ct).ConfigureAwait(false);
+        readers = configured;
+    }
+
+    /// <summary>Get the committed timeline reader declared by this entity's runtime.</summary>
+    /// <typeparam name="T">Entity state.</typeparam>
+    /// <param name="entity">Exact canonical entity.</param>
+    /// <returns>The installed reader, scoped to this database.</returns>
+    /// <exception cref="ArgumentException">The entity is foreign to this registration.</exception>
+    /// <exception cref="InvalidOperationException">The entity has no audit convention.</exception>
+    public IEntityAuditReader Audit<T>(DomainEntity<T> entity) where T : notnull
+    {
+        _ = bindings.Mapping(entity);
+        return readers?.GetValueOrDefault(entity.Definition.StateShape.QualifiedId)
+            ?? throw new InvalidOperationException("The entity runtime does not declare audit.");
+    }
+
     /// <summary>Enroll a mapped table and its existing rows in a transactional audit convention.</summary>
     /// <typeparam name="T">Mapped entity state.</typeparam>
     /// <param name="convention">Visible fields and summary policy.</param>
@@ -22,7 +81,7 @@ public sealed partial class PostgresPersistenceRegistration
     {
         ArgumentNullException.ThrowIfNull(convention);
         var audit = new PostgresEntityAudit(runtime.DataSource, bindings.Mapping(convention.Entity), convention.Policy);
-        await audit.InstallAsync(cancellationToken).ConfigureAwait(false);
+        await PostgresEntityAudit.InstallAsync(runtime.DataSource, [audit], cancellationToken).ConfigureAwait(false);
         return audit;
     }
 }
@@ -90,10 +149,18 @@ public sealed class PostgresEntityAudit : IEntityAuditReader
         END;
         """;
 
-    internal async Task InstallAsync(CancellationToken ct)
+    internal static async Task InstallAsync(NpgsqlDataSource database, IEnumerable<PostgresEntityAudit> readers, CancellationToken ct)
     {
         await using var connection = await database.OpenConnectionAsync(ct).ConfigureAwait(false);
         await using var transaction = await connection.BeginTransactionAsync(ct).ConfigureAwait(false);
+        // Acquire locks in the same order even when two hosts register their entities differently.
+        foreach (var reader in readers.OrderBy(r => r.source, StringComparer.Ordinal))
+            await reader.InstallAsync(connection, transaction, ct).ConfigureAwait(false);
+        await transaction.CommitAsync(ct).ConfigureAwait(false);
+    }
+
+    async Task InstallAsync(NpgsqlConnection connection, NpgsqlTransaction transaction, CancellationToken ct)
+    {
         async Task Execute(string text)
         {
             await using var command = new NpgsqlCommand(text, connection, transaction);
@@ -140,7 +207,6 @@ public sealed class PostgresEntityAudit : IEntityAuditReader
             default:
                 throw new InvalidOperationException($"Incompatible audit layout or trigger on {source}. Migrate explicitly.");
         }
-        await transaction.CommitAsync(ct).ConfigureAwait(false);
     }
 
     /// <summary>Read one subject's complete visible history within a trusted partition.</summary>

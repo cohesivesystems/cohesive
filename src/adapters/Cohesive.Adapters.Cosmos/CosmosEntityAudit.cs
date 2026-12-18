@@ -1,6 +1,7 @@
 using System.Security.Cryptography;
 using System.Text.Json;
 using Cohesive.Execution;
+using Cohesive.Model;
 using Cohesive.Storage;
 using Microsoft.Azure.Cosmos;
 
@@ -8,7 +9,33 @@ namespace Cohesive.Adapters.Cosmos;
 
 public sealed partial class CosmosEntityOutboxRepository
 {
-    AuditBinding? Capture { get; set; }
+    AuditBinding? Capture { get; }
+
+    /// <summary>Bind the entity and its required conventions to a native observation container.</summary>
+    /// <param name="runtime">Canonical entity and transactional audit requirements.</param>
+    /// <param name="container">Borrowed observation container.</param>
+    /// <param name="partitionKeyPolicy">Read/write partition policy, defaulting to the subject identity.</param>
+    /// <param name="itemIdSelector">Optional stable physical document identity.</param>
+    /// <param name="options">Document discriminators and persistence settings.</param>
+    /// <param name="identityField">Canonical identity field, defaulting to the Id/Key convention.</param>
+    /// <exception cref="ArgumentNullException">Runtime or container is null.</exception>
+    /// <exception cref="ArgumentException">An identity or document discriminator is invalid.</exception>
+    /// <exception cref="NotSupportedException">Direct store writer coverage is required.</exception>
+    public CosmosEntityOutboxRepository(EntityRuntime runtime, Container container,
+        EntityPartitionKeyPolicy? partitionKeyPolicy = null, Func<EntityObservationSnapshot, string>? itemIdSelector = null,
+        CosmosObservationOutboxRepositoryOptions? options = null, string? identityField = null)
+        : this((runtime ?? throw new ArgumentNullException(nameof(runtime))).Definition, container,
+            itemIdSelector: itemIdSelector, options: options, partitionKeyPolicy: partitionKeyPolicy, identityField: identityField)
+    {
+        if (runtime.AuditPolicy is { } policy)
+        {
+            policy.ValidateBinding(AuditWriterCoverage.Repository);
+            if (this.options.EntityDocumentKind == AuditBinding.Kind || this.options.OutboxDocumentKind == AuditBinding.Kind
+                || this.options.TransitionOperationReceiptDocumentKind == AuditBinding.Kind)
+                throw new ArgumentException("Reserved audit document kind.", nameof(options));
+            Capture = new(this, policy);
+        }
+    }
 
     /// <summary>Reader for this repository's committed snapshots.</summary>
     /// <exception cref="InvalidOperationException">The repository has no audit policy.</exception>
@@ -25,14 +52,8 @@ public sealed partial class CosmosEntityOutboxRepository
         ArgumentNullException.ThrowIfNull(convention);
         if (!ReferenceEquals(convention.Entity.Definition, entityDefinition))
             throw new ArgumentException("Audit must target the mapped entity.", nameof(convention));
-        convention.Policy.ValidateBinding(AuditWriterCoverage.Repository);
-        if (options.EntityDocumentKind == AuditBinding.Kind || options.OutboxDocumentKind == AuditBinding.Kind
-            || options.TransitionOperationReceiptDocumentKind == AuditBinding.Kind)
-            throw new ArgumentException("Reserved audit document kind.");
-        var enrolled = new CosmosEntityOutboxRepository(entityDefinition, container, itemIdSelector: itemIdSelector,
-            options: options, partitionKeyPolicy: partitionKeyPolicy, identityField: IdentityField);
-        enrolled.Capture = new(enrolled, convention.Policy);
-        return enrolled;
+        return new(EntityRuntime.For(convention.Entity).Audit(_ => convention), container,
+            partitionKeyPolicy, itemIdSelector, options, IdentityField);
     }
 
     /// <summary>Stage a fenced replacement and its audit records in a caller-owned native batch.</summary>

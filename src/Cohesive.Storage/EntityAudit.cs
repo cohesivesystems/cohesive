@@ -2,7 +2,6 @@ using System.Collections.Immutable;
 using System.Linq.Expressions;
 using System.Text.Json;
 using Cohesive.Model;
-using Cohesive.Model;
 using Cohesive.Transitions.Authoring;
 
 namespace Cohesive.Storage;
@@ -72,10 +71,16 @@ public sealed record EntityAuditPolicy(ImmutableArray<AuditField> Fields, string
     /// <exception cref="NotSupportedException">The store cannot capture the requested writers.</exception>
     public void ValidateBinding(AuditWriterCoverage available)
     {
-        if (Fields.IsDefaultOrEmpty || !Enum.IsDefined(RequiredCoverage) || !Enum.IsDefined(available))
-            throw new ArgumentException("Audit requires visible fields and known writer coverage.");
+        ValidateDeclaration();
+        if (!Enum.IsDefined(available)) throw new ArgumentOutOfRangeException(nameof(available));
         if (RequiredCoverage == AuditWriterCoverage.AllWriters && available != RequiredCoverage)
             throw new NotSupportedException("This audit binding cannot capture direct store writes.");
+    }
+
+    internal void ValidateDeclaration()
+    {
+        if (Fields.IsDefaultOrEmpty || !Enum.IsDefined(RequiredCoverage))
+            throw new ArgumentException("Audit requires visible fields and known writer coverage.");
     }
 
     /// <summary>Capture the ordered public scalars of an observation without serializing private values.</summary>

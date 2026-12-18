@@ -10,16 +10,23 @@ See the runnable mixed-registration example in [postgres-transactions.md](postgr
 
 ## Transactional entity audit
 
-Declare visible fields once and install after the mapped schema exists, before admitting writes.
+Declare visible fields on the entity runtime. Bind after the mapped schema exists, before admitting writes.
 
 ```csharp
-var policy = EntityAudit.For(items)
+var runtime = EntityRuntime.For(items).Audit(a => a
     .Field(x => x.Units, "In stock", name: "units")
     .Field(x => x.Enabled, "Active", name: "active")
-    .Format(" → ", " · ");
-var audit = await storage.InstallAuditAsync(policy, ct);
+    .Format(" → ", " · "));
+var bindings = PostgresPersistenceBindings.Define(new("warehouse"), b => b.Entity(runtime, mapping));
+var storage = await bindings.BindAsync(database, "warehouse", ct);
+var audit = storage.Audit(items);
 var history = await audit.ReadAsync(trustedPartition, itemId, cancellationToken: ct);
 ```
+
+`PrepareAsync` also installs capture after preparing the declared schema and attachments.
+Synchronous `Bind` rejects mappings that require audit. All audit installations on the registration
+share one transaction, so a failure on a later table rolls back earlier installs. Other schema
+preparation retains its own commit boundaries. Repeat binding checks every enrolled table.
 
 The portable `Cohesive.Storage` policy renders the opening values and ordered before/after changes. Labels and separators can change without rewriting history. Omitted fields never enter snapshots. Partition and subject are retained as lookup keys. Authorize the requested subject and supply the partition from the host.
 

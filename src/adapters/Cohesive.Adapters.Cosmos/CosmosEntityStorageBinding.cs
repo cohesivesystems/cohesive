@@ -15,6 +15,7 @@ public sealed class CosmosEntityStorageBinding : IEntityStorageBinding
     /// <inheritdoc />
     public ValueContract Observation => ValueContract.FromShape(entity.Shape);
     readonly EntityDefinition entity;
+    readonly EntityRuntime? runtime;
     readonly string identityField;
     readonly EntityPartitionKeyPolicy partition;
 
@@ -28,13 +29,15 @@ public sealed class CosmosEntityStorageBinding : IEntityStorageBinding
     /// <param name="maximumKeysPerQuery">Maximum keys in one native lookup.</param>
     /// <param name="maximumQueryChunks">Maximum native queries per lookup.</param>
     /// <param name="maximumSdkPageSize">Requested SDK page size.</param>
+    /// <param name="runtime">Optional conventions for this exact entity, realized by both bind paths.</param>
     /// <exception cref="ArgumentNullException">Entity or logical partition is null.</exception>
     /// <exception cref="ArgumentException">A name, canonical field or partition is invalid.</exception>
     /// <exception cref="ArgumentOutOfRangeException">An acquisition limit is invalid.</exception>
     public CosmosEntityStorageBinding(EntityDefinition entity, string identityField,
         string account, string database, string container, RelationQueryLogicalPartitionIdentity logicalPartition,
         string partitionKey, string partitionField, int maximumEnumerationRows = 10_000,
-        int maximumKeysPerQuery = 100, int maximumQueryChunks = 16, int maximumSdkPageSize = 256)
+        int maximumKeysPerQuery = 100, int maximumQueryChunks = 16, int maximumSdkPageSize = 256,
+        EntityRuntime? runtime = null)
     {
         ArgumentNullException.ThrowIfNull(entity);
         ArgumentException.ThrowIfNullOrWhiteSpace(identityField);
@@ -43,6 +46,10 @@ public sealed class CosmosEntityStorageBinding : IEntityStorageBinding
             || !entity.Fields.Any(field => field.Name.Value == partitionField))
             throw new ArgumentException("Identity and partition must name canonical entity fields.");
         this.entity = entity;
+        if (runtime is not null && !ReferenceEquals(runtime.Definition, entity))
+            throw new ArgumentException("Runtime must target the mapped entity.", nameof(runtime));
+        runtime?.AuditPolicy?.ValidateBinding(AuditWriterCoverage.Repository);
+        this.runtime = runtime;
         this.identityField = identityField;
         partition = EntityPartitionKeyPolicy.Fixed(partitionKey, partitionField);
         Query = new(entity.StateShape.QualifiedId, account, database, container,
@@ -79,6 +86,8 @@ public sealed class CosmosEntityStorageBinding : IEntityStorageBinding
     /// <exception cref="ArgumentNullException">Container is null.</exception>
     /// <exception cref="ArgumentException">Container address differs from this declaration.</exception>
     public EntityStorageRegistration Bind(Container container) => new(
-        new CosmosEntityOutboxRepository(entity, container, partitionKeyPolicy: partition, identityField: identityField),
+        runtime is null
+            ? new CosmosEntityOutboxRepository(entity, container, partitionKeyPolicy: partition, identityField: identityField)
+            : new CosmosEntityOutboxRepository(runtime, container, partition, identityField: identityField),
         Query.Bind(container));
 }

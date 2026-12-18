@@ -2,6 +2,7 @@ using System.Runtime.ExceptionServices;
 using Npgsql;
 using Cohesive.Adapters.Sql;
 using Cohesive.Prelude;
+using Cohesive.Storage;
 using Cohesive.Model;
 using Cohesive.Transitions.Model;
 using Cohesive.Transitions.Authoring;
@@ -129,7 +130,27 @@ public sealed partial class PostgresPersistenceBindings : Cohesive.Storage.IStor
     /// <exception cref="ArgumentNullException">An argument is null.</exception>
     /// <exception cref="ArgumentException">Mapping is invalid or the entity is already attached.</exception>
     /// <exception cref="InvalidOperationException">The bindings have been frozen by Define.</exception>
-    public PostgresPersistenceBindings Entity<T>(DomainEntity<T> entity, PostgresEntityRepositoryMapping mapping) where T : notnull
+    public PostgresPersistenceBindings Entity<T>(DomainEntity<T> entity, PostgresEntityRepositoryMapping mapping) where T : notnull =>
+        RegisterEntity(entity, mapping, audit: null);
+
+    /// <summary>Place an entity with its runtime conventions. Bind asynchronously before serving writes.</summary>
+    /// <typeparam name="T">Entity state.</typeparam>
+    /// <param name="runtime">Configured entity and required conventions.</param>
+    /// <param name="mapping">Physical placement of the canonical fields.</param>
+    /// <returns>This setup builder.</returns>
+    /// <exception cref="ArgumentNullException">A required argument is null.</exception>
+    /// <exception cref="ArgumentException">Invalid or duplicate mapping.</exception>
+    /// <exception cref="InvalidOperationException">The bindings are frozen.</exception>
+    public PostgresPersistenceBindings Entity<T>(EntityRuntime<T> runtime, PostgresEntityRepositoryMapping mapping) where T : notnull
+    {
+        ArgumentNullException.ThrowIfNull(runtime);
+        return RegisterEntity(runtime.Entity, mapping, runtime.AuditPolicy);
+    }
+
+    readonly Dictionary<QualifiedShapeId, EntityAuditPolicy> audits = [];
+
+    PostgresPersistenceBindings RegisterEntity<T>(DomainEntity<T> entity, PostgresEntityRepositoryMapping mapping,
+        EntityAuditPolicy? audit) where T : notnull
     {
         ArgumentNullException.ThrowIfNull(entity);
         ArgumentNullException.ThrowIfNull(mapping);
@@ -139,6 +160,7 @@ public sealed partial class PostgresPersistenceBindings : Cohesive.Storage.IStor
             if (readTables.ContainsKey(entity.Definition.StateShape.QualifiedId))
                 throw new ArgumentException("A read table already maps this entity shape.", nameof(entity));
             Tables.Add(entity.Definition.StateShape.QualifiedId, (entity.Definition, mapping));
+            if (audit is not null) audits.Add(entity.Definition.StateShape.QualifiedId, audit);
             return this;
         });
     }
@@ -211,6 +233,7 @@ public sealed partial class PostgresPersistenceBindings : Cohesive.Storage.IStor
     /// <exception cref="ArgumentException">The data source is multi-host or the authority is invalid.</exception>
     /// <remarks>After schema setup, use AddPostgresPartition at host startup or InitializePartitionAsync
     /// on the registration to ensure required rows for each new partition without resetting existing data.</remarks>
+    /// <exception cref="InvalidOperationException">A runtime convention requires asynchronous binding.</exception>
     public PostgresPersistenceRegistration Bind(NpgsqlDataSource dataSource, string authority) =>
         Bind(new PostgresNpgsqlRuntimeBinding(Database, dataSource, authority));
 
@@ -219,7 +242,16 @@ public sealed partial class PostgresPersistenceBindings : Cohesive.Storage.IStor
     /// <returns>Runtime registration sharing immutable mappings; data-source ownership remains with the caller.</returns>
     /// <exception cref="ArgumentNullException">Runtime is null.</exception>
     /// <exception cref="ArgumentException">Database identities differ.</exception>
+    /// <exception cref="InvalidOperationException">A runtime convention requires asynchronous binding.</exception>
     public PostgresPersistenceRegistration Bind(PostgresNpgsqlRuntimeBinding runtime)
+    {
+        var registration = Attach(runtime);
+        if (audits.Count != 0)
+            throw new InvalidOperationException("Entity audit requires BindAsync or PrepareAsync before admitting writes.");
+        return registration;
+    }
+
+    PostgresPersistenceRegistration Attach(PostgresNpgsqlRuntimeBinding runtime)
     {
         ArgumentNullException.ThrowIfNull(runtime);
         if (runtime.Database != Database) throw new ArgumentException("Offline and runtime database identities must match.", nameof(runtime));

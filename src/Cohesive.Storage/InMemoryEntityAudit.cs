@@ -6,6 +6,23 @@ public sealed partial class InMemoryEntityOutboxRepository
 {
     MemoryAudit? audit;
 
+    /// <summary>Bind an entity and its conventions to an in-memory repository.</summary>
+    /// <param name="runtime">Canonical entity and required conventions.</param>
+    /// <param name="partitionKeyPolicy">Repository partition policy.</param>
+    /// <param name="seedSnapshots">Optional opening states.</param>
+    /// <exception cref="ArgumentNullException">Runtime or partition policy is null.</exception>
+    /// <exception cref="NotSupportedException">Direct writer coverage is required.</exception>
+    public InMemoryEntityOutboxRepository(EntityRuntime runtime, EntityPartitionKeyPolicy partitionKeyPolicy,
+        IEnumerable<EntitySnapshot>? seedSnapshots = null)
+        : this((runtime ?? throw new ArgumentNullException(nameof(runtime))).Definition, partitionKeyPolicy, seedSnapshots)
+    {
+        if (runtime.AuditPolicy is { } policy) InstallAudit(policy);
+    }
+
+    /// <summary>Reader for committed visible snapshots.</summary>
+    /// <exception cref="InvalidOperationException">No audit convention was configured.</exception>
+    public IEntityAuditReader Audit => audit ?? throw new InvalidOperationException("The entity runtime does not declare audit.");
+
     /// <summary>Enroll existing and future repository writes under the repository commit lock.</summary>
     /// <typeparam name="T">Entity type.</typeparam>
     /// <param name="convention">Convention for this repository's entity.</param>
@@ -16,7 +33,11 @@ public sealed partial class InMemoryEntityOutboxRepository
         ArgumentNullException.ThrowIfNull(convention);
         if (!ReferenceEquals(convention.Entity.Definition, entityDefinition))
             throw new ArgumentException("Audit must target the mapped entity.", nameof(convention));
-        var policy = convention.Policy;
+        return InstallAudit(convention.Policy);
+    }
+
+    IEntityAuditReader InstallAudit(EntityAuditPolicy policy)
+    {
         policy.ValidateBinding(AuditWriterCoverage.Repository);
         lock (gate)
         {

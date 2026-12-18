@@ -3,6 +3,7 @@ using System.Text.Json.Serialization;
 using Cohesive.Adapters.Postgres;
 using Cohesive.Storage;
 using Cohesive.Transitions.Authoring;
+using Microsoft.Extensions.DependencyInjection;
 using Npgsql;
 
 namespace Cohesive.Tests.Postgres;
@@ -11,6 +12,54 @@ public sealed class EntityAuditTests
 {
     public sealed record Item(string Id, string Tenant, [property: JsonPropertyName("count")] int Units, string Note);
     public sealed record Delta(int Amount);
+
+    public sealed record Flag(string Id, string Tenant, bool Enabled);
+
+    [PostgresRelationQueryCompilerTests.NativePostgresFact]
+    public async Task RuntimeBindingRollsBackAllInstallsAndPreparedHostCanRetry()
+    {
+        await using var db = NpgsqlDataSource.Create(Environment.GetEnvironmentVariable("COHESIVE_POSTGRES_TEST_CONNECTION_STRING")!);
+        var first = "audit_a_" + Guid.NewGuid().ToString("N");
+        var last = "audit_z_" + Guid.NewGuid().ToString("N");
+        var domain = new DomainModelBuilder();
+        var item = domain.Entity<Item>("test/item");
+        var flag = domain.Entity<Flag>("test/flag");
+        var bindings = PostgresPersistenceBindings.Define(new("local"), storage =>
+        {
+            storage.Entity(EntityRuntime.For(item).Audit(a => a.Field(x => x.Units).RequireAllWriters()),
+                PostgresEntityRepositoryMapping.For(item).Table("public", first).Identity(x => x.Id, "id")
+                    .Partition(x => x.Tenant, "tenant").Column(x => x.Units, "units").Column(x => x.Note, "note").Build());
+            storage.Entity(EntityRuntime.For(flag).Audit(a => a.Field(x => x.Enabled)),
+                PostgresEntityRepositoryMapping.For(flag).Table("public", last).Identity(x => x.Id, "id")
+                    .Partition(x => x.Tenant, "tenant").Column(x => x.Enabled, "enabled").Build());
+        });
+        async Task Execute(string sql)
+        {
+            await using var command = db.CreateCommand(sql);
+            await command.ExecuteNonQueryAsync();
+        }
+        try
+        {
+            await Execute($"CREATE TABLE {first}(id text, tenant text, units integer, note text, observation_version bigint)");
+            var error = await Assert.ThrowsAsync<PostgresException>(() => bindings.BindAsync(db, "test"));
+            Assert.Equal(PostgresErrorCodes.UndefinedTable, error.SqlState);
+            await using var check = db.CreateCommand($"SELECT to_regclass('public.{first}__audit') IS NULL");
+            Assert.Equal(true, await check.ExecuteScalarAsync());
+            await Execute($"CREATE TABLE {last}(id text, tenant text, enabled boolean, observation_version bigint)");
+            using var services = new ServiceCollection().BuildServiceProvider();
+            var host = await bindings.PrepareAsync(services, db, "test");
+            Assert.Equal(AuditWriterCoverage.AllWriters, host.Persistence.Audit(item).Coverage);
+            await Execute($"INSERT INTO {last} VALUES ('x','a',true,0)");
+            await Execute($"UPDATE {last} SET enabled=false");
+            var rebound = await bindings.BindAsync(db, "test");
+            Assert.True((await rebound.Audit(flag).ReadAsync("a", "x"))!.Opening["Enabled"].GetBoolean());
+        }
+        finally
+        {
+            await Execute($"DROP TABLE IF EXISTS {first}, {last}, {first}__audit, {last}__audit; " +
+                $"DROP FUNCTION IF EXISTS {first}__audit(), {last}__audit();");
+        }
+    }
 
     [Fact]
     public void VisibilityAndRenderingSurvivePolicyRoundTrip()

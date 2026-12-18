@@ -13,7 +13,8 @@ public sealed class EntityAuditConformanceTests
     public sealed record Stock(string Id, string Tenant, int Units, string Note);
     static readonly OperationContext Context = OperationContext.Create();
     static readonly DomainEntity<Stock> Item = new DomainModelBuilder().Entity<Stock>("test/stock");
-    static readonly EntityAudit<Stock> Policy = EntityAudit.For(Item).Field(x => x.Units, "Stock", "quantity");
+    static readonly EntityRuntime<Stock> Runtime = EntityRuntime.For(Item)
+        .Audit(a => a.Field(x => x.Units, "Stock", "quantity"));
     static readonly Stock Existing = new("x", "a", 5, "private");
 
     // Identical observations on a pre-enrollment row, a fresh partition, and a failed commit.
@@ -59,13 +60,30 @@ public sealed class EntityAuditConformanceTests
     }
 
     [Fact]
+    public void RuntimeRequiresOnePolicyOnTheExactEntity()
+    {
+        var plain = EntityRuntime.For(Item);
+        var foreign = new DomainModelBuilder().Entity<Stock>("test/stock");
+        var active = plain.Audit(a => a.Field(x => x.Units));
+        Assert.Null(plain.AuditPolicy);
+        Assert.Single(active.AuditPolicy!.Fields);
+        Assert.Throws<InvalidOperationException>(() => active.Audit(a => a.Field(x => x.Note)));
+        Assert.Throws<ArgumentException>(() => plain.Audit(a => a));
+        Assert.Throws<ArgumentException>(() => plain.Audit(_ => EntityAudit.For(foreign).Field(x => x.Units)));
+        var placement = EntityPartitionKeyPolicy.FromField(nameof(Stock.Tenant));
+        var unconfigured = new InMemoryEntityOutboxRepository(plain, placement);
+        Assert.Throws<InvalidOperationException>(() => unconfigured.Audit);
+        var direct = plain.Audit(a => a.Field(x => x.Units).RequireAllWriters());
+        Assert.Throws<NotSupportedException>(() => new InMemoryEntityOutboxRepository(direct, placement));
+    }
+
+    [Fact]
     public async Task Memory()
     {
-        var repo = new InMemoryEntityOutboxRepository(Item.Definition, nameof(Stock.Tenant));
+        var repo = new InMemoryEntityOutboxRepository(Runtime, EntityPartitionKeyPolicy.FromField(nameof(Stock.Tenant)));
         await repo.Upsert(Context, Existing);
-        var reader = repo.InstallAudit(Policy);
-        Assert.Same(reader, repo.InstallAudit(Policy));
-        await Verify(repo, reader, async () =>
+        Assert.Same(Runtime.AuditPolicy, repo.Audit.Policy);
+        await Verify(repo, repo.Audit, async () =>
         {
             var stale = new EntityConcurrencyToken("stale");
             await Assert.ThrowsAsync<ObservationConcurrencyConflictException>(() =>
@@ -81,7 +99,10 @@ public sealed class EntityAuditConformanceTests
         var mapping = PostgresEntityRepositoryMapping.For(Item).Table("public", table)
             .Identity(x => x.Id, "id").Partition(x => x.Tenant, "tenant")
             .Column(x => x.Units, "units").Column(x => x.Note, "note").Build();
-        var storage = PostgresPersistenceBindings.Define(new("local"), b => b.Entity(Item, mapping)).Bind(db, "test");
+        var plain = PostgresPersistenceBindings.Define(new("local"), b => b.Entity(Item, mapping)).Bind(db, "test");
+        var bindings = PostgresPersistenceBindings.Define(new("local"), b => b.Entity(Runtime, mapping));
+        Assert.Throws<InvalidOperationException>(() => bindings.Bind(db, "test"));
+        Assert.Throws<InvalidOperationException>(() => plain.Audit(Item));
         await using var create = db.CreateCommand($"""
             CREATE TABLE {table}(id text, tenant text, units integer NOT NULL, note text NOT NULL,
                 observation_version bigint NOT NULL, PRIMARY KEY(tenant,id))
@@ -89,9 +110,12 @@ public sealed class EntityAuditConformanceTests
         await create.ExecuteNonQueryAsync();
         try
         {
+            await plain.Repository(Item).Upsert(Context, Existing);
+            var storage = await bindings.BindAsync(db, "test");
             var repo = storage.Repository(Item);
-            await repo.Upsert(Context, Existing);
-            var reader = await storage.InstallAuditAsync(Policy.RequireAllWriters());
+            var reader = storage.Audit(Item);
+            Assert.Same(Runtime.AuditPolicy, reader.Policy);
+            Assert.Throws<ArgumentException>(() => storage.Audit(new DomainModelBuilder().Entity<Stock>("test/stock")));
             Assert.Equal(AuditWriterCoverage.AllWriters, reader.Coverage);
             await Verify(repo, reader, async () =>
             {
@@ -115,8 +139,10 @@ public sealed class EntityAuditConformanceTests
         var placement = EntityPartitionKeyPolicy.FromField(nameof(Stock.Tenant));
         var original = new CosmosEntityOutboxRepository(Item.Definition, container, partitionKeyPolicy: placement);
         await original.Upsert(Context, Existing);
-        Assert.Throws<NotSupportedException>(() => original.WithAudit(Policy.RequireAllWriters()));
-        var repo = original.WithAudit(Policy);
+        var direct = EntityRuntime.For(Item).Audit(a => a.Field(x => x.Units).RequireAllWriters());
+        Assert.Throws<NotSupportedException>(() => new CosmosEntityOutboxRepository(direct, container, placement));
+        var repo = new CosmosEntityOutboxRepository(Runtime, container, placement);
+        Assert.Same(Runtime.AuditPolicy, repo.Audit.Policy);
         if (editBeforeFirstRead) await repo.Upsert(Context, Existing with { Units = 6 });
         Assert.Equal(AuditWriterCoverage.Repository, repo.Audit.Coverage);
         await Verify(repo, repo.Audit, async () =>
@@ -129,9 +155,10 @@ public sealed class EntityAuditConformanceTests
             using var result = await batch.ExecuteAsync();
             Assert.Equal(System.Net.HttpStatusCode.Conflict, result.StatusCode);
         });
-        var rebound = original.WithAudit(Policy.Format(" to ", ", "));
+        var policy = EntityAudit.For(Item).Field(x => x.Units, "Stock", "quantity");
+        var rebound = original.WithAudit(policy.Format(" to ", ", "));
         Assert.Equal("Stock 6 to 8", (await rebound.Audit.ReadAsync(scope, "x"))!.Changes[1].Summary);
-        var drift = original.WithAudit(Policy.Field(x => x.Note));
+        var drift = original.WithAudit(policy.Field(x => x.Note));
         await Assert.ThrowsAsync<InvalidOperationException>(() => drift.Audit.ReadAsync(scope, "x"));
         await Assert.ThrowsAsync<InvalidOperationException>(() => drift.Upsert(Context, Existing));
 
