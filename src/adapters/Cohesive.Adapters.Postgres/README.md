@@ -1,5 +1,26 @@
 # Cohesive.Adapters.Postgres
 
+## Offline recovery
+
+Pass a [recoverable runtime](../../Cohesive.Storage/README.md#recover-missing-current-state)
+to `storage.Entity(runtime, mapping)`. Await `BindAsync` before admitting writes.
+It takes a write lock to enroll existing rows and installs an append-only
+`__recovery` table and triggers alongside any audit policy. Each distinct row image
+is retained in the writer transaction, including prepared local transitions, inventory
+credits on other tables in that transaction and changes through direct SQL. Multiple
+writes to one row in one transaction can produce several positions. A failed commit
+leaves none. Inventory needs its own declaration to be recoverable.
+
+Run `await registration.Recovery(items).RestoreAsync(tenant, ids, ct)` as the table
+owner with traffic stopped. The operation takes an exclusive table lock, checks every
+requested stream, then suspends only Cohesive capture triggers during insertion.
+Keep ordinary writers from modifying the private table. Use schema-qualified tables
+with stable text keys, JSONB-round-trippable rows, no generated columns or other
+side-effecting triggers. The entire physical row is retained. Plan storage and grant
+DDL privileges only for setup and maintenance. This table-backed recovery convention
+works with local transitions. The separate history attachment for event-authoritative
+repository reads is mutually exclusive with it.
+
 [Atomic changes across mapped PostgreSQL rows](postgres-transactions.md)
 
 For an existing-row change on a registration that also declares transition receipts,

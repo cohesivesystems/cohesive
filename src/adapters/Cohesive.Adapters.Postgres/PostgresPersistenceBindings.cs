@@ -144,13 +144,14 @@ public sealed partial class PostgresPersistenceBindings : Cohesive.Storage.IStor
     public PostgresPersistenceBindings Entity<T>(EntityRuntime<T> runtime, PostgresEntityRepositoryMapping mapping) where T : notnull
     {
         ArgumentNullException.ThrowIfNull(runtime);
-        return RegisterEntity(runtime.Entity, mapping, runtime.AuditPolicy);
+        return RegisterEntity(runtime.Entity, mapping, runtime.AuditPolicy, runtime.RequiresRecovery);
     }
 
     readonly Dictionary<QualifiedShapeId, EntityAuditPolicy> audits = [];
+    readonly HashSet<QualifiedShapeId> recoverable = [];
 
     PostgresPersistenceBindings RegisterEntity<T>(DomainEntity<T> entity, PostgresEntityRepositoryMapping mapping,
-        EntityAuditPolicy? audit) where T : notnull
+        EntityAuditPolicy? audit, bool recovery = false) where T : notnull
     {
         ArgumentNullException.ThrowIfNull(entity);
         ArgumentNullException.ThrowIfNull(mapping);
@@ -161,6 +162,7 @@ public sealed partial class PostgresPersistenceBindings : Cohesive.Storage.IStor
                 throw new ArgumentException("A read table already maps this entity shape.", nameof(entity));
             Tables.Add(entity.Definition.StateShape.QualifiedId, (entity.Definition, mapping));
             if (audit is not null) audits.Add(entity.Definition.StateShape.QualifiedId, audit);
+            if (recovery) recoverable.Add(entity.Definition.StateShape.QualifiedId);
             return this;
         });
     }
@@ -246,8 +248,8 @@ public sealed partial class PostgresPersistenceBindings : Cohesive.Storage.IStor
     public PostgresPersistenceRegistration Bind(PostgresNpgsqlRuntimeBinding runtime)
     {
         var registration = Attach(runtime);
-        if (audits.Count != 0)
-            throw new InvalidOperationException("Entity audit requires BindAsync or PrepareAsync before admitting writes.");
+        if (audits.Count != 0 || recoverable.Count != 0)
+            throw new InvalidOperationException("Entity conventions require BindAsync or PrepareAsync before admitting writes.");
         return registration;
     }
 

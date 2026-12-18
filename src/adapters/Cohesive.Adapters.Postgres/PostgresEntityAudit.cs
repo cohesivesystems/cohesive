@@ -34,11 +34,15 @@ public sealed partial class PostgresPersistenceBindings
     {
         cancellationToken.ThrowIfCancellationRequested();
         var registration = Attach(runtime);
-        if (audits.Count != 0)
+        if (audits.Count != 0 || recoverable.Count != 0)
         {
+            if (recoverable.Count != 0 && HistoryConfiguration is not null)
+                throw new NotSupportedException("Use a single state authority per binding.");
             var readers = audits.ToDictionary(pair => pair.Key,
                 pair => new PostgresEntityAudit(runtime.DataSource, Tables[pair.Key].Mapping, pair.Value));
-            await registration.InstallAsync(readers, cancellationToken).ConfigureAwait(false);
+            var repairs = recoverable.ToDictionary(key => key,
+                key => new PostgresEntityRecovery(runtime.DataSource, Tables[key].Mapping, audits.ContainsKey(key)));
+            await registration.InstallAsync(readers, repairs, cancellationToken).ConfigureAwait(false);
         }
         return registration;
     }
@@ -48,10 +52,26 @@ public sealed partial class PostgresPersistenceRegistration
 {
     IReadOnlyDictionary<QualifiedShapeId, PostgresEntityAudit>? readers;
 
-    internal async Task InstallAsync(Dictionary<QualifiedShapeId, PostgresEntityAudit> configured, CancellationToken ct)
+    IReadOnlyDictionary<QualifiedShapeId, PostgresEntityRecovery>? recovery;
+
+    /// <summary>Resolve private, offline recovery for the exact enrolled entity.</summary>
+    /// <typeparam name="T">Entity state.</typeparam>
+    /// <param name="entity">Entity in this registration.</param>
+    /// <returns>Partition-scoped repair operations.</returns>
+    /// <exception cref="InvalidOperationException">The runtime did not require recovery.</exception>
+    public IEntityRecovery Recovery<T>(DomainEntity<T> entity) where T : notnull
     {
-        await PostgresEntityAudit.InstallAsync(runtime.DataSource, configured.Values, ct).ConfigureAwait(false);
+        _ = bindings.Mapping(entity);
+        return recovery?.GetValueOrDefault(entity.Definition.StateShape.QualifiedId)
+            ?? throw new InvalidOperationException("The entity runtime does not declare recovery.");
+    }
+
+    internal async Task InstallAsync(Dictionary<QualifiedShapeId, PostgresEntityAudit> configured,
+        Dictionary<QualifiedShapeId, PostgresEntityRecovery> repairs, CancellationToken ct)
+    {
+        await PostgresEntityAudit.InstallAsync(runtime.DataSource, configured.Values, ct, repairs.Values).ConfigureAwait(false);
         readers = configured;
+        recovery = repairs;
     }
 
     /// <summary>Get the committed timeline reader declared by this entity's runtime.</summary>
@@ -129,7 +149,7 @@ public sealed class PostgresEntityAudit : IEntityAuditReader
         $"jsonb_build_array({string.Join(", ", columns.Select(column => $"{row}.{column}"))})";
 
     // Identifier quoting and string-literal escaping are separate SQL contexts.
-    static string Literal(string value) => "E'" + value.Replace("\\", "\\\\").Replace("'", "''") + "'";
+    internal static string Literal(string value) => "E'" + value.Replace("\\", "\\\\").Replace("'", "''") + "'";
 
     string CaptureBody(bool attributed = false) => $"""
         BEGIN
@@ -160,13 +180,17 @@ public sealed class PostgresEntityAudit : IEntityAuditReader
             IF NOT FOUND THEN RAISE EXCEPTION 'Conflicting audit actions for one subject'; END IF;
         """;
 
-    internal static async Task InstallAsync(NpgsqlDataSource database, IEnumerable<PostgresEntityAudit> readers, CancellationToken ct)
+    internal static async Task InstallAsync(NpgsqlDataSource database, IEnumerable<PostgresEntityAudit> readers,
+        CancellationToken ct, IEnumerable<PostgresEntityRecovery>? repairs = null)
     {
         await using var connection = await database.OpenConnectionAsync(ct).ConfigureAwait(false);
         await using var transaction = await connection.BeginTransactionAsync(ct).ConfigureAwait(false);
         // Acquire locks in the same order even when two hosts register their entities differently.
         foreach (var reader in readers.OrderBy(r => r.source, StringComparer.Ordinal))
             await reader.InstallAsync(connection, transaction, ct).ConfigureAwait(false);
+        if (repairs is not null)
+            foreach (var repair in repairs.OrderBy(r => r.Source, StringComparer.Ordinal))
+                await repair.InstallAsync(connection, transaction, ct).ConfigureAwait(false);
         await transaction.CommitAsync(ct).ConfigureAwait(false);
     }
 

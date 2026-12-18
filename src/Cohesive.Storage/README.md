@@ -1,5 +1,26 @@
 # Cohesive.Storage
 
+## Recover missing current state
+
+```csharp
+var runtime = EntityRuntime.For(items).Recoverable().Audit(a => a.Field(x => x.Units));
+// Resolve IEntityRecovery through the storage binding in a restricted maintenance host.
+int restored = await recovery.RestoreAsync(tenant, ["x", "y"], ct);
+```
+
+Recovery keeps complete private state replacements, including fields omitted by audit.
+Protect the entire store and its backups accordingly. Ordinary commands still read current
+state. Repair reads only the enrolled stream and never runs a transition, issues a receipt
+or publishes an event. A repeated repair verifies the current records and returns zero.
+Keep writers offline during enrollment and repair. Use stable identities, one placement
+and an unchanged storage layout. The stream must survive intact. Interior gaps fail
+closed, but loss of an entire suffix cannot be detected without an independent head.
+This convention does not provide temporal queries, retention, physical deletes or
+migration between versions. In-memory binding rejects it.
+
+See [PostgreSQL](../adapters/Cohesive.Adapters.Postgres/README.md#offline-recovery)
+and [Cosmos](../adapters/Cohesive.Adapters.Cosmos/README.md#offline-recovery).
+
 ## Committed entity history
 
 Declare public scalar fields once. Each binding supplies an `IEntityAuditReader` over the same

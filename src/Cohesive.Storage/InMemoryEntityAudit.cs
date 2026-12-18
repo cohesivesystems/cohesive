@@ -16,6 +16,8 @@ public sealed partial class InMemoryEntityOutboxRepository
         IEnumerable<EntitySnapshot>? seedSnapshots = null)
         : this((runtime ?? throw new ArgumentNullException(nameof(runtime))).Definition, partitionKeyPolicy, seedSnapshots)
     {
+        if (runtime.RequiresRecovery)
+            throw new NotSupportedException("In-memory storage cannot retain durable recovery evidence.");
         if (runtime.AuditPolicy is { } policy) InstallAudit(policy);
     }
 
