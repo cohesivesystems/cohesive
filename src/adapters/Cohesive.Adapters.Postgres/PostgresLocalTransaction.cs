@@ -271,10 +271,9 @@ public sealed partial class PostgresEntityRepository
 
         internal PostgresEntityRepositoryMapping Mapping => repository.mapping;
 
-        [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
-        internal async ValueTask<(TransitionDecision Decision, EntityObservationSnapshot? Candidate)> PrepareAsync(
-            OperationContext context, string partition, string id, CompiledTransitionPlan plan, PortableValue input,
-            ActivationId invocation, Func<OperationContext, EntitySnapshot, ValueTask<bool>> authorize)
+        // Pure input-only work. No authorization, database access or publication.
+        internal (TransitionDecision Decision, EntityObservationSnapshot? Candidate) Evaluate(
+            string partition, string id, CompiledTransitionPlan plan, PortableValue input, ActivationId invocation)
         {
             var decision = TransitionReferenceInterpreter.DecideCreation(plan, invocation, input);
             if (!decision.Emissions.IsEmpty)
@@ -288,6 +287,17 @@ public sealed partial class PostgresEntityRepository
             if (candidate.Version != 0)
                 throw new InvalidOperationException("Local creation requires an initial observation version of zero.");
             repository.ValidateLocalWrite(partition, new(candidate));
+            return (decision, candidate);
+        }
+
+        [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+        internal async ValueTask<(TransitionDecision Decision, EntityObservationSnapshot? Candidate)> PrepareAsync(
+            OperationContext context, string partition, string id, CompiledTransitionPlan plan, PortableValue input,
+            ActivationId invocation, Func<OperationContext, EntitySnapshot, ValueTask<bool>> authorize,
+            (TransitionDecision Decision, EntityObservationSnapshot? Candidate)? prepared = null)
+        {
+            var (decision, candidate) = prepared ?? Evaluate(partition, id, plan, input, invocation);
+            if (candidate is null) return (decision, null);
             // Authorization sees the complete candidate before any SQL. Only a persisted
             // row has a PostgreSQL concurrency token.
             if (!await authorize(context, new(candidate, partition, default)).ConfigureAwait(false))

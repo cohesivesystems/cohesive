@@ -9,6 +9,7 @@ using Cohesive.Processes.Execution;
 using Cohesive.Processes.IR;
 using Cohesive.Storage;
 using Cohesive.Transitions.Compilation;
+using Cohesive.Transitions.Execution;
 using Npgsql;
 
 namespace Cohesive.Adapters.Postgres;
@@ -29,7 +30,7 @@ public sealed partial class PostgresPersistenceRegistration
         readonly Dictionary<ExecutionDefinitionReference, Creation> creations = [];
         readonly Dictionary<ExecutionNodeId, CreationBatch> batches = [];
 
-        readonly HashSet<ExecutionNodeId> beforeProjectedBatch = [];
+        readonly Dictionary<ExecutionNodeId, CreationBatch> beforeProjectedBatch = [];
 
         readonly Dictionary<ExecutionNodeId, ExecutionNodeId> pipelinedEdges = [];
         bool ValidateCreationKeys => writeMode is PostgresAtomicWriteMode.LockedUpdateAndPrimaryKeyCreations
@@ -80,7 +81,7 @@ public sealed partial class PostgresPersistenceRegistration
             {
                 var target = node.Continuation.Edge.Target;
                 if (batches.TryGetValue(target, out var next) && next.Projected)
-                    beforeProjectedBatch.Add(node.Id);
+                    beforeProjectedBatch.Add(node.Id, next);
                 // A direct repeat uses the same repository and templates. Do not
                 // predict the next key or cross a choice, receipt or read.
                 if (writeMode == PostgresAtomicWriteMode.PipelinedLockedUpdates
@@ -94,7 +95,12 @@ public sealed partial class PostgresPersistenceRegistration
 
     // Each INSERT consumes its predecessor's RETURNING row. A lost identity fence
     // yields an empty source for every successor, even under concurrent creation.
-    readonly record struct Arguments(string Id, PortableValue Input);
+    readonly record struct Arguments(string Id, PortableValue Input)
+    {
+        internal (TransitionDecision Decision, EntityObservationSnapshot? Candidate)? Prepared { get; init; }
+    }
+
+    readonly record struct Preview(CreationBatch Batch, ActivationId Activation, Arguments[] Items);
 
     sealed class CreationBatch(Step[] steps, bool validateKeys, CompiledProcessPlan? projection)
     {
@@ -222,13 +228,41 @@ public sealed partial class PostgresPersistenceRegistration
             return arguments;
         }
 
+        // Only direct projected successors qualify. The ordinary path remains
+        // authoritative for errors: a missing row, failed fence or denied update
+        // must win over any fault in a creation the reducer may never reach.
+        internal Preview? TryPreview(PortableValue? input, string partition, ActivationId activation, CancellationToken token)
+        {
+            try
+            {
+                if (Project(input) is not { } items) return null;
+                for (var i = 0; i < items.Length; i++)
+                {
+                    if (token.IsCancellationRequested) return null;
+                    var creation = Steps[i].Creation;
+                    var argument = items[i];
+                    var evaluated = creation.Writer.Evaluate(partition, argument.Id, creation.Plan, argument.Input, activation);
+                    if (evaluated.Candidate is null) return null;
+                    items[i] = argument with { Prepared = evaluated };
+                }
+                return new(this, activation, items);
+            }
+            catch (Exception error) when (error is not OutOfMemoryException)
+            {
+                return null;
+            }
+        }
+
         [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
         internal async ValueTask<BatchResults?> ExecuteAsync(Session session, OperationContext context,
             string partition, string id, ProcessTransitionInvocation invocation,
             Func<OperationContext, EntitySnapshot, ValueTask<bool>> authorize)
         {
-            var arguments = Project(session.Input);
-            if (Projected && (arguments is null || arguments[0] != new Arguments(id, invocation.Input)))
+            var preview = session.Upcoming;
+            session.Upcoming = null;
+            var arguments = preview is { } ready && ready.Batch == this && ready.Activation == invocation.Activation
+                ? ready.Items : Project(session.Input);
+            if (Projected && (arguments is null || arguments[0].Id != id || arguments[0].Input != invocation.Input))
                 return null;
             if (session.Update is { } prior && !CanCombine(prior.Repository))
                 await session.FlushUpdate(context).ConfigureAwait(false);
@@ -253,7 +287,7 @@ public sealed partial class PostgresPersistenceRegistration
                     {
                         var argument = arguments?[i] ?? new Arguments(id, invocation.Input);
                         var (decision, candidate) = await creation.Writer.PrepareAsync(context, partition, argument.Id,
-                            creation.Plan, argument.Input, invocation.Activation, authorize).ConfigureAwait(false);
+                            creation.Plan, argument.Input, invocation.Activation, authorize, argument.Prepared).ConfigureAwait(false);
                         if (candidate is null)
                         {
                             command.Dispose();

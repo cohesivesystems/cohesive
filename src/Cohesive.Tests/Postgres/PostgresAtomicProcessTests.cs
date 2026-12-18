@@ -170,6 +170,19 @@ internal sealed partial class OpenLines : ProcessModel<InputLines, bool>
     }
 }
 
+[Process("shop/open-after-two", "1", AtomicIsolation = ProcessIsolation.ReadCommitted)]
+internal sealed partial class OpenAfterTwo : ProcessModel<InputLines, bool>
+{
+    protected override async ProcessTask<bool> Execute(ProcessContext process, InputLines input)
+    {
+        var previous = await process.Transition(Reserve, input.Sku);
+        var reserved = await process.Transition(Reserve, input.Sku);
+        var first = await process.Transition(CreateOrder.Create, input.First.Id, input.First);
+        var second = await process.Transition(CreateOrder.Create, input.Second.Id, input.Second);
+        return true;
+    }
+}
+
 [Process("shop/locked-pair", "1", AtomicIsolation = ProcessIsolation.ReadCommitted)]
 internal sealed partial class LockedPair : ProcessModel<Stock, bool>
 {
@@ -773,13 +786,25 @@ public sealed class PostgresAtomicProcessTests
     }
 
     [PostgresRelationQueryCompilerTests.NativePostgresFact]
-    public async Task ProjectedLinesShareOneFencedCommandAndRetainTheExactFailingNode()
+    public async Task ProjectedLinesShareOneFencedCommandAndRetainTheExactFailingNode() =>
+        await CheckProjectedLines(false);
+
+    [PostgresRelationQueryCompilerTests.NativePostgresFact]
+    public async Task PipelinedEvaluationPreservesEvidenceAndRollsBackBothDebits() =>
+        await CheckProjectedLines(true);
+
+    static async Task CheckProjectedLines(bool pipeline)
     {
         await using var db = NpgsqlDataSource.Create(Environment.GetEnvironmentVariable("COHESIVE_POSTGRES_TEST_CONNECTION_STRING")!);
         var stock = "stock_" + Guid.NewGuid().ToString("N");
         var orders = "orders_" + Guid.NewGuid().ToString("N");
         var storage = Storage(db, stock, orders);
-        var model = new OpenLines();
+        var single = new OpenLines();
+        var pair = new OpenAfterTwo();
+        var (definition, dependencies, provenance) = pipeline
+            ? (pair.Definition, pair.Dependencies, pair.Provenance)
+            : (single.Definition, single.Dependencies, single.Provenance);
+        var extra = pipeline ? 1 : 0;
         var fused = 0;
         string? lastCommand = null;
         using var listener = new System.Diagnostics.ActivityListener
@@ -808,14 +833,15 @@ public sealed class PostgresAtomicProcessTests
         async Task<EphemeralProcessResult> Run(InputLines lines, PostgresAtomicWriteMode mode,
             Func<OperationContext, EntitySnapshot, ValueTask<bool>>? authorize = null)
         {
-            var binding = storage.BindAtomic(model.Definition, Scope, model.Dependencies, authorize ?? Allow, mode);
+            var binding = storage.BindAtomic(definition, Scope, dependencies, authorize ?? Allow, mode);
             return await EphemeralProcessExecutor.BindAtomic(binding).ExecuteAtomicAsync(OperationContext.Create(),
-                Attempt, PortableValue.Concrete(model.Definition.Definition.Input, ObservationValue.FromObject(lines)),
+                Attempt, PortableValue.Concrete(definition.Definition.Input, ObservationValue.FromObject(lines)),
                 new(Scope, new("correlation"), new(InteractionDurabilityDemand.ActivationLocal,
-                    InteractionVisibilityDemand.ActivationLocal), model.Provenance), TimeSpan.FromSeconds(5));
+                    InteractionVisibilityDemand.ActivationLocal), provenance), TimeSpan.FromSeconds(5));
         }
 
-        const PostgresAtomicWriteMode combined = PostgresAtomicWriteMode.LockedUpdateAndPrimaryKeyCreations;
+        var combined = pipeline ? PostgresAtomicWriteMode.PipelinedLockedUpdates
+            : PostgresAtomicWriteMode.LockedUpdateAndPrimaryKeyCreations;
         try
         {
             await Execute($"""
@@ -837,9 +863,9 @@ public sealed class PostgresAtomicProcessTests
                     var success = existing == "" && second == "b" && units > 0;
                     Assert.Equal(success ? ProcessActivationDisposition.Completed : ProcessActivationDisposition.Failed,
                         result.Decision.Disposition);
-                    Assert.Equal(operations, result.Evidence.CompletedOperations.Count);
+                    Assert.Equal(operations + extra, result.Evidence.CompletedOperations.Count);
                     await using var query = db.CreateCommand($"""
-                        SELECT (SELECT units={(success ? 1 : 2)} AND observation_version={(success ? 1 : 0)} FROM {stock})
+                        SELECT (SELECT units={(success ? 1 - extra : 2)} AND observation_version={(success ? 1 + extra : 0)} FROM {stock})
                             AND (SELECT count(*) FROM {orders})={(success ? 2 : existing == "" ? 0 : 1)}
                             AND (SELECT count(*) FROM {orders} WHERE reserved)={(existing == "" ? 0 : 1)}
                         """);
@@ -864,11 +890,26 @@ public sealed class PostgresAtomicProcessTests
             Assert.DoesNotContain("count(*)", lastCommand);
             Assert.Contains("COALESCE", lastCommand);
             await Execute($"TRUNCATE {orders}");
+            if (pipeline)
+            {
+                // Even an invalid projected write cannot displace an earlier denial.
+                var seen = new List<string>();
+                var stopped = await Assert.ThrowsAsync<EphemeralProcessExecutionException>(() =>
+                    Run(new("sku", new("a", "other", 1), new("b", "local", 1)), combined,
+                        (_, row) =>
+                        {
+                            seen.Add(row.Entity.EntityId.Value);
+                            return ValueTask.FromResult(seen.Count < 2);
+                        }));
+                Assert.IsType<UnauthorizedAccessException>(stopped.InnerException);
+                Assert.Equal(new[] { "sku", "sku" }, seen);
+                Assert.Single(stopped.Evidence.CompletedOperations);
+            }
             var denied = await Assert.ThrowsAsync<EphemeralProcessExecutionException>(() =>
                 Run(new("sku", new("a", "local", 1), new("b", "local", 1)), combined,
                     (_, row) => ValueTask.FromResult(row.Entity.EntityId.Value != "b")));
             Assert.IsType<UnauthorizedAccessException>(denied.InnerException);
-            Assert.Equal(2, denied.Evidence.CompletedOperations.Count);
+            Assert.Equal(2 + extra, denied.Evidence.CompletedOperations.Count);
             Assert.NotNull(denied.Evidence.InterruptedOperation);
             await using var rolledBack = db.CreateCommand(
                 $"SELECT (SELECT units=2 AND observation_version=0 FROM {stock}) AND NOT EXISTS (TABLE {orders})");
