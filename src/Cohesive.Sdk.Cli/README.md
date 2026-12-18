@@ -164,7 +164,7 @@ rank first, followed by distinct keyword hits across symbols, files and dependen
 Queries containing / stay literal. A single unmatched identifier can locate a method or
 property type. Each result includes up to 160 characters of its reviewed source line.
 Omit the query for inventory. Pass `--offset` with the returned
-nextOffset. Results show 24 entries at most and include the snapshot digest.
+nextOffset. Multiword searches without a slash show six entries per page. Other pages show up to 24 entries and all pages include the snapshot digest.
 
 To enable this feature, the operator places reviewed, trusted, flat C# files in
 `application-source` beside the tool assembly. This exposes the files to local users.

@@ -52,7 +52,8 @@ internal static class ApplicationNavigation
         var matches = ranked.Length == 0 && SyntaxFacts.IsValidIdentifier(phrase)
             ? Declarations(trees, phrase).ToArray() : ranked;
         var lines = trees.ToDictionary(tree => tree.FilePath, tree => tree.GetText().Lines);
-        var page = matches.Skip(offset).Take(24).Select(row =>
+        var size = terms.Length > 1 && !phrase.Contains('/') ? 6 : 24;
+        var page = matches.Skip(offset).Take(size).Select(row =>
         {
             var split = row.At.LastIndexOf(':');
             var line = lines[row.At[..split]][int.Parse(row.At[(split + 1)..]) - 1].ToString().Trim();
@@ -77,7 +78,7 @@ internal static class ApplicationNavigation
         var fields = new[] { row.Symbol, row.Kind, row.At }.Concat(row.Dependencies).ToArray();
         if (fields.Any(value => value.Contains(phrase, comparison))) return 900;
         if (terms.Length < 2 || phrase.Contains('/')) return 0;
-        // Count distinct hits first, then favor direct symbols over file and dependency matches.
+        // An explicit kind names the requested entity. Break ties with direct symbol hits.
         var hits = 0;
         var direct = 0;
         foreach (var term in terms)
@@ -86,7 +87,8 @@ internal static class ApplicationNavigation
             hits++;
             if (row.Symbol.Contains(term, comparison)) direct++;
         }
-        return hits * 10 + Math.Min(9, direct);
+        var kind = terms.Contains(row.Kind, StringComparer.OrdinalIgnoreCase) ? 2 : 0;
+        return (hits + kind) * 10 + Math.Min(9, direct);
     }
 
     static IEnumerable<ApplicationBinding> Declarations(SyntaxTree[] trees, string name)

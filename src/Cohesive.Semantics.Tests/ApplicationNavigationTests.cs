@@ -57,6 +57,9 @@ public sealed class ApplicationNavigationTests
         };
         var page = ApplicationNavigation.Inspect(source);
         Assert.Equal(24, page.NextOffset);
+        var ranked = ApplicationNavigation.Inspect(source, "get missing");
+        Assert.Equal(6, ranked.NextOffset);
+        Assert.Equal("GET /6", ApplicationNavigation.Inspect(source, "get missing", 6).Items.First().Symbol);
         Assert.Single(ApplicationNavigation.Inspect(source, offset: 24).Items);
         Assert.Throws<ArgumentException>(() => ApplicationNavigation.Inspect(source, offset: -1));
         Assert.Throws<ArgumentException>(() => ApplicationNavigation.Inspect(source, new string('x', 121)));
