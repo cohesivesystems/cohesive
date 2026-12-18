@@ -11,7 +11,6 @@ public sealed class RootedPreviewTests
 
     public sealed record Summary(string Id, IReadOnlyList<Entry> Entries)
     {
-        [Cohesive.Model.ShapeIgnore]
         public int ProductCount => Entries.Select(e => e.Amount).Distinct().Count();
     }
 
@@ -30,8 +29,66 @@ public sealed class RootedPreviewTests
         Assert.Equal(0, page.Rows.Single(r => r.Id == "b").ProductCount);
         var json = System.Text.Json.JsonSerializer.SerializeToElement(result);
         Assert.Equal(1, json.GetProperty(nameof(Summary.ProductCount)).GetInt32());
-        Assert.DoesNotContain(Cohesive.Model.ShapeTypeInspector.GetReadableProperties<Summary>(),
+        Assert.Contains(Cohesive.Model.ShapeTypeInspector.GetReadableProperties<Summary>(),
             property => property.Name == nameof(Summary.ProductCount));
+    }
+
+    public sealed record Display(string Id, IReadOnlyList<DisplayLine> Lines)
+    {
+        public IReadOnlyList<string> Labels => Lines.Select(l => l.Label).ToArray();
+        [Cohesive.Model.ShapeIgnore] public string Caption => Id;
+    }
+
+    public sealed record DisplayLine(string Id)
+    {
+        public string Label => Id.ToUpperInvariant();
+    }
+
+    [Fact]
+    public async Task RootAndChildGettersAreComputedAfterAssembly()
+    {
+        var baskets = RelationQuery.Expression().Rooted<Basket>(b => b.Id);
+        var lines = baskets.Children<Line>(l => l.BasketId);
+        var plan = baskets.Project(b => new Display(b.Id, lines.Select(l => new DisplayLine(l.Id))))
+            .BuildRelation(new("Display"));
+        var page = await plan.PreviewAsync(Roots, new RootedSamples().Add(new Line("sku","a","p")));
+        var display = page.Rows.Single(r => r.Id == "a");
+        Assert.Equal(["SKU"], display.Labels);
+        Assert.Empty(page.Rows.Single(r => r.Id == "b").Labels);
+        Assert.Equal("a", display.Caption);
+        Assert.DoesNotContain(Cohesive.Model.ShapeTypeInspector.GetReadableProperties<Display>(),
+            p => p.Name == nameof(Display.Caption));
+    }
+
+    public sealed record Stored(string Id)
+    {
+        public string? Required { get; }
+    }
+
+    public sealed class Mixed(string id)
+    {
+        public string Id => id;
+        public int Size => Id.Length;
+        public bool Enabled { get; private set; }
+        [System.Text.Json.Serialization.JsonInclude] public string Explicit => Id;
+    }
+
+    [Fact]
+    public void ResultInferencePreservesStorageAndLeavesOrdinaryShapesAlone()
+    {
+        var output = RelationQuery.Expression().ResultShape<Mixed>();
+        var input = RelationQuery.Expression().Clr.Shape<Mixed>();
+        Assert.Equal(["Id", "Enabled", "Explicit"], output.Document.Graph.GetShape(output.Id)
+            .Fields.Select(f => f.Name.Value));
+        Assert.Contains(input.Document.Graph.GetShape(input.Id).Fields, f => f.Name.Value == "Size");
+    }
+
+    [Fact]
+    public void UnmappedGetterOnlyAutoPropertyStillFails()
+    {
+        var baskets = RelationQuery.Expression().Rooted<Basket>(b => b.Id);
+        Assert.Throws<ArgumentException>(() => baskets.Project(b => new Stored(b.Id))
+            .BuildRelation(new("Stored")));
     }
 
     static RootedRelation<Receipt> Plan()

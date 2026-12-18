@@ -24,7 +24,7 @@ public sealed partial class RelationQueryExpressionAuthoring
 
     internal ClrAuthoringShape<T> ResultShape<T>() where T : notnull
     {
-        var shape = Clr.Shape<T>();
+        var shape = Clr.Shape<T>(ShapeRoles.ValueObject, result: true);
         TrackShape(shape);
         return shape;
     }
