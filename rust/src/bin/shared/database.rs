@@ -6,14 +6,20 @@ use std::env;
 use std::fs;
 
 /// Both the SDK and the standalone binary interpret the same verified deployment.
-/// Only the explicit offline seed command can provision a fresh store.
+/// Seed provisions fresh storage. Resync may add a publication to its exact source installation.
 pub(super) async fn deployment(args: &[String]) -> Result<bool, String> {
     let Some(cmd) = args.first().map(String::as_str) else {
         return Ok(false);
     };
     if !matches!(
         cmd,
-        "seed" | "import" | "recommend-indexes" | "prepare-indexes" | "inspect-infra" | "serve"
+        "seed"
+            | "import"
+            | "resync"
+            | "recommend-indexes"
+            | "prepare-indexes"
+            | "inspect-infra"
+            | "serve"
     ) {
         return Ok(false);
     }
@@ -34,7 +40,7 @@ pub(super) async fn deployment(args: &[String]) -> Result<bool, String> {
             [_, path] if !writes => (path, None),
             _ => {
                 return Err(
-                    "usage: seed DEPLOYMENT FILE | import DEPLOYMENT FILE | recommend-indexes DEPLOYMENT [OBSERVATIONS] | prepare-indexes DEPLOYMENT | inspect-infra DEPLOYMENT | serve DEPLOYMENT"
+                    "usage: seed DEPLOYMENT FILE | import DEPLOYMENT FILE | recommend-indexes DEPLOYMENT [OBSERVATIONS] | resync DEPLOYMENT | prepare-indexes DEPLOYMENT | inspect-infra DEPLOYMENT | serve DEPLOYMENT"
                         .into(),
                 );
             }
@@ -54,6 +60,11 @@ pub(super) async fn deployment(args: &[String]) -> Result<bool, String> {
             } else {
                 pg.import_json(&data).await?;
             }
+        } else if cmd == "resync" {
+            if env::var("COHESIVE_SETUP").as_deref() != Ok("1") {
+                return Err("resync requires COHESIVE_SETUP=1".into());
+            }
+            pg.resync().await?;
         } else if cmd == "prepare-indexes" {
             if env::var("COHESIVE_SETUP").as_deref() != Ok("1") {
                 return Err("prepare-indexes requires COHESIVE_SETUP=1".into());

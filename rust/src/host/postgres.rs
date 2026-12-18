@@ -19,6 +19,12 @@ use serde_json::{Value as Json, json};
 use sqlx::{ConnectOptions, PgPool, Postgres, Transaction, postgres::PgPoolOptions};
 use std::collections::BTreeMap;
 
+fn literal(name: &str) -> String {
+    let mut text = String::with_capacity(name.len() + 3);
+    crate::sql::Dialect::Postgres.push_literal(&mut text, name);
+    text
+}
+
 fn database(error: sqlx::Error) -> String {
     // Avoid including provider text, credentials or parameter values.
     let code = error.as_database_error().and_then(|e| e.code());
@@ -43,6 +49,7 @@ pub use deployment::PostgresDeployment;
 use deployment::{Binding, Settings};
 mod concurrency;
 mod partition;
+mod publication;
 mod qualification;
 mod recovery;
 #[cfg(test)]
@@ -166,6 +173,9 @@ impl PostgresApplication {
             // Changes to queue settings do not invalidate durable rows. Changes to
             // an authority, its connection or its placements require fresh storage.
             let i = &binding.infrastructure;
+            if let Some(plan) = &i.publication {
+                pin["publication"] = json!(plan);
+            }
             if let Some(plan) = &i.backfill {
                 pin["backfill"] = json!(plan);
             }
@@ -311,6 +321,7 @@ impl PostgresApplication {
                 .await
                 .map_err(database)?;
         }
+        self.install_publication(&mut tx).await?;
         let mut pin = self.pin();
         if self.split_recovery() {
             // A fresh pair must not reuse an earlier installation's receipts.

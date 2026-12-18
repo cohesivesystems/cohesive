@@ -171,7 +171,7 @@ pub(super) fn select<'a>(
     Err(method_not_allowed(allow, rev))
 }
 
-fn method_not_allowed(allow: &'static str, rev: &str) -> Response {
+pub(super) fn method_not_allowed(allow: &'static str, rev: &str) -> Response {
     let mut response = failure(ProblemCode::MethodNotAllowed, rev);
     response
         .headers_mut()

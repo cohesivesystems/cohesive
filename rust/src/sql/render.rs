@@ -45,6 +45,15 @@ impl Dialect {
         }
     }
 
+    /// Quote an admitted DDL name with the same rules as a SELECT identifier.
+    #[cfg(feature = "databases")]
+    pub(crate) fn ddl_name(self, name: &str) -> Result<String> {
+        self.identifier(name)?;
+        let mut out = String::new();
+        push_quoted(&mut out, name);
+        Ok(out)
+    }
+
     fn postgres(self, construct: &str) -> Result {
         if self != Self::Postgres {
             return Err(self.error(
@@ -439,9 +448,11 @@ impl<'a> Writer<'a> {
                 self.expr(array)?;
                 self.text.push(')');
             }
-            EmptyTextArray => {
+            TextArray(items) => {
                 self.dialect.postgres("text array")?;
-                self.text.push_str("ARRAY[]::text[]");
+                self.text.push_str("ARRAY[");
+                self.list(items)?;
+                self.text.push_str("]::text[]");
             }
             ClockTimestamp | OneSecond => {
                 self.dialect.postgres("wall-clock interval scheduling")?;
@@ -712,9 +723,9 @@ impl Expr {
             | When(a, b)
             | Greatest(a, b)
             | Least(a, b) => a.aggregate() || b.aggregate(),
-            JsonArray(xs) => xs.iter().any(Self::aggregate),
-            Star | EmptyTextArray | Text(_) | Flag(_) | Column(..) | All(_) | Scalar(_)
-            | ClockTimestamp | OneSecond | Param(_) | Number(_) | Null => false,
+            TextArray(xs) | JsonArray(xs) => xs.iter().any(Self::aggregate),
+            Star | Text(_) | Flag(_) | Column(..) | All(_) | Scalar(_) | ClockTimestamp
+            | OneSecond | Param(_) | Number(_) | Null => false,
         }
     }
 }

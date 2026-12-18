@@ -27,6 +27,8 @@ pub(crate) mod import;
 pub(crate) mod interaction;
 mod model;
 mod navigation;
+#[cfg(feature = "databases")]
+pub(crate) mod publication;
 pub(crate) mod query;
 mod reads;
 pub(crate) mod rooted;

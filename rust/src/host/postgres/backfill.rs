@@ -62,34 +62,7 @@ impl PostgresApplication {
                 ],
             )))
         {
-            let actual: Vec<(String, String, bool)> = sqlx::query_as(
-                "SELECT a.attname::text, t.typname::text, a.attnotnull
-                 FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
-                 JOIN pg_attribute a ON a.attrelid=c.oid AND a.attnum>0 AND NOT a.attisdropped
-                 JOIN pg_type t ON t.oid=a.atttypid AND t.typnamespace='pg_catalog'::regnamespace
-                 WHERE n.nspname=$1 AND c.relname=$2 AND c.relkind='r' AND c.relpersistence='p'
-                 AND EXISTS (SELECT FROM pg_index i WHERE i.indrelid=c.oid AND i.indisprimary
-                    AND i.indimmediate AND i.indisvalid AND $3::text[]=ARRAY(
-                       SELECT k.attname::text FROM unnest(i.indkey) WITH ORDINALITY AS x(num,pos)
-                       JOIN pg_attribute k ON k.attrelid=c.oid AND k.attnum=x.num ORDER BY x.pos))",
-            )
-            .bind(schema)
-            .bind(name)
-            .bind(keys)
-            .fetch_all(&mut **tx)
-            .await
-            .map_err(database)?;
-            for (column, kind) in columns {
-                if !actual.iter().any(|(n, k, required)| {
-                    n == &column
-                        && k == kind
-                        && (*required || (schema == "cohesive" && n == "cursor"))
-                }) {
-                    return Err(format!(
-                        "backfill requires logged {schema}.{name} with declared primary key and {column} ({kind})"
-                    ));
-                }
-            }
+            super::qualification::verify_table(tx, schema, name, keys, columns).await?;
         }
         Ok(())
     }

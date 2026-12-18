@@ -36,6 +36,63 @@ def package(tmp, raw):
     return path
 
 
+def publication(args, tmp, url, sql):
+    """Exercise installed publication, writer failures, moves and operator recovery."""
+    raw = subprocess.check_output(["lake", "env", "lean", "-DwarningAsError=true",
+                                   "Tests/Publication.lean"], cwd=ROOT / "lean", text=True).strip()
+    artifact = package(tmp, raw)
+    env = dict(os.environ, COHESIVE_RESOURCE_primary=url, COHESIVE_SETUP="1")
+
+    def run(action, model=artifact, reason=None):
+        """Check admission failures separately from a missing database."""
+        result = subprocess.run([args.host, action, model], env=env, timeout=15,
+                                text=True, capture_output=True)
+        if reason is None:
+            assert result.returncode == 0, result.stderr
+        else:
+            assert result.returncode != 0 and reason in result.stderr, result.stderr
+
+    def modified(**fields):
+        """Repackage to force independent Rust admission of the altered contract."""
+        model = json.loads(raw)
+        model["infrastructure"]["publication"].update(fields)
+        return package(tmp, json.dumps(model, separators=(",", ":")))
+
+    run("inspect-infra", modified(path="/orders/{id}"), "conflicting publication")
+    run("inspect-infra", modified(subject=dict(id="example/order", revision=6)), "revision mismatch")
+    run("inspect-infra", modified(otherwise=dict(entity="noSuchField")), "noSuchField")
+    run("inspect-infra", modified(otherwise=dict(command="released")), "released")
+    with serve(args, tmp, url, fixture(), artifact) as base:
+        path = "/available/legacy"
+        assert send(base, "GET", path, 200) == dict(id="legacy", units=1)
+        send(base, "POST", path, 405)
+        send(base, "GET", path, 400, {})
+        # A target write failure rolls back the source and its receipt.
+        sql("ALTER TABLE available_orders ADD CONSTRAINT forced CHECK (units > 0) NOT VALID")
+        send(base, "POST", "/orders/legacy/ship", 503, dict(quantity=1))
+        assert sql("SELECT body->>'released' FROM cohesive.entities WHERE key='legacy'") == "1"
+        assert sql("SELECT count(*) FROM cohesive.receipts") == "0"
+        sql("ALTER TABLE available_orders DROP CONSTRAINT forced")
+        send(base, "POST", "/orders/legacy/ship", 200, dict(quantity=1))
+        assert send(base, "GET", path, 200)["units"] == 0
+        sql("""UPDATE cohesive.entities SET key='moved', body=body || '{"id":"moved"}'
+               WHERE key='legacy'""")
+        send(base, "GET", path, 404)
+        assert send(base, "GET", "/available/moved", 200)["units"] == 0
+        sql("DELETE FROM cohesive.entities WHERE key='moved'")
+        send(base, "GET", "/available/moved", 404)
+        sql("DELETE FROM available_orders WHERE order_key='first'; INSERT INTO available_orders VALUES ('stale',42)")
+        send(base, "GET", "/available/first", 404)
+        run("resync", modified(table="elsewhere"), "deployment mismatch")
+        assert sql("SELECT to_regclass('public.elsewhere') IS NULL") == "t"
+        run("resync")
+        send(base, "GET", "/available/stale", 404)
+        assert send(base, "GET", "/available/first", 200)["units"] == 1
+        sql("ALTER TABLE cohesive.entities DISABLE TRIGGER publish_row")
+        run("inspect-infra", reason="publication trigger")
+    print("Keyed publication passed admission, source rollback, moves, deletion, resync and drift checks")
+
+
 def cardinality(args, tmp, url, sql):
     # The very same Lean definition runs under Workflow.runAtomic. A
     # provisional shipment exposes an accidental return in either error arm.
@@ -348,3 +405,5 @@ if __name__ == "__main__":
             exercise(args, tmp, url, sql)
         with temporary_postgres("postgres:17-alpine") as (url, sql):
             cardinality(args, tmp, url, sql)
+        with temporary_postgres("postgres:17-alpine") as (url, sql):
+            publication(args, tmp, url, sql)

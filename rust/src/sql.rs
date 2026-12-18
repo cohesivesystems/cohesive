@@ -300,8 +300,8 @@ pub enum Expr {
     RowNumber(Option<Box<Expr>>, Vec<Order>),
     /// PostgreSQL membership in an array parameter.
     EqualAny(Box<Expr>, Box<Expr>),
-    /// PostgreSQL empty text array.
-    EmptyTextArray,
+    /// PostgreSQL text array, including an explicitly typed empty array.
+    TextArray(Vec<Expr>),
     /// Project every input column.
     Star,
     /// PostgreSQL wall clock for physical worker scheduling.

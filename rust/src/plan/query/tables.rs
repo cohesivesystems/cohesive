@@ -88,7 +88,7 @@ pub(crate) fn statement(q: &QueryPlan, tables: &[ReadTable]) -> Check<Option<Str
             Select::from(Table::new(&t.table).in_schema("public"))
                 .project("root", Expr::Text(e.id.clone()).cast(Scalar::Text))
                 .project("key", Expr::JsonArray(keys).cast(Scalar::Text))
-                .project("route", Expr::EmptyTextArray)
+                .project("route", Expr::TextArray(vec![]))
                 .project("body", Expr::JsonObject(fields))
                 .project("ordinal", Expr::RowNumber(None, order)),
         );

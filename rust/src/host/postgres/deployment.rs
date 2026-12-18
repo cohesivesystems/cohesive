@@ -15,8 +15,14 @@ use sqlx::{Postgres, Transaction};
 pub(super) struct Binding {
     profile: &'static str,
     pub(super) fingerprint: String,
-    pub(super) infrastructure:
-        Infrastructure<infra::Placement, infra::ImportPlan, infra::BackfillPlan>,
+    pub(super) infrastructure: Infrastructure<
+        infra::Placement,
+        infra::ImportPlan,
+        infra::BackfillPlan,
+        infra::PublicationPlan,
+    >,
+    #[serde(skip)]
+    pub(super) publication: Option<crate::plan::publication::Published>,
     #[serde(skip)]
     pub(super) backfill: Option<crate::plan::query::tables::BackfillSql>,
     witnesses: Vec<infra::Witness>,
@@ -205,6 +211,19 @@ impl PostgresDeployment {
             atomic_resources: Vec::new(),
             durable_workflows: app.durable_workflows.clone(),
             atomic_workflows: app.atomic_workflows.clone(),
+            publication: spec
+                .infrastructure
+                .publication
+                .as_ref()
+                .map(|p| {
+                    crate::plan::publication::Published::prepare(
+                        &app,
+                        &spec.infrastructure,
+                        &primary,
+                        p,
+                    )
+                })
+                .transpose()?,
             primary,
             witnesses: spec.witnesses,
             profile: infra::DEPLOYMENT,
@@ -232,6 +251,9 @@ impl PostgresDeployment {
             matches!(&op.action, super::Action::Workflow(w) if w.atomic_isolation.is_some())
         }) {
             return Err("whole-attempt atomic workflows require host-local admission".into());
+        }
+        if binding.publication.is_some() && !remotes.is_empty() {
+            return Err("publication requires a single PostgreSQL authority".into());
         }
         if !binding.atomic_workflows.is_empty() && !remotes.is_empty() {
             binding.plan_scopes(&app, &remotes)?;
@@ -384,7 +406,7 @@ impl Settings {
             gaps.push(Gap::TransactionIsolation);
         }
         if self.synchronous_commit != binding.commit()
-            || (binding.backfill.is_some() && !self.fsync)
+            || ((binding.backfill.is_some() || binding.publication.is_some()) && !self.fsync)
         {
             gaps.push(Gap::CommitMode);
         }

@@ -111,7 +111,7 @@ private def infraNames : List Name :=
    ``Cohesive.Infra.Durability, ``Cohesive.Infra.Postgres,
    ``Cohesive.Infra.EntityExecution, ``Cohesive.Infra.ProcessExecution,
    ``Cohesive.Infra.AcceptAdmissionLoss, ``Cohesive.Infra.Admission,
-   ``Cohesive.Infra.BackfillPlan, ``Cohesive.Infra.BatchRate, ``Cohesive.Infra.BatchState, ``Cohesive.Infra.BatchStatus,
+   ``Cohesive.Infra.PublicationPlan, ``Cohesive.Infra.BackfillPlan, ``Cohesive.Infra.BatchRate, ``Cohesive.Infra.BatchState, ``Cohesive.Infra.BatchStatus,
    ``Cohesive.Infra.Infrastructure, ``Cohesive.Infra.DeploymentSpec, ``Cohesive.Infra.Gap]
 
 private def nativeName (n : Name) := processNames.contains n || journalNames.contains n
@@ -258,7 +258,8 @@ private def recordFields (env : Environment) (info : InductiveVal) : MetaM (Arra
     -- The host retains import metadata for inspection. Only the planner
     -- needs access to its unbound expressions and source layout.
     let vis := if journalNames.contains info.name || runtimeNames.contains info.name ||
-        (infraNames.contains info.name && info.name != ``Cohesive.Storage.ImportPlan) ||
+        (infraNames.contains info.name && info.name != ``Cohesive.Storage.ImportPlan &&
+          !(info.name == ``Cohesive.Infra.PublicationPlan && [`cases, `otherwise].contains field)) ||
         info.name == ``Wire.HttpPage || info.name == ``Wire.PageError ||
         realizationNames.contains info.name then "pub(crate) " else "pub(in crate::plan) "
     lines := lines.push (member info.name field ty vis)

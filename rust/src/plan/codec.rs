@@ -3568,6 +3568,22 @@ pub(crate) mod infra {
 
     #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
     #[serde(deny_unknown_fields)]
+    pub(crate) struct PublicationPlan {
+        pub(crate) target: Target,
+        pub(crate) source: String,
+        pub(crate) subject: Target,
+        pub(in crate::plan) cases: Vec<(Expr<String>, Expr<String>)>,
+        pub(in crate::plan) otherwise: Expr<String>,
+        pub(crate) table: String,
+        #[serde(rename = "keyColumn")]
+        pub(crate) key_column: String,
+        pub(crate) value: String,
+        pub(crate) key: String,
+        pub(crate) path: String,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
     pub(crate) struct BackfillPlan {
         pub(crate) target: Target,
         pub(crate) source: String,
@@ -3611,9 +3627,11 @@ pub(crate) mod infra {
     }
 
     #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
-    #[serde(bound(deserialize = "F: Deserialize<'de>, S: Deserialize<'de>, L: Deserialize<'de>"))]
+    #[serde(bound(
+        deserialize = "F: Deserialize<'de>, S: Deserialize<'de>, L: Deserialize<'de>, T: Deserialize<'de>"
+    ))]
     #[serde(deny_unknown_fields)]
-    pub(crate) struct Infrastructure<F, S, L> {
+    pub(crate) struct Infrastructure<F, S, L, T> {
         pub(crate) id: String,
         pub(crate) revision: u64,
         pub(crate) resources: Vec<Resource>,
@@ -3632,6 +3650,12 @@ pub(crate) mod infra {
             deserialize_with = "crate::plan::model::present"
         )]
         pub(crate) backfill: Option<L>,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::plan::model::present"
+        )]
+        pub(crate) publication: Option<T>,
         pub(crate) entities: EntityExecution,
         pub(crate) processes: ProcessExecution,
         pub(crate) admission: Admission,
@@ -3642,7 +3666,8 @@ pub(crate) mod infra {
     #[serde(deny_unknown_fields)]
     pub(crate) struct DeploymentSpec<F> {
         pub(crate) profile: String,
-        pub(crate) infrastructure: Infrastructure<Placement, ImportPlan, BackfillPlan>,
+        pub(crate) infrastructure:
+            Infrastructure<Placement, ImportPlan, BackfillPlan, PublicationPlan>,
         pub(crate) witnesses: Vec<Witness>,
         pub(crate) program: F,
     }

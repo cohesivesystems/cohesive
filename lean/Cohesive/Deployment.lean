@@ -1,3 +1,4 @@
+import Cohesive.Publication
 import Cohesive.Backfill
 import Cohesive.Assurance
 import Cohesive.Syntax.DataImport
@@ -147,7 +148,7 @@ def readTable (entity : Entity s) (table : String) (keys : List (Path s.shape te
 
 /-- One versioned composition. Source declarations retain typed storage bindings.
 Only a checked deployment projects them into host placements. -/
-structure Infrastructure (P : Type := Storage.Binding) (I : Type := Storage.Import) (B : Type := Backfill) where
+structure Infrastructure (P : Type := Storage.Binding) (I : Type := Storage.Import) (B : Type := Backfill) (M : Type := Publication) where
   /-- Stable identity scoped by the operator. -/
   id : String
   /-- Positive exact revision of this composition. -/
@@ -162,6 +163,8 @@ structure Infrastructure (P : Type := Storage.Binding) (I : Type := Storage.Impo
   imports : List I := []
   /-- Optional controlled writer on the coordinator, independent of document imports. -/
   backfill? : Option B := none
+  /-- A projection maintained by the same PostgreSQL transaction as its source. -/
+  publication? : Option M := none
   /-- How entity writes are serialized. -/
   entities : EntityExecution
   /-- How workflow progress is recovered. -/
@@ -221,7 +224,7 @@ structure Deployment where
 def realize (app : Application) (infra : Infrastructure) : Deployment := ⟨app, infra⟩
 
 /-- The coordinator also owns workflow identities when every entity is remote. -/
-def Infrastructure.coordinator? (i : Infrastructure P I B) : Option Postgres :=
+def Infrastructure.coordinator? (i : Infrastructure P I B M) : Option Postgres :=
   match i.resources.filterMap (fun | .postgres p => some p | _ => none) with
   | [p] => some p
   | _ => none
@@ -377,7 +380,7 @@ private def checkAuthorities (items : List IR.Ref) (position : BlockPosition) :
 
 /-- Project checked decisions into the existing host profile. Explicit and
 inherited coordinator placements share the same transaction and journal. -/
-private def Deployment.prepare (d : Deployment) : Except String (Infrastructure Placement Storage.ImportPlan BackfillPlan × List Witness) := do
+private def Deployment.prepare (d : Deployment) : Except String (Infrastructure Placement Storage.ImportPlan BackfillPlan PublicationPlan × List Witness) := do
   unless d.diagnostics.isEmpty do throw s!"deployment blocked {(Lean.toJson d.diagnostics).compress}"
   let backfill? ← d.infrastructure.backfill?.mapM Backfill.lower
   if let some b := backfill? then
@@ -427,6 +430,26 @@ private def Deployment.prepare (d : Deployment) : Except String (Infrastructure 
     let some (_, resource) := routes.find? (fun (c, _) => c.subject == need.subject)
       | throw s!"{need.subject.id}: unresolved storage obligation"
     resource.discharge need
+  let publication? ← d.infrastructure.publication?.mapM (Publication.lower d.application)
+  if let some v := publication? then
+    if routes.any (fun (_, r) => r matches .cosmos _) then
+      throw "publication requires a single PostgreSQL authority"
+    let some (choice, .postgres pg) := routes.find? (fun (c, _) => c.subject == v.subject)
+      | throw "publication requires a local PostgreSQL source"
+    unless pg.durability == .synchronous &&
+        (choice.components == [.scope] || choice.components == [.fixed choice.scope]) do
+      throw "publication requires synchronous scope partitioning"
+    if (d.infrastructure.readTables?.getD []).any (·.table == v.table) then
+      throw "publication requires a dedicated table"
+    let overlaps := fun path => IR.Application.Segment.overlaps true
+      (IR.Application.Segment.parse v.path) (IR.Application.Segment.parse path)
+    if let some b := backfill? then
+      if v.table == b.table || [b.path, b.path ++ "/pause", b.path ++ "/resume"].any overlaps then
+        throw "publication conflicts with backfill"
+    for endpoint in (← d.application.lower).endpoints do
+      for (_, _, _, parts) in endpoint.routes do
+        if IR.Application.Segment.overlaps true parts (IR.Application.Segment.parse v.path) then
+          throw s!"ambiguous publication route {v.path}"
   let placements := routes.filterMap fun
     | (c, r) =>
       let parts := if c.components == [.fixed c.scope] then [.scope] else c.components
@@ -452,7 +475,7 @@ private def Deployment.prepare (d : Deployment) : Except String (Infrastructure 
   -- batch requires one transaction for both references and writes.
   if imports.any (·.mode != .seed) && routes.any (fun (_, r) => r matches .cosmos _) then
     throw "insert, upsert and invoke require a single PostgreSQL authority"
-  return ({ d.infrastructure with placements, imports, backfill? }, ws)
+  return ({ d.infrastructure with placements, imports, backfill?, publication? }, ws)
 
 /-- Compile the static part of the assurance report independently of live observations. -/
 def Deployment.assurance (d : Deployment) : Except String (List Witness) :=
@@ -471,7 +494,7 @@ structure DeploymentSpec (M : Type) where
   /-- Versioned deployment protocol. -/
   profile : String
   /-- Binding and scoped acceptance. -/
-  infrastructure : Infrastructure Placement Storage.ImportPlan BackfillPlan
+  infrastructure : Infrastructure Placement Storage.ImportPlan BackfillPlan PublicationPlan
   /-- Checked resource and rule for every entity obligation, in application order. -/
   witnesses : List Witness
   /-- Verified application model. -/

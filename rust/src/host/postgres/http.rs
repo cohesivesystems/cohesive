@@ -218,6 +218,34 @@ async fn request(
     headers: HeaderMap,
     bytes: std::result::Result<Bytes, BytesRejection>,
 ) -> Response {
+    if let Some((p, _)) = host.publication()
+        && let Some((_, key)) = http::key(&p.path, uri.path(), true)
+    {
+        let rev = &host
+            .deployment
+            .as_ref()
+            .expect("deployed publication")
+            .fingerprint;
+        if let Err(response) = http::check_revision(rev, &headers) {
+            return response;
+        }
+        if method != Method::GET {
+            return http::method_not_allowed("GET", rev);
+        }
+        let (status, body) = match bytes {
+            Err(e) => return http::reply(e.status(), Json::Null, rev),
+            Ok(input) if !input.is_empty() => problem(ProblemCode::UnexpectedBody),
+            Ok(_) => match host.published(&key).await {
+                Ok(Some(row)) => (Status::OK, row),
+                Ok(None) => return http::not_found(rev),
+                Err(reason) => {
+                    eprintln!("publication {} failed: {reason}", p.path);
+                    problem(ProblemCode::ExecutionFailed)
+                }
+            },
+        };
+        return http::reply(status, body, rev);
+    }
     if let Some(plan) = host.backfill()
         && let Some((index, (_, batch))) = plan
             .paths
