@@ -249,6 +249,12 @@ Call `PreviewAsync` directly on the compiled plan. Skip view construction and
 database setup. Each lookup exposes `Root`, `Source`, `Key.First` and `Key.Second`.
 `AffectedRoots(before, after)` returns a sorted `string[]` for this page.
 Use `.Length` or `.Any()` to check for matches.
+You can send the same lookup change to several previews. A shared preview
+returns an empty array when the plan does not use that input type, even
+if its table was never registered. Strict previews reject unrelated inputs.
+Required tables still need registration at preview time unless you opt into
+`EmptyRemaining()`. Supply at least one change image. Root rows are outside
+this lookup API and are rejected.
 
 This standalone example sets a one-row source limit. Only the visible line
 requests a product, even though both lines reference the same SKU.

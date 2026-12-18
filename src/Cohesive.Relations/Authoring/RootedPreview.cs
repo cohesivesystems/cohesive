@@ -95,9 +95,19 @@ public sealed class RootedPreview<TResult> where TResult : class
 {
     readonly Dictionary<Type, Func<object, LookupKey?>> selectors;
     readonly Dictionary<Type, Func<object, HistoryKey>> histories;
-    internal RootedPreview(IReadOnlyList<TResult> rows, HashSet<RootedLookup> lookups,
+    readonly Type rootType;
+    readonly bool shared;
+
+    internal RootedPreview(Type rootType, bool shared, IReadOnlyList<TResult> rows, HashSet<RootedLookup> lookups,
         Dictionary<Type, Func<object, LookupKey?>> selectors, Dictionary<Type, Func<object, HistoryKey>> histories)
-        => (Rows, Lookups, this.selectors, this.histories) = (rows, lookups.ToArray(), selectors, histories);
+    {
+        this.rootType = rootType;
+        this.shared = shared;
+        Rows = rows;
+        Lookups = lookups.ToArray();
+        this.selectors = selectors;
+        this.histories = histories;
+    }
 
     /// <summary>Projected documents from the compiled page reader.</summary>
     public IReadOnlyList<TResult> Rows { get; }
@@ -105,18 +115,25 @@ public sealed class RootedPreview<TResult> where TResult : class
     public IReadOnlyList<RootedLookup> Lookups { get; }
 
     /// <summary>Match both change images against this page's physical requests, including misses.
-    /// A registered shared table unused by this plan affects no roots.
+    /// Shared previews return no roots for unrelated physical inputs, even without a sample table.
     /// This does not query other pages or simulate a persistent index.</summary>
-    /// <typeparam name="T">Registered physical input type.</typeparam>
+    /// <typeparam name="T">Physical lookup input type.</typeparam>
     /// <param name="before">Old row, or null for insertion.</param>
     /// <param name="after">New row, or null for deletion.</param>
     /// <returns>Distinct matching root IDs in ordinal order.</returns>
-    /// <exception cref="ArgumentException">Both images are absent or the input is unregistered.</exception>
+    /// <exception cref="ArgumentException">Both images are absent, the change is a root row,
+    /// or a strict preview received an unrelated type.</exception>
     public string[] AffectedRoots<T>(T? before, T? after) where T : class
     {
         if (before == null && after == null) throw new ArgumentException("Supply a change image.");
         if (!selectors.TryGetValue(typeof(T), out var key))
+        {
+            if (typeof(T) == rootType)
+                throw new ArgumentException("AffectedRoots requires a lookup change, not a root row.");
+            // Preview has already bound every required physical input, including empty tables.
+            if (shared) return [];
             throw new ArgumentException($"No sample table for {typeof(T)}.");
+        }
         if (histories.TryGetValue(typeof(T), out var version))
         {
             // A later current winner closes the changed interval before the requested instant.
@@ -179,10 +196,7 @@ public sealed partial class RootedRelation<TResult>
             // Derived inputs were bound by the graph above. Only direct traversals remain.
             if (samples.IsShared && (!sourceTypes.TryGetValue(type, out var shape)
                 || !PageTraversals.Any(edge => edge.ResultShape == shape)))
-            {
-                page.Selectors.Add(type, static _ => null);
                 continue;
-            }
             BindDirect(type, table);
         }
         if (samples.FillMissing)
@@ -209,7 +223,7 @@ public sealed partial class RootedRelation<TResult>
             direct.ContainsKey, cancellationToken);
         foreach (var dep in result.Dependencies)
             page.Requests.Add(new(dep.Root, direct[dep.Input], (dep.Key, null)));
-        return new(result.Rows, page.Requests, page.Selectors, page.Histories);
+        return new(typeof(TRoot), samples.IsShared, result.Rows, page.Requests, page.Selectors, page.Histories);
     }
 
     sealed class SamplePage<R>(IReadOnlyList<R> roots, RootedSamples samples, RootedPageLimits limits,

@@ -140,13 +140,33 @@ public sealed class RootedPreviewTests
         Assert.All(small.Rows, row => Assert.Equal("shop", row.Name));
         Assert.All(small.Lookups, lookup => Assert.Equal(typeof(Store), lookup.Source));
         Assert.Empty(small.AffectedRoots(null, West));
-        Assert.Throws<ArgumentException>(() => small.AffectedRoots(null, new Product("x","name")));
+        Assert.Empty(small.AffectedRoots(null, new Product("x","name")));
         Assert.Throws<ArgumentException>(() => small.AffectedRoots<Price>(null, null));
         var full = await receipts.PreviewAsync(Roots, samples, new(2,2,32));
         Assert.Equal("5", Assert.Single(full.Rows.Single(r => r.Id == "a").Items).Amount);
         Assert.Equal(["a"], full.AffectedRoots(null, West));
         Assert.Equal(["a","b"], small.AffectedRoots(null, new Store("x","changed")));
         Assert.Empty(small.AffectedRoots(null, West));
+    }
+
+    [Fact]
+    public async Task SharedPreviewIgnoresUnrelatedEventsWithoutSuppressingMissingInputs()
+    {
+        var directory = DirectoryPlan();
+        var samples = new RootedSamples().Add<Store>();
+        var page = await directory.PreviewAsync(Roots, samples);
+        Assert.Empty(page.AffectedRoots(null, West));
+        Assert.Empty(page.AffectedRoots(West, East));
+        Assert.Empty(page.AffectedRoots(West, null));
+        Assert.Throws<ArgumentException>(() => page.AffectedRoots<Price>(null, null));
+        Assert.Throws<ArgumentException>(() => page.AffectedRoots(null, Roots[0]));
+        Assert.Equal(["a","b"], page.AffectedRoots(null, new Store("x","shop")));
+        await Assert.ThrowsAsync<ArgumentException>(() => Plan().PreviewAsync(Roots, samples));
+
+        var full = await Plan().PreviewAsync(Roots, samples.Add(new Line("1","a","p")).Add<Price>());
+        Assert.Equal(["a"], full.AffectedRoots(null, West));
+        var strict = await directory.PreviewAsync(Roots, RootedSamples.Strict().Add<Store>());
+        Assert.Throws<ArgumentException>(() => strict.AffectedRoots(null, West));
     }
 
     [Fact]
