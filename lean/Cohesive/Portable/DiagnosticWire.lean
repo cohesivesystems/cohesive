@@ -48,6 +48,8 @@ inductive ProblemCode where
   | repositoryUnavailable
   /-- An adapter failed independently of the logical query result. -/
   | queryUnavailable
+  /-- The stored result cannot satisfy its declared freshness bound. -/
+  | materializationStale
   deriving ToJson, FromJson, DecidableEq
 
 /-- HTTP and JSON Lines share the same status for each invocation problem.
@@ -61,7 +63,7 @@ def ProblemCode.status : ProblemCode → Nat
   | .bodyTooLarge => 413
   | .invalidQueryArguments | .workflowBinding => 422
   | .executionFailed => 500
-  | .repositoryUnavailable | .queryUnavailable => 503
+  | .repositoryUnavailable | .queryUnavailable | .materializationStale => 503
 
 /-- Safe default when the adapter has no more specific public explanation. -/
 def ProblemCode.message : ProblemCode → String
@@ -82,6 +84,7 @@ def ProblemCode.message : ProblemCode → String
   | .executionFailed => "execution failed"
   | .repositoryUnavailable => "repository unavailable"
   | .queryUnavailable => "database query unavailable"
+  | .materializationStale => "materialized result exceeds the freshness bound"
 
 /-- Public explanation of an invocation failure. Provider details stay private. -/
 structure Problem where

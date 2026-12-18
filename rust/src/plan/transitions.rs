@@ -1,7 +1,7 @@
 //! Admission, ordered execution over a snapshot, and candidate decisions.
 use super::codec::Status;
 use super::{
-    Bindings, Catalog, Check, Expr, Kind, Plan, Row, Shape, Value, model::check_target,
+    Bindings, Catalog, Check, Expr, Kind, Plan, Row, Value, model::check_target,
     runtime::NamedEvent,
 };
 use serde::Serialize;
@@ -100,30 +100,6 @@ pub(super) fn statuses(
 }
 
 impl Bindings<'_> {
-    // Resolve references and check the entire projection once, including
-    // emissions on branches that a particular input will never take.
-    pub(super) fn projection(
-        &self,
-        role: &str,
-        fields: Vec<(String, Expr<String>)>,
-        shape: &Shape,
-    ) -> Check<Vec<(String, Expr<usize>)>> {
-        if fields.len() != shape.0.len() {
-            return Err(format!("{role} field count does not match contract"));
-        }
-        let mut bound = Vec::with_capacity(fields.len());
-        for ((name, expr), (expected, kind)) in fields.into_iter().zip(&shape.0) {
-            if &name != expected {
-                return Err(format!("{role}: expected field '{expected}', got '{name}'"));
-            }
-            let expr = self
-                .checked(expr, kind.clone())
-                .map_err(|e| format!("{role}.{name}: {e}"))?;
-            bound.push((name, expr));
-        }
-        Ok(bound)
-    }
-
     pub(super) fn body(
         &self,
         b: Body<String>,

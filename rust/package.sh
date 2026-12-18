@@ -3,7 +3,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 cargo build --manifest-path rust/Cargo.toml --release --locked --features databases
-cargo build --manifest-path rust/Cargo.toml --release --locked --features databases --example fulfillment --example freight_http
+cargo build --manifest-path rust/Cargo.toml --release --locked --features databases --example freight_http
 out="$PWD/rust/target"
 export PATH="$out/release:$PATH"
 (
@@ -13,9 +13,10 @@ export PATH="$out/release:$PATH"
     name="$(basename "$entry" .lean | tr '[:upper:]' '[:lower:]')"
     case "$name" in
       freighthttp) lake env lean --run "$entry" > "$out/freight-http.json" ;;
-      durablefulfillment|serialized|mixed|bysku|byscopesku) cohesive deployment "$entry" "$out/$name.cohesive" ;;
+      atomic|batched|byscopesku|bysku|durablefulfillment|durablemixed|import|invoke|mixed|mixedsaga|remainder|saga|scoped|serialized)
+        cohesive deployment "$entry" "$out/$name.cohesive" ;;
       freight) continue ;; # Single-request profile consumed by the freight example.
-      availability|demand) continue ;; # Shared query definitions, no main.
+      availability|demand|picking) continue ;; # Shared query definitions, no main.
       benchmark) continue ;; # Shared application. Two entry points below.
       benchmarkdeployment) cohesive deployment "$entry" "$out/benchmark.cohesive" ;;
       orderqueries|durablepacking|benchmarkapplication) cohesive build "$entry" "$out/$name.cohesive" ;;
@@ -25,10 +26,10 @@ export PATH="$out/release:$PATH"
   done
 )
 tar -czf "$out/cohesive-service.tar.gz" -C "$out" fleet.cohesive -C "$out/release" cohesive-runtime
-tar -czf "$out/cohesive-fulfillment.tar.gz" -C "$out" benchmark.cohesive -C "$out/release/examples" fulfillment
+tar -czf "$out/cohesive-fulfillment.tar.gz" -C "$out" benchmark.cohesive -C "$out/release" cohesive-runtime
 mkdir -p "$out/sdk/bin"
 cp "$out/release/cohesive" "$out/release/cohesive-runtime" "$out/sdk/bin/"
 tar -czf "$out/cohesive-sdk.tar.gz" \
   -C "$out/sdk" bin/cohesive bin/cohesive-runtime \
-  -C "$PWD/lean" lean-toolchain lakefile.toml lake-manifest.json Cohesive Cohesive.lean Bridge/Main.lean Examples Examples.lean Tests/Entities.lean Tests/Enums.lean Tests/References.lean Tests/SMT.lean Tests/Runtime.py Tests/RuntimeCodecs.lean Tests/Frame.py Tests/FrameCodecs.lean Tests/JournalCodecs.lean Tests/Definitions.py Tests/DefinitionPins.lean Tests/Queries.lean Tests/Queries.py Tests/Placement.py Tests/PlacementCodecs.lean Tests/Aggregates.py Tests/Live.py Tests/ApplicationQueries.py Tests/DurablePacking.py Tests/ChildWait.lean Tests/OrderQueries.lean
+  -C "$PWD/lean" lean-toolchain lakefile.toml lake-manifest.json Cohesive Cohesive.lean Bridge/Main.lean Examples Examples.lean Tests/Entities.lean Tests/Enums.lean Tests/References.lean Tests/SMT.lean Tests/Runtime.py Tests/RuntimeCodecs.lean Tests/ImportCodecs.lean Tests/Frame.py Tests/FrameCodecs.lean Tests/JournalCodecs.lean Tests/Definitions.py Tests/DefinitionPins.lean Tests/Rooted.lean Tests/Queries.lean Tests/Queries.py Tests/Placement.py Tests/PlacementCodecs.lean Tests/Aggregates.py Tests/Live.py Tests/ApplicationQueries.py Tests/DurablePacking.py Tests/ChildWait.lean Tests/OrderQueries.lean
 echo "Created $out/cohesive-{sdk,service,fulfillment}.tar.gz"

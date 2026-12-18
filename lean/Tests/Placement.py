@@ -9,6 +9,131 @@ import subprocess
 EXAMPLES = Path("Examples/Placement")
 
 
+def page_binding(provider):
+    deployment = json.loads((EXAMPLES / (provider + ".json")).read_text())
+    deployment["bindings"][0]["adapter"]["pageAccess"] = {
+        "uniqueWithinPartition": ["orderId", "id"], "asciiFields": ["id"], "orderedIndexes": []}
+    return deployment
+
+
+def joined_binding(provider):
+    deployment = page_binding(provider)
+    deployment["bindings"][0]["adapter"]["pageAccess"]["asciiFields"].append("sku")
+    deployment["bindings"][1]["adapter"]["pageAccess"] = {
+        "uniqueWithinPartition": ["sku"], "asciiFields": [], "orderedIndexes": []}
+    return deployment
+
+
+def check_composed_pages(provider, path, suites, package, explain):
+    config = joined_binding(provider)
+    driver, right = config["bindings"][:2]
+    package(path, suites["fulfillment/stock-page"]["model"])
+    plan = explain(config)
+    stage = plan["stages"][0]
+    assert " LEFT JOIN " in stage["statement"] and " OFFSET " not in stage["statement"]
+    assert plan["pageIndex"]["keys"][-2:] == [["quantity", "desc"], ["id", "asc"]]
+    probe = plan["pageInputs"]["root.input.right"]["joinLookup"]["index"]
+    assert probe["covered"] and probe["keys"] == [["partition", "asc"], ["sku", "asc"]]
+    right["indexes"] = []
+    missing = explain(config, "missing scoped index")
+    assert not missing["pageInputs"]["root.input.right"]["joinLookup"]["index"]["covered"]
+    right["adapter"]["pageAccess"]["orderedIndexes"] = [probe["keys"]]
+    assert explain(config)["stages"] == [stage]
+    right["domain"] = "other"
+    explain(config, "one execution domain")
+    config = joined_binding(provider)
+    driver, right = config["bindings"][:2]
+    right["adapter"]["pageAccess"]["uniqueWithinPartition"] = ["sku", "available"]
+    assert explain(config, "partition-unique right")["rejected"][0]["node"] == "root.input.right"
+    del right["adapter"]["pageAccess"]
+    package(path, suites["joinAfterSum"]["model"])
+    explain(config, "partition-unique right")
+    # The same multiplicity is legal when the group consumes every match.
+    package(path, suites["sumAfterJoin"]["model"])
+    assert len(explain(config)["pageInputs"]) == 2
+    package(path, suites["untiedDemand"]["model"])
+    explain(config, "varying group key")
+    package(path, suites["fulfillment/demand-page"]["model"])
+    access = driver["adapter"]["pageAccess"]
+    access["asciiFields"] = ["product"]
+    explain(config, "ASCII")
+    access["asciiFields"] = ["sku"]
+    # Grouping establishes uniqueness even without a unique driver key.
+    access["uniqueWithinPartition"] = []
+    plan = explain(config)
+    assert "pageIndex" not in plan
+    stage = plan["stages"][0]
+    assert "aggregate" in stage and "GROUP BY" in stage["statement"]
+    group = next(iter(plan["pageInputs"].values()))["groupInput"]["index"]
+    assert group["keys"] == [[k, "asc"] for k in ("partition", "orderId", "released", "sku")]
+    assert not group["covered"] and "total" not in group["keySql"]
+    driver["indexes"] = []
+    assert explain(config, "missing scoped index")["pageInputs"] == plan["pageInputs"]
+    access["orderedIndexes"] = [group["keys"]]
+    covered = explain(config)
+    assert next(iter(covered["pageInputs"].values()))["groupInput"]["index"]["covered"]
+    assert covered["physical"] != plan["physical"] and covered["stages"] == [stage]
+
+
+def check_pages(path, suites, package, explain):
+    for provider, collation in (("postgres", '"C"'), ("sqlite", "BINARY")):
+        check_composed_pages(provider, path, suites, package, explain)
+        deployment = page_binding(provider)
+        binding = deployment["bindings"][0]
+        adapter = binding["adapter"]
+        access = adapter["pageAccess"]
+        package(path, suites["fulfillment/reservation-page"]["model"])
+        plan = explain(deployment)
+        assert plan["location"] == "database" and len(plan["stages"]) == 1
+        assert "orderedPage" in plan["methods"][binding["id"]]
+        stage = plan["stages"][0]
+        assert stage["parameters"] == ["partition", {"argument": "orderId"},
+                                       {"argument": "afterQuantity"}, {"argument": "afterId"}]
+        assert stage["statement"].endswith(
+            f'ORDER BY l."quantity" DESC, l."id" COLLATE {collation} ASC LIMIT 2')
+        keys = [["partition", "asc"], ["orderId", "asc"], ["released", "asc"],
+                ["quantity", "desc"], ["id", "asc"]]
+        assert plan["pageIndex"] == {
+            "source": binding["id"], "keys": keys, "covered": False,
+            "keySql": f'"partition" COLLATE {collation} ASC, "orderId" COLLATE {collation} ASC, '
+                      f'"released" ASC, "quantity" DESC, "id" COLLATE {collation} ASC'}
+        binding["indexes"] = []
+        assert explain(deployment, "missing scoped index")["pageIndex"] == plan["pageIndex"]
+        access["orderedIndexes"] = [keys]
+        covered = explain(deployment)
+        assert covered["pageIndex"]["covered"] and covered["physical"] != plan["physical"]
+        assert covered["logical"] == plan["logical"] and covered["stages"] == [stage]
+        access["orderedIndexes"] = [keys[:3] + [["quantity", "asc"], ["id", "desc"], ["sku", "asc"]]]
+        assert explain(deployment)["pageIndex"]["covered"]
+        access["orderedIndexes"] = [keys[:3] + [["quantity", "asc"], ["id", "asc"]]]
+        assert not explain(deployment)["pageIndex"]["covered"]
+        access["asciiFields"] = []
+        explain(deployment, "ASCII")
+        access["asciiFields"] = ["id"]
+        for fields in ([], ["sku"], ["partition"]):
+            access["uniqueWithinPartition"] = fields
+            assert "pageIndex" not in explain(deployment, "uniqueWithinPartition")
+        access["uniqueWithinPartition"] = ["id"]
+        adapter["columns"][0]["nullable"] = True
+        explain(deployment, "non-null")
+        adapter["columns"][0].update(nullable=False, column='physical"id')
+        renamed = explain(deployment)
+        assert '"physical""id"' in renamed["pageIndex"]["keySql"]
+        assert '"physical""id"' in renamed["stages"][0]["statement"]
+        package(path, suites["nextPage"]["model"])
+        explain(deployment, "allowPartitionDriver")
+        adapter["allowPartitionDriver"] = True
+        assert explain(deployment)["pageIndex"]["keys"] == [keys[0], *keys[-2:]]
+        package(path, suites["tiedPage"]["model"])
+        explain(deployment, "uniqueWithinPartition")
+        package(path, suites["pagedGroups"]["model"])
+        explain(deployment, "ASCII")
+        oversized = json.loads(suites["fulfillment/reservation-page"]["model"])
+        oversized["plan"]["page"][1]["limit"] = 1001
+        package(path, json.dumps(oversized))
+        explain(deployment, "1000 rows")
+
+
 def check(runtime, path, suites, package, postgres=False):
     database = json.loads((EXAMPLES / "postgres.json").read_text())
     split = json.loads((EXAMPLES / "split.json").read_text())
@@ -33,6 +158,16 @@ def check(runtime, path, suites, package, postgres=False):
             assert report["location"] == "unavailable" and not report["stages"]
             assert any(reason in r["reason"] for r in report["rejected"]), (report, reason)
         return report
+
+    # A database index alone cannot prove the unique order and error semantics.
+    package(path, suites["nextPage"]["model"])
+    demand = explain()["requirements"][-1]
+    assert demand["op"] == "orderedPage" and demand["keyset"] and demand["limit"] == 2
+    for target in (database, json.loads((EXAMPLES / "sqlite.json").read_text()), split):
+        report = explain(target, "ordered pages")
+        assert report["rejected"][0]["code"] == "pagination"
+
+    check_pages(path, suites, package, explain)
 
     # The complete fulfillment query is one database stage across all parents.
     package(path, suites["fulfillment/order-coverage"]["model"])

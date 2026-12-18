@@ -20,6 +20,44 @@ abbrev Payload := Json
 /-- An object whose field types are supplied by a linked shape. -/
 abbrev Object := Std.TreeMap String Json
 
+/-- Direct rooted refresh. Supply at least one complete logical row. -/
+structure RootedChange where
+  /-- Logical root or child collection in the mapping. -/
+  input : String
+  /-- Required for updates and deletes, omitted on insert. -/
+  before? : Option Payload := none
+  /-- Required for updates and inserts, omitted on delete. -/
+  after? : Option Payload := none
+  deriving ToJson
+
+/-- Offline routing for one change, before resolving any reverse dependencies. -/
+structure RootedImpact where
+  /-- Distinct identities in before/after order. -/
+  keys : List String
+  /-- When present, keys name this lookup's targets. Otherwise they name roots. -/
+  lookup? : Option String := none
+  deriving ToJson
+
+/-- Durable progress of a private rooted generation. -/
+structure RootedCheckpoint where
+  /-- Opaque identifier preserved across retries and promotion. -/
+  generation : String
+  /-- Last committed root. Absent until the first page commits. -/
+  lastRoot? : Option String := none
+  deriving ToJson
+
+/-- One consistent observation of publication and rebuild progress. -/
+structure RootedStatus where
+  /-- Named view instance. -/
+  name : String
+  /-- Exact artifact digest identifying this projection and placement. -/
+  revision : String
+  /-- Generation visible to point reads, absent before first publication. -/
+  published? : Option String := none
+  /-- Private build, present alongside the published ID during replacement. -/
+  pending? : Option RootedCheckpoint := none
+  deriving ToJson
+
 /-- HTTP uses this header for the optional request pin and actual response revision. -/
 def revisionHeader := "x-cohesive-revision"
 
@@ -149,6 +187,27 @@ structure Snapshot (Args Sources : Type) where
 structure QueryRequest where
   /-- Named arguments for the admitted statement. -/
   args : Object
+  deriving ToJson, FromJson
+
+/-- Forward navigation over one fresh observation. A missing endpoint
+cursor is explicit JSON null. Tokens stay opaque to clients. -/
+structure PageInfo where
+  /-- Another matching row existed in this observation. -/
+  hasNextPage : Bool
+  /-- Applied page size, including for a short final page. -/
+  limit : Nat
+  /-- Position of the first emitted row, if present. -/
+  startCursor : Option String
+  /-- Position to use for the next request, if present. -/
+  endCursor : Option String
+  deriving ToJson, FromJson
+
+/-- Cursor GET response. The declaration determines the item schema. -/
+structure CursorPage (Item : Type) where
+  /-- Matching rows in the declared order. -/
+  items : List Item
+  /-- Continuations for this result. -/
+  pageInfo : PageInfo
   deriving ToJson, FromJson
 
 -- The catalog owns the closed set of semantic errors. Their JSON operands

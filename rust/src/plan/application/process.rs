@@ -2,6 +2,7 @@
 //! are admitted before execution. A task references one immutable catalog slot.
 mod waits;
 use super::{Action, Application, Linker, Target};
+use crate::plan::codec::Isolation;
 use crate::plan::journal::Wait;
 #[cfg(unix)]
 use crate::plan::journal::{ChildRequest, ChildStep};
@@ -45,12 +46,23 @@ pub(in crate::plan) fn dependencies(
                 calls.insert((Kind::Workflow, child));
                 return;
             }
-            Flow::Nonempty(_, _, next) | Flow::One(_, _, _, next) => return visit(*next, calls),
+            Flow::Rollback(_, next) | Flow::Nonempty(_, _, next) | Flow::One(_, _, _, next) => {
+                return visit(*next, calls);
+            }
+            Flow::MatchOne(_, empty, multiple, next) => {
+                visit(*next, calls);
+                (empty, multiple)
+            }
             Flow::Perform(action, yes, no) => {
                 calls.insert(task(action));
                 (yes, no)
             }
-            Flow::Choice(_, yes, no)
+            Flow::Saga(_, forward, _, undo, next) => {
+                visit(*forward, calls);
+                (undo, next)
+            }
+            Flow::Atomic(_, yes, no)
+            | Flow::Choice(_, yes, no)
             | Flow::Match(_, _, yes, no)
             | Flow::ForEach(_, _, yes, no) => (yes, no),
             Flow::Fork { branches, join, .. } => {
@@ -136,6 +148,16 @@ enum Test {
 }
 
 enum Node {
+    Atomic {
+        slot: usize,
+        correction: Option<Box<Self>>,
+        isolation: Isolation,
+        // Slots belong to this body alone. Handler operations run after rollback.
+        subjects: Vec<usize>,
+        body: Box<Self>,
+        next: Box<Self>,
+    },
+    Rollback(Box<Self>),
     Wait(Box<Wait<usize>>),
     // Sole action of a keyed row. The step carries the compiled input
     // projection, while the journal controls dispatch and joining.
@@ -150,8 +172,8 @@ enum Node {
     Fetch(usize, Box<Self>),
     One {
         slot: usize,
-        empty: String,
-        multiple: String,
+        empty: Box<Self>,
+        multiple: Box<Self>,
         rest: Box<Prepared>,
     },
     ForEach {
@@ -169,6 +191,11 @@ enum Node {
 }
 
 pub(crate) struct Prepared {
+    // A singleton tail has its own argument layout and local step indices.
+    // Its receipt slots must be disjoint from the prefix that selected it.
+    receipt_base: usize,
+    pub(crate) atomic_isolation: Option<Isolation>,
+    pub(crate) scopes: Vec<Isolation>,
     pub(in crate::plan) input: Shape,
     pub(in crate::plan) refinements: validation::Refinements,
     validation: Option<validation::Prepared>,
@@ -196,6 +223,9 @@ struct Compiler<'a> {
     input: &'a Shape,
     bindings: BTreeMap<String, usize>,
     scope: Scope,
+    scopes: Vec<Isolation>,
+    active: Option<Vec<usize>>,
+    saga: bool,
     steps: Vec<Step>,
     outcomes: BTreeSet<String>,
     can_fail: bool,
@@ -207,6 +237,9 @@ impl<'a> Compiler<'a> {
             linker,
             input,
             scope,
+            scopes: vec![],
+            active: None,
+            saga: false,
             bindings: BTreeMap::new(),
             steps: vec![],
             outcomes: BTreeSet::new(),
@@ -300,6 +333,10 @@ impl<'a> Compiler<'a> {
                 (i, Some(self.key(&key)?), Some(row))
             }
         };
+        // Keep scans for placement checks. Only keyed tasks take row locks.
+        if let Some(slots) = &mut self.active {
+            slots.push(self.steps.len());
+        }
         self.steps.push(Step {
             operation,
             key,
@@ -385,12 +422,19 @@ impl<'a> Compiler<'a> {
         self.outcomes.extend(child.outcomes.iter().cloned());
         self.can_fail |= child.can_fail;
         Ok(Box::new(Prepared {
+            receipt_base: if scope == Scope::Singleton {
+                self.steps.len()
+            } else {
+                0
+            },
             // Lexical row scopes extend an already validated request.
             refinements: Default::default(),
             validation: None,
             blocks: BTreeMap::new(),
             steps: child.steps,
             outcomes: child.outcomes.into_iter().collect(),
+            atomic_isolation: None,
+            scopes: vec![],
             can_fail: child.can_fail,
             entry,
             input,
@@ -404,9 +448,104 @@ impl<'a> Compiler<'a> {
         Ok(Node::Wait(Box::new(plan?)))
     }
 
+    // A paired body must commit at least one command on every successful
+    // path. A point read may guard absence. All task refusals must abort.
+    fn participant(mut node: &Flow) -> bool {
+        let mut wrote = false;
+        loop {
+            let (yes, no) = match node {
+                Flow::Perform(Task::EvaluateRelation(..), yes, no)
+                    if matches!(**yes, Flow::Fail(_)) =>
+                {
+                    (no, yes)
+                }
+                Flow::Perform(task, yes, no) => {
+                    wrote |= matches!(task, Task::InvokeTransition(..));
+                    (yes, no)
+                }
+                Flow::Choice(_, yes, no) | Flow::Match(_, _, yes, no) => (yes, no),
+                Flow::Advance => return wrote,
+                _ => return false,
+            };
+            if !matches!(**no, Flow::Fail(_)) {
+                return false;
+            }
+            node = yes;
+        }
+    }
+
+    fn atomic(
+        &mut self,
+        isolation: Isolation,
+        body: Flow,
+        undo: Option<(Isolation, Box<Flow>)>,
+        next: Option<Box<Flow>>,
+    ) -> Check<Node> {
+        if self.scope != Scope::Request || self.active.is_some() {
+            return Err("atomic block requires a non-nested serial request".into());
+        }
+        let slot = self.scopes.len();
+        self.scopes.push(isolation);
+        self.active = Some(Vec::new());
+        let body = Box::new(self.flow(body)?);
+        let subjects = self.active.take().ok_or("missing atomic scope")?;
+        let correction = match undo {
+            Some((level, undo)) => Some(Box::new(self.atomic(level, *undo, None, None)?)),
+            None => None,
+        };
+        let next = Box::new(match next {
+            Some(next) => self.flow(*next)?,
+            None => Node::Advance,
+        });
+        Ok(Node::Atomic {
+            slot,
+            isolation,
+            subjects,
+            body,
+            correction,
+            next,
+        })
+    }
+
+    // Error arms keep the original argument layout and receipt slots.
+    // Like the row continuation they terminate locally, without access to
+    // captured bags or a second capture, suspension or nested transaction.
+    fn cardinality_arm(&mut self, flow: Flow) -> Check<Box<Node>> {
+        let outer = std::mem::replace(&mut self.scope, Scope::Singleton);
+        let bindings = std::mem::take(&mut self.bindings);
+        let arm = self.flow(flow);
+        self.bindings = bindings;
+        self.scope = outer;
+        arm.map(Box::new)
+    }
+
     fn flow(&mut self, flow: Flow) -> Check<Node> {
         let failed = matches!(flow, Flow::Fail(_));
         let (test, yes, no) = match flow {
+            Flow::Atomic(isolation, body, next) => {
+                return self.atomic(isolation, *body, None, Some(next));
+            }
+            Flow::Saga(level, body, undo_level, undo, next) => {
+                let tail = match &*next {
+                    Flow::Saga(..) | Flow::Return(_) | Flow::Fail(_) => true,
+                    Flow::Atomic(_, last, exit) => {
+                        Self::participant(last) && matches!(**exit, Flow::Return(_))
+                    }
+                    _ => false,
+                };
+                if !tail || !Self::participant(&body) || !Self::participant(&undo) {
+                    return Err("saga requires commands with explicit abort edges".into());
+                }
+                self.saga = true;
+                return self.atomic(level, *body, Some((undo_level, undo)), Some(next));
+            }
+            Flow::Rollback(reason, handler) => {
+                let subjects = self.active.take().ok_or("rollback outside atomic block")?;
+                self.outcomes.insert(reason);
+                let handler = self.flow(*handler)?;
+                self.active = Some(subjects);
+                return Ok(Node::Rollback(Box::new(handler)));
+            }
             Flow::DurableCut { resume } => return self.wait(Wait::checkpoint(resume)),
             Flow::Timer { due_at, next } => {
                 return self.wait(Wait::timer(self.input, due_at, next));
@@ -415,7 +554,9 @@ impl<'a> Compiler<'a> {
                 return self.wait(Wait::signal(self.input, clauses, policy));
             }
             Flow::Advance => {
-                if !matches!(self.scope, Scope::Iteration | Scope::ParallelRow) {
+                if self.active.is_none()
+                    && !matches!(self.scope, Scope::Iteration | Scope::ParallelRow)
+                {
                     return Err("advance outside iteration".into());
                 }
                 return Ok(Node::Advance);
@@ -440,13 +581,20 @@ impl<'a> Compiler<'a> {
                 Box::new(Flow::Return(empty)),
             ),
             Flow::One(name, empty, multiple, rest) => {
+                // The compact encoding of two returns has the same semantics.
+                return self.flow(Flow::MatchOne(
+                    name,
+                    Box::new(Flow::Return(empty)),
+                    Box::new(Flow::Return(multiple)),
+                    rest,
+                ));
+            }
+            Flow::MatchOne(name, empty, multiple, rest) => {
                 let slot = self.binding(&name)?;
-                self.outcomes.insert(empty.clone());
-                self.outcomes.insert(multiple.clone());
                 return Ok(Node::One {
                     slot,
-                    empty,
-                    multiple,
+                    empty: self.cardinality_arm(*empty)?,
+                    multiple: self.cardinality_arm(*multiple)?,
                     rest: self.row_program(slot, Scope::Singleton, *rest)?,
                 });
             }
@@ -628,10 +776,19 @@ impl Process {
         {
             return Err("workflow terminal cases do not match the result contract".into());
         }
+        if compiler.saga && self.durability.is_none() {
+            return Err("saga requires durable admission".into());
+        }
         let Compiler {
-            steps, can_fail, ..
+            steps,
+            can_fail,
+            scopes,
+            ..
         } = compiler;
         let program = Prepared {
+            receipt_base: 0,
+            atomic_isolation: self.atomic_isolation,
+            scopes,
             input: self.input,
             refinements,
             validation,
@@ -641,6 +798,20 @@ impl Process {
             entry,
             blocks,
         };
+        if program.atomic_isolation.is_some() && !program.scopes.is_empty() {
+            return Err("nested atomic workflows are unsupported".into());
+        }
+        if program.atomic_isolation.is_some() || !program.scopes.is_empty() {
+            if scope != Scope::Request
+                || (program.atomic_isolation.is_some() && self.durability.is_some())
+            {
+                return Err(
+                    "atomic workflows require serial admission, whole attempts must be ephemeral"
+                        .into(),
+                );
+            }
+            program.check_serial()?;
+        }
         if child {
             program.check_child()?;
         }
@@ -896,10 +1067,34 @@ pub(crate) struct Request<'a> {
     overrides: BTreeMap<usize, Row>,
 }
 
-// The interpreter owns control flow. Only the storage call changes when a
-// nonblocking repository replaces the in-memory index. The step slot is stable
-// within one compiled workflow and identifies a receipt for a non-looping task.
+// A storage fault drops the active transaction. Only a normal decision can
+// explicitly commit or roll back before following another control edge.
+#[derive(Clone, Copy)]
+pub(crate) enum TransactionEnd {
+    Commit,
+    Rollback,
+}
+
+// The interpreter owns control flow. The step slot is stable within one
+// compiled workflow and identifies a receipt for a non-looping task.
 pub(crate) trait StepExecutor<E>: Sync {
+    fn begin(
+        &self,
+        _slot: usize,
+        _isolation: Isolation,
+        _subjects: Vec<(usize, &str)>,
+    ) -> impl Future<Output = Check<()>> + Send {
+        std::future::ready(Err("atomic block requires a transaction interpreter".into()))
+    }
+    fn finish(&self, _end: TransactionEnd) -> impl Future<Output = Check<()>> + Send {
+        std::future::ready(Err("missing transaction interpreter".into()))
+    }
+
+    // Singleton subjects are known only after the row has been bound.
+    fn enlist(&self, _subjects: Vec<(usize, &str)>) -> impl Future<Output = Check<()>> + Send {
+        std::future::ready(Err("transaction cannot enlist query subjects".into()))
+    }
+
     fn immediate(&self) -> bool;
 
     // The interpreter, including local journal execution, owns branching.
@@ -944,18 +1139,133 @@ where
 impl Prepared {
     // Until occurrence paths include row/branch identity, a database-backed
     // receipt slot must execute at most once per activation.
-    #[cfg(feature = "databases")]
     pub(crate) fn check_serial(&self) -> Check<()> {
+        self.visit_scopes(|_, _, _| Ok(()))
+    }
+
+    /// Visit each block's operation slots, including scans, alternatives and
+    /// corrections. Only a sole command with commit/abort edges can publish
+    /// without retaining provisional state across tasks.
+    pub(crate) fn visit_scopes(
+        &self,
+        mut visit: impl FnMut(usize, usize, bool) -> Check<()>,
+    ) -> Check<()> {
         let mut pending = vec![&self.entry];
         while let Some(node) = pending.pop() {
             match node {
-                Node::Exit { .. } => (),
+                Node::Atomic {
+                    slot,
+                    subjects,
+                    body,
+                    next,
+                    correction,
+                    ..
+                } => {
+                    for &step in subjects {
+                        let single = matches!(&**body, Node::Decide(Test::Task(i), yes, no)
+                            if *i == step && matches!(**yes, Node::Advance)
+                            && matches!(**no, Node::Exit { failed: true, .. }));
+                        visit(*slot, self.steps[step].operation, single)?;
+                    }
+                    pending.extend([body.as_ref(), next.as_ref()]);
+                    pending.extend(correction.as_deref());
+                }
+                Node::Fetch(_, next) if self.atomic_isolation.is_some() => pending.push(next),
+                Node::Decide(Test::Nonempty(_), yes, no) if self.atomic_isolation.is_some() => {
+                    pending.extend([yes.as_ref(), no.as_ref()]);
+                }
+                Node::One {
+                    empty,
+                    multiple,
+                    rest,
+                    ..
+                } if self.atomic_isolation.is_some() => {
+                    pending.extend([empty.as_ref(), multiple.as_ref()]);
+                    rest.check_serial()?;
+                }
+                Node::Rollback(handler) => pending.push(handler),
+                Node::Advance | Node::Exit { .. } => (),
                 Node::Decide(Test::Task(_) | Test::Predicate(_), yes, no) => {
                     pending.extend([yes.as_ref(), no.as_ref()]);
                 }
                 _ => {
                     return Err("atomic receipt profile requires a finite serial workflow".into());
                 }
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "databases")]
+    pub(crate) fn transaction_input<'a>(
+        &'a self,
+        app: &Application,
+        key: &str,
+    ) -> Check<(Request<'a>, Row)> {
+        let args = vec![Value::Text(key.into())];
+        Ok((self.bind_row(app, args.clone())?, args))
+    }
+
+    #[cfg(feature = "databases")]
+    pub(crate) fn outcome_index(&self, token: &str) -> Check<usize> {
+        self.outcomes
+            .iter()
+            .position(|c| c == token)
+            .ok_or_else(|| "unknown workflow outcome".into())
+    }
+
+    #[cfg(feature = "databases")]
+    pub(super) fn check_transaction(
+        &self,
+        get: bool,
+        statuses: &[crate::plan::codec::Status],
+    ) -> Check<()> {
+        if self.atomic_isolation.is_none()
+            || !matches!(self.input.0.as_slice(), [(_, Kind::Text)])
+            || self.validation.is_some()
+        {
+            return Err(
+                "HTTP transaction requires a whole atomic workflow with one text key".into(),
+            );
+        }
+        // Check the same exit policy as the Lean linker, including the
+        // continuation's separate step table. A rejected command can also
+        // stage a receipt, so both edges require a compatible terminal.
+        let check = |token: &str, failed: bool, issued: bool| -> Check<()> {
+            let success = statuses[self.outcome_index(token)?].1 == 200;
+            if (failed && success) || (issued && !failed && !success) {
+                return Err(format!("transaction status conflicts with exit '{token}'"));
+            }
+            Ok(())
+        };
+        let mut pending = vec![(self, &self.entry, false)];
+        while let Some((program, node, issued)) = pending.pop() {
+            match node {
+                Node::Fetch(_, next) => pending.push((program, next, issued)),
+                Node::One {
+                    empty,
+                    multiple,
+                    rest,
+                    ..
+                } => {
+                    pending.extend([
+                        (program, empty.as_ref(), issued),
+                        (program, multiple.as_ref(), issued),
+                    ]);
+                    pending.push((rest, &rest.entry, issued));
+                }
+                Node::Decide(test, yes, no) => {
+                    let writes = matches!(test,Test::Task(i) if program.steps[*i].key.is_some() && program.steps[*i].payload.is_some());
+                    if get && writes {
+                        return Err("GET transaction cannot execute a command".into());
+                    }
+                    pending.extend([
+                        (program, yes.as_ref(), issued || writes),
+                        (program, no.as_ref(), issued || writes),
+                    ]);
+                }
+                Node::Exit { outcome, failed } => check(outcome, *failed, issued)?,
+                _ => return Err("unsupported transaction control flow".into()),
             }
         }
         Ok(())
@@ -1038,6 +1348,18 @@ impl<'a> Request<'a> {
             .or(self.program.steps[i].payload.as_ref())
     }
 
+    /// Resolve all subjects in the current argument layout. A singleton tail
+    /// acquires its own set after binding the observed row.
+    pub(crate) fn subjects<'b>(
+        &'b self,
+        app: &'b Application,
+    ) -> impl Iterator<Item = (usize, &'b str)> {
+        self.program.steps.iter().filter_map(|step| {
+            step.key
+                .map(|key| (app.ops[step.operation].root, self.key(key)))
+        })
+    }
+
     fn key(&self, slot: usize) -> &str {
         let Value::Text(key) = &self.input[slot] else {
             unreachable!()
@@ -1047,15 +1369,30 @@ impl<'a> Request<'a> {
 
     fn check_groups(&self, app: &Application, node: &Node) -> Check<()> {
         let (test, yes, no) = match node {
+            Node::Atomic {
+                body,
+                next,
+                correction,
+                ..
+            } => {
+                if let Some(undo) = correction {
+                    self.check_groups(app, undo)?;
+                }
+                self.check_groups(app, body)?;
+                return self.check_groups(app, next);
+            }
+            Node::Rollback(handler) => return self.check_groups(app, handler),
             Node::Decide(test, yes, no) => (test, yes, no),
             Node::Fetch(_, next) | Node::ForEach { next, .. } => {
                 return self.check_groups(app, next);
             }
-            Node::Wait(_)
-            | Node::One { .. }
-            | Node::Advance
-            | Node::Exit { .. }
-            | Node::Child { .. } => {
+            Node::One {
+                empty, multiple, ..
+            } => {
+                self.check_groups(app, empty)?;
+                return self.check_groups(app, multiple);
+            }
+            Node::Wait(_) | Node::Advance | Node::Exit { .. } | Node::Child { .. } => {
                 return Ok(());
             }
         };
@@ -1122,8 +1459,8 @@ impl<'a> Request<'a> {
             .expect("top-level workflow exit"))
     }
 
-    // Only a row action can advance without returning an outcome. Nested
-    // acquisition or traversal inside an action is rejected at admission.
+    // A row action advances to the next row. A lexical transaction
+    // intercepts its own advance and resumes after the commit.
     pub(crate) async fn walk<E: Send, F: Future<Output = Result<Vec<Json>, E>> + Send>(
         &self,
         app: &Application,
@@ -1152,7 +1489,7 @@ impl<'a> Request<'a> {
         let invoke = |i: usize| {
             let step = &self.program.steps[i];
             apply.invoke(
-                i,
+                self.program.receipt_base + i,
                 step.operation,
                 self.key(step.key.expect("local step")),
                 payload(i),
@@ -1173,13 +1510,83 @@ impl<'a> Request<'a> {
             }
         };
         let mut bags = BTreeMap::new();
+        // Replaying committed fallthroughs reconstructs the stack from the
+        // pinned program. A rollback never registers the current correction.
+        let mut after_commit: Option<(&Node, Option<&Node>)> = None;
+        let mut pending = Vec::new();
+        let mut unwinding = None;
         loop {
             match node {
+                Node::Atomic {
+                    slot,
+                    correction,
+                    isolation,
+                    subjects,
+                    body,
+                    next,
+                } => {
+                    let keys = subjects
+                        .iter()
+                        .filter_map(|i| {
+                            let step = &self.program.steps[*i];
+                            step.key
+                                .map(|k| (app.ops[step.operation].root, self.key(k)))
+                        })
+                        .collect();
+                    apply
+                        .begin(*slot, *isolation, keys)
+                        .await
+                        .map_err(invalid)?;
+                    after_commit = Some((next, correction.as_deref()));
+                    node = body;
+                }
+                Node::Rollback(handler) => {
+                    apply
+                        .finish(TransactionEnd::Rollback)
+                        .await
+                        .map_err(invalid)?;
+                    after_commit = None;
+                    node = handler;
+                }
+                Node::Advance => {
+                    if let Some((next, correction)) = after_commit.take() {
+                        apply
+                            .finish(TransactionEnd::Commit)
+                            .await
+                            .map_err(invalid)?;
+                        pending.extend(correction);
+                        node = next;
+                    } else if let Some(original) = unwinding {
+                        let Some(undo) = pending.pop() else {
+                            return Ok(Stop::Finished(Some((original, true))));
+                        };
+                        node = undo;
+                    } else {
+                        return Ok(Stop::Finished(None));
+                    }
+                }
                 Node::Exit { outcome, failed } => {
+                    if after_commit.take().is_some() {
+                        let end = if *failed {
+                            TransactionEnd::Rollback
+                        } else {
+                            TransactionEnd::Commit
+                        };
+                        apply.finish(end).await.map_err(invalid)?;
+                    }
+                    if unwinding.is_some() {
+                        // A correction declined. Return its intervention case
+                        // without releasing any earlier dependency.
+                        return Ok(Stop::Finished(Some((outcome, false))));
+                    }
+                    if *failed && let Some(undo) = pending.pop() {
+                        unwinding = Some(outcome.as_str());
+                        node = undo;
+                        continue;
+                    }
                     return Ok(Stop::Finished(Some((outcome, *failed))));
                 }
                 Node::Wait(wait) => return Ok(Stop::Waiting(wait)),
-                Node::Advance => return Ok(Stop::Finished(None)),
                 Node::Child { .. } => {
                     return Err(invalid("child requires journal dispatch".into()));
                 }
@@ -1199,14 +1606,20 @@ impl<'a> Request<'a> {
                     multiple,
                     rest,
                 } => {
-                    let row = match bags[slot].as_slice() {
-                        [] => return Ok(Stop::Finished(Some((empty, false)))),
-                        [row] => row,
-                        _ => return Ok(Stop::Finished(Some((multiple, false)))),
+                    let rows = &bags[slot];
+                    let [row] = rows.as_slice() else {
+                        node = if rows.is_empty() { empty } else { multiple };
+                        continue;
                     };
                     let mut input = self.input.clone();
                     input.extend_from_slice(row);
                     let bound = rest.bind_row(app, input).map_err(invalid)?;
+                    if self.program.atomic_isolation.is_some() {
+                        apply
+                            .enlist(bound.subjects(app).collect())
+                            .await
+                            .map_err(invalid)?;
+                    }
                     return Box::pin(bound.walk(app, apply, read, invalid))
                         .await
                         .map(Stop::Finished);
@@ -1806,6 +2219,36 @@ mod tests {
             _ => unreachable!(),
         });
         assert_eq!(result, Ok(1));
+    }
+
+    #[test]
+    fn saga_registration_requires_a_command_and_an_explicit_abort() {
+        use super::{Compiler, Flow, Target, Task};
+        let target = || Target {
+            id: "test/step".into(),
+            revision: 1,
+        };
+        let command = || Task::InvokeTransition(target(), "id".into(), Default::default());
+        let read = || Task::EvaluateRelation(target(), "id".into(), None);
+        let decline = || Flow::Fail("declined".into());
+        let perform = |task, yes, no| Flow::Perform(task, Box::new(yes), Box::new(no));
+        let valid = perform(command(), Flow::Advance, decline());
+        assert!(Compiler::participant(&perform(read(), decline(), valid)));
+        assert!(!Compiler::participant(&perform(
+            read(),
+            Flow::Advance,
+            decline()
+        )));
+        assert!(!Compiler::participant(&perform(
+            command(),
+            Flow::Advance,
+            Flow::Return("declined".into())
+        )));
+        assert!(!Compiler::participant(&perform(
+            command(),
+            Flow::Return("done".into()),
+            decline()
+        )));
     }
 
     #[test]

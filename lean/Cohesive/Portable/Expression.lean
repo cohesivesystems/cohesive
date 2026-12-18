@@ -22,8 +22,8 @@ inductive Expression (F : Type) : Scalar → Type where
   | le (a b : Expression F .integer) : Expression F .flag
   /-- Short-circuit conjunction. -/
   | both (a b : Expression F .flag) : Expression F .flag
-  /-- Evaluate only the selected Boolean alternative. -/
-  | choose (p a b : Expression F .flag) : Expression F .flag
+  /-- Evaluate only the selected scalar alternative. -/
+  | choose (p : Expression F .flag) (a b : Expression F k) : Expression F k
   /-- Exact addition, subject to the target's overflow obligations. -/
   | add (a b : Expression F .integer) : Expression F .integer
   /-- Exact subtraction with the same intermediate range obligations. -/
@@ -55,6 +55,17 @@ def checkInteger (n : Int) : Except String Unit := do
   unless Int64.minValue.toInt ≤ n && n ≤ Int64.maxValue.toInt do
     throw s!"integer literal {n} exceeds signed 64-bit range"
 
+-- Mapping composition can turn a direct nested read into a chain of
+-- selections from a copied object. Recover that same path without
+-- admitting arbitrary constructed objects as scalar operands.
+private def projectedPath [Monad m] [MonadExceptOf String m]
+    (left : ∀ {k}, Path s (.scalar k) → m F) (right : ∀ {k}, Path c (.scalar k) → m F) :
+    {t : Shape} → Expr s c (.object t) → Path t (.scalar k) → m F
+  | _, .left p, q => left (.down p q)
+  | _, .right p, q => right (.down p q)
+  | _, .get p e, q => projectedPath left right e (.down p q)
+  | _, _, _ => throw "unsupported object expression"
+
 /-- Project the executable scalar fragment. Callers resolve each binding and
 register or reject enum literals. Arithmetic admission is context dependent. -/
 def Expression.lower [Monad m] [MonadExceptOf String m]
@@ -76,6 +87,12 @@ def Expression.lower [Monad m] [MonadExceptOf String m]
     return .choose (← lower left right useEnum p) (← lower left right useEnum a) (← lower left right useEnum b)
   | _, .add a b => do return .add (← lower left right useEnum a) (← lower left right useEnum b)
   | _, .sub a b => do return .sub (← lower left right useEnum a) (← lower left right useEnum b)
-  | _, .get .. => throw "unsupported object expression"
+  | _, .get p e => do return .field (← projectedPath left right e p)
+
+/-- Shared relational bindings. Only required records can occur inside paths. -/
+def Expression.paths [Monad m] [MonadExceptOf String m]
+    (useEnum : EnumSchema → m Unit) (e : Expr l r (.scalar k)) :
+    m (Expression (Selection (List String)) k) :=
+  lower (fun p => pure (.left p.segments)) (fun p => pure (.right p.segments)) useEnum e
 
 end Cohesive.Portable.IR

@@ -8,6 +8,9 @@ references, a typed release command, a record event and a closed result.
 The [standalone fulfillment plan](#standalone-fulfillment) tracks reference
 application parity and benchmark participation.
 
+The [relational programming plan](design/Relational.md) tracks shared typed
+projections, materialization, temporal evidence and infrastructure qualification.
+
 The [encoding plan](design/Encoding.md) separates semantic identity, artifact bytes
 and prepared plans. JSON remains the default. Use `cohesive build --framed`
 for verified application requirements and a semantic SHA-256 fingerprint.

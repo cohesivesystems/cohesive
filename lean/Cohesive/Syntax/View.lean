@@ -52,12 +52,6 @@ scoped syntax:lead atomic(viewKeyword ident "fun") ident "=>" viewBody : term
 /-- Bind an inline view to a keyed GET inheriting limits unless overridden. -/
 scoped syntax:lead atomic("." &"getView") term:max term:max ident ("(" &"limits" ":=" term ")")? "fun" ident "=>" viewBody : term
 
-private def scopedPath (binder source : Ident) : MacroM Ident := do
-  let (receiver, path) ← ExpressionSyntax.splitField source "expected a scoped field selection"
-  unless binder.getId == receiver.getId do
-    Macro.throwErrorAt source s!"expected a field of '{binder.getId}'"
-  return path
-
 private def applyProjection (binder : Ident) (use : TSyntax `viewUse) : MacroM Term := do
   let `(viewUse| $fn:ident $args:term*) := use | Macro.throwUnsupported
   let some row := args.back? | Macro.throwUnsupported
@@ -84,7 +78,7 @@ private def viewColumns (binder : Ident) (fields : Array (TSyntax `viewEntry)) :
       | `(viewColumn| [$name:ident] := $p:ident $[ [*].$tail:ident ]*) =>
         pure ((name : Term), p, tail)
       | _ => Macro.throwUnsupported
-    let p ← scopedPath binder source
+    let p ← ExpressionSyntax.scopedPath binder source
     columns := columns.push (← withRef source
       `([ProjectedField.mk $label (path% $p $[ [*].$more:ident ]*)]))
   Schema.checkFieldNames names
@@ -112,8 +106,8 @@ macro_rules
     let `(viewItems| for $item:ident in $source:ident orderBy $key:ident => $result:viewResult) :=
       items | Macro.throwErrorAt items "expected for ... in ... orderBy ..."
     if item.getId == root.getId then Macro.throwErrorAt item "view item shadows the root"
-    let collection ← scopedPath root source
-    let order ← scopedPath item key
+    let collection ← ExpressionSyntax.scopedPath root source
+    let order ← ExpressionSyntax.scopedPath item key
     let columns ← itemProjection item result
     `(({ collection := path% $collection, orderBy := path% $order, columns := $columns,
          parent := $parent } : OrderedView $query))

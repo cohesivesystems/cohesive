@@ -83,7 +83,9 @@ example : True := by
     let _ : Workflow DemandFilter Review :=
       workflow "bad" 1 fun input => do
         let rows ← fetch demand { orderId := input.orderId, minimum := input.minimum }
-        let item ← require one rows empty .absent many .multiple
+        let item ← require one rows else
+          | .empty => return .absent
+          | .many => return .multiple
         require item.sku <= input.minimum else .bulk
         return .standard
   trivial

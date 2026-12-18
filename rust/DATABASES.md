@@ -182,9 +182,15 @@ With a limit of four, an occupied slot in the first four rows yields
 assignments in the same batch can succeed and stay committed. Use plain
 `for` when each row must succeed before the next starts.
 
-For a single result, the `review` workflow uses
-`let line ← require one lines empty .absent many .multiple`. Only the
-single-row case reaches the next statement with `line` in scope. With the same HTTP host
+The `review` workflow distinguishes missing and ambiguous results.
+
+```lean
+let line ← require one lines else
+  | .empty => return .absent
+  | .many => return .multiple
+```
+
+Only the single-row case reaches the next statement with `line` in scope. With the same HTTP host
 running, try two thresholds and inspect the local assignment.
 
 ```sh

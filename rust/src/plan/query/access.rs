@@ -49,6 +49,48 @@ pub(super) struct Join<'a> {
     pub matched: &'a Columns<Expr<Path>>,
 }
 
+impl Join<'_> {
+    /// Both renderers need the lookup keys even when projection omits them.
+    pub(super) fn dependencies(
+        &self,
+        left: &mut BTreeSet<usize>,
+        path: &str,
+    ) -> Admission<BTreeSet<usize>> {
+        left.insert(self.left_key);
+        let mut right = BTreeSet::from([self.right.key]);
+        for (_, expr) in self.matched {
+            match expr {
+                Expr::Entity(p) if p.len() == 1 => {
+                    left.insert(p[0]);
+                }
+                Expr::Command(p) if p.len() == 1 => {
+                    right.insert(p[0]);
+                }
+                _ => {
+                    return Err(reject(
+                        RejectionCode::Projection,
+                        path,
+                        "requires direct column projections",
+                    ));
+                }
+            }
+        }
+        Ok(right)
+    }
+
+    pub(super) fn require_affinity(&self, left: &Input<'_>, path: &str) -> Admission<()> {
+        let other = self.right.binding;
+        if other.domain != left.binding.domain || !left.binding.adapter.can_join(&other.adapter) {
+            return Err(reject(
+                RejectionCode::CrossSourceJoin,
+                path,
+                "left join needs one execution domain and native adapter profile",
+            ));
+        }
+        Ok(())
+    }
+}
+
 pub(super) struct Lookup<'a> {
     pub left: Input<'a>,
     pub join: Option<Join<'a>>,
@@ -104,19 +146,57 @@ impl<'a> Input<'a> {
     }
 }
 
-pub(super) fn equality(p: &Expr<Path>, node: &str) -> Admission<(usize, usize)> {
+pub(super) fn direct_equality(p: &Expr<Path>) -> Option<(usize, usize)> {
     if let Expr::Eq(a, b) = p
         && let (Expr::Entity(a), Expr::Command(b)) | (Expr::Command(b), Expr::Entity(a)) =
             (&**a, &**b)
         && let ([x], [y]) = (a.as_slice(), b.as_slice())
     {
-        return Ok((*x, *y));
+        return Some((*x, *y));
     }
-    Err(reject(
-        RejectionCode::Predicate,
-        node,
-        "requires indexed equality between direct fields of both bindings",
-    ))
+    None
+}
+
+pub(super) fn equality(p: &Expr<Path>, node: &str) -> Admission<(usize, usize)> {
+    direct_equality(p).ok_or_else(|| {
+        reject(
+            RejectionCode::Predicate,
+            node,
+            "requires indexed equality between direct fields of both bindings",
+        )
+    })
+}
+
+pub(super) struct Predicate {
+    pub key: usize,
+    pub param: usize,
+    pub flag: Option<(usize, bool)>,
+}
+
+pub(super) fn predicate(p: &Expr<Path>, path: &str) -> Admission<Predicate> {
+    // Preserve the mandatory indexed lookup. Only a conjunction with
+    // a direct Boolean equality can refine it, in either order.
+    let flag_test = |expr: &Expr<Path>| {
+        if let Expr::Eq(a, b) = expr
+            && let (Expr::Entity(p), Expr::Lit(Value::Flag(v)))
+            | (Expr::Lit(Value::Flag(v)), Expr::Entity(p)) = (&**a, &**b)
+            && let [slot] = p.as_slice()
+        {
+            Some((*slot, *v))
+        } else {
+            None
+        }
+    };
+    let (lookup, flag) = match p {
+        Expr::Both(a, b) => match (flag_test(a), flag_test(b)) {
+            (Some(f), None) => (&**b, Some(f)),
+            (None, Some(f)) => (&**a, Some(f)),
+            _ => (p, None),
+        },
+        _ => (p, None),
+    };
+    let (key, param) = equality(lookup, path)?;
+    Ok(Predicate { key, param, flag })
 }
 
 impl<'a> Lookup<'a> {
@@ -162,28 +242,7 @@ impl<'a> Lookup<'a> {
         let Filter(scan, p) = &**driver else {
             return Err(unsupported(driver, path));
         };
-        // Preserve the mandatory indexed lookup. Only a conjunction with
-        // a direct Boolean equality can refine it, in either order.
-        let flag_test = |expr: &Expr<Path>| {
-            if let Expr::Eq(a, b) = expr
-                && let (Expr::Entity(p), Expr::Lit(Value::Flag(v)))
-                | (Expr::Lit(Value::Flag(v)), Expr::Entity(p)) = (&**a, &**b)
-                && let [slot] = p.as_slice()
-            {
-                Some((*slot, *v))
-            } else {
-                None
-            }
-        };
-        let (lookup, flag) = match p {
-            Expr::Both(a, b) => match (flag_test(a), flag_test(b)) {
-                (Some(f), None) => (&**b, Some(f)),
-                (None, Some(f)) => (&**a, Some(f)),
-                _ => (p, None),
-            },
-            _ => (p, None),
-        };
-        let (key, param) = equality(lookup, path)?;
+        let Predicate { key, param, flag } = predicate(p, path)?;
         let left = input(
             scan,
             key,
@@ -195,26 +254,18 @@ impl<'a> Lookup<'a> {
         )?;
         let mut left_slots = BTreeSet::new();
         let mut right_slots = BTreeSet::new();
-        for (_, expr) in required.iter().chain(join.iter().flat_map(|j| j.matched)) {
-            match expr {
-                Expr::Entity(p) => {
-                    left_slots.insert(p[0]);
-                }
-                Expr::Command(p) if join.is_some() => {
-                    right_slots.insert(p[0]);
-                }
-                _ => {
-                    return Err(reject(
-                        RejectionCode::Projection,
-                        "root",
-                        "requires direct column projections",
-                    ));
-                }
-            }
+        for (_, expr) in required {
+            let Expr::Entity(p) = expr else {
+                return Err(reject(
+                    RejectionCode::Projection,
+                    "root",
+                    "requires direct column projections",
+                ));
+            };
+            left_slots.insert(p[0]);
         }
         if let Some(j) = &join {
-            left_slots.insert(j.left_key);
-            right_slots.insert(j.right.key);
+            right_slots = j.dependencies(&mut left_slots, "root")?;
             j.right.validate(q, &right_slots)?;
         }
         let filter_only = flag.filter(|(slot, _)| left_slots.insert(*slot));
@@ -235,15 +286,8 @@ impl<'a> Lookup<'a> {
 
     pub fn statement(&self) -> Admission<(Dialect, Stage)> {
         let binding = self.left.binding;
-        if let Some(j) = &self.join
-            && (j.right.binding.domain != binding.domain
-                || !binding.adapter.can_join(&j.right.binding.adapter))
-        {
-            return Err(reject(
-                RejectionCode::CrossSourceJoin,
-                "root",
-                "left join needs one execution domain and native adapter profile",
-            ));
+        if let Some(j) = &self.join {
+            j.require_affinity(&self.left, "root")?;
         }
         binding.adapter.compile(self, None)
     }

@@ -6,7 +6,7 @@ use super::{Catalog, Check, Kind, Shape, Value, expect};
 pub(super) use super::codec::Expr;
 
 pub(super) struct Bindings<'a> {
-    // Only v7 transition expressions carry overflow verification.
+    // Imports and queries check overflow at evaluation. Transition arithmetic also requires v7 verification.
     pub(super) arithmetic: bool,
     pub(super) state: &'a Shape,
     pub(super) command: &'a Shape,
@@ -37,7 +37,41 @@ impl Read for usize {
     }
 }
 
+impl Shape {
+    /// Bind named expressions in contract order. Each projection supplies
+    /// its lexical environment and field-specific cardinality rules.
+    pub(super) fn bind_fields<A, B>(
+        &self,
+        role: &str,
+        fields: Vec<(String, A)>,
+        bind: impl Fn(A, Kind) -> Check<B>,
+    ) -> Check<Vec<(String, B)>> {
+        if fields.len() != self.0.len() {
+            return Err(format!("{role} field count does not match contract"));
+        }
+        let mut bound = Vec::with_capacity(fields.len());
+        for ((name, expr), (expected, kind)) in fields.into_iter().zip(&self.0) {
+            if &name != expected {
+                return Err(format!("{role}: expected field '{expected}', got '{name}'"));
+            }
+            let expr = bind(expr, kind.clone()).map_err(|e| format!("{role}.{name}: {e}"))?;
+            bound.push((name, expr));
+        }
+        Ok(bound)
+    }
+}
+
 impl Bindings<'_> {
+    /// Resolve all output slots once for events and interaction records.
+    pub(super) fn projection(
+        &self,
+        role: &str,
+        fields: Vec<(String, Expr<String>)>,
+        shape: &Shape,
+    ) -> Check<Vec<(String, Expr<usize>)>> {
+        shape.bind_fields(role, fields, |expr, kind| self.checked(expr, kind))
+    }
+
     pub(super) fn checked<F: Field>(&self, e: Expr<F>, kind: Kind) -> Check<Expr<F::Slot>> {
         let (v, k) = self.bind(e)?;
         expect(k, kind)?;
@@ -80,7 +114,13 @@ impl Bindings<'_> {
             Sub(a, b) if self.arithmetic => (Sub(integer(a)?, integer(b)?), Integer),
             Add(..) | Sub(..) => return Err("arithmetic requires a v7 transition".into()),
             Both(a, b) => (Both(predicate(a)?, predicate(b)?), Flag),
-            Choose(p, a, b) => (Choose(predicate(p)?, predicate(a)?, predicate(b)?), Flag),
+            Choose(p, a, b) => {
+                let p = predicate(p)?;
+                let (yes, kind) = self.bind(*a)?;
+                kind.scalar()?;
+                let no = self.checked(*b, kind.clone())?;
+                (Choose(p, Box::new(yes), Box::new(no)), kind)
+            }
         })
     }
 }

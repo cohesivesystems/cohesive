@@ -4,7 +4,46 @@
 on the Lean semantics from #687. Start with the [examples](../lean/Examples/README.md)
 or [model roadmap](../lean/ROADMAP.md). The generic Rust host runs without .NET,
 Azure or application-specific Rust code. The [standalone G0 example](examples/fulfillment/)
-adds a custom HTTP adapter and PostgreSQL process-step receipts.
+uses Lean-defined imports, HTTP routes and PostgreSQL process-step receipts.
+For an ordered collection with optional lookups, compile a
+[rooted mapping](../lean/design/Storage.md#map-one-finite-snapshot) with
+`cohesive mapping ENTRY FILE`. The command `cohesive-runtime mapping FILE`
+reads one complete JSON snapshot per line. For [paged PostgreSQL publication](../lean/design/Storage.md#publish-a-rooted-projection-in-postgresql),
+use `mapping-backfill` to prepare, rebuild and read a named view.
+Inspect [recovery progress](../lean/design/Storage.md#inspect-and-resume-an-interrupted-build)
+with `mapping-backfill FILE status NAME`. Reissue `build NAME SIZE` on
+stable inputs to resume a private generation from its committed cursor.
+For [incremental maintenance](../lean/design/Storage.md#refresh-a-published-rooted-projection),
+`mapping-backfill FILE impact` explains a logical change from stdin and
+`mapping-backfill FILE apply NAME SIZE` refreshes the affected owners atomically.
+For [optional lookup changes](../lean/design/Storage.md#reverse-lookup-changes)
+the published index also tracks requests for missing targets. Run `init`
+and rebuild legacy lookup views before sending changes.
+The `databases` feature supports [PostgreSQL lookups](../lean/design/Storage.md#combine-postgresql-and-mongodb-lookups)
+on roots and children. Null references produce no request or dependency.
+Build with `--features mongodb` to [enrich a child collection](../lean/design/Storage.md#enrich-a-child-collection-from-mongodb)
+from a separate MongoDB database during a PostgreSQL rebuild or refresh.
+For [live SQLite mappings](../lean/design/Storage.md#filter-a-lookup-across-sqlite-databases),
+use `mapping-explain FILE` to inspect snapshot boundaries and local evaluation,
+then `mapping-live FILE` to send one argument object per line. The latter
+requires the databases feature. With that feature, use `mapping-serve FILE`
+to [serve the declared GET](../lean/design/Storage.md#publish-a-paged-get)
+over the same read-only drivers. For [single-row edits](../lean/design/Storage.md#update-one-existing-row)
+use a separate `mapping-update` artifact and a writable file binding. [Cursor GETs](../lean/design/Storage.md#cursor-gets)
+require a signing key. See [relational pagination](../lean/design/Storage.md#relational-pagination)
+for ordered windows and placement limits. For live PostgreSQL data, see
+[ranked picking](../lean/design/Storage.md#read-a-ranked-page-from-live-tables).
+
+With `--features databases`, both `cohesive` and `cohesive-runtime` accept
+`seed DEPLOYMENT FILE`, [`import DEPLOYMENT FILE`](examples/fulfillment/README.md#write-to-an-installed-store),
+[`recommend-indexes DEPLOYMENT [OBSERVATIONS]`](../lean/design/Storage.md#review-missing-indexes-before-deployment),
+`prepare-indexes DEPLOYMENT`, `inspect-infra DEPLOYMENT` and `serve DEPLOYMENT`.
+Index recommendations use the compiled deployment offline. Provisioning and
+live schema inspection remain separate commands.
+See the [fresh-store example](examples/fulfillment/README.md#run-the-service)
+for resource names and the offline setup gate.
+
+See [transactional query materialization](PUBLICATION.md) for a persisted GET backed by a PostgreSQL trigger and the operator repair command.
 
 ## Runtime layout
 
@@ -90,6 +129,9 @@ producer. Source locations refer to the export declaration.
   Input decoding and intermediate rows still materialize in memory. Use
   bounded local fixtures. The memory runner provides no byte limit, HTTP
   route or browser query binding.
+
+For adapter authors, see [SQL construction](SQL.md) for typed statements,
+dialect checks and parameter binding.
 
 See [Inspect query placement](PLACEMENT.md) to compare the same artifact
 under memory, PostgreSQL and bounded mixed policies before reading any rows.

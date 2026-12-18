@@ -368,16 +368,20 @@ impl Prepared {
 }
 
 impl Plan {
-    /// A workflow supplies a complete typed row, so defaults and JSON decoding
-    /// have already been resolved. Apply the same rules as a direct invocation.
+    /// Workflows and imports supply complete typed rows. The projection
+    /// resolves every slot, so only the command rules remain to be checked.
     #[cfg(feature = "host")]
-    pub(super) fn check_workflow_command(&self, row: &Row) -> Check<()> {
+    pub(super) fn check_projected_command(&self, row: &Row) -> Check<()> {
         if let Some(input) = &self.validation {
-            input.check_row(row).map_err(|reason| {
-                format!("{}: invalid workflow command ({reason})", self.operation)
-            })?;
+            input.check_row(row)?;
         }
         Ok(())
+    }
+
+    #[cfg(feature = "host")]
+    pub(super) fn check_workflow_command(&self, row: &Row) -> Check<()> {
+        self.check_projected_command(row)
+            .map_err(|reason| format!("{}: invalid workflow command ({reason})", self.operation))
     }
 
     /// Shared command admission for HTTP, validation and preview. The resulting

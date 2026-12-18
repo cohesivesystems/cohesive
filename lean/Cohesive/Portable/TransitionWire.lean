@@ -136,4 +136,20 @@ structure Validation where
   rules : List (Rule String)
   deriving Lean.ToJson
 
+/-- Flattened operation and owner identities for a named point read. -/
+structure Read where
+  /-- Projection identity. -/
+  id : String
+  /-- Exact revision of the projection. -/
+  revision : Nat
+  /-- Owning declared entity. -/
+  target : String
+  /-- Exact revision of the owning row contract. -/
+  targetRevision : Nat
+  /-- Compact direct selectors. Empty when the expression projection is present. -/
+  columns : List (String × String)
+  /-- Complete ordered projection if any output requires computation. -/
+  computed? : Option (List (String × Expr String)) := none
+  deriving Lean.ToJson
+
 end Cohesive.Portable.Wire

@@ -15,16 +15,18 @@ order and attaching the verification marker only after solver checks.
 namespace Cohesive.Portable
 open Lean (Json toJson)
 
-private def endpoint : IR.Application.Endpoint → Wire.Endpoint
-  | .jsonLines method op => .jsonLines method op.target
-  | .view name path target policy => .view name path target policy
-  | .admission name path target policy => .admission name path target policy
+private def endpoint : IR.Application.Endpoint → Except String Wire.Endpoint
+  | .materialized name .. => throw s!"{name}: materialized reads require a deployment"
+  | .jsonLines method op => pure (.jsonLines method op.target)
+  | .view name path target policy => pure (.view name path target policy)
+  | .transaction name method path target statuses query => pure (.transaction name method path target statuses query)
+  | .admission name path target policy => pure (.admission name path target policy)
   | .http route =>
     let (reply, statuses) := match route.operation with
       | .command _ options => (options.reply, options.statuses)
       | _ => (.standard, [])
     let target := route.operation.target
-    match reply with
+    pure <| match reply with
     | .standard => .http route.name route.path target statuses
     | .decision => .decision route.name route.path target statuses none
     | .action query input errors => .action route.name route.path target statuses query input errors
@@ -50,7 +52,7 @@ private def encodeApplication (d : IR.Application.Definition) :
     entities := ← d.entities.mapM (moduleSpec d.repository)
     queries? := some (← d.queries.mapM IR.Query.Document.toWire)
     workflows := ← d.workflows.mapM IR.Process.Document.toWire
-    endpoints := d.endpoints.map endpoint }
+    endpoints := ← d.endpoints.mapM endpoint }
 
 /-- Inspect derived process bodies as JSON, including scheduler-only instructions.
 This checks local symbols and control transfers without invoking a solver or host.
@@ -74,6 +76,14 @@ private def verifyApplication (app : Application) : IO IR.Application.Definition
 def Application.verifiedDefinition (app : Application) : IO (IR.Application.Definition × Json) := do
   let d ← verifyApplication app
   return (d, toJson (← IO.ofExcept (encodeApplication d)))
+
+/-- Deployment-only bindings are linked and checked alongside other endpoints.
+The deployment serializes them separately, so adding a store or route does
+not change the digest identifying the underlying execution program. -/
+def Application.verifiedDeployment (app : Application) : IO (IR.Application.Definition × Json) := do
+  let d ← verifyApplication app
+  let endpoints := d.endpoints.filter fun e => !(e matches .materialized ..)
+  return (d, toJson (← IO.ofExcept (encodeApplication { d with endpoints })))
 
 /-- Publish the original JSON profile with the same verification gate as framed builds. -/
 def Application.verifiedModel (app : Application) : IO Json := do

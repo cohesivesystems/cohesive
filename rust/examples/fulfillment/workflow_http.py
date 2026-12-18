@@ -11,7 +11,7 @@ import tempfile
 from check import ROOT, send, serve, temporary_postgres
 from recovery import interrupt, until
 
-# No JSON Lines alias for the workflow. A second binding for the same workflow
+# No JSON Lines aliases, even for imported roots. A second binding for the same workflow
 # tests that visibility is scoped to an admission, not just the operation type.
 SOURCE = """import Examples.Shared.LocalInfra
 open Cohesive Cohesive.Portable Cohesive.Infra Benchmark
@@ -74,13 +74,44 @@ def api : Application :=
       { name := "jobs", endpoints := [
         job "start" "/jobs" "inspect" "/jobs/{id}/state",
         job "other" "/other" "observe" "/other/{id}" ] },
-      reads,
-      { name := "local", endpoints := [
-        .jsonLines "order" orderSummary, .jsonLines "stock" stockSummary,
-        .jsonLines "reservation" byId ] } ] }
+      reads ] }
+
+def db := { database with connection := "jobsDb" }
+
+abbrev Balance := shape { onHand : integer, held : integer }
+abbrev Product := shape { code : text, externalId : text, stock : object Balance }
+abbrev ImportedLine := shape { id : text, orderId : text, product : text, quantity : integer }
+
+def jobImport := dataImport {
+  sources {
+    sales : collection (Storage.importShape Order)
+    products : collection Product
+    lines : collection ImportedLine
+  }
+
+  seed Order from sales
+
+  seed InventoryItem from products as p {
+    sku := p.code
+    available := p.stock.onHand - p.stock.held
+  }
+
+  seed Reservation from lines as line {
+    id := line.id
+    orderId := line.orderId
+    sku := lookup p in products
+      where line.product == p.externalId
+      expect exactlyOne
+      select p.code
+    quantity := line.quantity
+    released := false
+  }
+}
 
 def main : IO Unit := (realize api { localInfra with
-  processes := .postgres database
+  resources := [.postgres db]
+  imports := jobImport
+  processes := .postgres db
   admission := { capacity := 1 } }).exportVerified
 """
 
@@ -221,14 +252,34 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--bin", type=Path, default=ROOT / "rust/target/release")
     args = parser.parse_args()
-    args.host = args.bin.resolve() / "examples/fulfillment"
+    args.host = args.bin.resolve() / "cohesive-runtime"
     with tempfile.TemporaryDirectory() as directory:
         tmp = Path(directory)
         artifact = compile_client(tmp, args.bin.resolve() / "cohesive")
-        seed = dict(orders=[dict(id="A", status="Draft"), dict(id="Café /?#", status="Draft")],
-                    inventory=[dict(sku="X", available=3)], reservations=[])
+        product = dict(code="X", externalId="ext1", stock=dict(onHand=5, held=2))
+        seed = dict(sales=[dict(id="A", status="Draft"), dict(id="Café /?#", status="Draft"),
+                           dict(id="B", status="Submitted")],
+                    products=[product],
+                    lines=[dict(id="seeded", orderId="B", product="ext1", quantity=1)])
         with temporary_postgres("postgres:17-alpine") as (url, sql):
-            with serve(args, tmp, url, seed, artifact, crash=True) as base:
+            # Failure in a later mapping cannot leave earlier rows or tables behind.
+            for products, reason in [
+                ([dict(product, stock=dict(onHand=0, held=1))], b"invalid stored"),
+                ([dict(product, stock=dict(onHand=-(2**63), held=1))], b"subtraction overflow"),
+                ([dict(product, stock=dict(onHand=1))], b"missing field 'held'"),
+                ([], b"lines[0]: sku: missing lookup"),
+                ([product, dict(product, code="Y")], b"lines[0]: sku: ambiguous lookup"),
+            ]:
+                bad = tmp / "invalid.json"
+                bad.write_text(json.dumps(dict(seed, products=products)))
+                result = subprocess.run([args.host, "seed", artifact, bad], timeout=10, capture_output=True,
+                                        env=dict(os.environ, COHESIVE_RESOURCE_jobsDb=url, COHESIVE_SETUP="1"))
+                assert result.returncode and reason in result.stderr, result.stderr
+                assert sql("SELECT to_regnamespace('cohesive') IS NULL;") == "t"
+            with serve(args, tmp, url, seed, artifact, crash=True, coordinator="jobsDb") as base:
+                assert send(base, "GET", "/jobs/B/summary", 200) == dict(
+                    state="Submitted", stocks=[3], lines=[dict(line="seeded", available=3)])
+                assert sql("SELECT body->>'released' FROM cohesive.entities WHERE key='seeded'") == "false"
                 interrupt(sql, "true")
                 send(base, "POST", "/fulfillment", 404, {})
                 send(base, "POST", "/jobs", 400, dict(requestId="r", orderId="A", sku="X", quantity=1))
@@ -241,7 +292,7 @@ def main():
                 send(base, "GET", path, 400, {})
                 until(lambda: sql("SELECT is_called FROM interrupted") == "t")
             sql("DROP TRIGGER interrupt ON cohesive.invocations;")
-            with serve(args, tmp, url, None, artifact) as base:
+            with serve(args, tmp, url, None, artifact, coordinator="jobsDb") as base:
                 until(lambda: send(base, "GET", path, (202, 200)))
                 assert client(tmp, base, False) == path
                 assert sql("SELECT count(*) FROM cohesive.invocations") == "1"

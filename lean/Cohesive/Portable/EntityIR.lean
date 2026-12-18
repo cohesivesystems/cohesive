@@ -1,4 +1,5 @@
 import Cohesive.Portable.Expression
+import Cohesive.Storage.Materialization
 import Cohesive.Portable.SchemaIR
 
 /-!
@@ -43,6 +44,19 @@ structure EntityReference where
   target : EntityContract
   deriving BEq
 
+/-- Scalar-only projections preserve the expression kind at each position. -/
+inductive ScalarColumn (F : Type) : Contract → Type where
+  /-- Typed expression with field selectors in the enclosing lexical scope. -/
+  | scalar (value : Expression F k) : ScalarColumn F (.scalar k)
+
+/-- Compare output labels and contracts before comparing their expressions. -/
+def sameFields (eq : ∀ {k}, f k → f k → Bool) :
+    Projection f a → Projection f b → Bool
+  | .nil, .nil => true
+  | .cons (name := n) (k := k) x xs, .cons (name := m) (k := l) y ys =>
+    n == m && (if h : l = k then eq x (h ▸ y) else false) && sameFields eq xs ys
+  | _, _ => false
+
 /-- Portable point projection. Keep output type and field order even when
 the current reader can reconstruct those types from the source. -/
 structure ReadDefinition where
@@ -52,8 +66,21 @@ structure ReadDefinition where
   owner : EntityContract
   /-- Projected contracts in declaration order. -/
   result : Shape
-  /-- Output name and selected source field, including renames. -/
-  columns : List (String × String)
+  /-- One typed expression for each output field. -/
+  columns : Projection (ScalarColumn String) result
+
+instance : BEq ReadDefinition where
+  beq a b := a.target == b.target && a.owner == b.owner &&
+    sameFields (fun | .scalar x, .scalar y => x == y) a.columns b.columns
+
+/-- Resolved query, identity field and required visibility. The key is logical. -/
+structure Materialization where
+  /-- The query determines both the result layout and the stable identity. -/
+  projection : ReadDefinition
+  /-- Direct result label selecting the source entity identity. -/
+  key : String
+  /-- Guarantee independent of the realizing store. -/
+  maintenance : Storage.Maintenance
   deriving BEq
 
 /-- A typed creation template for an absent subject. Only the identity field

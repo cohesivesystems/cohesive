@@ -37,6 +37,26 @@ macro_rules
       | some links => `(Binding.declared $root $links)
     `(({ «schema» := ($root).schema, root := $binding, $fields:structInstField,* } : EntityModule))
 
+open scoped Cohesive.ExpressionSyntax
+open Lean.Parser.Term in
+/-- Inline references are selectors on the declared root. The invariant has
+only an entity binding. Remaining fields use the ordinary module types. -/
+scoped syntax "entityModule" ident "{" &"references" "{" (ident "→" ident ","?)+ "}"
+  &"invariant" ":=" cohesiveExpr ","? (withPosition(structInstField) ","?)+ "}" : term
+
+open Lean Lean.Parser.Term in
+macro_rules
+  | `(entityModule $root:ident {
+        references { $[$keys:ident → $targets:ident $[,]?]* }
+        invariant := $inv:cohesiveExpr $[,]?
+        $[$fields:structInstField $[,]?]* }) => do
+    Schema.checkFieldNames keys "reference"
+    let refs ← (keys.zip targets).mapM fun (key, target) => withRef key do
+      `(Entity.references $root (path% $key) $target)
+    let test ← ExpressionSyntax.lower "entity" none inv
+    `(entityModule $root references [$refs,*] {
+        invariant := $test, $fields:structInstField,* })
+
 /-- Resolve HTTP cases from the expected outcome type and check the complete table. -/
 syntax "respond" "{" (ident "=>" num),+ "}" : term
 open Lean in

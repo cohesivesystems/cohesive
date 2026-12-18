@@ -59,6 +59,10 @@ pub(crate) enum Capability {
     AtomicEntity,
     #[serde(rename = "atomic-receipts")]
     AtomicReceipts,
+    #[serde(rename = "atomic-workflows")]
+    AtomicWorkflows,
+    #[serde(rename = "cardinality-handlers")]
+    CardinalityHandlers,
     #[serde(rename = "catalog-query")]
     CatalogQuery,
     #[serde(rename = "checked-i64")]
@@ -81,6 +85,8 @@ pub(crate) enum Capability {
     HttpAction,
     #[serde(rename = "http-admission")]
     HttpAdmission,
+    #[serde(rename = "http-transaction")]
+    HttpTransaction,
     #[serde(rename = "http-view")]
     HttpView,
     #[serde(rename = "initializers")]
@@ -93,10 +99,14 @@ pub(crate) enum Capability {
     Navigation,
     #[serde(rename = "ordered-bags")]
     OrderedBags,
+    #[serde(rename = "pagination")]
+    Pagination,
     #[serde(rename = "point-reads")]
     PointReads,
     #[serde(rename = "refinements")]
     Refinements,
+    #[serde(rename = "saga-compensation")]
+    SagaCompensation,
     #[serde(rename = "serialized-commands")]
     SerializedCommands,
     #[serde(rename = "transitions")]
@@ -110,6 +120,8 @@ impl TryFrom<String> for Capability {
         match token.as_str() {
             "atomic-entity" => Ok(Self::AtomicEntity),
             "atomic-receipts" => Ok(Self::AtomicReceipts),
+            "atomic-workflows" => Ok(Self::AtomicWorkflows),
+            "cardinality-handlers" => Ok(Self::CardinalityHandlers),
             "catalog-query" => Ok(Self::CatalogQuery),
             "checked-i64" => Ok(Self::CheckedI64),
             "create-if-absent" => Ok(Self::CreateIfAbsent),
@@ -121,14 +133,17 @@ impl TryFrom<String> for Capability {
             "http" => Ok(Self::Http),
             "http-action" => Ok(Self::HttpAction),
             "http-admission" => Ok(Self::HttpAdmission),
+            "http-transaction" => Ok(Self::HttpTransaction),
             "http-view" => Ok(Self::HttpView),
             "initializers" => Ok(Self::Initializers),
             "json-lines" => Ok(Self::JsonLines),
             "named-events" => Ok(Self::NamedEvents),
             "navigation" => Ok(Self::Navigation),
             "ordered-bags" => Ok(Self::OrderedBags),
+            "pagination" => Ok(Self::Pagination),
             "point-reads" => Ok(Self::PointReads),
             "refinements" => Ok(Self::Refinements),
+            "saga-compensation" => Ok(Self::SagaCompensation),
             "serialized-commands" => Ok(Self::SerializedCommands),
             "transitions" => Ok(Self::Transitions),
             "workflows" => Ok(Self::Workflows),
@@ -173,7 +188,7 @@ pub(crate) enum Kind {
     Flag,
     #[serde(rename = "integer")]
     Integer,
-    #[serde(rename = "object", skip_deserializing)]
+    #[serde(rename = "object")]
     Object(Box<Shape>),
     #[serde(rename = "optional", skip_deserializing)]
     Optional(Box<Shape>),
@@ -185,7 +200,7 @@ pub(crate) enum Kind {
 #[serde(transparent)]
 pub(crate) struct Shape(pub(in crate::plan) Vec<(String, Kind)>);
 
-#[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct EnumSchema {
     pub(in crate::plan) id: String,
@@ -244,7 +259,7 @@ pub(crate) struct Domain {
     pub(in crate::plan) references: Vec<Reference>,
 }
 
-#[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Read {
     pub(in crate::plan) id: String,
@@ -253,6 +268,12 @@ pub(crate) struct Read {
     #[serde(rename = "targetRevision")]
     pub(in crate::plan) target_revision: u64,
     pub(in crate::plan) columns: Vec<(String, String)>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::plan::model::present"
+    )]
+    pub(in crate::plan) computed: Option<Vec<(String, Expr<String>)>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -274,7 +295,7 @@ pub(crate) enum Expr<F> {
     #[serde(rename = "le")]
     Le(Box<Self>, Box<Self>),
     #[serde(rename = "lit")]
-    Lit(super::model::Value),
+    Lit(crate::plan::model::Value),
     #[serde(rename = "sub")]
     Sub(Box<Self>, Box<Self>),
 }
@@ -329,7 +350,7 @@ pub(crate) enum Trigger {
 pub(crate) struct Substitution(
     pub(in crate::plan) String,
     pub(in crate::plan) Trigger,
-    pub(in crate::plan) super::model::Value,
+    pub(in crate::plan) crate::plan::model::Value,
 );
 
 #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -359,6 +380,38 @@ pub(crate) struct Rule<F> {
 pub(crate) struct Validation {
     pub(in crate::plan) defaults: Vec<Substitution>,
     pub(in crate::plan) rules: Vec<Rule<String>>,
+}
+
+#[derive(Clone, Copy, PartialOrd, Ord, Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub(crate) enum Direction {
+    #[serde(rename = "asc")]
+    Asc,
+    #[serde(rename = "desc")]
+    Desc,
+}
+
+#[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(bound(deserialize = "F: Deserialize<'de>"))]
+#[serde(deny_unknown_fields)]
+pub(crate) struct PageColumn<F> {
+    pub(in crate::plan) field: F,
+    pub(in crate::plan) direction: Direction,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::plan::model::present"
+    )]
+    pub(in crate::plan) boundary: Option<F>,
+}
+
+#[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(bound(deserialize = "F: Deserialize<'de>"))]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Page<F> {
+    #[serde(rename = "orderBy")]
+    pub(in crate::plan) order_by: Vec<F>,
+    pub(in crate::plan) limit: u64,
+    pub(in crate::plan) offset: u64,
 }
 
 #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -419,10 +472,163 @@ pub(crate) enum Node<F, S> {
         Vec<(String, Expr<F>)>,
         Vec<(String, Expr<F>)>,
     ),
+    #[serde(rename = "page")]
+    Page(Box<Self>, Page<PageColumn<F>>),
     #[serde(rename = "project")]
     Project(Box<Self>, Vec<(String, Expr<F>)>),
     #[serde(rename = "scan")]
     Scan(S),
+}
+
+#[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct MappingSource {
+    pub(in crate::plan) name: String,
+    pub(in crate::plan) fields: Shape,
+    pub(in crate::plan) nullable: Vec<String>,
+    pub(in crate::plan) key: String,
+    pub(in crate::plan) columns: Vec<(String, String)>,
+}
+
+#[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct MappingLookup {
+    pub(in crate::plan) relationship: String,
+    #[serde(rename = "foreignKey")]
+    pub(in crate::plan) foreign_key: String,
+    pub(in crate::plan) input: MappingSource,
+    #[serde(rename = "whereEq")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::plan::model::present"
+    )]
+    pub(in crate::plan) where_eq: Option<(String, String)>,
+}
+
+#[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct MappingChildren {
+    pub(in crate::plan) label: String,
+    pub(in crate::plan) owner: String,
+    pub(in crate::plan) sequence: String,
+    pub(in crate::plan) input: MappingSource,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::plan::model::present"
+    )]
+    pub(in crate::plan) optional: Option<Vec<MappingLookup>>,
+}
+
+#[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct PageError {
+    pub(crate) status: u64,
+    pub(crate) code: String,
+}
+
+#[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub(crate) enum PagePosition {
+    #[serde(rename = "cursor")]
+    Cursor(String),
+    #[serde(rename = "pageNumber")]
+    PageNumber(String),
+    #[serde(rename = "skip")]
+    Skip(String),
+}
+
+#[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct HttpPage {
+    pub(crate) path: String,
+    pub(crate) offset: String,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::plan::model::present"
+    )]
+    pub(crate) position: Option<PagePosition>,
+    #[serde(rename = "invalidCursor")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::plan::model::present"
+    )]
+    pub(crate) invalid_cursor: Option<PageError>,
+    #[serde(rename = "pageSize")]
+    pub(crate) page_size: String,
+    #[serde(rename = "defaultSize")]
+    pub(crate) default_size: u64,
+    #[serde(rename = "maxSize")]
+    pub(crate) max_size: u64,
+    #[serde(rename = "maxOffset")]
+    pub(crate) max_offset: u64,
+    #[serde(rename = "invalidQuery")]
+    pub(crate) invalid_query: PageError,
+    #[serde(rename = "invalidPageSize")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::plan::model::present"
+    )]
+    pub(crate) invalid_page_size: Option<PageError>,
+    #[serde(rename = "missingRelation")]
+    pub(crate) missing_relation: PageError,
+}
+
+#[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RootedSpec {
+    pub(in crate::plan) target: Target,
+    pub(in crate::plan) source: String,
+    pub(in crate::plan) root: MappingSource,
+    pub(in crate::plan) lookups: Vec<MappingLookup>,
+    pub(in crate::plan) children: Vec<MappingChildren>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::plan::model::present"
+    )]
+    pub(in crate::plan) sqlite: Option<placement::RootedSqlite>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::plan::model::present"
+    )]
+    pub(in crate::plan) page: Option<HttpPage>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::plan::model::present"
+    )]
+    pub(in crate::plan) optional: Option<Vec<MappingLookup>>,
+}
+
+#[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RootedBackfill {
+    pub(in crate::plan) mapping: RootedSpec,
+    pub(in crate::plan) tables: Vec<crate::plan::codec::placement::RootedTable>,
+    #[serde(rename = "maxRoots")]
+    pub(in crate::plan) max_roots: u64,
+    #[serde(rename = "sourceRows")]
+    pub(in crate::plan) source_rows: u64,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::plan::model::present"
+    )]
+    pub(in crate::plan) mongo: Option<Vec<crate::plan::codec::placement::RootedTable>>,
+}
+
+#[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct UpdateSpec {
+    pub(in crate::plan) target: Target,
+    pub(in crate::plan) source: String,
+    pub(in crate::plan) edit: MappingSource,
+    pub(in crate::plan) sqlite: crate::plan::codec::placement::RootedTable,
 }
 
 #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -436,6 +642,28 @@ pub(crate) struct QuerySpec {
     pub(in crate::plan) params: Shape,
     pub(in crate::plan) result: serde_json::Value,
     pub(in crate::plan) plan: Node<Vec<String>, Target>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(try_from = "String")]
+pub(crate) enum Isolation {
+    #[serde(rename = "readCommitted")]
+    ReadCommitted,
+    #[serde(rename = "serializable")]
+    Serializable,
+    #[serde(rename = "snapshot")]
+    Snapshot,
+}
+impl TryFrom<String> for Isolation {
+    type Error = String;
+    fn try_from(token: String) -> Result<Self, String> {
+        match token.as_str() {
+            "readCommitted" => Ok(Self::ReadCommitted),
+            "serializable" => Ok(Self::Serializable),
+            "snapshot" => Ok(Self::Snapshot),
+            _ => Err(format!("unsupported Isolation token '{token}'")),
+        }
+    }
 }
 
 #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -568,6 +796,14 @@ pub(crate) struct OperationSpec {
 }
 
 #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub(crate) enum Method {
+    #[serde(rename = "get")]
+    Get,
+    #[serde(rename = "post")]
+    Post,
+}
+
+#[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
 pub(crate) struct Status(pub(in crate::plan) String, pub(in crate::plan) u16);
 
 #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -639,6 +875,18 @@ pub(crate) struct ViewPolicy {
     pub(in crate::plan) max_rows: u64,
     #[serde(rename = "maxBytes")]
     pub(in crate::plan) max_bytes: u64,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::plan::model::present"
+    )]
+    pub(in crate::plan) descending: Option<Vec<String>>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::plan::model::present"
+    )]
+    pub(in crate::plan) take: Option<u64>,
 }
 
 #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -661,6 +909,8 @@ pub(crate) enum Endpoint {
     Http(String, String, Target, Vec<Status>),
     #[serde(rename = "jsonLines")]
     JsonLines(String, Target),
+    #[serde(rename = "transaction")]
+    Transaction(String, Method, String, Target, Vec<Status>, Target),
     #[serde(rename = "view")]
     View(String, String, Target, ViewPolicy),
 }
@@ -708,7 +958,7 @@ pub(crate) struct ApplicationPayload<F> {
 
 #[cfg(feature = "host")]
 pub(in crate::plan) mod process {
-    use super::{EnumSchema, Expr, Refinements, Shape, Target, WorkflowDurability};
+    use super::{EnumSchema, Expr, Isolation, Refinements, Shape, Target, WorkflowDurability};
     use serde::{Deserialize, Serialize};
 
     pub(in crate::plan) const REQUEST_PROFILE: &str = "transition-request/1";
@@ -1175,6 +1425,8 @@ pub(in crate::plan) mod process {
     pub(crate) enum Flow {
         #[serde(rename = "advance")]
         Advance,
+        #[serde(rename = "atomic")]
+        Atomic(Isolation, Box<Self>, Box<Self>),
         #[serde(rename = "choice")]
         Choice(Expr<String>, Box<Self>, Box<Self>),
         #[serde(rename = "fail")]
@@ -1203,6 +1455,8 @@ pub(in crate::plan) mod process {
         ),
         #[serde(rename = "match")]
         Match(String, String, Box<Self>, Box<Self>),
+        #[serde(rename = "matchOne")]
+        MatchOne(String, Box<Self>, Box<Self>, Box<Self>),
         #[serde(rename = "nonempty")]
         Nonempty(String, String, Box<Self>),
         #[serde(rename = "one")]
@@ -1211,6 +1465,10 @@ pub(in crate::plan) mod process {
         Perform(Task, Box<Self>, Box<Self>),
         #[serde(rename = "return")]
         Return(String),
+        #[serde(rename = "rollback")]
+        Rollback(String, Box<Self>),
+        #[serde(rename = "saga")]
+        Saga(Isolation, Box<Self>, Isolation, Box<Self>, Box<Self>),
         #[serde(rename = "durableCut")]
         DurableCut { resume: Continuation },
         #[serde(rename = "timer")]
@@ -1241,6 +1499,13 @@ pub(in crate::plan) mod process {
         pub(in crate::plan) outcomes: Vec<String>,
         pub(in crate::plan) entry: F,
         pub(in crate::plan) continuations: Vec<(String, F)>,
+        #[serde(rename = "atomicIsolation")]
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::plan::model::present"
+        )]
+        pub(in crate::plan) atomic_isolation: Option<Isolation>,
         #[serde(
             default,
             skip_serializing_if = "Option::is_none",
@@ -1346,6 +1611,8 @@ pub(crate) mod journal {
     use serde::{Deserialize, Serialize};
     #[cfg(feature = "databases")]
     pub(crate) const SERIAL: &str = "serial-observations/1";
+    #[cfg(feature = "databases")]
+    pub(crate) const SCOPED: &str = "serial-scopes/1";
     #[cfg(unix)]
     pub(crate) const FORMAT: &str = "keyed-batches-v1";
     #[cfg(unix)]
@@ -1357,6 +1624,12 @@ pub(crate) mod journal {
     pub(crate) struct SerialObservation {
         pub(crate) slot: usize,
         pub(crate) passed: bool,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::plan::model::present"
+        )]
+        pub(crate) scope: Option<Vec<(usize, bool)>>,
     }
 
     #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -1791,9 +2064,31 @@ pub(crate) mod journal {
 }
 
 pub(in crate::plan) mod placement {
-    use super::Target;
+    use super::{Direction, Target};
     use serde::{Deserialize, Serialize};
     pub(in crate::plan) const VERSION: &str = "catalog-placement-v4";
+
+    #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
+    pub(crate) struct RootedTable {
+        pub(in crate::plan) input: String,
+        pub(in crate::plan) domain: String,
+        pub(in crate::plan) table: String,
+        pub(in crate::plan) rename: Vec<(String, String)>,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::plan::model::present"
+        )]
+        pub(in crate::plan) ordinal: Option<String>,
+    }
+
+    #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
+    pub(crate) struct RootedSqlite {
+        pub(in crate::plan) consistency: Consistency,
+        pub(in crate::plan) tables: Vec<crate::plan::codec::placement::RootedTable>,
+    }
 
     #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
     #[serde(try_from = "String")]
@@ -1804,6 +2099,8 @@ pub(in crate::plan) mod placement {
         CorrelatedAggregate,
         #[serde(rename = "orderedLeftJoin")]
         OrderedLeftJoin,
+        #[serde(rename = "orderedPage")]
+        OrderedPage,
         #[serde(rename = "partitionBatch")]
         PartitionBatch,
         #[serde(rename = "scopedAggregate")]
@@ -1818,6 +2115,7 @@ pub(in crate::plan) mod placement {
                 "aggregateJoin" => Ok(Self::AggregateJoin),
                 "correlatedAggregate" => Ok(Self::CorrelatedAggregate),
                 "orderedLeftJoin" => Ok(Self::OrderedLeftJoin),
+                "orderedPage" => Ok(Self::OrderedPage),
                 "partitionBatch" => Ok(Self::PartitionBatch),
                 "scopedAggregate" => Ok(Self::ScopedAggregate),
                 "scopedLookup" => Ok(Self::ScopedLookup),
@@ -2089,10 +2387,46 @@ pub(in crate::plan) mod placement {
 
     #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
     #[serde(deny_unknown_fields)]
+    pub(crate) struct PageAccess {
+        #[serde(rename = "uniqueWithinPartition")]
+        pub(in crate::plan) unique_within_partition: std::collections::BTreeSet<String>,
+        #[serde(rename = "asciiFields")]
+        pub(in crate::plan) ascii_fields: std::collections::BTreeSet<String>,
+        #[serde(rename = "orderedIndexes")]
+        pub(in crate::plan) ordered_indexes: std::collections::BTreeSet<Vec<(String, Direction)>>,
+    }
+
+    #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
+    pub(crate) struct PageIndex {
+        pub(in crate::plan) source: String,
+        pub(in crate::plan) keys: Vec<(String, Direction)>,
+        #[serde(rename = "keySql")]
+        pub(in crate::plan) key_sql: String,
+        pub(in crate::plan) covered: bool,
+    }
+
+    #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+    pub(crate) enum PageInput {
+        #[serde(rename = "groupInput")]
+        GroupInput { index: PageIndex },
+        #[serde(rename = "joinLookup")]
+        JoinLookup { index: PageIndex },
+    }
+
+    #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
     pub(crate) struct Table {
         pub(in crate::plan) namespace: String,
         pub(in crate::plan) columns: Vec<Column>,
         pub(in crate::plan) ordinal: Ordinal,
+        #[serde(rename = "pageAccess")]
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::plan::model::present"
+        )]
+        pub(in crate::plan) page_access: Option<PageAccess>,
         #[serde(rename = "maxAggregateRows")]
         #[serde(
             default,
@@ -2285,6 +2619,12 @@ pub(in crate::plan) mod placement {
         GroupByFirstOccurrence { requires: Vec<Feature> },
         #[serde(rename = "orderedLeftJoin")]
         OrderedLeftJoin { requires: Vec<Feature> },
+        #[serde(rename = "orderedPage")]
+        OrderedPage {
+            limit: u64,
+            offset: u64,
+            keyset: bool,
+        },
         #[serde(rename = "project")]
         Project { requires: Vec<Feature> },
         #[serde(rename = "scalarOrCardinalityError")]
@@ -2365,6 +2705,8 @@ pub(in crate::plan) mod placement {
         ObjectWidth,
         #[serde(rename = "orderEvidence")]
         OrderEvidence,
+        #[serde(rename = "pagination")]
+        Pagination,
         #[serde(rename = "partitionDriver")]
         PartitionDriver,
         #[serde(rename = "policy")]
@@ -2419,6 +2761,7 @@ pub(in crate::plan) mod placement {
                 "nativeUnavailable" => Ok(Self::NativeUnavailable),
                 "objectWidth" => Ok(Self::ObjectWidth),
                 "orderEvidence" => Ok(Self::OrderEvidence),
+                "pagination" => Ok(Self::Pagination),
                 "partitionDriver" => Ok(Self::PartitionDriver),
                 "policy" => Ok(Self::Policy),
                 "predicate" => Ok(Self::Predicate),
@@ -2460,6 +2803,20 @@ pub(in crate::plan) mod placement {
         pub(in crate::plan) location: Location,
         pub(in crate::plan) decision: Decision,
         pub(in crate::plan) stages: Vec<Stage>,
+        #[serde(rename = "pageIndex")]
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::plan::model::present"
+        )]
+        pub(in crate::plan) page_index: Option<PageIndex>,
+        #[serde(rename = "pageInputs")]
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::plan::model::present"
+        )]
+        pub(in crate::plan) page_inputs: Option<std::collections::BTreeMap<String, PageInput>>,
         pub(in crate::plan) rejected: Vec<Rejection>,
         pub(in crate::plan) physical: String,
     }
@@ -2526,6 +2883,8 @@ pub(crate) mod runtime {
         InvalidQueryArguments,
         #[serde(rename = "malformedRequest")]
         MalformedRequest,
+        #[serde(rename = "materializationStale")]
+        MaterializationStale,
         #[serde(rename = "methodNotAllowed")]
         MethodNotAllowed,
         #[serde(rename = "queryUnavailable")]
@@ -2559,6 +2918,7 @@ pub(crate) mod runtime {
                 "invalidKey" => Ok(Self::InvalidKey),
                 "invalidQueryArguments" => Ok(Self::InvalidQueryArguments),
                 "malformedRequest" => Ok(Self::MalformedRequest),
+                "materializationStale" => Ok(Self::MaterializationStale),
                 "methodNotAllowed" => Ok(Self::MethodNotAllowed),
                 "queryUnavailable" => Ok(Self::QueryUnavailable),
                 "repositoryUnavailable" => Ok(Self::RepositoryUnavailable),
@@ -2624,6 +2984,38 @@ pub(crate) mod runtime {
         pub(crate) args: Object,
     }
 
+    #[cfg(feature = "host")]
+    #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
+    pub(crate) struct RootedChange {
+        pub(crate) input: String,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::plan::model::present"
+        )]
+        pub(crate) before: Option<serde_json::Value>,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::plan::model::present"
+        )]
+        pub(crate) after: Option<serde_json::Value>,
+    }
+
+    #[cfg(feature = "host")]
+    #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
+    pub(crate) struct RootedImpact {
+        pub(crate) keys: Vec<String>,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::plan::model::present"
+        )]
+        pub(crate) lookup: Option<String>,
+    }
+
     #[cfg(any(test, not(feature = "host")))]
     #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
     pub(crate) struct Preview(pub(crate) Object, pub(crate) serde_json::Value);
@@ -2634,6 +3026,65 @@ pub(crate) mod runtime {
     #[serde(deny_unknown_fields)]
     pub(crate) struct Validated<F> {
         pub(crate) value: F,
+    }
+
+    #[cfg(feature = "databases")]
+    #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
+    pub(crate) struct PageInfo {
+        #[serde(rename = "hasNextPage")]
+        pub(crate) has_next_page: bool,
+        pub(crate) limit: u64,
+        #[serde(rename = "startCursor")]
+        #[serde(deserialize_with = "Option::deserialize")]
+        pub(crate) start_cursor: Option<String>,
+        #[serde(rename = "endCursor")]
+        #[serde(deserialize_with = "Option::deserialize")]
+        pub(crate) end_cursor: Option<String>,
+    }
+
+    #[cfg(feature = "databases")]
+    #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(bound(deserialize = "F: Deserialize<'de>"))]
+    #[serde(deny_unknown_fields)]
+    pub(crate) struct CursorPage<F> {
+        pub(crate) items: Vec<F>,
+        #[serde(rename = "pageInfo")]
+        pub(crate) page_info: PageInfo,
+    }
+
+    #[cfg(feature = "databases")]
+    #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
+    pub(crate) struct RootedCheckpoint {
+        pub(crate) generation: String,
+        #[serde(rename = "lastRoot")]
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::plan::model::present"
+        )]
+        pub(crate) last_root: Option<String>,
+    }
+
+    #[cfg(feature = "databases")]
+    #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
+    pub(crate) struct RootedStatus {
+        pub(crate) name: String,
+        pub(crate) revision: String,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::plan::model::present"
+        )]
+        pub(crate) published: Option<String>,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::plan::model::present"
+        )]
+        pub(crate) pending: Option<RootedCheckpoint>,
     }
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -2735,6 +3186,8 @@ pub(crate) mod runtime {
         Cardinality(String, usize),
         #[serde(rename = "empty")]
         Empty(String),
+        #[serde(rename = "invalidPage")]
+        InvalidPage(String),
         #[serde(rename = "overflow")]
         Overflow(String),
     }
@@ -2800,6 +3253,7 @@ pub(crate) mod runtime {
                 Self::ExecutionFailed => 500,
                 Self::RepositoryUnavailable => 503,
                 Self::QueryUnavailable => 503,
+                Self::MaterializationStale => 503,
             }
         }
         pub(crate) const fn message(self) -> &'static str {
@@ -2821,6 +3275,7 @@ pub(crate) mod runtime {
                 Self::ExecutionFailed => "execution failed",
                 Self::RepositoryUnavailable => "repository unavailable",
                 Self::QueryUnavailable => "database query unavailable",
+                Self::MaterializationStale => "materialized result exceeds the freshness bound",
             }
         }
     }
@@ -2890,17 +3345,150 @@ pub(crate) mod realization {
 }
 #[cfg(feature = "databases")]
 pub(crate) mod infra {
+    pub(crate) use super::Isolation;
     use super::{
-        Capability, Target,
+        Capability, EnumSchema, Expr, Read, Shape, Target,
         realization::{Feature, Offer},
     };
     use serde::{Deserialize, Serialize};
     pub(crate) const ITEM_RULES: &str = "[{\"assumptions\":[\"Each partition has one conditional item with its receipts retained throughout the retry horizon. Seed membership is immutable and point reads observe current versions.\"],\"features\":[\"conditionalReceipt\",\"boundedRead\"],\"requirement\":\"atomic-receipts\"},{\"assumptions\":[\"Each partition has one conditional item with its receipts retained throughout the retry horizon. Seed membership is immutable and point reads observe current versions.\",\"The account preserves acknowledged state and receipts across restart.\"],\"features\":[\"conditionalReceipt\",\"boundedRead\",\"retainedReceipts\"],\"requirement\":\"durable-receipts\"}]";
-    pub(crate) const DEPLOYMENT: &str = "postgres-serial/4";
+    pub(crate) const DEPLOYMENT: &str = "postgres-serial/13";
     pub(crate) const PARTITION_LIMIT: usize = 8;
     pub(crate) const ADMISSION_LIMIT: u64 = 100000;
     pub(crate) const PROFILE: &str = "postgres-receipts/2";
     pub(crate) const RULES: &str = "[{\"adapter\":[\"Validate the observed subject version and publish the decision and receipt in one transaction.\",\"Match retries by occurrence and compare the original intent.\"],\"assumptions\":[\"All writers use this protocol on one authoritative database with a stable dedicated schema.\",\"Retain invocation records and receipts throughout the retry horizon.\"],\"checks\":[\"deploymentPin\",\"writable\",\"entityKey\",\"receiptKey\",\"invocationKey\"],\"requirement\":\"atomic-receipts\"},{\"adapter\":[\"Validate the observed subject version and publish the decision and receipt in one transaction.\",\"Match retries by occurrence and compare the original intent.\"],\"assumptions\":[\"All writers use this protocol on one authoritative database with a stable dedicated schema.\",\"Retain invocation records and receipts throughout the retry horizon.\",\"The storage stack honors PostgreSQL WAL flushes across restart.\"],\"checks\":[\"deploymentPin\",\"writable\",\"entityKey\",\"receiptKey\",\"invocationKey\",\"loggedDeployment\",\"loggedEntities\",\"loggedReceipts\",\"loggedInvocations\",\"fsync\",\"synchronousCommit\"],\"requirement\":\"durable-receipts\"},{\"adapter\":[\"Insert on the subject key and roll back on conflict.\"],\"assumptions\":[],\"checks\":[\"entityKey\"],\"requirement\":\"create-if-absent\"},{\"adapter\":[\"Lock the root, partition and key before reading the receipt or subject.\",\"Evaluate and publish on the same transaction, including absent subjects and rejections.\"],\"assumptions\":[\"Every writer uses the same key protocol on one authoritative PostgreSQL database.\",\"Session loss aborts the transaction. Detached calculations cannot publish through another session.\"],\"checks\":[\"deploymentPin\",\"writable\",\"transactionLocks\"],\"requirement\":\"serialized-commands\"}]";
+    #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
+    pub(crate) struct IndexSample {
+        #[serde(rename = "lookupMicros")]
+        pub(crate) lookup_micros: u64,
+        #[serde(rename = "writeMicros")]
+        pub(crate) write_micros: u64,
+        #[serde(rename = "storageBytes")]
+        pub(crate) storage_bytes: u64,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
+    pub(crate) struct IndexObservation {
+        pub(crate) deployment: String,
+        pub(crate) resource: String,
+        pub(crate) subject: Target,
+        pub(crate) field: String,
+        pub(crate) evidence: String,
+        pub(crate) baseline: IndexSample,
+        pub(crate) indexed: IndexSample,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
+    pub(crate) struct IndexEstimate {
+        pub(crate) evidence: String,
+        #[serde(rename = "lookupSavedMicros")]
+        pub(crate) lookup_saved_micros: i64,
+        #[serde(rename = "writeAddedMicros")]
+        pub(crate) write_added_micros: i64,
+        #[serde(rename = "netSavedMicros")]
+        pub(crate) net_saved_micros: i64,
+        #[serde(rename = "addedBytes")]
+        pub(crate) added_bytes: i64,
+    }
+
+    #[derive(Clone, PartialOrd, Ord, Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
+    pub(crate) struct IndexUse {
+        pub(crate) query: Target,
+        pub(crate) source: String,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
+    pub(crate) struct IndexRecommendation {
+        pub(crate) subject: Target,
+        pub(crate) field: String,
+        #[serde(rename = "textEqualityQueries")]
+        pub(crate) text_equality_queries: Vec<IndexUse>,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::plan::model::present"
+        )]
+        pub(crate) estimate: Option<IndexEstimate>,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
+    pub(crate) struct IndexAdvice {
+        pub(crate) deployment: String,
+        pub(crate) resource: String,
+        pub(crate) recommendations: Vec<IndexRecommendation>,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+    pub(crate) enum ImportUnit {
+        #[serde(rename = "batch")]
+        Batch(u64),
+        #[serde(rename = "document")]
+        Document,
+        #[serde(rename = "partition")]
+        Partition,
+        #[serde(rename = "row")]
+        Row,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
+    pub(crate) struct ImportScope {
+        pub(crate) unit: ImportUnit,
+        pub(crate) isolation: Isolation,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
+    pub(crate) struct ImportCall {
+        pub(crate) target: Target,
+        pub(crate) key: Vec<String>,
+        pub(crate) occurrence: Vec<String>,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+    pub(crate) enum ImportMode<F> {
+        #[serde(rename = "insert")]
+        Insert,
+        #[serde(rename = "invoke")]
+        Invoke(F),
+        #[serde(rename = "seed")]
+        Seed,
+        #[serde(rename = "upsert")]
+        Upsert,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+    pub(in crate::plan) enum ImportField<F> {
+        #[serde(rename = "single")]
+        Single(String, Expr<F>, Expr<F>, Option<Expr<F>>),
+        #[serde(rename = "value")]
+        Value(Expr<F>),
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
+    pub(crate) struct ImportPlan {
+        pub(in crate::plan) mode: ImportMode<ImportCall>,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::plan::model::present"
+        )]
+        pub(in crate::plan) scope: Option<ImportScope>,
+        pub(in crate::plan) collection: String,
+        pub(in crate::plan) subject: Target,
+        pub(in crate::plan) input: Shape,
+        pub(in crate::plan) relations: Vec<(String, Shape)>,
+        pub(in crate::plan) enums: Vec<EnumSchema>,
+        pub(in crate::plan) fields: Vec<(String, ImportField<Vec<String>>)>,
+    }
+
     #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
     pub(crate) enum Component {
         #[serde(rename = "fixed")]
@@ -2927,6 +3515,16 @@ pub(crate) mod infra {
         Cosmos(Cosmos),
         #[serde(rename = "postgres")]
         Postgres(Postgres),
+        #[serde(rename = "projection")]
+        Projection(Postgres),
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
+    pub(crate) struct ReadTable {
+        pub(crate) subject: Target,
+        pub(crate) table: String,
+        pub(crate) keys: Vec<String>,
     }
 
     #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -2936,6 +3534,12 @@ pub(crate) mod infra {
         pub(crate) resource: String,
         pub(crate) components: Vec<Component>,
         pub(crate) independent: Vec<Target>,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::plan::model::present"
+        )]
+        pub(crate) indexes: Option<Vec<String>>,
     }
 
     #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -3022,14 +3626,6 @@ pub(crate) mod infra {
     }
 
     #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
-    pub(crate) enum Isolation {
-        #[serde(rename = "readCommitted")]
-        ReadCommitted,
-        #[serde(rename = "serializable")]
-        Serializable,
-    }
-
-    #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
     #[serde(deny_unknown_fields)]
     pub(crate) struct Postgres {
         pub(crate) connection: String,
@@ -3054,6 +3650,8 @@ pub(crate) mod infra {
         HostLocal,
         #[serde(rename = "postgresJournal")]
         PostgresJournal(String),
+        #[serde(rename = "postgresReceiptJournal")]
+        PostgresReceiptJournal(String),
     }
 
     #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -3077,13 +3675,115 @@ pub(crate) mod infra {
     }
 
     #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
-    #[serde(bound(deserialize = "F: Deserialize<'de>"))]
+    pub(crate) enum Freshness {
+        #[serde(rename = "bounded")]
+        Bounded(u64),
+        #[serde(rename = "eventual")]
+        Eventual,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+    pub(crate) enum Maintenance {
+        #[serde(rename = "asynchronous")]
+        Asynchronous(Freshness),
+        #[serde(rename = "transactional")]
+        Transactional,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
     #[serde(deny_unknown_fields)]
-    pub(crate) struct Infrastructure<F> {
+    pub(crate) struct PublicationPlan {
+        pub(in crate::plan) query: Read,
+        pub(crate) key: String,
+        pub(crate) maintenance: Maintenance,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
+    pub(crate) struct MaterializedTable {
+        pub(crate) target: Target,
+        pub(crate) resource: String,
+        pub(crate) table: String,
+        pub(crate) columns: Vec<(String, String)>,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
+    pub(crate) struct MaterializedGet {
+        pub(crate) name: String,
+        pub(crate) path: String,
+        pub(crate) target: Target,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
+    pub(crate) struct BackfillPlan {
+        pub(crate) target: Target,
+        pub(crate) source: String,
+        pub(crate) input: Shape,
+        pub(crate) table: String,
+        pub(crate) batch: String,
+        pub(crate) ordinal: String,
+        pub(crate) outputs: Vec<(Target, Vec<(String, String)>)>,
+        pub(crate) path: String,
+        #[serde(rename = "maxRate")]
+        pub(crate) max_rate: u64,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
+    pub(crate) struct BatchRate {
+        #[serde(rename = "rowsPerSecond")]
+        pub(crate) rows_per_second: u64,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+    pub(crate) enum BatchState {
+        #[serde(rename = "Completed")]
+        Completed,
+        #[serde(rename = "Paused")]
+        Paused,
+        #[serde(rename = "Running")]
+        Running,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
+    pub(crate) struct BatchStatus {
+        #[serde(rename = "rowsPerSecond")]
+        pub(crate) rows_per_second: u64,
+        #[serde(rename = "batchId")]
+        pub(crate) batch_id: String,
+        pub(crate) state: BatchState,
+        pub(crate) imported: u64,
+        pub(crate) total: u64,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(bound(
+        deserialize = "F: Deserialize<'de>, S: Deserialize<'de>, L: Deserialize<'de>, T: Deserialize<'de>"
+    ))]
+    #[serde(deny_unknown_fields)]
+    pub(crate) struct Infrastructure<F, S, L, T> {
         pub(crate) id: String,
         pub(crate) revision: u64,
         pub(crate) resources: Vec<Resource>,
         pub(crate) placements: Vec<F>,
+        #[serde(rename = "readTables")]
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::plan::model::present"
+        )]
+        pub(crate) read_tables: Option<Vec<ReadTable>>,
+        pub(crate) imports: Vec<S>,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::plan::model::present"
+        )]
+        pub(crate) backfill: Option<L>,
+        pub(crate) materializations: Vec<T>,
         pub(crate) entities: EntityExecution,
         pub(crate) processes: ProcessExecution,
         pub(crate) admission: Admission,
@@ -3094,8 +3794,12 @@ pub(crate) mod infra {
     #[serde(deny_unknown_fields)]
     pub(crate) struct DeploymentSpec<F> {
         pub(crate) profile: String,
-        pub(crate) infrastructure: Infrastructure<Placement>,
+        pub(crate) infrastructure:
+            Infrastructure<Placement, ImportPlan, BackfillPlan, MaterializedTable>,
         pub(crate) witnesses: Vec<Witness>,
+        pub(crate) publications: Vec<PublicationPlan>,
+        #[serde(rename = "materializedGets")]
+        pub(crate) materialized_gets: Vec<MaterializedGet>,
         pub(crate) program: F,
     }
 
@@ -3127,6 +3831,8 @@ pub(crate) mod infra {
         SerializedCommandsUnavailable,
         #[serde(rename = "serverVersion")]
         ServerVersion,
+        #[serde(rename = "snapshotBeforeSubjectLock")]
+        SnapshotBeforeSubjectLock,
         #[serde(rename = "transactionIsolation")]
         TransactionIsolation,
         #[serde(rename = "unsupportedAttemptPolicy")]
