@@ -117,6 +117,22 @@ public sealed class EntityAuditTests
             Assert.Equal(9, (await audit.ReadAsync("b", "x"))!.Opening["quantity"].GetInt32());
             Assert.Equal("Stock 5 → 6", Assert.Single((await audit.ReadAsync("a", "x"))!.Changes).Summary);
 
+            // A logical restore can import a writer equal to the next local transaction ID.
+            // Preserve that committed row even while coalescing multiple new writes to this subject.
+            await Sql($"""
+                BEGIN;
+                UPDATE {table} SET units=10 WHERE tenant='b';
+                COMMIT;
+                BEGIN;
+                UPDATE {table}__audit SET writer=pg_current_xact_id()::text
+                    WHERE position=(SELECT max(position) FROM {table}__audit WHERE scope='b');
+                UPDATE {table} SET units=11 WHERE tenant='b';
+                UPDATE {table} SET units=12 WHERE tenant='b';
+                COMMIT;
+                """);
+            Assert.Equal(["Stock 9 → 10", "Stock 10 → 12"],
+                (await audit.ReadAsync("b", "x"))!.Changes.Select(change => change.Summary));
+
             async Task<bool> Change(int first, int second) => await storage.InTransactionAsync(async tx =>
             {
                 await adjust.ApplyAsync(tx, context, "a", "x", new(first), new("first"));
