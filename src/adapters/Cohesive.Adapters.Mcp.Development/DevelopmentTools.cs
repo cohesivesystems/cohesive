@@ -81,6 +81,13 @@ internal sealed class DevelopmentTools(SemanticWorkspace workspace, DevelopmentG
 
     readonly SdkLookup lookup = new();
 
+    [McpServerTool(Name = "lookup_many", ReadOnly = true, OpenWorld = false, UseStructuredContent = true)]
+    [Description("Compact verified signatures for 1–8 distinct symbols. Ten hits each. Follow nextOffset only for unfinished symbols. GuidanceIndex is zero-based. Optional packages require a reference. Use lookup for summaries.")]
+    public WorkspaceResult<SignatureBatch> LookupMany(string[] symbols, string? expectedSnapshot = null,
+        [Range(0, int.MaxValue)] int offset = 0)
+        => Invoke(() => workspace.InspectInputs(expectedSnapshot, SdkLookup.IsPackageInput,
+            (revision, paths, open) => lookup.FindMany(revision, paths, open, symbols, offset)));
+
     [McpServerTool(Name = "lookup", ReadOnly = true, OpenWorld = false, UseStructuredContent = true)]
     [Description("Look up public C# signatures and summaries in locked and manifest-verified optional Cohesive packages. Add a package reference before using optional hits. Use a type, method, or Type.Method (e.g. PostgresPersistenceBindings.ReadTables, Identity, GroupBy). Returns package versions and related methods. Follow nextOffset to page. No application code executes.")]
     public WorkspaceResult<SdkSearch> Lookup(

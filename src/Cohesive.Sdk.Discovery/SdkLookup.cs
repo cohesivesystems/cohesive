@@ -16,6 +16,10 @@ internal sealed record SdkSearch(ImmutableArray<SdkMember> Items, int Total, int
     string? Guidance);
 
 // Metadata only. Never probe the global cache, resolve caller paths or run code from the workspace.
+internal sealed record SignatureGroup(string Package, string Version, string Namespace, bool Optional, string[] Signatures);
+internal sealed record SymbolPage(string Symbol, int Total, int? NextOffset, int? GuidanceIndex, SignatureGroup[] Groups);
+internal sealed record SignatureBatch(SymbolPage[] Symbols, string[] Guidance);
+
 internal sealed class SdkLookup
 {
     internal const int MaxLimit = 10;
@@ -79,6 +83,33 @@ internal sealed class SdkLookup
             offset < matches.Length - page.Length ? offset + page.Length : null, current.Libraries.Count,
             [.. Related(page, name).Select(Describe)],
             offset == 0 ? Guidance(current, owner, name, page) : null);
+    }
+
+    internal SignatureBatch FindMany(string revision, IEnumerable<string> paths, Func<string, byte[]> open,
+        string[] symbols, int offset)
+    {
+        if (symbols is not { Length: >= 1 and <= 8 } || symbols.Distinct(StringComparer.Ordinal).Count() != symbols.Length)
+            throw new ArgumentException("Choose one to eight distinct symbols.");
+        var guidance = new List<string>();
+        var pages = new List<SymbolPage>();
+        foreach (var symbol in symbols)
+        {
+            var page = Find(revision, paths, open, symbol, offset, MaxLimit);
+            int? index = null;
+            if (page.Guidance is { } text)
+            {
+                if (!guidance.Contains(text)) guidance.Add(text);
+                index = guidance.IndexOf(text);
+            }
+            var groups = page.Items.GroupBy(i => (i.Package, i.Version, i.Namespace, i.Optional))
+                .Select(g => new SignatureGroup(g.Key.Package, g.Key.Version, g.Key.Namespace, g.Key.Optional,
+                    [.. g.Select(i => i.Signature)]));
+            pages.Add(new(symbol, page.Total, page.NextOffset, index, [.. groups]));
+        }
+        var result = new SignatureBatch([.. pages], [.. guidance]);
+        if (JsonSerializer.SerializeToUtf8Bytes(result, JsonSerializerOptions.Web).Length > 65536)
+            throw new ArgumentException("Batch exceeds 64 KiB. Request fewer symbols or use lookup.");
+        return result;
     }
 
     static readonly Lazy<string> Rollback = new(() =>

@@ -171,6 +171,7 @@ agent's ordinary development tools. `expectedSnapshot` must be the exact ID retu
 
 | Tool | Required arguments | Result / use |
 | --- | --- | --- |
+| `lookup_many` | symbols | Compact signatures for 1–8 exact names. Ten hits per symbol. Use nextOffset on unfinished names and pass expectedSnapshot. The shared guidance array uses zero-based indices. |
 | `lookup` | symbol | Public SDK signatures and summaries for a type, method, or Type.Method. Optional expectedSnapshot, offset and limit (1–10). |
 | `learn` | optional topic, query, full, example | Host guidance, search or topic preview. Set full for examples. |
 | `workspace` | optional offset, limit, full, kind | Scope, current snapshot, declared-input freshness and subjects. |

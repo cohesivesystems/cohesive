@@ -520,6 +520,17 @@ public sealed class HostedPerInputIndexTests
         await fixture.WaitForDeliveryAsync(1);
         fixture.AssertDelivered(1);
         fixture.AssertExportRetries(1);
+        var delivery = fixture.AssertDelivery<Row>("A", r => r.Units == 2, TimeSpan.FromMinutes(1));
+        Assert.Equal(2, delivery.Record.Units);
+        Assert.True(delivery.Delay >= TimeSpan.Zero);
+        Assert.Throws<InvalidOperationException>(() =>
+            fixture.AssertDelivery<Row>("A", r => r.Units == 3, TimeSpan.FromSeconds(1)));
+        fixture.Writes.Enqueue(("early", 201, delivery.DeliveredAt - System.Diagnostics.Stopwatch.Frequency));
+        Assert.Throws<InvalidOperationException>(() =>
+            fixture.AssertDelivery<Row>("early", _ => true, TimeSpan.Zero));
+        fixture.Writes.Enqueue(("late", 201, delivery.DeliveredAt + 1));
+        Assert.Throws<InvalidOperationException>(() =>
+            fixture.AssertDelivery<Row>("late", _ => true, TimeSpan.FromSeconds(1)));
         Assert.Throws<InvalidOperationException>(() => fixture.AssertExportRetries(0));
         fixture.Exports.Enqueue(("A", 204, 1));
         fixture.Exports.Enqueue(("A", 503, 2));

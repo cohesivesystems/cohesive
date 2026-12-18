@@ -7,6 +7,13 @@ using System.Text.Json;
 
 namespace Cohesive.Adapters.Elastic.Testing;
 
+/// <summary>Accepted collector record and monotonic timestamps from the local fixture.</summary>
+public sealed record PublicationDelivery<T>(T Record, long ReplacedAt, long DeliveredAt)
+{
+    /// <summary>Elapsed time from the successful write to collector acceptance.</summary>
+    public TimeSpan Delay => Stopwatch.GetElapsedTime(ReplacedAt, DeliveredAt);
+}
+
 /// <summary>Loopback test double for one already active generation. PUT generation/_doc/id,
 /// GET alias/_doc/id and POST /telemetry only. Does not model promotion or search.</summary>
 public sealed class ElasticPublicationFixture : IAsyncDisposable
@@ -65,6 +72,27 @@ public sealed class ElasticPublicationFixture : IAsyncDisposable
             else if (status != 503 || !accepted.Contains(body))
                 throw new InvalidOperationException($"Collector attempt {i + 1} has no later identical acknowledgement.");
         }
+    }
+
+    /// <summary>After waiting, require one successful replacement of id and one matching accepted
+    /// JSON record since the supplied Stopwatch timestamp. Use a unique correlation predicate.
+    /// The deadline measures collector delay from replacement. Failed attempts are ignored.</summary>
+    public PublicationDelivery<T> AssertDelivery<T>(string id, Func<T, bool> matches,
+        TimeSpan within, long since = 0) where T : notnull
+    {
+        ArgumentNullException.ThrowIfNull(matches);
+        ArgumentOutOfRangeException.ThrowIfLessThan(within, TimeSpan.Zero);
+        var accepted = Exports.Where(e => e.At >= since && e.Status == 204)
+            .Select(e => (Record: JsonSerializer.Deserialize<T>(e.Body, JsonSerializerOptions.Web)
+                ?? throw new JsonException("Expected a non-null delivery."), e.At))
+            .Where(e => matches(e.Record)).ToArray();
+        AssertCount("matching accepted deliveries", 1, accepted.Length);
+        var writes = Writes.Where(w => w.At >= since && w.Location == id && w.Status is >= 200 and < 300).ToArray();
+        AssertCount($"successful replacements for {id}", 1, writes.Length);
+        var result = new PublicationDelivery<T>(accepted[0].Record, writes[0].At, accepted[0].At);
+        if (result.DeliveredAt < result.ReplacedAt || result.Delay > within)
+            throw new InvalidOperationException($"Delivery for {id} must follow replacement within {within}.");
+        return result;
     }
 
     /// <summary>Assert the exact total accepted collector deliveries. Failed export attempts do not count.</summary>

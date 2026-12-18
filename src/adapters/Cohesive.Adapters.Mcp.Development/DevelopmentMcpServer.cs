@@ -116,7 +116,7 @@ public static class DevelopmentMcpServer
                 .. (DatabasePerformance.Enabled ? new[] { Tool(tools.Performance) } : Array.Empty<McpServerTool>()),
                 .. (PublicationInspection.Enabled ? new[] { Tool(tools.Publication) } : Array.Empty<McpServerTool>()),
                 .. (File.Exists(DatabaseInspection.PathName) ? new[] { Tool(tools.Database) } : Array.Empty<McpServerTool>()),
-                Tool(tools.Workspace), Tool(tools.Lookup), Tool(tools.Resolve), Tool(tools.TracePost),
+                Tool(tools.Workspace), Tool(tools.Lookup), Tool(tools.LookupMany), Tool(tools.Resolve), Tool(tools.TracePost),
                 Tool(tools.Inspect), Tool(tools.Check),
                 Tool(tools.Compare), Tool(tools.Learn), Tool(tools.References), Tool(tools.Impact), Tool(tools.Compatibility)
             ]

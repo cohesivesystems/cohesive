@@ -42,6 +42,9 @@ public sealed class SdkLookupTests : IDisposable
         Export("1.0.0", processes: true);
         var tools = Tools();
         var abort = tools.Lookup("Abort").Result;
+        var batch = tools.LookupMany(["Abort", "TryTransition", "Transition"]).Result;
+        Assert.Equal(abort.Guidance, Assert.Single(batch.Guidance));
+        Assert.All(batch.Symbols, page => Assert.Equal(0, page.GuidanceIndex));
         Assert.Empty(abort.Items);
         Assert.Equal(0, abort.Total);
         Assert.Contains("process.Transition(Confirm", abort.Guidance);
@@ -52,6 +55,25 @@ public sealed class SdkLookupTests : IDisposable
     }
 
     DevelopmentTools Tools() => new(new SemanticWorkspace(root, Bundle), new("example", "guide"));
+
+    [Fact]
+    public void BatchPreservesSnapshotSignaturesAndMissingSymbols()
+    {
+        Export("1.0.0");
+        var tools = Tools();
+        var single = tools.Lookup("SemanticWorkspace", limit: 10);
+        var batch = tools.LookupMany(["SemanticWorkspace", "SemanticWorkspace.Describe", "MissingSymbol"], single.SnapshotId);
+        Assert.Equal(single.SnapshotId, batch.SnapshotId);
+        var first = batch.Result.Symbols[0];
+        Assert.Equal(single.Result.Total, first.Total);
+        Assert.Equal(single.Result.NextOffset, first.NextOffset);
+        Assert.Equal(single.Result.Items.Select(i => i.Signature), first.Groups.SelectMany(g => g.Signatures));
+        Assert.NotEmpty(batch.Result.Symbols[1].Groups);
+        Assert.Empty(batch.Result.Symbols[2].Groups);
+        Assert.Throws<McpException>(() => tools.LookupMany(["X", "X"]));
+        Assert.Throws<McpException>(() => tools.LookupMany([]));
+        Assert.Throws<McpException>(() => tools.LookupMany(["SemanticWorkspace"], "stale"));
+    }
 
     const string Manifest = "dependency-manifest.json";
 

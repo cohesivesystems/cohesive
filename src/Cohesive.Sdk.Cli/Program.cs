@@ -84,15 +84,21 @@ internal static class Program
                 options.Get<string>("snapshot")), JsonSerializerOptions.Web);
         }));
 
-        var lookup = app.Command("lookup", new Dictionary<string, CliOption>
+        var lookupOptions = new Dictionary<string, CliOption>
         {
             ["symbol"] = CliOption.For<string>() with { Required = true },
             ["lockfile"] = CliOption.For(defaultValue: "packages.lock.json", description: "NuGet project lock"),
             ["feed"] = CliOption.For(defaultValue: "packages", description: "Local flat package directory"),
             ["manifest"] = CliOption.For<string>(description: "Optional dependency-manifest.json from the same SDK release"),
             ["offset"] = CliOption.For(defaultValue: 0),
-            ["limit"] = CliOption.For(defaultValue: 6)
-        }, "Look up an exact public type, member or Type.Member in verified local assemblies");
+        };
+        var many = app.Command("lookup-many", new Dictionary<string, CliOption>(lookupOptions),
+            "Compact signatures for up to eight comma-separated symbols, ten hits each");
+        many.Argument("symbol");
+        many.OnExecute(context => Print(context.Io, () => Lookup(context.Configuration, many: true)));
+        lookupOptions["limit"] = CliOption.For(defaultValue: 6, description: "Matches per page (1–10)");
+        var lookup = app.Command("lookup", lookupOptions,
+            "Look up one public symbol. Use lookup-many for compact signatures across symbols");
         lookup.Argument("symbol");
         lookup.OnExecute(context => Print(context.Io, () => Lookup(context.Configuration)));
         return app;
@@ -113,13 +119,19 @@ internal static class Program
 
     // A CLI invocation has no cached workspace. Only files selected by the
     // operator can be opened, never a path supplied by a package manifest.
-    static string Lookup(CliValues options)
+    static string Lookup(CliValues options, bool many = false)
     {
         var inputs = new Dictionary<string, string> { ["packages.lock.json"] = Required(options, "lockfile") };
         if (options.Get<string?>("manifest") is { Length: > 0 } manifest)
             inputs.Add("dependency-manifest.json", manifest);
         foreach (var file in Directory.EnumerateFiles(Required(options, "feed"), "Cohesive*.nupkg"))
             inputs.Add(Path.GetFileName(file), file);
+        if (many)
+        {
+            var batch = new SdkLookup().FindMany("local", inputs.Keys, name => File.ReadAllBytes(inputs[name]),
+                Required(options, "symbol").Split(',', StringSplitOptions.TrimEntries), options.Get<int>("offset"));
+            return JsonSerializer.Serialize(batch, JsonSerializerOptions.Web);
+        }
         var result = new SdkLookup().Find("local", inputs.Keys, name => File.ReadAllBytes(inputs[name]),
             Required(options, "symbol"), options.Get<int>("offset"), options.Get<int>("limit"));
         return JsonSerializer.Serialize(result, JsonSerializerOptions.Web);

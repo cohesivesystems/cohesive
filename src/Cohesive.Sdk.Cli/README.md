@@ -46,6 +46,18 @@ Write the selected catalog using SemanticWorkspaceExport.Write. This CLI reader
 accepts execution documents. For mixed exports with custom domain readers use
 the configured MCP workspace.
 
+## Compact signature lookup
+
+Run `cohesive lookup-many PublicationReceipt,PublicationOutbox,ElasticPublicationFixture`
+or call MCP `lookup_many` with a `symbols` array. Supply one to eight distinct names.
+Each result contains up to ten exact matches grouped by package, version, namespace
+and optional status. Add a reference before using an optional package. Zero hits
+remain visible. Read `guidanceIndex` as a zero-based index into the shared guidance array.
+For unfinished symbols only, group identical `nextOffset` values and repeat with
+`--offset N` (MCP `offset`). Pass the same MCP `expectedSnapshot` when paging.
+Split responses above 64 KiB into smaller requests. For summaries and related
+members use `cohesive lookup SYMBOL --limit 10`.
+
 ## Publication development quick start
 
 Use the local Cohesive CLI or equivalent MCP tools. Before building a probe, check the available read-only views.

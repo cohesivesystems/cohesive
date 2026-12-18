@@ -104,3 +104,33 @@ with `fixture.AssertDelivered(1)` to reject duplicates. After injected collector
 one payload may share a final acknowledgement. The fixture compares decoded body
 text ordinally and cannot distinguish two records with identical contents. Pass explicit deadlines when
 the application contract differs. See `cohesive snippet ElasticPublicationFixture`.
+
+### Publication test template
+
+Install the source template from this checkout. Run the second command from a
+solution whose web application references Cohesive.Adapters.Elastic. The application
+path is relative to the generated test project. The template targets .NET 10 and
+includes the ASP.NET Core framework reference for offline project restores.
+
+```sh
+dotnet new install /path/to/cohesive/eng/templates/publication-test
+dotnet new cohesive-publication-test --application ../../src/Orders/Orders.csproj -o tests/Publication.Tests
+dotnet run --project tests/Publication.Tests
+```
+
+The initial executable verifies the loopback fixture with a synthetic write and
+collector retry. Replace its sender block with your host and committed edit to test
+application behavior. Wait for delivery, then check the record and monotonic timing.
+
+```csharp
+var delivery = fixture.AssertDelivery<Correction>("A",
+    row => row.Location == "A" && row.Version == version,
+    within: TimeSpan.FromSeconds(5), since: started);
+Console.WriteLine(delivery.Delay);
+```
+
+Capture started with Stopwatch.GetTimestamp() before editing. The assertion requires
+one successful replacement for that key and one matching accepted JSON record in
+the window. The delay begins at the successful replacement. For multiple edits
+use a fresh window and a unique predicate. JSON uses web defaults. Failed collector
+attempts are checked separately with AssertExportRetries.
