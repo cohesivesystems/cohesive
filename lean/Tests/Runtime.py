@@ -977,7 +977,7 @@ def check_inventory(directory):
         ({"path": "/a/../{id}"}, "unsupported GET path"),
         ({"query": query | {"targetRevision": 99}}, "unresolved root"),
         ({"query": query | {"target": "another"}}, "unresolved root"),
-        ({"query": query | {"columns": []}}, "requires an identity"),
+        ({"query": query | {"columns": []}}, "expected exactly one nonempty point projection"),
         ({"query": query | {"columns": [["sku", "missing"]]}}, "unknown field"),
         ({"query": query | {"columns": [["a", "sku"], ["a", "available"]]}}, "duplicate field"),
     ]:
