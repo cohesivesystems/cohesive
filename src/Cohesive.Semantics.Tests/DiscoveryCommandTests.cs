@@ -64,6 +64,8 @@ public sealed class DiscoveryCommandTests
                 Assert.Equal(snippet, cli.Output);
                 Assert.StartsWith(entry.Card, snippet);
                 Assert.InRange(snippet.Length, 1, 1500);
+                if (name == "ElasticPublicationFixture")
+                    Assert.Contains("dotnet new cohesive-publication-test", snippet);
                 var parts = snippet.Split("```");
                 Assert.Equal(3, parts.Length);
                 Assert.StartsWith("csharp\n", parts[1]);
@@ -208,7 +210,7 @@ public sealed class DiscoveryCommandTests
                 $$"""{"dependencies":{"net10":{"{{name}}":{"resolved":"1.0.0","contentHash":"{{hash}}" } } } }""")
         };
         var lookup = new SdkLookup();
-        return (symbol, offset) => lookup.Find("test", inputs.Keys, path => inputs[path], symbol, offset, 1);
+        return (symbol, offset) => lookup.Find("test", inputs.Keys, path => inputs[path], symbol, offset, 1, detailed: true);
     }
 
     [Theory]

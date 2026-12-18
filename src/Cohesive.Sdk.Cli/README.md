@@ -29,7 +29,7 @@ Start with a goal. Search ranks up to five topics by exact word overlap across p
 For a single transactional endpoint, run `cohesive learn atomic-post` for PostgreSQL setup and HTTP checks.
 Extract the same source with `cohesive example atomic-post > Program.cs` in a new .NET 10 Web project.
 
-The catalog describes this tool release. Check signatures against the project's dependencies before adopting a capability. `lookup` reads a flat, local .NET 10 package feed and one NuGet lock. Its default paths are `packages` and `packages.lock.json`. Add an explicit release manifest for optional packages. A trusted manifest must contain `packageVersion` and a `packages` array of `file` and `sha256` entries. A lock takes precedence. The tool reads metadata only and never downloads or executes package code. An optional hit still needs a reference and restore. JSON includes `total`, `nextOffset`, signatures and related methods. Use `--offset` and `--limit` (1–10) to page.
+The catalog describes this tool release. Check signatures against the project's dependencies before adopting a capability. `lookup` reads a flat, local .NET 10 package feed and one NuGet lock. Its default paths are `packages` and `packages.lock.json`. Add an explicit release manifest for optional packages. A trusted manifest must contain `packageVersion` and a `packages` array of `file` and `sha256` entries. A lock takes precedence. The tool reads metadata only and never downloads or executes package code. An optional hit still needs a reference and restore. JSON includes `total`, `nextOffset`, signatures and optional related methods. Use `--offset` and `--limit` (1–10) to page.
 
 The [development MCP server](../adapters/Cohesive.Adapters.Mcp.Development/README.md) serves the same guides with `learn`. Its `lookup` uses the verified export. Only MCP inspects live workspace snapshots. Use `check` with an exact exported id to focus validation on a single definition.
 
@@ -56,14 +56,14 @@ remain visible. Read `guidanceIndex` as a zero-based index into the shared guida
 For unfinished symbols only, group identical `nextOffset` values and repeat with
 `--offset N` (MCP `offset`). Pass the same MCP `expectedSnapshot` when paging.
 Split responses above 64 KiB into smaller requests. For summaries and related
-members use `cohesive lookup SYMBOL --limit 10`.
+members use `cohesive lookup SYMBOL --detailed true --limit 10` or MCP `lookup` with `detailed=true`. Single-symbol lookup defaults to compact signatures.
 
 ## Publication development quick start
 
 Use the local Cohesive CLI or equivalent MCP tools. Before building a probe, check the available read-only views.
 
 - `cohesive database` lists the starting schema and any configured fixture overview. Use `--relation NAME` for triggers, indexes and constraints or `--fixture NAME` for a named sample. These are static exports.
-- `cohesive publication` shows live generation, queues and sources. Add `--source TABLE --key KEY` to explain a capture route. `cohesive performance --relation TABLE` shows cumulative scan counters. Live tools require host configuration.
+- `cohesive publication` shows live generation, queues and sources. Add `--source TABLE --key KEY` to explain a capture route. `cohesive performance --relation TABLE` shows cumulative scan counters. Use `cohesive cloning` or MCP `cloning` with the same performance connection to inspect the configured role’s database creation and template rights, other sessions, prepared transactions and read-only defaults. This snapshot cannot guarantee success. Live tools require host configuration.
 - `cohesive snippet NAME` gives a focused example. Start with CaptureContext for source settings, ExecuteTaggedAsync for transactions, PublicationOutbox for delivery or ElasticPublicationFixture for retry and scan assertions. Use `cohesive lookup SYMBOL` for missing signatures.
 
 Use a custom query only for information these views lack, such as current joined rows.

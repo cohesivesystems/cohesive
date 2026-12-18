@@ -45,6 +45,9 @@ internal static class Program
 
         if (DatabasePerformance.Enabled)
         {
+            app.Command("cloning", new Dictionary<string, CliOption>(), "Inspect PostgreSQL database clone permissions and blockers")
+                .OnExecute(context => Print(context.Io, () => JsonSerializer.Serialize(
+                    DatabasePerformance.CloningAsync().GetAwaiter().GetResult(), JsonSerializerOptions.Web)));
             var performance = app.Command("performance", new Dictionary<string, CliOption>
             {
                 ["relation"] = CliOption.For<string>(description: "Exported table name") with { Required = true },
@@ -97,8 +100,9 @@ internal static class Program
         many.Argument("symbol");
         many.OnExecute(context => Print(context.Io, () => Lookup(context.Configuration, many: true)));
         lookupOptions["limit"] = CliOption.For(defaultValue: 6, description: "Matches per page (1–10)");
+        lookupOptions["detailed"] = CliOption.For(defaultValue: false, description: "Include documentation and related members");
         var lookup = app.Command("lookup", lookupOptions,
-            "Look up one public symbol. Use lookup-many for compact signatures across symbols");
+            "Compact signatures for one symbol. Use lookup-many for several");
         lookup.Argument("symbol");
         lookup.OnExecute(context => Print(context.Io, () => Lookup(context.Configuration)));
         return app;
@@ -133,7 +137,7 @@ internal static class Program
             return JsonSerializer.Serialize(batch, JsonSerializerOptions.Web);
         }
         var result = new SdkLookup().Find("local", inputs.Keys, name => File.ReadAllBytes(inputs[name]),
-            Required(options, "symbol"), options.Get<int>("offset"), options.Get<int>("limit"));
+            Required(options, "symbol"), options.Get<int>("offset"), options.Get<int>("limit"), options.Get<bool>("detailed"));
         return JsonSerializer.Serialize(result, JsonSerializerOptions.Web);
     }
 

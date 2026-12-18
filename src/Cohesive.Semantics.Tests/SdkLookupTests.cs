@@ -131,7 +131,11 @@ public sealed class SdkLookupTests : IDisposable
     {
         Export("1.0.0");
         var tools = Tools();
-        var page = tools.Lookup("SemanticWorkspace.Describe");
+        var compact = tools.Lookup("SemanticWorkspace.Describe").Result;
+        Assert.Null(Assert.Single(compact.Items).Summary);
+        Assert.Empty(compact.Related);
+        var page = tools.Lookup("SemanticWorkspace.Describe", detailed: true);
+        Assert.Equal(page.Result.Items.Single().Signature, compact.Items.Single().Signature);
         var item = Assert.Single(page.Result.Items);
         Assert.Equal("1.0.0", item.Version);
         Assert.False(item.Optional);
@@ -151,19 +155,19 @@ public sealed class SdkLookupTests : IDisposable
     {
         Export("1.0.0");
         var tools = Tools();
-        var result = tools.Lookup("SemanticWorkspace.Describe", limit: 1).Result;
+        var result = tools.Lookup("SemanticWorkspace.Describe", limit: 1, detailed: true).Result;
         Assert.Equal(1, result.Total);
         Assert.Single(result.Items);
         Assert.Null(result.NextOffset);
         var sibling = Assert.Single(result.Related);
         Assert.Contains("SemanticWorkspace.DescribeInventory(", sibling.Signature);
         Assert.Equal("1.0.0", sibling.Version);
-        Assert.Contains("SemanticWorkspace.Describe(", tools.Lookup("DescribeInventory").Result.Related.Single().Signature);
+        Assert.Contains("SemanticWorkspace.Describe(", tools.Lookup("DescribeInventory", detailed: true).Result.Related.Single().Signature);
         Assert.Empty(tools.Lookup("SemanticWorkspace.Describe", offset: 1).Result.Related);
         Assert.Empty(tools.Lookup("SemanticWorkspace.Descri").Result.Related);
         Assert.Empty(tools.Lookup("SemanticWorkspace").Result.Related);
         Export("2.0.0");
-        Assert.Equal("2.0.0", tools.Lookup("SemanticWorkspace.Describe").Result.Related.Single().Version);
+        Assert.Equal("2.0.0", tools.Lookup("SemanticWorkspace.Describe", detailed: true).Result.Related.Single().Version);
     }
 
     [Fact]

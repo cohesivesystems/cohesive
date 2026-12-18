@@ -29,28 +29,8 @@ internal sealed record DatabasePerformance(string Relation, string Scope, long S
         if (column != null && (string.IsNullOrWhiteSpace(column) || column.Length > 63 || column.Contains('\0')))
             throw new ArgumentException("Select one text column.");
 
-        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        timeout.CancelAfter(TimeSpan.FromSeconds(5));
-        try
+        return await InspectReadOnlyAsync<DatabasePerformance>(connection, ct, async (db, tx, token) =>
         {
-            var token = timeout.Token;
-            NpgsqlConnectionStringBuilder settings;
-            try { settings = new(connection) { Pooling = false, Multiplexing = false }; }
-            catch (Exception e) when (e is ArgumentException or FormatException)
-            {
-                throw new InvalidOperationException("Invalid performance connection settings.");
-            }
-            await using var db = new NpgsqlConnection(settings.ConnectionString);
-            await db.OpenAsync(token);
-            await using var tx = await db.BeginTransactionAsync(IsolationLevel.RepeatableRead, token);
-            await using var setup = new NpgsqlCommand("""
-                SET TRANSACTION READ ONLY;
-                SET LOCAL statement_timeout='2s';
-                SET LOCAL lock_timeout='500ms';
-                SET LOCAL search_path=pg_catalog;
-                SET LOCAL plan_cache_mode=force_generic_plan
-                """, db, tx);
-            await setup.ExecuteNonQueryAsync(token);
             await using var counters = new NpgsqlCommand("""
                 SELECT t.seq_scan, t.seq_tup_read, i.indexrelname, i.idx_scan, i.idx_tup_read,
                        sum(i.idx_tup_read) OVER ()::bigint,
@@ -85,11 +65,64 @@ internal sealed record DatabasePerformance(string Relation, string Scope, long S
             var plan = column == null ? null : await PlanAsync(db, tx, parts, column, token);
             return new(selected.Selected, "Cumulative PostgreSQL counters across sessions. Updates can lag or reset. Plan estimates SELECT * by text equality, without execution.",
                 scans, rows, entries, indexes.Take(16).ToArray(), indexes.Count > 16, column, plan);
+        });
+    }
+
+    internal static Task<ClonePrerequisites> CloningAsync(CancellationToken ct = default)
+    {
+        if (!Enabled) throw new InvalidOperationException("Database inspection is disabled.");
+        return InspectCloningAsync(Connection!, ct);
+    }
+
+    internal static Task<ClonePrerequisites> InspectCloningAsync(string connection, CancellationToken ct = default)
+        => InspectReadOnlyAsync<ClonePrerequisites>(connection, ct, async (db, tx, token) =>
+        {
+            await using var command = new NpgsqlCommand("""
+                SELECT r.rolsuper OR r.rolcreatedb,
+                       d.datistemplate OR pg_has_role(d.datdba, 'USAGE'),
+                       pg_stat_get_db_numbackends(d.oid) > 1,
+                       EXISTS (SELECT FROM pg_prepared_xacts WHERE database = current_database()),
+                       pg_is_in_recovery() OR current_setting('default_transaction_read_only') = 'on'
+                FROM pg_database d CROSS JOIN pg_roles r
+                WHERE d.datname = current_database() AND r.rolname = current_user
+                """, db, tx);
+            await using var reader = await command.ExecuteReaderAsync(token);
+            if (!await reader.ReadAsync(token)) throw new InvalidOperationException("Database role unavailable.");
+            return new(reader.GetBoolean(0), reader.GetBoolean(1), reader.GetBoolean(2), reader.GetBoolean(3),
+                reader.GetBoolean(4), "Configured role and current database only. Connect from another database outside a transaction. Other sessions and prepared transactions block cloning. Snapshot only.");
+        });
+
+    static async Task<T> InspectReadOnlyAsync<T>(string connection, CancellationToken ct,
+        Func<NpgsqlConnection, NpgsqlTransaction, CancellationToken, Task<T>> inspect)
+    {
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        timeout.CancelAfter(TimeSpan.FromSeconds(5));
+        try
+        {
+            var token = timeout.Token;
+            NpgsqlConnectionStringBuilder settings;
+            try { settings = new(connection) { Pooling = false, Multiplexing = false }; }
+            catch (Exception e) when (e is ArgumentException or FormatException)
+            {
+                throw new InvalidOperationException("Invalid performance connection settings.");
+            }
+            await using var db = new NpgsqlConnection(settings.ConnectionString);
+            await db.OpenAsync(token);
+            await using var tx = await db.BeginTransactionAsync(IsolationLevel.RepeatableRead, token);
+            await using var setup = new NpgsqlCommand("""
+                SET TRANSACTION READ ONLY;
+                SET LOCAL statement_timeout='2s';
+                SET LOCAL lock_timeout='500ms';
+                SET LOCAL search_path=pg_catalog;
+                SET LOCAL plan_cache_mode=force_generic_plan
+                """, db, tx);
+            await setup.ExecuteNonQueryAsync(token);
+            return await inspect(db, tx, token);
         }
         catch (Exception error) when (!ct.IsCancellationRequested && error is NpgsqlException or TimeoutException
             or OperationCanceledException or JsonException or InvalidCastException or FormatException)
         {
-            throw new InvalidOperationException("Cannot inspect performance. Check database access, statistics and time limits.");
+            throw new InvalidOperationException("Cannot inspect database. Check database access, statistics and time limits.");
         }
     }
 
@@ -125,3 +158,6 @@ internal sealed record DatabasePerformance(string Relation, string Scope, long S
         return steps.ToArray();
     }
 }
+
+internal sealed record ClonePrerequisites(bool CanCreateDatabase, bool CanUseAsTemplate, bool OtherSessions,
+    bool PreparedTransactions, bool ReadOnlyByDefault, string Scope);

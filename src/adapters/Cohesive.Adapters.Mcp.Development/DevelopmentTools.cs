@@ -82,21 +82,21 @@ internal sealed class DevelopmentTools(SemanticWorkspace workspace, DevelopmentG
     readonly SdkLookup lookup = new();
 
     [McpServerTool(Name = "lookup_many", ReadOnly = true, OpenWorld = false, UseStructuredContent = true)]
-    [Description("Compact verified signatures for 1–8 distinct symbols. Ten hits each. Follow nextOffset only for unfinished symbols. GuidanceIndex is zero-based. Optional packages require a reference. Use lookup for summaries.")]
+    [Description("Compact verified signatures for 1–8 distinct symbols. Ten hits each. Follow nextOffset only for unfinished symbols. GuidanceIndex is zero-based. Optional packages require a reference. Use lookup with detailed=true for summaries.")]
     public WorkspaceResult<SignatureBatch> LookupMany(string[] symbols, string? expectedSnapshot = null,
         [Range(0, int.MaxValue)] int offset = 0)
         => Invoke(() => workspace.InspectInputs(expectedSnapshot, SdkLookup.IsPackageInput,
             (revision, paths, open) => lookup.FindMany(revision, paths, open, symbols, offset)));
 
     [McpServerTool(Name = "lookup", ReadOnly = true, OpenWorld = false, UseStructuredContent = true)]
-    [Description("Look up public C# signatures and summaries in locked and manifest-verified optional Cohesive packages. Add a package reference before using optional hits. Use a type, method, or Type.Method (e.g. PostgresPersistenceBindings.ReadTables, Identity, GroupBy). Returns package versions and related methods. Follow nextOffset to page. No application code executes.")]
+    [Description("Compact verified C# signatures for Type, Method or Type.Method. Use lookup_many for multiple symbols. Set detailed=true for summaries and related methods. Optional hits require a reference. Follow nextOffset.")]
     public WorkspaceResult<SdkSearch> Lookup(
         [StringLength(SdkLookup.MaxSymbolLength, MinimumLength = 1)] string symbol,
         string? expectedSnapshot = null,
         [Range(0, int.MaxValue), Description("Zero-based offset. Use nextOffset from the previous page.")] int offset = 0,
-        [Range(1, SdkLookup.MaxLimit), Description("Exact matches per page (1–10).")] int limit = 6)
+        [Range(1, SdkLookup.MaxLimit), Description("Exact matches per page (1–10).")] int limit = 6, bool detailed = false)
         => Invoke(() => workspace.InspectInputs(expectedSnapshot, SdkLookup.IsPackageInput,
-            (revision, paths, open) => lookup.Find(revision, paths, open, symbol, offset, limit)));
+            (revision, paths, open) => lookup.Find(revision, paths, open, symbol, offset, limit, detailed)));
 
     [McpServerTool(Name = "trace_post", ReadOnly = true, OpenWorld = false, UseStructuredContent = true)]
     [Description("Trace an exact POST route template to its atomic process graph, rollback and response rules. Use workspace first for expectedSnapshot. Graph edges are possible paths, not observed execution.")]
@@ -148,6 +148,11 @@ internal sealed class DevelopmentTools(SemanticWorkspace workspace, DevelopmentG
             throw new McpException(error.Message);
         }
     }
+
+    [McpServerTool(Name = "cloning", ReadOnly = true, OpenWorld = false, UseStructuredContent = true)]
+    [Description("Check PostgreSQL CREATEDB, template access and blockers for cloning the configured database for tests. Read only.")]
+    public Task<ClonePrerequisites> Cloning(CancellationToken ct = default)
+        => DatabasePerformance.CloningAsync(ct);
 
     [McpServerTool(Name = "performance", ReadOnly = true, OpenWorld = false, UseStructuredContent = true)]
     [Description("Read cumulative live PostgreSQL table scan counters and index usage for an exported relation. Supply a text column for a generic equality plan without executing the lookup.")]

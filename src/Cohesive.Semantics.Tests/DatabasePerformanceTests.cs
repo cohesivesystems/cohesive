@@ -23,6 +23,9 @@ public sealed class DatabasePerformanceTests
         var error = await Assert.ThrowsAsync<InvalidOperationException>(() => DatabasePerformance.InspectAsync(
             Select("public.sample"), null, "private_setting=secret"));
         Assert.DoesNotContain("secret", error.Message);
+        var cloneError = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            DatabasePerformance.InspectCloningAsync("private_setting=secret"));
+        Assert.DoesNotContain("secret", cloneError.Message);
     }
 
     sealed class PostgresFactAttribute : FactAttribute
@@ -34,6 +37,18 @@ public sealed class DatabasePerformanceTests
     }
 
     static string? Connection => Environment.GetEnvironmentVariable("COHESIVE_POSTGRES_TEST_CONNECTION_STRING");
+
+    [PostgresFact]
+    public async Task CloneInspectionSeesOtherConnectionsAndCurrentRole()
+    {
+        await using var other = new NpgsqlConnection(Connection);
+        await other.OpenAsync();
+        await using var role = new NpgsqlCommand(
+            "SELECT rolsuper OR rolcreatedb FROM pg_roles WHERE rolname = current_user", other);
+        var result = await DatabasePerformance.InspectCloningAsync(Connection!);
+        Assert.Equal((bool)(await role.ExecuteScalarAsync())!, result.CanCreateDatabase);
+        Assert.True(result.OtherSessions);
+    }
 
     [PostgresFact]
     public async Task BoundsIndexesAndPlansOnlyLiveTextColumns()
