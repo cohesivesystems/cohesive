@@ -8,6 +8,34 @@ needs no receipt or replay. Keep the existing repository for receipt-backed oper
 Call `ApplyAsync(tx, context, partition: partition, id: id, input: input, invocation: activation)`.
 See the runnable mixed-registration example in [postgres-transactions.md](postgres-transactions.md).
 
+## Transactional entity audit
+
+Declare visible fields on the entity runtime. Bind after the mapped schema exists, before admitting writes.
+
+```csharp
+var runtime = EntityRuntime.For(items).Audit(a => a
+    .Field(x => x.Units, "In stock", name: "units")
+    .Field(x => x.Enabled, "Active", name: "active")
+    .Format(" → ", " · "));
+var bindings = PostgresPersistenceBindings.Define(new("warehouse"), b => b.Entity(runtime, mapping));
+var storage = await bindings.BindAsync(database, "warehouse", ct);
+var audit = storage.Audit(items);
+var history = await audit.ReadAsync(trustedPartition, itemId, cancellationToken: ct);
+```
+
+`PrepareAsync` also installs capture after preparing the declared schema and attachments.
+Synchronous `Bind` rejects mappings that require audit. All audit installations on the registration
+share one transaction, so a failure on a later table rolls back earlier installs. Other schema
+preparation retains its own commit boundaries. Repeat binding checks every enrolled table.
+
+The portable `Cohesive.Storage` policy renders the opening values and ordered before/after changes. Labels and separators can change without rewriting history. Omitted fields never enter snapshots. Partition and subject are retained as lookup keys. Authorize the requested subject and supply the partition from the host.
+
+The PostgreSQL installation takes a write lock for the initial copy and trigger installation. It requires a schema-qualified table and DDL permissions. Repeating it validates the layout and capture function. Field or mapping changes require explicit migration. Reserve the source name with a `__audit` suffix for the history table and function. Give writers permission to insert and update history and protect it like the source.
+
+Each transaction records its final visible state per subject, including writes through repositories, local transactions, atomic processes and direct SQL. Rollback removes provisional changes. Creation establishes the opening state. Returning to the same values produces no public change. Storage uses PostgreSQL JSON scalar encodings and UTC for timestamps. Reads reject histories above the requested snapshot limit (default 1,000, including opening and net no-ops).
+
+Use stable identities and logical deletion. The trigger rejects row deletion and key moves. Prohibit truncation and trigger bypass operationally. The timeline is a display projection. Use the separate repository history attachment for state reconstruction.
+
 ## Instance composition
 
 `PostgresPersistenceBindings.Define(databaseId, configure)` accepts inline or extracted configuration through the existing native builder and freezes the result. `bindings.Entity(entity, mapping => mapping.Table(...).Identity(...).Partition(...))` removes the need for a parallel mapping-property catalog. `Mapping(entity)` exposes a declared immutable mapping and rejects a foreign entity authority. Runtime `Bind` still attaches a caller-owned Npgsql data source and shares the frozen mappings.

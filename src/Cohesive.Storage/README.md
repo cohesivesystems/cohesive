@@ -1,5 +1,27 @@
 # Cohesive.Storage
 
+## Committed entity history
+
+Declare public scalar fields once. Each binding supplies an `IEntityAuditReader` over the same
+opening state, committed changes and summaries. Authorize the subject and partition in the caller.
+
+```csharp
+var runtime = EntityRuntime.For(items).Audit(a => a
+    .Field(x => x.Units, "In stock", name: "units")
+    .Format(" → ", " · "));
+var memory = new InMemoryEntityOutboxRepository(runtime, partitionKeyPolicy);
+IEntityAuditReader reader = memory.Audit;
+var timeline = await reader.ReadAsync(tenant, id, cancellationToken: ct);
+```
+
+Pass the same immutable runtime to PostgreSQL's `storage.Entity(runtime, mapping)` or
+the Cosmos repository constructor. PostgreSQL's `BindAsync` and `PrepareAsync` install capture
+before returning. Read via `persistence.Audit(items)` or `repository.Audit` on Cosmos and memory.
+The domain model stays unchanged. Each binding commits the visible snapshot with the state.
+Append `.RequireAllWriters()` inside the audit recipe to require direct database writes too. Only the
+PostgreSQL trigger supports this guarantee. A read exceeding the snapshot bound fails as a whole.
+Use repository history for reconstruction. This public timeline intentionally discards private values.
+
 ## Implicit committed machine occurrences
 
 `EntityMachineOccurrence.FromReceipt(receipt)` projects named movements from an authoritative atomic

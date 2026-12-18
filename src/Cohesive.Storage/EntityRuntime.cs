@@ -1,0 +1,54 @@
+using Cohesive.Transitions.Authoring;
+using Cohesive.Transitions.Model;
+
+namespace Cohesive.Storage;
+
+/// <summary>Immutable, placement-independent conventions for one canonical entity.</summary>
+public abstract class EntityRuntime
+{
+    private protected EntityRuntime(EntityDefinition definition, EntityAuditPolicy? auditPolicy) =>
+        (Definition, AuditPolicy) = (definition, auditPolicy);
+
+    /// <summary>The exact model authority used by this runtime.</summary>
+    public EntityDefinition Definition { get; }
+
+    /// <summary>Required committed history, or null when capture is disabled.</summary>
+    public EntityAuditPolicy? AuditPolicy { get; }
+
+    /// <summary>Begin configuring a runtime without modifying the underlying domain model.</summary>
+    /// <typeparam name="T">Entity state.</typeparam>
+    /// <param name="entity">Canonical domain entity.</param>
+    /// <returns>An independent runtime with no conventions enabled.</returns>
+    /// <exception cref="ArgumentNullException">The entity is null.</exception>
+    public static EntityRuntime<T> For<T>(DomainEntity<T> entity) where T : notnull =>
+        new(entity ?? throw new ArgumentNullException(nameof(entity)));
+}
+
+/// <summary>Typed conventions that follow the entity into its storage binding.</summary>
+/// <typeparam name="T">Entity state.</typeparam>
+public sealed class EntityRuntime<T> : EntityRuntime where T : notnull
+{
+    internal EntityRuntime(DomainEntity<T> entity, EntityAuditPolicy? policy = null)
+        : base(entity.Definition, policy) => Entity = entity;
+
+    /// <summary>The entity used to resolve typed selectors.</summary>
+    public DomainEntity<T> Entity { get; }
+
+    /// <summary>Require transactional capture of selected fields when the runtime is bound.</summary>
+    /// <param name="configure">Builds the visible fields and summary format once, before placement.</param>
+    /// <returns>A new runtime requiring the configured writer coverage.</returns>
+    /// <exception cref="ArgumentNullException">The recipe is null.</exception>
+    /// <exception cref="ArgumentException">The recipe returns no fields or targets another entity.</exception>
+    /// <exception cref="InvalidOperationException">An audit convention is already declared.</exception>
+    public EntityRuntime<T> Audit(Func<EntityAudit<T>, EntityAudit<T>> configure)
+    {
+        ArgumentNullException.ThrowIfNull(configure);
+        if (AuditPolicy is not null)
+            throw new InvalidOperationException("Entity audit is already configured.");
+        var selected = configure(EntityAudit.For(Entity));
+        if (selected is null || !ReferenceEquals(selected.Entity.Definition, Definition))
+            throw new ArgumentException("Audit must target the runtime entity.", nameof(configure));
+        selected.Policy.ValidateDeclaration();
+        return new(Entity, selected.Policy);
+    }
+}
