@@ -128,12 +128,14 @@ selection may read the immediate parent. Both become the same keyed operator.
 the per-row result, including failure. The example also proves that the named
 and inline Load Search definitions are equal by reflexivity.
 
-An optional lookup compares nonempty text keys exactly. A unique match
+An optional lookup accepts a text or nullable text reference through
+the same typed path. A null reference skips the probe. Present references
+compare nonempty text keys exactly. A unique match
 contributes its selected scalar, including an empty string if stored. Zero
 matches contribute an explicit JSON null. Duplicate matches fail even when
 their values agree. Omission of an input bag or a required field fails
 admission. The existing required lookup still requires every
-present foreign key to resolve. The nullable leaf is a projection result.
+present foreign key to resolve. Rooted inputs may declare nullable text directly.
 Ordinary entity layouts still reject it.
 
 Lean can compose relations recursively. Rust supports one collection level

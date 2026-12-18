@@ -86,6 +86,10 @@ private def navigation (first : Ident) (more : Array Ident) : TermElabM Term := 
   let `(path% $id:ident $[ [*].$more:ident ]*) := stx | throwUnsupportedSyntax
   let ty ← instantiateMVars expected
   let result ← if ty.isAppOfArity ``Navigation 2 then navigation id more
+    else if ty.isAppOfArity ``TextReference 1 && more.isEmpty then do
+      let (p, k) ← resolvePath id ty.getAppArgs[0]!
+      if (← whnf k).isAppOf ``Contract.nullable then `(TextReference.nullable $p)
+      else `(TextReference.required $p)
     else if more.isEmpty then do
       unless ty.isAppOfArity ``Path 2 do throwErrorAt id "expected a typed Cohesive path"
       pure (← resolvePath id ty.getAppArgs[0]!).1

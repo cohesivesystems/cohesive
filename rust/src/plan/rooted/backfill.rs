@@ -12,19 +12,49 @@ use crate::sql::{Dialect, Expr, Op, Select, col, param};
 
 /// Physical acquisition of one distinct key set after its referring batch.
 #[derive(serde::Serialize)]
-pub(crate) struct DocumentLookup {
+pub(crate) struct Lookup {
     /// None selects the page of roots. Some selects a child batch by slot.
     pub(crate) child: Option<usize>,
     pub(crate) foreign_key: String,
     pub(crate) owner: String,
-    pub(crate) domain: String,
     pub(crate) input: String,
+}
+
+#[derive(serde::Serialize)]
+pub(crate) struct TableLookup {
+    #[serde(flatten)]
+    pub(crate) request: Lookup,
+    pub(crate) sql: String,
+}
+
+#[derive(serde::Serialize)]
+pub(crate) struct DocumentLookup {
+    #[serde(flatten)]
+    pub(crate) request: Lookup,
+    pub(crate) domain: String,
     pub(crate) collection: String,
     pub(crate) fields: Vec<(String, String)>,
 }
 
-#[cfg(feature = "mongodb")]
-impl DocumentLookup {
+#[cfg(feature = "databases")]
+impl Lookup {
+    // Retain every distinct owner before reducing to one probe per key.
+    pub(crate) fn collect_keys<'a, 'b>(
+        &'b self,
+        roots: &'a [Json],
+        children: &'a [Vec<Json>],
+        dependencies: &mut Vec<(&'b str, String, String)>,
+    ) -> Check<std::collections::BTreeSet<&'a str>> {
+        let requests = self.requests(roots, children)?;
+        let keys = requests.iter().map(|&(key, _)| key).collect();
+        dependencies.extend(
+            requests
+                .into_iter()
+                .map(|(key, owner)| (self.input.as_str(), key.to_owned(), owner.to_owned())),
+        );
+        Ok(keys)
+    }
+
     /// Collect requests before consulting the directory. Each request
     /// survives even if the target is absent or selected by many rows.
     pub(crate) fn requests<'a>(
@@ -35,6 +65,9 @@ impl DocumentLookup {
         let referring = self.child.map_or(roots, |slot| children[slot].as_slice());
         referring
             .iter()
+            // A null reference makes no request. Projection still validates
+            // required fields before any documents or dependencies commit.
+            .filter(|row| row.get(&self.foreign_key) != Some(&Json::Null))
             .map(|row| {
                 let key = |field: &str| {
                     row[field]
@@ -58,6 +91,7 @@ pub struct BackfillPlan {
     pub(crate) first: String,
     pub(crate) after: String,
     pub(crate) children: Vec<String>,
+    pub(crate) lookups: Vec<TableLookup>,
     pub(crate) documents: Vec<DocumentLookup>,
     pub(crate) max_roots: i64,
     pub(crate) source_rows: i64,
@@ -84,7 +118,7 @@ fn keyed(query: Select, key: Expr) -> Check<String> {
 impl BackfillPlan {
     /// Admit an exact Lean artifact and prepare all SQL before connecting.
     /// # Errors
-    /// Rejects root lookups, competing placements, ambiguous bindings and unsafe bounds.
+    /// Rejects required root lookups, competing placements, ambiguous bindings and unsafe bounds.
     pub fn load(bytes: &[u8]) -> Check<Self> {
         let frame = Artifact::decode(bytes)?;
         let Exact(raw) =
@@ -106,9 +140,7 @@ impl BackfillPlan {
         {
             return Err("invalid backfill bounds".into());
         }
-        if tables.len() != 1 + spec.children.len()
-            || tables.iter().any(|t| t.domain != tables[0].domain)
-        {
+        if tables.is_empty() || tables.iter().any(|t| t.domain != tables[0].domain) {
             return Err("expected one table per input in one PostgreSQL resource".into());
         }
         let binding = |name: &str| {
@@ -129,6 +161,7 @@ impl BackfillPlan {
         )?;
         let mut children = Vec::new();
         let mut documents = Vec::new();
+        let mut lookups = Vec::new();
         let sources = std::iter::once((None, &spec.optional)).chain(
             spec.children
                 .iter()
@@ -138,6 +171,22 @@ impl BackfillPlan {
         for (slot, optional) in sources {
             for edge in optional.iter().flatten() {
                 let input = &edge.input;
+                let request = Lookup {
+                    child: slot,
+                    owner: slot
+                        .map_or(&spec.root.key, |i| &spec.children[i].owner)
+                        .clone(),
+                    foreign_key: edge.foreign_key.clone(),
+                    input: input.name.clone(),
+                };
+                if let Ok(table) = binding(&input.name) {
+                    let (key, query) = acquisition(table, input, None)?;
+                    lookups.push(TableLookup {
+                        request,
+                        sql: keyed(query, col("t", &key).binary_text())?,
+                    });
+                    continue;
+                }
                 let source = mongo
                     .iter()
                     .flatten()
@@ -171,13 +220,8 @@ impl BackfillPlan {
                     return Err(format!("{}: lookup key must map to _id", input.name));
                 }
                 documents.push(DocumentLookup {
-                    child: slot,
-                    owner: slot
-                        .map_or(&spec.root.key, |i| &spec.children[i].owner)
-                        .clone(),
-                    foreign_key: edge.foreign_key.clone(),
+                    request,
                     domain: source.domain.clone(),
-                    input: input.name.clone(),
                     collection: source.table.clone(),
                     fields,
                 });
@@ -191,11 +235,17 @@ impl BackfillPlan {
             )?;
             children.push(keyed(query, col("t", &owner).binary_text())?);
         }
+        // Every distinct logical input was resolved above. Counts now
+        // exclude duplicates, unknown bindings and cross-provider overlap.
+        if tables.len() != 1 + children.len() + lookups.len() {
+            return Err("unexpected PostgreSQL bindings".into());
+        }
         if mongo.as_ref().map(Vec::len) != (!documents.is_empty()).then_some(documents.len()) {
             return Err("unexpected MongoDB bindings".into());
         }
         Ok(Self {
             documents,
+            lookups,
             mapping,
             domain: root.domain.clone(),
             table: root.table.clone(),
@@ -280,6 +330,11 @@ impl BackfillPlan {
         Ok(super::RootedImpact { keys, lookup })
     }
 
+    #[cfg(feature = "databases")]
+    pub(crate) fn tracks_dependencies(&self) -> bool {
+        !self.lookups.is_empty() || !self.documents.is_empty()
+    }
+
     /// Additional named resources for rebuilds and incremental refresh.
     pub fn lookup_domains(&self) -> impl Iterator<Item = &str> {
         self.documents.iter().map(|t| t.domain.as_str())
@@ -299,7 +354,7 @@ impl BackfillPlan {
     pub fn explain(&self) -> Json {
         json!({"mapping":self.mapping.spec,"revision":self.revision(),"domain":self.domain,
             "table":self.table,"key":self.key,"maxRoots":self.max_roots,"sourceRows":self.source_rows,
-            "byKeys":self.by_keys,"mongodb":self.documents,"first":self.first,"after":self.after,"children":self.children})
+            "byKeys":self.by_keys,"postgresLookups":self.lookups,"mongodb":self.documents,"first":self.first,"after":self.after,"children":self.children})
     }
 
     #[cfg(feature = "databases")]
@@ -340,20 +395,17 @@ impl BackfillPlan {
     }
 }
 
-#[cfg(all(test, feature = "mongodb"))]
+#[cfg(all(test, feature = "databases"))]
 mod tests {
     use super::*;
 
     #[test]
     fn requests_keep_shared_and_missing_owners_without_directory_rows() {
-        let edge = DocumentLookup {
+        let edge = Lookup {
             child: Some(0),
             owner: "load".into(),
             foreign_key: "facility".into(),
             input: "directory".into(),
-            domain: "remote".into(),
-            collection: "places".into(),
-            fields: Vec::new(),
         };
         let children = [vec![
             json!({"load":"A","facility":"missing"}),
@@ -366,10 +418,16 @@ mod tests {
             pairs.into_iter().collect::<Vec<_>>(),
             [("missing", "A"), ("shared", "A"), ("shared", "B")]
         );
-        let root = DocumentLookup {
+        let root = Lookup {
             child: None,
             ..edge
         };
+        assert!(
+            root.requests(&[json!({"load":"A","facility":null})], &[])
+                .unwrap()
+                .is_empty()
+        );
+        assert!(root.requests(&[json!({"load":"A"})], &[]).is_err());
         assert_eq!(root.requests(&children[0], &[]).unwrap().len(), 3);
         assert!(
             root.requests(&[json!({"load":"A","facility":""})], &[])

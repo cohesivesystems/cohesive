@@ -9,9 +9,9 @@ import Cohesive.Portable.Application
 /-!
 # Rooted snapshot projections
 
-One output per root in source order. A nullable foreign key permits a
-missing edge only when its value is null. A present root reference requires a target. Optional
-child lookups preserve a missing target as a nullable scalar. Each child identity is local to its owner.
+One output per root in source order. Required relationships must resolve
+every present key. Optional lookups on roots and children return null on
+absence. Each child identity is local to its owner.
 -/
 namespace Cohesive.Portable.Wire
 
@@ -196,7 +196,7 @@ structure Lookup (s : Shape) where
   /-- Diagnostic relationship name. -/
   name : String
   /-- Foreign key selected from the root. -/
-  via : Path s text
+  via : TextReference s
   /-- Target lookup and projection. -/
   input : Input row
   /-- A missing or null argument admits every row. A supplied string requires
@@ -359,11 +359,25 @@ def directColumns (columns : RecordProjection s) : Except String (List (String �
     unless sel.steps.isEmpty do throw "expected flat input"
     return (f.label, field)
 
+private def referenceField : TextReference s → Except String String
+  | .required p => direct p
+  | .nullable p => direct p
+
+-- The wire layout stores nullability separately from the primitive kind.
+private def snapshotShape : Shape → Shape × List String
+  | .nil => (.nil, [])
+  | .field name kind rest =>
+    let (tail, nullable) := snapshotShape rest
+    match kind with
+    | .nullable .text => (.field name text tail, name :: nullable)
+    | k => (.field name k tail, nullable)
+
 private def lowerInput {s : Shape} (i : Input s) : Except String Wire.MappingSource := do
-  let (fields, enums) ← (Wire.fields false s).run {}
+  let (shape, inferred) := snapshotShape s
+  let (fields, enums) ← (Wire.fields false shape).run {}
   unless enums.isEmpty do throw "snapshot mappings require primitive fields"
   let key ← direct i.key
-  let nullable ← i.nullable.mapM direct
+  let nullable := inferred ++ (← i.nullable.mapM direct)
   if i.name.isEmpty || nullable.contains key || nullable.eraseDups != nullable then
     throw s!"invalid source or nullability in {i.name}"
   let columns ← directColumns i.columns
@@ -378,10 +392,10 @@ private def lowerOptional (input : Wire.MappingSource) (links : List (Lookup s))
   let mut edges : List Wire.MappingLookup := []
   let mut labels := input.columns.map Prod.fst
   for edge in links do
-    let fk ← direct edge.via
+    let fk ← referenceField edge.via
     let target ← lowerInput edge.input
     if edge.name.isEmpty || edges.any (fun e => e.relationship == edge.name && e.input.name != target.name) ||
-        edge.whereEq?.isSome || input.nullable.contains fk ||
+        edge.whereEq?.isSome ||
         !target.nullable.isEmpty || target.columns.isEmpty then throw s!"invalid optional lookup in {input.name}"
     for (label, _) in target.columns do
       if labels.contains label then throw s!"duplicate projection label {label}"
@@ -402,7 +416,7 @@ def Mapping.lower (m : Mapping s) : Except String Wire.RootedSpec := do
   checkIdentity m.id m.revision m.source
   let root ← lowerInput m.root
   let lookups ← m.lookups.mapM fun l => do
-    let key ← direct l.via
+    let key ← referenceField l.via
     if key == root.key then throw "expected a distinct foreign key"
     let condition ← l.whereEq?.mapM fun (arg, path) => do
       return (arg, ← direct path)
@@ -502,15 +516,19 @@ def Relation.mongo {item : Shape} (q : Relation db result) (input : Path db (.co
     (flat : input.directName.isSome := by decide) : Wire.Placement.RootedTable :=
   q.postgres input domain collection rename flat
 
-/-- Bind every input once and require a single PostgreSQL authority. This
-profile assumes stable sources throughout a build. It has no change feed. -/
+/-- Bind roots and children in one PostgreSQL resource. Each optional
+input uses either that resource or a named MongoDB collection. Inputs must
+remain stable throughout the build. The caller supplies committed changes. -/
 def Mapping.backfill (m : Mapping s) (tables : List Wire.Placement.RootedTable)
     (maxRoots sourceRows : Nat) (mongo : List Wire.Placement.RootedTable := []) : Except String Wire.RootedBackfill := do
   let plan ← m.lower
   unless plan.lookups.isEmpty do throw "backfill does not support required root lookups"
   unless 0 < maxRoots && maxRoots < 2^31 && 0 < sourceRows && sourceRows + 1 < 2^31 do
     throw "invalid backfill bounds"
-  let inputs := plan.root :: plan.children.map (·.input)
+  let edges := plan.optional?.getD [] ++ plan.children.flatMap fun c => c.optional?.getD []
+  let (remote, localEdges) := edges.partition fun e => mongo.any (·.input == e.input.name)
+  unless remote.length == mongo.length do throw "unexpected MongoDB binding"
+  let inputs := plan.root :: (plan.children.map (·.input) ++ localEdges.map (·.input))
   unless tables.length == inputs.length && (tables.map (·.domain)).eraseDups.length == 1 do
     throw "backfill requires one table per input in one PostgreSQL resource"
   for i in inputs do
@@ -519,9 +537,7 @@ def Mapping.backfill (m : Mapping s) (tables : List Wire.Placement.RootedTable)
     -- builds each row with one key/value argument pair per field.
     checkTable t i.name (i.fields.map Prod.fst) false (some 63)
     if i.fields.length > 50 then throw s!"too many PostgreSQL projection fields for {i.name}"
-  let edges := plan.optional?.getD [] ++ plan.children.flatMap fun c => c.optional?.getD []
-  unless edges.length == mongo.length do throw "expected one MongoDB binding per optional input"
-  for edge in edges do
+  for edge in remote do
     let i := edge.input
     let some t := mongo.find? (·.input == i.name) | throw s!"unbound lookup {i.name}"
     let fields := i.fields.map Prod.fst

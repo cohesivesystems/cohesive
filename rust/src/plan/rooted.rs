@@ -203,7 +203,12 @@ impl MappingSource {
                 {
                     return Err("expected unfiltered scalar lookup".into());
                 }
-                self.required(&edge.foreign_key, Kind::Text)?;
+                if self.fields.resolve(&edge.foreign_key)?.1 != Kind::Text {
+                    return Err(format!(
+                        "{}: incompatible key {}",
+                        self.name, edge.foreign_key
+                    ));
+                }
                 edge.input.validate(inputs, fields)?;
             }
         }
@@ -297,11 +302,13 @@ fn index_optional<'a>(
 
 fn project_optional(indexes: &[OptionalIndex<'_>], item: &Object, out: &mut Object) -> Check<()> {
     for OptionalIndex { edge, rows } in indexes {
-        let id = text(item, &edge.foreign_key);
-        if id.is_empty() {
+        // check_row has already enforced declared nullability.
+        let id = item[&edge.foreign_key].as_str();
+        if id == Some("") {
             return Err(format!("{}: empty lookup key", edge.relationship));
         }
-        edge.input.project(rows.get(id).copied(), out);
+        edge.input
+            .project(id.and_then(|key| rows.get(key).copied()), out);
     }
     Ok(())
 }

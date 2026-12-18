@@ -1,4 +1,5 @@
 import Cohesive.Relations.Enrichment
+import Cohesive.Model.Navigation
 import Cohesive.Relations.Pagination
 import Std.Data.HashSet
 
@@ -19,7 +20,7 @@ mutual
         EnrichmentField row parent db (.collection item)
     /-- Exact identity lookup. Absence supplies null and ambiguity fails. -/
     | optional (input : Path db (.collection l)) (key : Path l text)
-        (via : Path row text) (column : Path l (.scalar k)) : EnrichmentField row parent db (.nullable k)
+        (via : TextReference row) (column : Path l (.scalar k)) : EnrichmentField row parent db (.nullable k)
     /-- Correlate before checking key uniqueness and ordering within this owner. -/
     | keyed (rel : Path db (.collection l)) (key : Path l text)
         (pred : Expr row l flag) (sequence : Path l integer) (project : ChildProjection l row db item) :
@@ -80,10 +81,11 @@ def keyedRows (key : Path l text) (sequence : Path l integer)
   else .error .invalidKey
 
 /-- Resolve the optional scalar by occurrence, even when two rows agree. -/
-def optionalValue (via : Path s text) (col : Path l (.scalar k))
-    (x : Record s) (rows : List (Record l)) : Except Failure (Option k.Val) := do
-  if (via.read x).isEmpty then throw .invalidKey
-  Enrichment.resolve rows (fun z => some (col.read z)) (some ()) (fun _ => none)
+def optionalValue (id : Option String) (col : Path l (.scalar k))
+    (matchesFor : String → List (Record l)) : Except Failure (Option k.Val) := do
+  let some key := id | return none
+  if key.isEmpty then throw .invalidKey
+  Enrichment.resolve (matchesFor key) (fun z => some (col.read z)) (some ()) (fun _ => none)
 
 mutual
   /-- Interpret a selection in a lexical scope with a typed parent slot. -/
@@ -95,7 +97,7 @@ mutual
         fallback (fun f => f.eval x ())
     | .gather rel pred proj => .ok (proj.gather pred (rel.read db) x)
     | .optional rel key via col =>
-      optionalValue via col x ((Expr.eq (.right key) (.left via)).matchingRows (rel.read db) x)
+      optionalValue (via.read x) col (fun id => (rel.read db).filter fun y => key.read y == id)
     | .keyed rel key pred seq proj =>
       keyedRows key seq (fun y => projectRow db x y proj) (pred.matchingRows (rel.read db) x)
 
@@ -113,7 +115,7 @@ def fieldValid (db : Record c) (x : Record s) : EnrichmentField s .nil c k → P
   | .single rel pred _ fallback =>
     Enrichment.admissible (pred.matchingRows (rel.read db) x) fallback
   | .optional rel key via col =>
-    ∃ y, optionalValue via col x ((Expr.eq (.right key) (.left via)).matchingRows (rel.read db) x) = .ok y
+    ∃ y, optionalValue (via.read x) col (fun id => (rel.read db).filter fun y => key.read y == id) = .ok y
   | .keyed rel key pred seq proj =>
     let rows := pred.matchingRows (rel.read db) x
     let keys : List (Catalog.PageKey _ .nil) := [.number seq, .string key]

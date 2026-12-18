@@ -18,6 +18,7 @@ on:
       - 'codex/incremental-*'
       - 'codex/fanout-*'
       - 'codex/rooted-recovery-*'
+      - 'codex/carrier-*'
   push:
     branches:
       - main

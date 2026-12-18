@@ -839,6 +839,50 @@ as unindexed. They stay readable. Rebuild lookup-bearing views before
 applying changes. Start a fresh instance for a legacy interrupted build.
 An older writer cannot maintain these indexes.
 
+### Combine PostgreSQL and MongoDB lookups
+
+Use the same `lookup optional` on the driver and on a collected row.
+[Carriers.lean](../Tests/Carriers.lean) declares `carrierId : .nullable .text`
+and selects a scalar on the Load.
+
+```lean
+CarrierName := lookup optional c in carriers key c.id via l.carrierId select c.name
+```
+
+To combine this with the Stop projection above, add the Carrier source to
+the input shape, include the nullable result in the document and bind
+each source once. Here `visits` still reads Facility through the Stop.
+
+```lean
+plan.exportBackfill [
+  search.postgres (path% loads) "ops" "loads" [("carrierId", "carrier_id")],
+  search.postgres (path% carriers) "ops" "carriers",
+  search.postgres (path% stops) "ops" "stops" [("loadId", "load_id"), ("facilityId", "facility_id")]
+] (maxRoots := 100) (sourceRows := 100) (mongo := [
+  search.mongo (path% facilities) "directory" "facilities" [("id", "_id"), ("name", "Name")]
+])
+```
+
+The PostgreSQL adapter requests each nonempty set of distinct IDs once
+per input per page using `ANY($1)` and a `sourceRows + 1` limit. Use a
+unique text key indexed under C collation. The interpreter rejects duplicate
+returned IDs and overflow before publishing the page. It does not inspect
+unrequested rows. Inspect `postgresLookups` and `mongodb` in the plan.
+
+| Load carrierId | Carrier row | CarrierName | Reverse dependency |
+| --- | --- | --- | --- |
+| null | irrelevant | null | none |
+| "late" | absent | null | carriers / late |
+| "shared" | present | selected name | carriers / shared |
+
+Reassigning a Load from a missing Carrier to null removes its old dependency
+even when the document is unchanged. A Facility named "shared" has its own
+owner set. Both sets commit with the documents. The Rust adapter keeps
+persisted dependencies for both stores. C# also offers reverse source
+queries for eligible SQL inputs. Rebuilds still require stable inputs,
+and changes require explicit delivery. This placement provides no
+cross-database snapshot.
+
 ## Enrich a child collection from MongoDB
 
 [Tests/Nested.lean](../Tests/Nested.lean) binds the Load and Stop tables to

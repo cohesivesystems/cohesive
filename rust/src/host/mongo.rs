@@ -66,9 +66,12 @@ async fn prepare<'a>(
             .list_collection_names()
             .filter(doc! {"name":&edge.collection,"type":"collection"})
             .await
-            .map_err(|_| format!("{}: MongoDB catalog unavailable", edge.input))?;
+            .map_err(|_| format!("{}: MongoDB catalog unavailable", edge.request.input))?;
         if !names.contains(&edge.collection) {
-            return Err(format!("{}: missing MongoDB collection", edge.input));
+            return Err(format!(
+                "{}: missing MongoDB collection",
+                edge.request.input
+            ));
         }
         let mut projection = Document::new();
         for (_, physical) in &edge.fields {
@@ -93,7 +96,7 @@ impl Reader<'_> {
         let edge = self.edge;
         let mut rows = Vec::new();
         if !keys.is_empty() {
-            let failed = |_| format!("{}: MongoDB lookup failed", edge.input);
+            let failed = |_| format!("{}: MongoDB lookup failed", edge.request.input);
             let ids: Vec<_> = keys.iter().copied().collect();
             let mut cursor = self
                 .source
@@ -110,13 +113,13 @@ impl Reader<'_> {
                 if !doc.get_str("_id").is_ok_and(|id| keys.remove(id)) {
                     return Err(format!(
                         "{}: unexpected or duplicate MongoDB key",
-                        edge.input
+                        edge.request.input
                     ));
                 }
                 rows.push(edge.decode(doc)?);
             }
         }
-        snapshot.insert(edge.input.clone(), Json::Array(rows));
+        snapshot.insert(edge.request.input.clone(), Json::Array(rows));
         Ok(())
     }
 }
@@ -135,7 +138,7 @@ impl DocumentLookup {
                 _ => {
                     return Err(format!(
                         "{}: malformed or missing BSON field {logical}",
-                        self.input
+                        self.request.input
                     ));
                 }
             };

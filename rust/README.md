@@ -19,6 +19,8 @@ For [incremental maintenance](../lean/design/Storage.md#refresh-a-published-root
 For [optional lookup changes](../lean/design/Storage.md#reverse-lookup-changes)
 the published index also tracks requests for missing targets. Run `init`
 and rebuild legacy lookup views before sending changes.
+The `databases` feature supports [PostgreSQL lookups](../lean/design/Storage.md#combine-postgresql-and-mongodb-lookups)
+on roots and children. Null references produce no request or dependency.
 Build with `--features mongodb` to [enrich a child collection](../lean/design/Storage.md#enrich-a-child-collection-from-mongodb)
 from a separate MongoDB database during a PostgreSQL rebuild or refresh.
 For [live SQLite mappings](../lean/design/Storage.md#filter-a-lookup-across-sqlite-databases),

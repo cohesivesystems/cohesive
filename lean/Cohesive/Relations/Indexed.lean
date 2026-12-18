@@ -122,7 +122,14 @@ private def prepareField (db : Record c) :
     (Indexed.probe (rel.read db) pred).mapWith (γ := Except Enrichment.Failure (List (Record item))) fun x ys =>
       .ok (ys.map fun y => proj.eval x y)
   | .optional rel key via col =>
-    (Indexed.probe (rel.read db) (.eq (.right key) (.left via))).mapWith (optionalValue via col)
+    let rows := rel.read db
+    let index := Indexed.buckets key.read rows
+    ⟨[.hash .text], fun x => optionalValue (via.read x) col (fun id => index[id]?.getD []), by
+      intro x
+      have exactRows : (fun id => index[id]?.getD []) =
+          (fun id => rows.filter fun y => key.read y == id) := funext (Indexed.bucket_exact key.read rows)
+      rw [exactRows]
+      rfl⟩
   | .keyed rel key pred seq proj =>
     (Indexed.probe (rel.read db) pred).mapWith fun x =>
       keyedRows key seq (fun y => projectRow db x y proj)

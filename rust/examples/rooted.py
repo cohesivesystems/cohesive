@@ -316,6 +316,46 @@ def backfill(host, package):
         assert call("get", "v", "A") is None
         assert len(call("get", "v", "E")["items"]) == 4
         assert sql("select count(*) from cohesive_paged_generations") == "1"
+        local_lookups(host, package, call, sql)
+
+
+def local_lookups(host, package, call, sql):
+    """Exercise a nullable PostgreSQL reference without any MongoDB resource."""
+    model, request, expected = subprocess.check_output(
+        ["lake", "env", "lean", "-DwarningAsError=true", "--run", "Tests/Carriers.lean"],
+        cwd=ROOT / "lean").splitlines()
+    plan = package(model)
+    spec = json.loads(model)
+    compare_rows(host, package(json.dumps(spec["mapping"]).encode()), [request, expected])
+    explain = call("explain", artifact=plan)
+    lookup, = explain["postgresLookups"]
+    assert not explain["mongodb"] and "ANY($1)" in lookup["sql"] and "LIMIT $2" in lookup["sql"]
+    spec["mongo"] = [{"domain": "dir", "input": "carriers", "table": "directory",
+                      "rename": [["id", "_id"]]}]
+    call("explain", artifact=package(json.dumps(spec).encode()), error="unexpected MongoDB")
+    sql("""
+        create table loads(id text primary key, carrier_id text);
+        create table carriers(id text, name text);
+        insert into loads values ('A','shared'), ('B',null), ('C','late');
+        insert into carriers values ('shared','Express'), ('other','Unused');
+    """)
+    call("build", "local", "3", artifact=plan)
+    assert [call("get", "local", key, artifact=plan) for key in "ABC"] == json.loads(expected)
+    edges = "select string_agg(root||':'||lookup, ',' order by root) from cohesive_paged_dependencies"
+    assert sql(edges) == "A:shared,C:late"
+    sql("insert into carriers values ('late','New'), ('late','Conflict')")
+    change = json.dumps({"input": "carriers", "after": {"id": "late", "name": "New"}})
+    call("apply", "local", "1", artifact=plan, message=change, error="duplicate")
+    assert call("get", "local", "C", artifact=plan)["CarrierName"] is None
+    call("build", "local", "3", artifact=plan, error="source row limit")
+    sql("delete from carriers where name='Conflict'")
+    call("build", "local", "3", artifact=plan)
+    assert call("get", "local", "C", artifact=plan)["CarrierName"] == "New"
+    sql("update loads set carrier_id=null where id='C'")
+    clear = json.dumps({"input": "loads", "after": {"id": "C", "carrierId": None}})
+    call("apply", "local", "1", artifact=plan, message=clear)
+    assert sql(edges) == "A:shared"
+    assert call("get", "local", "C", artifact=plan)["CarrierName"] is None
 
 
 def relational(host, package):

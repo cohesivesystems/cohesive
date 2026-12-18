@@ -46,9 +46,31 @@ CREATE TABLE IF NOT EXISTS public.cohesive_paged_dependencies(
 CREATE INDEX IF NOT EXISTS cohesive_paged_owner
     ON public.cohesive_paged_dependencies(scope,root);"#;
 
+// Child bags and local scalar targets share one bounded SQL contract.
+// Probe one past the limit so a partial result cannot be published.
+async fn related(
+    tx: &mut Transaction<'_, Postgres>,
+    sql: &str,
+    ids: &[String],
+    limit: i64,
+) -> Result<Vec<Json>> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let rows: Vec<Json> = sqlx::query_scalar(AssertSqlSafe(sql))
+        .bind(ids)
+        .bind(limit + 1)
+        .fetch_all(&mut **tx)
+        .await
+        .map_err(database)?;
+    if rows.len() > limit as usize {
+        return Err("source row limit exceeded".into());
+    }
+    Ok(rows)
+}
+
 // Reconcile even if the document JSON was unchanged. Two absent targets
 // project to the same null and still require different reverse entries.
-#[cfg(feature = "mongodb")]
 async fn reconcile(
     tx: &mut Transaction<'_, Postgres>,
     generation: i64,
@@ -278,7 +300,7 @@ impl BackfillPlan {
         .await
         .map_err(database)?
         .ok_or("no published generation for this revision")?;
-        if !indexed && !self.documents.is_empty() {
+        if !indexed && self.tracks_dependencies() {
             return Err("rebuild required for lookup dependencies".into());
         }
         let pending: bool = sqlx::query_scalar(
@@ -410,7 +432,7 @@ impl BackfillPlan {
         .fetch_one(&mut *tx)
         .await
         .map_err(database)?;
-        if !indexed && !self.documents.is_empty() {
+        if !indexed && self.tracks_dependencies() {
             return Err("legacy partial build requires a fresh view name".into());
         }
         // The upsert holds the candidate lock. A separate statement now
@@ -520,36 +542,27 @@ impl BackfillPlan {
     ) -> Result<u64> {
         let mut children = Vec::with_capacity(self.children.len());
         for sql in &self.children {
-            let rows: Vec<Json> = sqlx::query_scalar(AssertSqlSafe(sql.as_str()))
-                .bind(ids)
-                .bind(self.source_rows + 1)
-                .fetch_all(&mut **tx)
-                .await
-                .map_err(database)?;
-            if rows.len() > self.source_rows as usize {
-                return Err("source row limit exceeded".into());
-            }
-            children.push(rows);
+            children.push(related(tx, sql, ids, self.source_rows).await?);
         }
-        let snapshot = serde_json::Map::new();
-        #[cfg(feature = "mongodb")]
+        let mut snapshot = serde_json::Map::new();
         let mut dependencies = Vec::new();
+        for lookup in &self.lookups {
+            let keys = lookup
+                .request
+                .collect_keys(&roots, &children, &mut dependencies)?;
+            let ids: Vec<_> = keys.into_iter().map(str::to_owned).collect();
+            let rows = related(tx, &lookup.sql, &ids, self.source_rows).await?;
+            snapshot.insert(lookup.request.input.clone(), Json::Array(rows));
+        }
         #[cfg(feature = "mongodb")]
-        let snapshot =
-            {
-                let mut snapshot = snapshot;
-                for (edge, reader) in self.documents.iter().zip(readers) {
-                    let requests = edge.requests(&roots, &children)?;
-                    let keys = requests.iter().map(|&(key, _)| key).collect();
-                    dependencies.extend(requests.into_iter().map(|(key, owner)| {
-                        (edge.input.as_str(), key.to_owned(), owner.to_owned())
-                    }));
-                    reader
-                        .acquire(keys, self.source_rows, &mut snapshot)
-                        .await?;
-                }
-                snapshot
-            };
+        for (lookup, reader) in self.documents.iter().zip(readers) {
+            let keys = lookup
+                .request
+                .collect_keys(&roots, &children, &mut dependencies)?;
+            reader
+                .acquire(keys, self.source_rows, &mut snapshot)
+                .await?;
+        }
         let rows = self.project(roots, children, snapshot)?;
         let write = sqlx::query(
             "INSERT INTO public.cohesive_paged_documents(scope,root,body)
@@ -563,8 +576,7 @@ impl BackfillPlan {
         .execute(&mut **tx)
         .await
         .map_err(database)?;
-        #[cfg(feature = "mongodb")]
-        if !self.documents.is_empty() {
+        if self.tracks_dependencies() {
             reconcile(tx, generation, ids, &dependencies).await?;
         }
         Ok(write.rows_affected())
