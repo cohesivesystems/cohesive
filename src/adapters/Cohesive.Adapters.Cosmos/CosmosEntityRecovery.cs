@@ -15,6 +15,40 @@ public sealed partial class CosmosEntityOutboxRepository
     /// <exception cref="InvalidOperationException">Recovery was not configured.</exception>
     public IEntityRecovery Recovery => recovery ?? throw new InvalidOperationException("Missing recovery convention.");
 
+    /// <summary>Enroll existing subjects in a quiescent logical partition in bounded pages.</summary>
+    /// <remarks>Each document commits independently. Rerun after interruption before admitting traffic.</remarks>
+    /// <param name="partition">Logical partition to migrate.</param>
+    /// <param name="cancellationToken">Cancellation between or during native operations.</param>
+    /// <returns>The number of newly enrolled subjects.</returns>
+    /// <exception cref="InvalidOperationException">Recovery is disabled or enrollment cannot make progress.</exception>
+    public async Task<int> EnrollRecoveryPartitionAsync(string partition, CancellationToken cancellationToken = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(partition);
+        _ = Recovery;
+        var query = new QueryDefinition("""
+            SELECT TOP 100 VALUE c.observationId FROM c
+            WHERE c.documentKind = @kind AND c.observationType = @type
+              AND NOT IS_DEFINED(c.recoveryPosition)
+            """).WithParameter("@kind", EntityDocumentKind).WithParameter("@type", EntityType);
+        var total = 0;
+        while (true)
+        {
+            // A write changes query membership. Drain one bounded result and start a fresh query.
+            using var pages = container.GetItemQueryIterator<string>(query,
+                requestOptions: new QueryRequestOptions { PartitionKey = new(partition) });
+            List<string> pending = [];
+            while (pages.HasMoreResults)
+                pending.AddRange(await pages.ReadNextAsync(cancellationToken).ConfigureAwait(false));
+            if (pending.Count == 0) return total;
+            var previous = total;
+            foreach (var id in pending)
+                if (await EnrollRecoveryAsync(partition, id, cancellationToken).ConfigureAwait(false))
+                    total = checked(total + 1);
+            if (total == previous)
+                throw new InvalidOperationException("Recovery enrollment did not advance. Confirm session consistency.");
+        }
+    }
+
     /// <summary>Enroll an existing document before allowing traffic. New documents enroll on creation.</summary>
     /// <param name="partition">Logical partition of the current entity.</param>
     /// <param name="id">Business identifier, independent of the item ID selector.</param>

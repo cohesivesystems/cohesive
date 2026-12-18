@@ -3,8 +3,9 @@
 ## Offline recovery
 
 Bind a [recoverable runtime](../../Cohesive.Storage/README.md#recover-missing-current-state)
-to the repository. Stop writers and call `await repo.EnrollRecoveryAsync(tenant, id, ct)`
-for every existing subject before switching traffic. Enrollment and new writes create
+to the repository. Stop writers and call `await repo.EnrollRecoveryPartitionAsync(tenant, ct)`
+before switching traffic. This drains bounded pages and commits per subject. Rerun on
+interruption. Use `EnrollRecoveryAsync(tenant, id, ct)` for a single ID. Enrollment and new writes create
 a private replacement in the same container and partition batch. Each write adds
 one item and verifies the current replacement on updates. Use only enrolled writers,
 stable item IDs, a single write region, session consistency or stronger and no expiry.

@@ -120,6 +120,21 @@ public sealed class EntityRecoveryTests
     }
 
     [CosmosRepositoryConformanceTests.CosmosTheory]
+    [InlineData(102)]
+    public Task ResumePartitionEnrollmentAcrossPages(int count) =>
+        CosmosRepositoryConformanceTests.WithContainer(async container =>
+        {
+            var old = new CosmosEntityOutboxRepository(Entity.Definition, container, partitionKeyPolicy: Placement);
+            for (var i = 0; i < count; i++)
+                await old.Upsert(Context, Original with { Id = $"item-{i}" });
+            var repo = new CosmosEntityOutboxRepository(Runtime, container, Placement);
+            Assert.True(await repo.EnrollRecoveryAsync("a", "item-0"));
+            Assert.Equal(count - 1, await repo.EnrollRecoveryPartitionAsync("a"));
+            Assert.Equal(0, await repo.EnrollRecoveryPartitionAsync("a"));
+            Assert.Equal(0, await repo.Recovery.RestoreAsync("a", ["item-0", $"item-{count - 1}"]));
+        });
+
+    [CosmosRepositoryConformanceTests.CosmosTheory]
     [InlineData(false)]
     [InlineData(true)]
     public Task EnrolledBatchAndAuditShareRecoveryStream(bool existing) =>
@@ -131,10 +146,12 @@ public sealed class EntityRecoveryTests
                 await new CosmosEntityOutboxRepository(Entity.Definition, container, partitionKeyPolicy: Placement)
                     .Upsert(Context, Original);
                 await Assert.ThrowsAsync<InvalidOperationException>(() => repo.Upsert(Context, Original));
-                Assert.True(await repo.EnrollRecoveryAsync("a", "x"));
+                Assert.Equal(0, await repo.EnrollRecoveryPartitionAsync("b"));
+                Assert.Equal(1, await repo.EnrollRecoveryPartitionAsync("a"));
             }
             else await repo.Upsert(Context, Original);
             Assert.False(await repo.EnrollRecoveryAsync("a", "x"));
+            Assert.Equal(0, await repo.EnrollRecoveryPartitionAsync("a"));
             var pk = new PartitionKey("a");
             await container.PatchItemAsync<object>("x", pk, [PatchOperation.Set("/recoveryPosition", 2)]);
             await Assert.ThrowsAsync<InvalidOperationException>(() => repo.Recovery.RestoreAsync("a", ["x"]));
