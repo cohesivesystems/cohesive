@@ -16,11 +16,11 @@ export PATH="$out/release:$PATH"
       atomic|batched|byscopesku|bysku|durablefulfillment|durablemixed|import|invoke|mixed|mixedsaga|remainder|saga|scoped|serialized)
         cohesive deployment "$entry" "$out/$name.cohesive" ;;
       freight) continue ;; # Single-request profile consumed by the freight example.
-      availability|demand|picking) continue ;; # Shared query definitions, no main.
+      availability|demand|history|picking) continue ;; # Shared query definitions, no main.
       benchmark) continue ;; # Shared application. Two entry points below.
       benchmarkdeployment) cohesive deployment "$entry" "$out/benchmark.cohesive" ;;
       orderqueries|durablepacking|benchmarkapplication) cohesive build "$entry" "$out/$name.cohesive" ;;
-      queries|reservationavailability|activedemand) cohesive query "$entry" "$out/$name.cohesive" ;;
+      queries|reservationavailability|activedemand|demandpage|reservationpage|stockpage) cohesive query "$entry" "$out/$name.cohesive" ;;
       *) cohesive build --browser "$entry" "$out/$name.cohesive" ;;
     esac
   done
