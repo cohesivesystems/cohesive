@@ -2,9 +2,37 @@ using System.Collections.Immutable;
 using System.Linq.Expressions;
 using System.Text.Json;
 using Cohesive.Model;
+using Cohesive.Model;
 using Cohesive.Transitions.Authoring;
 
 namespace Cohesive.Storage;
+
+/// <summary>Writers covered by a transactional audit binding.</summary>
+public enum AuditWriterCoverage
+{
+    /// <summary>Writes through enrolled repositories.</summary>
+    Repository,
+    /// <summary>Also ordinary writes directly to the underlying store.</summary>
+    AllWriters
+}
+
+/// <summary>Read committed public changes in per-subject order. The host authorizes the partition and identity.</summary>
+public interface IEntityAuditReader
+{
+    /// <summary>Actual writer coverage of this binding.</summary>
+    AuditWriterCoverage Coverage { get; }
+    /// <summary>Visibility and rendering rules bound to this reader.</summary>
+    EntityAuditPolicy Policy { get; }
+    /// <summary>Return the complete timeline or null for an absent subject. Never truncate.</summary>
+    /// <param name="partitionKey">Authorized storage partition.</param>
+    /// <param name="id">Entity identity within the partition.</param>
+    /// <param name="maximumSnapshots">Bound on stored snapshots including the opening.</param>
+    /// <param name="cancellationToken">Cancellation for all reads.</param>
+    /// <returns>Committed timeline at the observed subject version.</returns>
+    /// <exception cref="InvalidOperationException">History exceeds the bound or the layout is incompatible.</exception>
+    Task<EntityTimeline?> ReadAsync(string partitionKey, string id, int maximumSnapshots = 1000,
+        CancellationToken cancellationToken = default);
+}
 
 /// <summary>A visible scalar field. Omitted fields are private.</summary>
 /// <param name="Field">Canonical entity field.</param>
@@ -35,6 +63,43 @@ public sealed record EntityTimeline(string Id, IReadOnlyDictionary<string, JsonE
 /// <param name="Separator">Text between field descriptions.</param>
 public sealed record EntityAuditPolicy(ImmutableArray<AuditField> Fields, string Arrow, string Separator)
 {
+    /// <summary>Minimum capture coverage required by the application.</summary>
+    public AuditWriterCoverage RequiredCoverage { get; init; }
+
+    /// <summary>Reject empty declarations and insufficient writer coverage before accepting writes.</summary>
+    /// <param name="available">Coverage supplied by the binding.</param>
+    /// <exception cref="ArgumentException">No public fields or an unknown coverage.</exception>
+    /// <exception cref="NotSupportedException">The store cannot capture the requested writers.</exception>
+    public void ValidateBinding(AuditWriterCoverage available)
+    {
+        if (Fields.IsDefaultOrEmpty || !Enum.IsDefined(RequiredCoverage) || !Enum.IsDefined(available))
+            throw new ArgumentException("Audit requires visible fields and known writer coverage.");
+        if (RequiredCoverage == AuditWriterCoverage.AllWriters && available != RequiredCoverage)
+            throw new NotSupportedException("This audit binding cannot capture direct store writes.");
+    }
+
+    /// <summary>Capture the ordered public scalars of an observation without serializing private values.</summary>
+    /// <param name="fields">Complete state indexed by canonical field name.</param>
+    /// <returns>Snapshot in policy order.</returns>
+    /// <exception cref="InvalidOperationException">A selected field is missing or is not a JSON scalar.</exception>
+    public JsonElement Capture(IReadOnlyDictionary<string, ObservationValue> fields)
+    {
+        var values = new ObservationValue[Fields.Length];
+        for (var i = 0; i < values.Length; i++)
+            if (!fields.TryGetValue(Fields[i].Field, out values[i]))
+                throw new InvalidOperationException($"Missing audit field '{Fields[i].Field}'.");
+        var row = JsonSerializer.SerializeToElement(ObservationValue.FromArray(values));
+        ValidateSnapshot(row);
+        return row;
+    }
+
+    void ValidateSnapshot(JsonElement row)
+    {
+        if (row.ValueKind != JsonValueKind.Array || row.GetArrayLength() != Fields.Length
+            || row.EnumerateArray().Any(x => x.ValueKind is JsonValueKind.Object or JsonValueKind.Array))
+            throw new InvalidOperationException("Expected one scalar per declared audit field.");
+    }
+
     /// <summary>Render an opening state and ordered committed snapshots. Skip net no-ops.</summary>
     /// <param name="id">Public entity identity.</param>
     /// <param name="snapshots">Arrays of visible JSON scalars in policy order, starting with the opening state.</param>
@@ -47,9 +112,7 @@ public sealed record EntityAuditPolicy(ImmutableArray<AuditField> Fields, string
         JsonElement prior = default;
         foreach (var row in snapshots)
         {
-            if (row.ValueKind != JsonValueKind.Array || row.GetArrayLength() != Fields.Length
-                || row.EnumerateArray().Any(x => x.ValueKind is JsonValueKind.Object or JsonValueKind.Array))
-                throw new InvalidOperationException("Expected one scalar per declared audit field.");
+            ValidateSnapshot(row);
             if (opening is null)
                 opening = Fields.Select((field, i) => (field.Name, Value: row[i])).ToDictionary(x => x.Name, x => x.Value);
             else if (!JsonElement.DeepEquals(prior, row))
@@ -99,6 +162,11 @@ public sealed class EntityAudit<T> where T : notnull
 
     /// <summary>Inspectable audit convention in declaration order.</summary>
     public EntityAuditPolicy Policy { get; }
+
+    /// <summary>Require capture of ordinary direct store writes as well as repository writes.</summary>
+    /// <returns>A new convention checked when storage is bound.</returns>
+    public EntityAudit<T> RequireAllWriters() =>
+        new(Entity, Policy with { RequiredCoverage = AuditWriterCoverage.AllWriters });
 
     /// <summary>Include a direct entity field in the captured state and summary.</summary>
     /// <param name="selector">Canonical field selector.</param>

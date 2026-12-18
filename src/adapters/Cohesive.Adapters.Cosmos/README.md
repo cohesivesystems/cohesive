@@ -9,6 +9,33 @@ materialization sources, Process Transition receipts, domain-event inboxes, outb
 dotnet add package Cohesive.Adapters.Cosmos
 ```
 
+## Transactional entity audit
+
+```csharp
+var writer = repository.WithAudit(EntityAudit.For(items).Field(x => x.Units, "Stock"));
+await writer.Upsert(context, item);
+var timeline = await writer.Audit.ReadAsync(tenant, id, cancellationToken: ct);
+```
+
+Drain older writers and route **all** writes through the returned repository. External and
+unenrolled writers bypass capture, so binding rejects `RequireAllWriters()`. Use stable identities,
+the observation serializer, an indexed `/partitionKey` container with no TTL and a single writer
+region. Reserve the `entity-audit-v1` discriminator and `audit-` ID prefix. Keep the same native
+client session for read-your-writes, propagate session tokens across hosts or use strong consistency.
+
+Existing items supply their opening values until their first enrolled write. That batch persists
+the opening and any visible change together with the ETag-fenced replacement. New items start
+at their created values. Immutable audit documents add up to two operations to a native batch.
+Budget for the batch size and payload limits including receipts and outbox entries. For coordinated
+updates, use `EnlistReplaceAsync` once per subject with the final state and expected token.
+Execute only after all staging succeeds and check the native response. Keep every write in
+one container and logical partition. A failed batch commits no audit records.
+
+The reader pins the subject's committed position and checks the snapshot sequence for gaps.
+Changing the captured field layout on enrolled items requires migration. Display labels and
+separators can be changed at read time. The adapter does not support physical deletion or key reuse
+for enrolled items. The change feed is unnecessary for capture.
+
 ## Collect Cosmos operation telemetry
 
 `CosmosClientFactory` enables the Cosmos SDK's native `Azure.Cosmos.Operation` activities by default. Query text

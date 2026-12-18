@@ -1,5 +1,25 @@
 # Cohesive.Storage
 
+## Committed entity history
+
+Declare public scalar fields once. Each binding supplies an `IEntityAuditReader` over the same
+opening state, committed changes and summaries. Authorize the subject and partition in the caller.
+
+```csharp
+var policy = EntityAudit.For(items)
+    .Field(x => x.Units, "In stock", name: "units")
+    .Format(" → ", " · ");
+IEntityAuditReader reader = memoryRepository.InstallAudit(policy);
+var timeline = await reader.ReadAsync(tenant, id, cancellationToken: ct);
+```
+
+PostgreSQL installs on the mapped table with `await persistence.InstallAuditAsync(policy)`.
+Cosmos returns a new enrolled repository from `repository.WithAudit(policy)` and exposes
+`repository.Audit` on that instance. All bindings commit the visible snapshot with the state.
+Use `policy.RequireAllWriters()` to require capture of direct database writes too. Only the
+PostgreSQL trigger supports this guarantee. A read exceeding the snapshot bound fails as a whole.
+Use repository history for reconstruction. This public timeline intentionally discards private values.
+
 ## Implicit committed machine occurrences
 
 `EntityMachineOccurrence.FromReceipt(receipt)` projects named movements from an authoritative atomic

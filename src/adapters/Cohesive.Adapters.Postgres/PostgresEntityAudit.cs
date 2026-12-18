@@ -28,8 +28,11 @@ public sealed partial class PostgresPersistenceRegistration
 }
 
 /// <summary>PostgreSQL capture for one entity. All writers participate through the mapped table.</summary>
-public sealed class PostgresEntityAudit
+public sealed class PostgresEntityAudit : IEntityAuditReader
 {
+    /// <inheritdoc />
+    public AuditWriterCoverage Coverage => AuditWriterCoverage.AllWriters;
+
     readonly NpgsqlDataSource database;
     readonly string source;
     readonly string history;
@@ -40,7 +43,8 @@ public sealed class PostgresEntityAudit
 
     internal PostgresEntityAudit(NpgsqlDataSource database, PostgresEntityRepositoryMapping mapping, EntityAuditPolicy policy)
     {
-        if (policy.Fields.Length is 0 or > 100)
+        policy.ValidateBinding(Coverage);
+        if (policy.Fields.Length > 100)
             throw new ArgumentException("Select 1–100 direct scalar fields for PostgreSQL audit.", nameof(policy));
         this.database = database;
         Policy = policy;
