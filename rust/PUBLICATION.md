@@ -37,7 +37,7 @@ def dispatchApi : Api where
     .get "alias" "/alias/{id}" published
   ]
 
-def output := storeView published (.postgres Benchmark.database) {
+def output := store published (.postgres Benchmark.database) {
   table := "available_orders"
   columns := { id := "order_key", units := "count_units" }
 }
@@ -150,7 +150,7 @@ database with a separate connection and its own server version requirement.
 ```lean
 def reporting : Postgres := { Benchmark.database with connection := "reporting" }
 
-def output := storeView published (.projection reporting) {
+def output := store published (.projection reporting) {
   table := "available_orders"
   columns := { id := "order_key", units := "count_units" }
 }

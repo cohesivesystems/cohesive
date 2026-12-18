@@ -75,8 +75,9 @@ structure Placement where
   indexes? : Option (List String) := none
   deriving Lean.ToJson
 
-/-- Bind an entity to a named resource. The default physical partition follows
-its logical scope. Keep both selectors typed until application admission. -/
+/-- Place an entity using its logical scope by default. Partition and index
+selectors are checked against its schema. For materializations use the
+`store result resource { table := ... }` form below. -/
 def store (entity : Entity s) (resource : Resource)
     (partitionBy : Storage.Partition s.shape := .field entity.partition)
     (independent : List IR.Ref := []) (indexes : List (Path s.shape text) := []) : Storage.Binding :=
@@ -91,14 +92,18 @@ def ViewStore.bind (m : Storage.Materialization) (resource : Resource) (table : 
 def ViewStore.column (m : Storage.Materialization) (p : Path m.projection.result k) (name : String) :
     String × String := (p.directName.getD "", name)
 
-/-- Bind query fields to physical column names. All overrides are checked at admission. -/
-scoped syntax "storeView" term:max term:max "{" &"table" ":=" str
+private def storeKeyword := Lean.Parser.nonReservedSymbol "store" (includeIdent := true)
+
+/-- Place a materialization on a named resource with a required table and
+optional column overrides checked against the query result. Only claim the
+table form so ordinary entity applications keep their named arguments. -/
+scoped syntax:lead atomic(storeKeyword term:max term:max "{" &"table") ":=" str
     (&"columns" ":=" "{" (ident ":=" str),* "}")? "}" : term
 open scoped Cohesive.ExpressionSyntax in
 macro_rules
-  | `(storeView $m:term $resource:term { table := $table:str }) =>
+  | `(store $m:term $resource:term { table := $table:str }) =>
     `(ViewStore.bind $m $resource $table [] location%)
-  | `(storeView $m:term $resource:term { table := $table:str columns := { $[$names:ident := $values:str],* } }) => do
+  | `(store $m:term $resource:term { table := $table:str columns := { $[$names:ident := $values:str],* } }) => do
     Schema.checkFieldNames names
     let fields ← (names.zip values).mapM fun (name, value) =>
       `(ViewStore.column $m (path% $name) $value)

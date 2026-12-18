@@ -30,7 +30,7 @@ def dispatchApi : Api where
     .get "alias" "/alias/{id}" published
   ]
 
-def output := storeView published (.postgres Benchmark.database) {
+def output := store published (.postgres Benchmark.database) {
   table := "available_orders"
   columns := { id := "order_key", units := "count_units" }
 }
@@ -40,7 +40,7 @@ def statusOnly := query Purchase "example/hidden" 1 {
   select { state := entity.status, ref := entity.id }
 }
 def hidden := materialize statusOnly { key := ref, maintenance := .transactional }
-def privateStore := storeView hidden (.postgres Benchmark.database) { table := "internal_state" }
+def privateStore := store hidden (.postgres Benchmark.database) { table := "internal_state" }
 
 def withViews (stores : List ViewStore) (api := dispatchApi) : Deployment := { Remainder.deployment with
   application := { service with
@@ -70,13 +70,32 @@ private def collision := query Purchase "orders/cancel" 1 {
 #guard (withViews [privateStore] { name := "private", endpoints := [] }).assurance.isOk
 #guard (withViews [output, privateStore]).assurance.isOk
 
+-- Only the table form uses the contextual keyword. Entity placement is still
+-- a normal Lean function, including when partially applied or shadowed.
+example : (store Purchase (.postgres Benchmark.database)).resource =
+    Benchmark.database.connection := rfl
+example : output.columns = [("id", "order_key"), ("units", "count_units")] := rfl
+example : privateStore.columns = [] := rfl
+example (store : Nat → Nat) : store 1 = store 1 := rfl
+
 example : True := by
+  fail_if_success
+    let _ := store Purchase (.postgres Benchmark.database) { table := "wrong_subject" }
+  fail_if_success
+    let _ := store published (.postgres Benchmark.database)
+  fail_if_success
+    let _ := store published (.postgres Benchmark.database) (indexes := [])
+  fail_if_success
+    let _ := store published (.postgres Benchmark.database) {
+      table := "test"
+      columns := { id := "first", id := "second" }
+    }
   fail_if_success
     let _ := materialize available { key := units maintenance := .transactional }
   fail_if_success
     let _ := materialize available { key := unknown maintenance := .transactional }
   fail_if_success
-    let _ := storeView published (.postgres Benchmark.database) {
+    let _ := store published (.postgres Benchmark.database) {
       table := "test"
       columns := { missing := "does_not_exist" }
     }
@@ -113,7 +132,7 @@ def reporting : Postgres := { Benchmark.database with connection := "reporting" 
 
 def separate (mode : Maintenance) (db := reporting) : Deployment :=
   let m := materialize available { key := id maintenance := mode }
-  let target := storeView m (.projection db) {
+  let target := store m (.projection db) {
     table := "available_orders"
     columns := { id := "order_key", units := "count_units" }
   }

@@ -18,6 +18,32 @@ the database cannot supply that missing input.
    obligations for receipts, creation and concurrency. The host independently
    checks the resulting placements and demands before admitting traffic.
 
+## One placement verb
+
+Open `Cohesive.Infra` to use `store` for both subjects.
+
+```lean
+def orders := store Purchase (.postgres Benchmark.database)
+
+def output := store published (.projection reporting) {
+  table := "available_orders"
+  columns := { id := "order_key", units := "count_units" }
+}
+```
+
+Use entity bindings in `placements` and stored query results in
+`materializations`. An entity accepts optional `partitionBy`, `independent`
+and `indexes` arguments. The table form requires a materialization. Each
+column override selects a field of the result, and omitted fields retain
+their logical names. The [checked example](../Tests/Publication.lean)
+covers both local and independent databases.
+
+This follows the distinction between C# [entity mappings](../../src/adapters/Cohesive.Adapters.Postgres/PostgresEntityRepositoryMappingBuilder.cs)
+and [materialized rows](../../src/adapters/Cohesive.Adapters.Postgres/PostgresMaterializedRows.cs).
+Lean shares the spelling while keeping their validated contracts separate.
+The table block expands to `ViewStore.bind`. Existing entity applications
+remain ordinary Lean calls. The storage IR and deployment profile are unchanged.
+
 ## Fulfillment
 
 [Mixed](../Examples/Mixed.lean) binds the same [application](../Examples/Benchmark.lean)
@@ -1095,6 +1121,6 @@ independent of this policy.
 
 An independent `.projection reporting` resource consumes a change feed
 from the PostgreSQL coordinator. Declare it in the resource list and bind
-the same logical name in `storeView`. The compiler rejects transactional
+the same logical name in `store`. The compiler rejects transactional
 maintenance across databases. See [independent publication](../../rust/PUBLICATION.md#independent-postgresql-projection-database)
 for target enrollment, exact settlement and the read observation boundary.
