@@ -626,6 +626,14 @@ var orders = Service.Define(new("shop/orders"), new("1"), provenance)
 Bindings.BindAtomic(new("shop", "local"), access, orders);
 ```
 
+Subject commands can share a result enum and a response map such as
+`.Accepted(Admission.Queued).NoContent(Admission.Updated)`. Each Process must have one
+success kind. For a mixed map, registration examines explicit enum returns, including both arms
+of conditionals. An enqueue command can advertise and return only 202 on success while an update
+command returns 204. Rejections remain available to both. Dynamic returns or two possible success
+kinds in one Process fail registration with `services.subjectSuccessConflict`. Use separate
+outcome types for dynamic returns. A map with a single success kind needs no inference.
+
 The service document carries the exact Process and entity point-read references. The view projection is
 host code. Service-wide requirements apply to all operations. The command grant applies only to POST.
 The GET checks its own grant and the configured tenant and partition before loading a row, then authorizes
@@ -829,6 +837,35 @@ orders.Command("Submit", "submit", transitions.Submit, outcome => ConflictCode(o
 
 Use `group.Transition(...)` for an individual input binding or a different success or rejection projection.
 Both forms use the ordinary transition declarations, preparation, route filters and repository concurrency handling.
+
+## Startup read policies
+
+A host can serve a published catalog while its primary store is starting. Enable transient
+startup retries separately on any PostgreSQL partition initializer and entity delivery worker
+that may start without a connection. Install the gate after routing and authorization.
+
+```csharp
+using Cohesive.Adapters.AspNet;
+
+app.UseStartupReadiness();
+var published = new StartupReadPolicy("catalog", () => index.IsActive);
+app.MapGet("/catalog", () => index.Read()).AllowDuringStartup(published);
+```
+
+The gate finds all singleton hosted services implementing `IStartupReadiness` when the pipeline
+is built. Both hosted PostgreSQL adapters above participate automatically. No contributors is
+a configuration error. While any contributor is pending, requests reaching the gate get an
+empty 503 unless a selected GET or HEAD has one available policy. A route group may carry
+the policy only if all its endpoints are reads. Startup validates method declarations and
+rejects duplicate policies. Do not use endpoints that short-circuit routing to bypass the gate.
+
+Keep the predicate cheap, thread-safe and free of I/O. The handler must be able to serve the
+request even if **all** contributors are pending. An available policy only passes the request
+to the remaining pipeline. It grants no permission. Once all startup checks finish, normal
+routing resumes regardless of the predicate. Later health and failover remain separate.
+The policy is host metadata and is not part of the portable Process or API definition.
+
+Run `cohesive snippet UseStartupReadiness` for the library example.
 
 ## Direct atomic POST responses
 

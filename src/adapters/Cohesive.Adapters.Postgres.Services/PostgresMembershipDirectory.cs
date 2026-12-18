@@ -5,7 +5,9 @@ using Npgsql;
 
 namespace Cohesive.Adapters.Postgres.Services;
 
-/// <summary>Current user memberships owned by the same primary database as atomic service commands.</summary>
+/// <summary>Current user memberships owned by the same primary database as atomic service commands.
+/// For a second user's membership at a transition, use PostAs with ParticipantGrant.On.
+/// Run cohesive snippet PostAs for the binding.</summary>
 /// <remarks>One effective row per user and logical scope. The host owns administration. All edits,
 /// including changes to effective principal or site activity, must commit here before taking effect.
 /// Install SchemaSql once as a migration. Never reset the revision sequence under a running host.</remarks>
@@ -79,6 +81,24 @@ public sealed class PostgresMembershipDirectory(NpgsqlDataSource source) : ICurr
             ct.ThrowIfCancellationRequested();
             throw new MembershipUnavailableException(error);
         }
+    }
+
+    internal static async ValueTask RequireParticipantAsync(OperationContext context, NpgsqlTransaction transaction,
+        IdentityServiceInvocationAuthorization policy, ParticipantGrant grant, Cohesive.Storage.EntitySnapshot snapshot)
+    {
+        var identity = context.GetIdentityContextOrDefault();
+        if (identity is null || !identity.TryGetSingleEffectiveScope(policy.ScopeKind, out var scope)
+            || !snapshot.Entity.Observation.Fields.TryGetValue(grant.Field, out var value)
+            || value.Kind != Cohesive.Model.ObservationValueKind.String || string.IsNullOrWhiteSpace(value.GetString()))
+            throw new MembershipDeniedException();
+        var actor = value.GetString()!;
+        if (grant.DistinctFromCaller && identity.Actor.Id == actor)
+            throw new MembershipDeniedException();
+        var current = await new Locked(transaction).FindAsync(new(actor, PrincipalKind.User), scope!,
+            context.CancellationToken).ConfigureAwait(false);
+        if (current is null || current.Capabilities.IsDefaultOrEmpty ||
+            !current.Capabilities.Contains(grant.Requirement.Id, StringComparer.Ordinal))
+            throw new MembershipDeniedException();
     }
 
     internal async ValueTask AdmitAsync(OperationContext context, NpgsqlTransaction transaction,

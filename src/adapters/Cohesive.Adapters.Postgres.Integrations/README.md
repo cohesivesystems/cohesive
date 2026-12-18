@@ -46,14 +46,29 @@ services.AddHostedService(_ => storage.DeliverFrom(jobs, "studio-a", logger, rou
 ```
 
 - Store non-null text keys and receipts, using the empty string for a missing receipt. Add the three unmapped columns below to the same table. Choose another column with `PostgresDeliveryOptions.DueColumn`. No extra intent table or admission call is needed.
-- Selectors name direct mapped fields. The first eligible request in declaration order wins for each due row. Bind each [portable request effect](../../Cohesive.Integrations/README.md#entity-request-effects) to its exact provider contract. The claim query uses the same field tests as offline inspection. The full transition runs under lock with the actual receipt. Supply a trusted worker identity through `context` when required.
+- Selectors name direct mapped fields. The first eligible request in declaration order wins for each due row. Bind each [portable request effect](../../Cohesive.Integrations/README.md#entity-request-effects) to its exact provider contract. The claim query uses the same field tests as offline inspection. Equality labels for enum or text fields must contain only ASCII letters, digits or underscores. The full transition runs under lock with the actual receipt. Supply a trusted worker identity through `context` when required.
 - Each pass claims up to `Parallelism` rows (default 32) in the specified partition, skipping locked rows. Startup and the first manual pass validate mapped columns, scheduling metadata and partition plus identity uniqueness. A partition can be empty.
 - The first claim pins the provider key before HTTP. A changed selector or stored key that disagrees with the pin parks the row before lookup. By default a successful transition must retain the exact receipt and key. A decision can explicitly consume its key as described below. That same transaction clears the pin and resets the schedule so the next step can run immediately.
-- Lookup precedes submission for providers with a lookup route. POST-only bindings repeat the original submission. The lease defaults to two seconds and must exceed the combined lookup and submission timeout (one second by default) by at least 250 ms. Allow additional time for database latency. The first two claims use the base lease. Further claims double it up to 32 times the base. Set `MaximumRetryDelay` to cap the delay further, or set it equal to `RetryAfter` for a fixed lease. A smaller cap fails registration. This limits time to eligibility, not end-to-end latency. Attempts persist across restarts.
+- Lookup precedes submission for providers with a lookup route. POST-only bindings repeat the original submission. Set only `RequestTimeout` for automatic scheduling. Its default is one second across lookup and submission. The default `RetryAfter` is the greater of two seconds and `RequestTimeout + 250 ms`. A two-second timeout gives a 2.25-second lease. An explicit lease must leave at least 250 ms for recording. Remove both lease overrides when increasing the timeout or raise both to cover it. Allow additional time for database latency. The first two claims use the base lease. Further claims double it up to 32 times the base. Set `MaximumRetryDelay` to cap the delay further, or set it equal to `RetryAfter` for a fixed lease. A smaller cap fails registration. This limits time to eligibility, not end-to-end latency. Attempts persist across restarts.
 - `RunOnceAsync` counts claims. Use `RunBatchAsync` to distinguish recorded, deferred, parked and superseded work. Invalid rows are parked with `next_attempt = 'infinity'`. After reconciliation, reset both the due time and the attempt count as shown below. Preserve the pin. Late replies and parking operations are fenced by the claim version.
 - Keep input, obligation, provider and meaning stable. The pin starts at first claim and covers only the outstanding key. Retain pending rows. Providers must deduplicate concurrent attempts and retain results throughout recovery. A lease reduces overlap but cannot guarantee one HTTP request.
 
-Startup configuration and schema errors prevent admission. After startup, the hosted loop logs a failed scan and waits before trying again. An unexpected callback failure triggers a parking attempt for that row. If the parking write fails, the worker reports the claim as deferred and logs the failure. Inspect the database before intervening. The existing lease allows recovery if the write did not commit. Shutdown cancellation and fatal runtime errors propagate.
+Startup configuration and schema errors prevent admission. A host with independent reads
+can opt into `PostgresDeliveryOptions.RetryTransientStartup` for transient database failures.
+The worker retries schema validation with capped backoff before its first claim, outside the
+batch error handler. `IsSchemaValidated` records successful admission, not ongoing health.
+Manual calls still report failures directly. See [partition startup](../Cohesive.Adapters.Postgres/README.md).
+After startup, the hosted loop logs a failed scan and waits before trying again. An unexpected callback failure triggers a parking attempt for that row. If the parking write fails, the worker reports the claim as deferred and logs the failure. Inspect the database before intervening. The existing lease allows recovery if the write did not commit. Shutdown cancellation and fatal runtime errors propagate.
+
+### Diagnosing parked rows
+
+Workers log a structured `ParkReason` without provider keys or receipt contents. To keep that reason across restarts, add a nullable text column before setting `PostgresDeliveryOptions.PersistParkReason = true` on every worker for the table.
+
+```sql
+ALTER TABLE jobs ADD COLUMN IF NOT EXISTS delivery_park_reason text;
+```
+
+Read `(await worker.InspectAsync(id))?.ParkReason`. An `OutstandingKeyChanged` row disagreed with its pin before dispatch. A `CompletionKeyMismatch`, `ReceiptMismatch` or `DecisionMismatch` means the provider may have committed but the local transition failed its retention check. Reconcile before retrying. The fenced parking update writes the reason atomically. A fresh claim clears it. Inspection returns null for an unparked row, missing history or disabled persistence, and `Unknown` for an unfamiliar code. Existing tables need no change with the default options.
 
 ### Preparing storage
 
@@ -161,3 +176,22 @@ decision equals the projected one. Read outcome fields from the resulting entity
 original key and input only for correlation. A mismatch rolls back completion and triggers
 a fenced parking attempt. The reconstruction function is application code and is trusted
 to represent persisted state accurately. The provider still needs to deduplicate submissions.
+
+### Delivery preflight
+
+Use `RequireAll` inside `DeliverFrom` when one worker owns every request in an integration.
+
+```csharp
+routes =>
+{
+    routes.RequireAll(studio);
+    routes.Bind(render, renderProvider);
+    routes.Bind(publish, publishProvider);
+}
+```
+
+The integration's request contracts are independent of the route list. At worker construction the SDK checks the exact identity, revision and fingerprint of every required request. A missing route raises `delivery.missingHandler` with all missing contracts, even for an empty route list. Extra routes remain valid. This check runs on ordinary startup and during preflight without issuing requests.
+
+This is per-worker coverage. When the model mixes providers, read-only requests or multiple workers, leave the requirement off or split the model by ownership. Unchecked subsets get the existing binding and duplicate checks only. Removing a request from the model itself removes its obligation.
+
+Resolve each registered worker to validate its bindings. Duplicate receipt targets name both operations and the mapped column. Call `PostgresDeliveryWorker.ValidateSchemaAsync(ct)` to inspect the current catalog without starting delivery, claiming work or suppressing the normal startup check. See [CLI preflight](../../Cohesive.Sdk.Cli/README.md#check-an-application-before-startup).

@@ -208,19 +208,57 @@ The generated `Define` factory materializes a canonical Process document. The an
 the generator and is never invoked as an application callback. No delegate, closure, suspended CLR state machine, or
 ambient service survives into the persisted definition.
 
+### When to use `process.Unreachable<T>()`
+
+Use this source-only marker to satisfy C# definite-return analysis **after every
+Process path has already terminated**, for example after an exhaustive request
+whose handlers all return. The generator erases it. A reachable marker produces
+`COHPC003`, even if the application expects the branch to be impossible.
+
+For a missing entity, decide the domain result explicitly. For example, if a
+missing setting must block admission, write `if (setting.Entity == null) return Admission.Conflict;`.
+If the row must always exist, initialize it before serving requests and use
+`process.RequireValue(setting.Entity)` to consume a required value. An assertion
+does not create the row.
+
 ## Handling a rejected command in an atomic Process
 
 Use `Transition` when a refusal must roll back prior writes. Use `TryTransition` for a refusal
 the Process can handle. For example, confirming an already confirmed order can be a successful replay.
 
 ```csharp
-var changed = await process.TryTransition(domain.Confirm, input.OrderId);
+var changed = await process.Transition(domain.Confirm, input.OrderId,
+    onRejection: TransitionRejection.ReturnOutcome);
 if (!changed)
     return Admission.AlreadyConfirmed;
 return Admission.Confirmed;
 ```
 
-The result is the transition's own outcome. Give refusals distinct values if the caller needs to tell
+This is equivalent to `await process.TryTransition(domain.Confirm, input.OrderId)`, including the generated node identity.
+Omitting the policy or specifying `TransitionRejection.Abort` stops on rejection, even if
+the author checks the result on the next line. The policy must be a compile-time constant.
+The result is the transition's own outcome. A Boolean result is tested directly with
+`if (!changed)`. Only the separate receipt-bearing API wraps an outcome with a receipt.
+A `PointRead` may find no entity. Decide what absence means in the Process.
+
+```csharp
+var card = await process.PointRead(Cards, input);
+if (card.Entity is null) return Admission.Missing;
+if (!card.Entity.Active) return Admission.Conflict;
+```
+
+With nullable analysis enabled, the generator uses C# flow information on the same read
+or an immutable alias. An early exit, a conditional arm or the right side of
+`card.Entity != null && card.Entity.Active` can prove presence. Only the receiver
+is required. Nullable members keep their own contracts. Suppression (`!`) alone is
+not a guard. Use `process.RequireValue(card.Entity)` for an explicit runtime assertion.
+
+For a direct non-nullable value property, `card.Entity?.Active ?? false` also works.
+The fallback is evaluated only for a missing row. A stored false or zero is retained.
+These forms use existing Process expressions. Regenerating a definition can change its
+fingerprint, so review revisions before replacing a definition with active instances.
+
+Give refusals distinct values if the caller needs to tell
 them apart. Only a rejection with no commit requirement can continue. A rejection that retains an
 emission requires a commit. PostgreSQL local bindings already reject emitting plans during setup.
 If a commit-requiring rejection reaches the atomic decision handler, it aborts with
@@ -688,7 +726,11 @@ The outcome remains the Transition's domain result. The receipt type comes from 
 attested contract. Returning false does not authorize success enrichment. Missing promised receipts
 fail execution even when the host may already have performed an effect.
 
-`process.RequireValue(nullablePayload)` emits the existing canonical present/non-null guard. Use it
+`process.RequireValue(read.Entity).Paused` checks the receiver before selecting a serialized
+member. An immutable local such as `var policy = process.RequireValue(read.Entity);` followed
+by `if (policy.Paused)` works the same way. A nullable member can still be null. Test for
+absence first if it is an expected result. A missing receiver fails evaluation.
+`process.RequireValue(nullablePayload)` emits the canonical present/non-null guard. Use it
 when a Result branch requires a payload; C# null suppression alone does not assert runtime presence.
 `process.Constant(declarationValue)` explicitly captures validated declaration-time data into a portable
 constant. It must be a complete Process value expression and cannot depend on invocation parameters or

@@ -5,6 +5,7 @@ using Cohesive.Execution;
 using Cohesive.Model;
 using Cohesive.Transitions.Authoring;
 using Cohesive.Transitions.Compilation;
+using Cohesive.Transitions.IR;
 
 namespace Cohesive.Integrations.Authoring;
 
@@ -149,18 +150,33 @@ public sealed class EntityRequestEffect<TEntity,TInput,TReceipt,TOutcome> where 
     /// <param name="key">Identity sent to the provider.</param>
     /// <param name="reference">Confirmed reference.</param>
     /// <returns>True if the candidate retains both values.</returns>
-    public bool Retains(TEntity state, string key, string reference)
+    public bool Retains(TEntity state, string key, string reference) =>
+        RetentionFailure(state, key, reference) is null;
+
+    /// <summary>Check the candidate state without disclosing the provider key or receipt.</summary>
+    public EffectRetentionFailure? RetentionFailure(TEntity state, string key, string reference)
     {
         var row = ObservationValue.FromObject(state);
-        return EntityRequestDefinition.Text(row, Definition.Key) == key &&
-            EntityRequestDefinition.Text(row, Definition.Receipt) == reference;
+        if (EntityRequestDefinition.Text(row, Definition.Key) != key) return EffectRetentionFailure.KeyMismatch;
+        return EntityRequestDefinition.Text(row, Definition.Receipt) != reference ? EffectRetentionFailure.ReceiptMismatch : null;
     }
+}
+
+/// <summary>Reason a proposed completion cannot commit.</summary>
+public enum EffectRetentionFailure
+{
+    /// <summary>The transition violated the effect's retained or consumed key policy.</summary>
+    KeyMismatch,
+    /// <summary>The committed reference would differ from the confirmed receipt.</summary>
+    ReceiptMismatch,
+    /// <summary>The decision would remain pending or its retained projection would differ.</summary>
+    DecisionMismatch
 }
 
 /// <summary>Declare an entity-backed obligation independently of worker and transport.</summary>
 public static class EntityEffects
 {
-    /// <summary>Lower a keyed request and derive necessary observation tests from the receipt transition.</summary>
+    /// <summary>Derive delivery eligibility from state conditions in the receipt transition's Requires guards. Omit outstanding unless a separate stored Boolean flag records intent. Put predicates in Requires.</summary>
     /// <param name="entity">Owning entity.</param>
     /// <param name="request">Request with stable identity, reconciliation and retained outcomes.</param>
     /// <param name="key">Immutable provider key.</param>
@@ -168,7 +184,7 @@ public static class EntityEffects
     /// <param name="record">Completion transition on this entity.</param>
     /// <param name="receipt">Entity text field, empty until the receipt commits.</param>
     /// <param name="reference">Provider reference on the typed result.</param>
-    /// <param name="outstanding">Latched intent flag. Omit only if every admitted row owes the request.</param>
+    /// <param name="outstanding">Optional direct Boolean field for latched intent, such as row => row.Requested. Omit for guard-derived eligibility.</param>
     /// <returns>Inspectable definition and typed completion handle.</returns>
     /// <exception cref="ArgumentException">Fields or transition subject are incompatible.</exception>
     /// <exception cref="NotSupportedException">The request, projection or guard cannot be represented safely.</exception>
@@ -194,23 +210,31 @@ public static class EntityEffects
         var providerKey = Direct(key);
         var target = Direct(receipt);
         var response = Direct(reference);
-        FieldPath? intent = outstanding == null ? null : Direct(outstanding);
+        FieldPath? intent = null;
+        if (outstanding is not null)
+        {
+            try
+            {
+                intent = Direct(outstanding);
+            }
+            catch (ArgumentException error)
+            {
+                throw new ArgumentException(
+                    "Use a direct Boolean intent field such as row => row.Requested. " +
+                    "For a predicate, put the state conditions in the completion transition's Requires guards " +
+                    "and omit outstanding. Delivery derives eligibility from those guards.", nameof(outstanding), error);
+            }
+        }
         if (target == providerKey || fields.Any(f => f.Source == target))
             throw new ArgumentException("The receipt cannot supply its own key or input.", nameof(receipt));
 
-        var conditions = new Dictionary<FieldPath,EffectCondition>();
-        foreach (var term in definition.StateConditionsForReceipt(target, response)) Add(Condition(term));
-        Add(new(target, EffectFieldTest.Empty, null));
-        if (intent is { } flag) Add(new(flag, EffectFieldTest.True, null));
-
         RequireScalar(entity, providerKey, ScalarTypeKind.String);
-        foreach (var condition in conditions.Values)
-            RequireScalar(entity, condition.Field, condition.Test is EffectFieldTest.Empty or EffectFieldTest.Nonempty or EffectFieldTest.EqualsText
-                ? ScalarTypeKind.String : ScalarTypeKind.Bool);
+        RequireRetainedKey(record.Reference, definition.Body, providerKey);
+        var conditions = Eligibility(entity, definition.StateConditionsForReceipt(target, response), target, intent);
 
         var contract = request.ForEntityEffect();
         return new(entity, new(contract, record.Reference, providerKey, fields, target, response, intent,
-            [.. conditions.Values]), record);
+            conditions), record);
 
         FieldPath Direct<T,TValue>(Expression<Func<T,TValue>> selector)
         {
@@ -218,17 +242,10 @@ public static class EntityEffects
             return path.TryGetDirectFieldName(out _) ? path
                 : throw new ArgumentException("Expected a direct field.", nameof(selector));
         }
-
-        void Add(EffectCondition condition)
-        {
-            if (!conditions.TryAdd(condition.Field, condition) && (conditions[condition.Field].Test != condition.Test ||
-                conditions[condition.Field].ExpectedText != condition.ExpectedText))
-                throw new ArgumentException($"Contradictory eligibility conditions on '{condition.Field}'.");
-        }
     }
 
     static (ExpressionAuthoring Author, ImmutableArray<EffectInputField> Fields) Inputs<TEntity,TInput>(
-        Expression<Func<TEntity,TInput>> input)
+        Expression<Func<TEntity,TInput>> input) where TEntity : notnull where TInput : notnull
     {
         var author = new ExpressionAuthoring();
         var source = author.Input<TEntity>("entity");
@@ -285,28 +302,81 @@ public static class EntityEffects
             throw new ArgumentException("Completion must target the existing, non-machine entity.", nameof(record));
         var (author, fields) = Inputs(input);
         var identity = FieldPath.Capture(key, author.Clr.ResolveMemberPath);
-        if (!identity.TryGetDirectFieldName(out var name) || !entity.Definition.Fields.Any(f =>
-            f.Name.Value == name && f.Type is ScalarTypeRef { Kind: ScalarTypeKind.String } &&
-            f.Cardinality == FieldCardinality.Single && f.Nullability == FieldNullability.NonNullable))
-            throw new ArgumentException("Use a required direct text key.", nameof(key));
-        var conditions = definition.StateConditions().Select(term => Condition(term, decision: true)).ToImmutableArray();
+        RequireScalar(entity, identity, ScalarTypeKind.String);
+        if (!consumesKey) RequireRetainedKey(record.Reference, definition.Body, identity);
+        var conditions = Eligibility(entity, definition.StateConditions());
         if (conditions.IsEmpty)
             throw new ArgumentException("Decision delivery requires a pending state guard.", nameof(record));
-        foreach (var condition in conditions)
-            if (condition.Test is EffectFieldTest.True or EffectFieldTest.False)
-                RequireScalar(entity, condition.Field, ScalarTypeKind.Bool);
         return new(entity, request.ForEntityEffect(decision: true), identity, fields, conditions, record, readback, consumesKey);
     }
 
-    static void RequireScalar<TEntity>(DomainEntity<TEntity> entity, FieldPath path, ScalarTypeKind kind) where TEntity : notnull
+    // Reject fixed overwrites at registration, including branches. A computed value may
+    // preserve the identity, so the transaction must still check the actual candidate.
+    static void RequireRetainedKey(ExecutionDefinitionReference record, TransitionNode node, FieldPath key)
     {
-        if (!path.TryGetDirectFieldName(out var name) || !entity.Definition.Fields.Any(f =>
-            f.Name.Value == name && f.Type is ScalarTypeRef scalar && scalar.Kind == kind &&
-            f.Cardinality == FieldCardinality.Single && f.Nullability == FieldNullability.NonNullable))
-            throw new NotSupportedException($"Expected a direct, non-null {kind} field at '{path}'.");
+        switch (node)
+        {
+            case SequenceTransitionNode sequence:
+                foreach (var step in sequence.Steps) RequireRetainedKey(record, step, key);
+                break;
+            case ChoiceTransitionNode choice:
+                foreach (var branch in choice.Cases) RequireRetainedKey(record, branch.Body, key);
+                if (choice.Fallback != null) RequireRetainedKey(record, choice.Fallback.Body, key);
+                break;
+            case MatchTransitionNode match:
+                foreach (var branch in match.Cases) RequireRetainedKey(record, branch.Body, key);
+                if (match.Fallback != null) RequireRetainedKey(record, match.Fallback.Body, key);
+                break;
+            case UpdateTransitionNode update when update.Path == key &&
+                update.Operation is RemoveTransitionPatch or SetTransitionPatch { Value: ConstantExpr or LiteralExpr }:
+                throw new ArgumentException(
+                    $"Completion '{record.DefinitionId.Value}' overwrites retained provider key '{key}' at '{node.Id}'. " +
+                    "Preserve the key when recording the result. Clear it when starting the next operation.", nameof(record));
+        }
     }
 
-    static EffectCondition Condition(TransitionStateCondition term, bool decision = false)
+    static ImmutableArray<EffectCondition> Eligibility<TEntity>(DomainEntity<TEntity> entity,
+        ImmutableArray<TransitionStateCondition> terms, FieldPath? receipt = null, FieldPath? outstanding = null)
+        where TEntity : notnull
+    {
+        var conditions = new Dictionary<FieldPath, EffectCondition>();
+        foreach (var term in terms) Add(Condition(term));
+        if (receipt is { } target) Add(new(target, EffectFieldTest.Empty, null));
+        if (outstanding is { } flag) Add(new(flag, EffectFieldTest.True, null));
+        return [.. conditions.Values];
+
+        void Add(EffectCondition condition)
+        {
+            var kind = condition.Test is EffectFieldTest.True or EffectFieldTest.False
+                ? ScalarTypeKind.Bool : ScalarTypeKind.String;
+            RequireScalar(entity, condition.Field, kind, condition.ExpectedText);
+            if (conditions.TryAdd(condition.Field, condition)) return;
+            var previous = conditions[condition.Field];
+            if (previous.Test == condition.Test && previous.ExpectedText == condition.ExpectedText) return;
+            // Equality to a non-empty label implies a redundant non-empty check.
+            if (previous.Test == EffectFieldTest.EqualsText && condition.Test == EffectFieldTest.Nonempty) return;
+            if (previous.Test == EffectFieldTest.Nonempty && condition.Test == EffectFieldTest.EqualsText)
+            {
+                conditions[condition.Field] = condition;
+                return;
+            }
+            throw new ArgumentException($"Contradictory eligibility conditions on '{condition.Field}'.");
+        }
+    }
+
+    static void RequireScalar<TEntity>(DomainEntity<TEntity> entity, FieldPath path, ScalarTypeKind kind, string? label = null) where TEntity : notnull
+    {
+        if (!path.TryGetDirectFieldName(out var name) || !entity.Definition.Fields.Any(f =>
+            f.Name.Value == name &&
+            f.Cardinality == FieldCardinality.Single && f.Nullability == FieldNullability.NonNullable &&
+            (f.Type is ScalarTypeRef scalar && scalar.Kind == kind ||
+             label != null && f.Type is EnumTypeRef enumeration && enumeration.Members.Contains(label))))
+            throw new NotSupportedException(label == null
+                ? $"Expected a direct, non-null {kind} field at '{path}'."
+                : $"Expected a direct, non-null text field or a declared enum member at '{path}'.");
+    }
+
+    static EffectCondition Condition(TransitionStateCondition term)
     {
         var (id, predicate) = term;
         return predicate switch
@@ -322,9 +392,13 @@ public static class EntityEffects
             BinaryExpr { Operator: BinaryOperator.Eq or BinaryOperator.Ne } b
                 when b.Right is FieldExpr right && Empty(b.Left) => Text(right, b.Operator),
             BinaryExpr { Operator: BinaryOperator.Eq, Left: FieldExpr field } comparison
-                when decision && Literal(comparison.Right) is { Length: > 0 } text =>
+                when Literal(comparison.Right) is { Length: > 0 } text =>
                 new(field.Path, EffectFieldTest.EqualsText, id) { ExpectedText = text },
-            _ => throw new NotSupportedException($"Admission '{id}' requires a direct flag or empty text comparison.")
+            BinaryExpr { Operator: BinaryOperator.Eq, Right: FieldExpr field } comparison
+                when Literal(comparison.Left) is { Length: > 0 } text =>
+                new(field.Path, EffectFieldTest.EqualsText, id) { ExpectedText = text },
+            _ => throw new NotSupportedException(
+                $"Admission '{id}' requires a direct flag, an empty text comparison or equality to a text or enum label.")
         };
 
         EffectCondition Flag(FieldExpr field, BinaryOperator op, bool value) =>

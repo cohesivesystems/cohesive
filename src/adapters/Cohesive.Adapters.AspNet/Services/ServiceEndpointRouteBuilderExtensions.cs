@@ -8,6 +8,7 @@ using Cohesive.Api.Execution;
 using Cohesive.Adapters.AspNet.Processes;
 using Cohesive.Api.Execution.Services;
 using Cohesive.Execution;
+using Cohesive.Identity;
 using Cohesive.Model;
 using Cohesive.Model.Serialization;
 using Cohesive.Storage;
@@ -371,8 +372,8 @@ public static partial class ServiceEndpointRouteBuilderExtensions
         if (runtime.Declaration.Reference != api.Declaration.Reference)
             throw new ArgumentException("Bind the runtime for this exact service declaration.", nameof(runtime));
         var http = api.Responses.Endpoint.Operation.Http!;
-        var subject = http.Parameters.Single().Name;
-        ValidateSubjectRoute(http.Route, subject);
+        foreach (var parameter in http.Parameters) ValidateSubjectRoute(http.Route, parameter.Name);
+        var subject = api.Responses.RequiresActor ? null : http.Parameters.Single().Name;
         return MapSubject(endpoints, runtime, api.OperationId, api.Responses, subject, authorizationPolicyResolver);
     }
 
@@ -390,12 +391,19 @@ public static partial class ServiceEndpointRouteBuilderExtensions
     }
 
     static RouteHandlerBuilder MapSubject<TOutcome>(IEndpointRouteBuilder endpoints, ServiceRuntime runtime,
-        string operationId, SubjectProcessResponses<TOutcome> projection, string subjectParameter,
+        string operationId, SubjectProcessResponses<TOutcome> projection, string? subjectParameter,
         AspNetAuthorizationPolicyResolver? authorizationPolicyResolver) where TOutcome : struct, Enum =>
         MapTerminal<object?, object, TOutcome>(endpoints, runtime.Declaration, _ => runtime, operationId,
-            projection.Endpoint, (request, body) => projection.TryBindInput(
-                request.Request.RouteValues[subjectParameter]?.ToString() ?? string.Empty, body, out var input)
-                    ? (true, input) : (false, default!),
+            projection.Endpoint, (context, request, body) =>
+            {
+                var route = request.Request.RouteValues;
+                if (subjectParameter is not null)
+                    return projection.TryBindInput(route[subjectParameter]?.ToString() ?? string.Empty, body, out var input)
+                        ? (true, input) : (false, default!);
+                var actor = context.GetIdentityContextOrDefault()?.Actor;
+                return actor is not null && projection.TryBindActor(new(route), actor, body, out var value)
+                    ? (true, value!) : (false, default!);
+            },
             outcome => Results.StatusCode(projection.Status(outcome)), authorizationPolicyResolver);
 
     static HttpBinding SubjectRoute(string route, string subjectParameter)
@@ -447,13 +455,13 @@ public static partial class ServiceEndpointRouteBuilderExtensions
             declaration, operationId, process, http, scopePolicies);
         var success = projection.Operation.Results.Single(item => item.Kind == ApiResultKind.Success).Http!.StatusCode;
         return MapTerminal<TRequest, TInput, TOutput>(endpoints, declaration, resolveRuntime, operationId,
-            projection, (http, body) => (true, bind(http, body)),
+            projection, (_, http, body) => (true, bind(http, body)),
             output => Results.Json(project(output), statusCode: success), authorizationPolicyResolver);
     }
 
     static RouteHandlerBuilder MapTerminal<TRequest, TInput, TOutput>(IEndpointRouteBuilder endpoints,
         ExecutionDefinitionDocument declaration, Func<IServiceProvider, ServiceRuntime> resolveRuntime, string operationId,
-        ApiEndpoint projection, Func<HttpContext, TRequest, (bool Valid, TInput Input)> bind, Func<TOutput, IResult> respond,
+        ApiEndpoint projection, Func<OperationContext, HttpContext, TRequest, (bool Valid, TInput Input)> bind, Func<TOutput, IResult> respond,
         AspNetAuthorizationPolicyResolver? authorizationPolicyResolver)
     {
         var readOutput = ObservationMaterializer.PrepareJsonValue<TOutput>(OutcomeJson, ObservationBytesJsonEncoding.Base64String);
@@ -462,7 +470,7 @@ public static partial class ServiceEndpointRouteBuilderExtensions
         {
             var (body, failure) = await reader.ReadAsync(request, context.CancellationToken).ConfigureAwait(false);
             if (failure is not null) return failure;
-            var (valid, input) = bind(request, (TRequest)body!);
+            var (valid, input) = bind(context, request, (TRequest)body!);
             if (!valid)
                 return ProjectServiceProblem(projection, ApiResultKind.ValidationFailed,
                     [new("services.input.invalid", DiagnosticSeverity.Error, "The request body failed validation.")]);

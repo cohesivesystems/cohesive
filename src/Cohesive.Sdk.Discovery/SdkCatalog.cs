@@ -38,9 +38,10 @@ internal static class SdkCatalog
     [
         new(Delivery, "Cohesive.Adapters.Postgres.Integrations",
             "Deliver durable HTTP requests from persisted entity state with RequestEffect and DeliverFrom.",
-            "recover recovery lost replies reply retry retries worker external provider idempotent background scheduling",
-            "Keep each returned RequestEffect handle. Its receipt guards determine eligibility. Bind each handle to a transport inside DeliverFrom and register the returned worker with services.AddHostedService. Calling RequestEffect alone schedules nothing. " +
-            "The host admits immutable input and stable keys. The provider must deduplicate requests and retain results. For a separate immutable intent use PersistInPostgres.\n\n" +
+            "recover recovery lost replies reply retry retries worker external provider idempotent background scheduling PostgresDeliveryOptions RequestTimeout RetryAfter MaximumRetryDelay outstanding lease",
+            "Use Requires for eligibility. Only pass outstanding for a direct Boolean intent field. Bind handles in DeliverFrom, then AddHostedService. " +
+            "Set RequestTimeout alone or allow RetryAfter at least 250 ms longer. Keep inputs and keys stable. Providers must deduplicate and retain results.\n\n" +
+            "For a separate immutable intent use PersistInPostgres. " +
             "Use a .NET 10 console project with a Microsoft.AspNetCore.App framework reference and the listed package. Set STUDIO_DB to a disposable PostgreSQL database. This studio demo drives the worker manually and simulates a lost reply before a dependent request.",
             "EntityDelivery.cs"),
         new(ProviderRequests, "Cohesive.Integrations",
@@ -77,17 +78,18 @@ internal static class SdkCatalog
             "OnSuccess reads after commit.",
             "AtomicPost.cs", "passes.sql"),
         new(AtomicService, "Cohesive.Adapters.Postgres.Services",
-            "Bind atomic commands and protected entity reads with Subjects, CreatesFrom, Storage.Postgres, TryTransition and GetMany.",
+            "Atomic commands and protected reads. CreatesFrom, Storage.Postgres, Subjects, PostAs, ParticipantGrant, TryTransition, GetMany, AddPostgresPartition.",
             "service composition group routes existing endpoints transactional creation create insert repository repositories mapping persistence process BindAtomic existing host incremental adoption ForServices AddCohesiveServices endpoint endpoints status GET POST authorization grants " +
-            "handle rejected transition rejection outcome refusal continue idempotent collection collections list results array query",
-            "Existing ASP.NET host? Reuse the data source and group participating mappings under one transaction owner. " +
-            "Pass the API binding and persistence.ForServices() to AddCohesiveServices, then call MapServicesAsync<CardApi>(). No root ApplicationModel is required. " +
+            "202 204 Accepted NoContent status codes initialForPartition PointRead absent singleton site settings missing lock row AddPostgresPartition InitializePartitionAsync initialize partition startup seed required row defaults tenant bootstrap handle rejected transition rejection outcome refusal continue idempotent collection collections list results array query membership PostgresMembershipDirectory IActorCommand ApproveCard approval approve participant second separation duties",
+            "Existing host? Reuse one data source and transaction owner. " +
+            "Pass the API binding and persistence.ForServices() to AddCohesiveServices, then call MapServicesAsync<CardApi>(). No root ApplicationModel is required.\n\n" +
             "Every resource needs the exact logical string field named by the identity policy, including JSON aliases. The database column can differ.\n\n" +
-            "Issue a library card and spend one credit in the same PostgreSQL transaction. Lock the existing member before checking for a card so retries can reuse it. " +
-            "Use Transition when rejection must abort. In an atomic Process, assign the result of TryTransition to a local even when both outcomes share a response. A rejection requiring a commit still aborts. " +
-            "Suspend returns false for an inactive card. A repeat still succeeds without a second write. Missing subjects and storage errors still abort, so check existence separately.\n\n" +
+            "For required rows, map initialForPartition and call AddPostgresPartition(site) on each host. See snippet AddPostgresPartition. Migrate before starting the host.\n\nIssue a library card and spend one credit in the same PostgreSQL transaction. Lock the existing member before checking for a card so retries can reuse it. " +
+            "PointRead may return no entity. Guard the row or supply a default such as card.Entity?.Active ?? false. Use Transition when rejection must abort. In an atomic Process, assign the result of TryTransition to a local even when both outcomes share a response. A rejection requiring a commit still aborts. " +
+            "Issue returns Accepted (202). Suspend returns Suspended (204) from the same enum. The transition returns false for an inactive card. A repeat still succeeds without a second write. Missing subjects and storage errors still abort, so check existence separately.\n\n" +
             "GetMany binds an entity filter and projection or a typed collection query. Pass the binding policy for automatic scope filtering. " +
             "Results inherit the service revision and limits (10,000 rows and 16 MiB by default). Override maximumRows or maximumBytes per operation. Exceeding a limit returns HTTP 422 without partial results.\n\n" +
+            "Use snippet PostAs for the binding with IActorCommand and PostgresMembershipDirectory, and ApproveCard for the Process. ParticipantGrant.On checks a distinct user from the locked row at the selected transition. Return earlier for an accepted replay that needs only current caller authorization. The separate ApprovalApi below is constructed but not hosted.\n\n" +
             "For external work after commit see entity-delivery. For individual existing-row updates see postgres-transactions.\n\n" +
             "Use a .NET 10 Web project with Cohesive.Adapters.Postgres.Services, Cohesive.Adapters.AspNet and Cohesive.Analyzers (process generator) at matching versions. " +
             "Replace Program.cs with this source. Set LIBRARY_DB to a disposable database with schema creation rights and run dotnet run. " +
@@ -136,31 +138,44 @@ internal static class SdkCatalog
         _ => null
     };
 
-    internal const string ServiceHint = "For atomic commands and protected reads see atomic-service (Subjects, BindAtomic, ForServices, TryTransition, GetMany).";
+    internal const string ServiceHint = "See atomic-service (Subjects, BindAtomic, ForServices, TryTransition, GetMany). PostAs covers ParticipantGrant.";
 
     // Region names come from the compiled examples. Resolve only this catalog, never a user path.
-    internal sealed record Example(string Topic, string Name, string Guidance)
+    internal sealed record Example(string Topic, string Name, string Guidance, params string[] Aliases)
     {
-        internal string Snippet => $"{Get(Topic).Card}\n{Guidance}\n{Code}";
+        internal string Label => Aliases.Length == 0 ? Name : $"{Name} (also {string.Join(", ", Aliases)})";
+        string Hint => Aliases.Length == 0 ? Guidance : $"One snippet: {Label}. {Guidance}";
+        internal string Snippet => $"{Get(Topic).Card}\n{Hint}\n{Code}";
         internal string Code => Excerpt(Read(Get(Topic).Source
             ?? throw new InvalidOperationException($"No example source for {Topic}.")), Name);
     }
 
+    internal static string ExampleList(string? topic = null) =>
+        string.Join(", ", Examples.Where(e => topic is null || e.Topic == topic).Select(e => e.Label));
+
     internal static readonly IReadOnlyList<Example> Examples = Array.AsReadOnly<Example>(
     [
-        new(AtomicService, "Subjects", "BindAtomic serves two commands and protected reads."),
-        new(AtomicService, "TryTransition", "Assign the result to a local in an atomic Process. Suspend returns false on replay. Transition would abort on rejection. Earlier writes can commit when the Process succeeds."),
+        new(AtomicService, "PostAs",
+            "POST {} on a literal route needs no DTO or converter: .PostAs(\"close\", \"/desk/close\", close, caller => new Close(caller.Id), requireEmptyObject: true). Omit the flag to ignore extra fields. See snippet ApproveCard.",
+            "ParticipantGrant", "IActorCommand", "PostgresMembershipDirectory"),
+        new(AtomicService, "ApproveCard", "Process for PostAs. Returning before the guarded transition skips the participant check. This library permits any authorized approver to replay."),
+        new(AtomicService, "Subjects", "One enum, one success per Process (202 or 204)."),
+        new(AtomicService, "TryTransition", "Transition aborts on rejection. To handle a non-writing refusal in an atomic Process use TryTransition or pass onRejection: TransitionRejection.ReturnOutcome to Transition. The local is the declared outcome itself. For a Boolean, test if (!changed) directly. Earlier writes can commit on success.", "Transition", "ProcessContext.Transition", "ProcessContext.TryTransition"),
         new(AtomicService, "GetMany", "List entities with a read grant. GetMany adds the scope filter from the same access policy passed to BindAtomic. Supply the business filter and projection."),
         new(AtomicPost, "Process.Atomic", "Strict refusal rolls back."),
         new(AtomicPost, "PrepareAtomic", "Scope and grants."),
         new(AtomicPost, "MapAtomicPost", "Read after commit."),
-        new(AtomicService, "AddCohesiveServices", "Register the persistence owner first. After building the host, await app.MapServicesAsync<CardApi>()."),
-        new(AtomicService, "PointRead", "An atomic Process locks the existing parent before checking for a previously issued card."),
+        new(AtomicService, "UseStartupReadiness", "Opt into transient startup retries separately. After routing and authorization, gate requests until all hosted startup steps finish. Only allow independent GET or HEAD reads during startup.", "StartupReadPolicy", "AllowDuringStartup"),
+        new(AtomicService, "initialForPartition", "Use the trusted partition key for each initial row. Then register AddPostgresPartition(key) before host startup."),
+        new(AtomicService, "AddPostgresPartition", "See snippet initialForPartition for the mapping and call AddPostgresPartition(key) with one store. Startup inserts absent rows and preserves existing values. Use p.Ensure for extra rows or registration.InitializePartitionAsync(key) for explicit startup. See snippet UseStartupReadiness for independent reads.", "InitializePartitionAsync", "PostgresPartitionInitialization.Ensure"),
+        new(AtomicService, "AddCohesiveServices", "Register the persistence owner first. For required initial rows see AddPostgresPartition. After building the host, await app.MapServicesAsync<CardApi>()."),
+        new(AtomicService, "PointRead", "Guard the same row (card.Entity != null && card.Entity.Active) or use card.Entity?.Active ?? false. RequireValue asserts presence. An absent row cannot be locked. For required rows see snippet AddPostgresPartition and initialForPartition.", "ProcessContext.PointRead"),
         new(AtomicService, "CreatesFrom", "Create the card from a member. The Issue transition returns a bool."),
-        new(AtomicService, "Storage.Postgres", "Group participating mappings under one transaction owner."),
+        new(AtomicService, "Storage.Postgres", "Group participating mappings under one transaction owner. For initial rows per partition see AddPostgresPartition."),
         new(Delivery, "Requires", "State guards drive eligibility. Receipt checks run when applying a reply."),
-        new(Delivery, "RequestEffect", "Keep both handles for DeliverFrom. The second request consumes the first receipt."),
-        new(Delivery, "DeliverFrom", "Bind the RequestEffect handles. In a host register the worker as a hosted service instead of disposing it here."),
+        new(Delivery, "RequestEffect", "Use Requires for predicates. Omit outstanding unless selecting a direct Boolean intent field. Keep the handles for DeliverFrom.", "outstanding"),
+        new(Delivery, "DeliverFrom", "Register the worker as a hosted service in an application. Set RequestTimeout alone to derive the lease.",
+            "PostgresDeliveryOptions", "RequestTimeout", "RetryAfter", "MaximumRetryDelay"),
         new(Delivery, "PostgresEntityRepositoryMapping", "Bind the job entity to its existing PostgreSQL table."),
         new(ProviderRequests, "Request", "Declare typed success, terminal rejection and keyed recovery."),
         new(ProviderRequests, "BindIdempotentJson", "Bind submission and lookup to the same contract, including its rejection code."),
@@ -171,9 +186,10 @@ internal static class SdkCatalog
     ]);
 
     internal static Example FindExample(string name, string? topic = null) =>
-        Examples.SingleOrDefault(e => e.Name.Equals(name, StringComparison.OrdinalIgnoreCase)
-            && (topic is null || topic == e.Topic))
-        ?? throw new ArgumentException($"No matching example. Available: {string.Join(", ", Examples.Select(e => e.Name))}.");
+        Examples.SingleOrDefault(e => (topic is null || topic == e.Topic)
+            && (e.Name.Equals(name, StringComparison.OrdinalIgnoreCase)
+                || e.Aliases.Contains(name, StringComparer.OrdinalIgnoreCase)))
+        ?? throw new ArgumentException($"No matching example. Available (one snippet per group): {ExampleList(topic)}.");
 
     static readonly Lazy<string> Declaration = new(() => FindExample("Subjects").Code);
     static readonly Lazy<string> Registration = new(() => FindExample("AddCohesiveServices").Code);

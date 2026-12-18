@@ -329,6 +329,9 @@ public sealed class PostgresEntitySchema
     public Task ValidateAsync(NpgsqlDataSource database, CancellationToken cancellationToken = default) =>
         ValidateAsync(database, PostgresSchemaInitialization.ValidateOnly, cancellationToken);
 
+    internal Task ValidateMappingsAsync(NpgsqlDataSource database, CancellationToken cancellationToken) =>
+        catalog.ValidateProjectionAsync(database, cancellationToken);
+
     internal async Task<int> ValidateAsync(NpgsqlDataSource database, PostgresSchemaInitialization initialization, CancellationToken cancellationToken) =>
         (await catalog.ValidateAsync(database, initialization, cancellationToken).ConfigureAwait(false)).MissingCount;
 

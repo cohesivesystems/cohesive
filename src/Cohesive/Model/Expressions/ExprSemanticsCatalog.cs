@@ -143,7 +143,7 @@ public readonly record struct ExprScopedFunctionArgument
 {
     /// <summary>Creates scoped function-argument semantics.</summary>
     /// <param name="argumentIndex">Zero-based argument evaluated in the current-item scope.</param>
-    /// <param name="sourceArgumentIndex">Zero-based collection argument that supplies current items.</param>
+    /// <param name="sourceArgumentIndex">Zero-based argument supplying the collection elements or single object.</param>
     /// <exception cref="ArgumentOutOfRangeException">
     /// <paramref name="argumentIndex"/> or <paramref name="sourceArgumentIndex"/> is negative.
     /// </exception>
@@ -161,7 +161,7 @@ public readonly record struct ExprScopedFunctionArgument
     /// <summary>Zero-based scoped argument index.</summary>
     public int ArgumentIndex { get; }
 
-    /// <summary>Zero-based collection-source argument index.</summary>
+    /// <summary>Zero-based index of the current-item source.</summary>
     public int SourceArgumentIndex { get; }
 }
 
@@ -184,7 +184,7 @@ public sealed class ExprFunctionDefinition
     /// <exception cref="ArgumentException">
     /// <paramref name="id"/> or an ambient capability is empty, the arity is the default invalid value,
     /// an argument category is unsupported; scoped argument metadata is duplicated, circular, outside a bounded
-    /// arity contract, or sourced from a non-collection argument; fixed-result metadata is missing, ignored, or
+    /// arity contract, or sourced from an incompatible argument; fixed-result metadata is missing, ignored, or
     /// contradicts the declared result category; or result-rule metadata is internally inconsistent.
     /// </exception>
     /// <exception cref="ArgumentOutOfRangeException">
@@ -329,7 +329,7 @@ public sealed class ExprFunctionDefinition
             || scopedIndexes.Contains(argument.SourceArgumentIndex)))
         {
             throw new ArgumentException(
-                $"Function '{id.Value}' must source each scoped argument from an unscoped collection argument.",
+                $"Function '{id.Value}' must source each scoped argument from an unscoped argument.",
                 nameof(scopedArguments));
         }
         if (ScopedArguments.Any(argument =>
@@ -348,10 +348,12 @@ public sealed class ExprFunctionDefinition
             throw new ArgumentException($"Function '{id.Value}' has scoped argument metadata outside its maximum arity.", nameof(scopedArguments));
         }
         if (ScopedArguments.Any(argument =>
-                GetArgumentCategory(argument.SourceArgumentIndex) != ExprResultCategory.Collection))
+                GetArgumentCategory(argument.SourceArgumentIndex) != ExprResultCategory.Collection
+                && !(ResultRule == ExprFunctionResultRule.ScopedSelector
+                    && GetArgumentCategory(argument.SourceArgumentIndex) == ExprResultCategory.Object)))
         {
             throw new ArgumentException(
-                $"Function '{id.Value}' must declare every scoped argument source as a collection.",
+                $"Function '{id.Value}' requires a collection source or a single object for a scoped selector.",
                 nameof(scopedArguments));
         }
 
@@ -667,6 +669,7 @@ public sealed class ExprSemanticsCatalog
                 Function(ExprFunctionNames.ParseDecimal, 1, 1, [ExprResultCategory.Text], resultCategory: ExprResultCategory.Numeric, resultRule: ExprFunctionResultRule.Fixed, fixedResult: new(new ScalarTypeRef(ScalarTypeKind.Decimal))),
                 Function(ExprFunctionNames.ParseInt32, 1, 1, [ExprResultCategory.Text], resultCategory: ExprResultCategory.Integer, resultRule: ExprFunctionResultRule.Fixed, fixedResult: new(new ScalarTypeRef(ScalarTypeKind.Int32))),
                 Function(ExprFunctionNames.ParseInt64, 1, 1, [ExprResultCategory.Text], resultCategory: ExprResultCategory.Integer, resultRule: ExprFunctionResultRule.Fixed, fixedResult: new(new ScalarTypeRef(ScalarTypeKind.Int64))),
+                Function(ExprFunctionNames.SelectMember, 2, 2, [ExprResultCategory.Object, ExprResultCategory.Any], resultRule: ExprFunctionResultRule.ScopedSelector, scoped: [new(1, 0)]),
                 Function(ExprFunctionNames.ElementAt, 3, 3, [ExprResultCategory.Collection, ExprResultCategory.Integer, ExprResultCategory.Any], resultRule: ExprFunctionResultRule.ScopedSelector, scoped: [new(2, 0)]),
                 Function(ExprFunctionNames.Single, 1, 1, [ExprResultCategory.Collection], resultRule: ExprFunctionResultRule.CollectionElement),
                 Function(ExprFunctionNames.Coalesce, 2, 2, [ExprResultCategory.Any, ExprResultCategory.Any], resultRule: ExprFunctionResultRule.FirstNonNullish),

@@ -1,5 +1,6 @@
 using System.Text.Json;
 using Cohesive.Adapters.Sql;
+using Cohesive.Execution;
 using Cohesive.Integrations.Authoring;
 using Cohesive.Model;
 using Cohesive.Storage;
@@ -9,18 +10,42 @@ using Npgsql;
 
 namespace Cohesive.Adapters.Postgres.Integrations;
 
-/// <summary>Scheduling policy for one mapped entity partition. The due column is unmapped timestamptz metadata.</summary>
+/// <summary>Set RequestTimeout alone to derive the claim lease. RetryAfter must cover RequestTimeout plus 250 ms. MaximumRetryDelay must cover RetryAfter.</summary>
 public sealed record PostgresDeliveryOptions
 {
+    /// <summary>Allow the host to start after a transient database failure. The worker retries
+    /// schema validation before its first claim. Permanent schema errors still fail the worker.</summary>
+    public bool RetryTransientStartup { get; init; }
+
     /// <summary>Physical retry timestamp, initialized by the application when admitting work.</summary>
     public string DueColumn { get; init; } = "next_attempt";
+    /// <summary>Store the failure code in unmapped nullable text column delivery_park_reason for inspection after restart.</summary>
+    public bool PersistParkReason { get; init; }
     /// <summary>Maximum rows claimed and delivered concurrently in one pass.</summary>
     public int Parallelism { get; init; } = 32;
-    /// <summary>Time from claim until the same row can be claimed again.</summary>
-    public TimeSpan RetryAfter { get; init; } = TimeSpan.FromSeconds(2);
-    /// <summary>Optional upper bound on the claim delay, at least RetryAfter. Equal values disable backoff.</summary>
+
+    static readonly TimeSpan RecordingMargin = TimeSpan.FromMilliseconds(250);
+    static readonly TimeSpan DefaultLease = TimeSpan.FromSeconds(2);
+    readonly TimeSpan? explicitLease;
+
+    // Keep the distinction through object initializers and record copies. Invalid
+    // timeouts are diagnosed by Validate, even when adding the margin would overflow.
+    TimeSpan MinimumLease => RequestTimeout > TimeSpan.MaxValue - RecordingMargin
+        ? TimeSpan.MaxValue : RequestTimeout + RecordingMargin;
+
+    /// <summary>Lease before another claim. Defaults to the greater of 2 s and RequestTimeout + 250 ms.
+    /// An explicit value must cover RequestTimeout + 250 ms and fit within MaximumRetryDelay if set.</summary>
+    public TimeSpan RetryAfter
+    {
+        get => explicitLease ?? (MinimumLease > DefaultLease ? MinimumLease : DefaultLease);
+        init => explicitLease = value;
+    }
+
+    /// <summary>Optional cap on backoff. Must be at least RetryAfter, including its derived default.
+    /// Set equal to RetryAfter for a fixed lease. Omit both to adapt to RequestTimeout.</summary>
     public TimeSpan? MaximumRetryDelay { get; init; }
-    /// <summary>Combined timeout for provider lookup and submission.</summary>
+    /// <summary>Combined lookup and submission timeout (default 1 s). Set this alone for automatic scheduling.
+    /// If setting RetryAfter explicitly, allow at least RequestTimeout + 250 ms for recording.</summary>
     public TimeSpan RequestTimeout { get; init; } = TimeSpan.FromSeconds(1);
     /// <summary>Time between scans when idle or recovering from a transient database error.</summary>
     public TimeSpan IdleDelay { get; init; } = TimeSpan.FromMilliseconds(100);
@@ -29,19 +54,26 @@ public sealed record PostgresDeliveryOptions
     {
         ArgumentOutOfRangeException.ThrowIfLessThan(Parallelism, 1);
         ArgumentOutOfRangeException.ThrowIfGreaterThan(Parallelism, mapping.MaximumBatchItems);
-        foreach (var (name, duration) in new[] { (nameof(RetryAfter), RetryAfter),
-            (nameof(RequestTimeout), RequestTimeout), (nameof(IdleDelay), IdleDelay) })
+        foreach (var (name, duration) in new[] { (nameof(RequestTimeout), RequestTimeout),
+            (nameof(RetryAfter), RetryAfter), (nameof(IdleDelay), IdleDelay) })
             if (duration.TotalMilliseconds is < 1 or > int.MaxValue)
                 throw new ArgumentOutOfRangeException(name, "Use a positive duration in milliseconds within Int32 range.");
-        if (RetryAfter - RequestTimeout < TimeSpan.FromMilliseconds(250))
-            throw new ArgumentOutOfRangeException(nameof(RetryAfter), "Allow at least 250 ms beyond RequestTimeout for recording.");
+        if (RetryAfter < MinimumLease)
+            throw new ArgumentOutOfRangeException(nameof(RetryAfter), RetryAfter,
+                $"RequestTimeout {RequestTimeout} needs RetryAfter of at least {MinimumLease} (includes 250 ms for recording). " +
+                "Omit RetryAfter and MaximumRetryDelay to derive the lease.");
         if (MaximumRetryDelay is { } maximum && maximum < RetryAfter)
-            throw new ArgumentOutOfRangeException(nameof(MaximumRetryDelay), "The cap must cover the initial claim lease.");
+            throw new ArgumentOutOfRangeException(nameof(MaximumRetryDelay), maximum,
+                $"The cap must cover RetryAfter {RetryAfter}. Omit MaximumRetryDelay to use the default backoff.");
         var due = PostgresSqlDialect.Identifier(DueColumn);
         if (due.Value is "delivery_key" or "delivery_attempts" ||
             mapping.VersionColumn.Value is "delivery_key" or "delivery_attempts" ||
             mapping.Fields.Any(f => f.Column.Value is "delivery_key" or "delivery_attempts"))
             throw new ArgumentException("Reserve delivery_key and delivery_attempts for delivery metadata.", nameof(mapping));
+        if (PersistParkReason && (due.Value == "delivery_park_reason" ||
+            mapping.VersionColumn.Value == "delivery_park_reason" ||
+            mapping.Fields.Any(f => f.Column.Value == "delivery_park_reason")))
+            throw new ArgumentException("Reserve delivery_park_reason for delivery metadata.", nameof(mapping));
         if (mapping.VersionColumn.Value == due.Value || mapping.Fields.Any(f => f.Column.Value == due.Value))
             throw new ArgumentException("Delivery scheduling must not overwrite entity data or its version.", nameof(DueColumn));
     }
@@ -74,8 +106,29 @@ public static class PostgresEntityDelivery
     }
 }
 
-internal sealed class OutstandingKeyChangedException() : InvalidOperationException(
-    "Outstanding provider key changed. Reconcile before resuming delivery.");
+/// <summary>Stable categories for operator diagnostics. No request, key or exception text is persisted.</summary>
+public enum DeliveryParkReason
+{
+    /// <summary>The row could not be decoded.</summary>
+    InvalidSnapshot,
+    /// <summary>The selected key changed after the first claim.</summary>
+    OutstandingKeyChanged,
+    /// <summary>The completion changed a retained key or did not clear a consumed key.</summary>
+    CompletionKeyMismatch,
+    /// <summary>The completion did not retain the confirmed reference.</summary>
+    ReceiptMismatch,
+    /// <summary>The transition left a decision pending or its projection did not match.</summary>
+    DecisionMismatch,
+    /// <summary>A non-transient database error prevented delivery.</summary>
+    StorageFailure,
+    /// <summary>Other failure or a code from a newer worker.</summary>
+    Unknown
+}
+
+internal sealed class DeliveryFault(DeliveryParkReason reason) : InvalidOperationException(reason.ToString())
+{
+    internal DeliveryParkReason Reason { get; } = reason;
+}
 
 internal sealed record DeliveryRoute(string Predicate, string Key, Func<EntitySnapshot, string, CancellationToken, Task<bool>> Deliver);
 
@@ -83,7 +136,8 @@ internal sealed record DeliveryRoute(string Predicate, string Key, Func<EntitySn
 public sealed class PostgresDeliveryRoutes<TEntity> where TEntity : class
 {
     readonly List<DeliveryRoute> routes = [];
-    readonly HashSet<string> receipts = new(StringComparer.Ordinal);
+    readonly Dictionary<string, RequestContractReference> receipts = new(StringComparer.Ordinal);
+    readonly HashSet<RequestContractReference> required = [];
     readonly PostgresPersistenceRegistration storage;
     readonly DomainEntity<TEntity> entity;
     readonly PostgresEntityRepositoryMapping mapping;
@@ -110,8 +164,34 @@ public sealed class PostgresDeliveryRoutes<TEntity> where TEntity : class
         this.context = context;
     }
 
-    internal DeliveryRoute[] Build() => routes.Count > 0
-        ? [.. routes] : throw new InvalidOperationException("Declare at least one delivery request.");
+    /// <summary>Require this worker to handle every request in an integration, including its exact revision and fingerprint.</summary>
+    /// <remarks>Opt in for models owned by this worker. Repeated requirements combine. Bind order still controls priority.</remarks>
+    /// <param name="model">The independent request inventory, frozen by this call.</param>
+    /// <exception cref="ArgumentException">The integration has no requests.</exception>
+    /// <exception cref="InvalidOperationException">The integration is incomplete.</exception>
+    public void RequireAll<TSelection>(IntegrationModel<TSelection> model) where TSelection : class
+    {
+        ArgumentNullException.ThrowIfNull(model);
+        var requests = model.RequestContracts;
+        if (requests.IsEmpty)
+            throw new ArgumentException("The integration declares no requests.", nameof(model));
+        required.UnionWith(requests);
+    }
+
+    internal DeliveryRoute[] Build()
+    {
+        // Compare contracts after every binding, including when no routes survived configuration.
+        if (required.Count > 0)
+        {
+            var missing = required.Except(receipts.Values)
+                .OrderBy(request => request.Definition.DefinitionId.Value, StringComparer.Ordinal)
+                .ThenBy(request => request.Definition.RevisionId.Value, StringComparer.Ordinal)
+                .ToArray();
+            if (missing.Length > 0)
+                throw new MissingDeliveryHandlerException(missing);
+        }
+        return routes.Count > 0 ? [.. routes] : throw new InvalidOperationException("Declare at least one delivery request.");
+    }
 
     /// <summary>Bind an entity request to an exact keyed provider contract.</summary>
     /// <param name="effect">Portable request and completion declaration.</param>
@@ -132,7 +212,7 @@ public sealed class PostgresDeliveryRoutes<TEntity> where TEntity : class
             if (string.IsNullOrWhiteSpace(expected))
                 throw new JsonException("Missing provider receipt reference.");
             return (receipt, expected);
-        }, (state, key, _, expected) => effect.Retains(state, key, expected));
+        }, (state, key, _, expected) => effect.RetentionFailure(state, key, expected));
     }
 
     /// <summary>Bind a typed terminal success or refusal to one fenced completion transition.</summary>
@@ -163,7 +243,7 @@ public sealed class PostgresDeliveryRoutes<TEntity> where TEntity : class
             {
                 var value = project(providerKey, input, decision) ?? throw new JsonException("Missing provider disposition.");
                 return (value, value);
-            }, effect.Retains);
+            }, effect.RetentionFailure);
     }
 
     void BindCore<TInput,TResponse,TCompletion,TExpected,TOutcome>(string target, FieldPath identity,
@@ -171,7 +251,7 @@ public sealed class PostgresDeliveryRoutes<TEntity> where TEntity : class
         Transition<TEntity,TCompletion,TOutcome> record,
         Func<ObservationValue,(string Key, TInput Input)> prepare, IdempotentJsonRequest<TInput,TResponse> request,
         Func<string,TInput,TResponse,(TCompletion Input, TExpected Expected)> project,
-        Func<TEntity,string,TInput,TExpected,bool> retains)
+        Func<TEntity,string,TInput,TExpected,EffectRetentionFailure?> failure)
     {
         var key = Column(identity, PostgresRelationQueryScalarType.Text);
         foreach (var field in fields)
@@ -179,15 +259,16 @@ public sealed class PostgresDeliveryRoutes<TEntity> where TEntity : class
                 throw new ArgumentException($"Unmapped provider input '{field.Source}'.", nameof(fields));
         var predicate = string.Join(" AND ", conditions.Select(Predicate));
         var transition = storage.PrepareTransition(entity, record);
-        if (!receipts.Add(target))
-            throw new ArgumentException($"Duplicate delivery receipt {target}.", nameof(fields));
+        if (!receipts.TryAdd(target, request.Definition))
+            throw new DuplicateDeliveryTargetException(receipts[target].Definition.DefinitionId.Value,
+                request.Definition.Definition.DefinitionId.Value, target);
         routes.Add(new(predicate, key, Deliver));
 
         async Task<bool> Deliver(EntitySnapshot claim, string pinnedKey, CancellationToken ct)
         {
             var (providerKey, payload) = prepare(claim.Entity.Observation.Value);
             if (!string.Equals(providerKey, pinnedKey, StringComparison.Ordinal))
-                throw new OutstandingKeyChangedException();
+                throw new DeliveryFault(DeliveryParkReason.OutstandingKeyChanged);
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
             timeout.CancelAfter(requestTimeout);
             var response = await request.ExecuteAsync(providerKey, payload, timeout.Token).ConfigureAwait(false);
@@ -198,8 +279,14 @@ public sealed class PostgresDeliveryRoutes<TEntity> where TEntity : class
                 var applied = await transition.ApplyIfCurrentAsync(tx, context(ct), claim.PartitionKey,
                     claim.Entity.EntityId.Value, result, new(providerKey), claim.ConcurrencyToken).ConfigureAwait(false);
                 if (applied == null) return false;
-                if (!retains(applied.State, providerKey, payload, expected))
-                    throw new InvalidOperationException($"Transition failed the completion or key check for {target}.");
+                if (failure(applied.State, providerKey, payload, expected) is { } mismatch)
+                    throw new DeliveryFault(mismatch switch
+                    {
+                        EffectRetentionFailure.KeyMismatch => DeliveryParkReason.CompletionKeyMismatch,
+                        EffectRetentionFailure.ReceiptMismatch => DeliveryParkReason.ReceiptMismatch,
+                        EffectRetentionFailure.DecisionMismatch => DeliveryParkReason.DecisionMismatch,
+                        _ => DeliveryParkReason.Unknown
+                    });
                 // We still hold the row lock. Make a dependent effect immediately eligible on commit.
                 var transaction = tx.Borrow(storage);
                 await using var clear = new NpgsqlCommand(release, transaction.Connection, transaction);
@@ -231,4 +318,24 @@ public sealed class PostgresDeliveryRoutes<TEntity> where TEntity : class
             throw new ArgumentException($"Expected a directly mapped {type} field at '{path}'.", nameof(path));
         return field.Column.ToSql(PostgresSqlDialect.Instance);
     }
+}
+
+/// <summary>Two registered requests use the same terminal receipt or decision key.</summary>
+public sealed class DuplicateDeliveryTargetException : ArgumentException
+{
+    internal DuplicateDeliveryTargetException(string first, string second, string target)
+        : base($"Requests '{first}' and '{second}' both use {target}. " +
+            "Give each decision a distinct key column and each receipt a distinct target.") { }
+}
+
+/// <summary>One or more required integration contracts have no matching route on this worker.</summary>
+public sealed class MissingDeliveryHandlerException : Cohesive.Prelude.PreparationException
+{
+    internal MissingDeliveryHandlerException(RequestContractReference[] missing)
+        : base("delivery", "delivery.missingHandler", "Missing delivery handlers for " +
+            string.Join(", ", missing.Select(r => $"{r.Definition.DefinitionId.Value}@{r.Definition.RevisionId.Value}")) +
+            ". Bind each required request to its matching provider.") => Missing = Array.AsReadOnly(missing);
+
+    /// <summary>Exact missing contracts, ordered by operation and revision.</summary>
+    public IReadOnlyList<RequestContractReference> Missing { get; }
 }

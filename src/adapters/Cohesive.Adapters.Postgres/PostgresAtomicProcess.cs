@@ -120,7 +120,9 @@ public sealed partial class PostgresPersistenceRegistration
         Func<OperationContext, ExecutionDefinitionReference, PortableValue, ValueTask<bool>>? authorizeQuery = null,
         AtomicReceiptPolicy receipts = AtomicReceiptPolicy.Reject,
         PostgresAtomicWriteMode writeMode = PostgresAtomicWriteMode.Sequential,
-        PostgresAtomicCompletionMode completionMode = PostgresAtomicCompletionMode.Commit)
+        PostgresAtomicCompletionMode completionMode = PostgresAtomicCompletionMode.Commit,
+        ExecutionDefinitionReference? guarded = null,
+        Func<OperationContext, NpgsqlTransaction, EntitySnapshot, ValueTask>? check = null)
     {
         ArgumentNullException.ThrowIfNull(process);
         ArgumentNullException.ThrowIfNull(scope);
@@ -135,7 +137,7 @@ public sealed partial class PostgresPersistenceRegistration
         if (completionMode == PostgresAtomicCompletionMode.RollbackIfUnwritten &&
             (process.Definition.AtomicIsolation != ProcessIsolation.ReadCommitted || admit is not null))
             throw new ArgumentException("RollbackIfUnwritten requires Read Committed and no transaction admission callback.", nameof(completionMode));
-        var operations = new Participants(this, scope.Tenant, authorizeResource, validateResource, authorizeQuery, receipts, writeMode);
+        var operations = new Participants(this, scope.Tenant, authorizeResource, validateResource, authorizeQuery, receipts, writeMode, guarded, check);
         var participants = new HashSet<ExecutionDefinitionReference>();
         foreach (var dependency in dependencies)
         {
@@ -144,6 +146,8 @@ public sealed partial class PostgresPersistenceRegistration
                 throw new ArgumentException($"Duplicate participant '{dependency.Reference.DefinitionId}'.", nameof(dependencies));
             dependency.Contribute(operations);
         }
+        if ((guarded is null) != (check is null) || guarded is not null && !operations.Writes.ContainsKey(guarded))
+            throw new ArgumentException("The guarded transition must be bound to this atomic Process.", nameof(guarded));
         var compilation = process.Compile(new(operations.Links, shapeGraph: shapeGraph,
             nonEmittingOperations: participants));
         if (!compilation.IsSuccessful)
@@ -187,7 +191,9 @@ public sealed partial class PostgresPersistenceRegistration
     sealed partial class Participants(PostgresPersistenceRegistration storage, string partition,
         Func<OperationContext, EntitySnapshot, ValueTask<bool>> authorize, Action<EntityDefinition>? validateResource,
         Func<OperationContext, ExecutionDefinitionReference, PortableValue, ValueTask<bool>>? authorizeQuery,
-        AtomicReceiptPolicy receipts, PostgresAtomicWriteMode writeMode) : IProcessDependencyReceiver
+        AtomicReceiptPolicy receipts, PostgresAtomicWriteMode writeMode,
+        ExecutionDefinitionReference? guarded, Func<OperationContext, NpgsqlTransaction, EntitySnapshot, ValueTask>? check)
+        : IProcessDependencyReceiver
     {
         // The reducer consumes each participant result once. Forward its ValueTask
         // through the session so suspended operations can reuse their state machines.
@@ -205,6 +211,8 @@ public sealed partial class PostgresPersistenceRegistration
             if (receipts == AtomicReceiptPolicy.StateOnly && plan.Definition.SubjectCreation is not null)
                 throw new NotSupportedException("State-only atomic commands require existing subjects.");
             validateResource?.Invoke(repository.EntityDefinition);
+            if (plan.Definition.SubjectCreation is not null && guarded == transition.Reference)
+                throw new ArgumentException("A participant must come from existing locked state.", nameof(guarded));
             var creation = plan.Definition.SubjectCreation is null ? null : repository.PrepareLocalCreation();
             if (creation is not null)
                 creations.Add(transition.Reference, new(creation, plan));
@@ -241,10 +249,17 @@ public sealed partial class PostgresPersistenceRegistration
                 }
                 else
                 {
+                    async ValueTask<bool> AuthorizeParticipant(OperationContext ctx, EntitySnapshot row)
+                    {
+                        if (!await authorize(ctx, row).ConfigureAwait(false)) return false;
+                        await check!(ctx, session.LockedReadTransaction, row).ConfigureAwait(false);
+                        return true;
+                    }
                     await session.FlushUpdate(context).ConfigureAwait(false);
                     var locked = prior.Match(repository.EntityDefinition, partition, id);
                     var applied = await repository.PrepareLocalAsync(session.LockedReadTransaction, context, partition,
-                        id, plan, invocation.Input, invocation.Activation, authorize, locked: locked).ConfigureAwait(false);
+                        id, plan, invocation.Input, invocation.Activation,
+                        guarded == transition.Reference ? AuthorizeParticipant : authorize, locked: locked).ConfigureAwait(false);
                     if (applied is not { } result)
                         return Failure("processes.atomic.subjectMissing", "The subject does not exist in the admitted partition.");
                     decision = result.Decision;
