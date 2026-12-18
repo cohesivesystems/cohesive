@@ -17,6 +17,7 @@ on:
       - 'codex/partition-*'
       - 'codex/incremental-*'
       - 'codex/fanout-*'
+      - 'codex/rooted-recovery-*'
   push:
     branches:
       - main

@@ -50,6 +50,7 @@ async fn main() -> Result<(), String> {
                 .map_err(|_| "missing PostgreSQL resource")?;
             match rest {
                 [op] if op == "init" => plan.initialize(&url).await?,
+                [op, name] if op == "status" => println!("{}", plan.status(&url, name).await?),
                 [op, name, size] if op == "build" || op == "apply" => {
                     let resources = plan
                         .lookup_domains()
@@ -72,7 +73,7 @@ async fn main() -> Result<(), String> {
                         .await?
                         .unwrap_or(serde_json::Value::Null)
                 ),
-                _ => return Err("expected init, build NAME SIZE, apply NAME SIZE, impact, affected, get NAME KEY or explain".into()),
+                _ => return Err("expected init, status NAME, build NAME SIZE, apply NAME SIZE, impact, affected, get NAME KEY or explain".into()),
             }
             return Ok(());
         }

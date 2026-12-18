@@ -699,6 +699,40 @@ the root count. An empty scan promotes the candidate and deletes the previous
 generation atomically. The cascade can make that last transaction proportional
 to the old view size. Reissuing a completed build starts a fresh generation.
 
+### Inspect and resume an interrupted build
+
+```sh
+cohesive-runtime mapping-backfill documents.cohesive status search
+cohesive-runtime mapping-backfill documents.cohesive build search 2
+```
+
+`status` reads PostgreSQL once without contacting the sources. Its
+[Lean contract](../Cohesive/Portable/RuntimeWire.lean) identifies the view
+by name and artifact digest. Generation IDs are opaque strings. These
+fields are optional and may coexist during replacement.
+
+| Field | Meaning |
+| --- | --- |
+| `published` | The generation serving reads. Absent before first publication. |
+| `pending.generation` | The private build to be resumed. Absent when no build is in progress. |
+| `pending.lastRoot` | The last committed root, omitted until the first page commits. |
+
+After a failure, keep the sources and bindings stable. Reissue `build`
+with the same name and artifact to resume. The caller never supplies the
+cursor. The host locks the private generation and compares the checkpoint
+with the greatest staged key using the document primary key. A mismatch
+stops the build. This checks the resume boundary only. It cannot detect an
+arbitrary missing interior row or an upstream edit.
+
+Each page writes documents, reconciles dependencies and saves its last
+root in one transaction. The host checks the document count and the saved
+cursor before committing. Failure during the final switch rolls back both
+retirement and promotion. Point reads continue to see the previous complete
+generation. If a commit acknowledgement is lost, compare the pending ID
+with `published` before retrying. A new `build` after promotion starts a
+fresh replacement. A failed `apply` can be retried with the original
+images once the store is available. It recomputes current results.
+
 ### C# reconciliation
 
 [RootedPage](../../src/Cohesive.Relations/Authoring/RootedPage.cs) and
@@ -708,7 +742,10 @@ The generic [rebuild executor](../../src/Cohesive.Storage/Materialization/Materi
 separates reads, hydration, writes and checkpoints. This profile binds one
 PostgreSQL resource and commits writes with the checkpoint. It assumes
 stable sources across the entire scan and retries. Use a fresh instance
-if previously scanned inputs changed during an interrupted build.
+if previously scanned inputs changed during an interrupted build. C# also
+coordinates operators with a session lease and drains pending deliveries
+at cutover. This profile serializes pages with row locks, keeps revisions
+independent and blocks deliveries during a build. It has no replay queue.
 
 The [impact compiler](../../src/Cohesive.Storage/Materialization/MaterializationImpactPlanCompiler.cs)
 also derives inverse routes and history needs. Here the compiler admits

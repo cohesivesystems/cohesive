@@ -91,7 +91,9 @@ private def dispatchNames : List Name :=
 
 private def browserNames : List Name := [``Wire.Runtime.Preview, ``Wire.Runtime.Validated]
 
-private def pageNames : List Name := [``Wire.Runtime.PageInfo, ``Wire.Runtime.CursorPage]
+private def pageNames : List Name :=
+  [``Wire.Runtime.PageInfo, ``Wire.Runtime.CursorPage, ``Wire.Runtime.RootedCheckpoint,
+   ``Wire.Runtime.RootedStatus]
 
 private def runtimeNames : List Name := dispatchNames ++ browserNames ++ pageNames ++
   [``Wire.Runtime.InputCode, ``Wire.Runtime.IssueCode, ``Wire.Runtime.Issue, ``Wire.Runtime.Issues, ``Wire.Runtime.NamedEvent, ``Wire.Runtime.Address, ``Wire.Runtime.Decision,

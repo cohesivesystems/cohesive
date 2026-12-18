@@ -38,6 +38,26 @@ structure RootedImpact where
   lookup? : Option String := none
   deriving ToJson
 
+/-- Durable progress of a private rooted generation. -/
+structure RootedCheckpoint where
+  /-- Opaque identifier preserved across retries and promotion. -/
+  generation : String
+  /-- Last committed root. Absent until the first page commits. -/
+  lastRoot? : Option String := none
+  deriving ToJson
+
+/-- One consistent observation of publication and rebuild progress. -/
+structure RootedStatus where
+  /-- Named view instance. -/
+  name : String
+  /-- Exact artifact digest identifying this projection and placement. -/
+  revision : String
+  /-- Generation visible to point reads, absent before first publication. -/
+  published? : Option String := none
+  /-- Private build, present alongside the published ID during replacement. -/
+  pending? : Option RootedCheckpoint := none
+  deriving ToJson
+
 /-- HTTP uses this header for the optional request pin and actual response revision. -/
 def revisionHeader := "x-cohesive-revision"
 

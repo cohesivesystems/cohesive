@@ -241,6 +241,8 @@ def backfill(host, package):
         assert 'COLLATE "C"' in explain["after"] and "ANY($1)" in explain["children"][0]
         call("init")
         call("init")
+        assert call("status", "v") == {"name": "v", "revision": explain["revision"]}
+        call("status", " ", error="named view")
         call("get", "v", "A", error="no published")
         for size in ("0", "3"):
             call("build", "v", size, error="page size")
@@ -249,18 +251,49 @@ def backfill(host, package):
         sql("alter table roots add primary key(id)")
         call("build", "v", "1")
         assert call("get", "v", "A") is None
+        first = call("status", "v")
+        assert first["published"] and "pending" not in first
         sql("""
+            create function suppress() returns trigger language plpgsql as $$
+            begin return null; end $$;
+            create trigger lost_row before insert on cohesive_paged_documents
+                for each row when (new.root='D') execute function suppress();
             insert into roots(id) values('A'), ('D'), ('E');
             insert into items values ('b','A',3), ('a','A',3), ('c','A',-1), ('d','A',4),
                                      ('lost','missing',0);
-            alter table cohesive_paged_documents add constraint fault check (root <> 'E');
         """)
+        call("build", "v", "2", error="incomplete rooted page")
+        empty = call("status", "v")
+        generation = empty["pending"]["generation"]
+        assert empty == dict(first, pending={"generation": generation})
+        assert sql("select count(*) from cohesive_paged_documents") == "0"
+        sql("""drop trigger lost_row on cohesive_paged_documents;
+               create trigger lost_checkpoint before update of last_root on cohesive_paged_generations
+               for each row when (new.last_root='D') execute function suppress()""")
+        call("build", "v", "2", error="checkpoint was not persisted")
+        assert call("status", "v") == empty
+        assert sql("select count(*) from cohesive_paged_documents") == "0"
+        sql("""drop trigger lost_checkpoint on cohesive_paged_generations;
+               alter table cohesive_paged_documents add constraint fault check (root <> 'E')""")
         call("build", "v", "2", error="23514")
         progress = "select last_root from cohesive_paged_generations where last_root is not null"
         assert sql(progress) == "D" and call("get", "v", "A") is None
-        sql("""alter table cohesive_paged_documents drop constraint fault;
-               alter table cohesive_paged_documents add constraint retry check(root='E') not valid""")
+        assert call("status", "v") == dict(first, pending={"generation": generation, "lastRoot": "D"})
+        # Deliberately advance the marker past an uncommitted page. Only
+        # the fixture may repair the tampered cursor before a safe retry.
+        sql("update cohesive_paged_generations set last_root='E' where last_root='D'")
+        call("build", "v", "1", error="checkpoint does not match staged documents")
+        sql("""update cohesive_paged_generations set last_root='D' where last_root='E';
+               alter table cohesive_paged_documents drop constraint fault;
+               alter table cohesive_paged_documents add constraint retry check(root='E') not valid;
+               create trigger lost_cutover before update of last_root on cohesive_paged_generations
+               for each row when (new.last_root is null) execute function suppress()""")
+        call("build", "v", "1", error="checkpoint was not persisted")
+        assert call("status", "v") == dict(first, pending={"generation": generation, "lastRoot": "E"})
+        assert call("get", "v", "A") is None
+        sql("drop trigger lost_cutover on cohesive_paged_generations")
         call("build", "v", "1")
+        assert call("status", "v") == dict(first, published=generation)
         sql("alter table cohesive_paged_documents drop constraint retry")
         expected = {"key": "A", "items": [{"item": k} for k in "cabd"]}
         assert call("get", "v", "A") == expected
@@ -268,7 +301,9 @@ def backfill(host, package):
         assert call("get", "v", "missing") is None
         other = json.loads(raw)
         other["mapping"]["target"]["revision"] += 1
-        call("get", "v", "A", error="no published", artifact=package(json.dumps(other).encode()))
+        alternate = package(json.dumps(other).encode())
+        call("get", "v", "A", error="no published", artifact=alternate)
+        assert set(call("status", "v", artifact=alternate)) == {"name", "revision"}
         sql("delete from roots where id='A'; insert into items select i::text,'E',i from generate_series(1,5) i")
         call("build", "v", "1", error="source row limit")
         assert sql(progress) == "D" and call("get", "v", "A") == expected
@@ -359,8 +394,17 @@ def mongo_failure(host, plan, standalone):
             move = json.dumps({"input": "stops", "before": before, "after": dict(before, loadId="B")})
             invoke("apply", "v", "1", message=move, error="no published generation")
             docker(*shell, 'db.facilities.deleteOne({_id:"late"})')
+            # Fail after the document write, inside dependency reconciliation.
+            checkpoint = invoke("status", "v")
+            assert checkpoint["pending"]["lastRoot"] == "A" and "published" not in checkpoint
+            sql("alter table cohesive_paged_dependencies add constraint reject_b check(root <> 'B')")
+            invoke("build", "v", "1", error="23514")
+            assert invoke("status", "v") == checkpoint and edges() == "A:east"
+            assert sql("select root from cohesive_paged_documents") == "A"
+            sql("alter table cohesive_paged_dependencies drop constraint reject_b")
             # Only the uncommitted page changed. Its missing target now yields null.
             invoke("build", "v", "1")
+            assert invoke("status", "v")["published"] == checkpoint["pending"]["generation"]
             # The same projection can also drive publication, without any Load input.
             sql("alter table loads rename to saved_loads")
             invoke("build", "visits", "2", artifact=standalone)

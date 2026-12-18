@@ -6,7 +6,13 @@ use super::{
 };
 #[cfg(feature = "mongodb")]
 use crate::host::mongo;
-use crate::{BackfillPlan, plan::rooted::RootedImpact};
+use crate::{
+    BackfillPlan,
+    plan::{
+        rooted::RootedImpact,
+        runtime::{RootedCheckpoint, RootedStatus},
+    },
+};
 use sqlx::{AssertSqlSafe, Connection, PgConnection, Postgres, Transaction};
 use std::collections::BTreeMap;
 
@@ -96,6 +102,29 @@ async fn connect(url: &str) -> Result<PgConnection> {
     postgres_options(url)?.connect().await.map_err(database)
 }
 
+// A NULL cursor promotes the candidate. Check the actual new value in
+// the page transaction so a suppressed update cannot silently retire the
+// previous publication or cause an endless replay of the same page.
+async fn checkpoint(
+    tx: &mut Transaction<'_, Postgres>,
+    generation: i64,
+    next: Option<&str>,
+) -> Result<()> {
+    let saved: Option<Option<String>> = sqlx::query_scalar(
+        "UPDATE public.cohesive_paged_generations SET last_root=$2
+         WHERE id=$1 AND last_root IS NOT NULL RETURNING last_root",
+    )
+    .bind(generation)
+    .bind(next)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(database)?;
+    if saved.as_ref().map(|cursor| cursor.as_deref()) != Some(next) {
+        return Err("rooted checkpoint was not persisted".into());
+    }
+    Ok(())
+}
+
 impl BackfillPlan {
     /// Install generation storage and mark pre-index generations for rebuild.
     /// Upgrade all writers together before using reverse lookup delivery.
@@ -108,6 +137,45 @@ impl BackfillPlan {
             .await
             .map_err(database)?;
         Ok(())
+    }
+
+    /// Observe the published and pending generations of this exact revision
+    /// in one statement. No source tables or MongoDB bindings are consulted.
+    /// This observation is advisory. A build always reads its own locked cursor.
+    /// # Errors
+    /// Fails for a blank instance name or an unavailable generation store.
+    pub async fn status(&self, url: &str, name: &str) -> Result<Json> {
+        if name.trim().is_empty() {
+            return Err("expected a named view".into());
+        }
+        let mut db = connect(url).await?;
+        let generations: Vec<(String, Option<String>)> = sqlx::query_as(
+            "SELECT id::text,last_root FROM public.cohesive_paged_generations
+             WHERE name=$1 AND revision=$2",
+        )
+        .bind(name)
+        .bind(self.revision())
+        .fetch_all(&mut db)
+        .await
+        .map_err(database)?;
+        let mut status = RootedStatus {
+            name: name.into(),
+            revision: self.revision().into(),
+            published: None,
+            pending: None,
+        };
+        for (generation, cursor) in generations {
+            match cursor {
+                None => status.published = Some(generation),
+                Some(key) => {
+                    status.pending = Some(RootedCheckpoint {
+                        generation,
+                        last_root: (!key.is_empty()).then_some(key),
+                    })
+                }
+            }
+        }
+        Ok(serde_json::json!(status))
     }
 
     /// Read one published document without consulting any input. A missing
@@ -331,13 +399,33 @@ impl BackfillPlan {
         let mut db = connect(url).await?;
         let mut tx = db.begin().await.map_err(database)?;
         self.verify_root(&mut tx).await?;
-        let (generation, indexed): (i64, bool) = sqlx::query_as(
-            "INSERT INTO public.cohesive_paged_generations(name,revision,last_root,indexed) VALUES($1,$2,'',true)
+        let (generation, indexed, cursor): (i64, bool, String) = sqlx::query_as(
+            "INSERT INTO public.cohesive_paged_generations(name,revision,last_root,indexed)
+             VALUES($1,$2,'',true)
              ON CONFLICT (name,revision) WHERE last_root IS NOT NULL
-             DO UPDATE SET name=excluded.name RETURNING id,indexed")
-            .bind(name).bind(self.revision()).fetch_one(&mut *tx).await.map_err(database)?;
+             DO UPDATE SET name=excluded.name RETURNING id,indexed,last_root",
+        )
+        .bind(name)
+        .bind(self.revision())
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(database)?;
         if !indexed && !self.documents.is_empty() {
             return Err("legacy partial build requires a fresh view name".into());
+        }
+        // The upsert holds the candidate lock. A separate statement now
+        // sees the last committed page even if we waited for another worker.
+        // This indexed boundary check is independent of source availability.
+        let last: Option<String> = sqlx::query_scalar(
+            "SELECT root FROM public.cohesive_paged_documents
+             WHERE scope=$1 ORDER BY root DESC LIMIT 1",
+        )
+        .bind(generation)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(database)?;
+        if last.as_deref().unwrap_or_default() != cursor {
+            return Err("rooted checkpoint does not match staged documents".into());
         }
         tx.commit().await.map_err(database)?;
         while self
@@ -395,30 +483,27 @@ impl BackfillPlan {
             .execute(&mut *tx)
             .await
             .map_err(database)?;
-            sqlx::query("UPDATE public.cohesive_paged_generations SET last_root=NULL WHERE id=$1")
-                .bind(generation)
-                .execute(&mut *tx)
-                .await
-                .map_err(database)?;
+            checkpoint(&mut tx, generation, None).await?;
             tx.commit().await.map_err(database)?;
             return Ok(false);
         }
         let ids = self.keys(&roots)?;
-        self.replace(
-            &mut tx,
-            generation,
-            &ids,
-            roots,
-            #[cfg(feature = "mongodb")]
-            readers,
-        )
-        .await?;
-        sqlx::query("UPDATE public.cohesive_paged_generations SET last_root=$2 WHERE id=$1")
-            .bind(generation)
-            .bind(ids.last())
-            .execute(&mut *tx)
-            .await
-            .map_err(database)?;
+        let written = self
+            .replace(
+                &mut tx,
+                generation,
+                &ids,
+                roots,
+                #[cfg(feature = "mongodb")]
+                readers,
+            )
+            .await?;
+        // Private scan pages append strictly after the cursor. Every
+        // requested root must produce one newly written document.
+        if written != ids.len() as u64 {
+            return Err("incomplete rooted page write".into());
+        }
+        checkpoint(&mut tx, generation, ids.last().map(String::as_str)).await?;
         tx.commit().await.map_err(database)?;
         Ok(true)
     }
@@ -432,7 +517,7 @@ impl BackfillPlan {
         ids: &[String],
         roots: Vec<Json>,
         #[cfg(feature = "mongodb")] readers: &[mongo::Reader<'_>],
-    ) -> Result<()> {
+    ) -> Result<u64> {
         let mut children = Vec::with_capacity(self.children.len());
         for sql in &self.children {
             let rows: Vec<Json> = sqlx::query_scalar(AssertSqlSafe(sql.as_str()))
@@ -466,7 +551,7 @@ impl BackfillPlan {
                 snapshot
             };
         let rows = self.project(roots, children, snapshot)?;
-        sqlx::query(
+        let write = sqlx::query(
             "INSERT INTO public.cohesive_paged_documents(scope,root,body)
                      SELECT $1,root,body FROM unnest($2::text[],$3::jsonb[]) AS docs(root,body)
                      ON CONFLICT(scope,root) DO UPDATE SET body=EXCLUDED.body
@@ -482,6 +567,6 @@ impl BackfillPlan {
         if !self.documents.is_empty() {
             reconcile(tx, generation, ids, &dependencies).await?;
         }
-        Ok(())
+        Ok(write.rows_affected())
     }
 }
