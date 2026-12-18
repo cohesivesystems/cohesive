@@ -122,7 +122,7 @@ private def prepareField (db : Record c) :
     (Indexed.probe (rel.read db) pred).mapWith (γ := Except Enrichment.Failure (List (Record item))) fun x ys =>
       .ok (ys.map fun y => proj.eval x y)
   | .keyed rel key pred seq proj =>
-    (Indexed.probe (rel.read db) pred).mapWith (keyedRows key seq proj)
+    (Indexed.probe (rel.read db) pred).mapWith (keyedRows db key seq proj)
 
 private def prepareWith : Nat → (e : MultiEnrichment s c t) → (db : Record c) → Prepared (e.apply db)
   | _, .nil, _ => ⟨[], fun _ => .ok (), fun _ => rfl⟩

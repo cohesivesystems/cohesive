@@ -9,6 +9,8 @@ pub(crate) mod connection;
 mod http;
 #[cfg(unix)]
 mod journal;
+#[cfg(feature = "mongodb")]
+mod mongo;
 #[cfg(feature = "databases")]
 pub(crate) mod postgres;
 mod queries;

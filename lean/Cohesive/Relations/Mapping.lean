@@ -47,7 +47,8 @@ theorem field_eval (p : Path s k) (vs : Project l r s) (x : Record l) (y : Recor
   (Projection.read_build (fun q v => Expr.get q v) (fun a => a.eval x y)
     (fun _ _ => rfl) p vs).symm
 
-private theorem emptyPath (p : Path s k) (h : s = .nil) : False := by
+/-- A closed projection cannot refer to any field of the empty binding. -/
+theorem emptyPath (p : Path s k) (h : s = .nil) : False := by
   induction p with
   | here | next => contradiction
   | down _ _ ih _ => exact ih h

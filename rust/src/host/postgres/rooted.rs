@@ -5,7 +5,10 @@ use super::{
     ConnectOptions, Json, Result, database, postgres_options, qualification::verify_table,
 };
 use crate::BackfillPlan;
+#[cfg(feature = "mongodb")]
+use crate::host::mongo;
 use sqlx::{AssertSqlSafe, Connection, PgConnection};
+use std::collections::BTreeMap;
 
 const INSTALL: &str = r#"
 CREATE TABLE IF NOT EXISTS public.cohesive_paged_generations(
@@ -65,13 +68,27 @@ impl BackfillPlan {
     /// Build or continue a named view with stable inputs. Each nonempty page
     /// commits its documents and cursor together. A final empty scan promotes
     /// the candidate and retires its predecessor in one transaction.
+    /// Supply MongoDB URLs by logical resource name in `resources`.
+    /// Each directory read occurs while the page owns the generation lock.
     /// # Errors
     /// Bounds, invalid input or database failures stop the build. Retry
     /// against the same inputs to continue from durable progress.
-    pub async fn rebuild(&self, url: &str, name: &str, size: i64) -> Result<()> {
+    pub async fn rebuild(
+        &self,
+        resources: &BTreeMap<String, String>,
+        url: &str,
+        name: &str,
+        size: i64,
+    ) -> Result<()> {
         if name.trim().is_empty() || !(1..=self.max_roots).contains(&size) {
             return Err("expected a named view and a page size within maxRoots".into());
         }
+        #[cfg(not(feature = "mongodb"))]
+        if !resources.is_empty() || !self.documents.is_empty() {
+            return Err("document lookups require the mongodb feature".into());
+        }
+        #[cfg(feature = "mongodb")]
+        let readers = mongo::prepare(&self.documents, resources).await?;
         let mut db = connect(url).await?;
         let mut tx = db.begin().await.map_err(database)?;
         // A non-unique ordering key could silently skip roots across LIMIT.
@@ -89,11 +106,26 @@ impl BackfillPlan {
              DO UPDATE SET name=excluded.name RETURNING id")
             .bind(name).bind(self.revision()).fetch_one(&mut *tx).await.map_err(database)?;
         tx.commit().await.map_err(database)?;
-        while self.page(&mut db, generation, size).await? {}
+        while self
+            .page(
+                &mut db,
+                generation,
+                size,
+                #[cfg(feature = "mongodb")]
+                &readers,
+            )
+            .await?
+        {}
         Ok(())
     }
 
-    async fn page(&self, db: &mut PgConnection, generation: i64, size: i64) -> Result<bool> {
+    async fn page(
+        &self,
+        db: &mut PgConnection,
+        generation: i64,
+        size: i64,
+        #[cfg(feature = "mongodb")] readers: &[mongo::Reader<'_>],
+    ) -> Result<bool> {
         let mut tx = db.begin().await.map_err(database)?;
         // Competing workers acquire the same row *before* reading its cursor.
         // A retired or already published generation cannot accept more pages.
@@ -151,7 +183,18 @@ impl BackfillPlan {
             }
             children.push(rows);
         }
-        let rows = self.project(roots, children)?;
+        let snapshot = serde_json::Map::new();
+        #[cfg(feature = "mongodb")]
+        let snapshot = {
+            let mut snapshot = snapshot;
+            for reader in readers {
+                reader
+                    .acquire(&children, self.source_rows, &mut snapshot)
+                    .await?;
+            }
+            snapshot
+        };
+        let rows = self.project(roots, children, snapshot)?;
         sqlx::query(
             "INSERT INTO public.cohesive_paged_documents(scope,root,body)
                      SELECT $1,root,body FROM unnest($2::text[],$3::jsonb[]) AS docs(root,body)",

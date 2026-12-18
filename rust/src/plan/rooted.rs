@@ -5,6 +5,8 @@ mod backfill;
 mod live;
 mod update;
 pub use backfill::BackfillPlan;
+#[cfg(feature = "mongodb")]
+pub(crate) use backfill::DocumentLookup;
 pub use update::UpdatePlan;
 #[cfg(feature = "databases")]
 pub use update::Writer as MappingWriter;
@@ -131,6 +133,12 @@ impl RootedSpec {
         std::iter::once(&self.root)
             .chain(self.lookups.iter().map(|l| &l.input))
             .chain(self.children.iter().map(|c| &c.input))
+            .chain(
+                self.children
+                    .iter()
+                    .flat_map(|c| c.optional.iter().flatten())
+                    .map(|l| &l.input),
+            )
     }
 }
 
@@ -169,6 +177,17 @@ impl MappingSource {
             self.fields.resolve(column)?;
         }
         Ok(())
+    }
+
+    fn index<'a>(&self, snapshot: &'a Object) -> Check<HashMap<&'a str, &'a Object>> {
+        let mut index = HashMap::new();
+        for item in self.rows(snapshot, &HashSet::new())? {
+            let id = text(item, &self.key);
+            if id.is_empty() || index.insert(id, item).is_some() {
+                return Err(format!("{}: empty or duplicate key", self.name));
+            }
+        }
+        Ok(index)
     }
 
     fn project(&self, row: Option<&Object>, out: &mut Object) {
@@ -261,7 +280,25 @@ impl RootedPlan {
         }
         for child in &spec.children {
             unique(&mut labels, &child.label)?;
-            child.input.validate(&mut inputs, &mut HashSet::new())?;
+            let mut fields = HashSet::new();
+            child.input.validate(&mut inputs, &mut fields)?;
+            if let Some(edges) = &child.optional {
+                if edges.is_empty() || spec.sqlite.is_some() || spec.page.is_some() {
+                    return Err("unsupported nested lookup placement".into());
+                }
+                let mut relationships = HashSet::new();
+                for edge in edges {
+                    unique(&mut relationships, &edge.relationship)?;
+                    if edge.where_eq.is_some()
+                        || edge.input.columns.is_empty()
+                        || !edge.input.nullable.is_empty()
+                    {
+                        return Err("expected unfiltered scalar lookup".into());
+                    }
+                    child.input.required(&edge.foreign_key, Kind::Text)?;
+                    edge.input.validate(&mut inputs, &mut fields)?;
+                }
+            }
             child.input.required(&child.owner, Kind::Text)?;
             child.input.required(&child.sequence, Kind::Integer)?;
         }
@@ -364,14 +401,7 @@ impl RootedPlan {
         }
         let mut indexes = Vec::new();
         for link in &spec.lookups {
-            let mut index = HashMap::new();
-            for item in link.input.rows(snapshot, &HashSet::new())? {
-                let id = text(item, &link.input.key);
-                if id.is_empty() || index.insert(id, item).is_some() {
-                    return Err(format!("{}: empty or duplicate key", link.input.name));
-                }
-            }
-            indexes.push(index);
+            indexes.push(link.input.index(snapshot)?);
         }
         let mut groups = Vec::new();
         for child in &spec.children {
@@ -397,7 +427,11 @@ impl RootedPlan {
                         })
                 });
             }
-            groups.push(owners);
+            let mut optional = Vec::new();
+            for edge in child.optional.iter().flatten() {
+                optional.push((edge, edge.input.index(snapshot)?));
+            }
+            groups.push((owners, optional));
         }
         let mut results = Vec::with_capacity(roots.len().min(window.limit));
         let (mut first, mut last, mut more) = (None, None, false);
@@ -455,7 +489,7 @@ impl RootedPlan {
             for (link, item) in spec.lookups.iter().zip(&matches) {
                 link.input.project(*item, &mut row);
             }
-            for (child, owners) in spec.children.iter().zip(&groups) {
+            for (child, (owners, optional)) in spec.children.iter().zip(&groups) {
                 let items = owners
                     .get(text(root, &spec.root.key))
                     .into_iter()
@@ -463,9 +497,16 @@ impl RootedPlan {
                     .map(|item| {
                         let mut out = Object::new();
                         child.input.project(Some(item), &mut out);
-                        Json::Object(out)
+                        for (edge, index) in optional {
+                            let id = text(item, &edge.foreign_key);
+                            if id.is_empty() {
+                                return Err(format!("{}: empty lookup key", edge.relationship));
+                            }
+                            edge.input.project(index.get(id).copied(), &mut out);
+                        }
+                        Ok(Json::Object(out))
                     })
-                    .collect();
+                    .collect::<Check<Vec<_>>>()?;
                 row.insert(child.label.clone(), Json::Array(items));
             }
             results.push(Json::Object(row));

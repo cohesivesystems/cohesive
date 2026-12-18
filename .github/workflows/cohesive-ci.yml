@@ -92,6 +92,7 @@ jobs:
           cargo fmt --check --manifest-path ../rust/Cargo.toml
           cargo clippy --locked --manifest-path ../rust/Cargo.toml --all-targets -- -D warnings
           cargo clippy --locked --manifest-path ../rust/Cargo.toml --all-targets --features databases -- -D warnings
+          cargo clippy --locked --manifest-path ../rust/Cargo.toml --all-targets --features mongodb -- -D warnings
           cargo test --locked --manifest-path ../rust/Cargo.toml
           cargo test --locked --manifest-path ../rust/Cargo.toml --features databases
           bash ../rust/package.sh

@@ -76,7 +76,7 @@ abbrev Document := IR.Document Definition
 
 private def sameColumn : {k : Contract} → Column k → Column k → Bool
   | .scalar _, a, b => a == b
-  | .object _, a, b | .optional _, a, b | .collection _, a, b => a == b
+  | .object _, a, b | .nullable _, a, b | .optional _, a, b | .collection _, a, b => a == b
 
 private def sameKey : {k : Contract} → Key k → Key k → Bool
   | _, .scalar a, .scalar b => a == b

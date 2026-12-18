@@ -1,0 +1,114 @@
+import Cohesive.Relations.Rooted
+import Cohesive.Syntax.Relation
+import Cohesive.Relations.Batched
+
+/-! Shared cases for named and inline projection, lowering and Rust execution. -/
+open Cohesive
+open scoped Cohesive.RelationSyntax Cohesive.ExpressionSyntax
+
+def Load := shape { id : text, reference : text }
+def Stop := shape { id : text, loadId : text, sequence : integer, facilityId : text }
+def Facility := shape { id : text, name : text }
+def Inputs := shape {
+  loads : .collection Load, stops : .collection Stop, facilities : .collection Facility
+}
+def Item := shape { Id : text, Sequence : integer, FacilityName : .nullable .text }
+def Document := shape { Id : text, Reference : text, Stops : .collection Item }
+
+def visits : Rooted.Branch Inputs Item := nestedRelation Inputs {
+  from s in stops key s.id
+  select {
+    Id := s.id,
+    Sequence := s.sequence,
+    FacilityName := lookup optional f in facilities key f.id via s.facilityId select f.name
+  }
+}
+
+def search : Rooted.Relation Inputs Document := relation Inputs {
+  from l in loads key l.id
+  select {
+    Id := l.id,
+    Reference := l.reference,
+    Stops := collect {
+      from s of visits
+      where s.loadId == l.id
+      orderBy s.sequence asc
+    }
+  }
+}
+
+def inlineSearch := relation Inputs {
+  from l in loads key l.id
+  select {
+    Id := l.id, Reference := l.reference,
+    Stops := collect {
+      from s in stops key s.id where s.loadId == l.id orderBy s.sequence asc
+      select {
+        Id := s.id, Sequence := s.sequence,
+        FacilityName := lookup optional f in facilities key f.id via s.facilityId select f.name
+      }
+    }
+  }
+}
+
+example : inlineSearch = search := rfl
+
+def sample (facilities : List (Record Facility)) : Record Inputs :=
+  ([("A", "one", ()), ("B", "empty", ())],
+   [("x", "A", 2, "late", ()), ("b", "A", 1, "east", ()), ("a", "A", 1, "east", ())],
+   facilities, ())
+
+def populated := sample [("east", "Pier", ())]
+def duplicate := sample [("east", "Pier", ()), ("east", "Pier", ())]
+#guard search.eval populated matches .ok [
+  ("A","one",[("a",1,some "Pier",()), ("b",1,some "Pier",()), ("x",2,none,())],()),
+  ("B","empty",[],())]
+#guard search.eval duplicate matches .error _
+#guard (search.projection.prepare populated).access == [.hash .text]
+
+example (db : Record Inputs) :
+    (search.projection.prepare db).runBatched (search.root.read db) 2 (by decide) =
+      search.projection.applyAll db (search.root.read db) :=
+  search.projection.indexed_exact db _ _ _
+
+def repeated := relation Inputs {
+  from l in loads key l.id
+  select { Stops := collect {
+    from s in stops key s.id where s.loadId == l.id orderBy s.sequence asc
+    select {
+      Name := lookup optional f in facilities key f.id via s.facilityId select f.name,
+      Key := lookup optional f in facilities key f.id via s.facilityId select f.id
+    }
+  } }
+}
+
+#guard (do
+  let m ← repeated.mapping "test" 1 "test"
+  let p ← m.lower
+  let [child] := p.children | throw "child"
+  let some [edge] := child.optional? | throw "lookup"
+  return edge.input.columns) matches .ok [("Name", "name"), ("Key", "id")]
+
+/-- error: row 'l' is not in scope -/
+#guard_msgs in
+example := nestedRelation Inputs {
+  from s in stops key s.id select { Bad := l.id }
+}
+
+def tables := [
+  search.postgres (path% loads) "ops" "loads",
+  search.postgres (path% stops) "ops" "stops" [("loadId","load_id"),("facilityId","facility_id")]
+]
+def directory := search.mongo (path% facilities) "directory" "facilities" [("id","_id"),("name","Name")]
+
+def main : IO Unit := do
+  let m ← IO.ofExcept (search.mapping "load/search" 2 "test")
+  for invalid in [[], [directory, directory], [{directory with domain := "ops"}],
+      [{directory with rename := []}], [{directory with rename := [("id","_id"),("name","a.b")]}]] do
+    if (m.backfill tables 5 20 invalid).isOk then throw (IO.userError "invalid binding admitted")
+  m.exportBackfill tables 5 20 [directory]
+  for db in [populated, sample [], sample [("east", "", ()), ("late", "New", ())], duplicate] do
+    IO.println (encode Inputs db).compress
+    match search.eval db with
+    | .ok rows => IO.println (encodeValue (.collection Document) rows).compress
+    | .error _ => IO.println "null"

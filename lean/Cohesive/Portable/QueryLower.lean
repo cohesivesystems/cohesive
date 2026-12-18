@@ -20,7 +20,7 @@ private def nested : Expr l r k → Lower Field
 
 private def column : {k : Contract} → Expr l r k → Lower (Column k)
   | .scalar _, e => term e
-  | .object _, e | .optional _, e | .collection _, e => nested e
+  | .object _, e | .nullable _, e | .optional _, e | .collection _, e => nested e
 
 private def projection (lower : ∀ {k}, f k → Lower (g k)) :
     Projection f s → Lower (Projection g s)

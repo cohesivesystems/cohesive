@@ -4,6 +4,33 @@ import Std.Data.HashSet
 
 namespace Cohesive
 
+/-- A field inside a correlated collection. A lookup selects a scalar from
+zero or one row. Missing targets retain their owner, duplicates fail. -/
+inductive NestedField (parent row db : Shape) : Contract → Type where
+  /-- Ordinary correlated expression, including parent references. -/
+  | value : Expr parent row k → NestedField parent row db k
+  /-- Exact text identity. Only target absence makes the result null. -/
+  | optional (input : Path db (.collection t)) (key : Path t text)
+      (via : Path row text) (column : Path t (.scalar k)) : NestedField parent row db (.nullable k)
+
+/-- Named keyed selection, independent of the owner it will be attached to. -/
+structure Rooted.Branch (db result : Shape) where
+  /-- Input row inferred from the collection. -/
+  {row : Shape}
+  /-- Logical collection, independent of storage. -/
+  input : Path db (.collection row)
+  /-- Unique within each owner. -/
+  key : Path row text
+  /-- No reference to a particular parent may escape into a named selection. -/
+  fields : Projection (NestedField .nil row db) result
+
+private def attach : Projection (NestedField .nil l db) t → Projection (NestedField s l db) t
+  | .nil => .nil
+  | .cons (.value e) tail =>
+    let scopedValue := Expr.subst (.lit ()) (fun p => (Project.emptyPath p rfl).elim) (fun p => .right p) e
+    .cons (.value scopedValue) (attach tail)
+  | .cons (.optional rel key via col) tail => .cons (.optional rel key via col) (attach tail)
+
 /-- Each lookup can observe the source and one relation, never sibling results.
 A single lookup is required unless it has a source-only fallback. -/
 inductive EnrichmentField (source catalog : Shape) : Contract → Type where
@@ -15,8 +42,13 @@ inductive EnrichmentField (source catalog : Shape) : Contract → Type where
   /-- One keyed collection per source row. Identity breaks sequence ties.
   Unkeyed gather continues to preserve input order and multiplicity. -/
   | keyed (rel : Path catalog (.collection l)) (key : Path l text)
-      (pred : Expr source l flag) (sequence : Path l integer) (project : Project source l item) :
+      (pred : Expr source l flag) (sequence : Path l integer) (project : Projection (NestedField source l catalog) item) :
       EnrichmentField source catalog (.collection item)
+
+/-- Attach a reusable selection to a correlated predicate and order. -/
+def Rooted.Branch.collectRows (b : Rooted.Branch db item) (pred : Expr s b.row flag)
+    (sequence : Path b.row integer) : EnrichmentField s db (.collection item) :=
+  .keyed b.input b.key pred sequence (attach b.fields)
 
 /-- A catalog is an ordinary record with named, collection-valued fields. -/
 abbrev MultiEnrichment (source catalog target : Shape) :=
@@ -34,13 +66,25 @@ def validKeys (key : Path l text) (rows : List (Record l)) : Bool := Id.run do
     seen := seen.insert id
   return true
 
+private def projectRow (db : Record c) (x : Record s) (y : Record l) :
+    Projection (NestedField s l c) t → Except Failure (Record t)
+  | .nil => pure ()
+  | .cons (.value v) tail => do return (v.eval x y, ← projectRow db x y tail)
+  | .cons (.optional rel key via col) tail => do
+    let id := via.read y
+    if id.isEmpty then throw .invalidKey
+    let matches' := (rel.read db).filter fun z => key.read z == id
+    let value ← Enrichment.resolve matches' (fun z => some (col.read z)) (some ()) (fun _ => none)
+    return (value, ← projectRow db x y tail)
+
 /-- Assemble one complete correlated group. The same operation consumes
 a filtered scan or a prepared hash bucket. Never truncate an owner. -/
-def keyedRows (key : Path l text) (sequence : Path l integer) (project : Project s l item)
+def keyedRows (db : Record c) (key : Path l text) (sequence : Path l integer)
+    (project : Projection (NestedField s l c) item)
     (x : Record s) (rows : List (Record l)) : Except Failure (List (Record item)) :=
   if validKeys key rows then
     let keys : List (Catalog.PageKey l .nil) := [.number sequence, .string key]
-    .ok ((Catalog.orderRows keys rows).map (project.eval x ·))
+    (Catalog.orderRows keys rows).mapM fun y => projectRow db x y project
   else .error .invalidKey
 
 def evaluate (db : Record c) (x : Record s) :
@@ -50,12 +94,15 @@ def evaluate (db : Record c) (x : Record s) :
     Enrichment.resolve (pred.matchingRows (rel.read db) x) (fun y => v.eval x y)
       fallback (fun f => f.eval x ())
   | .gather rel pred proj => .ok (proj.gather pred (rel.read db) x)
-  | .keyed rel key pred seq proj => keyedRows key seq proj x (pred.matchingRows (rel.read db) x)
+  | .keyed rel key pred seq proj => keyedRows db key seq proj x (pred.matchingRows (rel.read db) x)
 
 def fieldValid (db : Record c) (x : Record s) : EnrichmentField s c k → Prop
   | .single rel pred _ fallback =>
     Enrichment.admissible (pred.matchingRows (rel.read db) x) fallback
-  | .keyed rel key pred _ _ => validKeys key (pred.matchingRows (rel.read db) x)
+  | .keyed rel key pred seq proj =>
+    let rows := pred.matchingRows (rel.read db) x
+    let keys : List (Catalog.PageKey _ .nil) := [.number seq, .string key]
+    validKeys key rows ∧ ∃ ys, (Catalog.orderRows keys rows).mapM (fun y => projectRow db x y proj) = .ok ys
   | _ => True
 
 theorem evaluate_iff (db : Record c) (x : Record s) (v : EnrichmentField s c k) :
@@ -142,12 +189,33 @@ theorem read_apply (dst : Path t k) {x : Record s} {y : Record t}
     rw [ih e ok]
     rfl
 
-/-- The only snapshot dependency of a field, including a nested selection. -/
+/-- Only the collections actually consulted by the projection need to agree. -/
+def SameLookups (a b : Record c) : {t : Shape} → Projection (NestedField s l c) t → Prop
+  | _, .nil => True
+  | _, .cons (.value _) tail => SameLookups a b tail
+  | _, .cons (.optional input ..) tail => input.read a = input.read b ∧ SameLookups a b tail
+
+private theorem row_independent (a b : Record c) (x : Record s) (y : Record l)
+    (p : Projection (NestedField s l c) t) (same : SameLookups a b p) :
+    projectRow a x y p = projectRow b x y p := by
+  induction p with
+  | nil => rfl
+  | cons v tail ih =>
+    cases v with
+    | value =>
+      rw [SameLookups] at same
+      simp only [projectRow, ih same]
+    | optional =>
+      rw [SameLookups] at same
+      simp only [projectRow, same.1, ih same.2]
+
+/-- The snapshot dependencies of a field, including each nested selection. -/
 def SameInput (a b : Record c) : EnrichmentField s c k → Prop
   | .value _ => True
   | .single rel _ _ _ => rel.read a = rel.read b
   | .gather rel _ _ => rel.read a = rel.read b
-  | .keyed rel _ _ _ _ => rel.read a = rel.read b
+  | .keyed rel _ _ _ proj => rel.read a = rel.read b ∧
+    SameLookups a b proj
 
 /-- Field-local results, including missing and ambiguous errors, are independent
 of every other relation even when the entire DTO cannot be built. -/
@@ -155,6 +223,7 @@ theorem field_independent (other : Record c) (v : EnrichmentField s c k)
     (same : SameInput db other v) (x : Record s) :
     evaluate db x v = evaluate other x v := by
   cases v <;> simp_all only [SameInput, evaluate]
+  simp only [keyedRows, row_independent db other x _ _ same.2]
 
 theorem independent (other : Record c) (dst : Path t k)
     (same : SameInput db other (e.field dst)) {x : Record s} {a b : Record t}

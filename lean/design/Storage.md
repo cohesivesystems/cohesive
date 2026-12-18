@@ -713,8 +713,58 @@ if previously scanned inputs changed during an interrupted build.
 The [impact compiler](../../src/Cohesive.Storage/Materialization/MaterializationImpactPlanCompiler.cs)
 also derives inverse routes and history needs. Here the collection owner
 comes from the mapping itself. Incremental delivery, old and new owner
-invalidation, dependency indexes, cross-store lookups, concurrent change
+invalidation, dependency indexes, concurrent change
 catch-up and generation administration remain outside this rebuild profile.
+
+## Enrich a child collection from MongoDB
+
+[Tests/Nested.lean](../Tests/Nested.lean) binds the Load and Stop tables to
+`ops` and the Facility collection to `directory`. A named source has one role
+in this profile. The plan checks full coverage, the text key, direct BSON
+names and aliases before connecting. MongoDB requires the key to be `_id`.
+The source fields must exist with primitive BSON string, bool, int32 or
+int64 values of the declared kinds.
+
+```lean
+def main : IO Unit := do
+  let plan ← IO.ofExcept (search.mapping "load/search" 2 location%)
+  plan.exportBackfill [
+    search.postgres (path% loads) "ops" "loads",
+    search.postgres (path% stops) "ops" "stops" [("loadId", "load_id"), ("facilityId", "facility_id")]
+  ] (maxRoots := 100) (sourceRows := 100) (mongo := [
+    search.mongo (path% facilities) "directory" "facilities" [("id", "_id"), ("name", "Name")]
+  ])
+```
+
+Build both binaries with `cargo build --locked --features mongodb` in
+`rust/`. This enables the official driver and the existing database feature.
+Bind `COHESIVE_RESOURCE_directory` to a MongoDB URI with a database name
+and permissions for listing collections and reading the declared collection.
+Use a standard `mongodb://` URI. The optional build omits DNS SRV support.
+The resource URL stays outside the artifact. Only `build` needs the directory.
+
+Like [RootedPage](../../src/Cohesive.Relations/Authoring/RootedPage.cs),
+the host finishes the owner batch before deriving distinct lookup keys.
+The [reader](../../rust/src/host/mongo.rs) validates the collection once
+per build and issues one projected `$in` find per nonempty input key set
+under simple collation. A cursor may require multiple network exchanges.
+It drains that cursor with the same extra-row sentinel as the SQL reader.
+Empty key sets skip the find. The shared snapshot evaluator indexes matches
+once and preserves every Stop. Missing collections, invalid BSON, unexpected
+keys and cursor errors fail the build. A failed page leaves the previous
+committed cursor intact and any previous generation visible.
+
+PostgreSQL holds the generation lock across these reads. Publication is
+atomic in PostgreSQL only. Keep both stores and their bindings stable across
+the whole build and any retry. There is no distributed snapshot, change
+catch-up or persistent reverse dependency index yet. In particular, an absent
+Facility that arrives later needs a fresh build. The C# dependency tracking
+for absent keys remains a requirement for incremental maintenance.
+
+To check source errors and restart locally, pull `mongo:8.0` and
+`postgres:17-alpine`, then run
+`python3 -B rust/examples/rooted.py --bin rust/target/debug --postgres --mongo`
+from the repository root.
 
 ## Filter a lookup across SQLite databases
 

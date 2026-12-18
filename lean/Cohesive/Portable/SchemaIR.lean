@@ -68,6 +68,7 @@ def layout (scalar : Scalar → Lower α) (items : List (String × α) → α)
     unless allowLists do throw s!"{name}: collections supported only on root command fields"
     let kind := items (← layout scalar items false item)
     return (name, kind) :: (← layout scalar items true rest)
+  | .field name (.nullable _) _ => throw s!"{name}: nullable scalars require a rooted projection"
   | .field name (.optional _) _ => throw s!"{name}: optional records require query runtime support"
   | .field name _ _ => throw s!"{name}: unsupported object field"
 
@@ -77,7 +78,7 @@ private def names : Shape → Std.TreeSet String → Lower Unit
     if name.isEmpty || seen.contains name then throw s!"empty or duplicate field '{name}'"
     match kind with
     | .collection item | .object item | .optional item => names item {}
-    | .scalar _ => pure ()
+    | .scalar _ | .nullable _ => pure ()
     names rest (seen.insert name)
 
 /-- Require unambiguous paths at every level, including intermediate query rows. -/
@@ -128,6 +129,9 @@ mutual
   def sameValue : (k : Contract) → Value k → Value k → Bool
     | .scalar k, a, b => k.equal a b
     | .object s, a, b => sameRecord s a b
+    | .nullable k, some a, some b => k.equal a b
+    | .nullable _, none, none => true
+    | .nullable _, _, _ => false
     | .optional _, none, none => true
     | .optional s, some a, some b => sameRecord s a b
     | .optional _, _, _ => false

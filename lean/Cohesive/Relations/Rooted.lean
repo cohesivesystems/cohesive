@@ -8,8 +8,8 @@ import Cohesive.Portable.Application
 # Rooted snapshot projections
 
 One output per root in source order. A nullable foreign key permits a
-missing edge only when its value is null. A present reference always
-requires a target. Each child identity is local to its owner.
+missing edge only when its value is null. A present root reference requires a target. Optional
+child lookups preserve a missing target as a nullable scalar. Each child identity is local to its owner.
 -/
 namespace Cohesive.Portable.Wire
 
@@ -31,7 +31,7 @@ structure MappingSource where
 structure MappingLookup where
   /-- Stable relationship name for diagnostics. -/
   relationship : String
-  /-- Root column referencing the target key. -/
+  /-- Column of the referring row holding the target key. -/
   foreignKey : String
   /-- Matching row supplies these columns. -/
   input : MappingSource
@@ -49,6 +49,8 @@ structure MappingChildren where
   sequence : String
   /-- Source of projected child rows. -/
   input : MappingSource
+  /-- Optional child-to-one edges. Absent targets supply null for each selected column. -/
+  optional? : Option (List MappingLookup) := none
   deriving Lean.ToJson
 
 /-- Physical source binding. Unrenamed fields keep their logical names.
@@ -58,7 +60,7 @@ structure Placement.RootedTable where
   input : String
   /-- Host resource name, never a file path. -/
   domain : String
-  /-- Table in SQLite main or PostgreSQL public. -/
+  /-- Table in SQLite main, PostgreSQL public or a named MongoDB collection. -/
   table : String
   /-- Logical to physical column overrides. -/
   rename : List (String × String) := []
@@ -149,6 +151,8 @@ structure RootedBackfill where
   maxRoots : Nat
   /-- Maximum rows from each related input before the page fails. -/
   sourceRows : Nat
+  /-- Keyed MongoDB sources for optional edges, separate from publication. -/
+  mongo? : Option (List Placement.RootedTable) := none
   deriving Lean.ToJson
 
 /-- A single keyed edit. The key selects the target and never participates
@@ -207,6 +211,8 @@ structure Children where
   owner : Path row text
   /-- Primary sort key. Ties use the child identity. -/
   sequence : Path row integer
+  /-- Optional projections preserve each child occurrence. -/
+  optional : List (Lookup row) := []
 
 /-- Typed source of an immutable snapshot mapping. -/
 structure Mapping (s : Shape) where
@@ -240,10 +246,17 @@ private def ownerKey (key : Path s text) (condition : Expr s l flag) :
   unless root.segments == key.segments do throw "owner must match the driver key"
   return owner
 
-private def childColumns : {item : Shape} → Project s l item → Except String (List (ProjectedField l))
-  | .nil, .nil => pure []
-  | .field label (.scalar _) _, .cons (.right p) rest => do
-    return ⟨label, .field p⟩ :: (← childColumns rest)
+private def childColumns : {item : Shape} → Projection (NestedField s l db) item →
+    Except String (List (ProjectedField l) × List (Lookup l))
+  | .nil, .nil => pure ([], [])
+  | .field label (.scalar _) _, .cons (.value (.right p)) rest => do
+    let (fields, links) ← childColumns rest
+    return (⟨label, .field p⟩ :: fields, links)
+  | .field label (.nullable _) _, .cons (.optional rel key via col) rest => do
+    let (fields, links) ← childColumns rest
+    let name ← direct rel
+    let link : Lookup l := { name, via, input := { name, key, columns := ⟨[⟨label, .field col⟩]⟩ } }
+    return (fields, link :: links)
   | .field label _ _, _ => throw s!"{label}: expected a direct child column"
 
 private def mappingFields (key : Path s text) : {out : Shape} → MultiEnrichment s db out →
@@ -255,10 +268,10 @@ private def mappingFields (key : Path s text) : {out : Shape} → MultiEnrichmen
   | .field label (.collection _) _, .cons (.keyed rel id condition seq proj) rest => do
     let owner ← (ownerKey key condition).mapError fun reason => s!"{label}: {reason}"
     let name ← direct rel
-    let fields ← childColumns proj
+    let (fields, links) ← childColumns proj
     let (columns, children) ← mappingFields key rest
     let input := { name, key := id, columns := ⟨fields⟩ : Input _ }
-    return (columns, ⟨label, input, owner, seq⟩ :: children)
+    return (columns, ⟨label, input, owner, seq, links⟩ :: children)
   | .field label _ _, _ => throw s!"{label}: rooted execution requires a direct column or keyed collect"
 
 /-- Specialize a typed relation for snapshot reads, SQLite or PostgreSQL
@@ -306,8 +319,30 @@ def Mapping.lower (m : Mapping s) : Except String Wire.RootedSpec := do
     let input ← lowerInput c.input
     let owner ← direct c.owner
     if input.nullable.contains owner then throw "nullable child owner"
+    let mut edges : List Wire.MappingLookup := []
+    let mut labels := input.columns.map Prod.fst
+    for edge in c.optional do
+      let fk ← direct edge.via
+      let target ← lowerInput edge.input
+      if edge.name.isEmpty || edges.any (fun e => e.relationship == edge.name && e.input.name != target.name) ||
+          edge.whereEq?.isSome || input.nullable.contains fk ||
+          !target.nullable.isEmpty || target.columns.isEmpty then throw s!"invalid optional lookup in {c.label}"
+      for (label, _) in target.columns do
+        if labels.contains label then throw s!"duplicate child label {label}"
+        labels := label :: labels
+      -- Fuse repeated selections of the same target into one physical request.
+      if let some old := edges.find? (·.input.name == target.name) then
+        unless old.foreignKey == fk && old.relationship == edge.name && old.input.key == target.key &&
+            old.input.fields == target.fields do
+          throw s!"conflicting lookup {target.name}"
+        edges := edges.map fun e => if e.input.name == target.name then
+          { e with input := { e.input with columns := e.input.columns ++ target.columns } } else e
+      else
+        edges := edges ++ [⟨edge.name, fk, target, none⟩]
     return Wire.MappingChildren.mk c.label owner (← direct c.sequence) input
-  let inputs := root.name :: (lookups.map (·.input.name) ++ children.map (·.input.name))
+      (if edges.isEmpty then none else some edges)
+  let inputs := root.name :: (lookups.map (·.input.name) ++ children.map (·.input.name) ++
+    children.flatMap fun c => (c.optional?.getD []).map (·.input.name))
   let outputs := root.columns.map Prod.fst ++ (lookups.flatMap (·.input.columns.map Prod.fst)) ++
     children.map (·.label)
   let args := lookups.filterMap (fun l => l.whereEq?.map Prod.fst)
@@ -387,10 +422,17 @@ def Relation.postgres {item : Shape} (_ : Relation db result) (input : Path db (
     (flat : input.directName.isSome := by decide) : Wire.Placement.RootedTable :=
   ⟨input.directName.get flat, domain, table, rename, none⟩
 
+/-- Bind a keyed relation to a collection in a named MongoDB database.
+The key must map to the native unique _id. -/
+def Relation.mongo {item : Shape} (q : Relation db result) (input : Path db (.collection item))
+    (domain collection : String) (rename : List (String × String) := [])
+    (flat : input.directName.isSome := by decide) : Wire.Placement.RootedTable :=
+  q.postgres input domain collection rename flat
+
 /-- Bind every input once and require a single PostgreSQL authority. This
 profile assumes stable sources throughout a build. It has no change feed. -/
 def Mapping.backfill (m : Mapping s) (tables : List Wire.Placement.RootedTable)
-    (maxRoots sourceRows : Nat) : Except String Wire.RootedBackfill := do
+    (maxRoots sourceRows : Nat) (mongo : List Wire.Placement.RootedTable := []) : Except String Wire.RootedBackfill := do
   let plan ← m.lower
   unless plan.lookups.isEmpty do throw "backfill requires direct collections without lookups"
   unless 0 < maxRoots && maxRoots < 2^31 && 0 < sourceRows && sourceRows + 1 < 2^31 do
@@ -404,12 +446,23 @@ def Mapping.backfill (m : Mapping s) (tables : List Wire.Placement.RootedTable)
     -- builds each row with one key/value argument pair per field.
     checkTable t i.name (i.fields.map Prod.fst) false (some 63)
     if i.fields.length > 50 then throw s!"too many PostgreSQL projection fields for {i.name}"
-  return ⟨plan, tables, maxRoots, sourceRows⟩
+  let edges := plan.children.flatMap fun c => c.optional?.getD []
+  unless edges.length == mongo.length do throw "expected one MongoDB binding per optional input"
+  for edge in edges do
+    let i := edge.input
+    let some t := mongo.find? (·.input == i.name) | throw s!"unbound lookup {i.name}"
+    let fields := i.fields.map Prod.fst
+    checkTable t i.name fields false
+    let physical := fun n => (t.rename.lookup n).getD n
+    if physical i.key != "_id" || tables.any (·.domain == t.domain) || t.table.contains '$' ||
+        t.table.startsWith "system." || fields.any (fun n => (physical n).contains '.' ||
+          (physical n).startsWith "$") then throw s!"invalid MongoDB binding for {i.name}"
+  return ⟨plan, tables, maxRoots, sourceRows, if mongo.isEmpty then none else some mongo⟩
 
 /-- Export the checked projection and its bounded PostgreSQL realization. -/
 def Mapping.exportBackfill (m : Mapping s) (tables : List Wire.Placement.RootedTable)
-    (maxRoots sourceRows : Nat) : IO Unit := do
-  IO.println (Lean.toJson (← IO.ofExcept (m.backfill tables maxRoots sourceRows))).compress
+    (maxRoots sourceRows : Nat) (mongo : List Wire.Placement.RootedTable := []) : IO Unit := do
+  IO.println (Lean.toJson (← IO.ofExcept (m.backfill tables maxRoots sourceRows mongo))).compress
 
 /-- Update one existing row. Projected labels select the writable columns.
 An explicit null clears a nullable column. Missing fields are invalid. -/
@@ -446,6 +499,7 @@ A shared domain uses one statement even when its inputs are nonadjacent. -/
 def Mapping.placeSqlite (m : Mapping s) (deployment : SqlitePlacement)
     (page? : Option HttpPage := none) : Except String Wire.RootedSpec := do
   let plan ← m.lower
+  if plan.children.any (·.optional?.isSome) then throw "SQLite has no nested lookup placement"
   let inputs := plan.root :: (plan.lookups.map (·.input) ++ plan.children.map (·.input))
   let tables := deployment.tables
   unless tables.length == inputs.length do throw "expected one table per input"

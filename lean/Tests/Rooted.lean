@@ -30,7 +30,7 @@ def mappingSpec : Rooted.Mapping Root where
   source := location%
   root := roots
   lookups := [{ name := "link", via := path% ref, input := links }]
-  children := [⟨"items", items, path% fk, path% n⟩]
+  children := [⟨"items", items, path% fk, path% n, []⟩]
 
 def filtered := { mappingSpec with revision := 2, lookups := [
     { name := "link", via := path% ref, input := links, whereEq? := some ("wanted", path% value) }] }
@@ -72,7 +72,7 @@ def main (args : List String) : IO Unit := do
   for invalid in [
       { mappingSpec with root := { roots with nullable := [path% id] } },
       { mappingSpec with lookups := [{ name := "link", via := path% id, input := links }] },
-      { mappingSpec with children := [⟨"label", items, path% fk, path% n⟩] }] do
+      { mappingSpec with children := [⟨"label", items, path% fk, path% n, []⟩] }] do
     if let .ok _ := invalid.lower then throw (IO.userError "accepted invalid mapping")
   if let .ok _ := filtered.placeSqlite { tables } then
     throw (IO.userError "allowed independent snapshots without consent")

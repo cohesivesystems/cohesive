@@ -297,7 +297,109 @@ def relational(host, package):
             assert json.loads(run.stdout) == {"rows": json.loads(expected)}
 
 
-def exercise(host, tmp, postgres):
+def mongo_failure(host, plan):
+    """Exercise a missing collection and a bad second page against disposable stores."""
+    from fulfillment.check import temporary_postgres
+
+    def docker(*args):
+        """Use only local images and an ephemeral loopback port."""
+        return subprocess.check_output(["docker", *args], text=True, timeout=40).strip()
+
+    with temporary_postgres("postgres:17-alpine") as (url, sql):
+        cid = docker("run", "--pull=never", "--rm", "-d", "-p", "127.0.0.1::27017", "mongo:8.0")
+        try:
+            port = docker("port", cid, "27017/tcp").rsplit(":", 1)[1]
+            directory = f"mongodb://127.0.0.1:{port}/fixture?directConnection=true&serverSelectionTimeoutMS=5000"
+
+            def invoke(*args, error=None):
+                """Cold reads and initialization omit the directory resource entirely."""
+                env = dict(os.environ, COHESIVE_RESOURCE_ops=url)
+                env.pop("COHESIVE_RESOURCE_directory", None)
+                if args[0] == "build":
+                    env["COHESIVE_RESOURCE_directory"] = directory
+                run = subprocess.run([host, "mapping-backfill", plan, *args], env=env,
+                                     timeout=15, capture_output=True, text=True)
+                if error:
+                    assert run.returncode and error in run.stderr, run
+                else:
+                    assert not run.returncode, run.stderr
+                    if run.stdout:
+                        return json.loads(run.stdout)
+
+            invoke("init")
+            sql("""
+                create table loads(id text primary key, reference text);
+                create table stops(id text, load_id text, sequence int, facility_id text);
+                insert into loads values ('A','one'),('B','two');
+                insert into stops values ('a','A',1,'east'),('b','B',1,'late');
+            """)
+            invoke("build", "v", "1", error="missing MongoDB collection")
+            shell = ("exec", cid, "mongosh", "--quiet", "fixture", "--eval")
+            docker(*shell, 'db.facilities.insertMany([{_id:"east",Name:"East"},{_id:"late",Name:null}])')
+            invoke("build", "v", "1", error="malformed or missing BSON field")
+            assert sql("select last_root from cohesive_paged_generations") == "A"
+            assert sql("select root from cohesive_paged_documents") == "A"
+            invoke("get", "v", "A", error="no published generation")
+            docker(*shell, 'db.facilities.deleteOne({_id:"late"})')
+            # Only the uncommitted page changed. Its missing target now yields null.
+            invoke("build", "v", "1")
+            assert invoke("get", "v", "A")["Stops"][0]["FacilityName"] == "East"
+            assert invoke("get", "v", "B")["Stops"] == [{"Id": "b", "Sequence": 1, "FacilityName": None}]
+        finally:
+            docker("rm", "-f", cid)
+
+
+def nested(host, package, mongo):
+    """Compare optional lookups to Lean and reject forged acquisition plans before I/O."""
+    raw, *vectors = subprocess.check_output(
+        ["lake", "env", "lean", "-DwarningAsError=true", "--run", "Tests/Nested.lean"],
+        cwd=ROOT / "lean").splitlines()
+    if mongo:
+        mongo_failure(host, package(raw))
+        print("MongoDB missing source, page rollback and cold read passed")
+    model = json.loads(raw)
+    plan = package(json.dumps(model["mapping"]).encode())
+    assert len(vectors) == 8
+    for request, expected in zip(vectors[::2], vectors[1::2]):
+        run = subprocess.run([host, "mapping", plan], input=request, capture_output=True, timeout=10)
+        if expected == b"null":
+            assert run.returncode and b"duplicate" in run.stderr, run
+        else:
+            assert not run.returncode, run.stderr
+            assert json.loads(run.stdout) == {"rows": json.loads(expected)}
+
+    for bad in (None, [{}], [{"id": "east", "name": None}]):
+        snapshot = json.loads(vectors[0])
+        if bad is None:
+            del snapshot["facilities"]
+        else:
+            snapshot["facilities"] = bad
+        run = subprocess.run([host, "mapping", plan], input=json.dumps(snapshot).encode(),
+                             capture_output=True, timeout=10)
+        assert run.returncode and b"facilities" in run.stderr, run
+
+    edge = ["mapping", "children", 0, "optional", 0]
+    for path, value, reason in [
+        (edge + ["foreignKey"], "sequence", "incompatible key"),
+        (edge + ["input", "columns", 0, 0], "Id", "duplicate"),
+        (edge + ["whereEq"], ["arg", "name"], "unfiltered"),
+        (["mongo"], [], "unbound lookup"),
+        (["mongo", 0, "domain"], "ops", "invalid document"),
+        (["mongo", 0, "rename", 0, 1], "bad", "_id"),
+        (["mongo", 0, "rename", 1, 1], "$bad", "BSON field"),
+        (["mongo", 0, "rename", 1, 1], "nested.name", "BSON field"),
+    ]:
+        spec = json.loads(raw)
+        field = spec
+        for part in path[:-1]:
+            field = field[part]
+        field[path[-1]] = value
+        run = subprocess.run([host, "mapping-backfill", package(json.dumps(spec).encode()), "explain"],
+                             capture_output=True, text=True, timeout=10)
+        assert run.returncode and reason in run.stderr, run
+
+
+def exercise(host, tmp, postgres, mongo):
     """Check physical boundaries, exact selection, admission and joint transfer limits."""
     raw = subprocess.check_output(
         ["lake", "env", "lean", "-DwarningAsError=true", "--run", "Tests/Rooted.lean", "sqlite"],
@@ -311,6 +413,7 @@ def exercise(host, tmp, postgres):
         return path
 
     relational(host, package)
+    nested(host, package, mongo)
     if postgres:
         backfill(host, package)
         print("PostgreSQL rooted backfill and publication passed")
@@ -390,7 +493,8 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--bin", type=Path, default=ROOT / "rust/target/release")
     parser.add_argument("--postgres", action="store_true")
+    parser.add_argument("--mongo", action="store_true")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory() as folder:
-        exercise(args.bin.resolve() / "cohesive-runtime", Path(folder), args.postgres)
+        exercise(args.bin.resolve() / "cohesive-runtime", Path(folder), args.postgres, args.mongo)
     print("Live SQLite edits, mappings, offset, skip, page-number and signed cursor GETs passed")

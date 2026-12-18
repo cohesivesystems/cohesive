@@ -29,7 +29,16 @@ async fn main() -> Result<(), String> {
             match rest {
                 [op] if op == "init" => plan.initialize(&url).await?,
                 [op, name, size] if op == "build" => {
+                    let resources = plan
+                        .lookup_domains()
+                        .map(|domain| {
+                            let url = env::var(format!("COHESIVE_RESOURCE_{domain}"))
+                                .map_err(|_| format!("missing lookup resource {domain}"))?;
+                            Ok::<_, String>((domain.to_owned(), url))
+                        })
+                        .collect::<Result<_, _>>()?;
                     plan.rebuild(
+                        &resources,
                         &url,
                         name,
                         size.parse().map_err(|_| "expected integer page size")?,

@@ -27,6 +27,7 @@ inductive Kind where
   | object (fields : List (String × Kind))
   /-- Matched row or absence from an outer join. -/
   | optional (fields : List (String × Kind))
+  deriving BEq
 
 /-- Ordered slots. The Rust newtype is transparent in both directions. -/
 abbrev Layout := List (String × Kind)
@@ -69,6 +70,7 @@ def nestedFields : Shape → IR.Lower Layout
       | .scalar kind => scalarKind kind
       | .object child => do pure (Kind.object (← nestedFields child))
       | .collection child => do pure (Kind.collection (← nestedFields child))
+      | .nullable _ => throw s!"{name}: nullable scalars require a rooted projection"
       | .optional child => do pure (Kind.optional (← nestedFields child))
     return (name, kind) :: (← nestedFields rest)
 

@@ -8,6 +8,7 @@ publish = false
 default = ["host"]
 host = ["dep:axum", "dep:tokio", "dep:futures-util"]
 databases = ["host", "dep:sqlx", "dep:hmac", "dep:cursor-sha2"]
+mongodb = ["databases", "dep:mongodb"]
 
 [[bin]]
 name = "cohesive"
@@ -18,6 +19,7 @@ name = "cohesive-runtime"
 required-features = ["host"]
 
 [dependencies]
+mongodb = { version = "3", optional = true, default-features = false, features = ["compat-3-3-0", "rustls-tls", "bson-2"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["raw_value"] }
 sha2 = "0.10"

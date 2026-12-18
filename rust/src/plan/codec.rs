@@ -513,6 +513,12 @@ pub(crate) struct MappingChildren {
     pub(in crate::plan) owner: String,
     pub(in crate::plan) sequence: String,
     pub(in crate::plan) input: MappingSource,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::plan::model::present"
+    )]
+    pub(in crate::plan) optional: Option<Vec<MappingLookup>>,
 }
 
 #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -602,6 +608,12 @@ pub(crate) struct RootedBackfill {
     pub(in crate::plan) max_roots: u64,
     #[serde(rename = "sourceRows")]
     pub(in crate::plan) source_rows: u64,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::plan::model::present"
+    )]
+    pub(in crate::plan) mongo: Option<Vec<crate::plan::codec::placement::RootedTable>>,
 }
 
 #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]

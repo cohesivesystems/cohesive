@@ -281,6 +281,34 @@ identity, whereas an ordinary collect retains all matches in input order. -/
 scoped syntax "collect" "{" "from" ident "in" ident (&"key" ident)?
   "where" cohesiveExpr (&"orderBy" ident &"asc")? "select" projectionFields "}" : cohesiveExpr
 
+/-- Select one scalar by identity. No match yields null, two matches fail. -/
+scoped syntax "lookup" &"optional" ident "in" ident &"key" ident &"via" ident
+  "select" ident : cohesiveExpr
+
+private def childFields (parent child : Ident) (items : TSyntax `projectionFields) : MacroM Term :=
+  buildFields items fun _ v => do
+    match v with
+    | `(cohesiveExpr| lookup optional $target:ident in $rel:ident key $key:ident
+          via $via:ident select $column:ident) =>
+      distinctBinder target [parent, child]
+      let id ← ExpressionSyntax.scopedPath target key
+      let ref ← ExpressionSyntax.scopedPath child via
+      let field ← ExpressionSyntax.scopedPath target column
+      `(NestedField.optional (path% $rel) (path% $id) (path% $ref) (path% $field))
+    | _ => `(NestedField.value $(← projectWith (boundExpr parent (some child)) v))
+
+/-- A reusable child selection. Its owner predicate and ordering are supplied
+by the enclosing collect. The hidden empty binding has no accessible fields. -/
+scoped macro "nestedRelation" db:term:max "{" "from" row:ident "in" input:ident
+    &"key" key:ident "select" fields:projectionFields "}" : term => do
+  let id ← ExpressionSyntax.scopedPath row key
+  let projected ← childFields (mkIdent Name.anonymous) row fields
+  `(Rooted.Branch.mk (db := $db) (path% $input) (path% $id) $projected)
+
+/-- Correlate a named child selection without repeating the source or key. -/
+scoped syntax "collect" "{" "from" ident &"of" ident "where" cohesiveExpr
+  &"orderBy" ident &"asc" "}" : cohesiveExpr
+
 /-- Select a typed document per driver. Reuse the relational field elaborator,
 lexical binders and expression language for both outer and inner records. -/
 scoped macro "relation" db:term:max "{" "from" row:ident "in" input:ident
@@ -288,14 +316,22 @@ scoped macro "relation" db:term:max "{" "from" row:ident "in" input:ident
   let id ← ExpressionSyntax.scopedPath row key
   let projected ← buildFields fields fun _ v => do
     match v with
+    | `(cohesiveExpr| collect { from $child:ident of $branch:ident
+          where $condition:cohesiveExpr orderBy $order:ident asc }) =>
+      distinctBinder child [row]
+      let pred ← boundExpr row (some child) condition
+      let sequence ← ExpressionSyntax.scopedPath child order
+      `(Rooted.Branch.collectRows $branch $pred (path% $sequence))
     | `(cohesiveExpr| collect { from $child:ident in $rel:ident $[key $identity:ident]?
           where $condition:cohesiveExpr $[orderBy $order:ident asc]? select $items:projectionFields }) =>
       distinctBinder child [row]
       let pred ← boundExpr row (some child) condition
-      let item ← joinFields row (some child) items
       match identity, order with
-      | none, none => `(EnrichmentField.gather (path% $rel) $pred $item)
+      | none, none => do
+        let item ← joinFields row (some child) items
+        `(EnrichmentField.gather (path% $rel) $pred $item)
       | some k, some n => do
+        let item ← childFields row child items
         let childKey ← ExpressionSyntax.scopedPath child k
         let sequence ← ExpressionSyntax.scopedPath child n
         `(EnrichmentField.keyed (path% $rel) (path% $childKey) $pred (path% $sequence) $item)

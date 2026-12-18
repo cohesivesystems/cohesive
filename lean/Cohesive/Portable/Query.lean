@@ -18,7 +18,7 @@ private def term (e : Term k) : Operand := Wire.expression Wire.selection e
 
 private def column : {k : Contract} → Column k → Operand
   | .scalar _, e => term e
-  | .object _, field | .optional _, field | .collection _, field => Wire.selection field
+  | .object _, field | .nullable _, field | .optional _, field | .collection _, field => Wire.selection field
 
 private def projection (encode : ∀ {k}, f k → α) :
     Projection f s → List (String × α)

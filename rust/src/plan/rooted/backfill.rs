@@ -4,8 +4,22 @@
 use super::{Artifact, Check, Exact, Json, RootedPlan, json};
 #[cfg(feature = "databases")]
 use super::{Mapped, Object, Window};
-use crate::plan::{codec::RootedBackfill, query::sql::rooted::acquisition};
+use crate::plan::{
+    codec::RootedBackfill,
+    query::sql::rooted::{acquisition, aliases},
+};
 use crate::sql::{Dialect, Expr, Op, Select, col, param};
+
+/// Physical acquisition of one distinct key set after its child batch.
+#[derive(serde::Serialize)]
+pub(crate) struct DocumentLookup {
+    pub(crate) child: usize,
+    pub(crate) foreign_key: String,
+    pub(crate) domain: String,
+    pub(crate) input: String,
+    pub(crate) collection: String,
+    pub(crate) fields: Vec<(String, String)>,
+}
 
 /// A checked rooted projection with bounded PostgreSQL acquisition.
 pub struct BackfillPlan {
@@ -16,6 +30,7 @@ pub struct BackfillPlan {
     pub(crate) first: String,
     pub(crate) after: String,
     pub(crate) children: Vec<String>,
+    pub(crate) documents: Vec<DocumentLookup>,
     pub(crate) max_roots: i64,
     pub(crate) source_rows: i64,
 }
@@ -35,7 +50,7 @@ fn bounded(query: Select, slots: &[&str]) -> Check<String> {
 impl BackfillPlan {
     /// Admit an exact Lean artifact and prepare all SQL before connecting.
     /// # Errors
-    /// Rejects lookups, competing placements, ambiguous bindings and unsafe bounds.
+    /// Rejects root lookups, competing placements, ambiguous bindings and unsafe bounds.
     pub fn load(bytes: &[u8]) -> Check<Self> {
         let frame = Artifact::decode(bytes)?;
         let Exact(raw) =
@@ -45,6 +60,7 @@ impl BackfillPlan {
             tables,
             max_roots,
             source_rows,
+            mongo,
         } = serde_json::from_value(raw).map_err(|e| format!("backfill: {e}"))?;
         let mapping = RootedPlan::prepare(mapping, frame.sha256)?;
         let spec = &mapping.spec;
@@ -56,7 +72,7 @@ impl BackfillPlan {
         {
             return Err("invalid backfill bounds".into());
         }
-        if tables.len() != spec.inputs().count()
+        if tables.len() != 1 + spec.children.len()
             || tables.iter().any(|t| t.domain != tables[0].domain)
         {
             return Err("expected one table per input in one PostgreSQL resource".into());
@@ -77,7 +93,51 @@ impl BackfillPlan {
             &["after", "limit"],
         )?;
         let mut children = Vec::new();
-        for child in &spec.children {
+        let mut documents = Vec::new();
+        for (slot, child) in spec.children.iter().enumerate() {
+            for edge in child.optional.iter().flatten() {
+                let input = &edge.input;
+                let source = mongo
+                    .iter()
+                    .flatten()
+                    .find(|t| t.input == input.name)
+                    .ok_or_else(|| format!("unbound lookup {}", input.name))?;
+                if source.ordinal.is_some()
+                    || source.domain == root.domain
+                    || source.table.trim().is_empty()
+                    || source.table.contains(['$', '\0'])
+                    || source.table.starts_with("system.")
+                {
+                    return Err(format!("invalid document source {}", input.name));
+                }
+                let fields: Vec<_> = input
+                    .fields
+                    .0
+                    .iter()
+                    .map(|(name, _)| name.as_str())
+                    .collect();
+                let names = aliases(source, &fields, |n| {
+                    if n.trim().is_empty() || n.starts_with('$') || n.contains(['.', '\0']) {
+                        return Err("expected direct BSON field".into());
+                    }
+                    Ok(())
+                })?;
+                let fields: Vec<_> = fields.into_iter().map(str::to_owned).zip(names).collect();
+                if !fields
+                    .iter()
+                    .any(|(field, name)| field == &input.key && name == "_id")
+                {
+                    return Err(format!("{}: lookup key must map to _id", input.name));
+                }
+                documents.push(DocumentLookup {
+                    child: slot,
+                    foreign_key: edge.foreign_key.clone(),
+                    domain: source.domain.clone(),
+                    input: input.name.clone(),
+                    collection: source.table.clone(),
+                    fields,
+                });
+            }
             let (owner, query) = acquisition(
                 binding(&child.input.name)?,
                 &child.input,
@@ -89,7 +149,11 @@ impl BackfillPlan {
             );
             children.push(bounded(query.filter(predicate), &["owners", "limit"])?);
         }
+        if mongo.as_ref().map(Vec::len) != (!documents.is_empty()).then_some(documents.len()) {
+            return Err("unexpected MongoDB bindings".into());
+        }
         Ok(Self {
+            documents,
             mapping,
             domain: root.domain.clone(),
             table: root.table.clone(),
@@ -100,6 +164,11 @@ impl BackfillPlan {
             max_roots: max_roots as i64,
             source_rows: source_rows as i64,
         })
+    }
+
+    /// Additional named resources required only while rebuilding.
+    pub fn lookup_domains(&self) -> impl Iterator<Item = &str> {
+        self.documents.iter().map(|t| t.domain.as_str())
     }
 
     /// Resource required for both acquisition and publication.
@@ -116,7 +185,7 @@ impl BackfillPlan {
     pub fn explain(&self) -> Json {
         json!({"mapping":self.mapping.spec,"revision":self.revision(),"domain":self.domain,
             "table":self.table,"key":self.key,"maxRoots":self.max_roots,"sourceRows":self.source_rows,
-            "first":self.first,"after":self.after,"children":self.children})
+            "mongodb":self.documents,"first":self.first,"after":self.after,"children":self.children})
     }
 
     #[cfg(feature = "databases")]
@@ -135,10 +204,17 @@ impl BackfillPlan {
     }
 
     #[cfg(feature = "databases")]
-    pub(crate) fn project(&self, roots: Vec<Json>, children: Vec<Vec<Json>>) -> Check<Vec<Json>> {
+    pub(crate) fn project(
+        &self,
+        roots: Vec<Json>,
+        children: Vec<Vec<Json>>,
+        mut snapshot: Object,
+    ) -> Check<Vec<Json>> {
         let spec = &self.mapping.spec;
         let count = roots.len();
-        let mut snapshot = Object::new();
+        if children.len() != spec.children.len() {
+            return Err("incomplete child acquisition".into());
+        }
         snapshot.insert(spec.root.name.clone(), Json::Array(roots));
         for (child, rows) in spec.children.iter().zip(children) {
             snapshot.insert(child.input.name.clone(), Json::Array(rows));

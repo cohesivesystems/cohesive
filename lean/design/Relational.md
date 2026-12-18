@@ -76,6 +76,61 @@ that changes a retrospective answer. It does not change host admission.
 witnessed fact, a completed derivation without the fact and an unfinished
 search. Lean proves every definitive answer agrees with the least fixed point.
 
+## Reusable nested relations and optional lookups
+
+[Stage two](https://github.com/cohesivesystems/cohesive/issues/1132) extends
+keyed collections with a projection that can be named independently of the
+parent. In [the executable example](../Tests/Nested.lean), the Stop selection
+knows how to find a Facility. Its caller chooses which Stops to collect.
+
+```lean
+def Item := shape { Id : text, Sequence : integer, FacilityName : .nullable .text }
+def Document := shape { Id : text, Reference : text, Stops : .collection Item }
+
+def visits : Rooted.Branch Inputs Item := nestedRelation Inputs {
+  from s in stops key s.id
+  select {
+    Id := s.id,
+    Sequence := s.sequence,
+    FacilityName := lookup optional f in facilities key f.id via s.facilityId select f.name
+  }
+}
+
+def search : Rooted.Relation Inputs Document := relation Inputs {
+  from l in loads key l.id
+  select {
+    Id := l.id,
+    Reference := l.reference,
+    Stops := collect {
+      from s of visits
+      where s.loadId == l.id
+      orderBy s.sequence asc
+    }
+  }
+}
+```
+
+The child binder in `from s of visits` denotes the original Stop. This lets
+the caller use `loadId` without exposing it in the resulting Item. A named
+branch has no free parent references. An inline selection can also reference
+the parent in the Lean interpreter. Both lower to the same keyed collection
+operator. The example proves equality for the two spellings by reflexivity.
+
+An optional lookup compares nonempty text keys exactly. A unique match
+contributes its selected scalar, including an empty string if stored. Zero
+matches contribute an explicit JSON null. Duplicate matches fail even when
+their values agree. Omission of an input bag or a required field fails
+admission. This differs from the existing root lookup, which requires every
+present foreign key to resolve. The nullable leaf is a projection result.
+Ordinary entity layouts still reject it.
+
+The portable execution profile supports one collection level with optional
+scalar lookups. Multiple columns selected through the same edge share one
+input. Give distinct edges distinct input names. Nested arrays of arrays,
+optional records in this profile, and arbitrary computed projections remain
+open. See [the placement contract](Storage.md#enrich-a-child-collection-from-mongodb)
+for cross-store builds.
+
 ### Current limits
 
 The rooted Rust format remains a specialized physical contract. Snapshot
@@ -109,8 +164,8 @@ database dependency.
    the same typed field operators. Require identical normalized plans for
    equivalent authoring forms. Project the intended result shape into API
    responses and imports. Preserve missing versus null, duplicate matches,
-   empty collections and error order in differential tests. Use Facility
-   enrichment across PostgreSQL and MongoDB as the next live case.
+   empty collections and error order in differential tests. [Facility enrichment](../Tests/Nested.lean)
+   exercises the first named collection and optional scalar case.
 2. **Generalize materialization.** A declaration refers to a query revision,
    stable result identity and maintenance policy. Derive owner and reverse
    dependencies from its expressions, including missing lookup targets.

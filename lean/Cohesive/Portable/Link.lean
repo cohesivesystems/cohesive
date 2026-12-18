@@ -397,7 +397,7 @@ private def decisionStatuses (sym : Symbol) : (o : Contract) → Responses o →
     checkStatuses sym.target.id table
   | .scalar (.enumeration _), table => closedStatuses sym.target.id table
   | .scalar .integer, impossible | .scalar .flag, impossible
-  | .object _, impossible | .optional _, impossible | .collection _, impossible => nomatch impossible
+  | .object _, impossible | .nullable _, impossible | .optional _, impossible | .collection _, impossible => nomatch impossible
 
 private def statuses : (h : Handler) → h.Responses → Except String (List IR.Application.Status)
   | .mutation (.command op), table => closedStatuses op.id table

@@ -27,6 +27,15 @@ fn binding(dialect: Dialect, table: &RootedTable, fields: &[&str]) -> Check<Vec<
             .map_err(|_| format!("{}: invalid physical identifier", table.input))
     };
     id(&table.table)?;
+    aliases(table, fields, id)
+}
+
+// Resolve logical fields once. Identifier syntax belongs to the provider.
+pub(in crate::plan) fn aliases(
+    table: &RootedTable,
+    fields: &[&str],
+    id: impl Fn(&str) -> Check<()>,
+) -> Check<Vec<String>> {
     if table.domain.trim().is_empty() || table.domain.contains(['=', '\0']) {
         return Err(format!("{}: invalid resource name", table.input));
     }

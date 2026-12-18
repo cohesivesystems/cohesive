@@ -9,7 +9,7 @@ mutual
     | .object s => Fields s
     -- Scalar predicates cannot inspect collections or optional records.
     -- Revisit this erasure before adding observers to Expr.
-    | .collection _ | .optional _ => Unit
+    | .collection _ | .nullable _ | .optional _ => Unit
   private abbrev Fields : Shape → Type
     | .nil => Unit
     | .field _ k rest => Term k × Fields rest
@@ -45,7 +45,7 @@ private def literal : (k : Scalar) → k.Val → Build String
 mutual
   private def terms : (k : Contract) → Option (Value k) → Build (Term k)
     | .object s, v => fields s v
-    | .collection _, _ | .optional _, _ => pure ()
+    | .collection _, _ | .nullable _, _ | .optional _, _ => pure ()
     | .scalar k, some v => literal k v
     | .scalar k, none => do
       let ctx ← get
@@ -135,7 +135,7 @@ mutual
   private def value (ctx : Context) (m : Model) : (k : Contract) → Term k → Except String (Value k)
     | .object s, v => record ctx m s v
     | .collection _, _ => pure []
-    | .optional _, _ => pure none
+    | .nullable _, _ | .optional _, _ => pure none
     | .scalar k, name => do decodeScalar ctx (← requireValue m[name]? "missing assignment") k
   private def record (ctx : Context) (m : Model) : (s : Shape) → Fields s → Except String (Record s)
     | .nil, _ => pure ()
