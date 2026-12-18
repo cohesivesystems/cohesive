@@ -17,7 +17,7 @@ pub(crate) use super::codec::{HttpPage, PageError};
 use super::window::Window;
 use super::{
     Artifact, Check, Kind, Object,
-    codec::{MappingSource, RootedSpec},
+    codec::{MappingLookup, MappingSource, RootedSpec},
     model::check_target,
     strict::{self, Exact},
     valid_id, validate_path,
@@ -132,6 +132,7 @@ impl RootedSpec {
     pub(in crate::plan) fn inputs(&self) -> impl Iterator<Item = &MappingSource> {
         std::iter::once(&self.root)
             .chain(self.lookups.iter().map(|l| &l.input))
+            .chain(self.optional.iter().flatten().map(|l| &l.input))
             .chain(self.children.iter().map(|c| &c.input))
             .chain(
                 self.children
@@ -175,6 +176,34 @@ impl MappingSource {
         for (name, column) in &self.columns {
             unique(labels, name)?;
             self.fields.resolve(column)?;
+        }
+        Ok(())
+    }
+
+    fn validate_optional<'a>(
+        &self,
+        edges: &'a Option<Vec<MappingLookup>>,
+        placed: bool,
+        inputs: &mut HashSet<&'a str>,
+        fields: &mut HashSet<&'a str>,
+        relationships: &mut HashSet<&'a str>,
+    ) -> Check<()> {
+        if let Some(edges) = edges {
+            if edges.is_empty() || placed {
+                return Err("unsupported optional lookup placement".into());
+            }
+
+            for edge in edges {
+                unique(relationships, &edge.relationship)?;
+                if edge.where_eq.is_some()
+                    || edge.input.columns.is_empty()
+                    || !edge.input.nullable.is_empty()
+                {
+                    return Err("expected unfiltered scalar lookup".into());
+                }
+                self.required(&edge.foreign_key, Kind::Text)?;
+                edge.input.validate(inputs, fields)?;
+            }
         }
         Ok(())
     }
@@ -241,6 +270,40 @@ fn text<'a>(row: &'a Object, column: &str) -> &'a str {
     row[column].as_str().expect("validated required text")
 }
 
+// One index per optional edge, independent of whether its owner is a
+// driver or a child. Missing rows yield null only after input validation.
+struct OptionalIndex<'a> {
+    edge: &'a MappingLookup,
+    rows: HashMap<&'a str, &'a Object>,
+}
+
+fn index_optional<'a>(
+    edges: &'a Option<Vec<MappingLookup>>,
+    snapshot: &'a Object,
+) -> Check<Vec<OptionalIndex<'a>>> {
+    edges
+        .iter()
+        .flatten()
+        .map(|edge| {
+            Ok(OptionalIndex {
+                edge,
+                rows: edge.input.index(snapshot)?,
+            })
+        })
+        .collect()
+}
+
+fn project_optional(indexes: &[OptionalIndex<'_>], item: &Object, out: &mut Object) -> Check<()> {
+    for OptionalIndex { edge, rows } in indexes {
+        let id = text(item, &edge.foreign_key);
+        if id.is_empty() {
+            return Err(format!("{}: empty lookup key", edge.relationship));
+        }
+        edge.input.project(rows.get(id).copied(), out);
+    }
+    Ok(())
+}
+
 impl RootedPlan {
     /// Verify the artifact, exact operation identity, typed lookup keys,
     /// and uniqueness of the declared input bags and public labels.
@@ -278,27 +341,25 @@ impl RootedPlan {
                 }
             }
         }
+        let placed = spec.sqlite.is_some() || spec.page.is_some();
+        spec.root.validate_optional(
+            &spec.optional,
+            placed,
+            &mut inputs,
+            &mut labels,
+            &mut names,
+        )?;
         for child in &spec.children {
             unique(&mut labels, &child.label)?;
             let mut fields = HashSet::new();
             child.input.validate(&mut inputs, &mut fields)?;
-            if let Some(edges) = &child.optional {
-                if edges.is_empty() || spec.sqlite.is_some() || spec.page.is_some() {
-                    return Err("unsupported nested lookup placement".into());
-                }
-                let mut relationships = HashSet::new();
-                for edge in edges {
-                    unique(&mut relationships, &edge.relationship)?;
-                    if edge.where_eq.is_some()
-                        || edge.input.columns.is_empty()
-                        || !edge.input.nullable.is_empty()
-                    {
-                        return Err("expected unfiltered scalar lookup".into());
-                    }
-                    child.input.required(&edge.foreign_key, Kind::Text)?;
-                    edge.input.validate(&mut inputs, &mut fields)?;
-                }
-            }
+            child.input.validate_optional(
+                &child.optional,
+                placed,
+                &mut inputs,
+                &mut fields,
+                &mut HashSet::new(),
+            )?;
             child.input.required(&child.owner, Kind::Text)?;
             child.input.required(&child.sequence, Kind::Integer)?;
         }
@@ -403,6 +464,7 @@ impl RootedPlan {
         for link in &spec.lookups {
             indexes.push(link.input.index(snapshot)?);
         }
+        let root_optional = index_optional(&spec.optional, snapshot)?;
         let mut groups = Vec::new();
         for child in &spec.children {
             let mut owners: HashMap<_, Vec<_>> = HashMap::new();
@@ -427,10 +489,7 @@ impl RootedPlan {
                         })
                 });
             }
-            let mut optional = Vec::new();
-            for edge in child.optional.iter().flatten() {
-                optional.push((edge, edge.input.index(snapshot)?));
-            }
+            let optional = index_optional(&child.optional, snapshot)?;
             groups.push((owners, optional));
         }
         let mut results = Vec::with_capacity(roots.len().min(window.limit));
@@ -486,6 +545,7 @@ impl RootedPlan {
             last = ordinal;
             let mut row = Object::new();
             spec.root.project(Some(root), &mut row);
+            project_optional(&root_optional, root, &mut row)?;
             for (link, item) in spec.lookups.iter().zip(&matches) {
                 link.input.project(*item, &mut row);
             }
@@ -497,13 +557,7 @@ impl RootedPlan {
                     .map(|item| {
                         let mut out = Object::new();
                         child.input.project(Some(item), &mut out);
-                        for (edge, index) in optional {
-                            let id = text(item, &edge.foreign_key);
-                            if id.is_empty() {
-                                return Err(format!("{}: empty lookup key", edge.relationship));
-                            }
-                            edge.input.project(index.get(id).copied(), &mut out);
-                        }
+                        project_optional(optional, item, &mut out)?;
                         Ok(Json::Object(out))
                     })
                     .collect::<Check<Vec<_>>>()?;

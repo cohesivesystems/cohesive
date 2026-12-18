@@ -112,7 +112,7 @@ end Parallel
 namespace MultiEnrichment
 
 private def prepareField (db : Record c) :
-    (v : EnrichmentField s c k) → Prepared (fun x => evaluate db x v)
+    (v : EnrichmentField s .nil c k) → Prepared (fun x => evaluate db x v)
   | .value v => ⟨[], fun x => .ok (v.eval x ()), fun _ => rfl⟩
   | .single (l := l) rel pred v fallback => by
     let resolve (x : Record s) (ys : List (Record l)) :=
@@ -121,8 +121,11 @@ private def prepareField (db : Record c) :
   | .gather (item := item) rel pred proj =>
     (Indexed.probe (rel.read db) pred).mapWith (γ := Except Enrichment.Failure (List (Record item))) fun x ys =>
       .ok (ys.map fun y => proj.eval x y)
+  | .optional rel key via col =>
+    (Indexed.probe (rel.read db) (.eq (.right key) (.left via))).mapWith (optionalValue via col)
   | .keyed rel key pred seq proj =>
-    (Indexed.probe (rel.read db) pred).mapWith (keyedRows db key seq proj)
+    (Indexed.probe (rel.read db) pred).mapWith fun x =>
+      keyedRows key seq (fun y => projectRow db x y proj)
 
 private def prepareWith : Nat → (e : MultiEnrichment s c t) → (db : Record c) → Prepared (e.apply db)
   | _, .nil, _ => ⟨[], fun _ => .ok (), fun _ => rfl⟩

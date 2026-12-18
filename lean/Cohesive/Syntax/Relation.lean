@@ -285,58 +285,51 @@ scoped syntax "collect" "{" "from" ident "in" ident (&"key" ident)?
 scoped syntax "lookup" &"optional" ident "in" ident &"key" ident &"via" ident
   "select" ident : cohesiveExpr
 
-private def childFields (parent child : Ident) (items : TSyntax `projectionFields) : MacroM Term :=
-  buildFields items fun _ v => do
-    match v with
-    | `(cohesiveExpr| lookup optional $target:ident in $rel:ident key $key:ident
-          via $via:ident select $column:ident) =>
-      distinctBinder target [parent, child]
-      let id ← ExpressionSyntax.scopedPath target key
-      let ref ← ExpressionSyntax.scopedPath child via
-      let field ← ExpressionSyntax.scopedPath target column
-      `(NestedField.optional (path% $rel) (path% $id) (path% $ref) (path% $field))
-    | _ => `(NestedField.value $(← projectWith (boundExpr parent (some child)) v))
-
-/-- A reusable child selection. Its owner predicate and ordering are supplied
-by the enclosing collect. The hidden empty binding has no accessible fields. -/
-scoped macro "nestedRelation" db:term:max "{" "from" row:ident "in" input:ident
-    &"key" key:ident "select" fields:projectionFields "}" : term => do
-  let id ← ExpressionSyntax.scopedPath row key
-  let projected ← childFields (mkIdent Name.anonymous) row fields
-  `(Rooted.Branch.mk (db := $db) (path% $input) (path% $id) $projected)
-
-/-- Correlate a named child selection without repeating the source or key. -/
+/-- Correlate a relation without repeating its source, key or selection. -/
 scoped syntax "collect" "{" "from" ident &"of" ident "where" cohesiveExpr
   &"orderBy" ident &"asc" "}" : cohesiveExpr
 
-/-- Select a typed document per driver. Reuse the relational field elaborator,
-lexical binders and expression language for both outer and inner records. -/
-scoped macro "relation" db:term:max "{" "from" row:ident "in" input:ident
-    &"key" key:ident "select" fields:projectionFields "}" : term => do
-  let id ← ExpressionSyntax.scopedPath row key
-  let projected ← buildFields fields fun _ v => do
+private partial def relationFields (row : Ident) (parent : Option Ident)
+    (fields : TSyntax `projectionFields) : MacroM Term :=
+  buildFields fields fun _ v => do
+    let scope := row :: parent.toList
     match v with
-    | `(cohesiveExpr| collect { from $child:ident of $branch:ident
+    | `(cohesiveExpr| lookup optional $target:ident in $rel:ident key $key:ident
+          via $via:ident select $column:ident) =>
+      distinctBinder target scope
+      let id ← ExpressionSyntax.scopedPath target key
+      let ref ← ExpressionSyntax.scopedPath row via
+      let field ← ExpressionSyntax.scopedPath target column
+      `(EnrichmentField.optional (path% $rel) (path% $id) (path% $ref) (path% $field))
+    | `(cohesiveExpr| collect { from $child:ident of $selection:ident
           where $condition:cohesiveExpr orderBy $order:ident asc }) =>
-      distinctBinder child [row]
+      distinctBinder child scope
       let pred ← boundExpr row (some child) condition
       let sequence ← ExpressionSyntax.scopedPath child order
-      `(Rooted.Branch.collectRows $branch $pred (path% $sequence))
+      `(Rooted.Relation.collectRows $selection $pred (path% $sequence))
     | `(cohesiveExpr| collect { from $child:ident in $rel:ident $[key $identity:ident]?
           where $condition:cohesiveExpr $[orderBy $order:ident asc]? select $items:projectionFields }) =>
-      distinctBinder child [row]
+      distinctBinder child scope
       let pred ← boundExpr row (some child) condition
       match identity, order with
       | none, none => do
         let item ← joinFields row (some child) items
         `(EnrichmentField.gather (path% $rel) $pred $item)
       | some k, some n => do
-        let item ← childFields row child items
+        let item ← relationFields child (some row) items
         let childKey ← ExpressionSyntax.scopedPath child k
         let sequence ← ExpressionSyntax.scopedPath child n
-        `(EnrichmentField.keyed (path% $rel) (path% $childKey) $pred (path% $sequence) $item)
+        `(EnrichmentField.keyed (path% $rel) (path% $childKey) $pred (path% $sequence)
+            (ChildProjection.ofFields $item))
       | _, _ => Macro.throwErrorAt v "keyed collect requires both key and orderBy"
-    | _ => `(EnrichmentField.value $(← projectWith (boundExpr row none) v))
+    | _ => `(EnrichmentField.value $(← projectWith (boundExpr row parent) v))
+
+/-- A keyed relation can be evaluated on its own or collected by another
+relation. Only an inline selection has a lexical parent. -/
+scoped macro "relation" db:term:max "{" "from" row:ident "in" input:ident
+    &"key" key:ident "select" fields:projectionFields "}" : term => do
+  let id ← ExpressionSyntax.scopedPath row key
+  let projected ← relationFields row none fields
   `(Rooted.Relation.mk (db := $db) (path% $input) (path% $id) $projected)
 
 /-- Direction belongs to each key, including its exclusive continuation. -/

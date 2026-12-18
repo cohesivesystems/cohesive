@@ -288,6 +288,11 @@ def relational(host, package):
     model, *vectors = lines
     plan = package(model)
     assert len(vectors) == 10
+    compare_rows(host, plan, vectors)
+
+
+def compare_rows(host, plan, vectors):
+    """Require each snapshot to match Lean, including duplicate identity failures."""
     for request, expected in zip(vectors[::2], vectors[1::2]):
         run = subprocess.run([host, "mapping", plan], input=request, capture_output=True, timeout=10)
         if expected == b"null":
@@ -297,7 +302,7 @@ def relational(host, package):
             assert json.loads(run.stdout) == {"rows": json.loads(expected)}
 
 
-def mongo_failure(host, plan):
+def mongo_failure(host, plan, standalone):
     """Exercise a missing collection and a bad second page against disposable stores."""
     from fulfillment.check import temporary_postgres
 
@@ -311,13 +316,13 @@ def mongo_failure(host, plan):
             port = docker("port", cid, "27017/tcp").rsplit(":", 1)[1]
             directory = f"mongodb://127.0.0.1:{port}/fixture?directConnection=true&serverSelectionTimeoutMS=5000"
 
-            def invoke(*args, error=None):
+            def invoke(*args, error=None, artifact=plan):
                 """Cold reads and initialization omit the directory resource entirely."""
                 env = dict(os.environ, COHESIVE_RESOURCE_ops=url)
                 env.pop("COHESIVE_RESOURCE_directory", None)
                 if args[0] == "build":
                     env["COHESIVE_RESOURCE_directory"] = directory
-                run = subprocess.run([host, "mapping-backfill", plan, *args], env=env,
+                run = subprocess.run([host, "mapping-backfill", artifact, *args], env=env,
                                      timeout=15, capture_output=True, text=True)
                 if error:
                     assert run.returncode and error in run.stderr, run
@@ -329,7 +334,7 @@ def mongo_failure(host, plan):
             invoke("init")
             sql("""
                 create table loads(id text primary key, reference text);
-                create table stops(id text, load_id text, sequence int, facility_id text);
+                create table stops(id text primary key, load_id text, sequence int, facility_id text);
                 insert into loads values ('A','one'),('B','two');
                 insert into stops values ('a','A',1,'east'),('b','B',1,'late');
             """)
@@ -343,6 +348,12 @@ def mongo_failure(host, plan):
             docker(*shell, 'db.facilities.deleteOne({_id:"late"})')
             # Only the uncommitted page changed. Its missing target now yields null.
             invoke("build", "v", "1")
+            # The same projection can also drive publication, without any Load input.
+            sql("drop table loads")
+            invoke("build", "visits", "2", artifact=standalone)
+            for load, stop in [("A", "a"), ("B", "b")]:
+                item = invoke("get", "visits", stop, artifact=standalone)
+                assert invoke("get", "v", load)["Stops"] == [item]
             assert invoke("get", "v", "A")["Stops"][0]["FacilityName"] == "East"
             assert invoke("get", "v", "B")["Stops"] == [{"Id": "b", "Sequence": 1, "FacilityName": None}]
         finally:
@@ -351,22 +362,19 @@ def mongo_failure(host, plan):
 
 def nested(host, package, mongo):
     """Compare optional lookups to Lean and reject forged acquisition plans before I/O."""
-    raw, *vectors = subprocess.check_output(
+    result = subprocess.check_output(
         ["lake", "env", "lean", "-DwarningAsError=true", "--run", "Tests/Nested.lean"],
-        cwd=ROOT / "lean").splitlines()
+        cwd=ROOT / "lean")
+    grouped, driver = result.split(b"\n\n")
+    raw, *vectors = grouped.splitlines()
+    standalone, *own = driver.splitlines()
+    assert len(vectors) == 10 and len(own) == 8
     if mongo:
-        mongo_failure(host, package(raw))
-        print("MongoDB missing source, page rollback and cold read passed")
-    model = json.loads(raw)
-    plan = package(json.dumps(model["mapping"]).encode())
-    assert len(vectors) == 8
-    for request, expected in zip(vectors[::2], vectors[1::2]):
-        run = subprocess.run([host, "mapping", plan], input=request, capture_output=True, timeout=10)
-        if expected == b"null":
-            assert run.returncode and b"duplicate" in run.stderr, run
-        else:
-            assert not run.returncode, run.stderr
-            assert json.loads(run.stdout) == {"rows": json.loads(expected)}
+        mongo_failure(host, package(raw), package(standalone))
+        print("MongoDB missing source, page rollback, standalone and collected reads passed")
+    plan = package(json.dumps(json.loads(raw)["mapping"]).encode())
+    compare_rows(host, plan, vectors)
+    compare_rows(host, package(json.dumps(json.loads(standalone)["mapping"]).encode()), own)
 
     for bad in (None, [{}], [{"id": "east", "name": None}]):
         snapshot = json.loads(vectors[0])

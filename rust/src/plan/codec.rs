@@ -597,6 +597,12 @@ pub(crate) struct RootedSpec {
         deserialize_with = "crate::plan::model::present"
     )]
     pub(in crate::plan) page: Option<HttpPage>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::plan::model::present"
+    )]
+    pub(in crate::plan) optional: Option<Vec<MappingLookup>>,
 }
 
 #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]

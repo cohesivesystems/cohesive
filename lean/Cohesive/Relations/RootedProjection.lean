@@ -16,6 +16,12 @@ structure Relation (db result : Shape) where
   /-- Correlated subqueries see the current row and their own input. -/
   projection : MultiEnrichment row db result
 
+/-- Correlate against the original input row, retaining hidden fields for
+filtering and order. Identity is now checked within each owner group. -/
+def Relation.collectRows (q : Relation db item) (pred : Expr s q.row flag)
+    (sequence : Path q.row integer) : EnrichmentField s p db (.collection item) :=
+  .keyed q.root q.key pred sequence q.projection.attach
+
 /-- Evaluate an immutable snapshot in driver order. Invalid root identities
 fail before projecting any rows. Report field failures with their row position. -/
 def Relation.eval (q : Relation db result) (snapshot : Record db) :

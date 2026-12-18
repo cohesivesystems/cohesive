@@ -10,10 +10,11 @@ use crate::plan::{
 };
 use crate::sql::{Dialect, Expr, Op, Select, col, param};
 
-/// Physical acquisition of one distinct key set after its child batch.
+/// Physical acquisition of one distinct key set after its referring batch.
 #[derive(serde::Serialize)]
 pub(crate) struct DocumentLookup {
-    pub(crate) child: usize,
+    /// None selects the page of roots. Some selects a child batch by slot.
+    pub(crate) child: Option<usize>,
     pub(crate) foreign_key: String,
     pub(crate) domain: String,
     pub(crate) input: String,
@@ -94,8 +95,14 @@ impl BackfillPlan {
         )?;
         let mut children = Vec::new();
         let mut documents = Vec::new();
-        for (slot, child) in spec.children.iter().enumerate() {
-            for edge in child.optional.iter().flatten() {
+        let sources = std::iter::once((None, &spec.optional)).chain(
+            spec.children
+                .iter()
+                .enumerate()
+                .map(|(i, c)| (Some(i), &c.optional)),
+        );
+        for (slot, optional) in sources {
+            for edge in optional.iter().flatten() {
                 let input = &edge.input;
                 let source = mongo
                     .iter()
@@ -138,6 +145,8 @@ impl BackfillPlan {
                     fields,
                 });
             }
+        }
+        for child in &spec.children {
             let (owner, query) = acquisition(
                 binding(&child.input.name)?,
                 &child.input,

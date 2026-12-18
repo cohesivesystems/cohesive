@@ -66,13 +66,15 @@ pub(crate) async fn prepare<'a>(
 impl Reader<'_> {
     pub(crate) async fn acquire(
         &self,
+        roots: &[Json],
         children: &[Vec<Json>],
         limit: i64,
         snapshot: &mut Map<String, Json>,
     ) -> Result<()> {
         let edge = self.edge;
         let mut keys = BTreeSet::new();
-        for row in &children[edge.child] {
+        let referring = edge.child.map_or(roots, |slot| children[slot].as_slice());
+        for row in referring {
             keys.insert(
                 row[&edge.foreign_key]
                     .as_str()

@@ -189,7 +189,7 @@ impl BackfillPlan {
             let mut snapshot = snapshot;
             for reader in readers {
                 reader
-                    .acquire(&children, self.source_rows, &mut snapshot)
+                    .acquire(&roots, &children, self.source_rows, &mut snapshot)
                     .await?;
             }
             snapshot

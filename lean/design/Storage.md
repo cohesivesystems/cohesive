@@ -743,6 +743,24 @@ and permissions for listing collections and reading the declared collection.
 Use a standard `mongodb://` URI. The optional build omits DNS SRV support.
 The resource URL stays outside the artifact. Only `build` needs the directory.
 
+The same `visits` definition can drive its own view. Bind the Stop table
+with a text primary key and reuse the directory. The host derives lookup
+keys from the current Stop page in this case. It never reads Loads.
+
+```lean
+def exportVisits : IO Unit := do
+  let plan ← IO.ofExcept (visits.mapping "stop/visits" 1 location%)
+  plan.exportBackfill [
+    visits.postgres (path% stops) "ops" "stops" [("loadId","load_id"),("facilityId","facility_id")]
+  ] (maxRoots := 100) (sourceRows := 100) (mongo := [
+    visits.mongo (path% facilities) "directory" "facilities" [("id","_id"),("name","Name")]
+  ])
+```
+
+Standalone IDs must be unique across all Stops. The enclosing Load Search
+checks them per Load. The [live test](../../rust/examples/rooted.py) compares
+both published forms for globally unique IDs after dropping the Load table.
+
 Like [RootedPage](../../src/Cohesive.Relations/Authoring/RootedPage.cs),
 the host finishes the owner batch before deriving distinct lookup keys.
 The [reader](../../rust/src/host/mongo.rs) validates the collection once

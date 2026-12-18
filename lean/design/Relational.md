@@ -76,18 +76,19 @@ that changes a retrospective answer. It does not change host admission.
 witnessed fact, a completed derivation without the fact and an unfinished
 search. Lean proves every definitive answer agrees with the least fixed point.
 
-## Reusable nested relations and optional lookups
+## One relation in two roles
 
-[Stage two](https://github.com/cohesivesystems/cohesive/issues/1132) extends
-keyed collections with a projection that can be named independently of the
-parent. In [the executable example](../Tests/Nested.lean), the Stop selection
-knows how to find a Facility. Its caller chooses which Stops to collect.
+[Issue #1134](https://github.com/cohesivesystems/cohesive/issues/1134) unifies
+standalone and nested selections. In [the executable example](../Tests/Nested.lean),
+the Stop relation knows how to find a Facility. A caller chooses which Stops
+to collect. Use `relation` and `Rooted.Relation` in both roles. The previous
+separate child declaration is retired.
 
 ```lean
 def Item := shape { Id : text, Sequence : integer, FacilityName : .nullable .text }
 def Document := shape { Id : text, Reference : text, Stops : .collection Item }
 
-def visits : Rooted.Branch Inputs Item := nestedRelation Inputs {
+def visits : Rooted.Relation Inputs Item := relation Inputs {
   from s in stops key s.id
   select {
     Id := s.id,
@@ -110,25 +111,36 @@ def search : Rooted.Relation Inputs Document := relation Inputs {
 }
 ```
 
-The child binder in `from s of visits` denotes the original Stop. This lets
-the caller use `loadId` without exposing it in the resulting Item. A named
-branch has no free parent references. An inline selection can also reference
-the parent in the Lean interpreter. Both lower to the same keyed collection
-operator. The example proves equality for the two spellings by reflexivity.
+* **Standalone** — `visits.eval snapshot` returns Items in Stop input order.
+  Every Stop ID must be unique across that input. It can also be published
+  by binding just Stops and Facilities.
+* **Collected** — `from s of visits` binds the original Stop. The caller can
+  use `loadId` without exposing it in Item. Correlate first, then check IDs
+  within each Load and order its Stops. Two Loads may reuse a Stop ID.
+  Running the standalone query and joining its output would lose both
+  the hidden owner key and this distinction in identity scope.
+
+This follows [C# rooted traversal](../../src/Cohesive.Relations/Authoring/RootedBranch.cs),
+which retains the source binding independently of the projection. In Lean,
+one field language handles both roles. A named relation is closed. An inline
+selection may read the immediate parent. Both become the same keyed operator.
+`MultiEnrichment.attach_eval` proves that adding the parent binding preserves
+the per-row result, including failure. The example also proves that the named
+and inline Load Search definitions are equal by reflexivity.
 
 An optional lookup compares nonempty text keys exactly. A unique match
 contributes its selected scalar, including an empty string if stored. Zero
 matches contribute an explicit JSON null. Duplicate matches fail even when
 their values agree. Omission of an input bag or a required field fails
-admission. This differs from the existing root lookup, which requires every
+admission. The existing required lookup still requires every
 present foreign key to resolve. The nullable leaf is a projection result.
 Ordinary entity layouts still reject it.
 
-The portable execution profile supports one collection level with optional
-scalar lookups. Multiple columns selected through the same edge share one
-input. Give distinct edges distinct input names. Nested arrays of arrays,
-optional records in this profile, and arbitrary computed projections remain
-open. See [the placement contract](Storage.md#enrich-a-child-collection-from-mongodb)
+Lean can compose relations recursively. Rust supports one collection level
+and optional scalar lookups on both driver and child rows. A second collection
+level produces a diagnostic with its field path during specialization. Multiple columns selected through the same edge share one
+input. Give distinct edges distinct input names. Optional records and
+arbitrary computed projections remain open for this profile. See [the placement contract](Storage.md#enrich-a-child-collection-from-mongodb)
 for cross-store builds.
 
 ### Current limits
