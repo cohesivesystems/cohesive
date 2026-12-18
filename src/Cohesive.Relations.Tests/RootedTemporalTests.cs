@@ -78,4 +78,27 @@ public sealed class RootedTemporalTests
         Assert.Equal(["a"], page.AffectedRoots(expired, null));
         Assert.Equal(["a"], page.AffectedRoots(expired, expired with { Region = "e" }));
     }
+
+    [Fact]
+    public void InspectCompositeAndOpenHistoryWithoutSamples()
+    {
+        var lookup = Assert.Single(Plan().InspectAsOf());
+        Assert.Equal(typeof(Line), lookup.Child);
+        Assert.Equal(typeof(Price), lookup.History);
+        Assert.Equal([("Code", "Code"), ("Region", "Region")], lookup.Partition.ToArray());
+        Assert.Equal(("At", "Start", "End"), (lookup.Instant, lookup.Start, lookup.Expiration));
+        Assert.Contains("union of the old and new validity windows", lookup.Describe());
+        Assert.Contains("Price.End", lookup.Describe());
+
+        var orders = RelationQuery.Expression().Rooted<Order>(o => o.Id);
+        var lines = orders.Children<Line>(l => l.OrderId);
+        var price = lines.Optional<Price>().On(l => l.Code, p => p.Region).AsOf(l => l.At, p => p.Start);
+        var plan = orders.Project(o => new Receipt(o.Id, lines.Select(l =>
+            new Item(l.Id, price.Row.Amount)))).BuildRelation(new("OpenHistory"));
+        var open = Assert.Single(plan.InspectAsOf());
+        Assert.Null(open.Expiration);
+        Assert.Equal(("Code", "Region"), Assert.Single(open.Partition));
+        Assert.Contains("next start", open.Describe());
+        Assert.DoesNotContain("expiration", open.Describe());
+    }
 }

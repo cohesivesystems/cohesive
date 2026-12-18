@@ -53,6 +53,8 @@ public static class RootedChildLookups
 
     /// <summary>Choose the latest unique start at or before the child's instant. Both times
     /// use the same Int64 units. A null instant or absent predecessor yields no match.</summary>
+    /// <remarks>Refresh distinct owners from each supplied start inclusive to the next
+    /// start exclusive in its current partition. Inspect the compiled relation with InspectAsOf().</remarks>
     public static RootedBinding<R, T> AsOf<R, C, T>(this ChildLookup<R, C, T> lookup,
         Expression<Func<C, long?>> instant, Expression<Func<T, long>> start)
         where R : notnull where C : class where T : class
@@ -62,6 +64,11 @@ public static class RootedChildLookups
 
     /// <summary>Check the exclusive end only after selecting the latest start. A null end
     /// is open. An expired version produces a gap even if an older version was open.</summary>
+    /// <remarks>For an unchanged partition and start, including a rename, refresh owners in
+    /// the union of both validity windows. Either null end keeps the union open. Inserts,
+    /// deletes and moves include gaps after expiration. Each image is bounded by the next
+    /// start in its current partition, exclusively. Masked owners still refresh.
+    /// Use InspectAsOf() to see the fields and owner rules on the compiled relation.</remarks>
     public static RootedBinding<R, T> AsOf<R, C, T>(this ChildLookup<R, C, T> lookup,
         Expression<Func<C, long?>> instant, Expression<Func<T, long>> start,
         Expression<Func<T, long?>> expiresAt) where R : notnull where C : class where T : class
@@ -93,8 +100,11 @@ public static class RootedChildLookups
 
 internal sealed record TemporalJoin<C, T>(ValueBindingId Child, string[] Keys, string[] Columns,
     string Instant, string Start, ValueBindingId Result,
-    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? End) : RootedOperation where C : class where T : class
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? End) : RootedOperation, ITemporalLookup where C : class where T : class
 {
+    AsOfRelationship ITemporalLookup.Inspect() =>
+        new(typeof(C), typeof(T), Keys, Columns, Instant, Start, End);
+
     internal override ValueBindingId? Scope => Child;
     internal override void Lower<R>(RootedJoinCompiler<R> compiler) => compiler.Temporal(this);
 }
