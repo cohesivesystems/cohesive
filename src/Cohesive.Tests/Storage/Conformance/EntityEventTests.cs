@@ -20,6 +20,14 @@ public sealed class EntityEventTests
         new("stock/added"), new("1"), t => t.Set(s => s.Units, (s, e) => s.Units + e.Units).Return(true));
 
     [Fact]
+    public void ParameterlessCommandCanSelectFromPriorState()
+    {
+        var clear = Entity.Transition<bool>(new("stock/clear"), new("1"), t => t.Set(x => x.Units, 0).Return(true));
+        var mapped = EntityRuntime.For(Entity).EventSourced().Record(clear, (s, _) => new StockAdded(0 - s.Units), Added);
+        Assert.Equal(Added.Reference, Assert.Single(mapped.Events!.Reducers));
+    }
+
+    [Fact]
     public void RegistrationRequiresOnePureEvolutionPerCommand()
     {
         var runtime = EntityRuntime.For(Entity).EventSourced();

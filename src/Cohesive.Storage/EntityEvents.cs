@@ -1,6 +1,7 @@
 using System.Collections.Immutable;
 using System.Linq.Expressions;
 using Cohesive.Execution;
+using Cohesive.Prelude;
 using Cohesive.Transitions.Authoring;
 using Cohesive.Transitions.Compilation;
 using Cohesive.Transitions.Execution;
@@ -53,13 +54,17 @@ public sealed class EntityEventPolicy
                 throw new ArgumentException("Event binding targets a different entity.");
             EntityMachineBinding.RequireSame(definition, model.MachineBinding);
         }
-        var selector = entity.Transition<TInput, TFact>(new(evolution.Reference.DefinitionId.Value + "/select"),
-            evolution.Reference.RevisionId, t =>
-            {
-                if (command.Definition.MachineBinding is not null) t.PreserveMachineState();
-                t.Return(new("payload"), TransitionOutcomeDisposition.Applied, select);
-            });
-        var projection = Compile(selector.Compile());
+        void Project<TSource>(TransitionBuilder<T, TSource, TFact> t, Expression<Func<T, TSource, TFact>> expression)
+        {
+            if (command.Definition.MachineBinding is not null) t.PreserveMachineState();
+            t.Return(new("payload"), TransitionOutcomeDisposition.Applied, expression);
+        }
+        var id = new ExecutionDefinitionId(evolution.Reference.DefinitionId.Value + "/select");
+        var revision = evolution.Reference.RevisionId;
+        // A parameterless command uses the canonical absent input rather than a CLR Unit DTO.
+        var projection = select is Expression<Func<T, Unit, TFact>> noPayload
+            ? Compile(entity.Transition<TFact>(id, revision, t => Project(t, noPayload)).Compile())
+            : Compile(entity.Transition<TInput, TFact>(id, revision, t => Project(t, select)).Compile());
         var plan = Compile(evolution.Compile());
         if (projection.Definition.Outcome != plan.Definition.Input)
             throw new ArgumentException("Event projection and reducer contracts differ.");
