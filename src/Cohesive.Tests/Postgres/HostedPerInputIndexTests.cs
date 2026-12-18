@@ -519,6 +519,17 @@ public sealed class HostedPerInputIndexTests
         fixture.AssertRetries("A", 1);
         await fixture.WaitForDeliveryAsync(1);
         fixture.AssertDelivered(1);
+        fixture.AssertExportRetries(1);
+        Assert.Throws<InvalidOperationException>(() => fixture.AssertExportRetries(0));
+        fixture.Exports.Enqueue(("A", 204, 1));
+        fixture.Exports.Enqueue(("A", 503, 2));
+        fixture.Exports.Enqueue(("B", 204, 3));
+        fixture.Exports.Enqueue(("A ", 204, 4));
+        Assert.Throws<InvalidOperationException>(() => fixture.AssertExportRetries(2));
+        fixture.Exports.Enqueue(("A", 503, 5));
+        fixture.Exports.Enqueue(("A", 204, 6));
+        fixture.AssertExportRetries(3);
+        Assert.Throws<ArgumentOutOfRangeException>(() => fixture.AssertExportRetries(-1));
         Assert.Throws<InvalidOperationException>(() => fixture.AssertReplacement("B"));
         Assert.Throws<InvalidOperationException>(() => fixture.AssertDelivered(2));
         Assert.Throws<InvalidOperationException>(() => fixture.AssertRetries("A", 0));

@@ -49,6 +49,24 @@ public sealed class ElasticPublicationFixture : IAsyncDisposable
             attempts.Count(w => w.Status is < 200 or >= 300));
     }
 
+    /// <summary>Require exactly expected failed collector attempts, each followed by a 204
+    /// for the identical body. Repeated failures may share a final acknowledgement.
+    /// Other records may arrive during backoff. Use AssertDelivered to check multiplicity.</summary>
+    public void AssertExportRetries(int expected)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegative(expected);
+        var attempts = Exports.ToArray();
+        AssertCount("failed collector attempts", expected, attempts.Count(a => a.Status == 503));
+        var accepted = new HashSet<string>(StringComparer.Ordinal);
+        for (var i = attempts.Length - 1; i >= 0; i--)
+        {
+            var (body, status, _) = attempts[i];
+            if (status == 204) accepted.Add(body);
+            else if (status != 503 || !accepted.Contains(body))
+                throw new InvalidOperationException($"Collector attempt {i + 1} has no later identical acknowledgement.");
+        }
+    }
+
     /// <summary>Assert the exact total accepted collector deliveries. Failed export attempts do not count.</summary>
     public void AssertDelivered(int expected) =>
         AssertCount("accepted deliveries", expected, Exports.Count(e => e.Status == 204));

@@ -126,7 +126,7 @@ internal static class SdkCatalog
             "Publish per-input query results with PostgresPerInputIndex, WatchMapped and WatchMappedThrough.",
             "Elasticsearch search cutover capture mutable owner indirect changes view dependencies trigger CDC alias " +
             "direct writers rebuild publish publication ElasticPerInputDocuments PrepareIndex DefinePerInput PublishOnDemand " +
-            "PublicationOutbox StageAsync ReadByTableAsync TryParseTraceparent traceparent FromHeaders IsSampled ExecuteTaggedAsync PublicationTag PublicationScanMeter WaitUntilReadyAsync WaitForDeliveryAsync scan entries CaptureContext PublicationContext ElasticPublicationFixture publication test fixture ObservePublication telemetry tracing lag retries acknowledgement outbox",
+            "PublicationOutbox StageAsync ReadByTableAsync TryParseTraceparent traceparent FromHeaders IsSampled ExecuteTaggedAsync PublicationTag PublicationScanMeter AssertExportRetries WaitUntilReadyAsync WaitForDeliveryAsync scan entries CaptureContext PublicationContext ElasticPublicationFixture publication test fixture ObservePublication telemetry tracing lag retries acknowledgement outbox",
             "Use Materialization.DefinePerInput(id, query). Declare Route<T>(row => row.Key) only for direct " +
             "sources whose input key cannot be inferred. Call PrepareIndex(reader, inputs, target) with the prepared " +
             "PostgreSQL reader, complete baseline keys and a generation-aware target such as ElasticPerInputDocuments.\n\n" +

@@ -62,25 +62,26 @@ internal static class VenueCapture
         Func<CancellationToken,Task<bool>> ready, Func<Task> edit, Func<Task> stop)
     {
         #region ElasticPublicationFixture
-        // using Cohesive.Adapters.Elastic.Testing; reference Cohesive.Adapters.Elastic
+        // using Cohesive.Adapters.Elastic.Testing
         await using var fixture = new ElasticPublicationFixture("venues", "venues-g1");
         fixture.FailWrites("A", 2);
         fixture.FailExports(1);
-        // using Cohesive.Adapters.Postgres.Testing; isolate the database and finish setup first.
+        // using Cohesive.Adapters.Postgres.Testing; isolate the database.
         var meter = await PublicationScanMeter.StartAsync(db);
         await start(fixture.Url, fixture.CollectorUrl);
         try
         {
-            await fixture.WaitUntilReadyAsync(ready); // poll application state, up to 30s
+            await fixture.WaitUntilReadyAsync(ready);
             await edit();
             await fixture.WaitForDeliveryAsync(expected: 1);
         }
         finally { await stop(); } // close app connections to flush statistics
         var reads = await meter.ReadByTableAsync(); // Schema, Table, Sequential, Index, Total
-        var entries = reads.Sum(row => row.Total); // or await meter.ReadAsync() for total only
+        var entries = reads.Sum(row => row.Total);
         fixture.AssertReplacement("A");
         fixture.AssertRetries("A", expected: 2);
         fixture.AssertDelivered(expected: 1);
+        fixture.AssertExportRetries(expected: 1); // identical payload, other deliveries may intervene
         // Inspect fixture.Writes (Location, Status, At), Exports (Body, Status, At),
         // Documents[id] and Unexpected. At uses Stopwatch.GetTimestamp().
         #endregion ElasticPublicationFixture

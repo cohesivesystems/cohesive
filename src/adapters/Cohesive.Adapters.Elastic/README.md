@@ -98,5 +98,9 @@ Use `await fixture.WaitUntilReadyAsync(ready)` with an asynchronous application 
 probe accepting a cancellation token. Connection errors during startup are retried for
 up to 30 seconds. After an edit, `await fixture.WaitForDeliveryAsync(expected: 1)`
 waits up to five seconds for a cumulative successful collector delivery. Follow it
-with `fixture.AssertDelivered(1)` to reject duplicates. Pass explicit deadlines when
+with `fixture.AssertDelivered(1)` to reject duplicates. After injected collector failures use
+`fixture.AssertExportRetries(expected: 1)` to require one failed attempt and a later
+204 with the identical body. Other records may arrive first. Repeated failures of
+one payload may share a final acknowledgement. The fixture compares decoded body
+text ordinally and cannot distinguish two records with identical contents. Pass explicit deadlines when
 the application contract differs. See `cohesive snippet ElasticPublicationFixture`.

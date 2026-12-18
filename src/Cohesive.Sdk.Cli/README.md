@@ -53,6 +53,13 @@ Review metadata for sensitive literals and remove unrelated entries. The script 
 Optionally populate the top-level `fixtures` object with named arrays of approved synthetic rows, such as
 `{"demo":[{"id":"A","units":2}]}`. Set `source` to a short revision label. Everyone with tool access can read the export.
 
+To show a compact sample with the first inventory page, add an optional top-level
+`"overview": {"fixture":"demo","relations":["public.stock"]}` property to the export.
+Both `cohesive database` and MCP `database` return the named rows and related columns
+in `detail` alongside the usual names. Use at most 16 rows and eight distinct relation
+keys, with a combined summary up to 16 KiB. Explicit selectors still return their
+original details. The overview is static and changes the snapshot digest.
+
 Install the same reviewed file beside each CLI and development MCP entry assembly before startup. Use
 `cohesive database`, `cohesive database --relation public.stock` or `cohesive database --fixture demo`.
 MCP tool `database` accepts the same selectors. Use the returned nextOffset with offset to page.

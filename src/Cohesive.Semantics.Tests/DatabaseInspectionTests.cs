@@ -5,6 +5,31 @@ namespace Cohesive.Semantics.Tests;
 
 public sealed class DatabaseInspectionTests
 {
+    [Fact]
+    public void OverviewUsesOnlyBoundedExportedEntriesOnFirstPage()
+    {
+        static byte[] Sample(string[] names, int count = 1, int size = 1) =>
+            JsonSerializer.SerializeToUtf8Bytes(new
+            {
+                version = 1, source = "demo",
+                relations = new { users = new { columns = new[] { "id" }, triggers = "not included" } },
+                fixtures = new { sample = Enumerable.Repeat(new { id = new string('x', size) }, count) },
+                overview = new { fixture = "sample", relations = names }
+            });
+        var bytes = Sample(["users"]);
+        var page = DatabaseInspection.Inspect(bytes);
+        var detail = page.Detail!.Value;
+        Assert.Equal("id", detail.GetProperty("columns").GetProperty("users")[0].GetString());
+        Assert.Equal("x", detail.GetProperty("rows")[0].GetProperty("id").GetString());
+        Assert.Null(DatabaseInspection.Inspect(bytes, offset: 1).Detail);
+        Assert.Null(DatabaseInspection.Inspect(Export()).Detail);
+        Assert.Equal(JsonValueKind.Array, DatabaseInspection.Inspect(bytes, fixture: "sample").Detail!.Value.ValueKind);
+        Assert.Throws<InvalidDataException>(() => DatabaseInspection.Inspect(Sample(["missing"])));
+        Assert.Throws<InvalidDataException>(() => DatabaseInspection.Inspect(Sample(["users", "users"])));
+        Assert.Throws<InvalidDataException>(() => DatabaseInspection.Inspect(Sample(["users"], 17)));
+        Assert.Throws<InvalidDataException>(() => DatabaseInspection.Inspect(Sample(["users"], size: 16384)));
+    }
+
     static byte[] Export(int size = 1) => JsonSerializer.SerializeToUtf8Bytes(new
     {
         version = 1,

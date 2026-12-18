@@ -12,7 +12,30 @@ internal static class DatabaseInspection
     internal static string PathName => Path.Combine(AppContext.BaseDirectory, "cohesive.database.json");
 
     sealed record Export(int Version, string Source, Dictionary<string, JsonElement> Relations,
-        Dictionary<string, JsonElement> Fixtures);
+        Dictionary<string, JsonElement> Fixtures, Focus? Overview = null);
+
+    sealed record Focus(string Fixture, string[] Relations);
+
+    // Summarize only entries already present in the operator's snapshot, never live rows.
+    static JsonElement Overview(Export data, Focus focus)
+    {
+        if (string.IsNullOrWhiteSpace(focus.Fixture) || focus.Relations is not { Length: > 0 and <= 8 }
+            || !data.Fixtures.TryGetValue(focus.Fixture, out var rows)
+            || rows.ValueKind != JsonValueKind.Array || rows.GetArrayLength() > 16)
+            throw new InvalidDataException("Overview needs one exported fixture (up to 16 rows) and 1–8 relations.");
+        var columns = new Dictionary<string, JsonElement>(StringComparer.Ordinal);
+        foreach (var key in focus.Relations)
+        {
+            if (string.IsNullOrWhiteSpace(key) || !data.Relations.TryGetValue(key, out var entry)
+                || entry.ValueKind != JsonValueKind.Object || !entry.TryGetProperty("columns", out var fields)
+                || fields.ValueKind != JsonValueKind.Array || !columns.TryAdd(key, fields))
+                throw new InvalidDataException("Overview requires distinct exported relations with columns.");
+        }
+        var summary = JsonSerializer.SerializeToElement(new { fixture = focus.Fixture, rows, columns });
+        if (JsonSerializer.SerializeToUtf8Bytes(summary).Length > 16384)
+            throw new InvalidDataException("Fixture overview exceeds 16 KiB.");
+        return summary;
+    }
 
     internal static DatabasePage Read(string? relation, string? fixture, int offset, string? expectedSnapshot)
     {
@@ -65,6 +88,7 @@ internal static class DatabaseInspection
         var samples = fixtures.Skip(offset).Take(limit).ToArray();
         return new(digest, data.Source, scope,
             relations.Skip(Math.Max(0, offset - fixtures.Length)).Take(limit - samples.Length).ToArray(),
-            samples, offset + limit < count ? offset + limit : null, null, null);
+            samples, offset + limit < count ? offset + limit : null, null,
+            offset == 0 && data.Overview is { } focus ? Overview(data, focus) : null);
     }
 }

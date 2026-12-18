@@ -104,7 +104,7 @@ internal sealed class SdkLookup
                 SdkCatalog.FindExample("ExecuteTaggedAsync").Code;
         if (page.Any(hit => (hit.Library.Pin.Id, hit.Member.Name) is
             ("Cohesive.Adapters.Postgres", "PublicationScanMeter" or "ReadByTableAsync")
-            or ("Cohesive.Adapters.Elastic", "WaitUntilReadyAsync" or "WaitForDeliveryAsync")))
+            or ("Cohesive.Adapters.Elastic", "WaitUntilReadyAsync" or "WaitForDeliveryAsync" or "AssertExportRetries")))
             return "See cohesive learn typed-capture for publication setup and testing. " +
                 SdkCatalog.FindExample("ElasticPublicationFixture").Code;
         if (page.Any(hit => (hit.Library.Pin.Id, hit.Member.Name) is
