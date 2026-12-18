@@ -184,7 +184,10 @@ def inline_shared(entry):
     # The watcher observes only the entry. These examples already import Cohesive.Portable.
     def source(match):
         module = (EXAMPLES / "Shared" / (match[1] + ".lean")).read_text()
-        return re.sub(r"^import .*\n", "", expand(module), flags=re.M)
+        # Keep scoped syntax and open namespaces local to the inlined module,
+        # just as Lean does at the original import boundary.
+        body = re.sub(r"^import .*\n", "", expand(module), flags=re.M)
+        return f"section\n{body}\nend\n"
     def expand(text):
         return re.sub(r"^import Examples\.Shared\.(\w+)$", source, text, flags=re.M)
     return expand(entry.read_text())
