@@ -142,8 +142,12 @@ public sealed class PostgresEntityAudit : IEntityAuditReader
                 END IF;
                 IF {Snapshot("OLD")} = {Snapshot("NEW")} THEN RETURN NULL; END IF;
             END IF;
+            -- Restored clusters can reuse transaction IDs. Generate one nonce per transaction.
             INSERT INTO {history} (scope, subject, writer, snapshot)
-            VALUES (NEW.{partition}, NEW.{identity}, pg_current_xact_id()::text, {Snapshot("NEW")})
+            VALUES (NEW.{partition}, NEW.{identity},
+                pg_current_xact_id()::text || '/' || COALESCE(NULLIF(current_setting('cohesive.audit_writer', true), ''),
+                    set_config('cohesive.audit_writer', gen_random_uuid()::text, true)),
+                {Snapshot("NEW")})
             ON CONFLICT (scope, subject, writer) DO UPDATE SET snapshot = excluded.snapshot;
             RETURN NULL;
         END;
