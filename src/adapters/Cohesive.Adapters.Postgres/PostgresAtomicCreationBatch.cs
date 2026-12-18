@@ -41,13 +41,31 @@ public sealed partial class PostgresPersistenceRegistration
             expression is FieldExpr field && (field.Binding is null || field.Binding == ProcessBindingIds.Input)
             && field.Path.Segments.All(segment => segment.Kind == SegmentKind.Field);
 
+        // Canonical node order is by opaque ID. Start at each direct transition chain's
+        // head so a later creation cannot claim the suffix before its predecessor.
+        // Non-transition nodes separate chains. Visit a shared suffix only once.
+        static IEnumerable<InvokeTransitionProcessNode> InContinuationOrder(CompiledProcessPlan plan)
+        {
+            var calls = plan.Definition.Nodes.OfType<InvokeTransitionProcessNode>();
+            var targets = calls.Select(node => node.Continuation.Edge.Target).ToHashSet();
+            HashSet<ExecutionNodeId> seen = [];
+            foreach (var head in calls)
+            {
+                if (targets.Contains(head.Id)) continue;
+                for (var node = head; node is not null && seen.Add(node.Id);
+                     node = plan.GetNode(node.Continuation.Edge.Target) as InvokeTransitionProcessNode)
+                    yield return node;
+            }
+        }
+
         // Only the original process input is immutable across these edges. Never speculate
         // across a condition, read, update, receipt, or dependent input.
         internal void PrepareBatches(CompiledProcessPlan plan)
         {
             HashSet<ExecutionNodeId> assigned = [];
-            foreach (var first in plan.Definition.Nodes.OfType<InvokeTransitionProcessNode>())
+            foreach (var first in InContinuationOrder(plan))
             {
+                if (assigned.Contains(first.Id) || !creations.ContainsKey(first.Transition)) continue;
                 var projected = ValidateCreationKeys
                     && InputField(first.Input);
                 if (!InputField(first.Subject) || !projected &&
