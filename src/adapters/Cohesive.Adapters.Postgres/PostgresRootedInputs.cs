@@ -126,6 +126,17 @@ public sealed partial class PostgresRootedTables<TRoot>
     sealed class InputBinder<TDocument>(PostgresRootedTables<TRoot> tables, PagePlan plan,
         RootedRelation<TDocument> relation) : IRootedInputBinder<TRoot> where TDocument : class
     {
+        public ReadHistory<TRoot, T> BindHistory<C, T>(History<C, T> history,
+            RootedInputs<TRoot>.Source<C, string> children) where C : class where T : class
+        {
+            if (tables.inputBindings[typeof(C)] is not PhysicalInput<C> { External: false } child ||
+                tables.inputBindings[typeof(T)] is not PhysicalInput<T> { External: false } versions)
+                throw new NotSupportedException("AsOf requires PostgreSQL child and history tables.");
+            if (versions.ExpectedColumn != null)
+                throw new ArgumentException("Register a history table with Input<T>(name) to infer its partition.");
+            return plan.HistoryReader(history, children, child.Name, versions.Name);
+        }
+
         public ReadInput<TRoot, T, TKey> Bind<T, TKey>(RootedInputs<TRoot>.Source<T, TKey> source)
             where T : class where TKey : notnull
         {

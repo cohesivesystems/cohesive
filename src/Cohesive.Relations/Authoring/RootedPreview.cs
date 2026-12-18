@@ -81,16 +81,23 @@ public sealed class RootedSamples
 /// <param name="Root">Root identity within this page.</param>
 /// <param name="Source">Physical input type.</param>
 /// <param name="Key">First field and optional second field in declaration order.</param>
-public sealed record RootedLookup(string Root, Type Source, LookupKey Key);
+public sealed record RootedLookup(string Root, Type Source, LookupKey Key)
+{
+    /// <summary>Requested instant for an effective-dated lookup.</summary>
+    public long? AsOf { get; init; }
+    /// <summary>Start of the current winner, absent for a miss or an ordinary lookup.</summary>
+    public long? EffectiveFrom { get; init; }
+}
 
 /// <summary>Documents and physical dependencies for a single offline sample page.</summary>
 /// <typeparam name="TResult">Projected document type.</typeparam>
 public sealed class RootedPreview<TResult> where TResult : class
 {
     readonly Dictionary<Type, Func<object, LookupKey?>> selectors;
+    readonly Dictionary<Type, Func<object, HistoryKey>> histories;
     internal RootedPreview(IReadOnlyList<TResult> rows, HashSet<RootedLookup> lookups,
-        Dictionary<Type, Func<object, LookupKey?>> selectors)
-        => (Rows, Lookups, this.selectors) = (rows, lookups.ToArray(), selectors);
+        Dictionary<Type, Func<object, LookupKey?>> selectors, Dictionary<Type, Func<object, HistoryKey>> histories)
+        => (Rows, Lookups, this.selectors, this.histories) = (rows, lookups.ToArray(), selectors, histories);
 
     /// <summary>Projected documents from the compiled page reader.</summary>
     public IReadOnlyList<TResult> Rows { get; }
@@ -110,6 +117,14 @@ public sealed class RootedPreview<TResult> where TResult : class
         if (before == null && after == null) throw new ArgumentException("Supply a change image.");
         if (!selectors.TryGetValue(typeof(T), out var key))
             throw new ArgumentException($"No sample table for {typeof(T)}.");
+        if (histories.TryGetValue(typeof(T), out var version))
+        {
+            // A later current winner closes the changed interval before the requested instant.
+            var changes = new[] { before, after }.OfType<T>().Select(image => version(image)).ToArray();
+            return Lookups.Where(l => l.Source == typeof(T) && changes.Any(v =>
+                l.Key == (v.First, v.Second) && l.AsOf >= v.At && !(l.EffectiveFrom > v.At)))
+                .Select(l => l.Root).Distinct().Order(StringComparer.Ordinal).ToArray();
+        }
         var oldKey = before == null ? null : key(before);
         var newKey = after == null ? null : key(after);
         return Lookups.Where(l => l.Source == typeof(T) && (l.Key == oldKey || l.Key == newKey))
@@ -194,7 +209,7 @@ public sealed partial class RootedRelation<TResult>
             direct.ContainsKey, cancellationToken);
         foreach (var dep in result.Dependencies)
             page.Requests.Add(new(dep.Root, direct[dep.Input], (dep.Key, null)));
-        return new(result.Rows, page.Requests, page.Selectors);
+        return new(result.Rows, page.Requests, page.Selectors, page.Histories);
     }
 
     sealed class SamplePage<R>(IReadOnlyList<R> roots, RootedSamples samples, RootedPageLimits limits,
@@ -218,6 +233,56 @@ public sealed partial class RootedRelation<TResult>
         public void BindMatches<T>(ChildMatch<T>[] matches) where T : class =>
             Sources.Readers.Add(typeof(T), (_, _, _) =>
                 Task.FromResult<Action<RelationQueryInMemorySources>[]>([s => s.BindMatches(matches)]));
+
+        internal readonly Dictionary<Type, Func<object, HistoryKey>> Histories = [];
+
+        public ReadHistory<R, T> BindHistory<C, T>(History<C, T> history, RootedInputs<R>.Source<C, string> children)
+            where C : class where T : class
+        {
+            if (!samples.Tables.TryGetValue(typeof(T), out var table) && !samples.FillMissing)
+                throw new ArgumentException($"Missing sample table for {typeof(T)}.");
+            Selectors.Add(typeof(T), static _ => null);
+            Histories.Add(typeof(T), row => history.Version((T)row));
+            return (_, requests) =>
+            {
+                var timelines = new Dictionary<LookupKey, SortedList<long, T>>();
+                foreach (var row in (table as RootedSamples.Table<T>)?.Rows ?? [])
+                {
+                    token.ThrowIfCancellationRequested();
+                    var v = history.Version(row);
+                    if (!timelines.TryGetValue((v.First, v.Second), out var entries))
+                        timelines[(v.First, v.Second)] = entries = new();
+                    if (!entries.TryAdd(v.At, row))
+                        throw new InvalidOperationException($"Duplicate effective start for {typeof(T)}.");
+                }
+                Dictionary<HistoryKey, T> winners = [];
+                foreach (var (root, key) in requests)
+                {
+                    token.ThrowIfCancellationRequested();
+                    long? start = null;
+                    if (timelines.TryGetValue((key.First, key.Second), out var entries))
+                    {
+                        int lo = 0, hi = entries.Count;
+                        while (lo < hi)
+                        {
+                            int mid = lo + (hi - lo) / 2;
+                            if (entries.Keys[mid] <= key.At) lo = mid + 1;
+                            else hi = mid;
+                        }
+                        if (lo > 0)
+                        {
+                            start = entries.Keys[lo - 1];
+                            winners[key] = entries.Values[lo - 1];
+                        }
+                    }
+                    Requests.Add(new(Identity(root), typeof(T), (key.First, key.Second))
+                        { AsOf = key.At, EffectiveFrom = start });
+                }
+                if (winners.Count > limits.SourceRows)
+                    throw RootedPageLimits.SourceOverflow(typeof(T), winners.Count, limits.SourceRows);
+                return Task.FromResult(winners);
+            };
+        }
 
         public ReadInput<R, T, K> Bind<T, K>(RootedInputs<R>.Source<T, K> source)
             where T : class where K : notnull

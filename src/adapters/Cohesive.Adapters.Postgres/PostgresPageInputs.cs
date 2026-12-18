@@ -25,7 +25,7 @@ public sealed class PostgresPageInput<T, TKey> where T : class where TKey : notn
 
 /// <summary>One bounded root page. Await reads in dependency order. Every requested
 /// key is tracked for its root, including keys with no matching row.</summary>
-public sealed class PostgresRootPage<TRoot> : IRootedInputPage<TRoot> where TRoot : class
+public sealed partial class PostgresRootPage<TRoot> : IRootedInputPage<TRoot> where TRoot : class
 {
     readonly NpgsqlConnection sql;
     readonly RootedPageLimits limits;
@@ -34,6 +34,9 @@ public sealed class PostgresRootPage<TRoot> : IRootedInputPage<TRoot> where TRoo
     readonly Func<TRoot, string> identity;
     internal readonly RootedPageSources Sources = new();
     internal readonly HashSet<RootDependency> Dependencies = [];
+    // History requests consume page capacity but reverse lookup uses current indexed sources.
+    int historyRequests;
+    internal int DependencyCount => Dependencies.Count + historyRequests;
 
     /// <summary>The current page's root records, in reader order.</summary>
     public IReadOnlyList<TRoot> Roots { get; }
@@ -87,7 +90,7 @@ public sealed class PostgresRootPage<TRoot> : IRootedInputPage<TRoot> where TRoo
                 if (key is null) continue;
                 requested.Add(key);
                 Dependencies.Add(new(owner, id, input.Encode(key)));
-                if (Dependencies.Count > limits.Dependencies)
+                if (DependencyCount > limits.Dependencies)
                     throw new InvalidOperationException("Page dependency limit exceeded.");
             }
         }
@@ -142,7 +145,7 @@ public sealed partial class PostgresRootedTables<TRoot>
     }
 
     /// <summary>Registers physical inputs once per view. Each page receives isolated results and dependencies.</summary>
-    public sealed class PagePlan
+    public sealed partial class PagePlan
     {
         readonly PostgresRootedTables<TRoot> tables;
         readonly string version;
@@ -192,6 +195,14 @@ public sealed partial class PostgresRootedTables<TRoot>
             Expression<Func<T, bool>>? exclude = null) where T : class
         {
             var column = Column(key);
+            var (positive, flag) = Exclusion(exclude);
+            var predicate = $"{Quote(column)}=any($1)" + (flag == null ? "" : positive ? $" and {Quote(flag)}" : $" and not {Quote(flag)}");
+            return Register<T, string>([positive ? "include" : "table", table, column, flag], key.Compile(), Text,
+                Sql<T, string>(table, predicate, 2, keys => [keys]), exclude?.Compile());
+        }
+
+        static (bool Positive, string? Flag) Exclusion<T>(Expression<Func<T, bool>>? exclude)
+        {
             string? flag = null;
             bool positive = false;
             if (exclude != null)
@@ -203,9 +214,7 @@ public sealed partial class PostgresRootedTables<TRoot>
                     throw new ArgumentException("Select a direct Boolean flag.", nameof(exclude));
                 flag = JsonNamingPolicy.SnakeCaseLower.ConvertName(property.Name);
             }
-            var predicate = $"{Quote(column)}=any($1)" + (flag == null ? "" : positive ? $" and {Quote(flag)}" : $" and not {Quote(flag)}");
-            return Register<T, string>([positive ? "include" : "table", table, column, flag], key.Compile(), Text,
-                Sql<T, string>(table, predicate, 2, keys => [keys]), exclude?.Compile());
+            return (positive, flag);
         }
 
         /// <summary>Read exact pairs of text keys. The two arrays are zipped in PostgreSQL.</summary>

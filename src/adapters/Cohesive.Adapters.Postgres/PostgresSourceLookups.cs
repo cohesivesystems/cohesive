@@ -56,6 +56,8 @@ public sealed partial class PostgresRootedTables<TRoot>
         RootedRelation<TDocument> relation, Dictionary<string, string> rootFields) where TDocument : class
     {
         var queries = ImmutableSortedDictionary.CreateBuilder<string, SourceQuery>(StringComparer.Ordinal);
+        if (composition != null)
+            queries.AddRange(composition.HistoryQueries);
         if ((!sourceLookups && selected.Count == 0) || Column(rootFields, relation.ChangeRoute<TRoot>().Key) != key)
             return queries.ToImmutable();
 

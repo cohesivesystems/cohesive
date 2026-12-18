@@ -15,7 +15,25 @@ public sealed class RootedChildren<R, C> : RootedBinding<R, C> where R : notnull
 {
     internal RootedChildren(RootedBranch<R> branch, RelationQueryExpressionBoundNode<C> child)
         : base(branch, child) { }
+
+    /// <summary>Expand reusable declarations once in this branch, before compiling the plan.</summary>
+    public TResult Include<TContext, TResult>(RootedBinding<R, TContext> context,
+        RootedFragment<R, C, TContext, TResult> fragment) where TContext : notnull
+    {
+        ArgumentNullException.ThrowIfNull(fragment);
+        if (context.Branch != Branch) throw new ArgumentException("Use a context from this rooted relation.");
+        return fragment(this, context);
+    }
+
+    /// <summary>Start a composite or history lookup scoped to each child.</summary>
+    public ChildLookup<R, C, T> Optional<T>() where T : class => new(this);
 }
+
+/// <summary>A reusable declaration over a collection and a binding in the same relation.
+/// Return bindings or projection fragments. No callback runs during page execution.</summary>
+public delegate TResult RootedFragment<R, C, TContext, out TResult>(
+    RootedChildren<R, C> children, RootedBinding<R, TContext> context)
+    where R : notnull where C : notnull where TContext : notnull;
 
 /// <summary>Declare admission predicates on rooted child collections.</summary>
 public static class RootedChildFilters
@@ -68,6 +86,10 @@ public sealed class CompositeLookup<R, T, A, B> where R : notnull where T : clas
     readonly JoinKey first, second;
     internal CompositeLookup(RootedBranch<R> branch, JoinKey first, JoinKey second) =>
         (this.branch, this.first, this.second) = (branch, first, second);
+
+    /// <summary>Correlate by the same semantic identity used for inline collections.</summary>
+    public RootedBinding<R, T> For<C>(RootedChildren<R, C> children) where C : class =>
+        For(children, (Expression<Func<C, string>>)ProjectionBindings.ChildIdentity(children.Binding));
 
     /// <summary>Correlate matches by the child identity. The target's own fields remain available unchanged.</summary>
     public RootedBinding<R, T> For<C>(RootedChildren<R, C> children,
@@ -140,7 +162,7 @@ public sealed partial class RootedRelation<TResult>
 
 // Each physical relation has one source, even when several joins use the same
 // binding. Only fields demanded by the projection need a second, logical binding.
-internal sealed class RootedJoinCompiler<R>(CompiledRelationQueryPlan plan, string version) where R : class
+internal sealed partial class RootedJoinCompiler<R>(CompiledRelationQueryPlan plan, string version) where R : class
 {
     readonly Dictionary<ValueBindingId, object> sources = [];
     readonly RelationQuerySourceInputContract root = plan.InputContract.Sources.Single();

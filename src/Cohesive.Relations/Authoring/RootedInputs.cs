@@ -23,13 +23,16 @@ internal delegate Task<T[]> ReadInput<TRoot, T, TKey>(
 
 internal interface IRootedInputBinder<TRoot> where TRoot : class
 {
+    ReadHistory<TRoot, T> BindHistory<C, T>(History<C, T> history,
+        RootedInputs<TRoot>.Source<C, string> children) where C : class where T : class;
+
     ReadInput<TRoot, T, TKey> Bind<T, TKey>(RootedInputs<TRoot>.Source<T, TKey> source)
         where T : class where TKey : notnull;
 }
 
 /// <summary>Declare rooted acquisition paths separately from physical bindings. Use pure selectors,
 /// immutable rows and a new version whenever selector or projection semantics change.</summary>
-public sealed class RootedInputs<TRoot> where TRoot : class
+public sealed partial class RootedInputs<TRoot> where TRoot : class
 {
     readonly List<Node> nodes = [];
     readonly Dictionary<Type, Action<State>> outputs = [];

@@ -103,13 +103,53 @@ Console.WriteLine(typeof(RootedSamples).Name);
 CS
 ```
 
+### Reuse declarations and select effective versions
+
+A fragment declares bindings on the receiving relation at build time. Each
+view supplies its own filtered collection and context. The fragment can
+return a binding, a tuple of bindings or a projection fragment.
+
+```csharp
+static RootedBinding<Basket, Offer> Offers(
+    RootedChildren<Basket, Line> lines, RootedBinding<Basket, Basket> baskets) =>
+    lines.Optional<Offer>()
+        .On(baskets, b => b.Region, o => o.Region)
+        .On(lines, l => l.Sku, o => o.Sku);
+
+var lines = baskets.Children<Line>(l => l.BasketId).Where(l => !l.Hidden);
+var offer = lines.Include(baskets.Root, Offers);
+var price = lines.Optional<Price>()
+    .On(l => l.Sku, p => p.Sku)
+    .AsOf(l => l.OrderedAt, p => p.EffectiveFrom);
+// Use price.Row.Amount ?? offer.Row.Amount inside lines.Select(...).
+```
+
+Use one or two direct text keys from a direct child and a nullable or
+required Int64 instant in the same units as the required Int64 start.
+Each partition must have a unique start for every version. The greatest
+start at or before the instant wins. A null key, null instant or missing
+predecessor preserves the child with an absent match. Preview with the
+current timeline, then inspect each lookup's AsOf and EffectiveFrom.
+AffectedRoots checks each change image from its start up to the next
+strictly later current start, excluding that endpoint.
+
+Register the child and history with PostgreSQL Input<T>(name). Index
+history uniquely on the partition columns followed by start, and the
+child on partition, instant and owner. The reader batches distinct
+partition/instant pairs and limits selected winners. Historical rows
+examined inside PostgreSQL do not consume the source budget. Each
+distinct root/partition/instant request consumes dependency capacity.
+Reverse paging queries current visible children and existing roots
+directly. Deliver both images of a move and all child changes.
+External readers and nested child histories are unsupported.
+
 ### Follow a relationship through a page
 
 * **Two keys.** Chain two `.On(binding, parentKey, targetKey)` calls on
   `Optional<T>()` to request exact ordered pairs. Use the resolved optional
   bindings when both rows must exist. A foreign key on the root can still
-  have a value when its target is missing. End with `.For(lines, l => l.Id)`
-  to associate each result with the child that requested it. For a nullable
+  have a value when its target is missing. Start at `lines.Optional<T>()` to infer
+  child correlation or end a branch lookup with `.For(lines)`. For a nullable
   string, `price.Row.Label ?? product.Row.Label` keeps an empty label.
 * **Multiple paths.** Register a physical type once with `Input<T>`. Follow
   each path from its own parent with `Optional<T>(...)`. For paths sharing a
@@ -166,10 +206,9 @@ using Cohesive.Relations.Authoring;
 
 var baskets = RelationQuery.Expression().Rooted<Basket>(b => b.Id);
 var lines = baskets.Children<Line>(l => l.BasketId);
-var price = baskets.Optional<Price>()
+var price = lines.Optional<Price>()
     .On(baskets.Root, b => b.Region, p => p.Region)
-    .On(lines, l => l.Sku, p => p.Sku)
-    .For(lines, l => l.Id);
+    .On(lines, l => l.Sku, p => p.Sku);
 var plan = baskets.Project(b => new Receipt(b.Id,
     lines.Select(l => new Entry(l.Id, price.Row.Amount))))
     .BuildRelation(new("Receipts"));

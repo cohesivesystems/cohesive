@@ -904,7 +904,7 @@ public sealed class PostgresRootedView<TRoot, TDocument> : IMaterializedView<TDo
     async Task ReplacePage(Guid generation, List<string> ids, List<TRoot> roots, WriteMode mode, CancellationToken ct)
     {
         var prepared = composition == null ? null : await composition.Prepare(sql, roots.AsReadOnly(), sources, ct);
-        var remaining = limits.Dependencies - (prepared?.Dependencies.Count ?? 0);
+        var remaining = limits.Dependencies - (prepared?.DependencyCount ?? 0);
         if (prepared != null && remaining <= 0) throw new InvalidOperationException("Page dependency limit exceeded.");
         var page = await relation.ReadPageAsync(roots, prepared?.Sources ?? sources,
             prepared == null ? limits : limits with { Dependencies = remaining }, retainDependency, ct);
