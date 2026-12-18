@@ -9,6 +9,31 @@ public sealed class RootedPreviewTests
     public sealed record Entry(string Id, string? Amount);
     public sealed record Receipt(string Id, string? Store, IReadOnlyList<Entry> Items);
 
+    public sealed record Summary(string Id, IReadOnlyList<Entry> Entries)
+    {
+        [Cohesive.Model.ShapeIgnore]
+        public int ProductCount => Entries.Select(e => e.Amount).Distinct().Count();
+    }
+
+    [Fact]
+    public async Task ComputedPropertiesStayInJsonOutsideTheMappedShape()
+    {
+        var baskets = RelationQuery.Expression().Rooted<Basket>(b => b.Id);
+        var lines = baskets.Children<Line>(l => l.BasketId);
+        var plan = baskets.Project(b => new Summary(b.Id, lines.Select(l => new Entry(l.Id, l.Sku))))
+            .BuildRelation(new("Summary"));
+        var samples = new RootedSamples().Add(new Line("1","a","p"), new Line("2","a","p"));
+        var page = await plan.PreviewAsync(Roots, samples);
+        var result = page.Rows.Single(r => r.Id == "a");
+        Assert.Equal(2, result.Entries.Count);
+        Assert.Equal(1, result.ProductCount);
+        Assert.Equal(0, page.Rows.Single(r => r.Id == "b").ProductCount);
+        var json = System.Text.Json.JsonSerializer.SerializeToElement(result);
+        Assert.Equal(1, json.GetProperty(nameof(Summary.ProductCount)).GetInt32());
+        Assert.DoesNotContain(Cohesive.Model.ShapeTypeInspector.GetReadableProperties<Summary>(),
+            property => property.Name == nameof(Summary.ProductCount));
+    }
+
     static RootedRelation<Receipt> Plan()
     {
         var baskets = RelationQuery.Expression().Rooted<Basket>(b => b.Id);

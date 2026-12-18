@@ -68,6 +68,7 @@ public static class ShapeTypeInspector
     }
 
     static bool IsAlwaysIgnored(PropertyInfo property) =>
+        property.IsDefined(typeof(ShapeIgnoreAttribute), inherit: true) ||
         property.GetCustomAttribute<JsonIgnoreAttribute>(inherit: true) is
         {
             Condition: JsonIgnoreCondition.Always
