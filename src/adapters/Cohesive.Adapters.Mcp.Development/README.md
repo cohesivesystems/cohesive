@@ -171,7 +171,9 @@ agent's ordinary development tools. `expectedSnapshot` must be the exact ID retu
 
 | Tool | Required arguments | Result / use |
 | --- | --- | --- |
-| `lookup` | symbol | Public SDK signatures and summaries for a type, method, or Type.Method. Optional expectedSnapshot, offset and limit (1–10). |
+| `cloning` | none | PostgreSQL clone prerequisites for the configured performance connection. No changes. |
+| `lookup_many` | symbols | Compact signatures for 1–8 exact names. Ten hits per symbol. Use nextOffset on unfinished names and pass expectedSnapshot. The shared guidance array uses zero-based indices. |
+| `lookup` | symbol | Compact SDK signatures for a type, method, or Type.Method. Set detailed=true for summaries and related members. Optional expectedSnapshot, offset and limit (1–10). |
 | `learn` | optional topic, query, full, example | Host guidance, search or topic preview. Set full for examples. |
 | `workspace` | optional offset, limit, full, kind | Scope, current snapshot, declared-input freshness and subjects. |
 | `resolve` | `query`, `expectedSnapshot` | Matching identities; resolve ambiguity before inspecting. |
@@ -354,3 +356,10 @@ by node index. Use inspect on the process ID at /definition/nodes/{index} for
 predicates and values. The compact view supports relation reads, transition
 invocations, choices, returns and failures up to 16 KiB. It describes possible
 paths. It cannot reveal which path a request took or inspect host callback code.
+
+## Starter source navigation
+
+Place the reviewed, read-only `application-source` folder beside the server assembly
+to enable `navigate`. See the [CLI guide](../../Cohesive.Sdk.Cli/README.md#application-navigation)
+for limits and coverage. Supply an optional ranked keyword or literal route query with single-line excerpts and offset. Compare the snapshot
+digest between pages and restart paging on changes. This view is separate from exported IR.

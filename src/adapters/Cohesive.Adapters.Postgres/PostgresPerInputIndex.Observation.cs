@@ -1,3 +1,4 @@
+using System.Text.Json;
 using System.Data;
 using Cohesive.Storage.Materialization;
 using Npgsql;
@@ -17,7 +18,7 @@ public sealed record PublicationReceipt<T>(string Input, MaterializationGenerati
 
 public sealed partial class PostgresPerInputIndex<TResult>
 {
-    sealed record ClaimState(string Key, string? FailedSource, int Failures);
+    sealed record ClaimState(string Key, string? FailedSource, int Failures, PublicationEdit<PublicationContext>? Captured);
     delegate Task PublishObserved(NpgsqlTransaction claim, ClaimState state, MaterializationGenerationId active,
         int? building, CancellationToken ct);
     PublishObserved? publishObserved;
@@ -35,6 +36,13 @@ public sealed partial class PostgresPerInputIndex<TResult>
         Func<NpgsqlTransaction, PublicationReceipt<T>, CancellationToken, Task> enqueue)
     {
         ArgumentNullException.ThrowIfNull(readSource);
+        return ConfigureObservation<T>((tx, state, ct) => readSource(tx, state.Key, ct), enqueue);
+    }
+
+    PostgresPerInputIndex<TResult> ConfigureObservation<T>(
+        Func<NpgsqlTransaction, ClaimState, CancellationToken, Task<PublicationEdit<T>?>> readSource,
+        Func<NpgsqlTransaction, PublicationReceipt<T>, CancellationToken, Task> enqueue)
+    {
         ArgumentNullException.ThrowIfNull(enqueue);
         if (configured || publishObserved is not null)
             throw new InvalidOperationException("Configure one publication observer before initialization.");
@@ -56,7 +64,7 @@ public sealed partial class PostgresPerInputIndex<TResult>
             {
                 await using var readOnly = new NpgsqlCommand("SET TRANSACTION READ ONLY", connection, snapshot);
                 await readOnly.ExecuteNonQueryAsync(ct);
-                source = await readSource(snapshot, state.Key, ct);
+                source = await readSource(snapshot, state, ct);
                 if (source is not null) ArgumentException.ThrowIfNullOrWhiteSpace(source.Id);
                 page = await reader.ReadAsync(snapshot, state.Key, ct);
                 await snapshot.CommitAsync(ct);
@@ -92,11 +100,13 @@ public sealed partial class PostgresPerInputIndex<TResult>
     async Task<ClaimState?> LockObserved(NpgsqlTransaction tx, CancellationToken ct)
     {
         await using var cmd = new NpgsqlCommand($"""
-            SELECT key, failed_source, failures FROM {schema}.dirty ORDER BY queued,key LIMIT 1 FOR UPDATE
+            SELECT key, failed_source, failures{ExtraColumn} FROM {schema}.dirty ORDER BY queued,key LIMIT 1 FOR UPDATE
             """, tx.Connection, tx);
         await using var row = await cmd.ExecuteReaderAsync(ct);
         return await row.ReadAsync(ct)
-            ? new(row.GetString(0), row.IsDBNull(1) ? null : row.GetString(1), row.GetInt32(2))
+            ? new(row.GetString(0), row.IsDBNull(1) ? null : row.GetString(1), row.GetInt32(2),
+                contextPrefix == null || row.IsDBNull(3) ? null :
+                    JsonSerializer.Deserialize<PublicationEdit<PublicationContext>>(row.GetString(3)))
             : null;
     }
 }

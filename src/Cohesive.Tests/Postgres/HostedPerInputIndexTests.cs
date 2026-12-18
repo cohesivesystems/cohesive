@@ -11,6 +11,11 @@ using Npgsql;
 
 namespace Cohesive.Tests.Postgres;
 
+// The scan meter observes every user table, so concurrent test teardown invalidates its baseline.
+[CollectionDefinition("Publication scan counters", DisableParallelization = true)]
+public sealed class PublicationScanCollection { }
+
+[Collection("Publication scan counters")]
 public sealed class HostedPerInputIndexTests
 {
     public sealed record Stock(string Location, int Units);
@@ -317,6 +322,232 @@ public sealed class HostedPerInputIndexTests
         Assert.False(await worker.RunOnceAsync(ct));
         await using var audit = db.CreateCommand($"SELECT string_agg(version||retries, ',' ORDER BY version) FROM {table}_outbox");
         Assert.Equal("first1,later0,race0", await audit.ExecuteScalarAsync(ct));
+        PublicationReceipt<PublicationContext>? staged = null;
+        PostgresPerInputIndex<Row[]> Tagged() => Build().CaptureContext<Stock>("stock")
+            .ObservePublication("venue", "terminal", (_, receipt, _) =>
+            {
+                staged = receipt;
+                return Task.CompletedTask;
+            });
+        using var upgraded = Tagged();
+        await upgraded.InitializeAsync(ct);
+        const string trace = "00-0123456789abcdef0123456789abcdef-0123456789abcdef-00";
+        await using (var conn = await db.OpenConnectionAsync(ct))
+        await using (var tx = await conn.BeginTransactionAsync(ct))
+        {
+            await PublicationContext.SetAsync(tx, "venue", trace, "v2", "api", DateTimeOffset.UtcNow, ct);
+            await using var change = new NpgsqlCommand($"UPDATE {table} SET units=7 WHERE location='A'", conn, tx);
+            await change.ExecuteNonQueryAsync(ct);
+            await tx.CommitAsync(ct);
+        }
+        target.LoseReplaceAck = true;
+        await Assert.ThrowsAsync<IOException>(() => upgraded.RunOnceAsync(ct));
+        Assert.Null(staged);
+        using var retry = Tagged();
+        await retry.InitializeAsync(ct);
+        Assert.True(await retry.RunOnceAsync(ct));
+        Assert.Equal(1, staged!.Retries);
+        Assert.Equal(new PublicationContext("api","stock",trace,"v2"), staged.Source.Context);
+    }
+
+    const string ValidTrace = "00-0123456789abcdef0123456789abcdef-0123456789abcdef-01";
+
+    [Fact]
+    public void ParsesPublicationHeadersWithoutSuppressingUnsampledMetrics()
+    {
+        foreach (var value in new[] { ValidTrace, ValidTrace[..^1] + "0" })
+        {
+            Assert.True(PublicationContext.TryParseTraceparent(value, out var sampled));
+            Assert.Equal(value == ValidTrace, sampled);
+            var tag = PublicationTag.FromHeaders("venue", value, "v:2", "api", DateTimeOffset.UtcNow);
+            Assert.Equal("v:2", tag!.Version);
+            Assert.Equal(sampled, new PublicationContext("api", "seat", value, "v:2").IsSampled());
+        }
+        foreach (var value in new[] { null, "", ValidTrace + "\n", ValidTrace.ToUpperInvariant(),
+            ValidTrace[..^1] + "2", "01" + ValidTrace[2..], ValidTrace + "," + ValidTrace,
+            "00-" + new string('0', 32) + ValidTrace[35..], ValidTrace[..36] + new string('0', 16) + "-01" })
+        {
+            Assert.False(PublicationContext.TryParseTraceparent(value, out var sampled));
+            Assert.False(sampled);
+            Assert.Null(PublicationTag.FromHeaders("venue", value, "v", "api", DateTimeOffset.UtcNow));
+        }
+        Assert.Null(PublicationTag.FromHeaders("venue", ValidTrace, "", "api", DateTimeOffset.UtcNow));
+    }
+
+    [NativeFact]
+    public async Task OutboxStagesOnCommitAndReplaysExactBytesFromAnotherHost()
+    {
+        await using var db = NpgsqlDataSource.Create(Environment.GetEnvironmentVariable("COHESIVE_POSTGRES_TEST_CONNECTION_STRING")!);
+        await using var fixture = new Cohesive.Adapters.Elastic.Testing.ElasticPublicationFixture("venues", "venues-g1");
+        var queue = "t_" + Guid.NewGuid().ToString("N");
+        using var writer = new PublicationOutbox(db, queue, fixture.CollectorUrl);
+        using var disabled = new PublicationOutbox(db, queue, null);
+        using var reader = new PublicationOutbox(db, queue, fixture.CollectorUrl);
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var ct = deadline.Token;
+        await writer.InitializeAsync(ct);
+        try
+        {
+            await using var conn = await db.OpenConnectionAsync(ct);
+            await using (var rolled = await conn.BeginTransactionAsync(ct))
+                await writer.StageAsync(rolled, new { Value = "rolled back" }, ct);
+            await using (var tx = await conn.BeginTransactionAsync(ct))
+            {
+                await disabled.StageAsync(tx, new { Value = "ignored" }, ct);
+                await writer.StageAsync(tx, new { Value = "committed" }, ct);
+                await tx.CommitAsync(ct);
+            }
+            fixture.FailExports();
+            await reader.StartAsync(ct);
+            await fixture.WaitForDeliveryAsync(1, ct: ct);
+            await using var count = db.CreateCommand($"SELECT count(*) FROM public.cohesive_delivery_{queue}");
+            while ((long)(await count.ExecuteScalarAsync(ct))! != 0) await Task.Delay(25, ct);
+            await reader.StopAsync(ct);
+            var exports = fixture.Exports.ToArray();
+            Assert.Equal(new[] { 503, 204 }, exports.Select(e => e.Status));
+            Assert.Equal("""{"value":"committed"}""", exports[0].Body);
+            Assert.Equal(exports[0].Body, exports[1].Body);
+        }
+        finally
+        {
+            await using var drop = db.CreateCommand($"DROP TABLE public.cohesive_delivery_{queue}");
+            await drop.ExecuteNonQueryAsync();
+        }
+    }
+
+    [NativeFact]
+    public async Task MeasuresPublicationReadsAndRejectsDroppedTables()
+    {
+        var settings = new NpgsqlConnectionStringBuilder(Environment.GetEnvironmentVariable("COHESIVE_POSTGRES_TEST_CONNECTION_STRING")!) { Pooling = false };
+        await using var db = NpgsqlDataSource.Create(settings.ConnectionString);
+        var table = "reads_" + Guid.NewGuid().ToString("N");
+        await using var setup = db.CreateCommand($"CREATE TABLE {table} AS SELECT generate_series(1,20) n");
+        await setup.ExecuteNonQueryAsync();
+        var meter = await Cohesive.Adapters.Postgres.Testing.PublicationScanMeter.StartAsync(db);
+        try
+        {
+            await using var connection = await db.OpenConnectionAsync();
+            await using var scan = new NpgsqlCommand($"SELECT sum(n) FROM {table}", connection);
+            await scan.ExecuteScalarAsync();
+            await connection.CloseAsync();
+            using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+            while (!(await meter.ReadByTableAsync(deadline.Token)).Any(row => row.Table == table && row.Sequential >= 20))
+                await Task.Delay(50, deadline.Token);
+            var reads = await meter.ReadByTableAsync(deadline.Token);
+            var delta = Assert.Single(reads, row => row.Schema == "public" && row.Table == table);
+            Assert.Equal(0, delta.Index);
+            Assert.Equal(delta.Sequential, delta.Total);
+            Assert.True(await meter.ReadAsync(deadline.Token) >= delta.Total);
+        }
+        finally
+        {
+            await using var drop = db.CreateCommand($"DROP TABLE {table}");
+            await drop.ExecuteNonQueryAsync();
+        }
+        await Assert.ThrowsAsync<InvalidOperationException>(() => meter.ReadAsync());
+    }
+
+    [Fact]
+    public async Task ReadinessRetriesConnectionErrorsAndRespectsDeadlines()
+    {
+        await using var fixture = new Cohesive.Adapters.Elastic.Testing.ElasticPublicationFixture("venues", "venues-g1");
+        var attempts = 0;
+        await fixture.WaitUntilReadyAsync(_ => ++attempts == 1
+            ? throw new HttpRequestException() : Task.FromResult(attempts == 3));
+        Assert.Equal(3, attempts);
+        await Assert.ThrowsAsync<TimeoutException>(() => fixture.WaitForDeliveryAsync(1, TimeSpan.FromMilliseconds(50)));
+        await Assert.ThrowsAsync<TimeoutException>(() => fixture.WaitUntilReadyAsync(
+            _ => new TaskCompletionSource<bool>().Task, TimeSpan.FromMilliseconds(50)));
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => fixture.WaitUntilReadyAsync(
+            _ => Task.FromResult(false), ct: new CancellationToken(true)));
+    }
+
+    [NativeFact]
+    public async Task TaggedCommandCommitsOrRollsBackWithoutLeakingContext()
+    {
+        await using var db = NpgsqlDataSource.Create(Environment.GetEnvironmentVariable("COHESIVE_POSTGRES_TEST_CONNECTION_STRING")!);
+        var table = "tagged_" + Guid.NewGuid().ToString("N");
+        await using var setup = db.CreateCommand($"CREATE TABLE {table}(version text)");
+        await setup.ExecuteNonQueryAsync();
+        try
+        {
+            var tag = PublicationTag.FromHeaders("venue", ValidTrace, "v2", "api", DateTimeOffset.UtcNow);
+            var sql = $"INSERT INTO {table} VALUES (nullif(current_setting('venue.source_version', true),'')) RETURNING version";
+            await Assert.ThrowsAsync<InvalidOperationException>(() =>
+                PublicationContext.ExecuteTaggedAsync<int>(db, sql, tag, async (cmd, ct) =>
+                {
+                    Assert.Same(cmd.Connection, cmd.Transaction!.Connection);
+                    Assert.Equal("v2", await cmd.ExecuteScalarAsync(ct));
+                    throw new InvalidOperationException("refuse after update");
+                }));
+            Assert.Equal("v2", await PublicationContext.ExecuteTaggedAsync(db, sql, tag,
+                (cmd, ct) => cmd.ExecuteScalarAsync(ct)));
+            Assert.Equal(DBNull.Value, await PublicationContext.ExecuteTaggedAsync(db, sql, null,
+                (cmd, ct) => cmd.ExecuteScalarAsync(ct)));
+            await using var count = db.CreateCommand($"SELECT count(*) FROM {table}");
+            Assert.Equal(2L, await count.ExecuteScalarAsync());
+        }
+        finally
+        {
+            await using var cleanup = db.CreateCommand($"DROP TABLE {table}");
+            await cleanup.ExecuteNonQueryAsync();
+        }
+    }
+
+    [Fact]
+    public async Task ElasticPublicationFixtureExercisesCompressedClient()
+    {
+        await using var fixture = new Cohesive.Adapters.Elastic.Testing.ElasticPublicationFixture("venues", "venues-g1");
+        var client = new ElasticsearchClient(new ElasticsearchClientSettings(new Uri(fixture.Url))
+            .EnableHttpCompression().MaximumRetries(0));
+        var pages = new ElasticPerInputDocuments<Row,Row>(client, "venues", (_,row) => row);
+        fixture.FailWrites("A");
+        await Assert.ThrowsAsync<ElasticMaterializationTransportException>(() =>
+            pages.ReplaceAsync(new("g1"), "A", new Row(1), default));
+        Assert.Empty(fixture.Documents);
+        fixture.AssertReplacement("A", 0);
+        Assert.Throws<InvalidOperationException>(() => fixture.AssertRetries("A", 1));
+        await pages.ReplaceAsync(new("g1"), "A", new Row(2), default);
+        Assert.Equal(new Row(2), await pages.ReadAsync("A"));
+        Assert.Equal(new[] { 503, 201 }, fixture.Writes.Select(w => w.Status));
+        fixture.FailExports();
+        using var http = new HttpClient();
+        using var failed = await http.PostAsJsonAsync(fixture.CollectorUrl, new Row(2));
+        using var sent = await http.PostAsJsonAsync(fixture.CollectorUrl, new Row(2));
+        Assert.Equal(new[] { 503, 204 }, fixture.Exports.Select(x => x.Status));
+        fixture.AssertReplacement("A");
+        fixture.AssertRetries("A", 1);
+        await fixture.WaitForDeliveryAsync(1);
+        fixture.AssertDelivered(1);
+        fixture.AssertExportRetries(1);
+        var delivery = fixture.AssertDelivery<Row>("A", r => r.Units == 2, TimeSpan.FromMinutes(1));
+        Assert.Equal(2, delivery.Record.Units);
+        Assert.True(delivery.Delay >= TimeSpan.Zero);
+        Assert.Throws<InvalidOperationException>(() =>
+            fixture.AssertDelivery<Row>("A", r => r.Units == 3, TimeSpan.FromSeconds(1)));
+        fixture.Writes.Enqueue(("early", 201, delivery.DeliveredAt - System.Diagnostics.Stopwatch.Frequency));
+        Assert.Throws<InvalidOperationException>(() =>
+            fixture.AssertDelivery<Row>("early", _ => true, TimeSpan.Zero));
+        fixture.Writes.Enqueue(("late", 201, delivery.DeliveredAt + 1));
+        Assert.Throws<InvalidOperationException>(() =>
+            fixture.AssertDelivery<Row>("late", _ => true, TimeSpan.FromSeconds(1)));
+        Assert.Throws<InvalidOperationException>(() => fixture.AssertExportRetries(0));
+        fixture.Exports.Enqueue(("A", 204, 1));
+        fixture.Exports.Enqueue(("A", 503, 2));
+        fixture.Exports.Enqueue(("B", 204, 3));
+        fixture.Exports.Enqueue(("A ", 204, 4));
+        Assert.Throws<InvalidOperationException>(() => fixture.AssertExportRetries(2));
+        fixture.Exports.Enqueue(("A", 503, 5));
+        fixture.Exports.Enqueue(("A", 204, 6));
+        fixture.AssertExportRetries(3);
+        Assert.Throws<ArgumentOutOfRangeException>(() => fixture.AssertExportRetries(-1));
+        Assert.Throws<InvalidOperationException>(() => fixture.AssertReplacement("B"));
+        Assert.Throws<InvalidOperationException>(() => fixture.AssertDelivered(2));
+        Assert.Throws<InvalidOperationException>(() => fixture.AssertRetries("A", 0));
+        await pages.ReplaceAsync(new("g1"), "A", new Row(3), default);
+        fixture.AssertReplacement("A", 2);
+        Assert.Throws<InvalidOperationException>(() => fixture.AssertReplacement("A"));
+        Assert.Empty(fixture.Unexpected);
     }
 
     [NativeFact]
@@ -414,11 +645,69 @@ public sealed class HostedPerInputIndexTests
         await Sql($"UPDATE {schema}.flags SET enabled=false");
         while (await worker.RunOnceAsync(ct)) { }
         Assert.Empty(target.Values[("g1","A")]);
-        using var restarted = Index().WatchMappedThrough<MutableDetail, Owner>(d => d.OwnerId, "ticket");
+        var receipts = new List<PublicationReceipt<PublicationContext>>();
+        PostgresPerInputIndex<Row[]> Tagged() => Index().WatchMappedThrough<MutableDetail, Owner>(d => d.OwnerId, "ticket")
+            .CaptureContext<MutableDetail>("detail")
+            .ObservePublication("venue", "terminal", (_, receipt, _) =>
+            {
+                receipts.Add(receipt);
+                return Task.CompletedTask;
+            });
+        using var restarted = Tagged();
         await restarted.InitializeAsync(ct);
         await Sql($"UPDATE {schema}.flags SET enabled=true; UPDATE {schema}.details SET units=3");
         while (await restarted.RunOnceAsync(ct)) { }
         Assert.Equal(3, Assert.Single(target.Values[("g1","A")]).Units);
+
+        Assert.Empty(receipts);
+        const string trace = "00-0123456789abcdef0123456789abcdef-0123456789abcdef-01";
+        await Sql($"""
+            BEGIN; SET LOCAL venue.traceparent='{trace}'; SET LOCAL venue.source_version='rolled';
+            UPDATE {schema}.details SET units=4; ROLLBACK;
+            """);
+        Assert.False(await restarted.RunOnceAsync(ct));
+        await Sql($"""
+            BEGIN; SET LOCAL venue.traceparent='{trace}'; SET LOCAL venue.source_version='first';
+            UPDATE {schema}.details SET units=5; SET LOCAL venue.source_version='last';
+            UPDATE {schema}.details SET units=6; COMMIT;
+            """);
+        var queued = await PostgresPublicationInspection.ReadAsync(db, target.Id.Value, ct);
+        Assert.Equal("mapped", queued.Publication);
+        Assert.Equal("Active", queued.State);
+        Assert.Equal("g1", queued.ActiveGeneration);
+        Assert.Contains(queued.IndirectSources, name => name.Contains("details"));
+        Assert.Contains(queued.DirectSources, name => name.Contains("owner"));
+        Assert.Equal(2, queued.PendingChanges);
+        async Task<PublicationExplanation> Explain(string table, string key) =>
+            (await PostgresPublicationInspection.ExplainAsync(db, target.Id.Value, table, key, ct)).Explanation!;
+        var path = await Explain("details", "x");
+        Assert.Equal("ref_id", path.CaptureColumn);
+        Assert.Equal("ref_id", queued.CaptureColumns[path.Source]);
+        Assert.Equal("A", path.Page);
+        Assert.True(path.PendingChange);
+        Assert.False(path.PagePending);
+        Assert.Equal("Replace", path.ExpectedOperation);
+        Assert.Null((await Explain("flags", "x' OR true --")).Page);
+        await Assert.ThrowsAsync<ArgumentException>(() => Explain("unknown", "x"));
+        using var resumed = Tagged();
+        await resumed.InitializeAsync(ct);
+        while (await resumed.RunOnceAsync(ct)) { }
+        Assert.Equal(new PublicationContext("terminal","detail",trace,"last"), Assert.Single(receipts).Source.Context);
+        Assert.Equal(6, Assert.Single(target.Values[("g1","A")]).Units);
+        var drained = await PostgresPublicationInspection.ReadAsync(db, target.Id.Value, ct);
+        Assert.Equal(0, drained.PendingChanges);
+        Assert.Equal(0, drained.PendingInputs);
+        Assert.False((await Explain("details", "x")).PendingChange);
+        await Sql($"UPDATE {schema}.owner SET site='B'");
+        Assert.True((await Explain("owner", "A")).PagePending);
+        Assert.True((await Explain("details", "x")).PagePending);
+        Assert.Equal("B", (await Explain("details", "x")).Page);
+        await Sql($"UPDATE {schema}.details SET units=units");
+        await Sql($"INSERT INTO {schema}.details SELECT 'extra-'||n, 1 FROM generate_series(1,1001) n");
+        Assert.Null((await Explain("details", "absent")).PendingChange);
+        Assert.True((await Explain("details", "x")).PendingChange);
+        using var untagged = Index().WatchMappedThrough<MutableDetail, Owner>(parentKeyColumn: "ticket");
+        await Assert.ThrowsAsync<InvalidOperationException>(() => untagged.InitializeAsync(ct));
 
         await Sql($"""
             CREATE OR REPLACE VIEW {schema}.tickets AS SELECT o.ticket AS id, o.site FROM {schema}.owner o
@@ -583,6 +872,9 @@ public sealed class HostedPerInputIndexTests
         target.Values.Clear();
         await using var change = db.CreateCommand($"INSERT INTO {leaf} VALUES ('A'); UPDATE {leaf} SET parent_location='B'");
         await change.ExecuteNonQueryAsync();
+        var routed = await PostgresPublicationInspection.ExplainAsync(db, target.Id.Value, leaf, "B");
+        Assert.Equal("Fixed", routed.Explanation!.Route);
+        Assert.True(routed.Explanation.PagePending);
         await using var rollback = db.CreateCommand($"BEGIN; UPDATE {leaf} SET parent_location='U'; ROLLBACK");
         await rollback.ExecuteNonQueryAsync();
         while (await worker.RunOnceAsync()) { }

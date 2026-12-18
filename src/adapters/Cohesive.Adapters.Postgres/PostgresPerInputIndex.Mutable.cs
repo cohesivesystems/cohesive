@@ -88,12 +88,14 @@ public sealed partial class PostgresPerInputIndex<TResult>
             await using var resolve = new NpgsqlCommand($"""
                 WITH changes AS (
                     DELETE FROM {queue} WHERE seq IN (SELECT seq FROM {queue} ORDER BY seq LIMIT 256)
-                    RETURNING key
+                    RETURNING key{ExtraColumn}
                 ), pages AS (
-                    INSERT INTO {schema}.dirty
-                    SELECT DISTINCT p.{QuoteColumn(route.Page)} COLLATE "C", statement_timestamp()
+                    INSERT INTO {schema}.dirty(key,queued{ExtraColumn})
+                    SELECT DISTINCT ON (p.{QuoteColumn(route.Page)} COLLATE "C")
+                        p.{QuoteColumn(route.Page)} COLLATE "C", statement_timestamp(){ExtraColumn}
                     FROM changes c JOIN {route.ParentTable} p ON p.{QuoteColumn(route.ParentKey)} = c.key
-                    ORDER BY 1 ON CONFLICT (key) DO UPDATE SET key=excluded.key
+                    ORDER BY 1{(contextPrefix == null ? "" : ", (c.edit->>'Sequence')::bigint DESC NULLS LAST")}
+                    ON CONFLICT (key) DO UPDATE SET {MergeEdit}
                 )
                 SELECT EXISTS (SELECT FROM changes)
                 """, conn, tx);

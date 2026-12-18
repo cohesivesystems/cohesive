@@ -1,0 +1,15 @@
+{
+  "author": "Cohesive",
+  "identity": "Cohesive.Publication.Test",
+  "name": "Cohesive publication fixture smoke test",
+  "shortName": "cohesive-publication-test",
+  "classifications": ["Test"],
+  "tags": { "language": "C#", "type": "project" },
+  "symbols": {
+    "application": {
+      "type": "parameter", "datatype": "text", "isRequired": true,
+      "description": "Path from the generated project to the application csproj",
+      "replaces": "PublicationTarget.csproj"
+    }
+  }
+}

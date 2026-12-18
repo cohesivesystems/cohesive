@@ -126,7 +126,7 @@ internal static class SdkCatalog
             "Publish per-input query results with PostgresPerInputIndex, WatchMapped and WatchMappedThrough.",
             "Elasticsearch search cutover capture mutable owner indirect changes view dependencies trigger CDC alias " +
             "direct writers rebuild publish publication ElasticPerInputDocuments PrepareIndex DefinePerInput PublishOnDemand " +
-            "ObservePublication telemetry tracing lag retries acknowledgement outbox",
+            "PublicationOutbox StageAsync ReadByTableAsync TryParseTraceparent traceparent FromHeaders IsSampled ExecuteTaggedAsync PublicationTag PublicationScanMeter AssertExportRetries WaitUntilReadyAsync WaitForDeliveryAsync scan entries CaptureContext PublicationContext ElasticPublicationFixture publication test fixture template cohesive-publication-test AssertDelivery ObservePublication telemetry tracing lag retries acknowledgement outbox",
             "Use Materialization.DefinePerInput(id, query). Declare Route<T>(row => row.Key) only for direct " +
             "sources whose input key cannot be inferred. Call PrepareIndex(reader, inputs, target) with the prepared " +
             "PostgreSQL reader, complete baseline keys and a generation-aware target such as ElasticPerInputDocuments.\n\n" +
@@ -138,7 +138,9 @@ internal static class SdkCatalog
             "Host the index once. For explicit cutover call PublishOnDemand with a transient retry predicate before startup, " +
             "then RequestPublicationAsync. Serve source reads until StatusAsync reports Active > 0. " +
             "ObservePublication reads optional edit context in the page snapshot and enqueues an active replacement " +
-            "receipt with lag and retries in the claim transaction. See cohesive snippet ObservePublication.",
+            "receipt with lag and retries in the claim transaction. Use PublicationTag.FromHeaders with ExecuteTaggedAsync for a validated " +
+            "transactional write and context.IsSampled() to select trace fields. See snippets CaptureContext, ExecuteTaggedAsync " +
+            "PublicationOutbox and ElasticPublicationFixture for writes, durable HTTP 204 export, readiness and per-table scan costs.",
             "VenueCapture.cs"),
         new("materialization", "Cohesive.Adapters.Postgres",
             "Maintain a persisted view asynchronously with MaterializeAsyncRows.",
@@ -167,6 +169,10 @@ internal static class SdkCatalog
 
     internal static readonly IReadOnlyList<Example> Examples = Array.AsReadOnly<Example>(
     [
+        new(Capture, "PublicationOutbox", "Stage JSON in the claim transaction. Host the same queue to retry delivery until HTTP 204."),
+        new(Capture, "ExecuteTaggedAsync", "Validate traceparent with PublicationTag.FromHeaders and run a tagged command in an owned transaction."),
+        new(Capture, "CaptureContext", "Capture transaction settings for direct and indirect changes without custom triggers."),
+        new(Capture, "ElasticPublicationFixture", PublicationTemplate),
         new(Capture, "ObservePublication", "Associate an edit with the active page and enqueue a receipt for independent export."),
         new(Capture, "WatchMapped", "Bind a direct page key through the prepared reader. Register each source once."),
         new(Capture, "WatchMappedThrough", "The parent carries the page key. For a single proven join to its identity the selector is optional."),
@@ -191,6 +197,10 @@ internal static class SdkCatalog
         new(ExternalPostgres, "ReadTable", "Map externally owned tables with explicit keys and scalar guarantees."),
         new(ExternalPostgres, "ReadAsync", "Bind the query once and pass a typed parameter to the reader.")
     ]);
+
+    internal const string PublicationTemplate =
+        "dotnet new cohesive-publication-test --application ../../src/App/App.csproj -o tests/Publication.Tests";
+
 
     internal static Example FindExample(string name, string? topic = null) =>
         Examples.SingleOrDefault(e => e.Name.Equals(name, StringComparison.OrdinalIgnoreCase)
