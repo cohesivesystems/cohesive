@@ -10,9 +10,18 @@ use crate::plan::{
 };
 use crate::sql::{Dialect, Expr, Op, Select, col, param};
 
+/// Preserve dependency order even when a path crosses adapters.
+#[derive(serde::Serialize)]
+pub(crate) enum Acquisition {
+    Table(usize),
+    Document(usize),
+}
+
 /// Physical acquisition of one distinct key set after its referring batch.
 #[derive(serde::Serialize)]
 pub(crate) struct Lookup {
+    /// When present, the matched intermediate supplies both fields.
+    pub(crate) parent: Option<String>,
     /// None selects the page of roots. Some selects a child batch by slot.
     pub(crate) child: Option<usize>,
     pub(crate) foreign_key: String,
@@ -43,26 +52,54 @@ impl Lookup {
         &'b self,
         roots: &'a [Json],
         children: &'a [Vec<Json>],
+        snapshot: &'a Object,
         dependencies: &mut Vec<(&'b str, String, String)>,
     ) -> Check<std::collections::BTreeSet<&'a str>> {
-        let requests = self.requests(roots, children)?;
-        let keys = requests.iter().map(|&(key, _)| key).collect();
+        let pairs: std::collections::BTreeSet<_> = if let Some(parent) = &self.parent {
+            let rows = snapshot
+                .get(parent)
+                .and_then(Json::as_array)
+                .ok_or_else(|| format!("missing lookup batch {parent}"))?;
+            // Resolve only through matched intermediates. Distinct paths
+            // can converge on the same (key, root) in a child collection.
+            let mut links = std::collections::HashMap::with_capacity(rows.len());
+            for link in self.links(rows) {
+                let (key, id) = link?;
+                if links.insert(id, key).is_some() {
+                    return Err(format!("{parent}: duplicate lookup key"));
+                }
+            }
+            dependencies
+                .iter()
+                .filter(|(name, _, _)| *name == parent)
+                .filter_map(|(_, id, root)| links.get(id.as_str()).map(|&key| (key, root.clone())))
+                .collect()
+        } else {
+            self.requests(roots, children)?
+        };
+        let keys = pairs.iter().map(|&(key, _)| key).collect();
         dependencies.extend(
-            requests
+            pairs
                 .into_iter()
-                .map(|(key, owner)| (self.input.as_str(), key.to_owned(), owner.to_owned())),
+                .map(|(key, root)| (self.input.as_str(), key.to_owned(), root)),
         );
         Ok(keys)
     }
 
     /// Collect requests before consulting the directory. Each request
     /// survives even if the target is absent or selected by many rows.
-    pub(crate) fn requests<'a>(
+    fn requests<'a>(
         &self,
         roots: &'a [Json],
         children: &'a [Vec<Json>],
-    ) -> Check<std::collections::BTreeSet<(&'a str, &'a str)>> {
+    ) -> Check<std::collections::BTreeSet<(&'a str, String)>> {
         let referring = self.child.map_or(roots, |slot| children[slot].as_slice());
+        self.links(referring)
+            .map(|link| link.map(|(key, owner)| (key, owner.to_owned())))
+            .collect()
+    }
+
+    fn links<'a>(&self, referring: &'a [Json]) -> impl Iterator<Item = Check<(&'a str, &'a str)>> {
         referring
             .iter()
             // A null reference makes no request. Projection still validates
@@ -77,7 +114,6 @@ impl Lookup {
                 };
                 Ok((key(&self.foreign_key)?, key(&self.owner)?))
             })
-            .collect()
     }
 }
 
@@ -91,6 +127,7 @@ pub struct BackfillPlan {
     pub(crate) first: String,
     pub(crate) after: String,
     pub(crate) children: Vec<String>,
+    pub(crate) order: Vec<Acquisition>,
     pub(crate) lookups: Vec<TableLookup>,
     pub(crate) documents: Vec<DocumentLookup>,
     pub(crate) max_roots: i64,
@@ -162,6 +199,7 @@ impl BackfillPlan {
         let mut children = Vec::new();
         let mut documents = Vec::new();
         let mut lookups = Vec::new();
+        let mut order = Vec::new();
         let sources = std::iter::once((None, &spec.optional)).chain(
             spec.children
                 .iter()
@@ -171,16 +209,28 @@ impl BackfillPlan {
         for (slot, optional) in sources {
             for edge in optional.iter().flatten() {
                 let input = &edge.input;
+                let owner = match &edge.parent {
+                    Some(parent) => {
+                        &optional
+                            .iter()
+                            .flatten()
+                            .find(|e| e.input.name == *parent)
+                            .ok_or("missing lookup parent")?
+                            .input
+                            .key
+                    }
+                    None => slot.map_or(&spec.root.key, |i| &spec.children[i].owner),
+                };
                 let request = Lookup {
-                    child: slot,
-                    owner: slot
-                        .map_or(&spec.root.key, |i| &spec.children[i].owner)
-                        .clone(),
+                    parent: edge.parent.clone(),
+                    child: slot.filter(|_| edge.parent.is_none()),
+                    owner: owner.clone(),
                     foreign_key: edge.foreign_key.clone(),
                     input: input.name.clone(),
                 };
                 if let Ok(table) = binding(&input.name) {
                     let (key, query) = acquisition(table, input, None)?;
+                    order.push(Acquisition::Table(lookups.len()));
                     lookups.push(TableLookup {
                         request,
                         sql: keyed(query, col("t", &key).binary_text())?,
@@ -219,6 +269,7 @@ impl BackfillPlan {
                 {
                     return Err(format!("{}: lookup key must map to _id", input.name));
                 }
+                order.push(Acquisition::Document(documents.len()));
                 documents.push(DocumentLookup {
                     request,
                     domain: source.domain.clone(),
@@ -244,6 +295,7 @@ impl BackfillPlan {
             return Err("unexpected MongoDB bindings".into());
         }
         Ok(Self {
+            order,
             documents,
             lookups,
             mapping,
@@ -332,7 +384,7 @@ impl BackfillPlan {
 
     #[cfg(feature = "databases")]
     pub(crate) fn tracks_dependencies(&self) -> bool {
-        !self.lookups.is_empty() || !self.documents.is_empty()
+        !self.order.is_empty()
     }
 
     /// Additional named resources for rebuilds and incremental refresh.
@@ -354,7 +406,7 @@ impl BackfillPlan {
     pub fn explain(&self) -> Json {
         json!({"mapping":self.mapping.spec,"revision":self.revision(),"domain":self.domain,
             "table":self.table,"key":self.key,"maxRoots":self.max_roots,"sourceRows":self.source_rows,
-            "byKeys":self.by_keys,"postgresLookups":self.lookups,"mongodb":self.documents,"first":self.first,"after":self.after,"children":self.children})
+            "order":self.order,"byKeys":self.by_keys,"postgresLookups":self.lookups,"mongodb":self.documents,"first":self.first,"after":self.after,"children":self.children})
     }
 
     #[cfg(feature = "databases")]
@@ -400,8 +452,39 @@ mod tests {
     use super::*;
 
     #[test]
+    fn propagate_only_matched_owners_and_deduplicate_converging_paths() {
+        let edge = Lookup {
+            child: None,
+            parent: Some("units".into()),
+            owner: "id".into(),
+            foreign_key: "kind".into(),
+            input: "kinds".into(),
+        };
+        let mut dependencies = vec![
+            ("units", "one".into(), "A".into()),
+            ("units", "two".into(), "A".into()),
+            ("units", "one".into(), "B".into()),
+            ("units", "absent".into(), "C".into()),
+            ("other", "one".into(), "D".into()),
+        ];
+        let snapshot = json!({"units":[{"id":"one","kind":"x"},{"id":"two","kind":"x"}]});
+        let keys = edge
+            .collect_keys(&[], &[], snapshot.as_object().unwrap(), &mut dependencies)
+            .unwrap();
+        assert_eq!(keys.into_iter().collect::<Vec<_>>(), ["x"]);
+        assert_eq!(
+            &dependencies[5..],
+            [
+                ("kinds", "x".into(), "A".into()),
+                ("kinds", "x".into(), "B".into()),
+            ]
+        );
+    }
+
+    #[test]
     fn requests_keep_shared_and_missing_owners_without_directory_rows() {
         let edge = Lookup {
+            parent: None,
             child: Some(0),
             owner: "load".into(),
             foreign_key: "facility".into(),
@@ -416,7 +499,11 @@ mod tests {
         let pairs = edge.requests(&[], &children).unwrap();
         assert_eq!(
             pairs.into_iter().collect::<Vec<_>>(),
-            [("missing", "A"), ("shared", "A"), ("shared", "B")]
+            [
+                ("missing", "A".into()),
+                ("shared", "A".into()),
+                ("shared", "B".into())
+            ]
         );
         let root = Lookup {
             child: None,

@@ -39,16 +39,18 @@ structure MappingLookup where
   input : MappingSource
   /-- Optional invocation argument and exact text field on the target. -/
   whereEq? : Option (String × String) := none
+  /-- Earlier optional input supplying this reference. Omission starts at the local row. -/
+  parent? : Option String := none
   deriving Lean.ToJson
 
-/-- A collection ordered by numeric sequence and then ordinal child ID. -/
+/-- A collection ordered by optional numeric sequence then ordinal child ID. -/
 structure MappingChildren where
   /-- Name of the output array. -/
   label : String
   /-- Child column referencing the root key. -/
   owner : String
-  /-- Ascending signed integer field. -/
-  sequence : String
+  /-- Optional ascending signed integer field. -/
+  sequence? : Option String
   /-- Source of projected child rows. -/
   input : MappingSource
   /-- Optional child-to-one edges. Absent targets supply null for each selected column. -/
@@ -203,6 +205,17 @@ structure Lookup (s : Shape) where
   an exact match after all mandatory references have been checked. -/
   whereEq? : Option (String × Path row text) := none
 
+/-- A named nullable scalar with the full typed traversal that supplies it. -/
+structure Selection (s : Shape) where
+  /-- Catalog inferred from the authored relation. -/
+  {db : Shape}
+  /-- Final primitive type before null propagation. -/
+  {kind : Scalar}
+  /-- Public field in the driver or child record. -/
+  label : String
+  /-- Each matched intermediate supplies the next reference. -/
+  path : LookupPath db s kind
+
 /-- A root-to-many relationship. -/
 structure Children where
   /-- Child row type inferred from the input. -/
@@ -213,10 +226,10 @@ structure Children where
   input : Input row
   /-- Child field referencing its owner. -/
   owner : Path row text
-  /-- Primary sort key. Ties use the child identity. -/
-  sequence : Path row integer
+  /-- Optional primary sort key. Ties and omission use the child identity. -/
+  sequence : Option (Path row integer)
   /-- Optional projections preserve each child occurrence. -/
-  optional : List (Lookup row) := []
+  optional : List (Selection row) := []
 
 /-- Typed source of an immutable snapshot mapping. -/
 structure Mapping (s : Shape) where
@@ -233,7 +246,7 @@ structure Mapping (s : Shape) where
   /-- Independent child collections. -/
   children : List Children := []
   /-- Optional scalar lookups on the driver itself. -/
-  optional : List (Lookup s) := []
+  optional : List (Selection s) := []
 
 private def direct (p : Path s k) : Except String String :=
   match p.directName with
@@ -254,16 +267,14 @@ private def ownerKey (key : Path s text) (condition : Expr s l flag) :
 
 private def mappingFields {s parent db : Shape} (key : Path s text) (ownerLabel : Option String) :
     {out : Shape} → ChildProjection s parent db out →
-    Except String (List (ProjectedField s) × List (Lookup s) × List Children)
+    Except String (List (ProjectedField s) × List (Selection s) × List Children)
   | .nil, .nil => pure ([], [], [])
   | .field label (.scalar _) _, .cons (.value (.left p)) rest => do
     let (columns, links, children) ← mappingFields key ownerLabel rest
     return (⟨label, .field p⟩ :: columns, links, children)
-  | .field label (.nullable _) _, .cons (.optional rel id via col) rest => do
+  | .field label (.nullable _) _, .cons (.optional path) rest => do
     let (columns, links, children) ← mappingFields key ownerLabel rest
-    let name ← direct rel
-    let edge : Lookup s := { name, via, input := { name, key := id, columns := ⟨[⟨label, .field col⟩]⟩ } }
-    return (columns, edge :: links, children)
+    return (columns, { label, path } :: links, children)
   | .field label (.collection _) _, .cons (.keyed rel id condition seq proj) rest => do
     if let some outer := ownerLabel then
       throw s!"{outer}.{label}: rooted execution supports one collection level"
@@ -316,14 +327,21 @@ private def Change.keys (c : Change row) (key owner : Path row text) :
     keys := root :: keys
   return keys.reverse.eraseDups
 
-private def lookupImpact (edges : List (Lookup parent)) (name : String) (c : Change row) :
+-- A change to any hop routes through that input's own reverse entries.
+private def pathImpact (name : String) (c : Change row) :
+    LookupPath db s k → Except String (Option Wire.Runtime.RootedImpact)
+  | .field _ => pure none
+  | .step (l := target) rel key _ rest => do
+    if (← direct rel) != name then return ← pathImpact name c rest
+    if h : target = row then
+      let id : Path row text := h ▸ key
+      return some ⟨← c.keys id id, some name⟩
+    throw s!"{name}: lookup shape mismatch"
+
+private def lookupImpact (edges : List (Selection parent)) (name : String) (c : Change row) :
     Except String (Option Wire.Runtime.RootedImpact) := do
   for edge in edges do
-    if name == edge.input.name then
-      if h : edge.row = row then
-        let key : Path row text := h ▸ edge.input.key
-        return some ⟨← c.keys key key, some name⟩
-      throw s!"{name}: lookup shape mismatch"
+    if let some impact ← pathImpact name c edge.path then return some impact
   return none
 
 /-- Route a delivery through a root identity, a collection owner or a
@@ -387,28 +405,40 @@ private def checkIdentity (id : String) (revision : Nat) (source : String) : Exc
   if id.isEmpty || source.isEmpty || revision == 0 || revision >= 2^53 then
     throw "invalid mapping identity"
 
-private def lowerOptional (input : Wire.MappingSource) (links : List (Lookup s)) :
+-- Emit prefixes before their consumers. Repeated paths through the same
+-- input share one acquisition, even when the prefix contributes no column.
+private def lowerPath (label : String) (parent : Option String) :
+    LookupPath db s k → Except String (List Wire.MappingLookup)
+  | .field _ => throw "optional lookup requires a target"
+  | .step rel key via rest => do
+    let name ← direct rel
+    let columns ← match rest with
+      | .field col => pure [ProjectedField.mk (output := .scalar _) label (.field col)]
+      | _ => pure []
+    let target ← lowerInput { name, key, columns := ⟨columns⟩ }
+    unless target.nullable.isEmpty do throw s!"nullable lookup target {name}"
+    let edge : Wire.MappingLookup := ⟨name, ← referenceField via, target, none, parent⟩
+    match rest with
+    | .field _ => return [edge]
+    | .step .. => return edge :: (← lowerPath label (some name) rest)
+
+private def lowerOptional (input : Wire.MappingSource) (links : List (Selection s)) :
     Except String (Option (List Wire.MappingLookup)) := do
   let mut edges : List Wire.MappingLookup := []
   let mut labels := input.columns.map Prod.fst
-  for edge in links do
-    let fk ← referenceField edge.via
-    let target ← lowerInput edge.input
-    if edge.name.isEmpty || edges.any (fun e => e.relationship == edge.name && e.input.name != target.name) ||
-        edge.whereEq?.isSome ||
-        !target.nullable.isEmpty || target.columns.isEmpty then throw s!"invalid optional lookup in {input.name}"
-    for (label, _) in target.columns do
-      if labels.contains label then throw s!"duplicate projection label {label}"
-      labels := label :: labels
-    -- Fuse repeated selections of the same target into one physical request.
-    if let some old := edges.find? (·.input.name == target.name) then
-      unless old.foreignKey == fk && old.relationship == edge.name && old.input.key == target.key &&
-          old.input.fields == target.fields do
-        throw s!"conflicting lookup {target.name}"
-      edges := edges.map fun e => if e.input.name == target.name then
-        { e with input := { e.input with columns := e.input.columns ++ target.columns } } else e
-    else
-      edges := edges ++ [⟨edge.name, fk, target, none⟩]
+  for link in links do
+    if link.label.isEmpty || labels.contains link.label then throw s!"invalid projection label {link.label}"
+    labels := link.label :: labels
+    for edge in ← lowerPath link.label none link.path do
+      let target := edge.input
+      if let some old := edges.find? (·.input.name == target.name) then
+        unless old.foreignKey == edge.foreignKey && old.parent? == edge.parent? &&
+            old.input.key == target.key && old.input.fields == target.fields do
+          throw s!"conflicting lookup {target.name}"
+        edges := edges.map fun e => if e.input.name == target.name then
+          { e with input := { e.input with columns := e.input.columns ++ target.columns } } else e
+      else
+        edges := edges ++ [edge]
   return if edges.isEmpty then none else some edges
 
 /-- Resolve typed paths and check every input and output name before export. -/
@@ -420,12 +450,12 @@ def Mapping.lower (m : Mapping s) : Except String Wire.RootedSpec := do
     if key == root.key then throw "expected a distinct foreign key"
     let condition ← l.whereEq?.mapM fun (arg, path) => do
       return (arg, ← direct path)
-    return Wire.MappingLookup.mk l.name key (← lowerInput l.input) condition
+    return Wire.MappingLookup.mk l.name key (← lowerInput l.input) condition none
   let children ← m.children.mapM fun c => do
     let input ← lowerInput c.input
     let owner ← direct c.owner
     if input.nullable.contains owner then throw "nullable child owner"
-    return Wire.MappingChildren.mk c.label owner (← direct c.sequence) input (← lowerOptional input c.optional)
+    return Wire.MappingChildren.mk c.label owner (← c.sequence.mapM direct) input (← lowerOptional input c.optional)
   let optional ← lowerOptional root m.optional
   let rootEdges := lookups ++ optional.getD []
   let inputs := root.name :: (rootEdges.map (·.input.name) ++ children.map (·.input.name) ++

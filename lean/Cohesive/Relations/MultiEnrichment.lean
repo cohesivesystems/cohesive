@@ -5,6 +5,48 @@ import Std.Data.HashSet
 
 namespace Cohesive
 
+/-- One scalar selected through a chain of optional to-one relationships.
+Each step sees only a matched row of the preceding input. -/
+inductive LookupPath (db : Shape) : Shape → Scalar → Type where
+  /-- Read the final value. -/
+  | field (column : Path row (.scalar k)) : LookupPath db row k
+  /-- Skip the remainder if the reference or target is absent. -/
+  | step (input : Path db (.collection l)) (key : Path l text)
+      (via : TextReference row) (next : LookupPath db l k) : LookupPath db row k
+
+namespace LookupPath
+open Enrichment (Failure)
+
+/-- Count occurrences before projecting. A null key never requests a target. -/
+def resolve (id : Option String) (matchesFor : String → List α)
+    (next : α → Except Failure (Option β)) : Except Failure (Option β) := do
+  let some key := id | return none
+  if key.isEmpty then throw .invalidKey
+  let some hit ← Enrichment.resolve (matchesFor key) some (some ()) (fun _ => none) | return none
+  next hit
+
+/-- Follow each present link in the same immutable catalog. -/
+def eval (snapshot : Record db) : LookupPath db s k → Record s → Except Failure (Option k.Val)
+  | .field column, row => .ok (some (column.read row))
+  | .step rel key via rest, row =>
+    resolve (via.read row) (fun id => (rel.read snapshot).filter fun y => key.read y == id)
+      (rest.eval snapshot)
+
+/-- Only inputs named along the path can affect its value. -/
+def same (a b : Record db) : LookupPath db s k → Prop
+  | .field _ => True
+  | .step rel _ _ rest => rel.read a = rel.read b ∧ rest.same a b
+
+theorem independent (a b : Record db) (path : LookupPath db s k) (h : path.same a b) :
+    path.eval a = path.eval b := by
+  induction path with
+  | field => rfl
+  | step rel key via rest ih =>
+    rw [same] at h
+    funext x
+    simp only [eval, h.1, ih h.2]
+end LookupPath
+
 /- The same field algebra describes a driver and every selected child.
 The parent slot is empty at the top and for a closed named projection.
 Lean requires recursive fields whose row index changes to be defined
@@ -13,22 +55,26 @@ an author callback. -/
 mutual
   /-- A field over its source row, the local parent and a shared catalog. -/
   inductive EnrichmentField : Shape → Shape → Shape → Contract → Type where
+    /-- Project a local expression. -/
     | value : Expr row parent k → EnrichmentField row parent db k
+    /-- Resolve at most one match with an optional fallback. -/
     | single : Path db (.collection l) → Expr row l flag → Expr row l k →
         Option (Expr row .nil k) → EnrichmentField row parent db k
+    /-- Project all matching rows in input order. -/
     | gather : Path db (.collection l) → Expr row l flag → Project row l item →
         EnrichmentField row parent db (.collection item)
     /-- Exact identity lookup. Absence supplies null and ambiguity fails. -/
-    | optional (input : Path db (.collection l)) (key : Path l text)
-        (via : TextReference row) (column : Path l (.scalar k)) : EnrichmentField row parent db (.nullable k)
+    | optional (path : LookupPath db row k) : EnrichmentField row parent db (.nullable k)
     /-- Correlate before checking key uniqueness and ordering within this owner. -/
     | keyed (rel : Path db (.collection l)) (key : Path l text)
-        (pred : Expr row l flag) (sequence : Path l integer) (project : ChildProjection l row db item) :
+        (pred : Expr row l flag) (sequence : Option (Path l integer)) (project : ChildProjection l row db item) :
         EnrichmentField row parent db (.collection item)
 
   /-- Recursive storage for a keyed projection with its immediate owner bound. -/
   inductive ChildProjection : Shape → Shape → Shape → Shape → Type where
+    /-- Finish the child record. -/
     | nil : ChildProjection row parent db .nil
+    /-- Add a named field to the child record. -/
     | cons : EnrichmentField row parent db k → ChildProjection row parent db tail →
         ChildProjection row parent db (.field name k tail)
 end
@@ -50,7 +96,7 @@ def EnrichmentField.bindParent : EnrichmentField l .nil db k → EnrichmentField
       (fun p => (Project.emptyPath p rfl).elim) e)
   | .single r p e f => .single r p e f
   | .gather r p e => .gather r p e
-  | .optional r k ref col => .optional r k ref col
+  | .optional path => .optional path
   | .keyed r k p n fields => .keyed r k p n fields
 
 /-- Embed a standalone selection with the caller's parent scope. -/
@@ -70,22 +116,20 @@ def validKeys (key : Path l text) (rows : List (Record l)) : Bool := Id.run do
     seen := seen.insert id
   return true
 
+/-- Identity provides a total order alone or as the final tie-breaker. -/
+def childOrder (key : Path l text) (sequence : Option (Path l integer)) :
+    List (Catalog.PageKey l .nil) :=
+  sequence.toList.map Catalog.PageKey.number ++ [.string key]
+
 /-- Validate and order each group before interpreting the selection. A filtered
 scan and a prepared bucket use exactly this operation. -/
-def keyedRows (key : Path l text) (sequence : Path l integer)
+def keyedRows (key : Path l text) (sequence : Option (Path l integer))
     (project : Record l → Except Failure (Record item))
     (rows : List (Record l)) : Except Failure (List (Record item)) :=
   if validKeys key rows then
-    let keys : List (Catalog.PageKey l .nil) := [.number sequence, .string key]
+    let keys : List (Catalog.PageKey l .nil) := childOrder key sequence
     (Catalog.orderRows keys rows).mapM project
   else .error .invalidKey
-
-/-- Resolve the optional scalar by occurrence, even when two rows agree. -/
-def optionalValue (id : Option String) (col : Path l (.scalar k))
-    (matchesFor : String → List (Record l)) : Except Failure (Option k.Val) := do
-  let some key := id | return none
-  if key.isEmpty then throw .invalidKey
-  Enrichment.resolve (matchesFor key) (fun z => some (col.read z)) (some ()) (fun _ => none)
 
 mutual
   /-- Interpret a selection in a lexical scope with a typed parent slot. -/
@@ -96,8 +140,7 @@ mutual
       Enrichment.resolve (pred.matchingRows (rel.read db) x) (fun y => v.eval x y)
         fallback (fun f => f.eval x ())
     | .gather rel pred proj => .ok (proj.gather pred (rel.read db) x)
-    | .optional rel key via col =>
-      optionalValue (via.read x) col (fun id => (rel.read db).filter fun y => key.read y == id)
+    | .optional path => path.eval db x
     | .keyed rel key pred seq proj =>
       keyedRows key seq (fun y => projectRow db x y proj) (pred.matchingRows (rel.read db) x)
 
@@ -108,17 +151,18 @@ mutual
     | .cons v tail => do return (← selectField db x y v, ← projectRow db x y tail)
 end
 
+/-- Evaluate a single selection without a parent binding. -/
 def evaluate (db : Record c) (x : Record s) (v : EnrichmentField s .nil c k) :=
   selectField db () x v
 
+/-- Conditions for one selection to resolve successfully. -/
 def fieldValid (db : Record c) (x : Record s) : EnrichmentField s .nil c k → Prop
   | .single rel pred _ fallback =>
     Enrichment.admissible (pred.matchingRows (rel.read db) x) fallback
-  | .optional rel key via col =>
-    ∃ y, optionalValue (via.read x) col (fun id => (rel.read db).filter fun y => key.read y == id) = .ok y
+  | .optional path => ∃ y, path.eval db x = .ok y
   | .keyed rel key pred seq proj =>
     let rows := pred.matchingRows (rel.read db) x
-    let keys : List (Catalog.PageKey _ .nil) := [.number seq, .string key]
+    let keys : List (Catalog.PageKey _ .nil) := childOrder key seq
     validKeys key rows ∧ ∃ ys, (Catalog.orderRows keys rows).mapM (fun y => projectRow db x y proj) = .ok ys
   | _ => True
 
@@ -166,6 +210,7 @@ theorem attach_eval (e : MultiEnrichment l c t) (db : Record c) (owner : Record 
     rw [attach, projectRow, head, ih, apply]
     cases evaluate db row v <;> cases apply tail db row <;> rfl
 
+/-- Require every field to resolve for this source row. -/
 def Valid : MultiEnrichment s c t → Record c → Record s → Prop
   | .nil, _, _ => True
   | .cons v tail, db, x => fieldValid db x v ∧ Valid tail db x
@@ -176,7 +221,7 @@ mutual
     | .value _ => True
     | .single rel _ _ _ => rel.read a = rel.read b
     | .gather rel _ _ => rel.read a = rel.read b
-    | .optional rel .. => rel.read a = rel.read b
+    | .optional path => path.same a b
     | .keyed rel _ _ _ proj => rel.read a = rel.read b ∧ SameLookups a b proj
 
   /-- Follow all dependencies of nested selections. -/
@@ -190,6 +235,7 @@ mutual
       (v : EnrichmentField s p c k) (same : SameInput a b v) :
       selectField a owner x v = selectField b owner x v := by
     cases v <;> simp_all only [SameInput, selectField]
+    case optional path => rw [path.independent a b same]
     case keyed proj => simp only [row_independent a b x _ proj same.2]
 
   private theorem row_independent (a b : Record c) (x : Record s) (y : Record l)
@@ -213,6 +259,7 @@ theorem success_iff (x : Record s) :
     simp only [apply]
     cases evaluate db x v <;> cases apply tail db x <;> simp [Except.map]
 
+/-- Project in source order, retaining the failing index on error. -/
 def applyAll (xs : List (Record s)) := Enrichment.batch (e.apply db) xs 0
 
 theorem total_iff (xs : List (Record s)) :
@@ -228,6 +275,7 @@ theorem source_order {xs : List (Record s)} {ys : List (Record t)}
     ys[i]?.map Except.ok = xs[i]?.map (e.apply db) :=
   (Enrichment.batch_order ok).2 i
 
+/-- Find the selection for a typed output path. -/
 def field (dst : Path t k) := Projection.atPath (fun q v => descend q v) dst e
 
 theorem read_apply (dst : Path t k) {x : Record s} {y : Record t}

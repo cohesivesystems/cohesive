@@ -138,6 +138,25 @@ admission. The existing required lookup still requires every
 present foreign key to resolve. Rooted inputs may declare nullable text directly.
 Ordinary entity layouts still reject it.
 
+A keyed collection uses ordinal identity order when you omit `orderBy`.
+With an integer order column, identity breaks ties. Each collection groups
+its own matches by owner, so two Shipments and two Stops yield two of each.
+
+An optional selection may continue from a matched row. For example, given
+a Load `l`, the Equipment row supplies the Type key.
+
+```lean
+EquipmentType := lookup optional e in equipment key e.id via l.equipmentId select
+  lookup optional t in equipmentTypes key t.id via e.typeId select t.name
+```
+
+Every hop binds its own row. Missing Equipment ends the path with null.
+[LookupPaths.lean](../Tests/LookupPaths.lean) checks shared prefixes,
+absent intermediates and children without sequence numbers. The prepared
+Lean interpreter proves that hash probes agree with the reference scan.
+See [placement and refresh](Storage.md#follow-optional-paths-across-stores)
+for the PostgreSQL and MongoDB interpretation.
+
 Lean can compose relations recursively. Rust supports one collection level
 and optional scalar lookups on both driver and child rows. A second collection
 level produces a diagnostic with its field path during specialization. Multiple columns selected through the same edge share one

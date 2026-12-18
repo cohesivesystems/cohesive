@@ -9,7 +9,7 @@ use crate::host::mongo;
 use crate::{
     BackfillPlan,
     plan::{
-        rooted::RootedImpact,
+        rooted::{Acquisition, RootedImpact},
         runtime::{RootedCheckpoint, RootedStatus},
     },
 };
@@ -546,22 +546,23 @@ impl BackfillPlan {
         }
         let mut snapshot = serde_json::Map::new();
         let mut dependencies = Vec::new();
-        for lookup in &self.lookups {
-            let keys = lookup
-                .request
-                .collect_keys(&roots, &children, &mut dependencies)?;
-            let ids: Vec<_> = keys.into_iter().map(str::to_owned).collect();
-            let rows = related(tx, &lookup.sql, &ids, self.source_rows).await?;
-            snapshot.insert(lookup.request.input.clone(), Json::Array(rows));
-        }
-        #[cfg(feature = "mongodb")]
-        for (lookup, reader) in self.documents.iter().zip(readers) {
-            let keys = lookup
-                .request
-                .collect_keys(&roots, &children, &mut dependencies)?;
-            reader
-                .acquire(keys, self.source_rows, &mut snapshot)
-                .await?;
+        for step in &self.order {
+            let request = match *step {
+                Acquisition::Table(i) => &self.lookups[i].request,
+                Acquisition::Document(i) => &self.documents[i].request,
+            };
+            let keys = request.collect_keys(&roots, &children, &snapshot, &mut dependencies)?;
+            let rows = match *step {
+                Acquisition::Table(i) => {
+                    let ids: Vec<_> = keys.into_iter().map(str::to_owned).collect();
+                    related(tx, &self.lookups[i].sql, &ids, self.source_rows).await?
+                }
+                #[cfg(feature = "mongodb")]
+                Acquisition::Document(i) => readers[i].acquire(keys, self.source_rows).await?,
+                #[cfg(not(feature = "mongodb"))]
+                Acquisition::Document(_) => return Err("MongoDB feature required".into()),
+            };
+            snapshot.insert(request.input.clone(), Json::Array(rows));
         }
         let rows = self.project(roots, children, snapshot)?;
         let write = sqlx::query(

@@ -23,6 +23,9 @@ The `databases` feature supports [PostgreSQL lookups](../lean/design/Storage.md#
 on roots and children. Null references produce no request or dependency.
 Build with `--features mongodb` to [enrich a child collection](../lean/design/Storage.md#enrich-a-child-collection-from-mongodb)
 from a separate MongoDB database during a PostgreSQL rebuild or refresh.
+For [chained lookups](../lean/design/Storage.md#follow-optional-paths-across-stores),
+only matched rows supply downstream keys. The host keeps every requesting root
+for refresh, including requests for missing targets.
 For [live SQLite mappings](../lean/design/Storage.md#filter-a-lookup-across-sqlite-databases),
 use `mapping-explain FILE` to inspect snapshot boundaries and local evaluation,
 then `mapping-live FILE` to send one argument object per line. The latter

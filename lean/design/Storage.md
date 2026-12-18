@@ -950,6 +950,38 @@ To check source errors and restart locally, pull `mongo:8.0` and
 `python3 -B rust/examples/rooted.py --bin rust/target/debug --postgres --mongo`
 from the repository root.
 
+## Follow optional paths across stores
+
+The [twelve-input Load Search](https://github.com/cohesivesystems/cohesive/issues/1151)
+uses four independently keyed collections and three two-hop paths. The Load
+page drives Stops, Shipments, Tracking Events and Dispatch Notes. Stops read
+Facilities. Loads read Carriers and Customers, whose matched rows supply the
+keys for Profiles and Preferences. Equipment supplies the Equipment Type key.
+The last three directories (Facilities, Profiles and Preferences) live in
+MongoDB. All other inputs and the publication live in one PostgreSQL resource.
+
+The compiler emits each shared prefix once, before its consumers. Each
+optional edge can name an earlier input in the same root or child selection.
+An input without output columns must feed another edge. Rust rejects unknown
+or forward parents and cross-collection references at admission. The physical
+plan lists the order of PostgreSQL and MongoDB reads. Empty batches do no
+lookup I/O. Each read retains the source row limit and overflow sentinel.
+
+As in [the C# page compiler](../../src/Cohesive.Relations/Authoring/RootedPage.cs),
+track each distinct (input, requested key, root) before reading that input.
+Only a matched intermediate propagates its owners to the next hop. If a
+Load references missing Equipment, inserting it later can find that Load.
+A change to an unrelated Equipment Type with the same ID cannot. Moving
+Equipment between Types replaces the dependencies of every affected Load
+in the same transaction as the projected documents.
+
+Rust reads in dependency order and persists reverse entries per root.
+C# also supports concurrent acquisition, grouped persistence and indexed
+reverse reads from current sources under delivery assumptions. Those
+optimizations remain separate from this correctness qualification. The
+per-input row bound does not cap total dependency count. Keep sources stable
+across rebuilds and retries and deliver changes explicitly after publication.
+
 ## Filter a lookup across SQLite databases
 
 A lookup may compare a text field on its target with a named, optional
