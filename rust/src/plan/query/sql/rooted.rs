@@ -1,4 +1,5 @@
-//! One complete, tagged stream per resource. Grouping the tables into one
+//! Shared column resolution for rooted reads, updates and PostgreSQL backfills.
+//! Live SQLite reads use one complete, tagged stream per resource. Grouping the tables into one
 //! SQLite statement keeps each file on one read snapshot. A target-side
 //! WHERE would hide missing relationships and change the public outcome.
 use crate::plan::{
@@ -19,11 +20,11 @@ pub(in crate::plan) struct Scan {
 
 // Resolve aliases once for either a read layout or the destination of an edit.
 // Check collisions after renaming, including the identity and hidden ordinal.
-fn binding(table: &RootedTable, fields: &[&str]) -> Check<Vec<String>> {
+fn binding(dialect: Dialect, table: &RootedTable, fields: &[&str]) -> Check<Vec<String>> {
     let id = |name: &str| {
-        Dialect::Sqlite
+        dialect
             .check_identifier(name, &table.input)
-            .map_err(|_| format!("{}: invalid SQLite identifier", table.input))
+            .map_err(|_| format!("{}: invalid physical identifier", table.input))
     };
     id(&table.table)?;
     if table.domain.trim().is_empty() || table.domain.contains(['=', '\0']) {
@@ -48,7 +49,7 @@ fn binding(table: &RootedTable, fields: &[&str]) -> Check<Vec<String>> {
         .map(|name| {
             id(name)?;
             if !seen.insert(name.to_ascii_lowercase()) {
-                return Err(format!("{}: ambiguous SQLite column", table.input));
+                return Err(format!("{}: ambiguous physical column", table.input));
             }
             Ok(name.to_owned())
         })
@@ -65,7 +66,7 @@ fn branch(slot: usize, input: &MappingSource, table: &RootedTable) -> Check<Sele
         .iter()
         .map(|(name, _)| name.as_str())
         .collect::<Vec<_>>();
-    let columns = binding(table, &names)?;
+    let columns = binding(Dialect::Sqlite, table, &names)?;
     // Qualification prevents SQLite from treating unknown quoted names as literals.
     let column = |name: &String| col("t", name);
     let ordinal = columns.get(names.len()).map(column).unwrap_or(Expr::Null);
@@ -92,7 +93,7 @@ pub(in crate::plan) fn update(
     let fields = std::iter::once(edit.key.as_str())
         .chain(edit.columns.iter().map(|(label, _)| label.as_str()))
         .collect::<Vec<_>>();
-    let physical = binding(table, &fields)?;
+    let physical = binding(Dialect::Sqlite, table, &fields)?;
     let set = physical[1..]
         .iter()
         .zip(&edit.columns)
@@ -146,4 +147,33 @@ pub(in crate::plan) fn prepare(spec: &RootedSpec) -> Check<Vec<Scan>> {
             })
         })
         .collect()
+}
+
+/// Compile one bounded acquisition. The first root scan has no sentinel,
+/// so even an invalid empty key reaches row validation. Subsequent scans
+/// use the exact same collation in the predicate and ordering.
+pub(in crate::plan) fn acquisition(
+    table: &RootedTable,
+    input: &MappingSource,
+    owner: Option<&str>,
+) -> Check<(String, Select)> {
+    if table.ordinal.is_some() {
+        return Err("PostgreSQL backfills order by the root identity".into());
+    }
+    let fields: Vec<_> = input
+        .fields
+        .0
+        .iter()
+        .map(|(name, _)| name.as_str())
+        .collect();
+    let names = binding(Dialect::Postgres, table, &fields)?;
+    let key = names[input.fields.resolve(owner.unwrap_or(&input.key))?.0].clone();
+    let values = fields
+        .into_iter()
+        .zip(names)
+        .map(|(field, name)| (field.to_owned(), col("t", &name)))
+        .collect();
+    let query = Select::from(Table::new(&table.table).in_schema("public").alias("t"))
+        .column(Expr::JsonObject(values));
+    Ok((key, query))
 }

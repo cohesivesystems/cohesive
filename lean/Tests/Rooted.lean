@@ -53,6 +53,14 @@ def change : Rooted.Update Edit where
     columns := projection fun row => { note := row.ref rank := row.rank active := row.active } }
 
 def main (args : List String) : IO Unit := do
+  let direct := { mappingSpec with lookups := [] }
+  let sources := [roots.postgres "ops" "roots", items.postgres "ops" "items" [("fk", "parent")]]
+  for bad in [mappingSpec.backfill sources 2 4, direct.backfill sources 0 4,
+      direct.backfill sources 2 (2^31-1), direct.backfill (sources.drop 1) 2 4,
+      direct.backfill [roots.postgres "ops" "roots", items.postgres "other" "items"] 2 4,
+      direct.backfill [roots.postgres "ops" "roots", items.postgres "ops" "items" [("fk","id")]] 2 4] do
+    if let .ok _ := bad then throw (IO.userError "accepted invalid backfill")
+  if args == ["backfill"] then return ← direct.exportBackfill sources 2 4
   for aliases in [[("note", "ID")], [("ref", "invalid")], [("id", ""), ("note", "text")]] do
     if let .ok _ := change.placeSqlite "ops" "roots" aliases then
       throw (IO.userError "accepted invalid update alias")

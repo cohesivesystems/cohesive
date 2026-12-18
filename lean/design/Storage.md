@@ -642,6 +642,75 @@ The expected response is `{"rows":[{"key":"a","label":null,"items":[]}]}`.
 The CLI stops on a malformed snapshot. A missing relation is a successful
 evaluation with a `missing` outcome and the next line can still run.
 
+## Publish a rooted projection in PostgreSQL
+
+Use the same [mapping](../Cohesive/Relations/Rooted.lean) for published
+documents. Bind the root and each direct collection once. For example, given
+the inputs in [Tests/Rooted.lean](../Tests/Rooted.lean), an entry point
+for the projection without the optional lookup would be
+
+```lean
+def documents := { mappingSpec with lookups := [] }
+
+def main : IO Unit :=
+  documents.exportBackfill [
+    roots.postgres "ops" "roots",
+    items.postgres "ops" "items" [("fk", "parent")]
+  ] (maxRoots := 50) (sourceRows := 100)
+```
+
+A deployment supplies the resource URL through `COHESIVE_RESOURCE_ops`.
+Run from the Lean workspace with database-enabled binaries on PATH.
+
+```sh
+cohesive mapping-backfill Documents.lean documents.cohesive
+cohesive-runtime mapping-backfill documents.cohesive explain
+cohesive-runtime mapping-backfill documents.cohesive init
+cohesive-runtime mapping-backfill documents.cohesive build search 2
+cohesive-runtime mapping-backfill documents.cohesive get search A
+```
+
+The view name selects an instance. The exact artifact digest isolates its
+generations. Before publication, reads fail. After publication, a missing key
+returns JSON null, including after an empty build. A read needs only the two
+generation and document tables installed by `init`. Reserve the
+`public.cohesive_paged_*` names for this adapter in a trusted database.
+
+The [plan](../../rust/src/plan/rooted/backfill.rs) requires a logged public
+root table with an immediate, single text primary key. Use nonempty IDs.
+The first page starts at the beginning. Later pages seek strictly past the
+last committed identity under PostgreSQL C collation. Index the root key and
+each child owner under that collation. Use at most 50 logical fields per
+source for the PostgreSQL JSON object constructor. Each nonempty page
+fetches one batch per collection for exactly its owners with a limit of
+`sourceRows + 1`. An extra row fails the entire page. The shared mapping
+evaluator validates rows and orders each collection independently. Budgets
+bound row counts, not bytes or the cost of a single document.
+
+The [store](../../rust/src/host/postgres/rooted.rs) locks the pending
+generation before reading its cursor and commits each page with its
+documents. Retry the build on stable inputs to resume, optionally reducing
+the root count. An empty scan promotes the candidate and deletes the previous
+generation atomically. The cascade can make that last transaction proportional
+to the old view size. Reissuing a completed build starts a fresh generation.
+
+### C# reconciliation
+
+[RootedPage](../../src/Cohesive.Relations/Authoring/RootedPage.cs) and
+[PostgresRootedView](../../src/adapters/Cohesive.Adapters.Postgres/PostgresRootedView.cs)
+supply the reference for owner batching, overflow detection and visibility.
+The generic [rebuild executor](../../src/Cohesive.Storage/Materialization/MaterializationRebuildExecution.cs)
+separates reads, hydration, writes and checkpoints. This profile binds one
+PostgreSQL resource and commits writes with the checkpoint. It assumes
+stable sources across the entire scan and retries. Use a fresh instance
+if previously scanned inputs changed during an interrupted build.
+
+The [impact compiler](../../src/Cohesive.Storage/Materialization/MaterializationImpactPlanCompiler.cs)
+also derives inverse routes and history needs. Here the collection owner
+comes from the mapping itself. Incremental delivery, old and new owner
+invalidation, dependency indexes, cross-store lookups, concurrent change
+catch-up and generation administration remain outside this rebuild profile.
+
 ## Filter a lookup across SQLite databases
 
 A lookup may compare a text field on its target with a named, optional

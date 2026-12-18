@@ -62,6 +62,7 @@ mod qualification;
 mod recovery;
 #[cfg(test)]
 mod recovery_tests;
+mod rooted;
 #[cfg(test)]
 mod saga_tests;
 use concurrency::Step;

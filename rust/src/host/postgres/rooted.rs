@@ -1,0 +1,174 @@
+//! A generation is either building (last committed identity, initially
+//! empty) or published (NULL). Readers see one revision in one statement.
+//! The source must stay stable across pages, including retries.
+use super::{
+    ConnectOptions, Json, Result, database, postgres_options, qualification::verify_table,
+};
+use crate::BackfillPlan;
+use sqlx::{AssertSqlSafe, Connection, PgConnection};
+
+const INSTALL: &str = r#"
+CREATE TABLE IF NOT EXISTS public.cohesive_paged_generations(
+    id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    name text COLLATE "C" NOT NULL,
+    revision text COLLATE "C" NOT NULL,
+    last_root text COLLATE "C"
+);
+CREATE UNIQUE INDEX IF NOT EXISTS cohesive_paged_build
+    ON public.cohesive_paged_generations(name,revision) WHERE last_root IS NOT NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS cohesive_paged_live
+    ON public.cohesive_paged_generations(name,revision) WHERE last_root IS NULL;
+CREATE TABLE IF NOT EXISTS public.cohesive_paged_documents(
+    scope bigint REFERENCES public.cohesive_paged_generations ON DELETE CASCADE,
+    root text COLLATE "C",
+    body jsonb NOT NULL,
+    PRIMARY KEY(scope,root)
+);"#;
+
+async fn connect(url: &str) -> Result<PgConnection> {
+    postgres_options(url)?.connect().await.map_err(database)
+}
+
+impl BackfillPlan {
+    /// Install the generation store in the bound PostgreSQL resource.
+    /// # Errors
+    /// Returns a diagnostic if connection or DDL fails.
+    pub async fn initialize(&self, url: &str) -> Result<()> {
+        let mut db = connect(url).await?;
+        sqlx::raw_sql(INSTALL)
+            .execute(&mut db)
+            .await
+            .map_err(database)?;
+        Ok(())
+    }
+
+    /// Read one published document without consulting any input. A missing
+    /// key returns None even when the published generation is empty.
+    /// # Errors
+    /// Fails if no generation of this exact revision has been published.
+    pub async fn get(&self, url: &str, name: &str, key: &str) -> Result<Option<Json>> {
+        let mut db = connect(url).await?;
+        sqlx::query_scalar(
+            "SELECT d.body FROM public.cohesive_paged_generations g
+             LEFT JOIN public.cohesive_paged_documents d ON d.scope=g.id AND d.root=$3
+             WHERE g.name=$1 AND g.revision=$2 AND g.last_root IS NULL",
+        )
+        .bind(name)
+        .bind(self.revision())
+        .bind(key)
+        .fetch_optional(&mut db)
+        .await
+        .map_err(database)?
+        .ok_or_else(|| "no published generation for this revision".into())
+    }
+
+    /// Build or continue a named view with stable inputs. Each nonempty page
+    /// commits its documents and cursor together. A final empty scan promotes
+    /// the candidate and retires its predecessor in one transaction.
+    /// # Errors
+    /// Bounds, invalid input or database failures stop the build. Retry
+    /// against the same inputs to continue from durable progress.
+    pub async fn rebuild(&self, url: &str, name: &str, size: i64) -> Result<()> {
+        if name.trim().is_empty() || !(1..=self.max_roots).contains(&size) {
+            return Err("expected a named view and a page size within maxRoots".into());
+        }
+        let mut db = connect(url).await?;
+        let mut tx = db.begin().await.map_err(database)?;
+        // A non-unique ordering key could silently skip roots across LIMIT.
+        verify_table(
+            &mut tx,
+            "public",
+            &self.table,
+            vec![self.key.clone()],
+            vec![(self.key.clone(), "text")],
+        )
+        .await?;
+        let generation: i64 = sqlx::query_scalar(
+            "INSERT INTO public.cohesive_paged_generations(name,revision,last_root) VALUES($1,$2,'')
+             ON CONFLICT (name,revision) WHERE last_root IS NOT NULL
+             DO UPDATE SET name=excluded.name RETURNING id")
+            .bind(name).bind(self.revision()).fetch_one(&mut *tx).await.map_err(database)?;
+        tx.commit().await.map_err(database)?;
+        while self.page(&mut db, generation, size).await? {}
+        Ok(())
+    }
+
+    async fn page(&self, db: &mut PgConnection, generation: i64, size: i64) -> Result<bool> {
+        let mut tx = db.begin().await.map_err(database)?;
+        // Competing workers acquire the same row *before* reading its cursor.
+        // A retired or already published generation cannot accept more pages.
+        let cursor: Option<String> = sqlx::query_scalar(
+            "SELECT last_root FROM public.cohesive_paged_generations
+             WHERE id=$1 AND last_root IS NOT NULL FOR UPDATE",
+        )
+        .bind(generation)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(database)?;
+        let Some(cursor) = cursor else {
+            return Ok(false);
+        };
+        let query = if cursor.is_empty() {
+            sqlx::query_scalar(AssertSqlSafe(self.first.as_str()))
+        } else {
+            sqlx::query_scalar(AssertSqlSafe(self.after.as_str())).bind(cursor)
+        };
+        let roots: Vec<Json> = query
+            .bind(size)
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(database)?;
+        if roots.is_empty() {
+            sqlx::query(
+                "DELETE FROM public.cohesive_paged_generations old
+                         USING public.cohesive_paged_generations new
+                         WHERE new.id=$1 AND old.name=new.name AND old.revision=new.revision
+                         AND old.last_root IS NULL",
+            )
+            .bind(generation)
+            .execute(&mut *tx)
+            .await
+            .map_err(database)?;
+            sqlx::query("UPDATE public.cohesive_paged_generations SET last_root=NULL WHERE id=$1")
+                .bind(generation)
+                .execute(&mut *tx)
+                .await
+                .map_err(database)?;
+            tx.commit().await.map_err(database)?;
+            return Ok(false);
+        }
+        let ids = self.keys(&roots)?;
+        let mut children = Vec::with_capacity(self.children.len());
+        for sql in &self.children {
+            let rows: Vec<Json> = sqlx::query_scalar(AssertSqlSafe(sql.as_str()))
+                .bind(&ids)
+                .bind(self.source_rows + 1)
+                .fetch_all(&mut *tx)
+                .await
+                .map_err(database)?;
+            if rows.len() > self.source_rows as usize {
+                return Err("source row limit exceeded".into());
+            }
+            children.push(rows);
+        }
+        let rows = self.project(roots, children)?;
+        sqlx::query(
+            "INSERT INTO public.cohesive_paged_documents(scope,root,body)
+                     SELECT $1,root,body FROM unnest($2::text[],$3::jsonb[]) AS docs(root,body)",
+        )
+        .bind(generation)
+        .bind(&ids)
+        .bind(rows)
+        .execute(&mut *tx)
+        .await
+        .map_err(database)?;
+        sqlx::query("UPDATE public.cohesive_paged_generations SET last_root=$2 WHERE id=$1")
+            .bind(generation)
+            .bind(ids.last())
+            .execute(&mut *tx)
+            .await
+            .map_err(database)?;
+        tx.commit().await.map_err(database)?;
+        Ok(true)
+    }
+}

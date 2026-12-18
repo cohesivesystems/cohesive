@@ -95,9 +95,9 @@ jobs:
           cargo test --locked --manifest-path ../rust/Cargo.toml
           cargo test --locked --manifest-path ../rust/Cargo.toml --features databases
           bash ../rust/package.sh
-          python3 -B ../rust/examples/rooted.py
           python3 -B ../rust/examples/realization.py
           docker pull postgres:17-alpine
+          python3 -B ../rust/examples/rooted.py --postgres
           service=$(mktemp -d)
           tar -xzf ../rust/target/cohesive-fulfillment.tar.gz -C "$service"
           python3 -B ../rust/examples/fulfillment/imports.py

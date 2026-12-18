@@ -1,8 +1,10 @@
 //! Finite DTO mapping. Build each related index once per input snapshot.
 //! Iterate only the driver's rows for output and failure precedence.
+mod backfill;
 #[cfg(feature = "host")]
 mod live;
 mod update;
+pub use backfill::BackfillPlan;
 pub use update::UpdatePlan;
 #[cfg(feature = "databases")]
 pub use update::Writer as MappingWriter;
@@ -230,6 +232,10 @@ impl RootedPlan {
         let Exact(raw) =
             serde_json::from_str(frame.model.get()).map_err(|e| format!("mapping: {e}"))?;
         let spec: RootedSpec = serde_json::from_value(raw).map_err(|e| format!("mapping: {e}"))?;
+        Self::prepare(spec, frame.sha256)
+    }
+
+    fn prepare(spec: RootedSpec, revision: String) -> Check<Self> {
         check_target(&spec.target)?;
         if spec.source.is_empty() {
             return Err("missing mapping source".into());
@@ -264,7 +270,7 @@ impl RootedPlan {
         Ok(Self {
             spec,
             scans,
-            revision: frame.sha256,
+            revision,
         })
     }
 
@@ -484,6 +490,33 @@ mod tests {
     fn load(spec: Json) -> Check<RootedPlan> {
         let artifact = crate::package(&spec.to_string())?;
         RootedPlan::load(artifact.as_bytes())
+    }
+
+    #[test]
+    fn backfill_keeps_independent_collections_and_rejects_unbound_inputs() {
+        let mut build = json!({"mapping":model(),"maxRoots":1,"sourceRows":2,
+            "tables":[{"input":"roots","domain":"db","table":"roots","rename":[]},
+                      {"input":"children","domain":"db","table":"items","rename":[]}]});
+        let load = |model: &Json| {
+            BackfillPlan::load(crate::package(&model.to_string()).unwrap().as_bytes())
+        };
+        assert!(load(&build).is_err());
+        build["mapping"]["lookups"] = json!([]);
+        let mut second = build["mapping"]["children"][0].clone();
+        second["label"] = json!("extras");
+        second["input"]["name"] = json!("extras");
+        build["mapping"]["children"]
+            .as_array_mut()
+            .unwrap()
+            .push(second);
+        assert!(load(&build).is_err());
+        build["tables"].as_array_mut().unwrap().push(
+            json!({"input":"extras","domain":"db","table":"extras","rename":[["fk","owner"]]}),
+        );
+        let plan = load(&build).unwrap();
+        assert_eq!(plan.children.len(), 2);
+        assert!(plan.children[1].contains("owner"));
+        assert!(plan.children.iter().all(|sql| sql.ends_with("LIMIT $2")));
     }
 
     #[test]

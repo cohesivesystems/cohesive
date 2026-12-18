@@ -51,17 +51,17 @@ structure MappingChildren where
   deriving Lean.ToJson
 
 /-- Physical source binding. Unrenamed fields keep their logical names.
-Only the root requires a physical ordinal. -/
+Only the live SQLite root requires a physical ordinal. -/
 structure Placement.RootedTable where
   /-- Logical input bag. -/
   input : String
   /-- Host resource name, never a file path. -/
   domain : String
-  /-- Table in the SQLite main schema. -/
+  /-- Table in SQLite main or PostgreSQL public. -/
   table : String
   /-- Logical to physical column overrides. -/
   rename : List (String × String) := []
-  /-- Required unique integer driver position. -/
+  /-- Unique integer driver position for live SQLite reads. -/
   ordinal? : Option String := none
   deriving Lean.ToJson
 
@@ -134,6 +134,20 @@ structure RootedSpec where
   sqlite? : Option Placement.RootedSqlite := none
   /-- Optional GET endpoint over the deployed mapping. -/
   page? : Option HttpPage := none
+  deriving Lean.ToJson
+
+/-- A complete rebuild into PostgreSQL. The mapping owns identity and grouping.
+Page size is an execution choice within the declared limit. Each child input
+gets a separate row budget per page, independent of the root count. -/
+structure RootedBackfill where
+  /-- Unplaced document projection. -/
+  mapping : RootedSpec
+  /-- Tables in the same resource as the published generation. -/
+  tables : List Placement.RootedTable
+  /-- Largest permitted number of roots in a single commit. -/
+  maxRoots : Nat
+  /-- Maximum rows from each related input before the page fails. -/
+  sourceRows : Nat
   deriving Lean.ToJson
 
 /-- A single keyed edit. The key selects the target and never participates
@@ -301,18 +315,51 @@ private def checkPage (p : HttpPage) (plan : Wire.RootedSpec) : Except String Un
       throw "invalid page error"
 
 private def checkTable (t : Wire.Placement.RootedTable) (name : String)
-    (fields : List String) (ordinal : Bool) : Except String Unit := do
+    (fields : List String) (ordinal : Bool) (maxBytes? : Option Nat := none) : Except String Unit := do
   unless validName t.domain && !t.domain.contains '=' && validName t.table do
-    throw s!"invalid SQLite binding for {name}"
+    throw s!"invalid table binding for {name}"
   unless t.ordinal?.isSome == ordinal do
-    throw "unexpected or missing SQLite ordinal"
+    throw "unexpected or missing driver ordinal"
   let aliases := t.rename.map Prod.fst
   if aliases.eraseDups != aliases || aliases.any (!fields.contains ·) then
     throw s!"invalid column aliases for {name}"
   let names := (fields.map fun n => (t.rename.lookup n).getD n) ++ t.ordinal?.toList
   let folded := names.map String.toLower
   if !names.all validName || folded.eraseDups != folded then
-    throw s!"empty or colliding SQLite column in {name}"
+    throw s!"empty or colliding physical column in {name}"
+  if let some limit := maxBytes? then
+    if (t.table :: names).any (·.utf8ByteSize > limit) then
+      throw s!"physical identifier too long for {name}"
+
+/-- Bind a source to a PostgreSQL table for a rooted rebuild. The root
+must have a single text primary key. Child rows are selected by owner. -/
+def Input.postgres (i : Input s) (domain table : String)
+    (rename : List (String × String) := []) : Wire.Placement.RootedTable :=
+  ⟨i.name, domain, table, rename, none⟩
+
+/-- Bind every input once and require a single PostgreSQL authority. This
+profile assumes stable sources throughout a build. It has no change feed. -/
+def Mapping.backfill (m : Mapping s) (tables : List Wire.Placement.RootedTable)
+    (maxRoots sourceRows : Nat) : Except String Wire.RootedBackfill := do
+  let plan ← m.lower
+  unless plan.lookups.isEmpty do throw "backfill requires direct collections without lookups"
+  unless 0 < maxRoots && maxRoots < 2^31 && 0 < sourceRows && sourceRows + 1 < 2^31 do
+    throw "invalid backfill bounds"
+  let inputs := plan.root :: plan.children.map (·.input)
+  unless tables.length == inputs.length && (tables.map (·.domain)).eraseDups.length == 1 do
+    throw "backfill requires one table per input in one PostgreSQL resource"
+  for i in inputs do
+    let some t := tables.find? (·.input == i.name) | throw s!"unbound input {i.name}"
+    -- PostgreSQL identifiers are limited to 63 bytes. The SQL renderer
+    -- builds each row with one key/value argument pair per field.
+    checkTable t i.name (i.fields.map Prod.fst) false (some 63)
+    if i.fields.length > 50 then throw s!"too many PostgreSQL projection fields for {i.name}"
+  return ⟨plan, tables, maxRoots, sourceRows⟩
+
+/-- Export the checked projection and its bounded PostgreSQL realization. -/
+def Mapping.exportBackfill (m : Mapping s) (tables : List Wire.Placement.RootedTable)
+    (maxRoots sourceRows : Nat) : IO Unit := do
+  IO.println (Lean.toJson (← IO.ofExcept (m.backfill tables maxRoots sourceRows))).compress
 
 /-- Update one existing row. Projected labels select the writable columns.
 An explicit null clears a nullable column. Missing fields are invalid. -/

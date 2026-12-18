@@ -12,6 +12,41 @@ use std::{env, time::Instant};
 async fn main() -> Result<(), String> {
     let start = Instant::now();
     let args: Vec<_> = env::args().skip(1).collect();
+    if let [cmd, path, rest @ ..] = args.as_slice()
+        && cmd == "mapping-backfill"
+    {
+        let plan = cohesive_host::BackfillPlan::load(&read_file(path)?)?;
+        if rest == ["explain"] {
+            println!("{}", plan.explain());
+            return Ok(());
+        }
+        #[cfg(not(feature = "databases"))]
+        return Err("mapping-backfill requires the databases feature".into());
+        #[cfg(feature = "databases")]
+        {
+            let url = env::var(format!("COHESIVE_RESOURCE_{}", plan.domain()))
+                .map_err(|_| "missing PostgreSQL resource")?;
+            match rest {
+                [op] if op == "init" => plan.initialize(&url).await?,
+                [op, name, size] if op == "build" => {
+                    plan.rebuild(
+                        &url,
+                        name,
+                        size.parse().map_err(|_| "expected integer page size")?,
+                    )
+                    .await?
+                }
+                [op, name, key] if op == "get" => println!(
+                    "{}",
+                    plan.get(&url, name, key)
+                        .await?
+                        .unwrap_or(serde_json::Value::Null)
+                ),
+                _ => return Err("expected init, build NAME SIZE, get NAME KEY or explain".into()),
+            }
+            return Ok(());
+        }
+    }
     if let [cmd, path] = args.as_slice()
         && matches!(cmd.as_str(), "mapping-update" | "mapping-update-explain")
     {

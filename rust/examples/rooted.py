@@ -203,7 +203,84 @@ def edits(host, package, tmp):
         assert stored() == after
 
 
-def exercise(host, tmp):
+def backfill(host, package):
+    """Prove bounded page commits, revision isolation and cold reads over PostgreSQL."""
+    from fulfillment.check import temporary_postgres
+
+    raw = subprocess.check_output(
+        ["lake", "env", "lean", "-DwarningAsError=true", "--run", "Tests/Rooted.lean", "backfill"],
+        cwd=ROOT / "lean").strip()
+    plan = package(raw)
+    with temporary_postgres("postgres:17-alpine") as (url, sql):
+        def call(*args, artifact=plan, error=None):
+            """Launch a fresh process for every request, including retries."""
+            result = subprocess.run([host, "mapping-backfill", artifact, *args], timeout=15,
+                                    env=dict(os.environ, COHESIVE_RESOURCE_ops=url),
+                                    capture_output=True, text=True)
+            if error:
+                assert result.returncode and error in result.stderr, result
+            else:
+                assert not result.returncode, result.stderr
+                if result.stdout:
+                    return json.loads(result.stdout)
+
+        for path, value, reason in [
+            (["tables", 0, "domain"], "other", "one PostgreSQL"),
+            (["tables", 0, "ordinal"], "pos", "identity"),
+            (["tables", 1, "rename"], [["fk", "id"]], "ambiguous"),
+            (["maxRoots"], 0, "bounds"), (["sourceRows"], 2**31-1, "bounds")
+        ]:
+            spec = json.loads(raw)
+            item = spec
+            for slot in path[:-1]:
+                item = item[slot]
+            item[path[-1]] = value
+            call("explain", artifact=package(json.dumps(spec).encode()), error=reason)
+
+        explain = call("explain")
+        assert 'COLLATE "C"' in explain["after"] and "ANY($1)" in explain["children"][0]
+        call("init")
+        call("init")
+        call("get", "v", "A", error="no published")
+        for size in ("0", "3"):
+            call("build", "v", size, error="page size")
+        sql("create table roots(id text, ref text); create table items(id text, parent text, n int)")
+        call("build", "v", "1", error="primary key")
+        sql("alter table roots add primary key(id)")
+        call("build", "v", "1")
+        assert call("get", "v", "A") is None
+        sql("""
+            insert into roots(id) values('A'), ('D'), ('E');
+            insert into items values ('b','A',3), ('a','A',3), ('c','A',-1), ('d','A',4),
+                                     ('lost','missing',0);
+            alter table cohesive_paged_documents add constraint fault check (root <> 'E');
+        """)
+        call("build", "v", "2", error="23514")
+        progress = "select last_root from cohesive_paged_generations where last_root is not null"
+        assert sql(progress) == "D" and call("get", "v", "A") is None
+        sql("""alter table cohesive_paged_documents drop constraint fault;
+               alter table cohesive_paged_documents add constraint retry check(root='E') not valid""")
+        call("build", "v", "1")
+        sql("alter table cohesive_paged_documents drop constraint retry")
+        expected = {"key": "A", "items": [{"item": k} for k in "cabd"]}
+        assert call("get", "v", "A") == expected
+        assert call("get", "v", "E") == {"key": "E", "items": []}
+        assert call("get", "v", "missing") is None
+        other = json.loads(raw)
+        other["mapping"]["target"]["revision"] += 1
+        call("get", "v", "A", error="no published", artifact=package(json.dumps(other).encode()))
+        sql("delete from roots where id='A'; insert into items select i::text,'E',i from generate_series(1,5) i")
+        call("build", "v", "1", error="source row limit")
+        assert sql(progress) == "D" and call("get", "v", "A") == expected
+        sql("delete from items where id='5'")
+        call("build", "v", "1")
+        sql("drop table roots,items")
+        assert call("get", "v", "A") is None
+        assert len(call("get", "v", "E")["items"]) == 4
+        assert sql("select count(*) from cohesive_paged_generations") == "1"
+
+
+def exercise(host, tmp, postgres):
     """Check physical boundaries, exact selection, admission and joint transfer limits."""
     raw = subprocess.check_output(
         ["lake", "env", "lean", "-DwarningAsError=true", "--run", "Tests/Rooted.lean", "sqlite"],
@@ -216,6 +293,9 @@ def exercise(host, tmp):
         path.write_bytes(b'{"sha256":"' + digest.encode() + b'","model":' + model + b'}')
         return path
 
+    if postgres:
+        backfill(host, package)
+        print("PostgreSQL rooted backfill and publication passed")
     edits(host, package, tmp)
     plan = package(raw)
     ops, directory = tmp / "ops.sqlite", tmp / "directory.sqlite"
@@ -291,6 +371,8 @@ def exercise(host, tmp):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--bin", type=Path, default=ROOT / "rust/target/release")
+    parser.add_argument("--postgres", action="store_true")
+    args = parser.parse_args()
     with tempfile.TemporaryDirectory() as folder:
-        exercise(parser.parse_args().bin.resolve() / "cohesive-runtime", Path(folder))
+        exercise(args.bin.resolve() / "cohesive-runtime", Path(folder), args.postgres)
     print("Live SQLite edits, mappings, offset, skip, page-number and signed cursor GETs passed")

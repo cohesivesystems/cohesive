@@ -595,6 +595,17 @@ pub(crate) struct RootedSpec {
 
 #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
+pub(crate) struct RootedBackfill {
+    pub(in crate::plan) mapping: RootedSpec,
+    pub(in crate::plan) tables: Vec<crate::plan::codec::placement::RootedTable>,
+    #[serde(rename = "maxRoots")]
+    pub(in crate::plan) max_roots: u64,
+    #[serde(rename = "sourceRows")]
+    pub(in crate::plan) source_rows: u64,
+}
+
+#[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct UpdateSpec {
     pub(in crate::plan) target: Target,
     pub(in crate::plan) source: String,
