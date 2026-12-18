@@ -1,0 +1,172 @@
+using System.Security.Cryptography;
+using System.Text.Json;
+using Cohesive.Adapters.Sql;
+using Cohesive.Storage;
+using Npgsql;
+
+namespace Cohesive.Adapters.Postgres;
+
+public sealed partial class PostgresPersistenceRegistration
+{
+    /// <summary>Enroll a mapped table and its existing rows in a transactional audit convention.</summary>
+    /// <typeparam name="T">Mapped entity state.</typeparam>
+    /// <param name="convention">Visible fields and summary policy.</param>
+    /// <param name="cancellationToken">Cancels installation, rolling back unfinished DDL.</param>
+    /// <returns>A reader for this mapping and policy.</returns>
+    /// <exception cref="ArgumentException">Entity or fields cannot be bound.</exception>
+    /// <exception cref="InvalidOperationException">Capture is missing or incompatible with a previous enrollment.</exception>
+    /// <remarks>Run during migration or startup before serving requests. Serializes with source writes.
+    /// Supports insert and update with stable identities. Deletes are rejected. Do not truncate or reuse identities.</remarks>
+    public async Task<PostgresEntityAudit> InstallAuditAsync<T>(EntityAudit<T> convention,
+        CancellationToken cancellationToken = default) where T : notnull
+    {
+        ArgumentNullException.ThrowIfNull(convention);
+        var audit = new PostgresEntityAudit(runtime.DataSource, bindings.Mapping(convention.Entity), convention.Policy);
+        await audit.InstallAsync(cancellationToken).ConfigureAwait(false);
+        return audit;
+    }
+}
+
+/// <summary>PostgreSQL capture for one entity. All writers participate through the mapped table.</summary>
+public sealed class PostgresEntityAudit
+{
+    readonly NpgsqlDataSource database;
+    readonly string source;
+    readonly string history;
+    readonly string partition;
+    readonly string identity;
+    readonly string[] columns;
+    readonly string layout;
+
+    internal PostgresEntityAudit(NpgsqlDataSource database, PostgresEntityRepositoryMapping mapping, EntityAuditPolicy policy)
+    {
+        if (policy.Fields.Length is 0 or > 100)
+            throw new ArgumentException("Select 1–100 direct scalar fields for PostgreSQL audit.", nameof(policy));
+        this.database = database;
+        Policy = policy;
+        var dialect = PostgresSqlDialect.Instance;
+        source = mapping.Table.ToSql(dialect);
+        var schema = mapping.Table.SchemaName?.Value
+            ?? throw new ArgumentException("Audit requires a schema-qualified source.", nameof(mapping));
+        history = new SqlQualifiedTable(schema, mapping.Table.TableName.Value + "__audit").ToSql(dialect);
+        string Column(string field) => mapping.FieldByName[field].Column.ToSql(dialect);
+        partition = Column(mapping.PartitionField);
+        identity = Column(mapping.IdentityField);
+        columns = policy.Fields.Select(f => Column(f.Field)).ToArray();
+        // Snapshot positions are meaningful only within one exact public layout.
+        var fields = policy.Fields.Select(f => new { f.Field, f.Name, mapping.FieldByName[f.Field].ScalarType });
+        layout = Convert.ToHexString(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(
+            new { source, partition, identity, columns, fields })));
+    }
+
+    /// <summary>Visible fields in snapshot order and their rendering policy.</summary>
+    public EntityAuditPolicy Policy { get; }
+
+    string Snapshot(string row) =>
+        $"jsonb_build_array({string.Join(", ", columns.Select(column => $"{row}.{column}"))})";
+
+    // Identifier quoting and string-literal escaping are separate SQL contexts.
+    static string Literal(string value) => "E'" + value.Replace("\\", "\\\\").Replace("'", "''") + "'";
+
+    string CaptureBody() => $"""
+        BEGIN
+            IF TG_OP = 'DELETE' THEN
+                RAISE EXCEPTION 'Audited subjects require stable identities. Use a logical deletion.';
+            END IF;
+            IF TG_OP = 'UPDATE' THEN
+                IF (OLD.{partition}, OLD.{identity}) IS DISTINCT FROM (NEW.{partition}, NEW.{identity}) THEN
+                    RAISE EXCEPTION 'An audited identity cannot move';
+                END IF;
+                IF {Snapshot("OLD")} = {Snapshot("NEW")} THEN RETURN NULL; END IF;
+            END IF;
+            INSERT INTO {history} (scope, subject, writer, snapshot)
+            VALUES (NEW.{partition}, NEW.{identity}, pg_current_xact_id()::text, {Snapshot("NEW")})
+            ON CONFLICT (scope, subject, writer) DO UPDATE SET snapshot = excluded.snapshot;
+            RETURN NULL;
+        END;
+        """;
+
+    internal async Task InstallAsync(CancellationToken ct)
+    {
+        await using var connection = await database.OpenConnectionAsync(ct).ConfigureAwait(false);
+        await using var transaction = await connection.BeginTransactionAsync(ct).ConfigureAwait(false);
+        async Task Execute(string text)
+        {
+            await using var command = new NpgsqlCommand(text, connection, transaction);
+            await command.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+        }
+
+        // The lock closes the gap between copying existing state and enabling capture.
+        await Execute($"LOCK TABLE {source} IN SHARE ROW EXCLUSIVE MODE; SET LOCAL TIME ZONE 'UTC'").ConfigureAwait(false);
+        var body = CaptureBody();
+        // pg_trigger.tgtype = ROW (1) | INSERT (4) | DELETE (8) | UPDATE (16), AFTER timing.
+        await using var lookup = new NpgsqlCommand("""
+            SELECT CASE WHEN to_regclass($1) IS NULL THEN 'new'
+                WHEN obj_description(to_regclass($1), 'pg_class') = $2 AND EXISTS (
+                    SELECT FROM pg_trigger t JOIN pg_proc p ON p.oid = t.tgfoid
+                    WHERE t.tgrelid = to_regclass($3) AND t.tgname = 'cohesive_entity_audit'
+                      AND t.tgenabled IN ('O','A') AND t.tgtype = 29 AND t.tgqual IS NULL
+                      AND t.tgattr = ''::int2vector AND p.prosrc = $4
+                ) THEN 'ready' ELSE 'incompatible' END
+            """, connection, transaction);
+        lookup.Parameters.AddWithValue(history);
+        lookup.Parameters.AddWithValue(layout);
+        lookup.Parameters.AddWithValue(source);
+        lookup.Parameters.AddWithValue(body);
+        switch (await lookup.ExecuteScalarAsync(ct).ConfigureAwait(false))
+        {
+            case "new":
+                await Execute($"""
+                    CREATE TABLE {history} (
+                        position bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+                        scope text COLLATE "C" NOT NULL, subject text COLLATE "C" NOT NULL,
+                        writer text, snapshot jsonb NOT NULL, UNIQUE(scope, subject, writer));
+                    COMMENT ON TABLE {history} IS '{layout}';
+                    CREATE INDEX ON {history} (scope, subject, position);
+                    INSERT INTO {history} (scope, subject, snapshot)
+                        SELECT s.{partition}, s.{identity}, {Snapshot("s")} FROM {source} s;
+                    CREATE FUNCTION {history}() RETURNS trigger LANGUAGE plpgsql
+                        SET search_path = pg_catalog SET timezone = 'UTC' AS {Literal(body)};
+                    CREATE TRIGGER cohesive_entity_audit AFTER INSERT OR UPDATE OR DELETE ON {source}
+                        FOR EACH ROW EXECUTE FUNCTION {history}();
+                    """).ConfigureAwait(false);
+                break;
+            case "ready":
+                break;
+            default:
+                throw new InvalidOperationException($"Incompatible audit layout or trigger on {source}. Migrate explicitly.");
+        }
+        await transaction.CommitAsync(ct).ConfigureAwait(false);
+    }
+
+    /// <summary>Read one subject's complete visible history within a trusted partition.</summary>
+    /// <param name="partitionKey">Authorized scope supplied by the host.</param>
+    /// <param name="id">Mapped subject identity.</param>
+    /// <param name="maximumSnapshots">Maximum stored snapshots including the opening state and net no-ops.</param>
+    /// <param name="cancellationToken">Cancels the read.</param>
+    /// <returns>Timeline in per-subject write order, or null when absent.</returns>
+    /// <exception cref="ArgumentOutOfRangeException">Invalid snapshot limit.</exception>
+    /// <exception cref="InvalidOperationException">The history exceeds the bound. Partial results are never returned.</exception>
+    public async Task<EntityTimeline?> ReadAsync(string partitionKey, string id, int maximumSnapshots = 1000,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(partitionKey);
+        ArgumentException.ThrowIfNullOrWhiteSpace(id);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maximumSnapshots);
+        await using var command = database.CreateCommand($"""
+            SELECT snapshot FROM {history} WHERE scope = $1 AND subject = $2 ORDER BY position LIMIT $3
+            """);
+        command.Parameters.AddWithValue(partitionKey);
+        command.Parameters.AddWithValue(id);
+        command.Parameters.AddWithValue((long)maximumSnapshots + 1);
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+        List<JsonElement> snapshots = [];
+        while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+        {
+            if (snapshots.Count == maximumSnapshots)
+                throw new InvalidOperationException("Audit snapshot limit exceeded.");
+            snapshots.Add(reader.GetFieldValue<JsonElement>(0));
+        }
+        return Policy.Project(id, snapshots);
+    }
+}
