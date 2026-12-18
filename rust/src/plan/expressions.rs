@@ -114,7 +114,13 @@ impl Bindings<'_> {
             Sub(a, b) if self.arithmetic => (Sub(integer(a)?, integer(b)?), Integer),
             Add(..) | Sub(..) => return Err("arithmetic requires a v7 transition".into()),
             Both(a, b) => (Both(predicate(a)?, predicate(b)?), Flag),
-            Choose(p, a, b) => (Choose(predicate(p)?, predicate(a)?, predicate(b)?), Flag),
+            Choose(p, a, b) => {
+                let p = predicate(p)?;
+                let (yes, kind) = self.bind(*a)?;
+                kind.scalar()?;
+                let no = self.checked(*b, kind.clone())?;
+                (Choose(p, Box::new(yes), Box::new(no)), kind)
+            }
         })
     }
 }

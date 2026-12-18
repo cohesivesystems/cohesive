@@ -22,14 +22,12 @@ private def summary := sampleSummary sample
 example : summary.result = shape { key : text, count : integer } := rfl
 example : summary.eval [("one", "scope", 4, ())] ⟨"scope", "one"⟩ = some ("one", 4, ()) := rfl
 
-end
-
 -- The macro resolves to exactly the original IR, including the enum schema.
 example : orderSummary = ({
     id := "orders/summary"
     revision := 1
     result := shape { id : text, status : enumeration OrderStatus }
-    project := .cons (path% id) (.cons (path% status) .nil)
+    project := .cons (.left (path% id)) (.cons (.left (path% status)) .nil)
   } : IR.PointRead Order) := rfl
 
 private def renamed := query Order "orders/renamed" 2 {
@@ -51,7 +49,13 @@ example : True := by
     let _ := query Order "bad" 1 { select { id := entity.id, id := entity.status } }
   fail_if_success
     let _ := query Order "bad" 0 { select { id := entity.id } }
+  fail_if_success
+    let _ := query Order "bad" 1 { select { bad := if true then entity.status else "draft" } }
+  fail_if_success
+    let _ := query Order "bad" 1 { select { bad := if entity.id then 0 else 1 } }
   trivial
+
+end
 
 open scoped Cohesive.TransitionSyntax
 
@@ -203,7 +207,7 @@ private def partialOrder : IR.PointRead Order where
   id := orderSummary.id
   revision := orderSummary.revision
   result := shape { id : text }
-  project := .cons (path% id) .nil
+  project := .cons (.left (path% id)) .nil
 
 private def submitted : IR.Create Order :=
   { draft with initial := ("", "local", OrderStatus.member "submitted", ()) }

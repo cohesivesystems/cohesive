@@ -423,7 +423,7 @@ impl PostgresApplication {
             .map_err(database)?
         };
         value
-            .map(|v| Ok(json!(q.project(&self.app.decode(plan, key, v)?))))
+            .map(|v| Ok(json!(q.project(&self.app.decode(plan, key, v)?)?)))
             .transpose()
     }
 

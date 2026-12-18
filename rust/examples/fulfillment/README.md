@@ -270,7 +270,7 @@ cohesive build Examples/BenchmarkApplication.lean application.cohesive
 cohesive deployment Examples/BenchmarkDeployment.lean benchmark.cohesive
 ```
 
-The generic database host requires a `postgres-serial/9` deployment. Rebuild
+The generic database host requires a `postgres-serial/10` deployment. Rebuild
 bundles with `bash rust/package.sh` to include the write mode in each mapping.
 This profile carries [ordered partition components](../../../lean/design/Storage.md#executable-partitions).
 The durable example stores inventory by SKU and reservations by a tuple of

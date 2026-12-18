@@ -186,3 +186,29 @@ fn query_profile_order_is_independent_of_manifest_order() {
     let err = frame::package_application(&body.to_string()).unwrap_err();
     assert!(err.contains("query capability profile"), "{err}");
 }
+
+#[test]
+fn point_expressions_check_both_branches_before_execution() {
+    let mut body = model("store");
+    let query = &mut body["entities"][0]["queries"][0];
+    query["columns"] = json!([]);
+    query["computed"] = json!([
+        ["id", {"entity": "id"}],
+        ["phase", {"choose": [{"lit":true}, {"entity":"status"}, {"entity":"status"}]}]
+    ]);
+    let _: Catalog = round_trip(&body);
+    let load = |m: &Value| Application::load(package(&m.to_string()).unwrap().as_bytes());
+    load(&body).unwrap();
+    for (field, reason) in [
+        (json!({"lit":"Draft"}), "expected Enum"),
+        (json!({"entity":"unknown"}), "unknown field"),
+        (json!({"command":"id"}), "unknown field"),
+    ] {
+        let mut invalid = body.clone();
+        invalid["entities"][0]["queries"][0]["computed"][1][1]["choose"][2] = field;
+        let err = load(&invalid).err().expect("invalid projection");
+        assert!(err.contains(reason), "{err}");
+    }
+    body["entities"][0]["queries"][0]["columns"] = json!([["id", "id"]]);
+    assert!(load(&body).err().unwrap().contains("exactly one"));
+}

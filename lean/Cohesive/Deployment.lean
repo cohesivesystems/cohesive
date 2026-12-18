@@ -15,7 +15,7 @@ namespace Cohesive.Infra
 open Portable
 
 /-- Changes to the executable deployment contract require a new profile. -/
-def deploymentProfile := "postgres-serial/9"
+def deploymentProfile := "postgres-serial/10"
 
 /-- Bound the number of ordered inputs expanded for one physical address. -/
 def partitionLimit : Nat := 8
@@ -430,8 +430,9 @@ private def Deployment.prepare (d : Deployment) : Except String (Infrastructure 
     let some (_, resource) := routes.find? (fun (c, _) => c.subject == need.subject)
       | throw s!"{need.subject.id}: unresolved storage obligation"
     resource.discharge need
-  let publication? ← d.infrastructure.publication?.mapM (Publication.lower d.application)
-  if let some v := publication? then
+  let publication? ← d.infrastructure.publication?.mapM fun binding => do
+    let linked ← d.application.lower
+    let v ← Publication.lower linked binding
     if routes.any (fun (_, r) => r matches .cosmos _) then
       throw "publication requires a single PostgreSQL authority"
     let some (choice, .postgres pg) := routes.find? (fun (c, _) => c.subject == v.subject)
@@ -446,10 +447,11 @@ private def Deployment.prepare (d : Deployment) : Except String (Infrastructure 
     if let some b := backfill? then
       if v.table == b.table || [b.path, b.path ++ "/pause", b.path ++ "/resume"].any overlaps then
         throw "publication conflicts with backfill"
-    for endpoint in (← d.application.lower).endpoints do
+    for endpoint in linked.endpoints do
       for (_, _, _, parts) in endpoint.routes do
         if IR.Application.Segment.overlaps true parts (IR.Application.Segment.parse v.path) then
           throw s!"ambiguous publication route {v.path}"
+    return v
   let placements := routes.filterMap fun
     | (c, r) =>
       let parts := if c.components == [.fixed c.scope] then [.scope] else c.components

@@ -126,18 +126,4 @@ structure Domain where
   references : List Reference
   deriving Lean.ToJson
 
-/-- Flattened operation and owner identities for a named point read. -/
-structure Read where
-  /-- Projection identity. -/
-  id : String
-  /-- Exact revision of the projection. -/
-  revision : Nat
-  /-- Owning declared entity. -/
-  target : String
-  /-- Exact revision of the owning row contract. -/
-  targetRevision : Nat
-  /-- Output names paired with their source fields, in output order. -/
-  columns : List (String × String)
-  deriving Lean.ToJson
-
 end Cohesive.Portable.Wire

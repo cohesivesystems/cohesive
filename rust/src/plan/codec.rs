@@ -259,7 +259,7 @@ pub(crate) struct Domain {
     pub(in crate::plan) references: Vec<Reference>,
 }
 
-#[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Read {
     pub(in crate::plan) id: String,
@@ -268,6 +268,12 @@ pub(crate) struct Read {
     #[serde(rename = "targetRevision")]
     pub(in crate::plan) target_revision: u64,
     pub(in crate::plan) columns: Vec<(String, String)>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::plan::model::present"
+    )]
+    pub(in crate::plan) computed: Option<Vec<(String, Expr<String>)>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -3241,12 +3247,12 @@ pub(crate) mod realization {
 pub(crate) mod infra {
     pub(crate) use super::Isolation;
     use super::{
-        Capability, EnumSchema, Expr, Shape, Target,
+        Capability, EnumSchema, Expr, Read, Shape, Target,
         realization::{Feature, Offer},
     };
     use serde::{Deserialize, Serialize};
     pub(crate) const ITEM_RULES: &str = "[{\"assumptions\":[\"Each partition has one conditional item with its receipts retained throughout the retry horizon. Seed membership is immutable and point reads observe current versions.\"],\"features\":[\"conditionalReceipt\",\"boundedRead\"],\"requirement\":\"atomic-receipts\"},{\"assumptions\":[\"Each partition has one conditional item with its receipts retained throughout the retry horizon. Seed membership is immutable and point reads observe current versions.\",\"The account preserves acknowledged state and receipts across restart.\"],\"features\":[\"conditionalReceipt\",\"boundedRead\",\"retainedReceipts\"],\"requirement\":\"durable-receipts\"}]";
-    pub(crate) const DEPLOYMENT: &str = "postgres-serial/9";
+    pub(crate) const DEPLOYMENT: &str = "postgres-serial/10";
     pub(crate) const PARTITION_LIMIT: usize = 8;
     pub(crate) const ADMISSION_LIMIT: u64 = 100000;
     pub(crate) const PROFILE: &str = "postgres-receipts/2";
@@ -3567,18 +3573,21 @@ pub(crate) mod infra {
     }
 
     #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+    pub(crate) enum Maintenance {
+        #[serde(rename = "transactional")]
+        Transactional,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
     #[serde(deny_unknown_fields)]
     pub(crate) struct PublicationPlan {
-        pub(crate) target: Target,
+        pub(in crate::plan) query: Read,
         pub(crate) source: String,
-        pub(crate) subject: Target,
-        pub(in crate::plan) cases: Vec<(Expr<String>, Expr<String>)>,
-        pub(in crate::plan) otherwise: Expr<String>,
         pub(crate) table: String,
         #[serde(rename = "keyColumn")]
         pub(crate) key_column: String,
-        pub(crate) value: String,
         pub(crate) key: String,
+        pub(crate) maintenance: Maintenance,
         pub(crate) path: String,
     }
 

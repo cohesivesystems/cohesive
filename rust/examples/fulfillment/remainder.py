@@ -59,12 +59,38 @@ def publication(args, tmp, url, sql):
         return package(tmp, json.dumps(model, separators=(",", ":")))
 
     run("inspect-infra", modified(path="/orders/{id}"), "conflicting publication")
-    run("inspect-infra", modified(subject=dict(id="example/order", revision=6)), "revision mismatch")
-    run("inspect-infra", modified(otherwise=dict(entity="noSuchField")), "noSuchField")
-    run("inspect-infra", modified(otherwise=dict(command="released")), "released")
+    def query(**fields):
+        """Keep the signed application unchanged while replacing its deployment query."""
+        definition = json.loads(raw)["infrastructure"]["publication"]["query"]
+        return modified(query={**definition, **fields})
+
+    run("inspect-infra", query(targetRevision=6), "unresolved root")
+    run("inspect-infra", modified(key="held"), "source identity")
+    run("inspect-infra", modified(keyColumn="state"), "duplicate publication column")
+    run("inspect-infra", query(columns=[["id", "id"]]), "exactly one")
+    for expression, problem in [
+        (dict(entity="noSuchField"), "noSuchField"),
+        (dict(command="released"), "released"),
+        (dict(choose=[dict(lit=True), dict(lit=1), dict(lit=False)]), "expected Integer"),
+        (dict(choose=[dict(lit=1), dict(lit=1), dict(lit=0)]), "expected Flag"),
+        (dict(add=[dict(lit=1), dict(lit=1)]), "arithmetic"),
+        (dict(lit=42), "conflicting publication query"),
+    ]:
+        run("inspect-infra", query(computed=[["id", dict(entity="id")], ["x", expression]]), problem)
     with serve(args, tmp, url, fixture(), artifact) as base:
         path = "/available/legacy"
-        assert send(base, "GET", path, 200) == dict(id="legacy", units=1)
+        def compare(key, units, held, state):
+            """Compare the direct evaluator and the SQL projection to explicit expectations."""
+            expected = dict(id=key, units=units, held=held, state=state,
+                            label="held" if held else "free")
+            assert send(base, "GET", f"/direct/{key}", 200) == expected
+            assert send(base, "GET", f"/available/{key}", 200) == expected
+
+        compare("legacy", 1, True, "Packed")
+        compare("unpacked", 0, False, "Submitted")
+        sql("""UPDATE cohesive.entities SET body=body || '{"held":false,"released":0}'
+               WHERE key='race0'""")
+        compare("race0", 2, False, "Packed")
         send(base, "POST", path, 405)
         send(base, "GET", path, 400, {})
         # A target write failure rolls back the source and its receipt.
@@ -74,20 +100,21 @@ def publication(args, tmp, url, sql):
         assert sql("SELECT count(*) FROM cohesive.receipts") == "0"
         sql("ALTER TABLE available_orders DROP CONSTRAINT forced")
         send(base, "POST", "/orders/legacy/ship", 200, dict(quantity=1))
-        assert send(base, "GET", path, 200)["units"] == 0
+        compare("legacy", 0, True, "Packed")
         sql("""UPDATE cohesive.entities SET key='moved', body=body || '{"id":"moved"}'
                WHERE key='legacy'""")
         send(base, "GET", path, 404)
         assert send(base, "GET", "/available/moved", 200)["units"] == 0
         sql("DELETE FROM cohesive.entities WHERE key='moved'")
         send(base, "GET", "/available/moved", 404)
-        sql("DELETE FROM available_orders WHERE order_key='first'; INSERT INTO available_orders VALUES ('stale',42)")
+        sql("DELETE FROM available_orders WHERE order_key='first'; INSERT INTO available_orders VALUES ('stale',42,false,'Packed','free')")
         send(base, "GET", "/available/first", 404)
+        assert send(base, "GET", "/direct/first", 200)["units"] == 1
         run("resync", modified(table="elsewhere"), "deployment mismatch")
         assert sql("SELECT to_regclass('public.elsewhere') IS NULL") == "t"
         run("resync")
         send(base, "GET", "/available/stale", 404)
-        assert send(base, "GET", "/available/first", 200)["units"] == 1
+        compare("first", 1, True, "Packed")
         sql("ALTER TABLE cohesive.entities DISABLE TRIGGER publish_row")
         run("inspect-infra", reason="publication trigger")
     print("Keyed publication passed admission, source rollback, moves, deletion, resync and drift checks")

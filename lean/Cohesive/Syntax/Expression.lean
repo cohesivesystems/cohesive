@@ -114,6 +114,8 @@ syntax "-" num : cohesiveExpr
 syntax &"true" : cohesiveExpr
 /-- The Boolean constant that rejects an unconditional guard. -/
 syntax &"false" : cohesiveExpr
+/-- Select one of two alternatives of the same scalar type. -/
+syntax:lead "if " cohesiveExpr " then " cohesiveExpr " else " cohesiveExpr : cohesiveExpr
 /-- Group an expression to override the default precedence. -/
 syntax "(" cohesiveExpr ")" : cohesiveExpr
 /-- Embed a Lean value with `lit(...)` or an existing typed expression with `expr(...)`. -/
@@ -153,6 +155,8 @@ partial def lowerWith (resolve : Ident → MacroM Term) (e : TSyntax `cohesiveEx
     MacroM Term := withRef e do
   let go := lowerWith resolve
   match e with
+  | `(cohesiveExpr| if $p:cohesiveExpr then $a:cohesiveExpr else $b:cohesiveExpr) =>
+    `(Expr.choose $(← go p) $(← go a) $(← go b))
   | `(cohesiveExpr| { $[$names:ident := $values:cohesiveExpr],* }) => do
     let mut result ← `(Expr.lit (k := object .nil) ())
     for (name, value) in (names.zip values).reverse do

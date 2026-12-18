@@ -139,8 +139,8 @@ inductive Expr (l r : Shape) : Contract → Type where
   | get : Path s k → Expr l r (.object s) → Expr l r k
   /-- Construct a new object by replacing one field in the supplied object expression. -/
   | put : Path s k → Expr l r k → Expr l r (.object s) → Expr l r (.object s)
-  /-- Evaluate the predicate and use only the selected Boolean branch. -/
-  | choose : Expr l r flag → Expr l r flag → Expr l r flag → Expr l r flag
+  /-- Evaluate the predicate and use only the selected scalar branch. -/
+  | choose : Expr l r flag → Expr l r (.scalar k) → Expr l r (.scalar k) → Expr l r (.scalar k)
   /-- Conjunction. A false first operand skips the second operand. -/
   | both : Expr l r flag → Expr l r flag → Expr l r flag
 

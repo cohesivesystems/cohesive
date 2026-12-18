@@ -1,34 +1,64 @@
-# Transactional keyed publication
+# Transactional query materialization
 
 [Lean source](../lean/Cohesive/Publication.lean) · [Checked example](../lean/Tests/Publication.lean) · [Planner](src/plan/publication.rs) · [PostgreSQL adapter](src/host/postgres/publication.rs)
 
-Use a `Storage.KeyedMeasure` when one source entity determines one signed
-integer for its own key. In the example a packed order under hold contributes
-its released allowance. Other packed orders contribute the remaining units.
-All other states contribute zero. The first matching guard wins. A missing
-order has no row.
+A point query defines the result for one current entity. It can be bound to
+a direct GET, a materialized GET, or both. Each expression sees the same
+row. For a packed order the example selects the released amount under a
+hold and the remaining units otherwise. Every other status contributes
+zero. A missing source has no result.
 
 ```lean
-def available : KeyedMeasure Purchase where
-  id := "example/available"
-  revision := 1
-  source := location%
-  cases := [
-    (transitionExpr% entity.status == .packed && entity.held == true, transitionExpr% entity.released),
-    (transitionExpr% entity.status == .packed, transitionExpr% entity.remaining)]
-  otherwise := .lit 0
+open Cohesive Cohesive.Infra
+open scoped Cohesive.Entity
 
-def output := publishInTransaction available
-  (table := "available_orders") (keyColumn := "order_key")
-  (value := "units") (key := "id") (path := "/available/{id}")
+def available := query Purchase "example/available" 1 {
+  select {
+    id := entity.id
+    units := if entity.status == .packed then
+               if entity.held then entity.released else entity.remaining
+             else 0
+    held := entity.held
+    state := entity.status
+    label := if entity.held then "held" else "free"
+  }
+}
+
+def output := materialize available {
+  table := "available_orders"
+  key := "id"
+  keyColumn := "order_key"
+  maintenance := .transactional
+  path := "/available/{id}"
+}
 ```
 
-Set `publication? := some output` in the deployment infrastructure. The
-definition has a Lean evaluator. Lowering uses the existing invariant language,
-source entity contract and generated expression codec. The adapter checks the
-exact revision, scalar kinds, route overlap and storage placement again.
-A GET uses the deployment fingerprint for revision checks and only reads the
-published table. Removing the row gives 404 until repair or a new source write.
+Register the direct query in the entity module and reference it from an API
+when a direct read is wanted. Attach the stored view with
+`publication? := some output` in the infrastructure declaration. A standalone
+materialization can extend an installed service without changing its application
+pin. A point query already registered under the same ID must agree in revision,
+source and projection.
+
+The [C# expression lowerer](../src/Cohesive/Authoring/ExpressionLowerer.cs)
+and [PostgreSQL compiler](../src/adapters/Cohesive.Adapters.Postgres/PostgresRelationQueryCompiler.cs)
+preserve the selected branch and the result encoding. Here the Lean type
+index enforces matching scalar kinds, including enum identity. The Rust
+binder independently checks both alternatives before execution. The evaluator
+takes only the selected branch. PostgreSQL uses CASE and compares text using
+ordinal equality. The current profile admits required scalars only. It has
+no optional-field presence rules or SQLite maintenance adapter.
+
+The key must directly select the entity identity. `keyColumn` defaults to
+the key label. Other labels become quoted columns of type text (including
+enum tokens), boolean or bigint. The PostgreSQL JSON projection admits
+2–50 fields including the key. The published GET pins the deployment and
+reads only this table. Removing a target row gives 404 until repair or
+another source write, even while a direct read can still return the row.
+
+Re-export deployments for `postgres-serial/10`. Existing direct field
+selectors retain their compact wire encoding. Upgrading an already published
+integer measure requires an explicit migration or a fresh store.
 
 ## Install and repair
 

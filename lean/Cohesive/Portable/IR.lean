@@ -51,8 +51,8 @@ structure PointRead (root : Entity s) where
   revision : Nat
   /-- Names, types and declaration order of the fields visible to the caller. -/
   result : Shape
-  /-- One typed source path per output field. Unselected fields stay out of the result. -/
-  project : Projection (Path s.shape) result
+  /-- One typed expression per output field. Unselected fields stay out of the result. -/
+  project : Project s.shape .nil result
   /-- Require a name and a positive revision exactly representable in JavaScript. -/
   validIdentity : id ≠ "" ∧ 0 < revision ∧ revision < 2^53 := by decide
   /-- Require at least one named field and prevent duplicate JSON keys. -/
@@ -64,7 +64,7 @@ returns `none`. Duplicate keys violate the snapshot assumption and the first mat
 def PointRead.eval {root : Entity s} (q : PointRead root) (rows : List (Record s.shape))
     (key : EntityKey root) : Option (Record q.result) :=
   (rows.find? fun row => root.key row == key).map fun row =>
-    q.project.build (fun p => p.read row)
+    q.project.eval row ()
 
 /-- Construct one candidate for a fresh local ID. The identity slot must be
 empty in the template. All other fields, including scope, come from the model. -/

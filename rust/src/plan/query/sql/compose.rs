@@ -29,14 +29,6 @@ pub(super) struct Env {
     y: Cells,
 }
 
-fn scalar(kind: &Kind) -> Scalar {
-    match kind {
-        Kind::Integer => Scalar::BigInt,
-        Kind::Flag => Scalar::Boolean,
-        Kind::Text | Kind::Enum(_) => Scalar::Text,
-        _ => Scalar::Json,
-    }
-}
 impl Env {
     pub fn new(input: &Rows, args: &Rows) -> Self {
         Self {

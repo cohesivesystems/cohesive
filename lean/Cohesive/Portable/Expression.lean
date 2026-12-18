@@ -22,8 +22,8 @@ inductive Expression (F : Type) : Scalar → Type where
   | le (a b : Expression F .integer) : Expression F .flag
   /-- Short-circuit conjunction. -/
   | both (a b : Expression F .flag) : Expression F .flag
-  /-- Evaluate only the selected Boolean alternative. -/
-  | choose (p a b : Expression F .flag) : Expression F .flag
+  /-- Evaluate only the selected scalar alternative. -/
+  | choose (p : Expression F .flag) (a b : Expression F k) : Expression F k
   /-- Exact addition, subject to the target's overflow obligations. -/
   | add (a b : Expression F .integer) : Expression F .integer
   /-- Exact subtraction with the same intermediate range obligations. -/

@@ -109,7 +109,7 @@ row check, lock identity and storage pin even for an identity-only route.
 A separate full decision route can carry a path partition. This model
 does not authenticate callers.
 
-The `postgres-serial/9` deployment carries the ordered components on each
+The `postgres-serial/10` deployment carries the ordered components on each
 explicit placement. A default coordinator scope route can be omitted.
 The [generated codec](../Codegen/Codecs.lean) projects the same closed
 component type and arity limit into Rust. The [host](../../rust/src/plan/realization.rs)
@@ -456,7 +456,7 @@ limit. Optional input records, nested lists, collection-valued results
 and partially observed extents remain outside this profile. Stored entity
 fields stay scalar.
 
-Rebuild deployment artifacts for `postgres-serial/9` so each mapping
+Rebuild deployment artifacts for `postgres-serial/10` so each mapping
 carries an explicit write mode. Existing `seedFrom` and `seedWith`
 declarations remain seed operations.
 

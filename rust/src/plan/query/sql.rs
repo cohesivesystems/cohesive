@@ -16,7 +16,16 @@ pub(in crate::plan) mod rooted;
 
 use crate::sql as target;
 pub use crate::sql::Dialect;
-use target::{Cte, Expr as Sql, Order, Select, col, field, param};
+use target::{Cte, Expr as Sql, Order, Scalar, Select, col, field, param};
+
+pub(in crate::plan) fn scalar(kind: &Kind) -> Scalar {
+    match kind {
+        Kind::Integer => Scalar::BigInt,
+        Kind::Flag => Scalar::Boolean,
+        Kind::Text | Kind::Enum(_) => Scalar::Text,
+        _ => Scalar::Json,
+    }
+}
 
 // Keep the trusted partition distinct from every user argument, including
 // an argument literally named "partition". One renderer owns all slot positions.

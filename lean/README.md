@@ -160,6 +160,14 @@ transitions, query expressions and workflow choices. Their field types
 reflect the available bindings. Input checks can select only command fields,
 and an invariant can select only observation fields. Workflow arithmetic
 still requires overflow evidence and is rejected by the local profile.
+A point `query` (under `open scoped Cohesive.Entity`) infers its output
+shape from named scalar expressions over `entity`. For example,
+`select { id := entity.id, units := if entity.held then entity.released else entity.remaining }`
+selects a single quantity. Both branches must have the same scalar type.
+Only the selected branch runs. Point reads currently reject arithmetic
+without range evidence. [Materialize the same query](../rust/PUBLICATION.md)
+to maintain a stored read in each source transaction.
+
 The [JSON projection](Cohesive/Portable/TransitionJson.lean) preserves the
 Rust contract. The [encoding plan](design/Encoding.md) describes the
 proposed binary format, fingerprint rules and migration tests.

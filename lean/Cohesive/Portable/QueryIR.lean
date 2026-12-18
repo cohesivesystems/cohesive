@@ -94,13 +94,6 @@ private def sameMeasure : {k : Contract} → Measure k → Measure k → Bool
 
 -- Compare intermediate labels and types too. A later projection can hide a
 -- changed grouping key, argument contract or optional field from the result.
-private def sameFields (eq : ∀ {k}, f k → f k → Bool) :
-    Projection f a → Projection f b → Bool
-  | .nil, .nil => true
-  | .cons (name := n) (k := k) x xs, .cons (name := m) (k := l) y ys =>
-    n == m && (if h : l = k then eq x (h ▸ y) else false) && sameFields eq xs ys
-  | _, _ => false
-
 private def sameMode : Catalog.Observe s k → Catalog.Observe t j → Bool
   | .scalar, .scalar | .collect, .collect | .existsRow, .existsRow => true
   | _, _ => false

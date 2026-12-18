@@ -15,9 +15,14 @@ namespace IR
 def entityContract (root : Entity s) : Lower EntityContract := do
   return ⟨← subjectOf (.declared root), ← schemaDefinition s⟩
 
-private def columns : {t : Shape} → Projection (Path s) t → Lower (List (String × String))
-  | .nil, .nil => pure []
-  | .field name _ _, .cons p ps => do return (name, ← direct p) :: (← columns ps)
+private def columns : {t : Shape} → Project s .nil t → Lower (Projection (ScalarColumn String) t)
+  | .nil, .nil => pure .nil
+  | .field _ (.scalar _) _, .cons x xs => do
+    if (Arithmetic.expression x).isSome then throw "point query arithmetic requires range evidence"
+    let e ← Expression.lower (fun p => direct p)
+      (fun _ => throw "no command in a point query") useEnum x
+    return .cons (.scalar e) (← columns xs)
+  | _, _ => throw "point queries require scalar fields"
 
 /-- Resolve output selectors once while retaining the exact source and result. -/
 def PointRead.definition {root : Entity s} (q : PointRead root) : Lower ReadDefinition := do

@@ -111,7 +111,7 @@ private def infraNames : List Name :=
    ``Cohesive.Infra.Durability, ``Cohesive.Infra.Postgres,
    ``Cohesive.Infra.EntityExecution, ``Cohesive.Infra.ProcessExecution,
    ``Cohesive.Infra.AcceptAdmissionLoss, ``Cohesive.Infra.Admission,
-   ``Cohesive.Infra.PublicationPlan, ``Cohesive.Infra.BackfillPlan, ``Cohesive.Infra.BatchRate, ``Cohesive.Infra.BatchState, ``Cohesive.Infra.BatchStatus,
+   ``Cohesive.Infra.Maintenance, ``Cohesive.Infra.PublicationPlan, ``Cohesive.Infra.BackfillPlan, ``Cohesive.Infra.BatchRate, ``Cohesive.Infra.BatchState, ``Cohesive.Infra.BatchStatus,
    ``Cohesive.Infra.Infrastructure, ``Cohesive.Infra.DeploymentSpec, ``Cohesive.Infra.Gap]
 
 private def nativeName (n : Name) := processNames.contains n || journalNames.contains n
@@ -170,7 +170,7 @@ private def derives (n : Name) : String :=
     else if [``Wire.Journal.Wait, ``Process.WaitObservation, ``Wire.Journal.Start, ``Wire.Journal.Ticket,
         ``Wire.Journal.ChildRequest, ``Wire.Journal.ChildStep, ``Wire.Journal.Delivery].contains n then "Clone, "
     else if realizationNames.contains n || infraNames.contains n || [``Wire.Kind, ``Wire.Layout, ``Wire.SharedState, ``Wire.Domain,
-        ``Wire.Entity, ``Wire.Reference, ``Wire.Expr, ``Cohesive.EnumSchema].contains n then "Clone, "
+        ``Wire.Entity, ``Wire.Reference, ``Wire.Read, ``Wire.Expr, ``Cohesive.EnumSchema].contains n then "Clone, "
     else ""
   "#[derive(" ++ extra ++ "Debug, PartialEq, Eq, Deserialize, Serialize)]\n"
 
@@ -259,7 +259,7 @@ private def recordFields (env : Environment) (info : InductiveVal) : MetaM (Arra
     -- needs access to its unbound expressions and source layout.
     let vis := if journalNames.contains info.name || runtimeNames.contains info.name ||
         (infraNames.contains info.name && info.name != ``Cohesive.Storage.ImportPlan &&
-          !(info.name == ``Cohesive.Infra.PublicationPlan && [`cases, `otherwise].contains field)) ||
+          !(info.name == ``Cohesive.Infra.PublicationPlan && field == `query)) ||
         info.name == ``Wire.HttpPage || info.name == ``Wire.PageError ||
         realizationNames.contains info.name then "pub(crate) " else "pub(in crate::plan) "
     lines := lines.push (member info.name field ty vis)
@@ -484,7 +484,7 @@ private def infraModule : MetaM String := do
     "pub(crate) const REPEATABLE: &str = " ++ reprStr (toJson Cohesive.Realization.repeatable).compress ++ ";\n" ++
     String.intercalate "\n" common ++ "}\n" ++
     "#[cfg(feature = \"databases\")]\npub(crate) mod infra {\n" ++
-    "pub(crate) use super::Isolation;\nuse super::{Capability,Target,Shape,EnumSchema,Expr,realization::{Offer,Feature}};\nuse serde::{Deserialize, Serialize};\n" ++
+    "pub(crate) use super::Isolation;\nuse super::{Capability,Target,Shape,EnumSchema,Expr,Read,realization::{Offer,Feature}};\nuse serde::{Deserialize, Serialize};\n" ++
     "pub(crate) const ITEM_RULES: &str = " ++ reprStr (toJson Cohesive.Infra.itemRules).compress ++ ";\n" ++
     "pub(crate) const DEPLOYMENT: &str = " ++ reprStr Cohesive.Infra.deploymentProfile ++ ";\n" ++
     "pub(crate) const PARTITION_LIMIT: usize = " ++ toString Cohesive.Infra.partitionLimit ++ ";\n" ++

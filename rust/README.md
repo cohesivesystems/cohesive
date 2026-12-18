@@ -28,7 +28,7 @@ live schema inspection remain separate commands.
 See the [fresh-store example](examples/fulfillment/README.md#run-the-service)
 for resource names and the offline setup gate.
 
-See [transactional keyed publication](PUBLICATION.md) for a persisted GET backed by a PostgreSQL trigger and the operator repair command.
+See [transactional query materialization](PUBLICATION.md) for a persisted GET backed by a PostgreSQL trigger and the operator repair command.
 
 ## Runtime layout
 

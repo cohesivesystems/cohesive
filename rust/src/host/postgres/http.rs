@@ -151,7 +151,7 @@ impl PostgresApplication {
                         };
                         // Never re-read the subject. Another command may have already committed.
                         let row = self.app.decode(plan, key, receipt["after"].take())?;
-                        json!(query.project(&row))
+                        json!(query.project(&row)?)
                     }
                     Some(false) if status.is_client_error() => match route.errors {
                         ErrorBody::Code => json!(Rejection { code: code.into() }),
