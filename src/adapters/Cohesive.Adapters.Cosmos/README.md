@@ -1,5 +1,23 @@
 # Cohesive.Adapters.Cosmos
 
+## Offline recovery
+
+Bind a [recoverable runtime](../../Cohesive.Storage/README.md#recover-missing-current-state)
+to the repository. Stop writers and call `await repo.EnrollRecoveryPartitionAsync(tenant, ct)`
+before switching traffic. This drains bounded pages and commits per subject. Rerun on
+interruption. Use `EnrollRecoveryAsync(tenant, id, ct)` for a single ID. Enrollment and new writes create
+a private replacement in the same container and partition batch. Each write adds
+one item and verifies the current replacement on updates. Use only enrolled writers,
+stable item IDs, a single write region, session consistency or stronger and no expiry.
+Reserve the `recovery-` prefix. Budget for the complete extra document and native
+batch limits. Protect private replacements from direct updates and deletes.
+
+With writers stopped, call `await repo.Recovery.RestoreAsync(tenant, ids, ct)`.
+It checks positions and reads the last image per subject, preserving the audit cursor
+and logical concurrency token. Missing documents are created together in one batch
+with new service ETags. Limit requests to 100 subjects and the native payload budget.
+Verification reads position metadata proportional to the stream length.
+
 `Cohesive.Adapters.Cosmos` provides Azure Cosmos DB interpretations for Cohesive entity storage, Relations,
 materialization sources, Process Transition receipts, domain-event inboxes, outbox records, and vector storage.
 

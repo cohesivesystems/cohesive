@@ -144,16 +144,16 @@ public sealed partial class CosmosEntityOutboxRepository : IEntityOutboxReposito
 
         var partitionKey = GetPartitionKey(context, write.Entity);
         var document = CreateEntityDocument(context, write.Entity, partitionKey: partitionKey);
-        if (Capture is not null)
+        if (Capture is not null || recovery is not null)
         {
             var batch = container.CreateTransactionalBatch(new(partitionKey));
             var current = await LoadForWrite(context, write, partitionKey).ConfigureAwait(false);
-            Stage(context, batch, document, current);
+            await StageAsync(context, batch, document, current).ConfigureAwait(false);
             using var result = await batch.ExecuteAsync(context.CancellationToken).ConfigureAwait(false);
             if (result.StatusCode is HttpStatusCode.PreconditionFailed or HttpStatusCode.Conflict)
-                throw new ObservationConcurrencyConflictException($"Audited write conflicted for '{document.ObservationId}'.");
+                throw new ObservationConcurrencyConflictException($"Entity batch conflicted for '{document.ObservationId}'.");
             if (!result.IsSuccessStatusCode)
-                throw new InvalidOperationException($"Audited write failed with status {result.StatusCode}.");
+                throw new InvalidOperationException($"Entity batch failed with status {result.StatusCode}.");
             return CreateSnapshot(document, partitionKey);
         }
         try
@@ -217,7 +217,7 @@ public sealed partial class CosmosEntityOutboxRepository : IEntityOutboxReposito
 
         var entityDocument = CreateEntityDocument(context, commit.Write.Entity, partitionKey);
         var batch = container.CreateTransactionalBatch(new(partitionKey));
-        if (Capture is not null || commit.Write.ExpectedConcurrencyToken is not null)
+        if (Capture is not null || recovery is not null || commit.Write.ExpectedConcurrencyToken is not null)
         {
             var current = await QueryEntityDocumentAsync(
                     context,
@@ -232,7 +232,7 @@ public sealed partial class CosmosEntityOutboxRepository : IEntityOutboxReposito
             }
             if (commit.Write.ExpectedConcurrencyToken is { } expected)
                 RequireExpectedConcurrencyToken(current, expected, commit.Write.Entity.EntityId.Value);
-            Stage(context, batch, entityDocument, current);
+            await StageAsync(context, batch, entityDocument, current).ConfigureAwait(false);
         }
         else
         {
@@ -367,11 +367,11 @@ public sealed partial class CosmosEntityOutboxRepository : IEntityOutboxReposito
             {
                 return EntityTransitionCommitProtocol.Conflict(commit, current is null ? "Cosmos preflight subject missing." : "Cosmos preflight concurrency token changed.");
             }
-            Stage(context, batch, entityDocument, current);
+            await StageAsync(context, batch, entityDocument, current).ConfigureAwait(false);
         }
         else
         {
-            Stage(context, batch, entityDocument, null);
+            await StageAsync(context, batch, entityDocument, null).ConfigureAwait(false);
         }
         batch.CreateItem(receiptDocument);
         if (commit.SubjectCondition == EntityTransitionSubjectCondition.MustBeAbsent)

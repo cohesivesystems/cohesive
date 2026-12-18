@@ -27,6 +27,7 @@ public sealed partial class CosmosEntityOutboxRepository
         : this((runtime ?? throw new ArgumentNullException(nameof(runtime))).Definition, container,
             itemIdSelector: itemIdSelector, options: options, partitionKeyPolicy: partitionKeyPolicy, identityField: identityField)
     {
+        if (runtime.RequiresRecovery) recovery = new(this);
         if (runtime.AuditPolicy is { } policy)
         {
             policy.ValidateBinding(AuditWriterCoverage.Repository);
@@ -52,7 +53,8 @@ public sealed partial class CosmosEntityOutboxRepository
         ArgumentNullException.ThrowIfNull(convention);
         if (!ReferenceEquals(convention.Entity.Definition, entityDefinition))
             throw new ArgumentException("Audit must target the mapped entity.", nameof(convention));
-        return new(EntityRuntime.For(convention.Entity).Audit(_ => convention), container,
+        var runtime = EntityRuntime.For(convention.Entity).Audit(_ => convention);
+        return new(recovery is null ? runtime : runtime.Recoverable(), container,
             partitionKeyPolicy, itemIdSelector, options, IdentityField);
     }
 
@@ -75,7 +77,7 @@ public sealed partial class CosmosEntityOutboxRepository
         EnsureEntityType(write.Entity);
         var key = GetPartitionKey(context, write.Entity);
         var current = await LoadForWrite(context, write, key).ConfigureAwait(false);
-        Stage(context, batch, CreateEntityDocument(context, write.Entity, key), current);
+        await StageAsync(context, batch, CreateEntityDocument(context, write.Entity, key), current).ConfigureAwait(false);
     }
 
     async Task<CosmosObservationContainerDocument?> LoadForWrite(OperationContext context, EntityWriteRequest write, string key)
@@ -86,7 +88,7 @@ public sealed partial class CosmosEntityOutboxRepository
         return current;
     }
 
-    void Stage(OperationContext context, TransactionalBatch batch, CosmosObservationContainerDocument next,
+    async ValueTask StageAsync(OperationContext context, TransactionalBatch batch, CosmosObservationContainerDocument next,
         CosmosObservationContainerDocument? current)
     {
         if (current is not null && (next.Id != current.Id || string.IsNullOrEmpty(current.ETag)))
@@ -96,6 +98,14 @@ public sealed partial class CosmosEntityOutboxRepository
         else if (current?.AuditLayout is not null)
             throw new InvalidOperationException("An enrolled document requires its audit policy.");
 
+        if (recovery is not null)
+        {
+            if (current is not null)
+                await recovery.VerifyAsync(current, context.CancellationToken).ConfigureAwait(false);
+            next = recovery.Append(batch, next, current);
+        }
+        else if (current?.RecoveryPosition is not null)
+            throw new InvalidOperationException("An enrolled document requires its recovery policy.");
         if (current is null) batch.CreateItem(next);
         else batch.ReplaceItem(next.Id, next, new() { IfMatchEtag = current.ETag });
     }

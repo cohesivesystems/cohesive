@@ -6,8 +6,11 @@ namespace Cohesive.Storage;
 /// <summary>Immutable, placement-independent conventions for one canonical entity.</summary>
 public abstract class EntityRuntime
 {
-    private protected EntityRuntime(EntityDefinition definition, EntityAuditPolicy? auditPolicy) =>
-        (Definition, AuditPolicy) = (definition, auditPolicy);
+    private protected EntityRuntime(EntityDefinition definition, EntityAuditPolicy? auditPolicy, bool recoverable) =>
+        (Definition, AuditPolicy, RequiresRecovery) = (definition, auditPolicy, recoverable);
+
+    /// <summary>Require private, transactionally retained replacements and offline projection repair.</summary>
+    public bool RequiresRecovery { get; }
 
     /// <summary>The exact model authority used by this runtime.</summary>
     public EntityDefinition Definition { get; }
@@ -28,8 +31,13 @@ public abstract class EntityRuntime
 /// <typeparam name="T">Entity state.</typeparam>
 public sealed class EntityRuntime<T> : EntityRuntime where T : notnull
 {
-    internal EntityRuntime(DomainEntity<T> entity, EntityAuditPolicy? policy = null)
-        : base(entity.Definition, policy) => Entity = entity;
+    internal EntityRuntime(DomainEntity<T> entity, EntityAuditPolicy? policy = null, bool recoverable = false)
+        : base(entity.Definition, policy, recoverable) => Entity = entity;
+
+    /// <summary>Retain complete private state in commit order independently of any public audit fields.</summary>
+    /// <remarks>Enroll existing subjects before serving writes. Protect retained data as strictly as current state.</remarks>
+    /// <returns>An immutable runtime requiring a recovery-capable placement.</returns>
+    public EntityRuntime<T> Recoverable() => new(Entity, AuditPolicy, recoverable: true);
 
     /// <summary>The entity used to resolve typed selectors.</summary>
     public DomainEntity<T> Entity { get; }
@@ -49,6 +57,6 @@ public sealed class EntityRuntime<T> : EntityRuntime where T : notnull
         if (selected is null || !ReferenceEquals(selected.Entity.Definition, Definition))
             throw new ArgumentException("Audit must target the runtime entity.", nameof(configure));
         selected.Policy.ValidateDeclaration();
-        return new(Entity, selected.Policy);
+        return new(Entity, selected.Policy, RequiresRecovery);
     }
 }
