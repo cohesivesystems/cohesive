@@ -55,6 +55,21 @@ impl Batch {
     }
 }
 
+// Each target owns an independent polling task. Only database state survives it.
+async fn poll<F: Future<Output = Result<bool>>>(name: &str, advance: impl Fn() -> F) {
+    loop {
+        let delay = match advance().await {
+            Ok(true) => 1,
+            Ok(false) => 50,
+            Err(err) => {
+                eprintln!("materialization retry for {name:?}: {err}");
+                250
+            }
+        };
+        tokio::time::sleep(Duration::from_millis(delay)).await;
+    }
+}
+
 impl PostgresApplication {
     /// Poll only while the serving host is alive. Each target has an
     /// independent transaction. An error leaves its work durable for retry.
@@ -67,32 +82,23 @@ impl PostgresApplication {
         {
             return Ok(());
         }
-        let batches = Maintenance::prepare(self.stores(), self.partition())?.batches;
+        let ddl = Maintenance::prepare(self.stores(), self.partition())?;
         self.publication_worker.get_or_init(|| {
-            let pool = self.pool.clone();
-            Worker(tokio::spawn(async move {
-                loop {
-                    let mut busy = false;
-                    let mut failed = false;
-                    for batch in &batches {
-                        match batch.advance(&pool).await {
-                            Ok(changed) => busy |= changed,
-                            Err(err) => {
-                                eprintln!("materialization retry for {:?}: {err}", batch.target);
-                                failed = true;
-                            }
-                        }
-                    }
-                    let delay = if failed {
-                        250
-                    } else if busy {
-                        1
-                    } else {
-                        50
-                    };
-                    tokio::time::sleep(Duration::from_millis(delay)).await;
-                }
-            }))
+            let mut workers = Vec::new();
+            for batch in ddl.batches {
+                let pool = self.pool.clone();
+                workers.push(Worker(tokio::spawn(async move {
+                    poll(&batch.target, || batch.advance(&pool)).await
+                })));
+            }
+            for feed in ddl.feeds {
+                let source = self.pool.clone();
+                let target = self.projections[&feed.db.connection].clone();
+                workers.push(Worker(tokio::spawn(async move {
+                    poll(&feed.target, || feed.advance(&source, &target)).await
+                })));
+            }
+            workers
         });
         Ok(())
     }

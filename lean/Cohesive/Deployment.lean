@@ -15,7 +15,7 @@ namespace Cohesive.Infra
 open Portable
 
 /-- Changes to the executable deployment contract require a new profile. -/
-def deploymentProfile := "postgres-serial/12"
+def deploymentProfile := "postgres-serial/13"
 
 /-- Bound the number of ordered inputs expanded for one physical address. -/
 def partitionLimit : Nat := 8
@@ -50,13 +50,15 @@ structure Postgres where
 inductive Resource where
   /-- Coordinator and default storage authority. -/
   | postgres : Postgres → Resource
+  /-- Independent PostgreSQL database consuming an asynchronous change feed. -/
+  | projection : Postgres → Resource
   /-- An independently hosted root with conditional items. -/
   | cosmos : Realization.Cosmos → Resource
   deriving Lean.ToJson
 
 /-- Logical connection used to resolve both host bindings and entity placements. -/
 def Resource.name : Resource → String
-  | .postgres p => p.connection
+  | .postgres p | .projection p => p.connection
   | .cosmos c => c.offer.connection
 
 /-- An exact entity-to-resource decision. A missing placement uses the coordinator. -/
@@ -301,6 +303,7 @@ supply its own construction or change its required premises. -/
 def Resource.discharge (resource : Resource) (need : Obligation) : Except String Witness := do
   let failFor := fun (why : String) => s!"{need.subject.id}@{need.subject.revision} on {resource.name}: {why}"
   match resource with
+  | .projection _ => throw (failFor "projection resources cannot own entities")
   | .postgres p =>
     let [rule] := Infra.postgres.filter (·.requirement == need.requirement)
       | throw (failFor "missing or ambiguous transaction rule")
@@ -330,6 +333,7 @@ private def Deployment.resolveStorage (d : Deployment) :
   let routes ← decisions.mapM fun choice => do
     let some resource := i.resources.find? (·.name == choice.resource)
       | throw (.missingResource choice.subject choice.resource)
+    if resource matches .projection _ then throw .invalidResources
     -- Both adapters preserve component boundaries. Literal tags use the
     -- same character set as a portable scope. A standalone fixed partition
     -- must still be the bound scope of this profile.
@@ -481,7 +485,13 @@ private def Deployment.prepare (d : Deployment) : Except String (DeploymentSpec 
       let .declared subject .. := m.projection.owner.subject | throw "expected local source"
       let some (choice, .postgres pg) := routes.find? (fun (c, _) => c.subject == subject)
         | throw "materialization requires a local PostgreSQL source"
-      unless table.resource == pg.connection && pg.durability == .synchronous &&
+      if table.resource != pg.connection then
+        unless m.maintenance matches .asynchronous _ do
+          throw "transactional materialization requires the source coordinator"
+        unless d.infrastructure.resources.any (fun r =>
+          (r matches .projection _) && r.name == table.resource) do
+          throw s!"unknown projection database '{table.resource}'"
+      unless pg.durability == .synchronous &&
           (choice.components == [.scope] || choice.components == [.fixed choice.scope]) &&
           !routes.any (fun (_, r) => r matches .cosmos _) do
         throw s!"{binding.source}: materialization requires the synchronous source coordinator"
@@ -497,6 +507,12 @@ private def Deployment.prepare (d : Deployment) : Except String (DeploymentSpec 
       if let .materialized name path required := endpoint then
         unless models.contains required do throw s!"{name}: missing matching materialization store"
         gets := gets.push (MaterializedGet.mk name path required.projection.target)
+  for resource in d.infrastructure.resources do
+    if let .projection target := resource then
+      unless target.durability == .synchronous && target.isolation == .readCommitted &&
+          0 < target.version && target.version < 2^53 &&
+          materializations.any (·.resource == target.connection) do
+        throw s!"unused or unsupported projection database '{target.connection}'"
   let publications ← models.toList.mapM fun m => do
     return PublicationPlan.mk (← Wire.readDefinition m.projection) m.key m.maintenance
   let placements := routes.filterMap fun

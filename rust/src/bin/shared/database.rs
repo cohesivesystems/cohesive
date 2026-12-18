@@ -94,7 +94,7 @@ pub(super) async fn deployment(args: &[String]) -> Result<bool, String> {
 }
 
 /// Match names exactly, preserving case and punctuation. The coordinator takes
-/// a PostgreSQL URL. Every other resource in this profile is a loopback port.
+/// a PostgreSQL URL, as does each projection database. Gateways take ports.
 #[cfg(feature = "databases")]
 fn connect(
     deployment: cohesive_host::PostgresDeployment,
@@ -109,6 +109,20 @@ fn connect(
             (key != primary).then(|| key.to_owned())
         })
         .collect();
+    let (databases, names): (Vec<_>, Vec<_>) = names
+        .into_iter()
+        .partition(|name| deployment.projection_names().any(|n| n == name));
+    let urls = databases
+        .iter()
+        .map(|name| {
+            env::var(format!("{PREFIX}{name}")).map_err(|_| format!("missing {PREFIX}{name}"))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let targets = databases
+        .iter()
+        .zip(&urls)
+        .map(|(n, u)| (n.as_str(), u.as_str()))
+        .collect::<Vec<_>>();
     let gateways = names
         .iter()
         .map(|name| {
@@ -119,7 +133,7 @@ fn connect(
             Ok((name.as_str(), port))
         })
         .collect::<Result<Vec<_>, String>>()?;
-    deployment.connect_resources((&primary, &url), &gateways)
+    deployment.connect_databases((&primary, &url), &gateways, &targets)
 }
 
 pub(super) fn read_file(path: &str) -> Result<Vec<u8>, String> {

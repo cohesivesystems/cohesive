@@ -114,6 +114,7 @@ impl PostgresApplication {
             .map_err(database)?;
         let mut report = self.inspect_transaction(&mut tx).await?;
         tx.commit().await.map_err(database)?;
+        self.inspect_projections(&mut report.secondary).await?;
         for remote in self.remotes.values() {
             let rows = remote.snapshot().await?;
             report.secondary.push(

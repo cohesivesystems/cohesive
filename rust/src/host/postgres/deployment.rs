@@ -325,6 +325,43 @@ impl PostgresDeployment {
         primary: (&str, &str),
         gateways: &[(&str, u16)],
     ) -> Result<PostgresApplication> {
+        self.connect_databases(primary, gateways, &[])
+    }
+
+    /// PostgreSQL projection URLs required in addition to the coordinator.
+    pub fn projection_names(&self) -> impl Iterator<Item = &str> {
+        self.binding
+            .infrastructure
+            .resources
+            .iter()
+            .filter_map(|r| match r {
+                infra::Resource::Projection(db) => Some(db.connection.as_str()),
+                _ => None,
+            })
+    }
+
+    /// Resolve every named database and gateway before starting a worker.
+    /// # Errors
+    /// Reject missing, extra or duplicate bindings and unsupported URL settings.
+    pub fn connect_databases(
+        self,
+        primary: (&str, &str),
+        gateways: &[(&str, u16)],
+        databases: &[(&str, &str)],
+    ) -> Result<PostgresApplication> {
+        let mut projections = std::collections::BTreeMap::new();
+        for &(name, url) in databases {
+            if !self.projection_names().any(|n| n == name) || projections.contains_key(name) {
+                return Err("unknown or duplicate projection database".into());
+            }
+            projections.insert(
+                name.to_owned(),
+                PostgresApplication::postgres_pool(url, "on")?,
+            );
+        }
+        if self.projection_names().count() != projections.len() {
+            return Err("missing projection database".into());
+        }
         if primary.0 != self.binding.primary.connection {
             return Err("wrong coordinator connection".into());
         }
@@ -351,6 +388,7 @@ impl PostgresDeployment {
             self.sources,
             Some(self.binding),
         )?;
+        app.projections = projections;
         for (plan, port) in targets {
             let remote = super::cosmos::Remote::new(plan, app.partition(), port);
             if !app.split_recovery() {
@@ -396,6 +434,19 @@ impl Settings {
             version,
             isolation,
         })
+    }
+
+    pub(super) fn check_projection(&self, version: u64) -> Result<()> {
+        if self.writable
+            && self.fsync
+            && self.synchronous_commit == "on"
+            && self.isolation == "read committed"
+            && self.version as u64 == version
+        {
+            Ok(())
+        } else {
+            Err("incompatible projection database settings".into())
+        }
     }
 
     pub(super) fn gaps(&self, binding: &Binding) -> Vec<Gap> {

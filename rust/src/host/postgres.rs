@@ -78,9 +78,10 @@ mod tests;
 pub struct PostgresApplication {
     app: Application,
     backfill_worker: std::sync::OnceLock<Worker>,
-    publication_worker: std::sync::OnceLock<Worker>,
+    publication_worker: std::sync::OnceLock<Vec<Worker>>,
     dispatcher: tokio::sync::OnceCell<admission::Dispatcher>,
     pool: PgPool,
+    projections: BTreeMap<String, PgPool>,
     rules: Vec<infra::Rule>,
     sources: Sources,
     partitions: BTreeMap<String, Vec<infra::Component>>,
@@ -131,14 +132,7 @@ impl PostgresApplication {
             .collect()
     }
 
-    fn connect(
-        url: &str,
-        app: Application,
-        rules: Vec<infra::Rule>,
-        sources: Sources,
-        deployment: Option<Binding>,
-    ) -> Result<Self> {
-        let commit = deployment.as_ref().map_or("on", Binding::commit);
+    fn postgres_pool(url: &str, commit: &str) -> Result<PgPool> {
         let options = postgres_options(url)?.disable_statement_logging().options([
             ("search_path", "pg_catalog"),
             ("standard_conforming_strings", "on"),
@@ -148,12 +142,25 @@ impl PostgresApplication {
         let pool = PgPoolOptions::new()
             .max_connections(6)
             .connect_lazy_with(options);
+        Ok(pool)
+    }
+
+    fn connect(
+        url: &str,
+        app: Application,
+        rules: Vec<infra::Rule>,
+        sources: Sources,
+        deployment: Option<Binding>,
+    ) -> Result<Self> {
+        let commit = deployment.as_ref().map_or("on", Binding::commit);
+        let pool = Self::postgres_pool(url, commit)?;
         Ok(Self {
             backfill_worker: Default::default(),
             publication_worker: Default::default(),
             dispatcher: tokio::sync::OnceCell::new(),
             app,
             pool,
+            projections: BTreeMap::new(),
             sources,
             partitions: deployment
                 .iter()
@@ -187,6 +194,14 @@ impl PostgresApplication {
                 // Routing aliases and API paths can evolve without moving data.
                 pin["publication"] =
                     json!({"queries":binding.publications,"tables":i.materializations});
+            }
+            if !self.projections.is_empty() {
+                pin["publication"]["targets"] = json!(
+                    i.resources
+                        .iter()
+                        .filter(|r| matches!(r, infra::Resource::Projection(_)))
+                        .collect::<Vec<_>>()
+                );
             }
             if let Some(plan) = &i.backfill {
                 pin["backfill"] = json!(plan);
@@ -389,7 +404,10 @@ impl PostgresApplication {
                     .await?;
             }
         }
-        tx.commit().await.map_err(database)
+        tx.commit().await.map_err(database)?;
+        self.resync_projections().await.map_err(|e| {
+            format!("source committed, run resync to finish projection installation: {e}")
+        })
     }
 
     /// Allocate an opaque occurrence key, independent of the caller's retry identity.

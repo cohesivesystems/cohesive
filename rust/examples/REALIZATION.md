@@ -38,7 +38,7 @@ with native database clients misleading.
 
 ## Inspect the storage proof
 
-The `postgres-serial/12` deployment profile separates the list of resources
+The `postgres-serial/13` deployment profile separates the list of resources
 from entity placements. The application still owns its semantic demands.
 [Mixed.lean](../../lean/Examples/Mixed.lean) changes only the deployment.
 
@@ -63,7 +63,7 @@ point route before exporting the entity revision and connection. Inspect
 coordinator. Equivalent explicit coordinator placements are implicit on the wire. Each Cosmos
 resource owns exactly one pre-seeded root. The Rust library's
 `connect_resources(("primary", url), &[("inventory", port)])` resolves gateways by
-name. The generic CLI binds the coordinator URL and each declared gateway port
+name. The generic CLI binds the coordinator URL, each [projection database](../PUBLICATION.md) URL and each declared gateway port
 from the corresponding `COHESIVE_RESOURCE_<name>` variable. The adapter checks for missing and
 duplicate names before it creates a pool.
 

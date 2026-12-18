@@ -10,6 +10,7 @@ use crate::{plan::publication::Published, sql::Dialect::Postgres as Pg};
 use sqlx::AssertSqlSafe;
 
 mod deferred;
+mod feed;
 
 pub(super) enum PublishedRead {
     Snapshot(Option<Json>),
@@ -21,6 +22,7 @@ struct Maintenance {
     trigger: String,
     repair: String,
     batches: Vec<deferred::Batch>,
+    feeds: Vec<feed::Feed>,
 }
 
 impl Maintenance {
@@ -34,6 +36,7 @@ impl Maintenance {
             trigger: String::from("BEGIN"),
             repair: String::new(),
             batches: Vec::new(),
+            feeds: Vec::new(),
         };
         for store in stores {
             ddl.append(store, scope)?;
@@ -48,6 +51,15 @@ impl Maintenance {
             );
             ddl.repair
                 .push_str("DELETE FROM cohesive.publication_work;");
+        }
+        if !ddl.feeds.is_empty() {
+            ddl.create.push_str(feed::INSTALL);
+            for view in &ddl.feeds {
+                ddl.create.push_str(&format!(
+                    "INSERT INTO cohesive.feed_origins VALUES ({},gen_random_uuid()::text);",
+                    literal(&view.target)
+                ));
+            }
         }
         ddl.trigger.push_str(" RETURN NULL; END;");
         ddl.create.push_str(&format!(
@@ -82,23 +94,61 @@ impl Maintenance {
         let root = literal(&sql.root);
         let route = literal(scope);
         let source = &sql.source;
-        let upsert = |restriction: &str| {
+        let upsert = |relation: &str, restriction: &str| {
             format!(
                 "INSERT INTO {table} AS dest ({columns})
-             SELECT src.* FROM ({source}) AS src WHERE {restriction}
+             SELECT src.* FROM ({relation}) AS src WHERE {restriction}
              ON CONFLICT ({key}) DO UPDATE SET {updates}
              WHERE {changes}"
             )
         };
-        let (old, new) = match sql.maintenance {
-            Policy::Transactional => (
+        let create = format!("CREATE TABLE {table} ({definitions});");
+        let (old, new) = match (&sql.maintenance, &sql.remote) {
+            (Policy::Asynchronous(_), Some(db)) => {
+                // Use the same typed projection as local publication. Only the
+                // already projected scalar record crosses the database boundary.
+                let mut shape = String::from("id text");
+                for (i, (_, ty)) in sql.values.iter().enumerate() {
+                    shape.push_str(&format!(",v{i} {ty}"));
+                }
+                let rows = format!("SELECT * FROM jsonb_to_recordset($1) AS incoming({shape})");
+                self.feeds.push(feed::Feed {
+                    target: sql.table.clone(),
+                    db: db.clone(),
+                    create: create.clone(),
+                    upsert: upsert(&rows, "true"),
+                    remove: format!("DELETE FROM {table} WHERE {key}=ANY($1::text[])"),
+                    prune: format!(
+                        "DELETE FROM {table} AS dest WHERE NOT EXISTS
+                          (SELECT FROM pg_temp.seen WHERE id=dest.{key})"
+                    ),
+                    page: format!(
+                        "SELECT w.key, w.delivery, to_jsonb(src)
+                        FROM (SELECT key,delivery FROM cohesive.feed_changes WHERE target=$1
+                              ORDER BY pending_since,key LIMIT 64) AS w
+                        LEFT JOIN ({source}) AS src ON src.id=w.key"
+                    ),
+                    baseline: format!(
+                        "SELECT src.id,to_jsonb(src) FROM ({source}) AS src
+                          WHERE $1::text IS NULL OR src.id>$1 ORDER BY src.id LIMIT 256"
+                    ),
+                });
+                (
+                    feed::capture(&sql.table, "OLD"),
+                    feed::capture(&sql.table, "NEW"),
+                )
+            }
+            (Policy::Transactional, None) => (
                 format!("DELETE FROM {table} AS dest WHERE dest.{key}=OLD.key"),
-                upsert("src.id=NEW.key"),
+                upsert(source, "src.id=NEW.key"),
             ),
-            Policy::Asynchronous(_) => {
+            (Policy::Transactional, Some(_)) => {
+                return Err("cross-database transactional publication".into());
+            }
+            (Policy::Asynchronous(_), None) => {
                 self.batches.push(deferred::Batch {
                     target: sql.table.clone(),
-                    upsert: upsert("src.id=ANY($1::text[])"),
+                    upsert: upsert(source, "src.id=ANY($1::text[])"),
                     remove: format!(
                         "DELETE FROM {table} AS dest WHERE dest.{key}=ANY($1::text[])
                         AND NOT EXISTS (SELECT FROM ({source}) AS src WHERE src.id=dest.{key})"
@@ -122,12 +172,14 @@ impl Maintenance {
                  {new};
                END IF;"
         ));
-        self.create
-            .push_str(&format!("CREATE TABLE {table} ({definitions});"));
+        if sql.remote.is_some() {
+            return Ok(());
+        }
+        self.create.push_str(&create);
         self.repair.push_str(&format!(
             "LOCK TABLE {table} IN SHARE ROW EXCLUSIVE MODE; {}; DELETE FROM {table} AS dest WHERE NOT EXISTS
             (SELECT FROM ({source}) AS src WHERE src.id=dest.{key});",
-            upsert("true")
+            upsert(source,"true")
         ));
         Ok(())
     }
@@ -140,6 +192,9 @@ impl PostgresApplication {
 
     pub(super) async fn published(&self, index: usize, key: &str) -> Result<PublishedRead> {
         let sql = self.stores().get(index).ok_or("unbound materialized GET")?;
+        if let Some(db) = &sql.remote {
+            return self.read_projection(sql, db, key).await;
+        }
         if let Policy::Asynchronous(Freshness::Bounded(limit)) = sql.maintenance {
             let (fresh, row): (bool, Option<Json>) =
                 sqlx::query_as(AssertSqlSafe(sql.read.as_str()))
@@ -163,6 +218,19 @@ impl PostgresApplication {
             .map_err(database)
     }
 
+    async fn check_view(tx: &mut Transaction<'_, Postgres>, sql: &Published) -> Result<()> {
+        super::qualification::verify_table(
+            tx,
+            "public",
+            &sql.table,
+            vec![sql.key_column.clone()],
+            std::iter::once((sql.key_column.clone(), "text"))
+                .chain(sql.values.iter().cloned())
+                .collect(),
+        )
+        .await
+    }
+
     pub(super) async fn verify_publication(
         &self,
         tx: &mut Transaction<'_, Postgres>,
@@ -170,17 +238,11 @@ impl PostgresApplication {
         if self.stores().is_empty() {
             return Ok(());
         }
-        for sql in self.stores() {
-            super::qualification::verify_table(
-                tx,
-                "public",
-                &sql.table,
-                vec![sql.key_column.clone()],
-                std::iter::once((sql.key_column.clone(), "text"))
-                    .chain(sql.values.iter().cloned())
-                    .collect(),
-            )
-            .await?;
+        for sql in self.stores().iter().filter(|s| s.remote.is_none()) {
+            Self::check_view(tx, sql).await?;
+        }
+        if !self.projections.is_empty() {
+            feed::verify_source(tx).await?;
         }
         let ddl = Maintenance::prepare(self.stores(), self.partition())?;
         if !ddl.batches.is_empty() {
@@ -270,7 +332,10 @@ impl PostgresApplication {
         }
         self.inspect_transaction(&mut tx).await?.verify()?;
         self.rebuild_publication(&mut tx).await?;
-        tx.commit().await.map_err(database)
+        tx.commit().await.map_err(database)?;
+        self.resync_projections()
+            .await
+            .map_err(|e| format!("source committed, retry projection resync: {e}"))
     }
 
     // Even deferred views have a complete baseline before the first GET.
@@ -290,6 +355,9 @@ impl PostgresApplication {
 
     async fn rebuild_publication(&self, tx: &mut Transaction<'_, Postgres>) -> Result<()> {
         let ddl = Maintenance::prepare(self.stores(), self.partition())?;
+        if ddl.repair.is_empty() {
+            return Ok(());
+        }
         sqlx::raw_sql(AssertSqlSafe(ddl.repair.as_str()))
             .execute(&mut **tx)
             .await

@@ -117,6 +117,53 @@ fn stored_readers_link_by_exact_target_independently_of_route_and_table_order() 
 }
 
 #[test]
+fn independent_publication_requires_declared_synchronous_target_and_async_policy() {
+    let mut spec = storage_fixture();
+    let query = spec["program"]["entities"][0]["queries"][0].clone();
+    let reference = json!({"id":query["id"],"revision":query["revision"]});
+    spec["publications"] =
+        json!([{"query":query,"key":"id","maintenance":{"asynchronous":"eventual"}}]);
+    let i = &mut spec["infrastructure"];
+    i["resources"][0]["postgres"]["durability"] = json!("synchronous");
+    i["resources"].as_array_mut().unwrap().push(json!({"projection":{
+        "connection":"reports","version":17,"durability":"synchronous","isolation":"readCommitted"}}));
+    i["materializations"] = json!([{"target":reference,"resource":"reports","table":"orders",
+        "columns":[["id","id"],["status","status"]]}]);
+    let deployment = load(&spec).unwrap();
+    assert_eq!(
+        deployment.projection_names().collect::<Vec<_>>(),
+        ["reports"]
+    );
+    assert!(
+        deployment
+            .connect("unused")
+            .err()
+            .unwrap()
+            .contains("missing projection")
+    );
+    for (path, value) in [
+        ("/publications/0/maintenance", json!("transactional")),
+        (
+            "/infrastructure/resources/1/projection/durability",
+            json!("asynchronous"),
+        ),
+        ("/infrastructure/resources/1/projection/version", json!(0)),
+        (
+            "/infrastructure/resources/1/projection/connection",
+            json!("primary"),
+        ),
+        (
+            "/infrastructure/materializations/0/resource",
+            json!("primary"),
+        ),
+    ] {
+        let mut bad = spec.clone();
+        *bad.pointer_mut(path).unwrap() = value;
+        assert!(load(&bad).is_err(), "{path}");
+    }
+}
+
+#[test]
 fn deployment_admission_checks_the_exact_composition() {
     let mut spec = storage_fixture();
     assert_eq!(load(&spec).unwrap().admission_capacity(), 2);

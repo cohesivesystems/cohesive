@@ -56,7 +56,7 @@ def output := storeView published (.postgres Benchmark.database) {
    a second table from the same root without exposing it over HTTP.
 
 Lean and Rust check the query identity, revision and projection. A stored
-GET needs exactly one matching store on the coordinator. Missing bindings,
+GET needs exactly one matching store. Missing bindings,
 duplicate tables and conflicting operations fail deployment. Stored routes
 use the usual API namespace and route checks. Adding an alias or changing
 a stored route changes the deployment revision and leaves the database pin
@@ -65,8 +65,8 @@ intact. The pin includes the maintained queries and their table layouts.
 The C# [reader selection](../src/Cohesive.Api.Execution/Services/ServiceMaterializedReadSelection.cs)
 and [PostgreSQL routing](../src/adapters/Cohesive.Adapters.Postgres/PostgresMaterializationBackendRouter.cs)
 also separate reader admission from backend placement. C# supports eventual
-readers with additional evidence. This profile requires one synchronous
-PostgreSQL authority even when maintenance is asynchronous. Column names default to the query
+readers with additional evidence. Every selected PostgreSQL database
+requires synchronous commits even for asynchronous maintenance. Column names default to the query
 labels. Use explicit mappings for physical naming conventions such as
 snake case.
 
@@ -87,7 +87,7 @@ reads the published value from this table. Without pending work, removing
 a target row gives 404 until repair or
 another source write, even while a direct read can still return the row.
 
-Re-export deployments for `postgres-serial/12`. An existing unmaterialized
+Re-export deployments for `postgres-serial/13`. An existing unmaterialized
 source with the exact base pin can install the declared set in one step.
 Changing an installed set, including the maintenance policy,
 requires an explicit migration or a fresh store.
@@ -115,14 +115,14 @@ a worker finishes by the deadline. Lean and Rust require 1–2,147,483,647 ms.
 [Lean's reference decision](../lean/Cohesive/Storage/Materialization.lean)
 treats an idle key as current regardless of its last update time.
 
-The database checks the oldest outstanding change and the stored result
+For a local view the database checks the oldest outstanding change and the stored result
 in one statement snapshot, including for missing rows. It uses the database
 clock at capture, which can precede commit and conservatively reject a read
 early. A future marker also fails closed. This requires a reliable primary
 clock and uninterrupted change capture. The bound applies at observation
 time, excluding network transit. Every alias shares that policy.
 
-### Progress and recovery
+### Local progress and recovery
 
 1. A source trigger records the affected keys in the logged
    `cohesive.publication_work` table, even while the host is down.
@@ -138,11 +138,81 @@ time, excluding network transit. Every alias shares that policy.
    Hosts retry from the database. A persistent error can stall a batch
    until the operator fixes it. Monitor the oldest pending time per target.
 4. Seed and resync build the full baseline before commit. Repair locks the
-   source and queue, reconciles all targets and settles outstanding work
+   source and queue, reconciles local targets and settles outstanding work
    atomically. Idle polling takes place every 50 ms. At least one serving
    host must be running for incremental catch-up.
 
-## Install and repair
+## Independent PostgreSQL projection database
+
+Keep the asynchronous query and API above. Bind its output to a second
+database with a separate connection and its own server version requirement.
+
+```lean
+def reporting : Postgres := { Benchmark.database with connection := "reporting" }
+
+def output := storeView published (.projection reporting) {
+  table := "available_orders"
+  columns := { id := "order_key", units := "count_units" }
+}
+```
+
+Include both `.postgres Benchmark.database` and `.projection reporting`
+in `infrastructure.resources`, with `materializations := [output]`.
+Supply PostgreSQL URLs through `COHESIVE_RESOURCE_primary` and
+`COHESIVE_RESOURCE_reporting`. The [two-server example](../lean/Tests/Publication.lean)
+also keeps a private transactional view on the source.
+
+The compiler derives the change feed from the source owner and independent
+placement. A projection resource cannot own entities or satisfy transactional
+maintenance. This profile still requires globally distinct view table names,
+one PostgreSQL ledger, scope partitioning and one input per output key.
+Both databases require fsync, synchronous commit and read committed isolation.
+Use designated databases with stable connection routing and exclusive schema
+management. The target holds only projected values and enrollment metadata.
+
+### Installation and repair
+
+1. Run `seed` or install the view on the exact base using `resync` as below.
+   Source setup commits the trigger, source generation and change capture
+   first. Each target then gets a full baseline in a separate transaction.
+   The source fences writers for that view's scan. Transfer uses keyset pages
+   of up to 256 rows and a temporary table of seen keys to remove extras.
+2. After the target commits, the source records the receiver identity and
+   clears covered work. If setup reports **source committed**, fix the target
+   and rerun `resync` against the same configuration. Do not reseed.
+   Startup checks both enrollment identities and the declared tables.
+   A different database cannot take over an enrolled view automatically.
+3. Run `inspect-infra` before serving. Check the `secondary` entry for
+   `coalescedKeys` and `afterTargetCommit`. A restored older copy can
+   retain valid identities with stale data. Stop hosts and resync after a
+   restore or other loss of continuity. Replacing an authority requires an
+   explicit migration.
+
+### Delivery and read guarantees
+
+The [pull adapter](src/host/postgres/publication/feed/source.rs) reads
+up to 64 pending identities and their current projected rows in one
+statement. Missing rows are deletions. Every source mutation rotates its
+opaque delivery token while retaining the earliest unprocessed timestamp.
+There is no assumption about serial numbers following commit order.
+
+The [target adapter](src/host/postgres/publication/feed.rs) locks the
+view's enrollment row **before** pulling a page. This serializes competing
+hosts for that view without holding source writer locks during incremental
+delivery. It commits conditional replacements and deletions before settling
+the exact delivered tokens at the source. An intervening source change
+survives the older acknowledgement. A lost acknowledgement can replay a
+page. Reapplying unchanged values preserves the existing tuple.
+
+After startup an eventual GET reads the target directly. A bounded GET
+checks the source key first, then reads the target. Settlement proves an
+earlier target commit. The freshness decision is as of the source observation,
+including for a missing result. Source failure prevents a bounded read.
+Delayed settlement can conservatively return 503 even after publication.
+There is no shared database snapshot, atomic multi-key visibility or durable
+event history. This adapter coalesces intermediate versions.
+
+## Local installation and repair
 
 Use an isolated database with one synchronous PostgreSQL coordinator, the
 default scope partition and a dedicated public target table. Supply the same
@@ -180,7 +250,7 @@ Restore the trigger configuration and resync before relying on the view.
 
 The SQL DSL constructs the scoped source projection and point read. PostgreSQL
 owns the trigger DDL, OLD/NEW handling and conditional conflict update. Both
-repair and trigger embed the same compiled projection. No runtime request data
+local repair and incremental delivery use the same compiled projection. No runtime request data
 enters SQL syntax.
 
 The C# [per-input contract](../src/Cohesive.Storage/Materialization/Authoring/PerInputMaterialization.cs)
@@ -193,10 +263,24 @@ evaluate feed coverage, settlement and evidence age. Here the source and
 queue share a commit, and each point projection depends on one key.
 A pending marker therefore covers the complete impact of that key without
 a replication slot or a separate feed checkpoint. This evidence does not
-extend to independent authorities, joins or whole-result snapshots.
+establish cross-authority freshness until the remote commit and exact
+settlement described above. Joins and whole-result snapshots need separate
+coverage evidence.
+
+The [C# pull conformance tests](../src/Cohesive.Tests/Storage/PullChangeSourceAdapterConformanceTests.cs)
+and [synchronization tests](../src/Cohesive.Tests/Storage/MaterializationSynchronizationExecutorTests.cs)
+motivate the bounded pages, identity fences, conditional replay and independent
+settlement tests. PostgreSQL logical replication can preserve transaction
+boundaries. The [Cosmos managed feed](../src/adapters/Cohesive.Adapters.Cosmos/CosmosManagedMaterializationChangeSource.cs)
+uses provider-owned positions and manual checkpointing. Latest-version upserts
+alone cannot supply the required delete coverage. This Rust implementation
+uses a transactional trigger on PostgreSQL and makes no claim of either
+native replication or Cosmos support.
 Shadow comparison, progressive promotion and asynchronous rebuild generations
 remain outside this profile.
 
 The [live tests](examples/fulfillment/remainder.py) cover aliases, private
 views, source and worker failure, stale presence and absence, clock anomalies,
 multi-batch catch-up, key moves, competing hosts, restart, repair and drift.
+The independent case also forces target failure, lost settlement, a concurrent
+write during delivery and interrupted installation on two PostgreSQL servers.

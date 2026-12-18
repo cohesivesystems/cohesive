@@ -108,4 +108,22 @@ def deferred (policy : Freshness) : Deployment :=
 #eval (withViews [output, privateStore]).exportVerified
 #eval (deferred (.bounded 3000)).exportVerified
 #eval (deferred .eventual).exportVerified
+
+def reporting : Postgres := { Benchmark.database with connection := "reporting" }
+
+def separate (mode : Maintenance) (db := reporting) : Deployment :=
+  let m := materialize available { key := id maintenance := mode }
+  let target := storeView m (.projection db) {
+    table := "available_orders"
+    columns := { id := "order_key", units := "count_units" }
+  }
+  let d := withViews [target, privateStore] { name := "dispatch", endpoints := [
+    .get "available" "/available/{id}" m, .get "direct" "/direct/{id}" available] }
+  { d with infrastructure := { d.infrastructure with
+    resources := d.infrastructure.resources ++ [.projection db] } }
+
+#guard !(separate .transactional).assurance.isOk
+#guard !(separate (.asynchronous .eventual) { reporting with durability := .asynchronous }).assurance.isOk
+#guard (separate (.asynchronous .eventual)).assurance.isOk
+#eval (separate (.asynchronous (.bounded 3000))).exportVerified
 end PublicationTests

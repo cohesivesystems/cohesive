@@ -214,7 +214,7 @@ impl Application {
         let mut resources = BTreeMap::new();
         for resource in &i.resources {
             let name = match resource {
-                Resource::Postgres(p) => &p.connection,
+                Resource::Postgres(p) | Resource::Projection(p) => &p.connection,
                 Resource::Cosmos(c) => &c.offer.connection,
             };
             if !valid_id(name) || resources.insert(name, resource).is_some() {
@@ -280,6 +280,9 @@ impl Application {
                 .any(|op| op.root == root && matches!(op.action, Action::Create(_)));
             let serialized = self.serialized_root(root);
             let strategy = match resources.get(name).ok_or("missing or reused resource")? {
+                Resource::Projection(_) => {
+                    return Err("projection database cannot own entities".into());
+                }
                 Resource::Postgres(_) => {
                     if placement.is_some_and(|p| !p.independent.is_empty()) {
                         return Err("unexpected independent reads".into());
@@ -320,6 +323,7 @@ impl Application {
                 });
             }
         }
+        resources.retain(|_, r| !matches!(r, Resource::Projection(_)));
         if !placements.is_empty() || resources.len() != 1 {
             return Err("unknown placement or unused resource".into());
         }

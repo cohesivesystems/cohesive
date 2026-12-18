@@ -41,7 +41,7 @@ def package(tmp, raw):
 
 def publication(args, tmp, url, sql):
     """Exercise installed publication, writer failures, moves and operator recovery."""
-    raw, bounded, eventual = subprocess.check_output(
+    raw, bounded, eventual, remote = subprocess.check_output(
         ["lake", "env", "lean", "-DwarningAsError=true", "Tests/Publication.lean"],
         cwd=ROOT / "lean", text=True).splitlines()
     artifact = package(tmp, raw)
@@ -151,7 +151,7 @@ def publication(args, tmp, url, sql):
         sql("ALTER TABLE cohesive.entities DISABLE TRIGGER publish_row")
         run("inspect-infra", reason="publication trigger")
     print("Keyed publication passed admission, source rollback, moves, deletion, resync and drift checks")
-    return bounded, eventual
+    return (bounded, eventual), remote
 
 
 def deferred(args, tmp, url, sql, raw, bounded):
@@ -224,6 +224,114 @@ def deferred(args, tmp, url, sql, raw, bounded):
                            capture_output=True, text=True, timeout=15)
     assert check.returncode and "publication_work" in check.stderr, check.stderr
     print("Deferred materialization passed", "bounded" if bounded else "eventual")
+
+
+def independent(args, tmp, raw):
+    """Bind two real servers. Fail both sides of the commit/settlement boundary."""
+    from unittest.mock import patch
+
+    def wait(predicate):
+        deadline = time.monotonic() + 8
+        while not predicate():
+            assert time.monotonic() < deadline, "feed progress timeout"
+            time.sleep(.05)
+
+    with temporary_postgres("postgres:17-alpine") as (url, source), \
+            temporary_postgres("postgres:17-alpine") as (other, target), \
+            patch.dict(os.environ, COHESIVE_RESOURCE_reporting=other):
+        artifact = package(tmp, raw)
+        path = "/available/legacy"
+        env = dict(os.environ, COHESIVE_RESOURCE_primary=url, COHESIVE_SETUP="1")
+
+        def operator(action, reason=None, *files, **settings):
+            result = subprocess.run([args.host, action, artifact, *files], env=env | settings,
+                                    timeout=30, text=True, capture_output=True)
+            if reason:
+                assert result.returncode and reason in result.stderr, result.stderr
+            else:
+                assert result.returncode == 0, result.stderr
+                return result.stdout
+
+        pending = "SELECT count(*) FROM cohesive.feed_changes"
+        value = "SELECT count_units FROM available_orders WHERE order_key='legacy'"
+        change = """UPDATE cohesive.entities SET body=body || '{"held":false,"released":0}'
+                    WHERE key='legacy'"""
+        # The source commits capture before provisioning the remote baseline.
+        # A collision must leave the foreign table alone and permit resync.
+        seed = tmp / "source.json"
+        seed.write_text(json.dumps(fixture()))
+        target("CREATE TABLE available_orders(unrelated text)")
+        operator("seed", "source committed", seed)
+        assert source(pending) == str(len(fixture()["orders"]))
+        target("DROP TABLE available_orders")
+        operator("resync")
+        assert source(pending) == "0"
+        with serve(args, tmp, url, None, artifact, crash=True) as base:
+            assert send(base, "GET", path, 200)["units"] == 1
+            assert source("SELECT to_regclass('public.available_orders') IS NULL") == "t"
+            assert target("SELECT to_regclass('cohesive.entities') IS NULL") == "t"
+            assert "coalescedKeys" in operator("inspect-infra")
+            operator("inspect-infra", "separate database", COHESIVE_RESOURCE_reporting=url)
+            source(f"BEGIN; {change}; ROLLBACK;")
+            assert source(pending) == "0"
+            target("ALTER TABLE available_orders ADD CONSTRAINT forced CHECK (count_units < 2) NOT VALID")
+            source(change)
+            assert send(base, "GET", "/direct/legacy", 200)["units"] == 2
+            assert target(value) == "1"
+            source("UPDATE cohesive.feed_changes SET pending_since=now()-interval '1 hour'")
+            assert send(base, "GET", path, 503)["code"] == "materializationStale"
+            assert send(base, "GET", "/available/first", 200)["units"] == 1
+            # Allow publication, but force the subsequent source acknowledgement to fail.
+            source("""CREATE FUNCTION reject_ack() RETURNS trigger LANGUAGE plpgsql AS
+                $$BEGIN RAISE EXCEPTION 'interrupt settlement'; END$$;
+                CREATE TRIGGER reject_ack BEFORE DELETE ON cohesive.feed_changes
+                FOR EACH ROW EXECUTE FUNCTION reject_ack()""")
+            target("ALTER TABLE available_orders DROP CONSTRAINT forced")
+            wait(lambda: target(value) == "2")
+            assert source(pending) == "1"
+            version = target("SELECT xmin FROM available_orders WHERE order_key='legacy'")
+        source("DROP TRIGGER reject_ack ON cohesive.feed_changes")
+        with serve(args, tmp, url, None, artifact) as base:
+            wait(lambda: source(pending) == "0")
+            assert target("SELECT xmin FROM available_orders WHERE order_key='legacy'") == version
+            assert send(base, "GET", path, 200)["units"] == 2
+            # A target trigger pauses delivery after the old source snapshot.
+            # Its acknowledgement must leave the newer source change pending.
+            target("""CREATE FUNCTION delay_change() RETURNS trigger LANGUAGE plpgsql AS
+                $$BEGIN IF NEW.count_units=4 THEN PERFORM pg_sleep(2); END IF; RETURN NEW; END$$;
+                CREATE TRIGGER delay_change BEFORE UPDATE ON available_orders
+                FOR EACH ROW EXECUTE FUNCTION delay_change()""")
+            source("""UPDATE cohesive.entities SET body=body||'{"remaining":4}' WHERE key='legacy'""")
+            wait(lambda: target("SELECT count(*) FROM pg_stat_activity WHERE wait_event='PgSleep'") == "1")
+            source("""UPDATE cohesive.entities SET body=body||'{"remaining":2}' WHERE key='legacy'""")
+            wait(lambda: source(pending) == "0")
+            assert target(value) == "2"
+        source("""UPDATE cohesive.entities SET key='moved',body=body||'{"id":"moved"}'
+                  WHERE key='legacy';
+                  INSERT INTO cohesive.entities(root,key,route,body)
+                  SELECT root,'bulk-'||n,route,body||jsonb_build_object('id','bulk-'||n)
+                  FROM cohesive.entities CROSS JOIN generate_series(1,300) n WHERE key='moved'""")
+        assert source(pending) == "302"
+        with serve(args, tmp, url, None, artifact) as base, serve(args, tmp, url, None, artifact) as peer:
+            source("""UPDATE cohesive.entities SET body=body||'{"remaining":3}' WHERE key LIKE 'bulk-%'""")
+            wait(lambda: source(pending) == "0")
+            send(base, "GET", path, 404)
+            assert send(peer, "GET", "/available/moved", 200)["units"] == 2
+            assert target("SELECT count(*) FROM available_orders WHERE order_key LIKE 'bulk-%' AND count_units=3") == "300"
+        target("""DELETE FROM available_orders WHERE order_key='moved';
+                  INSERT INTO available_orders VALUES ('extra',1,false,'Packed','free')""")
+        source("DELETE FROM cohesive.entities WHERE key='first'")
+        operator("resync")
+        assert source(pending) == "0"
+        assert target("SELECT count(*) FROM available_orders WHERE order_key IN ('extra','first')") == "0"
+        assert target("SELECT count_units FROM available_orders WHERE order_key='moved'") == "2"
+        target("UPDATE cohesive_projection.bindings SET receiver='foreign'")
+        operator("inspect-infra", "origin mismatch")
+        operator("resync", "origin mismatch")
+        target("UPDATE cohesive_projection.bindings SET origin='foreign'")
+        operator("inspect-infra", "origin mismatch")
+        operator("resync", "origin mismatch")
+        print("Independent materialization passed capture, replay, concurrent catch-up, repair and origin checks")
 
 
 def cardinality(args, tmp, url, sql):
@@ -539,7 +647,8 @@ if __name__ == "__main__":
         with temporary_postgres("postgres:17-alpine") as (url, sql):
             cardinality(args, tmp, url, sql)
         with temporary_postgres("postgres:17-alpine") as (url, sql):
-            policies = publication(args, tmp, url, sql)
+            policies, remote = publication(args, tmp, url, sql)
+        independent(args, tmp, remote)
         for raw, bounded in zip(policies, (True, False), strict=True):
             with temporary_postgres("postgres:17-alpine") as (url, sql):
                 deferred(args, tmp, url, sql, raw, bounded)

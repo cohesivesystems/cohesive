@@ -23,6 +23,8 @@ pub(crate) struct Published {
     pub(crate) source: String,
     pub(crate) read: String,
     pub(crate) maintenance: Maintenance,
+    /// A separate projection authority consumes the source's durable change feed.
+    pub(crate) remote: Option<super::infra::Postgres>,
     /// Non-key columns and PostgreSQL catalog types, in projection order.
     pub(crate) values: Vec<(String, &'static str)>,
 }
@@ -66,6 +68,16 @@ impl Published {
                 return Err("materialization requires a dedicated table".into());
             }
             readers.push(Self::prepare(app, i, pg, model, store)?);
+        }
+        for resource in &i.resources {
+            if let super::infra::Resource::Projection(db) = resource
+                && (!readers.iter().any(|s| s.remote.as_ref() == Some(db))
+                    || db.durability != Durability::Synchronous
+                    || !(1..1 << 53).contains(&db.version)
+                    || db.isolation != super::infra::Isolation::ReadCommitted)
+            {
+                return Err("unused or unsupported projection database".into());
+            }
         }
         for get in gets {
             validate_path("materialized GET", &get.path, false)?;
@@ -115,7 +127,16 @@ impl Published {
         {
             return Err("materialization lag must be between 1 and 2147483647 milliseconds".into());
         }
-        if q.target.contains('\0') || store.resource != pg.connection {
+        let remote = i.resources.iter().find_map(|r| match r {
+            super::infra::Resource::Projection(db) if db.connection == store.resource => {
+                Some(db.clone())
+            }
+            _ => None,
+        });
+        if q.target.contains('\0')
+            || (store.resource != pg.connection
+                && (remote.is_none() || p.maintenance == Maintenance::Transactional))
+        {
             return Err("materialization requires the source coordinator".into());
         }
         let mut names = std::collections::BTreeSet::new();
@@ -218,7 +239,9 @@ impl Published {
             id
         });
         let mut read = compile(read, &["id"])?;
-        if let Maintenance::Asynchronous(Freshness::Bounded(_)) = p.maintenance {
+        if remote.is_none()
+            && let Maintenance::Asynchronous(Freshness::Bounded(_)) = p.maintenance
+        {
             // One MVCC snapshot covers the pending marker and the possibly
             // absent row. A stale absence must not escape as a fresh 404.
             read = format!(
@@ -235,6 +258,7 @@ impl Published {
             source: compile(source, &[])?,
             read,
             maintenance: p.maintenance.clone(),
+            remote,
             values,
         })
     }
