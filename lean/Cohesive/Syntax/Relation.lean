@@ -2,7 +2,7 @@ import Cohesive.Syntax.Expression
 import Cohesive.Syntax.Shape
 import Cohesive.Relations.Plan
 import Cohesive.Relations.Datalog
-import Cohesive.Relations.MultiEnrichment
+import Cohesive.Relations.RootedProjection
 
 namespace Cohesive.RelationSyntax
 open Lean Elab Term Meta
@@ -275,6 +275,33 @@ private def argumentsFor (lower : TSyntax `cohesiveExpr → MacroM Term)
 private def distinctBinder (name : Ident) (others : List Ident) : MacroM Unit := do
   if others.any (fun id => id.getId == name.getId) then
     Macro.throwErrorAt name "duplicate query binding"
+
+/-- An independent child bag. A keyed collection orders by sequence then
+identity, whereas an ordinary collect retains all matches in input order. -/
+scoped syntax "collect" "{" "from" ident "in" ident (&"key" ident)?
+  "where" cohesiveExpr (&"orderBy" ident &"asc")? "select" projectionFields "}" : cohesiveExpr
+
+/-- Select a typed document per driver. Reuse the relational field elaborator,
+lexical binders and expression language for both outer and inner records. -/
+scoped macro "relation" db:term:max "{" "from" row:ident "in" input:ident
+    &"key" key:ident "select" fields:projectionFields "}" : term => do
+  let id ← ExpressionSyntax.scopedPath row key
+  let projected ← buildFields fields fun _ v => do
+    match v with
+    | `(cohesiveExpr| collect { from $child:ident in $rel:ident $[key $identity:ident]?
+          where $condition:cohesiveExpr $[orderBy $order:ident asc]? select $items:projectionFields }) =>
+      distinctBinder child [row]
+      let pred ← boundExpr row (some child) condition
+      let item ← joinFields row (some child) items
+      match identity, order with
+      | none, none => `(EnrichmentField.gather (path% $rel) $pred $item)
+      | some k, some n => do
+        let childKey ← ExpressionSyntax.scopedPath child k
+        let sequence ← ExpressionSyntax.scopedPath child n
+        `(EnrichmentField.keyed (path% $rel) (path% $childKey) $pred (path% $sequence) $item)
+      | _, _ => Macro.throwErrorAt v "keyed collect requires both key and orderBy"
+    | _ => `(EnrichmentField.value $(← projectWith (boundExpr row none) v))
+  `(Rooted.Relation.mk (db := $db) (path% $input) (path% $id) $projected)
 
 /-- Direction belongs to each key, including its exclusive continuation. -/
 declare_syntax_cat pageDirection

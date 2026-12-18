@@ -280,6 +280,23 @@ def backfill(host, package):
         assert sql("select count(*) from cohesive_paged_generations") == "1"
 
 
+def relational(host, package):
+    """Compare the checked document shape and Lean evaluator with the existing Rust plan."""
+    lines = subprocess.check_output(
+        ["lake", "env", "lean", "-DwarningAsError=true", "--run", "Tests/Relational.lean"],
+        cwd=ROOT / "lean").splitlines()
+    model, *vectors = lines
+    plan = package(model)
+    assert len(vectors) == 10
+    for request, expected in zip(vectors[::2], vectors[1::2]):
+        run = subprocess.run([host, "mapping", plan], input=request, capture_output=True, timeout=10)
+        if expected == b"null":
+            assert run.returncode and b"duplicate" in run.stderr, run
+        else:
+            assert not run.returncode, run.stderr
+            assert json.loads(run.stdout) == {"rows": json.loads(expected)}
+
+
 def exercise(host, tmp, postgres):
     """Check physical boundaries, exact selection, admission and joint transfer limits."""
     raw = subprocess.check_output(
@@ -293,6 +310,7 @@ def exercise(host, tmp, postgres):
         path.write_bytes(b'{"sha256":"' + digest.encode() + b'","model":' + model + b'}')
         return path
 
+    relational(host, package)
     if postgres:
         backfill(host, package)
         print("PostgreSQL rooted backfill and publication passed")

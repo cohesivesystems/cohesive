@@ -1,4 +1,6 @@
 import Cohesive.Relations.Enrichment
+import Cohesive.Relations.Pagination
+import Std.Data.HashSet
 
 namespace Cohesive
 
@@ -10,6 +12,11 @@ inductive EnrichmentField (source catalog : Shape) : Contract → Type where
       Option (Expr source .nil k) → EnrichmentField source catalog k
   | gather : Path catalog (.collection l) → Expr source l flag → Project source l item →
       EnrichmentField source catalog (.collection item)
+  /-- One keyed collection per source row. Identity breaks sequence ties.
+  Unkeyed gather continues to preserve input order and multiplicity. -/
+  | keyed (rel : Path catalog (.collection l)) (key : Path l text)
+      (pred : Expr source l flag) (sequence : Path l integer) (project : Project source l item) :
+      EnrichmentField source catalog (.collection item)
 
 /-- A catalog is an ordinary record with named, collection-valued fields. -/
 abbrev MultiEnrichment (source catalog target : Shape) :=
@@ -18,6 +25,24 @@ abbrev MultiEnrichment (source catalog target : Shape) :=
 namespace MultiEnrichment
 open Enrichment (Failure)
 
+/-- Check the identity contract of one keyed group, including the root group. -/
+def validKeys (key : Path l text) (rows : List (Record l)) : Bool := Id.run do
+  let mut seen : Std.HashSet String := {}
+  for row in rows do
+    let id := key.read row
+    if id.isEmpty || seen.contains id then return false
+    seen := seen.insert id
+  return true
+
+/-- Assemble one complete correlated group. The same operation consumes
+a filtered scan or a prepared hash bucket. Never truncate an owner. -/
+def keyedRows (key : Path l text) (sequence : Path l integer) (project : Project s l item)
+    (x : Record s) (rows : List (Record l)) : Except Failure (List (Record item)) :=
+  if validKeys key rows then
+    let keys : List (Catalog.PageKey l .nil) := [.number sequence, .string key]
+    .ok ((Catalog.orderRows keys rows).map (project.eval x ·))
+  else .error .invalidKey
+
 def evaluate (db : Record c) (x : Record s) :
     EnrichmentField s c k → Except Failure (Value k)
   | .value v => .ok (v.eval x ())
@@ -25,15 +50,18 @@ def evaluate (db : Record c) (x : Record s) :
     Enrichment.resolve (pred.matchingRows (rel.read db) x) (fun y => v.eval x y)
       fallback (fun f => f.eval x ())
   | .gather rel pred proj => .ok (proj.gather pred (rel.read db) x)
+  | .keyed rel key pred seq proj => keyedRows key seq proj x (pred.matchingRows (rel.read db) x)
 
 def fieldValid (db : Record c) (x : Record s) : EnrichmentField s c k → Prop
   | .single rel pred _ fallback =>
     Enrichment.admissible (pred.matchingRows (rel.read db) x) fallback
+  | .keyed rel key pred _ _ => validKeys key (pred.matchingRows (rel.read db) x)
   | _ => True
 
 theorem evaluate_iff (db : Record c) (x : Record s) (v : EnrichmentField s c k) :
     (∃ y, evaluate db x v = .ok y) ↔ fieldValid db x v := by
-  cases v <;> simp [evaluate, fieldValid, Enrichment.resolve_iff]
+  cases v <;> simp [evaluate, fieldValid, Enrichment.resolve_iff, keyedRows]
+  split <;> simp_all
 
 private def descend (q : Path t k) : EnrichmentField s c (.object t) → EnrichmentField s c k
   | .value v => .value (.get q v)
@@ -119,6 +147,7 @@ def SameInput (a b : Record c) : EnrichmentField s c k → Prop
   | .value _ => True
   | .single rel _ _ _ => rel.read a = rel.read b
   | .gather rel _ _ => rel.read a = rel.read b
+  | .keyed rel _ _ _ _ => rel.read a = rel.read b
 
 /-- Field-local results, including missing and ambiguous errors, are independent
 of every other relation even when the entire DTO cannot be built. -/

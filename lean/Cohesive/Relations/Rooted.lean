@@ -1,4 +1,5 @@
 import Cohesive.Portable.SchemaWire
+import Cohesive.Relations.RootedProjection
 import Cohesive.Portable.PlacementWire
 import Cohesive.Portable.Navigation
 import Cohesive.Portable.Application
@@ -227,6 +228,47 @@ private def direct (p : Path s k) : Except String String :=
   | some name => .ok name
   | none => .error "expected a direct mapping column"
 
+/- The existing Rust rooted profile is a specialization. Recognize it
+structurally after elaboration. Never erase a predicate or an expression
+to force a projection into this profile. -/
+private def ownerKey (key : Path s text) (condition : Expr s l flag) :
+    Except String (Path l text) := do
+  let (root, owner) ← match condition with
+    | .eq (k := .text) (.left root) (.right owner)
+    | .eq (k := .text) (.right owner) (.left root) => pure (root, owner)
+    | _ => throw "expected a text owner equality"
+  unless root.segments == key.segments do throw "owner must match the driver key"
+  return owner
+
+private def childColumns : {item : Shape} → Project s l item → Except String (List (ProjectedField l))
+  | .nil, .nil => pure []
+  | .field label (.scalar _) _, .cons (.right p) rest => do
+    return ⟨label, .field p⟩ :: (← childColumns rest)
+  | .field label _ _, _ => throw s!"{label}: expected a direct child column"
+
+private def mappingFields (key : Path s text) : {out : Shape} → MultiEnrichment s db out →
+    Except String (List (ProjectedField s) × List Children)
+  | .nil, .nil => pure ([], [])
+  | .field label (.scalar _) _, .cons (.value (.left p)) rest => do
+    let (columns, children) ← mappingFields key rest
+    return (⟨label, .field p⟩ :: columns, children)
+  | .field label (.collection _) _, .cons (.keyed rel id condition seq proj) rest => do
+    let owner ← (ownerKey key condition).mapError fun reason => s!"{label}: {reason}"
+    let name ← direct rel
+    let fields ← childColumns proj
+    let (columns, children) ← mappingFields key rest
+    let input := { name, key := id, columns := ⟨fields⟩ : Input _ }
+    return (columns, ⟨label, input, owner, seq⟩ :: children)
+  | .field label _ _, _ => throw s!"{label}: rooted execution requires a direct column or keyed collect"
+
+/-- Specialize a typed relation for snapshot reads, SQLite or PostgreSQL
+publication. The derived mapping keeps its root identity and all child keys. -/
+def Relation.mapping (q : Relation db result) (id : String) (revision : Nat) (source : String) :
+    Except String (Mapping q.row) := do
+  let (fields, children) ← mappingFields q.key q.projection
+  let name ← direct q.root
+  return { id, revision, source, root := { name, key := q.key, columns := ⟨fields⟩ }, children }
+
 /-- Resolve a flat, named projection for either a read or a relational write. -/
 def directColumns (columns : RecordProjection s) : Except String (List (String × String)) := do
   columns.checkLabels []
@@ -336,6 +378,14 @@ must have a single text primary key. Child rows are selected by owner. -/
 def Input.postgres (i : Input s) (domain table : String)
     (rename : List (String × String) := []) : Wire.Placement.RootedTable :=
   ⟨i.name, domain, table, rename, none⟩
+
+/-- Bind a declared input of a typed relation to the same PostgreSQL table
+profile as a snapshot mapping. The path identifies a collection in this
+snapshot. The placement check enforces exact coverage of used inputs. -/
+def Relation.postgres {item : Shape} (_ : Relation db result) (input : Path db (.collection item))
+    (domain table : String) (rename : List (String × String) := [])
+    (flat : input.directName.isSome := by decide) : Wire.Placement.RootedTable :=
+  ⟨input.directName.get flat, domain, table, rename, none⟩
 
 /-- Bind every input once and require a single PostgreSQL authority. This
 profile assumes stable sources throughout a build. It has no change feed. -/

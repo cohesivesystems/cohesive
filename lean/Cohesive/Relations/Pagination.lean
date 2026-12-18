@@ -78,12 +78,17 @@ private def compareKeys (x : Record r) (right : Record r ⊕ Record a) :
     if order == .eq then compareKeys x right ks
     else if direction == .desc then order.swap else order
 
+/-- Stable relational ordering before any window is applied. Nested collections
+and paged reads use the same integer and UTF-16 ordinal comparison. -/
+def orderRows (keys : List (PageKey r a)) (rows : List (Record r)) : List (Record r) :=
+  rows.mergeSort fun x y => compareKeys x (.inl y) keys != .gt
+
 /-- Reference evaluator. A tie anywhere would make a later seek ambiguous. -/
 def Page.apply (page : Page (PageKey r a)) (rows : List (Record r)) (args : Record a) :
     Except String (List (Record r)) := do
   let resolved ← page.resolve
   let cmp := fun x y => compareKeys x (.inl y) page.orderBy
-  let sorted := rows.mergeSort fun x y => cmp x y != .gt
+  let sorted := orderRows page.orderBy rows
   if (sorted.zip (sorted.drop 1)).any (fun (x,y) => cmp x y == .eq) then
     throw "non-unique page order"
   let suffix := if resolved.orderBy.any (·.boundary?.isSome) then

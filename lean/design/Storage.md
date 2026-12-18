@@ -644,6 +644,11 @@ evaluation with a `missing` outcome and the next line can still run.
 
 ## Publish a rooted projection in PostgreSQL
 
+For new keyed projections, start with a [typed relation](Relational.md#first-implementation).
+Use `search.mapping "load/search" 1 location%` to specialize the projection
+and `search.postgres (path% stops) "ops" "stops"` to bind a source. The same
+execution profile remains available to existing explicit mappings.
+
 Use the same [mapping](../Cohesive/Relations/Rooted.lean) for published
 documents. Bind the root and each direct collection once. For example, given
 the inputs in [Tests/Rooted.lean](../Tests/Rooted.lean), an entry point
