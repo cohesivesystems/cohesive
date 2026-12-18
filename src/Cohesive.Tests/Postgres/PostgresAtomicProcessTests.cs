@@ -793,6 +793,73 @@ public sealed class PostgresAtomicProcessTests
     public async Task PipelinedEvaluationPreservesEvidenceAndRollsBackBothDebits() =>
         await CheckProjectedLines(true);
 
+    [PostgresRelationQueryCompilerTests.NativePostgresFact]
+    public async Task RejectedSecondDebitDoesNotChangeLaterAuthorizationOrExecutionEvidence()
+    {
+        await using var db = NpgsqlDataSource.Create(Environment.GetEnvironmentVariable("COHESIVE_POSTGRES_TEST_CONNECTION_STRING")!);
+        var stock = "stock_" + Guid.NewGuid().ToString("N");
+        var orders = "orders_" + Guid.NewGuid().ToString("N");
+        var storage = Storage(db, stock, orders);
+        var model = new OpenAfterTwo();
+        var seen = new List<string>();
+        EphemeralProcessExecutor Bind(PostgresAtomicWriteMode mode) =>
+            EphemeralProcessExecutor.BindAtomic(storage.BindAtomic(model.Definition, Scope, model.Dependencies, (_, row) =>
+            {
+                seen.Add(row.Entity.EntityId.Value);
+                return ValueTask.FromResult(true);
+            }, mode));
+        var pipeline = Bind(PostgresAtomicWriteMode.PipelinedLockedUpdates);
+        var sequential = Bind(PostgresAtomicWriteMode.Sequential);
+        var input = PortableValue.Concrete(model.Definition.Definition.Input,
+            ObservationValue.FromObject(new InputLines("sku", new("a", "local", 1), new("b", "local", 1))));
+
+        async Task Execute(string sql)
+        {
+            await using var command = db.CreateCommand(sql);
+            await command.ExecuteNonQueryAsync();
+        }
+
+        try
+        {
+            await Execute($"""
+                CREATE TABLE {stock}(id text, tenant text, units int, observation_version bigint NOT NULL, PRIMARY KEY(tenant,id));
+                CREATE TABLE {orders}(id text, tenant text, reserved boolean, observation_version bigint NOT NULL, PRIMARY KEY(tenant,id))
+                """);
+            // Keep a single binding through repeated rejections, recovery and another rejection.
+            foreach (var units in new[] { 1, 1, 2, 2, 1 })
+            {
+                async Task<EphemeralProcessResult> Check(EphemeralProcessExecutor executor)
+                {
+                    await Execute($"TRUNCATE {stock},{orders}; INSERT INTO {stock} VALUES ('sku','local',{units},0)");
+                    seen.Clear();
+                    var result = await executor.ExecuteAtomicAsync(OperationContext.Create(), Attempt, input,
+                        new(Scope, new("correlation"), new(InteractionDurabilityDemand.ActivationLocal,
+                            InteractionVisibilityDemand.ActivationLocal), model.Provenance), TimeSpan.FromSeconds(5));
+                    var placed = units == 2;
+                    Assert.Equal(placed ? new[] { "sku", "sku", "a", "b" } : new[] { "sku", "sku" }, seen);
+                    Assert.Equal(placed ? 4 : 2, result.Evidence.CompletedOperations.Count);
+                    Assert.Equal(placed ? ProcessActivationDisposition.Completed : ProcessActivationDisposition.Failed,
+                        result.Decision.Disposition);
+                    await using var query = db.CreateCommand($"""
+                        SELECT (SELECT units={(placed ? 0 : 1)} AND observation_version={(placed ? 2 : 0)} FROM {stock})
+                            AND (SELECT count(*) FROM {orders})={(placed ? 2 : 0)}
+                        """);
+                    Assert.Equal(true, await query.ExecuteScalarAsync());
+                    return result;
+                }
+
+                var baseline = await Check(sequential);
+                var candidate = await Check(pipeline);
+                Assert.Equal(System.Text.Json.JsonSerializer.Serialize(baseline.Decision.Evidence),
+                    System.Text.Json.JsonSerializer.Serialize(candidate.Decision.Evidence));
+            }
+        }
+        finally
+        {
+            await Execute($"DROP TABLE IF EXISTS {stock},{orders}");
+        }
+    }
+
     static async Task CheckProjectedLines(bool pipeline)
     {
         await using var db = NpgsqlDataSource.Create(Environment.GetEnvironmentVariable("COHESIVE_POSTGRES_TEST_CONNECTION_STRING")!);

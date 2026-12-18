@@ -54,7 +54,8 @@ public enum PostgresAtomicWriteMode
     /// in one ordered provider batch. Requires the primary-key mode guarantees and permits
     /// the next lock to be requested before the client verifies the update result.
     /// A pending read may overlap pure evaluation of the next input-only creation batch.
-    /// Authorization and writes still follow the reducer.</summary>
+    /// A rejected predecessor pauses this speculation until a later successful
+    /// predecessor. Authorization and writes still follow the reducer.</summary>
     PipelinedLockedUpdates
 }
 
@@ -273,11 +274,12 @@ public sealed partial class PostgresPersistenceRegistration
                         return true;
                     }
                     var locked = prior.Match(repository.EntityDefinition, partition, id);
+                    CreationBatch? upcoming = null;
                     if (pipeline is not null && session.Update is { } pendingUpdate
                         && pipelinedEdges.TryGetValue(pendingUpdate.Node, out var target) && target == invocation.Node
                         && ReferenceEquals(repository, pendingUpdate.Repository))
                     {
-                        beforeProjectedBatch.TryGetValue(invocation.Node, out var upcoming);
+                        beforeProjectedBatch.TryGetValue(invocation.Node, out upcoming);
                         locked = await session.UpdateThenLock(pipeline, pendingUpdate, partition, id,
                             upcoming, invocation.Activation, context.CancellationToken)
                             .ConfigureAwait(false);
@@ -292,6 +294,11 @@ public sealed partial class PostgresPersistenceRegistration
                     if (applied is not { } result)
                         return Missing();
                     decision = result.Decision;
+                    // Use the actual second decision even when no preview ran. A
+                    // handled rejection can continue into the creation batch.
+                    if (upcoming is not null && !invocation.ReturnRejection)
+                        upcoming.DeferPreview = decision.Kind is TransitionDecisionKind.DomainRejected
+                            or TransitionDecisionKind.AdmissionRejected;
                     if (result.Write is { } write)
                     {
                         var tx = session.RequireCommit();
@@ -468,7 +475,7 @@ public sealed partial class PostgresPersistenceRegistration
                 var read = batch.ExecuteReaderAsync(token);
                 // Overlap only immutable input projections with the pending lock.
                 // The reader stays single-owner and is always consumed before authorization.
-                if (upcoming is not null && !read.IsCompleted)
+                if (upcoming is { DeferPreview: false } && !read.IsCompleted)
                     Upcoming = upcoming.TryPreview(input, partition, activation, token);
                 await using var reader = await read.ConfigureAwait(false);
                 if (!await reader.ReadAsync(token).ConfigureAwait(false) || reader.IsDBNull(0))

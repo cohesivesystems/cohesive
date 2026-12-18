@@ -105,6 +105,10 @@ public sealed partial class PostgresPersistenceRegistration
     sealed class CreationBatch(Step[] steps, bool validateKeys, CompiledProcessPlan? projection)
     {
         internal bool Projected => projection is not null;
+
+        // A scheduling hint for this bound batch only. Concurrent outcomes may
+        // overwrite each other. No key, candidate or permission crosses attempts.
+        internal volatile bool DeferPreview;
         bool UseCommandTag => validateKeys && !Projected;
         internal Step[] Steps { get; } = steps;
         readonly PostgresCommandPool inserts = new(BuildSql(steps, validateKeys, validateKeys && projection is null));
