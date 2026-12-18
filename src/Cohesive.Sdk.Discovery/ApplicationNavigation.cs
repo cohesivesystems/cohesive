@@ -6,7 +6,7 @@ using System.Text.Json;
 
 namespace Cohesive.Sdk.Discovery;
 
-internal sealed record ApplicationBinding(string At, string Kind, string Symbol, string[] Dependencies);
+internal sealed record ApplicationBinding(string At, string Kind, string Symbol, string[] Dependencies, string Excerpt = "");
 internal sealed record ApplicationPage(string Snapshot, string Scope, ApplicationBinding[] Items, int? NextOffset);
 
 internal static class ApplicationNavigation
@@ -42,10 +42,24 @@ internal static class ApplicationNavigation
         var rows = new List<ApplicationBinding>();
         foreach (var tree in trees)
             Collect(compilation.GetSemanticModel(tree), rows);
-        var matches = rows.Where(r => string.IsNullOrWhiteSpace(query) ||
-            new[] { r.Kind, r.Symbol, r.At }.Concat(r.Dependencies)
-                .Any(value => value.Contains(query.Trim(), StringComparison.OrdinalIgnoreCase))).ToArray();
-        var page = matches.Skip(offset).Take(24).ToArray();
+        var phrase = query?.Trim() ?? "";
+        var terms = phrase.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries)
+            .Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
+        // Preserve literal paths. An unknown route must not match on its verb alone.
+        var ranked = rows.Select(row => (Row: row, Score: Score(row, phrase, terms)))
+            .Where(pair => pair.Score > 0).OrderByDescending(pair => pair.Score)
+            .Select(pair => pair.Row).ToArray();
+        var matches = ranked.Length == 0 && SyntaxFacts.IsValidIdentifier(phrase)
+            ? Declarations(trees, phrase).ToArray() : ranked;
+        var lines = trees.ToDictionary(tree => tree.FilePath, tree => tree.GetText().Lines);
+        var page = matches.Skip(offset).Take(24).Select(row =>
+        {
+            var split = row.At.LastIndexOf(':');
+            var line = lines[row.At[..split]][int.Parse(row.At[(split + 1)..]) - 1].ToString().Trim();
+            var length = Math.Min(159, line.Length);
+            if (length > 0 && char.IsHighSurrogate(line[length - 1])) length--;
+            return row with { Excerpt = line.Length <= 160 ? line : line[..length] + "…" };
+        }).ToArray();
         var digest = Convert.ToHexStringLower(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(files)));
         var result = new ApplicationPage(digest,
             "Host source snapshot, file:line. Conventional C# call sites and local symbols only. Dynamic routes, external bindings and runtime behavior may be missing.",
@@ -53,6 +67,40 @@ internal static class ApplicationNavigation
         if (JsonSerializer.SerializeToUtf8Bytes(result).Length > 32768)
             throw new InvalidDataException("Narrow the navigation query.");
         return result;
+    }
+
+    static int Score(ApplicationBinding row, string phrase, string[] terms)
+    {
+        const StringComparison comparison = StringComparison.OrdinalIgnoreCase;
+        if (phrase.Length == 0) return 1;
+        if (row.Symbol.Equals(phrase, comparison)) return 1000;
+        var fields = new[] { row.Symbol, row.Kind, row.At }.Concat(row.Dependencies).ToArray();
+        if (fields.Any(value => value.Contains(phrase, comparison))) return 900;
+        if (terms.Length < 2 || phrase.Contains('/')) return 0;
+        // Count distinct hits first, then favor direct symbols over file and dependency matches.
+        var hits = 0;
+        var direct = 0;
+        foreach (var term in terms)
+        {
+            if (!fields.Any(value => value.Contains(term, comparison))) continue;
+            hits++;
+            if (row.Symbol.Contains(term, comparison)) direct++;
+        }
+        return hits * 10 + Math.Min(9, direct);
+    }
+
+    static IEnumerable<ApplicationBinding> Declarations(SyntaxTree[] trees, string name)
+    {
+        foreach (var node in trees.SelectMany(tree => tree.GetRoot().DescendantNodes()))
+        {
+            if (node is MethodDeclarationSyntax method &&
+                method.Identifier.ValueText.Equals(name, StringComparison.OrdinalIgnoreCase))
+                yield return new(At(method), "method", method.Identifier.ValueText, []);
+            if (node is PropertyDeclarationSyntax property &&
+                property.Type.DescendantNodesAndSelf().OfType<SimpleNameSyntax>()
+                    .Any(type => type.Identifier.ValueText.Equals(name, StringComparison.OrdinalIgnoreCase)))
+                yield return new(At(property), "property", property.Identifier.ValueText, [property.Type.ToString()]);
+        }
     }
 
     static string At(SyntaxNode node) => $"{node.SyntaxTree.FilePath}:{node.GetLocation().GetLineSpan().StartLinePosition.Line + 1}";

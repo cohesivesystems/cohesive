@@ -361,5 +361,5 @@ paths. It cannot reveal which path a request took or inspect host callback code.
 
 Place the reviewed, read-only `application-source` folder beside the server assembly
 to enable `navigate`. See the [CLI guide](../../Cohesive.Sdk.Cli/README.md#application-navigation)
-for limits and coverage. Supply an optional substring query and offset. Compare the snapshot
+for limits and coverage. Supply an optional ranked keyword or literal route query with single-line excerpts and offset. Compare the snapshot
 digest between pages and restart paging on changes. This view is separate from exported IR.

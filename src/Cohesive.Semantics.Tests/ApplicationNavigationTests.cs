@@ -50,7 +50,7 @@ public sealed class ApplicationNavigationTests
     }
 
     [Fact]
-    public void PagesWithoutExecutingOrProjectingBodies()
+    public void PagesWithoutExecutingSource()
     {
         var source = new Dictionary<string, string> {
             ["Program.cs"] = string.Join("\n", Enumerable.Range(0, 25).Select(i => $"app.MapGet(\"/{i}\", () => Secret());"))
@@ -62,5 +62,38 @@ public sealed class ApplicationNavigationTests
         Assert.Throws<ArgumentException>(() => ApplicationNavigation.Inspect(source, new string('x', 121)));
         source["Program.cs"] = "class {";
         Assert.Throws<InvalidDataException>(() => ApplicationNavigation.Inspect(source));
+    }
+
+    [Fact]
+    public void RanksDistinctTermsAndKeepsLiteralRoutes()
+    {
+        var files = new Dictionary<string, string> { ["Routes.cs"] = """
+            app.MapPut("/stock", Write);
+            app.MapPut("/stock/line", Write);
+            app.MapGet("/catalog", Read);
+            """ };
+        var page = ApplicationNavigation.Inspect(files, "line PUT stock unknown stock");
+        Assert.Equal(new[] { "PUT /stock/line", "PUT /stock" }, page.Items.Select(x => x.Symbol));
+        Assert.Equal("PUT /stock", ApplicationNavigation.Inspect(files, "PUT /stock").Items.First().Symbol);
+        Assert.Empty(ApplicationNavigation.Inspect(files, "PUT /absent").Items);
+        Assert.Empty(ApplicationNavigation.Inspect(files, "orbit nebula").Items);
+        Assert.Equal(page.Items.Last().Symbol, ApplicationNavigation.Inspect(files, "line PUT stock", 1).Items.Single().Symbol);
+    }
+
+    [Fact]
+    public void ReturnsCompactDeclarationLinesOnIdentifierMisses()
+    {
+        var files = new Dictionary<string, string> { ["Site.cs"] = """
+            class Site {
+                Index<Row> Data { get; }
+                void MapSite() {
+                    Secret();
+                }
+            }
+            """ };
+        Assert.Equal("void MapSite() {", ApplicationNavigation.Inspect(files, "MapSite").Items.Single().Excerpt);
+        Assert.Equal("Data", ApplicationNavigation.Inspect(files, "Index").Items.Single().Symbol);
+        files["Long.cs"] = "app.MapGet(\"/a\", Read); //" + new string('x', 300);
+        Assert.Equal(160, ApplicationNavigation.Inspect(files, "/a").Items.Single().Excerpt.Length);
     }
 }

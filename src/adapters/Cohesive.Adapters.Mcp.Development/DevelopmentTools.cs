@@ -166,7 +166,7 @@ internal sealed class DevelopmentTools(SemanticWorkspace workspace, DevelopmentG
     }
 
     [McpServerTool(Name = "navigate", ReadOnly = true, OpenWorld = false, UseStructuredContent = true)]
-    [Description("Find starter source routes, handlers, relation queries, publication bindings and host registration by substring. Omit query for inventory.")]
+    [Description("Find starter source routes, handlers, relation queries, publication bindings and host registration by keywords or literal route with compact source excerpts. Omit query for inventory.")]
     public ApplicationPage Navigate(string? query = null, int offset = 0)
         => Invoke(() => ApplicationNavigation.Read(query, offset));
 

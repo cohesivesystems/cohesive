@@ -159,7 +159,11 @@ two seconds per statement and five seconds for the database request.
 
 Run `cohesive navigate --query PUT` for route and handler locations or
 `cohesive navigate --query publication` for publication bindings and host references.
-Omit the case-insensitive substring for inventory. Pass `--offset` with the returned
+Try `cohesive navigate --query "stock picking PUT"`. Exact symbols and literal substrings
+rank first, followed by distinct keyword hits across symbols, files and dependencies.
+Queries containing / stay literal. A single unmatched identifier can locate a method or
+property type. Each result includes up to 160 characters of its reviewed source line.
+Omit the query for inventory. Pass `--offset` with the returned
 nextOffset. Results show 24 entries at most and include the snapshot digest.
 
 To enable this feature, the operator places reviewed, trusted, flat C# files in
