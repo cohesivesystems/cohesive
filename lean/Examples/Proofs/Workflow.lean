@@ -17,6 +17,10 @@ def scheduled : Application :=
   { store with workflows := [durable],
                apis := [{ endpoints := [.jsonLines "order" orderSummary] }] }
 
+-- Independent local branches retain their authored names and task positions.
+#guard store.interactions.toOption.any fun g =>
+  (g.outgoing (.workflow ready)).map (·.path) == [[.branch "order" 0], [.branch "stock" 0]].toArray
+
 #guard scheduled.processModels.isOk
 #guard (Schedule.compile durable).isOk
 #guard !(Schedule.compile ship).isOk

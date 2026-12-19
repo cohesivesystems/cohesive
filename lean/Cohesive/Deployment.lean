@@ -2,7 +2,7 @@ import Cohesive.Publication
 import Cohesive.Backfill
 import Cohesive.Assurance
 import Cohesive.Syntax.DataImport
-import Cohesive.Portable.ApplicationJson
+import Cohesive.Portable.InteractionGraph
 
 /-!
 # Deploy a verified application
@@ -207,23 +207,32 @@ def publishPages (endpoint : String) (entity : Entity s) (key : Path s.shape tex
 dirty page keys. Its trusted no-argument function enqueues work transactionally.
 The application drains the queue and never rewrites the subscriber's receipts. -/
 structure PageInbox where
+  /-- Trusted invoker-rights function that claims index work. -/
   poll : String
+  /-- Dedicated public queue of affected page keys. -/
   table : String
+  /-- Single text primary key identifying a dirty page. -/
   key : String
   deriving Lean.ToJson
 
 /-- Producer-owned append-only log. The positive bigint identity is stable
 across delivery. The nullable JSONB images represent inserts, updates and deletes. -/
 structure Outbox where
+  /-- Public table retaining immutable occurrences. -/
   table : String
+  /-- Stable occurrence ID column, independent of delivery order. -/
   identity : String
+  /-- Image before the change, absent for an insertion. -/
   before : String
+  /-- Image after the change, absent for a deletion. -/
   after : String
   deriving Lean.ToJson
 
 /-- The exact catalog input whose local capture this binding replaces. -/
 structure SourceBinding (α : Type) where
+  /-- Exact entity and revision whose changes are covered. -/
   subject : IR.Ref
+  /-- Adapter-specific contract for this binding only. -/
   config : α
   deriving Lean.ToJson
 
@@ -239,7 +248,9 @@ def postgres.inbox (config : PageInbox) ⦃s : Schema⦄ (entity : Entity s) : S
 /-- Retain one stream on the synchronous coordinator. Replay and pause
 are independent of whether the application exposes any GETs. -/
 structure StreamStore where
+  /-- Consumer identity, source and maintenance requirement. -/
   view : Storage.StreamView
+  /-- Optional prefix for this subscriber's pause, resume and replay routes. -/
   control? : Option String := none
   deriving Lean.ToJson
 
@@ -248,6 +259,7 @@ for unproven sources. Control exposure is optional. -/
 structure IncrementalPages where
   /-- Per-input replacements for local page invalidation, independent of stream capture. -/
   inboxes? : Option (List (SourceBinding PageInbox)) := none
+  /-- Optional prefix for the page worker's pause and resume routes. -/
   control? : Option String := none
   deriving Lean.ToJson
 
@@ -567,32 +579,17 @@ private def Deployment.prepare (d : Deployment) : Except String (DeploymentSpec 
     let mut ids := []
     for store in stores do
       let stream := store.view.stream
+      linked.checkSubscription store.view
       let target := store.view.target
-      let id := target.id
-      unless !id.isEmpty && !id.contains '\x00' && 0 < target.revision &&
-          target.revision < 2^53 && !ids.contains id do
-        throw s!"invalid or duplicate subscription '{id}'"
+      if ids.contains target.id then throw s!"duplicate subscription '{target.id}'"
       let id := stream.target.id
-      unless !id.isEmpty && !id.contains '\x00' && 0 < stream.target.revision &&
-          stream.target.revision < 2^53 &&
-          stores.all (fun other => other.view.stream.target.id != id || other.view.stream == stream) do
-        throw s!"invalid or conflicting stream '{id}'"
+      unless stores.all (fun other => other.view.stream.target.id != id || other.view.stream == stream) do
+        throw s!"conflicting stream '{id}'"
       ids := target.id :: ids
       unless store.view.maintenance == .asynchronous .eventual do
         throw s!"{id}: expected asynchronous eventual occurrence delivery"
-      match stream with
-      | .published event producer =>
-        unless linked.entities.any (fun group => group.transitions.any fun t =>
-            let doc := t.document
-            producer.all (· == doc.target) && match doc.definition.outputs with
-              | .closed (.named specs) _ => specs.contains event
-              | _ => false) do
-          throw s!"{id}: no matching named event contract and producer"
-      | .updates stream =>
-        let labels := "id" :: stream.columns.map (·.label)
-        unless !stream.columns.isEmpty && labels.all Get.validPartition && labels.eraseDups == labels do
-          throw s!"{id}: expected distinct nonempty projection labels excluding id"
-        unless (d.infrastructure.readTables?.getD []).any (·.subject == stream.subject) do
+      if let .updates update := stream then
+        unless (d.infrastructure.readTables?.getD []).any (·.subject == update.subject) do
           throw s!"{id}: missing exact change source"
       if let some path := store.control? then
         paths := paths ++ [path ++ "/pause", path ++ "/resume", path ++ "/replay"]
@@ -755,6 +752,15 @@ private def Deployment.prepare (d : Deployment) : Except String (DeploymentSpec 
 /-- Compile the static part of the assurance report independently of live observations. -/
 def Deployment.assurance (d : Deployment) : Except String (List Witness) :=
   d.prepare.map (·.witnesses)
+
+/-- Include consumers with no public route after checking the composition.
+Only semantic views enter the graph. Tables, queues and poll routines stay
+in the deployment plan. No live connection or solver is needed. -/
+def Deployment.interactions (d : Deployment) : Except String InteractionGraph := do
+  let _ ← d.prepare
+  let streams := (d.infrastructure.streamStores?.getD []).map (·.view)
+  let views ← d.infrastructure.materializations.mapM fun store => IR.Materialization.lower store.model
+  InteractionGraph.derive (← d.application.lower) streams views
 
 /-- Conditional storage satisfaction. The exact witnesses must cover all obligations
 in order and their runtime checks and residual premises must hold. This makes no

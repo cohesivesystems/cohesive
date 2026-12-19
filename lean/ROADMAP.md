@@ -36,6 +36,14 @@ checks in [export](Cohesive/Portable/Export.lean). Resolve IDs and capabilities
 once during [plan preparation](../rust/src/plan/mod.rs). Model-specific Rust,
 TypeScript or HTTP handlers would create an additional source of behavior.
 
+## Interactions and channels
+
+The [interaction plan](design/Interactions.md) starts with a typed graph derived
+from linked applications. Inspect it with `application.interactions`. Next, attach
+channel requirements per direction and consumer, then match those requirements
+to adapter capabilities. The inherited warehouse and freight models exercise
+independent subscriptions and request/reply settlement.
+
 ## Standalone fulfillment
 
 Build one Lean domain model and run its compiled artifact in a standalone Rust

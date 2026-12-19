@@ -7,6 +7,9 @@ references. [Store](Store.lean) composes multiple modules and workflows.
 [Benchmark](Benchmark.lean) adds dynamic quantities, compensation and live
 reservation views for the [standalone G0 service](../../rust/examples/fulfillment/).
 [Its proofs](Proofs/Benchmark.lean) use ordinary Lean theorems over those decisions.
+[Interactions](Interactions.lean) inspects its [logical graph](../design/Interactions.md).
+Run `lake env lean --run Examples/Interactions.lean fulfill` to see the workflow's
+calls and reads, or omit `fulfill` for the full graph.
 [BenchmarkApplication](BenchmarkApplication.lean) exports the application alone.
 [BenchmarkDeployment](BenchmarkDeployment.lean) composes it with PostgreSQL,
 serial replay and a bounded local queue. Run `cohesive deployment Examples/BenchmarkDeployment.lean benchmark.cohesive`
