@@ -83,4 +83,70 @@ public sealed class IncrementalGroupsTests
         Assert.Equal(1, Assert.Single(groups.Snapshot((key, g) => g.Count)));
         Assert.Equal(3, visits);
     }
+
+    [Fact]
+    public void OwnerThresholdsMatchFullRecomputationAcrossGroupsAndMeasures()
+    {
+        var groups = new IncrementalGroups<int, Row, string?>(r => r.Group);
+        var owners = groups.CountOwners();
+        var all = groups.CountDistinct(r => r.Label);
+        var one = groups.CountDistinctByOwnerThreshold(r => r.Label, 1);
+        var two = groups.CountDistinctByOwnerThreshold(r => r.Label, 2);
+        var three = groups.CountDistinctByOwnerThreshold(r => r.Label, 3);
+        var ids = groups.CountDistinctByOwnerThreshold(r => r.Id, 2);
+        var rows = new Dictionary<int, Row[]>();
+        var random = new Random(2501);
+        string?[] values = [null, "", "a", "A"];
+        string? Pick() => values[random.Next(values.Length)];
+        for (int i = 0; i < 500; i++)
+        {
+            int owner = random.Next(8);
+            var batch = Enumerable.Range(0, random.Next(10))
+                .Select(_ => new Row(Pick(), random.Next(3), Pick())).ToArray();
+            rows[owner] = batch;
+            groups.Replace(owner, batch);
+            var expected = rows.SelectMany(pair => pair.Value.Select(row => (Owner: pair.Key, Row: row)))
+                .GroupBy(x => x.Row.Group)
+                .OrderBy(g => g.Key is null).ThenBy(g => g.Key, StringComparer.Ordinal)
+                .Select(g =>
+                {
+                    var counts = g.Where(x => x.Row.Label != null).GroupBy(x => x.Row.Label)
+                        .Select(label => label.Select(x => x.Owner).Distinct().Count()).ToArray();
+                    var sharedIds = g.GroupBy(x => x.Row.Id)
+                        .Count(id => id.Select(x => x.Owner).Distinct().Count() >= 2);
+                    return (g.Key, g.Count(), g.Select(x => x.Owner).Distinct().Count(), counts.Length,
+                        counts.Length, counts.Count(n => n >= 2), counts.Count(n => n >= 3), sharedIds);
+                });
+            Assert.Equal(expected, groups.Snapshot((key, g) =>
+                (key, g.Count, g[owners], g[all], g[one], g[two], g[three], g[ids])));
+        }
+    }
+
+    [Fact]
+    public void SharingUsesCapturedOwnerContributionsAndRejectsBadDeclarations()
+    {
+        var groups = new IncrementalGroups<string, int[], int>(row => row[0]);
+        Assert.Throws<ArgumentOutOfRangeException>(() => groups.CountDistinctByOwnerThreshold(r => r[1], 0));
+        Assert.Throws<ArgumentOutOfRangeException>(() => groups.CountDistinctByOwnerThreshold(r => r[1], -1));
+        Assert.Throws<ArgumentNullException>(() => groups.CountDistinctByOwnerThreshold<int>(null!, 2));
+        var owners = groups.CountOwners();
+        var shared = groups.CountDistinctByOwnerThreshold(row => row[1], minimumOwners: 2);
+        var buffer = new[] { new[] { 1, 2 }, new[] { 1, 2 } };
+        (int, int) Read() => Assert.Single(groups.Snapshot((_, g) => (g[owners], g[shared])));
+        groups.Replace("A", buffer);
+        groups.Replace("A", buffer);
+        Assert.Equal((1, 0), Read());
+        groups.Replace("a", [[1, 2]]);
+        groups.Replace("B", [[1, 2]]);
+        Assert.Equal((3, 1), Read());
+        buffer[0][1] = 3;
+        Assert.Throws<IndexOutOfRangeException>(() => groups.Replace("A", [[1, 4], [1]]));
+        Assert.Equal((3, 1), Read());
+        groups.Replace("A", null);
+        Assert.Equal((2, 1), Read());
+        groups.Replace("B", []);
+        Assert.Equal((1, 0), Read());
+        Assert.Throws<InvalidOperationException>(() => groups.CountOwners());
+        Assert.Throws<InvalidOperationException>(() => groups.CountDistinctByOwnerThreshold(r => r[1], 2));
+    }
 }

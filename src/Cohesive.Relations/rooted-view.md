@@ -421,8 +421,13 @@ still carried by another.
 var stock = new IncrementalGroups<int, Stock, string?>(s => s.Department);
 var products = stock.CountDistinct(s => s.Sku);
 var damaged = stock.CountWhere(s => s.Damaged);
-stock.Replace(10, [new Stock("Food", "A", true)]);
+var stores = stock.CountOwners();
+var widelyAvailable = stock.CountDistinctByOwnerThreshold(s => s.Sku, minimumOwners: 2);
+stock.Replace(10, [new Stock("Food", "A", true), new Stock("Food", "A", false)]);
 stock.Replace(11, [new Stock("Food", "A", false)]);
+var coverage = stock.Snapshot((department, g) =>
+    (department, stores: g[stores], sharedSkus: g[widelyAvailable]));
+// ("Food", 2, 1)
 stock.Replace(10, null);
 var totals = stock.Snapshot((department, g) =>
     (department, lines: g.Count, skus: g[products], damaged: g[damaged]));
@@ -430,6 +435,13 @@ var totals = stock.Snapshot((department, g) =>
 
 public sealed record Stock(string? Department, string? Sku, bool Damaged);
 ```
+
+CountOwners counts the owners contributing rows to each group.
+CountDistinctByOwnerThreshold counts non-null values supplied by at
+least the specified number of owners in that group. The minimum must
+be positive. A minimum of one matches CountDistinct. Duplicate lines
+from one store contribute once per SKU and department. After removing
+store 10 above, Food has one store and zero shared SKUs.
 
 Declare measures once before the first replacement. Each handle belongs
 to its instance. Replace captures the selected values and retracts the
