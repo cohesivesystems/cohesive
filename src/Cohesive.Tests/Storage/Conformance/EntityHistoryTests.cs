@@ -28,6 +28,64 @@ public sealed class EntityHistoryTests
     static OperationContext Actor(Guid id) => OperationContext.Create()
         .WithAuditAttribution(new("operator", "console", "stock", id));
 
+    sealed record Step(string Name, int Amount);
+
+    static readonly Transition<Stock, Add, bool> Take = Item.Transition<Add, bool>(
+        new("stock/take"), new("1"), t => t
+            .Requires((s, d) => s.Units >= d.Amount, (_, _) => false)
+            .Set(s => s.Units, (s, d) => s.Units - d.Amount).Return(true));
+
+    static HistoricalSimulation<Stock, Step> Simulation(EntityHistory<Stock> history) =>
+        history.Simulation<Step>((tenant, id) => new(id, tenant, -1, "", ""), step => step.Name, maximumSteps: 3);
+
+    [PostgresRelationQueryCompilerTests.NativePostgresFact]
+    public Task SimulateFromAnAliasedHistoricalFieldWithoutWriting() => WithDatabase(async (db, _, mapping) =>
+    {
+        var model = Model(true);
+        var storage = await Bind(db, mapping, model);
+        var history = storage.History(model);
+        await Change(storage, Actor(Guid.NewGuid()), "a", "x", 1);
+        await Change(storage, Actor(Guid.NewGuid()), "a", "x", 10);
+        var add = Simulation(history).Command("add", Adjust, step => new(step.Amount));
+        var plan = add.Command("take", Take, step => new(step.Amount));
+        Step[] steps = [new("add", 1), new("take", 8), new("take", 7)];
+        Assert.False(add.Supports(steps[1]));
+        Assert.True(plan.Supports(steps[1]));
+        var traces = await Task.WhenAll(Enumerable.Range(0, 3).Select(_ => plan.RunAsync("a", "x", 1, steps)));
+        foreach (var trace in traces)
+        {
+            Assert.Equal([7, 7, 0], trace!.Select(s => s.State.Units));
+            Assert.Equal([true, false, true], trace!.Select(s => s.IsAccepted));
+            Assert.All(trace!, x => Assert.Equal(("x", "a", "old", ""), (x.State.Id, x.State.Tenant, x.State.Label, x.State.PrivateNote)));
+        }
+        var opening = await plan.RunAsync("a", "x", 0, steps);
+        Assert.Equal(6, opening![0].State.Units);
+        Assert.Null(await plan.RunAsync("a", "x", 3, steps));
+        Assert.Equal(16, (await history.AtRevisionAsync("a", "x", 2))!.LastChange(s => s.Units).After);
+        Assert.Equal(2, (await storage.ReadEventsAsync(model.EventsOf(Added), "a")).Count);
+    });
+
+    [PostgresRelationQueryCompilerTests.NativePostgresFact]
+    public Task RejectUnsupportedDependenciesAndInvalidPlans() => WithDatabase(async (db, _, mapping) =>
+    {
+        var model = Model(true);
+        var storage = await Bind(db, mapping, model);
+        var plan = Simulation(storage.History(model)).Command("add", Adjust, step => new(step.Amount));
+        var hidden = Item.Transition<Add, bool>(new("stock/secret"), new("1"), t => t
+            .Requires((s, _) => s.PrivateNote == "ok", (_, _) => false)
+            .Set(s => s.Units, (_, d) => d.Amount).Return(true));
+        var changeHidden = Item.Transition<string, bool>(new("stock/change-secret"), new("1"), t => t
+            .Set(s => s.PrivateNote, (_, value) => value).Return(true));
+        Assert.Throws<NotSupportedException>(() => plan.Command("secret", hidden, step => new(step.Amount)));
+        Assert.Throws<NotSupportedException>(() => plan.Command("hide", changeHidden, step => step.Name));
+        Assert.Throws<ArgumentException>(() => plan.Command("add", Take, step => new(step.Amount)));
+        await Assert.ThrowsAsync<ArgumentException>(() => plan.RunAsync("a", "x", 0, [new("bad", 0)]));
+        await Assert.ThrowsAsync<ArgumentOutOfRangeException>(() => plan.RunAsync("a", "x", 0, []));
+        Step step = new("add", 1);
+        await Assert.ThrowsAsync<ArgumentOutOfRangeException>(() => plan.RunAsync("a", "x", 0, [step, step, step, step]));
+        await Assert.ThrowsAsync<OperationCanceledException>(() => plan.RunAsync("a", "x", 0, [step], new(true)));
+    });
+
     [PostgresRelationQueryCompilerTests.NativePostgresFact]
     public Task EnrollWithoutRelabelingEarlierEvents() => WithDatabase(async (db, table, mapping) =>
     {
