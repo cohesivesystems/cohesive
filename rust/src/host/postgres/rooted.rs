@@ -1,6 +1,7 @@
 //! A generation is either building (last committed identity, initially
 //! empty) or published (NULL). Readers see one revision in one statement.
 //! The source must stay stable across pages, including retries.
+mod dependencies;
 use super::{
     ConnectOptions, Json, Result, database, postgres_options, qualification::verify_table,
 };
@@ -13,6 +14,7 @@ use crate::{
         runtime::{RootedCheckpoint, RootedStatus},
     },
 };
+use dependencies::{Generation, persist_dependencies};
 use sqlx::{AssertSqlSafe, Connection, PgConnection, Postgres, Transaction};
 use std::collections::BTreeMap;
 
@@ -34,7 +36,8 @@ CREATE TABLE IF NOT EXISTS public.cohesive_paged_documents(
     PRIMARY KEY(scope,root)
 );
 ALTER TABLE public.cohesive_paged_generations
-    ADD COLUMN IF NOT EXISTS indexed boolean NOT NULL DEFAULT false;
+    ADD COLUMN IF NOT EXISTS indexed boolean NOT NULL DEFAULT false,
+    ADD COLUMN IF NOT EXISTS source_lookups text[] NOT NULL DEFAULT '{}';
 CREATE TABLE IF NOT EXISTS public.cohesive_paged_dependencies(
     scope bigint NOT NULL,
     input_id text COLLATE "C" NOT NULL,
@@ -45,6 +48,15 @@ CREATE TABLE IF NOT EXISTS public.cohesive_paged_dependencies(
 );
 CREATE INDEX IF NOT EXISTS cohesive_paged_owner
     ON public.cohesive_paged_dependencies(scope,root);"#;
+
+const INSTALL_GROUPS: &str = r#"
+CREATE TABLE IF NOT EXISTS public.cohesive_paged_groups(
+    scope bigint NOT NULL, root text COLLATE "C" NOT NULL, keys text[] COLLATE "C" NOT NULL,
+    PRIMARY KEY(scope,root),
+    FOREIGN KEY(scope,root) REFERENCES public.cohesive_paged_documents ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS cohesive_paged_members ON public.cohesive_paged_groups
+    USING gin(keys) WITH (fastupdate=off);"#;
 
 // Child bags and local scalar targets share one bounded SQL contract.
 // Probe one past the limit so a partial result cannot be published.
@@ -76,74 +88,6 @@ enum PageWrite {
     Append,
     Refresh,
 }
-
-async fn persist_dependencies(
-    mode: PageWrite,
-    tx: &mut Transaction<'_, Postgres>,
-    generation: i64,
-    ids: &[String],
-    dependencies: &[(&str, String, String)],
-) -> Result<()> {
-    if matches!(mode, PageWrite::Append) && dependencies.is_empty() {
-        return Ok(());
-    }
-    let mut inputs = Vec::with_capacity(dependencies.len());
-    let mut keys = Vec::with_capacity(dependencies.len());
-    let mut owners = Vec::with_capacity(dependencies.len());
-    for (input, key, owner) in dependencies {
-        inputs.push(*input);
-        keys.push(key.as_str());
-        owners.push(owner.as_str());
-    }
-    let query = match mode {
-        // collect_keys deduplicates (lookup, root) per input. Let a conflict
-        // fail the page instead of hiding a broken scan or acquisition plan.
-        PageWrite::Append => sqlx::query(
-            "INSERT INTO public.cohesive_paged_dependencies(scope,input_id,lookup,root)
-             SELECT $1,i,k,r FROM unnest($2::text[],$3::text[],$4::text[]) AS refs(i,k,r)",
-        )
-        .bind(generation),
-        // Even an unchanged document can switch between absent targets.
-        // An empty wanted set removes the last edge for these owners.
-        PageWrite::Refresh => sqlx::query(
-            r#"WITH wanted AS (
-             SELECT i COLLATE "C" AS input_id, k COLLATE "C" AS lookup, r COLLATE "C" AS root
-             FROM unnest($3::text[],$4::text[],$5::text[]) AS refs(i,k,r)
-           ), obsolete AS (
-             SELECT input_id,lookup,root FROM public.cohesive_paged_dependencies
-             WHERE scope=$1 AND root=ANY($2)
-             EXCEPT SELECT * FROM wanted
-           ), removed AS (
-             DELETE FROM public.cohesive_paged_dependencies d USING obsolete o
-             WHERE d.scope=$1 AND (d.input_id,d.lookup,d.root)=(o.input_id,o.lookup,o.root)
-           )
-           INSERT INTO public.cohesive_paged_dependencies(scope,input_id,lookup,root)
-           SELECT $1,input_id,lookup,root FROM wanted ON CONFLICT DO NOTHING"#,
-        )
-        .bind(generation)
-        .bind(ids),
-    };
-    let result = query
-        .bind(inputs)
-        .bind(keys)
-        .bind(owners)
-        .execute(&mut **tx)
-        .await
-        .map_err(database)?;
-    if matches!(mode, PageWrite::Append) && result.rows_affected() != dependencies.len() as u64 {
-        return Err("incomplete rooted dependency write".into());
-    }
-    Ok(())
-}
-
-// Seek each changed identity independently, then union at most two bounded
-// pages. A shared owner is visited once even if both identities match.
-const REVERSE: &str = "SELECT DISTINCT d.root FROM unnest($4::text[]) AS keys(lookup)
-    CROSS JOIN LATERAL (
-        SELECT root FROM public.cohesive_paged_dependencies
-        WHERE scope=$1 AND input_id=$5 AND lookup=keys.lookup AND root>$2
-        ORDER BY root LIMIT $3
-    ) AS d ORDER BY d.root LIMIT $3";
 
 async fn connect(url: &str) -> Result<PgConnection> {
     postgres_options(url)?.connect().await.map_err(database)
@@ -183,6 +127,12 @@ impl BackfillPlan {
             .execute(&mut db)
             .await
             .map_err(database)?;
+        if self.grouped() {
+            sqlx::raw_sql(INSTALL_GROUPS)
+                .execute(&mut db)
+                .await
+                .map_err(database)?;
+        }
         Ok(())
     }
 
@@ -196,8 +146,8 @@ impl BackfillPlan {
             return Err("expected a named view".into());
         }
         let mut db = connect(url).await?;
-        let generations: Vec<(String, Option<String>)> = sqlx::query_as(
-            "SELECT id::text,last_root FROM public.cohesive_paged_generations
+        let generations: Vec<(String, Option<String>, Vec<String>)> = sqlx::query_as(
+            "SELECT id::text,last_root,source_lookups FROM public.cohesive_paged_generations
              WHERE name=$1 AND revision=$2",
         )
         .bind(name)
@@ -209,14 +159,20 @@ impl BackfillPlan {
             name: name.into(),
             revision: self.revision().into(),
             published: None,
+            source_lookups: None,
             pending: None,
         };
-        for (generation, cursor) in generations {
+        for (generation, cursor, sources) in generations {
+            let source_lookups = (!self.candidates.is_empty()).then_some(sources);
             match cursor {
-                None => status.published = Some(generation),
+                None => {
+                    status.published = Some(generation);
+                    status.source_lookups = source_lookups;
+                }
                 Some(key) => {
                     status.pending = Some(RootedCheckpoint {
                         generation,
+                        source_lookups,
                         last_root: (!key.is_empty()).then_some(key),
                     })
                 }
@@ -315,8 +271,8 @@ impl BackfillPlan {
             .execute(&mut *tx)
             .await
             .map_err(database)?;
-        let (generation, indexed): (i64, bool) = sqlx::query_as(
-            "SELECT id,indexed FROM public.cohesive_paged_generations
+        let (id, indexed, sources): (i64, bool, Vec<String>) = sqlx::query_as(
+            "SELECT id,indexed,source_lookups FROM public.cohesive_paged_generations
              WHERE name=$1 AND revision=$2 AND last_root IS NULL FOR UPDATE",
         )
         .bind(name)
@@ -341,20 +297,16 @@ impl BackfillPlan {
             return Err("rebuild in progress for this revision".into());
         }
         self.verify_root(&mut tx).await?;
+        self.check_routes(&mut tx, &sources).await?;
+        let generation = Generation { id, sources };
         let mut direct = impact.keys.chunks(size as usize);
         let mut cursor = String::new();
         loop {
             let batch: Vec<String>;
             let page = if let Some(input) = &impact.lookup {
-                batch = sqlx::query_scalar(REVERSE)
-                    .bind(generation)
-                    .bind(&cursor)
-                    .bind(size)
-                    .bind(&impact.keys)
-                    .bind(input)
-                    .fetch_all(&mut *tx)
-                    .await
-                    .map_err(database)?;
+                batch = self
+                    .owners(&mut tx, &generation, input, &impact.keys, &cursor, size)
+                    .await?;
                 let Some(last) = batch.last() else { break };
                 cursor.clone_from(last);
                 batch.as_slice()
@@ -390,7 +342,7 @@ impl BackfillPlan {
                 sqlx::query(
                     "DELETE FROM public.cohesive_paged_documents WHERE scope=$1 AND root=ANY($2)",
                 )
-                .bind(generation)
+                .bind(generation.id)
                 .bind(missing)
                 .execute(&mut *tx)
                 .await
@@ -400,7 +352,7 @@ impl BackfillPlan {
                 self.replace(
                     PageWrite::Refresh,
                     &mut tx,
-                    generation,
+                    &generation,
                     &ids,
                     roots,
                     #[cfg(feature = "mongodb")]
@@ -447,19 +399,26 @@ impl BackfillPlan {
         let mut db = connect(url).await?;
         let mut tx = db.begin().await.map_err(database)?;
         self.verify_root(&mut tx).await?;
-        let (generation, indexed, cursor): (i64, bool, String) = sqlx::query_as(
-            "INSERT INTO public.cohesive_paged_generations(name,revision,last_root,indexed)
-             VALUES($1,$2,'',true)
+        let available = self.qualified(&mut tx).await?;
+        // Only the first creator chooses. A retry cannot start omitting
+        // edges halfway through an already committed generation.
+        let (generation, indexed, cursor, sources): (i64, bool, String, Vec<String>) = sqlx::query_as(
+            "INSERT INTO public.cohesive_paged_generations(name,revision,last_root,indexed,source_lookups)
+             VALUES($1,$2,'',true,$3)
              ON CONFLICT (name,revision) WHERE last_root IS NOT NULL
-             DO UPDATE SET name=excluded.name RETURNING id,indexed,last_root",
+             DO UPDATE SET name=excluded.name RETURNING id,indexed,last_root,source_lookups",
         )
         .bind(name)
         .bind(self.revision())
+        .bind(&available)
         .fetch_one(&mut *tx)
         .await
         .map_err(database)?;
         if !indexed && self.tracks_dependencies() {
             return Err("legacy partial build requires a fresh view name".into());
+        }
+        if sources != available {
+            self.check_routes(&mut tx, &sources).await?;
         }
         // The upsert holds the candidate lock. A separate statement now
         // sees the last committed page even if we waited for another worker.
@@ -476,10 +435,14 @@ impl BackfillPlan {
             return Err("rooted checkpoint does not match staged documents".into());
         }
         tx.commit().await.map_err(database)?;
+        let generation = Generation {
+            id: generation,
+            sources,
+        };
         while self
             .page(
                 &mut db,
-                generation,
+                &generation,
                 size,
                 #[cfg(feature = "mongodb")]
                 readers,
@@ -492,7 +455,7 @@ impl BackfillPlan {
     async fn page(
         &self,
         db: &mut PgConnection,
-        generation: i64,
+        generation: &Generation,
         size: i64,
         #[cfg(feature = "mongodb")] readers: &[mongo::Reader<'_>],
     ) -> Result<bool> {
@@ -503,7 +466,7 @@ impl BackfillPlan {
             "SELECT last_root FROM public.cohesive_paged_generations
              WHERE id=$1 AND last_root IS NOT NULL FOR UPDATE",
         )
-        .bind(generation)
+        .bind(generation.id)
         .fetch_optional(&mut *tx)
         .await
         .map_err(database)?;
@@ -521,18 +484,29 @@ impl BackfillPlan {
             .await
             .map_err(database)?;
         if roots.is_empty() {
+            self.check_routes(&mut tx, &generation.sources).await?;
             sqlx::query(
                 "DELETE FROM public.cohesive_paged_generations old
                          USING public.cohesive_paged_generations new
                          WHERE new.id=$1 AND old.name=new.name AND old.revision=new.revision
                          AND old.last_root IS NULL",
             )
-            .bind(generation)
+            .bind(generation.id)
             .execute(&mut *tx)
             .await
             .map_err(database)?;
-            checkpoint(&mut tx, generation, None).await?;
+            checkpoint(&mut tx, generation.id, None).await?;
             tx.commit().await.map_err(database)?;
+            // Statistics for the retired scope can favor scanning all
+            // groups. Maintenance must never invalidate a committed switch.
+            if self.grouped() && generation.sources.len() < self.order.len() {
+                let result = sqlx::raw_sql("ANALYZE (SKIP_LOCKED) public.cohesive_paged_groups")
+                    .execute(&mut *db)
+                    .await;
+                if let Err(err) = result {
+                    eprintln!("group statistics after publication: {}", database(err));
+                }
+            }
             return Ok(false);
         }
         let ids = self.keys(&roots)?;
@@ -552,7 +526,7 @@ impl BackfillPlan {
         if written != ids.len() as u64 {
             return Err("incomplete rooted page write".into());
         }
-        checkpoint(&mut tx, generation, ids.last().map(String::as_str)).await?;
+        checkpoint(&mut tx, generation.id, ids.last().map(String::as_str)).await?;
         tx.commit().await.map_err(database)?;
         Ok(true)
     }
@@ -563,7 +537,7 @@ impl BackfillPlan {
         &self,
         mode: PageWrite,
         tx: &mut Transaction<'_, Postgres>,
-        generation: i64,
+        generation: &Generation,
         ids: &[String],
         roots: Vec<Json>,
         #[cfg(feature = "mongodb")] readers: &[mongo::Reader<'_>],
@@ -605,14 +579,18 @@ impl BackfillPlan {
                      WHERE cohesive_paged_documents.body IS DISTINCT FROM EXCLUDED.body"
             }
         })
-        .bind(generation)
+        .bind(generation.id)
         .bind(ids)
         .bind(rows)
         .execute(&mut **tx)
         .await
         .map_err(database)?;
-        if self.tracks_dependencies() {
-            persist_dependencies(mode, tx, generation, ids, &dependencies).await?;
+        // Intermediate requests are still needed for chained acquisition.
+        // Drop current-owner paths only once hydration is complete.
+        if generation.sources.len() < self.order.len() {
+            dependencies.retain(|(name, _, _)| !generation.sources.iter().any(|s| s == name));
+            persist_dependencies(self.grouped(), mode, tx, generation.id, ids, &dependencies)
+                .await?;
         }
         Ok(write.rows_affected())
     }

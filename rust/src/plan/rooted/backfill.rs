@@ -1,9 +1,13 @@
 //! Compile the acquisition order from the rooted mapping, independently
 //! of PostgreSQL generation storage. Keep one query per collection to avoid
 //! multiplying nested rows or cutting a root in the middle of a page.
+mod sources;
 use super::{Artifact, Check, Exact, Json, RootedPlan, json};
 #[cfg(feature = "databases")]
 use super::{Mapped, Object, Window};
+use crate::plan::codec::placement::Dependencies;
+#[cfg(feature = "databases")]
+use crate::plan::codec::placement::ReverseStorage;
 use crate::plan::{
     codec::RootedBackfill,
     query::sql::rooted::{acquisition, aliases},
@@ -119,6 +123,8 @@ impl Lookup {
 
 /// A checked rooted projection with bounded PostgreSQL acquisition.
 pub struct BackfillPlan {
+    policy: Option<Dependencies>,
+    pub(crate) candidates: std::collections::BTreeMap<String, sources::SourceRoute>,
     mapping: RootedPlan,
     domain: String,
     pub(crate) table: String,
@@ -166,6 +172,7 @@ impl BackfillPlan {
             max_roots,
             source_rows,
             mongo,
+            dependencies,
         } = serde_json::from_value(raw).map_err(|e| format!("backfill: {e}"))?;
         let mapping = RootedPlan::prepare(mapping, frame.sha256)?;
         let spec = &mapping.spec;
@@ -294,7 +301,17 @@ impl BackfillPlan {
         if mongo.as_ref().map(Vec::len) != (!documents.is_empty()).then_some(documents.len()) {
             return Err("unexpected MongoDB bindings".into());
         }
+        if dependencies.is_some() && order.is_empty() {
+            return Err("dependency strategy requires optional lookups".into());
+        }
+        let candidates = if dependencies.as_ref().is_some_and(|p| p.delivery.is_some()) {
+            sources::candidates(spec, root, &tables)?
+        } else {
+            Default::default()
+        };
         Ok(Self {
+            policy: dependencies,
+            candidates,
             order,
             documents,
             lookups,
@@ -387,6 +404,13 @@ impl BackfillPlan {
         !self.order.is_empty()
     }
 
+    #[cfg(feature = "databases")]
+    pub(crate) fn grouped(&self) -> bool {
+        self.policy
+            .as_ref()
+            .is_some_and(|p| p.storage == ReverseStorage::Grouped)
+    }
+
     /// Additional named resources for rebuilds and incremental refresh.
     pub fn lookup_domains(&self) -> impl Iterator<Item = &str> {
         self.documents.iter().map(|t| t.domain.as_str())
@@ -406,6 +430,7 @@ impl BackfillPlan {
     pub fn explain(&self) -> Json {
         json!({"mapping":self.mapping.spec,"revision":self.revision(),"domain":self.domain,
             "table":self.table,"key":self.key,"maxRoots":self.max_roots,"sourceRows":self.source_rows,
+            "dependencies":self.policy,"sourceCandidates":self.candidates,
             "order":self.order,"byKeys":self.by_keys,"postgresLookups":self.lookups,"mongodb":self.documents,"first":self.first,"after":self.after,"children":self.children})
     }
 
