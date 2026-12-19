@@ -5,10 +5,53 @@ namespace Cohesive.Relations.Execution;
 /// Owner, group and selected distinct keys must have stable equality and hash codes.
 /// Selectors must be pure. Only selected values are retained, never the input collection.
 /// </summary>
-public sealed class IncrementalGroups<TOwner, TRow, TKey>(Func<TRow, TKey> groupBy)
+public sealed class IncrementalGroups<TOwner, TRow, TKey>
     where TOwner : notnull
 {
-    readonly Func<TRow, TKey> selectKey = groupBy ?? throw new ArgumentNullException(nameof(groupBy));
+    readonly Func<TRow, TKey>? selectKey;
+
+    /// <summary>Group rows by the selected key.</summary>
+    public IncrementalGroups(Func<TRow, TKey> groupBy)
+        => selectKey = groupBy ?? throw new ArgumentNullException(nameof(groupBy));
+
+    // The contextual facade supplies a typed selector directly to ReplaceCore.
+    IncrementalGroups() { }
+
+    /// <summary>
+    /// Group rows using context supplied once per owner replacement. The owner remains the
+    /// replacement identity. Only selected keys and values survive the call.
+    /// </summary>
+    public sealed class WithContext<TContext>
+    {
+        readonly IncrementalGroups<TOwner, TRow, TKey> groups = new();
+        readonly Func<TContext, TRow, TKey> select;
+
+        /// <summary>Select a group key from the current owner context and each row.</summary>
+        public WithContext(Func<TContext, TRow, TKey> groupBy)
+            => select = groupBy ?? throw new ArgumentNullException(nameof(groupBy));
+
+        /// <summary>Count distinct non-null values in each group.</summary>
+        public Measure CountDistinct<TValue>(Func<TRow, TValue> selector) => groups.CountDistinct(selector);
+
+        /// <summary>Count matching rows including duplicates.</summary>
+        public Measure CountWhere(Func<TRow, bool> predicate) => groups.CountWhere(predicate);
+
+        /// <summary>Count owners contributing to each group.</summary>
+        public Measure CountOwners() => groups.CountOwners();
+
+        /// <summary>Count non-null values shared by at least the specified number of owners.</summary>
+        public Measure CountDistinctByOwnerThreshold<TValue>(Func<TRow, TValue> selector, int minimumOwners)
+            => groups.CountDistinctByOwnerThreshold(selector, minimumOwners);
+
+        /// <summary>Replace one owner's rows and context. Null or empty rows remove its old contributions.</summary>
+        public void Replace(TOwner owner, TContext context, IReadOnlyList<TRow>? rows)
+            => groups.ReplaceCore(owner, rows, context, select);
+
+        /// <summary>Project live groups in the specified order without scanning owners.</summary>
+        public IReadOnlyList<TResult> Snapshot<TResult>(Func<TKey, Counts, TResult> project, IComparer<TKey>? order = null)
+            => groups.Snapshot(project, order);
+    }
+
     readonly Dictionary<TOwner, Contribution> owners = [];
     readonly Dictionary<Key, Bucket> groups = [];
     readonly List<Measure> measures = [];
@@ -106,6 +149,10 @@ public sealed class IncrementalGroups<TOwner, TRow, TKey>(Func<TRow, TKey> group
     /// Work is proportional to the old and new rows times the number of declared measures.
     /// </summary>
     public void Replace(TOwner owner, IReadOnlyList<TRow>? rows)
+        => ReplaceCore(owner, rows, selectKey!, static (select, row) => select(row));
+
+    void ReplaceCore<TContext>(TOwner owner, IReadOnlyList<TRow>? rows, TContext context,
+        Func<TContext, TRow, TKey> groupBy)
     {
         ArgumentNullException.ThrowIfNull(owner);
         Enter();
@@ -124,7 +171,7 @@ public sealed class IncrementalGroups<TOwner, TRow, TKey>(Func<TRow, TKey> group
                 for (int i = 0; i < length; i++)
                 {
                     var row = rows![i];
-                    next.Keys[i] = new(selectKey(row));
+                    next.Keys[i] = new(groupBy(context, row));
                     foreach (var measure in measures)
                     {
                         var value = measure.Select(row);
@@ -196,7 +243,7 @@ public sealed class IncrementalGroups<TOwner, TRow, TKey>(Func<TRow, TKey> group
             var keys = new Key[groups.Count];
             groups.Keys.CopyTo(keys, 0);
             Array.Sort(keys, (left, right) => order is null
-                ? Compare(left.Value, right.Value) : order.Compare(left.Value, right.Value));
+                ? GroupOrder<TKey>.CompareValues(left.Value, right.Value) : order.Compare(left.Value, right.Value));
             var result = new TResult[keys.Length];
             for (int i = 0; i < keys.Length; i++)
             {
@@ -210,15 +257,6 @@ public sealed class IncrementalGroups<TOwner, TRow, TKey>(Func<TRow, TKey> group
         {
             busy = false;
         }
-    }
-
-    static int Compare(TKey left, TKey right)
-    {
-        if (left is null) return right is null ? 0 : 1;
-        if (right is null) return -1;
-        return left is string a && right is string b
-            ? string.CompareOrdinal(a, b)
-            : Comparer<TKey>.Default.Compare(left, right);
     }
 
     void Enter()

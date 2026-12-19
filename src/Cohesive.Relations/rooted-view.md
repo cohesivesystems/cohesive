@@ -454,3 +454,35 @@ Use immutable keys and pure selectors. Calls must be serial. State lives
 in the consumer and can be rebuilt from current publications. It retains
 selected values per row and a frequency per distinct membership. There
 is no automatic subscription, durable checkpoint or SQL translation.
+
+### Grouping with owner context and composite keys
+
+When a group combines owner metadata with a row field, declare
+`IncrementalGroups<TOwner, TRow, TKey>.WithContext<TContext>`.
+Supply the context once per replacement. Changing the context for the
+same owner moves its contribution, even when the row list is unchanged.
+The grouping selector receives the context and one row. Measures still
+select directly from rows. No temporary enriched row list is needed.
+
+```csharp
+var regional = new IncrementalGroups<int, Stock, (string? Region, string? Department)>
+    .WithContext<string?>((region, item) => (region, item.Department));
+var stores = regional.CountOwners();
+var order = GroupOrder<(string? Region, string? Department)>
+    .By(key => key.Region).ThenBy(key => key.Department);
+
+regional.Replace(10, "West", [new Stock("Food", "A", false)]);
+regional.Replace(10, "East", [new Stock("Food", "A", false)]);
+var totals = regional.Snapshot((key, g) => (key.Region, key.Department, g[stores]), order);
+// ("East", "Food", 1)
+regional.Replace(10, null, null);
+```
+
+A null context is valid when the selector accepts it. Null or empty rows
+remove the owner without invoking the selector. Only captured keys and
+measure values are kept. Use stable keys, especially when the context is
+mutable. GroupOrder applies ordinal string comparison and ascending order
+with nulls last to each component by default. Pass `direction:` and
+`nulls:` per component using `QuerySortDirection` and `QueryNullPlacement`
+from `Cohesive.Relations.IR`. List all tie breakers for deterministic order.
+The comparer changes only snapshot ordering, never group identity.
