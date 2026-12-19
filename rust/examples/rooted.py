@@ -238,7 +238,7 @@ def backfill(host, package):
             call("explain", artifact=package(json.dumps(spec).encode()), error=reason)
 
         explain = call("explain")
-        assert 'COLLATE "C"' in explain["after"] and "ANY($1)" in explain["children"][0]
+        assert 'COLLATE "C"' in explain["after"] and "ANY($1)" in explain["rounds"][0]["postgres"]
         call("init")
         call("init")
         assert call("status", "v") == {"name": "v", "revision": explain["revision"]}
@@ -312,10 +312,26 @@ def backfill(host, package):
         sql("delete from items where id='5'")
         call("build", "v", "1")
         call("apply", "v", "1", message=stale)
-        sql("drop table roots,items")
+        # The second branch exceeds its own limit. Neither branch may
+        # publish until the retry fits, even though the first is valid.
+        batch = package(subprocess.check_output(
+            ["lake", "env", "lean", "-DwarningAsError=true", "--run", "Tests/Rooted.lean", "batch"],
+            cwd=ROOT / "lean").strip())
+        sql("""create table extras (like items);
+               insert into extras select 'x'||i,'D',i from generate_series(1,5) i""")
+        call("build", "batch", "2", artifact=batch, error="source row limit")
+        assert set(call("status", "batch", artifact=batch)["pending"]) == {"generation"}
+        sql("delete from extras where id='x5'")
+        call("build", "batch", "2", artifact=batch)
+        # Eight rows fit across two independent limits of four.
+        for root, label, empty, prefix in [("D", "extras", "items", "x"), ("E", "items", "extras", "")]:
+            row = call("get", "batch", root, artifact=batch)
+            assert row[empty] == []
+            assert row[label] == [{"item": prefix + str(i)} for i in range(1, 5)]
+        sql("drop table roots,items,extras")
         assert call("get", "v", "A") is None
         assert len(call("get", "v", "E")["items"]) == 4
-        assert sql("select count(*) from cohesive_paged_generations") == "1"
+        assert sql("select count(*) from cohesive_paged_generations") == "2"
         local_lookups(host, package, call, sql)
 
 
@@ -328,8 +344,10 @@ def local_lookups(host, package, call, sql):
     spec = json.loads(model)
     compare_rows(host, package(json.dumps(spec["mapping"]).encode()), [request, expected])
     explain = call("explain", artifact=plan)
-    lookup, = explain["postgresLookups"]
-    assert not explain["mongodb"] and "ANY($1)" in lookup["sql"] and "LIMIT $2" in lookup["sql"]
+    batch, = explain["rounds"]
+    assert not explain["mongodb"] and explain["concurrentReads"] == 1
+    assert "ANY($1) LIMIT $2" in batch["postgres"]
+    assert batch["tables"][0]["Lookup"]["input"] == "carriers"
     spec["mongo"] = [{"domain": "dir", "input": "carriers", "table": "directory",
                       "rename": [["id", "_id"]]}]
     call("explain", artifact=package(json.dumps(spec).encode()), error="unexpected MongoDB")
@@ -445,8 +463,10 @@ def lookup_paths(host, package):
     # The remote target has a local referring column. Its own children
     # cannot be reverse-joined across MongoDB, so both retain stored keys.
     assert list(explained["sourceCandidates"]) == ["units"]
-    assert explained["order"] == [
-        {"Document": 0}, {"Table": 0}, {"Document": 1}]
+    assert explained["concurrentReads"] == 2
+    first, second = explained["rounds"]
+    assert first["tables"] == [{"Children": "items"}] and first["documents"] == [0]
+    assert second["tables"][0]["Lookup"]["input"] == "kinds" and second["documents"] == [1]
     for change in vectors[11:]:
         request, expected = json.loads(change)
         actual = subprocess.check_output([*command, "impact"], input=json.dumps(request).encode())

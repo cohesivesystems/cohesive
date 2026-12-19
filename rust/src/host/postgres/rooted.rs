@@ -1,6 +1,7 @@
 //! A generation is either building (last committed identity, initially
 //! empty) or published (NULL). Readers see one revision in one statement.
 //! The source must stay stable across pages, including retries.
+mod acquisition;
 mod dependencies;
 use super::{
     ConnectOptions, Json, Result, database, postgres_options, qualification::verify_table,
@@ -10,7 +11,7 @@ use crate::host::mongo;
 use crate::{
     BackfillPlan,
     plan::{
-        rooted::{Acquisition, RootedImpact},
+        rooted::RootedImpact,
         runtime::{RootedCheckpoint, RootedStatus},
     },
 };
@@ -57,29 +58,6 @@ CREATE TABLE IF NOT EXISTS public.cohesive_paged_groups(
 );
 CREATE INDEX IF NOT EXISTS cohesive_paged_members ON public.cohesive_paged_groups
     USING gin(keys) WITH (fastupdate=off);"#;
-
-// Child bags and local scalar targets share one bounded SQL contract.
-// Probe one past the limit so a partial result cannot be published.
-async fn related(
-    tx: &mut Transaction<'_, Postgres>,
-    sql: &str,
-    ids: &[String],
-    limit: i64,
-) -> Result<Vec<Json>> {
-    if ids.is_empty() {
-        return Ok(Vec::new());
-    }
-    let rows: Vec<Json> = sqlx::query_scalar(AssertSqlSafe(sql))
-        .bind(ids)
-        .bind(limit + 1)
-        .fetch_all(&mut **tx)
-        .await
-        .map_err(database)?;
-    if rows.len() > limit as usize {
-        return Err("source row limit exceeded".into());
-    }
-    Ok(rows)
-}
 
 /// Only a private page scanned strictly beyond its locked checkpoint
 /// can assume that none of its owners have previously been written.
@@ -499,7 +477,7 @@ impl BackfillPlan {
             tx.commit().await.map_err(database)?;
             // Statistics for the retired scope can favor scanning all
             // groups. Maintenance must never invalidate a committed switch.
-            if self.grouped() && generation.sources.len() < self.order.len() {
+            if self.grouped() && generation.sources.len() < self.lookup_count {
                 let result = sqlx::raw_sql("ANALYZE (SKIP_LOCKED) public.cohesive_paged_groups")
                     .execute(&mut *db)
                     .await;
@@ -542,30 +520,17 @@ impl BackfillPlan {
         roots: Vec<Json>,
         #[cfg(feature = "mongodb")] readers: &[mongo::Reader<'_>],
     ) -> Result<u64> {
-        let mut children = Vec::with_capacity(self.children.len());
-        for sql in &self.children {
-            children.push(related(tx, sql, ids, self.source_rows).await?);
-        }
-        let mut snapshot = serde_json::Map::new();
         let mut dependencies = Vec::new();
-        for step in &self.order {
-            let request = match *step {
-                Acquisition::Table(i) => &self.lookups[i].request,
-                Acquisition::Document(i) => &self.documents[i].request,
-            };
-            let keys = request.collect_keys(&roots, &children, &snapshot, &mut dependencies)?;
-            let rows = match *step {
-                Acquisition::Table(i) => {
-                    let ids: Vec<_> = keys.into_iter().map(str::to_owned).collect();
-                    related(tx, &self.lookups[i].sql, &ids, self.source_rows).await?
-                }
+        let (children, snapshot) = self
+            .hydrate(
+                tx,
+                ids,
+                &roots,
+                &mut dependencies,
                 #[cfg(feature = "mongodb")]
-                Acquisition::Document(i) => readers[i].acquire(keys, self.source_rows).await?,
-                #[cfg(not(feature = "mongodb"))]
-                Acquisition::Document(_) => return Err("MongoDB feature required".into()),
-            };
-            snapshot.insert(request.input.clone(), Json::Array(rows));
-        }
+                readers,
+            )
+            .await?;
         let rows = self.project(roots, children, snapshot)?;
         let write = sqlx::query(match mode {
             PageWrite::Append => {
@@ -587,7 +552,7 @@ impl BackfillPlan {
         .map_err(database)?;
         // Intermediate requests are still needed for chained acquisition.
         // Drop current-owner paths only once hydration is complete.
-        if generation.sources.len() < self.order.len() {
+        if generation.sources.len() < self.lookup_count {
             dependencies.retain(|(name, _, _)| !generation.sources.iter().any(|s| s == name));
             persist_dependencies(self.grouped(), mode, tx, generation.id, ids, &dependencies)
                 .await?;

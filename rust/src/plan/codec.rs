@@ -637,6 +637,13 @@ pub(crate) struct RootedBackfill {
         deserialize_with = "crate::plan::model::present"
     )]
     pub(in crate::plan) dependencies: Option<placement::Dependencies>,
+    #[serde(rename = "concurrentReads")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::plan::model::present"
+    )]
+    pub(in crate::plan) concurrent_reads: Option<u64>,
 }
 
 #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]

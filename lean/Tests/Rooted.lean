@@ -61,6 +61,12 @@ def main (args : List String) : IO Unit := do
       direct.backfill [roots.postgres "ops" "roots", items.postgres "ops" "items" [("fk","id")]] 2 4] do
     if let .ok _ := bad then throw (IO.userError "accepted invalid backfill")
   if args == ["backfill"] then return ← direct.exportBackfill sources 2 4
+  if args == ["batch"] then
+    let extras := { items with name := "extras" }
+    let both := { direct with
+      children := direct.children.concat ⟨"extras", extras, path% fk, some (path% n), []⟩ }
+    return ← both.exportBackfill (sources ++
+      [extras.postgres "ops" "extras" [("fk", "parent")]]) 2 4
   for aliases in [[("note", "ID")], [("ref", "invalid")], [("id", ""), ("note", "text")]] do
     if let .ok _ := change.placeSqlite "ops" "roots" aliases then
       throw (IO.userError "accepted invalid update alias")

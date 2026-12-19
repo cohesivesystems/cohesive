@@ -194,6 +194,9 @@ structure RootedBackfill where
   mongo? : Option (List Placement.RootedTable) := none
   /-- Absent for the default ordered reverse index, preserving legacy revisions. -/
   dependencies? : Option Placement.Dependencies := none
+  /-- Maximum independent providers in flight. PostgreSQL counts once.
+  Omission serializes providers. Each input keeps its own row budget. -/
+  concurrentReads? : Option Nat := none
   deriving Lean.ToJson
 
 /-- A single keyed edit. The key selects the target and never participates
@@ -586,11 +589,13 @@ input uses either that resource or a named MongoDB collection. Inputs must
 remain stable throughout the build. The caller supplies committed changes. -/
 def Mapping.backfill (m : Mapping s) (tables : List Wire.Placement.RootedTable)
     (maxRoots sourceRows : Nat) (mongo : List Wire.Placement.RootedTable := [])
-    (dependencies : Wire.Placement.Dependencies := {}) : Except String Wire.RootedBackfill := do
+    (dependencies : Wire.Placement.Dependencies := {}) (concurrentReads : Nat := 1) : Except String Wire.RootedBackfill := do
   let plan ← m.lower
   unless plan.lookups.isEmpty do throw "backfill does not support required root lookups"
   unless 0 < maxRoots && maxRoots < 2^31 && 0 < sourceRows && sourceRows + 1 < 2^31 do
     throw "invalid backfill bounds"
+  unless 0 < concurrentReads && concurrentReads < 2^32 do
+    throw "invalid concurrent provider limit"
   let edges := plan.optional?.getD [] ++ plan.children.flatMap fun c => c.optional?.getD []
   let (remote, localEdges) := edges.partition fun e => mongo.any (·.input == e.input.name)
   unless remote.length == mongo.length do throw "unexpected MongoDB binding"
@@ -615,13 +620,14 @@ def Mapping.backfill (m : Mapping s) (tables : List Wire.Placement.RootedTable)
   let policy := if dependencies.storage == .edges && dependencies.delivery?.isNone then none
     else some dependencies
   if policy.isSome && edges.isEmpty then throw "dependency strategy requires optional lookups"
-  return ⟨plan, tables, maxRoots, sourceRows, if mongo.isEmpty then none else some mongo, policy⟩
+  return ⟨plan, tables, maxRoots, sourceRows, if mongo.isEmpty then none else some mongo, policy,
+    if concurrentReads == 1 then none else some concurrentReads⟩
 
 /-- Export the checked projection and its bounded PostgreSQL realization. -/
 def Mapping.exportBackfill (m : Mapping s) (tables : List Wire.Placement.RootedTable)
     (maxRoots sourceRows : Nat) (mongo : List Wire.Placement.RootedTable := [])
-    (dependencies : Wire.Placement.Dependencies := {}) : IO Unit := do
-  IO.println (Lean.toJson (← IO.ofExcept (m.backfill tables maxRoots sourceRows mongo dependencies))).compress
+    (dependencies : Wire.Placement.Dependencies := {}) (concurrentReads : Nat := 1) : IO Unit := do
+  IO.println (Lean.toJson (← IO.ofExcept (m.backfill tables maxRoots sourceRows mongo dependencies concurrentReads))).compress
 
 /-- Update one existing row. Projected labels select the writable columns.
 An explicit null clears a nullable column. Missing fields are invalid. -/

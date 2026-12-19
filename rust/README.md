@@ -13,6 +13,9 @@ use `mapping-backfill` to prepare, rebuild and read a named view.
 Inspect [recovery progress](../lean/design/Storage.md#inspect-and-resume-an-interrupted-build)
 with `mapping-backfill FILE status NAME`. Reissue `build NAME SIZE` on
 stable inputs to resume a private generation from its committed cursor.
+The [provider schedule](../lean/design/Storage.md#batching-and-concurrent-reads)
+batches ready tables and can overlap independent MongoDB reads with
+`concurrentReads`. Inspect `rounds` with `mapping-backfill FILE explain`.
 For [incremental maintenance](../lean/design/Storage.md#refresh-a-published-rooted-projection),
 `mapping-backfill FILE impact` explains a logical change from stdin and
 `mapping-backfill FILE apply NAME SIZE` refreshes the affected owners atomically.

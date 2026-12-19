@@ -14,11 +14,69 @@ use crate::plan::{
 };
 use crate::sql::{Dialect, Expr, Op, Select, col, param};
 
-/// Preserve dependency order even when a path crosses adapters.
+/// A collection uses the whole page. A lookup supplies its own distinct keys.
 #[derive(serde::Serialize)]
-pub(crate) enum Acquisition {
-    Table(usize),
-    Document(usize),
+pub(crate) enum TableRead {
+    Children(String),
+    Lookup(Lookup),
+}
+
+/// Only ready inputs share a round. The tagged PostgreSQL stream counts
+/// as one provider, independent of the number of branches it contains.
+#[derive(serde::Serialize)]
+pub(crate) struct Round {
+    pub(crate) tables: Vec<TableRead>,
+    pub(crate) postgres: Option<String>,
+    pub(crate) documents: Vec<usize>,
+}
+
+#[derive(Default)]
+struct Pending {
+    tables: Vec<TableRead>,
+    queries: Vec<Select>,
+    documents: Vec<usize>,
+}
+
+impl Pending {
+    // Place each LIMIT *inside* its branch. A single global limit could
+    // hide an overflowing collection or silently truncate a sibling.
+    fn table(&mut self, read: TableRead, (key, query): (String, Select)) {
+        let slot = self.tables.len();
+        let keys = param(&format!("keys{slot}"));
+        let limit = param(&format!("take{slot}"));
+        let input = query
+            .filter(Expr::EqualAny(
+                Box::new(col("t", &key).binary_text()),
+                Box::new(keys),
+            ))
+            .limit(limit);
+        self.queries.push(
+            Select::derived(vec![input], "batch")
+                .column(Expr::Number(slot as i64))
+                .column(col("batch", "payload")),
+        );
+        self.tables.push(read);
+    }
+
+    fn compile(self) -> Check<Round> {
+        let postgres = if self.queries.is_empty() {
+            None
+        } else {
+            let sql =
+                Select::union_all(Dialect::Postgres, &self.queries).map_err(|e| e.to_string())?;
+            let slots =
+                (0..self.tables.len()).flat_map(|i| [format!("keys{i}"), format!("take{i}")]);
+            if !slots.eq(sql.parameters().iter().cloned()) {
+                return Err("unexpected PostgreSQL batch parameters".into());
+            }
+            Some(sql.into_parts().0)
+        };
+        Ok(Round {
+            tables: self.tables,
+            postgres,
+            documents: self.documents,
+        })
+    }
 }
 
 /// Physical acquisition of one distinct key set after its referring batch.
@@ -31,13 +89,6 @@ pub(crate) struct Lookup {
     pub(crate) foreign_key: String,
     pub(crate) owner: String,
     pub(crate) input: String,
-}
-
-#[derive(serde::Serialize)]
-pub(crate) struct TableLookup {
-    #[serde(flatten)]
-    pub(crate) request: Lookup,
-    pub(crate) sql: String,
 }
 
 #[derive(serde::Serialize)]
@@ -132,9 +183,10 @@ pub struct BackfillPlan {
     pub(crate) by_keys: String,
     pub(crate) first: String,
     pub(crate) after: String,
-    pub(crate) children: Vec<String>,
-    pub(crate) order: Vec<Acquisition>,
-    pub(crate) lookups: Vec<TableLookup>,
+    pub(crate) rounds: Vec<Round>,
+    pub(crate) concurrent_reads: usize,
+    #[cfg(feature = "databases")]
+    pub(crate) lookup_count: usize,
     pub(crate) documents: Vec<DocumentLookup>,
     pub(crate) max_roots: i64,
     pub(crate) source_rows: i64,
@@ -152,7 +204,7 @@ fn bounded(query: Select, slots: &[&str]) -> Check<String> {
     Ok(sql.into_parts().0)
 }
 
-// Both point refresh and child acquisition bind the whole page as one array.
+// Point refresh binds the whole page as one array.
 fn keyed(query: Select, key: Expr) -> Check<String> {
     let predicate = Expr::EqualAny(Box::new(key), Box::new(param("owners")));
     bounded(query.filter(predicate), &["owners", "limit"])
@@ -173,7 +225,12 @@ impl BackfillPlan {
             source_rows,
             mongo,
             dependencies,
+            concurrent_reads,
         } = serde_json::from_value(raw).map_err(|e| format!("backfill: {e}"))?;
+        let concurrent_reads = concurrent_reads.unwrap_or(1);
+        if !(1..=u32::MAX as u64).contains(&concurrent_reads) {
+            return Err("invalid concurrent provider limit".into());
+        }
         let mapping = RootedPlan::prepare(mapping, frame.sha256)?;
         let spec = &mapping.spec;
         if spec.sqlite.is_some() || spec.page.is_some() || !spec.lookups.is_empty() {
@@ -203,10 +260,16 @@ impl BackfillPlan {
             scan.filter(id.binary(Op::Gt, param("after"))),
             &["after", "limit"],
         )?;
-        let mut children = Vec::new();
+        let mut pending = vec![Pending::default()];
+        for child in &spec.children {
+            let table = binding(&child.input.name)?;
+            pending[0].table(
+                TableRead::Children(child.input.name.clone()),
+                acquisition(table, &child.input, Some(&child.owner))?,
+            );
+        }
         let mut documents = Vec::new();
-        let mut lookups = Vec::new();
-        let mut order = Vec::new();
+        let mut levels = std::collections::BTreeMap::new();
         let sources = std::iter::once((None, &spec.optional)).chain(
             spec.children
                 .iter()
@@ -216,6 +279,17 @@ impl BackfillPlan {
         for (slot, optional) in sources {
             for edge in optional.iter().flatten() {
                 let input = &edge.input;
+                // The mapping has already admitted a topological traversal.
+                // Child rows and matched optional parents each add a barrier.
+                let level: usize = match &edge.parent {
+                    Some(parent) => *levels.get(parent).ok_or("missing lookup parent")? + 1,
+                    None => usize::from(slot.is_some()),
+                };
+                levels.insert(input.name.clone(), level);
+                if level == pending.len() {
+                    pending.push(Pending::default());
+                }
+                let round = &mut pending[level];
                 let owner = match &edge.parent {
                     Some(parent) => {
                         &optional
@@ -236,12 +310,7 @@ impl BackfillPlan {
                     input: input.name.clone(),
                 };
                 if let Ok(table) = binding(&input.name) {
-                    let (key, query) = acquisition(table, input, None)?;
-                    order.push(Acquisition::Table(lookups.len()));
-                    lookups.push(TableLookup {
-                        request,
-                        sql: keyed(query, col("t", &key).binary_text())?,
-                    });
+                    round.table(TableRead::Lookup(request), acquisition(table, input, None)?);
                     continue;
                 }
                 let source = mongo
@@ -276,7 +345,7 @@ impl BackfillPlan {
                 {
                     return Err(format!("{}: lookup key must map to _id", input.name));
                 }
-                order.push(Acquisition::Document(documents.len()));
+                round.documents.push(documents.len());
                 documents.push(DocumentLookup {
                     request,
                     domain: source.domain.clone(),
@@ -285,23 +354,15 @@ impl BackfillPlan {
                 });
             }
         }
-        for child in &spec.children {
-            let (owner, query) = acquisition(
-                binding(&child.input.name)?,
-                &child.input,
-                Some(&child.owner),
-            )?;
-            children.push(keyed(query, col("t", &owner).binary_text())?);
-        }
         // Every distinct logical input was resolved above. Counts now
         // exclude duplicates, unknown bindings and cross-provider overlap.
-        if tables.len() != 1 + children.len() + lookups.len() {
+        if tables.len() + documents.len() != 1 + spec.children.len() + levels.len() {
             return Err("unexpected PostgreSQL bindings".into());
         }
         if mongo.as_ref().map(Vec::len) != (!documents.is_empty()).then_some(documents.len()) {
             return Err("unexpected MongoDB bindings".into());
         }
-        if dependencies.is_some() && order.is_empty() {
+        if dependencies.is_some() && levels.is_empty() {
             return Err("dependency strategy requires optional lookups".into());
         }
         let candidates = if dependencies.as_ref().is_some_and(|p| p.delivery.is_some()) {
@@ -312,9 +373,15 @@ impl BackfillPlan {
         Ok(Self {
             policy: dependencies,
             candidates,
-            order,
+            concurrent_reads: concurrent_reads as usize,
+            #[cfg(feature = "databases")]
+            lookup_count: levels.len(),
+            rounds: pending
+                .into_iter()
+                .filter(|r| !r.tables.is_empty() || !r.documents.is_empty())
+                .map(Pending::compile)
+                .collect::<Check<_>>()?,
             documents,
-            lookups,
             mapping,
             domain: root.domain.clone(),
             table: root.table.clone(),
@@ -322,7 +389,6 @@ impl BackfillPlan {
             by_keys,
             first,
             after,
-            children,
             max_roots: max_roots as i64,
             source_rows: source_rows as i64,
         })
@@ -401,7 +467,7 @@ impl BackfillPlan {
 
     #[cfg(feature = "databases")]
     pub(crate) fn tracks_dependencies(&self) -> bool {
-        !self.order.is_empty()
+        self.lookup_count != 0
     }
 
     #[cfg(feature = "databases")]
@@ -431,7 +497,7 @@ impl BackfillPlan {
         json!({"mapping":self.mapping.spec,"revision":self.revision(),"domain":self.domain,
             "table":self.table,"key":self.key,"maxRoots":self.max_roots,"sourceRows":self.source_rows,
             "dependencies":self.policy,"sourceCandidates":self.candidates,
-            "order":self.order,"byKeys":self.by_keys,"postgresLookups":self.lookups,"mongodb":self.documents,"first":self.first,"after":self.after,"children":self.children})
+            "concurrentReads":self.concurrent_reads,"rounds":self.rounds,"byKeys":self.by_keys,"mongodb":self.documents,"first":self.first,"after":self.after})
     }
 
     #[cfg(feature = "databases")]

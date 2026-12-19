@@ -183,6 +183,6 @@ pub(in crate::plan) fn acquisition(
         .map(|(field, name)| (field.to_owned(), col("t", &name)))
         .collect();
     let query = Select::from(Table::new(&table.table).in_schema("public").alias("t"))
-        .column(Expr::JsonObject(values));
+        .project("payload", Expr::JsonObject(values));
     Ok((key, query))
 }
