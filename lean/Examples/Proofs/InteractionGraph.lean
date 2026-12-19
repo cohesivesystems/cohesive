@@ -124,4 +124,112 @@ private def exposed (a b : StreamView) : Application :=
   let changed := { Benchmark.service with apis := [{ endpoints := [.jsonLines "other" Benchmark.fulfill] }] }
   changed.interactions.toOption == some g
 
+-- A workflow's command and result directions must match the linked operation.
+-- Keeping a record layout while dropping a field refinement changes the port.
+private def mismatch (send : Port .output) (recv : Port .input) : Option Mismatch :=
+  match send.connect recv with
+  | .ok _ => none
+  | .error reason => some reason
+
+#guard Benchmark.service.interactions.toOption.any fun g =>
+  (g.computation? (.workflow Benchmark.fulfill)).any fun w =>
+  (g.computation? reserve).any fun op =>
+  (w.outputs.find? (·.boundary == .argument reserve)).any fun send =>
+  (op.inputs.find? (·.boundary == .argument reserve)).any fun recv =>
+  (op.outputs.find? (·.boundary == .result reserve)).any fun result =>
+  (w.inputs.find? (·.boundary == .result reserve)).any fun reply =>
+    send.constraints == [⟨"quantity", Benchmark.Quantity⟩] &&
+    mismatch send recv == none &&
+    mismatch { send with constraints := [] } recv == some .constraints &&
+    mismatch result reply == none &&
+    mismatch result { reply with payload := some text } == some .payload &&
+    (g.computation? stock).any (fun state =>
+      state.outputs.any fun p => op.inputs.any fun q => mismatch p q == none)
+
+-- Both reads project a single text field named id. Their cardinalities
+-- and protocol roles still differ. The unused catalog entries add no inputs.
+#guard Benchmark.service.interactions.toOption.any fun g =>
+  let row := Shape.field "id" text .nil
+  let point := Node.definition .read ⟨"fulfillment/by-id", 1⟩
+  let query := Node.definition .query ⟨"fulfillment/matching", 1⟩
+  (g.computation? point).any fun p =>
+  (g.computation? query).any fun q =>
+    q.inputs.size == 2 &&
+    p.outputs.any (fun o => o.payload == some (.optional row)) &&
+    q.outputs.any (fun o => o.payload == some (.collection row))
+
+-- A declared update without a local row catalog exposes both obligations.
+#guard (exposed Picking.reviews Picking.reviews).interactions.toOption.any fun g =>
+  (g.computation? (.changes Picking.reassignments.target)).any fun projection =>
+    projection.inputs.size == 2 && projection.inputs.all (·.payload.isNone)
+
+-- The projection is shared, its consumers are independent. The external
+-- Line table has a linked catalog schema even without a local entity module.
+#guard privateArchive.interactions.toOption.any fun g =>
+  let source := Node.definition .entity ⟨Picking.Line.id, Picking.Line.revision⟩
+  (g.computation? (.changes Picking.reassignments.target)).any fun changes =>
+  (g.computation? source).any fun line =>
+  changes.inputs.map (·.boundary) == #[.image source .before, .image source .after] &&
+  changes.inputs.all (fun i => i.payload == some (.object Picking.Line.schema.shape) &&
+    line.outputs.any fun o => mismatch o i == none) &&
+  changes.outputs.size == 1 &&
+  [Picking.reviews, archive].all fun view =>
+    (g.computation? (.subscription view.target)).any fun consumer =>
+      changes.outputs.any fun o => consumer.inputs.any fun i => mismatch o i == none
+
+#guard (exposed depletion depletion).interactions.toOption.any fun g =>
+  let topic := Node.event Benchmark.StockDepleted
+  (g.computation? topic).isNone &&
+  (g.computation? reserve).any fun op =>
+  (g.computation? (.subscription depletion.target)).any fun sub =>
+  (op.outputs.find? (·.boundary == .occurrence topic)).any fun send =>
+  sub.inputs.any fun recv =>
+    send.payload == some (.object Benchmark.StockDepleted.fields) &&
+    mismatch send recv == none &&
+    mismatch { send with producer := none } recv == some .producer &&
+    mismatch { send with producer := some (.definition .transition ⟨"fulfillment/reserve", 1⟩) }
+      recv == some .producer &&
+    mismatch send { recv with boundary := .occurrence (.definition .event
+      ⟨Benchmark.StockDepleted.id, 2⟩) } == some .boundary
+
+-- The reply contains meters. Capturing routeRevision belongs to the mapping
+-- into the private command. It must not leak into the service contract.
+#guard (freight Freight.insertStop).toOption.any fun g =>
+  let r := Freight.CalculateDistance
+  (g.computation? (.definition .transition ⟨"freight/insert", 1⟩)).any fun caller =>
+  (g.computation? (.transition Freight.applyDistance)).any fun success =>
+  (g.computation? (.transition Freight.distanceFailed)).any fun failure =>
+    caller.outputs.any (fun p => p.boundary == .argument distance && p.payload == some (.object r.input)) &&
+    success.inputs.any (fun p => p.boundary == .success distance && p.payload == some (.object r.output)) &&
+    failure.inputs.any (fun p => p.boundary == .failure distance && p.payload == some (.object r.errors))
+
+#guard scheduled.interactions.toOption.any fun g =>
+  (g.computation? (.workflow Shipping.durable)).any fun ship =>
+    ship.inputs.any fun p =>
+      p.boundary == .message (.incoming Shipping.delivered) &&
+      mismatch { boundary := p.boundary, payload := none } p == some .unresolved
+
+-- A two-operator dataflow needs no entity, transport or caller-provided
+-- conversion. Run real expressions on both sides of the checked handoff.
+private abbrev Count := Shape.field "count" integer .nil
+private def inc : Expr Count .nil (.object Count) :=
+  .cons (.add (.left .here) (.lit 1)) (.lit ())
+private def positive : Expr Count .nil flag := .le (.lit 1) (.left .here)
+private def first := Computation.expression ⟨"test/increment", 1⟩ inc
+private def second := Computation.expression ⟨"test/positive", 1⟩ positive
+
+example (_send : Port .output) (_recv : Port .input) : True := by
+  fail_if_success have _ := _recv.connect _send
+  trivial
+
+private def incrementThenCheck (x : Int) : Except Mismatch Bool := do
+  let transfer ← first.outputs[0].connect second.inputs[0]
+  return positive.eval (transfer (inc.eval (x, ()) ())) ()
+
+example (x : Int) : incrementThenCheck x = .ok (positive.eval (inc.eval (x, ()) ()) ()) := by
+  rfl
+
+#guard (incrementThenCheck 0).toOption == some true
+#guard (incrementThenCheck (-1)).toOption == some false
+
 end GraphChecks

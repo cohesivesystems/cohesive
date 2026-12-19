@@ -38,11 +38,14 @@ TypeScript or HTTP handlers would create an additional source of behavior.
 
 ## Interactions and channels
 
-The [interaction plan](design/Interactions.md) starts with a typed graph derived
-from linked applications. Inspect it with `application.interactions`. Next, attach
-channel requirements per direction and consumer, then match those requirements
-to adapter capabilities. The inherited warehouse and freight models exercise
-independent subscriptions and request/reply settlement.
+The [interaction plan](design/Interactions.md) covers computation nodes and
+typed ports derived from linked applications. Inspect them with
+`application.interactions` and `graph.computation?`. Next, compose systems
+with typed receivers and explicit projections, attach requirements to each
+direction and consumer, then derive physical channels from adapter capabilities.
+The warehouse and freight models exercise independent subscriptions and
+request/reply settlement. Use observable histories to justify rewrites across
+transactional, relational and future dataflow computations.
 
 ## Standalone fulfillment
 

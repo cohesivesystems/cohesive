@@ -13,11 +13,12 @@ From `lean/`, run `lake build`, then use the
 ```sh
 lake env lean --run Examples/Interactions.lean
 lake env lean --run Examples/Interactions.lean fulfill
+lake env lean --run Examples/Interactions.lean reserve
 ```
 
 The first command prints the full graph as JSON. The second selects outgoing
-edges of the existing `fulfill` workflow. In Lean the same inspection can
-start with a typed declaration.
+edges of the existing `fulfill` workflow. The third shows the typed ports of
+`takeStock`. In Lean the same inspection can start with a typed declaration.
 
 ```lean
 import Examples.Benchmark
@@ -108,40 +109,129 @@ different set of resources satisfying the same requirements. The inherited
 page inbox accepts keys and delegates deduplication to a trusted routine.
 It cannot stand in for a general event inbox.
 
-## Channel plan
+## Computations and typed ports
 
-1. **Extract interactions** (implemented here). Keep the graph derived.
-   [Conformance examples](../Examples/Proofs/InteractionGraph.lean) cover
-   conditional emission, typed calls, compensation, child workflows,
-   scheduled waits, settlement, independent consumers and stale links.
-2. **Declare channel requirements.** Bind requirements to an exchange,
-   direction or subscription. Infer mandatory needs from typed operations,
-   recovery and maintenance semantics. Show provenance for defaults and
-   overrides. Keep a logical consumer distinct from its competing workers.
-3. **Compile realizations.** Join requirements to coherent capability
-   variants using the [relational plan](Relational.md). Include exact resource
-   configuration, partition, authority and evidence. Reject incompatible
-   combinations before ranking by cost, latency or placement preferences.
-4. **Qualify existing capture.** Interpret the warehouse graph via local
-   PostgreSQL capture and via the inherited log and index. Rerun the
-   inherited-outbox and reassignment probes. Require rollback, replay,
-   independent pause, preserved IDs and recovery across interrupted commits.
-5. **Add explicit receivers.** Declare event-triggered processes and directed
-   entity commands with typed payload projections and authority selection.
-   Resolve subscriptions without requiring exposure through an API.
-6. **Realize request/reply.** A coupled invocation and paired one-way channels
-   share two logical directions. Preserve correlation, outcome identity,
-   reply authority, deadlines, cancellation, late replies and ambiguous
-   completion. Never move a state commit across an inline wait. Qualify the
-   freight example against synchronous and durable profiles.
-7. **Extend adapters.** Compare in-process execution, partitioned document
-   stores, retained logs, leased queues, HTTP/RPC, sessions, datagrams and
-   durable engines. Select capabilities per configured adapter. Rust owns
-   execution, transport, credentials and observations.
-8. **Assure the whole graph.** Attach Lean proofs, bounded checks, simulations,
-   provider assumptions and optional operational observations to obligations.
-   Recheck after model or capability drift. Distinguish safety from liveness
-   assumptions such as eventual worker recovery and sufficient retention.
+[Stage 2](https://github.com/cohesivesystems/cohesive/issues/1190) adds a
+[computation interface](../Cohesive/Portable/Computation.lean) to the graph.
+A node can own durable state, transform a row, maintain a result, run a
+workflow or evaluate a pure expression. Those behaviors retain their own IR.
+A port describes one kind of value crossing that boundary. Contract vertices
+such as `StockDepleted` let us name the same fact across publishers and
+subscribers without inventing an executable broker node.
+
+```lean
+#eval do
+  let graph ← IO.ofExcept service.interactions
+  IO.println (Lean.toJson (graph.computation? (.transition takeStock))).pretty
+```
+
+| Computation | Inputs | Outputs |
+| --- | --- | --- |
+| `takeStock` | Normalized quantity with its refinement, inventory snapshot | Reservation result and the two possible named publications |
+| `fulfill` | Workflow arguments and operation results | Operation arguments and workflow result |
+| Catalog query | Parameters and snapshots from actual scans | Collection of projected rows |
+| Reassignment projection | Before and after images of the same Line update | One kind of occurrence, shared by reviews and archive |
+| Freight `applyDistance` | Success reply containing meters, mapped command and load snapshot | Transition result |
+| Pure expression | Structural input record | The expression's indexed result |
+
+The freight route has its own input role on the handler. The route mapping
+stays in the request definition. A raw reply cannot directly satisfy the
+handler's command port. Similarly, a read dependency points from a query to
+its source while observations flow from the source to the query. A repeated
+scan or call has a distinct site but can share a port. An ownership edge alone
+does not create a message. State mutation remains internal to the entity
+authority. A result port describes the logical value on completion, without
+promising completion or a committed write.
+
+`send.connect recv` accepts only an output and an input. It checks nominal
+role, exact revision, producer filter, constraints and structural type,
+including nested layouts and enum cases. On success it returns a Lean function
+that transports the value by equality of its types. It never stores a closure
+in IR. The [checks](../Examples/Proofs/InteractionGraph.lean) prove that a
+two-expression pipeline agrees with direct evaluation for every integer.
+An external scheduler instruction with only a reference remains unresolved,
+even when both ends lack a schema. Changes can recover the row type from a
+linked query catalog. A bare source reference leaves the images unresolved.
+
+This is a local compatibility check. A match assumes normalized values.
+Validation of actual data, multiport coordination, correlation, evidence of
+publication and physical delivery are separate. Composition across catalogs
+will require definition pins and explicit mappings for schema evolution.
+The graph is derived, so applications gain these interfaces without writing a
+second list of nodes and wires.
+
+## Architectural direction
+
+Hydro Lean's [operator signature](https://hydro.run/docs/hydro-lean/using/programs/signature/)
+indexes streams by location, element type, ordering and retries. The same
+program has [several interpretations](https://hydro.run/docs/hydro-lean/internals/).
+Folds can require algebraic proofs when order or multiplicity is uncertain.
+Cohesive can carry that idea across OLTP, relations and dataflow by giving
+each computation an explicit observation boundary. The portable definitions
+remain authoritative. Graph extraction, reference evaluation, visualization,
+simulation, verification and physical planning consume them independently.
+
+The next steps below are planned. Today's port check proves no delivery grade.
+
+1. **Compose systems.** Add typed receivers and explicit projections between
+   ports, including event-triggered processes, addressed commands and external
+   integrations. Let a group expose selected ports as its interface. Derive
+   diagrams at system, component and call-site levels. Show conditional paths,
+   feedback, ownership, unresolved inputs and response routes. Overlay physical
+   resources and runtime traces by provenance. A logical cycle needs explicit
+   progress semantics such as a new activation, a delay or a fixed point.
+2. **State what can be observed.** Specify acceptable histories per direction
+   and subscription. Include ordering scope, multiplicity, missing values,
+   freshness, correlation, cancellation and replay. Track finite batches
+   separately from live inputs. Record nondeterministic choices such as arrival
+   order, timers, batch cuts and external replies where they affect observations.
+   Keep application demand separate from the guarantees offered by a target.
+   For example, a workflow may tolerate visible intermediate state followed by
+   compensation. A workflow requiring atomic visibility cannot use that plan.
+3. **Derive realizations.** Use the [relational planner](Relational.md) to
+   select coherent capability variants over exact resources, partitions,
+   authorities and configurations. A strategy can expand a logical edge into
+   another graph. Like reliable transport over lossy packets, each protocol
+   must explain which faults it absorbs and what it assumes. Compare local
+   transactions, retained change feeds, paired outbox and inbox, leased
+   queues, transactional actors, RPC and durable engines. Rank by cost and
+   latency only after establishing admissibility. Keep accepted risks visible.
+4. **Prove and test composition.** State safety over all observable histories
+   and liveness under explicit recovery, fairness and retention assumptions.
+   Compose local contracts with channel evidence, then check system properties
+   against traces. Distinguish Lean proofs, bounded checks, provider claims,
+   conformance tests and observed production behavior. Follow Hydro's treatment
+   of the [trust boundary](https://hydro.run/docs/hydro-lean/internals/soundness/)
+   and [fairness](https://hydro.run/docs/hydro-lean/internals/liveness/).
+   A Lean proof does not establish Rust or vendor conformance. Rust executes
+   selected strategies and supplies attributable observations for replay,
+   differential testing and optional drift detection.
+5. **Optimize under stated laws.** Permit fusion, batching, pushdown,
+   repartitioning and parallel execution when the rewrite preserves the
+   required observations. Check commutativity for reordering, idempotence for
+   replay, partition independence for parallelism and monotonicity where
+   coordination can be avoided. Include emitted events, pending requests,
+   audit history and failures. Repeating a write that leaves the row unchanged
+   can still send a second invoice. Keep a counterexample when a rewrite fails.
+6. **Extend computation families.** Use the same composition boundary for
+   finite tensor operations, inference pipelines and iterative training.
+   Specialized IRs own tensor shapes, numeric tolerances, randomness,
+   gradients, model revisions and checkpoint semantics. An inference request
+   may be an explicit effect in an OLTP workflow while its implementation is
+   a separately placed graph. Sharing a port model imposes no requirement
+   that every internal tensor transfer be a durable message.
+
+### Acceptance milestones
+
+* Run the warehouse through local PostgreSQL capture and the inherited log.
+  Exercise rollback, interrupted commits, independent pause, replay and
+  preservation of distinct IDs. A dirty-key queue cannot reconstruct history.
+* Exercise inline and deferred freight settlement using coupled invocation
+  and paired channels. Preserve reply authority, deadlines, late replies and
+  ambiguous completion. Never move a commit across the inline wait.
+* Demonstrate a legal coalescing rewrite for the current index and reject
+  the same transformation for history. Explain the difference from the two
+  consumers' requirements on one shared stream.
 
 ### What a realization must explain
 
@@ -165,6 +255,12 @@ loses multiplicity and fails the history requirement even when durable.
 
 ## C# reconciliation
 
+* [ChannelRuntimePorts](../../src/Cohesive/Execution/ChannelRuntimePorts.cs)
+  and its [contract tests](../../src/Cohesive.Tests/ExecutionKernel/ChannelRuntimePortContractTests.cs)
+  distinguish publisher, receiver, replay and settlement capabilities. Logical
+  emission identity survives redelivery. Physical positions and transient
+  leases belong to runtime adapters. The Lean ports describe values and
+  protocol roles before any of those capabilities have been selected.
 * [InteractionContractCatalog](../../src/Cohesive/Execution/InteractionContractCatalog.cs)
   links exact contract families, revisions, fingerprints and terminal outcomes.
   Lean uses linked local references before publication. It currently lacks a

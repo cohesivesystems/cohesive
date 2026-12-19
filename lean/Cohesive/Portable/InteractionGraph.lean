@@ -1,5 +1,4 @@
-import Cohesive.Portable.Interaction
-import Cohesive.Portable.Definitions
+import Cohesive.Portable.Computation
 
 /-!
 # Static interactions
@@ -12,32 +11,6 @@ namespace Cohesive.Portable
 open IR
 
 namespace InteractionGraph
-
-/-- Keep the catalog namespace even where two roles share an exact reference.
-An await clause may name an incoming contract without specifying its family.
-Anonymous outputs are private to a producer and cannot satisfy a named subscription. -/
-inductive Node where
-  /-- A local catalog symbol or a required operation in the indicated namespace. -/
-  | definition (kind : DefinitionKind) (target : Ref)
-  /-- Externally keyed entity with no declared revision. -/
-  | external (name : String)
-  /-- Request protocol shared by the caller and its outcome routes. -/
-  | request (contract : Ref)
-  /-- Explicit reply contract used to discharge a process obligation. -/
-  | reply (contract : Ref)
-  /-- Directed notification with no response obligation. -/
-  | signal (contract : Ref)
-  /-- Interaction awaited by contract, with no inferred producer or family. -/
-  | incoming (contract : Ref)
-  /-- Unaddressable text or record emission scoped to its transition. -/
-  | anonymous (producer : Ref)
-  /-- A projection over committed before and after images. -/
-  | changes (projection : Ref)
-  /-- One independently maintained occurrence collection. -/
-  | subscription (consumer : Ref)
-  /-- Stored point projection, distinct from its query. -/
-  | materialization (query : Ref)
-  deriving BEq, Lean.ToJson
 
 /-- An address in the linked body, relative to its owning document. Arms are
 distinct even when both issue the same call. Task indices start at zero. -/
@@ -147,21 +120,14 @@ structure InteractionGraph where
   nodes : Array InteractionGraph.Node
   /-- Ordered static sites, retaining multiplicity. -/
   edges : Array InteractionGraph.Edge
+  /-- Interfaces of local computations, distinct from contract vertices. -/
+  computations : Array InteractionGraph.Computation
   deriving BEq, Lean.ToJson
 
 namespace InteractionGraph
 
-/-- Look up the exact workflow selected by a typed declaration. -/
-def Node.workflow (w : Workflow input result) : Node :=
-  .definition .workflow ⟨w.id, w.revision⟩
-
-/-- Look up a transition without repeating its identity or revision. -/
-def Node.transition (op : Command root input events output) : Node :=
-  .definition .transition ⟨op.id, op.revision⟩
-
-/-- Look up a named publication by its contract, independently of the producer. -/
-def Node.event (event : EventContract) : Node :=
-  .definition .event ⟨event.id, event.revision⟩
+/-- Resolve one exact computation. Protocol vertices alone have no implementation. -/
+def computation? (g : InteractionGraph) (n : Node) := g.computations.find? (·.node == n)
 
 /-- All possible uses leaving this exact node, including repeated call sites. -/
 def outgoing (g : InteractionGraph) (n : Node) := g.edges.filter (·.origin == n)
@@ -340,12 +306,146 @@ private def consumers (app : IR.Application.Definition) (streams : List Storage.
         .maintains view.maintenance, none, []⟩
   return edges
 
-private def finish (app : IR.Application.Definition) (build : Build Unit) : InteractionGraph :=
+-- Collect interfaces independently of site multiplicity. Operation signatures
+-- come from linked definitions, including unused private declarations.
+private abbrev Interfaces := StateM (Array Computation)
+
+private def update (n : Node) (f : Computation → Computation) : Interfaces Unit :=
+  modify fun cs => match cs.findIdx? (·.node == n) with
+    | some i => cs.modify i f
+    | none => cs.push (f { node := n })
+
+private def input (n : Node) (p : Port .input) : Interfaces Unit :=
+  update n fun c => if c.inputs.contains p then c else { c with inputs := c.inputs.push p }
+
+private def output (n : Node) (p : Port .output) : Interfaces Unit :=
+  update n fun c => if c.outputs.contains p then c else { c with outputs := c.outputs.push p }
+
+private def declarations (app : IR.Application.Definition) : Interfaces Unit := do
+  for group in app.entities do
+    let root := group.state.root
+    let subject := entity root.subject
+    output subject (.snapshot subject root.schema)
+    for init in group.state.creates do
+      let n := Node.definition .initializer init.target
+      modify (·.push (.operation n text (.object root.schema.shape) [] root.schema.fields))
+    for read in group.state.queries do
+      let n := Node.definition .read read.target
+      modify (·.push (.operation n text (.optional read.result)))
+      input n (.snapshot subject root.schema)
+    for op in group.transitions do
+      let n := Node.definition .transition op.document.target
+      let d := op.document.definition
+      let result := match d.outputs with
+        | .text => text
+        | .closed _ e => enumeration e
+      modify (·.push (.operation n (.object d.input.shape) result d.input.fields))
+      input n (.snapshot subject root.schema)
+  for doc in app.workflows do
+    let d := doc.definition
+    modify (·.push (.operation (.definition .workflow doc.target)
+      (.object d.input.shape) (enumeration d.result) d.input.fields))
+  for doc in app.queries do
+    let d := doc.definition
+    modify (·.push (.operation (.definition .query doc.target) (.object d.params) (.collection d.result)))
+
+-- Only a linked body establishes the type of a call. An adapter instruction
+-- may name the same target without supplying its argument or result mapping.
+private def callPorts (caller target : Node) (linked : Bool) : Interfaces Unit := do
+  let cs ← get
+  let callee := if linked then cs.find? (·.node == target) else none
+  let arg := callee.bind fun c => c.inputs.find? (·.boundary == .argument target)
+  let result := callee.bind fun c => c.outputs.find? (·.boundary == .result target)
+  output caller { boundary := .argument target, payload := arg.bind (·.payload)
+                  constraints := (arg.map (·.constraints)).getD [] }
+  input caller { boundary := .result target, payload := result.bind (·.payload)
+                 constraints := (result.map (·.constraints)).getD [] }
+
+private def published (app : IR.Application.Definition) (origin stream : Node) : Option Contract := do
+  let .definition .transition producer := origin | none
+  for group in app.entities do
+    for op in group.transitions do
+      if op.document.target == producer then
+        match op.document.definition.outputs with
+        | .text => return text
+        | .closed (.plain k) _ => return k
+        | .closed (.named events) _ =>
+          let event ← events.find? (fun e => Node.event e == stream)
+          return .object event.fields
+  none
+
+-- Change projections can observe an external table declared only in a
+-- query catalog. A bare external reference supplies no row layout.
+private def observation (app : IR.Application.Definition) (n : Node) : Option SchemaDefinition := do
+  for group in app.entities do
+    if entity group.state.root.subject == n then return group.state.root.schema
+    if let some link := group.state.references.find? (fun r => entity r.target.subject == n) then
+      return link.target.schema
+  for doc in app.queries do
+    if let some src := doc.definition.sources.find? (fun s => entity s.subject == n) then
+      return src.schema
+  none
+
+private def interfaces (app : IR.Application.Definition) (edges : Array Edge)
+    (streams : List Storage.StreamView) (views : List IR.Materialization)
+    (request : Option RequestContract) : Interfaces Unit := do
+  declarations app
+  for e in edges do
+    let a := e.origin
+    let b := e.destination
+    match e.use with
+    | .owns => pure ()
+    | .reads =>
+      if let .definition .query _ := a then
+        -- The dependency follows the scan. Observations flow back to the query.
+        if let some schema := observation app b then
+          output b (.snapshot b schema)
+          input a (.snapshot b schema)
+      else callPorts a b (!e.path.contains .adapter)
+    | .calls => callPorts a b (!e.path.contains .adapter)
+    | .child c _ | .cleanup c =>
+      let protocol := Node.request c.contract
+      output a { boundary := .argument protocol, payload := none }
+      for id in [c.returned, c.failed] do
+        input a { boundary := .outcome protocol id, payload := none }
+    | .publishes =>
+      output a { boundary := .occurrence b, payload := published app a b, producer := some a }
+    | .requests => output a { boundary := .argument b, payload := none }
+    | .outcome route => input b { boundary := .outcome a route.caseId, payload := none }
+    | .sends .. | .replies .. => output a { boundary := .message b, payload := none }
+    | .awaits .. => input b { boundary := .message a, payload := none }
+    | .dispatch _ => output a { boundary := .argument b, payload := request.map (.object ·.input) }
+    | .success => input b { boundary := .success a, payload := request.map (.object ·.output) }
+    | .failure => input b { boundary := .failure a, payload := request.map (.object ·.errors) }
+    | .projects =>
+      let schema := observation app a
+      for side in [Storage.ChangeImage.before, .after] do
+        output a (.image a side schema)
+        input b (.image a side schema)
+    | .subscribes producer _ =>
+      if let some view := streams.find? (fun v => Node.subscription v.target == b) then
+        match view.stream with
+        | .published event _ =>
+          input b { boundary := .occurrence a, payload := some (.object event.fields)
+                    producer := producer.map (.definition .transition ·) }
+        | .updates u =>
+          let fields := u.columns.foldr (fun col rest => Shape.field col.label text rest) .nil
+          output a { boundary := .occurrence a, payload := some (.object fields), producer := some a }
+          input b { boundary := .occurrence a, payload := some (.object fields) }
+    | .maintains _ =>
+      if let some v := views.find? (fun v => Node.materialization v.projection.target == b) then
+        let schema := v.projection.owner.schema
+        output a (.snapshot a schema)
+        input b (.snapshot a schema)
+        output b { boundary := .result b, payload := some (.object v.projection.result) }
+
+private def finish (app : IR.Application.Definition) (build : Build Unit)
+    (streams : List Storage.StreamView := []) (views : List IR.Materialization := [])
+    (request : Option RequestContract := none) : InteractionGraph :=
   let edges := (build.run #[]).2
-  let roots := app.workflows.toList.map (fun w => Node.definition .workflow w.target) ++
-    app.queries.toList.map (fun q => Node.definition .query q.target)
-  let vertices := roots ++ edges.toList.flatMap fun e => [e.origin, e.destination]
-  ⟨app.target, vertices.eraseDups.toArray, edges⟩
+  let cs := ((interfaces app edges streams views request).run #[]).2
+  let vertices := cs.toList.map (·.node) ++ edges.toList.flatMap fun e => [e.origin, e.destination]
+  ⟨app.target, vertices.eraseDups.toArray, edges, cs⟩
 
 /-- Interpret the already linked catalog. Deployment inspection supplies
 additional semantic consumers, including subscriptions with no public GET. -/
@@ -358,8 +458,10 @@ def derive (app : IR.Application.Definition) (streams : List Storage.StreamView 
     | .streamGet _ _ view => feeds := view :: feeds
     | .materialized _ _ view => stored := view :: stored
     | .http .. | .view .. | .transaction .. | .admission .. | .jsonLines .. => pure ()
-  let subscriptions ← consumers app (feeds.reverse ++ streams) (stored.reverse ++ views)
-  return finish app (operations app *> modify (· ++ subscriptions))
+  let streams := feeds.reverse ++ streams
+  let views := stored.reverse ++ views
+  let subscriptions ← consumers app streams views
+  return finish app (operations app *> modify (· ++ subscriptions)) streams views
 
 end InteractionGraph
 
@@ -380,7 +482,7 @@ def Interaction.interactions {root : Entity s} {cmd : Schema} {result : EnumSche
   let spec ← plan.lower partition invariant seed partitionValid
   let request := Node.request spec.contract.target
   let site : Site := { source := some plan.start.source }
-  return finish spec.program do
+  return finish spec.program (request := some contract) do
     operations spec.program
     site.add (Node.transition plan.start) (.dispatch spec.settlement) request
     site.add request .success (Node.transition plan.success.handler)
