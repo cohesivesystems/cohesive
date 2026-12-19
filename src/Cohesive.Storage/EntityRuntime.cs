@@ -57,6 +57,16 @@ public sealed class EntityRuntime<T> : EntityRuntime where T : notnull
         new(Entity, AuditPolicy, events: (Events ?? throw new InvalidOperationException("Select EventSourced first."))
             .Add(Entity, command, select, evolution));
 
+    /// <summary>Select one registered business event by its evolution, including its revision and fingerprint.</summary>
+    public EntityEventRelation<T, TFact> EventsOf<TFact, TResult>(Transition<T, TFact, TResult> evolution)
+        where TFact : notnull
+    {
+        ArgumentNullException.ThrowIfNull(evolution);
+        if (Events is null || !Events.Reducers.Contains(evolution.Reference))
+            throw new ArgumentException("The evolution is not recorded by this runtime.", nameof(evolution));
+        return new(Entity, new(evolution.Reference, evolution.Definition.Input));
+    }
+
     /// <summary>The entity used to resolve typed selectors.</summary>
     public DomainEntity<T> Entity { get; }
 

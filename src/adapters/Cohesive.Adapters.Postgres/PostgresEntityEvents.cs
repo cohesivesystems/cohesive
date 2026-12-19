@@ -14,7 +14,7 @@ public sealed class EntityStreamIntegrityException(string message, Exception? in
 
 // The replacement-history attachment uses the latest action as its checkpoint. Here only position
 // one is a snapshot. A bounded full fold is required even on the optimistic append path.
-internal sealed class PostgresEntityEvents : PostgresEntityHistoryStorage, IEntityRecovery
+internal sealed partial class PostgresEntityEvents : PostgresEntityHistoryStorage, IEntityRecovery
 {
     readonly PostgresEntityRepository projection;
     readonly EntityEventPolicy policy;
@@ -87,12 +87,30 @@ internal sealed class PostgresEntityEvents : PostgresEntityHistoryStorage, IEnti
     internal async Task InstallAsync(NpgsqlTransaction tx, CancellationToken ct)
     {
         await Execute(tx, $"LOCK TABLE {Source} IN SHARE ROW EXCLUSIVE MODE", ct).ConfigureAwait(false);
-        if (await Installed(tx, ct).ConfigureAwait(false)) return;
+        if (await Installed(tx, ct).ConfigureAwait(false))
+        {
+            // Two statements preserve unknown dates on pre-upgrade events. Never stamp them with migration time.
+            await using var column = new NpgsqlCommand("""
+                SELECT atttypid='timestamptz'::regtype AND atthasdef FROM pg_attribute
+                WHERE attrelid=to_regclass($1) AND attname='occurred_at' AND NOT attisdropped
+                """, tx.Connection, tx);
+            column.Parameters.AddWithValue(stream);
+            var dated = await column.ExecuteScalarAsync(ct).ConfigureAwait(false);
+            if (dated is null)
+                await Execute(tx, $"""
+                    ALTER TABLE {stream} ADD COLUMN occurred_at timestamptz;
+                    ALTER TABLE {stream} ALTER COLUMN occurred_at SET DEFAULT statement_timestamp();
+                    """, ct).ConfigureAwait(false);
+            else if (dated is not true)
+                throw new InvalidOperationException("Invalid event occurrence column.");
+            return;
+        }
         await Execute(tx, $"""
             CREATE TABLE {stream} (
                 scope text COLLATE "C" NOT NULL, subject text COLLATE "C" NOT NULL,
                 position bigint NOT NULL CHECK(position BETWEEN 1 AND {MaxEvents}),
-                body bytea NOT NULL, digest text NOT NULL, PRIMARY KEY(scope,subject,position));
+                body bytea NOT NULL, digest text NOT NULL, occurred_at timestamptz DEFAULT statement_timestamp(),
+                PRIMARY KEY(scope,subject,position));
             CREATE FUNCTION {stream}() RETURNS trigger LANGUAGE plpgsql SET search_path=pg_catalog
                 AS {PostgresEntityAudit.Literal(Guard)};
             CREATE TRIGGER cohesive_project_event AFTER INSERT OR UPDATE OR DELETE ON {Source}
@@ -136,14 +154,11 @@ internal sealed class PostgresEntityEvents : PostgresEntityHistoryStorage, IEnti
         while (await rows.ReadAsync(cancellationToken).ConfigureAwait(false))
         {
             var bytes = rows.GetFieldValue<byte[]>(1);
-            if ((budget -= bytes.Length) < 0 || EntityStorageJson.Hash(bytes) != rows.GetString(2))
-                throw new EntityStreamIntegrityException("Invalid entity event digest or replay bound.");
+            if ((budget -= bytes.Length) < 0)
+                throw new EntityStreamIntegrityException("Exceeded entity event replay bound.");
+            var entry = Decode(bytes, rows.GetString(2), entityType, partition, id, rows.GetInt64(0));
             try
             {
-                var envelope = JsonSerializer.Deserialize<Envelope>(bytes, EntityStorageJson.Options);
-                if (envelope is not { Format: 1, Action: { } entry } || envelope.Entity != entityType
-                    || envelope.Partition != partition || envelope.Id != id || entry.Position != rows.GetInt64(0))
-                    throw new InvalidOperationException("Event contradicts stream identity.");
                 current = policy.Apply(current, entry);
                 if (current.State.EntityId.Value != id || projection.GetPartitionKey(current.State) != partition
                     || current.State.Observation.GetField(mapping.IdentityField).GetRequiredString() != id)
@@ -169,7 +184,7 @@ internal sealed class PostgresEntityEvents : PostgresEntityHistoryStorage, IEnti
         var bytes = JsonSerializer.SerializeToUtf8Bytes(new Envelope(1, projection.EntityType, partition, id, entry),
             EntityStorageJson.Options);
         await using var insert = new NpgsqlCommand($"""
-            INSERT INTO {stream} SELECT $1,$2,$3,$4,$5
+            INSERT INTO {stream} (scope,subject,position,body,digest) SELECT $1,$2,$3,$4,$5
             WHERE $3::bigint <= {MaxEvents} AND
               (SELECT coalesce(sum(octet_length(body)),0) FROM {stream} WHERE scope=$1 AND subject=$2)
               + octet_length($4::bytea) <= {MaxBytes}

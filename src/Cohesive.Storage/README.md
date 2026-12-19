@@ -677,3 +677,27 @@ retain compatible entity shapes. There is no automatic schema migration or upcas
 `EntityEventPolicy.Prepare` and `Apply` are store independent. The adapter owns position
 fencing and atomic persistence. The initial binding is PostgreSQL. Recovery by complete
 replacements and Marten history remain separate options.
+
+### Typed event relations
+
+Select an exact recorded evolution on the same runtime. The source excludes openings,
+patches and other revisions, even those with the same payload type. Each
+`RecordedEvent<StockAdded>` carries partition, subject, stream position, a nullable
+recording instant and the typed payload.
+
+```csharp
+var additions = runtime.EventsOf(added);
+var daily = additions.SumByUtcDay(fact => fact.Units);
+var facts = await persistence.ReadEventsAsync(additions, partition);
+var expected = daily.Evaluate(facts, partition);
+var totals = await persistence.MaterializeAsync(daily, "stock_added_daily");
+var rows = await totals.ReadAsync(partition);
+```
+
+The portable declaration retains the evolution reference, payload contract and
+selected field. The grouping query uses the UTC day number as an integer key and
+widens the measure to a signed 64-bit sum. Use a direct required Int32 or Int64 field.
+The in-memory interpretation requires a complete bounded input with unique stream positions
+per subject. The [PostgreSQL target](../adapters/Cohesive.Adapters.Postgres/README.md#event-totals)
+maintains that specific aggregate transactionally. This first target does not incrementally
+maintain arbitrary query plans.

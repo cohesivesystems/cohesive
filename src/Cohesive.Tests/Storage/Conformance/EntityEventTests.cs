@@ -1,5 +1,6 @@
 using Cohesive.Adapters.Postgres;
 using Cohesive.Storage;
+using Cohesive.Relations.Authoring;
 using Cohesive.Tests.Postgres;
 using Cohesive.Transitions.Authoring;
 using Npgsql;
@@ -11,6 +12,7 @@ public sealed class EntityEventTests
     public sealed record Item(string Id, string Tenant, int Units, string Note);
     public sealed record Delta(int Amount);
     public sealed record StockAdded(int Units);
+    public sealed record AddedRow(string Subject, int Units);
     static readonly DomainEntity<Item> Entity = new DomainModelBuilder().Entity<Item>("test/item");
     static readonly OperationContext Context = OperationContext.Create();
     static readonly Transition<Item, Delta, bool> Adjust = Entity.Transition<Delta, bool>(
@@ -18,6 +20,23 @@ public sealed class EntityEventTests
             .Set(s => s.Units, (s, d) => s.Units + d.Amount).Return(true));
     static readonly Transition<Item, StockAdded, bool> Added = Entity.Transition<StockAdded, bool>(
         new("stock/added"), new("1"), t => t.Set(s => s.Units, (s, e) => s.Units + e.Units).Return(true));
+
+    [Fact]
+    public void EventRelationBindsOnlyRegisteredFactsAndUsesUtc()
+    {
+        var runtime = EntityRuntime.For(Entity).EventSourced().Record(Adjust, (_, d) => new StockAdded(d.Amount), Added);
+        Assert.Throws<ArgumentException>(() => runtime.EventsOf(Adjust));
+        var facts = runtime.EventsOf(Added);
+        Assert.Throws<ArgumentException>(() => facts.SumByUtcDay(x => x.Units + 1));
+        var sum = facts.SumByUtcDay(x => x.Units);
+        var day = new DateOnly(2027, 1, 1);
+        var old = new RecordedEvent<StockAdded>("a", "x", 2, null, new(int.MaxValue));
+        var recent = old with { Subject = "y", OccurredAt = new DateTimeOffset(2027, 1, 2, 1, 0, 0, TimeSpan.FromHours(2)) };
+        Assert.Throws<InvalidOperationException>(() => sum.Evaluate([old], "a"));
+        Assert.Equal([new DailyEventTotal(day, 2L * int.MaxValue)],
+            sum.Evaluate([old, recent, old with { Partition = "b" }], "a", day));
+        Assert.Throws<ArgumentException>(() => sum.Evaluate([old, old], "a", day));
+    }
 
     [Fact]
     public void ParameterlessCommandCanSelectFromPriorState()
@@ -38,6 +57,101 @@ public sealed class EntityEventTests
         Assert.Equal(Added.Reference, Assert.Single(mapped.Events!.Reducers));
         Assert.Throws<ArgumentException>(() => mapped.Record(Adjust, (_, d) => new StockAdded(d.Amount), Added));
         Assert.Throws<NotSupportedException>(() => new InMemoryEntityOutboxRepository(mapped, EntityPartitionKeyPolicy.FromField("Tenant")));
+    }
+
+    [PostgresRelationQueryCompilerTests.NativePostgresFact]
+    public async Task DailySumMigratesRetainedFactsAndSurvivesRetryAndRollback()
+    {
+        var runtime = EntityRuntime.For(Entity).EventSourced().Record(Adjust, (_, d) => new StockAdded(d.Amount), Added);
+        var events = runtime.EventsOf(Added);
+        var sum = events.SumByUtcDay(x => x.Units);
+        await using var db = NpgsqlDataSource.Create(Environment.GetEnvironmentVariable("COHESIVE_POSTGRES_TEST_CONNECTION_STRING")!);
+        var schema = "ev_" + Guid.NewGuid().ToString("N");
+        var table = schema + ".items";
+        var mapping = PostgresEntityRepositoryMapping.For(Entity).Table(schema, "items")
+            .Identity(x => x.Id, "id").Partition(x => x.Tenant, "tenant")
+            .Column(x => x.Units, "units").Column(x => x.Note, "note").Build();
+        var bindings = PostgresPersistenceBindings.Define(new("local"), b => b.Entity(runtime, mapping));
+        async Task Execute(string sql)
+        {
+            await using var command = db.CreateCommand(sql);
+            await command.ExecuteNonQueryAsync();
+        }
+        await Execute($"CREATE SCHEMA {schema}");
+        try
+        {
+            await Execute($"""
+                CREATE TABLE {table}(id text, tenant text, units integer NOT NULL, note text NOT NULL,
+                    observation_version bigint NOT NULL, PRIMARY KEY(tenant,id));
+                INSERT INTO {table} VALUES ('x','a',5,'secret',1),('x','b',5,'other',1)
+                """);
+            var storage = await bindings.BindAsync(db, "test");
+            var adjust = storage.PrepareTransition(Entity, Adjust);
+            Task Change(string partition, int amount, bool abort = false) => storage.InTransactionAsync(async tx =>
+            {
+                await adjust.ApplyAsync(tx, Context, partition, "x", new(amount), new("adjust"));
+                if (abort) throw new OperationCanceledException("injected");
+                return true;
+            });
+            await Change("a", 3);
+            await Change("a", 2);
+            await Execute($"ALTER TABLE {table}__events DROP COLUMN occurred_at");
+            storage = await bindings.BindAsync(db, "test");
+            adjust = storage.PrepareTransition(Entity, Adjust);
+            var old = await storage.ReadEventsAsync(events, "a");
+            Assert.Equal([3, 2], old.Select(e => e.Payload.Units));
+            Assert.All(old, e => Assert.Null(e.OccurredAt));
+            var query = RelationQuery.Expression().Source<RecordedEvent<StockAdded>>()
+                .Where(e => e.Position > 2).Select(e => new AddedRow(e.Subject, e.Payload.Units))
+                .BuildArrayQuery(new("test/stock-events"), new("StockEvents"));
+            Assert.Equal([new AddedRow("x", 2)], await storage.QueryEventsAsync(events, "a", query));
+            await Assert.ThrowsAsync<InvalidOperationException>(() => storage.ReadEventsAsync(events, "a", 1));
+            var day = new DateOnly(2001, 2, 3);
+            var failure = await Assert.ThrowsAsync<PostgresException>(() => storage.MaterializeAsync(sum, "daily"));
+            Assert.Contains("undated", failure.MessageText);
+            var target = await storage.MaterializeAsync(sum, "daily", day);
+            Assert.Equal([new DailyEventTotal(day, 5)], await target.ReadAsync("a"));
+            Assert.Empty(await target.ReadAsync("b"));
+            await Assert.ThrowsAsync<InvalidOperationException>(() => storage.MaterializeAsync(sum, "daily", day.AddDays(1)));
+            await Execute($"ALTER TABLE {table}__events ALTER COLUMN occurred_at SET DEFAULT TIMESTAMPTZ '2027-02-03 23:59:59-04'");
+            await Change("a", 7);
+            await Change("b", 1);
+            await Assert.ThrowsAsync<OperationCanceledException>(() => Change("a", 100, abort: true));
+            var next = new DateOnly(2027, 2, 4);
+            DailyEventTotal[] expected = [new(day, 5), new(next, 7)];
+            Assert.Equal(expected, await target.ReadAsync("a"));
+            Assert.Equal([new DailyEventTotal(next, 1)], await target.ReadAsync("b"));
+            Assert.Equal(expected, sum.Evaluate(await storage.ReadEventsAsync(events, "a"), "a", day));
+            await Assert.ThrowsAsync<InvalidOperationException>(() => target.ReadAsync("a", 1));
+            await target.CatchUpAsync();
+            await target.RebuildAsync();
+            Assert.Equal(expected, await target.ReadAsync("a"));
+            // An interrupted rebuild must never expose partial totals. The live trigger
+            // continues to count appends and the next bind resumes the missing prefix.
+            await Execute($"""
+                CREATE FUNCTION {schema}.abort_scan() RETURNS trigger LANGUAGE plpgsql AS $$
+                BEGIN RAISE EXCEPTION 'interrupted backfill'; END; $$;
+                CREATE TRIGGER abort_scan BEFORE INSERT ON {schema}.daily__applied
+                    FOR EACH ROW WHEN (pg_trigger_depth() = 0) EXECUTE FUNCTION {schema}.abort_scan()
+                """);
+            var interrupted = await Assert.ThrowsAsync<PostgresException>(() => target.RebuildAsync());
+            Assert.Contains("interrupted backfill", interrupted.MessageText);
+            await Assert.ThrowsAsync<InvalidOperationException>(() => target.ReadAsync("a"));
+            await Change("b", 2);
+            await Execute($"DROP TRIGGER abort_scan ON {schema}.daily__applied");
+            var restart = await bindings.BindAsync(db, "test");
+            var rebound = await restart.MaterializeAsync(sum, "daily", day);
+            Assert.Equal(expected, await rebound.ReadAsync("a"));
+            Assert.Equal([new DailyEventTotal(next, 3)], await rebound.ReadAsync("b"));
+            await Execute($"BEGIN; SET LOCAL session_replication_role=replica; DELETE FROM {table}__events WHERE scope='a' AND position=2; COMMIT");
+            var gap = await Assert.ThrowsAsync<PostgresException>(() => rebound.RebuildAsync());
+            Assert.Contains("Incomplete entity event stream", gap.MessageText);
+            await Assert.ThrowsAsync<InvalidOperationException>(() => rebound.ReadAsync("b"));
+        }
+        finally
+        {
+            await Execute($"DROP SCHEMA {schema} CASCADE");
+        }
     }
 
     [PostgresRelationQueryCompilerTests.NativePostgresFact]
