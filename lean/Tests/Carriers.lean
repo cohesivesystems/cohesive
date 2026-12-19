@@ -36,6 +36,9 @@ def main : IO Unit := do
   let remote := search.mongo (path% carriers) "dir" "directory" [("id", "_id")]
   for tables in [[root], [root, target, target], [root, { target with domain := "other" }]] do
     if (m.backfill tables 3 2).isOk then throw (IO.userError "invalid table assignment admitted")
+  for width in [0, 2^32] do
+    if (m.backfill [root, target] 3 2 (concurrentReads := width)).isOk then
+      throw (IO.userError "invalid concurrency admitted")
   if (m.backfill [root, target] 3 2 [remote]).isOk then
     throw (IO.userError "dual assignment admitted")
   m.exportBackfill [root, target] 3 2

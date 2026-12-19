@@ -687,10 +687,55 @@ The first page starts at the beginning. Later pages seek strictly past the
 last committed identity under PostgreSQL C collation. Index the root key and
 each child owner under that collation. Use at most 50 logical fields per
 source for the PostgreSQL JSON object constructor. Each nonempty page
-fetches one batch per collection for exactly its owners with a limit of
+fetches each collection for exactly its owners with a separate limit of
 `sourceRows + 1`. An extra row fails the entire page. The shared mapping
 evaluator validates rows and orders each collection independently. Budgets
 bound row counts, not bytes or the cost of a single document.
+
+### Batching and concurrent reads
+
+Set the provider limit on the physical backfill. The default is one.
+For example, the twelve-input Load Search placement can use
+
+```lean
+plan.exportBackfill tables (maxRoots := 100) (sourceRows := 100)
+  (mongo := directories) (dependencies := .indexed .reliableBothImages)
+  (concurrentReads := 4)
+```
+
+The limit is a positive 32-bit count per page. PostgreSQL consumes one
+slot for all ready tables. Each independent MongoDB collection read takes
+one slot. Resource setup, root selection, publication and the next page
+remain outside this overlap. The delivery assumption in this example
+belongs to the indexed strategy. Batching works with all reverse strategies.
+
+The [planner](../../rust/src/plan/rooted/backfill.rs) schedules each
+input only after its referring rows are available. Use `explain` to see
+`concurrentReads` and the ordered `rounds`. These replace the old linear
+`order`, `children` and `postgresLookups` fields. Each round lists the
+PostgreSQL inputs in slot order, the prepared SQL and the indexes into
+`mongodb`. For Load Search the first round reads four child collections
+and three direct lookups together. The second can read equipment types
+alongside Facility, Profile and Preferences. Each MongoDB request still
+uses one keyed find. Dependent rounds wait for successful predecessors.
+
+The [runtime](../../rust/src/host/postgres/rooted/acquisition.rs) follows
+the ready-provider rule in [RootedPage](../../src/Cohesive.Relations/Authoring/RootedPage.cs).
+[PostgresRootedTables](../../src/adapters/Cohesive.Adapters.Postgres/PostgresRootedTables.cs)
+uses an Npgsql batch of separate commands. SQLx receives one tagged
+`UNION ALL` statement per nonempty PostgreSQL round, on the transaction
+holding the generation lock. A branch with no keys binds a zero limit.
+Other branches each probe one row beyond their own budget. Tags keep
+interleaved rows separate. The branches share a statement snapshot, while
+successive rounds may observe different commits. MongoDB reads remain
+independent. There is no distributed snapshot.
+
+Within a round the host joins bounded groups of readers. A failed group
+finishes its admitted siblings and reports the SQL error first, then
+external failures in plan order. No later group starts after an error.
+A failed page rolls back together with its cursor. A failed incremental
+delivery rolls back every affected page. Grouping can increase peak memory
+and database pressure. Choose the bound for the deployed providers.
 
 The [store](../../rust/src/host/postgres/rooted.rs) locks the pending
 generation before reading its cursor and commits each page with its
@@ -931,7 +976,7 @@ The PostgreSQL adapter requests each nonempty set of distinct IDs once
 per input per page using `ANY($1)` and a `sourceRows + 1` limit. Use a
 unique text key indexed under C collation. The interpreter rejects duplicate
 returned IDs and overflow before publishing the page. It does not inspect
-unrequested rows. Inspect `postgresLookups` and `mongodb` in the plan.
+unrequested rows. Inspect `rounds` and `mongodb` in the plan.
 
 | Load carrierId | Carrier row | CarrierName | Reverse dependency |
 | --- | --- | --- | --- |
@@ -942,8 +987,8 @@ unrequested rows. Inspect `postgresLookups` and `mongodb` in the plan.
 Reassigning a Load from a missing Carrier to null removes its old dependency
 even when the document is unchanged. A Facility named "shared" has its own
 owner set. Both sets commit with the documents. The Rust adapter keeps
-persisted dependencies for both stores. C# also offers reverse source
-queries for eligible SQL inputs. Rebuilds still require stable inputs,
+persisted dependencies by default. Both runtimes can instead query
+eligible indexed sources with the required delivery guarantees. Rebuilds still require stable inputs,
 and changes require explicit delivery. This placement provides no
 cross-database snapshot.
 
@@ -1039,11 +1084,8 @@ A change to an unrelated Equipment Type with the same ID cannot. Moving
 Equipment between Types replaces the dependencies of every affected Load
 in the same transaction as the projected documents.
 
-Rust reads in dependency order and persists reverse entries per root.
-C# also supports concurrent acquisition, grouped persistence and indexed
-reverse reads from current sources under delivery assumptions. Those
-optimizations remain separate from this correctness qualification. The
-per-input row bound does not cap total dependency count. Keep sources stable
+Provider overlap and grouped or indexed reverse routing are independent
+placement choices. The per-input row bound does not cap total dependency count. Keep sources stable
 across rebuilds and retries and deliver changes explicitly after publication.
 
 ## Filter a lookup across SQLite databases

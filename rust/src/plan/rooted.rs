@@ -6,11 +6,11 @@ mod live;
 mod update;
 #[cfg(feature = "host")]
 pub(crate) use super::codec::runtime::RootedImpact;
-#[cfg(feature = "databases")]
-pub(crate) use backfill::Acquisition;
 pub use backfill::BackfillPlan;
 #[cfg(feature = "mongodb")]
 pub(crate) use backfill::DocumentLookup;
+#[cfg(feature = "databases")]
+pub(crate) use backfill::TableRead;
 pub use update::UpdatePlan;
 #[cfg(feature = "databases")]
 pub use update::Writer as MappingWriter;
@@ -659,9 +659,16 @@ mod tests {
             json!({"input":"extras","domain":"db","table":"extras","rename":[["fk","owner"]]}),
         );
         let plan = load(&build).unwrap();
-        assert_eq!(plan.children.len(), 2);
-        assert!(plan.children[1].contains("owner"));
-        assert!(plan.children.iter().all(|sql| sql.ends_with("LIMIT $2")));
+        assert_eq!(plan.rounds.len(), 1);
+        assert_eq!(plan.rounds[0].tables.len(), 2);
+        let sql = plan.rounds[0].postgres.as_ref().unwrap();
+        let (first, second) = sql.split_once(" UNION ALL ").unwrap();
+        assert!(first.contains("ANY($1) LIMIT $2"));
+        assert!(second.contains("owner") && second.contains("ANY($3) LIMIT $4"));
+        for invalid in [0, 1u64 << 32] {
+            build["concurrentReads"] = json!(invalid);
+            assert!(load(&build).is_err());
+        }
         #[cfg(feature = "host")]
         {
             // The second collection still routes via its logical owner field.

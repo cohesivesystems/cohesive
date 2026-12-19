@@ -66,7 +66,7 @@ def main : IO Unit := do
   ] 2 100 [
     search.mongo (path% units) "directory" "units" [("id", "_id")],
     search.mongo (path% profiles) "directory" "profiles" [("id", "_id")]
-  ] (dependencies := .indexed .reliableBothImages .grouped)
+  ] (dependencies := .indexed .reliableBothImages .grouped) (concurrentReads := 2)
   let source : Path Inputs (.collection UnitRow) := path% units
   let edit : Rooted.Change UnitRow := .update ("y", "x", ()) ("y", "z", ())
   IO.println (Lean.toJson (← IO.ofExcept (edit.toWire source), ← IO.ofExcept (plan.impact source edit))).compress
