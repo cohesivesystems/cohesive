@@ -60,6 +60,7 @@ mod concurrency;
 mod partition;
 mod publication;
 mod qualification;
+mod reassignment;
 mod recovery;
 #[cfg(test)]
 mod recovery_tests;
@@ -81,6 +82,7 @@ mod tests;
 pub struct PostgresApplication {
     app: Application,
     cutover: Option<cutover::Publication>,
+    review_worker: std::sync::OnceLock<Worker>,
     backfill_worker: std::sync::OnceLock<Worker>,
     publication_worker: std::sync::OnceLock<Vec<Worker>>,
     dispatcher: tokio::sync::OnceCell<admission::Dispatcher>,
@@ -160,6 +162,7 @@ impl PostgresApplication {
         let pool = Self::postgres_pool(url, commit)?;
         Ok(Self {
             cutover: None,
+            review_worker: Default::default(),
             backfill_worker: Default::default(),
             publication_worker: Default::default(),
             dispatcher: tokio::sync::OnceCell::new(),
@@ -210,6 +213,9 @@ impl PostgresApplication {
             }
             if let Some(plan) = &i.page_publication {
                 pin["pagePublication"] = json!(plan);
+            }
+            if let Some(plan) = &i.reassignment {
+                pin["reassignment"] = json!(plan);
             }
             if let Some(plan) = &i.backfill {
                 pin["backfill"] = json!(plan);
@@ -385,6 +391,12 @@ impl PostgresApplication {
         .map_err(database)?;
         if self.cutover.is_some() {
             sqlx::raw_sql(include_str!("postgres/cutover.sql"))
+                .execute(&mut *tx)
+                .await
+                .map_err(database)?;
+        }
+        if self.reassignment().is_some() {
+            sqlx::raw_sql(include_str!("postgres/reassignment.sql"))
                 .execute(&mut *tx)
                 .await
                 .map_err(database)?;

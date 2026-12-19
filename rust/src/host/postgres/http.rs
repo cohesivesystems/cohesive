@@ -67,6 +67,7 @@ impl PostgresApplication {
         }
         self.start_publication()?;
         self.start_backfill();
+        self.start_reviews();
         Ok(Router::new().fallback(request).with_state(self.clone()))
     }
 
@@ -241,7 +242,7 @@ async fn request(
     bytes: std::result::Result<Bytes, BytesRejection>,
 ) -> Response {
     if let Some(target) = &host.cutover
-        && target.plan.control == uri.path()
+        && (target.plan.control == uri.path() || target.controls.contains_key(uri.path()))
     {
         let rev = &host
             .deployment
@@ -251,9 +252,30 @@ async fn request(
         if let Err(response) = http::check_revision(rev, &headers) {
             return response;
         }
+        use super::reassignment::Control;
+        let control = target.controls.get(uri.path()).copied();
+        let allow = match control {
+            None => "GET, POST",
+            Some(Control::Read) => "GET",
+            Some(_) => "POST",
+        };
         let (status, body) = match bytes {
             Err(e) => (e.status(), Json::Null),
             Ok(b) if !b.is_empty() => problem(ProblemCode::UnexpectedBody),
+            Ok(_) if control.is_some() && method.as_str() != allow => {
+                (Status::METHOD_NOT_ALLOWED, Json::Null)
+            }
+            Ok(_) if let Some(op) = control => match host.consumer_control(op).await {
+                Ok(body) => (
+                    if matches!(op, Control::Replay) {
+                        Status::ACCEPTED
+                    } else {
+                        Status::OK
+                    },
+                    body,
+                ),
+                Err(_) => problem(ProblemCode::RepositoryUnavailable),
+            },
             Ok(_) => match method {
                 Method::GET => (
                     Status::OK,
@@ -270,7 +292,7 @@ async fn request(
         if status == Status::METHOD_NOT_ALLOWED {
             reply.headers_mut().insert(
                 axum::http::header::ALLOW,
-                axum::http::HeaderValue::from_static("GET, POST"),
+                axum::http::HeaderValue::from_static(allow),
             );
         }
         return reply;

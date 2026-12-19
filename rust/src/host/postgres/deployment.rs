@@ -388,7 +388,11 @@ impl PostgresDeployment {
                 let port = ports
                     .remove(plan.connection.as_str())
                     .ok_or("missing Elasticsearch connection")?;
-                Ok::<_, String>(super::cutover::Publication::new(port, plan.clone()))
+                Ok::<_, String>(super::cutover::Publication::new(
+                    port,
+                    plan.clone(),
+                    self.binding.infrastructure.reassignment.as_ref(),
+                ))
             })
             .transpose()?;
         if !ports.is_empty() {

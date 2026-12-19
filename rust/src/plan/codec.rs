@@ -3859,6 +3859,28 @@ pub(crate) mod infra {
     }
 
     #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
+    pub(crate) struct Reassignment {
+        pub(crate) subject: Target,
+        pub(crate) key: String,
+        pub(crate) column: String,
+        pub(crate) parent: Target,
+        #[serde(rename = "parentKey")]
+        pub(crate) parent_key: String,
+        #[serde(rename = "keyLabel")]
+        pub(crate) key_label: String,
+        #[serde(rename = "previousLabel")]
+        pub(crate) previous_label: String,
+        #[serde(rename = "currentLabel")]
+        pub(crate) current_label: String,
+        pub(crate) reviews: String,
+        #[serde(rename = "reviewControl")]
+        pub(crate) review_control: String,
+        #[serde(rename = "pageControl")]
+        pub(crate) page_control: String,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
     #[serde(bound(
         deserialize = "F: Deserialize<'de>, S: Deserialize<'de>, L: Deserialize<'de>, T: Deserialize<'de>"
     ))]
@@ -3889,6 +3911,12 @@ pub(crate) mod infra {
             deserialize_with = "crate::plan::model::present"
         )]
         pub(crate) page_publication: Option<PagePublication>,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::plan::model::present"
+        )]
+        pub(crate) reassignment: Option<Reassignment>,
         pub(crate) materializations: Vec<T>,
         pub(crate) entities: EntityExecution,
         pub(crate) processes: ProcessExecution,

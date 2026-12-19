@@ -597,3 +597,33 @@ async fn live_mixed_replay() {
             .contains("different authority")
     );
 }
+
+#[test]
+fn move_capture_requires_the_pinned_publication_and_exact_contract() {
+    let mut spec = storage_fixture();
+    let subject = json!({"id":"fixture/child","revision":1});
+    let parent = json!({"id":"fixture/parent","revision":1});
+    spec["infrastructure"]["reassignment"] = json!({
+        "subject":subject,"key":"code","column":"owner","parent":parent,"parentKey":"code",
+        "keyLabel":"child","previousLabel":"before","currentLabel":"after",
+        "reviews":"/changes","reviewControl":"/reviews","pageControl":"/pages"
+    });
+    assert!(
+        load(&spec)
+            .err()
+            .unwrap()
+            .contains("requires page publication")
+    );
+    spec["infrastructure"]["pagePublication"] = json!({
+        "subject":parent,"column":"site","endpoint":"list","connection":"target",
+        "alias":"published","control":"/activation","items":"rows","maxKeys":4
+    });
+    assert!(
+        load(&spec)
+            .err()
+            .unwrap()
+            .contains("missing reassignment child")
+    );
+    spec["infrastructure"]["reassignment"]["unchecked"] = json!(true);
+    assert!(load(&spec).is_err());
+}
