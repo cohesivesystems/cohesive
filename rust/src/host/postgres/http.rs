@@ -1,7 +1,7 @@
 //! HTTP over the same receipt authority used by direct calls and workflow
 //! steps. Direct commands get fresh occurrences. Workflow bindings retain
 //! admission identities and expose only the declared result projection.
-mod encoding;
+pub(super) mod encoding;
 use super::{Action, Application, Json, Occurrence, PostgresApplication, Result, TaskError, json};
 use crate::{
     host::{
@@ -62,18 +62,32 @@ impl PostgresApplication {
                 .get_or_try_init(|| super::admission::Dispatcher::start(self))
                 .await?;
         }
+        if let Some(publication) = &self.cutover {
+            publication.start(self).await?;
+        }
         self.start_publication()?;
         self.start_backfill();
         Ok(Router::new().fallback(request).with_state(self.clone()))
     }
 
-    async fn view_response(&self, operation: usize, view: &View, key: String) -> Result<Response> {
+    async fn view_response(&self, route: &Route, view: &View, key: String) -> Result<Response> {
+        let operation = route.operation;
         let Action::Catalog(query) = &self.app.ops[operation].action else {
             return Err("expected catalog view".into());
         };
-        let rows = self
-            .acquire_rows(operation, query, view.arguments(key))
-            .await?;
+        let projected = if let Some(target) = &self.cutover
+            && target.plan.endpoint == route.name
+            && target.active()
+        {
+            let body = target.read(&key).await?;
+            view.validate_page(&body)?;
+            Projected::Body(body)
+        } else {
+            let rows = self
+                .acquire_rows(operation, query, view.arguments(key))
+                .await?;
+            view.project(rows)?
+        };
         let rev = &self.app.revision;
         let too_large = || {
             http::reply(
@@ -82,7 +96,7 @@ impl PostgresApplication {
                 rev,
             )
         };
-        Ok(match view.project(rows)? {
+        Ok(match projected {
             Projected::Missing => http::not_found(rev),
             Projected::TooLarge => too_large(),
             Projected::Body(body) => {
@@ -226,6 +240,41 @@ async fn request(
     headers: HeaderMap,
     bytes: std::result::Result<Bytes, BytesRejection>,
 ) -> Response {
+    if let Some(target) = &host.cutover
+        && target.plan.control == uri.path()
+    {
+        let rev = &host
+            .deployment
+            .as_ref()
+            .expect("deployed publication")
+            .fingerprint;
+        if let Err(response) = http::check_revision(rev, &headers) {
+            return response;
+        }
+        let (status, body) = match bytes {
+            Err(e) => (e.status(), Json::Null),
+            Ok(b) if !b.is_empty() => problem(ProblemCode::UnexpectedBody),
+            Ok(_) => match method {
+                Method::GET => (
+                    Status::OK,
+                    json!({"state": if target.active() {"Active"} else {"Building"}}),
+                ),
+                Method::POST => match target.begin(&host).await {
+                    Ok(()) => (Status::ACCEPTED, Json::Null),
+                    Err(_) => problem(ProblemCode::RepositoryUnavailable),
+                },
+                _ => (Status::METHOD_NOT_ALLOWED, Json::Null),
+            },
+        };
+        let mut reply = http::reply(status, body, rev);
+        if status == Status::METHOD_NOT_ALLOWED {
+            reply.headers_mut().insert(
+                axum::http::header::ALLOW,
+                axum::http::HeaderValue::from_static("GET, POST"),
+            );
+        }
+        return reply;
+    }
     if let Some(plan) = host.backfill()
         && let Some((index, (_, batch))) = plan
             .paths
@@ -296,7 +345,7 @@ async fn request(
         Err(_) => problem(ProblemCode::UnreadableBody),
         Ok(bytes) if route.get && !bytes.is_empty() => problem(ProblemCode::UnexpectedBody),
         Ok(_) if let HttpBinding::View(view) = &route.binding => {
-            match host.view_response(route.operation, view, key).await {
+            match host.view_response(route, view, key).await {
                 Ok(response) => return response,
                 Err(reason) => {
                     eprintln!("HTTP view {} failed: {reason}", route.name);

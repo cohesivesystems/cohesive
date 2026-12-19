@@ -132,6 +132,7 @@ impl PostgresApplication {
         tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     ) -> Result<StorageQualification> {
         self.verify_backfill(tx).await?;
+        self.verify_capture(tx).await?;
         self.verify_publication(tx).await?;
         let settings = Settings::read(tx).await?;
         let mut drift = self

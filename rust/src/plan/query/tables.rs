@@ -371,3 +371,14 @@ fn advance(complete: Expr) -> Mutation {
         filter: col("j", "batch").eq(col("job", "batch")),
     }
 }
+
+/// Resolve the key selector against this view's inputs, excluding synthetic fields.
+pub(crate) fn page_source(q: &QueryPlan, p: &crate::plan::infra::PagePublication) -> bool {
+    q.source_slots().any(|s| {
+        s.id == p.subject.id
+            && s.revision == p.subject.revision
+            && s.identity != p.column
+            && s.partition != p.column
+            && matches!(s.fields.resolve(&p.column), Ok((_, Kind::Text)))
+    })
+}

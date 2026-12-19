@@ -3,7 +3,7 @@
 use serde_json::Value as Json;
 use std::fmt::Write;
 
-pub(super) fn web(value: &Json) -> Vec<u8> {
+pub(in crate::host::postgres) fn web(value: &Json) -> Vec<u8> {
     let raw = value.to_string();
     let mut result = String::with_capacity(raw.len());
     let mut chars = raw.chars();
