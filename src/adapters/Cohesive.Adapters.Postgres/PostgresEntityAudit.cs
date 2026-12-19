@@ -43,7 +43,7 @@ public sealed partial class PostgresPersistenceBindings
             var repairs = recoverable.ToDictionary(key => key,
                 key => new PostgresEntityRecovery(runtime.DataSource, Tables[key].Mapping, audits.ContainsKey(key)));
             var streams = events.ToDictionary(pair => pair.Key, pair => new PostgresEntityEvents(runtime,
-                Tables[pair.Key].Entity, Tables[pair.Key].Mapping, pair.Value, audits.ContainsKey(pair.Key)));
+                Tables[pair.Key].Entity, Tables[pair.Key].Mapping, pair.Value, audits.GetValueOrDefault(pair.Key)));
             await registration.InstallAsync(readers, repairs, streams, cancellationToken).ConfigureAwait(false);
         }
         return registration;

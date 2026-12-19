@@ -1470,3 +1470,24 @@ var query = RelationQuery.Expression().Source<RecordedEvent<StockAdded>>()
     .BuildArrayQuery(new("stock-events"), new("StockEvents"));
 var selected = await persistence.QueryEventsAsync(additions, partition, query);
 ```
+
+### Attributed event history
+
+Bind `persistence.History(runtime)` on a runtime with `EventSourced()` and
+`WithAttribution()`. See the [typed historical read](../../Cohesive.Storage/README.md#correlating-an-audited-field-with-its-event).
+The adapter uses the trusted operation's change ID on the existing append transaction.
+Actor and source remain in the protected audit data. Public timeline and event
+payload shapes stay unchanged.
+
+At bind, the first attributed writer installs a nullable UUID column and a partial
+index on partition, subject and change ID. Allow a maintenance window for DDL.
+No identity is backfilled. The private envelope covers the ID with its existing
+digest. Older strict readers may reject envelopes containing the new member.
+Upgrade all stream readers before enabling new attributed writes.
+
+The audit read covers one subject (default 1,000 stored snapshots including the
+opening). The event lookup filters in PostgreSQL by the indexed identity and
+exact evolution, reads at most two rows to detect ambiguity and verifies the
+envelope and payload contract. It never loads the entire partition into memory.
+A missing row cannot be distinguished from a legacy change without a recorded
+fact. As with recovery, the retained tables and index must stay intact.
