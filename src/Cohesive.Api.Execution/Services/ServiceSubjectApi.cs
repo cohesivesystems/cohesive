@@ -18,11 +18,32 @@ public interface IAtomicServicePersistence : IServicePersistence
         ParticipantGrant? participant = null);
 }
 
-/// <summary>Declares bodyless success and refusal alternatives for a terminal result.</summary>
+/// <summary>Declares success and refusal alternatives for a terminal result.</summary>
 public sealed class SubjectOutcomes<T> where T : struct, Enum
 {
     internal SubjectOutcomes() { }
     internal Dictionary<T, ApiResultKind> Rules { get; } = [];
+
+    internal SubjectConflict? ConflictBody { get; private set; }
+
+    /// <summary>Read the typed subject view after commit (200). May include replay outcomes.</summary>
+    public SubjectOutcomes<T> Ok(T value, params T[] others)
+    {
+        Add(value, ApiResultKind.Success);
+        foreach (var other in others) Add(other, ApiResultKind.Success);
+        return this;
+    }
+
+    /// <summary>Use one coded 409 for all conflicts, strict transition rollbacks and singleton cardinality failures.</summary>
+    public SubjectOutcomes<T> Conflict(T value, string code)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(code);
+        if (ConflictBody is not null && ConflictBody.Code != code)
+            throw new ArgumentException("Specify one public conflict code for the command group.", nameof(code));
+        Add(value, ApiResultKind.Conflict);
+        ConflictBody = new(code);
+        return this;
+    }
 
     /// <summary>The request intent was recorded (202).</summary>
     public SubjectOutcomes<T> Accepted(T value) => Add(value, ApiResultKind.Accepted);
@@ -48,6 +69,12 @@ public sealed class SubjectOutcomes<T> where T : struct, Enum
 /// <summary>Attaches HTTP subject selection to a generated finite Process.</summary>
 public static class ServiceSubjectExtensions
 {
+    /// <summary>Share the write policy and a five-second command timeout. Atomic isolation comes from each Process.</summary>
+    public static ServiceSubjectBuilder<T> Subjects<T>(this ServiceBuilder service, ApiAuthorizationRequirement write,
+        Action<SubjectOutcomes<T>> respond, ApiAuthorizationRequirement? read = null,
+        IdentityServiceInvocationAuthorization? access = null, IInputValidator? inputs = null) where T : struct, Enum =>
+        new(service, write, TimeSpan.FromSeconds(5), respond, read, access, inputs);
+
     /// <summary>Share a command grant, timeout and exhaustive response mapping within one service.</summary>
     /// <remarks>Accepted (202) and NoContent (204) can share an enum. Return explicit enum members so each
     /// Process selects one success kind. Registration rejects ambiguous or dynamic mixed-success returns.
@@ -67,8 +94,8 @@ public static class ServiceSubjectExtensions
         var outcomes = new SubjectOutcomes<T>();
         respond(outcomes);
         var http = new HttpBinding("POST", route, [new(subject, HttpParameterSource.Route, typeof(string))], body: null);
-        var projection = ServiceApiProjection.ProjectSubjectResponses(operation.Declaration, operation.OperationId,
-            operation.Model.Definition, http, outcomes.Rules);
+        var projection = ServiceApiProjection.ProjectSubjectResponses<string, string, T>(operation.Declaration, operation.OperationId,
+            operation.Model.Definition, http, outcomes.Rules, null, conflict: outcomes.ConflictBody);
         operation.Include(projection.Endpoint);
         return new(operation, projection);
     }
