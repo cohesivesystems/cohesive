@@ -2756,6 +2756,35 @@ public sealed class ProcessComputationGeneratorCompileTimeTests
     }
 
     [Theory]
+    [InlineData("", "input.Items", "await process.Transition(Take, line.Id, line);", "MaxForEachItems")]
+    [InlineData(", MaxForEachItems = 17", "input.Items", "await process.Transition(Take, line.Id, line);", "MaxForEachItems")]
+    [InlineData(", MaxForEachItems = 4", "input.Stream", "await process.Transition(Take, line.Id, line);", "input array")]
+    [InlineData(", MaxForEachItems = 4", "input.Items", "break;", "Transition statements")]
+    [InlineData(", MaxForEachItems = 4", "input.Items", "await process.Transition(Take, line.Id, line, onRejection: TransitionRejection.ReturnOutcome);", "Transition statements")]
+    public void ForEachRequiresBoundedOrderedAtomicTransitions(string options, string collection, string action, string reason)
+    {
+        var source = $$"""
+            using Cohesive.Processes.Authoring;
+            using Cohesive.Processes.IR;
+            using Cohesive.Transitions.Authoring;
+            [Process("test/foreach", "1", AtomicIsolation = ProcessIsolation.ReadCommitted{{options}})]
+            public sealed partial class Basket : ProcessModel<Request, bool>
+            {
+                static Transition<Item, Item, bool> Take => null!;
+                protected override async ProcessTask<bool> Execute(ProcessContext process, Request input)
+                {
+                    foreach (var line in {{collection}}) { {{action}} }
+                    return true;
+                }
+            }
+            public sealed record Request(Item[] Items, System.Collections.Generic.IEnumerable<Item> Stream);
+            public sealed record Item(string Id);
+            """;
+        var result = RunGenerator(CreateCompilation(source), out _);
+        Assert.Contains(reason, Assert.Single(result.Diagnostics).GetMessage());
+    }
+
+    [Theory]
     [InlineData("(TransitionRejection)99")]
     [InlineData("Mode")]
     public void RejectionPolicyMustBeKnownAtBuildTime(string policy)
