@@ -2,10 +2,8 @@
 
 ## Creation
 
-Use `CreatesFrom` to supply the complete initial observation from the input. It must
-classify as the machine's declared initial state before admission. Then use the
-same movement as an existing entity, or declare `PreserveMachineState()` to open
-in the initial state.
+The `CreatesFrom` initializer must match the machine's initial state. Move
+through a guarded edge or use `PreserveMachineState()` to stay there.
 
 ```csharp
 var accept = orders.Transition<NewOrder, bool>(new("orders/accept"), new("1"), t => t
@@ -14,12 +12,11 @@ var accept = orders.Transition<NewOrder, bool>(new("orders/accept"), new("1"), t
     .Return(true));
 ```
 
-The initial observation is decision evidence. Only the accepted candidate is
-inserted at version zero under an absence check. The initializer cannot bypass a
-guard by supplying the target state. A wrong initial state yields
-`transitions.execution.machine.initialStateRequired`. Missing or ambiguous
-classifications keep the existing classification diagnostic. An insert conflict
-alone cannot establish that this request is a replay.
+Only the accepted candidate is inserted at version zero under an absence
+check. Initializing directly in a noninitial state fails before admission
+with `transitions.execution.machine.initialStateRequired`. Missing or
+ambiguous matches still fail classification. An insert conflict alone
+cannot prove a replay.
 
 ## Retries
 
