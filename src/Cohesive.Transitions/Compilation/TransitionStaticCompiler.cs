@@ -248,8 +248,6 @@ public static class TransitionStaticCompiler
                     MachineCoverageError("State preservation requires an entity machine binding.");
                 return;
             }
-            if (definition.SubjectCreation is not null)
-                MachineCoverageError("Bound entity creation is not supported yet; author an explicit initialization contract first.");
             foreach (var (state, configuration) in binding.States)
             {
                 var location = "/definition/machineBinding/states/" + Encode(state);
