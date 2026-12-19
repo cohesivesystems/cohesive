@@ -52,6 +52,7 @@ jobs:
         run: |
           lake build
           lake env lean design/Inference.lean
+          lake env lean -DwarningAsError=true -Dlinter.missingDocs=true design/Realization.lean
           generated=$(mktemp --suffix=.rs)
           lake env lean --run Codegen/Codecs.lean > "$generated"
           rustfmt --edition 2024 "$generated"
