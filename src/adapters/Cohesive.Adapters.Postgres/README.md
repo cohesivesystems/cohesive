@@ -1302,6 +1302,32 @@ limit, process edges, authorization and primary-key checks still apply.
 The larger dispatch can prepare more candidates before an early conflict.
 Only the completed prefix and the failing operation enter the evidence.
 
+Use `BatchedIndependentUpdates` for a sequence of independent changes to
+distinct rows of one mapping. This opt-in includes the requirements of
+`PipelinedPrimaryKeyWrites`. The caller must allow the transaction to lock
+later rows before earlier decisions or authorizations, even if a rejection
+will roll everything back. Use a consistent lock order across competing
+transactions. Extra locks can block or deadlock. Authorization must be pure
+and repeatable. Row policies, triggers, constraints and other database logic
+must not depend on seeing each earlier update before the next locking read
+or affect another row in the group. Use the ordinary pipeline when these
+conditions do not hold.
+
+After the first transition applies, the adapter can combine its fenced
+update with the next 3–16 locking reads in continuation order. These must
+repeat the same transition with subjects and inputs projected directly from
+immutable process input. The adapter validates each locked snapshot, checks
+authorization and runs the ordinary transition interpreter. The next
+dispatch writes all but the final row, which can share the following
+creation batch. Each update keeps its own version fence and confirmation.
+The reducer consumes one result per original node. An interrupted write
+retains the confirmed prefix and the transaction rolls back.
+
+Repeated keys within the group, missing projections, receipts, guarded
+participants and handled rejections keep the ordinary pipeline. A missing
+row or a declined transition during preparation resumes normal reduction
+under the locks already acquired. No failed write is retried.
+
 The first statement checks the exact fenced update count on the server. It
 uses a negative OFFSET on mismatch to abort the batch before any INSERT.
 The adapter reserves SQLSTATE 2201X on that statement for a lost update.

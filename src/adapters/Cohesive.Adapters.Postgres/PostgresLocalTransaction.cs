@@ -377,6 +377,11 @@ public sealed partial class PostgresEntityRepository
     internal ValueTask<EntitySnapshot> WriteLocalRow(OperationContext context, NpgsqlTransaction transaction, EntityWriteRequest write) =>
         UpsertCore(context, transaction.Connection!, transaction, write);
 
+    internal string LocalLockSql => lockByPartition.Template.Text;
+
+    internal void BindLocalLock(NpgsqlParameterCollection parameters, string id, string partition) =>
+        BindReadParameters(parameters, lockByPartition.Template, id, partition);
+
     internal PostgresEntityRepositoryMapping LocalMapping => mapping;
     internal Cohesive.Adapters.Sql.SqlCommandTemplate LocalReplace => replace.Template;
     internal void BindLocalReplace(NpgsqlParameterCollection parameters, EntityWriteRequest write) =>
