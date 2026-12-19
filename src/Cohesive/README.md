@@ -295,3 +295,57 @@ checks or establish a backend patch operation.
 Opt into DataAnnotations projection with `ClrShapeGraphBuilder.UseDataAnnotations()`
 and validate records before application admission with `ObservationValidator.ValidateInput`.
 See [mapping, diagnostics, and contract compatibility](../../docs/quality/input-constraints.md).
+
+## Incremental expression evaluation
+
+Use a differential when the same portable expression must follow successive edits to one observation.
+For example, a price change can update a total while leaving the eligibility flag alone.
+
+```csharp
+using Cohesive.Model;
+using Cohesive.Model.Expressions;
+
+var price = Expr.Field("Price");
+var plan = Expr.Call(ExprFunctionNames.Object,
+    Expr.Const("Total"), Expr.Mul(price, Expr.Field("Quantity")),
+    Expr.Const("Eligible"), Expr.Gt(price, Expr.Const(100))).Differentiate();
+
+var state = plan.Initialize(ObservationValue.FromObject(new { Price = 40, Quantity = 2 }));
+var step = state.Apply(ObservationChange.Edit(
+    ("Price", new ObservationChange.Replace(ObservationValue.FromInt64(45)))));
+
+// Only Total changes, from 80 to 90. Eligible remains false.
+var next = step.State;
+var output = ObservationValue.Changes.Apply(state.Value, step.Change);
+```
+
+Keep the returned state even if the output edit is empty. A later change can depend on updated
+operands of a predicate that stayed true. The original state remains usable for retries and forks.
+The central invariant is that applying the output edit to the previous value gives the same
+observation as evaluating the original expression on the updated input.
+
+`ObservationValue.Changes` implements `IChangeStructure<T,TChange>` with these laws for valid edits.
+
+- `Apply(x, Identity) = x`
+- `Apply(x, Diff(x, y)) = y`
+- `Apply(x, Compose(x, a, b)) = Apply(Apply(x, a), b)`
+
+Record edits use literal ordinal names. Nest edits to address nested members. Use `Remove` inside a
+record to delete a field. Replacing a field with null or undefined preserves its presence. Scalars
+and arrays use whole-value replacement. Diff preserves numeric representation even when values
+compare equal. Compose applies the two edits and diffs the result against the supplied base.
+
+`Differentiate()` derives a reusable tree of local update expressions before seeing any data.
+Each node exposes its original `Source`, operand plans in `Inputs` and an ordinary `Expr` in
+`Update`. For multiplication the rule is `Mul(Param("0"), Param("1"))`. Each slot supplies
+the current operand on demand. This computes an exact finite update when both operands change
+and preserves the portable evaluator's overflow, division and short-circuit behavior.
+
+The supported fragment includes constants, typed literals, single-root field paths, object construction,
+arithmetic, comparisons, Boolean operators and conditionals. Compilation rejects unsupported nodes
+even in dormant branches. This API assumes admitted observations. It does not validate schemas or
+automatically maintain joins, collections or aggregates.
+
+Initialization caches the active expression tree. Nonidentity edits walk previously demanded inputs
+and reuse unaffected results. Changed records can still require copying and comparing their fields.
+`EvaluatedNodes` counts local expressions executed, excluding traversal and edit application.
