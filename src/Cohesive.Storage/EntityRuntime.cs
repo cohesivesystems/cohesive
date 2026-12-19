@@ -49,6 +49,17 @@ public sealed class EntityRuntime<T> : EntityRuntime where T : notnull
         ? new(Entity, AuditPolicy, events: new(Entity.Definition))
         : throw new InvalidOperationException("Select a single event or recovery convention.");
 
+    /// <summary>Retain the command's derived event as its authoritative replay action.</summary>
+    /// <typeparam name="TInput">Command input.</typeparam>
+    /// <typeparam name="TOutcome">Command outcome.</typeparam>
+    /// <param name="command">Producer with one derived event.</param>
+    /// <returns>A runtime with the producer and exact generated reducer registered.</returns>
+    /// <exception cref="InvalidOperationException">Event sourcing was not enabled.</exception>
+    /// <exception cref="ArgumentException">The producer is missing, incompatible or already registered.</exception>
+    public EntityRuntime<T> Record<TInput, TOutcome>(Transition<T, TInput, TOutcome> command) =>
+        new(Entity, AuditPolicy, events: (Events ?? throw new InvalidOperationException("Select EventSourced first."))
+            .Add(command));
+
     /// <summary>Record a typed business fact from prior state and command input in place of the derived changes.
     /// The pure evolution must reproduce the entire committed result.</summary>
     public EntityRuntime<T> Record<TInput, TOutcome, TFact, TResult>(

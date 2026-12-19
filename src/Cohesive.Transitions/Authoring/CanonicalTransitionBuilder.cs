@@ -73,6 +73,34 @@ public class TransitionSequenceBuilder<TEntity, TInput, TOutcome>
 
     internal TransitionAuthoringScope Scope { get; }
 
+    internal EventDeclaration? Declaration { get; private set; }
+
+    /// <summary>Emit a named fact whose replay inputs are inferred from the complete update body.</summary>
+    /// <param name="fact">Declaration on this entity.</param>
+    /// <param name="configure">Optional additional command members to retain.</param>
+    /// <param name="sourceFile">Source file for provenance.</param>
+    /// <param name="sourceLine">Source line for provenance.</param>
+    /// <param name="sourceMember">Source member for provenance.</param>
+    /// <returns>The same sequence.</returns>
+    /// <exception cref="ArgumentException">The declaration belongs to another entity or a selector is invalid.</exception>
+    /// <exception cref="InvalidOperationException">A derived event must be unique and at the root.</exception>
+    public TransitionSequenceBuilder<TEntity, TInput, TOutcome> Emit(EntityEvent<TEntity> fact,
+        Action<EventPayloadBuilder<TInput>>? configure = null,
+        [CallerFilePath] string sourceFile = "", [CallerLineNumber] int sourceLine = 0,
+        [CallerMemberName] string sourceMember = "")
+    {
+        ArgumentNullException.ThrowIfNull(fact);
+        if (this is not TransitionBuilder<TEntity, TInput, TOutcome> || Declaration is not null)
+            throw new InvalidOperationException("Declare one derived event at the transition root.");
+        if (fact.EntityId != Context.EntityId || fact.Owner != Context.ObservationContract)
+            throw new ArgumentException("Derived event belongs to another entity.", nameof(fact));
+        var payload = new EventPayloadBuilder<TInput>(Context.ResolveEventMember);
+        configure?.Invoke(payload);
+        Declaration = new(fact.EntityId, fact.Id, fact.Revision, payload.Fields.ToImmutableHashSet(StringComparer.Ordinal), steps.Count,
+            Context.Source(sourceFile, sourceLine, sourceMember, $"Event '{fact.Id.Value}'"));
+        return this;
+    }
+
     /// <summary>Adds one immutable lexical local binding.</summary>
     /// <typeparam name="TValue">CLR type of the local value.</typeparam>
     /// <param name="id">Stable identity of the Let node.</param>
@@ -1492,6 +1520,12 @@ internal sealed class TransitionAuthoringContext<TEntity, TInput, TOutcome>
     public ValueContract OutcomeContract { get; }
 
     public ValueContract Contract<TValue>() => Contract(typeof(TValue));
+
+    internal ShapeId EntityId => entityShape.Id;
+
+    internal string ResolveEventMember(LambdaExpression member) =>
+        translator.Translate(Expression.Lambda(member.Body, Expression.Parameter(typeof(TEntity)), member.Parameters[0]))
+            is ParameterExpr parameter ? parameter.Parameter : throw new ArgumentException("Expected a command field.");
 
     public Expr Translate<TValue>(Expression<Func<TEntity, TInput, TValue>> expression) =>
         translator.Translate(expression);

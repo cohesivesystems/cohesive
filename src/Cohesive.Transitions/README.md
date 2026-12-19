@@ -208,6 +208,45 @@ renumber later implicit nodes. Keep an explicit ID for any step referenced acros
 Existing field-based conventions stay in effect. Definition IDs, revisions, event contracts
 and referenced machine edges still identify the domain concepts the steps use.
 
+## Deriving a domain event from a transition
+
+Declare the business fact on the entity, then reference it from a producer.
+
+```csharp
+using Cohesive.Transitions.Authoring;
+
+var accounts = new DomainModelBuilder().Entity<Account>("finance/accounts");
+var paymentApplied = accounts.Event(new("PaymentApplied"), new("1"));
+var pay = accounts.Transition<Payment, bool>(new("pay"), new("1"), t => t
+    .Requires((s, c) => c.Authorized, (_, _) => false)
+    .Set(s => s.Balance, (s, c) => s.Balance - c.Amount * c.ExchangeRate)
+    .Emit(paymentApplied, e => e.Include(c => c.Currency))
+    .Return(true));
+
+record Account(decimal Balance);
+record Payment(decimal Amount, decimal ExchangeRate, string Currency, bool Authorized);
+```
+
+The compiler follows the input dependencies of state updates, including referenced locals.
+It retains Amount and ExchangeRate for replay and Currency for business context. Authorized
+only gates admission. An accepted payment of 100 EUR at 1.15 reduces a 300 balance to 185.
+Replaying the event performs that calculation without checking authorization or emitting again.
+
+- `accounts.Event("PaymentApplied")` uses `finance/accounts/events/PaymentApplied` at revision 1.
+  The two-argument overload above uses the exact supplied identity.
+- Inspect `pay.DerivedEvent!.Contract` for the interaction document and `pay.DerivedEvent!.Evolution`
+  for the generated pure transition. Preserve both alongside the command document. The payload
+  is a portable object contract. No generated CLR record or assembly is required.
+- Include accepts direct input members. Names are deduplicated and sorted ordinally. Review
+  inferred fields before publishing. An entire selected object includes all its members.
+  Reads through a nested command path or of the whole command require explicit mapping.
+- One derived event can cover a straight-line body of updates, locals and emissions ending in
+  an applied outcome. The declaration covers the whole body, including later updates. Use
+  explicit contracts and evolutions for creation, branching bodies and machine transitions.
+- `Command` collects the event in its interaction catalog. For standalone `Transition` add the
+  contract to the host catalog when publishing. Private event sourcing uses
+  `EntityRuntime.For(accounts).EventSourced().Record(pay)` from Cohesive.Storage.
+
 ## Typed domain events
 
 An event with the same revision for its contract and payload needs two stable identifiers.
