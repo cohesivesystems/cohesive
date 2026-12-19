@@ -145,6 +145,28 @@ internal sealed partial class OpenPair : ProcessModel<Stock, bool>
     }
 }
 
+internal sealed record DebitInput(Stock A, Stock B, Stock C, Stock D, Stock E);
+
+[Process("shop/group-debit", "1", AtomicIsolation = ProcessIsolation.ReadCommitted)]
+internal sealed partial class DebitGroup : ProcessModel<DebitInput, bool>
+{
+    static readonly Transition<Stock, Stock, bool> Debit = Stocks.Transition<Stock, bool>(
+        new("shop/batch-debit"), new("1"), t => t
+            .Requires((s, x) => s.Units >= x.Units, (_, _) => false)
+            .Set(new("debit"), s => s.Units, (s, x) => s.Units - x.Units)
+            .Return(true));
+
+    protected override async ProcessTask<bool> Execute(ProcessContext process, DebitInput input)
+    {
+        await process.Transition(Debit, input.A.Id, input.A);
+        await process.Transition(Debit, input.B.Id, input.B);
+        await process.Transition(Debit, input.C.Id, input.C);
+        await process.Transition(Debit, input.D.Id, input.D);
+        await process.Transition(Debit, input.E.Id, input.E);
+        return true;
+    }
+}
+
 internal sealed record InputLines(string Sku, Stock First, Stock Second);
 
 [Process("shop/debit-two", "1", AtomicIsolation = ProcessIsolation.ReadCommitted)]
@@ -727,6 +749,121 @@ public sealed class PostgresAtomicProcessTests
         finally
         {
             await Execute($"DROP TABLE IF EXISTS {stock}, {orders}, {notices}; DROP FUNCTION IF EXISTS skip_{suffix}()");
+        }
+    }
+
+    [PostgresRelationQueryCompilerTests.NativePostgresFact]
+    public async Task IndependentUpdatesRetainEveryDecisionAndRollBackTheExactPrefix()
+    {
+        await using var db = NpgsqlDataSource.Create(Environment.GetEnvironmentVariable("COHESIVE_POSTGRES_TEST_CONNECTION_STRING")!);
+        var table = "group_" + Guid.NewGuid().ToString("N");
+        var storage = Storage(db, table, "unused_" + table);
+        var model = new DebitGroup();
+        const PostgresAtomicWriteMode grouped = PostgresAtomicWriteMode.BatchedIndependentUpdates;
+        var lockGroups = 0;
+        using var listener = new System.Diagnostics.ActivityListener
+        {
+            ShouldListenTo = source => source.Name == "Npgsql",
+            Sample = (ref System.Diagnostics.ActivityCreationOptions<System.Diagnostics.ActivityContext> _) =>
+                System.Diagnostics.ActivitySamplingResult.AllData,
+            ActivityStopped = activity =>
+            {
+                if (activity.GetTagItem("db.query.text") is string sql && sql.Contains(table)
+                    && sql.Split("FOR UPDATE").Length == 5)
+                    Interlocked.Increment(ref lockGroups);
+            }
+        };
+        System.Diagnostics.ActivitySource.AddActivityListener(listener);
+
+        Stock Line(string id) => new(id, "local", 1);
+        var input = new DebitInput(Line("a"), Line("b"), Line("c"), Line("d"), Line("e"));
+
+        async Task Execute(string sql)
+        {
+            await using var command = db.CreateCommand(sql);
+            await command.ExecuteNonQueryAsync();
+        }
+
+        async Task<string> Rows()
+        {
+            await using var query = db.CreateCommand($"""
+                SELECT string_agg(tenant || id || units || observation_version, ',' ORDER BY tenant,id)
+                FROM {table}
+                """);
+            return (string)(await query.ExecuteScalarAsync())!;
+        }
+
+        ValueTask<EphemeralProcessResult> Run(PostgresAtomicWriteMode mode, DebitInput request,
+            Func<OperationContext, EntitySnapshot, ValueTask<bool>>? authorize = null)
+        {
+            var binding = storage.BindAtomic(model.Definition, Scope, model.Dependencies, authorize ?? Allow, mode);
+            return EphemeralProcessExecutor.BindAtomic(binding).ExecuteAtomicAsync(OperationContext.Create(),
+                Attempt, PortableValue.Concrete(model.Definition.Definition.Input, ObservationValue.FromObject(request)),
+                new(Scope, new("correlation"), new(InteractionDurabilityDemand.ActivationLocal,
+                    InteractionVisibilityDemand.ActivationLocal), model.Provenance), TimeSpan.FromSeconds(10));
+        }
+
+        async Task Reset() => await Execute($"""
+            TRUNCATE {table};
+            INSERT INTO {table} SELECT id, tenant, 2, 0 FROM unnest(ARRAY['a','b','c','d','e']) AS ids(id)
+            CROSS JOIN unnest(ARRAY['local','other']) AS tenants(tenant);
+            """);
+
+        try
+        {
+            await Execute($"CREATE TABLE {table}(id text, tenant text, units int, observation_version bigint NOT NULL, PRIMARY KEY(tenant,id))");
+            foreach (var request in new[] { input, input with { C = Line("b") }, input with { E = Line("a") },
+                         input with { C = Line("missing") }, input with { D = input.D with { Units = 3 } },
+                         input with { A = input.A with { Units = 3 } } })
+            {
+                await Reset();
+                var initial = await Rows();
+                var baseline = await Run(PostgresAtomicWriteMode.Sequential, request);
+                var expected = await Rows();
+                await Reset();
+                var previous = lockGroups;
+                var actual = await Run(grouped, request);
+                if (request == input)
+                    Assert.Equal(previous + 1, lockGroups);
+                if (request.C.Id == request.B.Id || request.A.Units > 2)
+                    Assert.Equal(previous, lockGroups);
+                Assert.Equal(expected, await Rows());
+                Assert.Equal(baseline.Decision.Disposition, actual.Decision.Disposition);
+                if (actual.Decision.Disposition == ProcessActivationDisposition.Failed)
+                    Assert.Equal(initial, expected);
+                Assert.Equal(System.Text.Json.JsonSerializer.Serialize(baseline.Decision.Evidence),
+                    System.Text.Json.JsonSerializer.Serialize(actual.Decision.Evidence));
+                Assert.Null(actual.Evidence.InterruptedOperation);
+                Assert.Equal(baseline.Evidence.CompletedOperations.Count, actual.Evidence.CompletedOperations.Count);
+                foreach (var (node, result) in baseline.Evidence.CompletedOperations)
+                {
+                    Assert.Equal(result.Value, actual.Evidence.CompletedOperations[node].Value);
+                    Assert.Equal(result.Failure?.Code, actual.Evidence.CompletedOperations[node].Failure?.Code);
+                }
+            }
+
+            await Reset();
+            var before = await Rows();
+            int refusals = 0;
+            var denied = await Assert.ThrowsAsync<EphemeralProcessExecutionException>(async () => await Run(grouped, input,
+                (_, row) => ValueTask.FromResult(row.Entity.EntityId.Value != "c" || ++refusals > 1)));
+            Assert.IsType<UnauthorizedAccessException>(denied.InnerException);
+            Assert.Equal(1, refusals);
+            Assert.Equal(2, denied.Evidence.CompletedOperations.Count);
+            Assert.NotNull(denied.Evidence.InterruptedOperation);
+            Assert.Equal(before, await Rows());
+
+            // A database failure in the second grouped UPDATE must not publish the tail.
+            await Execute($"ALTER TABLE {table} ADD CHECK (id <> 'c' OR units >= 2)");
+            var failure = await Assert.ThrowsAsync<EphemeralProcessExecutionException>(async () => await Run(grouped, input));
+            Assert.IsType<PostgresException>(failure.InnerException);
+            Assert.Equal(denied.Evidence.InterruptedOperation, failure.Evidence.InterruptedOperation);
+            Assert.Equal(2, failure.Evidence.CompletedOperations.Count);
+            Assert.Equal(before, await Rows());
+        }
+        finally
+        {
+            await Execute($"DROP TABLE IF EXISTS {table}");
         }
     }
 

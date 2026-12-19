@@ -60,7 +60,12 @@ public enum PostgresAtomicWriteMode
     /// <summary>Also send projected primary-key creations as ordered statements after a
     /// staged update. Requires independent statements to be safe under the configured
     /// transaction isolation, including separate snapshots under Read Committed.</summary>
-    PipelinedPrimaryKeyWrites
+    PipelinedPrimaryKeyWrites,
+    /// <summary>Also group consecutive updates to independent, distinct rows by input key.
+    /// Requires the primary-key pipeline guarantees, pure repeatable authorization, and
+    /// permission to lock later rows in transition order before an earlier decision.
+    /// Updates must not affect other rows or depend on intermediate database state.</summary>
+    BatchedIndependentUpdates
 }
 
 public sealed partial class PostgresPersistenceRegistration
@@ -251,7 +256,10 @@ public sealed partial class PostgresPersistenceRegistration
                 var id = invocation.Subject.Value?.GetRequiredString();
                 ArgumentException.ThrowIfNullOrWhiteSpace(id);
                 if (session.DeferredFault is { } fault && fault.Node == invocation.Node)
+                {
+                    await session.FlushUpdate(context).ConfigureAwait(false);
                     fault.Error.Throw();
+                }
                 if (session.Pending is { } pending)
                     return pending.Take(session, invocation, id);
                 TransitionDecision? decision;
@@ -285,10 +293,28 @@ public sealed partial class PostgresPersistenceRegistration
                         && pipelinedEdges.TryGetValue(pendingUpdate.Node, out var target) && target == invocation.Node
                         && ReferenceEquals(repository, pendingUpdate.Repository))
                     {
-                        beforeProjectedBatch.TryGetValue(invocation.Node, out upcoming);
-                        locked = await session.UpdateThenLock(pipeline, pendingUpdate, partition, id,
-                            upcoming, invocation.Activation, context.CancellationToken)
-                            .ConfigureAwait(false);
+                        if (groups is not null && session.DeferredFault is null
+                            && groups.TryGetValue(pendingUpdate.Node, out var group)
+                            && group.Project(session.Input, plan, invocation, id) is { } arguments)
+                        {
+                            var rows = await group.LockAsync(session, pendingUpdate, partition, arguments,
+                                context.CancellationToken).ConfigureAwait(false);
+                            if (await group.PrepareAsync(session, context, invocation, arguments, rows,
+                                repository, plan, partition, authorize).ConfigureAwait(false) is { } prepared)
+                            {
+                                session.Pending = prepared;
+                                return prepared.Take(session, invocation, id);
+                            }
+                            // Resume ordinary reduction under the first lock, without repeating
+                            // the predecessor's already confirmed write.
+                            locked = rows[0];
+                        }
+                        else
+                        {
+                            beforeProjectedBatch.TryGetValue(invocation.Node, out upcoming);
+                            locked = await session.UpdateThenLock(pipeline, pendingUpdate, partition, id,
+                                upcoming, invocation.Activation, context.CancellationToken).ConfigureAwait(false);
+                        }
                         if (locked is null)
                             return Missing();
                     }
