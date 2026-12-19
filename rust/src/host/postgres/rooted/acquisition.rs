@@ -68,6 +68,7 @@ impl BackfillPlan {
     pub(super) async fn hydrate<'a>(
         &'a self,
         tx: &mut Transaction<'_, Postgres>,
+        sources: &[String],
         ids: &[String],
         roots: &[Json],
         dependencies: &mut Vec<(&'a str, String, String)>,
@@ -81,7 +82,7 @@ impl BackfillPlan {
                 let ids: Vec<&str> = match table {
                     TableRead::Children(_) => ids.iter().map(String::as_str).collect(),
                     TableRead::Lookup(request) => request
-                        .collect_keys(roots, &children, &snapshot, dependencies)?
+                        .collect_keys(roots, &children, &snapshot, sources, dependencies)?
                         .into_iter()
                         .collect(),
                 };
@@ -95,7 +96,8 @@ impl BackfillPlan {
                 let mut reads = Vec::with_capacity(round.documents.len());
                 for &slot in &round.documents {
                     let request = &self.documents[slot].request;
-                    let keys = request.collect_keys(roots, &children, &snapshot, dependencies)?;
+                    let keys =
+                        request.collect_keys(roots, &children, &snapshot, sources, dependencies)?;
                     reads.push(readers[slot].acquire(keys, self.source_rows));
                 }
                 let (tables, documents) =

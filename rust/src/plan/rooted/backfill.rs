@@ -82,6 +82,10 @@ impl Pending {
 /// Physical acquisition of one distinct key set after its referring batch.
 #[derive(serde::Serialize)]
 pub(crate) struct Lookup {
+    /// An intermediate must propagate its owners even with an indexed inverse.
+    #[cfg(feature = "databases")]
+    #[serde(skip)]
+    downstream: bool,
     /// When present, the matched intermediate supplies both fields.
     pub(crate) parent: Option<String>,
     /// None selects the page of roots. Some selects a child batch by slot.
@@ -102,14 +106,18 @@ pub(crate) struct DocumentLookup {
 
 #[cfg(feature = "databases")]
 impl Lookup {
-    // Retain every distinct owner before reducing to one probe per key.
+    // Preserve each owner needed by downstream lookups or durable storage.
     pub(crate) fn collect_keys<'a, 'b>(
         &'b self,
         roots: &'a [Json],
         children: &'a [Vec<Json>],
         snapshot: &'a Object,
+        sources: &[String],
         dependencies: &mut Vec<(&'b str, String, String)>,
     ) -> Check<std::collections::BTreeSet<&'a str>> {
+        // A source-routed leaf only needs distinct probe keys. Do not
+        // allocate (key, root) pairs merely to throw them away after hydration.
+        let retain = self.downstream || !sources.contains(&self.input);
         let pairs: std::collections::BTreeSet<_> = if let Some(parent) = &self.parent {
             let rows = snapshot
                 .get(parent)
@@ -124,13 +132,22 @@ impl Lookup {
                     return Err(format!("{parent}: duplicate lookup key"));
                 }
             }
-            dependencies
+            let matches = dependencies
                 .iter()
                 .filter(|(name, _, _)| *name == parent)
-                .filter_map(|(_, id, root)| links.get(id.as_str()).map(|&key| (key, root.clone())))
-                .collect()
-        } else {
+                .filter_map(|(_, id, root)| links.get(id.as_str()).map(|&key| (key, root)));
+            if !retain {
+                return Ok(matches.map(|(key, _)| key).collect());
+            }
+            matches.map(|(key, root)| (key, root.clone())).collect()
+        } else if retain {
             self.requests(roots, children)?
+        } else {
+            let referring = self.child.map_or(roots, |slot| children[slot].as_slice());
+            return self
+                .links(referring)
+                .map(|pair| pair.map(|(key, _)| key))
+                .collect();
         };
         let keys = pairs.iter().map(|&(key, _)| key).collect();
         dependencies.extend(
@@ -303,6 +320,11 @@ impl BackfillPlan {
                     None => slot.map_or(&spec.root.key, |i| &spec.children[i].owner),
                 };
                 let request = Lookup {
+                    #[cfg(feature = "databases")]
+                    downstream: optional
+                        .iter()
+                        .flatten()
+                        .any(|next| next.parent.as_ref() == Some(&input.name)),
                     parent: edge.parent.clone(),
                     child: slot.filter(|_| edge.parent.is_none()),
                     owner: owner.clone(),
@@ -545,6 +567,7 @@ mod tests {
     #[test]
     fn propagate_only_matched_owners_and_deduplicate_converging_paths() {
         let edge = Lookup {
+            downstream: false,
             child: None,
             parent: Some("units".into()),
             owner: "id".into(),
@@ -559,8 +582,25 @@ mod tests {
             ("other", "one".into(), "D".into()),
         ];
         let snapshot = json!({"units":[{"id":"one","kind":"x"},{"id":"two","kind":"x"}]});
+        let indexed = edge
+            .collect_keys(
+                &[],
+                &[],
+                snapshot.as_object().unwrap(),
+                &["kinds".into()],
+                &mut dependencies,
+            )
+            .unwrap();
+        assert_eq!(indexed.into_iter().collect::<Vec<_>>(), ["x"]);
+        assert_eq!(dependencies.len(), 5);
         let keys = edge
-            .collect_keys(&[], &[], snapshot.as_object().unwrap(), &mut dependencies)
+            .collect_keys(
+                &[],
+                &[],
+                snapshot.as_object().unwrap(),
+                &[],
+                &mut dependencies,
+            )
             .unwrap();
         assert_eq!(keys.into_iter().collect::<Vec<_>>(), ["x"]);
         assert_eq!(
@@ -575,6 +615,7 @@ mod tests {
     #[test]
     fn requests_keep_shared_and_missing_owners_without_directory_rows() {
         let edge = Lookup {
+            downstream: false,
             parent: None,
             child: Some(0),
             owner: "load".into(),
@@ -587,6 +628,22 @@ mod tests {
             json!({"load":"B","facility":"shared"}),
             json!({"load":"A","facility":"shared"}),
         ]];
+        let mut dependencies = Vec::new();
+        let sources = vec![edge.input.clone()];
+        let snapshot = Object::new();
+        let keys = edge
+            .collect_keys(&[], &children, &snapshot, &sources, &mut dependencies)
+            .unwrap();
+        assert_eq!(keys.into_iter().collect::<Vec<_>>(), ["missing", "shared"]);
+        assert!(dependencies.is_empty());
+        let mut dependencies = Vec::new();
+        let edge = Lookup {
+            downstream: true,
+            ..edge
+        };
+        edge.collect_keys(&[], &children, &snapshot, &sources, &mut dependencies)
+            .unwrap();
+        assert_eq!(dependencies.len(), 3);
         let pairs = edge.requests(&[], &children).unwrap();
         assert_eq!(
             pairs.into_iter().collect::<Vec<_>>(),

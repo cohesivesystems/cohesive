@@ -16,7 +16,7 @@ use crate::{
         runtime::{RootedCheckpoint, RootedStatus},
     },
 };
-use dependencies::{Generation, persist_dependencies};
+use dependencies::Generation;
 pub use session::BackfillSession;
 use sqlx::{AssertSqlSafe, Connection, PgConnection, Postgres, Transaction};
 use std::collections::BTreeMap;
@@ -273,15 +273,26 @@ impl BackfillPlan {
         self.verify_root(&mut tx).await?;
         self.check_routes(&mut tx, &sources).await?;
         let generation = Generation { id, sources };
+        let owners = match &impact.lookup {
+            Some(input) => Some(
+                self.owners(&mut tx, &generation, input, &impact.keys, size)
+                    .await?,
+            ),
+            None => None,
+        };
         let mut direct = impact.keys.chunks(size as usize);
         let mut cursor = String::new();
         loop {
             let batch: Vec<String>;
-            let page = if let Some(input) = &impact.lookup {
-                batch = self
-                    .owners(&mut tx, &generation, input, &impact.keys, &cursor, size)
-                    .await?;
+            let page = if let Some(owners) = &owners {
+                batch = owners.next(&mut tx, &cursor).await?;
                 let Some(last) = batch.last() else { break };
+                if batch.len() > size as usize
+                    || batch[0] <= cursor
+                    || batch.windows(2).any(|w| w[0] >= w[1])
+                {
+                    return Err("unordered or oversized owner page".into());
+                }
                 cursor.clone_from(last);
                 batch.as_slice()
             } else if let Some(ids) = direct.next() {
@@ -479,22 +490,16 @@ impl BackfillPlan {
             return Ok(false);
         }
         let ids = self.keys(&roots)?;
-        let written = self
-            .replace(
-                PageWrite::Append,
-                &mut tx,
-                generation,
-                &ids,
-                roots,
-                #[cfg(feature = "mongodb")]
-                readers,
-            )
-            .await?;
-        // Private scan pages append strictly after the cursor. Every
-        // requested root must produce one newly written document.
-        if written != ids.len() as u64 {
-            return Err("incomplete rooted page write".into());
-        }
+        self.replace(
+            PageWrite::Append,
+            &mut tx,
+            generation,
+            &ids,
+            roots,
+            #[cfg(feature = "mongodb")]
+            readers,
+        )
+        .await?;
         checkpoint(&mut tx, generation.id, ids.last().map(String::as_str)).await?;
         tx.commit().await.map_err(database)?;
         Ok(true)
@@ -510,11 +515,12 @@ impl BackfillPlan {
         ids: &[String],
         roots: Vec<Json>,
         #[cfg(feature = "mongodb")] readers: &[mongo::Reader<'_>],
-    ) -> Result<u64> {
+    ) -> Result<()> {
         let mut dependencies = Vec::new();
         let (children, snapshot) = self
             .hydrate(
                 tx,
+                &generation.sources,
                 ids,
                 &roots,
                 &mut dependencies,
@@ -523,31 +529,7 @@ impl BackfillPlan {
             )
             .await?;
         let rows = self.project(roots, children, snapshot)?;
-        let write = sqlx::query(match mode {
-            PageWrite::Append => {
-                "INSERT INTO public.cohesive_paged_documents(scope,root,body)
-                     SELECT $1,root,body FROM unnest($2::text[],$3::jsonb[]) AS docs(root,body)"
-            }
-            PageWrite::Refresh => {
-                "INSERT INTO public.cohesive_paged_documents(scope,root,body)
-                     SELECT $1,root,body FROM unnest($2::text[],$3::jsonb[]) AS docs(root,body)
-                     ON CONFLICT(scope,root) DO UPDATE SET body=EXCLUDED.body
-                     WHERE cohesive_paged_documents.body IS DISTINCT FROM EXCLUDED.body"
-            }
-        })
-        .bind(generation.id)
-        .bind(ids)
-        .bind(rows)
-        .execute(&mut **tx)
-        .await
-        .map_err(database)?;
-        // Intermediate requests are still needed for chained acquisition.
-        // Drop current-owner paths only once hydration is complete.
-        if generation.sources.len() < self.lookup_count {
-            dependencies.retain(|(name, _, _)| !generation.sources.iter().any(|s| s == name));
-            persist_dependencies(self.grouped(), mode, tx, generation.id, ids, &dependencies)
-                .await?;
-        }
-        Ok(write.rows_affected())
+        self.persist(mode, tx, generation, ids, rows, &mut dependencies)
+            .await
     }
 }
