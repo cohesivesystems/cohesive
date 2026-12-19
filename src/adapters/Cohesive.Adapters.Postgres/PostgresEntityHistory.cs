@@ -1,7 +1,9 @@
 using System.Data;
 using System.Globalization;
 using System.Text.Json;
+using Cohesive.Model;
 using Cohesive.Storage;
+using Cohesive.Transitions.IR;
 using Cohesive.Transitions.Model;
 using Npgsql;
 
@@ -104,6 +106,18 @@ public sealed partial class PostgresEntityRepository
                 || previous is null && write.ExpectedConcurrencyToken is not null)
                 throw new ObservationConcurrencyConflictException("Entity stream position changed or a required fence is absent.");
         }
+        if (policy is PostgresEntityEvents events)
+        {
+            var row = await LockProjection(transaction, partition, id, context.CancellationToken).ConfigureAwait(false);
+            if (row?.Entity != previous?.State)
+                throw new ObservationConcurrencyConflictException("Missing or divergent projection. Repair before writing.");
+            if (previous is not null && write.Decision?.Kind == TransitionDecisionKind.NoChange && previous.State == write.Entity)
+                return new(previous.State, partition, StreamToken(previous.Position));
+            await events.AppendDecision(transaction, partition, id, previous, write, context.CancellationToken).ConfigureAwait(false);
+            await UpsertMapped(context, connection, transaction, new(write.Entity, row?.ConcurrencyToken), previous is null)
+                .ConfigureAwait(false);
+            return new(write.Entity, partition, StreamToken(checked((previous?.Position ?? 0) + 1)));
+        }
         var action = EntityReconstitution.Apply(EntityDefinition, previous, new(checked((previous?.Position ?? 0) + 1), write.Entity));
         // First event must not silently adopt an existing row. Event-owned subsequent rows are rebuildable projections.
         var nativeWrite = policy.Authority == EntityStateAuthority.Events ? new EntityWriteRequest(write.Entity) : write;
@@ -133,6 +147,11 @@ public sealed partial class PostgresEntityRepository
         ArgumentNullException.ThrowIfNull(context);
         ArgumentException.ThrowIfNullOrWhiteSpace(id);
         ArgumentException.ThrowIfNullOrWhiteSpace(partition);
+        if (history is PostgresEntityEvents events)
+        {
+            await events.RestoreAsync(partition, [id], context.CancellationToken).ConfigureAwait(false);
+            return await ReadHistory(context, id, new(partitionKey: partition)).ConfigureAwait(false);
+        }
         if (history?.Authority != EntityStateAuthority.Events) throw new NotSupportedException("Only event authority can rebuild a derived state row.");
         await using var connection = await runtime.DataSource.OpenConnectionAsync(context.CancellationToken).ConfigureAwait(false);
         await using var transaction = await connection.BeginTransactionAsync(context.CancellationToken).ConfigureAwait(false);
@@ -143,6 +162,9 @@ public sealed partial class PostgresEntityRepository
         await transaction.CommitAsync(context.CancellationToken).ConfigureAwait(false);
         return new(action.State, partition, StreamToken(action.Position));
     }
+
+    internal ValueTask<EntitySnapshot> InsertProjection(OperationContext context, NpgsqlTransaction tx, EntityObservationSnapshot state) =>
+        UpsertMapped(context, tx.Connection!, tx, new(state), createOnly: true);
 
     static EntityConcurrencyToken StreamToken(long position) => new("stream/v1/" + position.ToString(CultureInfo.InvariantCulture));
 }

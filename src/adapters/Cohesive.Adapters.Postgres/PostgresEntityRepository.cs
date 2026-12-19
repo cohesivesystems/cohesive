@@ -575,7 +575,7 @@ public sealed partial class PostgresEntityRepository : IEntityTransitionOperatio
         _ = GetPartitionKey(write.Entity);
     }
 
-    string GetPartitionKey(EntityObservationSnapshot observation)
+    internal string GetPartitionKey(EntityObservationSnapshot observation)
     {
         var partition = observation.Observation.GetField(mapping.PartitionField).GetRequiredString();
         return Guard.RequireNotNullOrWhiteSpace(partition);

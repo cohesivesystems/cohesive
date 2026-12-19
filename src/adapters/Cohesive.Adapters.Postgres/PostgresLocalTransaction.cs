@@ -55,7 +55,7 @@ public sealed partial class PostgresPersistenceRegistration
         var plan = PrepareLocalPlan(entity.Definition, transition, allowReceiptRegistration);
         if (plan.Definition.SubjectCreation is not null)
             throw new ArgumentException("PrepareTransition requires an existing entity. Bind creation through an atomic Process.", nameof(transition));
-        return new(this, new(entity.Definition, runtime, attachment.Mapping), plan);
+        return new(this, new(entity.Definition, runtime, attachment.Mapping, stateHistory: HistoryFor(entity.Definition.StateShape.QualifiedId)), plan);
     }
 
     CompiledTransitionPlan PrepareLocalPlan<TEntity, TInput, TOutcome>(
@@ -183,7 +183,7 @@ public sealed partial class PostgresEntityRepository
         EntityWriteRequest? write = null;
         if (decision.GuaranteeDemands.CommitRequired)
         {
-            write = new(projected.Snapshot, before.ConcurrencyToken);
+            write = new(projected.Snapshot, before.ConcurrencyToken) { Decision = decision, CommandInput = input };
             ValidateLocalWrite(partition, write);
         }
         return (decision, projected.Snapshot.Observation.Value, write);
@@ -191,6 +191,18 @@ public sealed partial class PostgresEntityRepository
 
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
     internal async ValueTask<EntitySnapshot?> LockLocalRow(NpgsqlTransaction transaction, string partition, string id, CancellationToken token)
+    {
+        if (history is PostgresEntityEvents)
+        {
+            var context = OperationContext.Create(cancellationToken: token);
+            await LockHistorySubject(context, transaction.Connection!, transaction, partition, id).ConfigureAwait(false);
+            var head = await Reconstitute(context, transaction.Connection!, transaction, partition, id).ConfigureAwait(false);
+            return head is null ? null : new(head.State, partition, StreamToken(head.Position));
+        }
+        return await LockProjection(transaction, partition, id, token).ConfigureAwait(false);
+    }
+
+    async ValueTask<EntitySnapshot?> LockProjection(NpgsqlTransaction transaction, string partition, string id, CancellationToken token)
     {
         var command = lockByPartition.Take();
         EntitySnapshot? snapshot;
@@ -328,6 +340,16 @@ public sealed partial class PostgresEntityRepository
             var (decision, candidate) = await PrepareAsync(context, partition, id, plan, input, invocation, authorize)
                 .ConfigureAwait(false);
             if (candidate is null) return decision;
+            if (repository.history is PostgresEntityEvents)
+            {
+                try
+                {
+                    await repository.UpsertCore(context, transaction.Connection!, transaction, new(candidate), createOnly: true)
+                        .ConfigureAwait(false);
+                    return decision;
+                }
+                catch (ObservationConcurrencyConflictException) { return null; }
+            }
             var command = insert.Take();
             int affected;
             try

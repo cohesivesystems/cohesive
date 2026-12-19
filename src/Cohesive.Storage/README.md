@@ -642,3 +642,38 @@ The adapter allows up to 16 attempts including the first, then returns the last
 conflict. Cancellation interrupts retries. Creation, captured concurrency tokens,
 direct calls, identity conflicts and exceptions (including unknown commit outcomes)
 retain their single-attempt behavior. Redelivery still checks the durable receipt.
+
+### Authoritative entity events
+
+Use `EntityRuntime.For(items).EventSourced()` to record an opening snapshot followed by the
+executed changes of applied transitions. Replay checks each before-value and applies the
+already resolved assignments, including state machine changes. A visible audit can select a
+smaller set of fields. Keep the private stream protected like the entity itself.
+
+To retain a named business fact, share its state assignments between the command and a
+versioned evolution. Keep validation and publication on the command.
+
+```csharp
+void Increase(TransitionBuilder<Item, StockAdded, bool> t) =>
+    t.Set(s => s.Units, (s, e) => s.Units + e.Units).Return(true);
+
+var add = items.Transition<StockAdded, bool>(new("stock/add"), new("1"), t =>
+{
+    t.Requires((s, input) => input.Units > 0, (_, _) => false);
+    Increase(t);
+});
+var added = items.Transition<StockAdded, bool>(new("stock/added"), new("1"), Increase);
+var runtime = EntityRuntime.For(items).EventSourced()
+    .Record(add, (_, input) => new StockAdded(input.Units), added);
+```
+
+The projection can also take values from the preceding state. The SDK checks that the fact
+reconstructs the exact proposed state before append. The stream stores the selected payload
+and exact evolution reference in place of the changes for that command. Other commands
+continue to record changes. Keep historical evolutions registered while their facts exist.
+An unavailable revision, a gap or a mismatched state fails closed. The application must
+retain compatible entity shapes. There is no automatic schema migration or upcasting.
+
+`EntityEventPolicy.Prepare` and `Apply` are store independent. The adapter owns position
+fencing and atomic persistence. The initial binding is PostgreSQL. Recovery by complete
+replacements and Marten history remain separate options.

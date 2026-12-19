@@ -27,6 +27,7 @@ public sealed partial class CosmosEntityOutboxRepository
         : this((runtime ?? throw new ArgumentNullException(nameof(runtime))).Definition, container,
             itemIdSelector: itemIdSelector, options: options, partitionKeyPolicy: partitionKeyPolicy, identityField: identityField)
     {
+        if (runtime.Events is not null) throw new NotSupportedException("This store cannot realize entity event authority.");
         if (runtime.RequiresRecovery) recovery = new(this);
         if (runtime.AuditPolicy is { } policy)
         {

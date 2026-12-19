@@ -34,15 +34,17 @@ public sealed partial class PostgresPersistenceBindings
     {
         cancellationToken.ThrowIfCancellationRequested();
         var registration = Attach(runtime);
-        if (audits.Count != 0 || recoverable.Count != 0)
+        if (audits.Count != 0 || recoverable.Count != 0 || events.Count != 0)
         {
-            if (recoverable.Count != 0 && HistoryConfiguration is not null)
+            if ((recoverable.Count != 0 || events.Count != 0) && HistoryConfiguration is not null)
                 throw new NotSupportedException("Use a single state authority per binding.");
             var readers = audits.ToDictionary(pair => pair.Key,
                 pair => new PostgresEntityAudit(runtime.DataSource, Tables[pair.Key].Mapping, pair.Value));
             var repairs = recoverable.ToDictionary(key => key,
                 key => new PostgresEntityRecovery(runtime.DataSource, Tables[key].Mapping, audits.ContainsKey(key)));
-            await registration.InstallAsync(readers, repairs, cancellationToken).ConfigureAwait(false);
+            var streams = events.ToDictionary(pair => pair.Key, pair => new PostgresEntityEvents(runtime,
+                Tables[pair.Key].Entity, Tables[pair.Key].Mapping, pair.Value, audits.ContainsKey(pair.Key)));
+            await registration.InstallAsync(readers, repairs, streams, cancellationToken).ConfigureAwait(false);
         }
         return registration;
     }
@@ -53,6 +55,14 @@ public sealed partial class PostgresPersistenceRegistration
     IReadOnlyDictionary<QualifiedShapeId, PostgresEntityAudit>? readers;
 
     IReadOnlyDictionary<QualifiedShapeId, PostgresEntityRecovery>? recovery;
+    IReadOnlyDictionary<QualifiedShapeId, PostgresEntityEvents>? streams;
+
+    PostgresEntityHistoryStorage? HistoryFor(QualifiedShapeId key, PostgresEntityHistoryStorage? history = null)
+    {
+        if (streams?.GetValueOrDefault(key) is not { } events) return history;
+        if (history is not null) throw new InvalidOperationException("Multiple state authorities for one entity.");
+        return events;
+    }
 
     /// <summary>Resolve private, offline recovery for the exact enrolled entity.</summary>
     /// <typeparam name="T">Entity state.</typeparam>
@@ -62,14 +72,16 @@ public sealed partial class PostgresPersistenceRegistration
     public IEntityRecovery Recovery<T>(DomainEntity<T> entity) where T : notnull
     {
         _ = bindings.Mapping(entity);
-        return recovery?.GetValueOrDefault(entity.Definition.StateShape.QualifiedId)
+        return (IEntityRecovery?)streams?.GetValueOrDefault(entity.Definition.StateShape.QualifiedId)
+            ?? recovery?.GetValueOrDefault(entity.Definition.StateShape.QualifiedId)
             ?? throw new InvalidOperationException("The entity runtime does not declare recovery.");
     }
 
     internal async Task InstallAsync(Dictionary<QualifiedShapeId, PostgresEntityAudit> configured,
-        Dictionary<QualifiedShapeId, PostgresEntityRecovery> repairs, CancellationToken ct)
+        Dictionary<QualifiedShapeId, PostgresEntityRecovery> repairs, Dictionary<QualifiedShapeId, PostgresEntityEvents> events, CancellationToken ct)
     {
-        await PostgresEntityAudit.InstallAsync(runtime.DataSource, configured.Values, ct, repairs.Values).ConfigureAwait(false);
+        await PostgresEntityAudit.InstallAsync(runtime.DataSource, configured.Values, ct, repairs.Values, events.Values).ConfigureAwait(false);
+        streams = events;
         readers = configured;
         recovery = repairs;
     }
@@ -181,7 +193,7 @@ public sealed class PostgresEntityAudit : IEntityAuditReader
         """;
 
     internal static async Task InstallAsync(NpgsqlDataSource database, IEnumerable<PostgresEntityAudit> readers,
-        CancellationToken ct, IEnumerable<PostgresEntityRecovery>? repairs = null)
+        CancellationToken ct, IEnumerable<PostgresEntityRecovery>? repairs = null, IEnumerable<PostgresEntityEvents>? streams = null)
     {
         await using var connection = await database.OpenConnectionAsync(ct).ConfigureAwait(false);
         await using var transaction = await connection.BeginTransactionAsync(ct).ConfigureAwait(false);
@@ -191,6 +203,9 @@ public sealed class PostgresEntityAudit : IEntityAuditReader
         if (repairs is not null)
             foreach (var repair in repairs.OrderBy(r => r.Source, StringComparer.Ordinal))
                 await repair.InstallAsync(connection, transaction, ct).ConfigureAwait(false);
+        if (streams is not null)
+            foreach (var stream in streams.OrderBy(r => r.Source, StringComparer.Ordinal))
+                await stream.InstallAsync(transaction, ct).ConfigureAwait(false);
         await transaction.CommitAsync(ct).ConfigureAwait(false);
     }
 

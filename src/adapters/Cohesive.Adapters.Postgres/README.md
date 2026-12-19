@@ -1406,3 +1406,23 @@ Omitting the grant fails binding. A denied invocation aborts the transaction.
 The query uses the existing transaction and enforces its declared row and
 byte limits. ReadCommitted gives a snapshot per statement. Use PointRead to
 lock mutable inputs before deciding a write, or select stronger isolation.
+
+### Authoritative change and business events
+
+Pass the [event runtime](../../Cohesive.Storage/README.md#authoritative-entity-events)
+to `bindings.Entity(runtime, mapping)`. Run `BindAsync` during a maintenance window. This
+locks the mapped table and enrolls existing rows once into a private sibling
+`<table>__events`. New subjects get an opening on creation. Use the bound repository,
+prepared local transitions or sequential atomic processes. The transaction locks the
+subject, folds the stream, fences the expected position and checks the current row before
+appending and projecting. Receipts, stock changes and audit rows commit together. Bulk
+SQL and arbitrary replacement updates are unsupported. Restrict table privileges to trusted
+writers. The trigger is a guard against accidental direct updates, not an access boundary.
+
+Partitioned point reads fold the stream. Relations still query the synchronous projection.
+If projections are lost, stop writes and call `registration.Recovery(items).RestoreAsync(partition, ids)`.
+Repair validates the batch and restores only missing rows under an exclusive table lock.
+It does not run commands or publish effects. A divergent existing row requires investigation.
+Replay is bounded to 10,000 entries and 16 MiB per subject. No snapshots beyond the opening,
+compaction or independent suffix-loss detection are provided. A digest detects accidental
+corruption, with no protection against an administrator replacing both data and digest.
