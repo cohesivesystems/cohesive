@@ -374,6 +374,33 @@ validation and preserves the physical-realization warning. Predicate evaluation,
 adapter execution and evidence qualification still require their owning interpreters. In particular,
 `.Provides(...)` records a claim; it does not establish that the provider has satisfied it.
 
+### Scope a property to one cursor page
+
+For a selection with a stable site and a nullable continuation, declare the
+request boundary and the input cursor on the property.
+
+```csharp
+var coverage = Property("coverage").Kind(ContractPropertyKinds.DataIntegrity).Invariant()
+    .Predicate(new AccountForEachRecord()).Assume(new StableRevisions())
+    .Scope(s => s.Subject(p => p.Site).KeyDomain("site/page").Boundary(publish)
+        .Cursor(p => p.After, format: "partner/v1"));
+var pages = Ingestion("pages").Acquire(read).Publish(publish).Settle(settle).Requires(coverage);
+```
+
+`Scope.Interval` references an `IntegrationCursorPage` context containing the
+format and exact token before URL encoding. The default time basis is
+`source cursor`. A null `After` selects the first page. Supply an opaque
+nonempty token of at most 16,384 UTF-8 bytes for subsequent pages. Use a
+stable subject even on the first page. A property accepts either a cursor
+or a date interval. Tokens enter the canonical selection, so keep credentials
+in connection configuration.
+
+The selection describes requested work. A null token in a committed
+`IngestionCursorPosition` still means exhaustion. For a live feed that
+repeats its token on empty pages, retain the current position and poll later.
+The source owns ordering, page completeness and overlap. Only advance after
+durable publication. See [the executable binding tests](../Cohesive.Tests/Integrations/CursorPropertyTests.cs).
+
 ### Referencing an existing ingestion protocol
 
 An `IntegrationModel<TSelection>` may call `Ingestion(name, definition, dependencies)` to declare
