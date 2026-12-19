@@ -20,46 +20,6 @@ Canonical execution IR declares `IImmutableExecutionDefinition`, so repeated typ
 document-owned immutable decoding. Integrity, canonical-wire, contextual semantics, and deployment
 admission remain independently validated. See [immutable execution preparation](../../docs/performance/immutable-execution-preparation.md).
 
-### Variable-size atomic baskets
-
-One model and one binding can consume several basket lengths. Declare the maximum
-on a Boolean atomic process. For example, with typed transitions and a basket
-containing a header and a `Line[] Lines` property, an order can use two loops.
-
-```csharp
-[Process("shop/place", "1", AtomicIsolation = ProcessIsolation.ReadCommitted, MaxForEachItems = 16)]
-sealed partial class Place : ProcessModel<Basket, bool>
-{
-    protected override async ProcessTask<bool> Execute(ProcessContext process, Basket input)
-    {
-        foreach (var line in input.Lines)
-            await process.Transition(Take, line.Sku, line);
-        await process.Transition(Submit, input.Header.Id, input.Header);
-        foreach (var line in input.Lines)
-            await process.Transition(Hold, line.Id, line);
-        await process.Transition(Enqueue, input.Header.Id, input.Header);
-        return true;
-    }
-}
-```
-
-* Each loop visits the same one-dimensional input array property in order. Use
-  straight-line awaited `Transition` statements with input and inferred node IDs,
-  then a terminal return. Other enumeration, branching inside the loop, nested
-  loops, explicit occurrence IDs and continuing on rejection are unsupported.
-* An empty array skips the loops and runs surrounding statements. Enforce any
-  nonempty business rule separately. An input over the declared maximum reaches
-  a failed terminal with `false` before any transition. A rejected transition
-  rolls back the transaction and retains the executed prefix of the trace.
-* A single canonical `Match` on length selects an ordinary transition chain.
-  The compiler emits indexed projections and gives each occurrence its own ID.
-  This keeps operation evidence, source attribution and existing PostgreSQL
-  grouping rules. There is no runtime enumeration of application objects.
-* The explicit limit is 1–16. Choose the smallest adequate bound. For a bound
-  of N, each loop statement produces N(N+1)/2 transition nodes at definition
-  time. Only the selected chain executes. Changing the bound changes the
-  canonical definition. Revise the process when changing this contract.
-
 ## Install
 
 ```bash
@@ -216,6 +176,46 @@ Synchronous evidence ports must explicitly declare policy support (and durable p
 or the plan is rejected before any host operation. These read policies never enable automatic mutation retry.
 
 The standalone factory style below remains supported and uses the same lowering path.
+
+### Variable-size atomic baskets
+
+One model and one binding can consume several basket lengths. Declare the maximum
+on a Boolean atomic process. For example, with typed transitions and a basket
+containing a header and a `Line[] Lines` property, an order can use two loops.
+
+```csharp
+[Process("shop/place", "1", AtomicIsolation = ProcessIsolation.ReadCommitted, MaxForEachItems = 16)]
+sealed partial class Place : ProcessModel<Basket, bool>
+{
+    protected override async ProcessTask<bool> Execute(ProcessContext process, Basket input)
+    {
+        foreach (var line in input.Lines)
+            await process.Transition(Take, line.Sku, line);
+        await process.Transition(Submit, input.Header.Id, input.Header);
+        foreach (var line in input.Lines)
+            await process.Transition(Hold, line.Id, line);
+        await process.Transition(Enqueue, input.Header.Id, input.Header);
+        return true;
+    }
+}
+```
+
+* Each loop visits the same one-dimensional input array property in order. Use
+  straight-line awaited `Transition` statements with input and inferred node IDs,
+  then a terminal return. Other enumeration, branching inside the loop, nested
+  loops, explicit occurrence IDs and continuing on rejection are unsupported.
+* An empty array skips the loops and runs surrounding statements. Enforce any
+  nonempty business rule separately. An input over the declared maximum reaches
+  a failed terminal with `false` before any transition. A rejected transition
+  rolls back the transaction and retains the executed prefix of the trace.
+* A single canonical `Match` on length selects an ordinary transition chain.
+  The compiler emits indexed projections and gives each occurrence its own ID.
+  This keeps operation evidence, source attribution and existing PostgreSQL
+  grouping rules. There is no runtime enumeration of application objects.
+* The explicit limit is 1–16. Choose the smallest adequate bound. For a bound
+  of N, each loop statement produces N(N+1)/2 transition nodes at definition
+  time. Only the selected chain executes. Changing the bound changes the
+  canonical definition. Revise the process when changing this contract.
 
 ## Author a Process
 
