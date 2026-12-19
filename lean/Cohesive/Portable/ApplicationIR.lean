@@ -151,7 +151,7 @@ inductive Endpoint where
 
 /-- Exact operation exposed by this endpoint. -/
 def Endpoint.target : Endpoint → Ref
-  | .streamGet _ _ m => m.stream.target
+  | .streamGet _ _ m => m.target
   | .materialized _ _ m => m.projection.target
   | .http route => route.operation.target
   | .transaction _ _ _ target _ _ => target

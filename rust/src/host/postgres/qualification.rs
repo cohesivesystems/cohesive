@@ -240,6 +240,25 @@ pub(super) async fn verify_table(
     keys: Vec<String>,
     columns: Vec<(String, &str)>,
 ) -> Result<()> {
+    let columns = columns
+        .into_iter()
+        .map(|(n, k)| {
+            let required = !(schema == "cohesive" && n == "cursor");
+            (n, k, required)
+        })
+        .collect();
+    verify_columns(tx, schema, name, keys, columns).await
+}
+
+/// Verify an immediate primary key and the required nullability of each
+/// column. Nullable image columns allow insert and delete observations.
+pub(super) async fn verify_columns(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    schema: &str,
+    name: &str,
+    keys: Vec<String>,
+    columns: Vec<(String, &str, bool)>,
+) -> Result<()> {
     let actual: Vec<(String, String, bool)> = sqlx::query_as(
         "SELECT a.attname::text, t.typname::text, a.attnotnull
                  FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
@@ -257,10 +276,11 @@ pub(super) async fn verify_table(
     .fetch_all(&mut **tx)
     .await
     .map_err(database)?;
-    for (column, kind) in columns {
-        if !actual.iter().any(|(n, k, required)| {
-            n == &column && k == kind && (*required || (schema == "cohesive" && n == "cursor"))
-        }) {
+    for (column, kind, nonnull) in columns {
+        if !actual
+            .iter()
+            .any(|(n, k, required)| n == &column && k == kind && (*required || !nonnull))
+        {
             return Err(format!(
                 "writer requires logged {schema}.{name} with declared primary key and {column} ({kind})"
             ));

@@ -64,7 +64,7 @@ scoped macro "materialize" q:term:max "{" &"key" ":=" key:ident ","?
 /-- Materialize retained facts by occurrence, independently of the public GET. -/
 scoped macro "materialize" stream:term:max "{" &"identity" ":=" "." &"occurrence" ","?
     &"maintenance" ":=" policy:term "}" : term =>
-  `(StreamView.mk $stream $policy)
+  `(StreamView.mk $stream $policy none)
 
 /-- Nonempty physical key expression. Component boundaries survive composition. -/
 inductive Partition (s : Shape) where

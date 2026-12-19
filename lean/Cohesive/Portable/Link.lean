@@ -467,7 +467,7 @@ private def binding (table : Symbols) (limits : ViewLimits EffectiveLimit) : End
     unless Get.validPartition name && path.startsWith "/" &&
         ((path.splitOn "/").drop 1).all Get.validPartition do
       throw s!"{name}: expected static stream collection path"
-    if table.contains view.stream.target.id then throw s!"{name}: ambiguous stream identity"
+    if table.contains view.target.id then throw s!"{name}: ambiguous stream identity"
     return .streamGet name path view
   | .materialized name path stored => do
     unless Get.validPartition name && Get.validPath path && !path.contains "//" && !path.endsWith "/" do

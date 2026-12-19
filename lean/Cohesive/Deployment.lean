@@ -203,6 +203,33 @@ def publishPages (endpoint : String) (entity : Entity s) (key : Path s.shape tex
   ⟨endpoint, ⟨entity.id, entity.revision⟩, key.directName.getD "", items,
     connection, alias, control, maxKeys⟩
 
+/-- An existing PostgreSQL subscriber already translates source events to
+dirty page keys. Its trusted no-argument function enqueues work transactionally.
+The application drains the queue and never rewrites the subscriber's receipts. -/
+structure PageInbox where
+  poll : String
+  table : String
+  key : String
+  deriving Lean.ToJson
+
+/-- Bind updates of one catalog source to its producer-owned append-only log.
+The positive bigint key is stable across delivery. The two nullable JSONB
+columns hold complete before and after images. Exactly one may be absent. -/
+structure RetainedUpdates where
+  subject : IR.Ref
+  table : String
+  occurrence : String
+  prior : String
+  current : String
+  pages? : Option PageInbox := none
+  deriving Lean.ToJson
+
+/-- Substitute an external source for local capture without changing any
+projection, subscription or HTTP binding for this entity. -/
+def retainedUpdates (entity : Entity s) (table occurrence prior current : String)
+    (pages? : Option PageInbox := none) : RetainedUpdates :=
+  ⟨⟨entity.id, entity.revision⟩, table, occurrence, prior, current, pages?⟩
+
 /-- Retain one stream on the synchronous coordinator. Replay and pause
 are independent of whether the application exposes any GETs. -/
 structure StreamStore where
@@ -235,6 +262,8 @@ structure Infrastructure (P : Type := Storage.Binding) (I : Type := Storage.Impo
   backfill? : Option B := none
   /-- Optional online cutover of one bounded collection view to Elasticsearch. -/
   pagePublication? : Option PagePublication := none
+  /-- At most one external capture authority per source. -/
+  outboxes? : Option (List RetainedUpdates) := none
   /-- Independently replayable occurrence collections. -/
   streamStores? : Option (List StreamStore) := none
   /-- Optional selective refresh for the published query. -/
@@ -489,7 +518,28 @@ private def Deployment.prepare (d : Deployment) : Except String (DeploymentSpec 
       let some t := tables.find? (·.subject == target) | throw s!"unbound backfill output {target.id}"
       if destinations.contains t.table then throw "backfill requires distinct physical tables"
       destinations := t.table :: destinations
+  let feeds := d.infrastructure.outboxes?.getD []
+  let tables := d.infrastructure.readTables?.getD []
   let stores := d.infrastructure.streamStores?.getD []
+  let validName := fun (n : String) =>
+    !n.trimAscii.isEmpty && n.utf8ByteSize <= 63 && !n.contains '\x00'
+  let physical := tables.map (·.table) ++ feeds.map (·.table) ++
+    feeds.filterMap (fun f => f.pages?.map (·.table))
+  unless (!d.infrastructure.outboxes?.isSome || !feeds.isEmpty) &&
+      physical.eraseDups == physical && (feeds.map (·.subject)).eraseDups.length == feeds.length do
+    throw "empty or ambiguous retained update bindings"
+  for feed in feeds do
+    let names := [feed.occurrence, feed.prior, feed.current]
+    unless (feed.table :: names).all validName && names.eraseDups == names &&
+        tables.any (·.subject == feed.subject) do
+      throw s!"{feed.table}: invalid retained image binding"
+    if let some pages := feed.pages? then
+      unless d.infrastructure.incrementalPages?.isSome &&
+          [pages.poll, pages.table, pages.key].all validName do
+        throw s!"{feed.table}: expected incremental publication and a page inbox"
+    else unless stores.any (fun store => match store.view.stream with
+        | .updates s => s.subject == feed.subject | _ => false) do
+      throw s!"{feed.table}: unused retained update binding"
   let mut streamGets := []
   if d.infrastructure.incrementalPages?.isSome && d.infrastructure.pagePublication?.isNone then
     throw "incremental refresh requires page publication"
@@ -503,11 +553,17 @@ private def Deployment.prepare (d : Deployment) : Except String (DeploymentSpec 
     let mut ids := []
     for store in stores do
       let stream := store.view.stream
+      let target := store.view.target
+      let id := target.id
+      unless !id.isEmpty && !id.contains '\x00' && 0 < target.revision &&
+          target.revision < 2^53 && !ids.contains id do
+        throw s!"invalid or duplicate subscription '{id}'"
       let id := stream.target.id
       unless !id.isEmpty && !id.contains '\x00' && 0 < stream.target.revision &&
-          stream.target.revision < 2^53 && !ids.contains id do
-        throw s!"invalid or duplicate stream '{id}'"
-      ids := id :: ids
+          stream.target.revision < 2^53 &&
+          stores.all (fun other => other.view.stream.target.id != id || other.view.stream == stream) do
+        throw s!"invalid or conflicting stream '{id}'"
+      ids := target.id :: ids
       unless store.view.maintenance == .asynchronous .eventual do
         throw s!"{id}: expected asynchronous eventual occurrence delivery"
       match stream with
@@ -529,7 +585,7 @@ private def Deployment.prepare (d : Deployment) : Except String (DeploymentSpec 
     for endpoint in linked.endpoints do
       if let .streamGet name path required := endpoint then
         unless stores.any (·.view == required) do throw s!"{name}: missing matching stream store"
-        streamGets := MaterializedGet.mk name path required.stream.target :: streamGets
+        streamGets := MaterializedGet.mk name path required.target :: streamGets
     if let some p := d.infrastructure.pagePublication? then
       unless d.infrastructure.coordinator?.all (·.connection != p.connection) &&
           Get.validPartition p.connection && Get.validPartition p.alias && p.alias == p.alias.toLower &&

@@ -1,0 +1,311 @@
+//! An external producer owns the immutable log. Each subscription marks
+//! observed source positions in its own transaction, including filtered facts.
+//! No cursor assumes the sequence allocator also orders concurrent commits.
+use super::{Binding, Json, PostgresApplication, Result, database, infra, json, qualification};
+use crate::sql::Dialect;
+use sqlx::{AssertSqlSafe, Postgres, Transaction};
+use std::collections::{BTreeMap, BTreeSet};
+
+type Tx<'a> = Transaction<'a, Postgres>;
+
+#[derive(Clone)]
+pub(super) struct Reader {
+    statement: String,
+    projection: Json,
+    source: String,
+}
+
+#[derive(Clone)]
+struct Inbox {
+    poll: String,
+    drain: String,
+}
+
+/// Physical source contracts, unique by contributing catalog table.
+/// Resolve all identifier quoting and subscription slots before serving.
+#[derive(Clone, Default)]
+pub(super) struct Plan {
+    feeds: BTreeMap<String, infra::RetainedUpdates>,
+    readers: BTreeMap<usize, Reader>,
+    inboxes: Vec<Inbox>,
+}
+
+fn quoted(name: &str) -> Result<String> {
+    Dialect::Postgres.ddl_name(name).map_err(|e| e.to_string())
+}
+
+impl Plan {
+    pub(super) fn link(b: &Binding) -> Result<Self> {
+        let mut plan = Self::default();
+        let Some(feeds) = &b.infrastructure.outboxes else {
+            return Ok(plan);
+        };
+        if feeds.is_empty() {
+            return Err("empty retained update bindings".into());
+        }
+        let tables = b.infrastructure.read_tables.as_deref().unwrap_or_default();
+        let mut names: BTreeSet<_> = tables.iter().map(|t| &t.table).collect();
+        for f in feeds {
+            let table = tables
+                .iter()
+                .find(|t| t.subject == f.subject)
+                .ok_or("missing exact retained update subject")?;
+            if !names.insert(&f.table)
+                || plan.feeds.insert(table.table.clone(), f.clone()).is_some()
+                || f.prior == f.current
+                || f.occurrence == f.prior
+                || f.occurrence == f.current
+            {
+                return Err(format!("{}: ambiguous retained update binding", f.table));
+            }
+            let statement = read_statement(f)?;
+            let mut used = false;
+            for (slot, store) in b.streams().iter().enumerate() {
+                if let infra::Stream::Updates(spec) = &store.view.stream
+                    && spec.subject == f.subject
+                {
+                    plan.readers.insert(
+                        slot,
+                        Reader {
+                            statement: statement.clone(),
+                            projection: json!(spec),
+                            source: store.view.stream.id().to_owned(),
+                        },
+                    );
+                    used = true;
+                }
+            }
+            if let Some(inbox) = &f.pages {
+                if !names.insert(&inbox.table)
+                    || !b
+                        .page_impact
+                        .as_ref()
+                        .is_some_and(|routes| routes.contains_key(&table.table))
+                {
+                    return Err(
+                        "page inbox requires a distinct queue and incremental query input".into(),
+                    );
+                }
+                plan.inboxes.push(Inbox::compile(inbox)?);
+            } else if !used {
+                return Err(format!("{}: unused retained update binding", f.table));
+            }
+        }
+        Ok(plan)
+    }
+
+    pub(super) fn has_inbox(&self, table: &str) -> bool {
+        self.feeds.get(table).is_some_and(|f| f.pages.is_some())
+    }
+
+    pub(super) async fn verify(&self, tx: &mut Tx<'_>) -> Result<()> {
+        for f in self.feeds.values() {
+            qualification::verify_columns(
+                tx,
+                "public",
+                &f.table,
+                vec![f.occurrence.clone()],
+                vec![
+                    (f.occurrence.clone(), "int8", true),
+                    (f.prior.clone(), "jsonb", false),
+                    (f.current.clone(), "jsonb", false),
+                ],
+            )
+            .await?;
+            if let Some(p) = &f.pages {
+                qualification::verify_table(
+                    tx,
+                    "public",
+                    &p.table,
+                    vec![p.key.clone()],
+                    vec![(p.key.clone(), "text")],
+                )
+                .await?;
+                // Taking work deletes queue rows. Reject a wider data table
+                // even when it happens to have the expected text key.
+                let queue: bool = sqlx::query_scalar(
+                    "SELECT count(*)=1 FROM pg_attribute a JOIN pg_class c ON c.oid=a.attrelid
+                    WHERE c.relnamespace='public'::regnamespace AND c.relname=$1
+                    AND a.attnum>0 AND NOT a.attisdropped",
+                )
+                .bind(&p.table)
+                .fetch_one(&mut **tx)
+                .await
+                .map_err(database)?;
+                if !queue {
+                    return Err(format!(
+                        "{}: expected dedicated single-key page queue",
+                        p.table
+                    ));
+                }
+                // Only a preinstalled, unambiguous, invoker-rights function.
+                let valid: bool = sqlx::query_scalar(
+                    "SELECT count(*)=1 AND bool_and(prokind='f' AND pronargs=0 AND NOT prosecdef
+                         AND prorettype='void'::regtype AND NOT proretset AND provolatile='v'
+                         AND has_function_privilege(oid,'EXECUTE'))
+                     FROM pg_proc WHERE pronamespace='public'::regnamespace AND proname=$1",
+                )
+                .bind(&p.poll)
+                .fetch_one(&mut **tx)
+                .await
+                .map_err(database)?;
+                if !valid {
+                    return Err(format!("{}: invalid page inbox function", p.poll));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Binding {
+    pub(super) fn pin_streams(&self, pin: &mut Json) {
+        let mut updates = Vec::new();
+        let mut events = Vec::new();
+        let mut external = Vec::new();
+        let mut seen = BTreeSet::new();
+        for (slot, store) in self.streams().iter().enumerate() {
+            if !seen.insert(store.view.stream.id()) {
+                continue;
+            }
+            match &store.view.stream {
+                infra::Stream::Updates(s) if self.retained.readers.contains_key(&slot) => {
+                    external.push(s)
+                }
+                infra::Stream::Updates(s) => updates.push(s),
+                infra::Stream::Published(event, producer) => {
+                    events.push(json!({"target":event,"producer":producer}))
+                }
+            }
+        }
+        if !updates.is_empty() {
+            pin["changeStreams"] = json!(updates);
+        }
+        if !events.is_empty() {
+            pin["eventStreams"] = Json::Array(events);
+        }
+        if !external.is_empty() {
+            pin["externalStreams"] = json!(external);
+        }
+        if !self.retained.feeds.is_empty() {
+            pin["outboxes"] = json!(self.retained.feeds);
+        }
+        if self.streams().iter().any(|s| s.view.subscription.is_some()) {
+            pin["subscriptions"] = Json::Array(
+                self.streams()
+                    .iter()
+                    .map(|s| json!({"source":s.view.stream.id(),"target":s.view.target()}))
+                    .collect(),
+            );
+        }
+    }
+}
+
+impl PostgresApplication {
+    pub(super) fn retained_reader(&self, slot: usize) -> Option<&Reader> {
+        self.deployment.as_ref()?.retained.readers.get(&slot)
+    }
+
+    /// The inherited subscriber owns its receipts. Drain its dirty keys into
+    /// our durable epoch in the same transaction, before remote publication.
+    pub(super) async fn poll_inboxes(&self) -> Result<()> {
+        let Some(b) = &self.deployment else {
+            return Ok(());
+        };
+        if b.retained.inboxes.is_empty() {
+            return Ok(());
+        }
+        let mut tx = self.pool.begin().await.map_err(database)?;
+        if !self
+            .acquire_consumer(&mut tx, super::changes::Consumer::Pages)
+            .await?
+        {
+            return Ok(());
+        }
+        // Trusted warehouse routines resolve their own unqualified tables
+        // in public. Never change the pooled session outside this transaction.
+        sqlx::query("SET LOCAL search_path=pg_catalog,public,pg_temp")
+            .execute(&mut *tx)
+            .await
+            .map_err(database)?;
+        for inbox in &b.retained.inboxes {
+            sqlx::query(AssertSqlSafe(inbox.poll.as_str()))
+                .execute(&mut *tx)
+                .await
+                .map_err(database)?;
+            sqlx::query(AssertSqlSafe(inbox.drain.as_str()))
+                .execute(&mut *tx)
+                .await
+                .map_err(database)?;
+        }
+        tx.commit().await.map_err(database)
+    }
+}
+
+impl Inbox {
+    fn compile(p: &infra::PageInbox) -> Result<Self> {
+        let poll = quoted(&p.poll)?;
+        let table = quoted(&p.table)?;
+        let key = quoted(&p.key)?;
+        Ok(Self{
+            poll:format!("SELECT public.{poll}()"),
+            drain:format!("WITH batch AS (
+                DELETE FROM public.{table} WHERE {key} IN
+                    (SELECT {key} FROM public.{table} ORDER BY {key} LIMIT 64)
+                RETURNING {key} AS page
+              ), changed AS (
+                UPDATE cohesive.page_epoch SET epoch=epoch+1 WHERE EXISTS(SELECT FROM batch)
+                RETURNING epoch
+              ) UPDATE cohesive.page_keys SET dirty=changed.epoch FROM changed,batch WHERE key=batch.page")
+        })
+    }
+}
+
+// Only admitted, dialect-quoted identifiers enter SQL. The projection and
+// both identities are data parameters. Keep one payload per occurrence.
+// A changed payload for an existing ID violates the immutable feed contract.
+fn read_statement(f: &infra::RetainedUpdates) -> Result<String> {
+    let table = quoted(&f.table)?;
+    let id = quoted(&f.occurrence)?;
+    let prior = quoted(&f.prior)?;
+    let current = quoted(&f.current)?;
+    Ok(format!(
+        "WITH batch AS MATERIALIZED (
+         SELECT e.{id} AS id,e.{prior} AS old_image,e.{current} AS new_image
+         FROM public.{table} e WHERE NOT EXISTS
+           (SELECT FROM cohesive.stream_seen r WHERE r.subscriber=$1 AND r.id=e.{id})
+         ORDER BY e.{id} LIMIT $2
+       ), seen AS (
+         INSERT INTO cohesive.stream_seen(subscriber,id) SELECT $1,id FROM batch RETURNING id
+       ), facts AS MATERIALIZED (
+         SELECT id,cohesive.project_update($3,old_image,new_image) AS payload FROM batch
+       ), retained AS (
+         INSERT INTO cohesive.stream_events AS existing(stream,id,payload) OVERRIDING SYSTEM VALUE
+         SELECT $4,id,payload FROM facts WHERE payload IS NOT NULL ORDER BY id
+         ON CONFLICT(stream,id) DO UPDATE SET payload=
+            CASE WHEN existing.payload=excluded.payload THEN existing.payload END
+         RETURNING stream,id
+       ), delivered AS (
+         INSERT INTO cohesive.stream_receipts(stream,id,subscriber)
+         SELECT stream,id,$1 FROM retained ON CONFLICT DO NOTHING
+       ) SELECT count(*) FROM seen"
+    ))
+}
+
+impl Reader {
+    pub(super) async fn deliver(
+        &self,
+        tx: &mut Tx<'_>,
+        subscriber: &str,
+        limit: i64,
+    ) -> Result<i64> {
+        sqlx::query_scalar(AssertSqlSafe(self.statement.as_str()))
+            .bind(subscriber)
+            .bind(limit)
+            .bind(&self.projection)
+            .bind(&self.source)
+            .fetch_one(&mut **tx)
+            .await
+            .map_err(database)
+    }
+}

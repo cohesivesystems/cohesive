@@ -3896,6 +3896,12 @@ pub(crate) mod infra {
     pub(crate) struct StreamView {
         pub(crate) stream: Stream,
         pub(crate) maintenance: Maintenance,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::plan::model::present"
+        )]
+        pub(crate) subscription: Option<Target>,
     }
 
     #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -3908,6 +3914,30 @@ pub(crate) mod infra {
             deserialize_with = "crate::plan::model::present"
         )]
         pub(crate) control: Option<String>,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
+    pub(crate) struct PageInbox {
+        pub(crate) poll: String,
+        pub(crate) table: String,
+        pub(crate) key: String,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
+    pub(crate) struct RetainedUpdates {
+        pub(crate) subject: Target,
+        pub(crate) table: String,
+        pub(crate) occurrence: String,
+        pub(crate) prior: String,
+        pub(crate) current: String,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::plan::model::present"
+        )]
+        pub(crate) pages: Option<PageInbox>,
     }
 
     #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -3952,6 +3982,12 @@ pub(crate) mod infra {
             deserialize_with = "crate::plan::model::present"
         )]
         pub(crate) page_publication: Option<PagePublication>,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::plan::model::present"
+        )]
+        pub(crate) outboxes: Option<Vec<RetainedUpdates>>,
         #[serde(rename = "streamStores")]
         #[serde(
             default,

@@ -918,3 +918,20 @@ impl Application {
         })
     }
 }
+
+#[cfg(feature = "databases")]
+impl super::infra::StreamView {
+    pub(crate) fn target(&self) -> &Target {
+        self.subscription
+            .as_ref()
+            .unwrap_or_else(|| self.stream.target())
+    }
+
+    pub(crate) fn subscriber(&self) -> &str {
+        &self.target().id
+    }
+
+    pub(crate) fn valid_subscription(&self) -> bool {
+        super::model::check_target(self.target()).is_ok() && !self.subscriber().contains('\0')
+    }
+}

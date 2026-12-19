@@ -52,7 +52,13 @@ BEGIN
     SELECT pin->'pageImpact' INTO STRICT routes FROM cohesive.deployment;
     IF routes IS NULL THEN RAISE EXCEPTION 'missing impact plan'; END IF;
     FOR source_table,route IN SELECT * FROM jsonb_each(routes) LOOP
-        IF route->>'strategy' = 'all' THEN CONTINUE; END IF;
+        -- A pre-existing subscriber supplies dirty keys for this source.
+        -- Keep the TRUNCATE fence. Do not install a second row observer.
+        IF (SELECT pin->'outboxes'->source_table->'pages' IS NOT NULL FROM cohesive.deployment) THEN
+            EXECUTE format('DROP TRIGGER IF EXISTS cohesive_invalidate ON public.%I',source_table);
+            CONTINUE;
+        END IF;
+        IF route->>'strategy' = 'all'  THEN CONTINUE; END IF;
         EXECUTE format('CREATE OR REPLACE TRIGGER cohesive_invalidate
             AFTER INSERT OR UPDATE OR DELETE ON public.%I FOR EACH ROW
             EXECUTE FUNCTION cohesive.invalidate_related_pages(%L)', source_table,route::text);

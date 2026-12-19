@@ -674,13 +674,47 @@ fn publication_requires_an_exact_named_output() {
     }
 }
 
+fn with_archive() -> Json {
+    let mut spec = event_fixture();
+    let stores = spec["infrastructure"]["streamStores"]
+        .as_array_mut()
+        .unwrap();
+    let mut archive = stores[0].clone();
+    archive["view"]["subscription"] = json!({"id":"archive","revision":1});
+    stores.push(archive);
+    spec
+}
+
+#[test]
+fn separate_subscriptions_require_consistent_sources_and_unique_targets() {
+    let spec = with_archive();
+    load(&spec).unwrap();
+    for (path, bad) in [
+        ("/subscription/id", json!("fulfillment/stock-reserved")),
+        ("/subscription/revision", json!(0)),
+        (
+            "/stream/published/1",
+            json!({"id":"fulfillment/reserve","revision":2}),
+        ),
+    ] {
+        let mut bad_spec = spec.clone();
+        *bad_spec["infrastructure"]["streamStores"][2]["view"]
+            .pointer_mut(path)
+            .unwrap() = bad;
+        assert!(load(&bad_spec).is_err(), "{path}");
+    }
+    let mut bad = spec;
+    bad["infrastructure"]["outboxes"] = json!([]);
+    assert!(load(&bad).is_err());
+}
+
 #[tokio::test]
 #[ignore = "requires the isolated PostgreSQL fixture in examples/fulfillment/check.py"]
 async fn live_transition_outbox() {
     let url = std::env::var("COHESIVE_STORAGE_TEST_URL").unwrap();
     // Publish the same reservation twice within one decision. Payload hashes
     // or (receipt, type) would conflate these distinct emission positions.
-    let mut fixture = event_fixture();
+    let mut fixture = with_archive();
     let emit = &mut fixture["program"]["entities"][1]["transitions"][0]["body"]["set"][2];
     *emit = json!({"emit":[emit["emit"][0],emit]});
     let connect = || load(&fixture).unwrap().connect(&url).unwrap();
@@ -735,7 +769,18 @@ async fn live_transition_outbox() {
             .unwrap()["applied"],
         false
     );
-    assert_eq!(count(db.pool.clone()).await, (2, 3, 3));
+    // Three emissions are retained once. Both reservations also belong
+    // to the archive subscriber. A retry must leave five delivery intents.
+    assert_eq!(count(db.pool.clone()).await, (2, 3, 5));
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM cohesive.stream_pending WHERE subscriber='archive'"
+        )
+        .fetch_one(&db.pool)
+        .await
+        .unwrap(),
+        2
+    );
     assert_eq!(first["emissions"][0], first["emissions"][1]);
     let facts: Vec<Json> = sqlx::query_scalar(
         "SELECT payload FROM cohesive.stream_events WHERE instance='last' AND step=-1 ORDER BY ordinal"

@@ -31,3 +31,22 @@ def reassignment (published : Deployment) : Deployment :=
       incrementalPages? := some { control? := some "/warehouse-consumers/search" } }
 
 end Picking
+
+namespace Picking
+open Cohesive Cohesive.Infra
+
+/-- The warehouse already captures line changes and maintains the search
+subscriber's receipts. This binding belongs to the inherited installation. -/
+def warehouseFeed := retainedUpdates Line "warehouse_line_events"
+  "event_id" "previous_line" "current_line"
+  (some { poll := "index_warehouse_line_events", table := "pick_dirty", key := "location" })
+
+/-- Establish the existing search reader before adding any review subscriptions.
+Applying `reassignment` to this deployment reuses the same application-level
+projection and adds no source trigger. -/
+def inheritedIndex (published : Deployment) : Deployment :=
+  { published with infrastructure := { published.infrastructure with
+      outboxes? := some [warehouseFeed]
+      incrementalPages? := some { control? := some "/warehouse-consumers/search" } } }
+
+end Picking

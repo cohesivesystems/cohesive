@@ -25,7 +25,7 @@ private def relocations := changes "warehouse/relocations" 1 Assignment fun old 
 }
 private def standalone (stream : Storage.Stream) : Deployment :=
   { history with infrastructure := { history.infrastructure with
-      streamStores? := some [{ view := ⟨stream, .asynchronous .eventual⟩ }] } }
+      streamStores? := some [{ view := ⟨stream, .asynchronous .eventual, none⟩ }] } }
 
 #guard (standalone relocations).assurance.toOption.isSome
 private def invalidUpdate (f : UpdateProjection → UpdateProjection) : Bool :=
@@ -49,4 +49,26 @@ private def row (site : String) := [("location", site)]
   some (some [("site", "B"), ("former", "A")])
 #guard (observe (row "A") (row "A")).toOption == some none
 #guard (observe [] (row "A")).toOption.isNone
+end Picking
+
+namespace Picking
+open Cohesive Cohesive.Infra Cohesive.Storage
+
+private def inherited := reassignment (inheritedIndex (cutover history))
+private def archive := reviews.subscribe "warehouse/archive" 1
+private def acceptsFeeds (feeds : List RetainedUpdates) : Bool :=
+  let d := { inherited with infrastructure := { inherited.infrastructure with
+    outboxes? := some feeds
+    streamStores? := some [{ view := reviews }, { view := archive }] } }
+  d.assurance.toOption.isSome
+
+#guard (inheritedIndex (cutover history)).assurance.toOption.isSome
+#guard acceptsFeeds [warehouseFeed]
+#guard !acceptsFeeds []
+#guard !acceptsFeeds [warehouseFeed, warehouseFeed]
+#guard !acceptsFeeds [{ warehouseFeed with subject.revision := 99 }]
+#guard !acceptsFeeds [{ warehouseFeed with prior := warehouseFeed.current }]
+#guard !acceptsFeeds [{ warehouseFeed with table := "picking_line" }]
+#guard !accepts [⟨reviews, none⟩, ⟨reviews.subscribe "warehouse/archive" 0, none⟩]
+#guard !accepts [⟨reviews, none⟩, ⟨archive, none⟩, ⟨archive, none⟩]
 end Picking

@@ -77,6 +77,17 @@ publications remain distinct. Replaying one occurrence preserves its identity. -
 structure StreamView where
   stream : Stream
   maintenance : Maintenance
+  /-- Stable consumer identity. The unnamed subscription uses the stream target. -/
+  subscription? : Option IR.Ref := none
   deriving BEq, Lean.ToJson
+
+/-- Give a consumer its own delivery, replay and pause state. Multiple GETs
+on the same view continue to share a single subscription. -/
+def StreamView.subscribe (view : StreamView) (id : String) (revision : Nat) : StreamView :=
+  { view with subscription? := some ⟨id, revision⟩ }
+
+/-- Identity of the maintained collection, independent of source occurrence IDs. -/
+def StreamView.target (view : StreamView) : IR.Ref :=
+  view.subscription?.getD view.stream.target
 
 end Cohesive.Storage

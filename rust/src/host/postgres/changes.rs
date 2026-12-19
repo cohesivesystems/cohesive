@@ -75,13 +75,16 @@ pub(super) fn link(app: &Application, b: &mut Binding) -> Result<()> {
         return Err("expected nonempty streams on one synchronous coordinator".into());
     }
     let mut ids = BTreeSet::new();
+    let mut sources = BTreeMap::new();
     let mut outbox = Subscriptions::new();
     for (slot, store) in b.streams().iter().enumerate() {
         let s = &store.view.stream;
         let id = s.id();
         if !s.valid_target()
             || id.contains('\0')
-            || !ids.insert(id)
+            || !store.view.valid_subscription()
+            || !ids.insert(store.view.subscriber())
+            || sources.insert(id, s).is_some_and(|other| other != s)
             || store.view.maintenance != Maintenance::Asynchronous(Freshness::Eventual)
         {
             return Err(format!("{id}: invalid stream identity or delivery policy"));
@@ -144,7 +147,7 @@ pub(super) fn link(app: &Application, b: &mut Binding) -> Result<()> {
         let slot = b
             .streams()
             .iter()
-            .position(|s| s.view.stream.target() == &get.target)
+            .position(|s| s.view.target() == &get.target)
             .ok_or("missing exact stream store")?;
         add(get.path.clone(), Read(slot))?;
     }
@@ -184,7 +187,8 @@ impl PostgresApplication {
                FROM jsonb_array_elements($3::jsonb) WITH ORDINALITY AS e(fact,pos)
                WHERE $4::jsonb->(fact->>'type') = fact->'revision'
                ORDER BY pos RETURNING stream,id
-             ) INSERT INTO cohesive.stream_pending SELECT stream,id FROM emitted",
+             ) INSERT INTO cohesive.stream_pending(stream,id,subscriber)
+                SELECT stream,id,subscriber FROM emitted,cohesive.subscribers(stream) subscriber",
         )
         .bind(req.occurrence.instance)
         .bind(req.occurrence.step)
@@ -196,14 +200,14 @@ impl PostgresApplication {
         Ok(())
     }
 
-    fn stream_id(&self, slot: usize) -> &str {
-        self.streams()[slot].view.stream.id()
+    fn subscriber_id(&self, slot: usize) -> &str {
+        self.streams()[slot].view.subscriber()
     }
 
     fn consumer_name(&self, consumer: Consumer) -> String {
         match consumer {
             Consumer::Pages => "pages".into(),
-            Consumer::Stream(slot) => format!("stream:{}", self.stream_id(slot)),
+            Consumer::Stream(slot) => format!("stream:{}", self.subscriber_id(slot)),
         }
     }
 
@@ -233,7 +237,7 @@ impl PostgresApplication {
                                 Ok(true) => continue,
                                 Ok(false) => (),
                                 Err(reason) => {
-                                    eprintln!("stream {} retry: {reason}", host.stream_id(slot))
+                                    eprintln!("stream {} retry: {reason}", host.subscriber_id(slot))
                                 }
                             }
                             drop(host);
@@ -256,20 +260,26 @@ impl PostgresApplication {
         {
             return Ok(false);
         }
-        let delivered: i64 = sqlx::query_scalar(
+        let delivered = if let Some(reader) = self.retained_reader(slot) {
+            reader
+                .deliver(&mut tx, self.subscriber_id(slot), BATCH)
+                .await?
+        } else {
+            sqlx::query_scalar::<_,i64>(
             "WITH batch AS (
-               DELETE FROM cohesive.stream_pending WHERE stream=$1 AND id IN
-                  (SELECT id FROM cohesive.stream_pending WHERE stream=$1 ORDER BY id LIMIT $2)
-               RETURNING stream,id
+               DELETE FROM cohesive.stream_pending WHERE subscriber=$1 AND id IN
+                  (SELECT id FROM cohesive.stream_pending WHERE subscriber=$1 ORDER BY id LIMIT $2)
+               RETURNING stream,id,subscriber
              ), receipts AS (
-               INSERT INTO cohesive.stream_receipts SELECT stream,id FROM batch ON CONFLICT DO NOTHING
+               INSERT INTO cohesive.stream_receipts(stream,id,subscriber) SELECT stream,id,subscriber FROM batch ON CONFLICT DO NOTHING
              ) SELECT count(*) FROM batch"
         )
-        .bind(self.stream_id(slot))
+        .bind(self.subscriber_id(slot))
         .bind(BATCH)
         .fetch_one(&mut *tx)
         .await
-        .map_err(database)?;
+        .map_err(database)?
+        };
         tx.commit().await.map_err(database)?;
         Ok(delivered == BATCH)
     }
@@ -279,18 +289,39 @@ impl PostgresApplication {
             Control::Read(slot) => {
                 let rows = sqlx::query_scalar(
                     "SELECT payload || jsonb_build_object('id',id::text) FROM cohesive.stream_events
-                     JOIN cohesive.stream_receipts USING(stream,id) WHERE stream=$1 ORDER BY id"
+                     JOIN cohesive.stream_receipts USING(stream,id) WHERE subscriber=$1 ORDER BY id"
                 )
-                .bind(self.stream_id(slot))
+                .bind(self.subscriber_id(slot))
                 .fetch_all(&self.pool)
                 .await
                 .map_err(database)?;
                 return Ok(Json::Array(rows));
             }
             Control::Replay(slot) => {
-                sqlx::query("INSERT INTO cohesive.stream_pending SELECT stream,id FROM cohesive.stream_events
-                    WHERE stream=$1 ORDER BY id ON CONFLICT DO NOTHING")
-                    .bind(self.stream_id(slot)).execute(&self.pool).await.map_err(database)?;
+                let mut tx = self.pool.begin().await.map_err(database)?;
+                // Serialize replay with delivery even when paused. Previously
+                // visible membership remains readable during the entire replay.
+                self.acquire_consumer(&mut tx, Consumer::Stream(slot))
+                    .await?;
+                if self.retained_reader(slot).is_some() {
+                    sqlx::query("DELETE FROM cohesive.stream_seen WHERE subscriber=$1")
+                        .bind(self.subscriber_id(slot))
+                        .execute(&mut *tx)
+                        .await
+                        .map_err(database)?;
+                } else {
+                    sqlx::query(
+                        "INSERT INTO cohesive.stream_pending(stream,id,subscriber)
+                        SELECT stream,id,$1 FROM cohesive.stream_events
+                        WHERE stream=$2 ORDER BY id ON CONFLICT DO NOTHING",
+                    )
+                    .bind(self.subscriber_id(slot))
+                    .bind(self.streams()[slot].view.stream.id())
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(database)?;
+                }
+                tx.commit().await.map_err(database)?;
             }
             Control::Pause(c) | Control::Resume(c) => {
                 sqlx::query("UPDATE cohesive.consumer_control SET paused=$2 WHERE consumer=$1 RETURNING consumer")
@@ -307,6 +338,9 @@ impl PostgresApplication {
         &self,
         tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     ) -> Result<()> {
+        if let Some(binding) = &self.deployment {
+            binding.retained.verify(tx).await?;
+        }
         if self.streams().is_empty() {
             return Ok(());
         }
@@ -315,10 +349,10 @@ impl PostgresApplication {
             .collect();
         let retained: bool = sqlx::query_scalar(
             "SELECT (SELECT count(*) FROM cohesive.consumer_control WHERE consumer=ANY($1))
-                    = cardinality($1) AND count(*)=7
+                    = cardinality($1) AND count(*)=8
              FROM pg_class WHERE relnamespace='cohesive'::regnamespace AND relkind='r'
              AND relpersistence='p' AND relname IN ('deployment','entities','receipts',
-                 'consumer_control','stream_events','stream_pending','stream_receipts')",
+                 'consumer_control','stream_events','stream_pending','stream_receipts','stream_seen')",
         )
         .bind(&consumers)
         .fetch_one(&mut **tx)
@@ -327,11 +361,26 @@ impl PostgresApplication {
         if !retained {
             return Err("missing stream control or unlogged occurrence storage".into());
         }
+        for table in ["stream_seen", "stream_pending", "stream_receipts"] {
+            super::qualification::verify_table(
+                tx,
+                "cohesive",
+                table,
+                vec!["subscriber".into(), "id".into()],
+                vec![("subscriber".into(), "text"), ("id".into(), "int8")],
+            )
+            .await?;
+        }
         let updates = self
             .streams()
             .iter()
-            .filter(|s| matches!(s.view.stream, Stream::Updates(_)))
-            .count();
+            .enumerate()
+            .filter(|(slot, s)| {
+                matches!(s.view.stream, Stream::Updates(_)) && self.retained_reader(*slot).is_none()
+            })
+            .map(|(_, s)| s.view.stream.id())
+            .collect::<BTreeSet<_>>()
+            .len();
         if updates == 0 {
             return Ok(());
         }

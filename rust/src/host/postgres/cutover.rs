@@ -156,6 +156,7 @@ impl Publication {
     }
 
     async fn tick(&self, host: &PostgresApplication) -> Result<()> {
+        host.poll_inboxes().await?;
         let mut tx = host.pool.begin().await.map_err(database)?;
         let selective = host
             .deployment
@@ -296,18 +297,26 @@ impl PostgresApplication {
                 .filter(|r| {
                     schema == "public" && !matches!(r, crate::plan::query::impact::Impact::All)
                 });
+            let inbox = schema == "public"
+                && self
+                    .deployment
+                    .as_ref()
+                    .is_some_and(|b| b.retained.has_inbox(name));
             let trigger = if route.is_some() {
                 "cohesive.invalidate_related_pages()"
             } else {
                 "cohesive.invalidate_pages()"
             };
             let valid: bool = sqlx::query_scalar(
-                "SELECT count(*)=CASE WHEN $3 THEN 3 ELSE 2 END
+                "SELECT count(*)=CASE WHEN $3 THEN 3 ELSE 2 END - ($7::boolean)::int
                  FROM pg_trigger t JOIN pg_class c ON c.oid=t.tgrelid
                  JOIN pg_namespace n ON n.oid=c.relnamespace
                  WHERE n.nspname=$1 AND c.relname=$2 AND c.relkind='r' AND c.relpersistence='p'
                    AND t.tgenabled IN ('O','A') AND t.tgqual IS NULL
-                   AND ((t.tgname='cohesive_invalidate' AND t.tgtype=29
+                   AND (NOT $7 OR NOT EXISTS (
+                       SELECT FROM pg_trigger duplicate WHERE duplicate.tgrelid=c.oid
+                       AND duplicate.tgname='cohesive_invalidate'))
+                   AND ((NOT $7 AND t.tgname='cohesive_invalidate' AND t.tgtype=29
                         AND t.tgfoid=to_regprocedure($5) AND t.tgargs=CASE WHEN $6::jsonb IS NULL
                         THEN ''::bytea ELSE convert_to($6::jsonb::text,'UTF8')||decode('00','hex') END)
                     OR (t.tgname='cohesive_truncated' AND t.tgtype=32
@@ -322,6 +331,7 @@ impl PostgresApplication {
             .bind(&target.plan.column)
             .bind(trigger)
             .bind(route.map(|r| json!(r)))
+            .bind(inbox)
             .fetch_one(&mut **tx)
             .await
             .map_err(database)?;

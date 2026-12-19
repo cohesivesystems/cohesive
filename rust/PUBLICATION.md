@@ -422,8 +422,9 @@ Use `events StockReserved` for all matching commands. A producer restriction
 checks membership in the signature. Lean also checks the entire event shape
 against the linked application. Rust resolves exact event and producer
 revisions against the admitted named outputs. Anonymous emissions cannot
-satisfy a subscription. Each event identity supports one store and producer
-selection in a deployment. Multiple GETs may read the same delivered history.
+satisfy a subscription. Each stream identity has one source definition per deployment. Several
+subscriptions can consume it independently. Multiple GETs on one subscription
+read the same delivered history.
 For example, adding `.get "history" "/reservations" reservationHistory` to an
 API exposes rows like this, keeping event fields separate from occurrence IDs.
 
@@ -457,6 +458,74 @@ local transaction owns publication even in a workflow. The PostgreSQL
 prototype has no configurable outbox byte budget. The C# [Cosmos adapter](../src/adapters/Cohesive.Adapters.Cosmos/CosmosEntityOutboxRepository.cs)
 requires a partition-local batch. A distributed deployment needs its own
 atomic capture and recovery evidence before it can advertise this capability.
+
+### Existing outboxes and independent subscribers
+
+A warehouse may already publish every change of a picking line. In that
+case the infrastructure binds the line entity to a retained PostgreSQL
+feed. The [application](../lean/Examples/Reassignment.lean) keeps the
+same `changes` projection and GET whether updates come from a local
+trigger or this external producer.
+
+```lean
+def feed := retainedUpdates Line "warehouse_line_events"
+  "event_id" "previous_line" "current_line"
+
+def archive := reviews.subscribe "warehouse/archive" 1
+
+def storage := { published.infrastructure with
+  outboxes? := some [feed]
+  streamStores? := some [
+    { view := reviews, control? := some "/reviews" },
+    { view := archive, control? := some "/archive" }] }
+```
+
+The unnamed subscription inherits the stream identity. A named subscription
+has its own exact target, control row, progress and delivered membership.
+HTTP routes belong to the application. A stream can have subscribers with
+no public GET. The warehouse owns capture and indefinite retention. Its
+log must be a logged public table with a positive, immutable bigint primary
+key and nullable JSONB before and after images. Event IDs may have gaps.
+No row observer is installed for this stream. Use the serial writer
+contract for commit ordering. The host assumes complete immutable images,
+stable identifiers, and exclusive schema administration during operation.
+
+The [reader](src/host/postgres/retained.rs) examines up to 64 unseen rows
+in ID order. It applies the same SQL projector as local capture. Inserts,
+deletes and unchanged keys advance only the subscriber's seen set. Bad
+update fields abort the batch. The checkpoint, selected facts and delivered
+membership commit together. Rollback keeps the facts eligible for retry.
+Replay clears only that subscriber's seen set under the pause barrier. The
+GET remains available and retains the producer's ID. This uses more space
+and may scan old rows when idle. It tolerates concurrent commits below an
+already delivered ID. The C# native outbox instead gates cursor allocation
+through commit. An external writer supplies no such gate. The Cosmos
+partition-local protocol also cannot supply this PostgreSQL contract.
+
+An optional `pages?` binding on the feed describes an **existing** index
+subscription. The inherited warehouse supplies a trusted invoker-rights
+zero-argument PostgreSQL function returning void and a dedicated single-key
+text queue. Only trusted administrators should select this routine or
+have schema creation privileges in public. It runs with the host role and
+transaction-local search path. The function owns the existing receipts and
+computes affected page keys at source time. The host drains keys into the
+durable page epoch in that transaction before contacting Elasticsearch.
+This preserves search progress independently of reviews. The compiler
+retains trigger-based impact for other tables and the truncate fence.
+The publisher assumes every affected key is already enrolled by the page
+owner. The live adapter verifies schema and routine signatures, not the
+producer's completeness or the routine's semantics.
+
+On upgrade run `changes.sql` offline even for prior unnamed subscriptions.
+It preserves pending entries and membership while adding subscriber keys.
+The caller of a local capture trigger needs SELECT on the deployment pin
+to resolve fan-out. Establish an inherited page inbox via `impact.sql`
+before admitting a new review subscriber. The handoff retires only the
+SDK's own redundant row invalidation trigger. Adding reviews to that
+prepared deployment needs only the new pin and `changes.sql`. Preserve
+the source log, producer trigger, index function, queue and receipts.
+A new external subscriber reads all retained history. For new local
+subscriptions request replay explicitly to enroll prior occurrences.
 
 ### Compiler-derived page impact
 
@@ -496,7 +565,7 @@ Fresh seed installs the selected scripts. For an offline upgrade from
 the original cutover, stop writers and hosts, compare the old and new
 pins and preserve the existing generation, alias, counters and ledgers.
 Install [impact.sql](src/host/postgres/impact.sql) for `pageImpact` and
-[changes.sql](src/host/postgres/changes.sql) for `changeStreams` or `eventStreams` after
+[changes.sql](src/host/postgres/changes.sql) for `changeStreams`, `externalStreams` or `eventStreams` after
 pinning. Each installation is repeatable against the same pin. Writers
 need access to the captured columns, the parent lookup, page counters
 and keys, and insert and sequence privileges for retained events and

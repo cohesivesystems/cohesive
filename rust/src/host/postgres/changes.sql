@@ -24,21 +24,48 @@ CREATE TABLE IF NOT EXISTS cohesive.stream_receipts (
     FOREIGN KEY(stream,id) REFERENCES cohesive.stream_events
 );
 
--- Capture only selected fields. Identities are allocated per occurrence
--- even for identical payloads. A failed source transaction publishes nothing.
-CREATE OR REPLACE FUNCTION cohesive.capture_update() RETURNS trigger
-LANGUAGE plpgsql SET search_path=pg_catalog AS $$
+-- The original unnamed subscription shared its source ID. Upgrade both
+-- ledgers in place, including in-flight work. The FK still identifies the
+-- immutable payload once, independently of how many consumers receive it.
+DO $upgrade$
+DECLARE rel regclass;
+BEGIN
+    FOREACH rel IN ARRAY ARRAY['cohesive.stream_pending'::regclass,'cohesive.stream_receipts'::regclass] LOOP
+        IF NOT EXISTS (SELECT FROM pg_attribute WHERE attrelid=rel AND attname='subscriber' AND NOT attisdropped) THEN
+            EXECUTE format('ALTER TABLE %s ADD COLUMN subscriber text',rel);
+            EXECUTE format('UPDATE %s SET subscriber=stream',rel);
+            EXECUTE format('ALTER TABLE %s DROP CONSTRAINT %I, ADD PRIMARY KEY(subscriber,id)',
+                rel,(SELECT conname FROM pg_constraint WHERE conrelid=rel AND contype='p'));
+        END IF;
+    END LOOP;
+END $upgrade$;
+
+-- External feeds have no local producer transaction to populate pending.
+-- Offset gaps never acknowledge missing or concurrently committing rows.
+CREATE TABLE IF NOT EXISTS cohesive.stream_seen (
+    subscriber text NOT NULL, id bigint NOT NULL CHECK (id>0), PRIMARY KEY(subscriber,id)
+);
+
+CREATE OR REPLACE FUNCTION cohesive.subscribers(source text) RETURNS SETOF text
+LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
+    SELECT source WHERE NOT EXISTS (SELECT FROM cohesive.deployment WHERE pin ? 'subscriptions')
+    UNION ALL
+    SELECT item->'target'->>'id' FROM cohesive.deployment,
+        jsonb_array_elements(pin->'subscriptions') item WHERE item->>'source'=source
+$$;
+
+-- One projector for locally captured updates and inherited before/after
+-- images. SQL NULL denotes an absent image. Malformed facts abort the batch.
+CREATE OR REPLACE FUNCTION cohesive.project_update(spec jsonb, prior jsonb, current_row jsonb)
+RETURNS jsonb LANGUAGE plpgsql IMMUTABLE SET search_path=pg_catalog AS $$
 DECLARE
-    spec jsonb := TG_ARGV[0]::jsonb;
-    stream_id text := spec->'target'->>'id';
-    prior jsonb := to_jsonb(OLD);
-    current_row jsonb := to_jsonb(NEW);
     watched text := spec->>'changed';
     item jsonb;
     val jsonb;
     result jsonb := '{}';
-    occurrence bigint;
 BEGIN
+    IF prior IS NULL AND current_row IS NULL THEN RAISE EXCEPTION 'missing both row images'; END IF;
+    IF prior IS NULL OR current_row IS NULL THEN RETURN NULL; END IF;
     IF jsonb_typeof(prior->watched) IS DISTINCT FROM 'string'
         OR jsonb_typeof(current_row->watched) IS DISTINCT FROM 'string' THEN
         RAISE EXCEPTION 'invalid change selector';
@@ -50,8 +77,21 @@ BEGIN
         IF jsonb_typeof(val) IS DISTINCT FROM 'string' THEN RAISE EXCEPTION 'invalid change field'; END IF;
         result := result || jsonb_build_object(item->>'label',val);
     END LOOP;
+    RETURN result;
+END $$;
+
+CREATE OR REPLACE FUNCTION cohesive.capture_update() RETURNS trigger
+LANGUAGE plpgsql SET search_path=pg_catalog AS $$
+DECLARE
+    spec jsonb := TG_ARGV[0]::jsonb;
+    stream_id text := spec->'target'->>'id';
+    result jsonb := cohesive.project_update(spec,to_jsonb(OLD),to_jsonb(NEW));
+    occurrence bigint;
+BEGIN
+    IF result IS NULL THEN RETURN NULL; END IF;
     INSERT INTO cohesive.stream_events(stream,payload) VALUES(stream_id,result) RETURNING id INTO occurrence;
-    INSERT INTO cohesive.stream_pending VALUES(stream_id,occurrence);
+    INSERT INTO cohesive.stream_pending(stream,id,subscriber)
+        SELECT stream_id,occurrence,subscriber FROM cohesive.subscribers(stream_id) subscriber;
     RETURN NULL;
 END $$;
 
@@ -64,14 +104,14 @@ DECLARE
 BEGIN
     SELECT pin INTO STRICT model FROM cohesive.deployment;
     INSERT INTO cohesive.consumer_control(consumer)
-        SELECT 'stream:'||(value->'target'->>'id')
-        FROM jsonb_array_elements(model->'eventStreams') ON CONFLICT DO NOTHING;
+        SELECT 'stream:'||subscriber FROM jsonb_array_elements(
+            coalesce(model->'eventStreams','[]') || coalesce(model->'changeStreams','[]') ||
+            coalesce(model->'externalStreams','[]')) item,
+            cohesive.subscribers(item->'target'->>'id') subscriber ON CONFLICT DO NOTHING;
     FOR spec IN SELECT value FROM jsonb_array_elements(model->'changeStreams') LOOP
         slot := slot + 1;
         SELECT value->>'table' INTO STRICT source_table FROM jsonb_array_elements(model->'readTables')
             WHERE value->'subject' = spec->'subject';
-        INSERT INTO cohesive.consumer_control(consumer) VALUES ('stream:'||(spec->'target'->>'id'))
-            ON CONFLICT DO NOTHING;
         EXECUTE format('CREATE OR REPLACE TRIGGER %I AFTER UPDATE ON public.%I
             FOR EACH ROW EXECUTE FUNCTION cohesive.capture_update(%L)',
             'cohesive_stream_'||slot, source_table, spec::text);

@@ -25,6 +25,8 @@ pub(super) struct Binding {
     pub(super) stream_gets: Option<Vec<infra::MaterializedGet>>,
     #[serde(skip)]
     pub(super) controls: std::collections::BTreeMap<String, super::changes::Control>,
+    #[serde(skip)]
+    pub(super) retained: super::retained::Plan,
     /// Admitted producer → event IDs and revisions. Never supplied by the operator.
     #[serde(skip)]
     pub(super) outbox: super::changes::Subscriptions,
@@ -236,6 +238,7 @@ impl PostgresDeployment {
             stream_gets: spec.stream_gets,
             controls: Default::default(),
             outbox: Default::default(),
+            retained: Default::default(),
             page_impact: None,
             publications: spec.publications,
             materialized_gets: spec.materialized_gets,
@@ -261,6 +264,7 @@ impl PostgresDeployment {
         binding.validate(&app)?;
         super::changes::link(&app, &mut binding)?;
         super::cutover::validate(&app, &mut binding)?;
+        binding.retained = super::retained::Plan::link(&binding)?;
         let (app, rules) = qualification::bind(app)?;
         let (expected, remotes) =
             app.storage_plan(&binding.infrastructure, &binding.primary, &rules)?;
