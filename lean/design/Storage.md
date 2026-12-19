@@ -951,7 +951,7 @@ m.exportBackfill [root, target] 3 2
   generation and root, with a PostgreSQL GIN index. The pair is JSON
   encoded so arbitrary text keys cannot alias other inputs. Clearing the
   last request stores an empty array. Unchanged arrays skip updates.
-  GIN membership may collect and sort many matches to serve one page.
+  GIN membership may collect and sort many matches before the first page.
   Statistics refresh runs after promotion and can skip a busy table.
 * `.indexed .reliableBothImages` allows current-owner queries. The
   optional final argument chooses the fallback, defaulting to `.edges`.
@@ -985,6 +985,41 @@ can select a stored strategy while the old generation continues to serve
 reads. Changing the Lean policy changes the artifact digest and requires
 a separate build. The grouped table coexists with the ordered table,
 so no in-place rewrite of legacy dependencies is required.
+
+### Refreshing many owners
+
+[PostgresRootedView.Refresh](../../src/adapters/Cohesive.Adapters.Postgres/PostgresRootedView.cs)
+uses a bounded keyset query per page. Its grouped path specializes a
+single key and takes the distinct union for two keys. It uses an Npgsql
+batch to persist a page. On the previous Rust path the busiest benchmark
+rename visited 4,451 owners in pages of 50 and issued 91 separate grouped
+membership searches, including the terminal empty result.
+
+The [PostgreSQL worker](../../rust/src/host/postgres/rooted/dependencies.rs)
+now opens one forward-only transaction cursor for the grouped route.
+One row per generation and root means an overlap test against both
+encoded keys selects a shared owner once. The worker binds the generation,
+keys and input name. Each `FETCH` uses the admitted page size and checks
+strictly increasing identities across pages. The cursor is private to the
+delivery transaction and closes on commit or rollback. After an error,
+redeliver the change from the beginning.
+
+Only stored group membership uses this snapshot. The generation lock
+excludes other writers, and reconciliation touches only owners already
+visited. Indexed source routes still use fresh keyset reads at READ
+COMMITTED. Ordered edge storage keeps its two bounded seeks. All three
+routes read current root rows separately and finish the page before
+fetching the next. PostgreSQL may sort the full matching set or spill it
+to disk. Only a page of owner IDs crosses the driver boundary at a time.
+A small grouped delivery pays for cursor declaration even if no keys match.
+
+Grouped refreshes now write the documents and reconcile membership in
+one statement. The two writes target separate tables and use the same
+page inputs. A reference can change even when the document stays equal.
+Private build pages retain independent row count checks. For indexed
+leaves the worker collects distinct read keys without building an owner
+list. Intermediate lookups still carry their owners to subsequent rounds,
+including a stored fallback downstream of an indexed reference.
 
 ### Combine PostgreSQL and MongoDB lookups
 

@@ -437,6 +437,31 @@ def strategies(package, call, sql, grouped, indexed):
     sql("update loads set carrier_id=null where id='B'")
     invoke("apply", "1", message=json.dumps({"input": "loads", "after": {"id": "B", "carrierId": None}}))
     assert sql("select cardinality(keys) from cohesive_paged_groups where root='B'") == "0"
+    # Both before/after keys must share one ordered scan. Start with 512
+    # owners across two keys and fail the last write after 170 full pages.
+    sql("""drop index direct;
+           insert into carriers values('é:x','Before');
+           insert into loads select 'owner-'||lpad(i::text,3,'0'),
+               case when i%2=0 then 'é:x' else 'missing' end
+               from generate_series(1,509) i""")
+    invoke("build", "3")
+    assert invoke("status")["sourceLookups"] == []
+    moved = json.dumps({"input": "carriers", "before": {"id": "é:x", "name": "Before"},
+                        "after": {"id": "missing", "name": "After"}})
+    sql("""update carriers set name='After' where id='missing';
+           delete from carriers where id='é:x';
+           alter table cohesive_paged_documents add constraint fail_last
+           check(root <> 'owner-509') not valid""")
+    invoke("apply", "3", message=moved, error="23514")
+    assert invoke("get", "A")["CarrierName"] == "Late"
+    assert invoke("get", "owner-002")["CarrierName"] == "Before"
+    sql("alter table cohesive_paged_documents drop constraint fail_last")
+    invoke("apply", "3", message=moved)
+    assert invoke("get", "owner-002")["CarrierName"] is None
+    assert invoke("get", "owner-509")["CarrierName"] == "After"
+    sql("""delete from loads where id like 'owner-%';
+           update carriers set name='Late' where id='missing';
+           create index direct on loads(carrier_id,id)""")
     # Current-owner routing must never be selected halfway through a stored build.
     invoke("build", "2")
     assert invoke("status")["sourceLookups"] == ["carriers"]
