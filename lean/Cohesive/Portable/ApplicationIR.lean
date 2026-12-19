@@ -135,7 +135,7 @@ inductive Endpoint where
   /-- A point GET with an exact stored-result requirement. -/
   | materialized (name path : String) (view : Materialization)
   /-- An ordered occurrence collection linked at deployment. -/
-  | changesGet (name path : String) (view : Storage.ChangeView)
+  | streamGet (name path : String) (view : Storage.StreamView)
   /-- Named route, including command response policy when applicable. -/
   | http (route : Http)
   /-- A read-only projection of an exact catalog query. -/
@@ -151,7 +151,7 @@ inductive Endpoint where
 
 /-- Exact operation exposed by this endpoint. -/
 def Endpoint.target : Endpoint → Ref
-  | .changesGet _ _ m => m.stream.target
+  | .streamGet _ _ m => m.stream.target
   | .materialized _ _ m => m.projection.target
   | .http route => route.operation.target
   | .transaction _ _ _ target _ _ => target

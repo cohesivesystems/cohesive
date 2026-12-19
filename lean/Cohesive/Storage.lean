@@ -16,8 +16,21 @@ namespace Cohesive.Storage
 open Portable
 open scoped Cohesive.ExpressionSyntax
 
+/-- Narrow a stream to one producer. Membership is checked at authoring time
+and the exact producer and event contract are checked again at deployment. -/
+def eventsFrom (event : EventContract) (op : Command root cmd (.named contracts) outcome)
+    (_ : event ∈ contracts := by decide) : Stream :=
+  .published event (some ⟨op.id, op.revision⟩)
+
 section
 open Lean
+private def eventsKeyword := Parser.nonReservedSymbol "events" (includeIdent := true)
+
+scoped macro:lead eventsKeyword event:term:max : term => `(Stream.events $event)
+scoped syntax:lead atomic(eventsKeyword ident "from") ident : term
+macro_rules
+  | `(events $event:ident from $op:ident) => `(eventsFrom $event $op)
+
 private def changesKeyword := Parser.nonReservedSymbol "changes" (includeIdent := true)
 
 /-- Select before/after fields with lexical binders and no callback in the IR. -/
@@ -39,7 +52,7 @@ macro_rules
         else if binder.getId == new.getId then `(ChangeImage.after)
         else Macro.throwErrorAt field "unknown change image"
       cols := cols.push (← `(($(quote (Schema.label label)), $image, path% $path)))
-    `(ChangeStream.define $id $rev $entity (path% $a) [$cols,*])
+    `(Stream.updates (UpdateProjection.define $id $rev $entity (path% $a) [$cols,*]))
 
 end
 
@@ -48,10 +61,10 @@ scoped macro "materialize" q:term:max "{" &"key" ":=" key:ident ","?
     &"maintenance" ":=" policy:term "}" : term =>
   `(Materialization.define $q (path% $key) $policy)
 
-/-- Materialize retained changes by occurrence, independently of the public GET. -/
+/-- Materialize retained facts by occurrence, independently of the public GET. -/
 scoped macro "materialize" stream:term:max "{" &"identity" ":=" "." &"occurrence" ","?
     &"maintenance" ":=" policy:term "}" : term =>
-  `(ChangeView.mk $stream $policy)
+  `(StreamView.mk $stream $policy)
 
 /-- Nonempty physical key expression. Component boundaries survive composition. -/
 inductive Partition (s : Shape) where

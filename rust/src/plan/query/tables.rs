@@ -382,13 +382,3 @@ pub(crate) fn stored_text(q: &QueryPlan, subject: &crate::plan::Target, column: 
             && matches!(s.fields.resolve(column), Ok((_, Kind::Text)))
     })
 }
-
-impl crate::plan::infra::ChangeStream {
-    pub(crate) fn id(&self) -> &str {
-        &self.target.id
-    }
-
-    pub(crate) fn valid_target(&self) -> bool {
-        crate::plan::model::check_target(&self.target).is_ok()
-    }
-}

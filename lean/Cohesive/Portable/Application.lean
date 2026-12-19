@@ -1,5 +1,5 @@
 import Cohesive.Portable.IR
-import Cohesive.Storage.Changes
+import Cohesive.Storage.Streams
 import Cohesive.Portable.Navigation
 import Cohesive.Portable.RuntimeWire
 import Cohesive.Portable.WorkflowIR
@@ -1071,7 +1071,7 @@ inductive Endpoint where
   /-- Read a maintained query result by identity. Deployment must supply its store. -/
   | materialized (name path : String) (view : Storage.Materialization)
   /-- Read the delivered occurrence collection of this exact stream. -/
-  | changesGet (name path : String) (view : Storage.ChangeView)
+  | streamGet (name path : String) (view : Storage.StreamView)
   /-- Expose a full decision including the resulting state, events and references.
   Declared entities take the partition from the URL on this explicit binding only. -/
   | decision {s : Schema} {root : Binding s} {cmd : Schema} {event : Events} {outcome : Contract}
@@ -1119,8 +1119,8 @@ structure HttpHandler (method : IR.Application.Method) where
   /-- Specialize the operation to a named route. -/
   bind : String → String → Responses → Endpoint
 
-instance : Coe Storage.ChangeView (HttpHandler .get) :=
-  ⟨fun v => ⟨Unit, fun name path _ => .changesGet name path v⟩⟩
+instance : Coe Storage.StreamView (HttpHandler .get) :=
+  ⟨fun v => ⟨Unit, fun name path _ => .streamGet name path v⟩⟩
 
 instance : Coe Storage.Materialization (HttpHandler .get) :=
   ⟨fun v => ⟨Unit, fun name path _ => .materialized name path v⟩⟩

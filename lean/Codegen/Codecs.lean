@@ -118,7 +118,7 @@ private def infraNames : List Name :=
    ``Cohesive.Storage.Freshness, ``Cohesive.Storage.Maintenance, ``Cohesive.Infra.PublicationPlan, ``Cohesive.Infra.MaterializedTable,
    ``Cohesive.Infra.MaterializedGet, ``Cohesive.Infra.BackfillPlan, ``Cohesive.Infra.BatchRate, ``Cohesive.Infra.BatchState, ``Cohesive.Infra.BatchStatus,
    ``Cohesive.Infra.PagePublication, ``Cohesive.Storage.ChangeImage, ``Cohesive.Storage.ChangeColumn,
-   ``Cohesive.Storage.ChangeStream, ``Cohesive.Storage.ChangeView, ``Cohesive.Infra.ChangeStore,
+   ``Cohesive.Storage.UpdateProjection, ``Cohesive.Storage.Stream, ``Cohesive.Storage.StreamView, ``Cohesive.Infra.StreamStore,
    ``Cohesive.Infra.IncrementalPages, ``Cohesive.Infra.Infrastructure, ``Cohesive.Infra.DeploymentSpec, ``Cohesive.Infra.Gap]
 
 private def nativeName (n : Name) := processNames.contains n || journalNames.contains n
@@ -287,6 +287,8 @@ private def operand (parent ctor : Name) (ty result : Expr) (params : Array Expr
   if [``Cohesive.Bounds.length, ``Wire.Test.length, ``Wire.Test.count].contains ctor &&
       ty.isConstOf ``Nat then return "u32"
   if parent == ``Wire.Kind && (← isDefEq ty (mkConst ``Wire.Layout)) then return "Box<Shape>"
+  -- Stream.published references the contract already linked from its command.
+  if parent == ``Cohesive.Storage.Stream && ty.isConstOf ``Cohesive.EventContract then return "Target"
   return ← rustType ty params
 
 -- Retain exact persisted tags while avoiding repeated policy names in Rust.

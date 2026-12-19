@@ -167,6 +167,8 @@ def main():
         with temporary_postgres("postgres:17-alpine") as (url, _):
             qualify("live_storage_contract", url, args.artifact)
         with temporary_postgres("postgres:17-alpine") as (url, _):
+            qualify("live_transition_outbox", url, args.artifact)
+        with temporary_postgres("postgres:17-alpine") as (url, _):
             qualify("live_serialized_commands", url, args.artifact)
     seed = dict(orders=[dict(id="submitted", status="Submitted"),
                         dict(id="Café 1", status="Submitted"), dict(id="fault", status="Draft")],
