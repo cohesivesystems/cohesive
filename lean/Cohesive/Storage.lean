@@ -16,10 +16,42 @@ namespace Cohesive.Storage
 open Portable
 open scoped Cohesive.ExpressionSyntax
 
+section
+open Lean
+private def changesKeyword := Parser.nonReservedSymbol "changes" (includeIdent := true)
+
+/-- Select before/after fields with lexical binders and no callback in the IR. -/
+scoped syntax:lead atomic(changesKeyword str num ident "fun") ident ident "=>" "{"
+    "where" ident "!=" ident "select" "{" (ident ":=" ident),+ "}" "}" : term
+
+macro_rules
+  | `(changes $id:str $rev:num $entity:ident fun $old:ident $new:ident => {
+      where $left:ident != $right:ident select { $[$labels:ident := $fields:ident],* } }) => do
+    if old.getId == new.getId then Macro.throwErrorAt new "expected distinct image binders"
+    let a ← ExpressionSyntax.scopedPath old left
+    let b ← ExpressionSyntax.scopedPath new right
+    unless a.getId == b.getId do Macro.throwErrorAt right "expected the same field on both images"
+    Schema.checkFieldNames labels
+    let mut cols := #[]
+    for label in labels, field in fields do
+      let (binder, path) ← ExpressionSyntax.splitField field "expected an image field"
+      let image ← if binder.getId == old.getId then `(ChangeImage.before)
+        else if binder.getId == new.getId then `(ChangeImage.after)
+        else Macro.throwErrorAt field "unknown change image"
+      cols := cols.push (← `(($(quote (Schema.label label)), $image, path% $path)))
+    `(ChangeStream.define $id $rev $entity (path% $a) [$cols,*])
+
+end
+
 /-- Select the logical key from the projection, without naming a table or route. -/
 scoped macro "materialize" q:term:max "{" &"key" ":=" key:ident ","?
     &"maintenance" ":=" policy:term "}" : term =>
   `(Materialization.define $q (path% $key) $policy)
+
+/-- Materialize retained changes by occurrence, independently of the public GET. -/
+scoped macro "materialize" stream:term:max "{" &"identity" ":=" "." &"occurrence" ","?
+    &"maintenance" ":=" policy:term "}" : term =>
+  `(ChangeView.mk $stream $policy)
 
 /-- Nonempty physical key expression. Component boundaries survive composition. -/
 inductive Partition (s : Shape) where

@@ -56,11 +56,11 @@ mod import;
 mod indexes;
 pub use deployment::PostgresDeployment;
 use deployment::{Binding, Settings};
+mod changes;
 mod concurrency;
 mod partition;
 mod publication;
 mod qualification;
-mod reassignment;
 mod recovery;
 #[cfg(test)]
 mod recovery_tests;
@@ -82,7 +82,7 @@ mod tests;
 pub struct PostgresApplication {
     app: Application,
     cutover: Option<cutover::Publication>,
-    review_worker: std::sync::OnceLock<Worker>,
+    stream_workers: std::sync::OnceLock<Vec<Worker>>,
     backfill_worker: std::sync::OnceLock<Worker>,
     publication_worker: std::sync::OnceLock<Vec<Worker>>,
     dispatcher: tokio::sync::OnceCell<admission::Dispatcher>,
@@ -162,7 +162,7 @@ impl PostgresApplication {
         let pool = Self::postgres_pool(url, commit)?;
         Ok(Self {
             cutover: None,
-            review_worker: Default::default(),
+            stream_workers: Default::default(),
             backfill_worker: Default::default(),
             publication_worker: Default::default(),
             dispatcher: tokio::sync::OnceCell::new(),
@@ -214,8 +214,17 @@ impl PostgresApplication {
             if let Some(plan) = &i.page_publication {
                 pin["pagePublication"] = json!(plan);
             }
-            if let Some(plan) = &i.reassignment {
-                pin["reassignment"] = json!(plan);
+            if !binding.streams().is_empty() {
+                pin["changeStreams"] = json!(
+                    binding
+                        .streams()
+                        .iter()
+                        .map(|s| &s.view.stream)
+                        .collect::<Vec<_>>()
+                );
+            }
+            if let Some(routes) = &binding.page_impact {
+                pin["pageImpact"] = json!(routes);
             }
             if let Some(plan) = &i.backfill {
                 pin["backfill"] = json!(plan);
@@ -377,7 +386,7 @@ impl PostgresApplication {
             }
         }
         sqlx::query("INSERT INTO cohesive.deployment VALUES ($1)")
-            .bind(pin)
+            .bind(&pin)
             .execute(&mut *tx)
             .await
             .map_err(database)?;
@@ -395,8 +404,14 @@ impl PostgresApplication {
                 .await
                 .map_err(database)?;
         }
-        if self.reassignment().is_some() {
-            sqlx::raw_sql(include_str!("postgres/reassignment.sql"))
+        if pin.get("pageImpact").is_some() {
+            sqlx::raw_sql(include_str!("postgres/impact.sql"))
+                .execute(&mut *tx)
+                .await
+                .map_err(database)?;
+        }
+        if pin.get("changeStreams").is_some() {
+            sqlx::raw_sql(include_str!("postgres/changes.sql"))
                 .execute(&mut *tx)
                 .await
                 .map_err(database)?;

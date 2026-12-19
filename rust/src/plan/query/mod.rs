@@ -2,6 +2,8 @@
 //! the artifact envelope, source selectors, enum catalog and expression engine.
 mod access;
 #[cfg(feature = "databases")]
+pub(crate) mod impact;
+#[cfg(feature = "databases")]
 mod lookup;
 #[cfg(feature = "databases")]
 pub(crate) mod tables;

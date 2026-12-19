@@ -3859,25 +3859,58 @@ pub(crate) mod infra {
     }
 
     #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+    pub(crate) enum ChangeImage {
+        #[serde(rename = "after")]
+        After,
+        #[serde(rename = "before")]
+        Before,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
     #[serde(deny_unknown_fields)]
-    pub(crate) struct Reassignment {
+    pub(crate) struct ChangeColumn {
+        pub(crate) label: String,
+        pub(crate) image: ChangeImage,
+        pub(crate) field: String,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
+    pub(crate) struct ChangeStream {
+        pub(crate) target: Target,
         pub(crate) subject: Target,
-        pub(crate) key: String,
-        pub(crate) column: String,
-        pub(crate) parent: Target,
-        #[serde(rename = "parentKey")]
-        pub(crate) parent_key: String,
-        #[serde(rename = "keyLabel")]
-        pub(crate) key_label: String,
-        #[serde(rename = "previousLabel")]
-        pub(crate) previous_label: String,
-        #[serde(rename = "currentLabel")]
-        pub(crate) current_label: String,
-        pub(crate) reviews: String,
-        #[serde(rename = "reviewControl")]
-        pub(crate) review_control: String,
-        #[serde(rename = "pageControl")]
-        pub(crate) page_control: String,
+        pub(crate) changed: String,
+        pub(crate) columns: Vec<ChangeColumn>,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
+    pub(crate) struct ChangeView {
+        pub(crate) stream: ChangeStream,
+        pub(crate) maintenance: Maintenance,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
+    pub(crate) struct ChangeStore {
+        pub(crate) view: ChangeView,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::plan::model::present"
+        )]
+        pub(crate) control: Option<String>,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
+    pub(crate) struct IncrementalPages {
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::plan::model::present"
+        )]
+        pub(crate) control: Option<String>,
     }
 
     #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -3911,12 +3944,20 @@ pub(crate) mod infra {
             deserialize_with = "crate::plan::model::present"
         )]
         pub(crate) page_publication: Option<PagePublication>,
+        #[serde(rename = "changeStores")]
         #[serde(
             default,
             skip_serializing_if = "Option::is_none",
             deserialize_with = "crate::plan::model::present"
         )]
-        pub(crate) reassignment: Option<Reassignment>,
+        pub(crate) change_stores: Option<Vec<ChangeStore>>,
+        #[serde(rename = "incrementalPages")]
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::plan::model::present"
+        )]
+        pub(crate) incremental_pages: Option<IncrementalPages>,
         pub(crate) materializations: Vec<T>,
         pub(crate) entities: EntityExecution,
         pub(crate) processes: ProcessExecution,
@@ -3934,6 +3975,13 @@ pub(crate) mod infra {
         pub(crate) publications: Vec<PublicationPlan>,
         #[serde(rename = "materializedGets")]
         pub(crate) materialized_gets: Vec<MaterializedGet>,
+        #[serde(rename = "changeGets")]
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::plan::model::present"
+        )]
+        pub(crate) change_gets: Option<Vec<MaterializedGet>>,
         pub(crate) program: F,
     }
 

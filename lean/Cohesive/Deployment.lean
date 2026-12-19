@@ -203,36 +203,18 @@ def publishPages (endpoint : String) (entity : Entity s) (key : Path s.shape tex
   ⟨endpoint, ⟨entity.id, entity.revision⟩, key.directName.getD "", items,
     connection, alias, control, maxKeys⟩
 
-/-- A committed change of parent has two independent interpretations. Retain
-each occurrence for review and invalidate the pages of both parents. This
-profile assumes a serial writer and that a child's contribution to the view
-is confined to the page selected by its parent. -/
-structure Reassignment where
-  /-- External child source and its single stored key. -/
-  subject : IR.Ref
-  key : String
-  /-- Direct child field referencing the publication source's single key. -/
-  column : String
-  parent : IR.Ref
-  parentKey : String
-  /-- Review projection labels alongside the stable occurrence field `id`. -/
-  keyLabel : String
-  previousLabel : String
-  currentLabel : String
-  /-- GET collection and two independent POST control prefixes. -/
-  reviews : String
-  reviewControl : String
-  pageControl : String
+/-- Retain one stream on the synchronous coordinator. Replay and pause
+are independent of whether the application exposes any GETs. -/
+structure ChangeStore where
+  view : Storage.ChangeView
+  control? : Option String := none
   deriving Lean.ToJson
 
-/-- Assert the child-to-page dependency explicitly. The deployment checks
-the exact revisions, physical keys, text selectors and route disjointness. -/
-def trackReassignments (child : Entity s) (key column : Path s.shape text)
-    (parent : Entity t) (parentKey : Path t.shape text)
-    (keyLabel previousLabel currentLabel reviews reviewControl pageControl : String) : Reassignment :=
-  ⟨⟨child.id, child.revision⟩, key.directName.getD "", column.directName.getD "",
-    ⟨parent.id, parent.revision⟩, parentKey.directName.getD "",
-    keyLabel, previousLabel, currentLabel, reviews, reviewControl, pageControl⟩
+/-- Enable query-derived impact analysis, falling back to all enrolled keys
+for unproven sources. Control exposure is optional. -/
+structure IncrementalPages where
+  control? : Option String := none
+  deriving Lean.ToJson
 
 /-- One versioned composition. Source declarations retain typed storage bindings.
 Only a checked deployment projects them into host placements. -/
@@ -253,8 +235,10 @@ structure Infrastructure (P : Type := Storage.Binding) (I : Type := Storage.Impo
   backfill? : Option B := none
   /-- Optional online cutover of one bounded collection view to Elasticsearch. -/
   pagePublication? : Option PagePublication := none
-  /-- Optional retained moves and per-parent page invalidation. -/
-  reassignment? : Option Reassignment := none
+  /-- Independently replayable occurrence collections. -/
+  changeStores? : Option (List ChangeStore) := none
+  /-- Optional selective refresh for the published query. -/
+  incrementalPages? : Option IncrementalPages := none
   /-- One physical placement per maintained query. Routing is owned by APIs. -/
   materializations : List M := []
   /-- How entity writes are serialized. -/
@@ -485,6 +469,8 @@ structure DeploymentSpec (M : Type) where
   publications : List PublicationPlan
   /-- GET aliases, possibly empty, in API declaration order. -/
   materializedGets : List MaterializedGet
+  /-- Deployment-only collection GETs, keyed by stream identity. -/
+  changeGets? : Option (List MaterializedGet)
   /-- Verified application model. -/
   program : M
   deriving Lean.ToJson
@@ -503,30 +489,57 @@ private def Deployment.prepare (d : Deployment) : Except String (DeploymentSpec 
       let some t := tables.find? (·.subject == target) | throw s!"unbound backfill output {target.id}"
       if destinations.contains t.table then throw "backfill requires distinct physical tables"
       destinations := t.table :: destinations
-  if d.infrastructure.reassignment?.isSome && d.infrastructure.pagePublication?.isNone then
-    throw "reassignment requires a page publication"
-  if let some p := d.infrastructure.pagePublication? then
+  let stores := d.infrastructure.changeStores?.getD []
+  let mut changeGets := []
+  if d.infrastructure.incrementalPages?.isSome && d.infrastructure.pagePublication?.isNone then
+    throw "incremental refresh requires page publication"
+  if d.infrastructure.changeStores?.isSome && stores.isEmpty then throw "empty change store list"
+  if d.infrastructure.pagePublication?.isSome || !stores.isEmpty ||
+      d.application.apis.any (fun api => api.endpoints.any (· matches .changesGet ..)) then
     let linked ← d.application.lower
-    let valid := fun (n : String) => !n.isEmpty &&
-      n.toList.all (fun c => c.isAlphanum || c == '-' || c == '_')
     unless d.infrastructure.coordinator?.any (·.durability == .synchronous) &&
-        d.infrastructure.resources.length == 1 &&
-        d.infrastructure.coordinator?.all (·.connection != p.connection) &&
-        valid p.connection && valid p.alias && p.alias == p.alias.toLower &&
-        p.alias.utf8ByteSize <= 200 && p.alias.toList.head?.any Char.isAlphanum &&
-        !p.items.isEmpty && p.items != p.column && 0 < p.maxKeys && p.maxKeys <= 1024 &&
-        p.control.startsWith "/" && ((p.control.splitOn "/").drop 1).all valid do
-      throw "invalid page publication resource, document, key bound or control"
-    let mut paths := [p.control]
-    if let some r := d.infrastructure.reassignment? then
-      let labels := ["id", r.keyLabel, r.previousLabel, r.currentLabel]
-      unless labels.all valid && labels.eraseDups.length == labels.length do
-        throw "expected distinct reassignment labels"
-      paths := paths ++ [r.reviews, r.reviewControl ++ "/pause", r.reviewControl ++ "/resume",
-        r.reviewControl ++ "/replay", r.pageControl ++ "/pause", r.pageControl ++ "/resume"]
+        d.infrastructure.resources.length == 1 do throw "capture requires one synchronous coordinator"
+    let mut paths := []
+    let mut ids := []
+    for store in stores do
+      let stream := store.view.stream
+      let id := stream.target.id
+      unless !id.isEmpty && !id.contains ' ' && 0 < stream.target.revision &&
+          stream.target.revision < 2^53 && !ids.contains id do
+        throw s!"invalid or duplicate stream '{id}'"
+      ids := id :: ids
+      unless store.view.maintenance == .asynchronous .eventual do
+        throw s!"{id}: expected asynchronous eventual occurrence delivery"
+      let labels := "id" :: stream.columns.map (·.label)
+      unless !stream.columns.isEmpty && labels.all Get.validPartition && labels.eraseDups == labels do
+        throw s!"{id}: expected distinct nonempty projection labels excluding id"
+      unless (d.infrastructure.readTables?.getD []).any (·.subject == stream.subject) do
+        throw s!"{id}: missing exact change source"
+      if let some path := store.control? then
+        paths := paths ++ [path ++ "/pause", path ++ "/resume", path ++ "/replay"]
+    for endpoint in linked.endpoints do
+      if let .changesGet name path required := endpoint then
+        unless stores.any (·.view == required) do throw s!"{name}: missing matching change store"
+        changeGets := MaterializedGet.mk name path required.stream.target :: changeGets
+    if let some p := d.infrastructure.pagePublication? then
+      unless d.infrastructure.coordinator?.all (·.connection != p.connection) &&
+          Get.validPartition p.connection && Get.validPartition p.alias && p.alias == p.alias.toLower &&
+          p.alias.utf8ByteSize <= 200 && p.alias.toList.head?.any Char.isAlphanum &&
+          !p.items.isEmpty && p.items != p.column && 0 < p.maxKeys && p.maxKeys <= 1024 do
+        throw "invalid page publication resource, document or key bound"
+      paths := p.control :: paths
+      if let some path := d.infrastructure.incrementalPages?.bind (·.control?) then
+        paths := paths ++ [path ++ "/pause", path ++ "/resume"]
+      let some (.view _ _ target policy) := linked.endpoints.find? (fun
+        | .view name .. => name == p.endpoint | _ => false) | throw "expected ordered GET view"
+      let some q := linked.queries.find? (·.target == target) | throw "missing publication query"
+      unless policy.parent.isNone && policy.take?.isSome && policy.columns.all (·.2.steps.isEmpty) &&
+          (d.infrastructure.readTables?.getD []).any (·.subject == p.subject) &&
+          q.definition.sources.any (·.id == p.subject.id) do
+        throw "expected bounded array view over publication key source"
     unless paths.eraseDups.length == paths.length do throw "duplicate consumer route"
     for route in paths do
-      unless route.startsWith "/" && ((route.splitOn "/").drop 1).all valid do
+      unless route.startsWith "/" && ((route.splitOn "/").drop 1).all Get.validPartition do
         throw "invalid consumer route"
       let parts := IR.Application.Segment.parse route
       for endpoint in linked.endpoints do
@@ -536,21 +549,6 @@ private def Deployment.prepare (d : Deployment) : Except String (DeploymentSpec 
         for path in [b.path, b.path ++ "/pause", b.path ++ "/resume"] do
           if IR.Application.Segment.overlaps true parts (IR.Application.Segment.parse path) then
             throw "publication control overlaps backfill"
-    let some (.view _ _ target policy) := linked.endpoints.find? (fun
-      | .view name .. => name == p.endpoint | _ => false) | throw "expected ordered GET view"
-    let some q := linked.queries.find? (·.target == target) | throw "missing publication query"
-    unless policy.parent.isNone && policy.take?.isSome && policy.columns.all (·.2.steps.isEmpty) &&
-        (d.infrastructure.readTables?.getD []).any (·.subject == p.subject) &&
-        q.definition.sources.any (·.id == p.subject.id) do
-      throw "expected bounded array view over publication key source"
-    if let some r := d.infrastructure.reassignment? then
-      let tables := d.infrastructure.readTables?.getD []
-      let some child := tables.find? (·.subject == r.subject) | throw "missing reassignment child"
-      let some parent := tables.find? (·.subject == r.parent) | throw "missing reassignment parent"
-      unless r.parent == p.subject && r.column != r.key && child.keys == [r.key] &&
-          parent.keys == [r.parentKey] && q.definition.sources.any (·.id == r.subject.id) &&
-          (tables.filter (·.table == child.table)).length == 1 && child.table != parent.table do
-        throw "expected single-key reassignment inputs in the published query"
   if let some tables := d.infrastructure.readTables? then
     let linked ← d.application.lower
     if let some b := backfill? then
@@ -580,9 +578,12 @@ private def Deployment.prepare (d : Deployment) : Except String (DeploymentSpec 
             if let some p := d.infrastructure.pagePublication? then
               if p.subject == ref && !columns.any (fun (n, k) => n == p.column && (k matches .text)) then
                 throw "expected direct stored text publication key"
-            if let some r := d.infrastructure.reassignment? then
-              if r.subject == ref && !columns.any (fun (n, k) => n == r.column && (k matches .text)) then
-                throw "expected direct stored text reassignment column"
+            for store in stores do
+              let stream := store.view.stream
+              if stream.subject == ref then
+                for field in stream.changed :: stream.columns.map (·.field) do
+                  unless columns.any (fun (n, k) => n == field && (k matches .text)) do
+                    throw s!"{stream.target.id}: expected stored text field '{field}'"
             if let some b := backfill? then b.checkOutput ref columns
             for key in t.keys do
               unless columns.any (fun (n, k) => n == key && (k matches .text)) do
@@ -664,7 +665,8 @@ private def Deployment.prepare (d : Deployment) : Except String (DeploymentSpec 
     throw "insert, upsert and invoke require a single PostgreSQL authority"
   let infra := { d.infrastructure with
     placements, imports, backfill?, materializations := materializations.toList }
-  return ⟨deploymentProfile, infra, ws, publications, gets.toList, ()⟩
+  return ⟨deploymentProfile, infra, ws, publications, gets.toList,
+    if changeGets.isEmpty then none else some changeGets.reverse, ()⟩
 
 /-- Compile the static part of the assurance report independently of live observations. -/
 def Deployment.assurance (d : Deployment) : Except String (List Witness) :=

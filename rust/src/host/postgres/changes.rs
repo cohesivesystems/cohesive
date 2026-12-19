@@ -1,0 +1,268 @@
+//! Retained updates and asynchronous occurrence materializations. The same
+//! row lock implements independent pause barriers for pages and each stream.
+use super::{Application, Binding, Json, PostgresApplication, Result, Worker, database, infra};
+use crate::plan::{application::overlaps, query::tables::stored_text, valid_id};
+use infra::{ChangeStore, Freshness, Maintenance};
+use std::{collections::BTreeSet, sync::Arc, time::Duration};
+
+#[derive(Clone, Copy)]
+pub(super) enum Consumer {
+    Pages,
+    Stream(usize),
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum Control {
+    Read(usize),
+    Replay(usize),
+    Pause(Consumer),
+    Resume(Consumer),
+}
+
+impl Binding {
+    pub(super) fn streams(&self) -> &[ChangeStore] {
+        self.infrastructure
+            .change_stores
+            .as_deref()
+            .unwrap_or_default()
+    }
+}
+
+/// Bind each collection to the exact store. Controls and public GETs share
+/// route admission with publication, imports and ordinary application APIs.
+pub(super) fn link(app: &Application, b: &mut Binding) -> Result<()> {
+    use Control::*;
+    let i = &b.infrastructure;
+    let mut routes = std::collections::BTreeMap::new();
+    let mut add = |path: String, op| -> Result<()> {
+        if !path
+            .strip_prefix('/')
+            .is_some_and(|s| s.split('/').all(valid_id))
+            || i.page_publication
+                .as_ref()
+                .is_some_and(|p| path == p.control)
+            || app.routes.iter().any(|r| overlaps(&r.path, &path, true))
+            || b.backfill
+                .as_ref()
+                .is_some_and(|job| job.paths.iter().any(|r| overlaps(r, &path, true)))
+            || routes.insert(path, op).is_some()
+        {
+            return Err("invalid or overlapping consumer route".into());
+        }
+        Ok(())
+    };
+    if let Some(policy) = &i.incremental_pages {
+        if i.page_publication.is_none() {
+            return Err("incremental refresh requires page publication".into());
+        }
+        if let Some(path) = &policy.control {
+            add(format!("{path}/pause"), Pause(Consumer::Pages))?;
+            add(format!("{path}/resume"), Resume(Consumer::Pages))?;
+        }
+    }
+    if i.change_stores.is_some()
+        && (b.streams().is_empty()
+            || i.resources.len() != 1
+            || b.primary.durability != infra::Durability::Synchronous)
+    {
+        return Err("expected nonempty streams on one synchronous coordinator".into());
+    }
+    let mut ids = BTreeSet::new();
+    for (slot, store) in b.streams().iter().enumerate() {
+        let s = &store.view.stream;
+        let id = s.id();
+        if !s.valid_target()
+            || id.contains('\0')
+            || !ids.insert(id)
+            || store.view.maintenance != Maintenance::Asynchronous(Freshness::Eventual)
+            || !i
+                .read_tables
+                .iter()
+                .flatten()
+                .any(|t| t.subject == s.subject)
+        {
+            return Err(format!(
+                "{id}: invalid change source, identity or delivery policy"
+            ));
+        }
+        let stored = |field: &str| {
+            app.queries()
+                .any(|(_, q)| stored_text(q, &s.subject, field))
+        };
+        let mut labels = BTreeSet::from(["id"]);
+        if !stored(&s.changed)
+            || s.columns.is_empty()
+            || s.columns
+                .iter()
+                .any(|c| !valid_id(&c.label) || !labels.insert(&c.label) || !stored(&c.field))
+        {
+            return Err(format!(
+                "{id}: invalid update selector or occurrence projection"
+            ));
+        }
+        if let Some(path) = &store.control {
+            add(format!("{path}/pause"), Pause(Consumer::Stream(slot)))?;
+            add(format!("{path}/resume"), Resume(Consumer::Stream(slot)))?;
+            add(format!("{path}/replay"), Replay(slot))?;
+        }
+    }
+    let mut names = BTreeSet::new();
+    for get in b.change_gets.iter().flatten() {
+        if !valid_id(&get.name)
+            || !names.insert(&get.name)
+            || app.routes.iter().any(|r| r.name == get.name)
+        {
+            return Err("invalid or duplicate stream GET".into());
+        }
+        let slot = b
+            .streams()
+            .iter()
+            .position(|s| s.view.stream.target == get.target)
+            .ok_or("missing exact change store")?;
+        add(get.path.clone(), Read(slot))?;
+    }
+    b.controls = routes;
+    Ok(())
+}
+
+impl PostgresApplication {
+    fn streams(&self) -> &[ChangeStore] {
+        self.deployment.as_ref().map_or(&[], Binding::streams)
+    }
+
+    fn stream_id(&self, slot: usize) -> &str {
+        self.streams()[slot].view.stream.id()
+    }
+
+    fn consumer_name(&self, consumer: Consumer) -> String {
+        match consumer {
+            Consumer::Pages => "pages".into(),
+            Consumer::Stream(slot) => format!("stream:{}", self.stream_id(slot)),
+        }
+    }
+
+    /// Hold until commit, including any remote acknowledgements.
+    pub(super) async fn acquire_consumer(
+        &self,
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        consumer: Consumer,
+    ) -> Result<bool> {
+        sqlx::query_scalar(
+            "SELECT NOT paused FROM cohesive.consumer_control WHERE consumer=$1 FOR UPDATE",
+        )
+        .bind(self.consumer_name(consumer))
+        .fetch_one(&mut **tx)
+        .await
+        .map_err(database)
+    }
+
+    pub(super) fn start_streams(self: &Arc<Self>) {
+        self.stream_workers.get_or_init(|| {
+            (0..self.streams().len())
+                .map(|slot| {
+                    let weak = Arc::downgrade(self);
+                    Worker(tokio::spawn(async move {
+                        while let Some(host) = weak.upgrade() {
+                            match host.deliver(slot).await {
+                                Ok(true) => continue,
+                                Ok(false) => (),
+                                Err(reason) => {
+                                    eprintln!("stream {} retry: {reason}", host.stream_id(slot))
+                                }
+                            }
+                            drop(host);
+                            tokio::time::sleep(Duration::from_millis(100)).await;
+                        }
+                    }))
+                })
+                .collect()
+        });
+    }
+
+    /// Commit membership with dequeue. Replays can insert zero receipts
+    /// even for a full batch, so count dequeues when deciding whether to poll.
+    async fn deliver(&self, slot: usize) -> Result<bool> {
+        const BATCH: i64 = 64;
+        let mut tx = self.pool.begin().await.map_err(database)?;
+        if !self
+            .acquire_consumer(&mut tx, Consumer::Stream(slot))
+            .await?
+        {
+            return Ok(false);
+        }
+        let delivered: i64 = sqlx::query_scalar(
+            "WITH batch AS (
+               DELETE FROM cohesive.stream_pending WHERE stream=$1 AND id IN
+                  (SELECT id FROM cohesive.stream_pending WHERE stream=$1 ORDER BY id LIMIT $2)
+               RETURNING stream,id
+             ), receipts AS (
+               INSERT INTO cohesive.stream_receipts SELECT stream,id FROM batch ON CONFLICT DO NOTHING
+             ) SELECT count(*) FROM batch"
+        )
+        .bind(self.stream_id(slot))
+        .bind(BATCH)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(database)?;
+        tx.commit().await.map_err(database)?;
+        Ok(delivered == BATCH)
+    }
+
+    pub(super) async fn consumer_control(&self, op: Control) -> Result<Json> {
+        match op {
+            Control::Read(slot) => {
+                let rows = sqlx::query_scalar(
+                    "SELECT payload || jsonb_build_object('id',id::text) FROM cohesive.stream_events
+                     JOIN cohesive.stream_receipts USING(stream,id) WHERE stream=$1 ORDER BY id"
+                )
+                .bind(self.stream_id(slot))
+                .fetch_all(&self.pool)
+                .await
+                .map_err(database)?;
+                return Ok(Json::Array(rows));
+            }
+            Control::Replay(slot) => {
+                sqlx::query("INSERT INTO cohesive.stream_pending SELECT stream,id FROM cohesive.stream_events
+                    WHERE stream=$1 ORDER BY id ON CONFLICT DO NOTHING")
+                    .bind(self.stream_id(slot)).execute(&self.pool).await.map_err(database)?;
+            }
+            Control::Pause(c) | Control::Resume(c) => {
+                sqlx::query("UPDATE cohesive.consumer_control SET paused=$2 WHERE consumer=$1 RETURNING consumer")
+                    .bind(self.consumer_name(c)).bind(matches!(op, Control::Pause(_)))
+                    .fetch_one(&self.pool).await.map_err(database)?;
+            }
+        }
+        Ok(Json::Null)
+    }
+
+    /// Check the trigger's owning table and complete pinned projection,
+    /// including both image selectors, before opening the listener.
+    pub(super) async fn verify_streams(
+        &self,
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    ) -> Result<()> {
+        if self.streams().is_empty() {
+            return Ok(());
+        }
+        let valid: bool = sqlx::query_scalar(
+            "SELECT count(*)=$1 FROM cohesive.deployment d,
+             jsonb_array_elements(d.pin->'changeStreams') WITH ORDINALITY AS stream(spec,n),
+             jsonb_array_elements(d.pin->'readTables') AS src,
+             pg_trigger t JOIN pg_class c ON c.oid=t.tgrelid
+             JOIN pg_namespace ns ON ns.oid=c.relnamespace
+             WHERE src->'subject'=spec->'subject' AND ns.nspname='public' AND c.relname=src->>'table'
+             AND c.relkind='r' AND c.relpersistence='p' AND t.tgenabled IN ('O','A')
+             AND t.tgname='cohesive_stream_'||n AND t.tgtype=17 AND t.tgqual IS NULL
+             AND t.tgfoid='cohesive.capture_update()'::regprocedure
+             AND t.tgargs=convert_to(spec::text,'UTF8')||decode('00','hex')"
+        )
+        .bind(self.streams().len() as i64)
+        .fetch_one(&mut **tx)
+        .await
+        .map_err(database)?;
+        if !valid {
+            return Err("missing or altered change capture".into());
+        }
+        Ok(())
+    }
+}

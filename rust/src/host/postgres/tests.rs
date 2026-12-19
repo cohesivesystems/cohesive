@@ -599,31 +599,34 @@ async fn live_mixed_replay() {
 }
 
 #[test]
-fn move_capture_requires_the_pinned_publication_and_exact_contract() {
+fn change_bindings_are_exact_and_separate_from_page_refresh() {
     let mut spec = storage_fixture();
-    let subject = json!({"id":"fixture/child","revision":1});
-    let parent = json!({"id":"fixture/parent","revision":1});
-    spec["infrastructure"]["reassignment"] = json!({
-        "subject":subject,"key":"code","column":"owner","parent":parent,"parentKey":"code",
-        "keyLabel":"child","previousLabel":"before","currentLabel":"after",
-        "reviews":"/changes","reviewControl":"/reviews","pageControl":"/pages"
-    });
+    spec["infrastructure"]["incrementalPages"] = json!({});
     assert!(
         load(&spec)
             .err()
             .unwrap()
             .contains("requires page publication")
     );
-    spec["infrastructure"]["pagePublication"] = json!({
-        "subject":parent,"column":"site","endpoint":"list","connection":"target",
-        "alias":"published","control":"/activation","items":"rows","maxKeys":4
-    });
+    spec["infrastructure"]
+        .as_object_mut()
+        .unwrap()
+        .remove("incrementalPages");
+    spec["changeGets"] =
+        json!([{"name":"list","path":"/changes","target":{"id":"events","revision":1}}]);
     assert!(
         load(&spec)
             .err()
             .unwrap()
-            .contains("missing reassignment child")
+            .contains("missing exact change store")
     );
-    spec["infrastructure"]["reassignment"]["unchecked"] = json!(true);
+    spec["infrastructure"]["resources"][0]["postgres"]["durability"] = json!("synchronous");
+    spec["infrastructure"]["changeStores"] = json!([{"view":{
+        "maintenance":{"asynchronous":"eventual"},
+        "stream":{"target":{"id":"events","revision":1},"subject":{"id":"absent","revision":1},
+            "changed":"site","columns":[{"label":"oldSite","image":"before","field":"site"}]}
+    }}]);
+    assert!(load(&spec).err().unwrap().contains("invalid change source"));
+    spec["infrastructure"]["changeStores"][0]["view"]["stream"]["unchecked"] = json!(true);
     assert!(load(&spec).is_err());
 }
