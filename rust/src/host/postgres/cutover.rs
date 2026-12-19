@@ -3,6 +3,7 @@
 //! cached, monotonically, so a serving host can lose its source connection.
 mod elastic;
 
+use super::reassignment::{self, Consumer, Control};
 use super::{
     Application, Binding, Json, PostgresApplication, Result, Worker, database, infra, json,
 };
@@ -23,6 +24,7 @@ use std::{
 
 pub(super) struct Publication {
     pub(super) plan: PagePublication,
+    pub(super) controls: std::collections::BTreeMap<String, Control>,
     port: u16,
     index: OnceLock<String>,
     active: AtomicBool,
@@ -31,6 +33,11 @@ pub(super) struct Publication {
 
 pub(super) fn validate(app: &Application, b: &Binding) -> Result<()> {
     let i = &b.infrastructure;
+    let mut paths = Vec::new();
+    if let Some(r) = &i.reassignment {
+        reassignment::validate(app, b, r)?;
+        paths.extend(reassignment::routes(r).map(|(path, _)| path));
+    }
     let Some(p) = &i.page_publication else {
         return Ok(());
     };
@@ -45,19 +52,22 @@ pub(super) fn validate(app: &Application, b: &Binding) -> Result<()> {
         || p.items.is_empty()
         || p.items == p.column
         || !(1..=1024).contains(&p.max_keys)
-        || !p
-            .control
+    {
+        return Err("invalid page publication resource, labels or bound".into());
+    }
+    paths.push(p.control.clone());
+    for (index, path) in paths.iter().enumerate() {
+        if !path
             .strip_prefix('/')
             .is_some_and(|s| s.split('/').all(valid_id))
-        || app
-            .routes
-            .iter()
-            .any(|r| overlaps(&r.path, &p.control, true))
-        || b.backfill
-            .as_ref()
-            .is_some_and(|job| job.paths.iter().any(|r| overlaps(r, &p.control, true)))
-    {
-        return Err("invalid page publication resource, labels, bound or control".into());
+            || paths[..index].contains(path)
+            || app.routes.iter().any(|r| overlaps(&r.path, path, true))
+            || b.backfill
+                .as_ref()
+                .is_some_and(|job| job.paths.iter().any(|r| overlaps(r, path, true)))
+        {
+            return Err("invalid or overlapping publication route".into());
+        }
     }
     let route = app
         .routes
@@ -65,7 +75,7 @@ pub(super) fn validate(app: &Application, b: &Binding) -> Result<()> {
         .find(|r| r.name == p.endpoint)
         .ok_or("missing publication endpoint")?;
     if !matches!(&route.binding,HttpBinding::View(view) if view.publishable())
-        || !matches!(&app.ops[route.operation].action,Action::Catalog(q) if page_source(q,p))
+        || !matches!(&app.ops[route.operation].action,Action::Catalog(q) if page_source(q,&p.subject,&p.column))
         || !i
             .read_tables
             .iter()
@@ -78,9 +88,14 @@ pub(super) fn validate(app: &Application, b: &Binding) -> Result<()> {
 }
 
 impl Publication {
-    pub(super) fn new(port: u16, plan: PagePublication) -> Self {
+    pub(super) fn new(
+        port: u16,
+        plan: PagePublication,
+        moves: Option<&infra::Reassignment>,
+    ) -> Self {
         Self {
             port,
+            controls: moves.into_iter().flat_map(reassignment::routes).collect(),
             index: OnceLock::new(),
             plan,
             active: AtomicBool::new(false),
@@ -151,6 +166,10 @@ impl Publication {
 
     async fn tick(&self, host: &PostgresApplication) -> Result<()> {
         let mut tx = host.pool.begin().await.map_err(database)?;
+        let selective = host.reassignment().is_some();
+        if selective && !Consumer::Pages.acquire(&mut tx).await? {
+            return Ok(());
+        }
         // Serialize publishers separately from writers. Each complete page
         // uses one catalog snapshot. A concurrent commit invalidates this pass.
         let Some((published, epoch)) = sqlx::query_as::<_, (i64, i64)>(
@@ -169,10 +188,20 @@ impl Publication {
         if published == epoch {
             return Ok(());
         }
-        let keys = sqlx::query_scalar::<_, String>(
-            "SELECT key FROM cohesive.page_keys ORDER BY key LIMIT $1",
-        )
-        .bind(self.plan.max_keys as i64 + 1)
+        // Count even clean and retired keys against the deployment budget.
+        // The initial publication and broad invalidations still visit all keys.
+        let limit = self.plan.max_keys as i64 + 1;
+        let keys: Vec<(String, bool)> = if selective {
+            sqlx::query_as(
+                "SELECT key, $2::bigint=0 OR full_since>$2 OR dirty>$2 FROM cohesive.page_keys
+                 CROSS JOIN cohesive.page_epoch ORDER BY key LIMIT $1",
+            )
+            .bind(limit)
+            .bind(published)
+        } else {
+            sqlx::query_as("SELECT key,true FROM cohesive.page_keys ORDER BY key LIMIT $1")
+                .bind(limit)
+        }
         .fetch_all(&mut *tx)
         .await
         .map_err(database)?;
@@ -198,7 +227,10 @@ impl Publication {
             .fetch_one(&mut *tx)
             .await
             .map_err(database)?;
-        for key in keys {
+        for (key, dirty) in keys {
+            if !dirty {
+                continue;
+            }
             elastic::check_key(&key)?;
             let rows = host
                 .acquire_rows_in(
@@ -262,15 +294,40 @@ impl PostgresApplication {
         // pg_trigger.tgtype combines ROW=1, INSERT=4, DELETE=8, UPDATE=16,
         // TRUNCATE=32. Match exact AFTER triggers and their key argument.
         for (schema, name, enroll) in sources {
+            let mut args = Vec::new();
+            let mut trigger = "cohesive.invalidate_pages()";
+            if let Some(r) = self.reassignment()
+                && schema == "public"
+                && tables
+                    .iter()
+                    .any(|t| t.table == name && t.subject == r.subject)
+            {
+                trigger = "cohesive.invalidate_related_pages()";
+                let parent = tables
+                    .iter()
+                    .find(|t| t.subject == r.parent)
+                    .ok_or("missing parent")?;
+                for arg in [
+                    &r.key,
+                    &r.column,
+                    &parent.table,
+                    &r.parent_key,
+                    &target.plan.column,
+                ] {
+                    args.extend_from_slice(arg.as_bytes());
+                    args.push(0);
+                }
+            }
             let valid: bool = sqlx::query_scalar(
                 "SELECT count(*)=CASE WHEN $3 THEN 3 ELSE 2 END
                  FROM pg_trigger t JOIN pg_class c ON c.oid=t.tgrelid
                  JOIN pg_namespace n ON n.oid=c.relnamespace
                  WHERE n.nspname=$1 AND c.relname=$2 AND c.relkind='r' AND c.relpersistence='p'
                    AND t.tgenabled IN ('O','A') AND t.tgqual IS NULL
-                   AND ((t.tgfoid='cohesive.invalidate_pages()'::regprocedure AND
-                        ((t.tgname='cohesive_invalidate' AND t.tgtype=29) OR
-                         (t.tgname='cohesive_truncated' AND t.tgtype=32)))
+                   AND ((t.tgname='cohesive_invalidate' AND t.tgtype=29
+                        AND t.tgfoid=to_regprocedure($5) AND t.tgargs=$6)
+                    OR (t.tgname='cohesive_truncated' AND t.tgtype=32
+                        AND t.tgfoid='cohesive.invalidate_pages()'::regprocedure)
                     OR ($3 AND t.tgname='cohesive_enroll' AND t.tgtype=21 AND
                         t.tgfoid='cohesive.enroll_page()'::regprocedure AND
                         t.tgargs=convert_to($4,'UTF8')||decode('00','hex')))",
@@ -279,6 +336,8 @@ impl PostgresApplication {
             .bind(name)
             .bind(enroll)
             .bind(&target.plan.column)
+            .bind(trigger)
+            .bind(args)
             .fetch_one(&mut **tx)
             .await
             .map_err(database)?;

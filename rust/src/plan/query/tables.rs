@@ -373,12 +373,12 @@ fn advance(complete: Expr) -> Mutation {
 }
 
 /// Resolve the key selector against this view's inputs, excluding synthetic fields.
-pub(crate) fn page_source(q: &QueryPlan, p: &crate::plan::infra::PagePublication) -> bool {
+pub(crate) fn page_source(q: &QueryPlan, subject: &crate::plan::Target, column: &str) -> bool {
     q.source_slots().any(|s| {
-        s.id == p.subject.id
-            && s.revision == p.subject.revision
-            && s.identity != p.column
-            && s.partition != p.column
-            && matches!(s.fields.resolve(&p.column), Ok((_, Kind::Text)))
+        s.id == subject.id
+            && s.revision == subject.revision
+            && s.identity != column
+            && s.partition != column
+            && matches!(s.fields.resolve(column), Ok((_, Kind::Text)))
     })
 }

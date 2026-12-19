@@ -351,3 +351,50 @@ observed case, not a guaranteed bound. Treat loss of the generation or a
 rollback of the version sequence as an operator recovery event. Only first
 publication is supported. Rolling generation replacement and retirement
 require a separate policy.
+
+### Reassignments and independent review delivery
+
+[Picking.reassignment](../lean/Examples/Reassignment.lean) adds a typed
+child-to-parent edge to the published view. When a picking line changes
+orders, both locations may lose an eligible ticket. The base profile would
+replace even an unrelated location's Elasticsearch document. With the
+edge declared, PostgreSQL marks the pages of both parents dirty and retains
+one occurrence per changed row. Reversal followed by the original move
+creates three occurrences. Identical parent values, inserts and deletes
+still affect search but produce no review. Rollback discards both effects.
+
+This profile requires a serial writer, non-null text selectors, single text
+keys, a single coordinator and one hosted publication. The author asserts
+that a child contributes only to the page selected by its parent. Admission
+checks physical bindings against the query inputs and their revisions.
+It cannot establish that semantic dependency for arbitrary queries. Keep
+the base profile for cross-page dependencies. Any parent change, truncation
+or change outside the edge sets a broad watermark that survives subsequent
+selective invalidations. Missing parents contribute no page until assigned.
+
+For an existing cutover, stop writers and hosts. Verify that the sole new
+pin field is `reassignment` and apply the new pin and
+[reassignment.sql](src/host/postgres/reassignment.sql) offline before
+restarting. Keep the existing alias, generation, published epoch and version
+sequence. The installation may be repeated. A fresh seed installs both
+scripts. Writers need read access to the parent, update access to page
+keys and the counter, and insert and identity sequence privileges for the
+move log and pending queue. Capture starts at installation with no synthetic
+history. The host checks the trigger and its column arguments at startup.
+
+Both control prefixes accept empty POSTs to `/pause` and `/resume` (200).
+Each worker holds its own control row through commit. Pause waits for a
+local attempt to settle and survives restart. It cannot recall a request
+already sent to Elasticsearch. The review prefix also accepts `/replay`
+(202), which queues all retained occurrences even while paused. GET on the
+review collection joins delivered IDs to the move log and returns the full
+history in numeric occurrence order with string IDs. Sequence gaps are
+legal. This order matches the benchmark's serial updates and does not
+establish commit order for concurrent writers.
+
+As in the C# repair, a receipt and removal from the queue commit together
+in batches of 64. Redelivery is harmless. This PostgreSQL adapter projects
+the three declared labels with a fixed ordered join. The C# native repair
+uses a parameterless relation. Both log retention and the full response
+grow with history. This is a bounded workload profile with no pruning
+policy or general change-feed API.
