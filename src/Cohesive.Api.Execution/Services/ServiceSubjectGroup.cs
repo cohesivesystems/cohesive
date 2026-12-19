@@ -88,6 +88,15 @@ public sealed class ServiceSubjectBuilder<T> where T : struct, Enum
     /// <summary>Run a subject command and read a typed view only for outcomes mapped with Ok.</summary>
     /// <remarks>The callback receives the admitted context and route subject after commit. The write
     /// grant must cover this view. Scope any additional reads to the admitted subject.</remarks>
+    /// <typeparam name="TView">Typed public representation.</typeparam>
+    /// <param name="id">Service-local operation identity.</param>
+    /// <param name="route">POST route with a required string subject.</param>
+    /// <param name="process">Atomic process consuming the route subject.</param>
+    /// <param name="project">Read the authorized view after successful commit, including declared replays.</param>
+    /// <param name="subject">Required route parameter name, defaulting to id.</param>
+    /// <param name="write">Optional replacement for the inherited command grant.</param>
+    /// <returns>A new builder retaining the group defaults and the added command.</returns>
+    /// <exception cref="ArgumentNullException">Process or view reader is null.</exception>
     public ServiceSubjectBuilder<T> Post<TView>(string id, string route, ProcessModel<string, T> process,
         Func<OperationContext, string, Task<SubjectResult<TView>>> project, string subject = "id",
         ApiAuthorizationRequirement? write = null) where TView : notnull =>

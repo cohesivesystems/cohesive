@@ -407,6 +407,11 @@ public sealed class SubjectProcessResponses<TOutcome> where TOutcome : struct, E
     public SubjectConflict? RollbackConflict { get; }
 
     /// <summary>Project a completed decision. Refusals and empty successes never issue a read.</summary>
+    /// <param name="outcome">Decoded terminal decision.</param>
+    /// <param name="context">Admitted request context.</param>
+    /// <param name="subject">Bound subject key for projected responses.</param>
+    /// <returns>Declared HTTP status and optional public body.</returns>
+    /// <exception cref="InvalidOperationException">Unknown outcome or null projection result.</exception>
     public async ValueTask<(int Status, object? Body)> ProjectAsync(TOutcome outcome, OperationContext context, string subject)
     {
         var response = Alternative(outcome);

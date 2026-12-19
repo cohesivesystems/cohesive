@@ -27,6 +27,10 @@ public sealed class SubjectOutcomes<T> where T : struct, Enum
     internal SubjectConflict? ConflictBody { get; private set; }
 
     /// <summary>Read the typed subject view after commit (200). May include replay outcomes.</summary>
+    /// <param name="value">A successful terminal decision.</param>
+    /// <param name="others">Additional decisions that disclose the same view.</param>
+    /// <returns>This response table for subsequent rules.</returns>
+    /// <exception cref="ArgumentException">A decision is mapped more than once.</exception>
     public SubjectOutcomes<T> Ok(T value, params T[] others)
     {
         Add(value, ApiResultKind.Success);
@@ -35,6 +39,10 @@ public sealed class SubjectOutcomes<T> where T : struct, Enum
     }
 
     /// <summary>Use one coded 409 for all conflicts, strict transition rollbacks and singleton cardinality failures.</summary>
+    /// <param name="value">The business conflict decision.</param>
+    /// <param name="code">Nonblank public code shared by every 409 in the group.</param>
+    /// <returns>This response table for subsequent rules.</returns>
+    /// <exception cref="ArgumentException">Duplicate decision, empty code or mismatched conflict codes.</exception>
     public SubjectOutcomes<T> Conflict(T value, string code)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(code);
@@ -70,6 +78,15 @@ public sealed class SubjectOutcomes<T> where T : struct, Enum
 public static class ServiceSubjectExtensions
 {
     /// <summary>Share the write policy and a five-second command timeout. Atomic isolation comes from each Process.</summary>
+    /// <typeparam name="T">Terminal decision enum.</typeparam>
+    /// <param name="service">Source service declaration.</param>
+    /// <param name="write">Required capability inherited by commands.</param>
+    /// <param name="respond">Exhaustive outcome rules, frozen immediately.</param>
+    /// <param name="read">Optional default grant for separate read routes.</param>
+    /// <param name="access">Shared scope and ownership policy, if known.</param>
+    /// <param name="inputs">Optional validators for request bodies.</param>
+    /// <returns>An immutable builder for this subject group.</returns>
+    /// <exception cref="ArgumentNullException">Service, write grant or response declaration is null.</exception>
     public static ServiceSubjectBuilder<T> Subjects<T>(this ServiceBuilder service, ApiAuthorizationRequirement write,
         Action<SubjectOutcomes<T>> respond, ApiAuthorizationRequirement? read = null,
         IdentityServiceInvocationAuthorization? access = null, IInputValidator? inputs = null) where T : struct, Enum =>

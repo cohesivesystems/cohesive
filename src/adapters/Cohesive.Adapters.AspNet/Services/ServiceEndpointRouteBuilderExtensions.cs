@@ -363,6 +363,9 @@ public static partial class ServiceEndpointRouteBuilderExtensions
     }
 
     /// <summary>Return the same typed view on a standalone read. The read endpoint owns its authorization.</summary>
+    /// <typeparam name="T">Public read representation.</typeparam>
+    /// <param name="result">Typed standalone read result.</param>
+    /// <returns>The view on success, otherwise an empty 404 or 409.</returns>
     public static IResult ToHttpResult<T>(this SubjectResult<T> result) where T : notnull => result.Kind switch
     {
         ApiResultKind.Success => Results.Ok(result.Value),

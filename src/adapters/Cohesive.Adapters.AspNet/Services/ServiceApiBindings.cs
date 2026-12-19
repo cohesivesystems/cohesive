@@ -104,6 +104,15 @@ public static class ServiceApiBindingsEndpointExtensions
     /// <summary>Bind a subject service to prepared storage in an existing host. Each command owns one transaction.</summary>
     /// <remarks>Use AddCohesiveAuthorization for same-named HTTP policies or supply an explicit resolver.
     /// The service still enforces its declared grant, scope and resource policy.</remarks>
+    /// <typeparam name="T">Command decision enum.</typeparam>
+    /// <param name="routes">Host receiving the staged routes.</param>
+    /// <param name="group">Frozen subject service with a declared access policy.</param>
+    /// <param name="storage">Prepared, caller-owned service persistence.</param>
+    /// <param name="scope">Trusted transaction authority and physical partition.</param>
+    /// <param name="policies">Optional resolver overriding the host's named policies.</param>
+    /// <returns>The original route builder after complete publication.</returns>
+    /// <exception cref="InvalidOperationException">The group or host lacks an authorization policy.</exception>
+    /// <exception cref="ServiceMappingException">Route coverage or uniqueness failed.</exception>
     public static IEndpointRouteBuilder MapServices<T>(this IEndpointRouteBuilder routes, ServiceSubjectGroup<T> group,
         IServicePersistence storage, InteractionAuthorityScope scope, AspNetAuthorizationPolicyResolver? policies = null)
         where T : struct, Enum
