@@ -6,6 +6,47 @@ public sealed class IncrementalGroupsTests
     sealed record Total(string? Group, int Rows, int Ids, int Labels, int Missing);
 
     [Fact]
+    public void FilteringPrecedesGroupingAndFailedReplacementsPreserveContributions()
+    {
+        var groups = new IncrementalGroups<int, Row, string?>(
+            row => row.Label ?? throw new InvalidOperationException(),
+            where: row => row.Id < 0 ? throw new ArgumentException() : row.Label is not null);
+        var count = groups.CountWhere(row => row.Label!.Length > 0);
+        var distinct = groups.CountDistinct(row => row.Id);
+        var owners = groups.CountOwners();
+        var shared = groups.CountDistinctByOwnerThreshold(row => row.Id, 2);
+        var rows = new Row[] { new(null, 1, null), new(null, 1, "a"), new(null, 2, null),
+            new(null, 1, "a"), new(null, 3, null) };
+        var snapshot = () => groups.Snapshot((key, g) =>
+            (key, g.Count, g[count], g[distinct], g[owners], g[shared]));
+        groups.Replace(1, rows);
+        groups.Replace(2, [new(null, 1, "a")]);
+        rows[1] = new(null, 9, "b");
+        Assert.Equal(("a", 3, 3, 1, 2, 1), Assert.Single(snapshot()));
+        Assert.Throws<ArgumentException>(() => groups.Replace(1, [new(null, 2, "b"), new(null, -1, "b")]));
+        Assert.Equal(("a", 3, 3, 1, 2, 1), Assert.Single(snapshot()));
+        groups.Replace(1, [new(null, 1, null)]);
+        Assert.Equal(("a", 1, 1, 1, 1, 0), Assert.Single(snapshot()));
+        groups.Replace(2, null);
+        Assert.Empty(snapshot());
+    }
+
+    [Fact]
+    public void ContextMovesOnlyIncludedRowsAndReplaysDoNotDuplicateMembership()
+    {
+        var groups = new IncrementalGroups<int, Row, string?>.WithContext<string>(
+            (context, row) => context + row.Group, where: row => row.Label is null);
+        var owners = groups.CountOwners();
+        Row[] rows = [new("x", 1, ""), new("y", 2, null), new("x", 3, "held")];
+        groups.Replace(1, "A", rows);
+        groups.Replace(1, "B", rows);
+        groups.Replace(1, "B", rows);
+        Assert.Equal(("By", 1, 1), Assert.Single(groups.Snapshot((k, g) => (k, g.Count, g[owners]))));
+        groups.Replace(1, "C", [rows[0]]);
+        Assert.Empty(groups.Snapshot((k, _) => k));
+    }
+
+    [Fact]
     public void ReplacementsMatchFullRecomputation()
     {
         var groups = new IncrementalGroups<int, Row, string?>(r => r.Group);

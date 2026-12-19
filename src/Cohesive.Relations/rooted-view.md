@@ -457,6 +457,14 @@ is no automatic subscription, durable checkpoint or SQL translation.
 
 ### Grouping with owner context and composite keys
 
+To exclude rows from group membership and every measure, pass a pure
+`where:` predicate to the constructor. For example, count only undamaged
+stock by department with
+`new IncrementalGroups<int, Stock, string?>(s => s.Department, where: s => !s.Damaged)`.
+Only matching rows reach the key and measure selectors. An all-excluded
+replacement removes the owner's previous contribution. A predicate failure
+preserves it. Use `CountWhere` when only one measure needs a condition.
+
 When a group combines owner metadata with a row field, declare
 `IncrementalGroups<TOwner, TRow, TKey>.WithContext<TContext>`.
 Supply the context once per replacement. Changing the context for the
@@ -466,7 +474,8 @@ select directly from rows. No temporary enriched row list is needed.
 
 ```csharp
 var regional = new IncrementalGroups<int, Stock, (string? Region, string? Department)>
-    .WithContext<string?>((region, item) => (region, item.Department));
+    .WithContext<string?>((region, item) => (region, item.Department),
+        where: item => !item.Damaged);
 var stores = regional.CountOwners();
 var order = GroupOrder<(string? Region, string? Department)>
     .By(key => key.Region).ThenBy(key => key.Department);

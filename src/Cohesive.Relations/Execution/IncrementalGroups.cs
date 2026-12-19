@@ -9,13 +9,19 @@ public sealed class IncrementalGroups<TOwner, TRow, TKey>
     where TOwner : notnull
 {
     readonly Func<TRow, TKey>? selectKey;
+    readonly Func<TRow, bool>? include;
 
     /// <summary>Group rows by the selected key.</summary>
     public IncrementalGroups(Func<TRow, TKey> groupBy)
         => selectKey = groupBy ?? throw new ArgumentNullException(nameof(groupBy));
 
+    /// <summary>Apply a pure row predicate before selecting keys or computing any measure.
+    /// Replacing an owner with only excluded rows removes its contributions.</summary>
+    public IncrementalGroups(Func<TRow, TKey> groupBy, Func<TRow, bool> where) : this(groupBy)
+        => include = where ?? throw new ArgumentNullException(nameof(where));
+
     // The contextual facade supplies a typed selector directly to ReplaceCore.
-    IncrementalGroups() { }
+    IncrementalGroups(Func<TRow, bool>? predicate) => include = predicate;
 
     /// <summary>
     /// Group rows using context supplied once per owner replacement. The owner remains the
@@ -23,12 +29,23 @@ public sealed class IncrementalGroups<TOwner, TRow, TKey>
     /// </summary>
     public sealed class WithContext<TContext>
     {
-        readonly IncrementalGroups<TOwner, TRow, TKey> groups = new();
+        readonly IncrementalGroups<TOwner, TRow, TKey> groups;
         readonly Func<TContext, TRow, TKey> select;
 
         /// <summary>Select a group key from the current owner context and each row.</summary>
         public WithContext(Func<TContext, TRow, TKey> groupBy)
-            => select = groupBy ?? throw new ArgumentNullException(nameof(groupBy));
+        {
+            select = groupBy ?? throw new ArgumentNullException(nameof(groupBy));
+            groups = new(predicate: null);
+        }
+
+        /// <summary>Apply a pure row predicate before contextual grouping and all measures.
+        /// Replacing an owner with only excluded rows removes its contributions.</summary>
+        public WithContext(Func<TContext, TRow, TKey> groupBy, Func<TRow, bool> where)
+        {
+            select = groupBy ?? throw new ArgumentNullException(nameof(groupBy));
+            groups = new(predicate: where ?? throw new ArgumentNullException(nameof(where)));
+        }
 
         /// <summary>Count distinct non-null values in each group.</summary>
         public Measure CountDistinct<TValue>(Func<TRow, TValue> selector) => groups.CountDistinct(selector);
@@ -60,7 +77,12 @@ public sealed class IncrementalGroups<TOwner, TRow, TKey>
 
     // Wrap nullable keys so null never needs a sentinel in the user's value domain.
     readonly record struct Key(TKey Value);
-    sealed record Contribution(Key[] Keys, object?[] Values);
+    sealed class Contribution(int capacity, int columns)
+    {
+        public readonly Key[] Keys = new Key[capacity];
+        public readonly object?[] Values = new object?[checked(capacity * columns)];
+        public int Count;
+    }
 
     sealed class Bucket(int width)
     {
@@ -163,7 +185,6 @@ public sealed class IncrementalGroups<TOwner, TRow, TKey>
             Contribution? next = null;
             if (length > 0)
             {
-                next = new(new Key[length], new object?[checked(length * measures.Count)]);
                 // One Replace covers one owner. Capture only the first occurrence so retraction
                 // applies the identical membership delta without a second per-owner index.
                 HashSet<(Key Group, int Column, object Value)>? seen = null;
@@ -171,12 +192,17 @@ public sealed class IncrementalGroups<TOwner, TRow, TKey>
                 for (int i = 0; i < length; i++)
                 {
                     var row = rows![i];
-                    next.Keys[i] = new(groupBy(context, row));
+                    if (include is not null && !include(row))
+                        continue;
+                    // Allocate on the first match. Keep a dense prefix without re-evaluating the predicate.
+                    next ??= new(length - i, measures.Count);
+                    var key = new Key(groupBy(context, row));
+                    next.Keys[next.Count++] = key;
                     foreach (var measure in measures)
                     {
                         var value = measure.Select(row);
                         if (measure.PerOwner && value is not null &&
-                            !(seen ??= []).Add((next.Keys[i], measure.Index, value)))
+                            !(seen ??= []).Add((key, measure.Index, value)))
                             value = null;
                         next.Values[offset++] = value;
                     }
@@ -200,7 +226,7 @@ public sealed class IncrementalGroups<TOwner, TRow, TKey>
     void Apply(Contribution contribution, int delta)
     {
         int offset = 0;
-        foreach (var key in contribution.Keys)
+        foreach (var key in contribution.Keys.AsSpan(0, contribution.Count))
         {
             if (!groups.TryGetValue(key, out var bucket))
                 groups.Add(key, bucket = new(measures.Count));
