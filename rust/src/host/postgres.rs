@@ -214,14 +214,23 @@ impl PostgresApplication {
             if let Some(plan) = &i.page_publication {
                 pin["pagePublication"] = json!(plan);
             }
-            if !binding.streams().is_empty() {
-                pin["changeStreams"] = json!(
-                    binding
-                        .streams()
-                        .iter()
-                        .map(|s| &s.view.stream)
-                        .collect::<Vec<_>>()
-                );
+            // Preserve the original update trigger ordinals independently of
+            // event subscriptions, which are captured by the receipt writer.
+            let mut updates = Vec::new();
+            let mut events = Vec::new();
+            for store in binding.streams() {
+                match &store.view.stream {
+                    infra::Stream::Updates(s) => updates.push(s),
+                    infra::Stream::Published(event, producer) => {
+                        events.push(json!({"target":event,"producer":producer}))
+                    }
+                }
+            }
+            if !updates.is_empty() {
+                pin["changeStreams"] = json!(updates);
+            }
+            if !events.is_empty() {
+                pin["eventStreams"] = Json::Array(events);
             }
             if let Some(routes) = &binding.page_impact {
                 pin["pageImpact"] = json!(routes);
@@ -410,7 +419,7 @@ impl PostgresApplication {
                 .await
                 .map_err(database)?;
         }
-        if pin.get("changeStreams").is_some() {
+        if pin.get("changeStreams").is_some() || pin.get("eventStreams").is_some() {
             sqlx::raw_sql(include_str!("postgres/changes.sql"))
                 .execute(&mut *tx)
                 .await

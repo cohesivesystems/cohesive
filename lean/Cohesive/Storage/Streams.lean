@@ -1,7 +1,8 @@
+import Cohesive.Transitions.Events
 import Cohesive.Storage.Materialization
 
-/-! An update stream describes the immutable fact captured from the two
-images of one row. It has no destination, transport or delivery identity. -/
+/-! Immutable occurrences from before/after images or transition publications.
+A source carries no destination, transport or delivery identity. -/
 namespace Cohesive.Storage
 open Portable
 
@@ -20,7 +21,7 @@ structure ChangeColumn where
 
 /-- The initial fragment selects committed updates where one required text
 field changes. Projection names and image choices are ordered and explicit. -/
-structure ChangeStream where
+structure UpdateProjection where
   target : IR.Ref
   subject : IR.Ref
   changed : String
@@ -29,16 +30,16 @@ structure ChangeStream where
 
 /-- Resolve all paths against the same entity before erasing the shape.
 The deployment rejects synthetic, nested and unbound stored fields. -/
-def ChangeStream.define (id : String) (revision : Nat) (entity : Entity s)
+def UpdateProjection.define (id : String) (revision : Nat) (entity : Entity s)
     (changed : Path s.shape text) (columns : List (String × ChangeImage × Path s.shape text)) :
-    ChangeStream :=
+    UpdateProjection :=
   ⟨⟨id, revision⟩, ⟨entity.id, entity.revision⟩, changed.directName.getD "",
     columns.map fun (label, image, path) => ⟨label, image, path.directName.getD ""⟩⟩
 
 /-- Reference interpretation over required text fields of two committed
 images. A missing input is a broken source contract, never a null update.
 The storage adapter supplies occurrence identity after this decision. -/
-def ChangeStream.observe (stream : ChangeStream) (before after : List (String × String)) :
+def UpdateProjection.observe (stream : UpdateProjection) (before after : List (String × String)) :
     Except String (Option (List (String × String))) := do
   let read := fun (row : List (String × String)) (name : String) =>
     match row.lookup name with | some v => Except.ok v | none => Except.error s!"missing change field '{name}'"
@@ -48,10 +49,33 @@ def ChangeStream.observe (stream : ChangeStream) (before after : List (String ×
     return (column.label, ← read row column.field)
   return some values
 
+section
+-- The linked transition owns the canonical payload schema. Keep the full
+-- contract through Lean admission, then project only its exact reference.
+local instance : Lean.ToJson EventContract :=
+  ⟨fun e => Lean.toJson (IR.Ref.mk e.id e.revision)⟩
+
+/-- A stream describes immutable occurrences independently of their storage.
+Updates observe two row images. Publications observe named facts from all
+eligible commands or one exact producer, in transition emission order. -/
+inductive Stream where
+  | updates : UpdateProjection → Stream
+  | published : EventContract → Option IR.Ref → Stream
+  deriving BEq, Lean.ToJson
+end
+
+/-- Updates have a projection identity. Published facts inherit the event identity. -/
+def Stream.target : Stream → IR.Ref
+  | .updates change => change.target
+  | .published event _ => ⟨event.id, event.revision⟩
+
+/-- All committed publications of this exact event in the linked application. -/
+def Stream.events (event : EventContract) : Stream := .published event none
+
 /-- A retained result keyed by occurrence. Equal projected values from two
-updates remain distinct. Replaying one occurrence preserves its identity. -/
-structure ChangeView where
-  stream : ChangeStream
+publications remain distinct. Replaying one occurrence preserves its identity. -/
+structure StreamView where
+  stream : Stream
   maintenance : Maintenance
   deriving BEq, Lean.ToJson
 

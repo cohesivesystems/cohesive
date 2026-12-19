@@ -205,8 +205,8 @@ def publishPages (endpoint : String) (entity : Entity s) (key : Path s.shape tex
 
 /-- Retain one stream on the synchronous coordinator. Replay and pause
 are independent of whether the application exposes any GETs. -/
-structure ChangeStore where
-  view : Storage.ChangeView
+structure StreamStore where
+  view : Storage.StreamView
   control? : Option String := none
   deriving Lean.ToJson
 
@@ -236,7 +236,7 @@ structure Infrastructure (P : Type := Storage.Binding) (I : Type := Storage.Impo
   /-- Optional online cutover of one bounded collection view to Elasticsearch. -/
   pagePublication? : Option PagePublication := none
   /-- Independently replayable occurrence collections. -/
-  changeStores? : Option (List ChangeStore) := none
+  streamStores? : Option (List StreamStore) := none
   /-- Optional selective refresh for the published query. -/
   incrementalPages? : Option IncrementalPages := none
   /-- One physical placement per maintained query. Routing is owned by APIs. -/
@@ -470,7 +470,7 @@ structure DeploymentSpec (M : Type) where
   /-- GET aliases, possibly empty, in API declaration order. -/
   materializedGets : List MaterializedGet
   /-- Deployment-only collection GETs, keyed by stream identity. -/
-  changeGets? : Option (List MaterializedGet)
+  streamGets? : Option (List MaterializedGet)
   /-- Verified application model. -/
   program : M
   deriving Lean.ToJson
@@ -489,13 +489,13 @@ private def Deployment.prepare (d : Deployment) : Except String (DeploymentSpec 
       let some t := tables.find? (·.subject == target) | throw s!"unbound backfill output {target.id}"
       if destinations.contains t.table then throw "backfill requires distinct physical tables"
       destinations := t.table :: destinations
-  let stores := d.infrastructure.changeStores?.getD []
-  let mut changeGets := []
+  let stores := d.infrastructure.streamStores?.getD []
+  let mut streamGets := []
   if d.infrastructure.incrementalPages?.isSome && d.infrastructure.pagePublication?.isNone then
     throw "incremental refresh requires page publication"
-  if d.infrastructure.changeStores?.isSome && stores.isEmpty then throw "empty change store list"
+  if d.infrastructure.streamStores?.isSome && stores.isEmpty then throw "empty stream store list"
   if d.infrastructure.pagePublication?.isSome || !stores.isEmpty ||
-      d.application.apis.any (fun api => api.endpoints.any (· matches .changesGet ..)) then
+      d.application.apis.any (fun api => api.endpoints.any (· matches .streamGet ..)) then
     let linked ← d.application.lower
     unless d.infrastructure.coordinator?.any (·.durability == .synchronous) &&
         d.infrastructure.resources.length == 1 do throw "capture requires one synchronous coordinator"
@@ -504,23 +504,32 @@ private def Deployment.prepare (d : Deployment) : Except String (DeploymentSpec 
     for store in stores do
       let stream := store.view.stream
       let id := stream.target.id
-      unless !id.isEmpty && !id.contains ' ' && 0 < stream.target.revision &&
+      unless !id.isEmpty && !id.contains '\x00' && 0 < stream.target.revision &&
           stream.target.revision < 2^53 && !ids.contains id do
         throw s!"invalid or duplicate stream '{id}'"
       ids := id :: ids
       unless store.view.maintenance == .asynchronous .eventual do
         throw s!"{id}: expected asynchronous eventual occurrence delivery"
-      let labels := "id" :: stream.columns.map (·.label)
-      unless !stream.columns.isEmpty && labels.all Get.validPartition && labels.eraseDups == labels do
-        throw s!"{id}: expected distinct nonempty projection labels excluding id"
-      unless (d.infrastructure.readTables?.getD []).any (·.subject == stream.subject) do
-        throw s!"{id}: missing exact change source"
+      match stream with
+      | .published event producer =>
+        unless linked.entities.any (fun group => group.transitions.any fun t =>
+            let doc := t.document
+            producer.all (· == doc.target) && match doc.definition.outputs with
+              | .closed (.named specs) _ => specs.contains event
+              | _ => false) do
+          throw s!"{id}: no matching named event contract and producer"
+      | .updates stream =>
+        let labels := "id" :: stream.columns.map (·.label)
+        unless !stream.columns.isEmpty && labels.all Get.validPartition && labels.eraseDups == labels do
+          throw s!"{id}: expected distinct nonempty projection labels excluding id"
+        unless (d.infrastructure.readTables?.getD []).any (·.subject == stream.subject) do
+          throw s!"{id}: missing exact change source"
       if let some path := store.control? then
         paths := paths ++ [path ++ "/pause", path ++ "/resume", path ++ "/replay"]
     for endpoint in linked.endpoints do
-      if let .changesGet name path required := endpoint then
-        unless stores.any (·.view == required) do throw s!"{name}: missing matching change store"
-        changeGets := MaterializedGet.mk name path required.stream.target :: changeGets
+      if let .streamGet name path required := endpoint then
+        unless stores.any (·.view == required) do throw s!"{name}: missing matching stream store"
+        streamGets := MaterializedGet.mk name path required.stream.target :: streamGets
     if let some p := d.infrastructure.pagePublication? then
       unless d.infrastructure.coordinator?.all (·.connection != p.connection) &&
           Get.validPartition p.connection && Get.validPartition p.alias && p.alias == p.alias.toLower &&
@@ -579,7 +588,7 @@ private def Deployment.prepare (d : Deployment) : Except String (DeploymentSpec 
               if p.subject == ref && !columns.any (fun (n, k) => n == p.column && (k matches .text)) then
                 throw "expected direct stored text publication key"
             for store in stores do
-              let stream := store.view.stream
+              let .updates stream := store.view.stream | continue
               if stream.subject == ref then
                 for field in stream.changed :: stream.columns.map (·.field) do
                   unless columns.any (fun (n, k) => n == field && (k matches .text)) do
@@ -666,7 +675,7 @@ private def Deployment.prepare (d : Deployment) : Except String (DeploymentSpec 
   let infra := { d.infrastructure with
     placements, imports, backfill?, materializations := materializations.toList }
   return ⟨deploymentProfile, infra, ws, publications, gets.toList,
-    if changeGets.isEmpty then none else some changeGets.reverse, ()⟩
+    if streamGets.isEmpty then none else some streamGets.reverse, ()⟩
 
 /-- Compile the static part of the assurance report independently of live observations. -/
 def Deployment.assurance (d : Deployment) : Except String (List Witness) :=

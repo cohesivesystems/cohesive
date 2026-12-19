@@ -872,3 +872,49 @@ impl Application {
         plan
     }
 }
+
+#[cfg(feature = "databases")]
+impl super::infra::Stream {
+    pub(crate) fn target(&self) -> &Target {
+        match self {
+            Self::Updates(s) => &s.target,
+            Self::Published(event, _) => event,
+        }
+    }
+
+    pub(crate) fn id(&self) -> &str {
+        &self.target().id
+    }
+
+    pub(crate) fn valid_target(&self) -> bool {
+        super::model::check_target(self.target()).is_ok()
+    }
+}
+
+#[cfg(feature = "databases")]
+impl Application {
+    /// Match the checked output catalog, never a payload that merely resembles
+    /// a named emission. Application admission already unified event schemas.
+    pub(crate) fn publishers<'a>(
+        &'a self,
+        event: &'a Target,
+        producer: Option<&'a Target>,
+    ) -> impl Iterator<Item = (&'a str, u64)> {
+        self.ops.iter().filter_map(move |op| {
+            let Action::Command(command) = &op.action else {
+                return None;
+            };
+            if producer.is_some_and(|p| p.id != op.id || p.revision != op.revision) {
+                return None;
+            }
+            command
+                .outputs
+                .as_ref()?
+                .events
+                .as_ref()?
+                .iter()
+                .any(|(declared, _)| declared == event)
+                .then_some((op.id.as_str(), event.revision))
+        })
+    }
+}

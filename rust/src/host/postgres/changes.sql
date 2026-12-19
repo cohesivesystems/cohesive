@@ -7,6 +7,14 @@ CREATE TABLE IF NOT EXISTS cohesive.stream_events (
     stream text NOT NULL, id bigint GENERATED ALWAYS AS IDENTITY,
     payload jsonb NOT NULL, PRIMARY KEY(stream,id)
 );
+-- A publication is identified by the receipt and its original one-based
+-- emission ordinal. Row triggers leave these fields null. Keep payloads once.
+ALTER TABLE cohesive.stream_events
+    ADD COLUMN IF NOT EXISTS instance text COLLATE "C",
+    ADD COLUMN IF NOT EXISTS step bigint,
+    ADD COLUMN IF NOT EXISTS ordinal bigint;
+CREATE UNIQUE INDEX IF NOT EXISTS stream_emission ON cohesive.stream_events(instance,step,ordinal)
+    WHERE instance IS NOT NULL;
 CREATE TABLE IF NOT EXISTS cohesive.stream_pending (
     stream text, id bigint, PRIMARY KEY(stream,id),
     FOREIGN KEY(stream,id) REFERENCES cohesive.stream_events
@@ -55,6 +63,9 @@ DECLARE
     slot integer := 0;
 BEGIN
     SELECT pin INTO STRICT model FROM cohesive.deployment;
+    INSERT INTO cohesive.consumer_control(consumer)
+        SELECT 'stream:'||(value->'target'->>'id')
+        FROM jsonb_array_elements(model->'eventStreams') ON CONFLICT DO NOTHING;
     FOR spec IN SELECT value FROM jsonb_array_elements(model->'changeStreams') LOOP
         slot := slot + 1;
         SELECT value->>'table' INTO STRICT source_table FROM jsonb_array_elements(model->'readTables')

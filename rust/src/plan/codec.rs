@@ -3876,7 +3876,7 @@ pub(crate) mod infra {
 
     #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
     #[serde(deny_unknown_fields)]
-    pub(crate) struct ChangeStream {
+    pub(crate) struct UpdateProjection {
         pub(crate) target: Target,
         pub(crate) subject: Target,
         pub(crate) changed: String,
@@ -3884,16 +3884,24 @@ pub(crate) mod infra {
     }
 
     #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+    pub(crate) enum Stream {
+        #[serde(rename = "published")]
+        Published(Target, Option<Target>),
+        #[serde(rename = "updates")]
+        Updates(UpdateProjection),
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
     #[serde(deny_unknown_fields)]
-    pub(crate) struct ChangeView {
-        pub(crate) stream: ChangeStream,
+    pub(crate) struct StreamView {
+        pub(crate) stream: Stream,
         pub(crate) maintenance: Maintenance,
     }
 
     #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
     #[serde(deny_unknown_fields)]
-    pub(crate) struct ChangeStore {
-        pub(crate) view: ChangeView,
+    pub(crate) struct StreamStore {
+        pub(crate) view: StreamView,
         #[serde(
             default,
             skip_serializing_if = "Option::is_none",
@@ -3944,13 +3952,13 @@ pub(crate) mod infra {
             deserialize_with = "crate::plan::model::present"
         )]
         pub(crate) page_publication: Option<PagePublication>,
-        #[serde(rename = "changeStores")]
+        #[serde(rename = "streamStores")]
         #[serde(
             default,
             skip_serializing_if = "Option::is_none",
             deserialize_with = "crate::plan::model::present"
         )]
-        pub(crate) change_stores: Option<Vec<ChangeStore>>,
+        pub(crate) stream_stores: Option<Vec<StreamStore>>,
         #[serde(rename = "incrementalPages")]
         #[serde(
             default,
@@ -3975,13 +3983,13 @@ pub(crate) mod infra {
         pub(crate) publications: Vec<PublicationPlan>,
         #[serde(rename = "materializedGets")]
         pub(crate) materialized_gets: Vec<MaterializedGet>,
-        #[serde(rename = "changeGets")]
+        #[serde(rename = "streamGets")]
         #[serde(
             default,
             skip_serializing_if = "Option::is_none",
             deserialize_with = "crate::plan::model::present"
         )]
-        pub(crate) change_gets: Option<Vec<MaterializedGet>>,
+        pub(crate) stream_gets: Option<Vec<MaterializedGet>>,
         pub(crate) program: F,
     }
 

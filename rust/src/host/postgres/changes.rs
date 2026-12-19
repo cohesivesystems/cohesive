@@ -1,9 +1,16 @@
-//! Retained updates and asynchronous occurrence materializations. The same
-//! row lock implements independent pause barriers for pages and each stream.
+//! Updates and transition publications share one retained occurrence store.
+//! A control row per consumer isolates page and stream pause barriers.
 use super::{Application, Binding, Json, PostgresApplication, Result, Worker, database, infra};
 use crate::plan::{application::overlaps, query::tables::stored_text, valid_id};
-use infra::{ChangeStore, Freshness, Maintenance};
-use std::{collections::BTreeSet, sync::Arc, time::Duration};
+use infra::{Freshness, Maintenance, Stream, StreamStore};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+    time::Duration,
+};
+
+/// Command ID → subscribed event ID → exact revision, resolved at admission.
+pub(super) type Subscriptions = BTreeMap<String, BTreeMap<String, u64>>;
 
 #[derive(Clone, Copy)]
 pub(super) enum Consumer {
@@ -20,9 +27,9 @@ pub(super) enum Control {
 }
 
 impl Binding {
-    pub(super) fn streams(&self) -> &[ChangeStore] {
+    pub(super) fn streams(&self) -> &[StreamStore] {
         self.infrastructure
-            .change_stores
+            .stream_stores
             .as_deref()
             .unwrap_or_default()
     }
@@ -33,7 +40,7 @@ impl Binding {
 pub(super) fn link(app: &Application, b: &mut Binding) -> Result<()> {
     use Control::*;
     let i = &b.infrastructure;
-    let mut routes = std::collections::BTreeMap::new();
+    let mut routes = BTreeMap::new();
     let mut add = |path: String, op| -> Result<()> {
         if !path
             .strip_prefix('/')
@@ -60,7 +67,7 @@ pub(super) fn link(app: &Application, b: &mut Binding) -> Result<()> {
             add(format!("{path}/resume"), Resume(Consumer::Pages))?;
         }
     }
-    if i.change_stores.is_some()
+    if i.stream_stores.is_some()
         && (b.streams().is_empty()
             || i.resources.len() != 1
             || b.primary.durability != infra::Durability::Synchronous)
@@ -68,6 +75,7 @@ pub(super) fn link(app: &Application, b: &mut Binding) -> Result<()> {
         return Err("expected nonempty streams on one synchronous coordinator".into());
     }
     let mut ids = BTreeSet::new();
+    let mut outbox = Subscriptions::new();
     for (slot, store) in b.streams().iter().enumerate() {
         let s = &store.view.stream;
         let id = s.id();
@@ -75,30 +83,49 @@ pub(super) fn link(app: &Application, b: &mut Binding) -> Result<()> {
             || id.contains('\0')
             || !ids.insert(id)
             || store.view.maintenance != Maintenance::Asynchronous(Freshness::Eventual)
-            || !i
-                .read_tables
-                .iter()
-                .flatten()
-                .any(|t| t.subject == s.subject)
         {
-            return Err(format!(
-                "{id}: invalid change source, identity or delivery policy"
-            ));
+            return Err(format!("{id}: invalid stream identity or delivery policy"));
         }
-        let stored = |field: &str| {
-            app.queries()
-                .any(|(_, q)| stored_text(q, &s.subject, field))
-        };
-        let mut labels = BTreeSet::from(["id"]);
-        if !stored(&s.changed)
-            || s.columns.is_empty()
-            || s.columns
-                .iter()
-                .any(|c| !valid_id(&c.label) || !labels.insert(&c.label) || !stored(&c.field))
-        {
-            return Err(format!(
-                "{id}: invalid update selector or occurrence projection"
-            ));
+        match s {
+            Stream::Published(event, producer) => {
+                let mut publishers = app.publishers(event, producer.as_ref()).peekable();
+                if publishers.peek().is_none() {
+                    return Err(format!(
+                        "{id}: no matching named event contract and producer"
+                    ));
+                }
+                for (op, revision) in publishers {
+                    outbox
+                        .entry(op.to_owned())
+                        .or_default()
+                        .insert(id.to_owned(), revision);
+                }
+            }
+            Stream::Updates(s) => {
+                if !i
+                    .read_tables
+                    .iter()
+                    .flatten()
+                    .any(|t| t.subject == s.subject)
+                {
+                    return Err(format!("{id}: invalid change source"));
+                }
+                let stored = |field: &str| {
+                    app.queries()
+                        .any(|(_, q)| stored_text(q, &s.subject, field))
+                };
+                let mut labels = BTreeSet::from(["id"]);
+                if !stored(&s.changed)
+                    || s.columns.is_empty()
+                    || s.columns.iter().any(|c| {
+                        !valid_id(&c.label) || !labels.insert(&c.label) || !stored(&c.field)
+                    })
+                {
+                    return Err(format!(
+                        "{id}: invalid update selector or occurrence projection"
+                    ));
+                }
+            }
         }
         if let Some(path) = &store.control {
             add(format!("{path}/pause"), Pause(Consumer::Stream(slot)))?;
@@ -107,7 +134,7 @@ pub(super) fn link(app: &Application, b: &mut Binding) -> Result<()> {
         }
     }
     let mut names = BTreeSet::new();
-    for get in b.change_gets.iter().flatten() {
+    for get in b.stream_gets.iter().flatten() {
         if !valid_id(&get.name)
             || !names.insert(&get.name)
             || app.routes.iter().any(|r| r.name == get.name)
@@ -117,17 +144,56 @@ pub(super) fn link(app: &Application, b: &mut Binding) -> Result<()> {
         let slot = b
             .streams()
             .iter()
-            .position(|s| s.view.stream.target == get.target)
-            .ok_or("missing exact change store")?;
+            .position(|s| s.view.stream.target() == &get.target)
+            .ok_or("missing exact stream store")?;
         add(get.path.clone(), Read(slot))?;
     }
+    b.outbox = outbox;
     b.controls = routes;
     Ok(())
 }
 
 impl PostgresApplication {
-    fn streams(&self) -> &[ChangeStore] {
+    fn streams(&self) -> &[StreamStore] {
         self.deployment.as_ref().map_or(&[], Binding::streams)
+    }
+
+    /// The receipt insert has won its fence. Attach all subscribed emission
+    /// positions in one statement on that same transaction. A losing writer or
+    /// replay never enters here. Any outbox failure aborts the whole write.
+    pub(super) async fn append_events(
+        &self,
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        req: &super::Request<'_>,
+        decision: &Json,
+    ) -> Result<()> {
+        let Some(routes) = self
+            .deployment
+            .as_ref()
+            .and_then(|b| b.outbox.get(req.operation))
+        else {
+            return Ok(());
+        };
+        if decision["applied"] != true {
+            return Ok(());
+        }
+        sqlx::query(
+            "WITH emitted AS (
+               INSERT INTO cohesive.stream_events(stream,payload,instance,step,ordinal)
+               SELECT fact->>'type',fact,$1,$2,pos
+               FROM jsonb_array_elements($3::jsonb) WITH ORDINALITY AS e(fact,pos)
+               WHERE $4::jsonb->(fact->>'type') = fact->'revision'
+               ORDER BY pos RETURNING stream,id
+             ) INSERT INTO cohesive.stream_pending SELECT stream,id FROM emitted",
+        )
+        .bind(req.occurrence.instance)
+        .bind(req.occurrence.step)
+        .bind(&decision["emissions"])
+        .bind(sqlx::types::Json(routes))
+        .execute(&mut **tx)
+        .await
+        .map_err(database)?;
+        Ok(())
     }
 
     fn stream_id(&self, slot: usize) -> &str {
@@ -235,13 +301,38 @@ impl PostgresApplication {
         Ok(Json::Null)
     }
 
-    /// Check the trigger's owning table and complete pinned projection,
-    /// including both image selectors, before opening the listener.
+    /// Check logged storage and consumer controls before opening the listener.
+    /// Update sources additionally require the exact table and pinned selectors.
     pub(super) async fn verify_streams(
         &self,
         tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     ) -> Result<()> {
         if self.streams().is_empty() {
+            return Ok(());
+        }
+        let consumers: Vec<_> = (0..self.streams().len())
+            .map(|i| self.consumer_name(Consumer::Stream(i)))
+            .collect();
+        let retained: bool = sqlx::query_scalar(
+            "SELECT (SELECT count(*) FROM cohesive.consumer_control WHERE consumer=ANY($1))
+                    = cardinality($1) AND count(*)=7
+             FROM pg_class WHERE relnamespace='cohesive'::regnamespace AND relkind='r'
+             AND relpersistence='p' AND relname IN ('deployment','entities','receipts',
+                 'consumer_control','stream_events','stream_pending','stream_receipts')",
+        )
+        .bind(&consumers)
+        .fetch_one(&mut **tx)
+        .await
+        .map_err(database)?;
+        if !retained {
+            return Err("missing stream control or unlogged occurrence storage".into());
+        }
+        let updates = self
+            .streams()
+            .iter()
+            .filter(|s| matches!(s.view.stream, Stream::Updates(_)))
+            .count();
+        if updates == 0 {
             return Ok(());
         }
         let valid: bool = sqlx::query_scalar(
@@ -256,7 +347,7 @@ impl PostgresApplication {
              AND t.tgfoid='cohesive.capture_update()'::regprocedure
              AND t.tgargs=convert_to(spec::text,'UTF8')||decode('00','hex')"
         )
-        .bind(self.streams().len() as i64)
+        .bind(updates as i64)
         .fetch_one(&mut **tx)
         .await
         .map_err(database)?;

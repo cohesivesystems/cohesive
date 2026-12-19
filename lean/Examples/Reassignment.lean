@@ -27,7 +27,7 @@ def reviewApi : Api := {
 def reassignment (published : Deployment) : Deployment :=
   realize { published.application with apis := reviewApi :: published.application.apis }
     { published.infrastructure with
-      changeStores? := some [{ view := reviews, control? := some "/warehouse-consumers/reviews" }]
+      streamStores? := some [{ view := reviews, control? := some "/warehouse-consumers/reviews" }]
       incrementalPages? := some { control? := some "/warehouse-consumers/search" } }
 
 end Picking

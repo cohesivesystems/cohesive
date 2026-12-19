@@ -21,10 +21,13 @@ pub(super) struct Binding {
         infra::BackfillPlan,
         infra::MaterializedTable,
     >,
-    #[serde(rename = "changeGets", skip_serializing_if = "Option::is_none")]
-    pub(super) change_gets: Option<Vec<infra::MaterializedGet>>,
+    #[serde(rename = "streamGets", skip_serializing_if = "Option::is_none")]
+    pub(super) stream_gets: Option<Vec<infra::MaterializedGet>>,
     #[serde(skip)]
     pub(super) controls: std::collections::BTreeMap<String, super::changes::Control>,
+    /// Admitted producer → event IDs and revisions. Never supplied by the operator.
+    #[serde(skip)]
+    pub(super) outbox: super::changes::Subscriptions,
     #[serde(rename = "pageImpact", skip_serializing_if = "Option::is_none")]
     pub(super) page_impact:
         Option<std::collections::BTreeMap<String, crate::plan::query::impact::Impact>>,
@@ -230,8 +233,9 @@ impl PostgresDeployment {
             durable_workflows: app.durable_workflows.clone(),
             atomic_workflows: app.atomic_workflows.clone(),
             readers,
-            change_gets: spec.change_gets,
+            stream_gets: spec.stream_gets,
             controls: Default::default(),
+            outbox: Default::default(),
             page_impact: None,
             publications: spec.publications,
             materialized_gets: spec.materialized_gets,

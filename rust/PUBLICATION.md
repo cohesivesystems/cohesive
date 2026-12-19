@@ -352,11 +352,11 @@ rollback of the version sequence as an operator recovery event. Only first
 publication is supported. Rolling generation replacement and retirement
 require a separate policy.
 
-### Change streams and occurrence materialization
+### Streams and occurrence materialization
 
 [Picking.reassignments](../lean/Examples/Reassignment.lean) observes updates
 to a single declared catalog source. The [Lean definition and reference
-interpreter](../lean/Cohesive/Storage/Changes.lean) select required text
+interpreter](../lean/Cohesive/Storage/Streams.lean) select required text
 fields from each image. Image names are lexical. The portable plan carries
 the exact stream and source revisions, the changed field and the ordered
 output labels with their image selectors.
@@ -379,9 +379,9 @@ def reviews := materialize reassignments {
 
 A GET such as `.get "listReviews" "/fulfillment-reviews" reviews` belongs
 to an API. A deployment can retain several streams without exposing any
-GETs or running a page publisher. Each change store has its own optional
-POST control prefix. The coordinator requires synchronous PostgreSQL and
-an existing external read table with a catalog schema. The current fragment
+GETs or running a page publisher. Each stream store has its own optional
+POST control prefix. A deployment uses one synchronous PostgreSQL coordinator.
+Update streams require an external read table with a catalog schema. The current fragment
 supports an inequality on one direct text field, text projections, and
 asynchronous eventual delivery. The field `id` is reserved for the string
 occurrence ID. The full collection is returned in numeric occurrence order.
@@ -400,6 +400,63 @@ Each worker holds a separate control row through commit. POST `/pause`
 and `/resume` return 200. Pause waits for the local attempt to settle and
 survives restart. It cannot recall an already sent Elasticsearch request.
 Only occurrence stores expose POST `/replay` (202).
+
+### Named publications and transactional outbox
+
+A row update can tell us that available stock fell. An explicit publication
+can tell us that a reservation succeeded. Both are `Storage.Stream` values.
+[Atomic fulfillment](../lean/Examples/Atomic.lean) subscribes only to the
+named fact from [takeStock](../lean/Examples/Shared/StockEvents.lean).
+
+```lean
+def reservationHistory := materialize (events StockReserved from takeStock) {
+  identity := .occurrence
+  maintenance := .asynchronous .eventual
+}
+
+def atomicDeployment := realize atomicService { localInfra with
+  streamStores? := some [{ view := reservationHistory }] }
+```
+
+Use `events StockReserved` for all matching commands. A producer restriction
+checks membership in the signature. Lean also checks the entire event shape
+against the linked application. Rust resolves exact event and producer
+revisions against the admitted named outputs. Anonymous emissions cannot
+satisfy a subscription. Each event identity supports one store and producer
+selection in a deployment. Multiple GETs may read the same delivered history.
+For example, adding `.get "history" "/reservations" reservationHistory` to an
+API exposes rows like this, keeping event fields separate from occurrence IDs.
+
+```json
+{"id":"7","type":"fulfillment/stock-reserved","revision":1,"payload":{"sku":"A","quantity":3}}
+```
+
+The PostgreSQL outbox is the retained `stream_events` table plus
+`stream_pending`. The [receipt writer](src/host/postgres/concurrency.rs)
+batches the selected emissions after winning the state fence and receipt
+insert. Each occurrence keeps its instance, step and original one-based
+emission position, including gaps for unsubscribed events. Two equal payloads
+remain separate. A receipt retry returns its original decision. An outbox
+failure rolls back the state and receipt. A rejected decision publishes
+nothing. A later abort in the same workflow transaction also discards the
+reservation fact. Compensation in a subsequent transaction leaves previously
+committed facts intact. Unsubscribed commands incur no additional SQL.
+
+The same worker, pending set, replay, GET and controls apply to both sources.
+The pending set tolerates late commits without advancing a global sequence
+cursor. Delivery to the local occurrence collection is idempotent. There is
+no broker relay, external exactly-once guarantee, event-sourced reconstruction,
+or backfill of historical decisions. Only subscribed publications from the
+pinned PostgreSQL writer are retained. Direct SQL updates use image streams.
+
+The C# [receipt adapter](../src/adapters/Cohesive.Adapters.Postgres/PostgresTransitionReceipts.cs)
+and [entity outbox](../src/adapters/Cohesive.Adapters.Postgres/PostgresEntityOutbox.cs)
+also commit publication with state and receipts. C# protects a sequence
+cursor with a writer gate and supports separate process handoff. Here the
+local transaction owns publication even in a workflow. The PostgreSQL
+prototype has no configurable outbox byte budget. The C# [Cosmos adapter](../src/adapters/Cohesive.Adapters.Cosmos/CosmosEntityOutboxRepository.cs)
+requires a partition-local batch. A distributed deployment needs its own
+atomic capture and recovery evidence before it can advertise this capability.
 
 ### Compiler-derived page impact
 
@@ -439,7 +496,7 @@ Fresh seed installs the selected scripts. For an offline upgrade from
 the original cutover, stop writers and hosts, compare the old and new
 pins and preserve the existing generation, alias, counters and ledgers.
 Install [impact.sql](src/host/postgres/impact.sql) for `pageImpact` and
-[changes.sql](src/host/postgres/changes.sql) for `changeStreams` after
+[changes.sql](src/host/postgres/changes.sql) for `changeStreams` or `eventStreams` after
 pinning. Each installation is repeatable against the same pin. Writers
 need access to the captured columns, the parent lookup, page counters
 and keys, and insert and sequence privileges for retained events and

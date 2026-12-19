@@ -463,12 +463,12 @@ def Application.explainViewLimits (app : Application) (name : String) :
   return limits
 
 private def binding (table : Symbols) (limits : ViewLimits EffectiveLimit) : Endpoint → Except String IR.Application.Endpoint
-  | .changesGet name path view => do
+  | .streamGet name path view => do
     unless Get.validPartition name && path.startsWith "/" &&
         ((path.splitOn "/").drop 1).all Get.validPartition do
-      throw s!"{name}: expected static change collection path"
-    if table.contains view.stream.target.id then throw s!"{name}: ambiguous change stream identity"
-    return .changesGet name path view
+      throw s!"{name}: expected static stream collection path"
+    if table.contains view.stream.target.id then throw s!"{name}: ambiguous stream identity"
+    return .streamGet name path view
   | .materialized name path stored => do
     unless Get.validPartition name && Get.validPath path && !path.contains "//" && !path.endsWith "/" do
       throw s!"{name}: expected one materialized ID in '{path}'"
@@ -553,7 +553,7 @@ private def binding (table : Symbols) (limits : ViewLimits EffectiveLimit) : End
 def IR.Application.Endpoint.routes (endpoint : IR.Application.Endpoint) : List (String × IR.Application.Method × String × List IR.Application.Segment) := match endpoint with
       | .http route => [(route.name, route.method, route.path, route.segments)]
       | .transaction name method path .. => [(name, method, path, IR.Application.Segment.parse path)]
-      | .changesGet name path .. | .materialized name path .. | .view name path .. => [(name, .get, path, IR.Application.Segment.parse path)]
+      | .streamGet name path .. | .materialized name path .. | .view name path .. => [(name, .get, path, IR.Application.Segment.parse path)]
       | .admission name path _ policy =>
         [(name, .post, path, IR.Application.Segment.parse path),
          (policy.pollName, .get, policy.pollPath, IR.Application.Segment.parse policy.pollPath)]
@@ -573,7 +573,7 @@ private def bindings (opaqueKeys : Bool) (table : Symbols)
         throw s!"duplicate name or ambiguous route '{name}' at '{path}'"
       routes := (name, verb, parts) :: routes
     match endpoint with
-    | .http .. | .changesGet .. | .materialized .. | .view .. | .transaction .. | .admission .. => pure ()
+    | .http .. | .streamGet .. | .materialized .. | .view .. | .transaction .. | .admission .. => pure ()
     | .jsonLines method _ =>
       if methods.contains method then throw s!"duplicate JSON Lines method '{method}'"
       methods := methods.insert method
@@ -668,7 +668,7 @@ def Application.lower (app : Application) : Except String IR.Application.Definit
     throw "HTTP transactions require a receipt repository"
   if !app.repository.receipts && entries.any (·.1 matches .asyncWorkflow ..) then
     throw "workflow HTTP admission requires a receipt repository"
-  if !app.repository.receipts && entries.any (fun e => (e.1 matches .materialized ..) || (e.1 matches .changesGet ..)) then
+  if !app.repository.receipts && entries.any (fun e => (e.1 matches .materialized ..) || (e.1 matches .streamGet ..)) then
     throw "materialized reads require a receipt repository"
   if !app.repository.receipts && entries.any (·.1 matches .view ..) then
     throw "HTTP views require a receipt repository"
