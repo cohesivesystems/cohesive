@@ -1426,3 +1426,47 @@ It does not run commands or publish effects. A divergent existing row requires i
 Replay is bounded to 10,000 entries and 16 MiB per subject. No snapshots beyond the opening,
 compaction or independent suffix-loss detection are provided. A digest detects accidental
 corruption, with no protection against an administrator replacing both data and digest.
+
+## Event totals
+
+Start with the [typed event relation](../../Cohesive.Storage/README.md#typed-event-relations).
+Bind the entity runtime as usual and await `MaterializeAsync` before serving requests.
+The name selects tables in the entity's schema. Keep event bodies and contribution tables
+private. Authorize each requested partition in the host.
+
+```csharp
+var additions = runtime.EventsOf(added);
+var daily = additions.SumByUtcDay(fact => fact.Units);
+var target = await persistence.MaterializeAsync(daily, "stock_daily", undatedDay: certifiedDay);
+var rows = await target.ReadAsync(partition, cancellationToken: ct);
+await target.CatchUpAsync(ct); // safe to repeat
+await target.RebuildAsync(ct); // reset all partitions, then catch up
+```
+
+The stream records the database statement instant at insertion, independent of the
+payload and session time zone. Migration leaves existing timestamps unknown. Supply
+a day only if the earlier matching facts belong to one certified UTC day. Without it,
+an undated contribution aborts installation. A different selector, evolution or
+date policy needs a separate target. Installation acquires a write lock on the stream
+while enrolling existing facts. Subsequent binds verify ownership and the live trigger.
+
+A trigger on the stream and an explicit replay use the same contribution statement.
+Only the first receipt per partition, subject and position increments the stored total.
+A write fault rolls back both. Rebuild clears the target and receipts together, then
+scans while live appends continue. Reads fail closed while incomplete. If interrupted,
+call `CatchUpAsync` or bind again. The scan checks interior stream gaps. Detecting a
+lost suffix still needs separate evidence. Trigger-backed totals assume the retained
+stream is trusted and protected against operator writes.
+
+For inspection, `ReadEventsAsync` returns one partition in subject and position order.
+`QueryEventsAsync` reads that bounded relation (default 1,000 events, 16 MiB) before
+evaluating the typed query locally. Both reject truncation. These limits do not cap
+the server-side aggregate scan. Example with a named `AddedRow(string Subject, int Units)`
+
+```csharp
+var query = RelationQuery.Expression().Source<RecordedEvent<StockAdded>>()
+    .Where(e => e.Position > 2)
+    .Select(e => new AddedRow(e.Subject, e.Payload.Units))
+    .BuildArrayQuery(new("stock-events"), new("StockEvents"));
+var selected = await persistence.QueryEventsAsync(additions, partition, query);
+```
