@@ -24,7 +24,7 @@ use std::{
 pub(super) struct Publication {
     pub(super) plan: PagePublication,
     port: u16,
-    index: String,
+    index: OnceLock<String>,
     active: AtomicBool,
     worker: OnceLock<Worker>,
 }
@@ -81,11 +81,17 @@ impl Publication {
     pub(super) fn new(port: u16, plan: PagePublication) -> Self {
         Self {
             port,
-            index: format!("{}-g1", plan.alias),
+            index: OnceLock::new(),
             plan,
             active: AtomicBool::new(false),
             worker: OnceLock::new(),
         }
+    }
+
+    fn index(&self) -> &str {
+        self.index
+            .get()
+            .expect("generation resolved before serving")
     }
 
     pub(super) fn active(&self) -> bool {
@@ -105,12 +111,22 @@ impl Publication {
     /// Recover the reader before opening the listener. A missing index after
     /// activation is an error, never permission to serve the source again.
     pub(super) async fn start(&self, host: &Arc<PostgresApplication>) -> Result<()> {
-        let active: bool = sqlx::query_scalar(
-            "SELECT EXISTS(SELECT FROM cohesive.page_publication WHERE published>0)",
+        let (active, generation): (bool, String) = sqlx::query_as(
+            "SELECT EXISTS(SELECT FROM cohesive.page_publication WHERE published>0),
+             generation::text FROM cohesive.page_epoch",
         )
         .fetch_one(&host.pool)
         .await
         .map_err(database)?;
+        // Stable across retries but distinct for every installation. A second
+        // database cannot accidentally overwrite the current alias owner.
+        if !valid_id(&generation) {
+            return Err("invalid page generation".into());
+        }
+        let index = format!("{}-{generation}", self.plan.alias);
+        if self.index.get_or_init(|| index.clone()) != &index {
+            return Err("page generation changed".into());
+        }
         if active {
             if !self.bound().await? {
                 return Err("published alias missing".into());
@@ -175,7 +191,7 @@ impl Publication {
         let Action::Catalog(query) = &host.app.ops[route.operation].action else {
             return Err("expected page query".into());
         };
-        if published == 0 {
+        if published == 0 && !self.bound().await? {
             self.ensure().await?;
         }
         let attempt: i64 = sqlx::query_scalar("SELECT nextval('cohesive.page_attempt')")
@@ -219,6 +235,57 @@ impl Publication {
             .map_err(database)?;
         tx.commit().await.map_err(database)?;
         self.active.store(true, Ordering::Release);
+        Ok(())
+    }
+}
+
+impl PostgresApplication {
+    /// Refuse startup after a source table has been replaced without
+    /// reinstalling capture, or if an operator disabled a required trigger.
+    pub(super) async fn verify_capture(
+        &self,
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    ) -> Result<()> {
+        let Some(target) = &self.cutover else {
+            return Ok(());
+        };
+        let tables = self
+            .deployment
+            .as_ref()
+            .and_then(|d| d.infrastructure.read_tables.as_ref())
+            .ok_or("missing page inputs")?;
+        let sources = std::iter::once(("cohesive", "entities", false)).chain(
+            tables
+                .iter()
+                .map(|t| ("public", t.table.as_str(), t.subject == target.plan.subject)),
+        );
+        // pg_trigger.tgtype combines ROW=1, INSERT=4, DELETE=8, UPDATE=16,
+        // TRUNCATE=32. Match exact AFTER triggers and their key argument.
+        for (schema, name, enroll) in sources {
+            let valid: bool = sqlx::query_scalar(
+                "SELECT count(*)=CASE WHEN $3 THEN 3 ELSE 2 END
+                 FROM pg_trigger t JOIN pg_class c ON c.oid=t.tgrelid
+                 JOIN pg_namespace n ON n.oid=c.relnamespace
+                 WHERE n.nspname=$1 AND c.relname=$2 AND c.relkind='r' AND c.relpersistence='p'
+                   AND t.tgenabled IN ('O','A') AND t.tgqual IS NULL
+                   AND ((t.tgfoid='cohesive.invalidate_pages()'::regprocedure AND
+                        ((t.tgname='cohesive_invalidate' AND t.tgtype=29) OR
+                         (t.tgname='cohesive_truncated' AND t.tgtype=32)))
+                    OR ($3 AND t.tgname='cohesive_enroll' AND t.tgtype=21 AND
+                        t.tgfoid='cohesive.enroll_page()'::regprocedure AND
+                        t.tgargs=convert_to($4,'UTF8')||decode('00','hex')))",
+            )
+            .bind(schema)
+            .bind(name)
+            .bind(enroll)
+            .bind(&target.plan.column)
+            .fetch_one(&mut **tx)
+            .await
+            .map_err(database)?;
+            if !valid {
+                return Err(format!("missing page capture on {schema}.{name}"));
+            }
+        }
         Ok(())
     }
 }

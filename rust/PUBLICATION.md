@@ -284,3 +284,70 @@ views, source and worker failure, stale presence and absence, clock anomalies,
 multi-batch catch-up, key moves, competing hosts, restart, repair and drift.
 The independent case also forces target failure, lost settlement, a concurrent
 write during delivery and interrupted installation on two PostgreSQL servers.
+
+## Online publication of an ordered page
+
+[Picking.cutover](../lean/Examples/Cutover.lean) keeps the ranked query, its
+GET view and the historical importer intact. Its deployment adds
+
+```lean
+pagePublication? := some (publishPages "picks" Assignment (path% location)
+  "search" "warehouse-pick-pages" "/warehouse-publications")
+```
+
+Each distinct assignment location supplies one input to the existing
+ordered view. The document has a `location` key and an `items` array.
+The GET continues to return just that array. Admission checks the endpoint,
+the stored text key and the control path. A bounded flat array of text,
+signed 32-bit integers and flags is supported. The operator asserts that
+the input set is complete and every other key yields an empty array.
+Retired keys stay enrolled so moving the last assignment refreshes both
+locations. Keys must fit the host's ASCII identifier alphabet and 512 bytes.
+The default lifetime limit is 64 keys. Exceeding it stops progress and
+logs an error. Size the deployment before use.
+
+Use one synchronous PostgreSQL authority, one serving process and one
+exclusively owned Elasticsearch alias. Supply `COHESIVE_RESOURCE_search`
+as a loopback port and the coordinator as usual. The conformance adapter
+uses the existing bounded system curl transport, with a 1.2 second timeout
+and 4 MiB response limit. This profile has no credentials or TLS. Use an
+isolated test cluster. The generation stores documents for realtime GET by
+ID, with field indexing disabled. Full-text queries are outside this profile.
+
+Create the external source tables before seeding. For an existing installation,
+stop writers and hosts, check the previous storage pin, install the new pin
+and apply [cutover.sql](src/host/postgres/cutover.sql) in the offline migration.
+This requires trigger privileges on every declared source. Writers need access
+to the epoch and enrollment tables. The host verifies the triggers before
+serving. Keep the schema stable and triggers enabled. POST the control with
+an empty body to start or resume (202). GET reports Building until activation,
+then Active. The service must reach PostgreSQL at startup. After activation
+each request reads through the alias even during a source outage. A missing
+document gives an empty array. A lost index or malformed response fails the read.
+
+### Capture and recovery
+
+The C# benchmark repair uses a PostgreSQL dirty queue and
+`ElasticPerInputDocuments`. This implementation shares the whole-document
+contract, alias promotion and replay of unconfirmed writes. It uses one
+transactional change counter for all participating tables. This also covers
+indirect changes such as a line moving between orders. Zero-row polls leave
+the counter alone. Truncation explicitly invalidates the set.
+
+The worker serializes on the publication row and reevaluates every enrolled
+key once per observed change epoch. Each page sees one committed catalog
+snapshot. Writers can continue during replacement. A final counter lock
+fences promotion. A changed counter causes another pass. An acknowledged
+alias swap can be rediscovered after a lost local commit. A separate
+PostgreSQL sequence supplies increasing external versions to fence late
+requests. Only the committed checkpoint enables the new reader. There is
+no distributed transaction or exactly-once delivery guarantee.
+
+This trades per-key impact analysis for extra writes, a shared counter and
+a need for a quiet interval during activation. Active pages converge
+independently. A sustained write stream, source outage or unavailable target
+can delay progress indefinitely. The benchmark's two-second deadline is an
+observed case, not a guaranteed bound. Treat loss of the generation or a
+rollback of the version sequence as an operator recovery event. Only first
+publication is supported. Rolling generation replacement and retirement
+require a separate policy.

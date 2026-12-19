@@ -493,7 +493,7 @@ private def Deployment.prepare (d : Deployment) : Except String (DeploymentSpec 
     let some (.view _ _ target policy) := linked.endpoints.find? (fun
       | .view name .. => name == p.endpoint | _ => false) | throw "expected ordered GET view"
     let some q := linked.queries.find? (·.target == target) | throw "missing publication query"
-    unless policy.parent.isNone && policy.take?.isSome &&
+    unless policy.parent.isNone && policy.take?.isSome && policy.columns.all (·.2.steps.isEmpty) &&
         (d.infrastructure.readTables?.getD []).any (·.subject == p.subject) &&
         q.definition.sources.any (·.id == p.subject.id) do
       throw "expected bounded array view over publication key source"

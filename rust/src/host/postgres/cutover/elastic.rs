@@ -23,7 +23,7 @@ impl Publication {
         let (status, value) = self.send("GET", &format!("/_alias/{name}"), None).await?;
         match status {
             404 if value["status"] == 404 && value["error"].is_string() => Ok(false),
-            200 if value == json!({(&self.index):{"aliases":{(name):{}}}}) => Ok(true),
+            200 if value == json!({(self.index()):{"aliases":{(name):{}}}}) => Ok(true),
             _ => Err(format!(
                 "cannot verify Elasticsearch alias ownership ({status})"
             )),
@@ -34,7 +34,7 @@ impl Publication {
         let (status, body) = self
             .send(
                 "PUT",
-                &format!("/{}", self.index),
+                &format!("/{}", self.index()),
                 Some(json!({"mappings":{"enabled":false}})),
             )
             .await?;
@@ -50,7 +50,7 @@ impl Publication {
         if self.bound().await? {
             return Ok(());
         }
-        let action = json!({"actions":[{"add":{"index":self.index,"alias":self.plan.alias}}]});
+        let action = json!({"actions":[{"add":{"index":self.index(),"alias":self.plan.alias}}]});
         let (status, body) = self.send("POST", "/_aliases", Some(action)).await?;
         if status == 200 && body["acknowledged"] == true && body["errors"] != true {
             return Ok(());
@@ -62,11 +62,11 @@ impl Publication {
         let body = json!({(&self.plan.column):key,(&self.plan.items):items});
         let path = format!(
             "/{}/_doc/{key}?version_type=external&version={version}",
-            self.index
+            self.index()
         );
         let (status, reply) = self.send("PUT", &path, Some(body)).await?;
         if matches!(status, 200 | 201)
-            && reply["_index"] == self.index
+            && reply["_index"] == self.index()
             && reply["_id"] == key
             && reply["_version"] == version
             && reply["_shards"]["failed"] == 0
@@ -80,7 +80,7 @@ impl Publication {
         check_key(key)?;
         let path = format!("/{}/_doc/{key}", self.plan.alias);
         let (status, mut value) = self.send("GET", &path, None).await?;
-        if value["_index"] == self.index && value["_id"] == key {
+        if value["_index"] == self.index() && value["_id"] == key {
             match status {
                 404 if value["found"] == false && value.get("error").is_none() => {
                     return Ok(json!([]));

@@ -266,7 +266,14 @@ async fn request(
                 _ => (Status::METHOD_NOT_ALLOWED, Json::Null),
             },
         };
-        return http::reply(status, body, rev);
+        let mut reply = http::reply(status, body, rev);
+        if status == Status::METHOD_NOT_ALLOWED {
+            reply.headers_mut().insert(
+                axum::http::header::ALLOW,
+                axum::http::HeaderValue::from_static("GET, POST"),
+            );
+        }
+        return reply;
     }
     if let Some(plan) = host.backfill()
         && let Some((index, (_, batch))) = plan

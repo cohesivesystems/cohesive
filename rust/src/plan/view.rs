@@ -123,7 +123,6 @@ impl View {
     }
 
     /// External documents must obey the same flat scalar layout and page bound.
-    #[cfg(feature = "databases")]
     pub(crate) fn publishable(&self) -> bool {
         self.parent.is_none()
             && self.take.is_some()
@@ -133,7 +132,6 @@ impl View {
             })
     }
 
-    #[cfg(feature = "databases")]
     pub(crate) fn validate_page(&self, page: &Json) -> Check<()> {
         let rows = page.as_array().ok_or("expected published collection")?;
         if rows.len() as u64 > self.take.unwrap_or(self.max_rows)
@@ -338,6 +336,29 @@ mod tests {
         spec["maxRows"] = json!(6);
         spec["parent"][1][0][1]["steps"][1][0] = json!("require");
         assert!(bind(spec).unwrap().project(input).is_err());
+    }
+
+    #[test]
+    fn published_pages_validate_external_rows_without_resorting_them() {
+        let mut spec = policy();
+        spec["columns"] = json!([["name",{"steps":[],"leaf":["label"]}],["priority",{"steps":[],"leaf":["score"]}]]);
+        assert!(!bind_item(spec.clone(), true).unwrap().publishable());
+        spec["take"] = json!(1);
+        let view = bind_item(spec, true).unwrap();
+        assert!(view.publishable());
+        let row = json!({"name":"x","priority":73});
+        for ok in [json!([]), json!([row])] {
+            view.validate_page(&ok).unwrap();
+        }
+        for bad in [
+            json!(null),
+            json!([row, row]),
+            json!([{"name":"x","priority":2147483648_i64}]),
+            json!([{"name":"x","priority":false}]),
+            json!([{"extra":"x","priority":1}]),
+        ] {
+            assert!(view.validate_page(&bad).is_err());
+        }
     }
 
     #[test]
