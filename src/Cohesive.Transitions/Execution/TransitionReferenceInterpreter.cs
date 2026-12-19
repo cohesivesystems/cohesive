@@ -34,6 +34,8 @@ public static class TransitionExecutionDiagnosticCodes
 
     /// <summary>The entity matches zero or multiple machine states.</summary>
     public const string MachineClassificationInvalid = "transitions.execution.machine.classificationInvalid";
+    /// <summary>The initialized subject classified outside the machine's declared initial state.</summary>
+    public const string MachineInitialStateRequired = "transitions.execution.machine.initialStateRequired";
     /// <summary>An operation declared preservation but changed its machine state.</summary>
     public const string MachinePreservationViolated = "transitions.execution.machine.preservationViolated";
 
@@ -216,6 +218,10 @@ public static class TransitionReferenceInterpreter
                     InitializeSubject();
 
                 var initialMachineState = ClassifyMachine(candidateState: false);
+                if (subjectAbsent && plan.Definition.MachineBinding is { } machine && initialMachineState != machine.Initial)
+                    throw Invalid(TransitionExecutionDiagnosticCodes.MachineInitialStateRequired,
+                        $"Creation must start in '{machine.Initial}', but the initializer produced '{initialMachineState}'.",
+                        plan.Definition.SubjectCreation!.Id);
 
                 foreach (var precondition in plan.Definition.Preconditions)
                 {
