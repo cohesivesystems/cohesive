@@ -3,6 +3,7 @@
 //! The source must stay stable across pages, including retries.
 mod acquisition;
 mod dependencies;
+mod session;
 use super::{
     ConnectOptions, Json, Result, database, postgres_options, qualification::verify_table,
 };
@@ -16,6 +17,7 @@ use crate::{
     },
 };
 use dependencies::{Generation, persist_dependencies};
+pub use session::BackfillSession;
 use sqlx::{AssertSqlSafe, Connection, PgConnection, Postgres, Transaction};
 use std::collections::BTreeMap;
 
@@ -223,30 +225,24 @@ impl BackfillPlan {
         bytes: &[u8],
     ) -> Result<()> {
         let impact = self.impact(bytes)?;
-        self.validate_refresh(resources, name, size)?;
-        #[cfg(feature = "mongodb")]
-        return mongo::with_readers(&self.documents, resources, async |readers| {
-            self.refresh(url, name, size, &impact, readers).await
-        })
-        .await;
-        #[cfg(not(feature = "mongodb"))]
-        self.refresh(url, name, size, &impact).await
+        let mut session = self.session(resources, url, name, size).await?;
+        let result = session.run(Some(impact)).await;
+        session.close().await;
+        result
     }
 
     async fn refresh(
         &self,
-        url: &str,
+        db: &mut PgConnection,
         name: &str,
         size: i64,
         impact: &RootedImpact,
         #[cfg(feature = "mongodb")] readers: &[mongo::Reader<'_>],
     ) -> Result<()> {
-        let mut db = connect(url).await?;
-        let mut tx = db.begin().await.map_err(database)?;
-        // A fresh statement snapshot *after* acquiring the gate prevents a
-        // queued, older delivery from publishing a pre-lock source snapshot.
-        sqlx::query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
-            .execute(&mut *tx)
+        // The gate and the following reads need separate statement snapshots
+        // even when the server defaults to a stronger isolation level.
+        let mut tx = db
+            .begin_with("BEGIN ISOLATION LEVEL READ COMMITTED")
             .await
             .map_err(database)?;
         let (id, indexed, sources): (i64, bool, Vec<String>) = sqlx::query_as(
@@ -357,24 +353,19 @@ impl BackfillPlan {
         name: &str,
         size: i64,
     ) -> Result<()> {
-        self.validate_refresh(resources, name, size)?;
-        #[cfg(feature = "mongodb")]
-        return mongo::with_readers(&self.documents, resources, async |readers| {
-            self.build(url, name, size, readers).await
-        })
-        .await;
-        #[cfg(not(feature = "mongodb"))]
-        self.build(url, name, size).await
+        let mut session = self.session(resources, url, name, size).await?;
+        let result = session.rebuild().await;
+        session.close().await;
+        result
     }
 
     async fn build(
         &self,
-        url: &str,
+        db: &mut PgConnection,
         name: &str,
         size: i64,
         #[cfg(feature = "mongodb")] readers: &[mongo::Reader<'_>],
     ) -> Result<()> {
-        let mut db = connect(url).await?;
         let mut tx = db.begin().await.map_err(database)?;
         self.verify_root(&mut tx).await?;
         let available = self.qualified(&mut tx).await?;
@@ -419,7 +410,7 @@ impl BackfillPlan {
         };
         while self
             .page(
-                &mut db,
+                db,
                 &generation,
                 size,
                 #[cfg(feature = "mongodb")]

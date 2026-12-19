@@ -43,7 +43,8 @@ pub use plan::{
 mod host;
 #[cfg(feature = "databases")]
 pub use host::postgres::{
-    Admission, PostgresApplication, PostgresDeployment, StorageQualification, WorkflowStatus,
+    Admission, BackfillSession, PostgresApplication, PostgresDeployment, StorageQualification,
+    WorkflowStatus,
 };
 #[cfg(feature = "host")]
 pub use host::{Runtime, storage::MemoryCommands};

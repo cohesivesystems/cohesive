@@ -63,6 +63,7 @@ mod recovery;
 #[cfg(test)]
 mod recovery_tests;
 mod rooted;
+pub use rooted::BackfillSession;
 #[cfg(test)]
 mod saga_tests;
 use concurrency::Step;
