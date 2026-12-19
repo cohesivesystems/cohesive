@@ -701,3 +701,31 @@ The in-memory interpretation requires a complete bounded input with unique strea
 per subject. The [PostgreSQL target](../adapters/Cohesive.Adapters.Postgres/README.md#event-totals)
 maintains that specific aggregate transactionally. This first target does not incrementally
 maintain arbitrary query plans.
+
+### Correlating an audited field with its event
+
+For an event-sourced runtime with `Audit(a => a.WithAttribution().Field(x => x.Units, name: "quantity"))`,
+supply a trusted `OperationContext.WithAuditAttribution(...)` once per action. Keep the
+change ID out of the command and business fact. Authorize access to the subject,
+audit data and event payload before making either read.
+
+```csharp
+var history = persistence.History(runtime);
+var snapshot = await history.AtRevisionAsync(partition, id, revision, ct);
+if (snapshot is null) return Results.NotFound();
+var units = snapshot.LastChange(stock => stock.Units);
+var addition = await units.EventAsync(added, ct);
+return Results.Ok(new { units.After, units.Revision, added = addition?.Payload.Units });
+```
+
+The typed selector uses the audit field declaration including its alias. One audit
+read supplies all field lookups on the revision. Revision zero is the opening. If
+a later edit changes only the label, the Units change still refers to the original
+stock action. Net no-ops do not advance the visible revision.
+
+`EventAsync` identifies a fact of the exact registered evolution for that action,
+partition and subject. Opening values, missing attribution, historical changes with
+no link and actions without that event return null. Multiple matching facts fail.
+Use a fresh trusted ID for each action. An action may span subjects. Correlation
+establishes shared action identity, not field-level causality within a multi-write
+transaction. The first adapter is PostgreSQL.

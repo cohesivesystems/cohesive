@@ -113,7 +113,7 @@ public sealed partial class PostgresEntityRepository
                 throw new ObservationConcurrencyConflictException("Missing or divergent projection. Repair before writing.");
             if (previous is not null && write.Decision?.Kind == TransitionDecisionKind.NoChange && previous.State == write.Entity)
                 return new(previous.State, partition, StreamToken(previous.Position));
-            await events.AppendDecision(transaction, partition, id, previous, write, context.CancellationToken).ConfigureAwait(false);
+            await events.AppendDecision(transaction, partition, id, previous, write, context).ConfigureAwait(false);
             await UpsertMapped(context, connection, transaction, new(write.Entity, row?.ConcurrencyToken), previous is null)
                 .ConfigureAwait(false);
             return new(write.Entity, partition, StreamToken(checked((previous?.Position ?? 0) + 1)));

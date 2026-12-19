@@ -1,4 +1,5 @@
 using System.Text;
+using System.Text.Json.Serialization;
 using Cohesive.Model;
 using System.Text.Json;
 using Cohesive.Adapters.Sql;
@@ -19,7 +20,7 @@ internal sealed partial class PostgresEntityEvents : PostgresEntityHistoryStorag
     readonly PostgresEntityRepository projection;
     readonly EntityEventPolicy policy;
     readonly PostgresEntityRepositoryMapping mapping;
-    readonly bool audited;
+    readonly bool audited, attributed;
     readonly string stream;
     internal string Source { get; }
     readonly string scope;
@@ -27,12 +28,13 @@ internal sealed partial class PostgresEntityEvents : PostgresEntityHistoryStorag
     const int MaxEvents = 10_000, MaxBytes = 16 * 1024 * 1024;
 
     internal PostgresEntityEvents(PostgresNpgsqlRuntimeBinding runtime, EntityDefinition entity,
-        PostgresEntityRepositoryMapping mapping, EntityEventPolicy policy, bool audited)
+        PostgresEntityRepositoryMapping mapping, EntityEventPolicy policy, EntityAuditPolicy? audit)
         : base(runtime.DataSource, EntityStateAuthority.Events, mapping.Table.ToSql(PostgresSqlDialect.Instance))
     {
         this.mapping = mapping;
         this.policy = policy;
-        this.audited = audited;
+        audited = audit is not null;
+        attributed = audit?.IncludeAttribution == true;
         projection = new(entity, runtime, mapping);
         Source = LockNamespace;
         var schema = mapping.Table.SchemaName?.Value ?? throw new ArgumentException("Event storage requires a schema.");
@@ -84,6 +86,24 @@ internal sealed partial class PostgresEntityEvents : PostgresEntityHistoryStorag
         };
     }
 
+    // No default or backfill. A historical command cannot acquire an identity at migration.
+    async Task InstallCorrelationAsync(NpgsqlTransaction tx, CancellationToken ct)
+    {
+        if (!attributed) return;
+        await using var check = new NpgsqlCommand("""
+            SELECT atttypid='uuid'::regtype AND NOT atthasdef AND NOT attnotnull
+            FROM pg_attribute WHERE attrelid=to_regclass($1) AND attname='change_id' AND NOT attisdropped
+            """, tx.Connection, tx);
+        check.Parameters.AddWithValue(stream);
+        var valid = await check.ExecuteScalarAsync(ct).ConfigureAwait(false);
+        if (valid is false) throw new InvalidOperationException("Invalid event correlation column.");
+        if (valid is null)
+            await Execute(tx, $"""
+                ALTER TABLE {stream} ADD COLUMN change_id uuid;
+                CREATE INDEX ON {stream} (scope,subject,change_id) WHERE change_id IS NOT NULL;
+                """, ct).ConfigureAwait(false);
+    }
+
     internal async Task InstallAsync(NpgsqlTransaction tx, CancellationToken ct)
     {
         await Execute(tx, $"LOCK TABLE {Source} IN SHARE ROW EXCLUSIVE MODE", ct).ConfigureAwait(false);
@@ -103,6 +123,7 @@ internal sealed partial class PostgresEntityEvents : PostgresEntityHistoryStorag
                     """, ct).ConfigureAwait(false);
             else if (dated is not true)
                 throw new InvalidOperationException("Invalid event occurrence column.");
+            await InstallCorrelationAsync(tx, ct).ConfigureAwait(false);
             return;
         }
         await Execute(tx, $"""
@@ -118,6 +139,7 @@ internal sealed partial class PostgresEntityEvents : PostgresEntityHistoryStorag
             CREATE TRIGGER cohesive_immutable_event BEFORE UPDATE OR DELETE OR TRUNCATE ON {stream}
                 FOR EACH STATEMENT EXECUTE FUNCTION {stream}();
             """, ct).ConfigureAwait(false);
+        await InstallCorrelationAsync(tx, ct).ConfigureAwait(false);
         var dialect = PostgresSqlDialect.Instance;
         var fields = string.Join(",", mapping.Fields.Select(f => f.Column.ToSql(dialect)));
         // A cursor bounds enrollment memory while the migration owns the table.
@@ -138,7 +160,12 @@ internal sealed partial class PostgresEntityEvents : PostgresEntityHistoryStorag
     }
 
     // Include the subject in every envelope so moving a valid action to another stream fails closed.
-    sealed record Envelope(int Format, string Entity, string Partition, string Id, EntityStreamEntry Action);
+    sealed record Envelope(int Format, string Entity, string Partition, string Id, EntityStreamEntry Action)
+    {
+        // Cover the lookup key with the existing digest. Actor and source stay in the authorized audit.
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+        public Guid? ChangeId { get; init; }
+    }
 
     public override async Task<EntityStateAction?> ReadAsync(EntityDefinition definition, NpgsqlTransaction transaction,
         string entityType, string partition, string id, string partitionField, bool latestOnly, CancellationToken cancellationToken)
@@ -174,17 +201,24 @@ internal sealed partial class PostgresEntityEvents : PostgresEntityHistoryStorag
 
     public override Task AppendAsync(NpgsqlTransaction transaction, string entityType, string partition,
         string id, EntityStateAction action, CancellationToken cancellationToken) =>
-        action.Position == 1 ? AppendDecision(transaction, partition, id, null, new(action.State), cancellationToken)
+        action.Position == 1 ? AppendDecision(transaction, partition, id, null, new(action.State), null, cancellationToken)
             : throw new InvalidOperationException("A replacement cannot be appended after enrollment.");
 
-    internal async Task AppendDecision(NpgsqlTransaction tx, string partition, string id, EntityStateAction? previous,
-        EntityWriteRequest write, CancellationToken ct)
+    internal Task AppendDecision(NpgsqlTransaction tx, string partition, string id, EntityStateAction? previous,
+        EntityWriteRequest write, OperationContext context) =>
+        AppendDecision(tx, partition, id, previous, write,
+            attributed ? context.GetAuditAttribution()?.ChangeId : null, context.CancellationToken);
+
+    async Task AppendDecision(NpgsqlTransaction tx, string partition, string id, EntityStateAction? previous,
+        EntityWriteRequest write, Guid? changeId, CancellationToken ct)
     {
         var entry = policy.Prepare(previous, write);
-        var bytes = JsonSerializer.SerializeToUtf8Bytes(new Envelope(1, projection.EntityType, partition, id, entry),
+        var bytes = JsonSerializer.SerializeToUtf8Bytes(new Envelope(1, projection.EntityType, partition, id, entry) { ChangeId = changeId },
             EntityStorageJson.Options);
+        var column = changeId.HasValue ? ",change_id" : "";
+        var parameter = changeId.HasValue ? ",$6" : "";
         await using var insert = new NpgsqlCommand($"""
-            INSERT INTO {stream} (scope,subject,position,body,digest) SELECT $1,$2,$3,$4,$5
+            INSERT INTO {stream} (scope,subject,position,body,digest{column}) SELECT $1,$2,$3,$4,$5{parameter}
             WHERE $3::bigint <= {MaxEvents} AND
               (SELECT coalesce(sum(octet_length(body)),0) FROM {stream} WHERE scope=$1 AND subject=$2)
               + octet_length($4::bytea) <= {MaxBytes}
@@ -194,6 +228,7 @@ internal sealed partial class PostgresEntityEvents : PostgresEntityHistoryStorag
         insert.Parameters.AddWithValue(entry.Position);
         insert.Parameters.AddWithValue(bytes);
         insert.Parameters.AddWithValue(EntityStorageJson.Hash(bytes));
+        if (changeId is { } key) insert.Parameters.AddWithValue(key);
         if (await insert.ExecuteNonQueryAsync(ct).ConfigureAwait(false) != 1)
             throw new InvalidOperationException("Event exceeds the bounded replay budget.");
     }
