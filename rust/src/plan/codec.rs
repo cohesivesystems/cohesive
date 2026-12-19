@@ -504,6 +504,12 @@ pub(crate) struct MappingLookup {
         deserialize_with = "crate::plan::model::present"
     )]
     pub(in crate::plan) where_eq: Option<(String, String)>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::plan::model::present"
+    )]
+    pub(in crate::plan) parent: Option<String>,
 }
 
 #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -511,7 +517,12 @@ pub(crate) struct MappingLookup {
 pub(crate) struct MappingChildren {
     pub(in crate::plan) label: String,
     pub(in crate::plan) owner: String,
-    pub(in crate::plan) sequence: String,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::plan::model::present"
+    )]
+    pub(in crate::plan) sequence: Option<String>,
     pub(in crate::plan) input: MappingSource,
     #[serde(
         default,

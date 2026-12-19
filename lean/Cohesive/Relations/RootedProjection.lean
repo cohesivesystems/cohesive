@@ -19,7 +19,7 @@ structure Relation (db result : Shape) where
 /-- Correlate against the original input row, retaining hidden fields for
 filtering and order. Identity is now checked within each owner group. -/
 def Relation.collectRows (q : Relation db item) (pred : Expr s q.row flag)
-    (sequence : Path q.row integer) : EnrichmentField s p db (.collection item) :=
+    (sequence : Option (Path q.row integer) := none) : EnrichmentField s p db (.collection item) :=
   .keyed q.root q.key pred sequence q.projection.attach
 
 /-- Evaluate an immutable snapshot in driver order. Invalid root identities

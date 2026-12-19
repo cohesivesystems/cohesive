@@ -87,12 +87,7 @@ async fn prepare<'a>(
 }
 
 impl Reader<'_> {
-    pub(crate) async fn acquire(
-        &self,
-        mut keys: BTreeSet<&str>,
-        limit: i64,
-        snapshot: &mut Map<String, Json>,
-    ) -> Result<()> {
+    pub(crate) async fn acquire(&self, mut keys: BTreeSet<&str>, limit: i64) -> Result<Vec<Json>> {
         let edge = self.edge;
         let mut rows = Vec::new();
         if !keys.is_empty() {
@@ -119,8 +114,7 @@ impl Reader<'_> {
                 rows.push(edge.decode(doc)?);
             }
         }
-        snapshot.insert(edge.request.input.clone(), Json::Array(rows));
-        Ok(())
+        Ok(rows)
     }
 }
 

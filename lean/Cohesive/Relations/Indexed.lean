@@ -4,15 +4,20 @@ namespace Cohesive
 
 /-- Physical access choices in lookup declaration order. -/
 inductive Access where
+  /-- Evaluate the predicate on every input row. -/
   | scan
+  /-- Read the bucket for an exact key of this scalar kind. -/
   | hash (kind : Scalar)
   deriving Repr, DecidableEq
 
 /-- A snapshot-specific executable interpretation. The equality proof is
 erased at runtime. Only the original enrichment IR is portable. -/
 structure Prepared {α β : Type} (reference : α → β) where
+  /-- Physical choices in declaration order. -/
   access : List Access
+  /-- Evaluate against the prepared snapshot. -/
   run : α → β
+  /-- Agreement for every referring row, including failures. -/
   correct : ∀ x, run x = reference x
 
 namespace Indexed
@@ -70,11 +75,13 @@ private def Prepared.mapWith {ref : α → β} (p : Prepared ref) (f : α → β
     Prepared (fun x => f x (ref x)) :=
   ⟨p.access, fun x => f x (p.run x), fun x => congrArg (f x) (p.correct x)⟩
 
+/-- Prepare one optional or required scalar selection. -/
 def Enrichment.prepare (e : Enrichment s l t) (rows : List (Record l)) :
     Prepared (e.apply rows) :=
   (Indexed.probe rows e.predicate).mapWith fun x ys =>
     resolve ys (fun y => e.project.eval x y) e.fallback (fun m => m.apply x)
 
+/-- Prepare an ordered bag of matches per source row. -/
 def CollectionEnrichment.prepare (e : CollectionEnrichment s l t) (rows : List (Record l)) :
     Prepared (e.apply rows) := by
   let assemble (x : Record s) (ys : List (Record l)) :=
@@ -94,7 +101,7 @@ namespace Parallel
 theorem pair_eq (left : Unit → α) (right : Unit → β) :
     pair left right = (left (), right ()) := rfl
 
--- Preserve short-circuiting when the right branch is sequential.
+/-- Preserve short-circuiting when the right branch is sequential. -/
 def ordered (fork : Bool) (left : Unit → α) (right : Unit → β)
     (join : α → (Unit → β) → γ) : γ :=
   if fork then
@@ -111,6 +118,23 @@ end Parallel
 
 namespace MultiEnrichment
 
+-- Index each input once. A missing intermediate stops evaluation before the next probe.
+private def preparePath (db : Record c) :
+    (p : LookupPath c s k) → Prepared (p.eval db)
+  | .field col => ⟨[], fun x => .ok (some (col.read x)), fun _ => rfl⟩
+  | .step rel key via rest =>
+    let rows := rel.read db
+    let index := Indexed.buckets key.read rows
+    let tail := preparePath db rest
+    ⟨.hash .text :: tail.access, fun x =>
+      LookupPath.resolve (via.read x) (fun id => index[id]?.getD []) tail.run, by
+      intro x
+      have exactRows : (fun id => index[id]?.getD []) =
+          (fun id => rows.filter fun y => key.read y == id) := funext (Indexed.bucket_exact key.read rows)
+      have exactTail : tail.run = rest.eval db := funext tail.correct
+      rw [exactRows, exactTail]
+      rfl⟩
+
 private def prepareField (db : Record c) :
     (v : EnrichmentField s .nil c k) → Prepared (fun x => evaluate db x v)
   | .value v => ⟨[], fun x => .ok (v.eval x ()), fun _ => rfl⟩
@@ -121,15 +145,7 @@ private def prepareField (db : Record c) :
   | .gather (item := item) rel pred proj =>
     (Indexed.probe (rel.read db) pred).mapWith (γ := Except Enrichment.Failure (List (Record item))) fun x ys =>
       .ok (ys.map fun y => proj.eval x y)
-  | .optional rel key via col =>
-    let rows := rel.read db
-    let index := Indexed.buckets key.read rows
-    ⟨[.hash .text], fun x => optionalValue (via.read x) col (fun id => index[id]?.getD []), by
-      intro x
-      have exactRows : (fun id => index[id]?.getD []) =
-          (fun id => rows.filter fun y => key.read y == id) := funext (Indexed.bucket_exact key.read rows)
-      rw [exactRows]
-      rfl⟩
+  | .optional path => preparePath db path
   | .keyed rel key pred seq proj =>
     (Indexed.probe (rel.read db) pred).mapWith fun x =>
       keyedRows key seq (fun y => projectRow db x y proj)

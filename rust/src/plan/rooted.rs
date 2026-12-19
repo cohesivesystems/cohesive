@@ -6,6 +6,8 @@ mod live;
 mod update;
 #[cfg(feature = "host")]
 pub(crate) use super::codec::runtime::RootedImpact;
+#[cfg(feature = "databases")]
+pub(crate) use backfill::Acquisition;
 pub use backfill::BackfillPlan;
 #[cfg(feature = "mongodb")]
 pub(crate) use backfill::DocumentLookup;
@@ -195,18 +197,33 @@ impl MappingSource {
                 return Err("unsupported optional lookup placement".into());
             }
 
-            for edge in edges {
+            // A parent must be a preceding sibling in this projection. This
+            // excludes cycles and prevents crossing collection boundaries.
+            for (slot, edge) in edges.iter().enumerate() {
                 unique(relationships, &edge.relationship)?;
+                let source = match &edge.parent {
+                    None => self,
+                    Some(name) => {
+                        &edges[..slot]
+                            .iter()
+                            .find(|e| e.input.name == *name)
+                            .ok_or_else(|| format!("unknown or forward lookup parent {name}"))?
+                            .input
+                    }
+                };
                 if edge.where_eq.is_some()
-                    || edge.input.columns.is_empty()
+                    || (edge.input.columns.is_empty()
+                        && !edges[slot + 1..]
+                            .iter()
+                            .any(|e| e.parent.as_ref() == Some(&edge.input.name)))
                     || !edge.input.nullable.is_empty()
                 {
                     return Err("expected unfiltered scalar lookup".into());
                 }
-                if self.fields.resolve(&edge.foreign_key)?.1 != Kind::Text {
+                if source.fields.resolve(&edge.foreign_key)?.1 != Kind::Text {
                     return Err(format!(
                         "{}: incompatible key {}",
-                        self.name, edge.foreign_key
+                        source.name, edge.foreign_key
                     ));
                 }
                 edge.input.validate(inputs, fields)?;
@@ -281,6 +298,7 @@ fn text<'a>(row: &'a Object, column: &str) -> &'a str {
 // driver or a child. Missing rows yield null only after input validation.
 struct OptionalIndex<'a> {
     edge: &'a MappingLookup,
+    parent: Option<usize>,
     rows: HashMap<&'a str, &'a Object>,
 }
 
@@ -288,27 +306,47 @@ fn index_optional<'a>(
     edges: &'a Option<Vec<MappingLookup>>,
     snapshot: &'a Object,
 ) -> Check<Vec<OptionalIndex<'a>>> {
-    edges
-        .iter()
-        .flatten()
-        .map(|edge| {
-            Ok(OptionalIndex {
-                edge,
-                rows: edge.input.index(snapshot)?,
+    let mut slots = HashMap::new();
+    let mut result = Vec::new();
+    for edge in edges.iter().flatten() {
+        let parent = edge
+            .parent
+            .as_ref()
+            .map(|name| {
+                slots
+                    .get(name)
+                    .copied()
+                    .ok_or_else(|| format!("missing lookup parent {name}"))
             })
-        })
-        .collect()
+            .transpose()?;
+        slots.insert(&edge.input.name, result.len());
+        result.push(OptionalIndex {
+            edge,
+            parent,
+            rows: edge.input.index(snapshot)?,
+        });
+    }
+    Ok(result)
 }
 
-fn project_optional(indexes: &[OptionalIndex<'_>], item: &Object, out: &mut Object) -> Check<()> {
-    for OptionalIndex { edge, rows } in indexes {
-        // check_row has already enforced declared nullability.
-        let id = item[&edge.foreign_key].as_str();
+// Resolve each shared prefix once per row. A missing intermediate supplies
+// null to all its descendants, even when a leaf with that ID exists.
+fn project_optional<'a>(
+    indexes: &[OptionalIndex<'a>],
+    item: &'a Object,
+    out: &mut Object,
+    matches: &mut Vec<Option<&'a Object>>,
+) -> Check<()> {
+    matches.clear();
+    for OptionalIndex { edge, parent, rows } in indexes {
+        let source = parent.map_or(Some(item), |slot| matches[slot]);
+        let id = source.and_then(|row| row[&edge.foreign_key].as_str());
         if id == Some("") {
             return Err(format!("{}: empty lookup key", edge.relationship));
         }
-        edge.input
-            .project(id.and_then(|key| rows.get(key).copied()), out);
+        let target = id.and_then(|key| rows.get(key).copied());
+        edge.input.project(target, out);
+        matches.push(target);
     }
     Ok(())
 }
@@ -337,7 +375,8 @@ impl RootedPlan {
         spec.root.validate(&mut inputs, &mut labels)?;
         for link in &spec.lookups {
             unique(&mut names, &link.relationship)?;
-            if spec.root.fields.resolve(&link.foreign_key)?.1 != Kind::Text
+            if link.parent.is_some()
+                || spec.root.fields.resolve(&link.foreign_key)?.1 != Kind::Text
                 || link.foreign_key == spec.root.key
             {
                 return Err("expected a distinct text reference".into());
@@ -370,7 +409,9 @@ impl RootedPlan {
                 &mut HashSet::new(),
             )?;
             child.input.required(&child.owner, Kind::Text)?;
-            child.input.required(&child.sequence, Kind::Integer)?;
+            if let Some(sequence) = &child.sequence {
+                child.input.required(sequence, Kind::Integer)?;
+            }
         }
         spec.check_page()?;
         let scans = super::query::sql::rooted::prepare(&spec)?;
@@ -490,12 +531,11 @@ impl RootedPlan {
             }
             for items in owners.values_mut() {
                 items.sort_by(|a, b| {
-                    a[&child.sequence]
-                        .as_i64()
-                        .cmp(&b[&child.sequence].as_i64())
-                        .then_with(|| {
-                            super::ordinal(text(a, &child.input.key), text(b, &child.input.key))
-                        })
+                    let sequence =
+                        |row: &Object| child.sequence.as_ref().and_then(|s| row[s].as_i64());
+                    sequence(a).cmp(&sequence(b)).then_with(|| {
+                        super::ordinal(text(a, &child.input.key), text(b, &child.input.key))
+                    })
                 });
             }
             let optional = index_optional(&child.optional, snapshot)?;
@@ -554,10 +594,11 @@ impl RootedPlan {
             last = ordinal;
             let mut row = Object::new();
             spec.root.project(Some(root), &mut row);
-            project_optional(&root_optional, root, &mut row)?;
             for (link, item) in spec.lookups.iter().zip(&matches) {
                 link.input.project(*item, &mut row);
             }
+            // Reuse the scratch slots across every root and child in this snapshot.
+            project_optional(&root_optional, root, &mut row, &mut matches)?;
             for (child, (owners, optional)) in spec.children.iter().zip(&groups) {
                 let items = owners
                     .get(text(root, &spec.root.key))
@@ -566,7 +607,7 @@ impl RootedPlan {
                     .map(|item| {
                         let mut out = Object::new();
                         child.input.project(Some(item), &mut out);
-                        project_optional(optional, item, &mut out)?;
+                        project_optional(optional, item, &mut out, &mut matches)?;
                         Ok(Json::Object(out))
                     })
                     .collect::<Check<Vec<_>>>()?;

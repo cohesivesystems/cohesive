@@ -276,37 +276,51 @@ private def distinctBinder (name : Ident) (others : List Ident) : MacroM Unit :=
   if others.any (fun id => id.getId == name.getId) then
     Macro.throwErrorAt name "duplicate query binding"
 
-/-- An independent child bag. A keyed collection orders by sequence then
+/-- An independent child bag. A keyed collection orders by optional sequence then
 identity, whereas an ordinary collect retains all matches in input order. -/
 scoped syntax "collect" "{" "from" ident "in" ident (&"key" ident)?
   "where" cohesiveExpr (&"orderBy" ident &"asc")? "select" projectionFields "}" : cohesiveExpr
 
 /-- Select one scalar by identity. No match yields null, two matches fail. -/
 scoped syntax "lookup" &"optional" ident "in" ident &"key" ident &"via" ident
-  "select" ident : cohesiveExpr
+  "select" cohesiveExpr : cohesiveExpr
 
 /-- Correlate a relation without repeating its source, key or selection. -/
 scoped syntax "collect" "{" "from" ident &"of" ident "where" cohesiveExpr
-  &"orderBy" ident &"asc" "}" : cohesiveExpr
+  (&"orderBy" ident &"asc")? "}" : cohesiveExpr
+
+private partial def lookupPath (row : Ident) (scope : List Ident)
+    (v : TSyntax `cohesiveExpr) : MacroM Term := do
+  match v with
+  | `(cohesiveExpr| lookup optional $target:ident in $rel:ident key $key:ident
+        via $via:ident select $next:cohesiveExpr) =>
+    distinctBinder target scope
+    let id ← ExpressionSyntax.scopedPath target key
+    let ref ← ExpressionSyntax.scopedPath row via
+    let rest ← lookupPath target (target :: scope) next
+    `(LookupPath.step (path% $rel) (path% $id) (path% $ref) $rest)
+  | `(cohesiveExpr| $column:ident) =>
+    let field ← ExpressionSyntax.scopedPath row column
+    `(LookupPath.field (path% $field))
+  | _ => Macro.throwErrorAt v "expected a target column or another optional lookup"
+
+private def childOrder (child : Ident) (order : Option Ident) : MacroM Term := do
+  let some column := order | `(none)
+  let sequence ← ExpressionSyntax.scopedPath child column
+  `(some (path% $sequence))
 
 private partial def relationFields (row : Ident) (parent : Option Ident)
     (fields : TSyntax `projectionFields) : MacroM Term :=
   buildFields fields fun _ v => do
     let scope := row :: parent.toList
     match v with
-    | `(cohesiveExpr| lookup optional $target:ident in $rel:ident key $key:ident
-          via $via:ident select $column:ident) =>
-      distinctBinder target scope
-      let id ← ExpressionSyntax.scopedPath target key
-      let ref ← ExpressionSyntax.scopedPath row via
-      let field ← ExpressionSyntax.scopedPath target column
-      `(EnrichmentField.optional (path% $rel) (path% $id) (path% $ref) (path% $field))
+    | `(cohesiveExpr| lookup optional $_:ident in $_:ident key $_:ident via $_:ident select $_:cohesiveExpr) =>
+      `(EnrichmentField.optional $(← lookupPath row scope v))
     | `(cohesiveExpr| collect { from $child:ident of $selection:ident
-          where $condition:cohesiveExpr orderBy $order:ident asc }) =>
+          where $condition:cohesiveExpr $[orderBy $order:ident asc]? }) =>
       distinctBinder child scope
       let pred ← boundExpr row (some child) condition
-      let sequence ← ExpressionSyntax.scopedPath child order
-      `(Rooted.Relation.collectRows $selection $pred (path% $sequence))
+      `(Rooted.Relation.collectRows $selection $pred $(← childOrder child order))
     | `(cohesiveExpr| collect { from $child:ident in $rel:ident $[key $identity:ident]?
           where $condition:cohesiveExpr $[orderBy $order:ident asc]? select $items:projectionFields }) =>
       distinctBinder child scope
@@ -315,13 +329,12 @@ private partial def relationFields (row : Ident) (parent : Option Ident)
       | none, none => do
         let item ← joinFields row (some child) items
         `(EnrichmentField.gather (path% $rel) $pred $item)
-      | some k, some n => do
+      | some k, _ => do
         let item ← relationFields child (some row) items
         let childKey ← ExpressionSyntax.scopedPath child k
-        let sequence ← ExpressionSyntax.scopedPath child n
-        `(EnrichmentField.keyed (path% $rel) (path% $childKey) $pred (path% $sequence)
+        `(EnrichmentField.keyed (path% $rel) (path% $childKey) $pred $(← childOrder child order)
             (ChildProjection.ofFields $item))
-      | _, _ => Macro.throwErrorAt v "keyed collect requires both key and orderBy"
+      | _, _ => Macro.throwErrorAt v "orderBy requires a child key"
     | _ => `(EnrichmentField.value $(← projectWith (boundExpr row parent) v))
 
 /-- A keyed relation can be evaluated on its own or collected by another

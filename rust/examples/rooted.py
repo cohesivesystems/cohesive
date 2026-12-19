@@ -358,6 +358,38 @@ def local_lookups(host, package, call, sql):
     assert call("get", "local", "C", artifact=plan)["CarrierName"] is None
 
 
+def lookup_paths(host, package):
+    """Match chained projections and reject cyclic, dangling and unused prefixes."""
+    model, *vectors = subprocess.check_output(
+        ["lake", "env", "lean", "-DwarningAsError=true", "--run", "Tests/LookupPaths.lean"],
+        cwd=ROOT / "lean").splitlines()
+    assert len(vectors) == 13
+    backfill = package(vectors[10])
+    command = [host, "mapping-backfill", backfill]
+    assert json.loads(subprocess.check_output([*command, "explain"]))["order"] == [
+        {"Document": 0}, {"Table": 0}, {"Document": 1}]
+    for change in vectors[11:]:
+        request, expected = json.loads(change)
+        actual = subprocess.check_output([*command, "impact"], input=json.dumps(request).encode())
+        assert json.loads(actual) == expected
+    compare_rows(host, package(model), vectors[:10])
+    edges = json.loads(model)["optional"]
+    assert [(e["input"]["name"], e.get("parent")) for e in edges] == [
+        ("units", None), ("kinds", "units"), ("profiles", "units")]
+    assert not edges[0]["input"]["columns"]
+    for slot, parent in [(0, "units"), (0, "profiles"), (1, "items"), (2, "absent")]:
+        forged = json.loads(model)
+        forged["optional"][slot]["parent"] = parent
+        run = subprocess.run([host, "mapping", package(json.dumps(forged).encode())],
+                             input=vectors[0], capture_output=True, timeout=10)
+        assert run.returncode and b"lookup parent" in run.stderr, run
+    unused = json.loads(model)
+    unused["optional"] = edges[:1]
+    run = subprocess.run([host, "mapping", package(json.dumps(unused).encode())],
+                         input=vectors[0], capture_output=True, timeout=10)
+    assert run.returncode and b"unfiltered scalar" in run.stderr, run
+
+
 def relational(host, package):
     """Compare the checked document shape and Lean evaluator with the existing Rust plan."""
     lines = subprocess.check_output(
@@ -600,6 +632,7 @@ def exercise(host, tmp, postgres, mongo):
         return path
 
     relational(host, package)
+    lookup_paths(host, package)
     nested(host, package, mongo)
     if postgres:
         backfill(host, package)
