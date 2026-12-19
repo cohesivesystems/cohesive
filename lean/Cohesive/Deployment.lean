@@ -175,6 +175,34 @@ is stored in the source table. Both are supplied by the adapter. -/
 def readTable (entity : Entity s) (table : String) (keys : List (Path s.shape text)) : ReadTable :=
   ⟨⟨entity.id, entity.revision⟩, table, keys.map fun k => k.directName.getD ""⟩
 
+/-- Publish one ordered HTTP collection per distinct source value. This profile
+requires an exclusively owned alias and a bounded lifetime set of text keys.
+An absent key denotes the empty page. -/
+structure PagePublication where
+  /-- Name of the existing GET view whose projection defines each document. -/
+  endpoint : String
+  /-- Exact source contract enumerating the input keys. -/
+  subject : IR.Ref
+  /-- Stored direct text field of that source. Also the document key label. -/
+  column : String
+  /-- Label for the ordered collection in the published document. -/
+  items : String
+  /-- Operator-supplied Elasticsearch loopback resource name. -/
+  connection : String
+  /-- Exclusively owned read alias. -/
+  alias : String
+  /-- Static start and status route. -/
+  control : String
+  /-- Maximum number of distinct keys ever enrolled, including retired keys. -/
+  maxKeys : Nat
+  deriving Lean.ToJson
+
+/-- Tie key enumeration to a declared entity and a typed scalar selector. -/
+def publishPages (endpoint : String) (entity : Entity s) (key : Path s.shape text)
+    (connection alias control : String) (items := "items") (maxKeys := 64) : PagePublication :=
+  ⟨endpoint, ⟨entity.id, entity.revision⟩, key.directName.getD "", items,
+    connection, alias, control, maxKeys⟩
+
 /-- One versioned composition. Source declarations retain typed storage bindings.
 Only a checked deployment projects them into host placements. -/
 structure Infrastructure (P : Type := Storage.Binding) (I : Type := Storage.Import) (B : Type := Backfill) (M : Type := ViewStore) where
@@ -192,6 +220,8 @@ structure Infrastructure (P : Type := Storage.Binding) (I : Type := Storage.Impo
   imports : List I := []
   /-- Optional controlled writer on the coordinator, independent of document imports. -/
   backfill? : Option B := none
+  /-- Optional online cutover of one bounded collection view to Elasticsearch. -/
+  pagePublication? : Option PagePublication := none
   /-- One physical placement per maintained query. Routing is owned by APIs. -/
   materializations : List M := []
   /-- How entity writes are serialized. -/
@@ -440,6 +470,33 @@ private def Deployment.prepare (d : Deployment) : Except String (DeploymentSpec 
       let some t := tables.find? (·.subject == target) | throw s!"unbound backfill output {target.id}"
       if destinations.contains t.table then throw "backfill requires distinct physical tables"
       destinations := t.table :: destinations
+  if let some p := d.infrastructure.pagePublication? then
+    let linked ← d.application.lower
+    let valid := fun (n : String) => !n.isEmpty &&
+      n.toList.all (fun c => c.isAlphanum || c == '-' || c == '_')
+    unless d.infrastructure.coordinator?.any (·.durability == .synchronous) &&
+        d.infrastructure.resources.length == 1 &&
+        d.infrastructure.coordinator?.all (·.connection != p.connection) &&
+        valid p.connection && valid p.alias && p.alias == p.alias.toLower &&
+        p.alias.utf8ByteSize <= 200 && p.alias.toList.head?.any Char.isAlphanum &&
+        !p.items.isEmpty && p.items != p.column && 0 < p.maxKeys && p.maxKeys <= 1024 &&
+        p.control.startsWith "/" && ((p.control.splitOn "/").drop 1).all valid do
+      throw "invalid page publication resource, document, key bound or control"
+    let parts := IR.Application.Segment.parse p.control
+    for endpoint in linked.endpoints do
+      for (_, _, _, other) in endpoint.routes do
+        if IR.Application.Segment.overlaps true parts other then throw "ambiguous publication control"
+    if let some b := backfill? then
+      for path in [b.path, b.path ++ "/pause", b.path ++ "/resume"] do
+        if IR.Application.Segment.overlaps true parts (IR.Application.Segment.parse path) then
+          throw "publication control overlaps backfill"
+    let some (.view _ _ target policy) := linked.endpoints.find? (fun
+      | .view name .. => name == p.endpoint | _ => false) | throw "expected ordered GET view"
+    let some q := linked.queries.find? (·.target == target) | throw "missing publication query"
+    unless policy.parent.isNone && policy.take?.isSome &&
+        (d.infrastructure.readTables?.getD []).any (·.subject == p.subject) &&
+        q.definition.sources.any (·.id == p.subject.id) do
+      throw "expected bounded array view over publication key source"
   if let some tables := d.infrastructure.readTables? then
     let linked ← d.application.lower
     if let some b := backfill? then
@@ -466,6 +523,9 @@ private def Deployment.prepare (d : Deployment) : Except String (DeploymentSpec 
             if ref != t.subject || columns.length > 50 || columns.any (fun (name, _) =>
                 name.trimAscii.isEmpty || name.utf8ByteSize > 63 || name.contains '\x00') then
               throw s!"invalid read table revision or columns for {s.id}"
+            if let some p := d.infrastructure.pagePublication? then
+              if p.subject == ref && !columns.any (fun (n, k) => n == p.column && (k matches .text)) then
+                throw "expected direct stored text publication key"
             if let some b := backfill? then b.checkOutput ref columns
             for key in t.keys do
               unless columns.any (fun (n, k) => n == key && (k matches .text)) do

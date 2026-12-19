@@ -3845,6 +3845,20 @@ pub(crate) mod infra {
     }
 
     #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
+    pub(crate) struct PagePublication {
+        pub(crate) endpoint: String,
+        pub(crate) subject: Target,
+        pub(crate) column: String,
+        pub(crate) items: String,
+        pub(crate) connection: String,
+        pub(crate) alias: String,
+        pub(crate) control: String,
+        #[serde(rename = "maxKeys")]
+        pub(crate) max_keys: u64,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
     #[serde(bound(
         deserialize = "F: Deserialize<'de>, S: Deserialize<'de>, L: Deserialize<'de>, T: Deserialize<'de>"
     ))]
@@ -3868,6 +3882,13 @@ pub(crate) mod infra {
             deserialize_with = "crate::plan::model::present"
         )]
         pub(crate) backfill: Option<L>,
+        #[serde(rename = "pagePublication")]
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::plan::model::present"
+        )]
+        pub(crate) page_publication: Option<PagePublication>,
         pub(crate) materializations: Vec<T>,
         pub(crate) entities: EntityExecution,
         pub(crate) processes: ProcessExecution,

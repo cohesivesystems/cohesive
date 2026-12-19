@@ -49,6 +49,7 @@ mod atomic_tests;
 mod backfill;
 mod catalog;
 mod cosmos;
+mod cutover;
 mod deployment;
 mod http;
 mod import;
@@ -79,6 +80,7 @@ mod tests;
 /// The embedding service controls the named methods exposed to callers.
 pub struct PostgresApplication {
     app: Application,
+    cutover: Option<cutover::Publication>,
     backfill_worker: std::sync::OnceLock<Worker>,
     publication_worker: std::sync::OnceLock<Vec<Worker>>,
     dispatcher: tokio::sync::OnceCell<admission::Dispatcher>,
@@ -157,6 +159,7 @@ impl PostgresApplication {
         let commit = deployment.as_ref().map_or("on", Binding::commit);
         let pool = Self::postgres_pool(url, commit)?;
         Ok(Self {
+            cutover: None,
             backfill_worker: Default::default(),
             publication_worker: Default::default(),
             dispatcher: tokio::sync::OnceCell::new(),
@@ -204,6 +207,9 @@ impl PostgresApplication {
                         .filter(|r| matches!(r, infra::Resource::Projection(_)))
                         .collect::<Vec<_>>()
                 );
+            }
+            if let Some(plan) = &i.page_publication {
+                pin["pagePublication"] = json!(plan);
             }
             if let Some(plan) = &i.backfill {
                 pin["backfill"] = json!(plan);
@@ -377,6 +383,12 @@ impl PostgresApplication {
         .execute(&mut *tx)
         .await
         .map_err(database)?;
+        if self.cutover.is_some() {
+            sqlx::raw_sql(include_str!("postgres/cutover.sql"))
+                .execute(&mut *tx)
+                .await
+                .map_err(database)?;
+        }
         self.initialize_deferred(&mut tx).await?;
         self.create_indexes(&mut tx).await?;
         if self

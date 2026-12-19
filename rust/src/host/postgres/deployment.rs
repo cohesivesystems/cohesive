@@ -245,6 +245,7 @@ impl PostgresDeployment {
             infrastructure: spec.infrastructure,
         };
         binding.validate(&app)?;
+        super::cutover::validate(&app, &binding)?;
         let (app, rules) = qualification::bind(app)?;
         let (expected, remotes) =
             app.storage_plan(&binding.infrastructure, &binding.primary, &rules)?;
@@ -368,7 +369,7 @@ impl PostgresDeployment {
         let mut ports = std::collections::BTreeMap::new();
         for &(name, port) in gateways {
             if port == 0 || ports.insert(name, port).is_some() {
-                return Err("invalid or duplicate Cosmos connection".into());
+                return Err("invalid or duplicate gateway connection".into());
             }
         }
         let mut targets = Vec::new();
@@ -378,8 +379,20 @@ impl PostgresDeployment {
                 .ok_or("missing Cosmos connection")?;
             targets.push((plan, port));
         }
+        let publication = self
+            .binding
+            .infrastructure
+            .page_publication
+            .as_ref()
+            .map(|plan| {
+                let port = ports
+                    .remove(plan.connection.as_str())
+                    .ok_or("missing Elasticsearch connection")?;
+                Ok::<_, String>(super::cutover::Publication::new(port, plan.clone()))
+            })
+            .transpose()?;
         if !ports.is_empty() {
-            return Err("undeclared Cosmos connection".into());
+            return Err("undeclared gateway connection".into());
         }
         let mut app = PostgresApplication::connect(
             primary.1,
@@ -388,6 +401,7 @@ impl PostgresDeployment {
             self.sources,
             Some(self.binding),
         )?;
+        app.cutover = publication;
         app.projections = projections;
         for (plan, port) in targets {
             let remote = super::cosmos::Remote::new(plan, app.partition(), port);
@@ -458,7 +472,10 @@ impl Settings {
             gaps.push(Gap::TransactionIsolation);
         }
         if self.synchronous_commit != binding.commit()
-            || ((binding.backfill.is_some() || !binding.publications.is_empty()) && !self.fsync)
+            || ((binding.backfill.is_some()
+                || binding.infrastructure.page_publication.is_some()
+                || !binding.publications.is_empty())
+                && !self.fsync)
         {
             gaps.push(Gap::CommitMode);
         }

@@ -122,6 +122,43 @@ impl View {
         })
     }
 
+    /// External documents must obey the same flat scalar layout and page bound.
+    #[cfg(feature = "databases")]
+    pub(crate) fn publishable(&self) -> bool {
+        self.parent.is_none()
+            && self.take.is_some()
+            && self.items.iter().all(|(_, item)| {
+                item.steps.is_empty()
+                    && matches!(item.kind, Kind::Text | Kind::Flag | Kind::Integer)
+            })
+    }
+
+    #[cfg(feature = "databases")]
+    pub(crate) fn validate_page(&self, page: &Json) -> Check<()> {
+        let rows = page.as_array().ok_or("expected published collection")?;
+        if rows.len() as u64 > self.take.unwrap_or(self.max_rows)
+            || !rows.iter().all(|row| {
+                row.as_object().is_some_and(|obj| {
+                    obj.len() == self.items.len()
+                        && self.items.iter().all(|(name, item)| {
+                            let v = &row[name];
+                            match item.kind {
+                                Kind::Text => v.is_string(),
+                                Kind::Flag => v.is_boolean(),
+                                Kind::Integer => {
+                                    v.as_i64().is_some_and(|n| i32::try_from(n).is_ok())
+                                }
+                                _ => false,
+                            }
+                        })
+                })
+            })
+        {
+            return Err("published document does not match ordered view".into());
+        }
+        Ok(())
+    }
+
     pub(crate) fn arguments(&self, key: String) -> Row {
         vec![Value::Text(key)]
     }

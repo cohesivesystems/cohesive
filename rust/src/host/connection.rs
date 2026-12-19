@@ -1,4 +1,4 @@
-//! Local conformance transport shared by the two prototype adapters. Use
+//! Local conformance transport shared by the prototype adapters. Use
 //! the system HTTP client without a shell, user config, redirects or proxies.
 //! Only a host-supplied loopback port is addressable. No credentials pass here.
 use crate::plan::strict::Exact;
@@ -15,14 +15,31 @@ pub(crate) async fn post(
     timeout_ms: u64,
     limit: u64,
 ) -> Result<(u16, Value), String> {
+    request(port, "POST", path, Some(body), timeout_ms, limit).await
+}
+
+/// Issue a bounded request on the same operator-bound loopback transport.
+/// Never interpret request paths as curl ranges or expand them in a shell.
+pub(crate) async fn request(
+    port: u16,
+    method: &'static str,
+    path: &str,
+    body: Option<Value>,
+    timeout_ms: u64,
+    limit: u64,
+) -> Result<(u16, Value), String> {
     let url = format!("http://127.0.0.1:{port}{path}");
     tokio::task::spawn_blocking(move || {
         let failed = || "unconfirmed HTTP outcome".to_owned();
-        let mut child = Command::new("curl")
+        let mut command = Command::new("curl");
+        command
             .env_clear()
             .args([
                 "-q",
                 "--silent",
+                "--globoff",
+                "--request",
+                method,
                 "--noproxy",
                 "*",
                 "--proto",
@@ -35,8 +52,6 @@ pub(crate) async fn post(
                 &limit.to_string(),
                 "--header",
                 "Content-Type: application/json",
-                "--data-binary",
-                "@-",
                 "--write-out",
                 "%{http_code}",
                 "--url",
@@ -44,17 +59,21 @@ pub(crate) async fn post(
             ])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .map_err(|_| failed())?;
+            .stderr(Stdio::null());
+        if body.is_some() {
+            command.args(["--data-binary", "@-"]);
+        }
+        let mut child = command.spawn().map_err(|_| failed())?;
         let mut bytes = Vec::new();
         let io = (|| {
-            child
-                .stdin
-                .take()
-                .ok_or_else(failed)?
-                .write_all(body.to_string().as_bytes())
-                .map_err(|_| failed())?;
+            if let Some(body) = body {
+                child
+                    .stdin
+                    .take()
+                    .ok_or_else(failed)?
+                    .write_all(body.to_string().as_bytes())
+                    .map_err(|_| failed())?;
+            }
             child
                 .stdout
                 .take()
