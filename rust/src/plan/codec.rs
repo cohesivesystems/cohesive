@@ -3926,23 +3926,30 @@ pub(crate) mod infra {
 
     #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
     #[serde(deny_unknown_fields)]
-    pub(crate) struct RetainedUpdates {
-        pub(crate) subject: Target,
+    pub(crate) struct Outbox {
         pub(crate) table: String,
-        pub(crate) occurrence: String,
-        pub(crate) prior: String,
-        pub(crate) current: String,
-        #[serde(
-            default,
-            skip_serializing_if = "Option::is_none",
-            deserialize_with = "crate::plan::model::present"
-        )]
-        pub(crate) pages: Option<PageInbox>,
+        pub(crate) identity: String,
+        pub(crate) before: String,
+        pub(crate) after: String,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(bound(deserialize = "F: Deserialize<'de>"))]
+    #[serde(deny_unknown_fields)]
+    pub(crate) struct SourceBinding<F> {
+        pub(crate) subject: Target,
+        pub(crate) config: F,
     }
 
     #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
     #[serde(deny_unknown_fields)]
     pub(crate) struct IncrementalPages {
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::plan::model::present"
+        )]
+        pub(crate) inboxes: Option<Vec<SourceBinding<PageInbox>>>,
         #[serde(
             default,
             skip_serializing_if = "Option::is_none",
@@ -3987,7 +3994,7 @@ pub(crate) mod infra {
             skip_serializing_if = "Option::is_none",
             deserialize_with = "crate::plan::model::present"
         )]
-        pub(crate) outboxes: Option<Vec<RetainedUpdates>>,
+        pub(crate) outboxes: Option<Vec<SourceBinding<Outbox>>>,
         #[serde(rename = "streamStores")]
         #[serde(
             default,

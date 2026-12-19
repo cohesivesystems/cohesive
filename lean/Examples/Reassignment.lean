@@ -24,29 +24,45 @@ def reviewApi : Api := {
   endpoints := [.get "listReviews" "/fulfillment-reviews" reviews]
 }
 
-def reassignment (published : Deployment) : Deployment :=
+/-- Subscribe to review history independently of the search deployment. -/
+private def withReviews (published : Deployment) : Deployment :=
   realize { published.application with apis := reviewApi :: published.application.apis }
     { published.infrastructure with
-      streamStores? := some [{ view := reviews, control? := some "/warehouse-consumers/reviews" }]
-      incrementalPages? := some { control? := some "/warehouse-consumers/search" } }
+      streamStores? := some (published.infrastructure.streamStores?.getD [] ++
+        [{ view := reviews, control? := some "/warehouse-consumers/reviews" }]) }
 
-end Picking
+/-- Enable local incremental search and review capture together. -/
+def reassignment (published : Deployment) : Deployment :=
+  let service := withReviews published
+  { service with infrastructure := { service.infrastructure with
+      incrementalPages? := some (published.infrastructure.incrementalPages?.getD
+        { control? := some "/warehouse-consumers/search" }) } }
 
-namespace Picking
-open Cohesive Cohesive.Infra
+/-- The producer owns this immutable history of line changes. -/
+def warehouseFeed := postgres.outbox Line {
+  table := "warehouse_line_events"
+  identity := "event_id"
+  before := "previous_line"
+  after := "current_line"
+}
 
-/-- The warehouse already captures line changes and maintains the search
-subscriber's receipts. This binding belongs to the inherited installation. -/
-def warehouseFeed := retainedUpdates Line "warehouse_line_events"
-  "event_id" "previous_line" "current_line"
-  (some { poll := "index_warehouse_line_events", table := "pick_dirty", key := "location" })
+/-- The existing search subscriber owns its receipts and queues dirty locations. -/
+def indexSubscriber := postgres.inbox {
+  poll := "index_warehouse_line_events"
+  table := "pick_dirty"
+  key := "location"
+}
 
-/-- Establish the existing search reader before adding any review subscriptions.
-Applying `reassignment` to this deployment reuses the same application-level
-projection and adds no source trigger. -/
+/-- The index needs only its queue, even before any stream readers exist. -/
 def inheritedIndex (published : Deployment) : Deployment :=
   { published with infrastructure := { published.infrastructure with
-      outboxes? := some [warehouseFeed]
-      incrementalPages? := some { control? := some "/warehouse-consumers/search" } } }
+      incrementalPages? := some {
+        inboxes? := some [indexSubscriber Line]
+        control? := some "/warehouse-consumers/search" } } }
+
+/-- Attach review history without changing the search subscriber. -/
+def inheritedReviews (published : Deployment) : Deployment :=
+  let service := withReviews published
+  { service with infrastructure := { service.infrastructure with outboxes? := some [warehouseFeed] } }
 
 end Picking

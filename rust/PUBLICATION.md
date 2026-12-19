@@ -468,13 +468,17 @@ same `changes` projection and GET whether updates come from a local
 trigger or this external producer.
 
 ```lean
-def feed := retainedUpdates Line "warehouse_line_events"
-  "event_id" "previous_line" "current_line"
+def warehouseFeed := postgres.outbox Line {
+  table := "warehouse_line_events"
+  identity := "event_id"
+  before := "previous_line"
+  after := "current_line"
+}
 
 def archive := reviews.subscribe "warehouse/archive" 1
 
 def storage := { published.infrastructure with
-  outboxes? := some [feed]
+  outboxes? := some [warehouseFeed]
   streamStores? := some [
     { view := reviews, control? := some "/reviews" },
     { view := archive, control? := some "/archive" }] }
@@ -502,8 +506,38 @@ already delivered ID. The C# native outbox instead gates cursor allocation
 through commit. An external writer supplies no such gate. The Cosmos
 partition-local protocol also cannot supply this PostgreSQL contract.
 
-An optional `pages?` binding on the feed describes an **existing** index
-subscription. The inherited warehouse supplies a trusted invoker-rights
+### Inherited page inboxes
+
+An index may already have a subscriber that computes dirty page keys.
+Bind that subscriber directly to the query input it covers.
+
+```lean
+def indexSubscriber := postgres.inbox {
+  poll := "index_warehouse_line_events"
+  table := "pick_dirty"
+  key := "location"
+}
+
+def indexed := { published.infrastructure with
+  incrementalPages? := some {
+    inboxes? := some [indexSubscriber Line]
+    control? := some "/warehouse-consumers/search" } }
+```
+
+The index can run before reviews are installed. It needs no outbox
+declaration. Conversely, reviews can read the log without a queue,
+page publication or search connection. Combining the two preserves
+the same inbox pin and receipts. Each binding replaces only its own
+kind of local capture for the exact source revision. An outbox must
+serve an update stream. A page inbox must cover a publication input.
+Read tables, logs and queues must be physically distinct.
+
+The C# PostgreSQL outbox separates reading from acknowledgement. The
+Cosmos event inbox scopes deduplication to the consumer. Here the existing
+index function owns deduplication and the queue contains page keys,
+so this adapter cannot accept arbitrary event messages.
+
+The inherited warehouse supplies a trusted invoker-rights
 zero-argument PostgreSQL function returning void and a dedicated single-key
 text queue. Only trusted administrators should select this routine or
 have schema creation privileges in public. It runs with the host role and
@@ -515,6 +549,13 @@ retains trigger-based impact for other tables and the truncate fence.
 The publisher assumes every affected key is already enrolled by the page
 owner. The live adapter verifies schema and routine signatures, not the
 producer's completeness or the routine's semantics.
+
+The former nested `retainedUpdates … pages?` artifact is incompatible.
+Re-export from Lean and compare the old and new pins offline. Move each
+queue to `pageInboxes`, retaining the same subject, routine, table and key.
+Keep `outboxes` only for stream readers and check that identity, before
+and after still name the same columns. Never reset receipts or re-seed
+the live database to change these pins.
 
 On upgrade run `changes.sql` offline even for prior unnamed subscriptions.
 It preserves pending entries and membership while adding subscriber keys.

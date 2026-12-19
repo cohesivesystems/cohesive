@@ -212,23 +212,29 @@ structure PageInbox where
   key : String
   deriving Lean.ToJson
 
-/-- Bind updates of one catalog source to its producer-owned append-only log.
-The positive bigint key is stable across delivery. The two nullable JSONB
-columns hold complete before and after images. Exactly one may be absent. -/
-structure RetainedUpdates where
-  subject : IR.Ref
+/-- Producer-owned append-only log. The positive bigint identity is stable
+across delivery. The nullable JSONB images represent inserts, updates and deletes. -/
+structure Outbox where
   table : String
-  occurrence : String
-  prior : String
-  current : String
-  pages? : Option PageInbox := none
+  identity : String
+  before : String
+  after : String
   deriving Lean.ToJson
 
-/-- Substitute an external source for local capture without changing any
-projection, subscription or HTTP binding for this entity. -/
-def retainedUpdates (entity : Entity s) (table occurrence prior current : String)
-    (pages? : Option PageInbox := none) : RetainedUpdates :=
-  ⟨⟨entity.id, entity.revision⟩, table, occurrence, prior, current, pages?⟩
+/-- The exact catalog input whose local capture this binding replaces. -/
+structure SourceBinding (α : Type) where
+  subject : IR.Ref
+  config : α
+  deriving Lean.ToJson
+
+/-- Read updates from the producer's log for each matching stream subscription. -/
+def postgres.outbox (entity : Entity s) (config : Outbox) : SourceBinding Outbox :=
+  ⟨⟨entity.id, entity.revision⟩, config⟩
+
+/-- Declare an inherited page subscriber. Apply it to a query input when
+configuring incremental publication. No access to the producer log is required. -/
+def postgres.inbox (config : PageInbox) ⦃s : Schema⦄ (entity : Entity s) : SourceBinding PageInbox :=
+  ⟨⟨entity.id, entity.revision⟩, config⟩
 
 /-- Retain one stream on the synchronous coordinator. Replay and pause
 are independent of whether the application exposes any GETs. -/
@@ -240,6 +246,8 @@ structure StreamStore where
 /-- Enable query-derived impact analysis, falling back to all enrolled keys
 for unproven sources. Control exposure is optional. -/
 structure IncrementalPages where
+  /-- Per-input replacements for local page invalidation, independent of stream capture. -/
+  inboxes? : Option (List (SourceBinding PageInbox)) := none
   control? : Option String := none
   deriving Lean.ToJson
 
@@ -263,7 +271,7 @@ structure Infrastructure (P : Type := Storage.Binding) (I : Type := Storage.Impo
   /-- Optional online cutover of one bounded collection view to Elasticsearch. -/
   pagePublication? : Option PagePublication := none
   /-- At most one external capture authority per source. -/
-  outboxes? : Option (List RetainedUpdates) := none
+  outboxes? : Option (List (SourceBinding Outbox)) := none
   /-- Independently replayable occurrence collections. -/
   streamStores? : Option (List StreamStore) := none
   /-- Optional selective refresh for the published query. -/
@@ -523,23 +531,29 @@ private def Deployment.prepare (d : Deployment) : Except String (DeploymentSpec 
   let stores := d.infrastructure.streamStores?.getD []
   let validName := fun (n : String) =>
     !n.trimAscii.isEmpty && n.utf8ByteSize <= 63 && !n.contains '\x00'
-  let physical := tables.map (·.table) ++ feeds.map (·.table) ++
-    feeds.filterMap (fun f => f.pages?.map (·.table))
-  unless (!d.infrastructure.outboxes?.isSome || !feeds.isEmpty) &&
-      physical.eraseDups == physical && (feeds.map (·.subject)).eraseDups.length == feeds.length do
-    throw "empty or ambiguous retained update bindings"
+  let queues := d.infrastructure.incrementalPages?.bind (·.inboxes?)
+  let inboxes := queues.getD []
+  let physical := tables.map (·.table) ++ feeds.map (·.config.table) ++ inboxes.map (·.config.table)
+  unless physical.eraseDups == physical do throw "expected distinct read, outbox and inbox tables"
+  unless (d.infrastructure.outboxes?.isNone || !feeds.isEmpty) &&
+      (feeds.map (·.subject)).eraseDups.length == feeds.length do
+    throw "empty or ambiguous outbox bindings"
   for feed in feeds do
-    let names := [feed.occurrence, feed.prior, feed.current]
-    unless (feed.table :: names).all validName && names.eraseDups == names &&
+    let f := feed.config
+    let names := [f.identity, f.before, f.after]
+    unless (f.table :: names).all validName && names.eraseDups == names &&
         tables.any (·.subject == feed.subject) do
-      throw s!"{feed.table}: invalid retained image binding"
-    if let some pages := feed.pages? then
-      unless d.infrastructure.incrementalPages?.isSome &&
-          [pages.poll, pages.table, pages.key].all validName do
-        throw s!"{feed.table}: expected incremental publication and a page inbox"
-    else unless stores.any (fun store => match store.view.stream with
+      throw s!"{f.table}: invalid outbox image binding"
+    unless stores.any (fun store => match store.view.stream with
         | .updates s => s.subject == feed.subject | _ => false) do
-      throw s!"{feed.table}: unused retained update binding"
+      throw s!"{f.table}: unused outbox binding"
+  unless (queues.isNone || !inboxes.isEmpty) &&
+      (inboxes.map (·.subject)).eraseDups.length == inboxes.length do
+    throw "empty or ambiguous page inbox bindings"
+  for inbox in inboxes do
+    let p := inbox.config
+    unless [p.poll, p.table, p.key].all validName && tables.any (·.subject == inbox.subject) do
+      throw s!"{p.table}: invalid page inbox binding"
   let mut streamGets := []
   if d.infrastructure.incrementalPages?.isSome && d.infrastructure.pagePublication?.isNone then
     throw "incremental refresh requires page publication"
@@ -598,6 +612,11 @@ private def Deployment.prepare (d : Deployment) : Except String (DeploymentSpec 
       let some (.view _ _ target policy) := linked.endpoints.find? (fun
         | .view name .. => name == p.endpoint | _ => false) | throw "expected ordered GET view"
       let some q := linked.queries.find? (·.target == target) | throw "missing publication query"
+      for inbox in inboxes do
+        unless q.definition.sources.any (fun source => match source.subject with
+            | .declared target .. => target == inbox.subject
+            | .external _ => false) do
+          throw s!"{inbox.config.table}: expected a publication query input"
       unless policy.parent.isNone && policy.take?.isSome && policy.columns.all (·.2.steps.isEmpty) &&
           (d.infrastructure.readTables?.getD []).any (·.subject == p.subject) &&
           q.definition.sources.any (·.id == p.subject.id) do

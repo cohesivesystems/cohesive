@@ -214,6 +214,13 @@ impl QueryPlan {
         self.sources.iter().map(|s| s.entity.id.as_str())
     }
 
+    /// Test the exact input contract independently of the fallback impact map.
+    #[cfg(feature = "databases")]
+    pub(crate) fn has_source(&self, subject: &crate::plan::Target) -> bool {
+        self.source_slots()
+            .any(|s| s.id == subject.id && s.revision == subject.revision)
+    }
+
     #[cfg(feature = "databases")]
     fn source_slots(&self) -> impl Iterator<Item = &Entity> {
         self.sources.iter().map(|s| &s.entity)

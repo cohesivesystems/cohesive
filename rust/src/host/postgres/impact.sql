@@ -54,7 +54,7 @@ BEGIN
     FOR source_table,route IN SELECT * FROM jsonb_each(routes) LOOP
         -- A pre-existing subscriber supplies dirty keys for this source.
         -- Keep the TRUNCATE fence. Do not install a second row observer.
-        IF (SELECT pin->'outboxes'->source_table->'pages' IS NOT NULL FROM cohesive.deployment) THEN
+        IF (SELECT pin->'pageInboxes'->source_table IS NOT NULL FROM cohesive.deployment) THEN
             EXECUTE format('DROP TRIGGER IF EXISTS cohesive_invalidate ON public.%I',source_table);
             CONTINUE;
         END IF;

@@ -708,6 +708,24 @@ fn separate_subscriptions_require_consistent_sources_and_unique_targets() {
     assert!(load(&bad).is_err());
 }
 
+#[test]
+fn page_inboxes_and_producer_logs_have_separate_wire_contracts() {
+    let subject = json!({"id":"line","revision":1});
+    let inbox = json!({"poll":"poll_index","table":"dirty","key":"location"});
+    let outbox = json!({"table":"events","identity":"id","before":"old","after":"new"});
+    let feed = json!({"subject":subject,"config":outbox});
+    let queue = json!({"subject":subject,"config":inbox});
+    type Feed = infra::SourceBinding<infra::Outbox>;
+    type Queue = infra::SourceBinding<infra::PageInbox>;
+    assert!(serde_json::from_value::<Feed>(feed.clone()).is_ok());
+    assert!(serde_json::from_value::<Queue>(queue.clone()).is_ok());
+    assert!(serde_json::from_value::<Queue>(feed.clone()).is_err());
+    assert!(serde_json::from_value::<Feed>(queue).is_err());
+    let mut coupled = feed;
+    coupled["config"]["pages"] = inbox;
+    assert!(serde_json::from_value::<Feed>(coupled).is_err());
+}
+
 #[tokio::test]
 #[ignore = "requires the isolated PostgreSQL fixture in examples/fulfillment/check.py"]
 async fn live_transition_outbox() {

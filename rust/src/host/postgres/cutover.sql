@@ -42,7 +42,7 @@ BEGIN
         SELECT jsonb_build_object('schema','cohesive','table','entities')
         UNION ALL SELECT value || '{"schema":"public"}'::jsonb FROM jsonb_array_elements(model->'readTables')
     LOOP
-        IF source->>'schema' <> 'public' OR model->'outboxes'->(source->>'table')->'pages' IS NULL THEN
+        IF source->>'schema' <> 'public' OR model->'pageInboxes'->(source->>'table') IS NULL THEN
             EXECUTE format('CREATE OR REPLACE TRIGGER cohesive_invalidate
                 AFTER INSERT OR UPDATE OR DELETE ON %I.%I
                 FOR EACH ROW EXECUTE FUNCTION cohesive.invalidate_pages()', source->>'schema', source->>'table');

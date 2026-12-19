@@ -17,6 +17,7 @@ pub(super) struct Reader {
 
 #[derive(Clone)]
 struct Inbox {
+    binding: infra::SourceBinding<infra::PageInbox>,
     poll: String,
     drain: String,
 }
@@ -25,9 +26,9 @@ struct Inbox {
 /// Resolve all identifier quoting and subscription slots before serving.
 #[derive(Clone, Default)]
 pub(super) struct Plan {
-    feeds: BTreeMap<String, infra::RetainedUpdates>,
+    feeds: BTreeMap<String, infra::SourceBinding<infra::Outbox>>,
     readers: BTreeMap<usize, Reader>,
-    inboxes: Vec<Inbox>,
+    inboxes: BTreeMap<String, Inbox>,
 }
 
 fn quoted(name: &str) -> Result<String> {
@@ -37,24 +38,34 @@ fn quoted(name: &str) -> Result<String> {
 impl Plan {
     pub(super) fn link(b: &Binding) -> Result<Self> {
         let mut plan = Self::default();
-        let Some(feeds) = &b.infrastructure.outboxes else {
+        let feeds = b.infrastructure.outboxes.as_deref();
+        let inboxes = b
+            .infrastructure
+            .incremental_pages
+            .as_ref()
+            .and_then(|p| p.inboxes.as_deref());
+        if feeds == Some(&[]) || inboxes == Some(&[]) {
+            return Err("empty outbox or page inbox bindings".into());
+        }
+        if feeds.is_none() && inboxes.is_none() {
             return Ok(plan);
-        };
-        if feeds.is_empty() {
-            return Err("empty retained update bindings".into());
         }
         let tables = b.infrastructure.read_tables.as_deref().unwrap_or_default();
         let mut names: BTreeSet<_> = tables.iter().map(|t| &t.table).collect();
-        for f in feeds {
+        for feed in feeds.unwrap_or_default() {
+            let f = &feed.config;
             let table = tables
                 .iter()
-                .find(|t| t.subject == f.subject)
+                .find(|t| t.subject == feed.subject)
                 .ok_or("missing exact retained update subject")?;
             if !names.insert(&f.table)
-                || plan.feeds.insert(table.table.clone(), f.clone()).is_some()
-                || f.prior == f.current
-                || f.occurrence == f.prior
-                || f.occurrence == f.current
+                || plan
+                    .feeds
+                    .insert(table.table.clone(), feed.clone())
+                    .is_some()
+                || f.before == f.after
+                || f.identity == f.before
+                || f.identity == f.after
             {
                 return Err(format!("{}: ambiguous retained update binding", f.table));
             }
@@ -62,7 +73,7 @@ impl Plan {
             let mut used = false;
             for (slot, store) in b.streams().iter().enumerate() {
                 if let infra::Stream::Updates(spec) = &store.view.stream
-                    && spec.subject == f.subject
+                    && spec.subject == feed.subject
                 {
                     plan.readers.insert(
                         slot,
@@ -75,84 +86,53 @@ impl Plan {
                     used = true;
                 }
             }
-            if let Some(inbox) = &f.pages {
-                if !names.insert(&inbox.table)
-                    || !b
-                        .page_impact
-                        .as_ref()
-                        .is_some_and(|routes| routes.contains_key(&table.table))
-                {
-                    return Err(
-                        "page inbox requires a distinct queue and incremental query input".into(),
-                    );
-                }
-                plan.inboxes.push(Inbox::compile(inbox)?);
-            } else if !used {
-                return Err(format!("{}: unused retained update binding", f.table));
+            if !used {
+                return Err(format!("{}: unused outbox binding", f.table));
+            }
+        }
+        // An inherited page subscriber can run without any stream subscription.
+        for inbox in inboxes.unwrap_or_default() {
+            let table = tables
+                .iter()
+                .find(|t| t.subject == inbox.subject)
+                .ok_or("missing exact page inbox subject")?;
+            if !names.insert(&inbox.config.table)
+                || plan
+                    .inboxes
+                    .insert(table.table.clone(), Inbox::compile(inbox)?)
+                    .is_some()
+            {
+                return Err(format!(
+                    "{}: ambiguous page inbox binding",
+                    inbox.config.table
+                ));
             }
         }
         Ok(plan)
     }
 
     pub(super) fn has_inbox(&self, table: &str) -> bool {
-        self.feeds.get(table).is_some_and(|f| f.pages.is_some())
+        self.inboxes.contains_key(table)
     }
 
     pub(super) async fn verify(&self, tx: &mut Tx<'_>) -> Result<()> {
-        for f in self.feeds.values() {
+        for feed in self.feeds.values() {
+            let f = &feed.config;
             qualification::verify_columns(
                 tx,
                 "public",
                 &f.table,
-                vec![f.occurrence.clone()],
+                vec![f.identity.clone()],
                 vec![
-                    (f.occurrence.clone(), "int8", true),
-                    (f.prior.clone(), "jsonb", false),
-                    (f.current.clone(), "jsonb", false),
+                    (f.identity.clone(), "int8", true),
+                    (f.before.clone(), "jsonb", false),
+                    (f.after.clone(), "jsonb", false),
                 ],
             )
             .await?;
-            if let Some(p) = &f.pages {
-                qualification::verify_table(
-                    tx,
-                    "public",
-                    &p.table,
-                    vec![p.key.clone()],
-                    vec![(p.key.clone(), "text")],
-                )
-                .await?;
-                // Taking work deletes queue rows. Reject a wider data table
-                // even when it happens to have the expected text key.
-                let queue: bool = sqlx::query_scalar(
-                    "SELECT count(*)=1 FROM pg_attribute a JOIN pg_class c ON c.oid=a.attrelid
-                    WHERE c.relnamespace='public'::regnamespace AND c.relname=$1
-                    AND a.attnum>0 AND NOT a.attisdropped",
-                )
-                .bind(&p.table)
-                .fetch_one(&mut **tx)
-                .await
-                .map_err(database)?;
-                if !queue {
-                    return Err(format!(
-                        "{}: expected dedicated single-key page queue",
-                        p.table
-                    ));
-                }
-                // Only a preinstalled, unambiguous, invoker-rights function.
-                let valid: bool = sqlx::query_scalar(
-                    "SELECT count(*)=1 AND bool_and(prokind='f' AND pronargs=0 AND NOT prosecdef
-                         AND prorettype='void'::regtype AND NOT proretset AND provolatile='v'
-                         AND has_function_privilege(oid,'EXECUTE'))
-                     FROM pg_proc WHERE pronamespace='public'::regnamespace AND proname=$1",
-                )
-                .bind(&p.poll)
-                .fetch_one(&mut **tx)
-                .await
-                .map_err(database)?;
-                if !valid {
-                    return Err(format!("{}: invalid page inbox function", p.poll));
-                }
-            }
+        }
+        for inbox in self.inboxes.values() {
+            inbox.verify(tx).await?;
         }
         Ok(())
     }
@@ -189,6 +169,15 @@ impl Binding {
         }
         if !self.retained.feeds.is_empty() {
             pin["outboxes"] = json!(self.retained.feeds);
+        }
+        if !self.retained.inboxes.is_empty() {
+            pin["pageInboxes"] = json!(
+                self.retained
+                    .inboxes
+                    .iter()
+                    .map(|(table, inbox)| (table, &inbox.binding))
+                    .collect::<BTreeMap<_, _>>()
+            );
         }
         if self.streams().iter().any(|s| s.view.subscription.is_some()) {
             pin["subscriptions"] = Json::Array(
@@ -228,7 +217,7 @@ impl PostgresApplication {
             .execute(&mut *tx)
             .await
             .map_err(database)?;
-        for inbox in &b.retained.inboxes {
+        for inbox in b.retained.inboxes.values() {
             sqlx::query(AssertSqlSafe(inbox.poll.as_str()))
                 .execute(&mut *tx)
                 .await
@@ -243,11 +232,57 @@ impl PostgresApplication {
 }
 
 impl Inbox {
-    fn compile(p: &infra::PageInbox) -> Result<Self> {
+    async fn verify(&self, tx: &mut Tx<'_>) -> Result<()> {
+        let p = &self.binding.config;
+        qualification::verify_table(
+            tx,
+            "public",
+            &p.table,
+            vec![p.key.clone()],
+            vec![(p.key.clone(), "text")],
+        )
+        .await?;
+        // Taking work deletes queue rows. Reject a wider data table
+        // even when it happens to have the expected text key.
+        let queue: bool = sqlx::query_scalar(
+            "SELECT count(*)=1 FROM pg_attribute a JOIN pg_class c ON c.oid=a.attrelid
+                    WHERE c.relnamespace='public'::regnamespace AND c.relname=$1
+                    AND a.attnum>0 AND NOT a.attisdropped",
+        )
+        .bind(&p.table)
+        .fetch_one(&mut **tx)
+        .await
+        .map_err(database)?;
+        if !queue {
+            return Err(format!(
+                "{}: expected dedicated single-key page queue",
+                p.table
+            ));
+        }
+        // Only a preinstalled, unambiguous, invoker-rights function.
+        let valid: bool = sqlx::query_scalar(
+            "SELECT count(*)=1 AND bool_and(prokind='f' AND pronargs=0 AND NOT prosecdef
+                         AND prorettype='void'::regtype AND NOT proretset AND provolatile='v'
+                         AND has_function_privilege(oid,'EXECUTE'))
+                     FROM pg_proc WHERE pronamespace='public'::regnamespace AND proname=$1",
+        )
+        .bind(&p.poll)
+        .fetch_one(&mut **tx)
+        .await
+        .map_err(database)?;
+        if !valid {
+            return Err(format!("{}: invalid page inbox function", p.poll));
+        }
+        Ok(())
+    }
+
+    fn compile(binding: &infra::SourceBinding<infra::PageInbox>) -> Result<Self> {
+        let p = &binding.config;
         let poll = quoted(&p.poll)?;
         let table = quoted(&p.table)?;
         let key = quoted(&p.key)?;
         Ok(Self{
+            binding: binding.clone(),
             poll:format!("SELECT public.{poll}()"),
             drain:format!("WITH batch AS (
                 DELETE FROM public.{table} WHERE {key} IN
@@ -264,11 +299,11 @@ impl Inbox {
 // Only admitted, dialect-quoted identifiers enter SQL. The projection and
 // both identities are data parameters. Keep one payload per occurrence.
 // A changed payload for an existing ID violates the immutable feed contract.
-fn read_statement(f: &infra::RetainedUpdates) -> Result<String> {
+fn read_statement(f: &infra::Outbox) -> Result<String> {
     let table = quoted(&f.table)?;
-    let id = quoted(&f.occurrence)?;
-    let prior = quoted(&f.prior)?;
-    let current = quoted(&f.current)?;
+    let id = quoted(&f.identity)?;
+    let prior = quoted(&f.before)?;
+    let current = quoted(&f.after)?;
     Ok(format!(
         "WITH batch AS MATERIALIZED (
          SELECT e.{id} AS id,e.{prior} AS old_image,e.{current} AS new_image

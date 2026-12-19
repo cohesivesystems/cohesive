@@ -75,9 +75,16 @@ pub(super) fn validate(app: &Application, b: &mut Binding) -> Result<()> {
     {
         return Err("expected bounded flat ordered view over publication key source".into());
     }
-    if i.incremental_pages.is_some()
+    if let Some(pages) = &i.incremental_pages
         && let Action::Catalog(q) = &app.ops[route.operation].action
     {
+        // The fallback impact map also covers unrelated read tables. Only a
+        // real input of this query may delegate its invalidation to an inbox.
+        for inbox in pages.inboxes.iter().flatten() {
+            if !q.has_source(&inbox.subject) {
+                return Err("page inbox requires a publication query input".into());
+            }
+        }
         b.page_impact = Some(q.page_impact(p, i.read_tables.as_deref().unwrap_or_default()));
     }
     Ok(())

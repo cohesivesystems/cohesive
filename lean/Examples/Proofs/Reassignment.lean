@@ -54,21 +54,40 @@ end Picking
 namespace Picking
 open Cohesive Cohesive.Infra Cohesive.Storage
 
-private def inherited := reassignment (inheritedIndex (cutover history))
+private def inherited := inheritedReviews (inheritedIndex (cutover history))
 private def archive := reviews.subscribe "warehouse/archive" 1
-private def acceptsFeeds (feeds : List RetainedUpdates) : Bool :=
+private def acceptsFeeds (feeds : List (SourceBinding Outbox)) : Bool :=
   let d := { inherited with infrastructure := { inherited.infrastructure with
     outboxes? := some feeds
     streamStores? := some [{ view := reviews }, { view := archive }] } }
   d.assurance.toOption.isSome
 
 #guard (inheritedIndex (cutover history)).assurance.toOption.isSome
+#guard inherited.assurance.toOption.isSome
+#guard (inheritedReviews history).assurance.toOption.isSome
 #guard acceptsFeeds [warehouseFeed]
+#guard !acceptsFeeds [{ warehouseFeed with config.table := "pick_dirty" }]
+
+private def acceptsInboxes (xs : List (SourceBinding PageInbox)) : Bool :=
+  let d := { tested with infrastructure := { tested.infrastructure with
+    incrementalPages? := some { inboxes? := some xs } } }
+  d.assurance.toOption.isSome
+
+#guard acceptsInboxes [indexSubscriber Line]
+#guard !acceptsInboxes []
+#guard !acceptsInboxes [indexSubscriber Line, indexSubscriber Line]
+#guard !acceptsInboxes [{ indexSubscriber Line with subject.revision := 99 }]
+#guard !acceptsInboxes [{ indexSubscriber Line with config.poll := "" }]
+#guard !acceptsInboxes [{ indexSubscriber Line with config.table := "picking_line" }]
+private def withFeed (d : Deployment) :=
+  { d with infrastructure := { d.infrastructure with outboxes? := some [warehouseFeed] } }
+#guard (withFeed (standalone reassignments)).assurance.toOption.isSome
+#guard (withFeed (inheritedIndex (cutover history))).assurance.toOption.isNone
 #guard !acceptsFeeds []
 #guard !acceptsFeeds [warehouseFeed, warehouseFeed]
 #guard !acceptsFeeds [{ warehouseFeed with subject.revision := 99 }]
-#guard !acceptsFeeds [{ warehouseFeed with prior := warehouseFeed.current }]
-#guard !acceptsFeeds [{ warehouseFeed with table := "picking_line" }]
+#guard !acceptsFeeds [{ warehouseFeed with config.before := warehouseFeed.config.after }]
+#guard !acceptsFeeds [{ warehouseFeed with config.table := "picking_line" }]
 #guard !accepts [⟨reviews, none⟩, ⟨reviews.subscribe "warehouse/archive" 0, none⟩]
 #guard !accepts [⟨reviews, none⟩, ⟨archive, none⟩, ⟨archive, none⟩]
 end Picking
