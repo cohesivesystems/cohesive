@@ -36,6 +36,7 @@ public sealed class ServiceSubjectBuilder<T> where T : struct, Enum
     readonly IdentityServiceInvocationAuthorization? access;
     readonly IInputValidator? inputs;
     readonly TimeSpan timeout;
+    readonly SubjectConflict? conflict;
     readonly ImmutableDictionary<T, ApiResultKind> rules;
     readonly ImmutableArray<Func<ExecutionDefinitionDocument, ServiceSubjectApi<T>>> commands = [];
     readonly ImmutableArray<Func<ExecutionDefinitionDocument, ServiceSubjectRead>> reads = [];
@@ -55,6 +56,7 @@ public sealed class ServiceSubjectBuilder<T> where T : struct, Enum
         ArgumentNullException.ThrowIfNull(respond);
         var outcomes = new SubjectOutcomes<T>();
         respond(outcomes);
+        conflict = outcomes.ConflictBody;
         rules = outcomes.Rules.ToImmutableDictionary();
     }
 
@@ -69,6 +71,7 @@ public sealed class ServiceSubjectBuilder<T> where T : struct, Enum
         access = previous.access;
         inputs = previous.inputs;
         timeout = previous.timeout;
+        conflict = previous.conflict;
         rules = previous.rules;
         this.commands = commands;
         this.reads = reads;
@@ -81,6 +84,23 @@ public sealed class ServiceSubjectBuilder<T> where T : struct, Enum
     {
         return AddPost<string, string>(id, route, process, subject, null, write, null);
     }
+
+    /// <summary>Run a subject command and read a typed view only for outcomes mapped with Ok.</summary>
+    /// <remarks>The callback receives the admitted context and route subject after commit. The write
+    /// grant must cover this view. Scope any additional reads to the admitted subject.</remarks>
+    /// <typeparam name="TView">Typed public representation.</typeparam>
+    /// <param name="id">Service-local operation identity.</param>
+    /// <param name="route">POST route with a required string subject.</param>
+    /// <param name="process">Atomic process consuming the route subject.</param>
+    /// <param name="project">Read the authorized view after successful commit, including declared replays.</param>
+    /// <param name="subject">Required route parameter name, defaulting to id.</param>
+    /// <param name="write">Optional replacement for the inherited command grant.</param>
+    /// <returns>A new builder retaining the group defaults and the added command.</returns>
+    /// <exception cref="ArgumentNullException">Process or view reader is null.</exception>
+    public ServiceSubjectBuilder<T> Post<TView>(string id, string route, ProcessModel<string, T> process,
+        Func<OperationContext, string, Task<SubjectResult<TView>>> project, string subject = "id",
+        ApiAuthorizationRequirement? write = null) where TView : notnull =>
+        AddPost<string, string>(id, route, process, subject, null, write, null, SubjectProjection.Create(project));
 
     /// <summary>Combine the required route subject with a decoded JSON body for one command transaction.</summary>
     /// <remarks>The optional typed predicate runs after the configured input contract and before projection.
@@ -164,7 +184,7 @@ public sealed class ServiceSubjectBuilder<T> where T : struct, Enum
         var next = service.Operation(id).Require(write ?? this.write).Run(process.Definition).ExecuteEphemerally(timeout);
         return new(this, next, commands.Add(document => ServiceSubjectApi<T>.Create(document, id, process,
             ServiceApiProjection.ProjectSubjectResponses<TBody, TInput, T>(document, id, process.Definition,
-                http, rules, null, validator is null ? null : body => validator.Validate(body).IsValid, input), participant)), reads);
+                http, rules, null, validator is null ? null : body => validator.Validate(body).IsValid, input, conflict: conflict), participant)), reads);
     }
 
     static HttpParameter[] Parameters(string[] names)
@@ -176,7 +196,7 @@ public sealed class ServiceSubjectBuilder<T> where T : struct, Enum
 
     ServiceSubjectBuilder<T> AddPost<TBody, TInput>(string id, string route, ProcessModel<TInput, T> process,
         string subject, Func<string, TBody, TInput>? input, ApiAuthorizationRequirement? requirement,
-        Func<TBody, bool>? validate) where TBody : notnull where TInput : notnull
+        Func<TBody, bool>? validate, SubjectProjection? projection = null) where TBody : notnull where TInput : notnull
     {
         ArgumentNullException.ThrowIfNull(process);
         var http = new HttpBinding("POST", route, [new(subject, HttpParameterSource.Route, typeof(string))],
@@ -184,7 +204,7 @@ public sealed class ServiceSubjectBuilder<T> where T : struct, Enum
         var next = service.Operation(id).Require(requirement ?? write).Run(process.Definition).ExecuteEphemerally(timeout);
         var outcomes = rules;
         return new(this, next, commands.Add(document => ServiceSubjectApi<T>.Create(document, id, process,
-            ServiceApiProjection.ProjectSubjectResponses(document, id, process.Definition, http, outcomes, input, validate))), reads);
+            ServiceApiProjection.ProjectSubjectResponses(document, id, process.Definition, http, outcomes, input, validate, projection: projection, conflict: conflict))), reads);
     }
 
     ApiAuthorizationRequirement DefaultRead() => read ??
