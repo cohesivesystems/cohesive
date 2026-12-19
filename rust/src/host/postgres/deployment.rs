@@ -21,6 +21,13 @@ pub(super) struct Binding {
         infra::BackfillPlan,
         infra::MaterializedTable,
     >,
+    #[serde(rename = "changeGets", skip_serializing_if = "Option::is_none")]
+    pub(super) change_gets: Option<Vec<infra::MaterializedGet>>,
+    #[serde(skip)]
+    pub(super) controls: std::collections::BTreeMap<String, super::changes::Control>,
+    #[serde(rename = "pageImpact", skip_serializing_if = "Option::is_none")]
+    pub(super) page_impact:
+        Option<std::collections::BTreeMap<String, crate::plan::query::impact::Impact>>,
     pub(super) publications: Vec<infra::PublicationPlan>,
     #[serde(rename = "materializedGets")]
     materialized_gets: Vec<infra::MaterializedGet>,
@@ -223,6 +230,9 @@ impl PostgresDeployment {
             durable_workflows: app.durable_workflows.clone(),
             atomic_workflows: app.atomic_workflows.clone(),
             readers,
+            change_gets: spec.change_gets,
+            controls: Default::default(),
+            page_impact: None,
             publications: spec.publications,
             materialized_gets: spec.materialized_gets,
             primary,
@@ -245,7 +255,8 @@ impl PostgresDeployment {
             infrastructure: spec.infrastructure,
         };
         binding.validate(&app)?;
-        super::cutover::validate(&app, &binding)?;
+        super::changes::link(&app, &mut binding)?;
+        super::cutover::validate(&app, &mut binding)?;
         let (app, rules) = qualification::bind(app)?;
         let (expected, remotes) =
             app.storage_plan(&binding.infrastructure, &binding.primary, &rules)?;
@@ -388,11 +399,7 @@ impl PostgresDeployment {
                 let port = ports
                     .remove(plan.connection.as_str())
                     .ok_or("missing Elasticsearch connection")?;
-                Ok::<_, String>(super::cutover::Publication::new(
-                    port,
-                    plan.clone(),
-                    self.binding.infrastructure.reassignment.as_ref(),
-                ))
+                Ok::<_, String>(super::cutover::Publication::new(port, plan.clone()))
             })
             .transpose()?;
         if !ports.is_empty() {
@@ -477,6 +484,7 @@ impl Settings {
         }
         if self.synchronous_commit != binding.commit()
             || ((binding.backfill.is_some()
+                || !binding.streams().is_empty()
                 || binding.infrastructure.page_publication.is_some()
                 || !binding.publications.is_empty())
                 && !self.fsync)

@@ -67,7 +67,7 @@ impl PostgresApplication {
         }
         self.start_publication()?;
         self.start_backfill();
-        self.start_reviews();
+        self.start_streams();
         Ok(Router::new().fallback(request).with_state(self.clone()))
     }
 
@@ -241,22 +241,22 @@ async fn request(
     headers: HeaderMap,
     bytes: std::result::Result<Bytes, BytesRejection>,
 ) -> Response {
-    if let Some(target) = &host.cutover
-        && (target.plan.control == uri.path() || target.controls.contains_key(uri.path()))
+    if let Some(binding) = &host.deployment
+        && (binding.controls.contains_key(uri.path())
+            || host
+                .cutover
+                .as_ref()
+                .is_some_and(|p| p.plan.control == uri.path()))
     {
-        let rev = &host
-            .deployment
-            .as_ref()
-            .expect("deployed publication")
-            .fingerprint;
+        let rev = &binding.fingerprint;
         if let Err(response) = http::check_revision(rev, &headers) {
             return response;
         }
-        use super::reassignment::Control;
-        let control = target.controls.get(uri.path()).copied();
+        use super::changes::Control;
+        let control = binding.controls.get(uri.path()).copied();
         let allow = match control {
             None => "GET, POST",
-            Some(Control::Read) => "GET",
+            Some(Control::Read(_)) => "GET",
             Some(_) => "POST",
         };
         let (status, body) = match bytes {
@@ -267,7 +267,7 @@ async fn request(
             }
             Ok(_) if let Some(op) = control => match host.consumer_control(op).await {
                 Ok(body) => (
-                    if matches!(op, Control::Replay) {
+                    if matches!(op, Control::Replay(_)) {
                         Status::ACCEPTED
                     } else {
                         Status::OK
@@ -276,7 +276,7 @@ async fn request(
                 ),
                 Err(_) => problem(ProblemCode::RepositoryUnavailable),
             },
-            Ok(_) => match method {
+            Ok(_) if let Some(target) = &host.cutover => match method {
                 Method::GET => (
                     Status::OK,
                     json!({"state": if target.active() {"Active"} else {"Building"}}),
@@ -287,6 +287,7 @@ async fn request(
                 },
                 _ => (Status::METHOD_NOT_ALLOWED, Json::Null),
             },
+            Ok(_) => problem(ProblemCode::RepositoryUnavailable),
         };
         let mut reply = http::reply(status, body, rev);
         if status == Status::METHOD_NOT_ALLOWED {

@@ -334,7 +334,7 @@ transactional change counter for all participating tables. This also covers
 indirect changes such as a line moving between orders. Zero-row polls leave
 the counter alone. Truncation explicitly invalidates the set.
 
-The worker serializes on the publication row and reevaluates every enrolled
+By default the worker serializes on the publication row and reevaluates every enrolled
 key once per observed change epoch. Each page sees one committed catalog
 snapshot. Writers can continue during replacement. A final counter lock
 fences promotion. A changed counter causes another pass. An acknowledged
@@ -352,49 +352,101 @@ rollback of the version sequence as an operator recovery event. Only first
 publication is supported. Rolling generation replacement and retirement
 require a separate policy.
 
-### Reassignments and independent review delivery
+### Change streams and occurrence materialization
 
-[Picking.reassignment](../lean/Examples/Reassignment.lean) adds a typed
-child-to-parent edge to the published view. When a picking line changes
-orders, both locations may lose an eligible ticket. The base profile would
-replace even an unrelated location's Elasticsearch document. With the
-edge declared, PostgreSQL marks the pages of both parents dirty and retains
-one occurrence per changed row. Reversal followed by the original move
-creates three occurrences. Identical parent values, inserts and deletes
-still affect search but produce no review. Rollback discards both effects.
+[Picking.reassignments](../lean/Examples/Reassignment.lean) observes updates
+to a single declared catalog source. The [Lean definition and reference
+interpreter](../lean/Cohesive/Storage/Changes.lean) select required text
+fields from each image. Image names are lexical. The portable plan carries
+the exact stream and source revisions, the changed field and the ordered
+output labels with their image selectors.
 
-This profile requires a serial writer, non-null text selectors, single text
-keys, a single coordinator and one hosted publication. The author asserts
-that a child contributes only to the page selected by its parent. Admission
-checks physical bindings against the query inputs and their revisions.
-It cannot establish that semantic dependency for arbitrary queries. Keep
-the base profile for cross-page dependencies. Any parent change, truncation
-or change outside the edge sets a broad watermark that survives subsequent
-selective invalidations. Missing parents contribute no page until assigned.
+```lean
+def reassignments := changes "warehouse/reassignments" 1 Line fun before after => {
+  where before.order_id != after.order_id
+  select {
+    lineId := after.id,
+    previousOrderId := before.order_id,
+    orderId := after.order_id
+  }
+}
 
-For an existing cutover, stop writers and hosts. Verify that the sole new
-pin field is `reassignment` and apply the new pin and
-[reassignment.sql](src/host/postgres/reassignment.sql) offline before
-restarting. Keep the existing alias, generation, published epoch and version
-sequence. The installation may be repeated. A fresh seed installs both
-scripts. Writers need read access to the parent, update access to page
-keys and the counter, and insert and identity sequence privileges for the
-move log and pending queue. Capture starts at installation with no synthetic
-history. The host checks the trigger and its column arguments at startup.
+def reviews := materialize reassignments {
+  identity := .occurrence
+  maintenance := .asynchronous .eventual
+}
+```
 
-Both control prefixes accept empty POSTs to `/pause` and `/resume` (200).
-Each worker holds its own control row through commit. Pause waits for a
-local attempt to settle and survives restart. It cannot recall a request
-already sent to Elasticsearch. The review prefix also accepts `/replay`
-(202), which queues all retained occurrences even while paused. GET on the
-review collection joins delivered IDs to the move log and returns the full
-history in numeric occurrence order with string IDs. Sequence gaps are
-legal. This order matches the benchmark's serial updates and does not
-establish commit order for concurrent writers.
+A GET such as `.get "listReviews" "/fulfillment-reviews" reviews` belongs
+to an API. A deployment can retain several streams without exposing any
+GETs or running a page publisher. Each change store has its own optional
+POST control prefix. The coordinator requires synchronous PostgreSQL and
+an existing external read table with a catalog schema. The current fragment
+supports an inequality on one direct text field, text projections, and
+asynchronous eventual delivery. The field `id` is reserved for the string
+occurrence ID. The full collection is returned in numeric occurrence order.
 
-As in the C# repair, a receipt and removal from the queue commit together
-in batches of 64. Redelivery is harmless. This PostgreSQL adapter projects
-the three declared labels with a fixed ordered join. The C# native repair
-uses a parameterless relation. Both log retention and the full response
-grow with history. This is a bounded workload profile with no pruning
-policy or general change-feed API.
+The [adapter](src/host/postgres/changes.rs) captures the projected payload
+and pending occurrence in the source transaction. Inserts, deletes,
+same-value updates and rolled back updates produce no events. A reversal
+followed by the original change produces three events. As in the C# repair,
+delivery commits membership and dequeue together in batches of 64. Replay
+queues all retained IDs, including while paused. GET joins the delivery
+receipts to the captured payloads. IDs can have gaps and the ordering
+assumes a serial writer. A global sequence cannot establish concurrent
+commit order. History and collection reads grow without a retention limit.
+
+Each worker holds a separate control row through commit. POST `/pause`
+and `/resume` return 200. Pause waits for the local attempt to settle and
+survives restart. It cannot recall an already sent Elasticsearch request.
+Only occurrence stores expose POST `/replay` (202).
+
+### Compiler-derived page impact
+
+Set `incrementalPages? := some {}` to compile the inverse paths separately
+from streams. The optional control prefix enables pause and resume.
+The [physical compiler](src/plan/query/impact.rs) reads the admitted query
+tree, following direct parameter equalities, projections and correlated
+bindings. Inspect `pageImpact` in the storage qualification or deployment
+pin. Each external table has one route.
+
+| Route | Evidence and action |
+| --- | --- |
+| direct | A mandatory leading equality binds a stored column to the page argument. Dirty both image values. |
+| through | A page-filtered owner supplies its single stored key through mandatory equalities. Look up both child images through that owner. |
+| all | A repeated scan, unknown origin, mutable page owner or unsupported dependency retains the bounded full refresh. |
+
+For picking, stock has direct location impact. The line order flows through
+the order filter to the assignment key, so changing a line refreshes both
+locations. No stream predicate participates in this analysis. Even a
+same-order quantity edit can change eligibility. Truncation, entity ledger
+changes and assignment writes retain a broad watermark across subsequent
+selective changes. This covers retired locations and previously missing
+parents. As with the original publisher a quiet interval is required.
+
+The C# PerInputMaterialization compiler uses direct filters and inner
+equality joins. Its PostgreSQL WatchThrough requires immutable parents.
+This implementation handles the correlated argument chain and keeps
+mutable parent writes broad. Like MaterializationImpactPlanCompiler, it
+uses a bounded conservative fallback when exact lineage is unavailable.
+A latest-image feed cannot supply both sides of a move. A Cosmos full
+fidelity reader or logical replication would need independent delivery
+and checkpoint qualification before use.
+
+### Installation
+
+Fresh seed installs the selected scripts. For an offline upgrade from
+the original cutover, stop writers and hosts, compare the old and new
+pins and preserve the existing generation, alias, counters and ledgers.
+Install [impact.sql](src/host/postgres/impact.sql) for `pageImpact` and
+[changes.sql](src/host/postgres/changes.sql) for `changeStreams` after
+pinning. Each installation is repeatable against the same pin. Writers
+need access to the captured columns, the parent lookup, page counters
+and keys, and insert and sequence privileges for retained events and
+pending IDs. Startup checks the trigger bindings against the pin.
+
+The qualification starts from the two-store cutover checkpoint. The
+superseded experimental Reassignment pin and its review tables have no
+automatic conversion. Treat stream redefinition, removal or reordering
+as a separate offline migration. Never reuse old receipts with a new
+projection by changing the pin alone.

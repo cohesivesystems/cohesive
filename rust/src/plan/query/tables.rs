@@ -372,8 +372,8 @@ fn advance(complete: Expr) -> Mutation {
     }
 }
 
-/// Resolve the key selector against this view's inputs, excluding synthetic fields.
-pub(crate) fn page_source(q: &QueryPlan, subject: &crate::plan::Target, column: &str) -> bool {
+/// Resolve a stored selector against this query's inputs, excluding synthetic fields.
+pub(crate) fn stored_text(q: &QueryPlan, subject: &crate::plan::Target, column: &str) -> bool {
     q.source_slots().any(|s| {
         s.id == subject.id
             && s.revision == subject.revision
@@ -381,4 +381,14 @@ pub(crate) fn page_source(q: &QueryPlan, subject: &crate::plan::Target, column: 
             && s.partition != column
             && matches!(s.fields.resolve(column), Ok((_, Kind::Text)))
     })
+}
+
+impl crate::plan::infra::ChangeStream {
+    pub(crate) fn id(&self) -> &str {
+        &self.target.id
+    }
+
+    pub(crate) fn valid_target(&self) -> bool {
+        crate::plan::model::check_target(&self.target).is_ok()
+    }
 }
