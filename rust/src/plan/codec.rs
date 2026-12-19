@@ -631,6 +631,12 @@ pub(crate) struct RootedBackfill {
         deserialize_with = "crate::plan::model::present"
     )]
     pub(in crate::plan) mongo: Option<Vec<crate::plan::codec::placement::RootedTable>>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::plan::model::present"
+    )]
+    pub(in crate::plan) dependencies: Option<placement::Dependencies>,
 }
 
 #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -2080,6 +2086,53 @@ pub(in crate::plan) mod placement {
     pub(in crate::plan) const VERSION: &str = "catalog-placement-v4";
 
     #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(try_from = "String")]
+    pub(crate) enum ReverseStorage {
+        #[serde(rename = "edges")]
+        Edges,
+        #[serde(rename = "grouped")]
+        Grouped,
+    }
+    impl TryFrom<String> for ReverseStorage {
+        type Error = String;
+        fn try_from(token: String) -> Result<Self, String> {
+            match token.as_str() {
+                "edges" => Ok(Self::Edges),
+                "grouped" => Ok(Self::Grouped),
+                _ => Err(format!("unsupported ReverseStorage token '{token}'")),
+            }
+        }
+    }
+
+    #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(try_from = "String")]
+    pub(crate) enum OwnerDelivery {
+        #[serde(rename = "reliableBothImages")]
+        ReliableBothImages,
+    }
+    impl TryFrom<String> for OwnerDelivery {
+        type Error = String;
+        fn try_from(token: String) -> Result<Self, String> {
+            match token.as_str() {
+                "reliableBothImages" => Ok(Self::ReliableBothImages),
+                _ => Err(format!("unsupported OwnerDelivery token '{token}'")),
+            }
+        }
+    }
+
+    #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
+    pub(crate) struct Dependencies {
+        pub(in crate::plan) storage: ReverseStorage,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::plan::model::present"
+        )]
+        pub(in crate::plan) delivery: Option<OwnerDelivery>,
+    }
+
+    #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
     #[serde(deny_unknown_fields)]
     pub(crate) struct RootedTable {
         pub(in crate::plan) input: String,
@@ -3076,6 +3129,13 @@ pub(crate) mod runtime {
             deserialize_with = "crate::plan::model::present"
         )]
         pub(crate) last_root: Option<String>,
+        #[serde(rename = "sourceLookups")]
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::plan::model::present"
+        )]
+        pub(crate) source_lookups: Option<Vec<String>>,
     }
 
     #[cfg(feature = "databases")]
@@ -3096,6 +3156,13 @@ pub(crate) mod runtime {
             deserialize_with = "crate::plan::model::present"
         )]
         pub(crate) pending: Option<RootedCheckpoint>,
+        #[serde(rename = "sourceLookups")]
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::plan::model::present"
+        )]
+        pub(crate) source_lookups: Option<Vec<String>>,
     }
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]

@@ -68,7 +68,8 @@ private def journalNames : List Name :=
 
 -- Placement is available offline, including in the portable planner.
 private def placementNames : List Name :=
-  [``Wire.Placement.RootedTable, ``Wire.Placement.RootedSqlite,
+  [``Wire.Placement.ReverseStorage, ``Wire.Placement.OwnerDelivery, ``Wire.Placement.Dependencies,
+   ``Wire.Placement.RootedTable, ``Wire.Placement.RootedSqlite,
    ``Wire.Placement.Method, ``Wire.Placement.Feature, ``Wire.Placement.Candidate,
    ``Wire.Placement.Accumulator, ``Wire.Placement.Correlation, ``Wire.Placement.ResultEncoding,
    ``Wire.Placement.Limits, ``Wire.Placement.Policy, ``Wire.Placement.Consistency,
@@ -138,6 +139,7 @@ private partial def rustType (e : Expr) (params : Array Expr := #[]) : MetaM Str
   if e.isConstOf ``Wire.Program.Arguments then return "std::collections::BTreeMap<String, Arg>"
   if e.isAppOfArity ``Option 1 then return "Option<" ++ (← rustType e.appArg! params) ++ ">"
   if e.isConstOf ``Wire.Placement.RootedTable then return "crate::plan::codec::placement::RootedTable"
+  if e.isConstOf ``Wire.Placement.Dependencies then return "placement::Dependencies"
   if e.isConstOf ``Wire.Placement.RootedSqlite then return "placement::RootedSqlite"
   if e.isConstOf ``Wire.Placement.QueryPins then return "super::QueryPins"
   if e.isConstOf ``Wire.Journal.Index || e.isConstOf ``Wire.Placement.Size then return "usize"

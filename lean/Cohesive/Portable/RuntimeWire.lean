@@ -44,6 +44,8 @@ structure RootedCheckpoint where
   generation : String
   /-- Last committed root. Absent until the first page commits. -/
   lastRoot? : Option String := none
+  /-- Inputs pinned to indexed current owners for this generation, if requested. -/
+  sourceLookups? : Option (List String) := none
   deriving ToJson
 
 /-- One consistent observation of publication and rebuild progress. -/
@@ -56,6 +58,8 @@ structure RootedStatus where
   published? : Option String := none
   /-- Private build, present alongside the published ID during replacement. -/
   pending? : Option RootedCheckpoint := none
+  /-- Inputs pinned to indexed current owners for this generation, if requested. -/
+  sourceLookups? : Option (List String) := none
   deriving ToJson
 
 /-- HTTP uses this header for the optional request pin and actual response revision. -/

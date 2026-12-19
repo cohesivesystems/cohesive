@@ -321,7 +321,7 @@ def backfill(host, package):
 
 def local_lookups(host, package, call, sql):
     """Exercise a nullable PostgreSQL reference without any MongoDB resource."""
-    model, request, expected = subprocess.check_output(
+    model, grouped, indexed, request, expected = subprocess.check_output(
         ["lake", "env", "lean", "-DwarningAsError=true", "--run", "Tests/Carriers.lean"],
         cwd=ROOT / "lean").splitlines()
     plan = package(model)
@@ -379,6 +379,58 @@ def local_lookups(host, package, call, sql):
     call("apply", "local", "1", artifact=plan, message=clear)
     assert sql(edges) == "A:shared"
     assert call("get", "local", "C", artifact=plan)["CarrierName"] is None
+    strategies(package, call, sql, grouped, indexed)
+
+
+def strategies(package, call, sql, grouped, indexed):
+    """Check reverse membership and physical decisions across restarts and index drift."""
+    plan = package(indexed)
+    spec = json.loads(indexed)
+    assert spec["dependencies"] == {"storage": "grouped", "delivery": "reliableBothImages"}
+    spec["dependencies"]["delivery"] = "bestEffort"
+    call("explain", artifact=package(json.dumps(spec).encode()), error="OwnerDelivery")
+    routes = call("explain", artifact=plan)["sourceCandidates"]
+    assert routes["carriers"]["indexes"] == [["loads", "carrier_id"]]
+    assert not call("explain", artifact=package(grouped))["sourceCandidates"]
+    call("init", artifact=plan)
+    name = "capabilities"
+
+    def invoke(action, *args, **kwargs):
+        """Use a fresh host with a stable revision for each operation."""
+        return call(action, name, *args, artifact=plan, **kwargs)
+
+    sql("""create index ix_partial on loads(carrier_id) where carrier_id is not null;
+           create index ix_trailing on loads(id,carrier_id);
+           update loads set carrier_id='missing';
+           create trigger lost_group before insert on cohesive_paged_groups
+           for each row when (new.root='B') execute function suppress()""")
+    invoke("build", "1", error="incomplete rooted dependency group")
+    state = invoke("status")["pending"]
+    assert state["sourceLookups"] == [] and state["lastRoot"] == "A"
+    sql("""drop trigger lost_group on cohesive_paged_groups;
+           create index direct on loads(carrier_id,id)""")
+    invoke("build", "2")
+    assert invoke("status")["sourceLookups"] == []
+    assert sql("select count(*) from cohesive_paged_groups") == "3"
+    sql("insert into carriers values('missing','Late')")
+    insert = json.dumps({"input": "carriers", "after": {"id": "missing", "name": "Late"}})
+    invoke("apply", "1", message=insert)
+    assert [invoke("get", k)["CarrierName"] for k in "ABC"] == ["Late"] * 3
+    sql("update loads set carrier_id=null where id='B'")
+    invoke("apply", "1", message=json.dumps({"input": "loads", "after": {"id": "B", "carrierId": None}}))
+    assert sql("select cardinality(keys) from cohesive_paged_groups where root='B'") == "0"
+    # Current-owner routing must never be selected halfway through a stored build.
+    invoke("build", "2")
+    assert invoke("status")["sourceLookups"] == ["carriers"]
+    assert sql("select count(*) from cohesive_paged_groups") == "0"
+    sql("delete from carriers where id='missing'; drop index direct")
+    delete = json.dumps({"input": "carriers", "before": {"id": "missing", "name": "Late"}})
+    invoke("apply", "1", message=delete, error="pinned source lookup index")
+    assert invoke("get", "A")["CarrierName"] == "Late"
+    sql("create index direct on loads(carrier_id)")
+    invoke("apply", "1", message=delete)
+    assert [invoke("get", k)["CarrierName"] for k in "ABC"] == [None] * 3
+    assert sql("select count(*) from cohesive_paged_dependencies") == "1"
 
 
 def lookup_paths(host, package):
@@ -389,7 +441,11 @@ def lookup_paths(host, package):
     assert len(vectors) == 13
     backfill = package(vectors[10])
     command = [host, "mapping-backfill", backfill]
-    assert json.loads(subprocess.check_output([*command, "explain"]))["order"] == [
+    explained = json.loads(subprocess.check_output([*command, "explain"]))
+    # The remote target has a local referring column. Its own children
+    # cannot be reverse-joined across MongoDB, so both retain stored keys.
+    assert list(explained["sourceCandidates"]) == ["units"]
+    assert explained["order"] == [
         {"Document": 0}, {"Table": 0}, {"Document": 1}]
     for change in vectors[11:]:
         request, expected = json.loads(change)

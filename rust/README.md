@@ -19,6 +19,10 @@ For [incremental maintenance](../lean/design/Storage.md#refresh-a-published-root
 For [optional lookup changes](../lean/design/Storage.md#reverse-lookup-changes)
 the published index also tracks requests for missing targets. Run `init`
 and rebuild legacy lookup views before sending changes.
+[Dependency placement](../lean/design/Storage.md#choosing-how-to-find-owners)
+can group requests by root or use indexed PostgreSQL references when
+the operator guarantees reliable delivery of both owner images. Inspect
+candidate queries with `explain` and pinned source inputs with `status`.
 The `databases` feature supports [PostgreSQL lookups](../lean/design/Storage.md#combine-postgresql-and-mongodb-lookups)
 on roots and children. Null references produce no request or dependency.
 Build with `--features mongodb` to [enrich a child collection](../lean/design/Storage.md#enrich-a-child-collection-from-mongodb)

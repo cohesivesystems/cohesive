@@ -145,6 +145,39 @@ structure RootedSpec where
   optional? : Option (List MappingLookup) := none
   deriving Lean.ToJson
 
+/-- Reverse membership persisted for paths without a qualified source route. -/
+inductive Placement.ReverseStorage where
+  /-- One ordered row per distinct request and owner. -/
+  | edges
+  /-- One indexed set of requests per owner. -/
+  | grouped
+  deriving Lean.ToJson, BEq
+
+/-- Explicit operator evidence required to rely on current owners.
+A delayed move can leave the old owner stale until its change arrives. -/
+inductive Placement.OwnerDelivery where
+  /-- Every committed owner and intermediate change is retried until applied.
+  Moves include both images, including the prior owner. -/
+  | reliableBothImages
+  deriving Lean.ToJson
+
+/-- PostgreSQL resolves each eligible path against deployed indexes before
+the first page. The chosen routes remain fixed for that generation. -/
+structure Placement.Dependencies where
+  /-- Stored strategy for every path without an eligible source index. -/
+  storage : ReverseStorage := .edges
+  /-- Omission disallows current-owner routing regardless of available indexes. -/
+  delivery? : Option OwnerDelivery := none
+  deriving Lean.ToJson
+
+/-- Pack incoming requests by root, retaining missing targets. -/
+def Placement.Dependencies.grouped : Dependencies := { storage := .grouped }
+
+/-- Prefer indexed current owners where possible, preserving stored memberships elsewhere. -/
+def Placement.Dependencies.indexed (delivery : OwnerDelivery)
+    (fallback : ReverseStorage := .edges) : Dependencies :=
+  { storage := fallback, delivery? := some delivery }
+
 /-- A complete rebuild into PostgreSQL. The mapping owns identity and grouping.
 Page size is an execution choice within the declared limit. Each child input
 gets a separate row budget per page, independent of the root count. -/
@@ -159,6 +192,8 @@ structure RootedBackfill where
   sourceRows : Nat
   /-- Keyed MongoDB sources for optional edges, separate from publication. -/
   mongo? : Option (List Placement.RootedTable) := none
+  /-- Absent for the default ordered reverse index, preserving legacy revisions. -/
+  dependencies? : Option Placement.Dependencies := none
   deriving Lean.ToJson
 
 /-- A single keyed edit. The key selects the target and never participates
@@ -550,7 +585,8 @@ def Relation.mongo {item : Shape} (q : Relation db result) (input : Path db (.co
 input uses either that resource or a named MongoDB collection. Inputs must
 remain stable throughout the build. The caller supplies committed changes. -/
 def Mapping.backfill (m : Mapping s) (tables : List Wire.Placement.RootedTable)
-    (maxRoots sourceRows : Nat) (mongo : List Wire.Placement.RootedTable := []) : Except String Wire.RootedBackfill := do
+    (maxRoots sourceRows : Nat) (mongo : List Wire.Placement.RootedTable := [])
+    (dependencies : Wire.Placement.Dependencies := {}) : Except String Wire.RootedBackfill := do
   let plan ← m.lower
   unless plan.lookups.isEmpty do throw "backfill does not support required root lookups"
   unless 0 < maxRoots && maxRoots < 2^31 && 0 < sourceRows && sourceRows + 1 < 2^31 do
@@ -576,12 +612,16 @@ def Mapping.backfill (m : Mapping s) (tables : List Wire.Placement.RootedTable)
     if physical i.key != "_id" || tables.any (·.domain == t.domain) || t.table.contains '$' ||
         t.table.startsWith "system." || fields.any (fun n => (physical n).contains '.' ||
           (physical n).startsWith "$") then throw s!"invalid MongoDB binding for {i.name}"
-  return ⟨plan, tables, maxRoots, sourceRows, if mongo.isEmpty then none else some mongo⟩
+  let policy := if dependencies.storage == .edges && dependencies.delivery?.isNone then none
+    else some dependencies
+  if policy.isSome && edges.isEmpty then throw "dependency strategy requires optional lookups"
+  return ⟨plan, tables, maxRoots, sourceRows, if mongo.isEmpty then none else some mongo, policy⟩
 
 /-- Export the checked projection and its bounded PostgreSQL realization. -/
 def Mapping.exportBackfill (m : Mapping s) (tables : List Wire.Placement.RootedTable)
-    (maxRoots sourceRows : Nat) (mongo : List Wire.Placement.RootedTable := []) : IO Unit := do
-  IO.println (Lean.toJson (← IO.ofExcept (m.backfill tables maxRoots sourceRows mongo))).compress
+    (maxRoots sourceRows : Nat) (mongo : List Wire.Placement.RootedTable := [])
+    (dependencies : Wire.Placement.Dependencies := {}) : IO Unit := do
+  IO.println (Lean.toJson (← IO.ofExcept (m.backfill tables maxRoots sourceRows mongo dependencies))).compress
 
 /-- Update one existing row. Projected labels select the writable columns.
 An explicit null clears a nullable column. Missing fields are invalid. -/

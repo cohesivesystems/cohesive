@@ -827,12 +827,12 @@ As in [RootedPage](../../src/Cohesive.Relations/Authoring/RootedPage.cs),
 each owner contributes one dependency per distinct requested key **before**
 the lookup. Repeated visits from one Load count once. Distinct Loads sharing
 a Facility retain independent entries even when MongoDB returns no document.
-PostgreSQL stores one row per generation, logical input, lookup key and root.
+By default, PostgreSQL stores one row per generation, logical input, lookup key and root.
 Reconciliation runs alongside document publication, including when a Stop
 moves between two absent Facilities and its JSON stays identical. A deleted
 document cascades to its dependencies. A generation switch retires both.
 
-The adapter uses the row strategy from
+The default uses the row strategy from
 [PostgresRootedView](../../src/adapters/Cohesive.Adapters.Postgres/PostgresRootedView.cs).
 For each distinct before/after key it seeks past the last owner under C
 collation and reads up to one page. The ordered union removes duplicate
@@ -840,7 +840,7 @@ owners and returns at most one page. Refresh uses the usual root, child and
 directory readers. Unused keys require only an index probe after setup.
 Page memory is bounded by the root budget and each collection's row budget
 times its number of lookup edges. There is no separately configurable
-dependency budget or grouped-array strategy here. The transaction and
+dependency budget. The transaction and
 generation lock span the full fan-out. Duration and write volume can grow
 with the number of affected roots.
 
@@ -849,6 +849,59 @@ existing storage. It adds the dependency tables and marks old generations
 as unindexed. They stay readable. Rebuild lookup-bearing views before
 applying changes. Start a fresh instance for a legacy interrupted build.
 An older writer cannot maintain these indexes.
+
+### Choosing how to find owners
+
+The dependency policy belongs to PostgreSQL placement. The same relation
+and change images work with each policy. For example, using the bindings
+in [Carriers.lean](../Tests/Carriers.lean),
+
+```lean
+m.exportBackfill [root, target] 3 2
+m.exportBackfill [root, target] 3 2 (dependencies := .grouped)
+m.exportBackfill [root, target] 3 2
+  (dependencies := .indexed .reliableBothImages .grouped)
+```
+
+* Omitting the policy preserves the existing artifact and ordered edges.
+* `.grouped` stores a sorted array of distinct (input, key) pairs per
+  generation and root, with a PostgreSQL GIN index. The pair is JSON
+  encoded so arbitrary text keys cannot alias other inputs. Clearing the
+  last request stores an empty array. Unchanged arrays skip updates.
+  GIN membership may collect and sort many matches to serve one page.
+  Statistics refresh runs after promotion and can skip a busy table.
+* `.indexed .reliableBothImages` allows current-owner queries. The
+  optional final argument chooses the fallback, defaulting to `.edges`.
+  **Only assert this when every committed source change is delivered
+  until acknowledged, including both images of moves.** This is an
+  operator assumption. A target change may miss a former owner until its
+  own move or deletion arrives. Keep the source bindings stable.
+
+As in [PostgresSourceLookups](../../src/adapters/Cohesive.Adapters.Postgres/PostgresSourceLookups.cs),
+a direct reference, a child reference or one local intermediate can
+identify owners without reading the final target. A Facility stored in
+MongoDB can use the indexed Facility key on PostgreSQL Stops. Traversing
+a MongoDB intermediate requires stored requests. Nested projections still
+use every intermediate during hydration even if no reverse rows are stored.
+
+Run `mapping-backfill FILE explain` to inspect the policy, candidate SQL
+and required leading columns. On build, the adapter checks live, valid,
+unconditional PostgreSQL text B-trees with deterministic column collation
+and the built-in text operator class. This establishes eligibility.
+PostgreSQL chooses the actual execution plan. An unsupported path or
+missing index uses the declared fallback for that input. Source and
+grouped queries deduplicate owners before limiting the page.
+
+Run `init` after upgrading writers. Run `status NAME` to see
+`sourceLookups` for the publication and independently under `pending`
+when source candidates exist. An empty list means all paths use storage.
+The generation pins this set at creation. New indexes take effect on
+a fresh build. A missing pinned index stops resume, promotion and
+refresh. Restore it to resume an interrupted build. A fresh replacement
+can select a stored strategy while the old generation continues to serve
+reads. Changing the Lean policy changes the artifact digest and requires
+a separate build. The grouped table coexists with the ordered table,
+so no in-place rewrite of legacy dependencies is required.
 
 ### Combine PostgreSQL and MongoDB lookups
 

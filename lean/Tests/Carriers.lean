@@ -39,5 +39,7 @@ def main : IO Unit := do
   if (m.backfill [root, target] 3 2 [remote]).isOk then
     throw (IO.userError "dual assignment admitted")
   m.exportBackfill [root, target] 3 2
+  m.exportBackfill [root, target] 3 2 (dependencies := .grouped)
+  m.exportBackfill [root, target] 3 2 (dependencies := .indexed .reliableBothImages .grouped)
   IO.println (encode Inputs sample).compress
   IO.println (encodeValue (.collection Document) (← IO.ofExcept (search.eval sample))).compress
