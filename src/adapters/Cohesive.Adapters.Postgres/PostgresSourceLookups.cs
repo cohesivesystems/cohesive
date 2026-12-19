@@ -56,6 +56,8 @@ public sealed partial class PostgresRootedTables<TRoot>
         RootedRelation<TDocument> relation, Dictionary<string, string> rootFields) where TDocument : class
     {
         var queries = ImmutableSortedDictionary.CreateBuilder<string, SourceQuery>(StringComparer.Ordinal);
+        if (composition != null)
+            queries.AddRange(composition.HistoryQueries);
         if ((!sourceLookups && selected.Count == 0) || Column(rootFields, relation.ChangeRoute<TRoot>().Key) != key)
             return queries.ToImmutable();
 
@@ -69,6 +71,10 @@ public sealed partial class PostgresRootedTables<TRoot>
         var id = $"r.{Quote(key)}";
         foreach (var edge in contract.Traversals)
         {
+            // A single reverse SQL path cannot cover every owner of a shared input.
+            if (relation.SharesLookup(edge.ResultShape) ||
+                (parents.TryGetValue(edge.From, out var parentEdge) && relation.SharesLookup(parentEdge.ResultShape)))
+                continue;
             if (!sourceLookups && !requested.Contains(edge.Input.Id)) continue;
             var from = $"{Quote(schema)}.{Quote(table)} r";
             var cursor = $"{id}>$1";

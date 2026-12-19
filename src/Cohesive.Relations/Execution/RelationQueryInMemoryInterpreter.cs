@@ -1647,6 +1647,15 @@ public sealed class RelationQueryInMemoryInterpreter : IRelationQueryInterpreter
             RelationQueryRelationExecutionOutput terminal)
         {
             var sourceRows = results[terminal.Definition.Node];
+            // OptionalNull fills missing output fields. A missing operand does not
+            // invalidate a successful fallback in the terminal nested projection.
+            var fallbacks = !gapAnalysis.Decisions.IsEmpty
+                && ReferenceEquals(request.RequirementGapPolicy, RelationRequirementGapPolicy.OptionalNull)
+                && request.Plan.Definition is RelationDefinition { Assembly: not null }
+                && nodes[terminal.Definition.Node].CanonicalNode is ProjectQueryNode projection
+                ? projection.Assignments.Where(a => a.Value is CallExpr { Function: ExprFunctionNames.Coalesce })
+                    .Select(a => a.Target).ToHashSet()
+                : null;
             List<RelationQueryOutputRow> outputRows = [];
             var outputIds = PolicyOutputs(terminal.Outputs);
             var anyRowSuppressed = false;
@@ -1657,7 +1666,7 @@ public sealed class RelationQueryInMemoryInterpreter : IRelationQueryInterpreter
                     continue;
 
                 ActivateTerminalFields(row, terminal.Binding, terminal.Fields);
-                var policy = ApplyPolicy(value, row, outputIds);
+                var policy = ApplyPolicy(value, row, outputIds, fallbacks);
                 if (policy.SuppressRow)
                 {
                     anyRowSuppressed = true;
@@ -1843,7 +1852,7 @@ public sealed class RelationQueryInMemoryInterpreter : IRelationQueryInterpreter
         PolicyApplication ApplyPolicy(
             ObservationValue value,
             RelationQueryRuntimeRow row,
-            HashSet<RelationQueryOutputId>? outputIds)
+            HashSet<RelationQueryOutputId>? outputIds, HashSet<FieldPath>? fallbacks = null)
         {
             if (outputIds is null || activeGaps.Count == 0)
             {
@@ -1939,6 +1948,10 @@ public sealed class RelationQueryInMemoryInterpreter : IRelationQueryInterpreter
 
                 if (output.Field is { } field)
                 {
+                    if (fallbacks?.Contains(field.Path) == true &&
+                        RelationQueryObjectValues.TryGet(result, field.Path, out var computed) &&
+                        computed.Kind is not (ObservationValueKind.Null or ObservationValueKind.Undefined))
+                        continue;
                     result = RelationQueryObjectValues.Set(result, field.Path, selected);
                     authoritativeFields.Add(field.Path);
                     bindingValueChanged = true;

@@ -7,6 +7,46 @@ namespace Cohesive.Tests.Storage.Conformance;
 public sealed partial class PostgresRepositoryConformanceTests
 {
     [PostgresFact]
+    public async Task SharedTargetInsertRefreshesEitherPathOncePerRoot()
+    {
+        var schema = "shared_" + Guid.NewGuid().ToString("N");
+        await using var sql = new NpgsqlConnection(Environment.GetEnvironmentVariable(ConnectionVariable));
+        await sql.OpenAsync();
+        await CreatePairs(sql, schema);
+        Task Execute(string text) => new NpgsqlCommand(text, sql).ExecuteNonQueryAsync();
+        try
+        {
+            await Execute($"""
+                update {schema}.pairs set left_id='x' where id in ('a','b');
+                update {schema}.pairs set right_id='x' where id in ('b','c');
+                """);
+            var roots = RelationQuery.Expression().Rooted<PairRow>(r => r.Id);
+            var left = roots.Optional<LeftRow>(r => r.LeftId);
+            var right = roots.Optional<LeftRow>(r => r.RightId);
+            var plan = roots.Project<GroupedPair>().Identity(d => d.Id)
+                .Field(d => d.Left, left, t => t.Name)
+                .Field(d => d.Right, right, t => t.Name)
+                .BuildRelation(new("SharedPairs"));
+            var view = PostgresRootedView.For<PairRow>(sql, "pairs", p => p.Id, new(5, 2, 7), schema)
+                .Table<LeftRow>("lefts").GroupDependenciesByRoot().UseSourceLookups()
+                .Open("shared", plan, d => d.Id);
+            Assert.Empty(view.SourceLookupInputs);
+            await view.InitializeAsync();
+            await view.BackfillAsync();
+            Assert.Equal(new GroupedPair("b", null, null), await view.GetAsync("b"));
+            await Execute($"insert into {schema}.lefts values ('x','New')");
+            Assert.Equal(3, await view.ApplyAsync(null, new LeftRow("x", "New")));
+            Assert.Equal(new GroupedPair("a", "New", "Left"), await view.GetAsync("a"));
+            Assert.Equal(new GroupedPair("b", "New", "New"), await view.GetAsync("b"));
+            Assert.Equal(new GroupedPair("c", "Left", "New"), await view.GetAsync("c"));
+        }
+        finally
+        {
+            await Execute($"drop schema {schema} cascade");
+        }
+    }
+
+    [PostgresFact]
     public async Task SourceOnlyScanResumesWithRowsBeyondItsCheckpoint()
     {
         var schema = "resume_" + Guid.NewGuid().ToString("N");

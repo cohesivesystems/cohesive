@@ -24,9 +24,30 @@ public sealed partial class RelationQueryExpressionAuthoring
 
     internal ClrAuthoringShape<T> ResultShape<T>() where T : notnull
     {
-        var shape = Clr.Shape<T>();
+        var shape = Clr.Shape<T>(ShapeRoles.ValueObject, result: true);
         TrackShape(shape);
         return shape;
+    }
+
+    internal Expr ResultValue<A, B, V>(RelationQueryNodeHandle<LogicalQueryNode> node,
+        RelationQueryExpressionValueBinding<A> first, RelationQueryExpressionValueBinding<B> second,
+        Expression<Func<A, B, V>> value) where A : notnull where B : notnull
+    {
+        return ResultValue(node, [first, second], value);
+    }
+
+    internal Expr ResultValue(RelationQueryNodeHandle<LogicalQueryNode> node,
+        IReadOnlyList<RelationQueryExpressionValueBinding> bindings, LambdaExpression value)
+    {
+        RequireBindingsVisible(node, bindings, nameof(bindings));
+        // Outer joins make even a required field nullable. Preserve the entire
+        // null-only fallback chain, including its original grouping.
+        Expr Lower(Expression body) =>
+            body is BinaryExpression { NodeType: ExpressionType.Coalesce, Conversion: null } fallback
+                ? Expr.Coalesce(Lower(fallback.Left), Lower(fallback.Right))
+                : lowerer.LowerValue(Expression.Lambda(body, value.Parameters),
+                    bindings, "nested-result/field").RequireValue().Value;
+        return Lower(value.Body);
     }
 
     internal Expr ResultValue<T, TValue>(RelationQueryNodeHandle<LogicalQueryNode> node,
@@ -102,10 +123,11 @@ public sealed class NestedQueryResultRows<TResult> where TResult : class
 
 /// <summary>Declares scalar parent fields and distinct ordered child collections, deriving raw projection slots.</summary>
 /// <typeparam name="TResult">Nested result POCO; deserialized only after shared canonical assembly.</typeparam>
-public sealed class NestedQueryResultBuilder<TResult> where TResult : class
+public sealed partial class NestedQueryResultBuilder<TResult> where TResult : class
 {
     readonly RelationQueryExpressionAuthoring author;
     readonly ClrAuthoringShape<TResult> shape;
+    internal ImmutableArray<RootedOperation> Operations { get; init; } = [];
     readonly List<FieldDefinition> slots = [];
     readonly List<RelationQueryProjectionAssignment> assignments = [];
     readonly List<QueryResultFieldMapping> fields = [];
@@ -159,6 +181,16 @@ public sealed class NestedQueryResultBuilder<TResult> where TResult : class
     {
         var path = Target(shape, target);
         fields.Add(new(AddSlot(source, value), path));
+        return this;
+    }
+
+    /// <summary>Map a scalar expression over two visible bindings, including null fallback.</summary>
+    public NestedQueryResultBuilder<TResult> Field<A, B, V>(Expression<Func<TResult, V>> target,
+        IRelationQueryBinding<A> first, IRelationQueryBinding<B> second, Expression<Func<A, B, V>> value)
+        where A : notnull where B : notnull
+    {
+        var path = Target(shape, target);
+        fields.Add(new(AddSlot(first, second, value), path));
         return this;
     }
 
@@ -264,7 +296,7 @@ public sealed class NestedQueryResultBuilder<TResult> where TResult : class
                 || key.Path != FieldPath.FromField(pageIdentity)))
             throw new ArgumentException($"The root projection must use the page identity '{pageIdentity}'.", nameof(id));
         built = true;
-        return new(compilation, author.SnapshotSourceTypes(plan));
+        return new(compilation, author.SnapshotSourceTypes(plan)) { Operations = Operations };
     }
 
     /// <summary>Build a flat, parameter-free projection with a single declared root key.
@@ -321,10 +353,24 @@ public sealed class NestedQueryResultBuilder<TResult> where TResult : class
         RequireMutable();
         ArgumentNullException.ThrowIfNull(source);
         ArgumentNullException.ThrowIfNull(value);
-        var expression = author.ResultValue(input!.Value, source.Binding, value);
+        return AddSlot<TValue>(author.ResultValue(input!.Value, source.Binding, value));
+    }
+
+    internal FieldPath AddSlot<A, B, V>(IRelationQueryBinding<A> first,
+        IRelationQueryBinding<B> second, Expression<Func<A, B, V>> value) where A : notnull where B : notnull
+    {
+        RequireMutable();
+        ArgumentNullException.ThrowIfNull(value);
+        return AddSlot<V>(author.ResultValue(input!.Value, first.Binding, second.Binding, value));
+    }
+
+    FieldPath AddSlot<TValue>(Expr expression) => AddSlot(typeof(TValue), expression);
+
+    FieldPath AddSlot(Type type, Expr expression)
+    {
         var name = "slot_" + slots.Count.ToString(System.Globalization.CultureInfo.InvariantCulture);
         var path = FieldPath.FromField(name);
-        slots.Add(new(new(name), author.Clr.GetTypeRef(typeof(TValue)), presence: FieldPresence.Optional, nullability: FieldNullability.Nullable));
+        slots.Add(new(new(name), author.Clr.GetTypeRef(type), presence: FieldPresence.Optional, nullability: FieldNullability.Nullable));
         assignments.Add(new(path, expression));
         return path;
     }
@@ -387,6 +433,17 @@ public sealed class NestedQueryChildBuilder<TResult, TChild> where TResult : cla
     {
         if (completed) throw new InvalidOperationException("Child mappings are already complete.");
         fields.Add(new(identity, NestedQueryResultBuilder<TResult>.Target(shape, target)));
+        return this;
+    }
+
+    /// <summary>Map a child field over two visible bindings, including null fallback.</summary>
+    public NestedQueryChildBuilder<TResult, TChild> Field<A, B, V>(Expression<Func<TChild, V>> target,
+        IRelationQueryBinding<A> first, IRelationQueryBinding<B> second, Expression<Func<A, B, V>> value)
+        where A : notnull where B : notnull
+    {
+        if (completed) throw new InvalidOperationException("Child mappings are already complete.");
+        var path = NestedQueryResultBuilder<TResult>.Target(shape, target);
+        fields.Add(new(owner.AddSlot(first, second, value), path));
         return this;
     }
 

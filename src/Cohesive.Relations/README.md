@@ -1,5 +1,22 @@
 # Cohesive.Relations
 
+## SDK capability index
+
+- Join related rows with `Optional`, `Children` and `On`.
+- Select effective versions and expiration boundaries with `AsOf`.
+- Filter and order nested collections with `Where`, `Select` and `OrderBy`.
+- Map records and DTOs with `Project` and `BuildRelation`.
+- Maintain grouped counts over replacements with `IncrementalGroups`, `CountDistinct`, `CountWhere`, `CountOwners` and `CountDistinctByOwnerThreshold`. Filter all measures before grouping with `where:`. Group with owner metadata via `WithContext` and order composite keys via `GroupOrder.By` and `ThenBy`.
+- Preview sample data and trace changes with `RootedSamples`, `PreviewAsync` and `AffectedRoots`.
+- Bind PostgreSQL sources and custom readers with `PostgresRootedView` and `Input`.
+- Maintain a published view with `BackfillAsync`, `ApplyAsync` and `GetAsync`.
+
+See the [rooted view examples](rooted-view.md) for relationship and maintenance
+patterns. [Incremental grouped counts](rooted-view.md#incremental-grouped-counts-over-published-rows)
+run in memory over rows supplied by the caller. PostgreSQL bindings require
+the PostgreSQL adapter. For execution placement and provider support, see
+the [target capability reference](docs/CAPABILITIES.md).
+
 [Order nested children and move them between roots](rooted-view.md)
 
 [Discover and export typed queries](query-export.md)

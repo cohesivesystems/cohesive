@@ -5,6 +5,7 @@ using System.Buffers.Binary;
 using System.Security.Cryptography;
 using System.Text;
 using Cohesive.Relations.IR;
+using Cohesive.Relations.Execution;
 using Cohesive.Model;
 using Cohesive.Adapters.Sql;
 using Cohesive.Relations.Authoring;
@@ -47,7 +48,7 @@ public sealed class RootedViewOperatorMismatchException : InvalidOperationExcept
 
 /// <summary>PostgreSQL document index for one rooted relation over a table with a unique nonempty text key.
 /// Use a dedicated open connection per worker and a stable source partition per view name.</summary>
-public sealed class PostgresRootedView<TRoot, TDocument> where TRoot : class where TDocument : class
+public sealed class PostgresRootedView<TRoot, TDocument> : IMaterializedView<TDocument> where TRoot : class where TDocument : class
 {
     enum WriteMode { FreshScan, Scan, Replay, Atomic }
 
@@ -103,6 +104,13 @@ public sealed class PostgresRootedView<TRoot, TDocument> where TRoot : class whe
     readonly Func<NpgsqlConnection, PostgresRootedView<TRoot, TDocument>> onSession;
     readonly RootedRelation<TDocument> relation;
     readonly RootedPageSources sources;
+
+    /// <summary>Whether this view consumes changes to this physical source.</summary>
+    public bool HandlesChange<T>() where T : class => typeof(T) == typeof(TRoot) ||
+        sources.Readers.ContainsKey(typeof(T)) || composition?.Routes.ContainsKey(typeof(T)) == true;
+
+
+
     readonly Func<NpgsqlDataReader, TRoot> read;
     readonly Func<TDocument, string> documentId;
     readonly long buildLock;
@@ -155,7 +163,7 @@ public sealed class PostgresRootedView<TRoot, TDocument> where TRoot : class whe
         table = Quote(schema) + "." + Quote(rootTable);
         key = Quote(rootKey);
         keyColumn = rootKey;
-        routes = CompileRoutes(relation.Plan.InputContract.Traversals);
+        routes = CompileRoutes(relation.PageTraversals);
         onSession = session => new(session, name, relation, sources, rootTable, rootKey, read, documentId,
             limits, schema, storageSchema, maxReplayRounds)
         {
@@ -517,6 +525,8 @@ public sealed class PostgresRootedView<TRoot, TDocument> where TRoot : class whe
     /// Rebind to the indicated revision and retry the unacknowledged delivery.</exception>
     public async Task<long> ApplyAsync<T>(T? before, T? after, CancellationToken ct = default) where T : class
     {
+        ct.ThrowIfCancellationRequested();
+        if (!HandlesChange<T>()) return 0;
         await using var transaction = await sql.BeginTransactionAsync(System.Data.IsolationLevel.ReadCommitted, ct);
         var count = await ApplyInTransactionAsync(transaction, before, after, ct);
         await transaction.CommitAsync(ct);
@@ -531,6 +541,7 @@ public sealed class PostgresRootedView<TRoot, TDocument> where TRoot : class whe
         CancellationToken ct = default) where T : class
     {
         var batch = Snapshot(changes, ct);
+        if (!HandlesChange<T>()) return 0;
         await using var transaction = await sql.BeginTransactionAsync(System.Data.IsolationLevel.ReadCommitted, ct);
         var count = await ApplyCore(transaction, null, null, batch, ct);
         await transaction.CommitAsync(ct);
@@ -580,6 +591,8 @@ public sealed class PostgresRootedView<TRoot, TDocument> where TRoot : class whe
         // Validate every pair before deduplicating, even when a previous pair has the same owner.
         PageRoute? pageRoute = null;
         composition?.Routes.TryGetValue(typeof(T), out pageRoute);
+        ct.ThrowIfCancellationRequested();
+        if (!HandlesChange<T>()) return 0;
         var keys = pageRoute != null ? PageKeys(pageRoute, before, after, batch, ct)
             : batch is null ? relation.ChangeKeys(before, after) : BatchKeys(batch, null, ct);
         RelationQueryTraversalInputContract? edge = null;
@@ -665,6 +678,12 @@ public sealed class PostgresRootedView<TRoot, TDocument> where TRoot : class whe
         {
             ct.ThrowIfCancellationRequested();
             if (oldRow == null && newRow == null) throw new ArgumentException("Supply a change image.");
+            if (route.History is { } version)
+            {
+                foreach (var window in HistoryKey.Windows(oldRow, newRow, version))
+                    keys.Add(JsonSerializer.Serialize(window));
+                return;
+            }
             if (oldRow != null && route.ChangeKey(oldRow) is { } oldKey) keys.Add(oldKey);
             if (newRow != null && route.ChangeKey(newRow) is { } newKey) keys.Add(newKey);
         }
@@ -890,7 +909,7 @@ public sealed class PostgresRootedView<TRoot, TDocument> where TRoot : class whe
     async Task ReplacePage(Guid generation, List<string> ids, List<TRoot> roots, WriteMode mode, CancellationToken ct)
     {
         var prepared = composition == null ? null : await composition.Prepare(sql, roots.AsReadOnly(), sources, ct);
-        var remaining = limits.Dependencies - (prepared?.Dependencies.Count ?? 0);
+        var remaining = limits.Dependencies - (prepared?.DependencyCount ?? 0);
         if (prepared != null && remaining <= 0) throw new InvalidOperationException("Page dependency limit exceeded.");
         var page = await relation.ReadPageAsync(roots, prepared?.Sources ?? sources,
             prepared == null ? limits : limits with { Dependencies = remaining }, retainDependency, ct);

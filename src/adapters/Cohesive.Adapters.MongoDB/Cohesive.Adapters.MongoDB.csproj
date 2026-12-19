@@ -1,0 +1,13 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <EnableCohesiveGlobalUsings>false</EnableCohesiveGlobalUsings>
+    <Description>Bounded MongoDB lookups for Cohesive rooted views.</Description>
+    <PackageTags>$(PackageTags);mongodb</PackageTags>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="MongoDB.Driver" Version="3.14.1" />
+  </ItemGroup>
+</Project>

@@ -29,6 +29,61 @@ public sealed partial class PostgresRepositoryConformanceTests
     }
 
     [Fact]
+    public void RootedInputsInferRootAndInverseColumnWithoutChangingStorage()
+    {
+        using var sql = new NpgsqlConnection();
+        var relation = ParentPlan();
+        var original = PostgresRootedView.ForIndexedSources<ParentRow>(sql, "parents", p => p.Id, 2)
+            .Table<ChildRow>("children", c => c.ParentId).Open("test", relation, d => d.Id);
+        var inferred = PostgresRootedView.ForIndexedSources<ParentRow>(sql, "parents", 2)
+            .Input<ChildRow>("children").Open("test", relation, d => d.Id);
+        Assert.Equal(original.Revision, inferred.Revision);
+        Assert.Equal(original.DependencyFingerprint, inferred.DependencyFingerprint);
+        Assert.Equal(original.SourceLookupInputs, inferred.SourceLookupInputs);
+    }
+
+    [Fact]
+    public void RootedRegistrationsShareOneNamespaceAndValidateSingleKeys()
+    {
+        using var sql = new NpgsqlConnection();
+        var tables = PostgresRootedView.ForIndexedSources<ParentRow>(sql, "parents", 2)
+            .Table<ChildRow>("children", c => c.Id);
+        Assert.Throws<ArgumentException>(() => tables.Input<ChildRow>("other"));
+        Assert.Throws<ArgumentException>(() => tables.Bind<ChildRow>((_, _, _) => Task.FromResult<ChildRow[]>([])));
+        var mismatch = Assert.Throws<ArgumentException>(() => tables.Open("test", ParentPlan(), d => d.Id));
+        Assert.Contains("parent_id", mismatch.Message);
+    }
+
+    [Fact]
+    public void RootedInputProviderReceivesTheRenamedOwnerPropertyAtOpen()
+    {
+        using var sql = new NpgsqlConnection();
+        string? owner = null;
+        var tables = PostgresRootedView.ForIndexedSources<Load>(sql, "loads", 2)
+            .Input<Stop>("stops", (name, key) =>
+            {
+                Assert.Equal("stops", name);
+                owner = key.Compile()(new Stop("1", "a", "dock", "code"));
+                return (_, _, _) => throw new InvalidOperationException("Unexpected read during Open.");
+            });
+        Assert.Null(owner);
+        tables.Open("test", Routes(false, byCode: true), d => d.Id);
+        Assert.Equal("code", owner);
+    }
+
+    [Fact]
+    public void RootedInputsRejectCompetingAndUnusedRegistrationsBeforeReading()
+    {
+        using var sql = new NpgsqlConnection();
+        var tables = PostgresRootedView.ForIndexedSources<ParentRow>(sql, "parents", 2);
+        Assert.Throws<ArgumentException>(() => tables.Open("missing", ParentPlan(), d => d.Id));
+        tables.Input<ChildRow>("children");
+        Assert.Throws<ArgumentException>(() => tables.Table<ChildRow>("duplicate"));
+        tables.Input<Stop>("unused");
+        Assert.Throws<ArgumentException>(() => tables.Open("bad", ParentPlan(), d => d.Id));
+    }
+
+    [Fact]
     public void RootedViewValidatesTableBindingsBeforeReading()
     {
         using var sql = new NpgsqlConnection();

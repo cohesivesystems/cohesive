@@ -42,6 +42,7 @@ public sealed class RelationQueryInMemorySources
     RelationQueryPlacementBuilder? placement;
     readonly Dictionary<RelationQueryInputId, BoundSource> sources = [];
     readonly HashSet<RelationQueryInputId> ownerScopedInputs = [];
+    HashSet<RelationQueryInputId>? correlated;
     readonly bool prepareScalarReaders;
     bool explicitPlacement;
     string? rootIdentityField;
@@ -49,7 +50,7 @@ public sealed class RelationQueryInMemorySources
     internal string DefaultRootIdentity => DefaultIdentityField(new(plan.InputContract.Sources.Single(), null));
     internal RootedChangeRoute ChangeRoute(QualifiedShapeId shape)
     {
-        var matches = Inputs.Where(input => input.Shape == shape).Take(2).ToArray();
+        var matches = BindingInputs.Where(input => input.Shape == shape).Take(2).ToArray();
         if (matches.Length != 1)
             throw new ArgumentException($"Shape '{shape}' must select exactly one change input.", nameof(shape));
         var input = matches[0];
@@ -221,6 +222,17 @@ public sealed class RelationQueryInMemorySources
         return Bind(input, rows, DefaultIdentityField(input), ownerScoped: true);
     }
 
+    // The same target can match many children. Use the correlation key as the
+    // occurrence identity while admitting the target row and its own Id unchanged.
+    internal void BindMatches<T>(ChildMatch<T>[] matches) where T : class
+    {
+        var input = FindInput(sourceTypes[typeof(T)], false, nameof(matches));
+        var index = 0;
+        explicitPlacement = true;
+        (correlated ??= []).Add(input.Id);
+        Bind(input, matches.Select(m => m.Value!), "$joined-child", rowKey: _ => matches[index++].Id);
+    }
+
     RelationQueryInMemorySources Bind<T>(MemoryInput input, IEnumerable<T> rows, string field,
         ClrAuthoringShape<T>? shape = null, bool ownerScoped = false, Func<ObservationValue, string>? rowKey = null) where T : notnull
     {
@@ -323,9 +335,20 @@ public sealed class RelationQueryInMemorySources
     IEnumerable<MemoryInput> Inputs => plan.InputContract.Sources.Select(static s => new MemoryInput(s, null))
         .Concat(plan.InputContract.Traversals.Select(static t => new MemoryInput(null, t)));
 
+    internal ImmutableArray<RelationQueryTraversalInputContract>? PageTraversals { get; init; }
+
+    IEnumerable<MemoryInput> BindingInputs => PageTraversals is { } readers
+        ? plan.InputContract.Sources.Select(static s => new MemoryInput(s, null))
+            .Concat(readers.Select(static t => new MemoryInput(null, t)))
+        : Inputs;
+
+    internal void ScopePageRows(RelationQueryInputId id,
+        ImmutableArray<(string Id, ObservationValue Value)> rows, Func<string, bool> requested) =>
+        sources[id] = new(new AdmittedRows([.. rows.Where(row => requested(row.Id))]), null);
+
     MemoryInput FindInput(QualifiedShapeId shape, bool root, string parameterName)
     {
-        var matches = Inputs.Where(input => input.Shape == shape
+        var matches = BindingInputs.Where(input => input.Shape == shape
             && (input.Source?.Role == RelationQuerySourceInputRole.RelationRoot) == root).ToArray();
         if (matches.Length != 1)
             throw new ArgumentException($"Shape '{shape}' must select exactly one {(root ? "root" : "acquired")} input.", parameterName);
@@ -336,6 +359,13 @@ public sealed class RelationQueryInMemorySources
     {
         var graph = plan.Provenance.ShapeDocuments.Single(document => document.Graph.Id == input.Shape.GraphId).Graph;
         return new(graph, input.Shape.ShapeId);
+    }
+
+    internal void ValidatePageIdentity(QualifiedShapeId shape, Type type)
+    {
+        var input = FindInput(shape, false, nameof(shape));
+        if (DefaultStringIdentity(GetGraphShape(input).Graph.GetShape(shape)) == null)
+            throw new ArgumentException($"Traversal row {type.Name} requires a string Id or a declared string identity. A child collection key does not declare a row identity.");
     }
 
     string DefaultIdentityField(MemoryInput input)
@@ -376,14 +406,16 @@ public sealed class RelationQueryInMemorySources
         var builder = RelationQueryPlacement.For(plan);
         foreach (var input in Inputs)
             if (sources.ContainsKey(input.Id))
-                PlaceDefault(builder, input, DefaultIdentityField(input));
+                PlaceDefault(builder, input, correlated?.Contains(input.Id) == true ? "$joined-child" : DefaultIdentityField(input));
         return placement = builder;
     }
 
     void PlaceDefault(RelationQueryPlacementBuilder builder, MemoryInput input, string field)
     {
         var source = DeclareSource(builder, input.Id);
-        if (ownerScopedInputs.Contains(input.Id))
+        if (correlated?.Contains(input.Id) == true)
+            builder.Place(input.Traversal!, source).FieldsBySemanticPath().Identity(field);
+        else if (ownerScopedInputs.Contains(input.Id))
             builder.Place(input.Traversal!, source).FieldsBySemanticPath().Identity("$owner-child/" + field);
         else
             ConfigurePlacement(input.Source is { } set
