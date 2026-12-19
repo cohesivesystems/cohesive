@@ -744,6 +744,44 @@ the root count. An empty scan promotes the candidate and deletes the previous
 generation atomically. The cascade can make that last transaction proportional
 to the old view size. Reissuing a completed build starts a fresh generation.
 
+### Keep a worker alive across changes
+
+The [C# view](../../src/adapters/Cohesive.Adapters.Postgres/PostgresRootedView.cs)
+uses its bound Npgsql connection for each fresh read-committed transaction.
+The twelve-input C# binding also keeps one MongoDB client for the fixture.
+Use a [BackfillSession](../../rust/src/host/postgres/rooted/session.rs)
+for the same provider lifetime in Rust.
+
+```rust
+let mut worker = plan.session(&resources, &url, "search", 50).await?;
+let result = async {
+    for change in deliveries {
+        worker.apply_change(change).await?;
+    }
+    Ok::<_, String>(())
+}.await;
+worker.close().await;
+result?;
+```
+
+Bind one serial worker per view and resource configuration. The view must
+already be published for incremental delivery. Use `worker.rebuild()` for
+initial publication, replacement or interrupted build recovery. PostgreSQL
+connects lazily. A successful operation retains the connection and its
+prepared statements. A failure or cancellation during SQL work discards
+the connection. Retry the same delivery explicitly, including after a lost
+commit acknowledgement. A worker waiting on stdin holds an idle connection,
+so budget one connection per active worker and close it before exiting.
+
+Each delivery reacquires the publication lock, reads the generation, and
+checks the root key and pinned indexes. Each operation checks the required
+MongoDB collections together per resource, even on a warm client. Keep the
+catalog stable during acquisition. No lookup rows or generation decisions
+survive between calls. MongoDB clients drain on explicit close. The CLI and
+one-shot plan methods use a fresh session per operation. Unlike the C#
+caller-owned transaction overload, this API owns the entire transaction
+and does not enlist an external checkpoint.
+
 ### Inspect and resume an interrupted build
 
 ```sh

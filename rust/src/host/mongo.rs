@@ -19,71 +19,96 @@ pub(crate) struct Reader<'a> {
     projection: Document,
 }
 
-// A short-lived CLI can drop Tokio while the driver is still returning
-// sessions to its pool. Drain every client, including partial setup failures.
-pub(crate) async fn with_readers(
-    edges: &[DocumentLookup],
-    resources: &BTreeMap<String, String>,
-    run: impl AsyncFnOnce(&[Reader<'_>]) -> Result<()>,
-) -> Result<()> {
-    let mut clients = Vec::new();
-    let result = match prepare(edges, resources, &mut clients).await {
-        Ok(readers) => run(&readers).await,
-        Err(error) => Err(error),
-    };
-    for client in clients {
-        client.shutdown().await;
-    }
-    result
+// Each domain owns one client. Inputs preserve their original acquisition
+// order, independent of how catalog checks are grouped.
+pub(super) struct Readers<'a> {
+    domains: BTreeMap<&'a str, (mongodb::Database, Vec<&'a DocumentLookup>)>,
+    pub(super) inputs: Vec<Reader<'a>>,
 }
 
-async fn prepare<'a>(
-    edges: &'a [DocumentLookup],
-    resources: &BTreeMap<String, String>,
-    clients: &mut Vec<Client>,
-) -> Result<Vec<Reader<'a>>> {
-    let mut databases = BTreeMap::new();
-    let mut readers = Vec::new();
-    for edge in edges {
-        let domain = &edge.domain;
-        if !databases.contains_key(domain) {
-            let url = resources
-                .get(domain)
-                .ok_or_else(|| format!("missing lookup resource {domain}"))?;
-            let client = Client::with_uri_str(url)
-                .await
-                .map_err(|_| format!("invalid MongoDB resource {domain}"))?;
-            clients.push(client.clone());
-            let db = client
-                .default_database()
-                .ok_or_else(|| format!("{domain}: expected a database name"))?;
-            databases.insert(domain, db);
+impl<'a> Readers<'a> {
+    pub(super) async fn open(
+        edges: &'a [DocumentLookup],
+        resources: &BTreeMap<String, String>,
+    ) -> Result<Self> {
+        let mut readers = Self {
+            domains: BTreeMap::new(),
+            inputs: Vec::with_capacity(edges.len()),
+        };
+        for edge in edges {
+            if let Err(error) = readers.bind(edge, resources).await {
+                readers.close().await;
+                return Err(error);
+            }
         }
-        let db = &databases[domain];
-        // MongoDB also returns an empty cursor for misspelled collections.
-        // Require the collection to exist for the entire stable-input rebuild.
-        let names = db
-            .list_collection_names()
-            .filter(doc! {"name":&edge.collection,"type":"collection"})
-            .await
-            .map_err(|_| format!("{}: MongoDB catalog unavailable", edge.request.input))?;
-        if !names.contains(&edge.collection) {
-            return Err(format!(
-                "{}: missing MongoDB collection",
-                edge.request.input
-            ));
-        }
+        Ok(readers)
+    }
+
+    async fn bind(
+        &mut self,
+        edge: &'a DocumentLookup,
+        resources: &BTreeMap<String, String>,
+    ) -> Result<()> {
+        use std::collections::btree_map::Entry;
+        let domain = edge.domain.as_str();
+        let (db, inputs) = match self.domains.entry(domain) {
+            Entry::Occupied(entry) => entry.into_mut(),
+            Entry::Vacant(entry) => {
+                let url = resources
+                    .get(domain)
+                    .ok_or_else(|| format!("missing lookup resource {domain}"))?;
+                let client = Client::with_uri_str(url)
+                    .await
+                    .map_err(|_| format!("invalid MongoDB resource {domain}"))?;
+                let Some(db) = client.default_database() else {
+                    client.shutdown().await;
+                    return Err(format!("{domain}: expected a database name"));
+                };
+                entry.insert((db, Vec::new()))
+            }
+        };
+        inputs.push(edge);
         let mut projection = Document::new();
         for (_, physical) in &edge.fields {
             projection.insert(physical, 1);
         }
-        readers.push(Reader {
+        self.inputs.push(Reader {
             edge,
             source: db.collection(&edge.collection),
             projection,
         });
+        Ok(())
     }
-    Ok(readers)
+
+    pub(super) async fn verify(&self) -> Result<()> {
+        // A missing collection otherwise looks like a successful lookup of
+        // an absent key. Recheck once per domain on every operation.
+        for (db, edges) in self.domains.values() {
+            let requested: Vec<_> = edges.iter().map(|e| e.collection.as_str()).collect();
+            let names = db
+                .list_collection_names()
+                .filter(doc! {"name":{"$in":requested},"type":"collection"})
+                .await
+                .map_err(|_| format!("{}: MongoDB catalog unavailable", edges[0].request.input))?;
+            for edge in edges {
+                if !names.contains(&edge.collection) {
+                    return Err(format!(
+                        "{}: missing MongoDB collection",
+                        edge.request.input
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    // Drain partial setup and one-shot CLI clients before dropping Tokio.
+    pub(super) async fn close(self) {
+        drop(self.inputs);
+        for (db, _) in self.domains.into_values() {
+            db.client().clone().shutdown().await;
+        }
+    }
 }
 
 impl Reader<'_> {

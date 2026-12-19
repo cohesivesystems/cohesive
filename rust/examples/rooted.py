@@ -634,6 +634,11 @@ def mongo_failure(host, plan, standalone):
             invoke("build", "v", "1")
             invoke("apply", "v", "1", message=change)
             assert edges() == "C:next"
+            # Reuse these disposable providers after all one-shot assertions.
+            subprocess.run(["cargo", "test", "--locked", "--features", "mongodb", "--lib",
+                            "resident_recovery", "--", "--ignored"], cwd=ROOT / "rust", check=True,
+                           env=dict(os.environ, ROOTED_TEST_SQL=url, ROOTED_TEST_DIRECTORY=directory,
+                                    ROOTED_TEST_ARTIFACT=str(plan)), timeout=600)
         finally:
             docker("rm", "-f", cid)
 
