@@ -401,6 +401,52 @@ repeats its token on empty pages, retain the current position and poll later.
 The source owns ordering, page completeness and overlap. Only advance after
 durable publication. See [the executable binding tests](../Cohesive.Tests/Integrations/CursorPropertyTests.cs).
 
+### Execute a live cursor feed
+
+For an HTTP GET that returns an ordered JSON page and a next token, register
+a worker with `Cohesive.Host.Services` and `Cohesive.Integrations.Authoring`.
+Each registration owns an independent timer. Supply a configured client with
+a base address and a writer that can safely accept the same record again.
+
+```csharp
+services.AddCursorIngestion(TimeSpan.FromSeconds(5), sp =>
+{
+    var usage = sp.GetRequiredService<UsageWriter>();
+    return new HttpCursorIngestion<MeterPage, Reading>(
+        new("readings", "site-a", "usage", "local"),
+        sp.GetRequiredService<HttpClient>(), "/readings", "site/v1",
+        records: page => page.Rows,
+        nextCursor: page => page.Next,
+        publish: usage.AcceptAsync,
+        ledger: sp.GetRequiredService<IIngestionLedger>());
+});
+```
+
+`Compile(after)` exposes the exact selection, property, provider binding and
+lowered Process. The interpreter dispatches the declared acquire, publish,
+advance and settle Requests. `PollAsync` executes one page. `RunAsync` polls
+immediately and retries transient GET errors at the next tick. The first GET
+omits the cursor. Subsequent requests encode the exact token in `?cursor=`.
+An empty page repeating the token is idle. A nonempty page must move forward
+to a different token. This live profile has no terminal page.
+
+Publishers receive records in order by default. Set `maxConcurrency` above
+one only for independent records. A completed callback confirms a committed
+record or an idempotent replay. No progress is submitted until every callback
+succeeds. A failed write can leave earlier records committed. The source must
+support replay and the sink must deduplicate. Cancellation, invalid input,
+publication failure and unconfirmed advances propagate to the host. A replacement
+reads the ledger again. Settlement is local confirmation, with no remote ACK.
+
+Use one active worker per address. Compare-and-swap protects progress only.
+`InMemoryIngestionLedger` lasts for its instance lifetime. Retaining the
+ledger across restarts requires a persistent implementation. The interpreter
+does not persist its continuation, retained pages or per-record evidence.
+The declaration's recovery and retention obligations still need separate
+qualification before claiming durable execution. Use a new revision or flow
+when changing the source or publication semantics. See the
+[executable tests](../Cohesive.Tests/Integrations/HttpCursorIngestionTests.cs).
+
 ### Referencing an existing ingestion protocol
 
 An `IntegrationModel<TSelection>` may call `Ingestion(name, definition, dependencies)` to declare
