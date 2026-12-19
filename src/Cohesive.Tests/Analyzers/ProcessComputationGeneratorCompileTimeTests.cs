@@ -13,6 +13,39 @@ namespace Cohesive.Tests.Analyzers;
 public sealed class ProcessComputationGeneratorCompileTimeTests
 {
     [Theory]
+    [InlineData("input", "static (s, n) => s.Units >= n", false)]
+    [InlineData("\"shop/reduce\"", "(s, n) => input != null && s.Units >= n", false)]
+    [InlineData("\"shop/reduce\"", "static (s, n) => s.Units >= n", true)]
+    public void InlineMutationRequiresAnExactDeclaration(string id, string guard, bool valid)
+    {
+        var result = RunGenerator(CreateCompilation($$"""
+            using Cohesive.Processes.Authoring;
+            using Cohesive.Transitions.Authoring;
+            public record Item(int Units);
+            public partial class Commands
+            {
+                readonly DomainEntity<Item> Items = null!;
+                void Declare()
+                {
+                    Process.Atomic<string, bool>("Reduce", async (p, input) =>
+                    {
+                        var ok = await p.TryTransition(Items.Mutation<int>({{id}}, {{guard}},
+                            static t => t.Set(s => s.Units, (s, n) => s.Units - n), revision: "2"), input, 1);
+                        return ok;
+                    });
+                }
+            }
+            """), out var compilation);
+        if (!valid)
+        {
+            Assert.Contains(result.Diagnostics, d => d.Id == "COHPC003" && d.GetMessage().Contains("inline Mutation"));
+            return;
+        }
+        Assert.Empty(result.Diagnostics);
+        Assert.Empty(compilation.GetDiagnostics().Where(d => d.Severity == Microsoft.CodeAnalysis.DiagnosticSeverity.Error));
+    }
+
+    [Theory]
     [InlineData("if (a.Row == null) return 0; var units = a.Row.Units; var alias = units; return alias;", 1)]
     [InlineData("if (a.Row == null) return 0; var units = b.Row!.Units; return units;", 0)]
     [InlineData("if (a.Row == null) return 0; return a.Row.Units;", 1)]
@@ -3771,6 +3804,7 @@ public sealed class ProcessComputationGeneratorCompileTimeTests
                     or "System.ObjectModel"
                     or "System.Runtime.Extensions")
             .Append(typeof(Binder).Assembly)
+            .Append(typeof(System.Linq.Expressions.Expression).Assembly)
             .Append(typeof(Cohesive.Execution.ExecutionDefinitionReference).Assembly)
             .Append(typeof(ProcessContext).Assembly)
             .Append(typeof(Cohesive.Relations.Authoring.Relation<,>).Assembly)

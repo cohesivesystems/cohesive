@@ -45,6 +45,25 @@ public sealed class DomainEntity<T> where T : notnull
         return new(transition, events.Values);
     }
 
+    /// <summary>Declare a guarded transition that rejects with false or applies the configured writes and returns true.</summary>
+    /// <remarks>Inside Process.Atomic use static lambdas and pass runtime values through the invocation payload.
+    /// Use Transition for multiple outcomes or an explicit return.</remarks>
+    public Transition<T, TInput, bool> Mutation<TInput>(
+        string id, Expression<Func<T, TInput, bool>> guard,
+        Action<TransitionBuilder<T, TInput, bool>> writes, string revision = "1",
+        [CallerFilePath] string sourceFile = "", [CallerLineNumber] int sourceLine = 0,
+        [CallerMemberName] string sourceMember = "")
+    {
+        ArgumentNullException.ThrowIfNull(guard);
+        ArgumentNullException.ThrowIfNull(writes);
+        return Transition<TInput, bool>(new(id), new(revision), steps =>
+        {
+            steps.Requires(guard, (_, _) => false, sourceFile, sourceLine, sourceMember);
+            writes(steps);
+            steps.Return(true, sourceFile, sourceLine, sourceMember);
+        }, sourceFile, sourceLine, sourceMember);
+    }
+
     /// <summary>Authors a transition with a typed invocation payload.</summary>
     /// <typeparam name="TInput">Invocation payload.</typeparam>
     /// <typeparam name="TOutcome">Decision outcome.</typeparam>

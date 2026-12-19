@@ -93,6 +93,23 @@ lowers the inline async block through the same parser and IR builder as
 `ProcessModel.Execute`. Use immutable declaration members for dependencies.
 Invocation data belongs in the second lambda parameter.
 
+For a single guarded write, replace the call to the named `Credit` transition with
+an inline declaration on the stock entity. Keep the same semantic ID and revision.
+
+```csharp
+await process.Transition(Stocks.Mutation<Line>("shop/credit",
+    static (s, line) => s.Units >= 0 && line.Remaining > 0,
+    static t => t.Set(new("credit"), s => s.Units, (s, line) => s.Units + line.Remaining)),
+    line.Entity.Sku, process.RequireValue(line.Entity));
+```
+
+The generator shares the transition handle between the process and its dependencies.
+Use constant IDs and revisions (default `"1"`) and static guard and write lambdas.
+Pass runtime data as the transition input. Omit `Return` since the helper supplies it.
+A failed guard rejects with `false`. Here `Transition` rolls the cancellation back.
+Use `TryTransition` to branch on that outcome. Keep a named transition when it has
+several refusal outcomes like `Cancel`, or when other processes or tests need its handle.
+
 The first argument names the generated public property. Use a unique constant
 C# identifier. The semantic ID defaults to the namespace-qualified class and
 property name. Give it an explicit `id` to preserve identity across renames.
