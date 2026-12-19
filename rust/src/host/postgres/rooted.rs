@@ -69,14 +69,24 @@ async fn related(
     Ok(rows)
 }
 
-// Reconcile even if the document JSON was unchanged. Two absent targets
-// project to the same null and still require different reverse entries.
-async fn reconcile(
+/// Only a private page scanned strictly beyond its locked checkpoint
+/// can assume that none of its owners have previously been written.
+#[derive(Clone, Copy)]
+enum PageWrite {
+    Append,
+    Refresh,
+}
+
+async fn persist_dependencies(
+    mode: PageWrite,
     tx: &mut Transaction<'_, Postgres>,
     generation: i64,
     ids: &[String],
     dependencies: &[(&str, String, String)],
 ) -> Result<()> {
+    if matches!(mode, PageWrite::Append) && dependencies.is_empty() {
+        return Ok(());
+    }
     let mut inputs = Vec::with_capacity(dependencies.len());
     let mut keys = Vec::with_capacity(dependencies.len());
     let mut owners = Vec::with_capacity(dependencies.len());
@@ -85,8 +95,18 @@ async fn reconcile(
         keys.push(key.as_str());
         owners.push(owner.as_str());
     }
-    sqlx::query(
-        r#"WITH wanted AS (
+    let query = match mode {
+        // collect_keys deduplicates (lookup, root) per input. Let a conflict
+        // fail the page instead of hiding a broken scan or acquisition plan.
+        PageWrite::Append => sqlx::query(
+            "INSERT INTO public.cohesive_paged_dependencies(scope,input_id,lookup,root)
+             SELECT $1,i,k,r FROM unnest($2::text[],$3::text[],$4::text[]) AS refs(i,k,r)",
+        )
+        .bind(generation),
+        // Even an unchanged document can switch between absent targets.
+        // An empty wanted set removes the last edge for these owners.
+        PageWrite::Refresh => sqlx::query(
+            r#"WITH wanted AS (
              SELECT i COLLATE "C" AS input_id, k COLLATE "C" AS lookup, r COLLATE "C" AS root
              FROM unnest($3::text[],$4::text[],$5::text[]) AS refs(i,k,r)
            ), obsolete AS (
@@ -99,15 +119,20 @@ async fn reconcile(
            )
            INSERT INTO public.cohesive_paged_dependencies(scope,input_id,lookup,root)
            SELECT $1,input_id,lookup,root FROM wanted ON CONFLICT DO NOTHING"#,
-    )
-    .bind(generation)
-    .bind(ids)
-    .bind(inputs)
-    .bind(keys)
-    .bind(owners)
-    .execute(&mut **tx)
-    .await
-    .map_err(database)?;
+        )
+        .bind(generation)
+        .bind(ids),
+    };
+    let result = query
+        .bind(inputs)
+        .bind(keys)
+        .bind(owners)
+        .execute(&mut **tx)
+        .await
+        .map_err(database)?;
+    if matches!(mode, PageWrite::Append) && result.rows_affected() != dependencies.len() as u64 {
+        return Err("incomplete rooted dependency write".into());
+    }
     Ok(())
 }
 
@@ -373,6 +398,7 @@ impl BackfillPlan {
             }
             if !ids.is_empty() {
                 self.replace(
+                    PageWrite::Refresh,
                     &mut tx,
                     generation,
                     &ids,
@@ -512,6 +538,7 @@ impl BackfillPlan {
         let ids = self.keys(&roots)?;
         let written = self
             .replace(
+                PageWrite::Append,
                 &mut tx,
                 generation,
                 &ids,
@@ -534,6 +561,7 @@ impl BackfillPlan {
     // row limits, ordering, optional joins and document writes must agree.
     async fn replace(
         &self,
+        mode: PageWrite,
         tx: &mut Transaction<'_, Postgres>,
         generation: i64,
         ids: &[String],
@@ -565,12 +593,18 @@ impl BackfillPlan {
             snapshot.insert(request.input.clone(), Json::Array(rows));
         }
         let rows = self.project(roots, children, snapshot)?;
-        let write = sqlx::query(
-            "INSERT INTO public.cohesive_paged_documents(scope,root,body)
+        let write = sqlx::query(match mode {
+            PageWrite::Append => {
+                "INSERT INTO public.cohesive_paged_documents(scope,root,body)
+                     SELECT $1,root,body FROM unnest($2::text[],$3::jsonb[]) AS docs(root,body)"
+            }
+            PageWrite::Refresh => {
+                "INSERT INTO public.cohesive_paged_documents(scope,root,body)
                      SELECT $1,root,body FROM unnest($2::text[],$3::jsonb[]) AS docs(root,body)
                      ON CONFLICT(scope,root) DO UPDATE SET body=EXCLUDED.body
-                     WHERE cohesive_paged_documents.body IS DISTINCT FROM EXCLUDED.body",
-        )
+                     WHERE cohesive_paged_documents.body IS DISTINCT FROM EXCLUDED.body"
+            }
+        })
         .bind(generation)
         .bind(ids)
         .bind(rows)
@@ -578,7 +612,7 @@ impl BackfillPlan {
         .await
         .map_err(database)?;
         if self.tracks_dependencies() {
-            reconcile(tx, generation, ids, &dependencies).await?;
+            persist_dependencies(mode, tx, generation, ids, &dependencies).await?;
         }
         Ok(write.rows_affected())
     }

@@ -724,9 +724,16 @@ with the greatest staged key using the document primary key. A mismatch
 stops the build. This checks the resume boundary only. It cannot detect an
 arbitrary missing interior row or an upstream edit.
 
-Each page writes documents, reconciles dependencies and saves its last
-root in one transaction. The host checks the document count and the saved
-cursor before committing. Failure during the final switch rolls back both
+Each private page scans unique roots strictly after the cursor under
+the generation lock. It can insert documents and distinct reverse edges
+directly, including edges to missing targets. A duplicate key, a short
+write of either set or a failed checkpoint rolls back the entire page.
+Live refresh still reconciles the full requested edge set per owner, even
+when it is empty or when the projected document did not change.
+
+The final transaction deletes the old generation for this name and revision.
+PostgreSQL cascades deletion to documents and their reverse edges before
+promotion. Failure during the final switch rolls back both
 retirement and promotion. Point reads continue to see the previous complete
 generation. If a commit acknowledgement is lost, compare the pending ID
 with `published` before retrying. A new `build` after promotion starts a
@@ -746,6 +753,10 @@ if previously scanned inputs changed during an interrupted build. C# also
 coordinates operators with a session lease and drains pending deliveries
 at cutover. This profile serializes pages with row locks, keeps revisions
 independent and blocks deliveries during a build. It has no replay queue.
+A scan that can revisit an owner would need reconciliation or a separate
+replay phase. The C# grouped index and current-source lookup strategies
+are separate physical choices. Rust retains the ordered reverse index
+and can still find prior owners during delayed delivery.
 
 The [impact compiler](../../src/Cohesive.Storage/Materialization/MaterializationImpactPlanCompiler.cs)
 also derives inverse routes and history needs. Here the compiler admits

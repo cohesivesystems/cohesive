@@ -339,6 +339,15 @@ def local_lookups(host, package, call, sql):
         insert into loads values ('A','shared'), ('B',null), ('C','late');
         insert into carriers values ('shared','Express'), ('other','Unused');
     """)
+    # A suppressed edge must roll back even the documents for this page.
+    sql("""create trigger lost_edge before insert on cohesive_paged_dependencies
+           for each row when (new.root='C') execute function suppress()""")
+    call("build", "local", "3", artifact=plan, error="incomplete rooted dependency write")
+    pending = call("status", "local", artifact=plan)["pending"]
+    assert set(pending) == {"generation"}
+    assert sql(f"select count(*) from cohesive_paged_documents where scope={int(pending['generation'])}") == "0"
+    assert sql("select count(*) from cohesive_paged_dependencies") == "0"
+    sql("drop trigger lost_edge on cohesive_paged_dependencies")
     call("build", "local", "3", artifact=plan)
     assert [call("get", "local", key, artifact=plan) for key in "ABC"] == json.loads(expected)
     edges = "select string_agg(root||':'||lookup, ',' order by root) from cohesive_paged_dependencies"
@@ -348,8 +357,22 @@ def local_lookups(host, package, call, sql):
     call("apply", "local", "1", artifact=plan, message=change, error="duplicate")
     assert call("get", "local", "C", artifact=plan)["CarrierName"] is None
     call("build", "local", "3", artifact=plan, error="source row limit")
-    sql("delete from carriers where name='Conflict'")
+    # Force a failure partway through cascading retirement. Both complete
+    # edge sets must survive. Retry must only finish the switch.
+    sql("""delete from carriers where name='Conflict';
+           create function fail_retire() returns trigger language plpgsql as $$
+           begin raise exception 'retire'; end $$;
+           create trigger fail_retire before delete on cohesive_paged_dependencies
+           for each row when (old.root='C') execute function fail_retire()""")
+    call("build", "local", "3", artifact=plan, error="P0001")
+    state = call("status", "local", artifact=plan)
+    assert state["published"] == pending["generation"] and state["pending"]["lastRoot"] == "C"
+    assert call("get", "local", "C", artifact=plan)["CarrierName"] is None
+    assert sql(edges + " group by scope") == "A:shared,C:late\nA:shared,C:late"
+    sql("drop trigger fail_retire on cohesive_paged_dependencies")
     call("build", "local", "3", artifact=plan)
+    assert call("status", "local", artifact=plan)["published"] == state["pending"]["generation"]
+    assert sql(edges) == "A:shared,C:late"
     assert call("get", "local", "C", artifact=plan)["CarrierName"] == "New"
     sql("update loads set carrier_id=null where id='C'")
     clear = json.dumps({"input": "loads", "after": {"id": "C", "carrierId": None}})
