@@ -3,13 +3,16 @@
 use super::{Check, Kind, MaintenancePlan, backfill, valid_id};
 use crate::plan::{
     query::sql::rooted,
-    runtime::{NativeFeed, SourceSettlement},
+    runtime::{ChangeFeedBinding, ChangeFeedProvider, SourceSettlement},
 };
 use std::collections::BTreeSet;
 
 pub(crate) const MAX_ROWS: usize = super::migration::ROWS;
 
+/// One prepared binding. Provider cursors use the feed ID. Logical
+/// changes and receipt obligations always refer to the mapped input.
 pub(crate) struct Feed {
+    pub id: String,
     pub input: String,
     pub domain: String,
     pub table: String,
@@ -41,7 +44,7 @@ impl SourceSettlement {
 impl MaintenancePlan {
     pub(crate) fn feeds(
         &self,
-        bindings: Vec<NativeFeed>,
+        bindings: Vec<ChangeFeedBinding>,
         settlement: &SourceSettlement,
         destination: &str,
     ) -> Check<Vec<Feed>> {
@@ -49,21 +52,30 @@ impl MaintenancePlan {
         let mut inputs = plan.inputs();
         if let SourceSettlement::Selected(names) = settlement
             && (names.is_empty()
-                || names.iter().collect::<BTreeSet<_>>().len() != names.len()
+                || !names.is_sorted_by(|a, b| a < b)
                 || names.iter().any(|n| !inputs.contains_key(n.as_str())))
         {
-            return Err("expected distinct known settlement inputs".into());
+            return Err("expected distinct known settlement inputs in canonical order".into());
+        }
+        // Lean canonicalizes declarations before fingerprinting. A reordered
+        // artifact must never choose a different round-robin schedule.
+        if !bindings.is_sorted_by(|a, b| a.id < b.id) {
+            return Err("expected unique change feed IDs in canonical order".into());
         }
         let mut slots = BTreeSet::new();
         let mut resources = BTreeSet::new();
         // The publication resource is always PostgreSQL.
-        let mut providers = std::collections::BTreeMap::from([(destination.to_owned(), true)]);
+        let mut postgres = BTreeSet::from([destination.to_owned()]);
+        let mut mongo = BTreeSet::new();
         let mut publications = BTreeSet::new();
-        let mut feeds = Vec::new();
-        for binding in bindings {
-            let (table, pg) = match binding {
-                NativeFeed::Pgoutput(t, publication, slot) => (t, Some((publication, slot))),
-                NativeFeed::Mongo(t) => (t, None),
+        let mut feeds = Vec::with_capacity(bindings.len());
+        for ChangeFeedBinding { id, provider } in bindings {
+            if !valid_id(&id) || id.len() > 128 {
+                return Err("invalid change feed ID".into());
+            }
+            let (table, receipt) = match &provider {
+                ChangeFeedProvider::Pgoutput(t, ..) => (t, true),
+                ChangeFeedProvider::Mongo(t) => (t, false),
             };
             let name = &table.input;
             let input = inputs
@@ -74,64 +86,79 @@ impl MaintenancePlan {
                 || table.domain.len() > 128
                 || !resources.insert((table.domain.clone(), table.table.clone()))
             {
-                return Err(format!("invalid or duplicate native source {name}"));
+                return Err(format!("invalid or duplicate change source {name}"));
             }
-            if providers
-                .insert(table.domain.clone(), pg.is_some())
-                .is_some_and(|prior| prior != pg.is_some())
-            {
-                return Err(format!("mixed native providers for {}", table.domain));
-            }
-            if settlement.required(name) != pg.is_some() {
+            if settlement.required(name) != receipt {
                 return Err(format!("incompatible settlement for {name}"));
             }
-            let adapter = if let Some((publication, slot)) = pg {
-                for id in [&publication, &slot] {
-                    if id.is_empty()
-                        || id.len() > 63
-                        || !id
-                            .bytes()
-                            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+            let (table, adapter) = match provider {
+                ChangeFeedProvider::Pgoutput(table, publication, slot) => {
+                    if mongo.contains(&table.domain) {
+                        return Err(format!("mixed feed providers for {}", table.domain));
+                    }
+                    postgres.insert(table.domain.clone());
+                    for id in [&publication, &slot] {
+                        if id.is_empty()
+                            || id.len() > 63
+                            || !id
+                                .bytes()
+                                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+                        {
+                            return Err(format!(
+                                "invalid replication identifier for {}",
+                                table.input
+                            ));
+                        }
+                    }
+                    if !slots.insert((table.domain.clone(), slot.clone())) {
+                        return Err("duplicate replication slot".into());
+                    }
+                    if !publications.insert((table.domain.clone(), publication.clone())) {
+                        return Err("duplicate single-table publication".into());
+                    }
+                    let (_, query, names) = rooted::acquisition_columns(&table, input, None)?;
+                    let scan = backfill::bounded(query, &["limit"])?;
+                    let fields = input
+                        .fields
+                        .0
+                        .iter()
+                        .zip(names)
+                        .map(|((field, kind), physical)| {
+                            let oid = match kind {
+                                Kind::Text => 25,
+                                Kind::Integer => 20,
+                                Kind::Flag => 16,
+                                _ => return Err(format!("unsupported native field {field}")),
+                            };
+                            Ok((field.clone(), physical, oid))
+                        })
+                        .collect::<Check<_>>()?;
+                    (
+                        table,
+                        Adapter::Pgoutput {
+                            publication,
+                            slot,
+                            scan,
+                            fields,
+                        },
+                    )
+                }
+                ChangeFeedProvider::Mongo(table) => {
+                    if postgres.contains(&table.domain) {
+                        return Err(format!("mixed feed providers for {}", table.domain));
+                    }
+                    mongo.insert(table.domain.clone());
+                    #[cfg(not(feature = "mongodb"))]
+                    return Err("native MongoDB feeds require the mongodb feature".into());
+                    #[cfg(feature = "mongodb")]
                     {
-                        return Err(format!("invalid replication identifier for {name}"));
+                        let fields = backfill::document_fields(&table, input)?;
+                        (table, Adapter::Mongo(fields))
                     }
                 }
-                if !slots.insert((table.domain.clone(), slot.clone())) {
-                    return Err("duplicate replication slot".into());
-                }
-                if !publications.insert((table.domain.clone(), publication.clone())) {
-                    return Err("duplicate single-table publication".into());
-                }
-                let (_, query, names) = rooted::acquisition_columns(&table, input, None)?;
-                let scan = backfill::bounded(query, &["limit"])?;
-                let fields = input
-                    .fields
-                    .0
-                    .iter()
-                    .zip(names)
-                    .map(|((field, kind), physical)| {
-                        let oid = match kind {
-                            Kind::Text => 25,
-                            Kind::Integer => 20,
-                            Kind::Flag => 16,
-                            _ => return Err(format!("unsupported native field {field}")),
-                        };
-                        Ok((field.clone(), physical, oid))
-                    })
-                    .collect::<Check<_>>()?;
-                Adapter::Pgoutput {
-                    publication,
-                    slot,
-                    scan,
-                    fields,
-                }
-            } else {
-                #[cfg(not(feature = "mongodb"))]
-                return Err("native MongoDB feeds require the mongodb feature".into());
-                #[cfg(feature = "mongodb")]
-                Adapter::Mongo(backfill::document_fields(&table, input)?)
             };
             feeds.push(Feed {
+                id,
                 input: table.input,
                 domain: table.domain,
                 table: table.table,
@@ -139,7 +166,7 @@ impl MaintenancePlan {
             });
         }
         if let Some(name) = inputs.keys().next() {
-            return Err(format!("missing native feed {name}"));
+            return Err(format!("missing change feed {name}"));
         }
         Ok(feeds)
     }

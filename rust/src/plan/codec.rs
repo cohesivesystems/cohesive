@@ -3306,7 +3306,7 @@ pub(crate) mod runtime {
 
     #[cfg(feature = "databases")]
     #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
-    pub(crate) enum NativeFeed {
+    pub(crate) enum ChangeFeedProvider {
         #[serde(rename = "mongo")]
         Mongo(crate::plan::codec::placement::RootedTable),
         #[serde(rename = "pgoutput")]
@@ -3315,9 +3315,17 @@ pub(crate) mod runtime {
 
     #[cfg(feature = "databases")]
     #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
+    pub(crate) struct ChangeFeedBinding {
+        pub(crate) id: String,
+        pub(crate) provider: ChangeFeedProvider,
+    }
+
+    #[cfg(feature = "databases")]
+    #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
     pub(crate) enum SubscriptionSource {
-        #[serde(rename = "native")]
-        Native(Vec<NativeFeed>),
+        #[serde(rename = "feeds")]
+        Feeds(Vec<ChangeFeedBinding>),
         #[serde(rename = "postgres")]
         Postgres(String),
     }
@@ -3325,7 +3333,7 @@ pub(crate) mod runtime {
     #[cfg(feature = "databases")]
     #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
     #[serde(deny_unknown_fields)]
-    pub(crate) struct NativeCursor {
+    pub(crate) struct ChangeFeedCursor {
         pub(crate) scope: String,
         pub(crate) token: String,
     }
@@ -3359,7 +3367,7 @@ pub(crate) mod runtime {
             skip_serializing_if = "Option::is_none",
             deserialize_with = "crate::plan::model::present"
         )]
-        pub(crate) cursors: Option<std::collections::BTreeMap<String, NativeCursor>>,
+        pub(crate) cursors: Option<std::collections::BTreeMap<String, ChangeFeedCursor>>,
         #[serde(
             default,
             skip_serializing_if = "Option::is_none",

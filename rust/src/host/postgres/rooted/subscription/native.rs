@@ -7,11 +7,11 @@ mod pg;
 use super::{BTreeMap, Feed, Json, Object, Result, SubscriptionState, SyncPage, url};
 use crate::plan::{
     rooted::cdc::{Adapter, MAX_ROWS},
-    runtime::{NativeCursor, RootedChange},
+    runtime::{ChangeFeedCursor, RootedChange},
 };
 
 type Resources = BTreeMap<String, String>;
-type Cursors = BTreeMap<String, NativeCursor>;
+type Cursors = BTreeMap<String, ChangeFeedCursor>;
 
 pub(super) async fn baseline(feeds: &[Feed], urls: &Resources) -> Result<(Object, Cursors)> {
     let mut snapshot = Object::new();
@@ -23,7 +23,7 @@ pub(super) async fn baseline(feeds: &[Feed], urls: &Resources) -> Result<(Object
             #[cfg(feature = "mongodb")]
             Adapter::Mongo(fields) => mongo::baseline(f, fields, resource).await?,
         };
-        cursors.insert(f.input.clone(), cursor);
+        cursors.insert(f.id.clone(), cursor);
         snapshot.insert(f.input.clone(), Json::Array(rows));
     }
     Ok((snapshot, cursors))
@@ -34,7 +34,7 @@ pub(super) async fn next(
     urls: &Resources,
     state: &mut SubscriptionState,
 ) -> Result<(Option<SyncPage>, bool)> {
-    let cursors = state.cursors.as_mut().ok_or("missing native cursors")?;
+    let cursors = state.cursors.as_mut().ok_or("missing feed cursors")?;
     let mut moved = false;
     // Start after the last delivered input, including when idle feeds were skipped.
     let start = state
@@ -45,7 +45,7 @@ pub(super) async fn next(
         .map_or(0, |i| i + 1);
     for f in feeds.iter().cycle().skip(start).take(feeds.len()) {
         let resource = url(urls, &f.domain)?;
-        let cursor = cursors.get_mut(&f.input).ok_or("missing native cursor")?;
+        let cursor = cursors.get_mut(&f.id).ok_or("missing feed cursor")?;
         let (changes, token) = match &f.adapter {
             Adapter::Pgoutput { .. } => pg::next(f, resource, cursor).await?,
             #[cfg(feature = "mongodb")]
@@ -55,7 +55,7 @@ pub(super) async fn next(
             cursor.token = token;
             moved = true;
         } else if !changes.is_empty() {
-            return Err("native feed did not advance".into());
+            return Err("change feed did not advance".into());
         }
         if !changes.is_empty() {
             let position = state
@@ -81,11 +81,11 @@ pub(super) async fn settle(
     let feed = feeds
         .iter()
         .find(|f| f.input == input && matches!(f.adapter, Adapter::Pgoutput { .. }))
-        .ok_or("unknown native settlement input")?;
+        .ok_or("unknown feed settlement input")?;
     let cursor = state
         .cursors
         .as_ref()
-        .and_then(|c| c.get(input))
+        .and_then(|c| c.get(&feed.id))
         .ok_or("missing settlement position")?;
     pg::settle(feed, url(urls, &feed.domain)?, cursor).await
 }

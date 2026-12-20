@@ -61,9 +61,20 @@ No separately editable edge list, backfill tables or offline MongoDB
 target is needed. Changing the placement leaves the logical subscription
 unchanged. A deployed checkpoint remains tied to its original placement.
 
-Choose the [native CDC profile](NativeCdc.md) to capture changes directly
-from PostgreSQL and MongoDB. The remaining instructions describe the
-retained log profile, where the producer supplies complete images.
+## Choose how changes reach the subscription
+
+For independent sources, supply `source := .feeds bindings`. Each
+`ChangeFeedBinding` associates a durable feed ID with an input mapping
+and its capture protocol. The maintenance graph owns the logical input
+name, before and after image types, and receipt obligation. The provider
+owns the resume position and the meaning of feedback. See
+[Load Search](NativeCdc.md) for a subscription spanning two providers.
+
+For a shared retained catalog, supply `source := .postgres "events"`.
+The producer appends complete images to a single ordered history.
+This source advances one global ordinal across inputs. Treating it as
+independent feeds would lose that ordering and change retry semantics.
+The remaining instructions describe this retained log profile.
 
 ## Run OrderSplit
 

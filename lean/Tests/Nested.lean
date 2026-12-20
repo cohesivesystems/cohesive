@@ -155,20 +155,33 @@ def syncSearch := subscription "search" {
 -- Only PostgreSQL inputs receive acknowledgement flows.
 #guard LoadSearch.deployment.isOk
 #guard LoadSearch.changes.realize {
-  source := .native feeds, publication := .postgres "directory" } matches .error _
+  source := .feeds feeds, publication := .postgres "directory" } matches .error _
 #guard LoadSearch.changes.graph.toOption.any fun (nodes, flows) =>
   nodes.size == 11 && flows.size == 10
 #guard { LoadSearch.changes with settlement := .selected ["loads", "loads"] }.lower.toOption.isNone
 #guard { LoadSearch.changes with settlement := .selected ["missing"] }.lower.toOption.isNone
 #guard { LoadSearch.changes with settlement := .explicit }.realize {
-  source := .native feeds, publication := .postgres "warehouse" } matches .error _
+  source := .feeds feeds, publication := .postgres "warehouse" } matches .error _
 #guard LoadSearch.changes.realize {
-  source := .native feeds.tail, publication := .postgres "warehouse" } matches .error _
+  source := .feeds feeds.tail, publication := .postgres "warehouse" } matches .error _
 #guard LoadSearch.changes.realize {
-  source := .native (.pgoutput loadsTable "loads_pub" "stops_search" :: feeds.tail)
+  source := .feeds (changeFeed (.pgoutput loadsTable "loads_pub" "stops_search") :: feeds.tail)
   publication := .postgres "warehouse" } matches .error _
 #guard LoadSearch.changes.realize {
-  source := .native (.pgoutput loadsTable "loads_pub" "bad.slot" :: feeds.tail)
+  source := .feeds (changeFeed (.pgoutput loadsTable "loads_pub" "bad.slot") :: feeds.tail)
+  publication := .postgres "warehouse" } matches .error _
+
+-- Reordering registrations cannot change the admitted bytes or the poll order.
+#guard (do
+  let a ← LoadSearch.deployment
+  let b ← { LoadSearch.changes with settlement := .selected ["stops", "loads"] }.realize {
+    source := .feeds feeds.reverse, publication := .postgres "warehouse" }
+  return (Lean.toJson a).compress == (Lean.toJson b).compress) matches .ok true
+#guard LoadSearch.changes.realize {
+  source := .feeds (changeFeed (.pgoutput loadsTable "loads_pub" "loads_search") "stops" :: feeds.tail)
+  publication := .postgres "warehouse" } matches .error "duplicate change feed ID stops"
+#guard LoadSearch.changes.realize {
+  source := .feeds (changeFeed (.pgoutput loadsTable "loads_pub" "loads_search") "bad/id" :: feeds.tail)
   publication := .postgres "warehouse" } matches .error _
 
 private def replaySearch : IO Unit := do

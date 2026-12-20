@@ -100,23 +100,41 @@ inductive SubscriptionStore where
   deriving Lean.ToJson
 
 /-- A dedicated native change source for one logical input. -/
-inductive NativeFeed where
+inductive ChangeFeedProvider where
   /-- A single-table publication and its dedicated permanent logical slot. -/
-  | pgoutput : Placement.RootedTable → String → String → NativeFeed
+  | pgoutput : Placement.RootedTable → String → String → ChangeFeedProvider
   /-- A collection on a replica set with required pre/post images. -/
-  | mongo : Placement.RootedTable → NativeFeed
+  | mongo : Placement.RootedTable → ChangeFeedProvider
   deriving Lean.ToJson
 
-/-- Select the retained log or a complete set of native feeds. -/
+/-- The existing mapping identifies the logical input and physical resource. -/
+def ChangeFeedProvider.mapping : ChangeFeedProvider → Placement.RootedTable
+  | .pgoutput table _ _ | .mongo table => table
+
+/-- Whether this capture protocol requires feedback after durable publication. -/
+def ChangeFeedProvider.requiresReceipt : ChangeFeedProvider → Bool
+  | .pgoutput .. => true
+  | .mongo .. => false
+
+/-- Bind a stable position owner to one change source within a deployment. -/
+structure ChangeFeedBinding where
+  /-- Cursor identity, independent of the resource and input names. -/
+  id : String
+  /-- Exact input mapping and capture settings. -/
+  provider : ChangeFeedProvider
+  deriving Lean.ToJson
+
+/-- The retained catalog orders all inputs together. Independent feeds
+supply separate positions and are polled in canonical feed ID order. -/
 inductive SubscriptionSource where
   /-- Existing retained complete-image catalog. -/
   | postgres : String → SubscriptionSource
   /-- Bootstrap under a writer fence, then follow independent native positions. -/
-  | native : List NativeFeed → SubscriptionSource
+  | feeds : List ChangeFeedBinding → SubscriptionSource
   deriving Lean.ToJson
 
 /-- Portable checkpoint envelope. Only the owning provider interprets the token. -/
-structure NativeCursor where
+structure ChangeFeedCursor where
   /-- Physical source incarnation and admitted schema. -/
   scope : String
   /-- PostgreSQL commit end LSN or serialized MongoDB resume token. -/
@@ -150,13 +168,21 @@ structure SubscriptionState where
   epoch : String
   /-- Published page count across inputs, distinct from each input position. -/
   through : Nat
-  /-- Native positions are committed with the corresponding source images. -/
-  cursors? : Option (Placement.ById NativeCursor) := none
+  /-- Provider positions keyed by feed ID, committed with the corresponding source images. -/
+  cursors? : Option (Placement.ById ChangeFeedCursor) := none
   /-- Stable receipt to obtain before any further read. -/
   pending? : Option String := none
   deriving Lean.ToJson
 
 end Portable.Wire.Runtime
+
+export Portable.Wire.Runtime (ChangeFeedBinding)
+
+/-- Bind a mapped change source. The logical input name is the default
+feed identity. Supply a distinct ID to name its checkpoint explicitly. -/
+def changeFeed (provider : Wire.Runtime.ChangeFeedProvider)
+    (id : String := provider.mapping.input) : ChangeFeedBinding :=
+  ⟨id, provider⟩
 
 /-- A typed recipe for both graph inspection and subscription execution.
 Each constructor retains its source catalog until lowering. -/
@@ -311,7 +337,10 @@ private def Subscription.compile (s : Subscription) :
   checkName "source" s.source
   unless Flow.validRef s.target do throw "invalid subscription revision"
   let (roots, graph) ← Synchronization.compile (some s) s.maintain
-  return (⟨s.target, s.source, s.settlement, roots⟩, graph)
+  let settlement := match s.settlement with
+    | .selected names => .selected names.mergeSort
+    | other => other
+  return (⟨s.target, s.source, settlement, roots⟩, graph)
 
 /-- Check logical requirements independently of any infrastructure. -/
 def Subscription.lower (s : Subscription) : Except String Wire.Runtime.Subscription :=
@@ -322,42 +351,51 @@ provider settlement flow. All destinations still share one publication. -/
 def Subscription.graph (s : Subscription) : Except String (Array Computation × Array Flow) :=
   Prod.snd <$> s.compile
 
-private def validateFeeds (spec : Wire.Runtime.Subscription)
-    (feeds : List Wire.Runtime.NativeFeed) (destination : String) : Except String Unit := do
+private def bindFeeds (spec : Wire.Runtime.Subscription)
+    (feeds : List ChangeFeedBinding) (destination : String) : Except String (List ChangeFeedBinding) := do
   let inputs : List Wire.MappingSource := match spec.maintain with
     | .view q => q.sources.map Prod.fst
     | .migration ms => ms.flatMap fun (m : Wire.SchemaMapping) => m.projection.sources.map Prod.fst
   let mut covered := []
+  let mut ids : Std.HashSet String := {}
   let mut slots := []
   let mut publications := []
-  let mut providers := [(destination, true)]
+  let mut postgres := [destination]
+  let mut mongo := []
   let mut resources := []
   for feed in feeds do
-    let (t, pg) ← match feed with
-      | .pgoutput t publication slot => do
-        for n in [publication, slot] do
-          if n.isEmpty || n.utf8ByteSize > 63 ||
-              !n.toList.all (fun c => c.isLower || c.isDigit || c == '_') then
-            throw s!"invalid replication identifier for {t.input}"
-        if slots.contains (t.domain, slot) then throw "duplicate replication slot"
-        if publications.contains (t.domain, publication) then throw "duplicate single-table publication"
-        publications := (t.domain, publication) :: publications
-        slots := (t.domain, slot) :: slots
-        pure (t, true)
-      | .mongo t => pure (t, false)
+    checkName "feed ID" feed.id
+    if ids.contains feed.id then throw s!"duplicate change feed ID {feed.id}"
+    ids := ids.insert feed.id
+    let t := feed.provider.mapping
     checkName "feed resource" t.domain
     let some i := inputs.find? (fun (i : Wire.MappingSource) => i.name == t.input) | throw s!"unknown feed {t.input}"
     if covered.contains i.name || resources.contains (t.domain, t.table) then
       throw s!"duplicate feed for {i.name}"
-    unless pg == spec.settlement.required i.name do throw s!"incompatible settlement for {i.name}"
-    if providers.contains (t.domain, !pg) then throw s!"mixed native providers for {t.domain}"
-    providers := (t.domain, pg) :: providers
-    if !i.nullable.isEmpty then throw s!"native feed requires non-null inputs for {i.name}"
-    if pg then Rooted.checkPostgres t i else Rooted.checkMongo t i
+    unless feed.provider.requiresReceipt == spec.settlement.required i.name do throw s!"incompatible settlement for {i.name}"
+    if !i.nullable.isEmpty then throw s!"change feed requires non-null inputs for {i.name}"
+    match feed.provider with
+    | .pgoutput _ publication slot =>
+      if mongo.contains t.domain then throw s!"mixed feed providers for {t.domain}"
+      postgres := t.domain :: postgres
+      Rooted.checkPostgres t i
+      for n in [publication, slot] do
+        if n.isEmpty || n.utf8ByteSize > 63 ||
+            !n.toList.all (fun c => c.isLower || c.isDigit || c == '_') then
+          throw s!"invalid replication identifier for {t.input}"
+      if slots.contains (t.domain, slot) then throw "duplicate replication slot"
+      if publications.contains (t.domain, publication) then throw "duplicate single-table publication"
+      publications := (t.domain, publication) :: publications
+      slots := (t.domain, slot) :: slots
+    | .mongo _ =>
+      if postgres.contains t.domain then throw s!"mixed feed providers for {t.domain}"
+      mongo := t.domain :: mongo
+      Rooted.checkMongo t i
     covered := i.name :: covered
     resources := (t.domain, t.table) :: resources
   for i in inputs do
-    unless covered.contains i.name do throw s!"missing native feed {i.name}"
+    unless covered.contains i.name do throw s!"missing change feed {i.name}"
+  return feeds.mergeSort fun a b => a.id ≤ b.id
 
 /-- Select resources without changing the maintenance graph. The retained
 PostgreSQL provider supports both cursor-only and explicit settlement. -/
@@ -365,13 +403,14 @@ def Subscription.realize (s : Subscription) (placement : Wire.Runtime.Subscripti
     Except String Wire.Runtime.SubscriptionDeployment := do
   let spec ← s.lower
   let .postgres publication := placement.publication
-  match placement.source with
-  | .postgres source =>
-    checkName "source resource" source
-    if let .selected _ := s.settlement then throw "retained catalog requires uniform settlement"
-  | .native feeds => validateFeeds spec feeds publication
+  let source ← match placement.source with
+    | .postgres source => do
+      checkName "source resource" source
+      if let .selected _ := s.settlement then throw "retained catalog requires uniform settlement"
+      pure placement.source
+    | .feeds feeds => .feeds <$> bindFeeds spec feeds publication
   checkName "publication resource" publication
-  return ⟨spec, placement⟩
+  return ⟨spec, { placement with source }⟩
 
 namespace Synchronization
 

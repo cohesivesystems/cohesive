@@ -36,7 +36,7 @@ async fn subscription(
         resource(
             worker
                 .retained_source()
-                .ok_or("native sources own capture")?,
+                .ok_or("independent feeds own capture")?,
         )
     };
     let sources = || {

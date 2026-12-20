@@ -12,14 +12,14 @@ def changes := subscription "load_search" {
   settlement := .selected ["loads", "stops"]
 }
 
-def feeds : List Portable.Wire.Runtime.NativeFeed := [
-  .pgoutput loadsTable "loads_pub" "loads_search",
-  .pgoutput stopsTable "stops_pub" "stops_search",
-  .mongo directory
+def feeds : List ChangeFeedBinding := [
+  changeFeed (.pgoutput loadsTable "loads_pub" "loads_search") (id := "load-events"),
+  changeFeed (.pgoutput stopsTable "stops_pub" "stops_search"),
+  changeFeed (.mongo directory)
 ]
 
 def deployment := changes.realize {
-  source := .native feeds
+  source := .feeds feeds
   publication := .postgres "warehouse"
 }
 ```
@@ -31,6 +31,36 @@ input requires feedback after publication. For a uniform contract use
 check input coverage, aliases, settlement and duplicate bindings before
 contacting a database. The same binding works for a migration with
 multiple destinations. Shared inputs need one feed each.
+
+## Feed identity and provider selection
+
+The [change feed binding](https://github.com/cohesivesystems/cohesive/issues/1234)
+separates three identities in this example.
+
+| Identity | Example | Used for |
+| --- | --- | --- |
+| Logical input | `loads` | Change images, impact routing, page count and settlement requirement |
+| Feed ID | `load-events` | Scoped provider cursor within this deployment |
+| Physical source | `ops`, `loads`, `loads_pub`, `loads_search` | Connection lookup, table mapping, publication and slot verification |
+
+`changeFeed` takes the input from the existing mapping. By default it
+also uses the input name as the feed ID, as for `stops` and `facilities`.
+Override the ID when a position needs its own name. One logical input
+requires exactly one binding even when several destinations consume it.
+A second provider for that input or a duplicate ID fails admission.
+
+Lean sorts the bindings by ID and selected receipt inputs by name before
+serialization. Rust rejects noncanonical artifacts. Reordering declarations
+therefore preserves the artifact fingerprint and round-robin polling order.
+Renaming an ID or changing a provider changes the deployment and prevents
+reuse of existing progress. Provider cursors and logical page counters
+are updated in the same warehouse transaction.
+
+This replaces the experimental `.native` deployment from #1232. Rebuild
+that artifact with `.feeds` and provision a fresh consumer and dedicated
+slots under the writer fence below. There is no automatic conversion of
+the old input-keyed provider cursors. Retained catalog deployments keep
+their existing wire format.
 
 ## Provision a bounded Load Search deployment
 
@@ -132,6 +162,15 @@ retry. A new worker needs no previous session.
 The C# PostgreSQL logical replication source, baseline handoff and
 MongoChangeFeed inform the settlement and recovery rules in
 [issue #1231](https://github.com/cohesivesystems/cohesive/issues/1231).
+The C# [rooted synchronization builder](../../src/Cohesive.Storage/Materialization/Authoring/RootedSynchronization.cs)
+also checks unique feed IDs, exact coverage and selected delivery evidence.
+Its [runtime binding](../../src/Cohesive.Storage/Materialization/MaterializationRebuildExecution.cs)
+checks source and channel identity. Lean and Rust pin the provider through
+the deployment and check the live source scope on use. The two supported
+providers have fixed image and delivery limits. Negotiated limits,
+independent channel plans, managed push feeds and additional providers
+such as Cosmos DB remain outside this profile.
+
 This first profile uses an operator fence in place of an exported snapshot
 handoff. It relies on trusted, durable warehouse state and stable resource
 bindings. Its digests detect inconsistent state but do not authenticate

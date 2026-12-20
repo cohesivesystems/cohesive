@@ -24,6 +24,17 @@ open Cohesive OrderSplit
   nodes.size == 16 && flows.size == 17 &&
   (nodes.filter fun c => c.node matches .changes _).size == 3
 
+-- Each physical input is bound once even though two destinations consume
+-- orders. Changing from a shared log to three feeds preserves the consumer.
+#guard (do
+  let catalog ← deployment
+  let feeds := (← plan).postgres.map fun t =>
+    changeFeed (.pgoutput t (t.table ++ "_pub") (t.table ++ "_slot"))
+  let independent ← syncOrders.realize {
+    source := .feeds feeds, publication := .postgres "warehouse" }
+  return feeds.length == 3 &&
+    Lean.toJson catalog.subscription == Lean.toJson independent.subscription) matches .ok true
+
 -- A second reader shares the feeds, but has its own publication and owes no receipts.
 #guard (do
   let (nodes, _) ← syncOrders.graph

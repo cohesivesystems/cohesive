@@ -62,15 +62,15 @@ def changes := subscription "load_search" {
 }
 
 /-- Read two single-table publications and the Facility collection directly. -/
-def feeds : List Portable.Wire.Runtime.NativeFeed := [
-  .pgoutput loadsTable "loads_pub" "loads_search",
-  .pgoutput stopsTable "stops_pub" "stops_search",
-  .mongo directory
+def feeds : List ChangeFeedBinding := [
+  changeFeed (.pgoutput loadsTable "loads_pub" "loads_search") (id := "load-events"),
+  changeFeed (.pgoutput stopsTable "stops_pub" "stops_search"),
+  changeFeed (.mongo directory)
 ]
 
 /-- All three positions share a PostgreSQL commit with the search documents. -/
 def deployment := changes.realize {
-  source := .native feeds
+  source := .feeds feeds
   publication := .postgres "warehouse"
 }
 

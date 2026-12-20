@@ -3,7 +3,7 @@
 //! must leave the same transaction available to the next worker.
 mod decode;
 use super::super::{PgConnection, connection, database, fingerprint};
-use super::{Adapter, Feed, Json, MAX_ROWS, NativeCursor, Result, RootedChange};
+use super::{Adapter, ChangeFeedCursor, Feed, Json, MAX_ROWS, Result, RootedChange};
 use crate::plan::runtime::SYNC_LIMIT;
 use sqlx::AssertSqlSafe;
 
@@ -19,7 +19,7 @@ struct Slot<'a> {
     scan: &'a str,
     relation: u32,
     columns: Vec<(&'a str, &'a str, u32)>,
-    cursor: NativeCursor,
+    cursor: ChangeFeedCursor,
 }
 
 // A dedicated unfiltered publication prevents silently discarding a second
@@ -102,13 +102,13 @@ impl<'a> Slot<'a> {
             scan,
             relation: oid as u32,
             columns,
-            cursor: NativeCursor { scope, token },
+            cursor: ChangeFeedCursor { scope, token },
         })
     }
 
     // Confirm only an end LSN or idle watermark from the durable publication.
     // PostgreSQL can restore an earlier confirmed LSN after a crash.
-    async fn confirm(&mut self, saved: &NativeCursor) -> Result<()> {
+    async fn confirm(&mut self, saved: &ChangeFeedCursor) -> Result<()> {
         if self.cursor.scope != saved.scope {
             return Err("pgoutput source changed".into());
         }
@@ -170,7 +170,7 @@ impl<'a> Slot<'a> {
     }
 }
 
-pub(super) async fn baseline(feed: &Feed, url: &str) -> Result<(Vec<Json>, NativeCursor)> {
+pub(super) async fn baseline(feed: &Feed, url: &str) -> Result<(Vec<Json>, ChangeFeedCursor)> {
     let mut slot = Slot::open(feed, url).await?;
     let rows: Vec<Json> = sqlx::query_scalar(AssertSqlSafe(slot.scan))
         .bind((MAX_ROWS + 1) as i64)
@@ -186,13 +186,13 @@ pub(super) async fn baseline(feed: &Feed, url: &str) -> Result<(Vec<Json>, Nativ
 pub(super) async fn next(
     feed: &Feed,
     url: &str,
-    cursor: &NativeCursor,
+    cursor: &ChangeFeedCursor,
 ) -> Result<(Vec<RootedChange>, String)> {
     let mut slot = Slot::open(feed, url).await?;
     slot.confirm(cursor).await?;
     slot.peek(feed).await
 }
 
-pub(super) async fn settle(feed: &Feed, url: &str, cursor: &NativeCursor) -> Result<()> {
+pub(super) async fn settle(feed: &Feed, url: &str, cursor: &ChangeFeedCursor) -> Result<()> {
     Slot::open(feed, url).await?.confirm(cursor).await
 }

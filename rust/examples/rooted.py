@@ -751,6 +751,14 @@ def nested(host, package, mongo, postgres):
         assert run.returncode and reason in run.stderr, run
 
 
+def package_model(tmp, model):
+    """Recompute the digest so forged bindings actually reach admission."""
+    digest = hashlib.sha256(model).hexdigest()
+    path = tmp / digest
+    path.write_bytes(b'{"sha256":"' + digest.encode() + b'","model":' + model + b'}')
+    return path
+
+
 def exercise(host, tmp, postgres, mongo):
     """Check physical boundaries, exact selection, admission and joint transfer limits."""
     raw = subprocess.check_output(
@@ -758,11 +766,7 @@ def exercise(host, tmp, postgres, mongo):
         cwd=ROOT / "lean").strip()
 
     def package(model):
-        """Recompute the digest so forged bindings actually reach admission."""
-        digest = hashlib.sha256(model).hexdigest()
-        path = tmp / digest
-        path.write_bytes(b'{"sha256":"' + digest.encode() + b'","model":' + model + b'}')
-        return path
+        return package_model(tmp, model)
 
     relational(host, package)
     lookup_paths(host, package)

@@ -20,7 +20,7 @@ use std::collections::BTreeMap;
 
 enum Sources {
     Retained(String),
-    Native(Vec<Feed>),
+    Feeds(Vec<Feed>),
 }
 
 fn url<'a>(urls: &'a BTreeMap<String, String>, name: &str) -> Result<&'a str> {
@@ -112,11 +112,11 @@ impl PostgresSubscription {
                     fingerprint(&json!(["retained/2", revision, stream, source]).to_string());
                 (Sources::Retained(source), contract)
             }
-            SubscriptionSource::Native(bindings) => {
+            SubscriptionSource::Feeds(bindings) => {
                 let feeds = plan.feeds(bindings, &subscription.settlement, &publication)?;
                 (
-                    Sources::Native(feeds),
-                    fingerprint(&json!(["native/1", pin]).to_string()),
+                    Sources::Feeds(feeds),
+                    fingerprint(&json!(["feeds/1", pin]).to_string()),
                 )
             }
         };
@@ -136,7 +136,7 @@ impl PostgresSubscription {
     pub fn resources(&self) -> (Vec<&str>, &str) {
         let names = match &self.source {
             Sources::Retained(name) => vec![name.as_str()],
-            Sources::Native(feeds) => feeds.iter().map(|f| f.domain.as_str()).collect(),
+            Sources::Feeds(feeds) => feeds.iter().map(|f| f.domain.as_str()).collect(),
         };
         (names, &self.publication)
     }
@@ -145,7 +145,7 @@ impl PostgresSubscription {
     pub fn retained_source(&self) -> Option<&str> {
         match &self.source {
             Sources::Retained(name) => Some(name),
-            Sources::Native(_) => None,
+            Sources::Feeds(_) => None,
         }
     }
 
@@ -153,7 +153,8 @@ impl PostgresSubscription {
     /// # Errors
     /// A different baseline or revision requires a fresh stream.
     pub async fn retain(&self, source: &str, bytes: &[u8]) -> Result<Json> {
-        self.retained_source().ok_or("native sources own capture")?;
+        self.retained_source()
+            .ok_or("independent feeds own capture")?;
         let snapshot: Object =
             strict::request_object(bytes).map_err(|e| format!("baseline: {e}"))?;
         self.plan.program().start(&snapshot)?;
@@ -170,7 +171,8 @@ impl PostgresSubscription {
     /// # Errors
     /// Rejects gaps, conflicting retries, changed sources and malformed images.
     pub async fn append(&self, source: &str, epoch: &str, bytes: &[u8]) -> Result<Json> {
-        self.retained_source().ok_or("native sources own capture")?;
+        self.retained_source()
+            .ok_or("independent feeds own capture")?;
         let page: SyncPage = strict::request_object(bytes).map_err(|e| format!("page: {e}"))?;
         let mut db = connection(source).await?;
         let ordinal = self.append_page(&mut db, epoch, page).await?;
@@ -179,7 +181,7 @@ impl PostgresSubscription {
 
     /// Publish the baseline and its starting checkpoint together. Existing
     /// compatible subscriptions keep their current progress, including settlement.
-    /// For the first native baseline the operator must fence all writers until
+    /// For the first independent feed baseline the operator must fence all writers until
     /// this call commits and supply fresh dedicated PostgreSQL slots.
     /// # Errors
     /// A missing source, changed binding or invalid catalog blocks provisioning.
@@ -204,7 +206,7 @@ impl PostgresSubscription {
                 };
                 (epoch, snapshot, None)
             }
-            Sources::Native(feeds) => {
+            Sources::Feeds(feeds) => {
                 // Serialize first use even before a publication row exists.
                 sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
                     .bind(&self.name)
@@ -297,6 +299,12 @@ impl PostgresSubscription {
         {
             return Err("incompatible subscription revision or position".into());
         }
+        match (&self.source, &state.cursors) {
+            (Sources::Retained(_), None) => {}
+            (Sources::Feeds(feeds), Some(cursors))
+                if feeds.iter().map(|feed| &feed.id).eq(cursors.keys()) => {}
+            _ => return Err("subscription cursor identities changed".into()),
+        }
         Ok((state, digest))
     }
 
@@ -365,7 +373,7 @@ impl PostgresSubscription {
                     )
                     .await?
                 }
-                Sources::Native(feeds) => native::settle(feeds, sources, &state, input).await?,
+                Sources::Feeds(feeds) => native::settle(feeds, sources, &state, input).await?,
             }
             self.save(tx, prior, &state).await?;
         } else {
@@ -400,7 +408,7 @@ impl PostgresSubscription {
                 .await?,
                 false,
             ),
-            Sources::Native(feeds) => native::next(feeds, sources, &mut state).await?,
+            Sources::Feeds(feeds) => native::next(feeds, sources, &mut state).await?,
         };
         let Some(page) = page else {
             // Empty batches may still advance a token or idle WAL fence.

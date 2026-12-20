@@ -1,6 +1,6 @@
 //! Consume one event with exact pre/post images. An update lookup can
 //! observe a later version and cannot serve as the post-image here.
-use super::{Feed, Json, MAX_ROWS, NativeCursor, Result, RootedChange};
+use super::{ChangeFeedCursor, Feed, Json, MAX_ROWS, Result, RootedChange};
 use crate::{host::mongo::decode_fields, plan::fingerprint};
 use futures_util::TryStreamExt;
 use mongodb::{
@@ -53,8 +53,8 @@ impl Stream<'_> {
 
     async fn read(
         &self,
-        prior: Option<&NativeCursor>,
-    ) -> Result<(Vec<Json>, Vec<RootedChange>, NativeCursor)> {
+        prior: Option<&ChangeFeedCursor>,
+    ) -> Result<(Vec<Json>, Vec<RootedChange>, ChangeFeedCursor)> {
         let scope = self.scope().await?;
         let collection = self.db.collection::<Document>(&self.feed.table);
         let mut watch = collection
@@ -131,7 +131,7 @@ impl Stream<'_> {
         Ok((
             rows,
             changes,
-            NativeCursor {
+            ChangeFeedCursor {
                 scope,
                 token: encode(token)?,
             },
@@ -143,8 +143,8 @@ async fn acquire(
     feed: &Feed,
     fields: &[(String, String)],
     url: &str,
-    prior: Option<&NativeCursor>,
-) -> Result<(Vec<Json>, Vec<RootedChange>, NativeCursor)> {
+    prior: Option<&ChangeFeedCursor>,
+) -> Result<(Vec<Json>, Vec<RootedChange>, ChangeFeedCursor)> {
     let client = crate::host::mongo::majority_client(url).await?;
     let result = match client.default_database() {
         Some(db) => Stream { feed, fields, db }.read(prior).await,
@@ -158,7 +158,7 @@ pub(super) async fn baseline(
     feed: &Feed,
     fields: &[(String, String)],
     url: &str,
-) -> Result<(Vec<Json>, NativeCursor)> {
+) -> Result<(Vec<Json>, ChangeFeedCursor)> {
     let (rows, _, cursor) = acquire(feed, fields, url, None).await?;
     Ok((rows, cursor))
 }
@@ -167,7 +167,7 @@ pub(super) async fn next(
     feed: &Feed,
     fields: &[(String, String)],
     url: &str,
-    cursor: &NativeCursor,
+    cursor: &ChangeFeedCursor,
 ) -> Result<(Vec<RootedChange>, String)> {
     let (_, changes, next) = acquire(feed, fields, url, Some(cursor)).await?;
     Ok((changes, next.token))

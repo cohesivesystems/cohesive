@@ -99,7 +99,8 @@ private def pageNames : List Name :=
   [``Wire.Runtime.PageInfo, ``Wire.Runtime.CursorPage, ``Wire.Runtime.RootedCheckpoint,
    ``Wire.Runtime.RootedStatus, ``Wire.Runtime.SourceSettlement, ``Wire.Runtime.MaintenanceGraph,
    ``Wire.Runtime.Subscription, ``Wire.Runtime.SubscriptionStore,
-   ``Wire.Runtime.NativeFeed, ``Wire.Runtime.SubscriptionSource, ``Wire.Runtime.NativeCursor,
+   ``Wire.Runtime.ChangeFeedProvider, ``Wire.Runtime.ChangeFeedBinding,
+   ``Wire.Runtime.SubscriptionSource, ``Wire.Runtime.ChangeFeedCursor,
    ``Wire.Runtime.SubscriptionPlacement, ``Wire.Runtime.SubscriptionDeployment,
    ``Wire.Runtime.SubscriptionState]
 

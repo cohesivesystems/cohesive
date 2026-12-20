@@ -544,19 +544,18 @@ mod tests {
         }
         assert!(load(&model()).is_err());
 
-        let mut native = deployment;
+        let mut feeds = deployment;
         let table = &model()["postgres"][0];
-        let binding = json!({"pgoutput":[table, "orders_pub", "order_slot"]});
-        native["placement"]["source"] = json!({"native":[binding]});
-        let mut collision = native.clone();
+        let binding =
+            json!({"id":"changes", "provider":{"pgoutput":[table, "orders_pub", "order_slot"]}});
+        feeds["placement"]["source"] = json!({"feeds":[binding]});
+        let mut collision = feeds.clone();
         collision["subscription"]["settlement"] = json!("cursor");
-        collision["placement"]["source"] = json!({"native":[{"mongo":table}]});
+        collision["placement"]["source"] =
+            json!({"feeds":[{"id":"changes","provider":{"mongo":table}}]});
         collision["placement"]["publication"] = json!({"postgres":"pg"});
-        assert!(matches!(load(&collision), Err(msg) if msg.contains("mixed native providers")));
-        assert_eq!(
-            load(&native).unwrap().resources(),
-            (vec!["pg"], "warehouse")
-        );
+        assert!(matches!(load(&collision), Err(msg) if msg.contains("mixed feed providers")));
+        assert_eq!(load(&feeds).unwrap().resources(), (vec!["pg"], "warehouse"));
         for (path, value) in [
             ("/subscription/settlement", json!("cursor")),
             ("/subscription/settlement", json!({"selected":["missing"]})),
@@ -564,19 +563,29 @@ mod tests {
                 "/subscription/settlement",
                 json!({"selected":["orders","orders"]}),
             ),
-            ("/placement/source/native", json!([])),
-            ("/placement/source/native", json!([binding, binding])),
+            ("/placement/source/feeds", json!([])),
+            ("/placement/source/feeds/0/id", json!("bad/id")),
+            ("/placement/source/feeds/0/id", json!("x".repeat(129))),
             (
-                "/placement/source/native/0/pgoutput/0/input",
+                "/placement/source/feeds/0/provider",
+                json!({"unknown":table}),
+            ),
+            ("/placement/source", json!({"native":[binding["provider"]]})),
+            ("/placement/source/feeds", json!([binding, binding])),
+            (
+                "/placement/source/feeds/0/provider/pgoutput/0/input",
                 json!("unknown"),
             ),
-            ("/placement/source/native/0/pgoutput/1", json!("a,b")),
             (
-                "/placement/source/native/0/pgoutput/2",
+                "/placement/source/feeds/0/provider/pgoutput/1",
+                json!("a,b"),
+            ),
+            (
+                "/placement/source/feeds/0/provider/pgoutput/2",
                 json!("a".repeat(64)),
             ),
         ] {
-            let mut invalid = native.clone();
+            let mut invalid = feeds.clone();
             *invalid.pointer_mut(path).unwrap() = value;
             assert!(load(&invalid).is_err(), "{path}");
         }

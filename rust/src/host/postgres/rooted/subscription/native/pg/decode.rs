@@ -179,6 +179,7 @@ mod tests {
     #[test]
     fn transaction_requires_matching_commit_and_exhaustive_decode() {
         let feed = Feed {
+            id: "load-events".into(),
             input: "loads".into(),
             domain: "ops".into(),
             table: "loads".into(),

@@ -9,6 +9,8 @@ import tempfile
 import time
 
 from fulfillment.check import temporary_postgres
+from rooted import package_model
+from subscriptions import canonical
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -52,8 +54,8 @@ def exercise(bin_dir):
         env = dict(os.environ, COHESIVE_RESOURCE_ops=ops, COHESIVE_RESOURCE_directory=uri,
                    COHESIVE_RESOURCE_warehouse=warehouse)
 
-        def run(op, error=None):
-            proc = subprocess.run([bin_dir/"cohesive-runtime", "subscription", artifact, op],
+        def run(op, error=None, config=artifact):
+            proc = subprocess.run([bin_dir/"cohesive-runtime", "subscription", config, op],
                                   capture_output=True, text=True, env=env, timeout=25)
             if error:
                 assert proc.returncode and error in proc.stderr and not proc.stdout, (op, proc.stderr)
@@ -76,20 +78,42 @@ def exercise(bin_dir):
             INSERT INTO loads VALUES ('A','one'),('B','empty');
             INSERT INTO stops VALUES ('x','A',2,'late'),('a','A',1,'east'),('b','A',1,'east');
             ALTER TABLE loads REPLICA IDENTITY FULL;
+            ALTER TABLE stops REPLICA IDENTITY FULL;
             CREATE PUBLICATION loads_pub FOR TABLE loads;
             CREATE PUBLICATION stops_pub FOR TABLE stops;
             SELECT pg_create_logical_replication_slot('loads_search','pgoutput');
             SELECT pg_create_logical_replication_slot('stops_search','pgoutput');
         """)
-        run("provision", "incompatible publication")
-        sql("ALTER TABLE stops REPLICA IDENTITY FULL")
         mongo('db.facilities.insertOne({_id:"east",Name:"Pier"})')
         run("provision", "requires pre/post images")
         mongo('db.runCommand({collMod:"facilities",changeStreamPreAndPostImages:{enabled:true}})')
+        # Leave only one invalid provider at a time, regardless of binding order.
+        sql("ALTER TABLE stops REPLICA IDENTITY DEFAULT")
+        run("provision", "incompatible publication")
+        sql("ALTER TABLE stops REPLICA IDENTITY FULL")
         initial = run("provision")
         check(0, initial)
+        # Cursor ownership follows binding IDs. Logical progress and events
+        # always use input names, including for the renamed Load feed.
+        cursors = json.loads(target("SELECT state->'cursors' FROM cohesive_sync_publications"))
+        assert set(cursors) == {"load-events", "stops", "facilities"}, cursors
+        model = json.loads(artifact.read_bytes())["model"]
+        feeds = model["placement"]["source"]["feeds"]
+        assert [f["id"] for f in feeds] == ["facilities", "load-events", "stops"]
+        # Use valid package hashes to exercise admission and the durable pin.
+        def repack():
+            return package_model(Path(temp), canonical(model))
+
+        assert run("status", config=repack()) == initial
+        feeds.reverse()
+        run("status", "canonical order", repack())
+        feeds.reverse()
+        feeds[1]["id"] = "facilities"
+        run("status", "unique change feed IDs", repack())
+        feeds[1]["id"] = "other-loads"
+        run("poll", "incompatible subscription", repack())
         assert run("provision") == initial
-        run("retain", "native sources own capture")
+        run("retain", "independent feeds own capture")
         mongo('db.facilities.insertOne({_id:"late",Name:"New"})')
         check(1, run("poll"))
         prior = feedback()
