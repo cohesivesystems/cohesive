@@ -224,3 +224,18 @@ distinct and their source, destination, partition and definition stable.
   Publication precedes progress in a separate commit. Deduplicate each
   record at the destination, including the committed prefix of a partial
   page. The feed sends no separate remote acknowledgement.
+
+### Durable record issues
+
+Call `await PostgresIngestionIssueStore.MigrateAsync(database)` before
+starting the consumers. Register `PostgresIngestionIssueStore` against a
+primary Npgsql data source as the singleton `IIngestionIssueStore`.
+The runtime requires SELECT, INSERT and UPDATE on
+`public.cohesive_ingestion_issues`.
+
+[Record isolation](../../Cohesive.Integrations/README.md#isolate-identifiable-input-errors)
+retains the first reason and a terminal resolution flag per consumer,
+record ID and revision. Use `FindAsync` with an `IngestionIssueKey` after
+checking reader access. No raw payload is retained. Every valid record
+attempts a conditional update, including those without an issue. Invalid
+repeats check the prior receipt. Preserve the table across worker replacement.

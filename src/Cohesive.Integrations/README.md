@@ -1129,3 +1129,46 @@ var delivery = exports.Publish.BindIdempotentJson<ProviderReply>(
 Both a new POST and a retained GET use the same projection. For reconciliation without a POST, use `delivery.LookupForInputAsync(key, originalInput, ct)`. A projected binding rejects key-only lookup before sending HTTP. The host must retain the original input and its key together.
 
 See the [PostgreSQL realization](../adapters/Cohesive.Adapters.Postgres.Integrations/README.md#deliver-from-an-existing-entity) for worker configuration.
+
+### Isolate identifiable input errors
+
+A meter may send an impossible value between two usable readings. Declare a
+source normalization policy on an ordered cursor feed. Supply this argument
+to `AddCursorFeed` alongside the existing command, ledger and page mappings.
+
+```csharp
+isolation: sp => new(sp.GetRequiredService<IIngestionIssueStore>(),
+    row => new(row.MeterId, row.Revision, row.Value < 0 ? "BelowRange" : null))
+```
+
+For direct polling, set `HttpCursorIngestion.Isolation` at construction.
+The host binds the trusted ledger address. The application supplies the
+record ID, source revision and an optional stable error code. Keep the
+classifier deterministic. Throw for unidentified or ambiguous input.
+Never include raw data in the code.
+
+| Normalized record | Before the next record or checkpoint |
+|---|---|
+| Invalid | Commit the first reason under the address, ID and revision. Skip the command. |
+| Valid | Publish as usual. On confirmed acceptance or replay resolve an existing issue at that exact key. |
+| Refused by the Process | Stop the page. Keep the issue open. |
+| Classification or storage failure | Propagate the failure. Resume at the prior checkpoint. |
+
+The provider corrects a bad record under the **same revision**. A resolved
+receipt is terminal. A late bad copy cannot reopen it. Keep receipts for as
+long as replays are possible. The store tracks reported errors, not the set
+of all accepted records. This profile assumes the invalid record arrives
+before its correction and requires sequential publication. Poll counts
+include isolated records. Raw payload retention and manual resubmission are
+outside this profile.
+
+Publication, issue storage and checkpointing commit separately. A crash can
+repeat any of them. The command must enforce idempotency. Identical source
+keys on separate flows have separate receipts. Ordinary publication
+conflicts, authorization errors and undecodable pages still stop progress.
+
+Like the page-to-record mapping, this is a host normalization binding.
+It is visible on the bound feed and does not change the portable Process,
+decision table or checkpoint fingerprint. Existing cursors remain valid.
+Pin the host mapping with the application. To change the meaning of existing
+keys or reclassify old pages, use a new flow and an explicit backfill.

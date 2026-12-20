@@ -15,7 +15,7 @@ public static class CursorIngestionHosting
         IngestionLedgerAddress address, Func<IServiceProvider, HttpClient> client, string format,
         Func<TPage, IReadOnlyList<TRecord>> records, Func<TPage, string?> nextCursor,
         Func<IServiceProvider, IProcessPublication<TRecord>> publish, Func<IServiceProvider, IIngestionLedger> ledger,
-        string revision = "1") where TPage : class
+        string revision = "1", Func<IServiceProvider, IngestionRecordIsolation<TRecord>>? isolation = null) where TPage : class
     {
         ArgumentNullException.ThrowIfNull(services);
         ArgumentNullException.ThrowIfNull(address);
@@ -37,14 +37,16 @@ public static class CursorIngestionHosting
                 var http = client(sp);
                 var sink = publish(sp);
                 var progress = ledger(sp);
+                var policy = isolation is null ? null : isolation(sp)
+                    ?? throw new InvalidOperationException("Missing record isolation policy.");
                 if (run.Post is { } post)
                     return new(key, http, post, format, records, nextCursor, sink, progress,
-                        (run as BackfillRun)?.Until, revision, run.MaxConcurrency);
+                        (run as BackfillRun)?.Until, revision, run.MaxConcurrency) { Isolation = policy };
                 return run is BackfillRun backfill
                     ? new(key, http, run.Path, format, records, nextCursor, sink, progress,
-                        backfill.Until, revision, run.MaxConcurrency)
+                        backfill.Until, revision, run.MaxConcurrency) { Isolation = policy }
                     : new(key, http, run.Path, format, records, nextCursor, sink, progress,
-                        revision, run.MaxConcurrency);
+                        revision, run.MaxConcurrency) { Isolation = policy };
             }
             if (run is LiveRun live)
                 services.AddCursorIngestion(live.Every, Bind);

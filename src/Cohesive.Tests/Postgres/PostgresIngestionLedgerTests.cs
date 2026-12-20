@@ -100,4 +100,30 @@ public sealed class PostgresIngestionLedgerTests
         await Assert.ThrowsAsync<InvalidDataException>(() => ledger.ReadAsync(address, default).AsTask());
         await Assert.ThrowsAsync<InvalidDataException>(() => ledger.AdvanceAsync(page, default).AsTask());
     }
+
+    [PostgresRelationQueryCompilerTests.NativePostgresFact]
+    public async Task IssuesAreScopedAndTerminalAcrossReopen()
+    {
+        await using var db = Database();
+        await PostgresIngestionIssueStore.MigrateAsync(db);
+        var address = Address();
+        var key = new IngestionIssueKey(address, "meter/2", 3);
+        var store = new PostgresIngestionIssueStore(db);
+        await store.RecordAsync(key, "invalid", default);
+        await store.RecordAsync(key, "later", default);
+        Assert.Equal(new IngestionIssue("invalid", false), await store.FindAsync(key, default));
+        foreach (var other in new[] { address with { Source = "other" }, address with { Flow = "archive" },
+                     address with { Partition = "two" }, address with { Destination = "other" } })
+            Assert.Null(await store.FindAsync(new(other, "meter/2", 3), default));
+        var neighbor = new IngestionIssueKey(address, "meter/2", 4);
+        await store.ResolveAsync(neighbor, default);
+        Assert.Null(await store.FindAsync(neighbor, default));
+        await store.ResolveAsync(key, default);
+        await using var replacement = Database();
+        await PostgresIngestionIssueStore.MigrateAsync(replacement);
+        var reopened = new PostgresIngestionIssueStore(replacement);
+        await reopened.ResolveAsync(key, default);
+        await reopened.RecordAsync(key, "again", default);
+        Assert.Equal(new IngestionIssue("invalid", true), await reopened.FindAsync(key, default));
+    }
 }

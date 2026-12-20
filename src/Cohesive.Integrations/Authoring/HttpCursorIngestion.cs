@@ -25,6 +25,20 @@ public sealed class HttpCursorIngestion<TPage, TRecord> where TPage : class
     readonly Func<TPage, string?> nextCursor;
     readonly Func<TRecord, CancellationToken, ValueTask<PublicationDecision>> publish;
     readonly int maxConcurrency;
+    readonly IngestionRecordIsolation<TRecord>? isolation;
+
+    /// <summary>Optional host-side normalization policy. Requires ordered delivery, since a correction
+    /// and its invalid predecessor may be in the same page. Poll counts include isolated records.</summary>
+    public IngestionRecordIsolation<TRecord>? Isolation
+    {
+        get => isolation;
+        init
+        {
+            if (value is not null && maxConcurrency != 1)
+                throw new ArgumentException("Record isolation requires sequential publication.", nameof(Isolation));
+            isolation = value;
+        }
+    }
     // Retain at most one exact selection. Repeated idle polls reuse its verified closure.
     (string? Token, IntegrationCompilation Compilation) cached;
     int active;
@@ -269,8 +283,10 @@ public sealed class HttpCursorIngestion<TPage, TRecord> where TPage : class
             foreach (var item in items)
             {
                 ct.ThrowIfCancellationRequested();
-                var decision = await publish(item, ct).ConfigureAwait(false);
-                if (decision != PublicationDecision.Accepted) return new CursorRefusal(decision);
+                var decision = isolation is null
+                    ? await publish(item, ct).ConfigureAwait(false)
+                    : await isolation.ProcessAsync(address, item, publish, ct).ConfigureAwait(false);
+                if (decision is { } result && result != PublicationDecision.Accepted) return new CursorRefusal(result);
             }
         }
         else
