@@ -4020,6 +4020,8 @@ pub(crate) mod infra {
         OccurrenceIdentity,
         #[serde(rename = "reliableRetry")]
         ReliableRetry,
+        #[serde(rename = "scopedDelivery")]
+        ScopedDelivery,
     }
 
     #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]

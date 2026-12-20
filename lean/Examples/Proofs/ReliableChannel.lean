@@ -1,4 +1,4 @@
-import Examples.ReliableChannel
+import Cohesive.Protocol.Ordered
 
 /-!
 # Safety under arbitrary finite faults
@@ -6,7 +6,7 @@ import Examples.ReliableChannel
 The network can move, drop and copy packets. The invariant relates every
 surviving copy to its original send or to an already delivered prefix.
 -/
-namespace ReliableChannel
+namespace Cohesive.Protocol.Ordered
 
 variable {α : Type} {sent : List α} {r : Receiver α}
 
@@ -70,13 +70,13 @@ theorem duplicate_suppressed (s : Segment α) (old : s.seq < r.delivered.length)
     r.receive s = r := by
   simp [Receiver.receive, old, Nat.ne_of_lt old]
 
-private def Valid (sent : List α) (delivered : Nat) : Packet α → Prop
+private def Valid (sent : List α) (delivered : Nat) : Packet (Segment α) Nat → Prop
   | .ack n => n ≤ delivered
   | .data s => Authentic sent s
 
-private structure Safe (sent : List α) (c : Session α) : Prop where
+private structure Safe (sent : List α) (c : Connection α) : Prop where
   ordered : Ordered sent c.receiver
-  acknowledged : c.acknowledged ≤ c.receiver.delivered.length
+  sender : c.sender ≤ c.receiver.delivered.length
   wire : ∀ p ∈ c.wire, Valid sent c.receiver.delivered.length p
 
 private theorem start_safe (sent : List α) : Safe sent (start sent) := by
@@ -85,24 +85,25 @@ private theorem start_safe (sent : List α) : Safe sent (start sent) := by
   obtain ⟨i, bound, rfl⟩ := List.mem_mapIdx.mp mem
   exact List.getElem?_eq_getElem bound
 
-private theorem step_safe {c : Session α} (h : Safe sent c) (a : Action) :
-    Safe sent (step sent c a) ∧ c.receiver.delivered <+: (step sent c a).receiver.delivered := by
-  have keep (i : Nat) (p : Packet α) (mem : p ∈ c.wire.eraseIdx i) :=
+private theorem step_safe {c : Connection α} (h : Safe sent c) (a : Action) :
+    Safe sent ((feedback sent).step c a) ∧ c.receiver.delivered <+: ((feedback sent).step c a).receiver.delivered := by
+  have keep (i : Nat) (p : Packet (Segment α) Nat) (mem : p ∈ c.wire.eraseIdx i) :=
     h.wire p (List.mem_of_mem_eraseIdx mem)
-  have push (p : Packet α) (valid : Valid sent c.receiver.delivered.length p) :
+  have push (p : Packet (Segment α) Nat) (valid : Valid sent c.receiver.delivered.length p) :
       Safe sent { c with wire := p :: c.wire } := by
-    refine ⟨h.ordered, h.acknowledged, ?_⟩
+    refine ⟨h.ordered, h.sender, ?_⟩
     intro q mem
     rcases List.mem_cons.mp mem with rfl | mem
     · exact valid
     · exact h.wire q mem
-  cases a <;> rw [step]
+  cases a <;> rw [Feedback.step]
   case timeout =>
     split
     · exact ⟨h, List.prefix_refl _⟩
     · rename_i v found
-      exact ⟨push (.data ⟨c.acknowledged, v⟩) found, List.prefix_refl _⟩
-  case drop i => exact ⟨⟨h.ordered, h.acknowledged, keep i⟩, List.prefix_refl _⟩
+      obtain ⟨x, pos, rfl⟩ := Option.map_eq_some_iff.mp found
+      exact ⟨push (.data ⟨c.sender, x⟩) pos, List.prefix_refl _⟩
+  case drop i => exact ⟨⟨h.ordered, h.sender, keep i⟩, List.prefix_refl _⟩
   case duplicate =>
     split
     · exact ⟨h, List.prefix_refl _⟩
@@ -113,11 +114,11 @@ private theorem step_safe {c : Session α} (h : Safe sent c) (a : Action) :
     · exact ⟨h, List.prefix_refl _⟩
     · rename_i n found
       have ack : n ≤ c.receiver.delivered.length := h.wire _ (List.mem_of_getElem? found)
-      exact ⟨⟨h.ordered, Nat.max_le.mpr ⟨h.acknowledged, ack⟩, keep i⟩, List.prefix_refl _⟩
+      exact ⟨⟨h.ordered, Nat.max_le.mpr ⟨h.sender, ack⟩, keep i⟩, List.prefix_refl _⟩
     · rename_i s found
       obtain ⟨safe, grows⟩ := receive_safe (s := s) h.ordered
         (h.wire _ (List.mem_of_getElem? found))
-      refine ⟨⟨safe, Nat.le_trans h.acknowledged grows.length_le, ?_⟩, grows⟩
+      refine ⟨⟨safe, Nat.le_trans h.sender grows.length_le, ?_⟩, grows⟩
       intro p mem
       rcases List.mem_cons.mp mem with rfl | mem
       · exact Nat.le_refl _
@@ -125,9 +126,9 @@ private theorem step_safe {c : Session α} (h : Safe sent c) (a : Action) :
         | data _ => exact keep i _ mem
         | ack n => exact Nat.le_trans (keep i (.ack n) mem) grows.length_le
 
-private theorem replay_safe {c : Session α} (h : Safe sent c) (actions : List Action) :
-    Safe sent (actions.foldl (step sent) c) ∧
-    c.receiver.delivered <+: (actions.foldl (step sent) c).receiver.delivered := by
+private theorem replay_safe {c : Connection α} (h : Safe sent c) (actions : List Action) :
+    Safe sent (actions.foldl ((feedback sent).step) c) ∧
+    c.receiver.delivered <+: (actions.foldl ((feedback sent).step) c).receiver.delivered := by
   induction actions generalizing c with
   | nil => exact ⟨h, List.prefix_refl _⟩
   | cons a rest ih =>
@@ -141,29 +142,50 @@ theorem ordered (sent : List α) (actions : List Action) :
     (run sent actions).receiver.delivered <+: sent :=
   (replay_safe (start_safe sent) actions).1.ordered.trace
 
+/-- At the outer boundary a complete lower session refines one data
+delivery or one loss, even if the lower sender never received its ACK. -/
+theorem carry_refines {S R D A : Type} (outer : Feedback S R D A) (c : Session S R D A)
+    (schedule : List Action) :
+    carry outer c schedule = outer.step c (.drop 0) ∨
+    carry outer c schedule = outer.step c (.deliver 0) := by
+  obtain ⟨sender, receiver, wire⟩ := c
+  cases wire with
+  | nil => exact .inl rfl
+  | cons packet rest =>
+    have trace := ordered [packet] schedule
+    simp only [carry]
+    cases visible : (run [packet] schedule).receiver.delivered with
+    | nil => exact .inl rfl
+    | cons first tail =>
+      rw [visible] at trace
+      obtain ⟨more, eq⟩ := trace
+      have same : first = packet := by simp_all
+      subst first
+      exact .inr rfl
+
 /-- No continuation can retract or rewrite an already visible position. -/
 theorem monotone (sent : List α) (before after : List Action) :
     (run sent before).receiver.delivered <+: (run sent (before ++ after)).receiver.delivered := by
-  unfold run
+  unfold run Feedback.run
   rw [List.foldl_append]
   exact (replay_safe (replay_safe (start_safe sent) before).1 after).2
 
 /-- Cumulative ACKs never claim more than the receiver has exposed. -/
 theorem acknowledged_prefix (sent : List α) (actions : List Action) :
-    (run sent actions).acknowledged ≤ (run sent actions).receiver.delivered.length :=
-  (replay_safe (start_safe sent) actions).1.acknowledged
+    (run sent actions).sender ≤ (run sent actions).receiver.delivered.length :=
+  (replay_safe (start_safe sent) actions).1.sender
 
 /-- A stream sees its own original order, even with arbitrary interleaving. -/
 theorem stream_ordered (sent : List (Frame α)) (actions : List Action) (id : Nat) :
     demux id (run sent actions).receiver.delivered <+: demux id sent :=
   (ordered sent actions).filterMap _
 
-private theorem retry_progress {c : Session α} (h : Safe sent c)
-    (pending : c.acknowledged < sent.length) :
-    c.acknowledged < (retryRound.foldl (step sent) c).acknowledged := by
-  let s : Segment α := ⟨c.acknowledged, sent[c.acknowledged]⟩
-  have progress : c.acknowledged < (c.receiver.receive s).delivered.length := by
-    rcases Nat.lt_or_eq_of_le h.acknowledged with behind | current
+private theorem retry_progress {c : Connection α} (h : Safe sent c)
+    (pending : c.sender < sent.length) :
+    c.sender < (retryRound.foldl ((feedback sent).step) c).sender := by
+  let s : Segment α := ⟨c.sender, sent[c.sender]⟩
+  have progress : c.sender < (c.receiver.receive s).delivered.length := by
+    rcases Nat.lt_or_eq_of_le h.sender with behind | current
     · rw [duplicate_suppressed s behind]
       exact behind
     · have valid : Authentic sent s := List.getElem?_eq_getElem pending
@@ -173,7 +195,7 @@ private theorem retry_progress {c : Session α} (h : Safe sent c)
       have grows := (drain_safe accepted c.receiver.buffered.length).2.length_le
       rw [Receiver.receive, ite_eq_left (show s.seq = _ from current)]
       simpa [current, Nat.lt_iff_add_one_le] using grows
-  simp only [retryRound, List.foldl_cons, List.foldl_nil, step, List.getElem?_eq_getElem pending,
+  simp only [retryRound, List.foldl_cons, List.foldl_nil, Feedback.step, feedback, Option.map_some, List.getElem?_eq_getElem pending,
     List.getElem?_cons_zero, List.eraseIdx_zero]
   exact Nat.lt_of_lt_of_le progress (Nat.le_max_right _ _)
 
@@ -183,19 +205,19 @@ def rounds : Nat → List Action
   | 0 => []
   | n + 1 => retryRound ++ rounds n
 
-private theorem finish {c : Session α} (h : Safe sent c)
-    (budget : Nat) (enough : sent.length ≤ c.acknowledged + budget) :
-    ∃ n ≤ budget, ((rounds n).foldl (step sent) c).acknowledged = sent.length := by
-  have upper := Nat.le_trans h.acknowledged h.ordered.trace.length_le
+private theorem finish {c : Connection α} (h : Safe sent c)
+    (budget : Nat) (enough : sent.length ≤ c.sender + budget) :
+    ∃ n ≤ budget, ((rounds n).foldl ((feedback sent).step) c).sender = sent.length := by
+  have upper := Nat.le_trans h.sender h.ordered.trace.length_le
   induction budget generalizing c with
   | zero => exact ⟨0, Nat.le_refl _, Nat.le_antisymm upper enough⟩
   | succ n ih =>
-    by_cases done : c.acknowledged = sent.length
+    by_cases done : c.sender = sent.length
     · exact ⟨0, Nat.zero_le _, done⟩
     have progress := retry_progress h (by omega)
     have safe := (replay_safe h retryRound).1
     obtain ⟨k, bound, complete⟩ := ih safe (by omega)
-      (Nat.le_trans safe.acknowledged safe.ordered.trace.length_le)
+      (Nat.le_trans safe.sender safe.ordered.trace.length_le)
     refine ⟨k + 1, Nat.succ_le_succ bound, ?_⟩
     rw [rounds, List.foldl_append]
     exact complete
@@ -204,17 +226,17 @@ private theorem finish {c : Session α} (h : Safe sent c)
 unacknowledged unit suffices for exact delivery and sender confirmation.
 There is no promise that the network ever supplies these rounds. -/
 theorem recover (sent : List α) (faults : List Action) :
-    ∃ n ≤ sent.length - (run sent faults).acknowledged,
-      (run sent (faults ++ rounds n)).acknowledged = sent.length ∧
+    ∃ n ≤ sent.length - (run sent faults).sender,
+      (run sent (faults ++ rounds n)).sender = sent.length ∧
       (run sent (faults ++ rounds n)).receiver.delivered = sent := by
   have safe : Safe sent (run sent faults) := (replay_safe (start_safe sent) faults).1
-  obtain ⟨n, bound, complete⟩ := finish safe (sent.length - (run sent faults).acknowledged) (by omega)
-  have ack : (run sent (faults ++ rounds n)).acknowledged = sent.length := by
-    rw [run, List.foldl_append]
+  obtain ⟨n, bound, complete⟩ := finish safe (sent.length - (run sent faults).sender) (by omega)
+  have ack : (run sent (faults ++ rounds n)).sender = sent.length := by
+    rw [run, Feedback.run, List.foldl_append]
     exact complete
   have trace := ordered sent (faults ++ rounds n)
   have delivered := acknowledged_prefix sent (faults ++ rounds n)
   rw [ack] at delivered
   exact ⟨n, bound, ack, trace.eq_of_length (Nat.le_antisymm trace.length_le delivered)⟩
 
-end ReliableChannel
+end Cohesive.Protocol.Ordered

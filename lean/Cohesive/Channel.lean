@@ -13,9 +13,21 @@ open Portable
 
 namespace Channel
 
+/-- Units accepted at the channel input. Alternatives of one channel
+must expose the same service to the application. -/
+inductive Payload where
+  /-- Any unit compatible with the linked ports. -/
+  | any
+  /-- A prepared relational invocation with a stable occurrence and flow. -/
+  | invocation
+  deriving BEq, Lean.ToJson
+
 /-- Independent facts about the configured protocol at the receiving boundary.
 A composed claim must cover the whole protocol under the cited assumptions. -/
 inductive Facility where
+  /-- Deliver only unmodified units previously sent on this exact logical
+  direction in the same session. Loss, duplication and reordering are allowed. -/
+  | scopedDelivery
   /-- Reliable delivery with retry until progress under the evidence assumptions. -/
   | reliableRetry
   /-- A logical delivery cannot be observed twice inside the protocol boundary. -/
@@ -71,6 +83,8 @@ inductive Invalid where
 
 /-- A typed explanation of one unfulfilled demand. -/
 inductive Gap where
+  /-- A direct port transfer has no prepared invocation or scoped receipt key. -/
+  | invocationRequired
   /-- No evidence for this required facility in the candidate. -/
   | missing (facility : Facility)
   /-- An alternative domain cannot establish the requested order. -/
@@ -148,9 +162,11 @@ def required (f : Flow) (shared : Bool) : List Facility := Id.run do
   if shared then needed := needed ++ [.independentFlows]
   return (needed ++ settlementNeeds r.settlement).eraseDups
 
-private def gaps (v : Variant) (f : Flow) (shared : Bool) : Array Gap := Id.run do
+private def gaps (payload : Payload) (v : Variant) (f : Flow) (shared : Bool) : Array Gap := Id.run do
   let r := f.declaration.requires
   let mut missing := ((required f shared).filter (!v.facilities.contains ·)).toArray.map Gap.missing
+  if payload == .invocation then
+    if let .direct _ := f.declaration.connection then missing := missing.push .invocationRequired
   if r.ordering != .unordered && r.ordering != v.ordering then
     missing := missing.push (.order r.ordering v.ordering)
   if let .replay ms := r.recovery then
@@ -165,9 +181,23 @@ structure Channel where
   target : IR.Ref
   /-- Mutually exclusive ways to realize this channel. -/
   variants : List Channel.Variant
+  /-- The common input accepted by every configuration. -/
+  payload : Channel.Payload := .any
   deriving BEq, Lean.ToJson
 
 namespace Channel
+
+/-- Check a supply independently of the consumer. Protocol construction
+and application admission use the same deterministic variant order. -/
+def checkedVariants (channel : Channel) : Except Invalid (List Variant) := do
+  unless Flow.validRef channel.target && !channel.variants.isEmpty do throw .invalidChannel
+  let sorted := channel.variants.mergeSort (fun a b => a.target.id <= b.target.id)
+  let mut prior := none
+  for v in sorted do
+    unless v.valid do throw (.invalidVariant v.target)
+    if prior == some v.target.id then throw (.duplicateVariant v.target)
+    prior := some v.target.id
+  return sorted
 
 /-- Evaluate the entire binding against each variant. No capabilities are
 borrowed from another configuration, even for different subscribers. -/
@@ -182,16 +212,11 @@ def assess (channel : Channel) (directions : Array Flow) : Except Invalid Report
       if let some earlier := directions[j]? then
         if earlier.sameRoute f.declaration f.source.boundary then throw (.duplicateRoute target)
     names := names.push target
-  unless Flow.validRef channel.target && !channel.variants.isEmpty do throw .invalidChannel
   let mut results := #[]
-  let mut prior := none
-  for v in channel.variants.mergeSort (fun a b => a.target.id <= b.target.id) do
-    unless v.valid do throw (.invalidVariant v.target)
-    if prior == some v.target.id then throw (.duplicateVariant v.target)
-    prior := some v.target.id
+  for v in ← channel.checkedVariants do
     let mut rejected := #[]
     for f in directions do
-      for gap in gaps v f (directions.size > 1) do
+      for gap in gaps channel.payload v f (directions.size > 1) do
         rejected := rejected.push (⟨f.declaration.target, f.declaration.location, gap⟩ : Rejection)
     results := results.push (⟨v, rejected⟩ : Assessment)
   return ⟨first.scope, channel.target, names, results⟩

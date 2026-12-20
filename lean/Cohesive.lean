@@ -8,3 +8,4 @@ import Cohesive.Syntax.Relation
 import Cohesive.Relations.Parallel
 import Cohesive.Verification.Analysis
 import Cohesive.Portable.Query
+import Cohesive.Protocol

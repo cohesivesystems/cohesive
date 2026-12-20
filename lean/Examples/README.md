@@ -17,6 +17,10 @@ channel configuration can serve both. Run `lake build Examples.Flows` and
 Run `lake build Examples.Proofs.ReliableChannel Examples.Proofs.Multiplex` and
 `lake env lean Tests/Multiplex.lean` to inspect loss, retransmission and channel
 [assessment](../design/Interactions.md#composing-a-reliable-channel-over-datagrams).
+[Protocols](Protocols.lean) builds an inbox delivery channel over the ordered
+carrier. Run `lake build` and `lake env lean Tests/Protocols.lean` to inspect
+[the stack](../design/Interactions.md#protocol-composition), a lost receipt,
+restart and the remaining settlement obligation.
 [Receivers](Receivers.lean) maps published stock facts to a keyed transition
 and a workflow start. Run `lake env lean --run Examples/Receivers.lean --inspect` to
 inspect source and sink ports, worker policy, required facilities and channel evidence.

@@ -596,7 +596,8 @@ def retainedVariant : Channel.Variant := { retainedCommands with
 /-- One coherent configuration for the configured process engine.
 No global ordering, protocol duplicate suppression or timed history. -/
 def retainedChannel (engine : ProcessExecution) : Channel := {
-  target := ⟨"postgres/flows", 2⟩
+  target := ⟨"postgres/flows", 3⟩
+  payload := .invocation
   variants := [match engine with
     | .hostLocal => retainedCommands
     | .postgresJournal .. | .postgresReceiptJournal .. => retainedVariant] }

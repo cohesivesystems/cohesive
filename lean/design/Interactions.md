@@ -278,7 +278,7 @@ or share an outage. This example establishes no general scheduling guarantee.
 
 ### What the proofs cover
 
-The [reference machine](../Examples/ReliableChannel.lean) starts with one
+The [reference machine](../Cohesive/Protocol/Ordered.lean) starts with one
 finite batch on a live connection. Every action selects an in-flight packet
 by slot or supplies a timer expiry. A later slot can be delivered first.
 The network may lose, delay, reorder or duplicate data and ACKs. It cannot
@@ -299,7 +299,7 @@ all finite schedules and payload types.
   that drops every retry can prevent delivery indefinitely.
 
 The [assessment checks](../Examples/Proofs/Multiplex.lean) use the existing
-`Channel.assess`. The study profiles cite these results manually. Under
+`Channel.assess`. The compiler derives two profiles from the ordered rule. Under
 arbitrary loss the first profile supplies order and duplicate suppression.
 The second adds `reliableRetry` on the assumption that the session survives
 and clean rounds occur until completion. It satisfies one direction requesting
@@ -322,10 +322,105 @@ encoding and fragmentation. This Lean study models one data direction and
 reverse ACKs. It omits handshake, wraparound, adaptive timers, congestion
 and receive windows, stream lifecycle, RPC replies and restart. The lists
 keep replay and proofs simple at the cost of repeated linear scans. There
-is no TCP or HTTP/2 wire implementation, portable protocol IR or Rust
-deployment change. A future protocol lowering would need explicit timed
-feedback and a way to distinguish independent routing from independent
-progress before admitting shared carriers on weaker requirements.
+is no TCP or HTTP/2 wire implementation. The Rust codec recognizes the
+new facility. Rust deployment continues to admit only its configured
+PostgreSQL profiles.
+
+## Protocol composition
+
+[Protocol](../Cohesive/Protocol.lean) is a versioned construction of a
+channel. A flow declares what its recipient needs. A protocol names the
+data and feedback routes, defines when the recipient replies and explains
+how the sender makes progress. Each route pins a channel and a variant.
+Both directions can use the same configuration.
+
+The [restock example](../Examples/Protocols.lean) builds on the ordered
+carrier from the preceding study.
+
+```lean
+def connection : Protocol.Route := ⟨Multiplex.network, reliable.target⟩
+
+def handoff : Protocol := {
+  target := ⟨"restock/handoff", 1⟩
+  data := connection
+  feedback := connection
+  rule := .outbox ⟨"restock/durable-capture", 1⟩ ⟨"restock/atomic-inbox", 1⟩
+  progress := some ⟨"restock/relay-recovery", 1⟩
+}
+
+def delivery : Except Protocol.Error Protocol.Plan := do
+  let lower ← carrier
+  Protocol.compile ⟨"restock/delivery", 1⟩ [.composed lower] [handoff]
+```
+
+Run `lake build` then `lake env lean Tests/Protocols.lean`. The output includes
+the lower protocol and its assumptions, the native variant, a simulated
+restart and the decision for the real `restock/samples` flow.
+
+| Boundary | Assumptions | Observable guarantee |
+| --- | --- | --- |
+| Native data and feedback | Each direction offers `scopedDelivery` | Delivered units came unmodified from this session. Loss and duplication remain possible. |
+| Ordered connection | Both directions meet the native contract and the session remains live | A growing prefix in sequence order. An ACK confirms transport. |
+| Remote inbox | Durable pending invocation, atomic insert or comparison of the entire occurrence, retained through all retries | One accepted inbox entry per scoped key. The source clears only after a matching receipt. |
+
+Each rule adds `reliableRetry` only with its own progress premise. A reliable
+connection cannot make a crashed relay restart. The references are explicit
+assumptions. The compiler validates their shape and checks the selected
+channel configurations. It does not prove facts about an actual provider.
+
+### How the composition is checked
+
+* Supply a native adapter profile with `.native` or pass a checked lower
+  plan with `.composed`. `Protocol.compile` resolves both directions and
+  checks their transitive dependencies for incompatible configuration,
+  revision or evidence. Only an explicit network event advances feedback.
+  The output cannot be its own lower channel.
+* Use `plan.channel.assess` for application flows. The channel projection
+  preserves the rule's input boundary. A direct value flow cannot use the
+  outbox because it lacks a prepared relational invocation. Mixing different
+  input boundaries in a single channel is rejected.
+* Keep the entire plan for inspection and subsequent composition. The
+  channel projection alone loses the dependency graph. A native profile
+  is a trusted external assertion. No protocol can automatically inherit
+  unrelated ordering, history or atomic settlement claims from its carrier.
+
+### Executing and proving feedback
+
+The [feedback interpreter](../Cohesive/Protocol/Feedback.lean) shares one
+scheduler across typed sender, receiver, data and reply states. Timer expiry
+is an explicit input. Retry intervals and wall time remain execution policy.
+An incoming unit produces a new receiver state and a reply on the network.
+Any reply can be lost before reaching the sender. The two closed rules
+are inspectable data. Interpreter functions stay out of the declaration.
+The existing [process projection](../Cohesive/Processes/Projection.lean)
+relates possible traces via propositions. The executable interpreter
+instead selects a particular trace from an explicit fault schedule.
+
+`Ordered.carry` uses a fresh ordered session for one outer packet.
+`carry_refines` proves that at teardown the outer state reflects exactly
+one delivery or one loss. In the example, transport confirms the request,
+the inbox records it, then the response is lost. After restart, the retry
+and response both arrive despite the loss of their transport ACKs.
+
+The [outbox](../Cohesive/Protocol/Outbox.lean) models one delivery key and
+uses `Invocation.sameReplay` on both sides. The [proofs](../Examples/Proofs/Outbox.lean)
+show that the stored entry cannot be replaced and that confirmation implies
+retention of the original invocation across any finite schedule of faults
+and restarts. One clean round suffices after restart provided the canonical
+comparison recognizes its own input. The [checks](../Examples/Proofs/Protocols.lean)
+exercise key conflicts, incompatible nested bindings and failure boundaries.
+
+These cuts follow the [SQLite outbox](../../src/adapters/Cohesive.Adapters.SQLite/OUTBOX.md),
+[Cosmos replay checks](../../src/Cohesive.Tests/Cosmos/CosmosDomainEventInboxTests.cs)
+and [PostgreSQL subscriptions](../../src/adapters/Cohesive.Adapters.Postgres/PostgresCommandSubscriptions.cs).
+The destination commits inbox acceptance before the source clears its pending
+slot. The [existing PostgreSQL runtime](../../rust/src/host/postgres/flows.rs)
+can commit the decision or journal admission, receipt and dequeue together.
+The remote protocol cannot discharge `atomicCommandReceipt` or
+`atomicAdmissionReceipt`. A DSL for new endpoint state machines, automated
+execution of arbitrary stacks, storage adapters for this reference model
+and runtime deployment of protocol plans remain future work. Application
+feedback restrictions are unchanged.
 
 ## Temporal relations and flow destinations
 

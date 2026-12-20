@@ -92,6 +92,12 @@ def app : Application :=
 /-- Inspect the checked graph and the two portable mappings. -/
 def plan := app.linkFlows [samples, depleted]
 
+open Cohesive.Temporal in
+/-- A reservation occurrence with stable identity for replay and conflict tests. -/
+def reservation (quantity : Int) (key := "SKU") (revision := takeStock.revision) : Occurrence :=
+  ⟨⟨app.id, app.revision⟩, app.partition, "event-1", ⟨10, 12⟩,
+    .published StockReserved (some ⟨takeStock.id, revision⟩), (key, quantity, ())⟩
+
 open Cohesive.Infra Cohesive.Storage
 
 /-- Enroll the SKUs that participate in planning and initialize their counters. -/

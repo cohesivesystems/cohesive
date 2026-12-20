@@ -1,11 +1,10 @@
-import Examples.ReliableChannel
-import Cohesive.Channel
+import Cohesive.Protocol
 import Cohesive.Syntax.Flow
 
 /-! Two logical streams share one ordered carrier. The data trace and
 channel assessments use the same connection and failure assumptions. -/
 namespace Multiplex
-open ReliableChannel Cohesive Cohesive.Portable Cohesive.Portable.InteractionGraph
+open Cohesive.Protocol Cohesive.Protocol.Ordered Cohesive Cohesive.Portable Cohesive.Portable.InteractionGraph
 
 /-- Two equal sends on stream 1 are distinct occurrences. -/
 def frames : List (Frame Int) := [⟨1, 7⟩, ⟨3, 9⟩, ⟨1, 7⟩, ⟨3, 10⟩]
@@ -28,16 +27,33 @@ def separate : List Int × List Int :=
   let third := run (demux 3 frames) [.deliver 1, .duplicate 1, .deliver 0, .deliver 1]
   (first.receiver.delivered, third.receiver.delivered)
 
-/-- A safety-only profile and a conditional retry profile. Both assume one
-live session. Neither supplies independent progress across the shared gap. -/
-def carrier : Channel := {
-  target := ⟨"study/multiplex", 1⟩
-  variants := [
-    { target := ⟨"study/arbitrary-loss", 1⟩, evidence := ⟨"study/ordered-prefix", 1⟩
-      facilities := [.duplicateSuppression], ordering := .total },
-    { target := ⟨"study/clean-rounds", 1⟩, evidence := ⟨"study/recover", 1⟩
-      facilities := [.duplicateSuppression, .reliableRetry], ordering := .total }]
+/-- The network can drop or duplicate packets in either direction. -/
+def datagrams : Channel := {
+  target := ⟨"study/datagrams", 1⟩
+  variants := [{ target := ⟨"study/lossy", 1⟩, evidence := ⟨"study/packet-integrity", 1⟩
+                 facilities := [.scopedDelivery] }]
 }
+
+/-- A session uses the same network configuration for segments and ACKs. -/
+def packets : Protocol.Route := ⟨datagrams.target, ⟨"study/lossy", 1⟩⟩
+
+/-- No progress premise is required for safety. -/
+def sequenced : Protocol := {
+  target := ⟨"study/arbitrary-loss", 1⟩
+  data := packets
+  feedback := packets
+  rule := .ordered
+}
+
+/-- Eventual clean rounds additionally permit confirmed delivery. -/
+def reliable : Protocol := { sequenced with
+  target := ⟨"study/clean-rounds", 1⟩, progress := some ⟨"study/recover", 1⟩ }
+
+/-- Identity of the composed ordered channel. -/
+def network : IR.Ref := ⟨"study/multiplex", 1⟩
+
+/-- The compiler derives both profiles from the same rule. -/
+def carrier := Protocol.compile network [.native datagrams] [sequenced, reliable]
 
 private def client : Computation := {
   node := .operator ⟨"study/client", 1⟩
@@ -59,7 +75,8 @@ def directions (needs : Flow.Requirements) := flows {
 def assess (ds : List Flow.Declaration) : Except String Channel.Report := do
   let linked ← Flow.link ⟨"study/app", 1⟩ #[client, server 1, server 3] ds
     |>.mapError (Lean.toJson · |>.compress)
-  (carrier.assess linked).mapError (Lean.toJson · |>.compress)
+  let plan ← carrier.mapError (Lean.toJson · |>.compress)
+  (plan.channel.assess linked).mapError (Lean.toJson · |>.compress)
 
 /-- Require both progress and duplicate suppression at the receiving port. -/
 def orderedDelivery : Flow.Requirements := { delivery := .protocolExactlyOnce, ordering := .total }
@@ -67,9 +84,9 @@ def orderedDelivery : Flow.Requirements := { delivery := .protocolExactlyOnce, o
 /-- Show the receiver and sender views at each fault boundary. -/
 def inspect : IO Unit := do
   for (label, actions) in [("gap", gap), ("lost ACK", lostAck), ("recovered", recovered)] do
-    let c := run frames actions
+    let c := reliable.rule.run (Frame Int) frames actions
     let visible := c.receiver.delivered
-    let progress := s!"{label} | buffered {c.receiver.buffered.length} | ACK {c.acknowledged}"
+    let progress := s!"{label} | buffered {c.receiver.buffered.length} | ACK {c.sender}"
     IO.println s!"{progress} | stream 1 {demux 1 visible} | stream 3 {demux 3 visible}"
   IO.println s!"separate sessions | stream 1 {separate.1} | stream 3 {separate.2}"
   let ds := directions orderedDelivery

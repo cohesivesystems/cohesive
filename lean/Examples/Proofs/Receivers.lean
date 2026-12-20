@@ -70,21 +70,17 @@ private def simulate (qty : Int) (pending : Bool) : Except String (Array Outcome
   (p.graph.incoming consumer).any (·.origin == .event StockReserved) &&
   (p.graph.outgoing consumer).any (·.destination == .transition recordDemand)
 
-private def sample (quantity : Int) (key := "SKU") (revision := takeStock.revision) : Occurrence :=
-  ⟨scope, app.partition, "event-1", ⟨10, 12⟩,
-    .published StockReserved (some ⟨takeStock.id, revision⟩), (key, quantity, ())⟩
-
 private def rejected (fact : Occurrence) (problem : Problem) : Bool :=
   plan.toOption.any fun p => p.routes[0]?.any fun r =>
     match r.prepare fact with
     | .error why => why == problem
     | _ => false
 
-#guard rejected (sample 0) (.invalidInput [Units.code])
-#guard rejected (sample 1 "a/b") .invalidKey
-#guard rejected { sample 1 with partition := "other" } (.source .foreignScope)
-#guard rejected { sample 1 with occurrence := "" } (.source .missingOccurrence)
-#guard rejected (sample 1 "SKU" 1) (.source .contract)
+#guard rejected (reservation 0) (.invalidInput [Units.code])
+#guard rejected (reservation 1 "a/b") .invalidKey
+#guard rejected { reservation 1 with partition := "other" } (.source .foreignScope)
+#guard rejected { reservation 1 with occurrence := "" } (.source .missingOccurrence)
+#guard rejected (reservation 1 "SKU" 1) (.source .contract)
 #guard rejected ⟨scope, app.partition, "event-1", ⟨10, 12⟩,
   .published { id := StockReserved.id, revision := 2, fields := StockReserved.fields }
     (some ⟨takeStock.id, takeStock.revision⟩), ("SKU", 1, ())⟩ (.source .contract)
@@ -97,17 +93,17 @@ private def review := flow "test/review" 1 from reviews to replenish
 private def accept (r : Route) (p : Occurrence) := (r.prepare p).toOption.join
 #guard (app.linkFlows [samples, review]).toOption.any fun p =>
   p.routes[0]?.any fun a => p.routes[1]?.any fun b =>
-  (accept a (sample 1)).any fun first => (accept b (sample 1)).any fun second =>
+  (accept a (reservation 1)).any fun first => (accept b (reservation 1)).any fun second =>
   first.key != second.key &&
-  (accept b (sample 1)).any (second.sameReplay ·) &&
-  (accept b (sample 2)).any (fun altered => altered.key == second.key && !second.sameReplay altered) &&
-  (accept b { sample 1 with occurrence := "event-2" }).any (·.key != second.key)
+  (accept b (reservation 1)).any (second.sameReplay ·) &&
+  (accept b (reservation 2)).any (fun altered => altered.key == second.key && !second.sameReplay altered) &&
+  (accept b { reservation 1 with occurrence := "event-2" }).any (·.key != second.key)
 
 -- Invalid input and interruption are separate observations. The second
 -- subscriber still receives its own independently identified invocation.
 private def dispatch (qty : Int) : Except String (Array Observation) := do
   let p ← app.linkFlows [samples, review]
-  p.dispatch (sample qty) fun key _ =>
+  p.dispatch (reservation qty) fun key _ =>
     if key.flow == samples.target then throw "lost acknowledgement" else pure true
 
 #guard (dispatch 0).toOption.any fun results => match results.toList with
