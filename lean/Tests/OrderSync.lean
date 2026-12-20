@@ -1,3 +1,4 @@
+import Cohesive.Adapters.ChangeFeed
 import Examples.OrderSplit
 
 /-! Rebuild every prefix independently, including the intermediate state
@@ -29,7 +30,7 @@ open Cohesive OrderSplit
 #guard (do
   let catalog ← deployment
   let feeds := (← plan).postgres.map fun t =>
-    changeFeed (.pgoutput t (t.table ++ "_pub") (t.table ++ "_slot"))
+    changeFeed (Postgres.logicalReplication t { publication := t.table ++ "_pub", slot := t.table ++ "_slot" })
   let independent ← syncOrders.realize {
     source := .feeds feeds, publication := .postgres "warehouse" }
   return feeds.length == 3 &&

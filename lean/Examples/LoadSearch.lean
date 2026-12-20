@@ -1,4 +1,4 @@
-import Cohesive.Relations.Synchronization
+import Cohesive.Adapters.ChangeFeed
 import Cohesive.Syntax.Relation
 
 /-! One projection for backfill, retained replay and live change streams. -/
@@ -63,9 +63,13 @@ def changes := subscription "load_search" {
 
 /-- Read two single-table publications and the Facility collection directly. -/
 def feeds : List ChangeFeedBinding := [
-  changeFeed (.pgoutput loadsTable "loads_pub" "loads_search") (id := "load-events"),
-  changeFeed (.pgoutput stopsTable "stops_pub" "stops_search"),
-  changeFeed (.mongo directory)
+  changeFeed (Postgres.logicalReplication loadsTable {
+    publication := "loads_pub", slot := "loads_search"
+  }) (id := "load-events"),
+  changeFeed (Postgres.logicalReplication stopsTable {
+    publication := "stops_pub", slot := "stops_search"
+  }),
+  changeFeed (Mongo.changeStream directory)
 ]
 
 /-- All three positions share a PostgreSQL commit with the search documents. -/

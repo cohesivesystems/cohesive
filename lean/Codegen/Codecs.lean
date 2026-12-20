@@ -1,7 +1,7 @@
 import Lean
 import Cohesive.Deployment
 import Cohesive.IndexAdvice
-import Cohesive.Relations.Synchronization
+import Cohesive.Adapters.ChangeFeed
 import Cohesive.Portable.FrameWire
 import Cohesive.Portable.RuntimeWire
 import Cohesive.Portable.RuntimeStatus
@@ -87,7 +87,8 @@ private def placementNames : List Name :=
 -- Native dispatch, portable evaluation and the browser ABI share payload
 -- schemas. Generate only the envelopes each profile can consume.
 private def dispatchNames : List Name :=
-  [``Wire.Runtime.Message, ``Wire.Runtime.LineReply, ``Wire.Runtime.ProblemCode, ``Wire.Runtime.Problem,
+  [``Wire.Runtime.AdapterProfile, ``Wire.Runtime.AdapterSelection,
+   ``Wire.Runtime.Message, ``Wire.Runtime.LineReply, ``Wire.Runtime.ProblemCode, ``Wire.Runtime.Problem,
    ``Wire.Runtime.Created, ``Wire.Runtime.CommandResult, ``Wire.Runtime.Rejection,
    ``Wire.Runtime.WorkflowResult, ``Wire.Runtime.QueryRequest, ``Wire.Runtime.RootedChange,
    ``Wire.Runtime.RootedImpact, ``Wire.Runtime.SyncPage, ``Wire.Runtime.SyncReplay,
@@ -99,7 +100,8 @@ private def pageNames : List Name :=
   [``Wire.Runtime.PageInfo, ``Wire.Runtime.CursorPage, ``Wire.Runtime.RootedCheckpoint,
    ``Wire.Runtime.RootedStatus, ``Wire.Runtime.SourceSettlement, ``Wire.Runtime.MaintenanceGraph,
    ``Wire.Runtime.Subscription, ``Wire.Runtime.SubscriptionStore,
-   ``Wire.Runtime.ChangeFeedProvider, ``Wire.Runtime.ChangeFeedBinding,
+   ``Wire.Runtime.FeedCapabilities,
+   ``Cohesive.Postgres.LogicalReplication, ``Wire.Runtime.FeedPlacement, ``Wire.Runtime.ChangeFeedBinding,
    ``Wire.Runtime.SubscriptionSource, ``Wire.Runtime.ChangeFeedCursor,
    ``Wire.Runtime.SubscriptionPlacement, ``Wire.Runtime.SubscriptionDeployment,
    ``Wire.Runtime.SubscriptionState]
@@ -229,6 +231,13 @@ private def member (owner : Name) (name : Name) (ty : String) (vis : String) : S
   let label := if positional owner then "" else ident ++ ": "
   return attrs ++ vis ++ label ++ ty ++ ","
 
+-- Downstream feed readers exchange these two generated types directly.
+private def exposed (n : Name) := [``Wire.Runtime.ChangeFeedCursor, ``Wire.Runtime.RootedChange].contains n
+
+private def rustDoc (env : Environment) (n : Name) : MetaM String := do
+  let some doc ← findDocString? env n | throwError "missing public adapter documentation for {n}"
+  return "#[doc = " ++ reprStr doc.trimAscii.toString ++ "]\n"
+
 private def recordFields (env : Environment) (info : InductiveVal) : MetaM (Array String) := do
   let mut lines := #[]
   -- Match the flattened field order of Lean's derived ToJson. Resolve
@@ -276,7 +285,9 @@ private def recordFields (env : Environment) (info : InductiveVal) : MetaM (Arra
       return some (← rustType type (xs.extract 0 info.numParams))) | continue
     -- The host retains import metadata for inspection. Only the planner
     -- needs access to its unbound expressions and source layout.
-    let vis := if journalNames.contains info.name || runtimeNames.contains info.name ||
+    if exposed info.name then
+      lines := lines.push (← rustDoc env (owner ++ field))
+    let vis := if exposed info.name then "pub " else if journalNames.contains info.name || runtimeNames.contains info.name ||
         (infraNames.contains info.name && info.name != ``Cohesive.Storage.ImportPlan &&
           !(info.name == ``Cohesive.Infra.PublicationPlan && field == `query)) ||
         info.name == ``Wire.HttpPage || info.name == ``Wire.PageError ||
@@ -388,7 +399,9 @@ private def declaration (n : Name) : MetaM String := do
     -- Serde delegates remaining keys to the internally tagged enum.
     let strict := if [``Wire.Placement.Stage, ``Wire.Placement.Requirement].contains n then ""
       else "#[serde(deny_unknown_fields)]\n"
-    return derives n ++ attr ++ strict ++ "pub(crate) struct " ++ name ++ " {\n" ++
+    let doc ← if exposed n then rustDoc env n else pure ""
+    let vis := if exposed n then "pub " else "pub(crate) "
+    return doc ++ derives n ++ attr ++ strict ++ vis ++ "struct " ++ name ++ " {\n" ++
       fields ++ "\n}\n"
   -- Preserve untagged precedence and the v4 guarantee ordering. Feature
   -- sets and definition kinds use lexical wire order.
@@ -488,7 +501,14 @@ private def runtimeModule : MetaM String := do
     return guard ++ (← declaration n)
   return "pub(crate) mod runtime {\nuse serde::{Deserialize, Serialize};\n" ++
     "use crate::plan::Object;\n" ++
-    "#[cfg(feature = \"databases\")]\nuse super::{RootedSpec, SchemaMapping, Target};\n" ++
+    "#[cfg(feature = \"databases\")]\nuse super::{RootedSpec, SchemaMapping};\n" ++
+    "#[cfg(feature = \"host\")]\nuse super::Target;\n" ++
+    "#[cfg(feature = \"databases\")]\npub(crate) const CHANGE_FEED_FAMILY: &str = " ++
+      reprStr (toJson Cohesive.changeFeedFamily).compress ++ ";\n" ++
+    "#[cfg(feature = \"databases\")]\npub(crate) const PGOUTPUT_PROFILE: &str = " ++
+      reprStr (toJson Cohesive.Postgres.pgoutput.profile).compress ++ ";\n" ++
+    "#[cfg(any(feature = \"mongodb\", all(test, feature = \"databases\")))]\npub(crate) const MONGO_PROFILE: &str = " ++
+      reprStr (toJson Cohesive.Mongo.stream.profile).compress ++ ";\n" ++
     "#[cfg(feature = \"host\")]\npub(crate) const REVISION_HEADER: &str = " ++
       reprStr Wire.Runtime.revisionHeader ++ ";\n" ++
     "#[cfg(feature = \"host\")]\npub(crate) const SYNC_LIMIT: usize = " ++ toString Wire.Runtime.syncLimit ++ ";\n" ++

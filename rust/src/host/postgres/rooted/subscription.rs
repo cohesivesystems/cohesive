@@ -78,6 +78,15 @@ impl PostgresSubscription {
     /// Rejects changed bytes, invalid names, unsupported providers and incomplete
     /// or incompatible mappings before any database I/O.
     pub fn load(bytes: &[u8]) -> Result<Self> {
+        Self::load_with(bytes, &crate::ChangeFeedCatalog::builtins()?)
+    }
+
+    /// Resolve every feed against the supplied trusted registrations before I/O.
+    /// The prepared subscription owns its readers and borrows no catalog.
+    /// # Errors
+    /// Rejects unknown versions, forged capabilities, invalid settings and
+    /// incompatible mappings in addition to the checks in [Self::load].
+    pub fn load_with(bytes: &[u8], catalog: &crate::ChangeFeedCatalog) -> Result<Self> {
         let (artifact, model) = Artifact::verified_parts(bytes)?;
         let deployment: SubscriptionDeployment =
             strict::request_object(model.as_bytes()).map_err(|e| format!("subscription: {e}"))?;
@@ -113,10 +122,11 @@ impl PostgresSubscription {
                 (Sources::Retained(source), contract)
             }
             SubscriptionSource::Feeds(bindings) => {
-                let feeds = plan.feeds(bindings, &subscription.settlement, &publication)?;
+                let feeds =
+                    plan.feeds(bindings, &subscription.settlement, &publication, catalog)?;
                 (
                     Sources::Feeds(feeds),
-                    fingerprint(&json!(["feeds/1", pin]).to_string()),
+                    fingerprint(&json!(["feeds/2", pin]).to_string()),
                 )
             }
         };
@@ -137,7 +147,7 @@ impl PostgresSubscription {
     pub fn resources(&self) -> (Vec<&str>, &str) {
         let names = match &self.source {
             Sources::Retained(name) => vec![name.as_str()],
-            Sources::Feeds(feeds) => feeds.iter().map(|f| f.domain.as_str()).collect(),
+            Sources::Feeds(feeds) => feeds.iter().map(|f| f.source.domain.as_str()).collect(),
         };
         (names, &self.publication)
     }

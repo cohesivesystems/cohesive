@@ -1,34 +1,159 @@
-//! Match every graph input to one qualified provider. No driver sessions
-//! or resource URLs are needed to reject a partial or incompatible binding.
-use super::{Check, Kind, MaintenancePlan, backfill, valid_id};
+//! Match every graph input to one registered provider before opening sessions.
+pub(crate) mod providers;
+use super::{Check, Json, MaintenancePlan, MappingSource, valid_id};
 use crate::plan::{
+    adapters::AdapterCatalog,
+    codec::placement::RootedTable,
     query::sql::rooted,
-    runtime::{ChangeFeedBinding, ChangeFeedProvider, SourceSettlement},
+    runtime::{
+        CHANGE_FEED_FAMILY, ChangeFeedBinding, ChangeFeedCursor, FeedCapabilities, FeedPlacement,
+        RootedChange, SourceSettlement,
+    },
 };
-use std::collections::BTreeSet;
+use futures_util::future::BoxFuture;
+use serde::de::DeserializeOwned;
+use std::collections::{BTreeMap, BTreeSet};
 
 pub(crate) const MAX_ROWS: usize = super::migration::ROWS;
 
-/// One prepared binding. Provider cursors use the feed ID. Logical
-/// changes and receipt obligations always refer to the mapped input.
-pub(crate) struct Feed {
-    pub id: String,
+/// Physical address and logical role of one prepared change feed.
+pub struct FeedSource {
+    /// Name expected on every returned change image.
     pub input: String,
+    /// Logical connection name, resolved by the host.
     pub domain: String,
+    /// Physical table, collection or other mapped extent.
     pub table: String,
-    pub adapter: Adapter,
 }
 
-pub(crate) enum Adapter {
-    Pgoutput {
-        publication: String,
-        slot: String,
-        scan: String,
-        // Logical field, physical column, expected PostgreSQL type OID.
-        fields: Vec<(String, String, u32)>,
-    },
-    #[cfg(feature = "mongodb")]
-    Mongo(Vec<(String, String)>),
+/// A cold-start-safe, complete-image pull adapter. Implementations must
+/// validate source incarnation on every call and keep credentials private.
+/// A failed read cannot consume changes or acknowledge a new position.
+pub trait ChangeFeedReader: Send + Sync {
+    /// Read a complete writer-fenced baseline and its scoped starting position.
+    fn baseline<'a>(
+        &'a self,
+        source: &'a FeedSource,
+        url: &'a str,
+    ) -> BoxFuture<'a, Check<(Vec<Json>, ChangeFeedCursor)>>;
+    /// Return a single bounded, ordered page and its next opaque token.
+    /// An empty page may advance only a proven idle watermark.
+    fn next<'a>(
+        &'a self,
+        source: &'a FeedSource,
+        url: &'a str,
+        cursor: &'a ChangeFeedCursor,
+    ) -> BoxFuture<'a, Check<(Vec<RootedChange>, String)>>;
+    /// Idempotently acknowledge the already committed position. Cursor-only
+    /// readers never receive this call. Missing feedback fails closed.
+    fn settle<'a>(
+        &'a self,
+        _source: &'a FeedSource,
+        _url: &'a str,
+        _cursor: &'a ChangeFeedCursor,
+    ) -> BoxFuture<'a, Check<()>> {
+        Box::pin(async { Err("adapter does not support settlement".into()) })
+    }
+}
+
+/// Access to one checked graph input during offline preparation.
+pub struct FeedMapping<'a> {
+    table: &'a RootedTable,
+    input: &'a MappingSource,
+    claims: &'a mut BTreeSet<(String, String, String)>,
+}
+
+impl FeedMapping<'_> {
+    /// Logical key field within a row.
+    pub fn key(&self) -> &str {
+        &self.input.key
+    }
+    /// Mapped table or collection name.
+    pub fn table(&self) -> &str {
+        &self.table.table
+    }
+    /// Resolve direct aliases in logical field order.
+    /// # Errors
+    /// Rejects unknown, empty or ambiguous aliases and unsupported ordinals.
+    pub fn columns(&self) -> Check<Vec<(String, String)>> {
+        if self.table.ordinal.is_some() {
+            return Err("unsupported feed ordinal".into());
+        }
+        let fields: Vec<_> = self
+            .input
+            .fields
+            .0
+            .iter()
+            .map(|(k, _)| k.as_str())
+            .collect();
+        let names = rooted::aliases(self.table, &fields, |n| {
+            if n.trim().is_empty() || n.contains('\0') {
+                return Err("invalid feed field".into());
+            }
+            Ok(())
+        })?;
+        Ok(fields.into_iter().map(str::to_owned).zip(names).collect())
+    }
+    /// Reserve a provider-owned name within this connection during admission.
+    /// # Errors
+    /// Rejects a second use of the same kind and name.
+    pub fn claim(&mut self, kind: &str, name: &str) -> Check<()> {
+        if !self
+            .claims
+            .insert((self.table.domain.clone(), kind.to_owned(), name.to_owned()))
+        {
+            return Err(format!("duplicate {kind} {name} for {}", self.table.domain));
+        }
+        Ok(())
+    }
+}
+
+type Factory =
+    Box<dyn Fn(&mut FeedMapping<'_>, Json) -> Check<Box<dyn ChangeFeedReader>> + Send + Sync>;
+
+/// Host-owned registrations for the complete-image pull family. Registration
+/// is explicit and conflicts never replace an existing handler.
+pub struct ChangeFeedCatalog(AdapterCatalog<FeedCapabilities, Factory>);
+
+impl ChangeFeedCatalog {
+    /// Start with no registered providers.
+    /// # Errors
+    /// Rejects an invalid generated family reference.
+    pub fn empty() -> Check<Self> {
+        Ok(Self(AdapterCatalog::new(CHANGE_FEED_FAMILY)?))
+    }
+
+    /// Pair a trusted Lean profile with its typed settings decoder and factory.
+    /// Use a strict settings record. Preparation must perform no external I/O.
+    /// # Errors
+    /// Rejects malformed, duplicate and wrong-family registrations.
+    pub fn register<C, R>(
+        &mut self,
+        profile: &str,
+        prepare: fn(&mut FeedMapping<'_>, C) -> Check<R>,
+    ) -> Check<()>
+    where
+        C: DeserializeOwned + 'static,
+        R: ChangeFeedReader + 'static,
+    {
+        self.0.register(
+            profile,
+            Box::new(move |mapping, settings| {
+                if !settings.is_object() {
+                    return Err("expected adapter settings object".into());
+                }
+                let config =
+                    serde_json::from_value(settings).map_err(|_| "invalid adapter settings")?;
+                Ok(Box::new(prepare(mapping, config)?))
+            }),
+        )
+    }
+}
+
+pub(crate) struct Feed {
+    pub id: String,
+    pub source: FeedSource,
+    pub reader: Box<dyn ChangeFeedReader>,
 }
 
 impl SourceSettlement {
@@ -44,9 +169,10 @@ impl SourceSettlement {
 impl MaintenancePlan {
     pub(crate) fn feeds(
         &self,
-        bindings: Vec<ChangeFeedBinding>,
+        bindings: Vec<ChangeFeedBinding<FeedPlacement>>,
         settlement: &SourceSettlement,
         destination: &str,
+        catalog: &ChangeFeedCatalog,
     ) -> Check<Vec<Feed>> {
         let plan = self.program();
         let mut inputs = plan.inputs();
@@ -57,42 +183,30 @@ impl MaintenancePlan {
         {
             return Err("expected distinct known settlement inputs in canonical order".into());
         }
-        // Lean canonicalizes declarations before fingerprinting. A reordered
-        // artifact must never choose a different round-robin schedule.
         for pair in bindings.windows(2) {
             let (a, b) = (&pair[0], &pair[1]);
             if a.id == b.id {
-                let input = |binding: &ChangeFeedBinding| match &binding.provider {
-                    ChangeFeedProvider::Pgoutput(t, ..) | ChangeFeedProvider::Mongo(t) => {
-                        t.input.clone()
-                    }
-                };
                 return Err(format!(
                     "duplicate change feed ID {} for inputs {} and {}",
-                    a.id,
-                    input(a),
-                    input(b)
+                    a.id, a.provider.mapping.input, b.provider.mapping.input
                 ));
             }
             if a.id > b.id {
                 return Err("expected change feed IDs in canonical order".into());
             }
         }
-        let mut slots = BTreeSet::new();
+        let mut claims = BTreeSet::new();
         let mut resources = BTreeSet::new();
-        // The publication resource is always PostgreSQL.
-        let mut postgres = BTreeSet::from([destination.to_owned()]);
-        let mut mongo = BTreeSet::new();
-        let mut publications = BTreeSet::new();
+        let mut domains = BTreeMap::from([(destination.to_owned(), "postgres".to_owned())]);
         let mut feeds = Vec::with_capacity(bindings.len());
         for ChangeFeedBinding { id, provider } in bindings {
             if !valid_id(&id) || id.len() > 128 {
                 return Err("invalid change feed ID".into());
             }
-            let (table, receipt) = match &provider {
-                ChangeFeedProvider::Pgoutput(t, ..) => (t, true),
-                ChangeFeedProvider::Mongo(t) => (t, false),
-            };
+            let FeedPlacement {
+                mapping: table,
+                adapter,
+            } = provider;
             let name = &table.input;
             let input = inputs
                 .remove(name.as_str())
@@ -100,85 +214,42 @@ impl MaintenancePlan {
             if !input.nullable.is_empty()
                 || !valid_id(&table.domain)
                 || table.domain.len() > 128
+                || table.table.trim().is_empty()
+                || table.table.contains('\0')
                 || !resources.insert((table.domain.clone(), table.table.clone()))
             {
                 return Err(format!("invalid or duplicate change source {name}"));
             }
-            if settlement.required(name) != receipt {
+            let prepare = catalog.0.resolve(&adapter.profile)?;
+            let evidence = adapter.profile.capabilities;
+            if settlement.required(name) != evidence.requires_receipt {
                 return Err(format!("incompatible settlement for {name}"));
             }
-            let (table, adapter) = match provider {
-                ChangeFeedProvider::Pgoutput(table, publication, slot) => {
-                    if mongo.contains(&table.domain) {
-                        return Err(format!("mixed feed providers for {}", table.domain));
-                    }
-                    postgres.insert(table.domain.clone());
-                    for id in [&publication, &slot] {
-                        if id.is_empty()
-                            || id.len() > 63
-                            || !id
-                                .bytes()
-                                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
-                        {
-                            return Err(format!(
-                                "invalid replication identifier for {}",
-                                table.input
-                            ));
-                        }
-                    }
-                    if !slots.insert((table.domain.clone(), slot.clone())) {
-                        return Err("duplicate replication slot".into());
-                    }
-                    if !publications.insert((table.domain.clone(), publication.clone())) {
-                        return Err("duplicate single-table publication".into());
-                    }
-                    let (_, query, names) = rooted::acquisition_columns(&table, input, None)?;
-                    let scan = backfill::bounded(query, &["limit"])?;
-                    let fields = input
-                        .fields
-                        .0
-                        .iter()
-                        .zip(names)
-                        .map(|((field, kind), physical)| {
-                            let oid = match kind {
-                                Kind::Text => 25,
-                                Kind::Integer => 20,
-                                Kind::Flag => 16,
-                                _ => return Err(format!("unsupported pgoutput field {field}")),
-                            };
-                            Ok((field.clone(), physical, oid))
-                        })
-                        .collect::<Check<_>>()?;
-                    (
-                        table,
-                        Adapter::Pgoutput {
-                            publication,
-                            slot,
-                            scan,
-                            fields,
-                        },
-                    )
-                }
-                ChangeFeedProvider::Mongo(table) => {
-                    if postgres.contains(&table.domain) {
-                        return Err(format!("mixed feed providers for {}", table.domain));
-                    }
-                    mongo.insert(table.domain.clone());
-                    #[cfg(not(feature = "mongodb"))]
-                    return Err("MongoDB change feeds require the mongodb feature".into());
-                    #[cfg(feature = "mongodb")]
-                    {
-                        let fields = backfill::document_fields(&table, input)?;
-                        (table, Adapter::Mongo(fields))
-                    }
-                }
-            };
+            let kind = evidence.resource_kind;
+            if kind.trim_ascii().is_empty()
+                || domains
+                    .insert(table.domain.clone(), kind.clone())
+                    .is_some_and(|prior| prior != kind)
+            {
+                return Err(format!("mixed feed providers for {}", table.domain));
+            }
+            let reader = prepare(
+                &mut FeedMapping {
+                    table: &table,
+                    input,
+                    claims: &mut claims,
+                },
+                adapter.settings,
+            )
+            .map_err(|e| format!("feed {id}: {e}"))?;
             feeds.push(Feed {
                 id,
-                input: table.input,
-                domain: table.domain,
-                table: table.table,
-                adapter,
+                reader,
+                source: FeedSource {
+                    input: table.input,
+                    domain: table.domain,
+                    table: table.table,
+                },
             });
         }
         if let Some(name) = inputs.keys().next() {

@@ -3,8 +3,10 @@
 //! must leave the same transaction available to the next worker.
 mod decode;
 use super::super::{PgConnection, connection, database, fingerprint};
-use super::{Adapter, ChangeFeedCursor, Feed, Json, MAX_ROWS, Result, RootedChange};
+use super::{ChangeFeedCursor, Json, MAX_ROWS, Result, RootedChange};
 use crate::plan::runtime::SYNC_LIMIT;
+use crate::{ChangeFeedReader, FeedSource as Feed, plan::rooted::cdc::providers::Pgoutput};
+use futures_util::future::BoxFuture;
 use sqlx::AssertSqlSafe;
 
 // Avoid publishing progress for every unrelated WAL record while bounding
@@ -53,17 +55,13 @@ HAVING bool_and(a.attgenerated='' AND a.attnotnull)
 type Catalog = (String, String, i64, Vec<String>, Vec<i64>);
 
 impl<'a> Slot<'a> {
-    async fn open(feed: &'a Feed, resource: &str) -> Result<Self> {
-        let (publication, slot, scan, fields) = match &feed.adapter {
-            Adapter::Pgoutput {
-                publication,
-                slot,
-                scan,
-                fields,
-            } => (publication, slot, scan, fields),
-            #[cfg(feature = "mongodb")]
-            Adapter::Mongo(_) => return Err("expected PostgreSQL feed".into()),
-        };
+    async fn open(adapter: &'a Pgoutput, feed: &Feed, resource: &str) -> Result<Self> {
+        let Pgoutput {
+            publication,
+            slot,
+            scan,
+            fields,
+        } = adapter;
         let mut db = connection(resource).await?;
         let (scope, token, oid, names, types): Catalog = sqlx::query_as(CONTRACT)
             .bind(slot)
@@ -170,29 +168,45 @@ impl<'a> Slot<'a> {
     }
 }
 
-pub(super) async fn baseline(feed: &Feed, url: &str) -> Result<(Vec<Json>, ChangeFeedCursor)> {
-    let mut slot = Slot::open(feed, url).await?;
-    let rows: Vec<Json> = sqlx::query_scalar(AssertSqlSafe(slot.scan))
-        .bind((MAX_ROWS + 1) as i64)
-        .fetch_all(&mut slot.db)
-        .await
-        .map_err(database)?;
-    if !slot.peek(feed).await?.0.is_empty() {
-        return Err("pgoutput baseline requires a fresh slot under a writer fence".into());
+impl ChangeFeedReader for Pgoutput {
+    fn baseline<'a>(
+        &'a self,
+        feed: &'a Feed,
+        url: &'a str,
+    ) -> BoxFuture<'a, Result<(Vec<Json>, ChangeFeedCursor)>> {
+        Box::pin(async move {
+            let mut slot = Slot::open(self, feed, url).await?;
+            let rows: Vec<Json> = sqlx::query_scalar(AssertSqlSafe(slot.scan))
+                .bind((MAX_ROWS + 1) as i64)
+                .fetch_all(&mut slot.db)
+                .await
+                .map_err(database)?;
+            if !slot.peek(feed).await?.0.is_empty() {
+                return Err("pgoutput baseline requires a fresh slot under a writer fence".into());
+            }
+            Ok((rows, slot.cursor))
+        })
     }
-    Ok((rows, slot.cursor))
-}
 
-pub(super) async fn next(
-    feed: &Feed,
-    url: &str,
-    cursor: &ChangeFeedCursor,
-) -> Result<(Vec<RootedChange>, String)> {
-    let mut slot = Slot::open(feed, url).await?;
-    slot.confirm(cursor).await?;
-    slot.peek(feed).await
-}
+    fn next<'a>(
+        &'a self,
+        feed: &'a Feed,
+        url: &'a str,
+        cursor: &'a ChangeFeedCursor,
+    ) -> BoxFuture<'a, Result<(Vec<RootedChange>, String)>> {
+        Box::pin(async move {
+            let mut slot = Slot::open(self, feed, url).await?;
+            slot.confirm(cursor).await?;
+            slot.peek(feed).await
+        })
+    }
 
-pub(super) async fn settle(feed: &Feed, url: &str, cursor: &ChangeFeedCursor) -> Result<()> {
-    Slot::open(feed, url).await?.confirm(cursor).await
+    fn settle<'a>(
+        &'a self,
+        feed: &'a Feed,
+        url: &'a str,
+        cursor: &'a ChangeFeedCursor,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move { Slot::open(self, feed, url).await?.confirm(cursor).await })
+    }
 }

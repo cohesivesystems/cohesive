@@ -65,7 +65,7 @@ unchanged. A deployed checkpoint remains tied to its original placement.
 
 For independent sources, supply `source := .feeds bindings`. Each
 `ChangeFeedBinding` associates a durable feed ID with an input mapping
-and its capture protocol. The maintenance graph owns the logical input
+and its [versioned adapter](AdapterExtensions.md). The maintenance graph owns the logical input
 name, before and after image types, and receipt obligation. The provider
 owns the resume position and the meaning of feedback. See
 [Load Search](NativeCdc.md) for a subscription spanning two providers.

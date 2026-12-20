@@ -1,5 +1,5 @@
 import Examples.LoadSearch
-import Cohesive.Relations.Synchronization
+import Cohesive.Adapters.ChangeFeed
 import Cohesive.Relations.Rooted
 import Cohesive.Syntax.Relation
 import Cohesive.Relations.Batched
@@ -165,10 +165,10 @@ def syncSearch := subscription "search" {
 #guard LoadSearch.changes.realize {
   source := .feeds feeds.tail, publication := .postgres "warehouse" } matches .error _
 #guard LoadSearch.changes.realize {
-  source := .feeds (changeFeed (.pgoutput loadsTable "loads_pub" "stops_search") :: feeds.tail)
+  source := .feeds (changeFeed (Postgres.logicalReplication loadsTable { publication := "loads_pub", slot := "stops_search" }) :: feeds.tail)
   publication := .postgres "warehouse" } matches .error _
 #guard LoadSearch.changes.realize {
-  source := .feeds (changeFeed (.pgoutput loadsTable "loads_pub" "bad.slot") :: feeds.tail)
+  source := .feeds (changeFeed (Postgres.logicalReplication loadsTable { publication := "loads_pub", slot := "bad.slot" }) :: feeds.tail)
   publication := .postgres "warehouse" } matches .error _
 
 -- Reordering registrations cannot change the admitted bytes or the poll order.
@@ -178,10 +178,10 @@ def syncSearch := subscription "search" {
     source := .feeds feeds.reverse, publication := .postgres "warehouse" }
   return (Lean.toJson a).compress == (Lean.toJson b).compress) matches .ok true
 #guard LoadSearch.changes.realize {
-  source := .feeds (changeFeed (.pgoutput loadsTable "loads_pub" "loads_search") "stops" :: feeds.tail)
+  source := .feeds (changeFeed (Postgres.logicalReplication loadsTable { publication := "loads_pub", slot := "loads_search" }) "stops" :: feeds.tail)
   publication := .postgres "warehouse" } matches .error "duplicate change feed ID stops for inputs loads and stops"
 #guard LoadSearch.changes.realize {
-  source := .feeds (changeFeed (.pgoutput loadsTable "loads_pub" "loads_search") "bad/id" :: feeds.tail)
+  source := .feeds (changeFeed (Postgres.logicalReplication loadsTable { publication := "loads_pub", slot := "loads_search" }) "bad/id" :: feeds.tail)
   publication := .postgres "warehouse" } matches .error _
 
 private def replaySearch : IO Unit := do

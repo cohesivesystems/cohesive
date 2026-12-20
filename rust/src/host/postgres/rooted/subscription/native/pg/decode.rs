@@ -158,7 +158,6 @@ pub(super) fn transaction(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::plan::rooted::cdc::Adapter;
 
     #[test]
     fn tuple_requires_complete_images_and_known_toast_values() {
@@ -179,16 +178,9 @@ mod tests {
     #[test]
     fn transaction_requires_matching_commit_and_exhaustive_decode() {
         let feed = Feed {
-            id: "load-events".into(),
             input: "loads".into(),
             domain: "ops".into(),
             table: "loads".into(),
-            adapter: Adapter::Pgoutput {
-                publication: "loads_pub".into(),
-                slot: "loads_search".into(),
-                scan: String::new(),
-                fields: vec![],
-            },
         };
         let decode =
             |messages: &[Option<Vec<u8>>]| transaction(messages, &feed, 1, &[("id", "id", 25)]);

@@ -1,8 +1,10 @@
 //! Consume one event with exact pre/post images. An update lookup can
 //! observe a later version and cannot serve as the post-image here.
-use super::{ChangeFeedCursor, Feed, Json, MAX_ROWS, Result, RootedChange};
+use super::{ChangeFeedCursor, Json, MAX_ROWS, Result, RootedChange};
+use crate::{ChangeFeedReader, FeedSource as Feed, plan::rooted::cdc::providers::Mongo};
 use crate::{host::mongo::decode_fields, plan::fingerprint};
 use futures_util::TryStreamExt;
+use futures_util::future::BoxFuture;
 use mongodb::{
     Database,
     bson::{Document, doc},
@@ -154,21 +156,27 @@ async fn acquire(
     result
 }
 
-pub(super) async fn baseline(
-    feed: &Feed,
-    fields: &[(String, String)],
-    url: &str,
-) -> Result<(Vec<Json>, ChangeFeedCursor)> {
-    let (rows, _, cursor) = acquire(feed, fields, url, None).await?;
-    Ok((rows, cursor))
-}
+impl ChangeFeedReader for Mongo {
+    fn baseline<'a>(
+        &'a self,
+        feed: &'a Feed,
+        url: &'a str,
+    ) -> BoxFuture<'a, Result<(Vec<Json>, ChangeFeedCursor)>> {
+        Box::pin(async move {
+            let (rows, _, cursor) = acquire(feed, &self.0, url, None).await?;
+            Ok((rows, cursor))
+        })
+    }
 
-pub(super) async fn next(
-    feed: &Feed,
-    fields: &[(String, String)],
-    url: &str,
-    cursor: &ChangeFeedCursor,
-) -> Result<(Vec<RootedChange>, String)> {
-    let (_, changes, next) = acquire(feed, fields, url, Some(cursor)).await?;
-    Ok((changes, next.token))
+    fn next<'a>(
+        &'a self,
+        feed: &'a Feed,
+        url: &'a str,
+        cursor: &'a ChangeFeedCursor,
+    ) -> BoxFuture<'a, Result<(Vec<RootedChange>, String)>> {
+        Box::pin(async move {
+            let (_, changes, next) = acquire(feed, &self.0, url, Some(cursor)).await?;
+            Ok((changes, next.token))
+        })
+    }
 }

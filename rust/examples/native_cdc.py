@@ -186,6 +186,16 @@ def exercise(bin_dir):
         sql("SELECT pg_drop_replication_slot('stops_search')")
         run("poll", "incompatible publication")
         assert run("status") == done
+        # Exercise an embedding host outside the runtime crate. Its only
+        # extra provider is defined by the test package, outside built-ins.
+        fixture = Path(temp) / "extension.jsonl"
+        fixture.write_bytes(subprocess.check_output(
+            ["lake", "env", "lean", "-DwarningAsError=true", "--run", "Tests/FeedExtension.lean"],
+            cwd=lean, timeout=90))
+        subprocess.run(["cargo", "test", "--locked", "--features", "mongodb",
+                        "--test", "change_feed", "--", "--ignored"],
+                       cwd=ROOT / "rust", check=True, timeout=600,
+                       env=dict(env, EXTENSION_FIXTURE=str(fixture)))
     print("Mixed native pgoutput and MongoDB change stream recovery matched Lean")
 
 

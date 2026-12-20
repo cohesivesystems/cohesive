@@ -49,6 +49,8 @@ pub use host::postgres::{
 #[cfg(feature = "host")]
 pub use host::{Runtime, storage::MemoryCommands};
 #[cfg(feature = "host")]
+pub use plan::adapters::AdapterCatalog;
+#[cfg(feature = "host")]
 pub use plan::interaction::{
     InteractionPlan, InteractionRuntime, Receiver, RequestPin, RequestTicket, Resolution, Turn,
 };
@@ -65,3 +67,9 @@ pub use plan::schedule::Schedule;
 
 #[cfg(any(test, not(feature = "host")))]
 mod wasm;
+
+#[cfg(feature = "databases")]
+pub use plan::{
+    rooted::cdc::{ChangeFeedCatalog, ChangeFeedReader, FeedMapping, FeedSource},
+    runtime::{ChangeFeedCursor, RootedChange},
+};

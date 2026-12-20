@@ -546,15 +546,20 @@ mod tests {
 
         let mut feeds = deployment;
         let table = &model()["postgres"][0];
-        let binding =
-            json!({"id":"changes", "provider":{"pgoutput":[table, "orders_pub", "order_slot"]}});
+        let profile: Json = serde_json::from_str(crate::plan::runtime::PGOUTPUT_PROFILE).unwrap();
+        let settings = json!({"publication":"orders_pub","slot":"order_slot"});
+        let binding = json!({"id":"changes","provider":{"mapping":table,"adapter":{"profile":profile,"settings":settings}}});
         feeds["placement"]["source"] = json!({"feeds":[binding]});
         let mut collision = feeds.clone();
         collision["subscription"]["settlement"] = json!("cursor");
-        collision["placement"]["source"] =
-            json!({"feeds":[{"id":"changes","provider":{"mongo":table}}]});
+        let mongo: Json = serde_json::from_str(crate::plan::runtime::MONGO_PROFILE).unwrap();
+        collision["placement"]["source"]["feeds"][0]["provider"]["adapter"] =
+            json!({"profile":mongo,"settings":{}});
         collision["placement"]["publication"] = json!({"postgres":"pg"});
+        #[cfg(feature = "mongodb")]
         assert!(matches!(load(&collision), Err(msg) if msg.contains("mixed feed providers")));
+        #[cfg(not(feature = "mongodb"))]
+        assert!(matches!(load(&collision), Err(msg) if msg.contains("unavailable adapter")));
         assert_eq!(load(&feeds).unwrap().resources(), (vec!["pg"], "warehouse"));
         for (path, value) in [
             ("/subscription/settlement", json!("cursor")),
@@ -564,6 +569,30 @@ mod tests {
                 json!({"selected":["orders","orders"]}),
             ),
             ("/placement/source/feeds", json!([])),
+            (
+                "/placement/source/feeds/0/provider/adapter/profile/family/revision",
+                json!(2),
+            ),
+            (
+                "/placement/source/feeds/0/provider/adapter/profile/provider/revision",
+                json!(2),
+            ),
+            (
+                "/placement/source/feeds/0/provider/adapter/profile/schema/revision",
+                json!(2),
+            ),
+            (
+                "/placement/source/feeds/0/provider/adapter/profile/capabilities/resourceKind",
+                json!("other"),
+            ),
+            (
+                "/placement/source/feeds/0/provider/adapter/settings",
+                json!({"slot":"s","publication":"p","extra":true}),
+            ),
+            (
+                "/placement/source/feeds/0/provider/adapter/settings",
+                json!([]),
+            ),
             ("/placement/source/feeds/0/id", json!("bad/id")),
             ("/placement/source/feeds/0/id", json!("x".repeat(129))),
             (
@@ -573,15 +602,15 @@ mod tests {
             ("/placement/source", json!({"native":[binding["provider"]]})),
             ("/placement/source/feeds", json!([binding, binding])),
             (
-                "/placement/source/feeds/0/provider/pgoutput/0/input",
+                "/placement/source/feeds/0/provider/mapping/input",
                 json!("unknown"),
             ),
             (
-                "/placement/source/feeds/0/provider/pgoutput/1",
+                "/placement/source/feeds/0/provider/adapter/settings/publication",
                 json!("a,b"),
             ),
             (
-                "/placement/source/feeds/0/provider/pgoutput/2",
+                "/placement/source/feeds/0/provider/adapter/settings/slot",
                 json!("a".repeat(64)),
             ),
         ] {

@@ -6,6 +6,8 @@
 use serde_json::value::RawValue;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
+#[cfg(feature = "host")]
+pub(crate) mod adapters;
 pub(crate) mod application;
 mod codec;
 #[cfg(feature = "host")]

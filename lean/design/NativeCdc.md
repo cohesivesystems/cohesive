@@ -13,9 +13,13 @@ def changes := subscription "load_search" {
 }
 
 def feeds : List ChangeFeedBinding := [
-  changeFeed (.pgoutput loadsTable "loads_pub" "loads_search") (id := "load-events"),
-  changeFeed (.pgoutput stopsTable "stops_pub" "stops_search"),
-  changeFeed (.mongo directory)
+  changeFeed (Postgres.logicalReplication loadsTable {
+    publication := "loads_pub", slot := "loads_search"
+  }) (id := "load-events"),
+  changeFeed (Postgres.logicalReplication stopsTable {
+    publication := "stops_pub", slot := "stops_search"
+  }),
+  changeFeed (Mongo.changeStream directory)
 ]
 
 def deployment := changes.realize {
@@ -33,6 +37,11 @@ contacting a database. The same binding works for a migration with
 multiple destinations. Shared inputs need one feed each.
 
 ## Feed identity and provider selection
+
+Each binding selects a [versioned adapter](AdapterExtensions.md). The host
+checks the complete profile against a locally registered factory. Inspect
+it with `jq '.model.placement.source.feeds[].provider.adapter' "$artifact"`.
+
 
 The [change feed binding](https://github.com/cohesivesystems/cohesive/issues/1234)
 separates three identities in this example.
@@ -56,11 +65,11 @@ Renaming an ID or changing a provider changes the deployment and prevents
 reuse of existing progress. Provider cursors and logical page counters
 are updated in the same warehouse transaction.
 
-This replaces the experimental `.native` deployment from #1232. Rebuild
-that artifact with `.feeds` and provision a fresh consumer and dedicated
-slots under the writer fence below. There is no automatic conversion of
-the old input-keyed provider cursors. Retained catalog deployments keep
-their existing wire format.
+This replaces both the experimental `.native` deployment from #1232 and
+the provider tags from #1235. Rebuild those independent-feed artifacts
+and provision a fresh consumer and dedicated slots under the writer fence
+below. There is no automatic checkpoint conversion. Retained catalog
+deployments keep their existing wire format.
 
 ## Provision a bounded Load Search deployment
 

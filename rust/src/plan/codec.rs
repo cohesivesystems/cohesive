@@ -2947,16 +2947,44 @@ pub(in crate::plan) mod placement {
 }
 
 pub(crate) mod runtime {
+    #[cfg(feature = "host")]
+    use super::Target;
     #[cfg(feature = "databases")]
-    use super::{RootedSpec, SchemaMapping, Target};
+    use super::{RootedSpec, SchemaMapping};
     use crate::plan::Object;
     use serde::{Deserialize, Serialize};
+    #[cfg(feature = "databases")]
+    pub(crate) const CHANGE_FEED_FAMILY: &str = "{\"id\":\"cohesive/change-feed\",\"revision\":1}";
+    #[cfg(feature = "databases")]
+    pub(crate) const PGOUTPUT_PROFILE: &str = "{\"capabilities\":{\"requiresReceipt\":true,\"resourceKind\":\"postgres\"},\"family\":{\"id\":\"cohesive/change-feed\",\"revision\":1},\"provider\":{\"id\":\"postgres/pgoutput\",\"revision\":1},\"schema\":{\"id\":\"postgres/logical-replication\",\"revision\":1}}";
+    #[cfg(any(feature = "mongodb", all(test, feature = "databases")))]
+    pub(crate) const MONGO_PROFILE: &str = "{\"capabilities\":{\"requiresReceipt\":false,\"resourceKind\":\"mongodb\"},\"family\":{\"id\":\"cohesive/change-feed\",\"revision\":1},\"provider\":{\"id\":\"mongodb/change-stream\",\"revision\":1},\"schema\":{\"id\":\"mongodb/empty\",\"revision\":1}}";
     #[cfg(feature = "host")]
     pub(crate) const REVISION_HEADER: &str = "x-cohesive-revision";
     #[cfg(feature = "host")]
     pub(crate) const SYNC_LIMIT: usize = 100;
     pub(crate) const ISSUE_LIMIT: usize = 32;
     pub(crate) const ROWS: &str = "rows";
+
+    #[cfg(feature = "host")]
+    #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(bound(deserialize = "F: Deserialize<'de>"))]
+    #[serde(deny_unknown_fields)]
+    pub(crate) struct AdapterProfile<F> {
+        pub(crate) family: Target,
+        pub(crate) provider: Target,
+        pub(crate) schema: Target,
+        pub(crate) capabilities: F,
+    }
+
+    #[cfg(feature = "host")]
+    #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(bound(deserialize = "F: Deserialize<'de>"))]
+    #[serde(deny_unknown_fields)]
+    pub(crate) struct AdapterSelection<F> {
+        pub(crate) profile: AdapterProfile<F>,
+        pub(crate) settings: serde_json::Value,
+    }
 
     #[cfg(feature = "host")]
     #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -3113,22 +3141,26 @@ pub(crate) mod runtime {
     }
 
     #[cfg(feature = "host")]
+    #[doc = "Direct rooted refresh. Supply at least one complete logical row."]
     #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
     #[serde(deny_unknown_fields)]
-    pub(crate) struct RootedChange {
-        pub(crate) input: String,
+    pub struct RootedChange {
+        #[doc = "Logical root or child collection in the mapping."]
+        pub input: String,
+        #[doc = "Required for updates and deletes, omitted on insert."]
         #[serde(
             default,
             skip_serializing_if = "Option::is_none",
             deserialize_with = "crate::plan::model::present"
         )]
-        pub(crate) before: Option<serde_json::Value>,
+        pub before: Option<serde_json::Value>,
+        #[doc = "Required for updates and inserts, omitted on delete."]
         #[serde(
             default,
             skip_serializing_if = "Option::is_none",
             deserialize_with = "crate::plan::model::present"
         )]
-        pub(crate) after: Option<serde_json::Value>,
+        pub after: Option<serde_json::Value>,
     }
 
     #[cfg(feature = "host")]
@@ -3306,43 +3338,65 @@ pub(crate) mod runtime {
 
     #[cfg(feature = "databases")]
     #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
-    pub(crate) enum ChangeFeedProvider {
-        #[serde(rename = "mongo")]
-        Mongo(crate::plan::codec::placement::RootedTable),
-        #[serde(rename = "pgoutput")]
-        Pgoutput(crate::plan::codec::placement::RootedTable, String, String),
+    #[serde(deny_unknown_fields)]
+    pub(crate) struct FeedCapabilities {
+        #[serde(rename = "resourceKind")]
+        pub(crate) resource_kind: String,
+        #[serde(rename = "requiresReceipt")]
+        pub(crate) requires_receipt: bool,
     }
 
     #[cfg(feature = "databases")]
     #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
     #[serde(deny_unknown_fields)]
-    pub(crate) struct ChangeFeedBinding {
-        pub(crate) id: String,
-        pub(crate) provider: ChangeFeedProvider,
+    pub(crate) struct LogicalReplication {
+        pub(crate) publication: String,
+        pub(crate) slot: String,
     }
 
     #[cfg(feature = "databases")]
     #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
-    pub(crate) enum SubscriptionSource {
+    #[serde(deny_unknown_fields)]
+    pub(crate) struct FeedPlacement {
+        pub(crate) mapping: crate::plan::codec::placement::RootedTable,
+        pub(crate) adapter: AdapterSelection<FeedCapabilities>,
+    }
+
+    #[cfg(feature = "databases")]
+    #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(bound(deserialize = "F: Deserialize<'de>"))]
+    #[serde(deny_unknown_fields)]
+    pub(crate) struct ChangeFeedBinding<F> {
+        pub(crate) id: String,
+        pub(crate) provider: F,
+    }
+
+    #[cfg(feature = "databases")]
+    #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+    pub(crate) enum SubscriptionSource<F> {
         #[serde(rename = "feeds")]
-        Feeds(Vec<ChangeFeedBinding>),
+        Feeds(Vec<ChangeFeedBinding<F>>),
         #[serde(rename = "postgres")]
         Postgres(String),
     }
 
     #[cfg(feature = "databases")]
+    #[doc = "Portable checkpoint envelope. Only the owning provider interprets the token."]
     #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
     #[serde(deny_unknown_fields)]
-    pub(crate) struct ChangeFeedCursor {
-        pub(crate) scope: String,
-        pub(crate) token: String,
+    pub struct ChangeFeedCursor {
+        #[doc = "Physical source incarnation and admitted schema."]
+        pub scope: String,
+        #[doc = "Opaque position interpreted only by the selected provider."]
+        pub token: String,
     }
 
     #[cfg(feature = "databases")]
     #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(bound(deserialize = "F: Deserialize<'de>"))]
     #[serde(deny_unknown_fields)]
-    pub(crate) struct SubscriptionPlacement {
-        pub(crate) source: SubscriptionSource,
+    pub(crate) struct SubscriptionPlacement<F> {
+        pub(crate) source: SubscriptionSource<F>,
         pub(crate) publication: SubscriptionStore,
     }
 
@@ -3351,7 +3405,7 @@ pub(crate) mod runtime {
     #[serde(deny_unknown_fields)]
     pub(crate) struct SubscriptionDeployment {
         pub(crate) subscription: Subscription,
-        pub(crate) placement: SubscriptionPlacement,
+        pub(crate) placement: SubscriptionPlacement<FeedPlacement>,
     }
 
     #[cfg(feature = "databases")]
