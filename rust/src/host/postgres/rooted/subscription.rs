@@ -1,4 +1,4 @@
-//! Durable maintenance over retained logs or native change streams.
+//! Durable maintenance over retained logs or independent change feeds.
 //! One PostgreSQL authority owns the subscriber's keyed results and progress.
 //! No connection or in-memory progress is required to survive an attempt.
 mod feed;
@@ -132,7 +132,8 @@ impl PostgresSubscription {
         })
     }
 
-    /// Required logical source resources in polling order and the publication resource.
+    /// Source domains and the publication resource. Independent feeds contribute
+    /// one domain per feed in ID order, so a shared domain can appear repeatedly.
     pub fn resources(&self) -> (Vec<&str>, &str) {
         let names = match &self.source {
             Sources::Retained(name) => vec![name.as_str()],

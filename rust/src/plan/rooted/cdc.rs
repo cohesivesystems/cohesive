@@ -59,8 +59,24 @@ impl MaintenancePlan {
         }
         // Lean canonicalizes declarations before fingerprinting. A reordered
         // artifact must never choose a different round-robin schedule.
-        if !bindings.is_sorted_by(|a, b| a.id < b.id) {
-            return Err("expected unique change feed IDs in canonical order".into());
+        for pair in bindings.windows(2) {
+            let (a, b) = (&pair[0], &pair[1]);
+            if a.id == b.id {
+                let input = |binding: &ChangeFeedBinding| match &binding.provider {
+                    ChangeFeedProvider::Pgoutput(t, ..) | ChangeFeedProvider::Mongo(t) => {
+                        t.input.clone()
+                    }
+                };
+                return Err(format!(
+                    "duplicate change feed ID {} for inputs {} and {}",
+                    a.id,
+                    input(a),
+                    input(b)
+                ));
+            }
+            if a.id > b.id {
+                return Err("expected change feed IDs in canonical order".into());
+            }
         }
         let mut slots = BTreeSet::new();
         let mut resources = BTreeSet::new();
@@ -128,7 +144,7 @@ impl MaintenancePlan {
                                 Kind::Text => 25,
                                 Kind::Integer => 20,
                                 Kind::Flag => 16,
-                                _ => return Err(format!("unsupported native field {field}")),
+                                _ => return Err(format!("unsupported pgoutput field {field}")),
                             };
                             Ok((field.clone(), physical, oid))
                         })
@@ -149,7 +165,7 @@ impl MaintenancePlan {
                     }
                     mongo.insert(table.domain.clone());
                     #[cfg(not(feature = "mongodb"))]
-                    return Err("native MongoDB feeds require the mongodb feature".into());
+                    return Err("MongoDB change feeds require the mongodb feature".into());
                     #[cfg(feature = "mongodb")]
                     {
                         let fields = backfill::document_fields(&table, input)?;

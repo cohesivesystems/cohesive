@@ -176,7 +176,7 @@ structure SubscriptionState where
 
 end Portable.Wire.Runtime
 
-export Portable.Wire.Runtime (ChangeFeedBinding)
+export Portable.Wire.Runtime (ChangeFeedBinding ChangeFeedProvider)
 
 /-- Bind a mapped change source. The logical input name is the default
 feed identity. Supply a distinct ID to name its checkpoint explicitly. -/
@@ -357,7 +357,7 @@ private def bindFeeds (spec : Wire.Runtime.Subscription)
     | .view q => q.sources.map Prod.fst
     | .migration ms => ms.flatMap fun (m : Wire.SchemaMapping) => m.projection.sources.map Prod.fst
   let mut covered := []
-  let mut ids : Std.HashSet String := {}
+  let mut ids : Std.HashMap String String := {}
   let mut slots := []
   let mut publications := []
   let mut postgres := [destination]
@@ -365,9 +365,10 @@ private def bindFeeds (spec : Wire.Runtime.Subscription)
   let mut resources := []
   for feed in feeds do
     checkName "feed ID" feed.id
-    if ids.contains feed.id then throw s!"duplicate change feed ID {feed.id}"
-    ids := ids.insert feed.id
     let t := feed.provider.mapping
+    if let some prior := ids[feed.id]? then
+      throw s!"duplicate change feed ID {feed.id} for inputs {prior} and {t.input}"
+    ids := ids.insert feed.id t.input
     checkName "feed resource" t.domain
     let some i := inputs.find? (fun (i : Wire.MappingSource) => i.name == t.input) | throw s!"unknown feed {t.input}"
     if covered.contains i.name || resources.contains (t.domain, t.table) then

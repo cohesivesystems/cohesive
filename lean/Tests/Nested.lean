@@ -179,7 +179,7 @@ def syncSearch := subscription "search" {
   return (Lean.toJson a).compress == (Lean.toJson b).compress) matches .ok true
 #guard LoadSearch.changes.realize {
   source := .feeds (changeFeed (.pgoutput loadsTable "loads_pub" "loads_search") "stops" :: feeds.tail)
-  publication := .postgres "warehouse" } matches .error "duplicate change feed ID stops"
+  publication := .postgres "warehouse" } matches .error "duplicate change feed ID stops for inputs loads and stops"
 #guard LoadSearch.changes.realize {
   source := .feeds (changeFeed (.pgoutput loadsTable "loads_pub" "loads_search") "bad/id" :: feeds.tail)
   publication := .postgres "warehouse" } matches .error _

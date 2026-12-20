@@ -1,4 +1,4 @@
-//! One bounded turn across independent feeds. Commit the native cursor and the
+//! One bounded turn across independent feeds. Commit the provider cursor and the
 //! logical page together. A reader never uses the local counter as a resume token.
 #[cfg(feature = "mongodb")]
 mod mongo;

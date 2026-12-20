@@ -1,6 +1,7 @@
 """Cold-worker CDC conformance on a real logical WAL source and replica set."""
 from contextlib import contextmanager
 import argparse
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -97,6 +98,22 @@ def exercise(bin_dir):
         # always use input names, including for the renamed Load feed.
         cursors = json.loads(target("SELECT state->'cursors' FROM cohesive_sync_publications"))
         assert set(cursors) == {"load-events", "stops", "facilities"}, cursors
+        # Preserve the binding and recompute the digest so recovery exercises
+        # the cursor identity check itself. Restore the fixture before polling.
+        pin, state = json.loads(target(
+            "SELECT json_build_array(binding,state) FROM cohesive_sync_publications"))
+        def save_state():
+            digest = hashlib.sha256(canonical([pin, state])).hexdigest()
+            payload = json.dumps(state)
+            target(f"UPDATE cohesive_sync_publications SET state=$state${payload}$state$,digest='{digest}'")
+
+        positions = state["cursors"]
+        positions["loads"] = positions.pop("load-events")
+        save_state()
+        run("status", "subscription cursor identities changed")
+        positions["load-events"] = positions.pop("loads")
+        save_state()
+        assert run("status") == initial
         model = json.loads(artifact.read_bytes())["model"]
         feeds = model["placement"]["source"]["feeds"]
         assert [f["id"] for f in feeds] == ["facilities", "load-events", "stops"]
@@ -109,7 +126,7 @@ def exercise(bin_dir):
         run("status", "canonical order", repack())
         feeds.reverse()
         feeds[1]["id"] = "facilities"
-        run("status", "unique change feed IDs", repack())
+        run("status", "duplicate change feed ID facilities for inputs facilities and loads", repack())
         feeds[1]["id"] = "other-loads"
         run("poll", "incompatible subscription", repack())
         assert run("provision") == initial

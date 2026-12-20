@@ -26,7 +26,9 @@ section
 open Lean
 private def eventsKeyword := Parser.nonReservedSymbol "events" (includeIdent := true)
 
+/-- Subscribe to every producer of a named event contract. -/
 scoped macro:lead eventsKeyword event:term:max : term => `(Stream.events $event)
+/-- Subscribe to the named event from one checked producer. -/
 scoped syntax:lead atomic(eventsKeyword ident "from") ident : term
 macro_rules
   | `(events $event:ident from $op:ident) => `(eventsFrom $event $op)
