@@ -151,7 +151,15 @@ internal sealed record EventDeclaration(ShapeId EntityId, ExecutionDefinitionId 
         {
             FieldPath path;
             if (step is UpdateTransitionNode update)
+            {
+                if (substitution is not null && substitution.TryRestore(update, out var restored))
+                {
+                    // Do not retain the original assignment's command parameters or locals.
+                    replay.Add(restored);
+                    continue;
+                }
                 path = update.Path;
+            }
             else if (step is not LetTransitionNode let || !locals.TryGetValue(let.Binding, out path))
                 continue;
             replay.Add(substitution?.Rewrite(step, path) ?? step);

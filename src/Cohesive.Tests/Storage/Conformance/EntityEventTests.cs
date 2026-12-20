@@ -196,15 +196,26 @@ public sealed class EntityEventTests
     [PostgresRelationQueryCompilerTests.NativePostgresFact]
     public Task DerivedFactsAreAuthoritative() => Verify(History.Derived);
 
-    enum History { Patches, Explicit, Derived }
+    [PostgresRelationQueryCompilerTests.NativePostgresFact]
+    public Task FinalValuesAreAuthoritative() => Verify(History.Final);
+
+    public sealed record StockReceived(int PreviousUnits, int NewUnits);
+
+    enum History { Patches, Explicit, Derived, Final }
 
     static async Task Verify(History history)
     {
-        var derived = history == History.Derived;
+        var derived = history is History.Derived or History.Final;
         var runtime = EntityRuntime.For(Entity).EventSourced().Audit(a => a.Field(x => x.Units, "Stock"));
         var derivedAdjust = Entity.Transition<Delta, bool>(new("stock/receive"), new("1"), t => t
             .Set(s => s.Units, (s, d) => s.Units + d.Amount)
             .Emit(Entity.Event(new("stock/added"), new("1"))).Return(true));
+        if (history == History.Final)
+            derivedAdjust = Entity.Transition<Delta, bool>(new("stock/receive"), new("1"), t => t
+                .Set(s => s.Units, (s, d) => s.Units + d.Amount)
+                .Emit(Entity.Event<StockReceived>(new("stock/received"), new("1")), e => e
+                    .Before(f => f.PreviousUnits, s => s.Units)
+                    .After(f => f.NewUnits, s => s.Units)).Return(true));
         var notice = InteractionContractAuthoring.CreateDomainEvent<StockAdded>(new("notify"), new("1"));
         var withNotice = Entity.Transition<Delta, bool>(new("stock/notify"), new("1"), t => t
             .Set(s => s.Units, (s, d) => s.Units + d.Amount)
@@ -271,7 +282,8 @@ public sealed class EntityEventTests
             await using var bodies = db.CreateCommand($"SELECT convert_from(body,'UTF8') FROM {table}__events WHERE position=2");
             var text = Assert.IsType<string>(await bodies.ExecuteScalarAsync());
             Assert.DoesNotContain("secret", text);
-            Assert.Equal(history != History.Patches, text.Contains("stock/added", StringComparison.Ordinal));
+            Assert.Equal(history is History.Explicit or History.Derived, text.Contains("stock/added", StringComparison.Ordinal));
+            Assert.Equal(history == History.Final, text.Contains("stock/received", StringComparison.Ordinal));
             await Assert.ThrowsAsync<PostgresException>(() => Execute($"UPDATE {table} SET units=99"));
             await Assert.ThrowsAsync<PostgresException>(() => Execute($"DELETE FROM {table}__events"));
             await Execute($"BEGIN; SET LOCAL session_replication_role=replica; DELETE FROM {table}; COMMIT");

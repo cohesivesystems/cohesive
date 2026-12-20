@@ -822,6 +822,8 @@ public sealed class TransitionReferenceInterpreterTests
             [],
             Sequence(
                 "root",
+                new EmitTransitionNode(new("emit-eligible"), InteractionReference(),
+                    Expr.Field(TransitionBindingIds.After, "eligible")),
                 new UpdateTransitionNode(new("set-raw"), FieldPath.FromField("raw"), new SetTransitionPatch(Expr.Const(10))),
                 Outcome("outcome", TransitionOutcomeDisposition.Applied, "ok")),
             [new(new("eligible-invariant"), Expr.Eq(Expr.Field("eligible"), Expr.Const(true)))]);
@@ -857,11 +859,17 @@ public sealed class TransitionReferenceInterpreterTests
         Assert.Equal(System.Text.Json.JsonSerializer.Serialize(full), System.Text.Json.JsonSerializer.Serialize(fromOrdinal));
         Assert.Equal(TransitionDecisionKind.Applied, full.Kind);
         Assert.Equal(["raw", "normalized", "eligible"], full.Patch.Select(static patch => patch.Path.ToString()));
+        Assert.Equal(ObservationValue.FromBool(true), Assert.Single(full.Emissions).Payload.Value);
         AssertTraceOrder(
             full,
             TransitionTraceEventKind.PatchExecuted,
             TransitionTraceEventKind.DerivedFieldRecomputed,
             TransitionTraceEventKind.InvariantEvaluated);
+        AssertTraceOrder(
+            full,
+            TransitionTraceEventKind.DerivedFieldRecomputed,
+            TransitionTraceEventKind.InvariantEvaluated,
+            TransitionTraceEventKind.EmissionProduced);
     }
 
     [Fact]

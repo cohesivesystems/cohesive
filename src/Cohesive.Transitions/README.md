@@ -60,7 +60,8 @@ public sealed record ApproveRun(bool Approved);
 
 The shape and the restricted expressions produce the same canonical Transition IR as explicit entities and direct IR
 authoring. Compile the document once and reuse its plan. Invocation expressions read the original observation;
-ordered patches produce a candidate observation, and invariants check that candidate. Neither authoring nor execution
+ordered patches produce a candidate observation, and invariants check that candidate. Event payloads
+can explicitly select the validated candidate with `After`. Neither authoring nor execution
 mutates the record. [POCO authoring and execution](POCO_AUTHORING.md) covers materialization, names, value-object
 contracts, and the supported subset.
 
@@ -284,6 +285,46 @@ names at every level. A compatible whole-record mapping retains all its members 
 descendant reads. Map individual leaves for a narrower contract. Mapping a parent and its
 child simultaneously is ambiguous and rejected. Use explicit projections and reducers for
 collection traversal, nullable intermediate records or algebraic transformations.
+
+### Capturing the resulting balance
+
+When the event should record the balance actually reached, declare that field on the event.
+The conversion rule then appears only in the assignment.
+
+```csharp
+using Cohesive.Transitions.Authoring;
+
+var accounts = new DomainModelBuilder().Entity<Account>("accounts");
+var posted = accounts.Event<BalancePosted>();
+var pay = accounts.Transition<Pay, bool>(new("post"), new("1"), t => t
+    .Set(s => s.Balance, (s, c) => s.Balance - c.Payment.Amount * c.Payment.ExchangeRate)
+    .Emit(posted, e => e
+        .Before(f => f.PreviousBalance, s => s.Balance)
+        .After(f => f.NewBalance, s => s.Balance)
+        .Map(f => f.Debit, (before, after, c) => before.Balance - after.Balance)
+        .Map(f => f.Currency, c => c.Payment.Currency))
+    .Return(true));
+
+record Account(decimal Balance);
+record Pay(Payment Payment);
+record Payment(decimal Amount, decimal ExchangeRate, string Currency);
+record BalancePosted(decimal PreviousBalance, decimal NewBalance, decimal Debit, string Currency);
+```
+
+Starting at 300, a payment of 100 EUR at 1.15 produces `BalancePosted(300, 185, 115, "EUR")`.
+Debit measures the net decrease. If the same transition also applies fees, that difference
+includes the fees. Store the converted payment separately when the distinction matters.
+
+`Before` reads the admitted observation. A payload that reads `After` waits for all assignments,
+derived field recomputation, invariants and machine validation, even if Emit appears first.
+A rejected transition skips that payload. Ordinary emissions keep their existing evaluation
+timing. The resulting intents retain their declared order.
+
+A direct final field mapping covers a Set or Increment at the exact same path. The generated
+evolution sets Balance from NewBalance and drops locals used only by the original calculation.
+PreviousBalance and Debit are additional context. Replay does not invert a computed difference
+or infer a replacement from a parent or child path. Other assignments still need sufficient
+event data.
 
 ### Mapping diagnostics
 

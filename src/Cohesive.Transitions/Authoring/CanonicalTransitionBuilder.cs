@@ -109,13 +109,13 @@ public class TransitionSequenceBuilder<TEntity, TInput, TOutcome>
     /// <exception cref="InvalidOperationException">A derived event must be unique and at the root.</exception>
     /// <remarks>When the producer is compiled, population and replay errors raise EventMappingException.</remarks>
     public TransitionSequenceBuilder<TEntity, TInput, TOutcome> Emit<TFact>(EntityEvent<TEntity, TFact> fact,
-        Action<EventMapping<TInput, TFact>>? configure = null,
+        Action<EventMapping<TEntity, TInput, TFact>>? configure = null,
         [CallerFilePath] string sourceFile = "", [CallerLineNumber] int sourceLine = 0,
         [CallerMemberName] string sourceMember = "") where TFact : notnull
     {
         ArgumentNullException.ThrowIfNull(fact);
         CheckEvent(fact.Declaration);
-        var mapping = new EventMapping<TInput, TFact>(Context.TranslateEventSource);
+        var mapping = new EventMapping<TEntity, TInput, TFact>(Context.TranslateEventSource);
         configure?.Invoke(mapping);
         var payload = new DeclaredPayload(fact.Contract.Document,
             (ObjectTypeRef)fact.Contract.Definition.Payload.Contract.Type!,
@@ -1557,7 +1557,8 @@ internal sealed class TransitionAuthoringContext<TEntity, TInput, TOutcome>
     internal ShapeId EntityId => entityShape.Id;
 
     internal Expr TranslateEventSource(LambdaExpression source) =>
-        translator.Translate(Expression.Lambda(source.Body, Expression.Parameter(typeof(TEntity)), source.Parameters[0]));
+        source.Parameters.Count == 3 ? translator.TranslateEvent(source) :
+            translator.Translate(Expression.Lambda(source.Body, Expression.Parameter(typeof(TEntity)), source.Parameters[0]));
 
     internal string ResolveEventMember(LambdaExpression member) =>
         TranslateEventSource(member)

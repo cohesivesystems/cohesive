@@ -16,6 +16,8 @@ internal sealed class TransitionExpressionTranslator<TEntity, TParameters> where
     readonly ClrMemberPathResolver? memberPathResolver;
     ParameterExpression? currentStateParameter;
     ParameterExpression? currentSnapshotParameter;
+    ParameterExpression? eventBefore;
+    ParameterExpression? eventAfter;
 
     public TransitionExpressionTranslator(
         EntityDefinition entityDefinition,
@@ -96,6 +98,20 @@ internal sealed class TransitionExpressionTranslator<TEntity, TParameters> where
             cardinality = nested.Cardinality;
         }
         return true;
+    }
+
+    internal Expr TranslateEvent(LambdaExpression source)
+    {
+        eventBefore = source.Parameters[0];
+        eventAfter = source.Parameters[1];
+        try
+        {
+            return Translate(source.Body, Expression.Parameter(typeof(TEntity)), source.Parameters[2]);
+        }
+        finally
+        {
+            eventBefore = eventAfter = null;
+        }
     }
 
     public Expr Translate(LambdaExpression lambda)
@@ -274,6 +290,10 @@ internal sealed class TransitionExpressionTranslator<TEntity, TParameters> where
 
     Expr TranslateMember(MemberExpression member, ParameterExpression entityParameter, ParameterExpression parametersParameter, Type? constantTypeHint = null)
     {
+        if (eventBefore is not null && TryResolvePocoPath(member, eventBefore, out var before))
+            return Expr.Field(TransitionBindingIds.Before, before);
+        if (eventAfter is not null && TryResolvePocoPath(member, eventAfter, out var after))
+            return Expr.Field(TransitionBindingIds.After, after);
         if (TryResolveEntityFieldReference(member, entityParameter, out var field))
             return new FieldExpr(CreateFieldPath(field));
 

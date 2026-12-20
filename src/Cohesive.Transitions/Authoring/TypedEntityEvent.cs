@@ -32,7 +32,7 @@ public sealed class EntityEvent<TEntity, TFact> where TEntity : notnull where TF
 /// <summary>Explicit portable command expressions for declared event properties.</summary>
 /// <typeparam name="TInput">Command input.</typeparam>
 /// <typeparam name="TFact">Declared event payload.</typeparam>
-public sealed class EventMapping<TInput, TFact>
+public class EventMapping<TInput, TFact>
 {
     readonly Func<LambdaExpression, Expr> translate;
     internal EventMapping(Func<LambdaExpression, Expr> translate) => this.translate = translate;
@@ -47,6 +47,12 @@ public sealed class EventMapping<TInput, TFact>
     public EventMapping<TInput, TFact> Map<TValue>(
         Expression<Func<TFact, TValue>> target, Expression<Func<TInput, TValue>> source)
     {
+        Add(target, source);
+        return this;
+    }
+
+    private protected void Add<TValue>(Expression<Func<TFact, TValue>> target, LambdaExpression source)
+    {
         ArgumentNullException.ThrowIfNull(source);
         var path = FieldPath.Capture(target, static (_, members) =>
             new([.. members.Select(m => FieldPathSegment.ForField(DefaultClrTypeRefMapper.GetSerializedMemberName(m)))]));
@@ -59,6 +65,65 @@ public sealed class EventMapping<TInput, TFact>
         if (value is BindingExpr)
             throw new ArgumentException("Select individual command properties instead of the entire command.", nameof(source));
         Sources.Add(path, value);
+    }
+}
+
+/// <summary>Event expressions with separate original state, final candidate and input bindings.</summary>
+/// <typeparam name="TEntity">Entity state.</typeparam>
+/// <typeparam name="TInput">Command input.</typeparam>
+/// <typeparam name="TFact">Event payload.</typeparam>
+public sealed class EventMapping<TEntity, TInput, TFact> : EventMapping<TInput, TFact>
+{
+    internal EventMapping(Func<LambdaExpression, Expr> translate) : base(translate) { }
+
+    /// <inheritdoc cref="EventMapping{TInput,TFact}.Map{TValue}"/>
+    public new EventMapping<TEntity, TInput, TFact> Map<TValue>(
+        Expression<Func<TFact, TValue>> target, Expression<Func<TInput, TValue>> source)
+    {
+        Add(target, source);
+        return this;
+    }
+
+    /// <summary>Read the observation that was admitted, independent of assignment order.</summary>
+    /// <typeparam name="TValue">Event field type.</typeparam>
+    /// <param name="target">Event property path.</param>
+    /// <param name="source">Expression over the original entity.</param>
+    /// <returns>This mapping.</returns>
+    /// <exception cref="ArgumentException">The mapping is invalid or overlaps another target.</exception>
+    public EventMapping<TEntity, TInput, TFact> Before<TValue>(
+        Expression<Func<TFact, TValue>> target, Expression<Func<TEntity, TValue>> source)
+    {
+        ArgumentNullException.ThrowIfNull(source);
+        Add(target, Expression.Lambda(source.Body, source.Parameters[0],
+            Expression.Parameter(typeof(TEntity)), Expression.Parameter(typeof(TInput))));
+        return this;
+    }
+
+    /// <summary>Read the validated final state. A direct field read can supply a replacement during replay.</summary>
+    /// <typeparam name="TValue">Event field type.</typeparam>
+    /// <param name="target">Event property path.</param>
+    /// <param name="source">Expression over the final candidate.</param>
+    /// <returns>This mapping.</returns>
+    /// <exception cref="ArgumentException">The mapping is invalid or overlaps another target.</exception>
+    public EventMapping<TEntity, TInput, TFact> After<TValue>(
+        Expression<Func<TFact, TValue>> target, Expression<Func<TEntity, TValue>> source)
+    {
+        ArgumentNullException.ThrowIfNull(source);
+        Add(target, Expression.Lambda(source.Body, Expression.Parameter(typeof(TEntity)),
+            source.Parameters[0], Expression.Parameter(typeof(TInput))));
+        return this;
+    }
+
+    /// <summary>Compute an event member from the prior state, final state and command, in that order.</summary>
+    /// <typeparam name="TValue">Event field type.</typeparam>
+    /// <param name="target">Event property path.</param>
+    /// <param name="source">Portable expression over before, after and input.</param>
+    /// <returns>This mapping.</returns>
+    /// <exception cref="ArgumentException">The mapping is invalid or overlaps another target.</exception>
+    public EventMapping<TEntity, TInput, TFact> Map<TValue>(
+        Expression<Func<TFact, TValue>> target, Expression<Func<TEntity, TEntity, TInput, TValue>> source)
+    {
+        Add(target, source);
         return this;
     }
 }

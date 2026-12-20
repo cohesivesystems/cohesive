@@ -98,6 +98,20 @@ internal sealed class EventSubstitution(ExecutionDefinitionId id, Expr populatio
 {
     internal Expr Population { get; } = population;
 
+    // A direct final value is a sufficient replacement for an assignment to that exact
+    // path. Computed differences and ancestor/descendant matches do not establish this.
+    internal bool TryRestore(UpdateTransitionNode update, out TransitionNode restored)
+    {
+        if (update.Operation is SetTransitionPatch or IncrementTransitionPatch &&
+            targets.TryGetValue(Expr.Field(TransitionBindingIds.After, update.Path), out var source))
+        {
+            restored = new UpdateTransitionNode(update.Id, update.Path, new SetTransitionPatch(source));
+            return true;
+        }
+        restored = update;
+        return false;
+    }
+
     internal TransitionNode Rewrite(TransitionNode step, FieldPath affected)
     {
         Expr RewriteValue(Expr expr)

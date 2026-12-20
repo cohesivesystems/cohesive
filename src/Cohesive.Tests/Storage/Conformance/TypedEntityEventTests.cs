@@ -1,6 +1,8 @@
 using System.Text.Json.Serialization;
 using Cohesive.Execution;
 using Cohesive.Storage;
+using Cohesive.Transitions.Authoring;
+using Cohesive.Transitions.Compilation;
 using Cohesive.Transitions.Execution;
 using Cohesive.Transitions.IR;
 
@@ -196,5 +198,75 @@ public sealed class TypedEntityEventTests
             e.Map(f => f.Details.Amount, c => c.Amount).Map(f => f.Details, c => c)));
         Assert.Throws<ArgumentException>(() => Pay(fact, e => e
             .Map(x => x.OriginalAmount, c => c.Amount).Map(x => x.OriginalAmount, c => c.ExchangeRate)));
+    }
+
+    public sealed record BalancePosted(decimal PreviousBalance, decimal NewBalance, decimal Debit, string Currency);
+
+    [Fact]
+    public void CapturesFinalBalanceEvenWhenEmissionPrecedesAssignmentAndReplaysWithoutCommandOrLocal()
+    {
+        var fact = Accounts.Event<BalancePosted>();
+        var command = Accounts.Transition<Payment, bool>(new("pay"), new("1"), t =>
+        {
+            t.Emit(fact, e => e
+                .Before(f => f.PreviousBalance, s => s.Balance)
+                .After(f => f.NewBalance, s => s.Balance)
+                .Map(f => f.Debit, (before, after, c) => before.Balance - after.Balance));
+            var balance = t.Let(new("calc"), new("balance"), (s, c) => s.Balance - c.Amount * c.ExchangeRate);
+            t.Set(new("write"), s => s.Balance, balance).Return(true);
+        });
+        CheckReplay(command, new BalancePosted(300, 185, 115, "EUR"));
+        var replay = command.DerivedEvent!.Evolution.GetDefinition<TransitionDefinition>();
+        Assert.Empty(replay.Body.Steps.OfType<LetTransitionNode>());
+        var update = Assert.Single(replay.Body.Steps.OfType<UpdateTransitionNode>());
+        Assert.Equal(Expr.Param("NewBalance"), Assert.IsType<SetTransitionPatch>(update.Operation).Value);
+    }
+
+    [Fact]
+    public void FailedInvariantPrecedesEvaluationOfFinalStatePayload()
+    {
+        var command = Accounts.Transition<Payment, bool>(new("pay"), new("1"), t => t
+            .Invariant(new("positive"), s => s.Balance > 0m)
+            .Set(s => s.Balance, (s, c) => s.Balance - c.Amount)
+            .Emit(Accounts.Event<BalancePosted>(), e => e
+                .Before(f => f.PreviousBalance, s => s.Balance)
+                .After(f => f.NewBalance, s => s.Balance)
+                .Map(f => f.Debit, (before, after, c) => c.Amount / after.Balance))
+            .Return(true));
+        var plan = command.Compile().Plan!;
+        var decision = TransitionReferenceInterpreter.DecideFullState(plan, new("pay"),
+            PortableValue.Concrete(plan.Definition.Input, ObservationValue.FromObject(new Payment(100, 1m, "EUR", "private"))),
+            PortableValue.Concrete(plan.Definition.Observation, ObservationValue.FromObject(new Account(100))));
+        Assert.Empty(decision.Emissions);
+        Assert.Equal(TransitionExecutionDiagnosticCodes.InvariantViolated, Assert.Single(decision.Diagnostics).Code);
+    }
+
+    public sealed record Ledger(decimal Balance, string Name, string PrivateNote);
+    public sealed record PostedToLedger(decimal NewBalance, string Name);
+
+    [Fact]
+    public void SparseReadsPreserveUnchangedFieldsAndAuthoredEmissionOrder()
+    {
+        var ledgers = new DomainModelBuilder().Entity<Ledger>("ledgers");
+        var notice = InteractionContractAuthoring.CreateDomainEvent<Account>(new("notify"), new("1"));
+        var command = ledgers.Transition<Payment, bool>(new("pay"), new("1"), t => t
+            .Emit(ledgers.Event<PostedToLedger>(), e => e
+                .After(f => f.NewBalance, s => s.Balance)
+                .After(f => f.Name, s => s.Name))
+            .Set(s => s.Balance, (s, c) => c.Amount)
+            .Emit(notice, (s, c) => new Account(s.Balance)).Return(true));
+        var plan = command.Compile().Plan!;
+        var decision = TransitionReferenceInterpreter.DecideSparse(plan, new("pay"),
+            PortableValue.Concrete(plan.Definition.Input, ObservationValue.FromObject(new Payment(100, 1m, "EUR", "private"))),
+            [
+                new(TransitionObservationAccess.At(FieldPath.Parse("Balance")),
+                    PortableValue.Concrete(new(new ScalarTypeRef(ScalarTypeKind.Decimal)), ObservationValue.FromDecimal(300m))),
+                new(TransitionObservationAccess.At(FieldPath.Parse("Name")),
+                    PortableValue.Concrete(new(new ScalarTypeRef(ScalarTypeKind.String)), ObservationValue.FromString("cash")))
+            ]);
+        Assert.Equal(TransitionDecisionKind.Applied, decision.Kind);
+        Assert.Collection(decision.Emissions,
+            fact => Assert.Equal(ObservationValue.FromObject(new PostedToLedger(100, "cash")), fact.Payload.Value),
+            original => Assert.Equal(ObservationValue.FromObject(new Account(300)), original.Payload.Value));
     }
 }
