@@ -13,6 +13,10 @@ calls and reads, or omit `fulfill` for the full graph.
 [Flows](Flows.lean) links two private warehouse subscribers and checks which
 channel configuration can serve both. Run `lake build Examples.Flows` and
 `lake env lean Tests/Flows.lean` to inspect the typed flows and rejection reasons.
+[Multiplex](Multiplex.lean) compares a shared ordered connection with separate sessions.
+Run `lake build Examples.Proofs.ReliableChannel Examples.Proofs.Multiplex` and
+`lake env lean Tests/Multiplex.lean` to inspect loss, retransmission and channel
+[assessment](../design/Interactions.md#composing-a-reliable-channel-over-datagrams).
 [Receivers](Receivers.lean) maps published stock facts to a keyed transition
 and a workflow start. Run `lake env lean --run Examples/Receivers.lean --inspect` to
 inspect source and sink ports, worker policy, required facilities and channel evidence.

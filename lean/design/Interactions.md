@@ -247,6 +247,86 @@ accepts only the checked relational subset described below.
 Cross-catalog pinning, general projections between arbitrary ports, composing several
 channels for one flow and automatic placement remain planned.
 
+## Composing a reliable channel over datagrams
+
+[Study #1211](https://github.com/cohesivesystems/cohesive/issues/1211)
+asks whether two logical streams can progress independently on one ordered
+connection. Run the [experiment](../Examples/Multiplex.lean) from `lean/`.
+
+```sh
+lake build Examples.Proofs.ReliableChannel Examples.Proofs.Multiplex
+lake env lean Tests/Multiplex.lean
+```
+
+The client interleaves two messages on each stream. Stream 1 sends the
+same value twice. Losing its first message leaves a hole at position zero.
+The receiver gets the remaining positions in order 3, 1, 1, 2. The two
+copies of position 1 occupy one buffer slot. All three distinct positions
+wait for the missing message, including both messages on stream 3.
+
+| Schedule | Visible on stream 1 | Visible on stream 3 | Sender knows through |
+| --- | --- | --- | --- |
+| Shared connection, gap | `[]` | `[]` | 0 units |
+| Retransmit position 0, lose the ACK | `[7, 7]` | `[9, 10]` | 0 units |
+| Retransmit again, deliver the ACK | `[7, 7]` | `[9, 10]` | 4 units |
+| Separate sessions, original gap | `[]` | `[9, 10]` | 0 units on either session |
+
+**The order of composition matters.** Demultiplexing after reassembly
+inherits the shared gap. Splitting first and reassembling per stream removes
+that particular dependency. Separate sessions can still compete for capacity
+or share an outage. This example establishes no general scheduling guarantee.
+
+### What the proofs cover
+
+The [reference machine](../Examples/ReliableChannel.lean) starts with one
+finite batch on a live connection. Every action selects an in-flight packet
+by slot or supplies a timer expiry. A later slot can be delivered first.
+The network may lose, delay, reorder or duplicate data and ACKs. It cannot
+forge or modify them. The receiver only sees the segments it receives.
+The sender retains the input and retries its oldest unacknowledged position.
+
+The [Lean proofs](../Examples/Proofs/ReliableChannel.lean) quantify over
+all finite schedules and payload types.
+
+* `ordered` and `monotone` show that visible output is a growing prefix
+  of the input. `duplicate_suppressed` covers old positions and
+  `stream_ordered` projects the prefix property through any stream ID.
+* `acknowledged_prefix` bounds sender confirmation by receiver delivery.
+  This boundary says nothing about processing or durable application state.
+* `recover` constructs a sufficient continuation after any finite disruption.
+  A clean round fires a timeout, delivers the retransmission and delivers
+  its ACK. At most one such round per outstanding unit suffices. A network
+  that drops every retry can prevent delivery indefinitely.
+
+The [assessment checks](../Examples/Proofs/Multiplex.lean) use the existing
+`Channel.assess`. The study profiles cite these results manually. Under
+arbitrary loss the first profile supplies order and duplicate suppression.
+The second adds `reliableRetry` on the assumption that the session survives
+and clean rounds occur until completion. It satisfies one direction requesting
+`.protocolExactlyOnce`. Grouping two directions requires `.independentFlows`,
+which both profiles lack. The restock example still needs durable pending work
+and destination receipts. These profiles are fixtures outside deployment.
+The planner checks declared facilities and does not verify theorem references.
+
+### Scope and C# reconciliation
+
+The [C# provider tests](../../src/Cohesive.Tests/ExecutionKernel/ChannelProviderProtocolConformanceTests.cs)
+separate framing, delivery, session continuity and application atomicity.
+The [request and settlement tests](../../src/Cohesive.Tests/ExecutionKernel/ChannelAtomicAndRequestReplyCutConformanceTests.cs)
+also distinguish receipt, admission and checkpointing. Here a position
+identifies one unit for the life of a connection. A retry after reconnect
+requires a separate application identity and settlement protocol.
+
+The unit can be a byte or a whole tagged frame. The latter abstracts away
+encoding and fragmentation. This Lean study models one data direction and
+reverse ACKs. It omits handshake, wraparound, adaptive timers, congestion
+and receive windows, stream lifecycle, RPC replies and restart. The lists
+keep replay and proofs simple at the cost of repeated linear scans. There
+is no TCP or HTTP/2 wire implementation, portable protocol IR or Rust
+deployment change. A future protocol lowering would need explicit timed
+feedback and a way to distinguish independent routing from independent
+progress before admitting shared carriers on weaker requirements.
+
 ## Temporal relations and flow destinations
 
 [Stage 4](https://github.com/cohesivesystems/cohesive/issues/1197) introduced
