@@ -64,7 +64,7 @@ public sealed class EntityEventTests
     public Task DailySumMigratesRetainedFactsAndSurvivesRetryAndRollback()
     {
         var runtime = EntityRuntime.For(Entity).EventSourced().Record(Adjust, (_, d) => new StockAdded(d.Amount), Added);
-        return VerifyDailySum(runtime, Adjust, runtime.EventsOf(Added));
+        return VerifyDailySum(runtime, Adjust, runtime.EventsOf(Added), amount => new Delta(amount));
     }
 
     [PostgresRelationQueryCompilerTests.NativePostgresFact]
@@ -75,11 +75,27 @@ public sealed class EntityEventTests
             .Set(s => s.Units, (s, d) => s.Units + d.Amount)
             .Emit(added, e => e.Map(f => f.Units, d => d.Amount)).Return(true));
         var runtime = EntityRuntime.For(Entity).EventSourced().Record(adjust);
-        return VerifyDailySum(runtime, adjust, runtime.EventsOf(added));
+        return VerifyDailySum(runtime, adjust, runtime.EventsOf(added), amount => new Delta(amount));
     }
 
-    static async Task VerifyDailySum(EntityRuntime<Item> runtime, Transition<Item, Delta, bool> producer,
-        EntityEventRelation<Item, StockAdded> events)
+    public sealed record Shipment(int Shipped, int Damaged, string PrivateNote);
+    public sealed record Arrival(Shipment Shipment);
+
+    [PostgresRelationQueryCompilerTests.NativePostgresFact]
+    public Task ComputedFactsSupportQueryAndIncrementalDailySum()
+    {
+        var added = Entity.Event<StockAdded>();
+        var receive = Entity.Transition<Arrival, bool>(new("unload"), new("1"), t => t
+            .Set(s => s.Units, (s, c) => s.Units + (c.Shipment.Shipped - c.Shipment.Damaged))
+            .Emit(added, e => e.Map(f => f.Units, c => c.Shipment.Shipped - c.Shipment.Damaged))
+            .Return(true));
+        var runtime = EntityRuntime.For(Entity).EventSourced().Record(receive);
+        return VerifyDailySum(runtime, receive, runtime.EventsOf(added),
+            amount => new Arrival(new Shipment(amount + 3, 3, "internal")));
+    }
+
+    static async Task VerifyDailySum<TInput>(EntityRuntime<Item> runtime, Transition<Item, TInput, bool> producer,
+        EntityEventRelation<Item, StockAdded> events, Func<int, TInput> input)
     {
         var sum = events.SumByUtcDay(x => x.Units);
         await using var db = NpgsqlDataSource.Create(Environment.GetEnvironmentVariable("COHESIVE_POSTGRES_TEST_CONNECTION_STRING")!);
@@ -106,7 +122,7 @@ public sealed class EntityEventTests
             var adjust = storage.PrepareTransition(Entity, producer);
             Task Change(string partition, int amount, bool abort = false) => storage.InTransactionAsync(async tx =>
             {
-                await adjust.ApplyAsync(tx, Context, partition, "x", new(amount), new("adjust"));
+                await adjust.ApplyAsync(tx, Context, partition, "x", input(amount), new("adjust"));
                 if (abort) throw new OperationCanceledException("injected");
                 return true;
             });

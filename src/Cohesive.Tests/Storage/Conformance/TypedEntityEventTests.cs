@@ -2,6 +2,7 @@ using System.Text.Json.Serialization;
 using Cohesive.Execution;
 using Cohesive.Storage;
 using Cohesive.Transitions.Execution;
+using Cohesive.Transitions.IR;
 
 namespace Cohesive.Tests.Storage.Conformance;
 
@@ -23,13 +24,15 @@ public sealed class TypedEntityEventTests
             .Set(s => s.Balance, (s, c) => s.Balance - c.Amount * c.ExchangeRate)
             .Emit(fact, map).Return(true));
 
-    static void CheckReplay(Transition<Account, Payment, bool> producer, object expectedPayload)
+    static void CheckReplay<TInput>(Transition<Account, TInput, bool> producer, object expectedPayload, object? command = null)
     {
         var policy = EntityRuntime.For(Accounts).EventSourced().Record(producer).Events!;
         var prior = Accounts.Definition.CreateState("a", ObservationValue.FromObject(new Account(300)).Fields!).Snapshot;
         var opening = policy.Apply(null, policy.Prepare(null, new(prior)));
-        var plan = producer.Compile().Plan!;
-        var input = ObservationValue.FromObject(new Payment(100, 1.15m, "EUR", "private"));
+        var compiled = producer.Compile();
+        Assert.True(compiled.IsSuccessful, string.Join(Environment.NewLine, compiled.Validation.Diagnostics.Select(d => d.Message)));
+        var plan = compiled.Plan!;
+        var input = ObservationValue.FromObject(command ?? new Payment(100, 1.15m, "EUR", "private"));
         var decision = TransitionReferenceInterpreter.DecideFullState(plan, new("pay"),
             PortableValue.Concrete(plan.Definition.Input, input),
             PortableValue.Concrete(plan.Definition.Observation, prior.Observation.Value));
@@ -101,11 +104,96 @@ public sealed class TypedEntityEventTests
         Assert.Throws<ArgumentException>(() => runtime.Record(Pay(fact)));
     }
 
+    public sealed record Converted(decimal ConvertedAmount, string Currency);
+    public sealed record Request([property: JsonPropertyName("input")] Payment Payment);
+    public sealed record Posted([property: JsonPropertyName("paid")] Converted Details);
+    public sealed record PublicPayment(decimal Amount, decimal ExchangeRate);
+    public sealed record Receipt([property: JsonPropertyName("input")] PublicPayment Payment);
+    public sealed record FullReceipt(Payment Details);
+
     [Fact]
-    public void RejectsComputedAndDuplicateOverrides()
+    public void ReplacesTheProductBeforeCheckingItsPrivateOperands()
+    {
+        var command = Pay(Accounts.Event<Converted>(), e =>
+            e.Map(f => f.ConvertedAmount, c => c.Amount * c.ExchangeRate));
+        CheckReplay(command, new Converted(115m, "EUR"));
+        var replay = command.DerivedEvent!.Evolution.GetDefinition<TransitionDefinition>();
+        var update = Assert.IsType<UpdateTransitionNode>(replay.Body.Steps[0]);
+        var debit = Assert.IsType<SetTransitionPatch>(update.Operation);
+        Assert.Equal(Expr.Sub(Expr.Field("Balance"), Expr.Param("ConvertedAmount")), debit.Value);
+    }
+
+    public sealed record Breakdown(decimal Debit, decimal Amount, decimal Rate);
+
+    [Fact]
+    public void CompleteExpressionWinsEvenWhenBothOperandsAreAlsoMapped()
+    {
+        var command = Pay(Accounts.Event<Breakdown>(), e => e
+            .Map(f => f.Rate, c => c.ExchangeRate)
+            .Map(f => f.Debit, c => c.Amount * c.ExchangeRate));
+        CheckReplay(command, new Breakdown(115m, 100, 1.15m));
+        var replay = command.DerivedEvent!.Evolution.GetDefinition<TransitionDefinition>();
+        var update = Assert.IsType<UpdateTransitionNode>(replay.Body.Steps[0]);
+        Assert.Equal(Expr.Sub(Expr.Field("Balance"), Expr.Param("Debit")),
+            Assert.IsType<SetTransitionPatch>(update.Operation).Value);
+    }
+
+    [Fact]
+    public void NestedComputedFieldsUseSerializedPathsAndSubstituteInsideLocals()
+    {
+        var posted = Accounts.Event<Posted>();
+        var command = Accounts.Transition<Request, bool>(new("post"), new("1"), t =>
+        {
+            var balance = t.Let(new("calc"), new("balance"),
+                (s, c) => s.Balance - c.Payment.Amount * c.Payment.ExchangeRate);
+            t.Set(new("write"), s => s.Balance, balance)
+                .Emit(posted, e => e
+                    .Map(f => f.Details.ConvertedAmount, c => c.Payment.Amount * c.Payment.ExchangeRate)
+                    .Map(f => f.Details.Currency, c => c.Payment.Currency)).Return(true);
+        });
+        CheckReplay(command, new { paid = new Converted(115m, "EUR") },
+            new Request(new Payment(100, 1.15m, "EUR", "private")));
+        var replay = command.DerivedEvent!.Evolution.GetDefinition<TransitionDefinition>();
+        var local = Assert.IsType<LetTransitionNode>(replay.Body.Steps[0]);
+        Assert.Equal(Expr.Sub(Expr.Field("Balance"), Expr.Field(TransitionBindingIds.Input, "paid.ConvertedAmount")), local.Value);
+    }
+
+    [Fact]
+    public void NestedConventionProjectsOnlyDeclaredMembersAndWholeRecordRenamesPreserveSuffixes()
+    {
+        var request = new Request(new Payment(100, 1.15m, "EUR", "private"));
+        var narrow = Accounts.Transition<Request, bool>(new("narrow"), new("1"), t => t
+            .Set(s => s.Balance, (s, c) => s.Balance - c.Payment.Amount * c.Payment.ExchangeRate)
+            .Emit(Accounts.Event<Receipt>()).Return(true));
+        CheckReplay(narrow, new { input = new PublicPayment(100, 1.15m) }, request);
+        var whole = Accounts.Transition<Request, bool>(new("whole"), new("1"), t => t
+            .Set(s => s.Balance, (s, c) => s.Balance - c.Payment.Amount * c.Payment.ExchangeRate)
+            .Emit(Accounts.Event<FullReceipt>(), e => e.Map(f => f.Details, c => c.Payment)).Return(true));
+        CheckReplay(whole, new FullReceipt(request.Payment), request);
+    }
+
+    [Fact]
+    public void AComputedFieldCoversOnlyExactOccurrences()
+    {
+        var fact = Accounts.Event<Converted>();
+        var mismatch = Assert.Throws<EventMappingException>(() => Pay(fact,
+            e => e.Map(f => f.ConvertedAmount, c => c.ExchangeRate * c.Amount)));
+        Assert.Equal(EventMappingException.Replay, mismatch.Code);
+        var missing = Assert.Throws<EventMappingException>(() => Accounts.Transition<Request, bool>(new("fee"), new("1"), t => t
+            .Set(s => s.Balance, (s, c) => s.Balance - c.Payment.Amount * c.Payment.ExchangeRate - c.Payment.Amount)
+            .Emit(fact, e => e.Map(f => f.ConvertedAmount, c => c.Payment.Amount * c.Payment.ExchangeRate)
+                .Map(f => f.Currency, c => c.Payment.Currency)).Return(true)));
+        Assert.Equal(EventMappingException.Replay, missing.Code);
+        Assert.Equal("input.Amount", missing.Field);
+        Assert.Contains("Balance", missing.Message);
+    }
+
+    [Fact]
+    public void RejectsOverlappingAndDuplicateOverrides()
     {
         var fact = Accounts.Event<Renamed>();
-        Assert.Throws<ArgumentException>(() => Pay(fact, e => e.Map(x => x.OriginalAmount, c => c.Amount * 2)));
+        Assert.Throws<ArgumentException>(() => Pay(Accounts.Event<FullReceipt>(), e =>
+            e.Map(f => f.Details.Amount, c => c.Amount).Map(f => f.Details, c => c)));
         Assert.Throws<ArgumentException>(() => Pay(fact, e => e
             .Map(x => x.OriginalAmount, c => c.Amount).Map(x => x.OriginalAmount, c => c.ExchangeRate)));
     }

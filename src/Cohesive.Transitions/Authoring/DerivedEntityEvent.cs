@@ -112,8 +112,8 @@ internal sealed record EventDeclaration(ShapeId EntityId, ExecutionDefinitionId 
 
         if (steps.OfType<EmitTransitionNode>().Any(e => e.Contract.DefinitionId == Id))
             throw new ArgumentException($"A derived event '{Id.Value}' must have one emission per command.");
-        var parameters = Declared?.Bind(command);
-        var (type, replay) = Slice(command, metadata, parameters);
+        var substitution = Declared?.Bind(command);
+        var (type, replay) = Slice(command, metadata, substitution);
         var payload = new ValueContract(type);
         var provenance = new ExecutionProvenance(new("cohesive.transitions.events/v1"), new(Id.Value), DocumentOrigin.Generated);
         var contract = Declared?.Document ?? InteractionContractDocuments.Create(Id, Revision,
@@ -121,20 +121,20 @@ internal sealed record EventDeclaration(ShapeId EntityId, ExecutionDefinitionId 
         var validation = InteractionContractDocuments.Validate(contract);
         if (!validation.IsValid)
             throw new ArgumentException(string.Join(Environment.NewLine, validation.Diagnostics.Select(d => d.Message)));
-        var expression = new CallExpr(ExprFunctionNames.Object,
-            [.. type.Fields.SelectMany(f => new[] { Expr.Const(f.Name), Expr.Param(Declared?.Source(f.Name) ?? f.Name) })], payload.Type);
+        var expression = substitution?.Population ?? new CallExpr(ExprFunctionNames.Object,
+            [.. type.Fields.SelectMany(f => new[] { Expr.Const(f.Name), Expr.Param(f.Name) })], payload.Type);
         var emit = new EmitTransitionNode(new("event/emit"), contract.Reference, expression);
         register(emit, Source);
         var body = new SequenceTransitionNode(command.Body.Id, steps.Insert(Index, emit));
         var updated = new TransitionDefinition(command.Input, command.Observation, command.Outcome,
             command.Preconditions, body, command.Invariants);
 
-        var evolution = BuildEvolution(payload, command.Observation, replay, provenance, parameters);
+        var evolution = BuildEvolution(payload, command.Observation, replay, provenance);
         return (updated, new(EntityId, contract, evolution));
     }
 
     (ObjectTypeRef Type, List<TransitionNode> Updates) Slice(
-        TransitionDefinition command, TransitionAuthoringMetadata metadata, ReplayParameters? parameters)
+        TransitionDefinition command, TransitionAuthoringMetadata metadata, EventSubstitution? substitution)
     {
         // Analyze the complete body so a declaration cannot omit assignments authored after Emit.
         var source = TransitionDefinitionDocuments.Create(metadata.DefinitionId, metadata.RevisionId, command, metadata.Provenance);
@@ -154,18 +154,14 @@ internal sealed record EventDeclaration(ShapeId EntityId, ExecutionDefinitionId 
                 path = update.Path;
             else if (step is not LetTransitionNode let || !locals.TryGetValue(let.Binding, out path))
                 continue;
-            replay.Add(step);
+            replay.Add(substitution?.Rewrite(step, path) ?? step);
             foreach (var site in sites[step.Id])
             {
                 var analysis = site.Analysis;
-                if (analysis.BindingUses.Any(b => b.Binding == TransitionBindingIds.Input) ||
-                    analysis.Requirements.Fields.Any(f => f.Binding == TransitionBindingIds.Input))
+                if (substitution is null && (analysis.BindingUses.Any(b => b.Binding == TransitionBindingIds.Input) ||
+                    analysis.Requirements.Fields.Any(f => f.Binding == TransitionBindingIds.Input)))
                     throw new NotSupportedException("Select direct command fields for replay. Whole or nested input reads require an explicit event mapping.");
-                foreach (var parameter in analysis.Requirements.Parameters)
-                {
-                    parameters?.Require(parameter, path);
-                    fields?.Add(parameter);
-                }
+                fields?.UnionWith(analysis.Requirements.Parameters);
                 foreach (var local in analysis.Requirements.Bindings)
                     locals.TryAdd(local, path);
                 foreach (var field in analysis.Requirements.Fields)
@@ -184,7 +180,7 @@ internal sealed record EventDeclaration(ShapeId EntityId, ExecutionDefinitionId 
     }
 
     ExecutionDefinitionDocument BuildEvolution(ValueContract payload, ValueContract observation,
-        List<TransitionNode> replay, ExecutionProvenance provenance, ReplayParameters? parameters)
+        List<TransitionNode> replay, ExecutionProvenance provenance)
     {
         // Producer node IDs and result contracts must not change the identity of a replay rule.
         var nodes = replay.Select((step, i) =>
@@ -192,10 +188,8 @@ internal sealed record EventDeclaration(ShapeId EntityId, ExecutionDefinitionId 
             var id = new ExecutionNodeId(FormattableString.Invariant($"event/step/{i}"));
             return step switch
             {
-                UpdateTransitionNode update => (TransitionNode)new UpdateTransitionNode(id, update.Path,
-                    parameters?.Rewrite(update.Operation) ?? update.Operation),
-                LetTransitionNode local => new LetTransitionNode(id, local.Binding, local.Contract,
-                    parameters?.Rewrite(local.Value) ?? local.Value),
+                UpdateTransitionNode update => (TransitionNode)new UpdateTransitionNode(id, update.Path, update.Operation),
+                LetTransitionNode local => new LetTransitionNode(id, local.Binding, local.Contract, local.Value),
                 _ => throw new InvalidOperationException()
             };
         });

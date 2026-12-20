@@ -242,9 +242,50 @@ OriginalAmount on the event, change the record and replace the emission with
 .Emit(applied, e => e.Map(f => f.OriginalAmount, c => c.Amount))
 ```
 
-Map takes direct properties. It overrides the name convention for that target only. The
-reducer reads OriginalAmount wherever the state update read Amount, including through locals.
-Computed mappings and nested paths require an explicit projection and reducer.
+Map overrides the name convention for that target only. The reducer reads OriginalAmount
+wherever the state update read Amount, including through locals.
+
+### Storing a computed result
+
+A typed event can retain a calculation instead of the inputs used to obtain it. Both selectors
+can traverse nested properties. The target must be a property path and the source must lower
+to a portable command expression.
+
+```csharp
+using Cohesive.Transitions.Authoring;
+
+var accounts = new DomainModelBuilder().Entity<Account>("accounts");
+var posted = accounts.Event<PaymentPosted>();
+var pay = accounts.Transition<Pay, bool>(new("post"), new("1"), t => t
+    .Set(s => s.Balance, (s, c) => s.Balance - c.Payment.Amount * c.Payment.ExchangeRate)
+    .Emit(posted, e => e
+        .Map(f => f.Details.Debit, c => c.Payment.Amount * c.Payment.ExchangeRate)
+        .Map(f => f.Details.Currency, c => c.Payment.Currency))
+    .Return(true));
+
+record Account(decimal Balance);
+record Pay(Payment Payment);
+record Payment(decimal Amount, decimal ExchangeRate, string Currency, string PrivateNote);
+record PaymentPosted(Posting Details);
+record Posting(decimal Debit, string Currency);
+```
+
+For 100 EUR at 1.15 the event contains only Details.Debit (115) and Details.Currency (EUR).
+The generated evolution reads `s.Balance - f.Details.Debit`. It never needs the original
+rate or PrivateNote. Choose a contract that also retains the original terms if needed for audit.
+
+Substitution uses the largest matching expression in the portable IR before descending into
+its operands. Operand order and grouping matter. A separate use of Amount still needs a
+mapping. Each mapped expression runs at emission, even when a conditional state update
+would skip it. Include any necessary guards in the mapped expression itself.
+
+Nested construction supports required single records. Matching paths use serialized member
+names at every level. A compatible whole-record mapping retains all its members and supplies
+descendant reads. Map individual leaves for a narrower contract. Mapping a parent and its
+child simultaneously is ambiguous and rejected. Use explicit projections and reducers for
+collection traversal, nullable intermediate records or algebraic transformations.
+
+### Mapping diagnostics
 
 Authoring raises `EventMappingException` with `EventId`, `Field` and a stable `Code`.
 
@@ -287,7 +328,7 @@ Replaying the event performs that calculation without checking authorization or 
   is a portable object contract. No generated CLR record or assembly is required.
 - Include accepts direct input members. Names are deduplicated and sorted ordinally. Review
   inferred fields before publishing. An entire selected object includes all its members.
-  Reads through a nested command path or of the whole command require explicit mapping.
+  For nested command paths use a declared CLR event with Map. Whole-command replay needs an explicit reducer.
 - One derived event can cover a straight-line body of updates, locals and emissions ending in
   an applied outcome. The declaration covers the whole body, including later updates. Use
   explicit contracts and evolutions for creation, branching bodies and machine transitions.

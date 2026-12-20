@@ -100,7 +100,7 @@ public class TransitionSequenceBuilder<TEntity, TInput, TOutcome>
     /// <summary>Populate a declared event by serialized member name and derive its replay rule.</summary>
     /// <typeparam name="TFact">Declared payload type.</typeparam>
     /// <param name="fact">Event on this entity.</param>
-    /// <param name="configure">Optional overrides for direct property mappings.</param>
+    /// <param name="configure">Optional property paths and computed command expressions.</param>
     /// <param name="sourceFile">Source file for provenance.</param>
     /// <param name="sourceLine">Source line for provenance.</param>
     /// <param name="sourceMember">Source member for provenance.</param>
@@ -115,11 +115,11 @@ public class TransitionSequenceBuilder<TEntity, TInput, TOutcome>
     {
         ArgumentNullException.ThrowIfNull(fact);
         CheckEvent(fact.Declaration);
-        var mapping = new EventMapping<TInput, TFact>();
+        var mapping = new EventMapping<TInput, TFact>(Context.TranslateEventSource);
         configure?.Invoke(mapping);
         var payload = new DeclaredPayload(fact.Contract.Document,
             (ObjectTypeRef)fact.Contract.Definition.Payload.Contract.Type!,
-            mapping.Sources.ToImmutableDictionary(StringComparer.Ordinal));
+            mapping.Sources.ToImmutableDictionary());
         Declaration = new(fact.EntityId, fact.Id, fact.Revision, ImmutableHashSet<string>.Empty, steps.Count,
             Context.Source(sourceFile, sourceLine, sourceMember, $"Event '{fact.Id.Value}'"), payload);
         return this;
@@ -1556,8 +1556,11 @@ internal sealed class TransitionAuthoringContext<TEntity, TInput, TOutcome>
 
     internal ShapeId EntityId => entityShape.Id;
 
+    internal Expr TranslateEventSource(LambdaExpression source) =>
+        translator.Translate(Expression.Lambda(source.Body, Expression.Parameter(typeof(TEntity)), source.Parameters[0]));
+
     internal string ResolveEventMember(LambdaExpression member) =>
-        translator.Translate(Expression.Lambda(member.Body, Expression.Parameter(typeof(TEntity)), member.Parameters[0]))
+        TranslateEventSource(member)
             is ParameterExpr parameter ? parameter.Parameter : throw new ArgumentException("Expected a command field.");
 
     public Expr Translate<TValue>(Expression<Func<TEntity, TInput, TValue>> expression) =>
