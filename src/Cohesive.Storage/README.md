@@ -999,3 +999,36 @@ of rule creates one audit revision even when the displayed winner is
 unchanged. Resolve from stored proposals on read, including amendments made
 while rollout was in progress. The policy set performs no writes, scheduling
 or external calls.
+
+### Preview a policy on a fixed population
+
+Read authorized revisions in one partition. Keep the subject IDs and
+revisions with the evaluation instant to reproduce the comparison later.
+
+```csharp
+var cuts = new List<ReconciliationSnapshot>();
+foreach (var (id, revision) in approvedOrders)
+{
+    var cut = await ReconciliationSnapshot.ReadAsync(reader, partition, id, revision,
+        cancellationToken: ct);
+    cuts.Add(cut ?? throw new InvalidOperationException("Missing approved revision."));
+}
+var impact = versions.Preview(vendorFirst.Rule, asOf, cuts);
+foreach (var row in impact.Rows.Where(x => x.ValueChanged || x.SourceChanged))
+    Console.WriteLine($"{row.Id} at {row.Revision} {row.Before.Rule} → {row.After.Rule}");
+```
+
+Both decisions use the same historical facts and instant. A missing winner
+differs from a winner with the default value. Values use the default equality
+comparer for the field type. A different source or override actor counts as
+a source change even when values agree. Affected subjects count once.
+All rows retain both decisions, including unchanged winners, exclusions and
+alternatives. The SDK rejects duplicate IDs, mixed partitions, unknown rules
+and missing required evidence.
+
+The caller authorizes and bounds the population, uses one entity reader
+and retains the rule definitions. Reading successive latest revisions
+does not guarantee a simultaneous database snapshot. Use a fixed revision
+list or obtain a consistent cut from storage when that guarantee matters.
+Preview performs no storage reads or writes. Approval and committing a
+policy remain separate application operations.

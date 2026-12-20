@@ -306,11 +306,18 @@ public sealed class ReconciliationSnapshot
 {
     readonly Dictionary<string, JsonElement> fields = new(StringComparer.Ordinal);
 
+    /// <summary>Subject identifier from the authorized timeline.</summary>
+    public string Id { get; }
+
+    internal string PartitionKey { get; }
+
     /// <summary>Subject-local visible revision. Zero is enrollment or creation.</summary>
     public int Revision { get; }
 
-    ReconciliationSnapshot(EntityAuditPolicy policy, EntityTimeline timeline, int revision)
+    ReconciliationSnapshot(EntityAuditPolicy policy, EntityTimeline timeline, string partitionKey, int revision)
     {
+        Id = timeline.Id;
+        PartitionKey = partitionKey;
         Revision = revision;
         var values = new Dictionary<string, JsonElement>(timeline.Opening);
         for (var i = 0; i < revision; i++)
@@ -353,6 +360,6 @@ public sealed class ReconciliationSnapshot
         ArgumentNullException.ThrowIfNull(reader);
         var timeline = await reader.ReadAsync(partitionKey, id, maximumSnapshots, cancellationToken).ConfigureAwait(false);
         if (timeline is null || revision < 0 || revision > timeline.Changes.Count) return null;
-        return new(reader.Policy, timeline, revision ?? timeline.Changes.Count);
+        return new(reader.Policy, timeline, partitionKey, revision ?? timeline.Changes.Count);
     }
 }

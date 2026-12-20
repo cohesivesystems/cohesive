@@ -32,6 +32,76 @@ public sealed class FieldReconciliationTests
         Conditional.VersionedBy(x => x.Policy, Preferred).LegacyWhen(x => x.Tier, "", Names);
 
     [Fact]
+    public void PreviewDistinguishesMissingFromDefaultAndEqualOverridesFromDifferentActors()
+    {
+        var absent = new FieldDecision<int>("count", "v1", ["manual"], null, []);
+        var present = absent with { Winner = new("manual", 0, null, "first") };
+        Assert.True(new FieldPolicyComparison<int>("a", 1, absent, present).ValueChanged);
+        Assert.True(new FieldPolicyComparison<int>("a", 1, present, absent).ValueChanged);
+        var replacement = present with { Winner = present.Winner! with { Actor = "second" } };
+        var change = new FieldPolicyComparison<int>("a", 1, present, replacement);
+        Assert.False(change.ValueChanged);
+        Assert.True(change.SourceChanged);
+    }
+
+    [Fact]
+    public async Task PreviewSeparatesValueSourceAndEligibilityChangesAndReplaysAnOldCut()
+    {
+        var runtime = EntityRuntime.For(Entity).Audit(Policies.Capture);
+        var repo = new InMemoryEntityOutboxRepository(runtime, EntityPartitionKeyPolicy.FromField(nameof(Listing.Tenant)));
+        var row = Start with { Tier = "premium", Issued = 100, Catalog = "C", CatalogVersion = 20 };
+        var rows = new[] { row, row with { Id = "tie", Vendor = "C" }, row with { Id = "locked", Editor = "E" },
+            row with { Id = "empty", Vendor = "", Catalog = "" }, row with { Id = "legacy", Tier = "" } };
+        var cuts = new List<ReconciliationSnapshot>();
+        foreach (var item in rows)
+        {
+            await repo.Upsert(OperationContext.Create(), item);
+            cuts.Add((await ReconciliationSnapshot.ReadAsync(repo.Audit, "a", item.Id))!);
+        }
+        var time = DateTimeOffset.FromUnixTimeSeconds(159);
+        var report = Policies.Preview(Preferred.Rule, time, cuts);
+        Assert.Equal(rows.Select(r => r.Id), report.Rows.Select(r => r.Id));
+        Assert.Equal((3, 2, 3), (report.Affected, report.ValueChanges, report.SourceChanges));
+        Assert.Equal("C", report.Rows[0].Before.Winner!.Value);
+        Assert.Equal(900, report.Rows[0].After.Winner!.Revision);
+        Assert.False(report.Rows[1].ValueChanged);
+        Assert.True(report.Rows[1].SourceChanged);
+        Assert.Equal("E", report.Rows[2].After.Winner!.Actor);
+        Assert.Null(report.Rows[3].After.Winner);
+        Assert.Equal(Names.Rule, report.Rows[4].Before.Rule);
+        var expired = Policies.Preview(Preferred.Rule, time.AddSeconds(1), cuts);
+        Assert.Equal(1, expired.Affected);
+        Assert.Equal("expired", Assert.Single(expired.Rows[0].After.Excluded).Reason);
+        await repo.Upsert(OperationContext.Create(), row with { Vendor = "Z" });
+        cuts[0] = (await ReconciliationSnapshot.ReadAsync(repo.Audit, "a", row.Id, 0))!;
+        Assert.Equal(JsonSerializer.Serialize(report), JsonSerializer.Serialize(Policies.Preview(Preferred.Rule, time, cuts)));
+        var latest = await ReconciliationSnapshot.ReadAsync(repo.Audit, "a", row.Id);
+        Assert.Equal("Z", Policies.Preview(Preferred.Rule, time, [latest!]).Rows[0].After.Winner!.Value);
+        Assert.Equal(1, latest!.Revision);
+    }
+
+    [Fact]
+    public async Task PreviewRejectsAmbiguousInputsAndValidatesTheTargetForEmptyScopes()
+    {
+        var now = DateTimeOffset.UnixEpoch;
+        Assert.Throws<InvalidOperationException>(() => Policies.Preview("missing", now, []));
+        Assert.Empty(Policies.Preview(Preferred.Rule, now, []).Rows);
+        var runtime = EntityRuntime.For(Entity).Audit(Policies.Capture);
+        var repo = new InMemoryEntityOutboxRepository(runtime, EntityPartitionKeyPolicy.FromField(nameof(Listing.Tenant)));
+        await repo.Upsert(OperationContext.Create(), Start);
+        await repo.Upsert(OperationContext.Create(), Start with { Tenant = "b", Id = "2" });
+        var a = (await ReconciliationSnapshot.ReadAsync(repo.Audit, "a", "1"))!;
+        var b = (await ReconciliationSnapshot.ReadAsync(repo.Audit, "b", "2"))!;
+        Assert.Throws<ArgumentException>(() => Policies.Preview(Preferred.Rule, now, [a, a]));
+        Assert.Throws<ArgumentException>(() => Policies.Preview(Preferred.Rule, now, [a, b]));
+        var withoutTier = new InMemoryEntityOutboxRepository(EntityRuntime.For(Entity).Audit(Names.Capture),
+            EntityPartitionKeyPolicy.FromField(nameof(Listing.Tenant)));
+        await withoutTier.Upsert(OperationContext.Create(), Start);
+        var incomplete = await ReconciliationSnapshot.ReadAsync(withoutTier.Audit, "a", "1");
+        Assert.Throws<InvalidOperationException>(() => Policies.Preview(Preferred.Rule, now, [incomplete!]));
+    }
+
+    [Fact]
     public async Task RecordedPoliciesSurviveReorderAndPreserveTheirOwnRequirements()
     {
         var runtime = EntityRuntime.For(Entity).Audit(Policies.Capture);
@@ -243,6 +313,12 @@ public sealed class FieldReconciliationTests
             var versioned = PostgresPersistenceBindings.Define(new("local"), b =>
                 b.Entity(EntityRuntime.For(Entity).Audit(a => Policies.Capture(Conditional.Capture(Names.Capture(a)))), mapping));
             Assert.True(await versioned.ExtendAuditAsync(db, before, new Dictionary<string, object?> { ["Policy"] = "" }));
+            var previewReader = (await versioned.BindAsync(db, "test")).Audit(Entity);
+            var cut = (await ReconciliationSnapshot.ReadAsync(previewReader, "a", "1"))!;
+            var instant = DateTimeOffset.FromUnixTimeSeconds(159);
+            var preview = Policies.Preview(Preferred.Rule, instant, [cut]);
+            Assert.Equal((1, 0, 1), (preview.Affected, preview.ValueChanges, preview.SourceChanges));
+            Assert.Equal(2, (await ReconciliationSnapshot.ReadAsync(previewReader, "a", "1"))!.Revision);
             await using var rollout = db.CreateCommand($"""
                 BEGIN;
                 UPDATE {table} SET policy='titles/v3';
@@ -255,7 +331,7 @@ public sealed class FieldReconciliationTests
             var prior = await ReconciliationSnapshot.ReadAsync(history, "a", "1", 2);
             var current = await ReconciliationSnapshot.ReadAsync(history, "a", "1");
             Assert.Equal(3, current!.Revision);
-            var instant = DateTimeOffset.FromUnixTimeSeconds(159);
+            Assert.Equal(JsonSerializer.Serialize(preview.Rows[0].After), JsonSerializer.Serialize(Policies.Explain(current, instant)));
             Assert.Equal("catalog", Policies.Explain(prior!, instant).Winner!.Source);
             Assert.Equal("vendor", Policies.Explain(current, instant).Winner!.Source);
         }
