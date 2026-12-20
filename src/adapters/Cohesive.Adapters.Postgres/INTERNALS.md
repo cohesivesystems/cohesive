@@ -28,6 +28,20 @@ provide partial semantic reconstruction: memory and canonical serialization cost
 aggregate. The ordered root manifest is also rewritten on a changed aggregate, although it is substantially smaller
 than the retained evidence it references.
 
+A store holds at most one previously verified document and its privately owned bytes by weak reference.
+On an exact aggregate match it can reuse the entire immutable decode. Across revisions it can recognize
+an unchanged ordered commit history or one insertion. The reader walks both top-level receipt arrays
+under the checkpoint depth limit, comparing entire object slices byte for byte. It checks separator
+positions because a JSON reader alone would accept noncanonical whitespace. A changed receipt, deletion
+or another insertion sends the entire aggregate through the usual strict decoder.
+
+For a match, only previously verified objects and their commas are omitted from a temporary JSON buffer.
+The strict decoder and canonical writer check every remaining byte, including the current checkpoint,
+envelope and any insertion. The aggregate constructor then checks the merged history, including ordinal
+identity order, uniqueness and agreement with the current instance. The temporary buffer never reaches
+the store or caller. Only complete documents from verified reads can become reuse candidates. Collection
+or concurrent replacement may cost a full decode. Reading, hashing and comparing still scale with total bytes.
+
 Repeated JSON suffixes can suppress cuts based on the low bits of the rolling Gear hash. Page generation now
 uses a high-bit threshold after the configured minimum. On a miss it selects the lowest hash in the bounded
 search window, excluding the first quarter of the maximum span from fallback candidates to bound rescanning.

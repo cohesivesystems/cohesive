@@ -118,6 +118,79 @@ public sealed class PostgresProcessDurableStoreTests
     }
 
     [Fact]
+    public void Paging_ReconstructsExactHistoryAcrossRevisionChangesAndInsertions()
+    {
+        var checkpoint = ProcessDurabilityTestFixture.Create().Checkpoint;
+        var paging = new PostgresProcessDurableStorePaging();
+        var options = new PostgresProcessDurableStoreOptions("authority/history");
+        var first = Receipt("commit/b");
+        var last = Receipt("commit/d");
+        var middle = Receipt("commit/c");
+        Check("2", first, last);
+        Check("3", first, last);
+        Check("4", first, middle, last);
+        Check("5", Receipt("commit/a"), first, middle, last);
+        Check("6", Receipt("commit/a"), first, middle, last, Receipt("commit/e"));
+        // Same identity, different snapshot. Reading a different root must never
+        // substitute an old receipt based on its id or the aggregate revision.
+        Check("6", Receipt("commit/a"), Receipt("commit/b", "2"), middle, last, Receipt("commit/e"));
+        Check("2", first, last);
+        Check("7", first, middle, last, Receipt("commit/e"));
+
+        ProcessDurableCommitReceiptDocument Receipt(string id, string revision = "1") =>
+            new(new(id), null, new(checkpoint, new(revision), null, []));
+
+        void Check(string revision, params ProcessDurableCommitReceiptDocument[] history)
+        {
+            var document = new ProcessDurableAggregateDocument(checkpoint, new(revision), null, 0, [], [], [.. history]);
+            var root = PostgresProcessDurableStorePaging.Page(document, options);
+            var pages = root.Pages.DistinctBy(page => page.Fingerprint)
+                .ToDictionary(page => page.Fingerprint, page => page.Content, StringComparer.Ordinal);
+            var actual = paging.Reconstruct(root.AggregateFingerprint, root.AggregateBytes, root.Manifest, pages, options);
+            Assert.Equal(Serialize(document), Serialize(actual));
+        }
+
+        static string Serialize(ProcessDurableAggregateDocument document) =>
+            ProcessDurableStoreJsonSerializer.Serialize(new(ProcessDurableStoreDocument.CurrentSchemaVersion, [document]));
+    }
+
+    [Fact]
+    public void Paging_RejectsNoncanonicalOrUnorderedHistoryEvenWithValidPageHashes()
+    {
+        var checkpoint = ProcessDurabilityTestFixture.Create().Checkpoint;
+        var snapshot = new ProcessDurableStoreSnapshot(checkpoint, ProcessStorageRevision.Initial, null, []);
+        var paging = new PostgresProcessDurableStorePaging();
+        var options = new PostgresProcessDurableStoreOptions("authority/verify",
+            minimumPageBytes: 1024, targetPageBytes: 65536, maximumPageBytes: 1024 * 1024);
+        var document = new ProcessDurableAggregateDocument(checkpoint, new("2"), null, 0, [], [],
+            [new(new("commit/b"), null, snapshot), new(new("commit/d"), null, snapshot)]);
+        var root = PostgresProcessDurableStorePaging.Page(document, options);
+        var json = Encoding.UTF8.GetString(root.Pages.SelectMany(page => page.Content).ToArray());
+        var receipt = Encoding.UTF8.GetString(Cohesive.Model.Serialization.StrictDocumentJson.GetCanonicalBytes(
+            document.CommitReceipts[0], ProcessDurableCheckpointJsonSerializer.CreateOptions()));
+        Assert.Contains(receipt + ",", json);
+        Read(json);
+        Assert.Throws<InvalidDataException>(() => Read(json.Replace(receipt + ",", receipt + ", ")));
+        Assert.Throws<InvalidDataException>(() => Read(json.Replace(receipt, " " + receipt)));
+        Assert.Throws<InvalidDataException>(() => Read(json.Replace(receipt, receipt + " ")));
+        Assert.Throws<InvalidDataException>(() => Read(json + " "));
+        Assert.Throws<InvalidDataException>(() => Read(json.Replace(receipt, receipt + ",{")));
+        Assert.Throws<ArgumentException>(() => Read(json.Replace(receipt, receipt + "," + receipt)));
+        var earlier = receipt.Replace("commit/b", "commit/a");
+        Assert.NotEqual(receipt, earlier);
+        Assert.Throws<ArgumentException>(() => Read(json.Replace(receipt, receipt + "," + earlier)));
+        Assert.Equal(2, Read(json).CommitReceipts.Length);
+
+        ProcessDurableAggregateDocument Read(string value)
+        {
+            var bytes = Encoding.UTF8.GetBytes(value);
+            var fingerprint = PostgresProcessDurableStorePaging.Fingerprint(bytes);
+            return paging.Reconstruct(fingerprint, bytes.Length, fingerprint,
+                new Dictionary<string, System.Collections.Immutable.ImmutableArray<byte>> { [fingerprint] = [.. bytes] }, options);
+        }
+    }
+
+    [Fact]
     public void Paging_EnforcesTheOptionalAggregateReconstructionBound()
     {
         var fixture = ProcessDurabilityTestFixture.Create(

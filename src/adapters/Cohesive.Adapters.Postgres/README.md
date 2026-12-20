@@ -1056,9 +1056,10 @@ reduce repeated writes while preserving atomic publication, canonical evidence a
 
 Each PostgreSQL store instance keeps a weak reference to its most recently decoded aggregate and canonical
 bytes. Every operation reads the current root and pages, enforces size limits and checks all fingerprints.
-Only a byte-for-byte match can reuse the immutable decoded document. Collection, process restart or a
-different aggregate triggers full decoding and canonical validation. Worker lease and fence checks still
-use the current transaction and provider clock.
+A byte-for-byte match can reuse the complete immutable document. When a lease changes or one new commit
+arrives, the reader can also [reuse identical receipt snapshots](INTERNALS.md#process-durability-authority).
+The complete history must still pass aggregate validation. Collection, restart or a different history
+shape falls back to a full decode. Worker lease and fence checks use the current transaction and provider clock.
 
 A load or replay with unchanged aggregate storage revision and terminal flag skips replacement paging.
 Every published mutation advances that revision. Changes and repairs to the terminal discovery flag

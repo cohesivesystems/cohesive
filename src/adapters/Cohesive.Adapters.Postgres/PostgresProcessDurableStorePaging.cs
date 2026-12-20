@@ -111,7 +111,8 @@ internal sealed class PostgresProcessDurableStorePaging
         // Always verify the current root and pages first. Only identical bytes may
         // share the immutable result of a prior successful canonical round trip.
         var prior = Volatile.Read(ref previous);
-        if (prior is not null && prior.TryGetTarget(out var entry)
+        Entry? entry = null;
+        if (prior is not null && prior.TryGetTarget(out entry)
             && content.AsSpan().SequenceEqual(entry.Content))
         {
             return entry.Aggregate;
@@ -120,8 +121,9 @@ internal sealed class PostgresProcessDurableStorePaging
         ProcessDurableAggregateDocument aggregate;
         try
         {
-            aggregate = JsonSerializer.Deserialize<ProcessDurableAggregateDocument>(content, JsonOptions)
-                ?? throw new JsonException("A PostgreSQL Process aggregate cannot deserialize to null.");
+            aggregate = entry is not null && !entry.Aggregate.CommitReceipts.IsEmpty
+                ? DecodeSuccessor(content, entry)
+                : DecodeCanonical(content);
         }
         catch (JsonException exception)
         {
@@ -129,14 +131,100 @@ internal sealed class PostgresProcessDurableStorePaging
                 "The PostgreSQL Process aggregate is not a valid canonical durable-store aggregate.",
                 exception);
         }
+        Volatile.Write(ref previous, new WeakReference<Entry>(new(content, aggregate)));
+        return aggregate;
+    }
+
+    static ProcessDurableAggregateDocument DecodeCanonical(ReadOnlySpan<byte> content)
+    {
+        var aggregate = JsonSerializer.Deserialize<ProcessDurableAggregateDocument>(content, JsonOptions)
+            ?? throw new JsonException("A PostgreSQL Process aggregate cannot deserialize to null.");
         var canonical = StrictDocumentJson.GetCanonicalBytes(aggregate, JsonOptions);
         if (!canonical.AsSpan().SequenceEqual(content))
         {
             throw new InvalidDataException(
                 "The PostgreSQL Process aggregate differs from its unique canonical JSON encoding.");
         }
-        Volatile.Write(ref previous, new WeakReference<Entry>(new(content, aggregate)));
         return aggregate;
+    }
+
+    // Lease changes retain all receipts. A commit can insert one at any ordinal.
+    // Keep only the new item in the temporary envelope, then let the authoritative
+    // aggregate constructor validate the complete ordered history and instance.
+    static ProcessDurableAggregateDocument DecodeSuccessor(ReadOnlySpan<byte> content, Entry prior)
+    {
+        var receipts = prior.Aggregate.CommitReceipts;
+        var old = new Utf8JsonReader(prior.Content, ReaderOptions);
+        var next = new Utf8JsonReader(content, ReaderOptions);
+        if (!FindHistory(ref old) || !FindHistory(ref next))
+            return DecodeCanonical(content);
+
+        int start = (int)next.BytesConsumed;
+        int inserted = -1;
+        Range insertion = default;
+        for (int i = 0; i < receipts.Length; i++)
+        {
+            if (!NextReceipt(ref old, out var known) ||
+                !NextReceipt(ref next, out var current))
+                return DecodeCanonical(content);
+            if (content[current].SequenceEqual(prior.Content.AsSpan(known)))
+                continue;
+            if (inserted >= 0 || !NextReceipt(ref next, out var following)
+                || !content[following].SequenceEqual(prior.Content.AsSpan(known)))
+                return DecodeCanonical(content);
+            inserted = i;
+            insertion = current;
+        }
+        if (inserted < 0 && content[(int)next.BytesConsumed..].StartsWith(","u8))
+        {
+            if (!NextReceipt(ref next, out insertion))
+                return DecodeCanonical(content);
+            inserted = receipts.Length;
+        }
+        var tail = content[(int)next.BytesConsumed..];
+        if (!tail.StartsWith("]"u8))
+            return DecodeCanonical(content);
+
+        // Only whole, previously verified objects and literal comma separators
+        // were removed. All other bytes must still round-trip exactly.
+        var added = content[insertion];
+        var reduced = GC.AllocateUninitializedArray<byte>(start + added.Length + tail.Length);
+        content[..start].CopyTo(reduced);
+        added.CopyTo(reduced.AsSpan(start));
+        tail.CopyTo(reduced.AsSpan(start + added.Length));
+        var changed = DecodeCanonical(reduced);
+        if (inserted >= 0)
+            receipts = receipts.Insert(inserted, changed.CommitReceipts.Single());
+        return new(changed.Checkpoint, changed.Revision, changed.WorkerLease, changed.LatestWorkerFence,
+            changed.LocalState, changed.LocalMutationReceipts, receipts);
+    }
+
+    static readonly JsonReaderOptions ReaderOptions = new() { MaxDepth = JsonOptions.MaxDepth };
+
+    static bool FindHistory(ref Utf8JsonReader reader)
+    {
+        if (!reader.Read() || reader.TokenType != JsonTokenType.StartObject)
+            return false;
+        while (reader.Read() && reader.TokenType == JsonTokenType.PropertyName)
+        {
+            if (reader.ValueTextEquals("commitReceipts"u8))
+                return reader.Read() && reader.TokenType == JsonTokenType.StartArray;
+            reader.Skip();
+        }
+        return false;
+    }
+
+    static bool NextReceipt(ref Utf8JsonReader reader, out Range receipt)
+    {
+        receipt = default;
+        // A JSON reader accepts whitespace. The canonical spelling permits exactly
+        // one comma between objects and no space on either side of the comma.
+        long expected = reader.BytesConsumed + (reader.TokenType == JsonTokenType.StartArray ? 0 : 1);
+        if (!reader.Read() || reader.TokenType != JsonTokenType.StartObject || reader.TokenStartIndex != expected)
+            return false;
+        reader.Skip();
+        receipt = (int)expected..(int)reader.BytesConsumed;
+        return true;
     }
 
     internal static ImmutableArray<string> ParseManifest(string manifest)

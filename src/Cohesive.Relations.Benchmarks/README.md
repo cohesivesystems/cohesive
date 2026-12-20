@@ -11,6 +11,10 @@ exercise the same semantic definitions, runtime evidence, and CLR DTO contracts.
 
 ## Benchmark groups
 
+- `PostgresCheckpointHistoryBenchmarks` alternates revisions with zero, eight or twenty immutable receipts.
+  Run `--filter '*PostgresCheckpointHistoryBenchmarks*' --job short` to compare fresh and repeated readers
+  on the same pages. Setup checks complete reconstructed fingerprints. Database I/O is excluded.
+
 - `PostgresPagePersistenceBenchmarks` compares one submission per page with groups of up to 16 using the
   same page SQL and a rollback after each invocation. Set `COHESIVE_POSTGRES_TEST_CONNECTION_STRING` to a
   disposable database and run `--filter '*PostgresPagePersistenceBenchmarks*' --job short`. This isolates
