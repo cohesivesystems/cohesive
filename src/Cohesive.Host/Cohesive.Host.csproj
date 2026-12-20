@@ -20,6 +20,7 @@
     <ProjectReference Include="..\Cohesive.Cli\Cohesive.Cli.csproj" />
     <ProjectReference Include="..\Cohesive.Configuration\Cohesive.Configuration.csproj" />
     <ProjectReference Include="..\Cohesive\Cohesive.csproj" />
+    <ProjectReference Include="..\Cohesive.Integrations\Cohesive.Integrations.csproj" />
     <ProjectReference Include="..\Cohesive.Processes\Cohesive.Processes.csproj" />
     <ProjectReference Include="..\Cohesive.Storage\Cohesive.Storage.csproj" />
   </ItemGroup>

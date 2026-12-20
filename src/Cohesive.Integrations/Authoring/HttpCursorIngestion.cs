@@ -1,0 +1,230 @@
+using System.Net;
+using System.Net.Http.Json;
+using System.Text.Json;
+using Cohesive.Contracts;
+using Cohesive.Execution;
+
+namespace Cohesive.Integrations.Authoring;
+
+/// <summary>Runs a live JSON GET feed through an acquire, publish, advance and settle Process.</summary>
+/// <typeparam name="TPage">JSON response, including its opaque continuation.</typeparam>
+/// <typeparam name="TRecord">One unit of idempotent publication.</typeparam>
+/// <remarks>Use a single active consumer per address. Publication and checkpointing are separate commits.
+/// A failed page can redeliver earlier records. Only the supplied ledger owns persistent progress.
+/// The Process and local completion receipts are transient. No remote acknowledgement is sent.</remarks>
+public sealed class HttpCursorIngestion<TPage, TRecord> where TPage : class
+{
+    readonly CursorProtocol<TPage> model;
+    readonly IngestionProcess process;
+    readonly IngestionLedgerAddress address;
+    readonly IIngestionLedger ledger;
+    readonly string format;
+    readonly Uri endpoint;
+    readonly Func<TPage, IReadOnlyList<TRecord>> records;
+    readonly Func<TPage, string?> nextCursor;
+    readonly Func<TRecord, CancellationToken, Task> publish;
+    readonly int maxConcurrency;
+    // Retain at most one exact selection. Repeated idle polls reuse its verified closure.
+    (string? Token, IntegrationCompilation Compilation) cached;
+    int active;
+
+    /// <summary>Bind once. The caller owns the client, ledger and sink lifetime.</summary>
+    /// <param name="address">Consumer identity, including trusted source and partition.</param>
+    /// <param name="client">Configured HTTP client with a base address.</param>
+    /// <param name="path">Relative GET path without a query or fragment.</param>
+    /// <param name="format">Stable identity of the source cursor format.</param>
+    /// <param name="records">Ordered records on the received page.</param>
+    /// <param name="nextCursor">Opaque next token. An idle page repeats the current token.</param>
+    /// <param name="publish">Complete only after committing this record or confirming its prior acceptance.</param>
+    /// <param name="ledger">Receipt-aware progress store. Reuse it across host replacements.</param>
+    /// <param name="revision">Change this when the protocol or publication semantics change.</param>
+    /// <param name="maxConcurrency">One preserves order. Use larger values only for independent records.</param>
+    public HttpCursorIngestion(IngestionLedgerAddress address, HttpClient client, string path, string format,
+        Func<TPage, IReadOnlyList<TRecord>> records, Func<TPage, string?> nextCursor,
+        Func<TRecord, CancellationToken, Task> publish, IIngestionLedger ledger, string revision = "1",
+        int maxConcurrency = 1)
+    {
+        ArgumentNullException.ThrowIfNull(address);
+        ArgumentNullException.ThrowIfNull(client);
+        address.Validate();
+        ArgumentOutOfRangeException.ThrowIfLessThan(maxConcurrency, 1);
+        this.address = address;
+        this.ledger = ledger ?? throw new ArgumentNullException(nameof(ledger));
+        this.records = records ?? throw new ArgumentNullException(nameof(records));
+        this.nextCursor = nextCursor ?? throw new ArgumentNullException(nameof(nextCursor));
+        this.publish = publish ?? throw new ArgumentNullException(nameof(publish));
+        this.maxConcurrency = maxConcurrency;
+        this.format = format;
+        var site = client.BaseAddress ?? throw new ArgumentException("A feed base address is required.", nameof(client));
+        endpoint = new Uri(site, ProviderJsonPath.RequireRelative(path));
+        if (site.Scheme != Uri.UriSchemeHttp && site.Scheme != Uri.UriSchemeHttps || endpoint.Authority != site.Authority)
+            throw new ArgumentException("The GET must use the configured HTTP site.", nameof(client));
+        model = new(address, client, path, format, revision);
+        cached = (null, Compile(null));
+        process = new(cached.Compilation);
+    }
+
+    /// <summary>Inspect the actual provider binding, page scope, requests and lowered Process without I/O.</summary>
+    public IntegrationCompilation Compile(string? after) => model.Compile(after);
+
+    /// <summary>Run one page. Return the number of accepted records. Errors leave unconfirmed progress unresolved.</summary>
+    public async Task<int> PollAsync(CancellationToken cancellationToken = default)
+    {
+        if (Interlocked.Exchange(ref active, 1) != 0)
+            throw new InvalidOperationException("A poll is already in progress for this host.");
+        try
+        {
+            var current = await ledger.ReadAsync(address, cancellationToken).ConfigureAwait(false);
+            var cursor = current?.Position as IngestionCursorPosition;
+            if (current is not null && (current.Address != address || current.Definition != process.Reference
+                || current.Revision < 1 || cursor?.Token is null || cursor.Format != format
+                || cursor.ValidUntilUtc <= DateTimeOffset.UtcNow))
+                throw new InvalidOperationException("Incompatible, exhausted or expired feed checkpoint.");
+
+            var selection = new CursorSelection(address.Source, cursor?.Token);
+            if (selection.After != cached.Token) cached = (selection.After, Compile(selection.After));
+            var binding = cached.Compilation;
+            var definition = process.Definition;
+            var count = 0;
+            async Task<object> Dispatch(RequestEnvelope request)
+            {
+                var payload = request.Payload.Value ?? throw new InvalidDataException("Missing ingestion payload.");
+                if (request.Contract == definition.Acquire)
+                    return await AcquireAsync(model.Resolve(binding), payload.Deserialize<CursorSelection>()!, cancellationToken).ConfigureAwait(false);
+                if (request.Contract == definition.Publish)
+                    return await PublishAsync(payload.Deserialize<TPage>()!, current, cancellationToken).ConfigureAwait(false);
+                if (request.Contract == definition.AdvanceLedger)
+                    return await AdvanceAsync(payload.Deserialize<CursorPublication>()!, current, cancellationToken).ConfigureAwait(false);
+                if (request.Contract != definition.Settle)
+                    throw new InvalidOperationException("Unbound ingestion request.");
+                count = payload.Deserialize<CursorProgress>()!.Count;
+                return new CursorSettlement(count);
+            }
+            await process.ExecuteAsync(selection, Dispatch, cancellationToken).ConfigureAwait(false);
+            return count;
+        }
+        finally { Volatile.Write(ref active, 0); }
+    }
+
+    /// <summary>Poll immediately, then once per tick without overlap. Retry transient GET failures on the next
+    /// tick. Invalid data, publication failures and ambiguous ledger results propagate to the supervisor.</summary>
+    public async Task RunAsync(TimeSpan interval, Action<Exception> onRetry, CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(onRetry);
+        using var timer = new PeriodicTimer(interval);
+        do
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            try { await PollAsync(cancellationToken).ConfigureAwait(false); }
+            catch (TransientReadException error) { onRetry(error.InnerException!); }
+        } while (await timer.WaitForNextTickAsync(cancellationToken).ConfigureAwait(false));
+    }
+
+    sealed class TransientReadException(Exception cause) : HttpRequestException("Retryable feed acquisition failure.", cause);
+
+    async Task<TPage> AcquireAsync(HttpClient http, CursorSelection selection, CancellationToken ct)
+    {
+        var url = selection.After is null ? endpoint
+            : new Uri(endpoint.AbsoluteUri + "?cursor=" + Uri.EscapeDataString(selection.After));
+        try
+        {
+            return await http.GetFromJsonAsync<TPage>(url, ct).ConfigureAwait(false)
+                ?? throw new InvalidDataException("Missing feed page.");
+        }
+        catch (HttpRequestException error) when (error.StatusCode is null or HttpStatusCode.RequestTimeout
+            or HttpStatusCode.TooManyRequests or >= HttpStatusCode.InternalServerError)
+        { throw new TransientReadException(error); }
+        catch (OperationCanceledException error) when (!ct.IsCancellationRequested)
+        { throw new TransientReadException(error); }
+    }
+
+    async Task<CursorPublication> PublishAsync(TPage page, IngestionLedgerEntry? current, CancellationToken ct)
+    {
+        var items = records(page) ?? throw new InvalidDataException("Missing feed records.");
+        var next = nextCursor(page);
+        var previous = (current?.Position as IngestionCursorPosition)?.Token;
+        if (items.Count == 0 && next == previous)
+            return new(0, null, null);
+        if (next is null || next == previous
+            || !IngestionLedgerReduction.ValidateSelection(current, address, process.Reference, current?.Revision ?? 0,
+                new IngestionCursorPosition(format, next)).IsValid)
+            throw new InvalidDataException("A live page must have a valid advancing cursor or be idle.");
+
+        var content = IngestionContentReference.Describe("page", JsonSerializer.SerializeToUtf8Bytes(page), "application/json");
+        if (maxConcurrency == 1)
+        {
+            foreach (var item in items)
+            {
+                ct.ThrowIfCancellationRequested();
+                await publish(item, ct).ConfigureAwait(false);
+            }
+        }
+        else
+        {
+            var options = new ParallelOptions { MaxDegreeOfParallelism = maxConcurrency, CancellationToken = ct };
+            await Parallel.ForEachAsync(items, options, (item, token) => new ValueTask(publish(item, token))).ConfigureAwait(false);
+        }
+        return new(items.Count, next, content.Sha256);
+    }
+
+    async Task<CursorProgress> AdvanceAsync(CursorPublication page, IngestionLedgerEntry? current, CancellationToken ct)
+    {
+        if (page.Next is null) return new(0);
+        var revision = current?.Revision ?? 0;
+        var receipt = new IngestionPublicationReceipt(FormattableString.Invariant($"page/{revision}/{page.Digest}"),
+            page.Digest!, FormattableString.Invariant($"local/{revision}"));
+        var document = IngestionLedgerDocuments.Create(new(address, process.Reference, revision,
+            new IngestionCursorPosition(format, page.Next), receipt), process.Origin);
+        var result = await ledger.AdvanceAsync(document, ct).ConfigureAwait(false);
+        if (result.Disposition is not (IngestionLedgerDisposition.Advanced or IngestionLedgerDisposition.Replayed)
+            || result.Receipt?.Advance != document.Reference)
+            throw new InvalidOperationException($"Feed progress was not confirmed: {result.Disposition} ({result.DiagnosticCode}).");
+        return new(page.Count);
+    }
+}
+
+internal sealed record CursorSelection(string Source, string? After);
+internal sealed record CursorPublication(int Count, string? Next, string? Digest);
+internal sealed record CursorProgress(int Count);
+internal sealed record CursorSettlement(int Count);
+
+internal sealed class CursorProtocol<TPage> : IntegrationModel<CursorSelection>
+{
+    readonly IngestionHandle<CursorSelection> pages;
+    readonly IntegrationProvider<CursorSelection> provider;
+    readonly ConnectionReference connection = ConnectionReference.Named("source");
+    readonly ConnectionBindings bindings;
+    readonly IntegrationRuntime runtime;
+    readonly IngestionLedgerAddress address;
+
+    public CursorProtocol(IngestionLedgerAddress address, HttpClient client, string path, string format, string revision)
+        : base(address.Flow, revision)
+    {
+        this.address = address;
+        var profile = ProviderOperationProfile.Define(address.Flow + "/get", revision, address.Source, "GET " + path, "HTTP");
+        var source = IntegrationConnection.Define(address.Flow + "/site", revision, address.Source, address.Source, "HTTP", client.BaseAddress!.AbsoluteUri);
+        bindings = new ConnectionBindings().Bind(connection, source);
+        runtime = new IntegrationRuntime().Register(profile, source, client);
+        var recovery = Recovery("retry").StableRequestIdentity().ReconcileAmbiguousOutcomes()
+            .ReusePriorDisposition().RetainEvidenceFor(TimeSpan.FromDays(1));
+        var read = Request<CursorSelection>("read").Result<TPage>("page").Recovery(recovery);
+        var publish = Request<TPage>("publish").Result<CursorPublication>("accepted").Recovery(recovery);
+        var advance = Request<CursorPublication>("progress").Result<CursorProgress>("confirmed").Recovery(recovery);
+        var settle = Request<CursorProgress>("settle").Result<CursorSettlement>("complete").Recovery(recovery);
+        var coverage = Property("coverage").Kind(ContractPropertyKinds.DataIntegrity).Invariant()
+            .Predicate(new { AllRecords = true }).Assume(new { StableRevisions = true })
+            .Subject(p => p.Source).KeyDomain(address.Flow).Boundary(publish).Cursor(p => p.After, format);
+        pages = Ingestion("pages").Acquire(read).Publish(publish).AdvanceProgress(advance).Settle(settle).Requires(coverage);
+        provider = pages.Provider(profile);
+    }
+
+    internal IntegrationCompilation Compile(string? after)
+    {
+        var compilation = pages.For(new(address.Source, after)).Use(provider).Through(connection).ForConsumer(address).Compile(bindings);
+        if (!compilation.IsSuccessful)
+            throw new InvalidOperationException(string.Join("; ", compilation.Validation.Diagnostics.Select(d => d.Message)));
+        return compilation;
+    }
+
+    internal HttpClient Resolve(IntegrationCompilation compilation) => runtime.Resolve<HttpClient>(compilation);
+}
