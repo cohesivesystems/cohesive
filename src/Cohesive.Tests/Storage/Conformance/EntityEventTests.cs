@@ -317,4 +317,147 @@ public sealed class EntityEventTests
             await Execute($"DROP TABLE IF EXISTS {table}, {table}__audit, {table}__events; DROP FUNCTION IF EXISTS {table}__audit(), {table}__events()");
         }
     }
+
+    public sealed record Receipt(int Units, int Damaged);
+    public sealed record Rename(int Cases);
+    public sealed record Wider(long Units);
+    public sealed record OptionalReceipt(int Units, string? Note);
+
+    static Transition<Item, Delta, bool> Receive(EntityEvent<Item, StockAdded> added) =>
+        Entity.Transition<Delta, bool>(new("receive"), new("1"), t => t
+            .Set(s => s.Units, (s, c) => s.Units + c.Amount)
+            .Emit(added, e => e.Map(x => x.Units, c => c.Amount)).Return(true));
+
+    static Transition<Item, Receipt, bool> Receive(EntityEvent<Item, Receipt> added) =>
+        Entity.Transition<Receipt, bool>(new("receive"), new("2"), t => t
+            .Set(s => s.Units, (s, c) => s.Units + c.Units - c.Damaged)
+            .Emit(added).Return(true));
+
+    [Fact]
+    public void RevisionChecksProtectHistoricalFieldsAndRequireDeclaredDefaults()
+    {
+        var old = Entity.Event<StockAdded>(new("stock/received"), new("1"));
+        var current = Entity.Event<Receipt>(old.Id, new("2"));
+        var producer = Receive(old);
+        var runtime = EntityRuntime.For(Entity).EventSourced().Retain(producer).Record(Receive(current));
+        Assert.False(runtime.Events!.RecordsEmission(producer.Reference, producer.DerivedEvent!.Contract.Reference));
+        var source = runtime.EventsOf(current);
+        Assert.Equal("Damaged", Assert.Single(source.CompareRevision(old).Required));
+        Assert.Contains("Damaged", Assert.Throws<ArgumentException>(() => source.IncludeRevision(old)).Message);
+        Assert.Throws<ArgumentException>(() => source.IncludeRevision(old, d => d.Default(x => x.Units, 1)));
+        var combined = source.IncludeRevision(old, d => d.Default(x => x.Damaged, 0));
+        Assert.Single(source.Revisions);
+        Assert.Equal(2, combined.Revisions.Length);
+        Assert.Throws<ArgumentException>(() => combined.IncludeRevision(old));
+        Assert.Throws<ArgumentException>(() => source.IncludeRevision(current));
+        Assert.Throws<ArgumentException>(() => source.IncludeRevision(Entity.Event<StockAdded>(old.Id, new("unknown"))));
+        var unrelated = Entity.Event<StockAdded>(new("stock/unrelated"), new("1"));
+        var other = Entity.Transition<Delta, bool>(new("other"), new("1"), t => t
+            .Set(s => s.Units, (s, c) => s.Units + c.Amount)
+            .Emit(unrelated, e => e.Map(x => x.Units, c => c.Amount)).Return(true));
+        Assert.Throws<ArgumentException>(() => runtime.Record(other).EventsOf(current).IncludeRevision(unrelated));
+    }
+
+    [Fact]
+    public void RevisionComparisonDistinguishesOptionalFieldsRenamesAndTypeChanges()
+    {
+        var old = Entity.Event<StockAdded>(new("stock/received"), new("1"));
+        var next = Entity.Event<OptionalReceipt>(old.Id, new("2"));
+        var renamed = Entity.Event<Rename>(old.Id, new("3"));
+        var wider = Entity.Event<Wider>(old.Id, new("4"));
+        var runtime = EntityRuntime.For(Entity).EventSourced().Retain(Receive(old))
+            .Record(Entity.Transition<OptionalReceipt, bool>(new("receive"), new("2"), t => t
+                .Set(s => s.Units, (s, c) => s.Units + c.Units).Emit(next).Return(true)))
+            .Record(Entity.Transition<Rename, bool>(new("receive"), new("3"), t => t
+                .Set(s => s.Units, (s, c) => s.Units + c.Cases).Emit(renamed).Return(true)))
+            .Record(Entity.Transition<Wider, bool>(new("receive"), new("4"), t => t
+                .Set(s => s.Units, (s, c) => s.Units + 1).Emit(wider).Return(true)));
+        Assert.True(runtime.EventsOf(next).CompareRevision(old).IsCompatible);
+        var prior = runtime.EventsOf(old).Definition;
+        var entry = new EntityStreamEntry(2, 2, null, [], prior.Evolution,
+            PortableValue.Concrete(prior.Payload, ObservationValue.FromObject(new StockAdded(3))));
+        var optional = runtime.EventsOf(next).IncludeRevision(old);
+        Assert.Equal(2, optional.Revisions.Length);
+        Assert.True(optional.Project(entry).TryGetProperty("Units", out var units));
+        Assert.Equal(3, units.GetInt64());
+        Assert.Equal("Units", Assert.Single(runtime.EventsOf(renamed).CompareRevision(old).Removed));
+        Assert.Equal("Units", Assert.Single(runtime.EventsOf(wider).CompareRevision(old).Changed));
+        Assert.Throws<ArgumentException>(() => runtime.EventsOf(renamed).IncludeRevision(old, d => d.Default(x => x.Cases, 0)));
+        Assert.Throws<ArgumentException>(() => runtime.EventsOf(wider).IncludeRevision(old));
+    }
+
+    [PostgresRelationQueryCompilerTests.NativePostgresFact]
+    public async Task MixedRevisionsReplayOriginalRulesAndProjectOnlyOnRead()
+    {
+        var old = Entity.Event<StockAdded>(new("stock/received"), new("1"));
+        var current = Entity.Event<Receipt>(old.Id, new("2"));
+        var receive = Receive(old);
+        var revised = Receive(current);
+        var original = EntityRuntime.For(Entity).EventSourced().Record(receive);
+        var runtime = EntityRuntime.For(Entity).EventSourced().Retain(receive).Record(revised);
+        // Nonzero on purpose. Replaying the projected record would yield the wrong stock.
+        var events = runtime.EventsOf(current).IncludeRevision(old, d => d.Default(x => x.Damaged, 1));
+        await using var db = NpgsqlDataSource.Create(Environment.GetEnvironmentVariable("COHESIVE_POSTGRES_TEST_CONNECTION_STRING")!);
+        var schema = "ev_" + Guid.NewGuid().ToString("N");
+        var table = schema + ".items";
+        var mapping = PostgresEntityRepositoryMapping.For(Entity).Table(schema, "items")
+            .Identity(x => x.Id, "id").Partition(x => x.Tenant, "tenant")
+            .Column(x => x.Units, "units").Column(x => x.Note, "note").Build();
+        var bindings = PostgresPersistenceBindings.Define(new("local"), b => b.Entity(runtime, mapping));
+        async Task Execute(string sql)
+        {
+            await using var command = db.CreateCommand(sql);
+            await command.ExecuteNonQueryAsync();
+        }
+        await Execute($"CREATE SCHEMA {schema}");
+        try
+        {
+            await Execute($"""
+                CREATE TABLE {table}(id text, tenant text, units integer NOT NULL, note text NOT NULL,
+                    observation_version bigint NOT NULL, PRIMARY KEY(tenant,id));
+                INSERT INTO {table} VALUES ('x','a',5,'secret',1)
+                """);
+            var first = await PostgresPersistenceBindings.Define(new("local"), b => b.Entity(original, mapping)).BindAsync(db, "test");
+            var add = first.PrepareTransition(Entity, receive);
+            await first.InTransactionAsync(async tx =>
+            {
+                await add.ApplyAsync(tx, Context, "a", "x", new(3), new("first"));
+                return true;
+            });
+            var storage = await bindings.BindAsync(db, "test");
+            Assert.Throws<NotSupportedException>(() => storage.PrepareTransition(Entity, receive));
+            var totals = await storage.MaterializeAsync(events.SumByUtcDay(x => x.Damaged), "damage");
+            Assert.Equal(1, (await totals.ReadAsync("a")).Sum(t => t.Total));
+            var adjust = storage.PrepareTransition(Entity, revised);
+            await storage.InTransactionAsync(async tx =>
+            {
+                await adjust.ApplyAsync(tx, Context, "a", "x", new(7, 2), new("second"));
+                return true;
+            });
+            Assert.Equal(3, (await totals.ReadAsync("a")).Sum(t => t.Total));
+            await totals.RebuildAsync();
+            Assert.Equal(3, (await totals.ReadAsync("a")).Sum(t => t.Total));
+            Assert.Single(await storage.ReadEventsAsync(runtime.EventsOf(old), "a"));
+            Assert.Single(await storage.ReadEventsAsync(runtime.EventsOf(current), "a"));
+            await Assert.ThrowsAsync<InvalidOperationException>(() => storage.ReadEventsAsync(events, "a", 1));
+            var rows = await storage.ReadEventsAsync(events, "a", 2);
+            Assert.Equal([new Receipt(3, 1), new Receipt(7, 2)], rows.Select(x => x.Payload));
+            Assert.Equal([2L, 3L], rows.Select(x => x.Position));
+            var query = RelationQuery.Expression().Source<RecordedEvent<Receipt>>()
+                .Where(e => e.Payload.Damaged == 1).Select(e => new AddedRow(e.Subject, e.Payload.Units))
+                .BuildArrayQuery(new("test/historical-receipts"), new("Receipts"));
+            Assert.Equal([new AddedRow("x", 3)], await storage.QueryEventsAsync(events, "a", query));
+            var changed = runtime.EventsOf(current).IncludeRevision(old, d => d.Default(x => x.Damaged, 0));
+            await Assert.ThrowsAsync<InvalidOperationException>(() =>
+                storage.MaterializeAsync(changed.SumByUtcDay(x => x.Damaged), "damage"));
+            await Execute($"BEGIN; SET LOCAL session_replication_role=replica; DELETE FROM {table}; COMMIT");
+            var restart = await bindings.BindAsync(db, "test");
+            var recovered = await restart.Repository(Entity).TryGetEntity<Item>(Context, "x", new(partitionKey: "a"));
+            Assert.Equal(13, recovered!.Units);
+        }
+        finally
+        {
+            await Execute($"DROP SCHEMA {schema} CASCADE");
+        }
+    }
 }

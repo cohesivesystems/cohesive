@@ -19,7 +19,7 @@ public sealed record EntityStreamEntry(long Position, long Version, EntityObserv
 public sealed class EntityEventPolicy
 {
     sealed record Rule(CompiledTransitionPlan? Select, CompiledTransitionPlan Evolve,
-        ExecutionDefinitionReference Reference, ExecutionDefinitionReference? Emission = null);
+        ExecutionDefinitionReference Reference, ExecutionDefinitionReference? Emission = null, bool Historical = false);
     readonly ImmutableDictionary<ExecutionDefinitionReference, Rule> rules;
     readonly ImmutableDictionary<ExecutionDefinitionReference, CompiledTransitionPlan> reducers;
     readonly EntityDefinition definition;
@@ -53,10 +53,10 @@ public sealed class EntityEventPolicy
     {
         ArgumentNullException.ThrowIfNull(command);
         ArgumentNullException.ThrowIfNull(contract);
-        return rules.TryGetValue(command, out var rule) && rule.Emission == contract;
+        return rules.TryGetValue(command, out var rule) && !rule.Historical && rule.Emission == contract;
     }
 
-    internal EntityEventPolicy Add<T, TInput, TOutcome>(Transition<T, TInput, TOutcome> command) where T : notnull
+    internal EntityEventPolicy Add<T, TInput, TOutcome>(Transition<T, TInput, TOutcome> command, bool historical = false) where T : notnull
     {
         ArgumentNullException.ThrowIfNull(command);
         if (!command.IsValid)
@@ -72,7 +72,7 @@ public sealed class EntityEventPolicy
             r.Reference.RevisionId == reference.RevisionId && r.Reference != reference))
             throw new ArgumentException($"Incompatible payload or evolution for '{fact.Contract.Reference.DefinitionId.Value}'. Declare a new revision.");
         var plan = Compile(TransitionStaticCompiler.Compile(fact.Evolution));
-        return new(definition, rules.Add(command.Reference, new(null, plan, reference, fact.Contract.Reference)));
+        return new(definition, rules.Add(command.Reference, new(null, plan, reference, fact.Contract.Reference, historical)));
     }
 
     internal EntityEventPolicy Add<T, TInput, TOutcome, TFact, TResult>(DomainEntity<T> entity,
@@ -139,6 +139,8 @@ public sealed class EntityEventPolicy
             var position = checked(previous.Position + 1);
             if (rules.TryGetValue(decision.Evidence.Definition, out var rule))
             {
+                if (rule.Historical)
+                    throw new InvalidOperationException("Historical producers are registered for replay only.");
                 PortableValue fact;
                 if (rule.Select is { } projection)
                 {

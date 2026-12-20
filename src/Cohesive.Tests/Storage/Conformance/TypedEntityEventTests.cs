@@ -379,4 +379,30 @@ public sealed class TypedEntityEventTests
             }));
         Assert.Contains("not visible", error.Message);
     }
+
+    public sealed record OriginalPayment(decimal Debit);
+    public sealed record PaymentWithFee(decimal Debit, [property: JsonPropertyName("processing_fee")] decimal Fee);
+
+    [Fact]
+    public void DecimalDefaultsUseSerializedNamesAndRequireTheOriginalFingerprint()
+    {
+        var original = Accounts.Event<OriginalPayment>(new("payment"), new("1"));
+        var next = Accounts.Event<PaymentWithFee>(original.Id, new("2"));
+        var pay = Accounts.Transition<OriginalPayment, bool>(new("pay"), new("1"), t => t
+            .Set(s => s.Balance, (s, c) => s.Balance - c.Debit).Emit(original).Return(true));
+        var charge = Accounts.Transition<PaymentWithFee, bool>(new("pay"), new("2"), t => t
+            .Set(s => s.Balance, (s, c) => s.Balance - c.Debit - c.Fee).Emit(next).Return(true));
+        var runtime = EntityRuntime.For(Accounts).EventSourced().Retain(pay).Record(charge);
+        var current = runtime.EventsOf(next);
+        var prior = runtime.EventsOf(original).Definition;
+        var entry = new EntityStreamEntry(2, 2, null, [], prior.Evolution,
+            PortableValue.Concrete(prior.Payload, ObservationValue.FromObject(new OriginalPayment(115))));
+        Assert.Equal("processing_fee", Assert.Single(current.CompareRevision(original).Required));
+        Assert.Throws<InvalidOperationException>(() => current.Project(entry));
+        var combined = current.IncludeRevision(original, d => d.Default(f => f.Fee, 0m));
+        Assert.Equal(ObservationValue.FromObject(new PaymentWithFee(115, 0)), combined.Project(entry));
+        Assert.Throws<InvalidOperationException>(() => combined.Project(entry with { Reducer = current.Definition.Evolution }));
+        Assert.Throws<InvalidOperationException>(() => combined.Project(entry with { Reducer = null }));
+        Assert.False(entry.Fact!.Value!.Value.TryGetProperty("processing_fee", out _));
+    }
 }

@@ -687,7 +687,7 @@ record AddStock(int Units, string PurchaseOrderId);
 The event policy retains the emitted payload and exact generated reducer reference.
 It checks that replay reconstructs the proposed entity before append. Producers registered
 together under one event ID and revision must agree on payload and evolution fingerprints.
-Keep prior producers registered for historical facts. Compare the generated documents with
+Retain prior producers for historical facts with `Retain`. Compare the generated documents with
 previous releases and bump the event revision for incompatible changes. A new runtime alone
 cannot detect an omitted historical registration until it encounters an unknown reducer.
 
@@ -746,6 +746,59 @@ The in-memory interpretation requires a complete bounded input with unique strea
 per subject. The [PostgreSQL target](../adapters/Cohesive.Adapters.Postgres/README.md#event-totals)
 maintains that specific aggregate transactionally. This first target does not incrementally
 maintain arbitrary query plans.
+
+### Reading historical revisions through a current event contract
+
+Keep the event identity stable when the CLR record changes. Register the old producer
+with `Retain` for recovery and historical reads. Register the new writer with `Record`.
+For a rolling deployment where both writers should remain enabled, use `Record` for both.
+
+```csharp
+using Cohesive.Storage;
+using Cohesive.Transitions.Authoring;
+
+var accounts = new DomainModelBuilder().Entity<Account>("accounts");
+var original = accounts.Event<OriginalPayment>(new("payment-posted"), new("1"));
+var current = accounts.Event<PaymentPosted>(original.Id, new("2"));
+
+var pay = accounts.Transition<OriginalPayment, bool>(new("pay"), new("1"), t => t
+    .Set(s => s.Balance, (s, c) => s.Balance - c.Debit)
+    .Emit(original).Return(true));
+var charge = accounts.Transition<PaymentPosted, bool>(new("pay"), new("2"), t => t
+    .Set(s => s.Balance, (s, c) => s.Balance - c.Debit - c.Fee)
+    .Emit(current).Return(true));
+
+var runtime = EntityRuntime.For(accounts).EventSourced().Retain(pay).Record(charge);
+var latest = runtime.EventsOf(current);
+var changes = latest.CompareRevision(original);
+var payments = latest.IncludeRevision(original, d => d.Default(f => f.Fee, 0m));
+
+record Account(decimal Balance);
+record OriginalPayment(decimal Debit);
+record PaymentPosted(decimal Debit, decimal Fee);
+```
+
+`changes.Required` contains Fee. The application knows that historical payments had no fee.
+A read of a revision 1 debit of 115 through `payments` yields `PaymentPosted(115, 0)`.
+`latest` still selects only revision 2. Neither operation rewrites the stream. Recovery
+runs each fact's original reducer, even if an application later changes a reporting default.
+Retain the original code and exact registered contracts for as long as those entries exist.
+
+Compatibility compares direct serialized field names, types, cardinality, presence,
+nullability and annotations. Added optional fields may be absent and new required
+nullable fields receive null. Supply an explicit constant for each new required non-null
+field. A default cannot replace an existing field. Removed or renamed serialized fields,
+type changes and changes inside an existing nested record require a separate projection.
+Keeping an existing serialized name via JsonPropertyName preserves its identity.
+This covers event payload evolution with the same entity state schema.
+
+Include each historical revision directly against the selected schema. The SDK checks
+the registered revision and fingerprint, rejects duplicate inclusions and keeps one
+combined row and byte budget for PostgreSQL reads. Use `ReadEventsAsync` or
+`QueryEventsAsync` with the resulting relation. Its `Revisions` list exposes the
+exact sources and portable defaults. Integer daily totals apply the same defaults in
+backfill and live maintenance. Use a new target name if the selected revisions or
+the measured field's historical values change.
 
 ### Correlating an audited field with its event
 
