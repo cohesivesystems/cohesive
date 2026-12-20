@@ -2951,6 +2951,8 @@ pub(crate) mod runtime {
     use serde::{Deserialize, Serialize};
     #[cfg(feature = "host")]
     pub(crate) const REVISION_HEADER: &str = "x-cohesive-revision";
+    #[cfg(feature = "host")]
+    pub(crate) const SYNC_LIMIT: usize = 100;
     pub(crate) const ISSUE_LIMIT: usize = 32;
     pub(crate) const ROWS: &str = "rows";
 
@@ -3138,6 +3140,44 @@ pub(crate) mod runtime {
             deserialize_with = "crate::plan::model::present"
         )]
         pub(crate) lookup: Option<String>,
+    }
+
+    #[cfg(feature = "host")]
+    #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
+    pub(crate) struct SyncPage {
+        pub(crate) position: u64,
+        pub(crate) changes: Vec<RootedChange>,
+    }
+
+    #[cfg(feature = "host")]
+    #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
+    pub(crate) struct SyncReplay {
+        pub(crate) baseline: Object,
+        pub(crate) pages: Vec<SyncPage>,
+    }
+
+    #[cfg(feature = "host")]
+    #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
+    pub(crate) struct SyncStep {
+        pub(crate) input: String,
+        pub(crate) position: u64,
+        pub(crate) affected: std::collections::BTreeMap<String, Vec<String>>,
+    }
+
+    #[cfg(feature = "host")]
+    #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
+    pub(crate) struct SyncResult {
+        pub(crate) revision: String,
+        pub(crate) extents: std::collections::BTreeMap<
+            String,
+            std::collections::BTreeMap<String, serde_json::Value>,
+        >,
+        pub(crate) checkpoints: std::collections::BTreeMap<String, u64>,
+        pub(crate) trace: Vec<SyncStep>,
     }
 
     #[cfg(any(test, not(feature = "host")))]

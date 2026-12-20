@@ -1,7 +1,7 @@
 import Lean
 import Cohesive.Deployment
 import Cohesive.IndexAdvice
-import Cohesive.Relations.Migration
+import Cohesive.Relations.Synchronization
 import Cohesive.Portable.FrameWire
 import Cohesive.Portable.RuntimeWire
 import Cohesive.Portable.RuntimeStatus
@@ -90,7 +90,8 @@ private def dispatchNames : List Name :=
   [``Wire.Runtime.Message, ``Wire.Runtime.LineReply, ``Wire.Runtime.ProblemCode, ``Wire.Runtime.Problem,
    ``Wire.Runtime.Created, ``Wire.Runtime.CommandResult, ``Wire.Runtime.Rejection,
    ``Wire.Runtime.WorkflowResult, ``Wire.Runtime.QueryRequest, ``Wire.Runtime.RootedChange,
-   ``Wire.Runtime.RootedImpact]
+   ``Wire.Runtime.RootedImpact, ``Wire.Runtime.SyncPage, ``Wire.Runtime.SyncReplay,
+   ``Wire.Runtime.SyncStep, ``Wire.Runtime.SyncResult]
 
 private def browserNames : List Name := [``Wire.Runtime.Preview, ``Wire.Runtime.Validated]
 
@@ -483,6 +484,7 @@ private def runtimeModule : MetaM String := do
     "use crate::plan::Object;\n" ++
     "#[cfg(feature = \"host\")]\npub(crate) const REVISION_HEADER: &str = " ++
       reprStr Wire.Runtime.revisionHeader ++ ";\n" ++
+    "#[cfg(feature = \"host\")]\npub(crate) const SYNC_LIMIT: usize = " ++ toString Wire.Runtime.syncLimit ++ ";\n" ++
     "pub(crate) const ISSUE_LIMIT: usize = " ++ toString Wire.Runtime.issueLimit ++ ";\n" ++
     -- Move complete result bags into the public JSON API without cloning every cell.
     "pub(crate) const ROWS: &str = " ++ reprStr (``Wire.Runtime.QueryResult.rows).getString! ++ ";\n\n" ++

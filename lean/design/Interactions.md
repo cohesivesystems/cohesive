@@ -5,8 +5,9 @@ covers the first stage. The application declares behavior once. The compiler
 extracts who can communicate, what crosses the boundary and where a response
 can go. Deployment selects how each communication happens.
 
-[Cross-store migration](Migrations.md) uses a single snapshot flow for
-an entire catalog and a private materialization as its destination.
+[Cross-store migration](Migrations.md) uses one catalog snapshot shared by
+all destination materializations. [Incremental synchronization](Synchronization.md)
+derives the impact, hydration, projection, publication and settlement flows.
 A live migration would additionally require continuous change delivery
 from an exact baseline and a separate writer handoff.
 

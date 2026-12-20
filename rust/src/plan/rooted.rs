@@ -2,6 +2,8 @@
 //! Iterate only the driver's rows for output and failure precedence.
 mod backfill;
 mod migration;
+#[cfg(feature = "host")]
+mod sync;
 pub use migration::MigrationPlan;
 #[cfg(feature = "mongodb")]
 pub(crate) use migration::{Cut, ROW_BYTES, ROWS, SNAPSHOT_BYTES};
@@ -341,11 +343,16 @@ fn project_optional<'a>(
     out: &mut Object,
     matches: &mut Vec<Option<&'a Object>>,
     required_for: Option<&str>,
+    mut dependencies: Option<&mut Dependencies>,
 ) -> Check<()> {
     matches.clear();
     for OptionalIndex { edge, parent, rows } in indexes {
         let source = parent.map_or(Some(item), |slot| matches[slot]);
         let id = source.and_then(|row| row[&edge.foreign_key].as_str());
+        // A future insert can resolve a previously missing optional lookup.
+        if let (Some(deps), Some(key)) = (dependencies.as_deref_mut(), id) {
+            deps.insert((edge.input.name.clone(), key.to_owned()));
+        }
         let target = id.and_then(|key| rows.get(key).copied());
         if let Some(root) = required_for
             && target.is_none()
@@ -362,6 +369,15 @@ fn project_optional<'a>(
         matches.push(target);
     }
     Ok(())
+}
+
+type Dependencies = std::collections::BTreeSet<(String, String)>;
+
+// Preserve the hidden driver key even if it is absent from the public projection.
+#[derive(Default)]
+struct Trace<'a> {
+    selected: Option<&'a std::collections::BTreeSet<String>>,
+    roots: Vec<(String, Dependencies)>,
 }
 
 // Ordinary reads can omit unowned children and return null for missing joins.
@@ -520,7 +536,7 @@ impl RootedPlan {
         window: Window<i64>,
         ordinals: &[i64],
     ) -> Check<Mapped> {
-        self.project(snapshot, args, window, ordinals, Coverage::Read)
+        self.project(snapshot, args, window, ordinals, Coverage::Read, None)
     }
 
     fn project(
@@ -530,6 +546,7 @@ impl RootedPlan {
         mut window: Window<i64>,
         ordinals: &[i64],
         coverage: Coverage,
+        mut trace: Option<&mut Trace<'_>>,
     ) -> Check<Mapped> {
         let spec = &self.spec;
         let refs = spec
@@ -579,6 +596,14 @@ impl RootedPlan {
         let (mut first, mut last, mut more) = (None, None, false);
         let mut matches = Vec::with_capacity(indexes.len());
         for (index, root) in roots.into_iter().enumerate() {
+            let root_key = text(root, &spec.root.key);
+            if trace
+                .as_ref()
+                .and_then(|t| t.selected)
+                .is_some_and(|keys| !keys.contains(root_key))
+            {
+                continue;
+            }
             matches.clear();
             // An excluded root still owes every required reference. Resolve
             // even the lookups following the one that supplies the filter.
@@ -632,8 +657,16 @@ impl RootedPlan {
                 link.input.project(*item, &mut row);
             }
             // Reuse the scratch slots across every root and child in this snapshot.
-            let required = (coverage == Coverage::Total).then(|| text(root, &spec.root.key));
-            project_optional(&root_optional, root, &mut row, &mut matches, required)?;
+            let required = (coverage == Coverage::Total).then_some(root_key);
+            let mut dependencies = trace.as_ref().map(|_| Dependencies::new());
+            project_optional(
+                &root_optional,
+                root,
+                &mut row,
+                &mut matches,
+                required,
+                dependencies.as_mut(),
+            )?;
             for (child, (owners, optional)) in spec.children.iter().zip(&groups) {
                 let items = owners
                     .get(text(root, &spec.root.key))
@@ -642,11 +675,21 @@ impl RootedPlan {
                     .map(|item| {
                         let mut out = Object::new();
                         child.input.project(Some(item), &mut out);
-                        project_optional(optional, item, &mut out, &mut matches, required)?;
+                        project_optional(
+                            optional,
+                            item,
+                            &mut out,
+                            &mut matches,
+                            required,
+                            dependencies.as_mut(),
+                        )?;
                         Ok(Json::Object(out))
                     })
                     .collect::<Check<Vec<_>>>()?;
                 row.insert(child.label.clone(), Json::Array(items));
+            }
+            if let (Some(trace), Some(deps)) = (trace.as_deref_mut(), dependencies) {
+                trace.roots.push((root_key.to_owned(), deps));
             }
             results.push(Json::Object(row));
         }

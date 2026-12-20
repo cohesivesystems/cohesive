@@ -1,4 +1,4 @@
-import Cohesive.Relations.Migration
+import Cohesive.Relations.Synchronization
 import Cohesive.Syntax.Relation
 import Cohesive.Syntax.Workflow
 
@@ -8,11 +8,14 @@ namespace OrderSplit
 open Cohesive Cohesive.Portable
 open scoped Cohesive.RelationSyntax Cohesive.ExpressionSyntax
 
+/-- Legacy product facts used by each matching line. -/
+def Product := shape { sku : text, title : text }
+
 /-- Legacy orders repeat customer facts. Line identities are local to an order. -/
 def Sales := shape {
   orders : .collection (shape { id : text, customerId : text, customerName : text }),
   lines : .collection (shape { id : text, orderId : text, sequence : integer, sku : text }),
-  products : .collection (shape { sku : text, title : text })
+  products : .collection Product
 }
 
 /-- A customer may be represented by several identical projections. -/
@@ -95,8 +98,32 @@ def fixture : Record Sales :=
 #guard (Migration.evalAll [embed.extent, embed.extent] fixture).toOption.isNone
 #guard (Migration.evalAll [extract.extent] fixture).toOption.isNone
 
+/-- The two branches consume one orders feed. Products affect only documents. -/
+def maintenance := Synchronization.migration destinations
+
+/-- Source of complete order images for the replay interpreter. -/
+def orders : Path Sales (.collection customers.row) := path% orders
+
+/-- Source of product corrections affecting all matching owners. -/
+def products : Path Sales (.collection Product) := path% products
+
+/-- Move an order to a new customer, then update a product in two other orders.
+Each input begins at its own first position. -/
+def replay : Except String Wire.Runtime.SyncReplay := do
+  let change ← Synchronization.page orders 1 [
+    .update ("19", "17", "Grace", ()) ("19", "C", "Ada", ())]
+  let correction ← Synchronization.page products 1 [
+    .update ("A", "Atlas", ()) ("A", "Map", ())]
+  Synchronization.replay (db := Sales) fixture [change, correction]
+
 end OrderSplit
 
-/-- Export the same artifact for inspection, preview and durable transfer. -/
-def main : IO Unit := do
-  IO.println (Lean.toJson (← IO.ofExcept OrderSplit.plan)).compress
+/-- Export the artifact, its typed maintenance graph or sample replay input. -/
+def main (args : List String) : IO Unit := do
+  match args with
+  | [] => IO.println (Lean.toJson (← IO.ofExcept OrderSplit.plan)).compress
+  | ["graph"] =>
+    let (nodes, flows) ← IO.ofExcept OrderSplit.maintenance
+    IO.println (Lean.Json.mkObj [("nodes", Lean.toJson nodes), ("flows", Lean.toJson flows)]).compress
+  | ["replay"] => IO.println (Lean.toJson (← IO.ofExcept OrderSplit.replay)).compress
+  | _ => throw (IO.userError "expected graph, replay or no argument")

@@ -1,3 +1,4 @@
+import Cohesive.Relations.Synchronization
 import Cohesive.Relations.Rooted
 import Cohesive.Syntax.Relation
 import Cohesive.Relations.Batched
@@ -175,8 +176,34 @@ private def delivery (m : Rooted.Mapping Load) (source : Path Inputs (.collectio
   let keys ← IO.ofExcept (m.impact source c)
   IO.println (Lean.toJson (wire, keys)).compress
 
+-- The same Load Search relation is also an incremental state consumer.
+#guard (Synchronization.view search ⟨"load/search", 2⟩ "test").toOption.any fun (nodes, flows) =>
+  nodes.size == 12 && flows.size == 11
+
+private def replaySearch : IO Unit := do
+  let late : Record Facility := ("late", "New", ())
+  let old : Record Stop := ("x", "A", 2, "late", ())
+  let moved : Record Stop := ("x", "B", 2, "late", ())
+  let changed : Record Facility := ("late", "Updated", ())
+  let page₁ ← IO.ofExcept (Synchronization.page facilityRows 1 [.insert late])
+  let page₂ ← IO.ofExcept (Synchronization.page stopRows 1 [.update old moved])
+  let page₃ ← IO.ofExcept (Synchronization.page facilityRows 2 [.update late changed])
+  let page₄ ← IO.ofExcept (Synchronization.page facilityRows 3 [.delete changed])
+  let page₅ ← IO.ofExcept (Synchronization.page loadRows 1 [.delete ("B", "empty", ())])
+  let pages := [page₁, page₂, page₃, page₄, page₅]
+  let movedDb := stopRows.write (moved :: populated.2.1.tail) populated
+  let snapshots := [populated, sample [late, ("east", "Pier", ())],
+    facilityRows.write (late :: populated.2.2.1) movedDb,
+    facilityRows.write (changed :: populated.2.2.1) movedDb, movedDb,
+    loadRows.write [("A", "one", ())] movedDb]
+  IO.println (Lean.toJson (← IO.ofExcept (Synchronization.replay (db := Inputs) populated pages))).compress
+  for db in snapshots do
+    let rows ← IO.ofExcept (search.eval db)
+    IO.println (encodeValue (.collection Document) rows).compress
+
 def main (args : List String) : IO Unit := do
   let m ← IO.ofExcept (search.mapping "load/search" 2 "test")
+  if args == ["sync"] then return ← replaySearch
   if args == ["changes"] then
     for change in [Rooted.Change.insert a, .delete b, .update a b, .update b a,
         .update a ("x","Z",-2,"shared",())] do

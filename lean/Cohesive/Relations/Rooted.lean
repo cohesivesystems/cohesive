@@ -145,6 +145,13 @@ structure RootedSpec where
   optional? : Option (List MappingLookup) := none
   deriving Lean.ToJson
 
+/-- Catalog inputs and their local identity scopes. Only children have an owner. -/
+def RootedSpec.sources (q : RootedSpec) : List (MappingSource × Option String) :=
+  let lookups := fun (edges : Option (List MappingLookup)) =>
+    (edges.getD []).map fun edge => (edge.input, none)
+  (q.root, none) :: (lookups (some q.lookups) ++ lookups q.optional? ++ q.children.flatMap fun c =>
+    (c.input, some c.owner) :: lookups c.optional?)
+
 /-- Reverse membership persisted for paths without a qualified source route. -/
 inductive Placement.ReverseStorage where
   /-- One ordered row per distinct request and owner. -/

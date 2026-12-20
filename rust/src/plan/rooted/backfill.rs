@@ -441,50 +441,15 @@ impl BackfillPlan {
     pub(crate) fn impact(&self, bytes: &[u8]) -> Check<super::RootedImpact> {
         let change: crate::plan::codec::runtime::RootedChange =
             super::strict::request_object(bytes).map_err(|e| format!("rooted change: {e}"))?;
-        let spec = &self.mapping.spec;
-        let (source, owner, lookup) = if change.input == spec.root.name {
-            (&spec.root, &spec.root.key, None)
-        } else if let Some(child) = spec.children.iter().find(|c| c.input.name == change.input) {
-            (&child.input, &child.owner, None)
-        } else {
-            let input = spec
-                .optional
-                .iter()
-                .flatten()
-                .chain(
-                    spec.children
-                        .iter()
-                        .flat_map(|c| c.optional.iter().flatten()),
-                )
-                .map(|edge| &edge.input)
-                .find(|input| input.name == change.input)
-                .ok_or_else(|| format!("{}: unknown change input", change.input))?;
-            (input, &input.key, Some(change.input))
-        };
-        let mut keys = Vec::with_capacity(2);
-        for (index, image) in [change.before, change.after].into_iter().enumerate() {
-            let Some(image) = image else { continue };
-            let row = image.as_object().ok_or("expected a logical row")?;
-            source.check_row(row, index, &Default::default())?;
-            if row.len() != source.fields.0.len() {
-                return Err(format!("{}: unexpected image fields", source.name));
-            }
-            let text = |field: &str| {
-                image[field]
-                    .as_str()
-                    .filter(|s| !s.is_empty())
-                    .ok_or_else(|| format!("{}: invalid identity or owner {field}", source.name))
-            };
-            text(&source.key)?;
-            let key = text(owner)?;
-            if keys.first().is_none_or(|first| first != key) {
-                keys.push(key.to_owned());
-            }
-        }
-        if keys.is_empty() {
-            return Err("expected before or after image".into());
-        }
-        Ok(super::RootedImpact { keys, lookup })
+        self.mapping.spec.impact(&change)
+    }
+
+    /// Replay bounded, ordered input pages against a view baseline without database I/O.
+    /// # Errors
+    /// Rejects incomplete snapshots, invalid changes and inconsistent feed positions.
+    #[cfg(feature = "host")]
+    pub fn replay(&self, bytes: &[u8]) -> Check<Json> {
+        super::sync::replay(vec![super::sync::Branch::view(&self.mapping)], bytes)
     }
 
     #[cfg(feature = "databases")]

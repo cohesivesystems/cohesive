@@ -147,33 +147,46 @@ impl Extent {
     fn project(&self, snapshot: &Object, bytes: &mut usize) -> Check<BTreeMap<String, Json>> {
         let Mapped::Rows { rows, .. } =
             self.relation
-                .project(snapshot, &[], Window::all(), &[], Coverage::Total)?
+                .project(snapshot, &[], Window::all(), &[], Coverage::Total, None)?
         else {
             return Err("incomplete migration join".into());
         };
         let mut distinct = BTreeMap::new();
         for value in rows {
-            let key = value[&self.key].as_str().ok_or("expected text identity")?;
-            let size = value.to_string().len();
-            if key.trim_ascii().is_empty() || size > ROW_BYTES {
-                return Err(format!("blank identity or oversize destination row {key}"));
-            }
-            if let Some(prior) = distinct.get(key) {
-                if prior != &value {
-                    return Err(format!("conflicting identity {key}"));
-                }
-            } else {
-                // Stop accumulating destinations early. The final serialized check
-                // below includes map keys, empty extents and JSON framing as well.
-                *bytes += size;
-                if *bytes > SNAPSHOT_BYTES {
-                    return Err("migration projection too large".into());
-                }
-                distinct.insert(key.to_owned(), value);
-            }
+            contribute(&mut distinct, &self.key, value, bytes)?;
         }
         Ok(distinct)
     }
+}
+
+// Regroup after projection so a page may replace every contributor to a key
+// without observing an intermediate, conflicting value.
+pub(super) fn contribute(
+    distinct: &mut BTreeMap<String, Json>,
+    field: &str,
+    value: Json,
+    bytes: &mut usize,
+) -> Check<()> {
+    let key = value[field].as_str().ok_or("expected text identity")?;
+    let size = value.to_string().len();
+    if key.trim_ascii().is_empty() || size > ROW_BYTES {
+        return Err(format!("blank identity or oversize destination row {key}"));
+    }
+    if let Some(prior) = distinct.get(key) {
+        if prior != &value {
+            return Err(format!("conflicting identity {key}"));
+        }
+    } else {
+        // Stop accumulating destinations early. The final serialized check
+        // below includes map keys, empty extents and JSON framing as well.
+        *bytes += size;
+        if *bytes > SNAPSHOT_BYTES {
+            return Err("migration projection too large".into());
+        }
+        distinct.insert(key.to_owned(), value);
+    }
+
+    Ok(())
 }
 
 // One logical source can supply different selections in several projections.
@@ -196,6 +209,26 @@ fn inputs(extents: &[Extent]) -> Check<BTreeMap<&str, (&MappingSource, Option<&s
         }
     }
     Ok(sources)
+}
+
+pub(super) fn check_rows(input: &MappingSource, rows: &[Json]) -> Check<()> {
+    if rows.len() > ROWS {
+        return Err("migration row limit exceeded".into());
+    }
+    for (i, row) in rows.iter().enumerate() {
+        let obj = row.as_object().ok_or("expected migration record")?;
+        input.check_row(obj, i, &Default::default())?;
+        if obj.len() != input.fields.0.len()
+            || text(obj, &input.key).trim_ascii().is_empty()
+            || row.to_string().len() > ROW_BYTES
+        {
+            return Err(format!(
+                "{}[{i}]: invalid key, layout or row size",
+                input.name
+            ));
+        }
+    }
+    Ok(())
 }
 
 impl MigrationPlan {
@@ -333,6 +366,19 @@ impl MigrationPlan {
             "maintenance":"offline","authority":"source"})
     }
 
+    /// Maintain every destination in one bounded local replay.
+    /// # Errors
+    /// A failed join, conflicting contribution or invalid page rejects the replay.
+    #[cfg(feature = "host")]
+    pub fn replay(&self, bytes: &[u8]) -> Check<Json> {
+        let branches = self
+            .extents
+            .iter()
+            .map(|e| super::sync::Branch::migration(&e.relation, &e.target.id, &e.key))
+            .collect();
+        super::sync::replay(branches, bytes)
+    }
+
     /// Evaluate a complete input locally with the same checks as a live transfer.
     /// # Errors
     /// A duplicate, dangling reference, incomplete scope or budget failure rejects the entire input.
@@ -357,22 +403,7 @@ impl MigrationPlan {
                 .get_mut(&input.name)
                 .and_then(Json::as_array_mut)
                 .ok_or_else(|| format!("missing input {}", input.name))?;
-            if rows.len() > ROWS {
-                return Err("migration row limit exceeded".into());
-            }
-            for (i, row) in rows.iter().enumerate() {
-                let obj = row.as_object().ok_or("expected migration record")?;
-                input.check_row(obj, i, &Default::default())?;
-                if obj.len() != input.fields.0.len()
-                    || text(obj, &input.key).trim_ascii().is_empty()
-                    || row.to_string().len() > ROW_BYTES
-                {
-                    return Err(format!(
-                        "{}[{i}]: invalid key, layout or row size",
-                        input.name
-                    ));
-                }
-            }
+            check_rows(input, rows)?;
             rows.sort_unstable_by(|a, b| {
                 owner
                     .map(|o| a[o].as_str().cmp(&b[o].as_str()))
@@ -520,6 +551,42 @@ mod tests {
         );
         data["orders"][1]["customer"] = json!(" ");
         assert!(plan.preview(data.to_string().as_bytes()).is_err());
+    }
+
+    #[cfg(feature = "host")]
+    #[test]
+    fn replay_replaces_hidden_memberships_and_fences_feed_progress() {
+        use crate::plan::codec::runtime::SYNC_LIMIT;
+        let plan = admit(&model()).unwrap();
+        let old = json!({"id":"a","qty":1,"open":true});
+        let new = json!({"id":"b","qty":1,"open":true});
+        let page = json!({"position":1,"changes":[{"input":"orders","before":old,"after":new}]});
+        let delete = json!({"position":2,"changes":[{"input":"orders","before":new}]});
+        let run = |pages: Json| {
+            let request = json!({"baseline":{"orders":[old]},"pages":pages});
+            plan.replay(request.to_string().as_bytes())
+        };
+        let first = run(json!([page])).unwrap();
+        assert_eq!(first["revision"], plan.revision);
+        assert_eq!(first["trace"][0]["affected"]["orders"], json!(["a", "b"]));
+        assert_eq!(
+            first["extents"]["orders"],
+            json!({"b":{"orderId":"b","qty":1,"open":true}})
+        );
+        assert_eq!(first, run(json!([page, page])).unwrap());
+        let done = run(json!([page, delete])).unwrap();
+        assert_eq!(done["extents"]["orders"], json!({}));
+        assert_eq!(done["checkpoints"]["orders"], 2);
+        for invalid in [
+            json!([delete]),
+            json!([page, delete, page]),
+            json!([{"position":1,"changes":[{"input":"orders"}]}]),
+            json!([{"position":1,"changes":[{"input":"orders","after":old}]}]),
+            json!([{"position":1,"changes":[{"input":"orders","after":null}]}]),
+            Json::Array(vec![page; SYNC_LIMIT + 1]),
+        ] {
+            assert!(run(invalid).is_err());
+        }
     }
 
     #[test]

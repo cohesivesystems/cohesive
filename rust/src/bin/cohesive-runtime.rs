@@ -33,6 +33,7 @@ async fn main() -> Result<(), String> {
         match rest {
             [op] if op == "explain" => println!("{}", plan.explain()),
             [op] if op == "preview" => println!("{}", plan.preview(&delivery()?)?),
+            [op] if op == "replay" => println!("{}", plan.replay(&delivery()?)?),
             #[cfg(not(feature = "mongodb"))]
             _ => return Err("live migrations require the mongodb feature".into()),
             #[cfg(feature = "mongodb")]
@@ -51,7 +52,7 @@ async fn main() -> Result<(), String> {
                     [op, id] if op == "verify" => plan.verify(&pg, &mongo, id).await?,
                     _ => {
                         return Err(
-                            "expected migration FILE explain|preview|start|resume ID|verify ID"
+                            "expected migration FILE explain|preview|replay|start|resume ID|verify ID"
                                 .into(),
                         );
                     }
@@ -65,6 +66,10 @@ async fn main() -> Result<(), String> {
         && cmd == "mapping-backfill"
     {
         let plan = cohesive_host::BackfillPlan::load(&read_file(path)?)?;
+        if rest == ["replay"] {
+            println!("{}", plan.replay(&delivery()?)?);
+            return Ok(());
+        }
         if rest == ["impact"] {
             println!("{}", plan.explain_change(&delivery()?)?);
             return Ok(());

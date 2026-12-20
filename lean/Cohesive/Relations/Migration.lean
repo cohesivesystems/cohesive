@@ -101,13 +101,6 @@ structure Migration (db result target : Shape) where
 namespace Migration
 variable (m : Migration db result target)
 
--- Only child keys have a local scope. Lookups always use global keys.
-private def inputs (q : Wire.RootedSpec) : List (Wire.MappingSource × Option String) :=
-  let lookups := fun (edges : Option (List Wire.MappingLookup)) =>
-    (edges.getD []).map fun edge => (edge.input, none)
-  (q.root, none) :: (lookups q.optional? ++ q.children.flatMap fun c =>
-    (c.input, some c.owner) :: lookups c.optional?)
-
 private def columns (root : Wire.MappingSource) (edges : Option (List Wire.MappingLookup)) :
     Except String Wire.Layout := do
   let mut projected := []
@@ -134,7 +127,7 @@ def lower : Except String Wire.SchemaMapping := do
   let (fields, enums) ← (Wire.fields true target).run {}
   unless enums.isEmpty do throw "expected primitive destination fields"
   let (catalog, _) ← (Wire.fields true db).run {}
-  for (i, _) in inputs q do
+  for (i, _) in q.sources do
     unless i.nullable.isEmpty && catalog.lookup i.name == some (.collection i.fields) do
       throw s!"incompatible migration input {i.name}"
   let mut projected ← columns q.root q.optional?
@@ -158,7 +151,8 @@ structure Extent (db : Shape) where
 /-- Include this mapping in a single preflight and checkpoint domain. -/
 def extent : Extent db := ⟨result, target, m⟩
 
-private def lowerAll (extents : List (Extent db)) : Except String (List Wire.SchemaMapping) := do
+/-- Validate the shared catalog and lower every extent in declaration order. -/
+def lowerAll (extents : List (Extent db)) : Except String (List Wire.SchemaMapping) := do
   let first :: _ := extents | throw "missing destination extent"
   let mut mappings := #[]
   let mut sources := []
@@ -168,7 +162,7 @@ private def lowerAll (extents : List (Extent db)) : Except String (List Wire.Sch
     if mappings.any (fun (s : Wire.SchemaMapping) =>
         s.targetSchema.id == spec.targetSchema.id || s.projection.target.id == spec.projection.target.id) then
       throw "duplicate migration or destination"
-    for (input, owner) in inputs spec.projection do
+    for (input, owner) in spec.projection.sources do
       let scope := (input.key, owner)
       if let some prior := sources.lookup input.name then
         unless prior == scope do throw s!"conflicting identity for {input.name}"
@@ -209,7 +203,7 @@ def interactions := interactionsAll [m.extent]
 private def evaluate (spec : Wire.SchemaMapping) (catalog : Lean.Json) (snapshot : Record db) :
     Except String (List (Record target)) := do
   let mut roots : Std.HashSet String := {}
-  for (input, owner) in inputs spec.projection do
+  for (input, owner) in spec.projection.sources do
     let mut seen : Std.HashSet (String × String) := {}
     for item in ← (← catalog.getObjVal? input.name).getArr? do
       let id ← (← item.getObjVal? input.key).getStr?
@@ -252,7 +246,7 @@ def evalAll (extents : List (Extent db)) (snapshot : Record db) : Except String 
 def realizeAll (extents : List (Extent db)) (tables : List Wire.Placement.RootedTable)
     (mongo : String) (pageSize := 100) : Except String Wire.MigrationSpec := do
   let mappings ← lowerAll extents
-  let names := (mappings.flatMap fun s => (inputs s.projection).map (·.1.name)).eraseDups
+  let names := (mappings.flatMap fun s => s.projection.sources.map (·.1.name)).eraseDups
   let t :: _ := tables | throw "missing migration tables"
   unless tables.length == names.length && names.all (fun name => tables.any (·.input == name)) &&
       tables.all (fun x => x.domain == t.domain && x.ordinal?.isNone) do

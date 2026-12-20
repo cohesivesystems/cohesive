@@ -711,6 +711,8 @@ def nested(host, package, mongo):
     standalone, *own = driver.splitlines()
     assert len(vectors) == 10 and len(own) == 8
     changes(host, package(raw))
+    import synchronization
+    synchronization.exercise(host, package, package(raw))
     if mongo:
         mongo_failure(host, package(raw), package(standalone))
         print("MongoDB missing source, move rollback, retry, standalone and collected reads passed")
