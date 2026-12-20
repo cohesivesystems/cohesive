@@ -1,0 +1,103 @@
+using Cohesive.Adapters.Postgres.Integrations;
+using Cohesive.Execution;
+using Cohesive.Integrations;
+using Cohesive.Model.Serialization;
+using Npgsql;
+
+namespace Cohesive.Tests.Postgres;
+
+public sealed class PostgresIngestionLedgerTests
+{
+    static NpgsqlDataSource Database() =>
+        NpgsqlDataSource.Create(Environment.GetEnvironmentVariable("COHESIVE_POSTGRES_TEST_CONNECTION_STRING")!);
+
+    static readonly ExecutionProvenance Origin = new(new("tests", "1"), new("ledger"), DocumentOrigin.Generated);
+    static readonly ExecutionDefinitionReference Definition = ExecutionDefinitionDocument.Create(
+        new("test.feed"), new("press"), new("1"), new { Source = "events" }, Origin).Reference;
+    static IngestionLedgerAddress Address() => new("run/" + Guid.NewGuid(), "a/b", "c", "one");
+
+    static ExecutionDefinitionDocument Page(IngestionLedgerAddress address, string operation, long revision, string? next) =>
+        IngestionLedgerDocuments.Create(new(address, Definition, revision, new IngestionCursorPosition("v1", next),
+            new(operation, "content/" + operation, "receipt/" + operation)), Origin);
+
+    [Fact]
+    public void RejectAnEnvelopeThatAliasesAnotherPublicationOrConsumer()
+    {
+        var page = Page(Address(), "p", 0, "a");
+        var content = page.GetDefinition<IngestionLedgerAdvance>();
+        foreach (var forged in new[] {
+            ExecutionDefinitionDocument.Create(page.Kind, new("other"), page.Reference.RevisionId, content, Origin),
+            ExecutionDefinitionDocument.Create(page.Kind, page.Reference.DefinitionId, new("other"), content, Origin)
+        })
+        {
+            Assert.False(IngestionLedgerDocuments.TryRead(forged, out _).IsValid);
+            Assert.Throws<InvalidDataException>(() =>
+                IngestionLedgerDocuments.ReadCommittedReceipt(ExecutionDefinitionJsonSerializer.Serialize(forged)));
+        }
+    }
+
+    [PostgresRelationQueryCompilerTests.NativePostgresFact]
+    public async Task ReplacementRecoversOldReceiptsAndTerminalProgressAcrossIndependentAddresses()
+    {
+        var address = Address();
+        var first = Page(address, "first", 0, "x/+=漢");
+        var end = Page(address, "last", 1, null);
+        var reference = new InMemoryIngestionLedger();
+        var expected = await reference.AdvanceAsync(first, default);
+        await using (var db = Database())
+        {
+            await PostgresIngestionLedger.MigrateAsync(db);
+            var writer = new PostgresIngestionLedger(db);
+            Assert.Null(await writer.ReadAsync(address, default));
+            Assert.Equal(expected, await writer.AdvanceAsync(first, default));
+            Assert.Equal(await reference.AdvanceAsync(end, default), await writer.AdvanceAsync(end, default));
+        }
+        await using var replacement = Database();
+        await PostgresIngestionLedger.MigrateAsync(replacement);
+        var reopened = new PostgresIngestionLedger(replacement);
+        foreach (var operation in new[] { first, end, Page(address, "first", 0, "wrong"),
+            Page(address, "lost", 0, "a"), Page(address, "after-end", 2, "b"),
+            Page(address with { Source = "a", Destination = "b/c" }, "first", 0, "a"),
+            Page(address with { Flow = address.Flow + "-backfill" }, "first", 0, "b"),
+            Page(address with { Partition = "two" }, "first", 0, "c") })
+            Assert.Equal(await reference.AdvanceAsync(operation, default), await reopened.AdvanceAsync(operation, default));
+        Assert.Equal(await reference.ReadAsync(address, default), await reopened.ReadAsync(address, default));
+    }
+
+    [PostgresRelationQueryCompilerTests.NativePostgresFact]
+    public async Task ConcurrentFirstAdvanceHasOneWinnerAndExactReplays()
+    {
+        await using var db = Database();
+        await PostgresIngestionLedger.MigrateAsync(db);
+        var address = Address();
+        var pages = new[] { Page(address, "a", 0, "x"), Page(address, "b", 0, "y") };
+        var tasks = Enumerable.Range(0, 12).Select(i =>
+            new PostgresIngestionLedger(db).AdvanceAsync(pages[i % 2], default).AsTask());
+        var results = await Task.WhenAll(tasks);
+        var winner = Assert.Single(results, r => r.Disposition == IngestionLedgerDisposition.Advanced);
+        Assert.Equal(5, results.Count(r => r.Disposition == IngestionLedgerDisposition.Replayed));
+        Assert.Equal(6, results.Count(r => r.Disposition == IngestionLedgerDisposition.Conflict));
+        Assert.All(results.Where(r => r.Receipt is not null), r => Assert.Equal(winner.Receipt, r.Receipt));
+        Assert.Equal(winner.Receipt!.Entry, await new PostgresIngestionLedger(db).ReadAsync(address, default));
+    }
+
+    [PostgresRelationQueryCompilerTests.NativePostgresFact]
+    public async Task CorruptLogFailsClosed()
+    {
+        await using var db = Database();
+        await PostgresIngestionLedger.MigrateAsync(db);
+        var ledger = new PostgresIngestionLedger(db);
+        var address = Address();
+        var operation = Guid.NewGuid().ToString();
+        var page = Page(address, operation, 0, "original");
+        await ledger.AdvanceAsync(page, default);
+        await using var corrupt = db.CreateCommand("""
+            UPDATE public.cohesive_ingestion_receipts SET document = replace(document,'original','changed')
+            WHERE publication = convert_to($1,'UTF8')
+            """);
+        corrupt.Parameters.AddWithValue(operation);
+        Assert.Equal(1, await corrupt.ExecuteNonQueryAsync());
+        await Assert.ThrowsAsync<InvalidDataException>(() => ledger.ReadAsync(address, default).AsTask());
+        await Assert.ThrowsAsync<InvalidDataException>(() => ledger.AdvanceAsync(page, default).AsTask());
+    }
+}

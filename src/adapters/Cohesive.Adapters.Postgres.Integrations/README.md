@@ -195,3 +195,32 @@ The integration's request contracts are independent of the route list. At worker
 This is per-worker coverage. When the model mixes providers, read-only requests or multiple workers, leave the requirement off or split the model by ownership. Unchecked subsets get the existing binding and duplicate checks only. Removing a request from the model itself removes its obligation.
 
 Resolve each registered worker to validate its bindings. Duplicate receipt targets name both operations and the mapped column. Call `PostgresDeliveryWorker.ValidateSchemaAsync(ct)` to inspect the current catalog without starting delivery, claiming work or suppressing the normal startup check. See [CLI preflight](../../Cohesive.Sdk.Cli/README.md#check-an-application-before-startup).
+
+## Resume a cursor feed
+
+If the host stops after publishing a reading but before saving the page,
+the next host must resume from the previous cursor. Install the ledger in
+the destination database before starting workers.
+
+```csharp
+await PostgresIngestionLedger.MigrateAsync(database);
+services.AddSingleton<IIngestionLedger>(new PostgresIngestionLedger(database));
+```
+
+Use `ledger: sp => sp.GetRequiredService<IIngestionLedger>()` in
+[`AddCursorFeed`](../../Cohesive.Integrations/README.md#run-live-and-backfill-consumers).
+Live and archive consumers can share the instance. Keep their flow names
+distinct and their source, destination, partition and definition stable.
+
+- Each committed advance appends one canonical document. The latest revision
+  is the checkpoint. Looking up the publication ID returns the original
+  receipt even after later advances. A terminal cursor suppresses further GETs.
+- A short PostgreSQL transaction serializes advances per address, including
+  the first insert. Read from the primary. Preserve all receipts. There is no
+  automatic pruning. Invalid evidence or a database error stops processing.
+  If commit confirmation is lost, read the checkpoint again or reconcile the
+  exact proposal. Never infer a rollback from a broken connection.
+- Keep one source owner per address. The lock protects the ledger only.
+  Publication precedes progress in a separate commit. Deduplicate each
+  record at the destination, including the committed prefix of a partial
+  page. The feed sends no separate remote acknowledgement.

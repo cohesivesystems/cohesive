@@ -33,8 +33,7 @@ public static class IngestionLedgerReduction
         }
         var conflict = CheckProgress(current, advance.Address, advance.Definition, advance.ExpectedRevision, advance.Position);
         if (conflict is not null) return IngestionLedgerResult.Conflict(conflict);
-        var entry = new IngestionLedgerEntry(advance.Address, advance.Definition, advance.ExpectedRevision + 1, advance.Position);
-        return IngestionLedgerResult.Success(new(reference, entry), replayed: false);
+        return IngestionLedgerResult.Success(IngestionLedgerDocuments.Receipt(reference, advance), replayed: false);
     }
 
     /// <summary>Checks frozen acquisition work before a new source effect.</summary>
