@@ -127,6 +127,22 @@ and compares the affected page. Changed arrays still require
 linear space to hold the new snapshot. Shared targets can occupy space in
 multiple root snapshots.
 
+### Indexed child edits
+
+For a direct child with a projected source identity, a rank change looks up the
+previous child by key and binary-searches the old and new positions. An insertion
+or deletion changes one side of the collection. An owner move updates each
+reachable side independently. The interpreter still checks the old image, reader
+bindings, row limits and changed values. Filters and aggregates see the updated
+document even if the previous version was hidden.
+
+This path requires independent child mappings, a directly constructed parent
+and child DTO, and unconstrained scalar child fields of supported types
+(string, int, long or bool). Child lookups, computed constructors, changes of
+identity within an owner and unsupported shapes use general projection. The
+interpreter shares untouched child records across snapshots. Copying array slots
+still takes space proportional to collection size.
+
 ### Parent-only lookup edits
 
 Renaming an existing carrier in the Load Search example changes a parent string
