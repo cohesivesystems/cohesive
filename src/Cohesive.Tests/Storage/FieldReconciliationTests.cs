@@ -11,7 +11,7 @@ namespace Cohesive.Tests.Storage;
 public sealed class FieldReconciliationTests
 {
     public sealed record Listing(string Id, string Tenant, string Title, string Editor, string Catalog,
-        int CatalogVersion, string Vendor, int VendorVersion, string Private, string Tier = "", long Issued = 0);
+        int CatalogVersion, string Vendor, int VendorVersion, string Private, string Tier = "", long Issued = 0, string Policy = "");
 
     static readonly DomainEntity<Listing> Entity = new DomainModelBuilder().Entity<Listing>("sample/listing");
     static readonly Listing Start = new("1", "a", "A", "", "", 0, "A", 900, "secret");
@@ -22,8 +22,63 @@ public sealed class FieldReconciliationTests
             .Prefer("vendor", x => x.Vendor, x => x.VendorVersion);
 
     static readonly FieldReconciliation<Listing, string> Conditional = Names
+        .Reprioritize("titles/v2", "editor", "catalog", "vendor")
         .When("catalog", x => x.Tier, "premium", "tier")
         .FreshFor("catalog", x => x.Issued, TimeSpan.FromSeconds(60));
+
+    static readonly FieldReconciliation<Listing, string> Preferred =
+        Conditional.Reprioritize("titles/v3", "editor", "vendor", "catalog");
+    static readonly FieldPolicies<Listing, string> Policies =
+        Conditional.VersionedBy(x => x.Policy, Preferred).LegacyWhen(x => x.Tier, "", Names);
+
+    [Fact]
+    public async Task RecordedPoliciesSurviveReorderAndPreserveTheirOwnRequirements()
+    {
+        var runtime = EntityRuntime.For(Entity).Audit(Policies.Capture);
+        var repo = new InMemoryEntityOutboxRepository(runtime, EntityPartitionKeyPolicy.FromField(nameof(Listing.Tenant)));
+        var legacy = Start with { Catalog = "C" };
+        var eligible = legacy with { Tier = "premium", Issued = 100 };
+        var revised = eligible with { Policy = Preferred.Rule };
+        var states = new[] { legacy, eligible, revised, revised with { Vendor = "B" } };
+        foreach (var state in states.Append(states[^1])) await repo.Upsert(OperationContext.Create(), state);
+        var now = DateTimeOffset.FromUnixTimeSeconds(159);
+        string[] winners = ["catalog", "catalog", "vendor", "vendor"];
+        string[] ids = ["titles/v1", "titles/v2", "titles/v3", "titles/v3"];
+        for (int i = 0; i < states.Length; ++i)
+        {
+            var historical = await ReconciliationSnapshot.ReadAsync(repo.Audit, "a", "1", i);
+            var decision = Policies.Explain(historical!, now);
+            Assert.Equal(ids[i], decision.Rule);
+            Assert.Equal(winners[i], decision.Winner!.Source);
+            Assert.Equal(JsonSerializer.Serialize(Policies.Resolve(states[i], now)), JsonSerializer.Serialize(decision));
+        }
+        Assert.Null(await ReconciliationSnapshot.ReadAsync(repo.Audit, "a", "1", 4));
+        Assert.Equal("editor", Policies.Resolve(revised with { Editor = "user" }, now).Winner!.Source);
+        Assert.Equal("catalog", Policies.Resolve(revised with { Vendor = "" }, now).Winner!.Source);
+        Assert.Equal("expired", Assert.Single(Policies.Resolve(revised, now.AddSeconds(1)).Excluded).Reason);
+        Assert.Equal("tier", Assert.Single(Policies.Resolve(revised with { Tier = "" }, now).Excluded).Reason);
+        Assert.Equal("catalog", Assert.Single(Policies.Resolve(revised, now).Alternatives).Source);
+    }
+
+    [Fact]
+    public async Task InvalidOrUnknownPolicyCannotSilentlyFallBack()
+    {
+        Assert.Throws<ArgumentException>(() => Names.Reprioritize("other", "catalog", "editor"));
+        Assert.Throws<ArgumentException>(() => Names.Reprioritize("other", "catalog", "vendor", "vendor"));
+        Assert.Throws<ArgumentException>(() => Names.Reprioritize("other", "catalog", "editor", "typo"));
+        Assert.Throws<ArgumentException>(() => Names.Reprioritize(Names.Rule, "editor", "vendor", "catalog"));
+        Assert.Throws<ArgumentException>(() => Names.VersionedBy(x => x.Policy, Names));
+        Assert.Throws<ArgumentException>(() => Names.VersionedBy(x => x.Policy,
+            new FieldReconciliation<Listing, string>("other", "v1").Prefer("catalog", x => x.Catalog)));
+        Assert.Throws<ArgumentException>(() => Policies.LegacyWhen(x => x.Tier, "", Names));
+        var unknown = Start with { Policy = "titles/V3" };
+        Assert.Throws<InvalidOperationException>(() => Policies.Resolve(unknown, DateTimeOffset.UnixEpoch));
+        var runtime = EntityRuntime.For(Entity).Audit(Policies.Capture);
+        var repo = new InMemoryEntityOutboxRepository(runtime, EntityPartitionKeyPolicy.FromField(nameof(Listing.Tenant)));
+        await repo.Upsert(OperationContext.Create(), unknown);
+        var cut = await ReconciliationSnapshot.ReadAsync(repo.Audit, "a", "1");
+        Assert.Throws<InvalidOperationException>(() => Policies.Explain(cut!, DateTimeOffset.UnixEpoch));
+    }
 
     [Theory]
     [InlineData("premium", 100, 99, "vendor", "not-yet-effective")]
@@ -136,13 +191,14 @@ public sealed class FieldReconciliationTests
             .Column(x => x.Title, "title").Column(x => x.Editor, "editor")
             .Column(x => x.Catalog, "catalog").Column(x => x.CatalogVersion, "catalog_version")
             .Column(x => x.Vendor, "vendor").Column(x => x.VendorVersion, "vendor_version")
-            .Column(x => x.Private, "secret").Column(x => x.Tier, "tier").Column(x => x.Issued, "issued").Build();
+            .Column(x => x.Private, "secret").Column(x => x.Tier, "tier").Column(x => x.Issued, "issued")
+            .Column(x => x.Policy, "policy").Build();
         var runtime = EntityRuntime.For(Entity).Audit(Names.Capture);
         var bindings = PostgresPersistenceBindings.Define(new("local"), b => b.Entity(runtime, mapping));
         await using var create = db.CreateCommand($"""
             CREATE TABLE {table}(id text,tenant text,title text,editor text,catalog text,catalog_version integer,
-              vendor text,vendor_version integer,secret text,tier text,issued bigint,observation_version bigint NOT NULL,PRIMARY KEY(tenant,id));
-            INSERT INTO {table} VALUES ('1','a','A','','',0,'A',900,'secret','',0,1);
+              vendor text,vendor_version integer,secret text,tier text,issued bigint,policy text,observation_version bigint NOT NULL,PRIMARY KEY(tenant,id));
+            INSERT INTO {table} VALUES ('1','a','A','','',0,'A',900,'secret','',0,'',1);
             """);
         await create.ExecuteNonQueryAsync();
         try
@@ -182,6 +238,26 @@ public sealed class FieldReconciliationTests
             Assert.Equal(2, revised!.Revision);
             Assert.Equal("catalog", Conditional.Explain(revised, DateTimeOffset.FromUnixTimeSeconds(159)).Winner!.Source);
             Assert.Equal("vendor", Conditional.Explain(revised, DateTimeOffset.FromUnixTimeSeconds(160)).Winner!.Source);
+
+            var before = Conditional.Capture(previous);
+            var versioned = PostgresPersistenceBindings.Define(new("local"), b =>
+                b.Entity(EntityRuntime.For(Entity).Audit(a => Policies.Capture(Conditional.Capture(Names.Capture(a)))), mapping));
+            Assert.True(await versioned.ExtendAuditAsync(db, before, new Dictionary<string, object?> { ["Policy"] = "" }));
+            await using var rollout = db.CreateCommand($"""
+                BEGIN;
+                UPDATE {table} SET policy='titles/v3';
+                ROLLBACK;
+                UPDATE {table} SET policy='titles/v3' WHERE policy='';
+                UPDATE {table} SET policy='titles/v3' WHERE policy='';
+                """);
+            await rollout.ExecuteNonQueryAsync();
+            var history = (await versioned.BindAsync(db, "test")).Audit(Entity);
+            var prior = await ReconciliationSnapshot.ReadAsync(history, "a", "1", 2);
+            var current = await ReconciliationSnapshot.ReadAsync(history, "a", "1");
+            Assert.Equal(3, current!.Revision);
+            var instant = DateTimeOffset.FromUnixTimeSeconds(159);
+            Assert.Equal("catalog", Policies.Explain(prior!, instant).Winner!.Source);
+            Assert.Equal("vendor", Policies.Explain(current, instant).Winner!.Source);
         }
         finally
         {

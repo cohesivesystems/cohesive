@@ -120,6 +120,44 @@ public sealed class FieldReconciliation<TEntity, TValue> where TEntity : notnull
         return new(this, source, new Freshness(new(issuedAtUnixSeconds), duration.Ticks / TimeSpan.TicksPerSecond));
     }
 
+    FieldReconciliation(FieldReconciliation<TEntity, TValue> prior, string rule, ImmutableArray<Source> ordered)
+        : this(prior.Field, rule)
+    {
+        (absent, hasSentinel, sources) = (prior.absent, prior.hasSentinel, ordered);
+        Priority = [.. ordered.Select(source => source.Id)];
+    }
+
+    /// <summary>Create a distinct version with the same sources, guards and provenance in a new order.</summary>
+    /// <param name="rule">New stable rule ID.</param>
+    /// <param name="priority">Every source ID exactly once, highest priority first.</param>
+    /// <returns>An immutable rule. The original remains available to explain earlier decisions.</returns>
+    /// <exception cref="ArgumentException">Reused ID or invalid source permutation.</exception>
+    /// <exception cref="InvalidOperationException">No sources were declared.</exception>
+    public FieldReconciliation<TEntity, TValue> Reprioritize(string rule, params string[] priority)
+    {
+        ArgumentNullException.ThrowIfNull(priority);
+        if (rule == Rule) throw new ArgumentException("A new priority requires a new rule ID.", nameof(rule));
+        var remaining = Sources().ToDictionary(s => s.Id, StringComparer.Ordinal);
+        var ordered = ImmutableArray.CreateBuilder<Source>(sources.Length);
+        foreach (var id in priority)
+        {
+            if (id is null || !remaining.Remove(id, out var source))
+                throw new ArgumentException($"Unknown or repeated source '{id}'.", nameof(priority));
+            ordered.Add(source);
+        }
+        if (remaining.Count != 0)
+            throw new ArgumentException($"Missing sources: {string.Join(", ", remaining.Keys)}.", nameof(priority));
+        return new(this, rule, ordered.MoveToImmutable());
+    }
+
+    /// <summary>Bind versions to a persisted field. This rule handles an empty pre-versioning marker.</summary>
+    /// <param name="selector">Direct string field containing the exact rule ID or an empty string.</param>
+    /// <param name="versions">Additional rules for the same field, with distinct IDs.</param>
+    /// <returns>A policy set shared by live reads, audit capture and historical decisions.</returns>
+    /// <exception cref="ArgumentException">Invalid selector, duplicate ID, empty rule or different output field.</exception>
+    public FieldPolicies<TEntity, TValue> VersionedBy(Expression<Func<TEntity, string>> selector,
+        params FieldReconciliation<TEntity, TValue>[] versions) => new(selector, this, versions);
+
     /// <summary>Include exactly the declared dependencies in an audit, preserving existing aliases and labels.</summary>
     /// <exception cref="ArgumentException">A selector does not belong to the entity or an alias collides.</exception>
     public EntityAudit<TEntity> Capture(EntityAudit<TEntity> audit)
@@ -242,7 +280,7 @@ public sealed class FieldReconciliation<TEntity, TValue> where TEntity : notnull
             : throw new ArgumentException("A source ID is required.", nameof(Id));
     }
 
-    sealed class Column<T>
+    internal sealed class Column<T>
     {
         readonly Expression<Func<TEntity, object?>> boxed;
         readonly string field;

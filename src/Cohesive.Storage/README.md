@@ -969,3 +969,33 @@ and replaces capture atomically. It skips missing installations and checks
 already upgraded ones. Allow for a full history rewrite. Use only with
 ordinary entity audit and drained older writers. Keep the old rule for
 legacy revisions. Never infer a past publication time from migration time.
+
+### Rolling out a new preference
+
+Persist the policy ID on the entity. Read it from the same revision as
+the proposals. Reordering retains source selectors, overrides, eligibility
+requirements and their reason codes.
+
+```csharp
+var vendorFirst = titles.Reprioritize("titles/v3", "editor", "vendor", "catalog");
+var versions = titles.VersionedBy(x => x.Policy, vendorFirst);
+var runtime = EntityRuntime.For(entity).Audit(versions.Capture);
+var current = versions.Resolve(listing, asOf);
+var earlier = versions.Explain(snapshot, asOf);
+```
+
+The original rule covers an empty marker. To distinguish two cohorts from
+before IDs existed, add `.LegacyWhen(x => x.Tier, "", original)` with
+another retained rule. A nonempty ID always wins. Unknown IDs fail closed.
+Each ID must retain its meaning across deployments. The application ships
+the immutable rule definitions with the reader and keeps every version
+needed by history. Capture includes the marker and the union of dependencies.
+For an existing audit, keep the old layout first and extend it explicitly.
+
+Deploy readers before changing IDs. Pin the target population and approved
+version. Commit the ID in an authorized transaction on each current entity,
+guarded by its previous version. A retry skips completed entities. A change
+of rule creates one audit revision even when the displayed winner is
+unchanged. Resolve from stored proposals on read, including amendments made
+while rollout was in progress. The policy set performs no writes, scheduling
+or external calls.
