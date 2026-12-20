@@ -159,6 +159,8 @@ public static class IngestionProviderBindingDocuments
         result = IngestionDefinitionDocuments.TryLower(ingestion!, requests, out _);
         if (!result.IsValid) return result;
         var composition = ingestion!.GetDefinition<IngestionDefinition>();
+        if (composition.Post is { } post && (offer!.Medium != "HTTP" || offer.Operation != post.Operation))
+            return Error("post", "The provider must implement the declared HTTP POST operation.", "/definition/provider");
         if (composition.PublicationTarget is { } target)
         {
             result = definitions.ValidateReference(target.Process, "/definition/publicationTarget/process", out var command);

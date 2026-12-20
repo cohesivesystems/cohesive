@@ -32,12 +32,20 @@ public static class CursorIngestionHosting
                 throw new ArgumentException("Declare a distinct cursor flow for each consumer.", nameof(run.Flow));
 
             services.AddKeyedSingleton<CursorRun>(key, run);
-            HttpCursorIngestion<TPage, TRecord> Bind(IServiceProvider sp) =>
-                run is BackfillRun backfill
-                    ? new(key, client(sp), run.Path, format, records, nextCursor, publish(sp), ledger(sp),
+            HttpCursorIngestion<TPage, TRecord> Bind(IServiceProvider sp)
+            {
+                var http = client(sp);
+                var sink = publish(sp);
+                var progress = ledger(sp);
+                if (run.Post is { } post)
+                    return new(key, http, post, format, records, nextCursor, sink, progress,
+                        (run as BackfillRun)?.Until, revision, run.MaxConcurrency);
+                return run is BackfillRun backfill
+                    ? new(key, http, run.Path, format, records, nextCursor, sink, progress,
                         backfill.Until, revision, run.MaxConcurrency)
-                    : new(key, client(sp), run.Path, format, records, nextCursor, publish(sp), ledger(sp),
+                    : new(key, http, run.Path, format, records, nextCursor, sink, progress,
                         revision, run.MaxConcurrency);
+            }
             if (run is LiveRun live)
                 services.AddCursorIngestion(live.Every, Bind);
             else
@@ -88,7 +96,10 @@ public static class CursorIngestionHosting
     }
 }
 
-internal abstract record CursorRun(string Flow, string Path, int MaxConcurrency);
+internal abstract record CursorRun(string Flow, string Path, int MaxConcurrency)
+{
+    internal CursorPost? Post { get; init; }
+}
 internal sealed record LiveRun(string Flow, string Path, int MaxConcurrency, TimeSpan Every)
     : CursorRun(Flow, Path, MaxConcurrency);
 internal sealed record BackfillRun(string Flow, string Path, int MaxConcurrency, CursorEnd Until)
@@ -105,23 +116,37 @@ public sealed class CursorFeedRegistration
 
     /// <summary>Poll immediately and on each tick. Transient reads retry at the next tick.</summary>
     public CursorFeedRegistration Live(string path, TimeSpan every, int maxConcurrency = 1)
+        => Live(path, every, maxConcurrency, null);
+
+    /// <summary>Poll a read-only JSON POST. Retries can repeat the same request body.</summary>
+    public CursorFeedRegistration Live(CursorPost post, TimeSpan every, int maxConcurrency = 1)
+        => Live(post?.Path ?? throw new ArgumentNullException(nameof(post)), every, maxConcurrency, post);
+
+    CursorFeedRegistration Live(string path, TimeSpan every, int maxConcurrency, CursorPost? post)
     {
         CursorIngestionHosting.RequireInterval(every);
         ArgumentOutOfRangeException.ThrowIfLessThan(maxConcurrency, 1);
-        register(new LiveRun(flow, path, maxConcurrency, every));
+        register(new LiveRun(flow, path, maxConcurrency, every) { Post = post });
         return this;
     }
 
     /// <summary>Drain to confirmed exhaustion. Defaults to the independent flow named with a "-backfill" suffix.
     /// Override the flow for separate imports. Only parallelize independent records.</summary>
     public CursorFeedRegistration Backfill(string path, CursorEnd until, string? flow = null, int maxConcurrency = 1)
+        => Backfill(path, until, flow, maxConcurrency, null);
+
+    /// <summary>Drain a read-only JSON POST to confirmed exhaustion.</summary>
+    public CursorFeedRegistration Backfill(CursorPost post, CursorEnd until, string? flow = null, int maxConcurrency = 1)
+        => Backfill(post?.Path ?? throw new ArgumentNullException(nameof(post)), until, flow, maxConcurrency, post);
+
+    CursorFeedRegistration Backfill(string path, CursorEnd until, string? flow, int maxConcurrency, CursorPost? post)
     {
         if (!Enum.IsDefined(until)) throw new ArgumentOutOfRangeException(nameof(until));
         ArgumentOutOfRangeException.ThrowIfLessThan(maxConcurrency, 1);
         flow ??= this.flow + "-backfill";
         if (flow == this.flow) throw new ArgumentException("Backfill requires an independent flow.", nameof(flow));
         ArgumentException.ThrowIfNullOrWhiteSpace(flow);
-        register(new BackfillRun(flow, path, maxConcurrency, until));
+        register(new BackfillRun(flow, path, maxConcurrency, until) { Post = post });
         return this;
     }
 }

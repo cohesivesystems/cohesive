@@ -27,6 +27,10 @@ public sealed record IngestionDefinition(
     /// <summary>Finite cursor termination rule. Absent for live and non-cursor protocols.</summary>
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public CursorEnd? End { get; init; }
+
+    /// <summary>Optional read-only JSON POST binding. Absent on existing GET and non-HTTP definitions.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public CursorPost? Post { get; init; }
 }
 
 /// <summary>What proves the source has ended. An empty page with a new token always advances.</summary>
@@ -36,4 +40,24 @@ public enum CursorEnd
     EmptyPage,
     /// <summary>No next token. Records on the final page must still be published.</summary>
     NullCursor
+}
+
+/// <summary>Poll a repeatable, read-only HTTP operation with one JSON field carrying the exact cursor or null.</summary>
+/// <param name="Path">Relative endpoint without a query or fragment.</param>
+/// <param name="CursorProperty">Case-sensitive JSON member name, including on the first request.</param>
+public sealed record CursorPost(string Path, string CursorProperty)
+{
+    internal string Operation => "POST " + Path;
+
+    internal bool IsValid()
+    {
+        if (string.IsNullOrWhiteSpace(CursorProperty)) return false;
+        try
+        {
+            Authoring.ProviderJsonPath.RequireRelative(Path);
+            IngestionLedgerAddress.Require(CursorProperty);
+            return true;
+        }
+        catch (ArgumentException) { return false; }
+    }
 }
