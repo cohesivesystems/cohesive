@@ -324,7 +324,14 @@ public sealed partial class PostgresRepositoryConformanceTests
     }
 
     [PostgresFact]
-    public async Task RootedViewFencesConcurrentWorkersAndCatchesChangesDuringScanAndReplay()
+    public Task RootedViewFencesConcurrentWorkersAndCatchesChangesDuringScanAndReplay() =>
+        VerifyConcurrentRefresh(ordered: false);
+
+    [PostgresFact]
+    public Task RootedViewReplaysWarmOrderedPatchesAtCutover() =>
+        VerifyConcurrentRefresh(ordered: true);
+
+    static async Task VerifyConcurrentRefresh(bool ordered)
     {
         var schema = "rooted_" + Guid.NewGuid().ToString("N");
         var connection = Environment.GetEnvironmentVariable(ConnectionVariable);
@@ -340,11 +347,14 @@ public sealed partial class PostgresRepositoryConformanceTests
         var replayed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var stop = new Stop("1", "a", "Dock", "D");
         var pause = false;
+        bool requirePatch = false;
 
         PostgresRootedView<Load, Route> Bind(NpgsqlConnection session, bool building)
         {
             var sources = new RootedPageSources().Bind<Stop>(async (keys, token) =>
             {
+                if (!building && requirePatch)
+                    throw new InvalidOperationException("Warm ordered update unexpectedly reacquired stops.");
                 var snapshot = stop;
                 if (pause && building && keys.Contains("b"))
                 {
@@ -401,16 +411,21 @@ public sealed partial class PostgresRepositoryConformanceTests
 
             var before = stop;
             stop = stop with { Name = "Changed", Code = "C" };
-            Assert.Equal(1, await live.ApplyAsync(before, stop, ct));
+            Assert.Equal(1, ordered ? await live.ApplyOrderedAsync(before, stop, ct)
+                : await live.ApplyAsync(before, stop, ct));
             Assert.Equal("Changed", Assert.Single((await live.GetAsync("a", ct))!.Stops).Label);
             // A root behind the cursor would never appear in the remaining scan.
             await Execute($"insert into {schema}.loads values ('0')");
             Assert.Equal(1, await live.ApplyAsync(null, new Load("0"), ct));
             scanned.SetResult();
             await replay.Task.WaitAsync(ct);
+            // The private build has already captured its replay input. A second
+            // receipt must survive even when the published view needs no read.
+            requirePatch = ordered;
             before = stop;
             stop = stop with { Name = "Latest", Code = "L" };
-            Assert.Equal(1, await live.ApplyAsync(before, stop, ct));
+            Assert.Equal(1, ordered ? await live.ApplyOrderedAsync(before, stop, ct)
+                : await live.ApplyAsync(before, stop, ct));
             Assert.Equal("Latest", Assert.Single((await live.GetAsync("a", ct))!.Stops).Label);
             replayed.SetResult();
             Assert.Equal(2, await rebuild);
