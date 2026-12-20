@@ -1,6 +1,7 @@
 using System.Collections.Immutable;
 using Cohesive.Model.Expressions;
 using Cohesive.Relations.Compilation;
+using Cohesive.Relations.IR;
 
 namespace Cohesive.Relations.Authoring;
 
@@ -36,7 +37,11 @@ public sealed partial class RootedRelation<TResult>
 /// <param name="AffectedRoots">Invalidated roots, including deletions and unchanged results.</param>
 public sealed record RootedUpdate<TRoot, TResult>(RootedDifferential<TRoot, TResult> Next,
     ObservationChange Documents, ObservationChange Groups, ImmutableArray<string> AffectedRoots)
-    where TRoot : class where TResult : class;
+    where TRoot : class where TResult : class
+{
+    /// <summary>Direct child rows whose canonical projection was reused after admission.</summary>
+    public int ReusedChildProjections { get; internal init; }
+}
 
 /// <summary>Persistent reverse join index and cached symbolic expressions for a rooted relation.</summary>
 /// <typeparam name="TRoot">Root records must remain immutable for the lifetime of every snapshot.</typeparam>
@@ -44,7 +49,7 @@ public sealed record RootedUpdate<TRoot, TResult>(RootedDifferential<TRoot, TRes
 public sealed class RootedDifferential<TRoot, TResult> where TRoot : class where TResult : class
 {
     readonly record struct Lookup(RelationQueryInputId Input, string Key);
-    sealed record Entry(TRoot Root, ImmutableArray<Lookup> Dependencies, DifferentialState? Predicate,
+    sealed record Entry(TRoot Root, RootedRelation<TResult>.ProjectionCache Cache, ImmutableArray<Lookup> Dependencies, DifferentialState? Predicate,
         DifferentialState? Key, DifferentialState? Amount);
     sealed record Snapshot(
         ImmutableDictionary<string, Entry> Roots,
@@ -55,12 +60,22 @@ public sealed class RootedDifferential<TRoot, TResult> where TRoot : class where
     readonly RootedRelation<TResult> relation;
     readonly RootedPageLimits limits;
     readonly Snapshot snapshot;
+    readonly Dictionary<string, string> identities;
 
     internal RootedDifferential(RootedRelation<TResult> relation, RootedPageLimits limits,
         ExprDifferential? predicate, ExprDifferential? key, ExprDifferential? amount)
     {
         this.relation = relation;
         this.limits = limits;
+        identities = new(StringComparer.Ordinal);
+        if (relation.Plan.Definition is RelationDefinition { Assembly: { } assembly })
+            foreach (var collection in assembly.Collections)
+            {
+                var identity = collection.Fields.FirstOrDefault(f => f.Source == collection.Identity);
+                if (identity is not null && identity.Target.TryGetDirectFieldName(out var childKey)
+                    && collection.Target.TryGetDirectFieldName(out var field))
+                    identities.Add(field, childKey);
+            }
         Predicate = predicate;
         GroupKey = key;
         Contribution = amount;
@@ -72,6 +87,7 @@ public sealed class RootedDifferential<TRoot, TResult> where TRoot : class where
 
     RootedDifferential(RootedDifferential<TRoot, TResult> prior, Snapshot next)
     {
+        identities = prior.identities;
         relation = prior.relation;
         limits = prior.limits;
         Predicate = prior.Predicate;
@@ -113,6 +129,8 @@ public sealed class RootedDifferential<TRoot, TResult> where TRoot : class where
         var roots = snapshot.Roots.ToBuilder();
         var owners = snapshot.Owners.ToBuilder();
         var documents = Documents.ToBuilder();
+        var edits = new List<(string, ObservationChange)>();
+        int reused = 0;
         var groups = Groups.ToBuilder();
         var totals = new Dictionary<string, (long Count, Int128 Sum)>(StringComparer.Ordinal);
         var affected = new SortedSet<string>(StringComparer.Ordinal);
@@ -156,19 +174,32 @@ public sealed class RootedDifferential<TRoot, TResult> where TRoot : class where
 
             documents.Remove(id);
             var root = route.Direction is not null ? old!.Root : id == newId ? after as TRoot : null;
-            if (root is null) continue;
+            if (root is null)
+            {
+                if (Documents.ContainsKey(id)) edits.Add((id, new ObservationChange.Remove()));
+                continue;
+            }
 
             // One root per page keeps correlation exact even for a filtered-out root or a DTO
             // that renames its identity. Missing targets must stay indexed for later inserts.
-            var page = await relation.ReadPageAsync(new[] { root }, sources, limits, cancellationToken)
+            var cache = new RootedRelation<TResult>.ProjectionCache();
+            var page = await relation.ReadPageAsync(new[] { root }, sources, limits, null, cancellationToken,
+                old?.Cache, cache)
                 .ConfigureAwait(false);
             var dependencies = page.Dependencies.Select(d => new Lookup(d.Input, d.Key)).ToImmutableArray();
             foreach (var lookup in dependencies)
                 owners[lookup] = owners.GetValueOrDefault(lookup, ImmutableHashSet<string>.Empty).Add(id);
 
-            var entry = Evaluate(root, dependencies, old, page.Rows.SingleOrDefault(), out var visible);
-            roots[id] = entry;
-            if (visible is { } document) documents[id] = document;
+            reused += cache.Reused;
+            var wasVisible = Documents.TryGetValue(id, out var previous);
+            roots[id] = Evaluate(root, cache, dependencies, old, page.Rows.SingleOrDefault(),
+                wasVisible ? previous : null, out var visible, out var edit);
+            if (visible is { } document)
+            {
+                documents[id] = document;
+                edits.Add((id, wasVisible ? edit : new ObservationChange.Replace(document)));
+            }
+            else if (wasVisible) edits.Add((id, new ObservationChange.Remove()));
             Accumulate(roots[id], 1);
         }
 
@@ -181,8 +212,8 @@ public sealed class RootedDifferential<TRoot, TResult> where TRoot : class where
         }
         cancellationToken.ThrowIfCancellationRequested();
         var next = new Snapshot(roots.ToImmutable(), owners.ToImmutable(), documents.ToImmutable(), groups.ToImmutable());
-        return new(new(this, next), Changes(affected, Documents, next.Documents),
-            Changes(totals.Keys, Groups, next.Groups), [.. affected]);
+        return new(new(this, next), ObservationChange.Edit([.. edits]),
+            Changes(totals.Keys, Groups, next.Groups), [.. affected]) { ReusedChildProjections = reused };
 
         // Widen before retracting. Intermediate totals can exceed Int64 even when both snapshots fit.
         void Accumulate(Entry entry, int sign)
@@ -195,25 +226,33 @@ public sealed class RootedDifferential<TRoot, TResult> where TRoot : class where
         }
     }
 
-    Entry Evaluate(TRoot root, ImmutableArray<Lookup> dependencies, Entry? old, TResult? row,
-        out ObservationValue? visible)
+    Entry Evaluate(TRoot root, RootedRelation<TResult>.ProjectionCache cache,
+        ImmutableArray<Lookup> dependencies, Entry? old, TResult? row, ObservationValue? priorDocument,
+        out ObservationValue? visible, out ObservationChange documentEdit)
     {
         visible = null;
-        if (row is null) return new(root, dependencies, null, null, null);
+        documentEdit = ObservationValue.Changes.Identity;
+        if (row is null) return new(root, cache, dependencies, null, null, null);
 
         // Every active expression was initialized on the same document. Compute its edit once.
         var value = ObservationValue.FromClrPropertyBag(row);
-        var previous = old?.Predicate?.Input ?? old?.Key?.Input;
-        var edit = previous is { } input ? ObservationValue.Changes.Diff(input, value) : null;
+        var previous = priorDocument ?? old?.Predicate?.Input;
+        if (previous is { } input)
+        {
+            documentEdit = ObservationValue.StructuralChanges.Diff(input, value, identities);
+            // Retain the previous children for unaffected identities, including after reordering.
+            value = ObservationValue.Changes.Apply(input, documentEdit);
+        }
+        var edit = documentEdit;
         DifferentialState? Advance(ExprDifferential? plan, DifferentialState? state) =>
-            state is null ? plan?.Initialize(value) : state.ApplyValidated(edit!, value).State;
+            state is null ? plan?.Initialize(value) : state.ApplyValidated(edit, value).State;
 
         var predicate = Advance(Predicate, old?.Predicate);
         if (predicate is not null && !predicate.Value.GetBoolean())
-            return new(root, dependencies, predicate, null, null);
+            return new(root, cache, dependencies, predicate, null, null);
 
         visible = value;
-        return new(root, dependencies, predicate, Advance(GroupKey, old?.Key), Advance(Contribution, old?.Amount));
+        return new(root, cache, dependencies, predicate, Advance(GroupKey, old?.Key), Advance(Contribution, old?.Amount));
     }
 
     static ObservationChange Changes(IEnumerable<string> touched,

@@ -44,6 +44,86 @@ public sealed class RootedDifferentialTests
         });
 
     [Fact]
+    public async Task IncrementalOrderingMatchesFreshRankAndIdentitySort()
+    {
+        var random = new Random(400);
+        var root = new Load("a", "x", "US", 1);
+        var state = (await Search().Differentiate<Load>(new(1, 50, 10))
+            .ApplyAsync(null, root, Sources())).Next;
+        for (var i = 0; i < 100; i++)
+        {
+            var id = $"item.{random.Next(20)}";
+            var old = stops.SingleOrDefault(s => s.Id == id);
+            if (old is not null) stops.Remove(old);
+            var row = old is not null && random.Next(3) == 0 ? null : new Stop(id, "a", random.Next(-2, 3));
+            if (row is not null) stops.Add(row);
+            var update = await state.ApplyAsync(old, row, Sources());
+            var expected = stops.OrderBy(s => s.Rank).ThenBy(s => s.Id, StringComparer.Ordinal)
+                .Select(s => V.FromObject(new Item(s.Id, s.Rank))).ToArray();
+            Assert.Equal(V.FromArray(expected), update.Next.Documents["a"].GetProperty("Stops"));
+            Assert.Equal(V.FromObject(update.Next.Documents), V.Changes.Apply(V.FromObject(state.Documents), update.Documents));
+            state = update.Next;
+        }
+    }
+
+    [Fact]
+    public async Task RankEditMovesOnlyOneChildAndPreservesItsSibling()
+    {
+        var root = new Load("a", "x", "US", 1);
+        stops.AddRange([new("one", "a", 1), new("two", "a", 2)]);
+        var state = (await Search().Differentiate<Load>(new(1, 10, 10))
+            .ApplyAsync(null, root, Sources())).Next;
+        var initial = state.Documents["a"].GetProperty("Stops").Array;
+        var before = stops[1];
+        stops[1] = before with { Rank = 0 };
+        var update = await state.ApplyAsync(before, stops[1], Sources());
+        var edit = Assert.Single(Children(update, "a").Edits);
+        Assert.Equal(("two", 1, 0), (edit.Key, edit.From!.Value, edit.To!.Value));
+        Assert.Equal("Rank", Assert.Single(Assert.IsType<ObservationChange.Record>(edit.Change).Fields).Key);
+        Assert.Same(initial[0].Fields, update.Next.Documents["a"].GetProperty("Stops").Array[1].Fields);
+        Assert.Equal(1, update.ReusedChildProjections);
+        Assert.Equal(2, initial[1].GetProperty("Rank").GetInt64());
+
+        var first = new Carrier("x", "New");
+        carriers.Add(first);
+        var joined = await update.Next.ApplyAsync(null, first, Sources());
+        Assert.Equal(2, joined.ReusedChildProjections);
+        var unchanged = joined.Next.Documents["a"].GetProperty("Stops").Array;
+        Assert.True(unchanged == update.Next.Documents["a"].GetProperty("Stops").Array);
+        Assert.Single(Assert.IsType<ObservationChange.Record>(
+            Assert.IsType<ObservationChange.Record>(joined.Documents).Fields["a"]).Fields);
+    }
+
+    static ObservationChange.Collection Children(RootedUpdate<Load, Document> update, string owner)
+    {
+        var docs = Assert.IsType<ObservationChange.Record>(update.Documents);
+        var doc = Assert.IsType<ObservationChange.Record>(docs.Fields[owner]);
+        return Assert.IsType<ObservationChange.Collection>(doc.Fields["Stops"]);
+    }
+
+    [Fact]
+    public void KeyedArrayEditsRoundTripMixedMovesAndRejectAmbiguousIdentities()
+    {
+        var random = new Random(311);
+        V Rows() => V.FromArray(Enumerable.Range(0, 14).Where(_ => random.Next(3) > 0)
+            .OrderBy(_ => random.Next()).Select(i => V.FromObject(new { Code = $"x.{i}", Score = random.Next(2) })).ToArray());
+        var before = Rows();
+        for (int i = 0; i < 200; i++)
+        {
+            var after = Rows();
+            var edit = ObservationChange.DiffCollection(before, after, "Code");
+            Assert.IsType<ObservationChange.Unchanged>(V.Changes.Diff(after, V.Changes.Apply(before, edit)));
+            before = after;
+        }
+        var child = V.FromObject(new { Code = "x" });
+        var duplicate = V.FromArray([child, child]);
+        Assert.Throws<ArgumentException>(() => ObservationChange.DiffCollection(before, duplicate, "Code"));
+        Assert.Throws<ArgumentException>(() => ObservationChange.DiffCollection(duplicate, before, "Code"));
+        var removal = ObservationChange.DiffCollection(V.FromArray([child]), V.FromArray([]), "Code");
+        Assert.Throws<ArgumentException>(() => V.Changes.Apply(V.FromArray([V.FromObject(new { Code = "y" })]), removal));
+    }
+
+    [Fact]
     public async Task SharedLookupControlsVisibilityAndMovesTheEntireGroup()
     {
         var state = Search().Differentiate<Load>(new(1, 5, 10),
@@ -112,7 +192,8 @@ public sealed class RootedDifferentialTests
         await Change(stops, null, one, a.Id);
         await Change(stops, null, two, a.Id);
         await Change(stops, one, one = one with { Rank = 0 }, a.Id);
-        await Change(stops, two, two = two with { LoadId = b.Id }, a.Id, b.Id);
+        var transfer = await Change(stops, two, two = two with { LoadId = b.Id }, a.Id, b.Id);
+        Assert.IsType<ObservationChange.Remove>(Assert.Single(Children(transfer, a.Id).Edits).Change);
         await Change(stops, one, null, a.Id);
         await Change(loads, b, b = b with { Amount = 6 }, b.Id);
         await Change(loads, a, a = a with { Market = "EU", Amount = 7 }, a.Id);

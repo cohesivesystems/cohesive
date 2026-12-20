@@ -58,7 +58,7 @@ tables, so callers are responsible for correct traversal images.
 
 The reverse index includes missing forward targets and empty child sets. A stop move
 refreshes both owners. Each affected root gets one bounded page read, including all
-its children. Collection changes replace the projected array. A lookup change can
+its children. A lookup change can
 produce identical documents while changing which future updates reach them.
 Always retain `Next`. Failed reads or expression errors leave the old state usable.
 
@@ -73,3 +73,39 @@ respective maps. For example, applying the group edit to
 
 This interpreter uses the rooted page contract with one distinct type per traversal.
 It keeps state in memory and makes no changes to PostgreSQL publication or recovery.
+
+### Child collection changes
+
+When the child DTO exposes the collection identity through the identity mapping,
+the SDK derives the key field from the relation. For example, moving stop B from
+rank 2 to rank 0 in [A, B] emits one edit for B. Its original position is 1,
+its final position is 0, and its nested record edit sets Rank to 0. A keeps its
+stored fields. Inserting or removing B leaves From or To null respectively.
+A move between visible owners removes B from one collection and inserts it in the other.
+
+```csharp
+if (update.Documents is ObservationChange.Record documents
+    && documents.Fields.TryGetValue("load-1", out var document)
+    && document is ObservationChange.Record load
+    && load.Fields.TryGetValue("Stops", out var change)
+    && change is ObservationChange.Collection stops)
+{
+    foreach (var edit in stops.Edits)
+        Console.WriteLine($"{edit.Key} {edit.From} -> {edit.To} {edit.Change}");
+}
+```
+
+The positions are simultaneous. Apply the whole edit with
+`ObservationValue.Changes.Apply` against its original snapshot. An identity omitted
+from the projection leaves the array on replacement semantics. For standalone arrays
+use `ObservationChange.DiffCollection(before, after, "StopId")` with a unique string
+field. Ordinary observation differences and composition still use array replacement.
+
+On independent left traversals, the interpreter can reuse a direct child's canonical
+projection when its admitted row is unchanged. `update.ReusedChildProjections`
+counts these hits. The previous order is retained for surviving keys at the same
+rank. New or reranked keys are sorted and merged using ordinal identity for ties.
+Children with further lookups require fresh projection because the lookup result
+can change independently. The cache uses memory proportional to retained rows.
+Source reads, validation, DTO materialization and comparison still cover the affected
+page. Changed arrays still require linear space to hold the new snapshot.

@@ -31,7 +31,7 @@ public interface IChangeStructure<T, TChange>
 }
 
 /// <summary>An immutable observation edit. Field names are ordinal and literal, including dots.</summary>
-public abstract record ObservationChange
+public abstract partial record ObservationChange
 {
     private ObservationChange() { }
 
@@ -98,7 +98,11 @@ internal sealed class ObservationChangeStructure : IChangeStructure<ObservationV
     public ObservationChange Identity { get; } = new ObservationChange.Unchanged();
     static readonly ObservationChange Removed = new ObservationChange.Remove();
 
-    public ObservationChange Diff(ObservationValue before, ObservationValue after)
+    public ObservationChange Diff(ObservationValue before, ObservationValue after) =>
+        Diff(before, after, null);
+
+    internal ObservationChange Diff(ObservationValue before, ObservationValue after,
+        IReadOnlyDictionary<string, string>? collections)
     {
         if (before.Fields is not { } left || after.Fields is not { } right)
             return Same(before, after) ? Identity : new ObservationChange.Replace(after);
@@ -108,7 +112,12 @@ internal sealed class ObservationChangeStructure : IChangeStructure<ObservationV
         ImmutableDictionary<string, ObservationChange>.Builder? edits = null;
         foreach (var (name, previous) in left)
         {
-            var change = right.TryGetValue(name, out var next) ? Diff(previous, next) : Removed;
+            ObservationChange change;
+            if (!right.TryGetValue(name, out var next)) change = Removed;
+            else if (collections is not null && collections.TryGetValue(name, out var key)
+                && previous.Kind == ObservationValueKind.Array && next.Kind == ObservationValueKind.Array)
+                change = ObservationChange.DiffCollection(previous, next, key);
+            else change = Diff(previous, next);
             if (change is not ObservationChange.Unchanged)
                 (edits ??= NewFields()).Add(name, change);
         }
@@ -168,6 +177,8 @@ internal sealed class ObservationChangeStructure : IChangeStructure<ObservationV
             return before;
         if (change is ObservationChange.Replace replacement)
             return replacement.Value;
+        if (change is ObservationChange.Collection collection)
+            return collection.Apply(before);
         if (change is not ObservationChange.Record record || before.Fields is not { } fields)
             throw new ArgumentException("Record edits require an object and removal requires a parent field.", nameof(change));
 

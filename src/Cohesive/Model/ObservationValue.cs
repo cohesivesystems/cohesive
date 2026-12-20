@@ -27,8 +27,10 @@ namespace Cohesive.Model;
 [JsonConverter(typeof(ObservationValueJsonConverter))]
 public readonly struct ObservationValue : IEquatable<ObservationValue>
 {
-    /// <summary>Structural changes to observations. Objects use nested field edits, other values use replacement.</summary>
-    public static IChangeStructure<ObservationValue, ObservationChange> Changes { get; } = new ObservationChangeStructure();
+    /// <summary>Structural changes to observations. Arrays use replacement unless supplied a keyed collection edit.</summary>
+    public static IChangeStructure<ObservationValue, ObservationChange> Changes => StructuralChanges;
+
+    internal static ObservationChangeStructure StructuralChanges { get; } = new();
 
     static readonly Lazy<JsonSerializerOptions> DeclaredJsonOptions = new(() =>
     {

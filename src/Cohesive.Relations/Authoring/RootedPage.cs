@@ -124,7 +124,8 @@ public sealed partial class RootedRelation<TResult>
     // Omission never changes source admission, downstream ownership or the page budget.
     internal async Task<RootedPage<TResult>> ReadPageAsync<TRoot>(
         IEnumerable<TRoot> roots, RootedPageSources bindings, RootedPageLimits limits,
-        Func<RelationQueryInputId, bool>? retainDependency, CancellationToken cancellationToken) where TRoot : notnull
+        Func<RelationQueryInputId, bool>? retainDependency, CancellationToken cancellationToken,
+        ProjectionCache? prior = null, ProjectionCache? next = null) where TRoot : notnull
     {
         ArgumentNullException.ThrowIfNull(roots);
         ArgumentNullException.ThrowIfNull(bindings);
@@ -263,7 +264,7 @@ public sealed partial class RootedRelation<TResult>
         // Validate source coverage and placement even when projection bypasses the interpreter.
         var prepared = sources.PrepareEvaluation(Definition);
         // Reuse the admitted page on fallback. Neither provider reads nor dependencies are replayed.
-        if (!NeedsEvaluationTelemetry && independent.Value?.TryProject(inputs, limits.ExecutionRows, cancellationToken) is { } projected)
+        if (!NeedsEvaluationTelemetry && independent.Value?.TryProject(inputs, limits.ExecutionRows, cancellationToken, prior, next) is { } projected)
         {
             var documents = new TResult[projected.Length];
             for (var i = 0; i < projected.Length; i++)
@@ -272,6 +273,14 @@ public sealed partial class RootedRelation<TResult>
                 documents[i] = ToDto(projected[i]);
             }
             return new(documents, retained, identities);
+        }
+
+        // A declined fast path may have filled a partial cache.
+        if (next is not null)
+        {
+            next.Rows.Clear();
+            next.Orders.Clear();
+            next.Reused = 0;
         }
 
         // Only canonical evaluation needs portable, sorted evidence. Reuse validated

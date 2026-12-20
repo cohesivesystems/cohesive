@@ -61,16 +61,48 @@ public static class NestedQueryResultAssembler
                 throw new InvalidOperationException("Nested result contains conflicting fields for a repeated child identity.");
         }
 
-        internal ObservationValue Finish(QueryResultCollectionAssembly collection)
+        // Identity breaks ties even when the child DTO omits the key.
+        static int Compare((string Key, long Rank) a, (string Key, long Rank) b) =>
+            a.Rank != b.Rank ? a.Rank.CompareTo(b.Rank) : StringComparer.Ordinal.Compare(a.Key, b.Key);
+
+        internal ObservationValue Finish(QueryResultCollectionAssembly collection,
+            ImmutableArray<(string Key, long Rank)> prior = default,
+            List<ImmutableArray<(string Key, long Rank)>>? capture = null)
         {
-            if (values.Count == 0) return ObservationValue.FromImmutableArray([]);
+            if (values.Count == 0)
+            {
+                capture?.Add([]);
+                return ObservationValue.FromImmutableArray([]);
+            }
             var field = values.Count > 1 ? collection.OrderBy?.Segments[0].Segment : null;
-            foreach (var (key, value) in values)
-                order.Add((key, field is null ? 0 : value.GetProperty(field).GetInt64()));
-            // The identity may be absent from the projected child. Keep it for ordinal ties.
-            order.Sort(static (a, b) => a.Rank != b.Rank
-                ? a.Rank.CompareTo(b.Rank)
-                : StringComparer.Ordinal.Compare(a.Key, b.Key));
+            long Rank(ObservationValue value) => field is null ? 0 : value.GetProperty(field).GetInt64();
+            if (prior.IsDefaultOrEmpty)
+            {
+                foreach (var (key, value) in values) order.Add((key, Rank(value)));
+                order.Sort(Compare);
+            }
+            else
+            {
+                // Retain the sorted subsequence. Only additions and rank changes need sorting.
+                var pending = new HashSet<string>(values.Keys, StringComparer.Ordinal);
+                foreach (var item in prior)
+                    if (values.TryGetValue(item.Key, out var value) && Rank(value) == item.Rank)
+                    {
+                        order.Add(item);
+                        pending.Remove(item.Key);
+                    }
+                if (pending.Count != 0)
+                {
+                    var added = pending.Select(key => (Key: key, Rank: Rank(values[key]))).ToArray();
+                    Array.Sort(added, Compare);
+                    var i = order.Count - 1;
+                    var j = added.Length - 1;
+                    order.AddRange(added);
+                    for (int k = order.Count - 1; j >= 0; k--)
+                        order[k] = i >= 0 && Compare(order[i], added[j]) > 0 ? order[i--] : added[j--];
+                }
+            }
+            capture?.Add([.. order]);
             var items = ImmutableArray.CreateBuilder<ObservationValue>(order.Count);
             foreach (var item in order)
                 items.Add(values[item.Key]);

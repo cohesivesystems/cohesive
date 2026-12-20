@@ -1,3 +1,4 @@
+using System.Collections.Immutable;
 using Cohesive.Relations.Compilation;
 using Property = System.Collections.Generic.KeyValuePair<string, Cohesive.Model.ObservationValue>;
 using Cohesive.Relations.Execution;
@@ -10,6 +11,15 @@ public sealed partial class RootedRelation<TResult>
 {
     readonly Lazy<IndependentCollections?> independent;
 
+    // Each differential page has exactly one root. Keep only the last successful page,
+    // and never mutate the previous snapshot during an attempted refresh.
+    internal sealed class ProjectionCache
+    {
+        internal readonly Dictionary<(int Collection, string Source), (ObservationValue Input, string Key, ObservationValue Row)> Rows = [];
+        internal readonly List<ImmutableArray<(string Key, long Rank)>> Orders = [];
+        internal int Reused;
+    }
+
     // A left traversal can multiply the flat relation without changing any sibling's values.
     // Prove that each projected field belongs to exactly one branch before removing that product.
     sealed class IndependentCollections(NestedQueryResultAssembly assembly, Branch parent, Branch[] children,
@@ -17,7 +27,7 @@ public sealed partial class RootedRelation<TResult>
     {
         internal static IndependentCollections? Compile(CompiledRelationQueryPlan plan)
         {
-            if (plan.Definition is not RelationDefinition { Assembly: { Collections.Length: >= 2 } result }
+            if (plan.Definition is not RelationDefinition { Assembly: { Collections.Length: >= 1 } result }
                 || plan.ExecutionSlice.RelationOutput is not { KeySite: null, Invariants.IsEmpty: true } output
                 || output.Definition.Mode != RelationOutputMode.ManyPerRoot
                 || plan.InputContract.Sources.Length != 1 || !plan.InputContract.Parameters.IsEmpty
@@ -98,8 +108,9 @@ public sealed partial class RootedRelation<TResult>
         // Count traversal occurrences, including repeated uses of shared targets. Tight bounds
         // go through canonical acquisition and gap analysis.
         internal ObservationValue[]? TryProject(Dictionary<ValueBindingId, PageInput> inputs,
-            int limit, CancellationToken token)
+            int limit, CancellationToken token, ProjectionCache? prior, ProjectionCache? next)
         {
+            if (next is null && children.Length == 1) return null;
             var roots = inputs[parent.Start].Rows;
             long occurrences = (long)roots.Length * (1 + parent.Lookups.Count);
             foreach (var child in children)
@@ -143,13 +154,35 @@ public sealed partial class RootedRelation<TResult>
                     ref var group = ref byOwner[i];
                     foreach (var child in group.Positions[root.Id])
                     {
-                        if (!Read(branch, group.Input.Rows[child].Value)) return null;
+                        var source = group.Input.Rows[child];
+                        // A lookup can change without a change to the child itself. Only direct
+                        // branches have all their inputs represented by the admitted row.
+                        var cache = branch.Lookups.Count == 0 ? next : null;
+                        if (cache is not null && prior is not null
+                            && prior.Rows.TryGetValue((i, source.Id), out var old)
+                            && ObservationChangeStructure.Same(old.Input, source.Value))
+                        {
+                            token.ThrowIfCancellationRequested();
+                            items[i].Add(old.Key, old.Row);
+                            cache.Rows.Add((i, source.Id), (source.Value, old.Key, old.Row));
+                            cache.Reused++;
+                            continue;
+                        }
+                        if (!Read(branch, source.Value)) return null;
                         var key = NestedQueryResultAssembler.IdentityKey(slots[branch.Identity]);
-                        if (key is not null)
-                            items[i].Add(key, Project(branch, ref group.Fields, 0).Finish());
+                        if (key is null) continue;
+                        var row = Project(branch, ref group.Fields, 0).Finish();
+                        if (cache is not null)
+                        {
+                            // A retained child must not pin the projection buffer of its former siblings.
+                            row = ObservationValue.FromOwnedObject(new(row.Fields!, StringComparer.Ordinal));
+                            cache.Rows.Add((i, source.Id), (source.Value, key, row));
+                        }
+                        items[i].Add(key, row);
                     }
                     var collection = assembly.Collections[i];
-                    fields.Add(collection.Target.Segments[0].Segment!, items[i].Finish(collection));
+                    var order = prior is not null && i < prior.Orders.Count ? prior.Orders[i] : default;
+                    fields.Add(collection.Target.Segments[0].Segment!, items[i].Finish(collection, order, next?.Orders));
                 }
                 var document = fields.Finish();
                 if (!ObservationValidator.TryValidateAgainstShape(document, shape, out _, graph)) return null;
