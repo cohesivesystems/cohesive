@@ -65,6 +65,81 @@ public sealed partial class PostgresRepositoryConformanceTests
         Assert.NotEqual(baseline.DependencyFingerprint, Bind(Routes(false), key: "alternate_id").DependencyFingerprint);
     }
 
+    [Fact]
+    public void RootedViewDeclaresOneDeliveryContractBeforeOpening()
+    {
+        Assert.Throws<ArgumentOutOfRangeException>(() => RootedChangeSource.Ordered(0));
+        using var sql = new NpgsqlConnection();
+        var tables = PostgresRootedView.For<Load>(sql, "loads", l => l.Id, new(4, 10, 20))
+            .ChangesFrom(RootedChangeSource.Ordered(2));
+        Assert.Throws<InvalidOperationException>(() => tables.ChangesFrom(RootedChangeSource.Invalidations));
+    }
+
+    [PostgresFact]
+    public async Task RootedViewEvictsOnlyCommittedLeastRecentlyUsedRoots()
+    {
+        var schema = "lru_" + Guid.NewGuid().ToString("N");
+        await using var sql = new NpgsqlConnection(Environment.GetEnvironmentVariable(ConnectionVariable));
+        await sql.OpenAsync();
+        var rows = new[] { "a", "b", "c" }.ToDictionary(id => id, id => new Stop(id, id, "Initial", "D"));
+        var reads = new List<string>();
+        var sources = new RootedPageSources().Bind<Stop>((keys, _) =>
+        {
+            reads.AddRange(keys);
+            return Task.FromResult(keys.Select(k => rows[k]).ToArray());
+        });
+        var view = new PostgresRootedView<Load, Route>(sql, "routes", Routes(false), sources,
+            "loads", "id", row => new(row.GetString(0)), route => route.Id, new(3, 10, 10), schema)
+            { ChangeSource = RootedChangeSource.Ordered(2) };
+        async Task Exec(string statement)
+        {
+            await using var command = new NpgsqlCommand(statement, sql);
+            await command.ExecuteNonQueryAsync();
+        }
+        async Task Rename(string id, string name)
+        {
+            var old = rows[id];
+            var updated = rows[id] = old with { Name = name };
+            Assert.Equal(1, await view.ApplyAsync(old, updated));
+            Assert.Equal(name, Assert.Single((await view.GetAsync(id))!.Stops).Label);
+            Assert.InRange(view.CacheStatistics.Roots, 1, 2);
+        }
+
+        await Exec($"""
+            create schema {schema};
+            create table {schema}.loads(id text collate "C" primary key);
+            insert into {schema}.loads values ('a'), ('b'), ('c');
+            """);
+        try
+        {
+            await view.InitializeAsync();
+            await view.BackfillAsync();
+            reads.Clear();
+            await Rename("a", "A1");
+            await Rename("b", "B1");
+            await Rename("a", "A2");
+            Assert.Equal(["a", "b"], reads);
+            var stats = view.CacheStatistics;
+            await Exec($"alter table {schema}.cohesive_root_documents add constraint guard check (body::text not like '%Bad%')");
+            var before = rows["b"];
+            await Assert.ThrowsAsync<PostgresException>(() => Rename("b", "Bad"));
+            Assert.Equal(stats, view.CacheStatistics);
+            rows["b"] = before;
+            await Rename("c", "C1");
+            await Rename("a", "A3");
+            await Rename("b", "B2");
+            Assert.Equal(["a", "b", "c", "b"], reads);
+            Assert.Equal(new RootedCacheStatistics(2, 2, 4, 2), view.CacheStatistics);
+            await view.BackfillAsync();
+            await Rename("a", "A4");
+            Assert.Equal(new RootedCacheStatistics(1, 2, 5, 2), view.CacheStatistics);
+        }
+        finally
+        {
+            await Exec($"drop schema {schema} cascade");
+        }
+    }
+
     [PostgresFact]
     public async Task OrderedRootedEditsReacquireAfterRollbackCompetingWritesRestartAndCutover()
     {

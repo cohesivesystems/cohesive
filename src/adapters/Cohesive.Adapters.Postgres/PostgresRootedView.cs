@@ -134,7 +134,7 @@ public sealed partial class PostgresRootedView<TRoot, TDocument> where TRoot : c
         keyColumn = rootKey;
         routes = CompileRoutes(relation.Plan.InputContract.Traversals);
         onSession = session => new(session, name, relation, sources, rootTable, rootKey, read, documentId,
-            limits, schema, storageSchema, maxReplayRounds) { GroupDependenciesByRoot = GroupDependenciesByRoot, SourceQueries = sourceQueries };
+            limits, schema, storageSchema, maxReplayRounds) { GroupDependenciesByRoot = GroupDependenciesByRoot, SourceQueries = sourceQueries, ChangeSource = ChangeSource };
         var plan = RelationQueryCompiledPlanReference.From(relation.Plan);
         view = name;
         var hash = SHA256.HashData(Encoding.UTF8.GetBytes($"cohesive/rooted/{store}/{view}"));
@@ -466,13 +466,15 @@ public sealed partial class PostgresRootedView<TRoot, TDocument> where TRoot : c
     /// <exception cref="ArgumentException">A change shape does not identify exactly one input.</exception>
     /// <exception cref="InvalidOperationException">A route lacks a unique identity.</exception>
     public JsonElement[] ExportInspection() => relation.ExportMaintenance(view, sourceQueries.ContainsKey,
-        [new(nameof(ApplyAsync), "adapter", System.Data.IsolationLevel.ReadCommitted.ToString()),
+        [new(nameof(ApplyAsync), "adapter", System.Data.IsolationLevel.ReadCommitted.ToString(),
+            ChangeSource.MaxCachedRoots > 0 ? ChangeSource.MaxCachedRoots : null),
          new(nameof(ApplyOrderedAsync), "adapter", System.Data.IsolationLevel.ReadCommitted.ToString()),
          new(nameof(ApplyInTransactionAsync), "caller", System.Data.IsolationLevel.ReadCommitted.ToString())]);
 
     /// <summary>Atomically refresh the published view and record lookup invalidations for any private build.
     /// Deliver changes through the published revision after source commit. Retry failures before acknowledging.
-    /// One change per view can run at a time, including provider reads and all affected pages.</summary>
+    /// One change per view can run at a time, including provider reads and all affected pages.
+    /// With an ordered ChangeSource, supply complete images in order across all inputs.</summary>
     /// <typeparam name="T">The root or traversal input type.</typeparam>
     /// <param name="before">Committed previous image, or null for an insert.</param>
     /// <param name="after">Committed new image, or null for a delete.</param>
@@ -483,6 +485,8 @@ public sealed partial class PostgresRootedView<TRoot, TDocument> where TRoot : c
     /// Rebind to the indicated revision and retry the unacknowledged delivery.</exception>
     public async Task<long> ApplyAsync<T>(T? before, T? after, CancellationToken ct = default) where T : class
     {
+        if (ChangeSource.MaxCachedRoots > 0)
+            return await ApplyOrderedAsync(before, after, ct);
         await using var transaction = await sql.BeginTransactionAsync(System.Data.IsolationLevel.ReadCommitted, ct);
         var count = await ApplyInTransactionAsync(transaction, before, after, ct);
         await transaction.CommitAsync(ct);
@@ -524,7 +528,7 @@ public sealed partial class PostgresRootedView<TRoot, TDocument> where TRoot : c
         Add(current, WriteGateSql, writeLock);
         Add(current, $"""
             select live.id, live.revision, build.id, build.lookup_routes is not null,
-                   build.lookup_routes ->> $2::text
+                   build.lookup_routes ->> $2::text{(delivery is null ? "" : ", pg_current_xact_id()::text::bigint")}
             from {store}.cohesive_root_generations live
             left join {store}.cohesive_root_generations build on build.name=live.name and build.last_root is not null
             where live.name=$1 and live.last_root is null
@@ -540,6 +544,11 @@ public sealed partial class PostgresRootedView<TRoot, TDocument> where TRoot : c
             if (published != revision)
                 throw new RootedViewRevisionChangedException(view, revision, published);
             generation = reader.GetGuid(0);
+            if (delivery is not null)
+            {
+                delivery.Generation = generation;
+                delivery.Transaction = reader.GetInt64(5);
+            }
             building = reader.IsDBNull(2) ? null : reader.GetGuid(2);
             // A resumed v2 build has no metadata until its first v3 registration. Retain
             // the old invalidation so optimistic replay can repair it outside the gate.

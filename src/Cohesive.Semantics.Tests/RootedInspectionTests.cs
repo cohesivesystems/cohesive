@@ -17,7 +17,7 @@ public sealed class RootedInspectionTests : IDisposable
 
     readonly string root = Directory.CreateTempSubdirectory().FullName;
 
-    static JsonElement[] Documents(bool source = false, bool ordered = false)
+    static JsonElement[] Documents(bool source = false, bool ordered = false, int? cache = null)
     {
         var plan = RelationQuery.Expression().Rooted<Account>(a => a.Id);
         var lines = plan.Children<Line>(l => l.AccountId);
@@ -32,6 +32,7 @@ public sealed class RootedInspectionTests : IDisposable
         var tables = PostgresRootedView.For<Account>(sql, "accounts", a => a.Id, new(2, 16, 32))
             .Table<Line>("lines", l => l.AccountId)
             .Table<Rate>("rates", r => r.Id);
+        if (cache is int capacity) tables.ChangesFrom(RootedChangeSource.Ordered(capacity));
         if (source) tables.UseSourceLookup<Rate>();
         return tables.Open("billing", relation, s => s.Id).ExportInspection();
     }
@@ -41,6 +42,13 @@ public sealed class RootedInspectionTests : IDisposable
         File.WriteAllText(Path.Combine(root, "app.cs"), "// fixture");
         SemanticWorkspaceExport.WriteDocuments(root, "bundle.json", ["app.cs"], "test", _ => documents);
         return WorkspaceExplanation.Explain(InspectionWorkspace.Open(root, "bundle.json"), id, null);
+    }
+
+    [Fact]
+    public void ReportsSourceOrderAndCacheCapacity()
+    {
+        var page = Explain(Documents(cache: 128));
+        Assert.Contains(page.Facts, f => f.Contains("ApplyAsync requires source order") && f.Contains("128 roots"));
     }
 
     [Theory]
