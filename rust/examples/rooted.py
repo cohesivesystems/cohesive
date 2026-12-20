@@ -701,7 +701,7 @@ def changes(host, plan):
         assert result.returncode and not result.stdout, raw
 
 
-def nested(host, package, mongo):
+def nested(host, package, mongo, postgres):
     """Compare optional lookups to Lean and reject forged acquisition plans before I/O."""
     result = subprocess.check_output(
         ["lake", "env", "lean", "-DwarningAsError=true", "--run", "Tests/Nested.lean"],
@@ -712,7 +712,7 @@ def nested(host, package, mongo):
     assert len(vectors) == 10 and len(own) == 8
     changes(host, package(raw))
     import synchronization
-    synchronization.exercise(host, package, package(raw))
+    synchronization.exercise(host, package, package(raw), postgres)
     if mongo:
         mongo_failure(host, package(raw), package(standalone))
         print("MongoDB missing source, move rollback, retry, standalone and collected reads passed")
@@ -766,7 +766,7 @@ def exercise(host, tmp, postgres, mongo):
 
     relational(host, package)
     lookup_paths(host, package)
-    nested(host, package, mongo)
+    nested(host, package, mongo, postgres)
     if postgres:
         backfill(host, package)
         print("PostgreSQL rooted backfill and publication passed")

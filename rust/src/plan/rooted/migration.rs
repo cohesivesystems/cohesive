@@ -23,8 +23,8 @@ pub(crate) struct Scan {
     pub sql: String,
 }
 
-/// An admitted, offline schema mapping. It can create a private materialization,
-/// never publish it or change an application's write authority.
+/// An admitted schema mapping for a private materialization. A subscription
+/// can maintain the candidate without changing application write authority.
 pub struct MigrationPlan {
     extents: Vec<Extent>,
     revision: String,
@@ -371,12 +371,17 @@ impl MigrationPlan {
     /// A failed join, conflicting contribution or invalid page rejects the replay.
     #[cfg(feature = "host")]
     pub fn replay(&self, bytes: &[u8]) -> Check<Json> {
+        self.maintenance().replay(bytes)
+    }
+
+    #[cfg(feature = "host")]
+    pub(crate) fn maintenance(&self) -> super::sync::Program<'_> {
         let branches = self
             .extents
             .iter()
             .map(|e| super::sync::Branch::migration(&e.relation, &e.target.id, &e.key))
             .collect();
-        super::sync::replay(branches, bytes)
+        super::sync::Program(branches)
     }
 
     /// Evaluate a complete input locally with the same checks as a live transfer.
@@ -468,6 +473,31 @@ mod tests {
 
     fn admit(spec: &Json) -> Check<MigrationPlan> {
         MigrationPlan::load(crate::package(&spec.to_string())?.as_bytes())
+    }
+
+    #[cfg(feature = "databases")]
+    #[test]
+    fn admit_only_complete_subscription_bindings_before_connecting() {
+        let plan = admit(&model()).unwrap();
+        let binding = json!({"name":"orders-1","stream":"sales_v4","source":"events",
+            "publication":"warehouse","settlement":"explicit"});
+        let worker = plan.subscribe(binding.to_string().as_bytes()).unwrap();
+        assert_eq!(worker.resources(), ("events", "warehouse"));
+        for (field, value) in [
+            ("name", json!("")),
+            ("stream", json!("a".repeat(129))),
+            ("source", json!("postgres://localhost")),
+            ("publication", json!("unsafe/name")),
+            ("settlement", json!("bestEffort")),
+            ("reset", json!(true)),
+        ] {
+            let mut invalid = binding.clone();
+            invalid[field] = value;
+            assert!(
+                plan.subscribe(invalid.to_string().as_bytes()).is_err(),
+                "{field}"
+            );
+        }
     }
 
     #[test]

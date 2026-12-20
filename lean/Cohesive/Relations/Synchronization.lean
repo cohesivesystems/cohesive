@@ -55,9 +55,55 @@ structure SyncResult where
   trace : List SyncStep
   deriving Lean.ToJson
 
+/-- How the retained source learns that a subscription has committed. -/
+inductive SourceSettlement where
+  /-- Progress belongs solely to the reader. -/
+  | cursor
+  /-- An idempotent provider receipt is owed after local commit. -/
+  | explicit
+  deriving Lean.ToJson
+
+/-- Bind a single retained catalog (one logical feed per input) to a private
+publication. Both resource names are resolved only by the host. -/
+structure Subscription where
+  /-- Stable consumer name in the publication store. -/
+  name : String
+  /-- Name of the retained baseline and commit log in the source store. -/
+  stream : String
+  /-- PostgreSQL resource containing the retained input. -/
+  source : String
+  /-- PostgreSQL resource owning all extents and progress. -/
+  publication : String
+  /-- Provider obligation pinned at initial provisioning. -/
+  settlement : SourceSettlement
+  deriving Lean.ToJson
+
+/-- One local commit. All source images, keyed outputs and per-input
+positions belong to the same boundary. A pending receipt survives restart. -/
+structure SubscriptionState where
+  /-- Working catalog from which reverse memberships can be rebuilt. -/
+  snapshot : Object
+  /-- Keyed publication and checkpoints. Trace covers only the latest page. -/
+  result : SyncResult
+  /-- Exact retained catalog incarnation. -/
+  epoch : String
+  /-- PostgreSQL log ordinal across inputs, distinct from each input position. -/
+  through : Nat
+  /-- Stable receipt to obtain before any further read. -/
+  pending? : Option String := none
+  deriving Lean.ToJson
+
 end Portable.Wire.Runtime
 
 namespace Synchronization
+
+/-- Declare durable maintenance over a PostgreSQL retained catalog. Each
+consumer gets independent checkpoints. A new binding requires a fresh name. -/
+def subscribe (name stream source publication : String) (settlement : Wire.Runtime.SourceSettlement) :
+    Except String Wire.Runtime.Subscription := do
+  for id in [name, stream, source, publication] do
+    unless Get.validPartition id && id.utf8ByteSize ≤ 128 do throw s!"invalid subscription name {id}"
+  return ⟨name, stream, source, publication, settlement⟩
 
 private def collectionAt (name : String) : Shape → Except String Shape
   | .nil => throw s!"missing synchronization input {name}"

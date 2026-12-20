@@ -116,6 +116,9 @@ def replay : Except String Wire.Runtime.SyncReplay := do
     .update ("A", "Atlas", ()) ("A", "Map", ())]
   Synchronization.replay (db := Sales) fixture [change, correction]
 
+/-- Consume the same retained log independently of offline MongoDB transfer. -/
+def subscription := Synchronization.subscribe "orders" "sales_v4" "events" "warehouse" .explicit
+
 end OrderSplit
 
 /-- Export the artifact, its typed maintenance graph or sample replay input. -/
@@ -125,5 +128,6 @@ def main (args : List String) : IO Unit := do
   | ["graph"] =>
     let (nodes, flows) ← IO.ofExcept OrderSplit.maintenance
     IO.println (Lean.Json.mkObj [("nodes", Lean.toJson nodes), ("flows", Lean.toJson flows)]).compress
+  | ["subscription"] => IO.println (Lean.toJson (← IO.ofExcept OrderSplit.subscription)).compress
   | ["replay"] => IO.println (Lean.toJson (← IO.ofExcept OrderSplit.replay)).compress
-  | _ => throw (IO.userError "expected graph, replay or no argument")
+  | _ => throw (IO.userError "expected graph, subscription, replay or no argument")

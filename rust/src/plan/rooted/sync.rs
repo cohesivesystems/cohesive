@@ -2,7 +2,9 @@
 //! Only projection work is incremental. The local interpreter scans retained
 //! memberships and validates the complete in-memory catalog on every page.
 use super::{Check, Coverage, Json, Mapped, Object, RootedPlan, RootedSpec, Window, json, strict};
-use crate::plan::codec::runtime::{RootedChange, SYNC_LIMIT, SyncReplay, SyncResult, SyncStep};
+use crate::plan::codec::runtime::{
+    RootedChange, SYNC_LIMIT, SyncPage, SyncReplay, SyncResult, SyncStep,
+};
 use std::collections::{BTreeMap, BTreeSet};
 
 impl RootedSpec {
@@ -122,6 +124,9 @@ impl<'a> Branch<'a> {
         else {
             return Err("unresolved synchronization join".into());
         };
+        if selected.is_none() {
+            self.contributions.clear();
+        }
         if let Some(keys) = selected {
             for key in keys {
                 self.contributions.remove(key);
@@ -163,63 +168,81 @@ fn publish(branches: &[Branch<'_>]) -> Check<BTreeMap<String, BTreeMap<String, J
     Ok(extents)
 }
 
-// Exact before images ensure the input log extends this baseline. Every
-// operation is private to this call. Failure exposes neither a partial
-// destination nor an advanced cursor. Recovery replays the retained prefix.
-pub(super) fn replay(mut branches: Vec<Branch<'_>>, bytes: &[u8]) -> Check<Json> {
-    let revision = branches
-        .first()
-        .ok_or("empty synchronization")?
-        .plan
-        .revision
-        .clone();
-    let SyncReplay {
-        baseline: mut snapshot,
-        pages,
-    } = strict::request_object(bytes).map_err(|e| format!("synchronization: {e}"))?;
-    let inputs: BTreeMap<_, _> = branches
-        .iter()
-        .flat_map(|branch| {
-            branch
-                .plan
-                .spec
-                .inputs()
-                .map(|source| (source.name.as_str(), source))
+// Shared interpretation for local replay and database-backed subscriptions.
+// A cold worker reconstructs memberships from the last committed snapshot,
+// independent of the length of the retained history.
+pub(crate) struct Program<'a>(pub(super) Vec<Branch<'a>>);
+
+impl Program<'_> {
+    pub(crate) fn revision(&self) -> &str {
+        // Admission requires at least one destination and pins the whole artifact.
+        &self.0[0].plan.revision
+    }
+
+    pub(crate) fn start(&mut self, snapshot: &Object) -> Check<SyncResult> {
+        let inputs: BTreeMap<_, _> = self
+            .0
+            .iter()
+            .flat_map(|branch| {
+                branch
+                    .plan
+                    .spec
+                    .inputs()
+                    .map(|source| (source.name.as_str(), source))
+            })
+            .collect();
+        if inputs.len() != snapshot.len() {
+            return Err("incomplete baseline".into());
+        }
+        for (name, input) in inputs {
+            let rows = snapshot
+                .get(name)
+                .and_then(Json::as_array)
+                .ok_or_else(|| format!("missing synchronization input {name}"))?;
+            super::migration::check_rows(input, rows)?;
+        }
+        for branch in &mut self.0 {
+            branch.refresh(snapshot, None)?;
+        }
+        Ok(SyncResult {
+            revision: self.revision().to_owned(),
+            extents: publish(&self.0)?,
+            checkpoints: BTreeMap::new(),
+            trace: vec![],
         })
-        .collect();
-    if inputs.len() != snapshot.len() || pages.len() > SYNC_LIMIT {
-        return Err("incomplete baseline or replay page limit exceeded".into());
     }
-    for (name, input) in &inputs {
-        let rows = snapshot
-            .get(*name)
-            .and_then(Json::as_array)
-            .ok_or_else(|| format!("missing synchronization input {name}"))?;
-        super::migration::check_rows(input, rows)?;
-    }
-    for branch in &mut branches {
-        branch.refresh(&snapshot, None)?;
-    }
-    let mut extents = publish(&branches)?;
-    let mut positions = BTreeMap::new();
-    let mut trace = Vec::new();
-    for page in &pages {
+
+    pub(crate) fn input<'p>(&self, page: &'p SyncPage) -> Check<&'p str> {
         let input = &page
             .changes
             .first()
             .ok_or("empty synchronization page")?
             .input;
-        let source = inputs
-            .get(input.as_str())
-            .ok_or_else(|| format!("unknown input {input}"))?;
         if page.changes.len() > SYNC_LIMIT || page.changes.iter().any(|c| &c.input != input) {
             return Err("expected one bounded feed per page".into());
         }
-        if positions.get(input) == Some(&page) {
-            continue;
+        let branch = self
+            .0
+            .iter()
+            .find(|b| b.plan.spec.inputs().any(|i| &i.name == input))
+            .ok_or_else(|| format!("unknown input {input}"))?;
+        for change in &page.changes {
+            branch.plan.spec.impact(change)?;
         }
-        let previous = positions.get(input).map_or(0, |last| last.position);
-        if page.position != previous + 1 {
+        Ok(input)
+    }
+
+    // Mutation is confined to the candidate. On error the caller must discard
+    // it and start again from a trusted baseline or the committed snapshot.
+    pub(crate) fn advance(
+        &mut self,
+        snapshot: &mut Object,
+        result: &mut SyncResult,
+        page: &SyncPage,
+    ) -> Check<()> {
+        let input = self.input(page)?;
+        let previous = result.checkpoints.get(input).copied().unwrap_or(0);
+        if previous.checked_add(1) != Some(page.position) {
             return Err(format!("{input}: stale, conflicting or skipped position"));
         }
         let rows = snapshot
@@ -238,31 +261,52 @@ pub(super) fn replay(mut branches: Vec<Branch<'_>>, bytes: &[u8]) -> Check<Json>
                 rows.push(after.clone());
             }
         }
+        let source = self
+            .0
+            .iter()
+            .flat_map(|b| b.plan.spec.inputs())
+            .find(|i| i.name == input)
+            .ok_or("missing synchronization input")?;
         super::migration::check_rows(source, rows)?;
-        let mut dirty = BTreeMap::new();
-        for branch in &mut branches {
-            if branch.plan.spec.inputs().any(|i| &i.name == input) {
+        let mut affected = BTreeMap::new();
+        for branch in &mut self.0 {
+            if branch.plan.spec.inputs().any(|i| i.name == input) {
                 let roots = branch.affected(&page.changes)?;
-                branch.refresh(&snapshot, Some(&roots))?;
-                dirty.insert(branch.target.to_owned(), roots.into_iter().collect());
+                branch.refresh(snapshot, Some(&roots))?;
+                affected.insert(branch.target.to_owned(), roots.into_iter().collect());
             }
         }
-        extents = publish(&branches)?;
-        positions.insert(input, page);
-        trace.push(SyncStep {
-            input: input.clone(),
+        result.extents = publish(&self.0)?;
+        result.checkpoints.insert(input.to_owned(), page.position);
+        result.trace.push(SyncStep {
+            input: input.to_owned(),
             position: page.position,
-            affected: dirty,
+            affected,
         });
+        Ok(())
     }
-    let checkpoints: BTreeMap<_, _> = positions
-        .iter()
-        .map(|(name, page)| ((*name).clone(), page.position))
-        .collect();
-    Ok(json!(SyncResult {
-        revision,
-        extents,
-        checkpoints,
-        trace
-    }))
+
+    pub(super) fn replay(mut self, bytes: &[u8]) -> Check<Json> {
+        let SyncReplay {
+            baseline: mut snapshot,
+            pages,
+        } = strict::request_object(bytes).map_err(|e| format!("synchronization: {e}"))?;
+        if pages.len() > SYNC_LIMIT {
+            return Err("replay page limit exceeded".into());
+        }
+        let mut result = self.start(&snapshot)?;
+        let mut latest = BTreeMap::new();
+        for page in &pages {
+            let input = &page
+                .changes
+                .first()
+                .ok_or("empty synchronization page")?
+                .input;
+            if latest.get(input) != Some(&page) {
+                self.advance(&mut snapshot, &mut result, page)?;
+                latest.insert(input, page);
+            }
+        }
+        Ok(json!(result))
+    }
 }

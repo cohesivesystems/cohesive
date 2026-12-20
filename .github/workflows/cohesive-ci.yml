@@ -88,7 +88,7 @@ jobs:
       - name: Check Lean SDK and Rust library documentation
         run: |
           export LEAN_PATH="$(lake env printenv LEAN_PATH)"
-          for module in Cohesive/Backfill.lean Cohesive/Relations/{Migration,Rooted,Temporal}.lean Cohesive/Storage/Streams.lean Cohesive/Assurance.lean Cohesive/Realization.lean Cohesive/Deployment.lean Cohesive/Storage.lean Cohesive/Infra.lean Cohesive/Portable.lean Cohesive/{Portable,Model}/*.lean \
+          for module in Cohesive/Backfill.lean Cohesive/Relations/{Migration,Rooted,Synchronization,Temporal}.lean Cohesive/Storage/Streams.lean Cohesive/Assurance.lean Cohesive/Realization.lean Cohesive/Deployment.lean Cohesive/Storage.lean Cohesive/Infra.lean Cohesive/Portable.lean Cohesive/{Portable,Model}/*.lean \
             Cohesive/Transitions/{Events,Transition,Wp}.lean Cohesive/Processes/Process.lean Cohesive/Syntax/{Entity,Query,Relation,Receiver,Shape,Transition,Workflow,Expression,View}.lean; do
             lean -Dlinter.missingDocs=true -DwarningAsError=true "$module"
           done

@@ -22,6 +22,44 @@ fn delivery() -> Result<Vec<u8>, String> {
     Ok(input)
 }
 
+#[cfg(feature = "databases")]
+async fn subscription(
+    mut worker: cohesive_host::PostgresSubscription<'_>,
+    args: &[String],
+) -> Result<(), String> {
+    let resource = |name: &str| {
+        env::var(format!("COHESIVE_RESOURCE_{name}"))
+            .map_err(|_| format!("missing subscription resource {name}"))
+    };
+    let (source, publication) = worker.resources();
+    let value = match args {
+        [op] if op == "retain" => worker.retain(&resource(source)?, &delivery()?).await?,
+        [op, epoch] if op == "append" => {
+            worker
+                .append(&resource(source)?, epoch, &delivery()?)
+                .await?
+        }
+        [op] if op == "provision" => {
+            worker
+                .provision(&resource(source)?, &resource(publication)?)
+                .await?
+        }
+        [op] if op == "poll" => {
+            worker
+                .poll(&resource(source)?, &resource(publication)?)
+                .await?
+        }
+        [op] if op == "status" => worker.status(&resource(publication)?).await?,
+        _ => {
+            return Err(
+                "expected subscription BINDING retain|append EPOCH|provision|poll|status".into(),
+            );
+        }
+    };
+    println!("{value}");
+    Ok(())
+}
+
 #[tokio::main]
 async fn main() -> Result<(), String> {
     let start = Instant::now();
@@ -30,6 +68,12 @@ async fn main() -> Result<(), String> {
         && cmd == "migration"
     {
         let plan = cohesive_host::MigrationPlan::load(&read_file(path)?)?;
+        #[cfg(feature = "databases")]
+        if let [op, binding, args @ ..] = rest
+            && op == "subscription"
+        {
+            return subscription(plan.subscribe(&read_file(binding)?)?, args).await;
+        }
         match rest {
             [op] if op == "explain" => println!("{}", plan.explain()),
             [op] if op == "preview" => println!("{}", plan.preview(&delivery()?)?),
@@ -66,6 +110,12 @@ async fn main() -> Result<(), String> {
         && cmd == "mapping-backfill"
     {
         let plan = cohesive_host::BackfillPlan::load(&read_file(path)?)?;
+        #[cfg(feature = "databases")]
+        if let [op, binding, args @ ..] = rest
+            && op == "subscription"
+        {
+            return subscription(plan.subscribe(&read_file(binding)?)?, args).await;
+        }
         if rest == ["replay"] {
             println!("{}", plan.replay(&delivery()?)?);
             return Ok(());

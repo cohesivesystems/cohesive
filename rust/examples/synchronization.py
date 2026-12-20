@@ -5,7 +5,7 @@ from pathlib import Path
 import subprocess
 
 
-def exercise(host, package, search):
+def exercise(host, package, search, postgres):
     lean = Path(__file__).resolve().parents[2] / "lean"
 
     def vectors(*args):
@@ -78,3 +78,11 @@ def exercise(host, package, search):
     run(bad, "stale before image")
     assert "C" not in run(pages)["extents"]["sales/customers"]
     print("Load Search and OrderSplit synchronization matched every Lean rebuild and retry")
+
+    if postgres:
+        import subscriptions
+        binding = json.loads(vectors("--run", "Examples/OrderSplit.lean", "subscription")[0])
+        subscriptions.exercise(host, [
+            ("migration", package(model), split, binding),
+            ("mapping-backfill", search, load, dict(binding, name="search", stream="loads")),
+        ])

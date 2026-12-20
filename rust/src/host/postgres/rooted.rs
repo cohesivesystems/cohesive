@@ -6,6 +6,7 @@ mod dependencies;
 #[cfg(feature = "mongodb")]
 mod migration;
 mod session;
+mod subscription;
 use super::{
     ConnectOptions, Json, Result, database, postgres_options, qualification::verify_table,
 };
@@ -22,6 +23,7 @@ use dependencies::Generation;
 pub use session::BackfillSession;
 use sqlx::{AssertSqlSafe, Connection, PgConnection, Postgres, Transaction};
 use std::collections::BTreeMap;
+pub use subscription::PostgresSubscription;
 
 const INSTALL: &str = r#"
 CREATE TABLE IF NOT EXISTS public.cohesive_paged_generations(

@@ -4,6 +4,12 @@ import Examples.OrderSplit
 where two roots still support the old customer and one supports the new. -/
 open Cohesive OrderSplit
 
+#guard subscription.isOk
+#guard (Synchronization.subscribe "" "sales" "events" "warehouse" .cursor).toOption.isNone
+#guard (Synchronization.subscribe "orders" "sales" "db/url" "warehouse" .explicit).toOption.isNone
+#guard (Synchronization.subscribe "orders" (String.ofList (List.replicate 129 's'))
+  "events" "warehouse" .explicit).toOption.isNone
+
 #guard maintenance.toOption.any fun (nodes, flows) =>
   nodes.size == 16 && flows.size == 17 &&
   (nodes.filter fun c => c.node matches .changes _).size == 3

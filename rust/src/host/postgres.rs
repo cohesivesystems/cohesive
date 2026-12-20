@@ -69,7 +69,7 @@ mod recovery;
 mod recovery_tests;
 mod retained;
 mod rooted;
-pub use rooted::BackfillSession;
+pub use rooted::{BackfillSession, PostgresSubscription};
 #[cfg(test)]
 mod saga_tests;
 use concurrency::Step;

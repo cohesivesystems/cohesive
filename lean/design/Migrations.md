@@ -236,8 +236,10 @@ and Cosmos generation lifecycle remain separate qualification work.
 
 [Maintaining a relational transformation](Synchronization.md) derives the
 typed maintenance graph and runs the same projections over retained input
-pages. Local replay can validate the result at each position. It does not
-advance a database-backed checkpoint or switch readers.
+pages. Local replay validates the result at each position. A
+[durable subscription](Subscriptions.md) can also maintain the entire
+candidate in PostgreSQL with a checkpoint shared by all its destinations.
+Application cutover still requires an explicit transfer of authority.
 
 ## Evolution beyond this profile
 

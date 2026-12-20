@@ -3265,6 +3265,42 @@ pub(crate) mod runtime {
         pub(crate) source_lookups: Option<Vec<String>>,
     }
 
+    #[cfg(feature = "databases")]
+    #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+    pub(crate) enum SourceSettlement {
+        #[serde(rename = "cursor")]
+        Cursor,
+        #[serde(rename = "explicit")]
+        Explicit,
+    }
+
+    #[cfg(feature = "databases")]
+    #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
+    pub(crate) struct Subscription {
+        pub(crate) name: String,
+        pub(crate) stream: String,
+        pub(crate) source: String,
+        pub(crate) publication: String,
+        pub(crate) settlement: SourceSettlement,
+    }
+
+    #[cfg(feature = "databases")]
+    #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
+    pub(crate) struct SubscriptionState {
+        pub(crate) snapshot: Object,
+        pub(crate) result: SyncResult,
+        pub(crate) epoch: String,
+        pub(crate) through: u64,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::plan::model::present"
+        )]
+        pub(crate) pending: Option<String>,
+    }
+
     #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
     #[serde(try_from = "String")]
     pub(crate) enum InputCode {

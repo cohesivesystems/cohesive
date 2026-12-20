@@ -3,8 +3,8 @@
 [Issue #1224](https://github.com/cohesivesystems/cohesive/issues/1224) connects
 the C# [rooted synchronization work](https://github.com/cohesivesystems/cohesive/issues/698)
 to [typed flows](Interactions.md) and [cross-store migration](Migrations.md).
-The first executable profile is a bounded local replay. It uses the same
-rooted projection as a full read.
+Local replay and [durable PostgreSQL subscriptions](Subscriptions.md)
+use the same rooted projection as a full read.
 
 ## One transformation, several interpretations
 
@@ -141,18 +141,18 @@ recovery, deletion of the last contributor, page-wide renames, conflicts,
 position gaps and redelivery. Run the rooted suite described in
 [Migrations](Migrations.md#qualification-and-differences-from-c).
 
-## Requirements for live realization
+## Requirements for additional live providers
 
 The C# [builder](../../src/Cohesive.Storage/Materialization/Authoring/RootedSynchronization.cs)
 checks complete input binding, capability evidence, delivery bounds and
 stable feed identity. The [subscription coordinator](https://github.com/cohesivesystems/cohesive/pull/709)
 and [MongoDB and PostgreSQL feed bindings](https://github.com/cohesivesystems/cohesive/pull/1217)
-supply the next conformance cases. The local interpreter assumes a trusted
+supply the conformance cases for [retained subscriptions](Subscriptions.md). The local interpreter assumes a trusted
 baseline and complete caller-supplied changes. It cannot detect a change
 omitted from an otherwise contiguous log.
 
-Before hosted execution, the realization planner needs to establish the
-following guarantees or diagnose the missing evidence.
+Extending this to native feeds requires the realization planner to establish
+the following guarantees or diagnose the missing evidence.
 
 - Bind one scoped feed per input. Pin the projection revision, physical
   source identity, provider limits and selected capability evidence.

@@ -449,7 +449,12 @@ impl BackfillPlan {
     /// Rejects incomplete snapshots, invalid changes and inconsistent feed positions.
     #[cfg(feature = "host")]
     pub fn replay(&self, bytes: &[u8]) -> Check<Json> {
-        super::sync::replay(vec![super::sync::Branch::view(&self.mapping)], bytes)
+        self.maintenance().replay(bytes)
+    }
+
+    #[cfg(feature = "host")]
+    pub(crate) fn maintenance(&self) -> super::sync::Program<'_> {
+        super::sync::Program(vec![super::sync::Branch::view(&self.mapping)])
     }
 
     #[cfg(feature = "databases")]
