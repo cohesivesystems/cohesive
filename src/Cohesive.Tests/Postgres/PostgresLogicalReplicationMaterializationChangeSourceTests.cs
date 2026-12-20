@@ -354,23 +354,22 @@ public sealed partial class PostgresRelationQuerySourceReaderTests
     static RootedSubscription Subscribe(LogicalFixture fixture, RecordingTarget target)
     {
         var plan = RootedPlan(fixture.Source.Descriptor);
-        return new(plan, new Dictionary<MaterializationChangeFeedId, MaterializationPartitionSourceBinding>
+        return new(plan, new Dictionary<MaterializationChangeFeedId, IRootedChangeFeed>
         {
-            [plan.Inputs.Single().Feed] = new(fixture.Source.Scope.Input, fixture.Source.Scope, fixture.Source)
+            [plan.Inputs.Single().Feed] = fixture.Source
         }, target);
     }
 
-    sealed class DeliveryOnly(IMaterializationPullChangeSource inner) : IMaterializationPullChangeSource
+    sealed class DeliveryOnly(PostgresLogicalReplicationMaterializationChangeSource inner) : IRootedChangeFeed
     {
+        public MaterializationSourceScope Scope => inner.Scope;
+        MaterializationSourceDescriptor IMaterializationChangeSource.Descriptor => Descriptor;
         public MaterializationQuerySourceDescriptor Descriptor { get; } = new(inner.Descriptor.RelationReader,
             new(new("current"), MaterializationEndpointRole.Source, inner.Descriptor.Source.Value,
             [new(new("changes"), MaterializationCapabilityKind.SourceChangeDelivery, CapabilityRealizationKind.Native,
                 [MaterializationGuaranteeKind.BaselinePlusCatchUp, MaterializationGuaranteeKind.AtLeastOnceDelivery,
                  MaterializationGuaranteeKind.CompleteMutationDelivery, MaterializationGuaranteeKind.BeforeImage],
                 [new(MaterializationLimitKind.ChangeItems, 5), new(MaterializationLimitKind.ReadBytes, 4096)], ["test"])]));
-
-        public ValueTask<MaterializationSourcePage> ReadPageAsync(OperationContext context,
-            MaterializationSourcePageRequest request) => inner.ReadPageAsync(context, request);
 
         public ValueTask<MaterializationSourcePosition> CaptureCurrentPositionAsync(OperationContext context,
             MaterializationSourceScope scope) => inner.CaptureCurrentPositionAsync(context, scope);
@@ -384,11 +383,10 @@ public sealed partial class PostgresRelationQuerySourceReaderTests
     {
         await using var fixture = await CreateLogicalFixtureAsync(PostgresLogicalReplicationReplicaIdentityKind.Full);
         var source = new DeliveryOnly(fixture.Source);
-        var scope = fixture.Source.Scope;
         var plan = RootedPlan(source.Descriptor);
-        var bindings = new Dictionary<MaterializationChangeFeedId, MaterializationPartitionSourceBinding>
+        var bindings = new Dictionary<MaterializationChangeFeedId, IRootedChangeFeed>
         {
-            [plan.Inputs.Single().Feed] = new(scope.Input, scope, source)
+            [plan.Inputs.Single().Feed] = source
         };
         var target = new RecordingTarget();
         Assert.Throws<ArgumentException>(() => new RootedSubscription(RootedPlan(fixture.Source.Descriptor), bindings, target));
@@ -472,7 +470,7 @@ public sealed partial class PostgresRelationQuerySourceReaderTests
         await using var fixture = await CreateLogicalFixtureAsync(PostgresLogicalReplicationReplicaIdentityKind.Full);
         var target = new RecordingTarget();
         Assert.Throws<ArgumentException>(() => new RootedSubscription(RootedPlan(fixture.Source.Descriptor),
-            new Dictionary<MaterializationChangeFeedId, MaterializationPartitionSourceBinding>(), target));
+            new Dictionary<MaterializationChangeFeedId, IRootedChangeFeed>(), target));
         var subscription = Subscribe(fixture, target);
         await subscription.ProvisionAsync();
         target.Saved = target.Saved! with { Settlement = null };

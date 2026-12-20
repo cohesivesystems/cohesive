@@ -20,6 +20,7 @@ namespace Cohesive.Adapters.Postgres;
 /// physical plan, placement, and operator-owned slot generation are authenticated into every durable position.
 /// </remarks>
 public sealed partial class PostgresLogicalReplicationMaterializationChangeSource :
+    IRootedChangeFeed,
     IMaterializationRetainedChangeSource,
     IMaterializationSettlingSource
 {

@@ -93,9 +93,9 @@ public sealed class PostgresLogicalReplicationIntegrationTests
                 .Compile();
             var plan = Assert.IsType<RootedSynchronizationPlan>(compiled.Artifact);
             var input = Assert.Single(plan.Inputs);
-            var bindings = new Dictionary<MaterializationChangeFeedId, MaterializationPartitionSourceBinding>
+            var bindings = new Dictionary<MaterializationChangeFeedId, IRootedChangeFeed>
             {
-                [input.Feed] = new(source.Scope.Input, source.Scope, source)
+                [input.Feed] = source
             };
             await using var sql = await database.OpenConnectionAsync(ct);
             await using var operators = NpgsqlDataSource.Create(new NpgsqlConnectionStringBuilder(connection)
@@ -107,6 +107,9 @@ public sealed class PostgresLogicalReplicationIntegrationTests
                     Name = row.GetString(row.GetOrdinal("load_name"))
                 }, row => row.Id, new(Roots: 10, SourceRows: 10, Dependencies: 10), schema, operatorDataSource: operators);
             Assert.Equal(view.Revision, plan.Revision.Value);
+            var bound = view.Synchronize().From<LogicalItem>(new(slot), source, maximumItems: 2, maximumBytes: 4096);
+            Assert.Equal(plan.CanonicalBytes(), bound.Compile().Artifact!.CanonicalBytes());
+            Assert.Equal(plan.Fingerprint, bound.Compile().Artifact!.Fingerprint);
             await view.InitializeAsync(ct);
             var subscription = view.Subscribe(plan, bindings);
             await Assert.ThrowsAsync<InvalidOperationException>(() => subscription.PollAsync(ct));
@@ -210,15 +213,13 @@ public sealed class PostgresLogicalReplicationIntegrationTests
                     .GroupDependenciesByRoot().Table<Stop>("stops", s => s.Owner);
                 if (sourceLookup) tables.UseSourceLookups();
                 var view = tables.Open("routes", relation, d => d.Id, operators);
-                var plan = Materialization.Synchronize(new("routes"), relation)
-                    .From<Load>(new("loads"), roots.Descriptor, 2, 4096)
-                    .From<Stop>(new("stops"), children.Descriptor, 2, 4096).Compile().Artifact!;
-                Assert.Equal(sourceLookup, view.Revision != plan.Revision.Value);
-                return (view, view.Subscribe(plan, new Dictionary<MaterializationChangeFeedId, MaterializationPartitionSourceBinding>
-                {
-                    [new("loads")] = new(roots.Scope.Input, roots.Scope, roots),
-                    [new("stops")] = new(children.Scope.Input, children.Scope, children)
-                }));
+                Assert.Throws<ArgumentException>(() => view.Synchronize()
+                    .From<Load>(new("loads"), children, maximumItems: 2, maximumBytes: 4096));
+                var sync = view.Synchronize()
+                    .From<Load>(new("loads"), roots, maximumItems: 2, maximumBytes: 4096)
+                    .From<Stop>(new("stops"), children, maximumItems: 2, maximumBytes: 4096);
+                Assert.Equal(sourceLookup, view.Revision != sync.Compile().Artifact!.Revision.Value);
+                return (view, view.Subscribe(sync));
             }
 
             var first = Bind(l => l.Name, sourceLookup: false);

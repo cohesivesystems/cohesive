@@ -9,6 +9,24 @@ namespace Cohesive.Adapters.Postgres;
 
 public sealed partial class PostgresRootedView<TRoot, TDocument>
 {
+    /// <summary>Start a typed synchronization declaration for this view and its exact relation.</summary>
+    /// <returns>A new builder with no attached feeds.</returns>
+    public RootedSynchronizationBuilder<TDocument> Synchronize() =>
+        Materialization.Synchronize(new(view), relation);
+
+    /// <summary>Compiles a declaration and attaches its borrowed feeds to this view.</summary>
+    /// <param name="builder">Declaration with one runtime feed per input.</param>
+    /// <returns>A serial subscription over a snapshot of the declared bindings.</returns>
+    /// <exception cref="ArgumentException">A feed is missing or incompatible with this view.</exception>
+    /// <exception cref="InvalidOperationException">Compilation failed. Call Compile for structured diagnostics.</exception>
+    public RootedSubscription Subscribe(RootedSynchronizationBuilder<TDocument> builder)
+    {
+        ArgumentNullException.ThrowIfNull(builder);
+        var result = builder.Compile();
+        return Subscribe(result.Artifact ?? throw new InvalidOperationException(
+            string.Join(Environment.NewLine, result.Diagnostics.Select(d => d.Message))), builder.Feeds);
+    }
+
     /// <summary>Binds a compiled plan to this view's session and atomic checkpoint table.
     /// Provision before the first backfill. Rebind directly to resume an existing publication.</summary>
     /// <param name="plan">Plan matching this view name and exact relation revision.</param>
@@ -16,7 +34,7 @@ public sealed partial class PostgresRootedView<TRoot, TDocument>
     /// <returns>A serial subscription. Reserve this view session during each operation.</returns>
     /// <exception cref="ArgumentException">The view, plan or runtime feed contracts disagree.</exception>
     public RootedSubscription Subscribe(RootedSynchronizationPlan plan,
-        IReadOnlyDictionary<MaterializationChangeFeedId, MaterializationPartitionSourceBinding> sources)
+        IReadOnlyDictionary<MaterializationChangeFeedId, IRootedChangeFeed> sources)
     {
         ArgumentNullException.ThrowIfNull(plan);
         if (plan.Id.Value != view || plan.Revision.Value != relationRevision)
