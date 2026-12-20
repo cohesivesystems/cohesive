@@ -650,7 +650,52 @@ executed changes of applied transitions. Replay checks each before-value and app
 already resolved assignments, including state machine changes. A visible audit can select a
 smaller set of fields. Keep the private stream protected like the entity itself.
 
-To retain a named business fact, share its state assignments between the command and a
+For a CLR event, register the producer once and select its typed relation by declaration.
+Here the command calls the quantity Amount and the event calls it Units.
+
+```csharp
+var added = items.Event<StockAdded>();
+var add = items.Transition<ReceiveStock, bool>(new("stock/receive"), new("1"), t => t
+    .Set(s => s.Units, (s, c) => s.Units + c.Amount)
+    .Emit(added, e => e.Map(f => f.Units, c => c.Amount))
+    .Return(true));
+var runtime = EntityRuntime.For(items).EventSourced().Record(add);
+var facts = runtime.EventsOf(added);
+var daily = facts.SumByUtcDay(f => f.Units);
+
+record ReceiveStock(int Amount, string PurchaseOrderId);
+record StockAdded(int Units, string PurchaseOrderId);
+```
+
+The relation resolves the exact registered contract and reducer fingerprint. It rejects
+unknown revisions and incompatible schemas. The same relation works with ReadEventsAsync,
+QueryEventsAsync and incremental daily totals. Registration alone does not dispatch events.
+
+An inferred event can also register its producer directly.
+
+```csharp
+var added = items.Event("StockAdded");
+var add = items.Transition<AddStock, bool>(new("stock/add"), new("1"), t => t
+    .Set(s => s.Units, (s, c) => s.Units + c.Units)
+    .Emit(added, e => e.Include(c => c.PurchaseOrderId))
+    .Return(true));
+var runtime = EntityRuntime.For(items).EventSourced().Record(add);
+
+record AddStock(int Units, string PurchaseOrderId);
+```
+
+The event policy retains the emitted payload and exact generated reducer reference.
+It checks that replay reconstructs the proposed entity before append. Producers registered
+together under one event ID and revision must agree on payload and evolution fingerprints.
+Keep prior producers registered for historical facts. Compare the generated documents with
+previous releases and bump the event revision for incompatible changes. A new runtime alone
+cannot detect an omitted historical registration until it encounters an unknown reducer.
+
+PostgreSQL `PrepareTransition` can record that single registered fact in the private stream.
+It performs no external dispatch. Additional emissions require an outbox-enabled binding.
+`PrepareStateOnlyTransition` continues to reject emissions.
+
+For an explicitly mapped business fact, share its state assignments between the command and a
 versioned evolution. Keep validation and publication on the command.
 
 ```csharp

@@ -96,11 +96,16 @@ public sealed class Transition<TEntity, TInput, TOutcome> : IExecutionDefinition
 {
     internal Transition(
         ExecutionDefinitionDocument document,
-        DocumentValidationResult validation)
+        DocumentValidationResult validation,
+        DerivedEntityEvent? derivedEvent = null)
     {
+        DerivedEvent = derivedEvent;
         Document = Guard.RequireNotNull(document);
         Validation = Guard.RequireNotNull(validation);
     }
+
+    /// <summary>Generated payload contract and reducer when this transition declares a business fact.</summary>
+    public DerivedEntityEvent? DerivedEvent { get; }
 
     /// <summary>Canonical persisted execution-definition document and sole durable semantic authority.</summary>
     public ExecutionDefinitionDocument Document { get; }
@@ -263,6 +268,13 @@ public static class TransitionAuthoring
         var builder = new TransitionBuilder<TEntity, TInput, TOutcome>(context);
         configure(builder);
         var definition = builder.Build(metadata.BodyId, rootSource);
+        DerivedEntityEvent? derived = null;
+        if (builder.Declaration is { } declaration)
+        {
+            (definition, derived) = declaration.Derive(definition, metadata, context.Register);
+            context.Register(definition.Body, rootSource);
+            context.EventCatalog?.TryAdd(derived.Contract.Reference, derived.Contract);
+        }
         var sourceMap = context.BuildSourceMap(definition);
 
         var initial = TransitionDefinitionDocuments.Create(
@@ -275,6 +287,6 @@ public static class TransitionAuthoring
             sourceMap: sourceMap);
         var validation = TransitionDefinitionDocuments.ValidateAuthored(initial, definition);
         var document = initial.WithRetainedDiagnostics(validation.Diagnostics);
-        return new(document, validation);
+        return new(document, validation, derived);
     }
 }

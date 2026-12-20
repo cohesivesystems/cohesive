@@ -18,7 +18,8 @@ public sealed record EntityStreamEntry(long Position, long Version, EntityObserv
 /// <summary>Portable event policy. The projection and evolution are compiled once, without retaining author callbacks.</summary>
 public sealed class EntityEventPolicy
 {
-    sealed record Rule(CompiledTransitionPlan Select, CompiledTransitionPlan Evolve, ExecutionDefinitionReference Reference);
+    sealed record Rule(CompiledTransitionPlan? Select, CompiledTransitionPlan Evolve,
+        ExecutionDefinitionReference Reference, ExecutionDefinitionReference? Emission = null);
     readonly ImmutableDictionary<ExecutionDefinitionReference, Rule> rules;
     readonly ImmutableDictionary<ExecutionDefinitionReference, CompiledTransitionPlan> reducers;
     readonly EntityDefinition definition;
@@ -36,6 +37,44 @@ public sealed class EntityEventPolicy
     /// <summary>Exact evolution documents required by this stream.</summary>
     public IEnumerable<ExecutionDefinitionReference> Reducers => reducers.Keys;
 
+    internal EventSourceDefinition Resolve(ExecutionDefinitionReference contract)
+    {
+        var rule = rules.Values.FirstOrDefault(r => r.Emission == contract)
+            ?? throw new ArgumentException($"No recorded producer for the exact event contract '{contract.DefinitionId.Value}'.");
+        return new(rule.Reference, rule.Evolve.Definition.Input);
+    }
+
+    /// <summary>Whether this exact command records this emission as its authoritative private fact.</summary>
+    /// <param name="command">Exact producing transition.</param>
+    /// <param name="contract">Exact domain event contract.</param>
+    /// <returns>True only for derived events registered on this policy.</returns>
+    /// <exception cref="ArgumentNullException">A reference is null.</exception>
+    public bool RecordsEmission(ExecutionDefinitionReference command, ExecutionDefinitionReference contract)
+    {
+        ArgumentNullException.ThrowIfNull(command);
+        ArgumentNullException.ThrowIfNull(contract);
+        return rules.TryGetValue(command, out var rule) && rule.Emission == contract;
+    }
+
+    internal EntityEventPolicy Add<T, TInput, TOutcome>(Transition<T, TInput, TOutcome> command) where T : notnull
+    {
+        ArgumentNullException.ThrowIfNull(command);
+        if (!command.IsValid)
+            throw new ArgumentException("Cannot record an invalid transition.", nameof(command));
+        var fact = command.DerivedEvent ?? throw new ArgumentException("Declare a derived event with Emit.", nameof(command));
+        if (fact.EntityId != definition.Shape.Id || command.Definition.Observation != ValueContract.FromShape(definition.Shape))
+            throw new ArgumentException("The derived event targets a different entity.", nameof(command));
+        EntityMachineBinding.RequireSame(definition, command.Definition.MachineBinding);
+        var reference = fact.Evolution.Reference;
+        if (rules.ContainsKey(command.Reference))
+            throw new ArgumentException("A command can record only one authoritative action.", nameof(command));
+        if (rules.Values.Any(r => r.Reference.DefinitionId == reference.DefinitionId &&
+            r.Reference.RevisionId == reference.RevisionId && r.Reference != reference))
+            throw new ArgumentException($"Incompatible payload or evolution for '{fact.Contract.Reference.DefinitionId.Value}'. Declare a new revision.");
+        var plan = Compile(TransitionStaticCompiler.Compile(fact.Evolution));
+        return new(definition, rules.Add(command.Reference, new(null, plan, reference, fact.Contract.Reference)));
+    }
+
     internal EntityEventPolicy Add<T, TInput, TOutcome, TFact, TResult>(DomainEntity<T> entity,
         Transition<T, TInput, TOutcome> command, Expression<Func<T, TInput, TFact>> select,
         Transition<T, TFact, TResult> evolution) where T : notnull
@@ -45,6 +84,9 @@ public sealed class EntityEventPolicy
         ArgumentNullException.ThrowIfNull(evolution);
         if (rules.ContainsKey(command.Reference))
             throw new ArgumentException("A command can record only one authoritative action.");
+        if (rules.Values.Any(r => r.Emission is not null && r.Reference.DefinitionId == evolution.Reference.DefinitionId &&
+            r.Reference.RevisionId == evolution.Reference.RevisionId && r.Reference != evolution.Reference))
+            throw new ArgumentException("A derived event already owns this evolution revision.");
         if (command.Reference == evolution.Reference || !evolution.Definition.Preconditions.IsEmpty
             || evolution.Definition.SubjectCreation is not null || command.Definition.SubjectCreation is not null)
             throw new ArgumentException("An event requires a distinct, admission-free evolution on existing state.");
@@ -97,10 +139,22 @@ public sealed class EntityEventPolicy
             var position = checked(previous.Position + 1);
             if (rules.TryGetValue(decision.Evidence.Definition, out var rule))
             {
-                var selected = Run(rule.Select, previous.State, write.CommandInput
-                    ?? throw new InvalidOperationException("Missing event projection input."));
-                if (!selected.IsAccepted || selected.Outcome is not { State: PortableValueState.Concrete } fact)
-                    throw new InvalidOperationException("Event projection did not produce a concrete fact.");
+                PortableValue fact;
+                if (rule.Select is { } projection)
+                {
+                    var selected = Run(projection, previous.State, write.CommandInput
+                        ?? throw new InvalidOperationException("Missing event projection input."));
+                    if (!selected.IsAccepted || selected.Outcome is not { State: PortableValueState.Concrete } outcome)
+                        throw new InvalidOperationException("Event projection did not produce a concrete fact.");
+                    fact = outcome;
+                }
+                else
+                {
+                    // Reuse the same concrete payload that the command staged for publication.
+                    var emission = decision.Emissions.Single(e => e.Contract == rule.Emission);
+                    fact = PortableValue.Concrete(rule.Evolve.Definition.Input, emission.Payload.Value
+                        ?? throw new InvalidOperationException("Missing derived event payload."));
+                }
                 entry = new(position, state.Version, null, [], rule.Reference, fact);
             }
             else entry = new(position, state.Version, null, decision.Patch, null, null);

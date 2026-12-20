@@ -49,6 +49,17 @@ public sealed class EntityRuntime<T> : EntityRuntime where T : notnull
         ? new(Entity, AuditPolicy, events: new(Entity.Definition))
         : throw new InvalidOperationException("Select a single event or recovery convention.");
 
+    /// <summary>Retain the command's derived event as its authoritative replay action.</summary>
+    /// <typeparam name="TInput">Command input.</typeparam>
+    /// <typeparam name="TOutcome">Command outcome.</typeparam>
+    /// <param name="command">Producer with one derived event.</param>
+    /// <returns>A runtime with the producer and exact generated reducer registered.</returns>
+    /// <exception cref="InvalidOperationException">Event sourcing was not enabled.</exception>
+    /// <exception cref="ArgumentException">The producer is missing, incompatible or already registered.</exception>
+    public EntityRuntime<T> Record<TInput, TOutcome>(Transition<T, TInput, TOutcome> command) =>
+        new(Entity, AuditPolicy, events: (Events ?? throw new InvalidOperationException("Select EventSourced first."))
+            .Add(command));
+
     /// <summary>Record a typed business fact from prior state and command input in place of the derived changes.
     /// The pure evolution must reproduce the entire committed result.</summary>
     public EntityRuntime<T> Record<TInput, TOutcome, TFact, TResult>(
@@ -56,6 +67,19 @@ public sealed class EntityRuntime<T> : EntityRuntime where T : notnull
         Transition<T, TFact, TResult> evolution) =>
         new(Entity, AuditPolicy, events: (Events ?? throw new InvalidOperationException("Select EventSourced first."))
             .Add(Entity, command, select, evolution));
+
+    /// <summary>Read facts for the exact declared event and registered evolution.</summary>
+    /// <typeparam name="TFact">Declared payload.</typeparam>
+    /// <param name="fact">Event registered through a derived producer on this runtime.</param>
+    /// <returns>A typed event relation scoped to the exact reducer and schema.</returns>
+    /// <exception cref="ArgumentException">The declaration is foreign or no producer matches this revision and fingerprint.</exception>
+    public EntityEventRelation<T, TFact> EventsOf<TFact>(EntityEvent<T, TFact> fact) where TFact : notnull
+    {
+        ArgumentNullException.ThrowIfNull(fact);
+        if (Events is null || fact.EntityId != Entity.Definition.Shape.Id)
+            throw new ArgumentException("The event is not recorded on this entity.", nameof(fact));
+        return new(Entity, Events.Resolve(fact.Contract.Document.Reference));
+    }
 
     /// <summary>Select one registered business event by its evolution, including its revision and fingerprint.</summary>
     public EntityEventRelation<T, TFact> EventsOf<TFact, TResult>(Transition<T, TFact, TResult> evolution)

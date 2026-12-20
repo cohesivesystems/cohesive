@@ -1,4 +1,5 @@
 using Cohesive.Adapters.Postgres;
+using Cohesive.Execution;
 using Cohesive.Storage;
 using Cohesive.Relations.Authoring;
 using Cohesive.Tests.Postgres;
@@ -60,10 +61,58 @@ public sealed class EntityEventTests
     }
 
     [PostgresRelationQueryCompilerTests.NativePostgresFact]
-    public async Task DailySumMigratesRetainedFactsAndSurvivesRetryAndRollback()
+    public Task DailySumMigratesRetainedFactsAndSurvivesRetryAndRollback()
     {
         var runtime = EntityRuntime.For(Entity).EventSourced().Record(Adjust, (_, d) => new StockAdded(d.Amount), Added);
-        var events = runtime.EventsOf(Added);
+        return VerifyDailySum(runtime, Adjust, runtime.EventsOf(Added), amount => new Delta(amount));
+    }
+
+    [PostgresRelationQueryCompilerTests.NativePostgresFact]
+    public Task TypedFactsSupportQueryAndIncrementalDailySum()
+    {
+        var added = Entity.Event<StockAdded>();
+        var adjust = Entity.Transition<Delta, bool>(new("receive"), new("1"), t => t
+            .Set(s => s.Units, (s, d) => s.Units + d.Amount)
+            .Emit(added, e => e.Map(f => f.Units, d => d.Amount)).Return(true));
+        var runtime = EntityRuntime.For(Entity).EventSourced().Record(adjust);
+        return VerifyDailySum(runtime, adjust, runtime.EventsOf(added), amount => new Delta(amount));
+    }
+
+    public sealed record Shipment(int Shipped, int Damaged, string PrivateNote);
+    public sealed record Arrival(Shipment Shipment);
+
+    [PostgresRelationQueryCompilerTests.NativePostgresFact]
+    public Task ComputedFactsSupportQueryAndIncrementalDailySum()
+    {
+        var added = Entity.Event<StockAdded>();
+        var receive = Entity.Transition<Arrival, bool>(new("unload"), new("1"), t => t
+            .Set(s => s.Units, (s, c) => s.Units + (c.Shipment.Shipped - c.Shipment.Damaged))
+            .Emit(added, e => e.Map(f => f.Units, c => c.Shipment.Shipped - c.Shipment.Damaged))
+            .Return(true));
+        var runtime = EntityRuntime.For(Entity).EventSourced().Record(receive);
+        return VerifyDailySum(runtime, receive, runtime.EventsOf(added),
+            amount => new Arrival(new Shipment(amount + 3, 3, "internal")));
+    }
+
+    [PostgresRelationQueryCompilerTests.NativePostgresFact]
+    public Task SharedLocalFeedsStoredFactsAndIncrementalDailySum()
+    {
+        var added = Entity.Event<StockAdded>();
+        var receive = Entity.Transition<Arrival, bool>(new("unload"), new("1"), t =>
+        {
+            var units = t.Let("units", (s, c) => c.Shipment.Shipped - c.Shipment.Damaged);
+            t.Set(s => s.Units, (s, c) => s.Units + units.Value)
+                .Emit(added, e => e.Map(f => f.Units, units))
+                .Return(true);
+        });
+        var runtime = EntityRuntime.For(Entity).EventSourced().Record(receive);
+        return VerifyDailySum(runtime, receive, runtime.EventsOf(added),
+            amount => new Arrival(new Shipment(amount + 3, 3, "internal")));
+    }
+
+    static async Task VerifyDailySum<TInput>(EntityRuntime<Item> runtime, Transition<Item, TInput, bool> producer,
+        EntityEventRelation<Item, StockAdded> events, Func<int, TInput> input)
+    {
         var sum = events.SumByUtcDay(x => x.Units);
         await using var db = NpgsqlDataSource.Create(Environment.GetEnvironmentVariable("COHESIVE_POSTGRES_TEST_CONNECTION_STRING")!);
         var schema = "ev_" + Guid.NewGuid().ToString("N");
@@ -86,10 +135,10 @@ public sealed class EntityEventTests
                 INSERT INTO {table} VALUES ('x','a',5,'secret',1),('x','b',5,'other',1)
                 """);
             var storage = await bindings.BindAsync(db, "test");
-            var adjust = storage.PrepareTransition(Entity, Adjust);
+            var adjust = storage.PrepareTransition(Entity, producer);
             Task Change(string partition, int amount, bool abort = false) => storage.InTransactionAsync(async tx =>
             {
-                await adjust.ApplyAsync(tx, Context, partition, "x", new(amount), new("adjust"));
+                await adjust.ApplyAsync(tx, Context, partition, "x", input(amount), new("adjust"));
                 if (abort) throw new OperationCanceledException("injected");
                 return true;
             });
@@ -97,7 +146,7 @@ public sealed class EntityEventTests
             await Change("a", 2);
             await Execute($"ALTER TABLE {table}__events DROP COLUMN occurred_at");
             storage = await bindings.BindAsync(db, "test");
-            adjust = storage.PrepareTransition(Entity, Adjust);
+            adjust = storage.PrepareTransition(Entity, producer);
             var old = await storage.ReadEventsAsync(events, "a");
             Assert.Equal([3, 2], old.Select(e => e.Payload.Units));
             Assert.All(old, e => Assert.Null(e.OccurredAt));
@@ -155,15 +204,41 @@ public sealed class EntityEventTests
     }
 
     [PostgresRelationQueryCompilerTests.NativePostgresFact]
-    public Task ChangesAreAuthoritative() => Verify(false);
+    public Task ChangesAreAuthoritative() => Verify(History.Patches);
 
     [PostgresRelationQueryCompilerTests.NativePostgresFact]
-    public Task FactsAreAuthoritative() => Verify(true);
+    public Task FactsAreAuthoritative() => Verify(History.Explicit);
 
-    static async Task Verify(bool facts)
+    [PostgresRelationQueryCompilerTests.NativePostgresFact]
+    public Task DerivedFactsAreAuthoritative() => Verify(History.Derived);
+
+    [PostgresRelationQueryCompilerTests.NativePostgresFact]
+    public Task FinalValuesAreAuthoritative() => Verify(History.Final);
+
+    public sealed record StockReceived(int PreviousUnits, int NewUnits);
+
+    enum History { Patches, Explicit, Derived, Final }
+
+    static async Task Verify(History history)
     {
+        var derived = history is History.Derived or History.Final;
         var runtime = EntityRuntime.For(Entity).EventSourced().Audit(a => a.Field(x => x.Units, "Stock"));
-        if (facts) runtime = runtime.Record(Adjust, (_, d) => new StockAdded(d.Amount), Added);
+        var derivedAdjust = Entity.Transition<Delta, bool>(new("stock/receive"), new("1"), t => t
+            .Set(s => s.Units, (s, d) => s.Units + d.Amount)
+            .Emit(Entity.Event(new("stock/added"), new("1"))).Return(true));
+        if (history == History.Final)
+            derivedAdjust = Entity.Transition<Delta, bool>(new("stock/receive"), new("1"), t => t
+                .Set(s => s.Units, (s, d) => s.Units + d.Amount)
+                .Emit(Entity.Event<StockReceived>(new("stock/received"), new("1")), e => e
+                    .Before(f => f.PreviousUnits, s => s.Units)
+                    .After(f => f.NewUnits, s => s.Units)).Return(true));
+        var notice = InteractionContractAuthoring.CreateDomainEvent<StockAdded>(new("notify"), new("1"));
+        var withNotice = Entity.Transition<Delta, bool>(new("stock/notify"), new("1"), t => t
+            .Set(s => s.Units, (s, d) => s.Units + d.Amount)
+            .Emit(Entity.Event(new("stock/added"), new("1")))
+            .Emit(notice, (_, d) => new StockAdded(d.Amount)).Return(true));
+        if (derived) runtime = runtime.Record(derivedAdjust).Record(withNotice);
+        else if (history == History.Explicit) runtime = runtime.Record(Adjust, (_, d) => new StockAdded(d.Amount), Added);
         await using var db = NpgsqlDataSource.Create(Environment.GetEnvironmentVariable("COHESIVE_POSTGRES_TEST_CONNECTION_STRING")!);
         var table = "item_" + Guid.NewGuid().ToString("N");
         var mapping = PostgresEntityRepositoryMapping.For(Entity).Table("public", table)
@@ -186,7 +261,11 @@ public sealed class EntityEventTests
         {
             await bindings.BindAsync(db, "test");
             var storage = await bindings.BindAsync(db, "test");
-            var adjust = storage.PrepareTransition(Entity, Adjust);
+            Assert.Throws<NotSupportedException>(() => storage.PrepareTransition(Entity, withNotice));
+            Assert.Throws<NotSupportedException>(() => storage.PrepareStateOnlyTransition(Entity, derivedAdjust));
+            if (!derived)
+                Assert.Throws<NotSupportedException>(() => storage.PrepareTransition(Entity, derivedAdjust));
+            var adjust = storage.PrepareTransition(Entity, derived ? derivedAdjust : Adjust);
             var repository = storage.Repository(Entity);
             async Task<Item?> Read() => await repository.TryGetEntity<Item>(Context, "x", new(partitionKey: "a"));
             Task Change(int amount, bool abort = false) => storage.InTransactionAsync(async tx =>
@@ -198,7 +277,7 @@ public sealed class EntityEventTests
             var before = (await repository.TryGet(Context, "x", new(partitionKey: "a")))!;
             await Assert.ThrowsAsync<OperationCanceledException>(() => Change(99, true));
             Assert.Equal(5, (await Read())!.Units);
-            if (facts)
+            if (history == History.Explicit)
             {
                 var invalid = EntityRuntime.For(Entity).EventSourced().Record(Adjust, (_, d) => new StockAdded(d.Amount + 1), Added);
                 var wrong = await PostgresPersistenceBindings.Define(new("local"), b => b.Entity(invalid, mapping)).BindAsync(db, "test");
@@ -219,7 +298,8 @@ public sealed class EntityEventTests
             await using var bodies = db.CreateCommand($"SELECT convert_from(body,'UTF8') FROM {table}__events WHERE position=2");
             var text = Assert.IsType<string>(await bodies.ExecuteScalarAsync());
             Assert.DoesNotContain("secret", text);
-            Assert.Equal(facts, text.Contains("stock/added", StringComparison.Ordinal));
+            Assert.Equal(history is History.Explicit or History.Derived, text.Contains("stock/added", StringComparison.Ordinal));
+            Assert.Equal(history == History.Final, text.Contains("stock/received", StringComparison.Ordinal));
             await Assert.ThrowsAsync<PostgresException>(() => Execute($"UPDATE {table} SET units=99"));
             await Assert.ThrowsAsync<PostgresException>(() => Execute($"DELETE FROM {table}__events"));
             await Execute($"BEGIN; SET LOCAL session_replication_role=replica; DELETE FROM {table}; COMMIT");
