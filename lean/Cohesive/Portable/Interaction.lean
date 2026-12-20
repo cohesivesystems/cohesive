@@ -87,12 +87,12 @@ def suspend (contract : RequestContract) (id : String) (rev : Nat) (source : Str
         action := ⟨[(.lit false, .lit refused)], .ret (.lit refused)⟩ }, .lit ()⟩
   ⟨start, payload, .inlineReply, success, failure⟩
 
--- These projections use the same checked IR as event payloads. Arithmetic
--- belongs inside verified commands until projection overflow is proved too.
-private def projection {fields : Shape} (expr : Expr a b (object fields)) :
+/-- Shared portable projection for request routes and event receivers. Arithmetic
+belongs inside verified commands until projection overflow is proved too. -/
+def projection {fields : Shape} (expr : Expr a b (object fields)) :
     IR.Lower (List (String × Wire.Expr String)) := do
   if (Arithmetic.expression expr).isSome then
-    throw "request mappings require arithmetic in a verified command"
+    throw "interaction mappings require arithmetic in a verified command"
   return Wire.columns (← IR.Transition.recordFields expr)
 
 /-- Lower the advertised operation independently of its client or provider. -/

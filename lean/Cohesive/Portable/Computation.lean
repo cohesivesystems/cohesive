@@ -36,6 +36,8 @@ inductive Node where
   | subscription (consumer : Ref)
   /-- Stored point projection, distinct from its query. -/
   | materialization (query : Ref)
+  /-- Typed mapping from one publication to an invocation, identified by its flow. -/
+  | receiver (flow : Ref)
   /-- A stand-alone computation over typed data. -/
   | operator (target : Ref)
   deriving BEq, Lean.ToJson

@@ -234,14 +234,101 @@ a binding that requires **one** configuration to serve both flows.
    cover split evidence, missing occurrence identity, exact retention limits,
    direct calls, replies, event subscriptions and ambiguous images.
 
-A flow adds an explicit demand to an existing interface. It does not add a
+A direct flow adds an explicit demand to an existing interface. It does not add a
 trigger, change workflow sequencing, replace an existing storage or atomicity
 requirement, or prove that either endpoint can run. This version checks one
 proposed grouping within one local catalog. Revisioned evidence references
 identify assumptions, without verifying provider behavior. Keep the inspection
 report separate from executable export until Rust can enforce the binding.
-Cross-catalog pinning, projections between unlike ports, composing several
+Cross-catalog pinning, general projections between arbitrary ports, composing several
 channels for one flow and automatic placement remain planned.
+
+## Typed event receivers
+
+[Stage 4](https://github.com/cohesivesystems/cohesive/issues/1197) lets a
+committed publication initiate a command or a workflow in the Lean reference
+interpreter. A receiver owns the projection between the event and its target.
+The producer can keep publishing the same facts when another subscriber is
+added. The [fulfillment example](../Examples/Receivers.lean) adds two private
+operations and links the directions without adding public routes.
+
+```lean
+def samples := receiver "restock/samples" 1 on StockReserved from takeStock as fact
+  call recordDemand(fact.sku) {
+    units := fact.quantity,
+    bulk := 10 <= fact.quantity
+  }
+  requires { delivery := .atLeastOnce, recovery := .untilSettled }
+
+def depleted := receiver "restock/depleted" 1 on StockDepleted from takeStock as fact
+  start replenish { item := fact.sku }
+  requires { delivery := .atLeastOnce, recovery := .untilSettled }
+
+def plan := app.linkReceivers [samples, depleted]
+```
+
+```mermaid
+flowchart LR
+    takeStock --> StockReserved --> samples --> recordDemand
+    takeStock -->|last unit| StockDepleted --> depleted --> replenish
+    replenish --> requestReview
+```
+
+Run `lake build Examples.Proofs.Receivers` and
+`lake env lean --run Examples/Receivers.lean` from `lean/` to check the
+[executable example](../Examples/Proofs/Receivers.lean) and inspect the two
+routes. A reservation of three out of ten units records a sample. Reserving
+all ten also starts replenishment. A pending review can lead to a domain
+rejection even after successful input validation. The example processes
+events in emission order for simulation. Independent consumers cannot assume
+the other one has finished.
+
+### Linking, admission and reference execution
+
+* The [DSL](../Cohesive/Syntax/Receiver.lean) uses the existing typed path
+  and expression elaborators. The binder names the only available input.
+  Supply a complete flat record in target declaration order. Command keys
+  must select text. The trusted partition comes from the application.
+  Comparisons, literals and conditional scalar values use the existing
+  interaction projection. Arithmetic requires a verified command. The
+  inspection JSON uses the shared expression encoder's `entity` selector
+  for the left binding, which here is the immutable event.
+* The [linker](../Cohesive/Portable/Link.lean) checks the full producer and
+  target definitions against the same catalog as API endpoints. An unused
+  event declaration cannot supply an output. A receiver node accepts the
+  selected occurrence through a checked flow and issues an ordinary call.
+  Inspect `plan.graph` and pass `plan.flows` to channel assessment. A
+  successful link says nothing about transport availability.
+* [Route.prepare](../Cohesive/Portable/Receiver.lean) ignores unrelated facts,
+  rejects foreign scope, stale contracts and missing occurrence IDs, then
+  applies the projection and target input checks. The commit authority must
+  supply the publication and a stable identity for each individual emission.
+  A successful decision can still roll back. Supply it only after commit.
+* `plan.dispatch publication step` simulates one delivery to each matching
+  receiver in declaration order. The supplied step interpreter owns state and
+  commits. Workflow starts use `Workflow.run` with its existing limitations.
+  Atomic and scheduled targets requiring another interpreter stop explicitly.
+  A failed validation, a completed invocation and an interrupted interpreter
+  are separate observations. An interruption can leave a commit uncertain.
+  Siblings receive their own observations. Subsequent emissions require new
+  committed publications. No implicit recursive dispatch occurs.
+
+### Durable handoff remains a separate qualification
+
+The delivery key binds application revision, partition, publisher, event,
+logical occurrence and receiver revision. Check the original payload too.
+`Invocation.sameReplay` distinguishes a retry from altered content even when
+the projection drops the changed field. This comparison assumes a single
+immutable linked catalog. Durable execution will also need definition pins,
+authority checks and retention across upgrades.
+
+The simulator has no persistent inbox. Replaying it can execute work again.
+The Rust [PostgreSQL stream worker](../../rust/src/host/postgres/changes.rs)
+currently materializes stream receipts. A receiver requires target admission
+or execution evidence before settlement. Test interrupted delivery after
+target commit, replay after restart, conflicting content, rejection, held
+receipts and independent subscriber progress before enabling host admission.
+Receiver plans are separate from application export in this version.
 
 ## Architectural direction
 
@@ -256,9 +343,9 @@ simulation, verification and physical planning consume them independently.
 
 The next steps expand the local, conditional checks into system-wide reasoning.
 
-1. **Compose systems.** Add typed receivers and explicit projections between
-   ports, including event-triggered processes, addressed commands and external
-   integrations. Let a group expose selected ports as its interface. Derive
+1. **Compose systems.** Extend event receivers to external integrations
+   and other computation families. Expose selected ports of a group as
+   its interface. Derive
    diagrams at system, component and call-site levels. Show conditional paths,
    feedback, ownership, unresolved inputs and response routes. Overlay physical
    resources and runtime traces by provenance. A logical cycle needs explicit
@@ -337,6 +424,20 @@ retention and recovery are compatible. An inherited queue of dirty locations
 loses multiplicity and fails the history requirement even when durable.
 
 ## C# reconciliation
+
+* [MachineReaction](../../src/Cohesive.Processes/Machines/MachineReaction.cs)
+  links a committed movement to an exact transition through a pure projection.
+  [MachineReactionInvocation](../../src/Cohesive.Storage/Processes/MachineReactionInvocation.cs)
+  separates preparation from admission and receipt-backed progress. Lean
+  selects named transition emissions and can also start a workflow. Episode
+  identities and prerequisite reactions are outside this profile.
+* [DomainEventPublication](../../src/Cohesive/Execution/DomainEventPublication.cs)
+  scopes logical identity and requires after-origin visibility for asynchronous
+  delivery. The [PostgreSQL subscription](../../src/adapters/Cohesive.Adapters.Postgres/PostgresCommandSubscriptions.cs)
+  can replay after target work and before checkpointing. The
+  [Cosmos inbox tests](../../src/Cohesive.Tests/Cosmos/CosmosDomainEventInboxTests.cs)
+  reject key reuse with changed content. Lean preserves these distinctions
+  without claiming either adapter's durable behavior.
 
 * [ChannelCapabilities](../../src/Cohesive/Execution/ChannelCapabilities.cs)
   and its [conformance cases](../../src/Cohesive.Tests/ExecutionKernel/ChannelCapabilityConformanceTests.cs)

@@ -593,9 +593,10 @@ private def mergeEnums (catalog localEnums : Std.TreeMap String EnumSchema) :
   let (_, merged) ← (localEnums.toList.forM fun (_, e) => IR.useEnum e).run catalog
   return merged
 
-/-- Resolve and validate the complete application without invoking a solver,
-encoding the result or starting a host. Only explicitly bound targets are public. -/
-def Application.lower (app : Application) : Except String IR.Application.Definition := do
+/-- Also check private references against the exact same symbol table as
+public handlers. Checking a dependency does not expose a new endpoint. -/
+def Application.lowerChecking (app : Application) (privateRefs : List Handler) :
+    Except String IR.Application.Definition := do
   let entries ← app.scopedEndpoints
   if app.id.isEmpty || app.revision == 0 || app.revision >= 2^53 ||
       (app.entities.isEmpty && app.queries.isEmpty) || entries.isEmpty then
@@ -664,6 +665,7 @@ def Application.lower (app : Application) : Except String IR.Application.Definit
     result ← register result (workflowSymbol doc)
     workflows := workflows.push doc
   checkChildren result dependencies
+  for ref in privateRefs do discard (handlerOperation result ref ())
   if !app.repository.receipts && entries.any (·.1 matches .transaction ..) then
     throw "HTTP transactions require a receipt repository"
   if !app.repository.receipts && entries.any (·.1 matches .asyncWorkflow ..) then
@@ -676,6 +678,11 @@ def Application.lower (app : Application) : Except String IR.Application.Definit
     throw "HTTP actions require a receipt repository"
   return ⟨⟨app.id, app.revision⟩, app.partition, app.repository, entities, queries, workflows,
     ← bindings app.repository.receipts result entries⟩
+
+/-- Resolve and validate the complete application without invoking a solver,
+encoding the result or starting a host. Only explicitly bound targets are public. -/
+def Application.lower (app : Application) : Except String IR.Application.Definition :=
+  app.lowerChecking []
 
 /-- Check exact declarations, seeds, initializers, workflow contracts and
 route conflicts without a solver. Export additionally verifies transitions.

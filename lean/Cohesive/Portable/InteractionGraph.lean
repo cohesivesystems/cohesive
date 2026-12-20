@@ -88,6 +88,8 @@ inductive Use where
   | projects
   /-- Stream to consumer, optionally restricted to an exact producer. -/
   | subscribes (producer : Option Ref) (maintenance : Storage.Maintenance)
+  /-- Route a named event from one exact producer to its projection. -/
+  | receives (producer : Node)
   /-- Entity to a maintained point projection. -/
   | maintains (maintenance : Storage.Maintenance)
   deriving BEq, Lean.ToJson
@@ -408,6 +410,8 @@ private def interfaces (app : IR.Application.Definition) (edges : Array Edge)
       output a { boundary := .argument protocol, payload := none }
       for id in [c.returned, c.failed] do
         input a { boundary := .outcome protocol id, payload := none }
+    | .receives producer =>
+      input b { boundary := .occurrence a, payload := published app producer a, producer := some producer }
     | .publishes =>
       output a { boundary := .occurrence b, payload := published app a b, producer := some a }
     | .requests => output a { boundary := .argument b, payload := none }
@@ -447,10 +451,25 @@ private def finish (app : IR.Application.Definition) (build : Build Unit)
   let vertices := cs.toList.map (·.node) ++ edges.toList.flatMap fun e => [e.origin, e.destination]
   ⟨app.target, vertices.eraseDups.toArray, edges, cs⟩
 
+/-- Static sites contributed by an event receiver. The receiver retains
+its own mapping, while the graph tracks the two protocol boundaries. -/
+structure ReceiverSite where
+  /-- Exact identity of the owning flow. -/
+  flow : Ref
+  /-- Selected transition producing the event. -/
+  producer : Node
+  /-- Nominal event vertex. -/
+  event : Node
+  /-- Operation invoked after projection. -/
+  operation : Node
+  /-- Location of the mapping declaration. -/
+  source : String
+
 /-- Interpret the already linked catalog. Deployment inspection supplies
 additional semantic consumers, including subscriptions with no public GET. -/
 def derive (app : IR.Application.Definition) (streams : List Storage.StreamView := [])
-    (views : List IR.Materialization := []) : Except String InteractionGraph := do
+    (views : List IR.Materialization := []) (receivers : List ReceiverSite := []) :
+    Except String InteractionGraph := do
   let mut feeds := []
   let mut stored := []
   for endpoint in app.endpoints do
@@ -461,7 +480,13 @@ def derive (app : IR.Application.Definition) (streams : List Storage.StreamView 
   let streams := feeds.reverse ++ streams
   let views := stored.reverse ++ views
   let subscriptions ← consumers app streams views
-  return finish app (operations app *> modify (· ++ subscriptions)) streams views
+  return finish app (streams := streams) (views := views) do
+    operations app
+    modify (· ++ subscriptions)
+    for r in receivers do
+      let site : Site := { source := some r.source }
+      site.add r.event (.receives r.producer) (.receiver r.flow)
+      site.add (.receiver r.flow) .calls r.operation
 
 end InteractionGraph
 

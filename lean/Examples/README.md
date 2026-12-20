@@ -13,6 +13,9 @@ calls and reads, or omit `fulfill` for the full graph.
 [Flows](Flows.lean) links two private warehouse subscribers and checks which
 channel configuration can serve both. Run `lake build Examples.Flows` and
 `lake env lean Tests/Flows.lean` to inspect the typed flows and rejection reasons.
+[Receivers](Receivers.lean) maps published stock facts to a keyed transition
+and a workflow start. Run `lake env lean --run Examples/Receivers.lean` to
+inspect the routes. [Receiver checks](Proofs/Receivers.lean) exercise dispatch.
 [BenchmarkApplication](BenchmarkApplication.lean) exports the application alone.
 [BenchmarkDeployment](BenchmarkDeployment.lean) composes it with PostgreSQL,
 serial replay and a bounded local queue. Run `cohesive deployment Examples/BenchmarkDeployment.lean benchmark.cohesive`
