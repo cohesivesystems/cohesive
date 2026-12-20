@@ -28,3 +28,48 @@ After committing a move of x from load A to B, call `await view.ApplyAsync(oldSt
 with both owner IDs in their respective images. Read both documents. A should retain z and a,
 and B should gain x exactly once. See [publication and recovery](https://github.com/cohesivesystems/cohesive/blob/main/eng/examples/load-search/README.md#publication-and-recovery)
 for interrupted builds and retries. For asynchronous row projections see `materialization`.
+
+## Propagate changes in memory
+
+Given a compiled `RootedRelation<Document>` called `search`, use its existing joins and
+collection mappings to maintain documents and a grouped report. Here each visible
+load contributes once to its market, regardless of how many stops it has.
+
+```csharp
+var state = search.Differentiate<Load>(
+    new RootedPageLimits(Roots: 1, SourceRows: 500, Dependencies: 1000),
+    where: Expr.Gt(Expr.Field("Amount"), Expr.Const(0)),
+    groupBy: Expr.Field("Market"),
+    sum: Expr.Field("Amount"));
+
+foreach (var load in openingLoads)
+    state = (await state.ApplyAsync(null, load, sources)).Next;
+
+// Update the stop source first. Both images are needed if its owner changed.
+var update = await state.ApplyAsync(oldStop, newStop, sources);
+state = update.Next;
+```
+
+Bind `sources` using `RootedPageSources` over one consistent post-change snapshot.
+Deliver one change at a time in source order. Use null for the absent image on insert
+or delete. Supply immutable root records with value equality. The state retains them
+and checks root replacements against the prior image. It does not retain traversal
+tables, so callers are responsible for correct traversal images.
+
+The reverse index includes missing forward targets and empty child sets. A stop move
+refreshes both owners. Each affected root gets one bounded page read, including all
+its children. Collection changes replace the projected array. A lookup change can
+produce identical documents while changing which future updates reach them.
+Always retain `Next`. Failed reads or expression errors leave the old state usable.
+
+Selectors use observation field names on the projected DTO, including JSON aliases.
+The optional filter runs before grouping. A string group key enables `Count` and
+an optional integral contribution adds `Sum`. Each update retracts old contributions
+and adds new ones, checking the final Int64 total and removing empty groups.
+`update.Documents` and `update.Groups` are net `ObservationChange` edits on the
+respective maps. For example, applying the group edit to
+`ObservationValue.FromObject(previous.Groups)` reproduces
+`ObservationValue.FromObject(update.Next.Groups)`.
+
+This interpreter uses the rooted page contract with one distinct type per traversal.
+It keeps state in memory and makes no changes to PostgreSQL publication or recovery.
