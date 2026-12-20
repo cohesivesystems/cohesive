@@ -139,8 +139,49 @@ internal sealed class RootedAcquisitionProfile
         Console.WriteLine(FormattableString.Invariant($"{kind},{size},{loads.Length},{count},{Us(.5):F2},{Us(.95):F2},{allocated / count},{retained},{(double)reads / count:F2}"));
     }
 
+    // Isolate conversion on the first edit and the cost of requesting a flat view.
+    // Open outside the counters so acquisition does not dominate the first-edit case.
+    void MeasureBoundary(int count, bool first)
+    {
+        var state = Open();
+        var ticks = new long[count];
+        long allocated = 0;
+        for (int i = -16; i < count; i++)
+        {
+            if (first) state = Open();
+            calls = 0;
+            var bytes = GC.GetAllocatedBytesForCurrentThread();
+            var start = Stopwatch.GetTimestamp();
+            var update = Step(state);
+            if (!first && update.Next.Documents["l0"].GetProperty("Stops").Array.Length != size)
+                throw new InvalidOperationException("Unexpected child count.");
+            var elapsed = Stopwatch.GetTimestamp() - start;
+            var cost = GC.GetAllocatedBytesForCurrentThread() - bytes;
+            if (calls != 0) throw new InvalidOperationException("Unexpected provider read.");
+            if (i >= 0)
+            {
+                ticks[i] = elapsed;
+                allocated += cost;
+            }
+            if (i == -1 || i == count - 1) Check(state, update);
+            state = update.Next;
+        }
+        Array.Sort(ticks);
+        var kind = first ? "first" : "read";
+        var median = ticks[(count - 1) / 2] * 1e6 / Stopwatch.Frequency;
+        Console.WriteLine(FormattableString.Invariant($"{kind},{size},{count},{median:F2},{allocated / count}"));
+    }
+
     internal static int Run(string[] args)
     {
+        if (args is ["--boundaries", .. var boundaryArgs])
+        {
+            var samples = AllocationMeasurement.Iterations(boundaryArgs);
+            Console.WriteLine("edit,children,samples,p50_us,thread_bytes");
+            foreach (var first in new[] { true, false })
+                new RootedAcquisitionProfile(256, 1, false).MeasureBoundary(samples, first);
+            return 0;
+        }
         var count = args.Length == 0 ? 100 : AllocationMeasurement.Iterations(args);
         Console.WriteLine("edit,children,roots,samples,p50_us,p95_us,allocated_bytes,retained_bytes,reads_per_edit");
         foreach (var size in new[] { 1, 32, 256 })
