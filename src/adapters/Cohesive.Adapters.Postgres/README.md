@@ -1045,6 +1045,18 @@ ordinal storage differs. Compilation, fixture setup, population and serializatio
 results concern attributed query rows, separately from entity snapshot metadata and value-only ingestion.
 
 
+## Repeated durable process reads
+
+Each PostgreSQL store instance keeps a weak reference to its most recently decoded aggregate and canonical
+bytes. Every operation reads the current root and pages, enforces size limits and checks all fingerprints.
+Only a byte-for-byte match can reuse the immutable decoded document. Collection, process restart or a
+different aggregate triggers full decoding and canonical validation. Worker lease and fence checks still
+use the current transaction and provider clock.
+
+A load or replay with unchanged aggregate storage revision and terminal flag skips replacement paging.
+Every published mutation advances that revision. Changes and repairs to the terminal discovery flag
+still use the physical root compare-and-swap. The page format and recovery evidence are unchanged.
+
 ## Fenced process effect commits
 
 For a process and its entities sharing one `NpgsqlDataSource`, bind the snapshot supplied to the durable runtime's

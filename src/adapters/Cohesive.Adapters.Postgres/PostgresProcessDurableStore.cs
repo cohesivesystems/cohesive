@@ -37,6 +37,7 @@ public sealed partial class PostgresProcessDurableStore : IProcessDurableStore, 
     readonly NpgsqlDataSource dataSource;
     readonly PostgresProcessDurableStoreOptions options;
     readonly PostgresProcessDurableStoreSql sql;
+    readonly PostgresProcessDurableStorePaging paging = new();
 
     /// <summary>Creates a PostgreSQL Process durability authority over a caller-owned data source.</summary>
     /// <param name="dataSource">Caller-owned PostgreSQL connection pool.</param>
@@ -278,14 +279,13 @@ public sealed partial class PostgresProcessDurableStore : IProcessDurableStore, 
             .ConfigureAwait(false);
         var execute = PostgresNpgsqlExecution.CreateTransactionExecutor(connection, transaction);
         var root = await LoadRootAsync(execute, instanceId, cancellationToken).ConfigureAwait(false);
-        var reference = root is null
+        var loaded = root is null ? null
+            : await LoadAggregateAsync(execute, instanceId, root, cancellationToken).ConfigureAwait(false);
+        var reference = loaded is null
             ? new InMemoryProcessDurableStore()
             : new InMemoryProcessDurableStore(new(
                 schemaVersion: ProcessDurableStoreDocument.CurrentSchemaVersion,
-                aggregates:
-                [
-                    await LoadAggregateAsync(execute, instanceId, root, cancellationToken).ConfigureAwait(false)
-                ]));
+                aggregates: [loaded]));
         var providerNow = await ReadProviderNowAsync(connection, transaction, cancellationToken).ConfigureAwait(false);
         var providerContext = context with { TimeProvider = new FixedTimeProvider(providerNow) };
         var result = await operation(reference, providerContext).ConfigureAwait(false);
@@ -306,15 +306,17 @@ public sealed partial class PostgresProcessDurableStore : IProcessDurableStore, 
                 "A PostgreSQL Process-store operation must retain exactly its addressed aggregate.");
         }
 
-        var paged = PostgresProcessDurableStorePaging.Page(replacement[0], options);
-        if (root is not null
-            && string.Equals(root.AggregateFingerprint, paged.AggregateFingerprint, StringComparison.Ordinal)
-            && root.IsTerminal == paged.IsTerminal)
+        // Every mutation published by the reference store advances its storage revision.
+        // A replay can return an older receipt, so compare the current aggregate, not the
+        // returned snapshot. Older roots still need their discovery flag repaired by CAS.
+        if (root is not null && loaded?.Revision == replacement[0].Revision
+            && root.IsTerminal == PostgresProcessDurableStorePaging.IsTerminal(replacement[0]))
         {
             await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
             return result;
         }
 
+        var paged = PostgresProcessDurableStorePaging.Page(replacement[0], options);
         await PersistMissingPagesAsync(execute, paged, cancellationToken).ConfigureAwait(false);
         var stored = await execute(
                 root is null
@@ -469,7 +471,7 @@ public sealed partial class PostgresProcessDurableStore : IProcessDurableStore, 
                     $"Process aggregate '{instanceId.Value}' retained malformed or duplicate page '{fingerprint}'.");
             }
         }
-        var aggregate = PostgresProcessDurableStorePaging.Reconstruct(
+        var aggregate = paging.Reconstruct(
             aggregateFingerprint: root.AggregateFingerprint,
             aggregateBytes: root.AggregateBytes,
             manifest: root.PageManifest,

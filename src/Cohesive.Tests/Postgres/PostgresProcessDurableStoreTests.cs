@@ -46,7 +46,14 @@ public sealed class PostgresProcessDurableStoreTests
                 static group => group.First().Content,
                 StringComparer.Ordinal);
 
-        var reconstructed = PostgresProcessDurableStorePaging.Reconstruct(
+        var paging = new PostgresProcessDurableStorePaging();
+        var originalPages = first.Pages.DistinctBy(page => page.Fingerprint)
+            .ToDictionary(page => page.Fingerprint, page => page.Content, StringComparer.Ordinal);
+        var original = paging.Reconstruct(
+            first.AggregateFingerprint, first.AggregateBytes, first.Manifest, originalPages, options);
+        Assert.Equal(before.Revision, original.Revision);
+        Assert.NotEqual(before.Revision, after.Revision);
+        var reconstructed = paging.Reconstruct(
             aggregateFingerprint: second.AggregateFingerprint,
             aggregateBytes: second.AggregateBytes,
             manifest: second.Manifest,
@@ -71,7 +78,7 @@ public sealed class PostgresProcessDurableStoreTests
         Assert.True(newlyWrittenBytes < second.AggregateBytes);
 
         Assert.True(pages.Remove(second.Pages[0].Fingerprint));
-        Assert.Throws<InvalidDataException>(() => PostgresProcessDurableStorePaging.Reconstruct(
+        Assert.Throws<InvalidDataException>(() => paging.Reconstruct(
             aggregateFingerprint: second.AggregateFingerprint,
             aggregateBytes: second.AggregateBytes,
             manifest: second.Manifest,
@@ -199,6 +206,50 @@ public sealed class PostgresProcessDurableStoreTests
         Assert.Throws<ArgumentOutOfRangeException>(() => new PostgresProcessDurableStoreOptions(
             authorityId: "authority/process-tests",
             maximumAggregateBytes: 0));
+    }
+
+    [PostgresFact]
+    public async Task LocalPostgres_RepeatedLoadsRepairDiscoveryAndRejectChangedPageBytes()
+    {
+        var connectionString = Environment.GetEnvironmentVariable("COHESIVE_POSTGRES_TEST_CONNECTION_STRING")
+            ?? throw new InvalidOperationException("Missing PostgreSQL connection string.");
+        await using var dataSource = NpgsqlDataSource.Create(connectionString);
+        var options = new PostgresProcessDurableStoreOptions(
+            authorityId: "authority/process-load",
+            schema: $"process_load_{Guid.NewGuid():N}");
+        var fixture = ProcessDurabilityTestFixture.Create(
+            definitionId: "process/postgres-durable-store/load",
+            semanticVariant: "postgres-load");
+        var context = OperationContext.Create();
+        var instanceId = fixture.Checkpoint.ContinuationIdentity.ProcessInstanceId;
+        var store = new PostgresProcessDurableStore(dataSource, options);
+        try
+        {
+            await store.EnsureCreatedAsync(context);
+            await store.InitializeAsync(context, new("commit/postgres-load"), fixture.Checkpoint);
+            Assert.NotNull(await store.LoadAsync(context, instanceId));
+            await using var revision = dataSource.CreateCommand(
+                $"SELECT physical_revision FROM {options.QualifiedInstanceTable} WHERE NOT is_terminal");
+            var initial = Assert.IsType<long>(await revision.ExecuteScalarAsync());
+            Assert.NotNull(await store.LoadAsync(context, instanceId));
+            Assert.Equal(initial, await revision.ExecuteScalarAsync());
+
+            await using var damage = dataSource.CreateCommand(
+                $"UPDATE {options.QualifiedInstanceTable} SET is_terminal = TRUE");
+            Assert.Equal(1, await damage.ExecuteNonQueryAsync());
+            Assert.NotNull(await store.LoadAsync(context, instanceId));
+            Assert.Equal(initial + 1, await revision.ExecuteScalarAsync());
+
+            await using var corrupt = dataSource.CreateCommand(
+                $"UPDATE {options.QualifiedPageTable} SET content = set_byte(content, 0, get_byte(content, 0) # 1)");
+            Assert.True(await corrupt.ExecuteNonQueryAsync() > 0);
+            await Assert.ThrowsAsync<InvalidDataException>(() => store.LoadAsync(context, instanceId));
+        }
+        finally
+        {
+            await using var cleanup = dataSource.CreateCommand($"DROP SCHEMA IF EXISTS {options.QualifiedSchema} CASCADE");
+            await cleanup.ExecuteNonQueryAsync();
+        }
     }
 
     [PostgresFact]

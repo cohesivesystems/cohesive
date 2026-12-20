@@ -8,7 +8,7 @@ using Cohesive.Storage.Processes;
 namespace Cohesive.Adapters.Postgres;
 
 /// <summary>Deterministic canonical aggregate paging owned by the PostgreSQL Process-store adapter.</summary>
-internal static class PostgresProcessDurableStorePaging
+internal sealed class PostgresProcessDurableStorePaging
 {
     internal const string Format = "cohesive-postgres-process-pages/content-defined-sha256-v1";
     const string FingerprintPrefix = "sha256-v1:";
@@ -41,10 +41,18 @@ internal static class PostgresProcessDurableStorePaging
             AggregateBytes: content.Length,
             Manifest: string.Join('\n', retained.Select(static page => page.Fingerprint)),
             Pages: retained,
-            IsTerminal: aggregate.Checkpoint.Continuation.Terminal.Kind != ExecutionTerminalOutcomeKind.None);
+            IsTerminal: IsTerminal(aggregate));
     }
 
-    internal static ProcessDurableAggregateDocument Reconstruct(
+    internal static bool IsTerminal(ProcessDurableAggregateDocument aggregate) =>
+        aggregate.Checkpoint.Continuation.Terminal.Kind != ExecutionTerminalOutcomeKind.None;
+
+    // One weak entry per adapter. Neither caller-owned buffers nor uncommitted graphs
+    // enter the cache. Collection or concurrent replacement only costs a fresh decode.
+    sealed record Entry(byte[] Content, ProcessDurableAggregateDocument Aggregate);
+    WeakReference<Entry>? previous;
+
+    internal ProcessDurableAggregateDocument Reconstruct(
         string aggregateFingerprint,
         long aggregateBytes,
         string manifest,
@@ -100,6 +108,15 @@ internal static class PostgresProcessDurableStorePaging
                 "The PostgreSQL Process aggregate fingerprint does not match its reconstructed canonical content.");
         }
 
+        // Always verify the current root and pages first. Only identical bytes may
+        // share the immutable result of a prior successful canonical round trip.
+        var prior = Volatile.Read(ref previous);
+        if (prior is not null && prior.TryGetTarget(out var entry)
+            && content.AsSpan().SequenceEqual(entry.Content))
+        {
+            return entry.Aggregate;
+        }
+
         ProcessDurableAggregateDocument aggregate;
         try
         {
@@ -118,6 +135,7 @@ internal static class PostgresProcessDurableStorePaging
             throw new InvalidDataException(
                 "The PostgreSQL Process aggregate differs from its unique canonical JSON encoding.");
         }
+        Volatile.Write(ref previous, new WeakReference<Entry>(new(content, aggregate)));
         return aggregate;
     }
 
