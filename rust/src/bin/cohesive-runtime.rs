@@ -27,6 +27,41 @@ async fn main() -> Result<(), String> {
     let start = Instant::now();
     let args: Vec<_> = env::args().skip(1).collect();
     if let [cmd, path, rest @ ..] = args.as_slice()
+        && cmd == "migration"
+    {
+        let plan = cohesive_host::MigrationPlan::load(&read_file(path)?)?;
+        match rest {
+            [op] if op == "explain" => println!("{}", plan.explain()),
+            [op] if op == "preview" => println!("{}", plan.preview(&delivery()?)?),
+            #[cfg(not(feature = "mongodb"))]
+            _ => return Err("live migrations require the mongodb feature".into()),
+            #[cfg(feature = "mongodb")]
+            _ => {
+                let resource = |name: &str| {
+                    env::var(format!("COHESIVE_RESOURCE_{name}"))
+                        .map_err(|_| format!("missing migration resource {name}"))
+                };
+                let (from, to) = plan.resources();
+                let (pg, mongo) = (resource(from)?, resource(to)?);
+                let result = match rest {
+                    [op] if op == "start" => plan.transfer(&pg, &mongo, None, Some(1)).await?,
+                    [op, id] if op == "resume" => {
+                        plan.transfer(&pg, &mongo, Some(id), None).await?
+                    }
+                    [op, id] if op == "verify" => plan.verify(&pg, &mongo, id).await?,
+                    _ => {
+                        return Err(
+                            "expected migration FILE explain|preview|start|resume ID|verify ID"
+                                .into(),
+                        );
+                    }
+                };
+                println!("{result}");
+            }
+        }
+        return Ok(());
+    }
+    if let [cmd, path, rest @ ..] = args.as_slice()
         && cmd == "mapping-backfill"
     {
         let plan = cohesive_host::BackfillPlan::load(&read_file(path)?)?;

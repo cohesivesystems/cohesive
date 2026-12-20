@@ -31,7 +31,7 @@ pub use plan::{
     application::Application,
     package,
     query::{PhysicalPlan, QueryPlan},
-    rooted::{BackfillPlan, RootedPlan, UpdatePlan},
+    rooted::{BackfillPlan, MigrationPlan, RootedPlan, UpdatePlan},
 };
 
 #[cfg(feature = "host")]

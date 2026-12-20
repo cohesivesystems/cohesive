@@ -618,6 +618,50 @@ pub(crate) struct RootedSpec {
 
 #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
+pub(crate) struct SchemaMapping {
+    #[serde(rename = "sourceSchema")]
+    pub(in crate::plan) source_schema: Target,
+    #[serde(rename = "targetSchema")]
+    pub(in crate::plan) target_schema: Target,
+    pub(in crate::plan) fields: Shape,
+    pub(in crate::plan) key: String,
+    pub(in crate::plan) projection: RootedSpec,
+}
+
+#[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct MigrationSpec {
+    pub(in crate::plan) mapping: SchemaMapping,
+    pub(in crate::plan) postgres: Vec<crate::plan::codec::placement::RootedTable>,
+    pub(in crate::plan) mongo: String,
+    #[serde(rename = "pageSize")]
+    pub(in crate::plan) page_size: u64,
+}
+
+#[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct MigrationPin {
+    pub(in crate::plan) mapping: String,
+    pub(in crate::plan) plan: String,
+    pub(in crate::plan) cut: String,
+    pub(in crate::plan) projection: String,
+    pub(in crate::plan) roots: u64,
+    #[serde(rename = "pageSize")]
+    pub(in crate::plan) page_size: u64,
+}
+
+#[cfg(feature = "mongodb")]
+#[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct MigrationStatus {
+    pub(in crate::plan) generation: String,
+    pub(in crate::plan) pin: MigrationPin,
+    pub(in crate::plan) completed: u64,
+    pub(in crate::plan) verified: bool,
+}
+
+#[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct RootedBackfill {
     pub(in crate::plan) mapping: RootedSpec,
     pub(in crate::plan) tables: Vec<crate::plan::codec::placement::RootedTable>,

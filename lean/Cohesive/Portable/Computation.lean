@@ -34,7 +34,7 @@ inductive Node where
   | changes (projection : Ref)
   /-- One independently maintained occurrence collection. -/
   | subscription (consumer : Ref)
-  /-- Stored point projection, distinct from its query. -/
+  /-- Maintained projection, including a private migration candidate. -/
   | materialization (query : Ref)
   /-- The fused relational computation and invocation projection of one named flow. -/
   | transform (flow : Ref)

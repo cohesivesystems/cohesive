@@ -5,6 +5,11 @@ covers the first stage. The application declares behavior once. The compiler
 extracts who can communicate, what crosses the boundary and where a response
 can go. Deployment selects how each communication happens.
 
+[Cross-store migration](Migrations.md) uses a single snapshot flow for
+an entire catalog and a private materialization as its destination.
+A live migration would additionally require continuous change delivery
+from an exact baseline and a separate writer handoff.
+
 ## Inspect the graph today
 
 From `lean/`, run `lake build`, then use the

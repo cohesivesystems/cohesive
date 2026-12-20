@@ -1,6 +1,10 @@
 //! Finite DTO mapping. Build each related index once per input snapshot.
 //! Iterate only the driver's rows for output and failure precedence.
 mod backfill;
+mod migration;
+pub use migration::MigrationPlan;
+#[cfg(feature = "mongodb")]
+pub(crate) use migration::{Cut, ROW_BYTES, ROWS, SNAPSHOT_BYTES};
 #[cfg(feature = "host")]
 mod live;
 mod update;
@@ -336,15 +340,24 @@ fn project_optional<'a>(
     item: &'a Object,
     out: &mut Object,
     matches: &mut Vec<Option<&'a Object>>,
+    required_for: Option<&str>,
 ) -> Check<()> {
     matches.clear();
     for OptionalIndex { edge, parent, rows } in indexes {
         let source = parent.map_or(Some(item), |slot| matches[slot]);
         let id = source.and_then(|row| row[&edge.foreign_key].as_str());
+        let target = id.and_then(|key| rows.get(key).copied());
+        if let Some(root) = required_for
+            && target.is_none()
+        {
+            return Err(format!(
+                "root {root}: unresolved required relationship '{}' at {:?}",
+                edge.relationship, id
+            ));
+        }
         if id == Some("") {
             return Err(format!("{}: empty lookup key", edge.relationship));
         }
-        let target = id.and_then(|key| rows.get(key).copied());
         edge.input.project(target, out);
         matches.push(target);
     }
@@ -598,7 +611,7 @@ impl RootedPlan {
                 link.input.project(*item, &mut row);
             }
             // Reuse the scratch slots across every root and child in this snapshot.
-            project_optional(&root_optional, root, &mut row, &mut matches)?;
+            project_optional(&root_optional, root, &mut row, &mut matches, None)?;
             for (child, (owners, optional)) in spec.children.iter().zip(&groups) {
                 let items = owners
                     .get(text(root, &spec.root.key))
@@ -607,7 +620,7 @@ impl RootedPlan {
                     .map(|item| {
                         let mut out = Object::new();
                         child.input.project(Some(item), &mut out);
-                        project_optional(optional, item, &mut out, &mut matches)?;
+                        project_optional(optional, item, &mut out, &mut matches, None)?;
                         Ok(Json::Object(out))
                     })
                     .collect::<Check<Vec<_>>>()?;

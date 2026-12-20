@@ -664,6 +664,8 @@ def mongo_failure(host, plan, standalone):
                             "resident_recovery", "--", "--ignored"], cwd=ROOT / "rust", check=True,
                            env=dict(os.environ, ROOTED_TEST_SQL=url, ROOTED_TEST_DIRECTORY=directory,
                                     ROOTED_TEST_ARTIFACT=str(plan)), timeout=600)
+            import migration
+            migration.exercise(host, url, sql, directory, lambda js: docker(*shell, js))
         finally:
             docker("rm", "-f", cid)
 

@@ -210,7 +210,7 @@ pub struct BackfillPlan {
 }
 
 // Assert the binding contract at preparation, never per page.
-fn bounded(query: Select, slots: &[&str]) -> Check<String> {
+pub(super) fn bounded(query: Select, slots: &[&str]) -> Check<String> {
     let sql = query
         .limit(param("limit"))
         .compile(Dialect::Postgres)

@@ -1,7 +1,7 @@
 import Lean
 import Cohesive.Deployment
 import Cohesive.IndexAdvice
-import Cohesive.Relations.Rooted
+import Cohesive.Relations.Migration
 import Cohesive.Portable.FrameWire
 import Cohesive.Portable.RuntimeWire
 import Cohesive.Portable.RuntimeStatus
@@ -34,7 +34,9 @@ private def names : List Name :=
    ``Wire.Validation, ``Cohesive.Catalog.Direction, ``Cohesive.Catalog.PageColumn, ``Cohesive.Catalog.Page,
    ``Wire.Relational.Mode, ``Wire.Relational.Measure, ``Wire.Relational.Node,
    ``Wire.MappingSource, ``Wire.MappingLookup, ``Wire.MappingChildren,
-   ``Wire.PageError, ``Wire.PagePosition, ``Wire.HttpPage, ``Wire.RootedSpec, ``Wire.RootedBackfill, ``Wire.UpdateSpec,
+   ``Wire.PageError, ``Wire.PagePosition, ``Wire.HttpPage, ``Wire.RootedSpec,
+   ``Wire.SchemaMapping, ``Wire.MigrationSpec, ``Wire.MigrationPin, ``Wire.MigrationStatus,
+   ``Wire.RootedBackfill, ``Wire.UpdateSpec,
    ``Wire.Relational.QuerySpec, ``Isolation, ``Concurrency, ``Process.WorkflowDurability, ``Repository, ``Application.SubjectCondition, ``Wire.SharedState, ``Wire.OperationSpec,
    ``Application.Method, ``Application.Status, ``Application.RequestBody, ``ErrorBody, ``Application.AdmissionPolicy,
    ``Traversal, ``Selector, ``Application.ViewPolicy, ``Wire.Endpoint, ``Wire.ModuleSpec, ``Wire.ApplicationSpec, ``Wire.ApplicationPayload]
@@ -512,7 +514,9 @@ private def infraModule : MetaM String := do
 
 /-- Generate the complete Rust contract module from reflected Lean types. -/
 elab "rustCodecs%" : term => do
-  let declarations ← liftMetaM (names.mapM declaration)
+  let declarations ← liftMetaM <| names.mapM fun n => do
+    let guard := if n == ``Wire.MigrationStatus then "#[cfg(feature = \"mongodb\")]\n" else ""
+    return guard ++ (← declaration n)
   let process ← liftMetaM (processNames.mapM declaration)
   let pins ← liftMetaM do
     let .defnInfo d ← getConstInfo ``Wire.Placement.QueryPins | throwError "expected query pin map"
