@@ -125,7 +125,8 @@ public sealed partial class RootedRelation<TResult>
     internal async Task<RootedPage<TResult>> ReadPageAsync<TRoot>(
         IEnumerable<TRoot> roots, RootedPageSources bindings, RootedPageLimits limits,
         Func<RelationQueryInputId, bool>? retainDependency, CancellationToken cancellationToken,
-        ProjectionCache? prior = null, ProjectionCache? next = null, InputEdit? edit = null) where TRoot : notnull
+        ProjectionCache? prior = null, ProjectionCache? next = null, InputEdit? edit = null,
+        Action<ObservationValue>? captureSingle = null) where TRoot : notnull
     {
         ArgumentNullException.ThrowIfNull(roots);
         ArgumentNullException.ThrowIfNull(bindings);
@@ -279,6 +280,8 @@ public sealed partial class RootedRelation<TResult>
                 cancellationToken.ThrowIfCancellationRequested();
                 documents[i] = ToDto(projected[i]);
             }
+            // The adapter needs the canonical fields, before any DTO serialization policy.
+            if (projected is [var single]) captureSingle?.Invoke(single);
             return new(documents, retained, identities);
         }
 

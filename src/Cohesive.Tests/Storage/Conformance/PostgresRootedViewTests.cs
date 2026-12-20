@@ -66,6 +66,81 @@ public sealed partial class PostgresRepositoryConformanceTests
     }
 
     [PostgresFact]
+    public async Task OrderedRootedEditsReacquireAfterRollbackCompetingWritesRestartAndCutover()
+    {
+        var schema = "ordered_" + Guid.NewGuid().ToString("N");
+        await using var sql = new NpgsqlConnection(Environment.GetEnvironmentVariable(ConnectionVariable));
+        await using var other = new NpgsqlConnection(Environment.GetEnvironmentVariable(ConnectionVariable));
+        await sql.OpenAsync();
+        await other.OpenAsync();
+        var current = new Stop("1", "a", "Origin", "D");
+        var sibling = new Stop("2", "a", "Other", "E");
+        int reads = 0;
+        PostgresRootedView<Load, Route> Bind(NpgsqlConnection connection) =>
+            new(connection, "routes", Routes(false), new RootedPageSources().Bind<Stop>((_, _) =>
+            {
+                reads++;
+                return Task.FromResult(new[] { current, sibling });
+            }), "loads", "id", row => new(row.GetString(0)), route => route.Id, new(1, 3, 5), schema);
+
+        async Task Exec(string text)
+        {
+            await using var command = new NpgsqlCommand(text, sql);
+            await command.ExecuteNonQueryAsync();
+        }
+        await Exec($"""
+            create schema {schema};
+            create table {schema}.loads(id text collate "C" primary key);
+            insert into {schema}.loads values ('a');
+            """);
+        try
+        {
+            var view = Bind(sql);
+            var peer = Bind(other);
+            await view.InitializeAsync();
+            await view.BackfillAsync();
+            async Task Rename(string name, bool warm)
+            {
+                var previous = current;
+                current = previous with { Name = name };
+                int prior = reads;
+                Assert.Equal(1, await view.ApplyOrderedAsync(previous, current));
+                Assert.Equal(warm, reads == prior);
+                var row = await peer.GetAsync("a");
+                Assert.Equal([name, sibling.Name], row!.Stops.Select(s => s.Label).ToArray());
+            }
+
+            await Rename("Cold", false);
+            await Rename("Warm", true);
+            await Exec($"alter table {schema}.cohesive_root_documents add constraint guard check (body::text not like '%Rejected%')");
+            var old = current;
+            current = old with { Name = "Rejected" };
+            await Assert.ThrowsAsync<PostgresException>(() => view.ApplyOrderedAsync(old, current));
+            Assert.Equal("Warm", (await peer.GetAsync("a"))!.Stops[0].Label);
+            await Exec($"alter table {schema}.cohesive_root_documents drop constraint guard");
+            int prior = reads;
+            await view.ApplyOrderedAsync(old, current);
+            Assert.Equal(prior, reads);
+            Assert.Equal("Rejected", (await peer.GetAsync("a"))!.Stops[0].Label);
+
+            var previousSibling = sibling;
+            sibling = sibling with { Name = "Concurrent" };
+            await peer.ApplyAsync(previousSibling, sibling);
+            await Rename("After peer", false);
+            await Rename("Same generation", true);
+            await peer.BackfillAsync();
+            await Rename("New generation", false);
+            view = Bind(sql);
+            await Rename("Restarted", false);
+            await Rename("Final", true);
+        }
+        finally
+        {
+            await Exec($"drop schema {schema} cascade");
+        }
+    }
+
+    [PostgresFact]
     public async Task RootedViewRefreshParticipatesInCallerRollbackAndCommit()
     {
         var schema = "rooted_" + Guid.NewGuid().ToString("N");

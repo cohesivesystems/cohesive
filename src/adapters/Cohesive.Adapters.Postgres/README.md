@@ -921,6 +921,37 @@ Custom implementations must expose the same policies used by their history prepa
 the built-in Marten configuration already does so. Conflicting policies for the same
 resource are rejected during offline service storage admission, before native preparation.
 
+### Ordered updates to a rooted view
+
+For a complete stream of immutable change images in source order across
+all inputs, use a dedicated open connection and keep the same view instance
+for consecutive deliveries. Acknowledge an event only after the call succeeds.
+
+```csharp
+await view.ApplyOrderedAsync(previousStop, updatedStop, cancellationToken);
+```
+
+The adapter retains one single-root page per worker. A change to the stop's
+sequence can reuse its facility while its facility ID stays equal. A carrier
+rename can likewise preserve its profile. The adapter still finds affected
+roots through the configured reverse lookup and writes the whole document.
+When the owner, key, membership or projection requires fresh input it uses
+the existing page reader and replaces dependencies in the same transaction.
+Pages with multiple roots use normal refresh.
+
+Each patch runs under the existing write gate and records any pending build
+invalidation. The update checks the published generation and the document's
+PostgreSQL row version (`xmin`) against the transaction that populated the
+cache. A full transaction-ID distance check prevents reuse across wraparound.
+The cache advances only after commit. A restart, version mismatch or new
+generation falls back to acquisition. The durable state remains the published
+documents and their dependencies. There is no new schema or durable event
+checkpoint. Use PostgreSQL 13 or later for `pg_current_xact_id()`.
+
+Keep using `ApplyAsync` for unordered deliveries and invalidations. Use
+`ApplyInTransactionAsync` when the checkpoint must commit with publication.
+Neither operation consumes the ordered cache.
+
 ### Rooted shadow materialization
 
 `PostgresMaterializationRelation` derives hydration, baseline and inverse-impact

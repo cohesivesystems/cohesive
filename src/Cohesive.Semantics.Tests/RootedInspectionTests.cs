@@ -57,6 +57,8 @@ public sealed class RootedInspectionTests : IDisposable
         Assert.Equal(source, page.Facts.Any(f => f.Contains("Delayed moves")));
         Assert.Contains(page.Facts, f => f.Contains("Separate calls commit independently"));
         Assert.Contains("ApplyAsync: adapter owns ReadCommitted transaction", page.Facts);
+        Assert.Contains("ApplyOrderedAsync: adapter owns ReadCommitted transaction", page.Facts);
+        Assert.Contains(page.Facts, f => f.Contains("source-ordered changes"));
         Assert.Contains("ApplyInTransactionAsync: caller owns ReadCommitted transaction", page.Facts);
         Assert.True(JsonSerializer.SerializeToUtf8Bytes(page, JsonSerializerOptions.Web).Length < 2048);
         Assert.DoesNotContain(page.Facts, f => f.Contains("relationship:v1:sha256"));
