@@ -256,3 +256,18 @@ repeats check the prior receipt. Preserve the table across worker replacement.
 A [cursor command migration](../../Cohesive.Integrations/README.md#change-the-command-behind-a-cursor-feed)
 uses the ordinary ledger transaction and receipt lock. No table rewrite or
 receipt deletion is required. The extra revision records metadata only.
+
+### Read coverage without polling
+
+`AddPostgresIngestion()` also supplies an `ICursorCoverageReader` for
+[bounded source manifests](../../Cohesive.Integrations/README.md#inspect-coverage-of-a-cursor-feed).
+With both standard stores on one data source it reads the validated
+latest receipt and performs at most one batched issue query in a
+repeatable-read transaction. The query joins exact record and revision
+pairs within the full consumer scope. The snapshot covers those stored
+facts. It cannot make publication, issue resolution and page advancement
+one commit. Prepare both tables before serving reports.
+
+A custom reader registration takes precedence. With separate data sources
+or custom stores the default uses their point reads. A caller requiring a
+consistent snapshot across such stores must provide an appropriate reader.
