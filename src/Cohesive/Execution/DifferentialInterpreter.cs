@@ -28,9 +28,9 @@ internal static class DifferentialInterpreter
     internal static DifferentialState Initialize(ExprDifferential plan, ObservationValue input) =>
         new(plan, input, new Pass(input, ObservationValue.Changes.Identity).Visit(plan, null));
 
-    internal static DifferentialUpdate Apply(DifferentialState state, Frame root, ObservationChange change)
+    internal static DifferentialUpdate Apply(DifferentialState state, Frame root, ObservationChange change,
+        ObservationValue input)
     {
-        var input = ObservationValue.Changes.Apply(state.Input, change);
         if (change is ObservationChange.Unchanged)
             return new(state, change, 0);
         var pass = new Pass(input, change);

@@ -723,6 +723,58 @@ retain compatible entity shapes. There is no automatic schema migration or upcas
 fencing and atomic persistence. The initial binding is PostgreSQL. Recovery by complete
 replacements and Marten history remain separate options.
 
+### Propagating events through an expression
+
+An event explains the action. Its registered reducer determines what changed in the
+entity. A differentiated expression then determines what changed in a dependent value.
+For example, a balance of 300 drops to 185 and then 100. The first payment leaves
+`Balance > 100` true. The second changes it to false.
+
+```csharp
+using Cohesive.Model;
+using Cohesive.Model.Expressions;
+
+var plan = Expr.Gt(Expr.Field("Balance"), Expr.Const(100m)).Differentiate();
+var projection = runtime.Events!.Project(opening, plan);
+foreach (var entry in tail)
+{
+    var update = projection.Apply(entry);
+    projection = update.Next;
+    if (update.Change is not ObservationChange.Unchanged)
+        Console.WriteLine((projection.Action.Position, projection.Value));
+}
+```
+
+Supply the opening and consecutive `EntityStreamEntry` values from one subject.
+Keep `Next` even when the result stays the same. The projection is immutable, so a
+failed step leaves the previous position available for retry. `EntityChange` is
+relative to the prior entity observation. `Change` is relative to the prior expression
+value. `EvaluatedNodes` counts expression work only. An edit to an unrelated field can
+advance the stream with zero expression evaluations.
+
+If several expressions follow the same stream, call `runtime.Events.ApplyWithChange(previous, entry)`
+once per entry and feed its `Change` to each initialized differential. The returned
+`Action` is the basis for the next replay step. The SDK compares affected root fields
+after validation, including derived fields. It follows the original reducer for each
+fact and honors before-value evidence for stored patches. Reporting defaults on
+`IncludeRevision` do not participate in replay.
+
+For a PostgreSQL registration, read one bounded subject history directly.
+
+```csharp
+var points = await persistence.ReadProjectionHistoryAsync(
+    runtime, partition, id, plan, maximumRows: 1000);
+```
+
+Authorize the caller to read the historical state used by the expression. Each point
+contains the stream position, entity version, resulting value and output change.
+The opening supplies a replacement. Subsequent positions include unchanged outputs.
+An absent stream returns an empty list. Exceeding the row or replay byte budget fails
+the read. Each call replays the subject from the opening and caches expression results
+within that call. It creates no database objects or persistent projection checkpoints.
+This API handles one subject and the [supported expression fragment](../Cohesive/README.md#incremental-expression-evaluation).
+Joins and cross-subject aggregates require their own maintenance rules.
+
 ### Typed event relations
 
 Select an exact recorded evolution on the same runtime. The source excludes openings,

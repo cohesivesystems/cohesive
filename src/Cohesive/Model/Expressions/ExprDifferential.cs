@@ -108,7 +108,11 @@ public sealed class DifferentialState
     /// <exception cref="ArgumentException">The input edit is invalid.</exception>
     /// <exception cref="InvalidOperationException">The updated expression fails evaluation.</exception>
     public DifferentialUpdate Apply(ObservationChange change) =>
-        DifferentialInterpreter.Apply(this, root, change);
+        ApplyValidated(change, ObservationValue.Changes.Apply(Input, change));
+
+    // Only for SDK interpreters that already validated and applied this edit to Input.
+    internal DifferentialUpdate ApplyValidated(ObservationChange change, ObservationValue result) =>
+        DifferentialInterpreter.Apply(this, root, change, result);
 }
 
 /// <summary>One successful change propagation step.</summary>
