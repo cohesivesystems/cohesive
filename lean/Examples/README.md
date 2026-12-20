@@ -277,6 +277,11 @@ Use `lake build Examples` and `import Examples` to explore [dispatch](Proofs/Dis
 [Datalog](Proofs/Datalog.lean). These proofs cover a wider language than
 the Rust interpreter currently accepts.
 
+[LoadSearch](LoadSearch.lean) maintains ordered stops and optional
+Facility enrichment from PostgreSQL and MongoDB. See the
+[native CDC walkthrough](../design/NativeCdc.md) for provisioning,
+polling and recovery using [LoadSearchCdc](LoadSearchCdc.lean).
+
 ## Adding an application
 
 Define an `Application` and call `app.exportVerified` in `main`.

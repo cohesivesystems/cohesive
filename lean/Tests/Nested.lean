@@ -1,3 +1,4 @@
+import Examples.LoadSearch
 import Cohesive.Relations.Synchronization
 import Cohesive.Relations.Rooted
 import Cohesive.Syntax.Relation
@@ -7,36 +8,7 @@ import Cohesive.Relations.Batched
 open Cohesive
 open scoped Cohesive.RelationSyntax Cohesive.ExpressionSyntax
 
-def Load := shape { id : text, reference : text }
-def Stop := shape { id : text, loadId : text, sequence : integer, facilityId : text }
-def Facility := shape { id : text, name : text }
-def Inputs := shape {
-  loads : .collection Load, stops : .collection Stop, facilities : .collection Facility
-}
-def Item := shape { Id : text, Sequence : integer, FacilityName : .nullable .text }
-def Document := shape { Id : text, Reference : text, Stops : .collection Item }
-
-def visits : Rooted.Relation Inputs Item := relation Inputs {
-  from s in stops key s.id
-  select {
-    Id := s.id,
-    Sequence := s.sequence,
-    FacilityName := lookup optional f in facilities key f.id via s.facilityId select f.name
-  }
-}
-
-def search : Rooted.Relation Inputs Document := relation Inputs {
-  from l in loads key l.id
-  select {
-    Id := l.id,
-    Reference := l.reference,
-    Stops := collect {
-      from s of visits
-      where s.loadId == l.id
-      orderBy s.sequence asc
-    }
-  }
-}
+open LoadSearch
 
 def inlineSearch := relation Inputs {
   from l in loads key l.id
@@ -149,12 +121,6 @@ example := relation Inputs {
   from s in stops key s.id select { Bad := l.id }
 }
 
-def tables := [
-  search.postgres (path% loads) "ops" "loads",
-  search.postgres (path% stops) "ops" "stops" [("loadId","load_id"),("facilityId","facility_id")]
-]
-def directory := search.mongo (path% facilities) "directory" "facilities" [("id","_id"),("name","Name")]
-
 def stopRows : Path Inputs (.collection Stop) := path% stops
 def facilityRows : Path Inputs (.collection Facility) := path% facilities
 def loadRows : Path Inputs (.collection Load) := path% loads
@@ -185,6 +151,25 @@ def syncSearch := subscription "search" {
 
 #guard syncSearch.graph.toOption.any fun (nodes, flows) =>
   nodes.size == 12 && flows.size == 11
+
+-- Only PostgreSQL inputs receive acknowledgement flows.
+#guard LoadSearch.deployment.isOk
+#guard LoadSearch.changes.realize {
+  source := .native feeds, publication := .postgres "directory" } matches .error _
+#guard LoadSearch.changes.graph.toOption.any fun (nodes, flows) =>
+  nodes.size == 11 && flows.size == 10
+#guard { LoadSearch.changes with settlement := .selected ["loads", "loads"] }.lower.toOption.isNone
+#guard { LoadSearch.changes with settlement := .selected ["missing"] }.lower.toOption.isNone
+#guard { LoadSearch.changes with settlement := .explicit }.realize {
+  source := .native feeds, publication := .postgres "warehouse" } matches .error _
+#guard LoadSearch.changes.realize {
+  source := .native feeds.tail, publication := .postgres "warehouse" } matches .error _
+#guard LoadSearch.changes.realize {
+  source := .native (.pgoutput loadsTable "loads_pub" "stops_search" :: feeds.tail)
+  publication := .postgres "warehouse" } matches .error _
+#guard LoadSearch.changes.realize {
+  source := .native (.pgoutput loadsTable "loads_pub" "bad.slot" :: feeds.tail)
+  publication := .postgres "warehouse" } matches .error _
 
 private def replaySearch : IO Unit := do
   let late : Record Facility := ("late", "New", ())

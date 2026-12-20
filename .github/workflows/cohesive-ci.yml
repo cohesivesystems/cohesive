@@ -109,6 +109,7 @@ jobs:
           docker pull mongo:8.0
           cargo build --locked --manifest-path ../rust/Cargo.toml --features mongodb --bin cohesive-runtime --bin cohesive
           python3 -B ../rust/examples/rooted.py --bin ../rust/target/debug --mongo
+          python3 -B ../rust/examples/native_cdc.py
           service=$(mktemp -d)
           tar -xzf ../rust/target/cohesive-fulfillment.tar.gz -C "$service"
           python3 -B ../rust/examples/fulfillment/imports.py

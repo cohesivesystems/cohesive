@@ -11,9 +11,8 @@ use crate::{
 };
 use futures_util::TryStreamExt;
 use mongodb::{
-    Client, Collection, Database,
+    Collection, Database,
     bson::{Bson, Document, doc, oid::ObjectId},
-    options::{ClientOptions, ReadConcern, ReadPreference, SelectionCriteria, WriteConcern},
 };
 use serde_json::json;
 
@@ -101,14 +100,7 @@ impl MigrationPlan {
             None => ObjectId::new().to_hex(),
         };
         let cut = self.observe(source).await?;
-        let mut options = ClientOptions::parse(destination)
-            .await
-            .map_err(|_| "invalid MongoDB resource")?;
-        options.write_concern = Some(WriteConcern::majority());
-        options.read_concern = Some(ReadConcern::majority());
-        options.selection_criteria =
-            Some(SelectionCriteria::ReadPreference(ReadPreference::Primary));
-        let client = Client::with_options(options).map_err(|_| "invalid MongoDB resource")?;
+        let client = crate::host::mongo::majority_client(destination).await?;
         let db = client
             .default_database()
             .ok_or("expected a MongoDB database")?;

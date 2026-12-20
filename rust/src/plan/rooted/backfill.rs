@@ -227,6 +227,40 @@ fn keyed(query: Select, key: Expr) -> Check<String> {
     bounded(query.filter(predicate), &["owners", "limit"])
 }
 
+// Backfill and native streams must decode the same logical document.
+pub(super) fn document_fields(
+    source: &crate::plan::codec::placement::RootedTable,
+    input: &super::MappingSource,
+) -> Check<Vec<(String, String)>> {
+    if source.ordinal.is_some()
+        || source.table.trim().is_empty()
+        || source.table.contains(['$', '\0'])
+        || source.table.starts_with("system.")
+    {
+        return Err(format!("invalid document source {}", input.name));
+    }
+    let fields: Vec<_> = input
+        .fields
+        .0
+        .iter()
+        .map(|(name, _)| name.as_str())
+        .collect();
+    let names = aliases(source, &fields, |n| {
+        if n.trim().is_empty() || n.starts_with('$') || n.contains(['.', '\0']) {
+            return Err("expected direct BSON field".into());
+        }
+        Ok(())
+    })?;
+    let fields: Vec<_> = fields.into_iter().map(str::to_owned).zip(names).collect();
+    if !fields
+        .iter()
+        .any(|(field, name)| field == &input.key && name == "_id")
+    {
+        return Err(format!("{}: lookup key must map to _id", input.name));
+    }
+    Ok(fields)
+}
+
 impl RootedPlan {
     // The same projection can be backfilled from live providers or maintained
     // from complete images. Both require all reads to come from that catalog.
@@ -349,33 +383,10 @@ impl BackfillPlan {
                     .flatten()
                     .find(|t| t.input == input.name)
                     .ok_or_else(|| format!("unbound lookup {}", input.name))?;
-                if source.ordinal.is_some()
-                    || source.domain == root.domain
-                    || source.table.trim().is_empty()
-                    || source.table.contains(['$', '\0'])
-                    || source.table.starts_with("system.")
-                {
+                if source.domain == root.domain {
                     return Err(format!("invalid document source {}", input.name));
                 }
-                let fields: Vec<_> = input
-                    .fields
-                    .0
-                    .iter()
-                    .map(|(name, _)| name.as_str())
-                    .collect();
-                let names = aliases(source, &fields, |n| {
-                    if n.trim().is_empty() || n.starts_with('$') || n.contains(['.', '\0']) {
-                        return Err("expected direct BSON field".into());
-                    }
-                    Ok(())
-                })?;
-                let fields: Vec<_> = fields.into_iter().map(str::to_owned).zip(names).collect();
-                if !fields
-                    .iter()
-                    .any(|(field, name)| field == &input.key && name == "_id")
-                {
-                    return Err(format!("{}: lookup key must map to _id", input.name));
-                }
+                let fields = document_fields(source, input)?;
                 round.documents.push(documents.len());
                 documents.push(DocumentLookup {
                     request,

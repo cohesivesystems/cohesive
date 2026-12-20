@@ -570,6 +570,20 @@ private def checkTable (t : Wire.Placement.RootedTable) (name : String)
     if (t.table :: names).any (·.utf8ByteSize > limit) then
       throw s!"physical identifier too long for {name}"
 
+/-- Check the shared acquisition and CDC column profile for an ordinary PostgreSQL table. -/
+def checkPostgres (t : Wire.Placement.RootedTable) (i : Wire.MappingSource) : Except String Unit := do
+  checkTable t i.name (i.fields.map Prod.fst) false (some 63)
+  if i.fields.length > 50 then throw s!"too many PostgreSQL projection fields for {i.name}"
+
+/-- Check direct BSON fields and the native document identity for reads and change streams. -/
+def checkMongo (t : Wire.Placement.RootedTable) (i : Wire.MappingSource) : Except String Unit := do
+  let fields := i.fields.map Prod.fst
+  checkTable t i.name fields false
+  let physical := fun n => (t.rename.lookup n).getD n
+  if physical i.key != "_id" || t.table.contains '$' || t.table.startsWith "system." ||
+      fields.any (fun n => (physical n).contains '.' || (physical n).startsWith "$") then
+    throw s!"invalid MongoDB binding for {i.name}"
+
 /-- Bind a source to a PostgreSQL table for a rooted rebuild. The root
 must have a single text primary key. Child rows are selected by owner. -/
 def Input.postgres (i : Input s) (domain table : String)
@@ -613,17 +627,12 @@ def Mapping.backfill (m : Mapping s) (tables : List Wire.Placement.RootedTable)
     let some t := tables.find? (·.input == i.name) | throw s!"unbound input {i.name}"
     -- PostgreSQL identifiers are limited to 63 bytes. The SQL renderer
     -- builds each row with one key/value argument pair per field.
-    checkTable t i.name (i.fields.map Prod.fst) false (some 63)
-    if i.fields.length > 50 then throw s!"too many PostgreSQL projection fields for {i.name}"
+    checkPostgres t i
   for edge in remote do
     let i := edge.input
     let some t := mongo.find? (·.input == i.name) | throw s!"unbound lookup {i.name}"
-    let fields := i.fields.map Prod.fst
-    checkTable t i.name fields false
-    let physical := fun n => (t.rename.lookup n).getD n
-    if physical i.key != "_id" || tables.any (·.domain == t.domain) || t.table.contains '$' ||
-        t.table.startsWith "system." || fields.any (fun n => (physical n).contains '.' ||
-          (physical n).startsWith "$") then throw s!"invalid MongoDB binding for {i.name}"
+    checkMongo t i
+    if tables.any (·.domain == t.domain) then throw s!"invalid MongoDB binding for {i.name}"
   let policy := if dependencies.storage == .edges && dependencies.delivery?.isNone then none
     else some dependencies
   if policy.isSome && edges.isEmpty then throw "dependency strategy requires optional lookups"

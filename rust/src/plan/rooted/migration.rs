@@ -521,7 +521,7 @@ mod tests {
         };
         assert_eq!(
             load(&deployment).unwrap().resources(),
-            ("events", "warehouse")
+            (vec!["events"], "warehouse")
         );
         for (path, value) in [
             ("/subscription/target/id", json!("")),
@@ -543,6 +543,43 @@ mod tests {
             assert!(load(&invalid).is_err(), "{path}");
         }
         assert!(load(&model()).is_err());
+
+        let mut native = deployment;
+        let table = &model()["postgres"][0];
+        let binding = json!({"pgoutput":[table, "orders_pub", "order_slot"]});
+        native["placement"]["source"] = json!({"native":[binding]});
+        let mut collision = native.clone();
+        collision["subscription"]["settlement"] = json!("cursor");
+        collision["placement"]["source"] = json!({"native":[{"mongo":table}]});
+        collision["placement"]["publication"] = json!({"postgres":"pg"});
+        assert!(matches!(load(&collision), Err(msg) if msg.contains("mixed native providers")));
+        assert_eq!(
+            load(&native).unwrap().resources(),
+            (vec!["pg"], "warehouse")
+        );
+        for (path, value) in [
+            ("/subscription/settlement", json!("cursor")),
+            ("/subscription/settlement", json!({"selected":["missing"]})),
+            (
+                "/subscription/settlement",
+                json!({"selected":["orders","orders"]}),
+            ),
+            ("/placement/source/native", json!([])),
+            ("/placement/source/native", json!([binding, binding])),
+            (
+                "/placement/source/native/0/pgoutput/0/input",
+                json!("unknown"),
+            ),
+            ("/placement/source/native/0/pgoutput/1", json!("a,b")),
+            (
+                "/placement/source/native/0/pgoutput/2",
+                json!("a".repeat(64)),
+            ),
+        ] {
+            let mut invalid = native.clone();
+            *invalid.pointer_mut(path).unwrap() = value;
+            assert!(load(&invalid).is_err(), "{path}");
+        }
     }
 
     #[test]

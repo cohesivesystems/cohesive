@@ -31,24 +31,29 @@ async fn subscription(
         env::var(format!("COHESIVE_RESOURCE_{name}"))
             .map_err(|_| format!("missing subscription resource {name}"))
     };
-    let (source, publication) = worker.resources();
-    let value = match args {
-        [op] if op == "retain" => worker.retain(&resource(source)?, &delivery()?).await?,
-        [op, epoch] if op == "append" => {
+    let (names, publication) = worker.resources();
+    let retained = || {
+        resource(
             worker
-                .append(&resource(source)?, epoch, &delivery()?)
-                .await?
-        }
+                .retained_source()
+                .ok_or("native sources own capture")?,
+        )
+    };
+    let sources = || {
+        names
+            .iter()
+            .map(|name| Ok(((*name).to_owned(), resource(name)?)))
+            .collect::<Result<std::collections::BTreeMap<_, _>, String>>()
+    };
+    let value = match args {
+        [op] if op == "retain" => worker.retain(&retained()?, &delivery()?).await?,
+        [op, epoch] if op == "append" => worker.append(&retained()?, epoch, &delivery()?).await?,
         [op] if op == "provision" => {
             worker
-                .provision(&resource(source)?, &resource(publication)?)
+                .provision(&sources()?, &resource(publication)?)
                 .await?
         }
-        [op] if op == "poll" => {
-            worker
-                .poll(&resource(source)?, &resource(publication)?)
-                .await?
-        }
+        [op] if op == "poll" => worker.poll(&sources()?, &resource(publication)?).await?,
         [op] if op == "status" => worker.status(&resource(publication)?).await?,
         _ => {
             return Err(

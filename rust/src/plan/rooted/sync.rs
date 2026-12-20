@@ -220,9 +220,8 @@ impl Program<'_> {
         &self.0[0].plan.revision
     }
 
-    pub(crate) fn start(&mut self, snapshot: &Object) -> Check<SyncResult> {
-        let inputs: BTreeMap<_, _> = self
-            .0
+    pub(super) fn inputs(&self) -> BTreeMap<&str, &super::MappingSource> {
+        self.0
             .iter()
             .flat_map(|branch| {
                 branch
@@ -231,7 +230,11 @@ impl Program<'_> {
                     .inputs()
                     .map(|source| (source.name.as_str(), source))
             })
-            .collect();
+            .collect()
+    }
+
+    pub(crate) fn start(&mut self, snapshot: &Object) -> Check<SyncResult> {
+        let inputs = self.inputs();
         if inputs.len() != snapshot.len() {
             return Err("incomplete baseline".into());
         }

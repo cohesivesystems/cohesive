@@ -1,6 +1,8 @@
 //! Finite DTO mapping. Build each related index once per input snapshot.
 //! Iterate only the driver's rows for output and failure precedence.
 mod backfill;
+#[cfg(feature = "databases")]
+pub(crate) mod cdc;
 mod migration;
 #[cfg(feature = "host")]
 mod sync;

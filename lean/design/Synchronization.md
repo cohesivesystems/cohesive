@@ -161,8 +161,9 @@ supply the conformance cases for [retained subscriptions](Subscriptions.md). The
 baseline and complete caller-supplied changes. It cannot detect a change
 omitted from an otherwise contiguous log.
 
-Extending this to native feeds requires the realization planner to establish
-the following guarantees or diagnose the missing evidence.
+The [native CDC profile](NativeCdc.md) binds PostgreSQL and MongoDB
+inputs with a writer fence at provisioning. Evaluate additional realizations
+against the following requirements and diagnose missing evidence.
 
 - Bind one scoped feed per input. Pin the projection revision, physical
   source identity, provider limits and selected capability evidence.

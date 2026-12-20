@@ -3274,6 +3274,8 @@ pub(crate) mod runtime {
         Cursor,
         #[serde(rename = "explicit")]
         Explicit,
+        #[serde(rename = "selected")]
+        Selected(Vec<String>),
     }
 
     #[cfg(feature = "databases")]
@@ -3304,9 +3306,35 @@ pub(crate) mod runtime {
 
     #[cfg(feature = "databases")]
     #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+    pub(crate) enum NativeFeed {
+        #[serde(rename = "mongo")]
+        Mongo(crate::plan::codec::placement::RootedTable),
+        #[serde(rename = "pgoutput")]
+        Pgoutput(crate::plan::codec::placement::RootedTable, String, String),
+    }
+
+    #[cfg(feature = "databases")]
+    #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+    pub(crate) enum SubscriptionSource {
+        #[serde(rename = "native")]
+        Native(Vec<NativeFeed>),
+        #[serde(rename = "postgres")]
+        Postgres(String),
+    }
+
+    #[cfg(feature = "databases")]
+    #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
+    pub(crate) struct NativeCursor {
+        pub(crate) scope: String,
+        pub(crate) token: String,
+    }
+
+    #[cfg(feature = "databases")]
+    #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
     #[serde(deny_unknown_fields)]
     pub(crate) struct SubscriptionPlacement {
-        pub(crate) source: SubscriptionStore,
+        pub(crate) source: SubscriptionSource,
         pub(crate) publication: SubscriptionStore,
     }
 
@@ -3326,6 +3354,12 @@ pub(crate) mod runtime {
         pub(crate) result: SyncResult,
         pub(crate) epoch: String,
         pub(crate) through: u64,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::plan::model::present"
+        )]
+        pub(crate) cursors: Option<std::collections::BTreeMap<String, NativeCursor>>,
         #[serde(
             default,
             skip_serializing_if = "Option::is_none",

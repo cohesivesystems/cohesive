@@ -1,4 +1,4 @@
-# Durable synchronization over retained images
+# Durable subscriptions
 
 [Issue #1227](https://github.com/cohesivesystems/cohesive/issues/1227) adds a
 PostgreSQL interpretation of [relational synchronization](Synchronization.md).
@@ -60,6 +60,10 @@ and the Rust interpreter derives its working plan from those same roots.
 No separately editable edge list, backfill tables or offline MongoDB
 target is needed. Changing the placement leaves the logical subscription
 unchanged. A deployed checkpoint remains tied to its original placement.
+
+Choose the [native CDC profile](NativeCdc.md) to capture changes directly
+from PostgreSQL and MongoDB. The remaining instructions describe the
+retained log profile, where the producer supplies complete images.
 
 ## Run OrderSplit
 
@@ -164,7 +168,7 @@ The ordering follows the C# [rooted coordinator](https://github.com/cohesivesyst
 and [feed adapters](https://github.com/cohesivesystems/cohesive/pull/1217).
 The C# builder checks input coverage, plan revision and provider evidence
 at binding. This implementation derives every feed from the selected graph
-and admits one retained PostgreSQL provider profile. The source and target
+and can bind a retained PostgreSQL log. The source and target
 are separately named. Arbitrary per-input providers, negotiated delivery
 bounds, opaque resume tokens and idle watermark advancement remain C#
 capabilities outside this profile. This profile uses a caller-supplied
@@ -183,8 +187,7 @@ publication. The retained source grows until managed externally. Keep all
 pages for replay from zero. Protect these tables from independent writes,
 rollback and deletion. Digests check consistency under this ownership
 assumption. The adapter requests synchronous commits and assumes durable
-PostgreSQL storage. Poll scheduling, retention management, native logical
-decoding, MongoDB change streams, paged generation refresh and switching
+PostgreSQL storage. Poll scheduling, retention management, paged generation refresh and switching
 application readers or writers remain separate work.
 
 Run `python3 -B ../rust/examples/rooted.py --bin ../rust/target/debug --postgres`
