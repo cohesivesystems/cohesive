@@ -70,30 +70,34 @@ public sealed class IdentityServiceInvocationAuthorization : IServiceInvocationA
         snapshot.Entity.Observation.Fields.TryGetValue(OwnershipField.Value, out var owner)
             && owner.Kind == ObservationValueKind.String && owner.GetString() == tenant;
 
-    internal async ValueTask<(ScopeRef? Scope, long? Revision)> ResolveAsync(OperationContext context,
+    internal ValueTask<(ScopeRef? Scope, long? Revision)> ResolveAsync(OperationContext context,
         ServiceOperation operation, ICurrentMembershipDirectory? directory)
+        => ResolveGrantsAsync(context, ScopeKind, operation.AuthorizationRequirements.Select(r => r.Id), directory);
+
+    internal static async ValueTask<(ScopeRef? Scope, long? Revision)> ResolveGrantsAsync(OperationContext context,
+        string scopeKind, IEnumerable<string> capabilities, ICurrentMembershipDirectory? directory)
     {
         context.ThrowIfCancellationRequested();
         var identity = context.GetIdentityContextOrDefault();
         if (identity is null || identity.Actor.Kind == PrincipalKind.Anonymous || string.IsNullOrWhiteSpace(identity.Actor.Id)
-            || identity.Subject is not null || !identity.TryGetSingleEffectiveScope(ScopeKind, out var selected))
+            || identity.Subject is not null || !identity.TryGetSingleEffectiveScope(scopeKind, out var selected))
             return default;
         if (directory is not null)
         {
             if (identity.Actor.Kind != PrincipalKind.User) return default;
             var membership = await directory.FindAsync(identity.Actor, selected!, context.CancellationToken).ConfigureAwait(false);
             if (membership is null || membership.Capabilities.IsDefaultOrEmpty ||
-                operation.AuthorizationRequirements.Any(r => !membership.Capabilities.Contains(r.Id, StringComparer.Ordinal)))
+                capabilities.Any(r => !membership.Capabilities.Contains(r, StringComparer.Ordinal)))
                 return default;
             return (selected, membership.Revision);
         }
         if (identity.Grants.IsDefaultOrEmpty) return default;
         var grants = identity.Grants.Where(grant => grant.Grantee.Id == identity.Actor.Id
-            && grant.Grantee.Kind == identity.Actor.Kind && grant.Scope.Kind == ScopeKind && grant.Scope.Id == selected!.Id
+            && grant.Grantee.Kind == identity.Actor.Kind && grant.Scope.Kind == scopeKind && grant.Scope.Id == selected!.Id
             && (grant.ExpiresAtUtc is null || grant.ExpiresAtUtc > context.UtcNow)).ToArray();
         if (grants.Length == 0 || grants.Select(grant => grant.Scope.ResolvePartitionKey()).Distinct(StringComparer.Ordinal).Count() != 1
-            || operation.AuthorizationRequirements.Any(requirement => !grants.Any(grant =>
-                !grant.Capabilities.IsDefault && grant.Capabilities.Contains(requirement.Id, StringComparer.Ordinal))))
+            || capabilities.Any(requirement => !grants.Any(grant =>
+                !grant.Capabilities.IsDefault && grant.Capabilities.Contains(requirement, StringComparer.Ordinal))))
             return default;
         return (grants[0].Scope, null);
     }

@@ -374,6 +374,116 @@ validation and preserves the physical-realization warning. Predicate evaluation,
 adapter execution and evidence qualification still require their owning interpreters. In particular,
 `.Provides(...)` records a claim; it does not establish that the provider has satisfied it.
 
+### Scope a property to one cursor page
+
+For a selection with a stable site and a nullable continuation, declare the
+request boundary and the input cursor on the property.
+
+```csharp
+var coverage = Property("coverage").Kind(ContractPropertyKinds.DataIntegrity).Invariant()
+    .Predicate(new AccountForEachRecord()).Assume(new StableRevisions())
+    .Scope(s => s.Subject(p => p.Site).KeyDomain("site/page").Boundary(publish)
+        .Cursor(p => p.After, format: "partner/v1"));
+var pages = Ingestion("pages").Acquire(read).Publish(publish).Settle(settle).Requires(coverage);
+```
+
+`Scope.Interval` references an `IntegrationCursorPage` context containing the
+format and exact token before URL encoding. The default time basis is
+`source cursor`. A null `After` selects the first page. Supply an opaque
+nonempty token of at most 16,384 UTF-8 bytes for subsequent pages. Use a
+stable subject even on the first page. A property accepts either a cursor
+or a date interval. Tokens enter the canonical selection, so keep credentials
+in connection configuration.
+
+The selection describes requested work. A null token in a committed
+`IngestionCursorPosition` still means exhaustion. For a live feed that
+repeats its token on empty pages, retain the current position and poll later.
+The source owns ordering, page completeness and overlap. Only advance after
+durable publication. See [the executable binding tests](../Cohesive.Tests/Integrations/CursorPropertyTests.cs).
+
+### Execute a live cursor feed
+
+For an HTTP GET that returns an ordered JSON page and a next token, register
+a worker with `Cohesive.Host.Services` and `Cohesive.Integrations.Authoring`.
+Each registration owns an independent timer. Supply a configured client with
+a base address and a writer that can safely accept the same record again.
+
+```csharp
+services.AddCursorIngestion(TimeSpan.FromSeconds(5), sp =>
+{
+    var usage = sp.GetRequiredService<UsageWriter>();
+    return new HttpCursorIngestion<MeterPage, Reading>(
+        new("readings", "site-a", "usage", "local"),
+        sp.GetRequiredService<HttpClient>(), "/readings", "site/v1",
+        records: page => page.Rows,
+        nextCursor: page => page.Next,
+        publish: usage.AcceptAsync,
+        ledger: sp.GetRequiredService<IIngestionLedger>());
+});
+```
+
+`Compile(after)` exposes the exact selection, property, provider binding and
+lowered Process. The interpreter dispatches the declared acquire, publish,
+advance and settle Requests. `PollAsync` executes one page. `RunAsync` polls
+immediately and retries transient GET errors at the next tick. The first GET
+omits the cursor. Subsequent requests encode the exact token in `?cursor=`.
+An empty page repeating the token is idle. A nonempty page must move forward
+to a different token. This live profile has no terminal page.
+
+Publishers receive records in order by default. Set `maxConcurrency` above
+one only for independent records. A completed callback confirms a committed
+record or an idempotent replay. No progress is submitted until every callback
+succeeds. A failed write can leave earlier records committed. The source must
+support replay and the sink must deduplicate. Cancellation, invalid input,
+publication failure and unconfirmed advances propagate to the host. A replacement
+reads the ledger again. Settlement is local confirmation, with no remote ACK.
+
+Use one active worker per address. Compare-and-swap protects progress only.
+`InMemoryIngestionLedger` lasts for its instance lifetime. Retaining the
+ledger across restarts requires a persistent implementation. The interpreter
+does not persist its continuation, retained pages or per-record evidence.
+The declaration's recovery and retention obligations still need separate
+qualification before claiming durable execution. Use a new revision or flow
+when changing the source or publication semantics. See the
+[executable tests](../Cohesive.Tests/Integrations/HttpCursorIngestionTests.cs).
+
+### Publish to a prepared atomic command
+
+Use `Cohesive.Api.Execution.Services` to bind a background worker to a
+prepared command. A scheduled job or queue consumer can call
+`command.ExecuteAsync(trustedSource, reading, ct)` directly. Only the adapter
+in `Cohesive.Host.Services` depends on the ingestion protocol.
+
+```csharp
+var command = recordReading.BindSource(
+    executeAs: meterWorker,
+    scopeKind: "tenant", capability: "reading.write", auditSource: "meter",
+    operation: (Reading row) => row.Revision == 1 ? "record" : "correct",
+    input: (site, row) => new RecordReading(site, row.Id, row.Revision, row.Value));
+
+var feed = new HttpCursorIngestion<MeterPage, Reading>(
+    new("readings", "site-a", "usage", "local"), client, "/readings", "site/v1",
+    records: page => page.Rows, nextCursor: page => page.Next,
+    publish: command.AsPublication(
+        accept: [Status.Applied, Status.Replay], reject: [Status.Conflict]),
+    ledger: ledger);
+```
+
+The host supplies the worker's fixed identity. Its explicit grant, scope,
+partition and expiration are checked on every call. This binding does not
+consult a membership directory. The ledger address supplies the audit actor
+and the input's site. Keep both out of untrusted records. The SDK creates
+a fresh operation context and change ID per attempt. Keep the same business
+key across attempts and enforce resource ownership in the prepared command.
+
+Classify each enum member once. The ingestion document carries the target
+Process reference and sorted outcome names. Inspection requires the exact
+Process document. A domain refusal or strict transition rejection takes
+the failure branch and raises `IngestionRejectedException`. Earlier commits
+can survive the failed page. Grant errors, execution faults and cancellation
+propagate separately. None confirms the page.
+See [binding and replay tests](../Cohesive.Tests/Integrations/ProcessPublicationTests.cs).
+
 ### Referencing an existing ingestion protocol
 
 An `IntegrationModel<TSelection>` may call `Ingestion(name, definition, dependencies)` to declare

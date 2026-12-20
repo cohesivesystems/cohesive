@@ -14,6 +14,16 @@ public sealed class IngestionHandle<TSelection> where TSelection : class
     internal string Name { get; }
     internal IntegrationRequest? Acquisition { get; private set; }
     IntegrationRequest? publication, advancement, settlement;
+    (ProcessPublicationTarget Target, ExecutionDefinitionDocument Document)? Destination;
+
+    internal void BindDestination(ProcessPublicationTarget target, ExecutionDefinitionDocument document)
+    {
+        Owner.Mutable();
+        if (Destination is not null || document.Reference != target.Process)
+            throw new InvalidOperationException("Expected one exact publication Process.");
+        Destination = (target, document);
+    }
+
     readonly List<PropertyHandle<TSelection>> requirements = [];
     ExecutionDefinitionDocument? importedDefinition;
     ImmutableArray<ExecutionDefinitionDocument> importedDependencies = [];
@@ -213,8 +223,9 @@ public sealed class IngestionHandle<TSelection> where TSelection : class
                 requests.Add(handle, request);
                 documents.AddRange(protocol);
             }
+            if (Destination is { } destination) documents.Add(destination.Document);
             var ingestion = importedDefinition ?? IngestionDefinitionDocuments.Create(Owner.Identity("ingestions/" + Name), Owner.Revision,
-                new(requests[Acquisition], requests[publication], requests[settlement], advancement is null ? null : requests[advancement]), Owner.Origin(Name));
+                new(requests[Acquisition], requests[publication], requests[settlement], advancement is null ? null : requests[advancement], Destination?.Target), Owner.Origin(Name));
             if (!documents.Any(d => d.Reference == ingestion.Reference)) documents.Add(ingestion);
             documents.Add(selection);
             Dictionary<PropertyHandle<TSelection>, ExecutionDefinitionReference> properties = [];

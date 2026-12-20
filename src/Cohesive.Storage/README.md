@@ -650,7 +650,52 @@ executed changes of applied transitions. Replay checks each before-value and app
 already resolved assignments, including state machine changes. A visible audit can select a
 smaller set of fields. Keep the private stream protected like the entity itself.
 
-To retain a named business fact, share its state assignments between the command and a
+For a CLR event, register the producer once and select its typed relation by declaration.
+Here the command calls the quantity Amount and the event calls it Units.
+
+```csharp
+var added = items.Event<StockAdded>();
+var add = items.Transition<ReceiveStock, bool>(new("stock/receive"), new("1"), t => t
+    .Set(s => s.Units, (s, c) => s.Units + c.Amount)
+    .Emit(added, e => e.Map(f => f.Units, c => c.Amount))
+    .Return(true));
+var runtime = EntityRuntime.For(items).EventSourced().Record(add);
+var facts = runtime.EventsOf(added);
+var daily = facts.SumByUtcDay(f => f.Units);
+
+record ReceiveStock(int Amount, string PurchaseOrderId);
+record StockAdded(int Units, string PurchaseOrderId);
+```
+
+The relation resolves the exact registered contract and reducer fingerprint. It rejects
+unknown revisions and incompatible schemas. The same relation works with ReadEventsAsync,
+QueryEventsAsync and incremental daily totals. Registration alone does not dispatch events.
+
+An inferred event can also register its producer directly.
+
+```csharp
+var added = items.Event("StockAdded");
+var add = items.Transition<AddStock, bool>(new("stock/add"), new("1"), t => t
+    .Set(s => s.Units, (s, c) => s.Units + c.Units)
+    .Emit(added, e => e.Include(c => c.PurchaseOrderId))
+    .Return(true));
+var runtime = EntityRuntime.For(items).EventSourced().Record(add);
+
+record AddStock(int Units, string PurchaseOrderId);
+```
+
+The event policy retains the emitted payload and exact generated reducer reference.
+It checks that replay reconstructs the proposed entity before append. Producers registered
+together under one event ID and revision must agree on payload and evolution fingerprints.
+Retain prior producers for historical facts with `Retain`. Compare the generated documents with
+previous releases and bump the event revision for incompatible changes. A new runtime alone
+cannot detect an omitted historical registration until it encounters an unknown reducer.
+
+PostgreSQL `PrepareTransition` can record that single registered fact in the private stream.
+It performs no external dispatch. Additional emissions require an outbox-enabled binding.
+`PrepareStateOnlyTransition` continues to reject emissions.
+
+For an explicitly mapped business fact, share its state assignments between the command and a
 versioned evolution. Keep validation and publication on the command.
 
 ```csharp
@@ -701,6 +746,125 @@ The in-memory interpretation requires a complete bounded input with unique strea
 per subject. The [PostgreSQL target](../adapters/Cohesive.Adapters.Postgres/README.md#event-totals)
 maintains that specific aggregate transactionally. This first target does not incrementally
 maintain arbitrary query plans.
+
+### Reading historical revisions through a current event contract
+
+Keep the event identity stable when the CLR record changes. Register the old producer
+with `Retain` for recovery and historical reads. Register the new writer with `Record`.
+For a rolling deployment where both writers should remain enabled, use `Record` for both.
+
+```csharp
+using Cohesive.Storage;
+using Cohesive.Transitions.Authoring;
+
+var accounts = new DomainModelBuilder().Entity<Account>("accounts");
+var original = accounts.Event<OriginalPayment>(new("payment-posted"), new("1"));
+var current = accounts.Event<PaymentPosted>(original.Id, new("2"));
+
+var pay = accounts.Transition<OriginalPayment, bool>(new("pay"), new("1"), t => t
+    .Set(s => s.Balance, (s, c) => s.Balance - c.Debit)
+    .Emit(original).Return(true));
+var charge = accounts.Transition<PaymentPosted, bool>(new("pay"), new("2"), t => t
+    .Set(s => s.Balance, (s, c) => s.Balance - c.Debit - c.Fee)
+    .Emit(current).Return(true));
+
+var runtime = EntityRuntime.For(accounts).EventSourced().Retain(pay).Record(charge);
+var latest = runtime.EventsOf(current);
+var changes = latest.CompareRevision(original);
+var payments = latest.IncludeRevision(original, d => d.Default(f => f.Fee, 0m));
+
+record Account(decimal Balance);
+record OriginalPayment(decimal Debit);
+record PaymentPosted(decimal Debit, decimal Fee);
+```
+
+`changes.Required` contains Fee. The application knows that historical payments had no fee.
+A read of a revision 1 debit of 115 through `payments` yields `PaymentPosted(115, 0)`.
+`latest` still selects only revision 2. Neither operation rewrites the stream. Recovery
+runs each fact's original reducer, even if an application later changes a reporting default.
+Keep the original producer or its archived event definition for as long as those entries exist.
+
+Compatibility compares direct serialized field names, types, cardinality, presence,
+nullability and annotations. Added optional fields may be absent and new required
+nullable fields receive null. Supply an explicit constant for each new required non-null
+field. A default cannot replace an existing field. Removed or renamed serialized fields,
+type changes and changes inside an existing nested record require a separate projection.
+Keeping an existing serialized name via JsonPropertyName preserves its identity.
+This covers event payload evolution with the same entity state schema.
+
+Include each historical revision directly against the selected schema. The SDK checks
+the registered revision and fingerprint, rejects duplicate inclusions and keeps one
+combined row and byte budget for PostgreSQL reads. Use `ReadEventsAsync` or
+`QueryEventsAsync` with the resulting relation. Its `Revisions` list exposes the
+exact sources and portable defaults. Integer daily totals apply the same defaults in
+backfill and live maintenance. Use a new target name if the selected revisions or
+the measured field's historical values change.
+
+### Retiring the original command implementation
+
+Export the event while building the release that owns its producer. The archive contains
+the entity identity, versioned event contract and exact replay transition. It excludes
+command inputs, admission rules and the code that populates the fact.
+
+```csharp
+using System.IO;
+using Cohesive.Transitions.Authoring;
+
+var accounts = new DomainModelBuilder().Entity<Account>("accounts");
+var original = accounts.Event<OriginalPayment>(new("payment-posted"), new("1"));
+var pay = accounts.Transition<Pay, bool>(new("pay"), new("1"), t =>
+{
+    var debit = t.Let("debit", (s, c) => c.Amount * c.ExchangeRate);
+    t.Set(s => s.Balance, (s, c) => s.Balance - debit.Value)
+        .Emit(original, e => e.Map(f => f.Debit, debit))
+        .Return(true);
+});
+File.WriteAllText("payment-v1.json", pay.DerivedEvent!.ToJson());
+
+record Account(decimal Balance);
+record Pay(decimal Amount, decimal ExchangeRate);
+record OriginalPayment(decimal Debit);
+```
+
+Ship that file as a trusted release artifact. A later application can remove the old
+command, its input and the old CLR event record. It needs only the current entity shape,
+the new producer and the file.
+
+```csharp
+using System.IO;
+using Cohesive.Storage;
+using Cohesive.Transitions.Authoring;
+
+var accounts = new DomainModelBuilder().Entity<Account>("accounts");
+var archived = DerivedEntityEvent.FromJson(File.ReadAllText("payment-v1.json"));
+var current = accounts.Event<PaymentPosted>(new("payment-posted"), new("2"));
+var charge = accounts.Transition<PaymentPosted, bool>(new("pay"), new("2"), t => t
+    .Set(s => s.Balance, (s, c) => s.Balance - c.Debit - c.Fee)
+    .Emit(current).Return(true));
+
+var runtime = EntityRuntime.For(accounts).EventSourced()
+    .Retain(archived)
+    .Record(charge);
+
+var payments = runtime.EventsOf(current)
+    .IncludeRevision(archived, d => d.Default(f => f.Fee, 0m));
+
+record Account(decimal Balance);
+record PaymentPosted(decimal Debit, decimal Fee);
+```
+
+`FromJson` checks the archive format, portable documents, fingerprints, payload
+agreement and replay structure. The archive fingerprint detects accidental changes.
+It does not authenticate the publisher. Load artifacts only from a trusted release.
+`Retain` compiles the reducer against the registered entity and checks its state
+contract. It adds no command to the writer lookup. For a still-active revision use
+`Record` instead. The same revision cannot be both archived and writable.
+
+`runtime.EventsOf(current).CompareRevision(archived)` reports the fields that need
+defaults before inclusion. Each archive must match its registered reducer exactly.
+The default in this example applies only to reads. Recovery still subtracts the original
+debit from the previous balance. Keep each file while its revision appears in the stream.
+A change to the entity state schema requires a separate migration.
 
 ### Correlating an audited field with its event
 

@@ -25,6 +25,22 @@ public sealed class DomainEntity<T> where T : notnull
     /// <summary>Canonical entity definition shared by transition and storage bindings.</summary>
     public EntityDefinition Definition { get; }
 
+    /// <summary>Declare a typed event under the entity's events namespace at revision 1.</summary>
+    /// <typeparam name="TFact">Record whose serialized members define the entire payload.</typeparam>
+    /// <returns>A reusable handle with a convention-based kebab-case identity.</returns>
+    /// <exception cref="ArgumentException">The payload has no conventional identity or portable record contract.</exception>
+    public EntityEvent<T, TFact> Event<TFact>() where TFact : notnull =>
+        Event<TFact>(new($"{Definition.Shape.Id.Value}/events/{EntityCommandAuthoring.Name(typeof(TFact))}"), new("1"));
+
+    /// <summary>Declare a typed event with an explicit identity independent of the CLR type name.</summary>
+    /// <typeparam name="TFact">Record whose serialized members define the entire payload.</typeparam>
+    /// <param name="id">Exact event identity.</param>
+    /// <param name="revision">Version of the payload and replay rule.</param>
+    /// <returns>A reusable typed event handle.</returns>
+    /// <exception cref="ArgumentException">The identity, revision or payload contract is invalid.</exception>
+    public EntityEvent<T, TFact> Event<TFact>(ExecutionDefinitionId id, ExecutionRevisionId revision)
+        where TFact : notnull => new(EntityEventAuthoring.Event(this, id, revision));
+
     /// <summary>Use the entity ID, kebab-case command name and revision 1 unless overridden.</summary>
     /// <remarks>Pin IDs before renaming CLR types. Register only one definition per ID and revision.</remarks>
     public EntityCommand<T, TInput, TOutcome> Command<TInput, TOutcome>(
