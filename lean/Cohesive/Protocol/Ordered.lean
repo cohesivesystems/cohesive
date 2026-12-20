@@ -1,4 +1,4 @@
-import Cohesive.Protocol.Feedback
+import Cohesive.Protocol.Controls
 
 /-!
 # One direction of a live, ordered connection
@@ -39,13 +39,23 @@ def Receiver.drain (r : Receiver α) : Nat → Receiver α
       let rest := r.buffered.filter (·.seq != s.seq)
       drain ⟨r.delivered ++ [s.value], rest⟩ fuel
 
-/-- Accept the next position, keep one copy ahead of a gap, ignore old data.
-The caller emits a fresh ACK in all cases, including after a lost ACK. -/
+open scoped Cohesive.ExpressionSyntax
+
+/-- Observe the current cursor and membership of the incoming position. -/
+def Receiver.window (r : Receiver α) (buffered : Bool) : Record Window.schema.shape :=
+  row{ id := "window", partition := "session", next := (r.delivered.length : Int),
+       buffered := buffered, release := false, keep := false }
+
+/-- Apply the authored disposition to the payload buffer. Project the ACK
+only after releasing any newly contiguous suffix. -/
 def Receiver.receive (r : Receiver α) (s : Segment α) : Receiver α :=
-  if s.seq = r.delivered.length then
+  let row := Endpoints.react controls.receive.action
+    (r.window (r.buffered.any (·.seq == s.seq))) row{ seq := (s.seq : Int) }
+  if (path% release : Path Window.schema.shape flag).read row then
     drain { r with delivered := r.delivered ++ [s.value] } r.buffered.length
-  else if s.seq < r.delivered.length || r.buffered.any (·.seq == s.seq) then r
-  else { r with buffered := s :: r.buffered }
+  else if (path% keep : Path Window.schema.shape flag).read row then
+    { r with buffered := s :: r.buffered }
+  else r
 
 /-- Cumulative ACKs name the next missing sequence position. -/
 abbrev Connection (α : Type) := Session Nat (Receiver α) (Segment α) Nat
@@ -57,11 +67,19 @@ def start (sent : List α) : Connection α :=
 /-- Resend the oldest unacknowledged segment. The receiver replies even
 to duplicates. A delayed cumulative ACK cannot rewind the sender. -/
 def feedback (sent : List α) : Feedback Nat (Receiver α) (Segment α) Nat where
-  retry n := sent[n]?.map (Segment.mk n)
+  retry n := do
+    let packet ← controls.retry.apply
+      row{ id := "sender", partition := "session", next := (n : Int), pending := sent[n]?.isSome }
+    let seq := packet.1.toNat
+    return ⟨seq, ← sent[seq]?⟩
   receive r s :=
     let next := r.receive s
-    (next, next.delivered.length)
-  confirm := max
+    (next, (controls.reply.apply (next.window false)).1.toNat)
+  confirm n ack :=
+    let row := controls.feedback.confirm
+      row{ id := "sender", partition := "session", next := (n : Int), pending := sent[n]?.isSome }
+      row{ next := (ack : Int) }
+    ((path% next : Path Sender.schema.shape integer).read row).toNat
 
 /-- Replay a live session, using the same immutable batch for every timeout. -/
 def run (sent : List α) := (feedback sent).run (start sent)

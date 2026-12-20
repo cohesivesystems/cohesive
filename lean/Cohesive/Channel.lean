@@ -154,6 +154,7 @@ independent progress requirement even if the payloads are identical. -/
 def required (f : Flow) (shared : Bool) : List Facility := Id.run do
   let r := f.declaration.requires
   let mut needed : List Facility := match r.delivery with
+    | .bestEffort => [.scopedDelivery]
     | .atLeastOnce => [.reliableRetry]
     | .atMostOnce => [.duplicateSuppression]
     | .protocolExactlyOnce => [.reliableRetry, .duplicateSuppression]
@@ -162,7 +163,9 @@ def required (f : Flow) (shared : Bool) : List Facility := Id.run do
   if shared then needed := needed ++ [.independentFlows]
   return (needed ++ settlementNeeds r.settlement).eraseDups
 
-private def gaps (payload : Payload) (v : Variant) (f : Flow) (shared : Bool) : Array Gap := Id.run do
+/-- Compare one linked direction to an exact variant. Protocol routes use
+the same capability rules as application channel assessment. -/
+def gaps (payload : Payload) (v : Variant) (f : Flow) (shared : Bool) : Array Gap := Id.run do
   let r := f.declaration.requires
   let mut missing := ((required f shared).filter (!v.facilities.contains ·)).toArray.map Gap.missing
   if payload == .invocation then

@@ -183,8 +183,6 @@ private def derives (n : Name) : String :=
     else if realizationNames.contains n || infraNames.contains n || [``Wire.Kind, ``Wire.Layout, ``Wire.SharedState, ``Wire.Domain,
         ``Wire.Entity, ``Wire.Reference, ``Wire.Read, ``Wire.Expr, ``Cohesive.EnumSchema].contains n then "Clone, "
     else ""
-  -- These protocol terms are conventional and share the suffix "Once".
-  (if n == ``Flow.Delivery then "#[allow(clippy::enum_variant_names)]\n" else "") ++
   "#[derive(" ++ extra ++ "Debug, PartialEq, Eq, Deserialize, Serialize)]\n"
 
 private def snake (key : String) : String :=

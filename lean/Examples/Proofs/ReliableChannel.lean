@@ -46,10 +46,45 @@ private theorem drain_safe (h : Ordered sent r) (fuel : Nat) :
       obtain ⟨safe, grows⟩ := ih next
       exact ⟨safe, (List.prefix_append _ _).trans grows⟩
 
+-- Reduce the ordinary transition to its observable buffer decisions.
+private theorem receive_eq (r : Receiver α) (s : Segment α) :
+    r.receive s = if s.seq = r.delivered.length then
+      Receiver.drain { r with delivered := r.delivered ++ [s.value] } r.buffered.length
+    else if s.seq < r.delivered.length || r.buffered.any (·.seq == s.seq) then r
+    else { r with buffered := s :: r.buffered } := by
+  simp only [Receiver.receive, Receiver.window, controls, receive, Endpoints.react,
+    Process.run, Transition.decide, List.find?, Body.run, Expr.eval, Path.read, Path.write,
+    Scalar.equal, Portable.Transition.define, beq_iff_eq, decide_eq_true_eq,
+    Int.ofNat_inj, Int.ofNat_le]
+  rcases Nat.lt_trichotomy s.seq r.delivered.length with h | h | h
+  · simp [h, Nat.le_of_lt h, Nat.ne_of_lt h]
+  · simp [h]
+  · simp [Nat.not_le_of_lt h, Nat.ne_of_gt h, Nat.not_lt_of_ge (Nat.le_of_lt h)]
+    split <;> split <;> first | rfl | grind
+
+private def reference (sent : List α) : Feedback Nat (Receiver α) (Segment α) Nat where
+  retry n := sent[n]?.map (Segment.mk n)
+  receive r s :=
+    let next := r.receive s
+    (next, next.delivered.length)
+  confirm := max
+
+private theorem feedback_eq (sent : List α) : feedback sent = reference sent := by
+  unfold feedback reference
+  congr 1
+  · funext n
+    cases h : sent[n]? <;> simp [controls, retry, Transform.apply, Expr.eval,
+      Path.read, Mapping.apply, Project.eval, Projection.build, h]
+  · funext n ack
+    simp only [controls, Endpoints.feedback, confirm, Endpoints.react, Process.run,
+      Transition.decide, List.find?, Body.run, Expr.eval, Path.read, Path.write,
+      Portable.Transition.define]
+    by_cases h : n ≤ ack <;> simp [h] <;> omega
+
 private theorem receive_safe {s : Segment α} (h : Ordered sent r)
     (origin : Authentic sent s) :
     Ordered sent (r.receive s) ∧ r.delivered <+: (r.receive s).delivered := by
-  unfold Receiver.receive
+  rw [receive_eq]
   split
   · rename_i next
     have accepted : Ordered sent { r with delivered := r.delivered ++ [s.value] } :=
@@ -68,7 +103,7 @@ private theorem receive_safe {s : Segment α} (h : Ordered sent r)
 visible trace and the reorder buffer unchanged. -/
 theorem duplicate_suppressed (s : Segment α) (old : s.seq < r.delivered.length) :
     r.receive s = r := by
-  simp [Receiver.receive, old, Nat.ne_of_lt old]
+  simp [receive_eq, old, Nat.ne_of_lt old]
 
 private def Valid (sent : List α) (delivered : Nat) : Packet (Segment α) Nat → Prop
   | .ack n => n ≤ delivered
@@ -87,6 +122,7 @@ private theorem start_safe (sent : List α) : Safe sent (start sent) := by
 
 private theorem step_safe {c : Connection α} (h : Safe sent c) (a : Action) :
     Safe sent ((feedback sent).step c a) ∧ c.receiver.delivered <+: ((feedback sent).step c a).receiver.delivered := by
+  rw [feedback_eq]
   have keep (i : Nat) (p : Packet (Segment α) Nat) (mem : p ∈ c.wire.eraseIdx i) :=
     h.wire p (List.mem_of_mem_eraseIdx mem)
   have push (p : Packet (Segment α) Nat) (valid : Valid sent c.receiver.delivered.length p) :
@@ -193,9 +229,10 @@ private theorem retry_progress {c : Connection α} (h : Safe sent c)
       have accepted : Ordered sent { c.receiver with
           delivered := c.receiver.delivered ++ [s.value] } := ⟨trace, h.ordered.buffered⟩
       have grows := (drain_safe accepted c.receiver.buffered.length).2.length_le
-      rw [Receiver.receive, ite_eq_left (show s.seq = _ from current)]
+      rw [receive_eq, ite_eq_left (show s.seq = _ from current)]
       simpa [current, Nat.lt_iff_add_one_le] using grows
-  simp only [retryRound, List.foldl_cons, List.foldl_nil, Feedback.step, feedback, Option.map_some, List.getElem?_eq_getElem pending,
+  rw [feedback_eq]
+  simp only [retryRound, List.foldl_cons, List.foldl_nil, Feedback.step, reference, Option.map_some, List.getElem?_eq_getElem pending,
     List.getElem?_cons_zero, List.eraseIdx_zero]
   exact Nat.lt_of_lt_of_le progress (Nat.le_max_right _ _)
 

@@ -13,7 +13,42 @@ private structure Safe (i : Invocation) (c : Transfer) : Prop where
   retained : c.receiver = some i ∨ (c.receiver = none ∧ c.sender = some i)
   wire : ∀ p ∈ c.wire, p = .data i ∨ c.receiver = some i
 
+private def reference : Feedback (Option Invocation) (Option Invocation) Invocation Reply where
+  retry := id
+  receive retained request :=
+    match retained with
+    | none => (some request, .stored request)
+    | some prior =>
+      if prior.sameReplay request then (retained, .stored prior)
+      else (retained, .conflict request.key)
+  confirm pending ack :=
+    match pending, ack with
+    | some entry, .stored receipt => if entry.sameReplay receipt then none else pending
+    | _, _ => pending
+
+private theorem feedback_eq : feedback = reference := by
+  unfold feedback reference
+  congr 1
+  · funext pending
+    cases pending <;> rfl
+  · funext retained request
+    cases retained with
+    | none => rfl
+    | some prior =>
+      simp only [Option.any]
+      rcases Bool.eq_false_or_eq_true (prior.sameReplay request) with h | h <;> simp only [h] <;> rfl
+  · funext pending ack
+    cases pending with
+    | none => cases ack <;> rfl
+    | some entry =>
+      cases ack with
+      | conflict => rfl
+      | stored receipt =>
+        simp only [Option.any]
+        rcases Bool.eq_false_or_eq_true (entry.sameReplay receipt) with h | h <;> simp only [h] <;> rfl
+
 private theorem advance (h : Safe i c) (a : Action) : Safe i (feedback.step c a) := by
+  rw [feedback_eq]
   have keep (n : Nat) (p : Packet Invocation Reply) (mem : p ∈ c.wire.eraseIdx n) :=
     h.wire p (List.mem_of_mem_eraseIdx mem)
   have push (p : Packet Invocation Reply) (valid : p = .data i ∨ c.receiver = some i) :
@@ -45,13 +80,13 @@ private theorem advance (h : Safe i c) (a : Action) : Safe i (feedback.step c a)
       have retained := h.wire _ (List.mem_of_getElem? found)
       refine ⟨?_, .inl (by simp_all), keep n⟩
       have := h.pending
-      simp only [feedback]
+      simp only [reference]
       split <;> grind
     · rename_i entry found
       have origin := h.wire _ (List.mem_of_getElem? found)
-      have stored : (feedback.receive c.receiver entry).1 = some i := by
+      have stored : (reference.receive c.receiver entry).1 = some i := by
         have := h.retained
-        simp only [feedback]
+        simp only [reference]
         split <;> grind
       exact ⟨h.pending, .inl stored, fun _ _ => .inr stored⟩
 
@@ -77,7 +112,7 @@ theorem confirmed (i : Invocation) (periods : List (List Action))
 /-- No replay can replace an occupied slot, even with changed evidence. -/
 theorem immutable (prior incoming : Invocation) :
     (feedback.receive (some prior) incoming).1 = some prior := by
-  simp only [feedback]
+  simp only [feedback_eq, reference]
   split <;> rfl
 
 /-- One clean retry after a crash completes the handoff, assuming the
@@ -89,7 +124,7 @@ theorem recover (i : Invocation) (self : i.sameReplay i = true)
   have h := safe i periods
   rcases h.retained with stored | ⟨fresh, pending⟩
   · rcases h.pending with pending | pending <;>
-      simp [run, Feedback.run, retryRound, Feedback.step, restart, feedback, pending, stored, self]
-  · simp [run, Feedback.run, retryRound, Feedback.step, restart, feedback, pending, fresh, self]
+      simp [run, Feedback.run, retryRound, Feedback.step, restart, feedback_eq, reference, pending, stored, self]
+  · simp [run, Feedback.run, retryRound, Feedback.step, restart, feedback_eq, reference, pending, fresh, self]
 
 end Cohesive.Protocol.Outbox

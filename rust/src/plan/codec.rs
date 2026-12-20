@@ -3945,13 +3945,14 @@ pub(crate) mod infra {
         pub(crate) config: F,
     }
 
-    #[allow(clippy::enum_variant_names)]
     #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
     pub(crate) enum Delivery {
         #[serde(rename = "atLeastOnce")]
         AtLeastOnce,
         #[serde(rename = "atMostOnce")]
         AtMostOnce,
+        #[serde(rename = "bestEffort")]
+        BestEffort,
         #[serde(rename = "protocolExactlyOnce")]
         ProtocolExactlyOnce,
     }

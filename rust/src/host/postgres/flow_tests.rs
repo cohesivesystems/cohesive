@@ -51,6 +51,7 @@ async fn live_relational_flows() {
         ),
         ("/1/requires/ordering", json!("total")),
         ("/1/requires/delivery", json!("protocolExactlyOnce")),
+        ("/1/requires/delivery", json!("bestEffort")),
         ("/1/requires/recovery", json!({"replay":1})),
     ] {
         let mut bad = spec.clone();

@@ -14,6 +14,8 @@ namespace Flow
 
 /-- Delivery at the receiving port, independent of any subsequent state commit. -/
 inductive Delivery where
+  /-- Deliveries must belong to this session. Loss, duplication and reordering are allowed. -/
+  | bestEffort
   /-- Loss is possible. Repeated logical delivery is forbidden. -/
   | atMostOnce
   /-- Require delivery under the declared recovery assumptions. Repeats are possible. -/

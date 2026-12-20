@@ -23,7 +23,17 @@ structure Route where
   variant : IR.Ref
   deriving BEq, Lean.ToJson
 
-/-- Closed rules with typed interpreters. A timeout is always an external
+/-- Channel choices shared by open experiments and qualified profiles. -/
+structure Wiring where
+  /-- Scope for both logical directions. -/
+  target : IR.Ref
+  /-- Transport for original and retransmitted data. -/
+  data : Route
+  /-- Transport for responses, including replayed receipts. -/
+  feedback : Route
+  deriving BEq, Lean.ToJson
+
+/-- Qualified profiles with typed payload adapters. A timeout is always an external
 event. The rule decides which outstanding unit, if any, to resend. -/
 inductive Rule where
   /-- Sequence positions, buffer gaps and return cumulative ACKs within a live session. -/
@@ -33,6 +43,11 @@ inductive Rule where
   insert-or-compare at the destination for the entire retry horizon. -/
   | outbox (capture receipt : IR.Ref)
   deriving BEq, Lean.ToJson
+
+/-- The ordinary endpoint declarations used by each storage interpretation. -/
+def Rule.controls : Rule → Endpoints
+  | .ordered => Ordered.controls
+  | .outbox .. => Outbox.controls
 
 /-- The external unit accepted by this construction. -/
 def Rule.payload : Rule → Channel.Payload
@@ -56,13 +71,7 @@ end Protocol
 
 /-- One versioned construction. This declaration contains no interpreter
 functions. Revisions pin both directions, the rule and its assumptions. -/
-structure Protocol where
-  /-- Identity of this exact composition, used as its channel variant. -/
-  target : IR.Ref
-  /-- Transport for original and retransmitted data. -/
-  data : Protocol.Route
-  /-- Transport for responses, including replayed receipts. -/
-  feedback : Protocol.Route
+structure Protocol extends Protocol.Wiring where
   /-- Which endpoint transitions and retry behavior to use. -/
   rule : Protocol.Rule
   /-- Optional evidence that timers fire and clean rounds occur until
@@ -76,6 +85,8 @@ namespace Protocol
 inductive Error where
   /-- A protocol or assumption has an invalid versioned identity. -/
   | invalidReference (target : IR.Ref)
+  /-- A control command, projection or port failed to link. -/
+  | invalidEndpoints (target : IR.Ref) (reason : String)
   /-- Alternatives disagree on the input required from the caller. -/
   | mixedPayload (target : IR.Ref)
   /-- A native or composed channel profile is malformed. -/
@@ -109,10 +120,12 @@ private def Dependency.route (d : Dependency) : Route := ⟨d.channel, d.variant
 
 /-- Complete dependency evidence for one configuration. Neither direction
 can silently borrow facilities from a sibling configuration. -/
-structure Binding where
+structure Binding (declaration : Type) where
   private mk ::
-  /-- The original closed declaration and exact assumptions. -/
-  protocol : Protocol
+  /-- The exact route choices, plus any qualified profile and assumptions. -/
+  protocol : declaration
+  /-- The two linked flows and both state machines, with no callbacks. -/
+  controls : Endpoints.Document
   /-- Transitive configuration pins, including both directions. -/
   dependencies : List Dependency
   deriving Lean.ToJson
@@ -120,7 +133,7 @@ structure Binding where
 /-- Only the receiving boundary is advertised. In particular the remote
 receipt and sender dequeue are separate commits. No underlying retention,
 ordering or atomicity is inherited by default. -/
-def Binding.variant (b : Binding) : Channel.Variant :=
+def Binding.variant (b : Binding Protocol) : Channel.Variant :=
   let p := b.protocol
   let retry := if p.progress.isSome then [Channel.Facility.reliableRetry] else []
   let base : Channel.Variant := {
@@ -138,7 +151,7 @@ structure Plan where
   /-- A single service boundary shared by all alternatives. -/
   payload : Channel.Payload
   /-- Alternatives in canonical variant order. -/
-  bindings : List Binding
+  bindings : List (Binding Protocol)
   deriving Lean.ToJson
 
 /-- Project the guarantees for the application matcher. Use the complete
@@ -158,7 +171,8 @@ private def Supply.target : Supply → IR.Ref
   | .native c => c.target
   | .composed p => p.target
 
-private def resolve (catalog : List Supply) (r : Route) : Except Error (List Dependency) := do
+private def resolve (catalog : List Supply) (r : Route) (direction : Flow) :
+    Except Error (List Dependency) := do
   let [s] := catalog.filter (·.target.id == r.channel.id) | throw (.unresolved r.channel)
   unless s.target == r.channel do throw (.unresolved r.channel)
   let (v, recipe, prior) ← match s with
@@ -171,21 +185,31 @@ private def resolve (catalog : List Supply) (r : Route) : Except Error (List Dep
       if p.payload != .any then throw (.packetRequired r)
       let some b := p.bindings.find? (·.protocol.target == r.variant) | throw (.unknownVariant r)
       pure (b.variant, some b.protocol, b.dependencies)
-  unless v.facilities.contains .scopedDelivery do throw (.unscoped r)
+  unless (Channel.gaps .any v direction false).isEmpty do throw (.unscoped r)
   return ⟨r.channel, v, recipe⟩ :: prior
 
-private def dependencies (catalog : List Supply) (output : IR.Ref) (p : Protocol) :
-    Except Error (List Dependency) := do
+private def bindEndpoints (program : Endpoints) (p : Wiring) (output : IR.Ref)
+    (catalog : List Supply) : Except Error (Binding Wiring) := do
+  unless Flow.validRef p.target do throw (.invalidReference p.target)
+  let controls ← (program.lower p.target).mapError (.invalidEndpoints p.target)
   let mut pins := #[]
-  for route in [p.data, p.feedback] do
+  let #[data, feedback] := controls.directions
+    | throw (.invalidEndpoints p.target "expected data and feedback flows")
+  for (route, direction) in [(p.data, data), (p.feedback, feedback)] do
     if route.channel.id == output.id then throw (.recursive output)
-    for d in ← resolve catalog route do
+    for d in ← resolve catalog route direction do
       if d.channel.id == output.id then throw (.recursive output)
       if let some previous := pins.find? (fun prior : Dependency => prior.channel.id == d.channel.id) then
         if previous != d then throw (.incompatible previous.route d.route)
       else
         pins := pins.push d
-  return pins.toList
+  return ⟨p, controls, pins.toList⟩
+
+/-- Link any endpoint program to scoped carriers. A linked experiment
+can be inspected without granting it any application capabilities. -/
+def Endpoints.link (program : Endpoints) (wiring : Wiring) (catalog : List Supply) :
+    Except Error (Binding Wiring) :=
+  bindEndpoints program wiring wiring.target catalog
 
 /-- Resolve both directions before deriving any guarantees. This operation
 is independent of the application. No runtime adapter is selected here. -/
@@ -201,8 +225,8 @@ def compile (target : IR.Ref) (catalog : List Supply) (alternatives : List Proto
       | .outbox source destination => [source, destination]
     for ref in refs ++ p.progress.toList do
       unless Flow.validRef ref do throw (.invalidReference ref)
-    let pins ← dependencies catalog target p
-    bindings := bindings.push (⟨p, pins⟩ : Binding)
+    let bound ← bindEndpoints p.rule.controls p.toWiring target catalog
+    bindings := bindings.push (⟨p, bound.controls, bound.dependencies⟩ : Binding Protocol)
   let plan : Plan := ⟨target, payload, bindings.toList⟩
   let _ ← plan.channel.checkedVariants.mapError (.invalidChannel target)
   return plan

@@ -94,9 +94,11 @@ structure Selection where
   columns : List (String × Wire.Expr String)
   deriving Lean.ToJson
 
-private def selection (r : StreamRelation) : IR.Lower Selection := do
-  let test ← IR.Transition.invariant r.transform.predicate
-  return ⟨Wire.expression Wire.Expr.entity test, ← Interaction.projection r.transform.project.record⟩
+/-- Lower a source-independent row selection for both application flows
+and timer-driven endpoint projections. -/
+def Selection.lower (stage : Transform input output) : IR.Lower Selection := do
+  let test ← IR.Transition.invariant stage.predicate
+  return ⟨Wire.expression Wire.Expr.entity test, ← Interaction.projection stage.project.record⟩
 
 /-- One exact flow with the reference interpretation of its payload mapping. -/
 structure Route where
@@ -146,7 +148,7 @@ def Application.linkFlows (app : Application) (rs : List RelationalFlow) :
   for r in rs, flow in directions do
     let (mapping, _) ← (r.action.mapping.run {}).mapError fun err =>
       s!"{r.location}: {r.target.id}: {err}"
-    let (selection, _) ← ((RelationalFlow.selection r.relation).run {}).mapError fun err =>
+    let (selection, _) ← ((RelationalFlow.Selection.lower r.relation.transform).run {}).mapError fun err =>
       s!"{r.location}: {r.target.id}: {err}"
     routes := routes.push (⟨flow, app.partition, r, mapping, selection⟩ : RelationalFlow.Route)
   return ⟨graph, routes⟩

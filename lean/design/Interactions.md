@@ -224,8 +224,8 @@ a binding that requires **one** configuration to serve both flows.
    a message's field layout.
 2. Import `Cohesive.Channel` for [channel assessment](../Cohesive/Channel.lean).
    Pass a group of linked flows to `warehouseChannel.assess`. The assessment
-   maps at-least-once delivery to reliable retry and at-most-once to duplicate
-   suppression. Protocol exactly-once requires both in one configuration.
+   maps best-effort delivery to scoped packets, at-least-once delivery
+   to reliable retry and at-most-once to duplicate suppression. Protocol exactly-once requires both in one configuration.
    Neither establishes a single business commit. Occurrence flows also require
    preservation of distinct logical identities. Shared use requires independent
    routing and progress. Named order must match exactly. Positioned replay
@@ -384,14 +384,85 @@ channel configurations. It does not prove facts about an actual provider.
   is a trusted external assertion. No protocol can automatically inherit
   unrelated ordering, history or atomic settlement claims from its carrier.
 
+### Authoring feedback with ordinary computations
+
+[Configuration sync](../Examples/ConfigurationSync.lean) publishes a setting
+to a replica. Each version names one immutable setting. The replica can skip
+older versions. Run `lake env lean Tests/Protocols.lean` after `lake build`
+to inspect both endpoint programs, their linked flows and the simulation.
+
+```lean
+def sync : Endpoints := {
+  sender := Controller
+  receiver := Replica
+  retry := offer
+  receive := install
+  reply := mapping { installed := source.installed }
+  confirm := observe
+}
+
+def linked := sync.link wiring [.native Multiplex.datagrams]
+def lost := sync.run initial [.timeout, .deliver 0, .drop 0]
+def recovered := sync.feedback.run lost retryRound
+```
+
+The [endpoint interpreter](../Cohesive/Protocol/Endpoints.lean) uses a
+zero-or-one relation for the timeout, a local `Process.invoke` for each
+transition and a total projection for the response. The input types of
+`install` and `observe` constrain the outputs of `offer` and `reply`.
+Rejection preserves the old snapshot. Here that means a duplicate update
+still gets a fresh report. A protocol that must distinguish rejection in
+the reply needs to record that decision explicitly in receiver state.
+
+| Step | Controller | Replica | Wire |
+| --- | --- | --- | --- |
+| Initial | pending 3 | installed 1 | empty |
+| Timeout | pending 3 | installed 1 | update 3 |
+| Deliver update | pending 3 | installed 3 | report 3 |
+| Lose report | pending 3 | installed 3 | empty |
+| Retry and deliver update | pending 3 | installed 3 | report 3 |
+| Deliver report | confirmed 3 | installed 3 | empty |
+
+`Endpoints.link` resolves both carriers and checks both directions with
+`Flow.link` and the channel matcher. Each flow inherits the receiving
+transition's ID, revision and location in the scope of the wiring.
+`.bestEffort` allows both loss and duplication. The carrier must still
+exclude fabricated, modified or foreign packets. The two routes share
+configuration pins, including transitive dependencies.
+
+A linked experiment has type `Binding Wiring`. It has no channel variant.
+Only `Binding Protocol` can advertise facilities, and only through a
+qualified rule with explicit assumptions. Adding another experiment
+requires no new rule. The [checks](../Examples/Proofs/ConfigurationSync.lean)
+cover mismatched layouts, reserved key writes, stale replies, wrong carrier
+revisions and loss. Linking requires distinct entity and transition IDs,
+existing unrefined control rows, normalized input with no defaults or
+validation rules, and no emitted events. The raw Lean simulator is useful
+during authoring and does not itself check deployment eligibility.
+
 ### Executing and proving feedback
 
 The [feedback interpreter](../Cohesive/Protocol/Feedback.lean) shares one
 scheduler across typed sender, receiver, data and reply states. Timer expiry
 is an explicit input. Retry intervals and wall time remain execution policy.
 An incoming unit produces a new receiver state and a reply on the network.
-Any reply can be lost before reaching the sender. The two closed rules
-are inspectable data. Interpreter functions stay out of the declaration.
+Any reply can be lost before reaching the sender. The two qualified
+[control programs](../Cohesive/Protocol/Controls.lean) use the same
+endpoint declarations as the configuration example. Their adapters supply
+the observations and payloads that do not fit in scalar control rows.
+
+* Ordered transport keeps sequence positions and buffer membership in
+  the control model. The adapter owns the batch and gap buffer, releases
+  the contiguous suffix and then projects the cumulative acknowledgement.
+* The outbox adapter supplies the full invocation and exact replay comparison
+  at each authority. The inbox transition decides whether to insert and
+  accept. Only a matching retained entry can clear the pending request.
+
+Each simulation owns its own session or transfer slot. The local row labels
+are scoped to that simulation. The proofs reduce the executable decisions
+to their buffer and receipt specifications before reasoning about faults.
+The serialized control document alone cannot reconstruct those adapters.
+
 The existing [process projection](../Cohesive/Processes/Projection.lean)
 relates possible traces via propositions. The executable interpreter
 instead selects a particular trace from an explicit fault schedule.
@@ -417,10 +488,15 @@ The destination commits inbox acceptance before the source clears its pending
 slot. The [existing PostgreSQL runtime](../../rust/src/host/postgres/flows.rs)
 can commit the decision or journal admission, receipt and dequeue together.
 The remote protocol cannot discharge `atomicCommandReceipt` or
-`atomicAdmissionReceipt`. A DSL for new endpoint state machines, automated
-execution of arbitrary stacks, storage adapters for this reference model
-and runtime deployment of protocol plans remain future work. Application
-feedback restrictions are unchanged.
+`atomicAdmissionReceipt`. As in the [C# reaction model](../../src/Cohesive.Processes/Machines/MachineReaction.cs)
+and [recovery policy](../../src/Cohesive.Storage/Processes/MachineReactionRecoveryPolicy.cs),
+the bound reaction, receipt and retry scheduling are separate concerns.
+Lean currently models one explicit timer and one reply per delivery. It
+does not implement durable timer scheduling, automatic execution of
+arbitrary stacks or runtime deployment of endpoint plans. Rust decodes
+the generated delivery vocabulary. The PostgreSQL worker still admits
+only its existing at-least-once profile. Application feedback restrictions
+are unchanged.
 
 ## Temporal relations and flow destinations
 
