@@ -484,6 +484,57 @@ can survive the failed page. Grant errors, execution faults and cancellation
 propagate separately. None confirms the page.
 See [binding and replay tests](../Cohesive.Tests/Integrations/ProcessPublicationTests.cs).
 
+### Run live and backfill consumers
+
+Declare one page contract and publication policy. Each consumer gets a
+separate hosted worker, HTTP client binding and checkpoint address. The
+same ledger can serve both. With the prepared command above, register
+the feed at startup using `Cohesive.Host.Services`.
+
+```csharp
+var readings = services.AddCursorFeed<MeterPage, Reading>(
+    new("readings", "site-a", "usage", "local"),
+    client: sp => sp.GetRequiredService<IHttpClientFactory>().CreateClient("meters"),
+    format: "site/v1",
+    records: page => page.Rows,
+    nextCursor: page => page.Next,
+    publish: _ => command.AsPublication(
+        accept: [Status.Applied, Status.Replay], reject: [Status.Conflict]),
+    ledger: sp => sp.GetRequiredService<IIngestionLedger>());
+
+readings.Live("/readings", every: TimeSpan.FromSeconds(5))
+        .Backfill("/history", until: CursorEnd.EmptyPage);
+```
+
+| Policy | What the source sends | What the worker does |
+|---|---|---|
+| `Live` | Empty page with the same token | Leave progress alone and poll on the next tick |
+| `Backfill` with `CursorEnd.EmptyPage` | Empty page with the same token, including an initial null token | Confirm exhaustion and exit |
+| `Backfill` with `CursorEnd.NullCursor` | Null next token, with or without records | Publish the last records, confirm exhaustion and exit |
+
+All three follow an empty page with a **new non-null** token. A nonempty
+page repeating a non-null token is invalid. A missing continuation on a
+nonempty page is valid only with `NullCursor`. Use `RunBackfillAsync` on a
+finite `HttpCursorIngestion` outside a hosted service. The record count
+returned by `PollAsync` alone cannot establish completion.
+
+The live worker uses the declared flow. Backfill defaults to that flow with
+`-backfill` appended. Pass `flow:` for a stable custom name or a new import.
+Duplicate consumer addresses within these registrations fail at setup.
+Cadence and `maxConcurrency` are per-worker settings. Each worker defaults
+to one record at a time. Select a larger bound only for independent records.
+Separate consumers can write concurrently even at the default. The command
+must enforce revision ordering, idempotency and resource authorization.
+
+The compiled protocol records the end rule. Switching rules requires an
+independent flow or a checkpoint migration. Exhaustion is a confirmed null
+cursor. A worker using the same retained ledger will not fetch again after
+completion. In-memory progress disappears with the ledger. Backfill drains
+without a timer and surfaces acquisition or publication errors to the host.
+Live acquisition retries transient failures on the next tick. Neither policy
+makes per-record writes and checkpoint advancement a single transaction.
+See the [host and replacement tests](../Cohesive.Tests/Integrations/CursorBackfillTests.cs).
+
 ### Referencing an existing ingestion protocol
 
 An `IntegrationModel<TSelection>` may call `Ingestion(name, definition, dependencies)` to declare
