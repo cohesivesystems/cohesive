@@ -45,7 +45,7 @@ structure SyncStep where
 
 /-- One observation of successful local replay. This is never a publication grant. -/
 structure SyncResult where
-  /-- Exact digest of the interpreted artifact. -/
+  /-- Digest of the offline artifact or the subscribed maintenance graph. -/
   revision : String
   /-- Destination ID, then document key, then the projected row. -/
   extents : Placement.ById (Placement.ById Payload)
@@ -63,19 +63,47 @@ inductive SourceSettlement where
   | explicit
   deriving Lean.ToJson
 
-/-- Bind a single retained catalog (one logical feed per input) to a private
-publication. Both resource names are resolved only by the host. -/
+/-- Executable inputs to the maintenance graph. The same checked projections
+supply its typed ports, feed roles and the fused interpreter. -/
+inductive MaintenanceGraph where
+  /-- Root-keyed read semantics with nullable lookups. -/
+  | view : RootedSpec → MaintenanceGraph
+  /-- All keyed destination extents share one publication. -/
+  | migration : List SchemaMapping → MaintenanceGraph
+  deriving Lean.ToJson
+
+/-- A logical consumer and its complete maintenance contract. -/
 structure Subscription where
-  /-- Stable consumer name in the publication store. -/
-  name : String
-  /-- Name of the retained baseline and commit log in the source store. -/
-  stream : String
-  /-- PostgreSQL resource containing the retained input. -/
+  /-- Stable consumer identity and revision. -/
+  target : IR.Ref
+  /-- Logical catalog of retained changes, independent of provider. -/
   source : String
-  /-- PostgreSQL resource owning all extents and progress. -/
-  publication : String
-  /-- Provider obligation pinned at initial provisioning. -/
+  /-- When successful delivery requires a separate provider receipt. -/
   settlement : SourceSettlement
+  /-- Checked graph roots, including every input and output revision. -/
+  maintain : MaintenanceGraph
+  deriving Lean.ToJson
+
+/-- Providers qualified for retained images and atomic publications. -/
+inductive SubscriptionStore where
+  /-- A logical PostgreSQL connection name, resolved only by the host. -/
+  | postgres : String → SubscriptionStore
+  deriving Lean.ToJson
+
+/-- A placement can change independently of the logical subscription. -/
+structure SubscriptionPlacement where
+  /-- Retained baseline, change log and optional receipt ledger. -/
+  source : SubscriptionStore
+  /-- One authority for all keyed outputs and their checkpoints. -/
+  publication : SubscriptionStore
+  deriving Lean.ToJson
+
+/-- A single deployment artifact. There is no second graph to pair at runtime. -/
+structure SubscriptionDeployment where
+  /-- Logical requirements and checked maintenance. -/
+  subscription : Subscription
+  /-- Adapter selection and resource references. -/
+  placement : SubscriptionPlacement
   deriving Lean.ToJson
 
 /-- One local commit. All source images, keyed outputs and per-input
@@ -95,15 +123,41 @@ structure SubscriptionState where
 
 end Portable.Wire.Runtime
 
-namespace Synchronization
+/-- A typed recipe for both graph inspection and subscription execution.
+Each constructor retains its source catalog until lowering. -/
+inductive Synchronization where
+  /-- Maintain a keyed view with nullable lookups. -/
+  | view {db result : Shape} (relation : Rooted.Relation db result) (id : IR.Ref) (source : String)
+  /-- Maintain all destinations of a migration over one catalog. -/
+  | migration {db : Shape} (extents : List (Migration.Extent db))
 
-/-- Declare durable maintenance over a PostgreSQL retained catalog. Each
-consumer gets independent checkpoints. A new binding requires a fresh name. -/
-def subscribe (name stream source publication : String) (settlement : Wire.Runtime.SourceSettlement) :
-    Except String Wire.Runtime.Subscription := do
-  for id in [name, stream, source, publication] do
-    unless Get.validPartition id && id.utf8ByteSize ≤ 128 do throw s!"invalid subscription name {id}"
-  return ⟨name, stream, source, publication, settlement⟩
+/-- Requirements for a named consumer, before infrastructure selection. -/
+structure Subscription.Config where
+  /-- Exact consumer contract revision. -/
+  revision : Nat := 1
+  /-- The view or migration that determines all feed and destination roles. -/
+  maintain : Synchronization
+  /-- Stable logical stream name shared by independent consumers. -/
+  source : String
+  /-- A cursor-only provider cannot satisfy explicit acknowledgement. -/
+  settlement : Wire.Runtime.SourceSettlement
+
+/-- A logical subscription can be realized against multiple resource sets. -/
+structure Subscription extends Subscription.Config where
+  /-- Durable consumer identity within the publication store. -/
+  name : String
+
+/-- Declare a consumer of the exact graph supplied by the author. -/
+def subscription (name : String) (config : Subscription.Config) : Subscription := ⟨config, name⟩
+
+private def checkName (role value : String) : Except String Unit := do
+  unless Get.validPartition value && value.utf8ByteSize ≤ 128 do
+    throw s!"invalid subscription {role}"
+
+/-- Consumer identity used for publication and flow scope. -/
+def Subscription.target (s : Subscription) : IR.Ref := ⟨s.name, s.revision⟩
+
+namespace Synchronization
 
 private def collectionAt (name : String) : Shape → Except String Shape
   | .nil => throw s!"missing synchronization input {name}"
@@ -118,9 +172,15 @@ private def connect (id : IR.Ref) (source destination : Node) (location : String
     (policy : Flow.Requirements := { delivery := .atLeastOnce }) : Flow.Declaration :=
   { target := id, origin := source, destination, location, requires := policy }
 
-private def derive (db : Shape) (scope : IR.Ref) (plans : List (Wire.RootedSpec × Shape)) :
+private def derive (db : Shape) (catalogRef : IR.Ref) (plans : List (Wire.RootedSpec × Shape))
+    (consumer : Option Subscription) :
     Except String (Array Computation × Array Flow) := do
   let first :: _ := plans | throw "missing synchronization projection"
+  -- Independent consumers share feed identities but own distinct publication
+  -- and settlement nodes. An unbound graph shows all possible receipts.
+  let scope := (consumer.map (·.target)).getD catalogRef
+  let stream := (consumer.map fun s => site catalogRef "stream" s.source).getD catalogRef
+  let settlement := (consumer.map (·.settlement)).getD .explicit
   let snapshot := Node.operator (site scope "snapshot")
   let publish := Node.operator (site scope "publish")
   let catalog := some (Contract.object db)
@@ -143,17 +203,18 @@ private def derive (db : Shape) (scope : IR.Ref) (plans : List (Wire.RootedSpec 
       let row ← collectionAt name db
       let images := some (Contract.object (.field "before" (.optional row)
         (.field "after" (.optional row) .nil)))
-      let feed := Node.changes (site scope "feed" name)
+      let feed := Node.changes (site stream "feed" name)
       let boundary := Boundary.occurrence feed
       if !feeds.contains name then
         feeds := feeds.insert name
-        let subscriber := Node.subscription (site scope "settle" name)
         nodes := nodes.push { node := feed, outputs := #[{ boundary, payload := images }] }
-        nodes := nodes.push {
-          node := subscriber, inputs := #[{ boundary := .message subscriber, payload := progress }] }
-        receipts := receipts.push { boundary := .message subscriber, payload := progress }
-        links := links.push (connect (site scope "receipt" name) publish subscriber first.1.source
-          { delivery := .atLeastOnce, recovery := .untilSettled })
+        if let .explicit := settlement then
+          let subscriber := Node.subscription (site scope "settle" name)
+          nodes := nodes.push {
+            node := subscriber, inputs := #[{ boundary := .message subscriber, payload := progress }] }
+          receipts := receipts.push { boundary := .message subscriber, payload := progress }
+          links := links.push (connect (site scope "receipt" name) publish subscriber first.1.source
+            { delivery := .atLeastOnce, recovery := .untilSettled })
       changes := changes.push { boundary, payload := images }
       links := links.push (connect (site q.target "change" name) feed impact q.source
         { delivery := .atLeastOnce, ordering := .named name, recovery := .untilSettled })
@@ -186,19 +247,55 @@ private def derive (db : Shape) (scope : IR.Ref) (plans : List (Wire.RootedSpec 
   let flows ← (Flow.link scope nodes links.toList).mapError (Lean.toJson · |>.compress)
   return (nodes, flows)
 
-/-- Derive a single maintained view. The root key stays available even when
-the public result does not select it. Optional lookups may remain unresolved. -/
-def view (q : Rooted.Relation db result) (id : IR.Ref) (source : String) := do
-  let mapping ← q.mapping id.id id.revision source
-  derive db id [(← mapping.lower, result)]
+/-- Lower the projections once and link the typed flows before admitting
+a deployment. The wire representation stores only their executable roots. -/
+private def compile (consumer : Option Subscription) : Synchronization →
+    Except String (Wire.Runtime.MaintenanceGraph × Array Computation × Array Flow)
+  | @view db result q id source => do
+    let spec ← (← q.mapping id.id id.revision source).lower
+    unless spec.lookups.isEmpty do throw "maintenance requires an unfiltered view"
+    return (.view spec, ← derive db id [(spec, result)] consumer)
+  | @migration db extents => do
+    let specs ← Migration.lowerAll extents
+    let first :: _ := specs | throw "missing migration destination"
+    let plans := (specs.zip extents).map fun (s, e) => (s.projection, e.target)
+    return (.migration specs, ← derive db first.sourceSchema plans consumer)
 
-/-- All migration destinations share source feeds and one publication boundary.
-Every branch retains its own required joins and contribution identity policy. -/
-def migration (extents : List (Migration.Extent db)) :
-    Except String (Array Computation × Array Flow) := do
-  let specs ← Migration.lowerAll extents
-  let first :: _ := specs | throw "missing migration destination"
-  derive db first.sourceSchema ((specs.zip extents).map fun (s, e) => (s.projection, e.target))
+/-- Inspect a transformation before selecting a consumer. -/
+def graph (m : Synchronization) : Except String (Array Computation × Array Flow) :=
+  Prod.snd <$> compile none m
+
+end Synchronization
+
+private def Subscription.compile (s : Subscription) :
+    Except String (Wire.Runtime.Subscription × Array Computation × Array Flow) := do
+  checkName "name" s.name
+  checkName "source" s.source
+  unless Flow.validRef s.target do throw "invalid subscription revision"
+  let (roots, graph) ← Synchronization.compile (some s) s.maintain
+  return (⟨s.target, s.source, s.settlement, roots⟩, graph)
+
+/-- Check logical requirements independently of any infrastructure. -/
+def Subscription.lower (s : Subscription) : Except String Wire.Runtime.Subscription :=
+  Prod.fst <$> s.compile
+
+/-- Inspect the linked consumer graph. Cursor-only subscriptions have no
+provider settlement flow. All destinations still share one publication. -/
+def Subscription.graph (s : Subscription) : Except String (Array Computation × Array Flow) :=
+  Prod.snd <$> s.compile
+
+/-- Select resources without changing the maintenance graph. The retained
+PostgreSQL provider supports both cursor-only and explicit settlement. -/
+def Subscription.realize (s : Subscription) (placement : Wire.Runtime.SubscriptionPlacement) :
+    Except String Wire.Runtime.SubscriptionDeployment := do
+  let spec ← s.lower
+  let .postgres source := placement.source
+  let .postgres publication := placement.publication
+  checkName "source resource" source
+  checkName "publication resource" publication
+  return ⟨spec, placement⟩
+
+namespace Synchronization
 
 /-- Lower one nonempty page of committed changes from the same typed input. -/
 def page (source : Path db (.collection row)) (position : Nat) (changes : List (Rooted.Change row)) :

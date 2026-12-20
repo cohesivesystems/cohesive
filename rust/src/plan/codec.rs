@@ -2947,6 +2947,8 @@ pub(in crate::plan) mod placement {
 }
 
 pub(crate) mod runtime {
+    #[cfg(feature = "databases")]
+    use super::{RootedSpec, SchemaMapping, Target};
     use crate::plan::Object;
     use serde::{Deserialize, Serialize};
     #[cfg(feature = "host")]
@@ -3276,13 +3278,44 @@ pub(crate) mod runtime {
 
     #[cfg(feature = "databases")]
     #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+    pub(crate) enum MaintenanceGraph {
+        #[serde(rename = "migration")]
+        Migration(Vec<SchemaMapping>),
+        #[serde(rename = "view")]
+        View(Box<RootedSpec>),
+    }
+
+    #[cfg(feature = "databases")]
+    #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
     #[serde(deny_unknown_fields)]
     pub(crate) struct Subscription {
-        pub(crate) name: String,
-        pub(crate) stream: String,
+        pub(crate) target: Target,
         pub(crate) source: String,
-        pub(crate) publication: String,
         pub(crate) settlement: SourceSettlement,
+        pub(crate) maintain: MaintenanceGraph,
+    }
+
+    #[cfg(feature = "databases")]
+    #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+    pub(crate) enum SubscriptionStore {
+        #[serde(rename = "postgres")]
+        Postgres(String),
+    }
+
+    #[cfg(feature = "databases")]
+    #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
+    pub(crate) struct SubscriptionPlacement {
+        pub(crate) source: SubscriptionStore,
+        pub(crate) publication: SubscriptionStore,
+    }
+
+    #[cfg(feature = "databases")]
+    #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
+    pub(crate) struct SubscriptionDeployment {
+        pub(crate) subscription: Subscription,
+        pub(crate) placement: SubscriptionPlacement,
     }
 
     #[cfg(feature = "databases")]

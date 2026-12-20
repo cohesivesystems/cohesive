@@ -4,15 +4,35 @@ import Examples.OrderSplit
 where two roots still support the old customer and one supports the new. -/
 open Cohesive OrderSplit
 
-#guard subscription.isOk
-#guard (Synchronization.subscribe "" "sales" "events" "warehouse" .cursor).toOption.isNone
-#guard (Synchronization.subscribe "orders" "sales" "db/url" "warehouse" .explicit).toOption.isNone
-#guard (Synchronization.subscribe "orders" (String.ofList (List.replicate 129 's'))
-  "events" "warehouse" .explicit).toOption.isNone
+#guard deployment.isOk
+#guard { syncOrders with name := "" }.lower.toOption.isNone
+#guard { syncOrders with revision := 0 }.lower.toOption.isNone
+#guard { syncOrders with source := String.ofList (List.replicate 129 's') }.lower.toOption.isNone
+#guard { syncOrders with maintain := .migration [extract.extent, extract.extent] }.lower.toOption.isNone
+#guard (syncOrders.realize {
+  source := .postgres "db/url", publication := .postgres "warehouse" }).toOption.isNone
 
-#guard maintenance.toOption.any fun (nodes, flows) =>
+-- Placement cannot alter the authored subscription. Compare its complete lowered IR.
+#guard (do
+  let localSpec ← deployment
+  let remote ← syncOrders.realize {
+    source := .postgres "upstream", publication := .postgres "reports" }
+  return Lean.toJson localSpec.subscription == Lean.toJson remote.subscription &&
+    Lean.toJson localSpec.placement != Lean.toJson remote.placement) matches .ok true
+
+#guard syncOrders.graph.toOption.any fun (nodes, flows) =>
   nodes.size == 16 && flows.size == 17 &&
   (nodes.filter fun c => c.node matches .changes _).size == 3
+
+-- A second reader shares the feeds, but has its own publication and owes no receipts.
+#guard (do
+  let (nodes, _) ← syncOrders.graph
+  let (other, links) ← {syncOrders with name := "audit", settlement := .cursor}.graph
+  let feeds := fun (xs : Array Portable.InteractionGraph.Computation) =>
+    (xs.map Portable.InteractionGraph.Computation.node).filter fun (n : Portable.InteractionGraph.Node) => n matches .changes _
+  return feeds nodes == feeds other && links.size == 14 &&
+    !(other.any fun c => c.node matches .subscription _) &&
+    nodes.back?.map Portable.InteractionGraph.Computation.node != other.back?.map Portable.InteractionGraph.Computation.node) matches .ok true
 
 #eval show IO Unit from do
   let [a, b, _] := fixture.1 | throw (IO.userError "expected three orders")

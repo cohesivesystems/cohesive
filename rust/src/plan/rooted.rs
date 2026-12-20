@@ -8,7 +8,7 @@ pub use migration::MigrationPlan;
 #[cfg(feature = "mongodb")]
 pub(crate) use migration::{Cut, ROW_BYTES, ROWS, SNAPSHOT_BYTES};
 #[cfg(feature = "databases")]
-pub(crate) use sync::Program;
+pub(crate) use sync::MaintenancePlan;
 #[cfg(feature = "host")]
 mod live;
 mod update;

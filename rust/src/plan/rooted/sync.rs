@@ -168,6 +168,47 @@ fn publish(branches: &[Branch<'_>]) -> Check<BTreeMap<String, BTreeMap<String, J
     Ok(extents)
 }
 
+#[cfg(feature = "databases")]
+impl crate::plan::runtime::Subscription {
+    pub(crate) fn consumer(&self) -> Check<&str> {
+        super::check_target(&self.target)?;
+        Ok(&self.target.id)
+    }
+}
+
+/// An admitted graph owns its logical plans independently of offline storage.
+/// Each poll borrows them to build a private working set for that attempt.
+#[cfg(feature = "databases")]
+pub(crate) enum MaintenancePlan {
+    View(Box<RootedPlan>),
+    Migration(Vec<super::migration::Extent>),
+}
+
+#[cfg(feature = "databases")]
+impl MaintenancePlan {
+    pub(crate) fn prepare(
+        graph: crate::plan::runtime::MaintenanceGraph,
+        revision: String,
+    ) -> Check<Self> {
+        use crate::plan::runtime::MaintenanceGraph;
+        match graph {
+            MaintenanceGraph::View(view) => {
+                Ok(Self::View(Box::new(RootedPlan::unplaced(*view, revision)?)))
+            }
+            MaintenanceGraph::Migration(mappings) => Ok(Self::Migration(
+                super::migration::retained(mappings, &revision)?,
+            )),
+        }
+    }
+
+    pub(crate) fn program(&self) -> Program<'_> {
+        match self {
+            Self::View(view) => Program(vec![Branch::view(view)]),
+            Self::Migration(extents) => super::migration::program(extents),
+        }
+    }
+}
+
 // Shared interpretation for local replay and database-backed subscriptions.
 // A cold worker reconstructs memberships from the last committed snapshot,
 // independent of the length of the retained history.

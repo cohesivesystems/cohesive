@@ -1,5 +1,7 @@
 """Crash boundaries with two independent PostgreSQL servers and a fresh worker per call."""
 from concurrent.futures import ThreadPoolExecutor
+from copy import deepcopy
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -9,18 +11,33 @@ import tempfile
 from fulfillment.check import temporary_postgres
 
 
-def exercise(host, cases):
+def canonical(value):
+    return json.dumps(value, separators=(",", ":"), sort_keys=True, ensure_ascii=False).encode()
+
+
+def exercise(host, lean, package, cases):
     with temporary_postgres("postgres:17-alpine") as (provider, source), \
             temporary_postgres("postgres:17-alpine") as (target, publication), \
             tempfile.TemporaryDirectory() as tmp:
-        env = dict(os.environ, COHESIVE_RESOURCE_events=provider, COHESIVE_RESOURCE_warehouse=target)
-        for kind, plan, fixture, setup in cases:
-            name = setup["name"]
+        env = dict(os.environ, COHESIVE_RESOURCE_events=provider,
+                   COHESIVE_RESOURCE_warehouse=target, COHESIVE_RESOURCE_alias=target)
+        for entry, fixture, graph in cases:
+            config = Path(tmp) / (Path(entry).stem + ".cohesive")
+            subprocess.run([host.with_name("cohesive"), "subscription", entry, config],
+                           cwd=lean, check=True, timeout=90)
+            model = json.loads(config.read_bytes())["model"]
+            setup = model["subscription"]
+            name = setup["target"]["id"]
+            # The subscription uses the same logical graph as offline replay,
+            # without its MongoDB transfer or table acquisition configuration.
+            assert setup["maintain"] == graph
+            revision = hashlib.sha256(canonical(graph)).hexdigest()
             request, *expected = map(json.loads, fixture)
             baseline, pages = request["baseline"], request["pages"]
-            config = Path(tmp) / name
-            config.write_bytes(json.dumps(setup).encode())
-            cmd = [host, kind, plan, "subscription"]
+            cmd = [host, "subscription"]
+
+            def changed(**fields):
+                return package(canonical(dict(model, subscription=dict(setup, **fields))))
 
             def run(*args, value=None, error=None, settings=config):
                 proc = subprocess.run([*cmd, settings, *args], env=env, capture_output=True, text=True,
@@ -41,7 +58,7 @@ def exercise(host, cases):
                 assert state["through"] == index and state["epoch"] == epoch, state
                 assert state["result"]["extents"] == extents, state
                 assert state["result"]["checkpoints"] == positions, state
-                assert state["result"]["revision"] == json.loads(plan.read_bytes())["sha256"]
+                assert state["result"]["revision"] == revision
 
             epoch = run("retain", value=baseline)["epoch"]
             assert run("retain", value=baseline)["epoch"] == epoch
@@ -54,13 +71,31 @@ def exercise(host, cases):
             initial = run("provision")
             compare(initial, 0)
             assert run("provision") == initial
-            other = Path(tmp) / (name + "-reader")
-            other.write_text(json.dumps(dict(setup, name=name + "-reader", settlement="cursor")))
+            other = changed(target=dict(setup["target"], id=name + "-reader"), settlement="cursor")
             run("poll", settings=other, error="missing or incompatible subscription")
             compare(run("provision", settings=other), 0)
-            changed = Path(tmp) / "changed"
-            changed.write_text(json.dumps(dict(setup, settlement="cursor")))
-            run("provision", settings=changed, error="incompatible subscription")
+            run("provision", settings=changed(settlement="cursor"), error="incompatible subscription")
+            run("status", settings=changed(target=dict(setup["target"], revision=2)),
+                error="incompatible subscription")
+            # A resource alias that happens to reach the same server cannot
+            # silently adopt an existing consumer's publication.
+            moved = deepcopy(model)
+            moved["placement"]["publication"]["postgres"] = "alias"
+            run("status", settings=package(canonical(moved)), error="incompatible subscription")
+            # Even a valid graph with identical names and a different revision
+            # cannot consume the old stream or load the previous checkpoint.
+            revised = deepcopy(graph)
+            projection = revised["migration"][0]["projection"] if "migration" in graph else revised["view"]
+            projection["target"]["revision"] += 1
+            stale = changed(maintain=revised)
+            run("status", settings=stale, error="incompatible subscription")
+            run("provision", settings=stale, error="incompatible retained source")
+            # A projection edit under the original revision must also be fenced.
+            projection["target"]["revision"] -= 1
+            columns = projection["root"]["columns"]
+            columns[1][1] = columns[0][1]
+            run("status", settings=changed(maintain=revised), error="incompatible subscription")
+            assert run("status") == initial
             # Reject a suppressed local checkpoint. Neither destination nor
             # receipt may advance even if the projection was fully evaluated.
             publication("""
@@ -117,7 +152,7 @@ def exercise(host, cases):
                 compare(state, i)
             assert run("status", settings=other) == done
             assert source(f"SELECT count(*) FROM cohesive_sync_receipts WHERE consumer='{name}-reader'") == "0"
-            if kind == "migration":
+            if "migration" in graph:
                 # Only rename one contributor to a shared customer. Failure
                 # of the derived extent blocks both extents and settlement.
                 rename = pages[2]["changes"][0]
@@ -131,7 +166,7 @@ def exercise(host, cases):
                 run("poll", error="retained page missing")
                 assert run("status") == done
             # Replacing the provider must never look like an idle source.
-            source(f"UPDATE cohesive_sync_sources SET contract='changed' WHERE stream='{setup['stream']}'")
+            source(f"UPDATE cohesive_sync_sources SET contract='changed' WHERE stream='{setup['source']}'")
             run("poll", error="retained source changed")
             assert run("status") == done
             publication(f"UPDATE cohesive_sync_publications SET state=state-'result' WHERE name='{name}'")

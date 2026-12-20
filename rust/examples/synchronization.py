@@ -81,8 +81,7 @@ def exercise(host, package, search, postgres):
 
     if postgres:
         import subscriptions
-        binding = json.loads(vectors("--run", "Examples/OrderSplit.lean", "subscription")[0])
-        subscriptions.exercise(host, [
-            ("migration", package(model), split, binding),
-            ("mapping-backfill", search, load, dict(binding, name="search", stream="loads")),
+        subscriptions.exercise(host, lean, package, [
+            ("Examples/OrderSplit.lean", split, {"migration": json.loads(model)["mappings"]}),
+            ("Tests/Nested.lean", load, {"view": json.loads(search.read_bytes())["model"]["mapping"]}),
         ])

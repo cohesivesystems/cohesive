@@ -227,6 +227,18 @@ fn keyed(query: Select, key: Expr) -> Check<String> {
     bounded(query.filter(predicate), &["owners", "limit"])
 }
 
+impl RootedPlan {
+    // The same projection can be backfilled from live providers or maintained
+    // from complete images. Both require all reads to come from that catalog.
+    pub(super) fn unplaced(mapping: super::RootedSpec, revision: String) -> Check<Self> {
+        let plan = Self::prepare(mapping, revision)?;
+        if plan.spec.sqlite.is_some() || plan.spec.page.is_some() || !plan.spec.lookups.is_empty() {
+            return Err("backfill requires unplaced roots and direct collections".into());
+        }
+        Ok(plan)
+    }
+}
+
 impl BackfillPlan {
     /// Admit an exact Lean artifact and prepare all SQL before connecting.
     /// # Errors
@@ -248,11 +260,8 @@ impl BackfillPlan {
         if !(1..=u32::MAX as u64).contains(&concurrent_reads) {
             return Err("invalid concurrent provider limit".into());
         }
-        let mapping = RootedPlan::prepare(mapping, frame.sha256)?;
+        let mapping = RootedPlan::unplaced(mapping, frame.sha256)?;
         let spec = &mapping.spec;
-        if spec.sqlite.is_some() || spec.page.is_some() || !spec.lookups.is_empty() {
-            return Err("backfill requires unplaced roots and direct collections".into());
-        }
         if !(1..=i32::MAX as u64).contains(&max_roots)
             || !(1..i32::MAX as u64).contains(&source_rows)
         {

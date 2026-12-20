@@ -177,7 +177,13 @@ private def delivery (m : Rooted.Mapping Load) (source : Path Inputs (.collectio
   IO.println (Lean.toJson (wire, keys)).compress
 
 -- The same Load Search relation is also an incremental state consumer.
-#guard (Synchronization.view search ⟨"load/search", 2⟩ "test").toOption.any fun (nodes, flows) =>
+def syncSearch := subscription "search" {
+  maintain := .view search ⟨"load/search", 2⟩ "test"
+  source := "loads"
+  settlement := .explicit
+}
+
+#guard syncSearch.graph.toOption.any fun (nodes, flows) =>
   nodes.size == 12 && flows.size == 11
 
 private def replaySearch : IO Unit := do
@@ -203,6 +209,12 @@ private def replaySearch : IO Unit := do
 
 def main (args : List String) : IO Unit := do
   let m ← IO.ofExcept (search.mapping "load/search" 2 "test")
+  if args == ["subscription"] then
+    let deployment ← IO.ofExcept (syncSearch.realize {
+      source := .postgres "events"
+      publication := .postgres "warehouse"
+    })
+    return ← IO.println (Lean.toJson deployment).compress
   if args == ["sync"] then return ← replaySearch
   if args == ["changes"] then
     for change in [Rooted.Change.insert a, .delete b, .update a b, .update b a,

@@ -24,7 +24,7 @@ fn delivery() -> Result<Vec<u8>, String> {
 
 #[cfg(feature = "databases")]
 async fn subscription(
-    mut worker: cohesive_host::PostgresSubscription<'_>,
+    worker: cohesive_host::PostgresSubscription,
     args: &[String],
 ) -> Result<(), String> {
     let resource = |name: &str| {
@@ -52,7 +52,7 @@ async fn subscription(
         [op] if op == "status" => worker.status(&resource(publication)?).await?,
         _ => {
             return Err(
-                "expected subscription BINDING retain|append EPOCH|provision|poll|status".into(),
+                "expected subscription FILE retain|append EPOCH|provision|poll|status".into(),
             );
         }
     };
@@ -64,16 +64,20 @@ async fn subscription(
 async fn main() -> Result<(), String> {
     let start = Instant::now();
     let args: Vec<_> = env::args().skip(1).collect();
+    #[cfg(feature = "databases")]
+    if let [cmd, path, rest @ ..] = args.as_slice()
+        && cmd == "subscription"
+    {
+        return subscription(
+            cohesive_host::PostgresSubscription::load(&read_file(path)?)?,
+            rest,
+        )
+        .await;
+    }
     if let [cmd, path, rest @ ..] = args.as_slice()
         && cmd == "migration"
     {
         let plan = cohesive_host::MigrationPlan::load(&read_file(path)?)?;
-        #[cfg(feature = "databases")]
-        if let [op, binding, args @ ..] = rest
-            && op == "subscription"
-        {
-            return subscription(plan.subscribe(&read_file(binding)?)?, args).await;
-        }
         match rest {
             [op] if op == "explain" => println!("{}", plan.explain()),
             [op] if op == "preview" => println!("{}", plan.preview(&delivery()?)?),
@@ -110,12 +114,6 @@ async fn main() -> Result<(), String> {
         && cmd == "mapping-backfill"
     {
         let plan = cohesive_host::BackfillPlan::load(&read_file(path)?)?;
-        #[cfg(feature = "databases")]
-        if let [op, binding, args @ ..] = rest
-            && op == "subscription"
-        {
-            return subscription(plan.subscribe(&read_file(binding)?)?, args).await;
-        }
         if rest == ["replay"] {
             println!("{}", plan.replay(&delivery()?)?);
             return Ok(());

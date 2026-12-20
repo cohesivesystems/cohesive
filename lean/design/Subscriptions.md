@@ -8,17 +8,60 @@ acknowledgement after that commit. A failed poll can therefore mean **the
 result is already visible and settlement is still due**. Inspect `status`
 or retry `poll` with the original binding.
 
-## Declare and run OrderSplit
+## Declare a subscription
 
-The [example](../Examples/OrderSplit.lean) uses the same projections,
-identities and coverage checks as the offline migration. Lean declares
-the consumer, retained stream, source resource, publication resource and
-settlement policy.
+[Issue #1229](https://github.com/cohesivesystems/cohesive/issues/1229)
+separates the logical consumer from the resources used to run it. The
+[OrderSplit example](../Examples/OrderSplit.lean) uses the same projections,
+identities and coverage checks as the offline migration.
 
 ```lean
-def subscription :=
-  Synchronization.subscribe "orders" "sales_v4" "events" "warehouse" .explicit
+def destinations := [extract.extent, embed.extent]
+def maintenance := Synchronization.migration destinations
+
+def syncOrders := subscription "orders" {
+  maintain := maintenance
+  source := "sales_v4"
+  settlement := .explicit
+}
+
+def deployment := syncOrders.realize {
+  source := .postgres "events"
+  publication := .postgres "warehouse"
+}
 ```
+
+The source `sales_v4` identifies a retained logical catalog. Its feeds are
+derived from the roles in the projections. Both branches consume the same
+orders feed. The resource `events` supplies that catalog at this deployment.
+The entire publication belongs to `warehouse`. This adapter can supply a
+local cursor or an explicit provider receipt. Credentials belong to the host.
+
+A [single view](../Tests/Nested.lean) uses the same declaration.
+
+```lean
+def syncSearch := subscription "search" {
+  maintain := .view search ⟨"load/search", 2⟩ "test"
+  source := "loads"
+  settlement := .explicit
+}
+```
+
+`syncOrders.graph` and `syncOrders.lower` both validate the consumer and
+link the flows. Inspect the graph with
+`lake env lean --run Examples/OrderSplit.lean graph`. Independent consumers
+share source ports and have separate publication identities. Only explicit
+settlement creates outbound receipt flows. A cursor-only subscription
+still commits progress with its results.
+
+The executable graph is encoded by its typed roots, either a view or the
+complete set of migration mappings. The compiler derives the port graph
+and the Rust interpreter derives its working plan from those same roots.
+No separately editable edge list, backfill tables or offline MongoDB
+target is needed. Changing the placement leaves the logical subscription
+unchanged. A deployed checkpoint remains tied to its original placement.
+
+## Run OrderSplit
 
 Run from `lean/` with `jq` and two PostgreSQL URLs supplied in
 `COHESIVE_RESOURCE_events` and `COHESIVE_RESOURCE_warehouse`. The databases
@@ -30,11 +73,11 @@ lake build
 cargo build --manifest-path ../rust/Cargo.toml --locked --features databases --bins
 bin=../rust/target/debug
 work=$(mktemp -d)
-"$bin/cohesive" migration Examples/OrderSplit.lean "$work/orders.cohesive"
-lake env lean --run Examples/OrderSplit.lean subscription > "$work/binding.json"
+"$bin/cohesive" subscription Examples/OrderSplit.lean "$work/orders.cohesive"
+jq '.model | {consumer:.subscription.target, placement}' "$work/orders.cohesive"
 lake env lean --run Examples/OrderSplit.lean replay > "$work/input.json"
 orders_subscription() {
-  "$bin/cohesive-runtime" migration "$work/orders.cohesive" subscription "$work/binding.json" "$@"
+  "$bin/cohesive-runtime" subscription "$work/orders.cohesive" "$@"
 }
 epoch=$(jq -c '.baseline' "$work/input.json" | orders_subscription retain | jq -r .epoch)
 orders_subscription provision
@@ -47,10 +90,29 @@ orders_subscription status | jq '{through,pending,checkpoints:.result.checkpoint
 
 After both commits, `through` is 2, each changed input is at position 1
 and `pending` is null. `result.extents` contains both customers and orders.
-The latest page's affected roots are in `result.trace`. A Load Search
-view uses `mapping-backfill FILE subscription BINDING` with the same
-operations. The Rust API exposes `BackfillPlan::subscribe` and
-`MigrationPlan::subscribe` under the `databases` feature.
+The latest page's affected roots are in `result.trace`. The Rust API
+is `PostgresSubscription::load(artifact_bytes)` under the `databases`
+feature. The compiler passes `subscription` to the Lean entry point so
+the same module can also export its offline migration.
+
+## Revisions and upgrades
+
+- `revision` on the declaration defaults to 1. Increase it explicitly for
+  a revised consumer contract. An ID and revision alone cannot establish
+  that the deployed projection is unchanged.
+- `result.revision` fingerprints the complete maintenance roots, including
+  projection locations. The retained contract also pins the logical stream,
+  provider profile and source resource. Independent readers of those same
+  roots can share one log.
+- The publication and provider receipts pin the exact deployment artifact,
+  including both resources, consumer identity and settlement policy.
+  Recompiling a changed declaration cannot silently reuse old progress.
+
+This replaces the experimental two-file interface from #1228. Its bindings
+and checkpoints are incompatible with this profile. For an upgrade, retain
+a trusted baseline under a fresh stream, provision a fresh consumer and
+reconcile the new publication before changing readers. No operation here
+automatically resets or migrates a previous checkpoint.
 
 ## What a restart observes
 
@@ -100,8 +162,12 @@ transaction or guarantee of a single network delivery.
 
 The ordering follows the C# [rooted coordinator](https://github.com/cohesivesystems/cohesive/pull/709)
 and [feed adapters](https://github.com/cohesivesystems/cohesive/pull/1217).
-C# also handles provider-specific starting positions, opaque resume tokens
-and idle watermark advancement. This profile uses a caller-supplied
+The C# builder checks input coverage, plan revision and provider evidence
+at binding. This implementation derives every feed from the selected graph
+and admits one retained PostgreSQL provider profile. The source and target
+are separately named. Arbitrary per-input providers, negotiated delivery
+bounds, opaque resume tokens and idle watermark advancement remain C#
+capabilities outside this profile. This profile uses a caller-supplied
 baseline and retained PostgreSQL log with one global page per poll.
 Capture must cover every committed change after the baseline. The adapter
 cannot detect omitted changes in a contiguous log or make independent

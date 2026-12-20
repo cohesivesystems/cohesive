@@ -116,8 +116,18 @@ def replay : Except String Wire.Runtime.SyncReplay := do
     .update ("A", "Atlas", ()) ("A", "Map", ())]
   Synchronization.replay (db := Sales) fixture [change, correction]
 
-/-- Consume the same retained log independently of offline MongoDB transfer. -/
-def subscription := Synchronization.subscribe "orders" "sales_v4" "events" "warehouse" .explicit
+/-- One logical consumer of both destination relations. -/
+def syncOrders := subscription "orders" {
+  maintain := maintenance
+  source := "sales_v4"
+  settlement := .explicit
+}
+
+/-- Place continuous maintenance independently of the offline transfer. -/
+def deployment := syncOrders.realize {
+  source := .postgres "events"
+  publication := .postgres "warehouse"
+}
 
 end OrderSplit
 
@@ -126,8 +136,8 @@ def main (args : List String) : IO Unit := do
   match args with
   | [] => IO.println (Lean.toJson (← IO.ofExcept OrderSplit.plan)).compress
   | ["graph"] =>
-    let (nodes, flows) ← IO.ofExcept OrderSplit.maintenance
+    let (nodes, flows) ← IO.ofExcept OrderSplit.syncOrders.graph
     IO.println (Lean.Json.mkObj [("nodes", Lean.toJson nodes), ("flows", Lean.toJson flows)]).compress
-  | ["subscription"] => IO.println (Lean.toJson (← IO.ofExcept OrderSplit.subscription)).compress
+  | ["subscription"] => IO.println (Lean.toJson (← IO.ofExcept OrderSplit.deployment)).compress
   | ["replay"] => IO.println (Lean.toJson (← IO.ofExcept OrderSplit.replay)).compress
   | _ => throw (IO.userError "expected graph, subscription, replay or no argument")

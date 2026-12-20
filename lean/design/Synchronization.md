@@ -43,7 +43,17 @@ once. The following declaration derives the maintenance graph.
 ```lean
 def destinations := [extract.extent, embed.extent]
 def maintenance := Synchronization.migration destinations
+
+def syncOrders := subscription "orders" {
+  maintain := maintenance
+  source := "sales_v4"
+  settlement := .explicit
+}
 ```
+
+`maintenance.graph` describes the transformation before binding.
+`syncOrders.graph` scopes publication and settlement to the consumer.
+[Realization](Subscriptions.md) selects the physical resources separately.
 
 For the [Load Search relation](../Tests/Nested.lean), the equivalent entry
 point is `Synchronization.view search ⟨"load/search", 2⟩ "test"`. The view

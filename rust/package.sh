@@ -15,8 +15,13 @@ export PATH="$out/release:$PATH"
       freighthttp) lake env lean --run "$entry" > "$out/freight-http.json" ;;
       atomic|batched|byscopesku|bysku|durablefulfillment|durablemixed|import|invoke|mixed|mixedsaga|receivers|remainder|saga|scoped|serialized)
         cohesive deployment "$entry" "$out/$name.cohesive" ;;
+      migration|ordersplit)
+        cohesive migration "$entry" "$out/$name.cohesive"
+        if [[ "$name" == ordersplit ]]; then
+          cohesive subscription "$entry" "$out/$name-subscription.cohesive"
+        fi ;;
       freight) continue ;; # Single-request profile consumed by the freight example.
-      availability|cutover|demand|flows|history|interactions|picking|reassignment) continue ;; # Libraries or graph inspection only.
+      availability|configurationsync|cutover|demand|flows|history|interactions|multiplex|picking|protocols|reassignment) continue ;; # Libraries or graph inspection only.
       benchmark) continue ;; # Shared application. Two entry points below.
       benchmarkdeployment) cohesive deployment "$entry" "$out/benchmark.cohesive" ;;
       orderqueries|durablepacking|benchmarkapplication) cohesive build "$entry" "$out/$name.cohesive" ;;

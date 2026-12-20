@@ -97,7 +97,9 @@ private def browserNames : List Name := [``Wire.Runtime.Preview, ``Wire.Runtime.
 
 private def pageNames : List Name :=
   [``Wire.Runtime.PageInfo, ``Wire.Runtime.CursorPage, ``Wire.Runtime.RootedCheckpoint,
-   ``Wire.Runtime.RootedStatus, ``Wire.Runtime.SourceSettlement, ``Wire.Runtime.Subscription,
+   ``Wire.Runtime.RootedStatus, ``Wire.Runtime.SourceSettlement, ``Wire.Runtime.MaintenanceGraph,
+   ``Wire.Runtime.Subscription, ``Wire.Runtime.SubscriptionStore,
+   ``Wire.Runtime.SubscriptionPlacement, ``Wire.Runtime.SubscriptionDeployment,
    ``Wire.Runtime.SubscriptionState]
 
 private def runtimeNames : List Name := dispatchNames ++ browserNames ++ pageNames ++
@@ -293,6 +295,7 @@ private def operand (parent ctor : Name) (ty result : Expr) (params : Array Expr
   if parent == ``Workflow.Iteration && ty.isConstOf ``Nat then return "std::num::NonZeroU32"
   if [``Cohesive.Bounds.length, ``Wire.Test.length, ``Wire.Test.count].contains ctor &&
       ty.isConstOf ``Nat then return "u32"
+  if parent == ``Wire.Runtime.MaintenanceGraph && ty.isConstOf ``Wire.RootedSpec then return "Box<RootedSpec>"
   if parent == ``Wire.Kind && (← isDefEq ty (mkConst ``Wire.Layout)) then return "Box<Shape>"
   -- Stream.published references the contract already linked from its command.
   if parent == ``Cohesive.Storage.Stream && ty.isConstOf ``Cohesive.EventContract then return "Target"
@@ -483,6 +486,7 @@ private def runtimeModule : MetaM String := do
     return guard ++ (← declaration n)
   return "pub(crate) mod runtime {\nuse serde::{Deserialize, Serialize};\n" ++
     "use crate::plan::Object;\n" ++
+    "#[cfg(feature = \"databases\")]\nuse super::{RootedSpec, SchemaMapping, Target};\n" ++
     "#[cfg(feature = \"host\")]\npub(crate) const REVISION_HEADER: &str = " ++
       reprStr Wire.Runtime.revisionHeader ++ ";\n" ++
     "#[cfg(feature = \"host\")]\npub(crate) const SYNC_LIMIT: usize = " ++ toString Wire.Runtime.syncLimit ++ ";\n" ++

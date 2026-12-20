@@ -4,14 +4,13 @@
 mod feed;
 
 use super::{Json, PgConnection, Result, connect, database};
-use crate::{
-    BackfillPlan, MigrationPlan,
-    plan::{
-        Object, fingerprint,
-        rooted::Program,
-        runtime::{SourceSettlement, Subscription, SubscriptionState, SyncPage},
-        strict, valid_id,
+use crate::plan::{
+    Artifact, Object, fingerprint,
+    rooted::MaintenancePlan,
+    runtime::{
+        SourceSettlement, SubscriptionDeployment, SubscriptionState, SubscriptionStore, SyncPage,
     },
+    strict, valid_id,
 };
 use serde_json::json;
 use sqlx::{Connection, Postgres, Transaction};
@@ -29,32 +28,17 @@ enum Access {
     Update,
 }
 
-/// A pinned projection and two named PostgreSQL resources. Each call
-/// reacquires durable progress. Borrowed plans contain no credentials.
-pub struct PostgresSubscription<'a> {
-    program: Program<'a>,
-    binding: Subscription,
+/// A self-contained subscription, including its checked maintenance graph.
+/// Credentials and mutable progress remain outside the deployment artifact.
+pub struct PostgresSubscription {
+    plan: MaintenancePlan,
+    name: String,
+    stream: String,
+    settlement: SourceSettlement,
+    source: String,
+    publication: String,
     contract: String,
     pin: String,
-}
-
-impl BackfillPlan {
-    /// Bind an independent consumer of retained complete images for this view.
-    /// # Errors
-    /// Rejects malformed Lean placement or invalid resource and consumer names.
-    pub fn subscribe(&self, binding: &[u8]) -> Result<PostgresSubscription<'_>> {
-        PostgresSubscription::bind(self.maintenance(), binding)
-    }
-}
-
-impl MigrationPlan {
-    /// Maintain all destinations in one PostgreSQL shadow publication.
-    /// This grants no MongoDB cutover or application write authority.
-    /// # Errors
-    /// Rejects malformed Lean placement or invalid resource and consumer names.
-    pub fn subscribe(&self, binding: &[u8]) -> Result<PostgresSubscription<'_>> {
-        PostgresSubscription::bind(self.maintenance(), binding)
-    }
 }
 
 // Confirmed writes must survive a server restart under PostgreSQL's normal
@@ -72,33 +56,46 @@ fn status(state: &SubscriptionState) -> Json {
     json!({"epoch":state.epoch,"through":state.through,"pending":state.pending,"result":state.result})
 }
 
-impl<'a> PostgresSubscription<'a> {
-    fn bind(program: Program<'a>, bytes: &[u8]) -> Result<Self> {
-        let binding: Subscription =
-            strict::request_object(bytes).map_err(|e| format!("subscription: {e}"))?;
-        for id in [
-            &binding.name,
-            &binding.stream,
-            &binding.source,
-            &binding.publication,
+impl PostgresSubscription {
+    /// Admit a Lean deployment before resolving either resource. The stream is
+    /// shared by consumers of one graph. Each publication also pins its exact
+    /// consumer revision, settlement policy and placement.
+    /// # Errors
+    /// Rejects changed bytes, invalid names, unsupported providers and incomplete
+    /// or incompatible mappings before any database I/O.
+    pub fn load(bytes: &[u8]) -> Result<Self> {
+        let (artifact, model) = Artifact::verified_parts(bytes)?;
+        let deployment: SubscriptionDeployment =
+            strict::request_object(model.as_bytes()).map_err(|e| format!("subscription: {e}"))?;
+        let pin = fingerprint(&json!(["subscription/1", artifact]).to_string());
+        let SubscriptionDeployment {
+            subscription,
+            placement,
+        } = deployment;
+        let SubscriptionStore::Postgres(source) = placement.source;
+        let SubscriptionStore::Postgres(publication) = placement.publication;
+        let name = subscription.consumer()?.to_owned();
+        let stream = subscription.source;
+        for (role, id) in [
+            ("name", &name),
+            ("source", &stream),
+            ("source resource", &source),
+            ("publication resource", &publication),
         ] {
             if !valid_id(id) || id.len() > 128 {
-                return Err("invalid subscription name".into());
+                return Err(format!("invalid subscription {role}"));
             }
         }
-        let contract = fingerprint(
-            &json!([
-                "retained/1",
-                program.revision(),
-                binding.stream,
-                binding.source
-            ])
-            .to_string(),
-        );
-        let pin = fingerprint(&json!([contract, binding]).to_string());
+        let revision = fingerprint(&json!(subscription.maintain).to_string());
+        let contract = fingerprint(&json!(["retained/2", revision, stream, source]).to_string());
+        let plan = MaintenancePlan::prepare(subscription.maintain, revision)?;
         Ok(Self {
-            program,
-            binding,
+            plan,
+            name,
+            stream,
+            settlement: subscription.settlement,
+            source,
+            publication,
             contract,
             pin,
         })
@@ -106,16 +103,16 @@ impl<'a> PostgresSubscription<'a> {
 
     /// Logical retained-source and publication resource names, respectively.
     pub fn resources(&self) -> (&str, &str) {
-        (&self.binding.source, &self.binding.publication)
+        (&self.source, &self.publication)
     }
 
     /// Install the provider tables and register the immutable position-zero catalog.
     /// # Errors
     /// A different baseline or revision requires a fresh stream.
-    pub async fn retain(&mut self, source: &str, bytes: &[u8]) -> Result<Json> {
+    pub async fn retain(&self, source: &str, bytes: &[u8]) -> Result<Json> {
         let snapshot: Object =
             strict::request_object(bytes).map_err(|e| format!("baseline: {e}"))?;
-        self.program.start(&snapshot)?;
+        self.plan.program().start(&snapshot)?;
         let mut db = connection(source).await?;
         sqlx::raw_sql(feed::INSTALL)
             .execute(&mut db)
@@ -139,12 +136,12 @@ impl<'a> PostgresSubscription<'a> {
     /// compatible subscriptions keep their current progress, including settlement.
     /// # Errors
     /// A missing source, changed binding or invalid catalog blocks provisioning.
-    pub async fn provision(&mut self, source: &str, publication: &str) -> Result<Json> {
+    pub async fn provision(&self, source: &str, publication: &str) -> Result<Json> {
         let (epoch, baseline) = self.baseline(&mut connection(source).await?).await?;
         let Json::Object(snapshot) = baseline else {
             return Err("invalid retained baseline".into());
         };
-        let result = self.program.start(&snapshot)?;
+        let result = self.plan.program().start(&snapshot)?;
         let initial = SubscriptionState {
             snapshot,
             result,
@@ -163,7 +160,7 @@ impl<'a> PostgresSubscription<'a> {
             "INSERT INTO public.cohesive_sync_publications(name,binding,state,digest)
              VALUES($1,$2,$3,$4) ON CONFLICT(name) DO NOTHING",
         )
-        .bind(&self.binding.name)
+        .bind(&self.name)
         .bind(&self.pin)
         .bind(&value)
         .bind(self.digest(&value))
@@ -202,7 +199,7 @@ impl<'a> PostgresSubscription<'a> {
             }
         };
         let (value, digest): (Json, String) = sqlx::query_as(query)
-            .bind(&self.binding.name)
+            .bind(&self.name)
             .bind(&self.pin)
             .fetch_optional(db)
             .await
@@ -213,7 +210,9 @@ impl<'a> PostgresSubscription<'a> {
         }
         let state: SubscriptionState =
             serde_json::from_value(value).map_err(|_| "invalid subscription state")?;
-        if state.result.revision != self.program.revision() || state.through > i64::MAX as u64 {
+        if state.result.revision != self.plan.program().revision()
+            || state.through > i64::MAX as u64
+        {
             return Err("incompatible subscription revision or position".into());
         }
         Ok((state, digest))
@@ -231,7 +230,7 @@ impl<'a> PostgresSubscription<'a> {
              WHERE name=$1 AND binding=$2 AND digest=$3
              RETURNING state=$4 AND digest=$5 AND binding=$2 AND name=$1",
         )
-        .bind(&self.binding.name)
+        .bind(&self.name)
         .bind(&self.pin)
         .bind(prior)
         .bind(&value)
@@ -265,7 +264,7 @@ impl<'a> PostgresSubscription<'a> {
         prior: &str,
     ) -> Result<Json> {
         if let Some(receipt) = state.pending.take() {
-            if self.binding.settlement != SourceSettlement::Explicit
+            if self.settlement != SourceSettlement::Explicit
                 || receipt != self.digest(&json!(state))
             {
                 return Err("incompatible settlement identity".into());
@@ -284,7 +283,7 @@ impl<'a> PostgresSubscription<'a> {
     /// # Errors
     /// Redeliver after failure. Publication may already have committed even
     /// when the source or the final confirmation is unavailable.
-    pub async fn poll(&mut self, source: &str, publication: &str) -> Result<Json> {
+    pub async fn poll(&self, source: &str, publication: &str) -> Result<Json> {
         let mut db = connection(publication).await?;
         let mut provider = connection(source).await?;
         let mut tx = db.begin().await.map_err(database)?;
@@ -301,14 +300,14 @@ impl<'a> PostgresSubscription<'a> {
         };
         // Reconstruct the dependency index from the durable working set. The
         // next page must never build on a projection inconsistent with that set.
-        if self.program.start(&state.snapshot)?.extents != state.result.extents {
+        let mut program = self.plan.program();
+        if program.start(&state.snapshot)?.extents != state.result.extents {
             return Err("subscription publication mismatch".into());
         }
         state.result.trace.clear();
-        self.program
-            .advance(&mut state.snapshot, &mut state.result, &page)?;
+        program.advance(&mut state.snapshot, &mut state.result, &page)?;
         state.through += 1;
-        if self.binding.settlement == SourceSettlement::Explicit {
+        if self.settlement == SourceSettlement::Explicit {
             state.pending = Some(self.digest(&json!(state)));
         }
         self.save(tx, &prior, &state).await?;

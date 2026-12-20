@@ -32,7 +32,7 @@ CREATE TABLE IF NOT EXISTS public.cohesive_sync_receipts(
     PRIMARY KEY(epoch,consumer)
 );"#;
 
-impl PostgresSubscription<'_> {
+impl PostgresSubscription {
     // A retry must observe the exact original baseline. Never reset an existing tail.
     pub(super) async fn seed(&self, db: &mut PgConnection, baseline: Json) -> Result<String> {
         let epoch: Option<String> = sqlx::query_scalar(
@@ -40,7 +40,7 @@ impl PostgresSubscription<'_> {
              VALUES($1,$2,$3) ON CONFLICT(stream) DO UPDATE SET stream=s.stream
              WHERE s.contract=$2 AND s.baseline=$3 RETURNING epoch::text",
         )
-        .bind(&self.binding.stream)
+        .bind(&self.stream)
         .bind(&self.contract)
         .bind(baseline)
         .fetch_optional(db)
@@ -54,7 +54,7 @@ impl PostgresSubscription<'_> {
             "SELECT epoch::text,baseline FROM public.cohesive_sync_sources
              WHERE stream=$1 AND contract=$2",
         )
-        .bind(&self.binding.stream)
+        .bind(&self.stream)
         .bind(&self.contract)
         .fetch_optional(db)
         .await
@@ -68,7 +68,7 @@ impl PostgresSubscription<'_> {
         epoch: &str,
         page: SyncPage,
     ) -> Result<i64> {
-        let input = self.program.input(&page)?;
+        let input = self.plan.program().input(&page)?;
         let position = i64::try_from(page.position)
             .ok()
             .filter(|n| *n > 0)
@@ -80,7 +80,7 @@ impl PostgresSubscription<'_> {
             "SELECT tail FROM public.cohesive_sync_sources
              WHERE stream=$1 AND contract=$2 AND epoch=$3::text::uuid FOR UPDATE",
         )
-        .bind(&self.binding.stream)
+        .bind(&self.stream)
         .bind(&self.contract)
         .bind(epoch)
         .fetch_optional(&mut *tx)
@@ -143,7 +143,7 @@ impl PostgresSubscription<'_> {
              LEFT JOIN public.cohesive_sync_pages p ON s.epoch=p.epoch AND p.ordinal=$4
              WHERE s.stream=$1 AND s.contract=$2 AND s.epoch=$3::text::uuid",
         )
-        .bind(&self.binding.stream)
+        .bind(&self.stream)
         .bind(&self.contract)
         .bind(epoch)
         .bind(through.checked_add(1).ok_or("retained log exhausted")?)
@@ -184,10 +184,10 @@ impl PostgresSubscription<'_> {
              RETURNING epoch=$1::text::uuid AND consumer=$2 AND ordinal=$3 AND receipt=$4 AND binding=$7",
         )
         .bind(epoch)
-        .bind(&self.binding.name)
+        .bind(&self.name)
         .bind(through)
         .bind(receipt)
-        .bind(&self.binding.stream)
+        .bind(&self.stream)
         .bind(&self.contract).bind(&self.pin)
         .fetch_optional(&mut *tx)
         .await
@@ -200,10 +200,10 @@ impl PostgresSubscription<'_> {
                    AND s.stream=$5 AND s.contract=$6 AND s.tail >= $3 AND r.binding=$7)",
             )
             .bind(epoch)
-            .bind(&self.binding.name)
+            .bind(&self.name)
             .bind(through)
             .bind(receipt)
-            .bind(&self.binding.stream)
+            .bind(&self.stream)
             .bind(&self.contract)
             .bind(&self.pin)
             .fetch_one(&mut *tx)

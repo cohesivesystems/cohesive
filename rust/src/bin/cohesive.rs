@@ -50,17 +50,20 @@ impl Compiler {
     }
     /// The profile selects only the projection. Never inherit one from the shell.
     fn artifact(&self) -> Result<String, String> {
+        self.export(&[])
+    }
+
+    fn export(&self, args: &[&str]) -> Result<String, String> {
         let started = Instant::now();
         let mut lean = Command::new("lean");
         lean.env_remove("COHESIVE_EXPORT_PROFILE");
         if self.framed {
             lean.env("COHESIVE_EXPORT_PROFILE", APPLICATION_PROFILE);
         }
-        let output = run(lean.env("LEAN_PATH", &self.lean_path).args([
-            "-DwarningAsError=true",
-            "--run",
-            &self.entry,
-        ]))?;
+        let output = run(lean
+            .env("LEAN_PATH", &self.lean_path)
+            .args(["-DwarningAsError=true", "--run", &self.entry])
+            .args(args))?;
         eprintln!("lean_verify_export={:?}", started.elapsed());
         let start = Instant::now();
         let artifact = if self.framed {
@@ -201,14 +204,25 @@ async fn drive() -> Result<(), String> {
             "schedule"
                 | "query"
                 | "deployment"
+                | "subscription"
                 | "migration"
                 | "mapping"
                 | "mapping-update"
                 | "mapping-backfill"
         )
     {
-        let artifact = Compiler::new(entry.clone())?.artifact()?;
-        if mode == "deployment" {
+        let compiler = Compiler::new(entry.clone())?;
+        let artifact = if mode == "subscription" {
+            compiler.export(&["subscription"])?
+        } else {
+            compiler.artifact()?
+        };
+        if mode == "subscription" {
+            #[cfg(feature = "databases")]
+            cohesive_host::PostgresSubscription::load(artifact.as_bytes())?;
+            #[cfg(not(feature = "databases"))]
+            return Err("subscription requires the databases feature".into());
+        } else if mode == "deployment" {
             #[cfg(feature = "databases")]
             cohesive_host::PostgresDeployment::load(artifact.as_bytes())?;
             #[cfg(not(feature = "databases"))]
@@ -230,7 +244,7 @@ async fn drive() -> Result<(), String> {
     }
     const DEFAULT_ENTRY: &str = "Examples/Fleet.lean";
     let usage = format!(
-        "usage: cohesive dev|verify|build [--browser] [--framed] [{DEFAULT_ENTRY}] [fleet.cohesive (build only)] or cohesive dev ENTRY DEPLOYMENT PINS or cohesive types|inspect|preview-data FILE or cohesive workflow-types|view-types DEPLOYMENT or cohesive schedule|query|deployment|migration|mapping|mapping-update|mapping-backfill ENTRY FILE"
+        "usage: cohesive dev|verify|build [--browser] [--framed] [{DEFAULT_ENTRY}] [fleet.cohesive (build only)] or cohesive dev ENTRY DEPLOYMENT PINS or cohesive types|inspect|preview-data FILE or cohesive workflow-types|view-types DEPLOYMENT or cohesive schedule|query|deployment|subscription|migration|mapping|mapping-update|mapping-backfill ENTRY FILE"
     );
     let Some(mode) = args.first() else {
         return Err(usage);

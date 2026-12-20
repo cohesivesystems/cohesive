@@ -7,7 +7,11 @@ use super::{
 use crate::plan::codec::{
     MappingLookup, MappingSource, MigrationIdentity, MigrationPin, Shape, Target,
 };
-use crate::plan::{codec::MigrationSpec, fingerprint, query::sql::rooted};
+use crate::plan::{
+    codec::{MigrationSpec, SchemaMapping},
+    fingerprint,
+    query::sql::rooted,
+};
 use std::collections::BTreeMap;
 
 pub(crate) const ROWS: usize = 1000;
@@ -66,7 +70,7 @@ impl Cut {
     }
 }
 
-struct Extent {
+pub(crate) struct Extent {
     relation: RootedPlan,
     target: Target,
     key: String,
@@ -231,6 +235,62 @@ pub(super) fn check_rows(input: &MappingSource, rows: &[Json]) -> Check<()> {
     Ok(())
 }
 
+// Offline acquisition and continuous maintenance admit exactly the same
+// projection contracts. Table bindings and write batches belong only to the former.
+fn prepare(mappings: Vec<SchemaMapping>, revision: &str) -> Check<(Vec<Extent>, Target)> {
+    let source_schema = mappings
+        .first()
+        .ok_or("missing destination extent")?
+        .source_schema
+        .clone();
+    let mut extents: Vec<Extent> = Vec::new();
+    for m in mappings {
+        for target in [&m.source_schema, &m.target_schema, &m.projection.target] {
+            check_target(target)?;
+            if target.id.trim_ascii().is_empty() || target.id.contains('\0') {
+                return Err("invalid migration reference".into());
+            }
+        }
+        if m.source_schema != source_schema
+            || extents.iter().any(|e| {
+                e.target.id == m.target_schema.id
+                    || e.relation.spec.target.id == m.projection.target.id
+            })
+        {
+            return Err("mixed source revisions or duplicate destination or mapping".into());
+        }
+        let extent = Extent {
+            relation: RootedPlan::prepare(m.projection, revision.to_owned())?,
+            target: m.target_schema,
+            key: m.key,
+            identity: m.identity,
+            fields: m.fields,
+        };
+        extent
+            .validate()
+            .map_err(|e| format!("{}: {e}", extent.target.id))?;
+        extents.push(extent);
+    }
+    Ok((extents, source_schema))
+}
+
+#[cfg(feature = "databases")]
+pub(super) fn retained(mappings: Vec<SchemaMapping>, revision: &str) -> Check<Vec<Extent>> {
+    let (extents, _) = prepare(mappings, revision)?;
+    inputs(&extents)?;
+    Ok(extents)
+}
+
+#[cfg(feature = "host")]
+pub(super) fn program(extents: &[Extent]) -> super::sync::Program<'_> {
+    super::sync::Program(
+        extents
+            .iter()
+            .map(|e| super::sync::Branch::migration(&e.relation, &e.target.id, &e.key))
+            .collect(),
+    )
+}
+
 impl MigrationPlan {
     /// Resolve input names, required paths, identity and target coverage before I/O.
     /// # Errors
@@ -240,45 +300,19 @@ impl MigrationPlan {
         let Exact(raw) = serde_json::from_str(frame.model.get()).map_err(|e| e.to_string())?;
         let spec: MigrationSpec =
             serde_json::from_value(raw).map_err(|e| format!("migration: {e}"))?;
-        let source_schema = spec
+        // Offline cut comparison excludes authoring locations. A subscription
+        // instead pins the complete maintenance graph, including provenance.
+        let semantic = spec
             .mappings
-            .first()
-            .ok_or("missing destination extent")?
-            .source_schema
-            .clone();
-        let mut extents: Vec<Extent> = Vec::new();
-        let mut semantic = Vec::new();
-        for m in spec.mappings {
-            for target in [&m.source_schema, &m.target_schema, &m.projection.target] {
-                check_target(target)?;
-                if target.id.trim_ascii().is_empty() || target.id.contains('\0') {
-                    return Err("invalid migration reference".into());
-                }
-            }
-            if m.source_schema != source_schema
-                || extents.iter().any(|e| {
-                    e.target.id == m.target_schema.id
-                        || e.relation.spec.target.id == m.projection.target.id
-                })
-            {
-                return Err("mixed source revisions or duplicate destination or mapping".into());
-            }
-            let mut logical = json!(m);
-            logical["projection"]["source"] = Json::Null;
-            semantic.push(logical);
-            let extent = Extent {
-                relation: RootedPlan::prepare(m.projection, frame.sha256.clone())?,
-                target: m.target_schema,
-                key: m.key,
-                identity: m.identity,
-                fields: m.fields,
-            };
-            extent
-                .validate()
-                .map_err(|e| format!("{}: {e}", extent.target.id))?;
-            extents.push(extent);
-        }
+            .iter()
+            .map(|m| {
+                let mut logical = json!(m);
+                logical["projection"]["source"] = Json::Null;
+                logical
+            })
+            .collect();
         let mapping = fingerprint(&Json::Array(semantic).to_string());
+        let (extents, source_schema) = prepare(spec.mappings, &frame.sha256)?;
         let destination = spec.mongo;
         let source = spec
             .postgres
@@ -376,12 +410,7 @@ impl MigrationPlan {
 
     #[cfg(feature = "host")]
     pub(crate) fn maintenance(&self) -> super::sync::Program<'_> {
-        let branches = self
-            .extents
-            .iter()
-            .map(|e| super::sync::Branch::migration(&e.relation, &e.target.id, &e.key))
-            .collect();
-        super::sync::Program(branches)
+        program(&self.extents)
     }
 
     /// Evaluate a complete input locally with the same checks as a live transfer.
@@ -477,27 +506,43 @@ mod tests {
 
     #[cfg(feature = "databases")]
     #[test]
-    fn admit_only_complete_subscription_bindings_before_connecting() {
-        let plan = admit(&model()).unwrap();
-        let binding = json!({"name":"orders-1","stream":"sales_v4","source":"events",
-            "publication":"warehouse","settlement":"explicit"});
-        let worker = plan.subscribe(binding.to_string().as_bytes()).unwrap();
-        assert_eq!(worker.resources(), ("events", "warehouse"));
-        for (field, value) in [
-            ("name", json!("")),
-            ("stream", json!("a".repeat(129))),
-            ("source", json!("postgres://localhost")),
-            ("publication", json!("unsafe/name")),
-            ("settlement", json!("bestEffort")),
-            ("reset", json!(true)),
+    fn admit_only_complete_subscription_deployments_before_connecting() {
+        let deployment = json!({
+            "subscription": {
+                "target":{"id":"orders-1","revision":1}, "source":"sales_v4",
+                "settlement":"explicit","maintain":{"migration":model()["mappings"]}
+            },
+            "placement":{"source":{"postgres":"events"},"publication":{"postgres":"warehouse"}}
+        });
+        let load = |value: &Json| {
+            crate::PostgresSubscription::load(
+                crate::package(&value.to_string()).unwrap().as_bytes(),
+            )
+        };
+        assert_eq!(
+            load(&deployment).unwrap().resources(),
+            ("events", "warehouse")
+        );
+        for (path, value) in [
+            ("/subscription/target/id", json!("")),
+            ("/subscription/target/revision", json!(0)),
+            ("/subscription/source", json!("a".repeat(129))),
+            ("/placement/source/postgres", json!("postgres://localhost")),
+            ("/placement/publication", json!({"mongo":"unsafe"})),
+            ("/subscription/settlement", json!("bestEffort")),
+            ("/subscription/maintain", json!({})),
+            ("/subscription/maintain/migration", json!([])),
+            ("/subscription/maintain/migration/0/key", json!("qty")),
+            (
+                "/subscription/maintain/migration/0/projection/target/revision",
+                json!(0),
+            ),
         ] {
-            let mut invalid = binding.clone();
-            invalid[field] = value;
-            assert!(
-                plan.subscribe(invalid.to_string().as_bytes()).is_err(),
-                "{field}"
-            );
+            let mut invalid = deployment.clone();
+            *invalid.pointer_mut(path).unwrap() = value;
+            assert!(load(&invalid).is_err(), "{path}");
         }
+        assert!(load(&model()).is_err());
     }
 
     #[test]
