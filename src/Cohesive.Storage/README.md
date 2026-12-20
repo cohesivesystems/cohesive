@@ -931,3 +931,41 @@ returns null. Incomplete capture or an exceeded bound fails closed. Only
 include data the caller may see in the returned proposals. Test examples
 cover independent counters, hidden writes, rollback and storage reopen in
 [FieldReconciliationTests](../Cohesive.Tests/Storage/FieldReconciliationTests.cs).
+
+### Conditional sources and time
+
+A preferred catalog title may be usable only on a premium listing and
+for 24 hours from publication. Pass the same instant to each field.
+
+```csharp
+var titles = new FieldReconciliation<Listing, string>("title", "titles/v2", absent: "")
+    .PreferOverride("editor", x => x.Title, x => x.Editor)
+    .Prefer("catalog", x => x.Catalog, x => x.CatalogVersion)
+    .When("catalog", x => x.Tier, "premium", "tier")
+    .FreshFor("catalog", x => x.Issued, TimeSpan.FromHours(24))
+    .Prefer("vendor", x => x.Vendor, x => x.VendorVersion);
+var live = titles.Resolve(listing, asOf);
+var prior = titles.Explain(snapshot, asOf);
+```
+
+Only present proposals compete. A failed condition records its source
+and the first failure code in declaration order. Use
+`decision.Excluded.IsDefaultOrEmpty` before enumerating. Passing no clock
+to a time-dependent rule throws. Issuance uses positive Unix seconds.
+Zero means `unknown-time`. Times before issuance give `not-yet-effective`.
+At issuance plus the window a proposal becomes `expired`. Store the
+original source time alongside the value, preserving it on retries and
+unrelated edits. A decision depends on both the revision and the evaluation
+instant. A clock tick creates no history entry.
+
+For PostgreSQL, keep the old fields first when extending an existing audit.
+Apply the old capture declaration, then the new rule's capture to append
+dependencies. After preparing the new columns and before binding, call
+`await bindings.ExtendAuditAsync(db, priorAudit, defaults)` with the exact
+old convention and a dictionary of scalar legacy defaults by canonical
+field name. The upgrade checks the prior trigger, layout and live suffix
+values under a source lock, then appends the defaults to retained snapshots
+and replaces capture atomically. It skips missing installations and checks
+already upgraded ones. Allow for a full history rewrite. Use only with
+ordinary entity audit and drained older writers. Keep the old rule for
+legacy revisions. Never infer a past publication time from migration time.

@@ -1,6 +1,7 @@
 using System.Collections.Immutable;
 using System.Linq.Expressions;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 using Cohesive.Model;
 
 namespace Cohesive.Storage;
@@ -8,10 +9,19 @@ namespace Cohesive.Storage;
 /// <summary>A present proposal. Null revision means the field's source revision is unknown.</summary>
 public sealed record FieldProposal<T>(string Source, T Value, int? Revision, string? Actor);
 
+/// <summary>Why a present proposal could not compete. Its private inputs are omitted.</summary>
+/// <param name="Source">Stable source ID.</param>
+/// <param name="Reason">Failed eligibility requirement.</param>
+public sealed record FieldExclusion(string Source, string Reason);
+
 /// <summary>One decision under a stable rule. Alternatives are eligible, in descending precedence, even on ties.</summary>
 public sealed record FieldDecision<T>(string Field, string Rule, ImmutableArray<string> Priority, FieldProposal<T>? Winner,
     ImmutableArray<FieldProposal<T>> Alternatives)
 {
+    /// <summary>Ineligible proposals in priority order. Omitted when all present proposals qualified.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public ImmutableArray<FieldExclusion> Excluded { get; init; }
+
     /// <summary>Reason for the selection. Each alternative lost on source priority.</summary>
     public string Reason => Winner is null ? "absent" : Alternatives.IsEmpty ? "only-source" : "source-priority";
 }
@@ -70,6 +80,46 @@ public sealed class FieldReconciliation<TEntity, TValue> where TEntity : notnull
     public FieldReconciliation<TEntity, TValue> PreferOverride(string source, Expression<Func<TEntity, TValue>> value,
         Expression<Func<TEntity, string>> actor) => new(this, new Source(source, new(value), null, new(actor)));
 
+    FieldReconciliation(FieldReconciliation<TEntity, TValue> prior, string source, Requirement requirement)
+    {
+        int index = prior.Priority.IndexOf(source);
+        if (index < 0) throw new ArgumentException($"Unknown source '{source}'.", nameof(source));
+        var entry = prior.sources[index];
+        if (entry.Requirements.Any(r => r is Freshness) && requirement is Freshness)
+            throw new ArgumentException($"Duplicate freshness rule for '{source}'.", nameof(source));
+        (Field, Rule, absent, hasSentinel, Priority) = (prior.Field, prior.Rule, prior.absent, prior.hasSentinel, prior.Priority);
+        sources = prior.sources.SetItem(index, entry with { Requirements = entry.Requirements.Add(requirement) });
+    }
+
+    /// <summary>Require a direct scalar to equal a fixed value. The first failing requirement explains exclusion.</summary>
+    /// <typeparam name="T">Comparable scalar type.</typeparam>
+    /// <param name="source">Previously declared source.</param>
+    /// <param name="field">Direct eligibility field.</param>
+    /// <param name="expected">Required value.</param>
+    /// <param name="reason">Stable exclusion code.</param>
+    /// <returns>A new policy including the condition.</returns>
+    /// <exception cref="ArgumentException">Unknown source, invalid selector or empty reason.</exception>
+    public FieldReconciliation<TEntity, TValue> When<T>(string source, Expression<Func<TEntity, T>> field,
+        T expected, string reason)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(reason);
+        return new(this, source, new Match<T>(new(field), expected, reason));
+    }
+
+    /// <summary>Require a proposal issued within a half-open source-time window, with zero reserved for unknown.</summary>
+    /// <param name="source">Previously declared source.</param>
+    /// <param name="issuedAtUnixSeconds">Original positive Unix seconds. Never use a retry's arrival time.</param>
+    /// <param name="duration">Positive whole seconds.</param>
+    /// <returns>A new policy that requires an explicit evaluation instant.</returns>
+    /// <exception cref="ArgumentException">Unknown source, duplicate rule, invalid selector or duration.</exception>
+    public FieldReconciliation<TEntity, TValue> FreshFor(string source, Expression<Func<TEntity, long>> issuedAtUnixSeconds,
+        TimeSpan duration)
+    {
+        if (duration <= TimeSpan.Zero || duration.Ticks % TimeSpan.TicksPerSecond != 0)
+            throw new ArgumentOutOfRangeException(nameof(duration));
+        return new(this, source, new Freshness(new(issuedAtUnixSeconds), duration.Ticks / TimeSpan.TicksPerSecond));
+    }
+
     /// <summary>Include exactly the declared dependencies in an audit, preserving existing aliases and labels.</summary>
     /// <exception cref="ArgumentException">A selector does not belong to the entity or an alias collides.</exception>
     public EntityAudit<TEntity> Capture(EntityAudit<TEntity> audit)
@@ -80,6 +130,7 @@ public sealed class FieldReconciliation<TEntity, TValue> where TEntity : notnull
             audit = source.Value.Capture(audit);
             if (source.Revision is { } revision) audit = revision.Capture(audit);
             if (source.Actor is { } actor) audit = actor.Capture(audit);
+            foreach (var check in source.Requirements) audit = check.Capture(audit);
         }
         return audit;
     }
@@ -89,7 +140,7 @@ public sealed class FieldReconciliation<TEntity, TValue> where TEntity : notnull
     public FieldDecision<TValue> Resolve(TEntity state)
     {
         ArgumentNullException.ThrowIfNull(state);
-        return Decide(state, null);
+        return Decide(state, null, null);
     }
 
     /// <summary>Evaluate the same rule on a single authorized historical cut.</summary>
@@ -97,14 +148,37 @@ public sealed class FieldReconciliation<TEntity, TValue> where TEntity : notnull
     public FieldDecision<TValue> Explain(ReconciliationSnapshot snapshot)
     {
         ArgumentNullException.ThrowIfNull(snapshot);
-        return Decide(default!, snapshot);
+        return Decide(default!, snapshot, null);
+    }
+
+    /// <summary>Evaluate a live entity with the caller's clock sampled once.</summary>
+    /// <param name="state">Current state.</param>
+    /// <param name="asOf">Evaluation time.</param>
+    /// <returns>Eligible values and exclusion reasons.</returns>
+    /// <exception cref="InvalidOperationException">Invalid declaration or revision.</exception>
+    public FieldDecision<TValue> Resolve(TEntity state, DateTimeOffset asOf)
+    {
+        ArgumentNullException.ThrowIfNull(state);
+        return Decide(state, null, asOf.ToUnixTimeSeconds());
+    }
+
+    /// <summary>Evaluate recorded proposals at a fixed instant, independently of the current clock.</summary>
+    /// <param name="snapshot">Authorized revision.</param>
+    /// <param name="asOf">Evaluation time.</param>
+    /// <returns>Eligible values and exclusion reasons.</returns>
+    /// <exception cref="InvalidOperationException">Missing dependency, invalid declaration or revision.</exception>
+    public FieldDecision<TValue> Explain(ReconciliationSnapshot snapshot, DateTimeOffset asOf)
+    {
+        ArgumentNullException.ThrowIfNull(snapshot);
+        return Decide(default!, snapshot, asOf.ToUnixTimeSeconds());
     }
 
     ImmutableArray<Source> Sources() => sources.IsEmpty
         ? throw new InvalidOperationException($"No sources declared for '{Field}'.") : sources;
 
-    FieldDecision<TValue> Decide(TEntity state, ReconciliationSnapshot? snapshot)
+    FieldDecision<TValue> Decide(TEntity state, ReconciliationSnapshot? snapshot, long? now)
     {
+        ImmutableArray<FieldExclusion>.Builder? excluded = null;
         FieldProposal<TValue>? winner = null;
         var alternatives = ImmutableArray.CreateBuilder<FieldProposal<TValue>>();
         foreach (var source in Sources())
@@ -112,18 +186,58 @@ public sealed class FieldReconciliation<TEntity, TValue> where TEntity : notnull
             var value = source.Value.Read(state, snapshot);
             var revision = source.Revision?.Read(state, snapshot);
             var actor = source.Actor?.Read(state, snapshot);
+            string? reason = null;
+            // Read every dependency even if absent or already excluded. Incomplete history must fail closed.
+            foreach (var check in source.Requirements)
+            {
+                var failure = check.Failure(state, snapshot, now);
+                reason ??= failure;
+            }
             if (revision < 0) throw new InvalidOperationException("A proposal revision cannot be negative.");
             if (source.Actor is not null && string.IsNullOrWhiteSpace(actor)) continue;
             if (value is null || (hasSentinel && EqualityComparer<TValue>.Default.Equals(value, absent))) continue;
+            if (reason is not null)
+            {
+                (excluded ??= ImmutableArray.CreateBuilder<FieldExclusion>()).Add(new(source.Id, reason));
+                continue;
+            }
             var proposal = new FieldProposal<TValue>(source.Id, value, revision == 0 ? null : revision, actor);
             if (winner is null) winner = proposal;
             else alternatives.Add(proposal);
         }
-        return new(Field, Rule, Priority, winner, alternatives.ToImmutable());
+        return new(Field, Rule, Priority, winner, alternatives.ToImmutable()) { Excluded = excluded?.ToImmutable() ?? default };
+    }
+
+    abstract record Requirement
+    {
+        public abstract EntityAudit<TEntity> Capture(EntityAudit<TEntity> audit);
+        public abstract string? Failure(TEntity state, ReconciliationSnapshot? snapshot, long? now);
+    }
+
+    sealed record Match<T>(Column<T> Field, T Expected, string Reason) : Requirement
+    {
+        public override EntityAudit<TEntity> Capture(EntityAudit<TEntity> audit) => Field.Capture(audit);
+        public override string? Failure(TEntity state, ReconciliationSnapshot? snapshot, long? now) =>
+            EqualityComparer<T>.Default.Equals(Field.Read(state, snapshot), Expected) ? null : Reason;
+    }
+
+    sealed record Freshness(Column<long> IssuedAt, long Seconds) : Requirement
+    {
+        public override EntityAudit<TEntity> Capture(EntityAudit<TEntity> audit) => IssuedAt.Capture(audit);
+        public override string? Failure(TEntity state, ReconciliationSnapshot? snapshot, long? now)
+        {
+            if (now is null) throw new InvalidOperationException("Freshness requires an explicit asOf instant.");
+            var issued = IssuedAt.Read(state, snapshot);
+            if (issued < 0) throw new InvalidOperationException("Negative source timestamp.");
+            if (issued == 0) return "unknown-time";
+            if (issued > now.Value) return "not-yet-effective";
+            return now.Value - issued >= Seconds ? "expired" : null;
+        }
     }
 
     sealed record Source(string Id, Column<TValue> Value, Column<int>? Revision, Column<string>? Actor)
     {
+        public ImmutableArray<Requirement> Requirements { get; init; } = [];
         public string Id { get; } = !string.IsNullOrWhiteSpace(Id) ? Id
             : throw new ArgumentException("A source ID is required.", nameof(Id));
     }
@@ -137,11 +251,7 @@ public sealed class FieldReconciliation<TEntity, TValue> where TEntity : notnull
         public Column(Expression<Func<TEntity, T>> selector)
         {
             ArgumentNullException.ThrowIfNull(selector);
-            if (selector.Body is not MemberExpression { Expression: ParameterExpression } member || member.Type != typeof(T))
-                throw new ArgumentException("Select a direct entity field without conversion.", nameof(selector));
-            boxed = Expression.Lambda<Func<TEntity, object?>>(Expression.Convert(selector.Body, typeof(object)), selector.Parameters);
-            if (!FieldPath.Capture(boxed).TryGetDirectFieldName(out field!))
-                throw new ArgumentException("Select a direct entity field.", nameof(selector));
+            (boxed, field) = ReconciliationSnapshot.Select(selector);
             get = selector.Compile(preferInterpretation: true);
         }
 
@@ -170,6 +280,27 @@ public sealed class ReconciliationSnapshot
                 values[name] = change.After;
         foreach (var field in policy.Fields)
             if (values.TryGetValue(field.Name, out var value)) fields.Add(field.Field, value);
+    }
+
+    /// <summary>Read one explicitly audited discriminator to select a policy for a historical revision.</summary>
+    /// <typeparam name="TEntity">Entity type.</typeparam>
+    /// <typeparam name="T">Selected scalar.</typeparam>
+    /// <param name="selector">Direct field previously captured on this subject.</param>
+    /// <returns>Recorded scalar value.</returns>
+    /// <exception cref="ArgumentException">Invalid selector.</exception>
+    /// <exception cref="InvalidOperationException">The field was not captured.</exception>
+    public T Value<TEntity, T>(Expression<Func<TEntity, T>> selector)
+        => Read<T>(Select(selector).Field);
+
+    internal static (Expression<Func<TEntity, object?>> Selector, string Field) Select<TEntity, T>(Expression<Func<TEntity, T>> selector)
+    {
+        ArgumentNullException.ThrowIfNull(selector);
+        if (selector.Body is not MemberExpression { Expression: ParameterExpression } member || member.Type != typeof(T))
+            throw new ArgumentException("Select a direct entity field.", nameof(selector));
+        var boxed = Expression.Lambda<Func<TEntity, object?>>(Expression.Convert(selector.Body, typeof(object)), selector.Parameters);
+        if (!FieldPath.Capture(boxed).TryGetDirectFieldName(out var field))
+            throw new ArgumentException("Select a direct entity field.", nameof(selector));
+        return (boxed, field);
     }
 
     internal T Read<T>(string field) => fields.TryGetValue(field, out var value)

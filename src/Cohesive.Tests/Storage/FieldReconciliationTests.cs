@@ -11,7 +11,7 @@ namespace Cohesive.Tests.Storage;
 public sealed class FieldReconciliationTests
 {
     public sealed record Listing(string Id, string Tenant, string Title, string Editor, string Catalog,
-        int CatalogVersion, string Vendor, int VendorVersion, string Private);
+        int CatalogVersion, string Vendor, int VendorVersion, string Private, string Tier = "", long Issued = 0);
 
     static readonly DomainEntity<Listing> Entity = new DomainModelBuilder().Entity<Listing>("sample/listing");
     static readonly Listing Start = new("1", "a", "A", "", "", 0, "A", 900, "secret");
@@ -20,6 +20,50 @@ public sealed class FieldReconciliationTests
             .PreferOverride("editor", x => x.Title, x => x.Editor)
             .Prefer("catalog", x => x.Catalog, x => x.CatalogVersion)
             .Prefer("vendor", x => x.Vendor, x => x.VendorVersion);
+
+    static readonly FieldReconciliation<Listing, string> Conditional = Names
+        .When("catalog", x => x.Tier, "premium", "tier")
+        .FreshFor("catalog", x => x.Issued, TimeSpan.FromSeconds(60));
+
+    [Theory]
+    [InlineData("premium", 100, 99, "vendor", "not-yet-effective")]
+    [InlineData("premium", 100, 100, "catalog", null)]
+    [InlineData("premium", 100, 159, "catalog", null)]
+    [InlineData("premium", 100, 160, "vendor", "expired")]
+    [InlineData("premium", 100, 161, "vendor", "expired")]
+    [InlineData("premium", 0, 120, "vendor", "unknown-time")]
+    [InlineData("ordinary", 100, 161, "vendor", "tier")]
+    public async Task ConditionsUseSourceTimeAndHistoricalFacts(string tier, long issued, long seconds, string winner, string? reason)
+    {
+        var runtime = EntityRuntime.For(Entity).Audit(Conditional.Capture);
+        var repo = new InMemoryEntityOutboxRepository(runtime, EntityPartitionKeyPolicy.FromField(nameof(Listing.Tenant)));
+        var item = Start with { Catalog = "C", Issued = issued, Tier = tier };
+        var context = OperationContext.Create();
+        await repo.Upsert(context, item);
+        await repo.Upsert(context, item with { Tier = "other", Issued = 190 });
+        var instant = DateTimeOffset.FromUnixTimeSeconds(seconds);
+        var initial = await ReconciliationSnapshot.ReadAsync(repo.Audit, "a", "1", 0);
+        Assert.Equal(tier, initial!.Value((Listing x) => x.Tier));
+        var decision = Conditional.Resolve(item, instant);
+        Assert.Equal(JsonSerializer.Serialize(decision), JsonSerializer.Serialize(Conditional.Explain(initial, instant)));
+        Assert.Equal(winner, decision.Winner!.Source);
+        if (reason is null) Assert.True(decision.Excluded.IsDefault);
+        else Assert.Equal(new FieldExclusion("catalog", reason), Assert.Single(decision.Excluded));
+        Assert.Equal("editor", Conditional.Resolve(item with { Editor = "worker" }, instant).Winner!.Source);
+        Assert.Equal("catalog", Names.Resolve(item).Winner!.Source);
+    }
+
+    [Fact]
+    public void EligibilityRejectsAmbiguityAndNeverConsultsAmbientTime()
+    {
+        Assert.Throws<ArgumentException>(() => Names.When("typo", x => x.Tier, "premium", "tier"));
+        Assert.Throws<ArgumentException>(() => Conditional.FreshFor("catalog", x => x.Issued, TimeSpan.FromSeconds(1)));
+        Assert.Throws<ArgumentOutOfRangeException>(() => Names.FreshFor("catalog", x => x.Issued, TimeSpan.FromTicks(1)));
+        Assert.Throws<InvalidOperationException>(() => Conditional.Resolve(Start));
+        var expired = Start with { Catalog = "C", Vendor = "", Issued = 1, Tier = "premium" };
+        Assert.Null(Conditional.Resolve(expired, DateTimeOffset.FromUnixTimeSeconds(61)).Winner);
+        Assert.DoesNotContain("Excluded", JsonSerializer.Serialize(Names.Resolve(Start)));
+    }
 
     [Fact]
     public async Task HistoryTracksEqualValuesAndWithdrawalsWithOneCapturePerField()
@@ -92,13 +136,13 @@ public sealed class FieldReconciliationTests
             .Column(x => x.Title, "title").Column(x => x.Editor, "editor")
             .Column(x => x.Catalog, "catalog").Column(x => x.CatalogVersion, "catalog_version")
             .Column(x => x.Vendor, "vendor").Column(x => x.VendorVersion, "vendor_version")
-            .Column(x => x.Private, "secret").Build();
+            .Column(x => x.Private, "secret").Column(x => x.Tier, "tier").Column(x => x.Issued, "issued").Build();
         var runtime = EntityRuntime.For(Entity).Audit(Names.Capture);
         var bindings = PostgresPersistenceBindings.Define(new("local"), b => b.Entity(runtime, mapping));
         await using var create = db.CreateCommand($"""
             CREATE TABLE {table}(id text,tenant text,title text,editor text,catalog text,catalog_version integer,
-              vendor text,vendor_version integer,secret text,observation_version bigint NOT NULL,PRIMARY KEY(tenant,id));
-            INSERT INTO {table} VALUES ('1','a','A','','',0,'A',900,'secret',1);
+              vendor text,vendor_version integer,secret text,tier text,issued bigint,observation_version bigint NOT NULL,PRIMARY KEY(tenant,id));
+            INSERT INTO {table} VALUES ('1','a','A','','',0,'A',900,'secret','',0,1);
             """);
         await create.ExecuteNonQueryAsync();
         try
@@ -117,6 +161,27 @@ public sealed class FieldReconciliationTests
             var reopened = (await bindings.BindAsync(db, "test")).Audit(Entity);
             var opening = await ReconciliationSnapshot.ReadAsync(reopened, "a", "1", 0);
             Assert.Equal("vendor", Names.Explain(opening!).Winner!.Source);
+
+            var extended = PostgresPersistenceBindings.Define(new("local"), b =>
+                b.Entity(EntityRuntime.For(Entity).Audit(a => Conditional.Capture(Names.Capture(a))), mapping));
+            var previous = Names.Capture(EntityAudit.For(Entity));
+            var defaults = new Dictionary<string, object?> { ["Tier"] = "", ["Issued"] = 0L };
+            await Assert.ThrowsAsync<InvalidOperationException>(() => extended.BindAsync(db, "test"));
+            await Assert.ThrowsAsync<InvalidOperationException>(() => extended.ExtendAuditAsync(db, previous,
+                new Dictionary<string, object?>(defaults) { ["Tier"] = "fabricated" }));
+            Assert.Single((await reader.ReadAsync("a", "1"))!.Changes);
+            Assert.True(await extended.ExtendAuditAsync(db, previous, defaults));
+            Assert.False(await extended.ExtendAuditAsync(db, previous, defaults));
+            var migrated = (await extended.BindAsync(db, "test")).Audit(Entity);
+            var old = await ReconciliationSnapshot.ReadAsync(migrated, "a", "1", 1);
+            Assert.Equal("", old!.Value((Listing row) => row.Tier));
+            Assert.Equal("catalog", Names.Explain(old).Winner!.Source);
+            await using var update = db.CreateCommand($"UPDATE {table} SET tier='premium',issued=100");
+            await update.ExecuteNonQueryAsync();
+            var revised = await ReconciliationSnapshot.ReadAsync(migrated, "a", "1");
+            Assert.Equal(2, revised!.Revision);
+            Assert.Equal("catalog", Conditional.Explain(revised, DateTimeOffset.FromUnixTimeSeconds(159)).Winner!.Source);
+            Assert.Equal("vendor", Conditional.Explain(revised, DateTimeOffset.FromUnixTimeSeconds(160)).Winner!.Source);
         }
         finally
         {
