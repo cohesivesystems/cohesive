@@ -88,8 +88,8 @@ inductive Use where
   | projects
   /-- Stream to consumer, optionally restricted to an exact producer. -/
   | subscribes (producer : Option Ref) (maintenance : Storage.Maintenance)
-  /-- Route a named event from one exact producer to its projection. -/
-  | receives (producer : Node)
+  /-- Route one exact stream to its relational computation. -/
+  | receives (stream : Storage.Stream)
   /-- Entity to a maintained point projection. -/
   | maintains (maintenance : Storage.Maintenance)
   deriving BEq, Lean.ToJson
@@ -275,13 +275,17 @@ private def operations (app : IR.Application.Definition) : Build Unit := do
 -- A projection is shared across subscriptions. Several endpoints can expose
 -- the same subscription without creating several logical deliveries.
 private def consumers (app : IR.Application.Definition) (streams : List Storage.StreamView)
-    (views : List IR.Materialization) : Except String (Array Edge) := do
+    (views : List IR.Materialization) (sources : List Storage.Stream) : Except String (Array Edge) := do
   let mut edges := #[]
   let mut seen : Std.TreeMap String Storage.StreamView := {}
   let mut projections : Std.TreeMap String Storage.Stream := {}
-  for view in streams do
-    app.checkSubscription view
-    let stream := view.stream
+  -- Keep the first-use order of existing subscriptions. A direct change
+  -- flow can introduce a projection even without a materialized subscriber.
+  let retained := streams.map fun v => (v.stream, some v)
+  let direct := sources.filterMap fun s => match s with
+    | .published .. => none
+    | .updates _ => some (s, none)
+  for (stream, subscription) in retained ++ direct do
     let id := stream.target.id
     if let some prior := projections[id]? then
       unless prior == stream do throw s!"conflicting stream '{id}'"
@@ -289,14 +293,14 @@ private def consumers (app : IR.Application.Definition) (streams : List Storage.
       projections := projections.insert id stream
       if let .updates update := stream then
         edges := edges.push ⟨.definition .entity update.subject, .changes update.target, .projects, none, []⟩
+    let some view := subscription | continue
+    app.checkSubscription view
     if let some prior := seen[view.target.id]? then
       unless prior == view do throw s!"conflicting subscription '{view.target.id}'"
     else
       seen := seen.insert view.target.id view
-      let (origin, filter) := match stream with
-        | .updates update => (Node.changes update.target, none)
-        | .published _ producer => (Node.definition .event stream.target, producer)
-      edges := edges.push ⟨origin, .subscription view.target, .subscribes filter view.maintenance, none, []⟩
+      edges := edges.push ⟨.stream stream, .subscription view.target,
+        .subscribes stream.publisher? view.maintenance, none, []⟩
   let mut maintained : Std.TreeMap String IR.Materialization := {}
   for view in views do
     let ref := view.projection.target
@@ -388,6 +392,16 @@ private def observation (app : IR.Application.Definition) (n : Node) : Option Sc
       return src.schema
   none
 
+-- Both materialized subscribers and flow destinations consume the same
+-- boundary. Only changes introduce a producer here. Event outputs must be
+-- established by actual publication sites in the transition body.
+private def occurrencePorts (a b : Node) (stream : Storage.Stream) : Interfaces Unit := do
+  let payload := some (Contract.object stream.fields)
+  if let .updates _ := stream then
+    output a { boundary := .occurrence a, payload, producer := some a }
+  input b { boundary := .occurrence a, payload,
+            producer := stream.publisher?.map (.definition .transition ·) }
+
 private def interfaces (app : IR.Application.Definition) (edges : Array Edge)
     (streams : List Storage.StreamView) (views : List IR.Materialization)
     (request : Option RequestContract) : Interfaces Unit := do
@@ -410,8 +424,7 @@ private def interfaces (app : IR.Application.Definition) (edges : Array Edge)
       output a { boundary := .argument protocol, payload := none }
       for id in [c.returned, c.failed] do
         input a { boundary := .outcome protocol id, payload := none }
-    | .receives producer =>
-      input b { boundary := .occurrence a, payload := published app producer a, producer := some producer }
+    | .receives stream => occurrencePorts a b stream
     | .publishes =>
       output a { boundary := .occurrence b, payload := published app a b, producer := some a }
     | .requests => output a { boundary := .argument b, payload := none }
@@ -426,16 +439,9 @@ private def interfaces (app : IR.Application.Definition) (edges : Array Edge)
       for side in [Storage.ChangeImage.before, .after] do
         output a (.image a side schema)
         input b (.image a side schema)
-    | .subscribes producer _ =>
+    | .subscribes .. =>
       if let some view := streams.find? (fun v => Node.subscription v.target == b) then
-        match view.stream with
-        | .published event _ =>
-          input b { boundary := .occurrence a, payload := some (.object event.fields)
-                    producer := producer.map (.definition .transition ·) }
-        | .updates u =>
-          let fields := u.columns.foldr (fun col rest => Shape.field col.label text rest) .nil
-          output a { boundary := .occurrence a, payload := some (.object fields), producer := some a }
-          input b { boundary := .occurrence a, payload := some (.object fields) }
+        occurrencePorts a b view.stream
     | .maintains _ =>
       if let some v := views.find? (fun v => Node.materialization v.projection.target == b) then
         let schema := v.projection.owner.schema
@@ -451,15 +457,13 @@ private def finish (app : IR.Application.Definition) (build : Build Unit)
   let vertices := cs.toList.map (·.node) ++ edges.toList.flatMap fun e => [e.origin, e.destination]
   ⟨app.target, vertices.eraseDups.toArray, edges, cs⟩
 
-/-- Static sites contributed by an event receiver. The receiver retains
+/-- Static sites contributed by a relational flow. The receiver retains
 its own mapping, while the graph tracks the two protocol boundaries. -/
 structure ReceiverSite where
   /-- Exact identity of the owning flow. -/
   flow : Ref
-  /-- Selected transition producing the event. -/
-  producer : Node
-  /-- Nominal event vertex. -/
-  event : Node
+  /-- Publication or change projection supplying the relational input. -/
+  stream : Storage.Stream
   /-- Operation invoked after projection. -/
   operation : Node
   /-- Location of the mapping declaration. -/
@@ -479,13 +483,14 @@ def derive (app : IR.Application.Definition) (streams : List Storage.StreamView 
     | .http .. | .view .. | .transaction .. | .admission .. | .jsonLines .. => pure ()
   let streams := feeds.reverse ++ streams
   let views := stored.reverse ++ views
-  let subscriptions ← consumers app streams views
+  for r in receivers do app.checkStream r.stream
+  let subscriptions ← consumers app streams views (receivers.map (·.stream))
   return finish app (streams := streams) (views := views) do
     operations app
     modify (· ++ subscriptions)
     for r in receivers do
       let site : Site := { source := some r.source }
-      site.add r.event (.receives r.producer) (.receiver r.flow)
+      site.add (.stream r.stream) (.receives r.stream) (.receiver r.flow)
       site.add (.receiver r.flow) .calls r.operation
 
 end InteractionGraph

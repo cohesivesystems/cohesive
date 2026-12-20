@@ -54,6 +54,11 @@ def Node.transition (op : Command root input events output) : Node :=
 def Node.event (event : EventContract) : Node :=
   .definition .event ⟨event.id, event.revision⟩
 
+/-- The logical occurrence boundary is independent of the consuming flow. -/
+def Node.stream : Storage.Stream → Node
+  | .published e _ => .event e
+  | .updates u => .changes u.target
+
 /-- Orientation relative to the owning computation. -/
 inductive Direction where
   /-- Accept values. -/

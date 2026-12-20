@@ -16,6 +16,9 @@ channel configuration can serve both. Run `lake build Examples.Flows` and
 [Receivers](Receivers.lean) maps published stock facts to a keyed transition
 and a workflow start. Run `lake env lean --run Examples/Receivers.lean` to
 inspect the routes. [Receiver checks](Proofs/Receivers.lean) exercise dispatch.
+[Temporal checks](Proofs/Temporal.lean) compare snapshot queries, late facts
+and replay after a correction. [Change flows](Proofs/TemporalChanges.lean)
+use the same language for warehouse reassignments.
 [BenchmarkApplication](BenchmarkApplication.lean) exports the application alone.
 [BenchmarkDeployment](BenchmarkDeployment.lean) composes it with PostgreSQL,
 serial replay and a bounded local queue. Run `cohesive deployment Examples/BenchmarkDeployment.lean benchmark.cohesive`

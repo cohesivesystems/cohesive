@@ -8,23 +8,32 @@ open Portable
 
 /-- The row image supplying one field of an update observation. -/
 inductive ChangeImage where
+  /-- Read the row immediately before the committed update. -/
   | before
+  /-- Read its committed replacement. -/
   | after
   deriving BEq, Lean.ToJson
 
 /-- A named field in an occurrence payload. -/
 structure ChangeColumn where
+  /-- Public name in the projected occurrence. -/
   label : String
+  /-- Choose the old or new row. -/
   image : ChangeImage
+  /-- Required text field in that row. -/
   field : String
   deriving BEq, Lean.ToJson
 
 /-- The initial fragment selects committed updates where one required text
 field changes. Projection names and image choices are ordered and explicit. -/
 structure UpdateProjection where
+  /-- Exact identity of the change projection. -/
   target : IR.Ref
+  /-- Entity whose committed updates are observed. -/
   subject : IR.Ref
+  /-- Emit only if this field differs between the two images. -/
   changed : String
+  /-- Payload fields in declaration order. -/
   columns : List ChangeColumn
   deriving BEq, Lean.ToJson
 
@@ -59,7 +68,9 @@ local instance : Lean.ToJson EventContract :=
 Updates observe two row images. Publications observe named facts from all
 eligible commands or one exact producer, in transition emission order. -/
 inductive Stream where
+  /-- Occurrences selected from committed row changes. -/
   | updates : UpdateProjection → Stream
+  /-- Named event contract, optionally restricted to one exact transition. -/
   | published : EventContract → Option IR.Ref → Stream
   deriving BEq, Lean.ToJson
 end
@@ -69,13 +80,30 @@ def Stream.target : Stream → IR.Ref
   | .updates change => change.target
   | .published event _ => ⟨event.id, event.revision⟩
 
+/-- Only a publication can select an exact emitting transition. -/
+def Stream.publisher? : Stream → Option IR.Ref
+  | .published _ producer => producer
+  | .updates _ => none
+
+/-- The stable ordered layout of a committed change projection. -/
+def ChangeColumn.layout (columns : List ChangeColumn) : Shape :=
+  columns.foldr (fun col rest => Shape.field col.label text rest) .nil
+
+/-- The logical row type excludes occurrence identity and time. Both are
+retained separately, even when the query projects away every field. -/
+def Stream.fields : Stream → Shape
+  | .published event _ => event.fields
+  | .updates u => ChangeColumn.layout u.columns
+
 /-- All committed publications of this exact event in the linked application. -/
 def Stream.events (event : EventContract) : Stream := .published event none
 
 /-- A retained result keyed by occurrence. Equal projected values from two
 publications remain distinct. Replaying one occurrence preserves its identity. -/
 structure StreamView where
+  /-- Underlying source shared by independent subscriptions. -/
   stream : Stream
+  /-- Refresh and freshness requirements of this subscription. -/
   maintenance : Maintenance
   /-- Stable consumer identity. The unnamed subscription uses the stream target. -/
   subscription? : Option IR.Ref := none

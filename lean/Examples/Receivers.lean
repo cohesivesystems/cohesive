@@ -5,7 +5,7 @@ import Cohesive.Channel
 reacts to each without adding an endpoint or changing the producer. -/
 namespace Restock
 open Cohesive Cohesive.Portable Benchmark
-open scoped Cohesive.Entity Cohesive.ExpressionSyntax Cohesive.TransitionSyntax Cohesive.WorkflowSyntax
+open scoped Cohesive.RelationSyntax Cohesive.Entity Cohesive.ExpressionSyntax Cohesive.TransitionSyntax Cohesive.WorkflowSyntax
 
 /-- Planning state for an existing SKU, separate from the inventory authority. -/
 def Demand := entitySchema "restock/demand" 1 {
@@ -49,17 +49,29 @@ def replenish : Workflow Item Decision :=
     require call requestReview(input.item) {} else .pending
     return .applied
 
-/-- Map a committed fact to a keyed command with a computed classification. -/
-def samples := receiver "restock/samples" 1 on StockReserved from takeStock as fact
-  call recordDemand(fact.sku) {
-    units := fact.quantity,
-    bulk := 10 <= fact.quantity
-  }
+/-- Read only publications from the inventory reservation command. -/
+def reservationEvents := StreamRelation.events StockReserved takeStock
+
+/-- Exclude a non-stock SKU and compute a reusable demand classification. -/
+def demandSamples := relation {
+  from fact in reservationEvents
+  where (fact.sku == "NONSTOCK") == false
+  select { sku := fact.sku, units := fact.quantity, bulk := 10 <= fact.quantity }
+}
+
+/-- The destination sees just the selected fields. -/
+def samples := flow "restock/samples" 1 from demandSamples as sample
+  to recordDemand(sample.sku) { units := sample.units, bulk := sample.bulk }
   requires { delivery := .atLeastOnce, recovery := .untilSettled }
 
+/-- Project depletion facts into the workflow request shape. -/
+def depletionRequests := relation {
+  from fact in (StreamRelation.events StockDepleted takeStock)
+  select { item := fact.sku }
+}
+
 /-- Only the conditional depletion publication starts this workflow. -/
-def depleted := receiver "restock/depleted" 1 on StockDepleted from takeStock as fact
-  start replenish { item := fact.sku }
+def depleted := flow "restock/depleted" 1 from depletionRequests to replenish
   requires { delivery := .atLeastOnce, recovery := .untilSettled }
 
 /-- Extend the application privately. Routes are linked before consumption. -/

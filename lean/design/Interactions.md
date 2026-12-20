@@ -243,25 +243,42 @@ report separate from executable export until Rust can enforce the binding.
 Cross-catalog pinning, general projections between arbitrary ports, composing several
 channels for one flow and automatic placement remain planned.
 
-## Typed event receivers
+## Temporal relations and flow destinations
 
-[Stage 4](https://github.com/cohesivesystems/cohesive/issues/1197) lets a
-committed publication initiate a command or a workflow in the Lean reference
-interpreter. A receiver owns the projection between the event and its target.
-The producer can keep publishing the same facts when another subscriber is
-added. The [fulfillment example](../Examples/Receivers.lean) adds two private
-operations and links the directions without adding public routes.
+[Stage 4](https://github.com/cohesivesystems/cohesive/issues/1197) introduced
+typed event receivers. [Stage 5](https://github.com/cohesivesystems/cohesive/issues/1199)
+moves the computation into a reusable relation. A stream supplies committed
+observations. A relation selects and transforms rows. A flow names the
+destination and the delivery requirements. The receiver is the graph node
+where those rows become invocations. A channel realizes a checked direction.
+
+The [fulfillment example](../Examples/Receivers.lean) declares two private
+operations without adding public routes. It replaces the earlier
+`receiver … on …` syntax with the same named row binding used by queries.
 
 ```lean
-def samples := receiver "restock/samples" 1 on StockReserved from takeStock as fact
-  call recordDemand(fact.sku) {
-    units := fact.quantity,
-    bulk := 10 <= fact.quantity
-  }
+def reservationEvents := StreamRelation.events StockReserved takeStock
+
+/-- Exclude a non-stock SKU and compute a reusable demand classification. -/
+def demandSamples := relation {
+  from fact in reservationEvents
+  where (fact.sku == "NONSTOCK") == false
+  select { sku := fact.sku, units := fact.quantity, bulk := 10 <= fact.quantity }
+}
+
+/-- The destination sees just the selected fields. -/
+def samples := flow "restock/samples" 1 from demandSamples as sample
+  to recordDemand(sample.sku) { units := sample.units, bulk := sample.bulk }
   requires { delivery := .atLeastOnce, recovery := .untilSettled }
 
-def depleted := receiver "restock/depleted" 1 on StockDepleted from takeStock as fact
-  start replenish { item := fact.sku }
+/-- Project depletion facts into the workflow request shape. -/
+def depletionRequests := relation {
+  from fact in (StreamRelation.events StockDepleted takeStock)
+  select { item := fact.sku }
+}
+
+/-- Only the conditional depletion publication starts this workflow. -/
+def depleted := flow "restock/depleted" 1 from depletionRequests to replenish
   requires { delivery := .atLeastOnce, recovery := .untilSettled }
 
 def plan := app.linkReceivers [samples, depleted]
@@ -283,6 +300,56 @@ rejection even after successful input validation. The example processes
 events in emission order for simulation. Independent consumers cannot assume
 the other one has finished.
 
+### Which observations count?
+
+A [temporal row](../Cohesive/Relations/Temporal.lean) retains the original
+occurrence alongside its selected values. Its effective time says when the
+fact applies. Its recorded time says when the authority learned it. Supply
+both in one exact logical clock domain. The authority must assign stable
+identities to individual emissions, even when several commit together.
+
+```lean
+def window : Temporal.Window := { start := 5, stop := 10, knownThrough := 8 }
+-- Given an application reference, its partition and a list of occurrences
+-- demandSamples.during scope partition window facts
+-- Given the linked samples route, prepare the same rows for recordDemand
+-- route.prepareDuring window facts
+```
+
+For two events effective at 5 and recorded at 8 and 12, the example window
+sees only the first. Advancing the recording cut to 12 reveals the second.
+An event effective at 10 belongs to the next window. Equal bounds select
+nothing. Reversed bounds require an impossible proof. Results retain input
+order without promising transport order. The evaluator checks all supplied
+evidence for the selected source before returning work, including rows
+outside the window or removed by a predicate. Equal retries collapse within
+that batch. Distinct IDs survive even if their projected values coincide.
+An unfiltered event scan distinguishes the publishers too.
+
+`relation { from move in reassignments select { orderId := move.orderId } }`
+reads the existing warehouse change projection directly. The
+[change flow](../Examples/Proofs/TemporalChanges.lean) can share that
+projection with the review subscription or run without an HTTP view.
+`StreamRelation.events` pins a typed publication site for event flows.
+A raw event scan supports queries but cannot establish the publisher for a
+destination. `StreamRelation.query` exposes the same selection over ordinary
+snapshot payloads. `singleton_eq_query` proves agreement on one admitted row.
+Selecting again composes predicates and projections while retaining the
+original ID. Flows currently allow zero or one invocation per occurrence.
+Join fan-out needs an explicit result identity before it can drive effects.
+
+[Replay checks](../Examples/Proofs/Temporal.lean) use `Row.queryAt` to bind
+a projected row as parameters of a catalog query in its original partition.
+Use the latest complete snapshot covering the effective point and visible
+at the original recording cut. A later correction changes a subsequent
+observation. Retrying the earlier observation still sees the prior value.
+A missing snapshot, a reversed interval and a tie for latest snapshot have
+distinct errors. A valid snapshot can return zero or many matching rows.
+This interpretation assumes complete immutable snapshot history. It does
+not derive completeness from a cursor or issue corrective commands.
+Historical catalog lookup is an explicit reference query. A linked flow
+currently contains just selection, projection and destination binding.
+
 ### Linking, admission and reference execution
 
 * The [DSL](../Cohesive/Syntax/Receiver.lean) uses the existing typed path
@@ -292,7 +359,8 @@ the other one has finished.
   Comparisons, literals and conditional scalar values use the existing
   interaction projection. Arithmetic requires a verified command. The
   inspection JSON uses the shared expression encoder's `entity` selector
-  for the left binding, which here is the immutable event.
+  for the left binding. In `relation` this means the original occurrence
+  payload. In the destination `projection` it means the selected row.
 * The [linker](../Cohesive/Portable/Link.lean) checks the full producer and
   target definitions against the same catalog as API endpoints. An unused
   event declaration cannot supply an output. A receiver node accepts the
@@ -315,8 +383,9 @@ the other one has finished.
 
 ### Durable handoff remains a separate qualification
 
-The delivery key binds application revision, partition, publisher, event,
-logical occurrence and receiver revision. Check the original payload too.
+The delivery key binds application revision, partition, exact stream,
+publisher when present, logical occurrence and flow revision. Check the
+original time coordinates and payload too.
 `Invocation.sameReplay` distinguishes a retry from altered content even when
 the projection drops the changed field. This comparison assumes a single
 immutable linked catalog. Durable execution will also need definition pins,
@@ -424,6 +493,20 @@ retention and recovery are compatible. An inherited queue of dirty locations
 loses multiplicity and fails the history requirement even when durable.
 
 ## C# reconciliation
+
+* [Temporal join contracts](../../src/Cohesive.Relations/IR/TemporalQueryJoins.cs)
+  and [evaluation](../../src/Cohesive.Relations/Execution/RelationQueryTemporalSemantics.cs)
+  distinguish invalid intervals, empty inputs and valid matches. Lean starts
+  with required natural ticks and half-open windows. C# supports additional
+  bound and null policies. Ordinary overlapping join matches retain their
+  multiplicity. Only choosing a complete replacement snapshot requires a
+  unique winner. As in the PostgreSQL profile, require compatible temporal
+  domains and complete inputs. Never convert a Cosmos continuation to time.
+* [IndexedObservationOccurrence](../../src/Cohesive.Relations/Physical/IndexedObservationOccurrence.cs)
+  supplies an evaluation-local identity. [MachineReactionIdentity](../../src/Cohesive.Processes/Machines/MachineReactionIdentity.cs)
+  and the [progress tests](../../src/Cohesive.Tests/Storage/MaterializationProgressStoreTests.cs)
+  motivate keeping stable source identity and settlement evidence separate.
+  Empty windows and prepared invocations establish no durable progress.
 
 * [MachineReaction](../../src/Cohesive.Processes/Machines/MachineReaction.cs)
   links a committed movement to an exact transition through a pure projection.

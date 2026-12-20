@@ -42,9 +42,10 @@ The [interaction plan](design/Interactions.md) covers typed computation ports,
 named flows and channel capability matching. Use `application.interactions`,
 `graph.linkFlows` and `channel.assess` to inspect a proposed binding.
 [Warehouse flows](Examples/Flows.lean) exercise independent subscriptions,
-settlement and ordered replay. [Event receivers](Examples/Receivers.lean)
-project committed facts into commands and workflow starts for Lean reference
-execution. Next, qualify durable handoff, receipt recovery and runtime
+settlement and ordered replay. [Relational flows](Examples/Receivers.lean)
+project committed publications or row changes into keyed commands and
+workflow starts. [Temporal checks](Examples/Proofs/Temporal.lean) exercise
+late arrivals, replay and historical catalog queries in Lean. Next, qualify durable handoff, receipt recovery and runtime
 admission against real channel profiles.
 
 ## Standalone fulfillment

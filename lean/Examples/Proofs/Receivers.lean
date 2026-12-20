@@ -3,19 +3,19 @@ import Examples.Receivers
 /-! Exercise the real transition, receiver mappings and workflow interpreter.
 The fixture supplies the trusted commit and one-row repository boundaries. -/
 namespace ReceiverChecks
-open Cohesive Cohesive.Portable Cohesive.Portable.Receiver Restock Benchmark
-open scoped Cohesive.ExpressionSyntax
+open Cohesive Cohesive.Temporal Cohesive.Portable Cohesive.Portable.Receiver Restock Benchmark
+open scoped Cohesive.ExpressionSyntax Cohesive.RelationSyntax
 
 private def scope : IR.Ref := ⟨app.id, app.revision⟩
 
 -- Assign one stable identity to each emission of a single simulated commit.
-private def publications (qty : Int) : List Publication :=
+private def publications (qty : Int) : List Occurrence :=
   let before : Record InventoryItem.schema.shape :=
     row{ sku := "SKU", partition := "local", available := 10 }
   match takeStock.action.decide before (row{ quantity := qty }) with
   | .error _ => []
   | .ok result => result.emissions.zipIdx.map fun (fact, i) =>
-    Publication.committed scope app.partition s!"commit-1/{i}" takeStock fact
+    Occurrence.committed scope app.partition s!"commit-1/{i}" ⟨10, 12⟩ takeStock fact
 
 private abbrev State := Record Demand.schema.shape
 local instance : BEq State := ⟨IR.sameRecord Demand.schema.shape⟩
@@ -69,10 +69,11 @@ private def simulate (qty : Int) (pending : Bool) : Except String (Array Outcome
   (p.graph.incoming consumer).any (·.origin == .event StockReserved) &&
   (p.graph.outgoing consumer).any (·.destination == .transition recordDemand)
 
-private def sample (quantity : Int) (key := "SKU") : Publication :=
-  ⟨scope, app.partition, ⟨takeStock.id, takeStock.revision⟩, "event-1", StockReserved, (key, quantity, ())⟩
+private def sample (quantity : Int) (key := "SKU") (revision := takeStock.revision) : Occurrence :=
+  ⟨scope, app.partition, "event-1", ⟨10, 12⟩,
+    .published StockReserved (some ⟨takeStock.id, revision⟩), (key, quantity, ())⟩
 
-private def rejected (fact : Publication) (problem : Problem) : Bool :=
+private def rejected (fact : Occurrence) (problem : Problem) : Bool :=
   plan.toOption.any fun p => p.routes[0]?.any fun r =>
     match r.prepare fact with
     | .error why => why == problem
@@ -80,18 +81,19 @@ private def rejected (fact : Publication) (problem : Problem) : Bool :=
 
 #guard rejected (sample 0) (.invalidInput [Units.code])
 #guard rejected (sample 1 "a/b") .invalidKey
-#guard rejected { sample 1 with partition := "other" } .foreignScope
-#guard rejected { sample 1 with occurrence := "" } .missingOccurrence
-#guard rejected { sample 1 with producer.revision := 1 } .contract
-#guard rejected ⟨scope, app.partition, ⟨takeStock.id, takeStock.revision⟩, "event-1",
-  { id := StockReserved.id, revision := 2, fields := StockReserved.fields }, ("SKU", 1, ())⟩ .contract
+#guard rejected { sample 1 with partition := "other" } (.source .foreignScope)
+#guard rejected { sample 1 with occurrence := "" } (.source .missingOccurrence)
+#guard rejected (sample 1 "SKU" 1) (.source .contract)
+#guard rejected ⟨scope, app.partition, "event-1", ⟨10, 12⟩,
+  .published { id := StockReserved.id, revision := 2, fields := StockReserved.fields }
+    (some ⟨takeStock.id, takeStock.revision⟩), ("SKU", 1, ())⟩ (.source .contract)
 
 -- A subscriber dropping quantity still has to compare the original event.
-private def review := receiver "test/review" 1 on StockReserved from takeStock as fact
-  start replenish { item := fact.sku }
+private def reviews := relation { from fact in reservationEvents select { item := fact.sku } }
+private def review := flow "test/review" 1 from reviews to replenish
   requires { delivery := .atLeastOnce, recovery := .untilSettled }
 
-private def accept (r : Route) (p : Publication) := (r.prepare p).toOption.join
+private def accept (r : Route) (p : Occurrence) := (r.prepare p).toOption.join
 #guard (app.linkReceivers [samples, review]).toOption.any fun p =>
   p.routes[0]?.any fun a => p.routes[1]?.any fun b =>
   (accept a (sample 1)).any fun first => (accept b (sample 1)).any fun second =>
@@ -112,15 +114,14 @@ private def dispatch (qty : Int) : Except String (Array Observation) := do
   | _ => false
 #guard (dispatch 1).toOption.any fun results => match results.toList with
   | [.interrupted a "lost acknowledgement", .finished b (.workflow "applied" false)] =>
-    a.occurrence == b.occurrence && a.flow != b.flow
+    a.origin == b.origin && a.flow != b.flow
   | _ => false
 
 -- Preserve exact semantics even when a caller reuses an ID and revision.
 private def stale := { replenish with revision := 2 }
 private def other := { replenish with durability := .required }
 private def startWith (w : Workflow Item Decision) :=
-  receiver "test/start" 1 on StockDepleted from takeStock as fact
-    start w { item := fact.sku }
+  flow "test/start" 1 from depletionRequests to w
     requires { delivery := .atLeastOnce }
 
 #guard (app.linkReceivers [startWith stale]).toOption.isNone
@@ -131,8 +132,10 @@ private def startWith (w : Workflow Item Decision) :=
 -- Declaring a vocabulary cannot stand in for a publication site.
 private def silent : Transition InventoryItem Adjustment ReserveResult [StockReserved, StockDepleted] :=
   { takeStock with action := ⟨[], .ret (.lit (ReserveResult.member "reserved"))⟩ }
-private def missingSite := receiver "test/silent" 1 on StockDepleted from silent as fact
-  start replenish { item := fact.sku }
+private def silentRequests := relation {
+  from fact in (StreamRelation.events StockDepleted silent) select { item := fact.sku }
+}
+private def missingSite := flow "test/silent" 1 from silentRequests to replenish
   requires { delivery := .atLeastOnce }
 private def silentApp : Application :=
   { app with entities := [planning, entityModule InventoryItem {
@@ -146,8 +149,8 @@ private def silentApp : Application :=
 #guard (app.linkReceivers [missingSite]).toOption.isNone
 
 -- Projection arithmetic remains subject to the existing admission rules.
-private def arithmetic := receiver "test/double" 1 on StockReserved from takeStock as fact
-  call recordDemand(fact.sku) { units := fact.quantity + fact.quantity, bulk := false }
+private def arithmetic := flow "test/double" 1 from reservationEvents as fact
+  to recordDemand(fact.sku) { units := fact.quantity + fact.quantity, bulk := false }
   requires { delivery := .atLeastOnce }
 
 #guard (app.linkReceivers [arithmetic]).toOption.isNone
@@ -155,12 +158,12 @@ private def arithmetic := receiver "test/double" 1 on StockReserved from takeSto
 -- Invalid command keys and wrong binders fail while elaborating the DSL.
 example : True := by
   fail_if_success
-    have _ := receiver "test/wrong-key" 1 on StockReserved from takeStock as fact
-      call recordDemand(fact.quantity) { units := fact.quantity, bulk := false }
+    have _ := flow "test/wrong-key" 1 from reservationEvents as fact
+      to recordDemand(fact.quantity) { units := fact.quantity, bulk := false }
       requires { delivery := .atLeastOnce }
   fail_if_success
-    have _ := receiver "test/wrong-binder" 1 on StockDepleted from takeStock as fact
-      start replenish { item := other.sku }
+    have _ := flow "test/wrong-binder" 1 from reservationEvents as fact
+      to recordDemand(other.sku) { units := fact.quantity, bulk := false }
       requires { delivery := .atLeastOnce }
   trivial
 

@@ -475,7 +475,7 @@ scoped macro "runQuery" plan:term:max snapshot:term:max partition:term:max
     (ExpressionSyntax.lowerWith fun id => Macro.throwErrorAt id "expected a closed argument") args
   `(Catalog.Plan.run $plan $snapshot $partition $values)
 
-/-- A positive query over one snapshot. -/
+/-- A positive query over snapshot or temporal inputs. -/
 declare_syntax_cat relationBody
 /-- Read all input rows. -/
 scoped syntax "scan" : relationBody
@@ -485,10 +485,19 @@ scoped syntax "from" term:max ("where" cohesiveExpr)? "select" projectionFields 
 scoped syntax "from" term:max "join" term:max "on" cohesiveExpr
   "select" projectionFields : relationBody
 
-/-- Positive queries over one snapshot. Sources may be scans or other typed queries. -/
+/-- Bind a named row over a snapshot query or a temporal relation. -/
+scoped syntax atomic("from" ident "in") term:max ("where" cohesiveExpr)?
+  "select" projectionFields : relationBody
+
+/-- Positive relational queries over snapshot and temporal sources. -/
 scoped syntax "relation" "{" relationBody "}" : term
 
 macro_rules
+  | `(relation { from $row:ident in $src:term $[where $p:cohesiveExpr]? select $fs:projectionFields }) => do
+    let pred ← match p with
+      | some condition => boundExpr row none condition
+      | none => `(Expr.lit (k := flag) true)
+    `(($src).select $pred $(← joinFields row none fs))
   | `(relation { scan }) => `(Query.scan)
   | `(relation { from $q:term $[where $p:cohesiveExpr]? select $fs:projectionFields }) => do
     let pred ← match p with
