@@ -1045,6 +1045,13 @@ ordinal storage differs. Compilation, fixture setup, population and serializatio
 results concern attributed query rows, separately from entity snapshot metadata and value-only ingestion.
 
 
+## Durable page writes
+
+New page tables prefer LZ4 compression for the content column when PostgreSQL supports it.
+Set `PreferLz4PageCompression = false` on `PostgresProcessDurableStoreOptions` to inherit the database
+default. Existing tables keep their settings. [Page boundaries and batching](INTERNALS.md#process-durability-authority)
+reduce repeated writes while preserving atomic publication, canonical evidence and older manifests.
+
 ## Repeated durable process reads
 
 Each PostgreSQL store instance keeps a weak reference to its most recently decoded aggregate and canonical

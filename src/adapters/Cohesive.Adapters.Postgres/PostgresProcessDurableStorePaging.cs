@@ -178,15 +178,27 @@ internal sealed class PostgresProcessDurableStorePaging
             hash = Roll(hash, content[cursor]);
             cursor++;
         }
-        var mask = (ulong)(options.TargetPageBytes - 1);
+        // Gear's low bits depend only on a short suffix. Repeated JSON field names
+        // can miss a low-bit mask for the entire page, forcing fixed-size cuts.
+        // Use the high bits and retain a content-derived cut even on a mask miss.
+        var threshold = ulong.MaxValue / (uint)options.TargetPageBytes;
+        // Limit rescanning to a constant factor even for a very small configured minimum.
+        var fallbackStart = offset + options.MaximumPageBytes / 4;
+        var bestHash = ulong.MaxValue;
+        var boundary = limit;
         while (cursor < limit)
         {
             hash = Roll(hash, content[cursor]);
             cursor++;
-            if ((hash & mask) == 0)
-                break;
+            if (hash <= threshold)
+                return cursor - offset;
+            if (cursor >= fallbackStart && hash < bestHash)
+            {
+                bestHash = hash;
+                boundary = cursor;
+            }
         }
-        return cursor - offset;
+        return boundary - offset;
     }
 
     static ulong Roll(ulong hash, byte value) => unchecked((hash << 1) + Gear[value]);

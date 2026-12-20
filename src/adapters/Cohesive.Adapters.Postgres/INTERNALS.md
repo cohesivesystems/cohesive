@@ -28,6 +28,22 @@ provide partial semantic reconstruction: memory and canonical serialization cost
 aggregate. The ordered root manifest is also rewritten on a changed aggregate, although it is substantially smaller
 than the retained evidence it references.
 
+Repeated JSON suffixes can suppress cuts based on the low bits of the rolling Gear hash. Page generation now
+uses a high-bit threshold after the configured minimum. On a miss it selects the lowest hash in the bounded
+search window, excluding the first quarter of the maximum span from fallback candidates to bound rescanning.
+Short final pages remain legal. A new write can therefore choose different boundaries for the same canonical
+bytes. Readers follow the stored manifest, including old cuts, and never depend on reproducing those boundaries.
+
+On newly created page tables, bootstrap prefers LZ4 for the content column when PostgreSQL advertises it in
+`pg_settings`. Set `PreferLz4PageCompression = false` to inherit the server default, for example if a logical
+dump must restore on a server without LZ4. No session or database setting changes. Existing tables keep their
+column policy, even on repeated bootstrap. PostgreSQL transparently decompresses pages before integrity checks.
+
+The adapter sorts unique page fingerprints in ordinal order, looks up retained keys once, and submits missing
+pages in groups of at most 16 using the same Npgsql transaction. This bounds submitted content to 1 MiB per group
+at the default page limit. Each insert retains its authority-scoped conflict handling. The adapter awaits all
+groups before publishing the root. A later page failure rolls back earlier groups, including during legacy import.
+
 Mutations run against the reference in-memory interpretation, insert missing pages, and compare-and-swap the root in
 one transaction. A failed root comparison rolls back newly inserted pages and retries from the committed aggregate.
 Concurrent mutations for one instance serialize through its root revision; unrelated instances do not share an
