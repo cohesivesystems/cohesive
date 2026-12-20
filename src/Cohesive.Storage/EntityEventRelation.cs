@@ -16,11 +16,8 @@ public sealed record RecordedEvent<TFact>(string Partition, string Subject, long
 public sealed record EventSourceDefinition(ExecutionDefinitionReference Evolution, ValueContract Payload);
 
 /// <summary>A portable source of one registered event type. Openings and patches are never facts.</summary>
-public sealed class EntityEventRelation<TEntity, TFact> where TEntity : notnull where TFact : notnull
+public sealed partial class EntityEventRelation<TEntity, TFact> where TEntity : notnull where TFact : notnull
 {
-    internal EntityEventRelation(DomainEntity<TEntity> entity, EventSourceDefinition definition) =>
-        (Entity, Definition) = (entity, definition);
-
     /// <summary>Owner of the retained stream.</summary>
     public DomainEntity<TEntity> Entity { get; }
 

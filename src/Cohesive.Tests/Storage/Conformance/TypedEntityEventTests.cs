@@ -1,3 +1,5 @@
+using System.Text.Json;
+using System.Text.Json.Nodes;
 using System.Text.Json.Serialization;
 using Cohesive.Execution;
 using Cohesive.Storage;
@@ -378,5 +380,116 @@ public sealed class TypedEntityEventTests
                         branch.Set(s => s.Balance, (s, c) => s.Balance - debit.Value).Return(false)));
             }));
         Assert.Contains("not visible", error.Message);
+    }
+
+    public sealed record OriginalPayment(decimal Debit);
+    public sealed record PaymentWithFee(decimal Debit, [property: JsonPropertyName("processing_fee")] decimal Fee);
+
+    [Fact]
+    public void DecimalDefaultsUseSerializedNamesAndRequireTheOriginalFingerprint()
+    {
+        var original = Accounts.Event<OriginalPayment>(new("payment"), new("1"));
+        var next = Accounts.Event<PaymentWithFee>(original.Id, new("2"));
+        var pay = Accounts.Transition<OriginalPayment, bool>(new("pay"), new("1"), t => t
+            .Set(s => s.Balance, (s, c) => s.Balance - c.Debit).Emit(original).Return(true));
+        var charge = Accounts.Transition<PaymentWithFee, bool>(new("pay"), new("2"), t => t
+            .Set(s => s.Balance, (s, c) => s.Balance - c.Debit - c.Fee).Emit(next).Return(true));
+        var runtime = EntityRuntime.For(Accounts).EventSourced().Retain(pay).Record(charge);
+        var current = runtime.EventsOf(next);
+        var prior = runtime.EventsOf(original).Definition;
+        var entry = new EntityStreamEntry(2, 2, null, [], prior.Evolution,
+            PortableValue.Concrete(prior.Payload, ObservationValue.FromObject(new OriginalPayment(115))));
+        Assert.Equal("processing_fee", Assert.Single(current.CompareRevision(original).Required));
+        Assert.Throws<InvalidOperationException>(() => current.Project(entry));
+        var combined = current.IncludeRevision(original, d => d.Default(f => f.Fee, 0m));
+        Assert.Equal(ObservationValue.FromObject(new PaymentWithFee(115, 0)), combined.Project(entry));
+        Assert.Throws<InvalidOperationException>(() => combined.Project(entry with { Reducer = current.Definition.Evolution }));
+        Assert.Throws<InvalidOperationException>(() => combined.Project(entry with { Reducer = null }));
+        Assert.False(entry.Fact!.Value!.Value.TryGetProperty("processing_fee", out _));
+    }
+
+    [Fact]
+    public void PortableArchiveRetainsOnlyTheFactAndEvolution()
+    {
+        var command = Pay(Accounts.Event<Converted>(), e =>
+            e.Map(f => f.ConvertedAmount, c => c.Amount * c.ExchangeRate));
+        var original = command.DerivedEvent!;
+        var json = original.ToJson();
+        Assert.DoesNotContain("ExchangeRate", json);
+        Assert.DoesNotContain("Secret", json);
+        var archived = DerivedEntityEvent.FromJson(json);
+        Assert.Equal(original.Contract.Reference, archived.Contract.Reference);
+        Assert.Equal(original.Evolution.Reference, archived.Evolution.Reference);
+        Assert.Equal(json, archived.ToJson());
+        var runtime = EntityRuntime.For(Accounts).EventSourced().Retain(archived);
+        Assert.Equal(archived.Evolution.Reference, Assert.Single(runtime.Events!.Reducers));
+        Assert.False(runtime.Events.RecordsEmission(command.Reference, archived.Contract.Reference));
+        Assert.Throws<ArgumentException>(() => runtime.Retain(archived));
+        Assert.Throws<ArgumentException>(() => runtime.Record(command));
+        var other = new DomainModelBuilder().Entity<Account>("other");
+        Assert.Throws<ArgumentException>(() => EntityRuntime.For(other).EventSourced().Retain(archived));
+    }
+
+    [Fact]
+    public void RejectsUnknownFormatCorruptDocumentsAndMixedRevisions()
+    {
+        var id = new ExecutionDefinitionId("payment");
+        var first = Pay(Accounts.Event<PaymentApplied>(id, new("1"))).DerivedEvent!;
+        var second = Pay(Accounts.Event<PaymentApplied>(id, new("2"))).DerivedEvent!;
+        var json = first.ToJson();
+        Assert.Throws<JsonException>(() => DerivedEntityEvent.FromJson(json.Replace("\"format\":1", "\"format\":2")));
+        Assert.Throws<JsonException>(() => DerivedEntityEvent.FromJson(json.Replace("Balance", "OtherBalance")));
+        var wrongOwner = JsonNode.Parse(json)!;
+        wrongOwner["entity"] = "shape.entity.other";
+        Assert.Throws<JsonException>(() => DerivedEntityEvent.FromJson(wrongOwner.ToJsonString()));
+        var mixed = JsonNode.Parse(json)!;
+        mixed["evolution"] = JsonNode.Parse(second.ToJson())!["evolution"]!.DeepClone();
+        Assert.Throws<JsonException>(() => DerivedEntityEvent.FromJson(mixed.ToJsonString()));
+    }
+
+    [Fact]
+    public void ArchivedProjectionRequiresTheExactRegisteredReducerEvenForTheSameSchema()
+    {
+        var old = Accounts.Event<OriginalPayment>(new("payment"), new("1"));
+        var current = Accounts.Event<PaymentWithFee>(old.Id, new("2"));
+        var original = Accounts.Transition<OriginalPayment, bool>(new("pay"), new("1"), t => t
+            .Set(s => s.Balance, (s, c) => s.Balance - c.Debit).Emit(old).Return(true));
+        var alternate = Accounts.Transition<OriginalPayment, bool>(new("credit"), new("1"), t => t
+            .Set(s => s.Balance, (s, c) => s.Balance + c.Debit).Emit(old).Return(true));
+        var revised = Accounts.Transition<PaymentWithFee, bool>(new("pay"), new("2"), t => t
+            .Set(s => s.Balance, (s, c) => s.Balance - c.Debit - c.Fee).Emit(current).Return(true));
+        var prior = DerivedEntityEvent.FromJson(original.DerivedEvent!.ToJson());
+        var runtime = EntityRuntime.For(Accounts).EventSourced().Record(revised).Retain(prior);
+        var events = runtime.EventsOf(current);
+        Assert.Equal("processing_fee", Assert.Single(events.CompareRevision(prior).Required));
+        Assert.Throws<ArgumentException>(() => runtime.Record(alternate));
+        Assert.Throws<ArgumentException>(() => events.IncludeRevision(alternate.DerivedEvent!, d => d.Default(f => f.Fee, 0m)));
+        Assert.Equal(2, events.IncludeRevision(prior, d => d.Default(f => f.Fee, 0m)).Revisions.Length);
+    }
+
+    [Fact]
+    public void FrozenPaymentArchiveReplaysWithoutTheHistoricalProducerOrPayloadRecord()
+    {
+        // Exported by the first release in the storage guide. Never regenerate it in this test.
+        using var file = typeof(TypedEntityEventTests).Assembly.GetManifestResourceStream("payment-v1.json")!;
+        using var reader = new StreamReader(file);
+        var archived = DerivedEntityEvent.FromJson(reader.ReadToEnd());
+        var current = Accounts.Event<PaymentWithFee>(new("payment-posted"), new("2"));
+        var charge = Accounts.Transition<PaymentWithFee, bool>(new("pay"), new("2"), t => t
+            .Set(s => s.Balance, (s, c) => s.Balance - c.Debit - c.Fee).Emit(current).Return(true));
+        var runtime = EntityRuntime.For(Accounts).EventSourced().Retain(archived).Record(charge);
+        var payments = runtime.EventsOf(current).IncludeRevision(archived, d => d.Default(f => f.Fee, 0m));
+        var historical = payments.Revisions[1].Source;
+        var prior = Accounts.Definition.CreateState("a", ObservationValue.FromObject(new Account(300)).Fields!).Snapshot;
+        var policy = runtime.Events!;
+        var opening = policy.Apply(null, policy.Prepare(null, new(prior)));
+        var payload = ObservationValue.FromObject(new Dictionary<string, ObservationValue>
+        {
+            ["Debit"] = ObservationValue.FromDecimal(115m)
+        });
+        var entry = new EntityStreamEntry(2, prior.Version + 1, null, [], historical.Evolution,
+            PortableValue.Concrete(historical.Payload, payload));
+        Assert.Equal(ObservationValue.FromObject(new PaymentWithFee(115, 0)), payments.Project(entry));
+        Assert.Equal(ObservationValue.FromObject(new Account(185)), policy.Apply(opening, entry).State.Observation.Value);
     }
 }

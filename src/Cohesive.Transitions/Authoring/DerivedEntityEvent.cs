@@ -1,4 +1,7 @@
 using System.Collections.Immutable;
+using System.Security.Cryptography;
+using System.Text.Json;
+using System.Text.Json.Serialization;
 using System.Linq.Expressions;
 using Cohesive.Execution;
 using Cohesive.Model.Serialization;
@@ -36,6 +39,74 @@ public sealed class DerivedEntityEvent
     public ExecutionDefinitionDocument Contract { get; }
     /// <summary>Exact transition from prior state and payload to the new state.</summary>
     public ExecutionDefinitionDocument Evolution { get; }
+
+    sealed record Archive(int Format, string Entity, JsonElement Contract, JsonElement Evolution, string Fingerprint);
+
+    // Bind the owner and both independently fingerprinted documents as one release unit.
+    // This detects accidental substitution. The release channel must still be trusted.
+    static string Fingerprint(string entity, ExecutionDefinitionDocument contract, ExecutionDefinitionDocument evolution) =>
+        Convert.ToHexStringLower(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(new[]
+        {
+            "cohesive.entity-event/v1", entity, contract.Metadata.Fingerprint.Value, evolution.Metadata.Fingerprint.Value
+        })));
+
+    static readonly JsonSerializerOptions Options = new(JsonSerializerDefaults.Web)
+    {
+        PropertyNameCaseInsensitive = false,
+        NumberHandling = JsonNumberHandling.Strict,
+        AllowDuplicateProperties = false,
+        UnmappedMemberHandling = JsonUnmappedMemberHandling.Disallow
+    };
+
+    /// <summary>Export the portable event contract and reducer without the command or its CLR types.</summary>
+    /// <returns>A versioned JSON archive for a trusted release artifact.</returns>
+    public string ToJson()
+    {
+        static JsonElement Document(ExecutionDefinitionDocument document) =>
+            JsonSerializer.Deserialize<JsonElement>(ExecutionDefinitionJsonSerializer.GetCanonicalBytes(document));
+        return JsonSerializer.Serialize(new Archive(1, EntityId.Value, Document(Contract), Document(Evolution),
+            Fingerprint(EntityId.Value, Contract, Evolution)), Options);
+    }
+
+    /// <summary>Restore an exact contract and straight-line reducer from a trusted release artifact.</summary>
+    /// <param name="json">The archive produced by <see cref="ToJson"/>.</param>
+    /// <returns>A definition suitable for historical registration without a command.</returns>
+    /// <exception cref="JsonException">Invalid archive, fingerprint, contract or evolution.</exception>
+    public static DerivedEntityEvent FromJson(string json)
+    {
+        ArgumentNullException.ThrowIfNull(json);
+        if (JsonSerializer.Deserialize<Archive>(json, Options) is not
+            { Format: 1, Contract.ValueKind: JsonValueKind.Object, Evolution.ValueKind: JsonValueKind.Object } archive ||
+            string.IsNullOrWhiteSpace(archive.Entity))
+            throw new JsonException("Expected a version 1 entity event archive.");
+        var contractCheck = InteractionContractDocuments.TryDeserialize(archive.Contract.GetRawText(),
+            out var contract, out var interaction);
+        if (!contractCheck.IsValid || contract is null || interaction is not DomainEventContractDefinition fact)
+            throw new JsonException("Expected a valid domain event contract: " +
+                string.Join(", ", contractCheck.Diagnostics.Select(d => d.Message)));
+        var check = TransitionDefinitionDocuments.TryDeserialize(archive.Evolution.GetRawText(),
+            out var evolution, out var transition);
+        if (!check.IsValid || evolution is null || transition is null)
+            throw new JsonException("Invalid event evolution: " + string.Join(", ", check.Diagnostics.Select(d => d.Message)));
+
+        var key = contract.Reference;
+        if (evolution.Reference.DefinitionId.Value != key.DefinitionId.Value + "/evolve" ||
+            evolution.Reference.RevisionId != key.RevisionId || fact.Payload.Revision.Value != key.RevisionId.Value ||
+            fact.Payload.Contract.Type is not ObjectTypeRef || transition.Input != fact.Payload.Contract)
+            throw new JsonException("The contract and evolution must agree on event identity, revision and payload.");
+
+        if (archive.Fingerprint != Fingerprint(archive.Entity, contract, evolution))
+            throw new JsonException("The entity and event documents do not match the archive fingerprint.");
+
+        var steps = transition.Body.Steps;
+        if (transition.MachineBinding is not null || transition.SubjectCreation is not null ||
+            !transition.Preconditions.IsEmpty || !transition.Invariants.IsEmpty || steps.IsEmpty ||
+            steps[^1] is not OutcomeTransitionNode { Disposition: TransitionOutcomeDisposition.Applied } done ||
+            done.Value != Expr.Const(true) ||
+            steps.Take(steps.Length - 1).Any(step => step is not (LetTransitionNode or UpdateTransitionNode)))
+            throw new JsonException("Expected a pure derived event reducer with an applied outcome.");
+        return new(new(archive.Entity), contract, evolution);
+    }
 }
 
 /// <summary>Additional business context retained alongside the inferred replay inputs.</summary>
