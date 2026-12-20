@@ -22,4 +22,18 @@ public sealed record IngestionDefinition(
     RequestContractReference Publish,
     RequestContractReference Settle,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] RequestContractReference? AdvanceLedger = null,
-    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] ProcessPublicationTarget? PublicationTarget = null);
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] ProcessPublicationTarget? PublicationTarget = null)
+{
+    /// <summary>Finite cursor termination rule. Absent for live and non-cursor protocols.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public CursorEnd? End { get; init; }
+}
+
+/// <summary>What proves the source has ended. An empty page with a new token always advances.</summary>
+public enum CursorEnd
+{
+    /// <summary>An empty page repeating the requested cursor, including the initial null cursor.</summary>
+    EmptyPage,
+    /// <summary>No next token. Records on the final page must still be published.</summary>
+    NullCursor
+}

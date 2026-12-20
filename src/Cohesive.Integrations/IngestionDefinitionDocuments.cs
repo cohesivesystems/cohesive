@@ -159,6 +159,8 @@ public static class IngestionDefinitionDocuments
     static DocumentValidationResult Validate(IngestionDefinition definition, ExecutionDefinitionKind kind) =>
         definition.Acquire is null || definition.Publish is null || definition.Settle is null
             ? Error("request", "Acquire, Publish, and Settle must all be declared.", "/")
+            : definition.End is { } end && (!Enum.IsDefined(end) || definition.AdvanceLedger is null)
+                ? Error("end", "A finite cursor requires a known termination rule and separate ledger.", "/end")
             : definition.PublicationTarget is { } target && !target.IsValid()
                 ? Error("publicationTarget", "Invalid Process reference or terminal outcome mapping.", "/publicationTarget")
             : (kind == SeparateLedgerKind) != (definition.AdvanceLedger is not null)

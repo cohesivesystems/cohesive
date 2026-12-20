@@ -16,6 +16,15 @@ public sealed class IngestionHandle<TSelection> where TSelection : class
     IntegrationRequest? publication, advancement, settlement;
     (ProcessPublicationTarget Target, ExecutionDefinitionDocument Document)? Destination;
 
+    CursorEnd? end;
+
+    internal void EndAt(CursorEnd rule)
+    {
+        Owner.Mutable();
+        if (!Enum.IsDefined(rule)) throw new ArgumentOutOfRangeException(nameof(rule));
+        end = rule;
+    }
+
     internal void BindDestination(ProcessPublicationTarget target, ExecutionDefinitionDocument document)
     {
         Owner.Mutable();
@@ -225,7 +234,8 @@ public sealed class IngestionHandle<TSelection> where TSelection : class
             }
             if (Destination is { } destination) documents.Add(destination.Document);
             var ingestion = importedDefinition ?? IngestionDefinitionDocuments.Create(Owner.Identity("ingestions/" + Name), Owner.Revision,
-                new(requests[Acquisition], requests[publication], requests[settlement], advancement is null ? null : requests[advancement], Destination?.Target), Owner.Origin(Name));
+                new(requests[Acquisition], requests[publication], requests[settlement], advancement is null ? null : requests[advancement], Destination?.Target)
+                { End = end }, Owner.Origin(Name));
             if (!documents.Any(d => d.Reference == ingestion.Reference)) documents.Add(ingestion);
             documents.Add(selection);
             Dictionary<PropertyHandle<TSelection>, ExecutionDefinitionReference> properties = [];
