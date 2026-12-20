@@ -1,5 +1,9 @@
 using Cohesive.Adapters.AspNet.Services;
 using Cohesive.Api.Services;
+using Cohesive.Api.Execution.Services;
+using Cohesive.Host.Services;
+using Cohesive.Identity;
+using Cohesive.Integrations;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Routing;
@@ -268,6 +272,16 @@ public sealed class AtomicLambdaTests
             var refusal = await command.ExecuteAsync(OperationContext.Create(), "two");
             Assert.True(refusal.IsTransitionRejected);
             Assert.Throws<InvalidOperationException>(() => refusal.RequireResult());
+            var worker = new PrincipalRef("jobs", PrincipalKind.ServiceAccount);
+            var scope = new ScopeRef("local", "shop", PartitionKey: "local");
+            var identity = new IdentityContext(worker,
+                EffectiveScope: new([scope], ScopeSelectionMode.Single, ScopeSelectionSource.System),
+                Grants: [new(worker, scope, ["cancel"], "tests")]);
+            var publication = command.BindSource(identity, "shop", "cancel", "job",
+                    (string id) => "cancel", (_, id) => id)
+                .AsPublication([Admission.Accepted], [Admission.Missing, Admission.Conflict]);
+            Assert.Equal(PublicationDecision.TransitionRejected, await publication.PublishAsync("batch", "two", default));
+            Assert.Equal(PublicationDecision.Accepted, await publication.PublishAsync("batch", "one", default));
             await using var counts = db.CreateCommand($"""
                 SELECT string_agg(subject || '/' || position, ',' ORDER BY subject, position)
                 FROM {lines}__events

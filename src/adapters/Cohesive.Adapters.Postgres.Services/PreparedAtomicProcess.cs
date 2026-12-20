@@ -61,6 +61,8 @@ public sealed class PreparedAtomicProcess<TInput, TResult> : IPreparedAtomicProc
     public ExecutionDefinitionDocument Document => executor.Plan.Document;
     /// <inheritdoc/>
     public TimeSpan Timeout => timeout;
+    /// <inheritdoc/>
+    public InteractionAuthorityScope Scope => scope;
 
     internal PreparedAtomicProcess(IAtomicProcessBinding binding, TimeSpan timeout)
     {

@@ -447,6 +447,43 @@ qualification before claiming durable execution. Use a new revision or flow
 when changing the source or publication semantics. See the
 [executable tests](../Cohesive.Tests/Integrations/HttpCursorIngestionTests.cs).
 
+### Publish to a prepared atomic command
+
+Use `Cohesive.Api.Execution.Services` to bind a background worker to a
+prepared command. A scheduled job or queue consumer can call
+`command.ExecuteAsync(trustedSource, reading, ct)` directly. Only the adapter
+in `Cohesive.Host.Services` depends on the ingestion protocol.
+
+```csharp
+var command = recordReading.BindSource(
+    executeAs: meterWorker,
+    scopeKind: "tenant", capability: "reading.write", auditSource: "meter",
+    operation: (Reading row) => row.Revision == 1 ? "record" : "correct",
+    input: (site, row) => new RecordReading(site, row.Id, row.Revision, row.Value));
+
+var feed = new HttpCursorIngestion<MeterPage, Reading>(
+    new("readings", "site-a", "usage", "local"), client, "/readings", "site/v1",
+    records: page => page.Rows, nextCursor: page => page.Next,
+    publish: command.AsPublication(
+        accept: [Status.Applied, Status.Replay], reject: [Status.Conflict]),
+    ledger: ledger);
+```
+
+The host supplies the worker's fixed identity. Its explicit grant, scope,
+partition and expiration are checked on every call. This binding does not
+consult a membership directory. The ledger address supplies the audit actor
+and the input's site. Keep both out of untrusted records. The SDK creates
+a fresh operation context and change ID per attempt. Keep the same business
+key across attempts and enforce resource ownership in the prepared command.
+
+Classify each enum member once. The ingestion document carries the target
+Process reference and sorted outcome names. Inspection requires the exact
+Process document. A domain refusal or strict transition rejection takes
+the failure branch and raises `IngestionRejectedException`. Earlier commits
+can survive the failed page. Grant errors, execution faults and cancellation
+propagate separately. None confirms the page.
+See [binding and replay tests](../Cohesive.Tests/Integrations/ProcessPublicationTests.cs).
+
 ### Referencing an existing ingestion protocol
 
 An `IntegrationModel<TSelection>` may call `Ingestion(name, definition, dependencies)` to declare

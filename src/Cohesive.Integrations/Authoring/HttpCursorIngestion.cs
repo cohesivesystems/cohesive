@@ -1,6 +1,7 @@
 using System.Net;
 using System.Net.Http.Json;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 using Cohesive.Contracts;
 using Cohesive.Execution;
 
@@ -22,7 +23,7 @@ public sealed class HttpCursorIngestion<TPage, TRecord> where TPage : class
     readonly Uri endpoint;
     readonly Func<TPage, IReadOnlyList<TRecord>> records;
     readonly Func<TPage, string?> nextCursor;
-    readonly Func<TRecord, CancellationToken, Task> publish;
+    readonly Func<TRecord, CancellationToken, ValueTask<PublicationDecision>> publish;
     readonly int maxConcurrency;
     // Retain at most one exact selection. Repeated idle polls reuse its verified closure.
     (string? Token, IntegrationCompilation Compilation) cached;
@@ -43,6 +44,22 @@ public sealed class HttpCursorIngestion<TPage, TRecord> where TPage : class
         Func<TPage, IReadOnlyList<TRecord>> records, Func<TPage, string?> nextCursor,
         Func<TRecord, CancellationToken, Task> publish, IIngestionLedger ledger, string revision = "1",
         int maxConcurrency = 1)
+        : this(address, client, path, format, records, nextCursor, ledger, revision, maxConcurrency,
+            publish ?? throw new ArgumentNullException(nameof(publish)), null) { }
+
+    /// <summary>Bind publication to an exact Process in the feed destination and partition.
+    /// Rejected outcomes take the publication failure branch and stop this page before progress.</summary>
+    public HttpCursorIngestion(IngestionLedgerAddress address, HttpClient client, string path, string format,
+        Func<TPage, IReadOnlyList<TRecord>> records, Func<TPage, string?> nextCursor,
+        IProcessPublication<TRecord> publish, IIngestionLedger ledger, string revision = "1",
+        int maxConcurrency = 1)
+        : this(address, client, path, format, records, nextCursor, ledger, revision, maxConcurrency,
+            null, publish ?? throw new ArgumentNullException(nameof(publish))) { }
+
+    HttpCursorIngestion(IngestionLedgerAddress address, HttpClient client, string path, string format,
+        Func<TPage, IReadOnlyList<TRecord>> records, Func<TPage, string?> nextCursor,
+        IIngestionLedger ledger, string revision, int maxConcurrency,
+        Func<TRecord, CancellationToken, Task>? callback, IProcessPublication<TRecord>? publication)
     {
         ArgumentNullException.ThrowIfNull(address);
         ArgumentNullException.ThrowIfNull(client);
@@ -52,14 +69,28 @@ public sealed class HttpCursorIngestion<TPage, TRecord> where TPage : class
         this.ledger = ledger ?? throw new ArgumentNullException(nameof(ledger));
         this.records = records ?? throw new ArgumentNullException(nameof(records));
         this.nextCursor = nextCursor ?? throw new ArgumentNullException(nameof(nextCursor));
-        this.publish = publish ?? throw new ArgumentNullException(nameof(publish));
+        if (publication is not null)
+        {
+            if (publication.Scope != new InteractionAuthorityScope(address.Destination, address.Partition)
+                || publication.Document.Reference != publication.Target.Process)
+                throw new ArgumentException("Publication command must match the destination, partition and Process reference.", nameof(publication));
+            publish = (item, ct) => publication.PublishAsync(address.Source, item, ct);
+        }
+        else
+        {
+            publish = async (item, ct) =>
+            {
+                await callback!(item, ct).ConfigureAwait(false);
+                return PublicationDecision.Accepted;
+            };
+        }
         this.maxConcurrency = maxConcurrency;
         this.format = format;
         var site = client.BaseAddress ?? throw new ArgumentException("A feed base address is required.", nameof(client));
         endpoint = new Uri(site, ProviderJsonPath.RequireRelative(path));
         if (site.Scheme != Uri.UriSchemeHttp && site.Scheme != Uri.UriSchemeHttps || endpoint.Authority != site.Authority)
             throw new ArgumentException("The GET must use the configured HTTP site.", nameof(client));
-        model = new(address, client, path, format, revision);
+        model = new(address, client, path, format, revision, publication?.Target, publication?.Document);
         cached = (null, Compile(null));
         process = new(cached.Compilation);
     }
@@ -138,13 +169,13 @@ public sealed class HttpCursorIngestion<TPage, TRecord> where TPage : class
         { throw new TransientReadException(error); }
     }
 
-    async Task<CursorPublication> PublishAsync(TPage page, IngestionLedgerEntry? current, CancellationToken ct)
+    async Task<object> PublishAsync(TPage page, IngestionLedgerEntry? current, CancellationToken ct)
     {
         var items = records(page) ?? throw new InvalidDataException("Missing feed records.");
         var next = nextCursor(page);
         var previous = (current?.Position as IngestionCursorPosition)?.Token;
         if (items.Count == 0 && next == previous)
-            return new(0, null, null);
+            return new CursorPublication(0, null, null);
         if (next is null || next == previous
             || !IngestionLedgerReduction.ValidateSelection(current, address, process.Reference, current?.Revision ?? 0,
                 new IngestionCursorPosition(format, next)).IsValid)
@@ -156,15 +187,24 @@ public sealed class HttpCursorIngestion<TPage, TRecord> where TPage : class
             foreach (var item in items)
             {
                 ct.ThrowIfCancellationRequested();
-                await publish(item, ct).ConfigureAwait(false);
+                var decision = await publish(item, ct).ConfigureAwait(false);
+                if (decision != PublicationDecision.Accepted) return new CursorRefusal(decision);
             }
         }
         else
         {
             var options = new ParallelOptions { MaxDegreeOfParallelism = maxConcurrency, CancellationToken = ct };
-            await Parallel.ForEachAsync(items, options, (item, token) => new ValueTask(publish(item, token))).ConfigureAwait(false);
+            CursorRefusal? refusal = null;
+            await Parallel.ForEachAsync(items, options, async (item, token) =>
+            {
+                if (Volatile.Read(ref refusal) is not null) return;
+                var decision = await publish(item, token).ConfigureAwait(false);
+                if (decision != PublicationDecision.Accepted)
+                    Interlocked.CompareExchange(ref refusal, new CursorRefusal(decision), null);
+            }).ConfigureAwait(false);
+            if (refusal is not null) return refusal;
         }
-        return new(items.Count, next, content.Sha256);
+        return new CursorPublication(items.Count, next, content.Sha256);
     }
 
     async Task<CursorProgress> AdvanceAsync(CursorPublication page, IngestionLedgerEntry? current, CancellationToken ct)
@@ -185,6 +225,8 @@ public sealed class HttpCursorIngestion<TPage, TRecord> where TPage : class
 
 internal sealed record CursorSelection(string Source, string? After);
 internal sealed record CursorPublication(int Count, string? Next, string? Digest);
+internal sealed record CursorRefusal(
+    [property: JsonConverter(typeof(JsonStringEnumConverter<PublicationDecision>))] PublicationDecision Decision);
 internal sealed record CursorProgress(int Count);
 internal sealed record CursorSettlement(int Count);
 
@@ -197,7 +239,8 @@ internal sealed class CursorProtocol<TPage> : IntegrationModel<CursorSelection>
     readonly IntegrationRuntime runtime;
     readonly IngestionLedgerAddress address;
 
-    public CursorProtocol(IngestionLedgerAddress address, HttpClient client, string path, string format, string revision)
+    public CursorProtocol(IngestionLedgerAddress address, HttpClient client, string path, string format, string revision,
+        ProcessPublicationTarget? target, ExecutionDefinitionDocument? command)
         : base(address.Flow, revision)
     {
         this.address = address;
@@ -209,12 +252,14 @@ internal sealed class CursorProtocol<TPage> : IntegrationModel<CursorSelection>
             .ReusePriorDisposition().RetainEvidenceFor(TimeSpan.FromDays(1));
         var read = Request<CursorSelection>("read").Result<TPage>("page").Recovery(recovery);
         var publish = Request<TPage>("publish").Result<CursorPublication>("accepted").Recovery(recovery);
+        if (target is not null) publish.Failure<CursorRefusal>("rejected");
         var advance = Request<CursorPublication>("progress").Result<CursorProgress>("confirmed").Recovery(recovery);
         var settle = Request<CursorProgress>("settle").Result<CursorSettlement>("complete").Recovery(recovery);
         var coverage = Property("coverage").Kind(ContractPropertyKinds.DataIntegrity).Invariant()
             .Predicate(new { AllRecords = true }).Assume(new { StableRevisions = true })
             .Subject(p => p.Source).KeyDomain(address.Flow).Boundary(publish).Cursor(p => p.After, format);
         pages = Ingestion("pages").Acquire(read).Publish(publish).AdvanceProgress(advance).Settle(settle).Requires(coverage);
+        if (target is not null) pages.BindDestination(target, command!);
         provider = pages.Provider(profile);
     }
 

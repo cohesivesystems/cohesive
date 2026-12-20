@@ -14,7 +14,7 @@ internal sealed class IngestionProcess : IProcessReferenceHost
 {
     readonly CompiledProcessPlan plan;
     readonly InteractionAuthorityScope authority;
-    readonly Dictionary<RequestContractReference, (RequestResultDefinition Result, ExecutionDefinitionReference Reply)> replies = [];
+    readonly Dictionary<(RequestContractReference, bool Failure), (RequestTerminalOutcomeDefinition Result, ExecutionDefinitionReference Reply)> replies = [];
     internal ExecutionDefinitionReference Reference { get; }
     internal IngestionDefinition Definition { get; }
     internal ExecutionProvenance Origin => plan.Document.Metadata.Provenance;
@@ -35,10 +35,12 @@ internal sealed class IngestionProcess : IProcessReferenceHost
         {
             if (document.GetDefinition<InteractionContractDefinition>() is not RequestContractDefinition contract) continue;
             var request = new RequestContractReference(document.Reference);
-            var result = contract.Response.TerminalOutcomes.OfType<RequestResultDefinition>().Single();
-            var reply = documents.Single(d => d.GetDefinition<InteractionContractDefinition>() is ReplyContractDefinition r
-                && r.Request == request && r.Outcome == result.Id);
-            replies.Add(request, (result, reply.Reference));
+            foreach (var result in contract.Response.TerminalOutcomes)
+            {
+                var reply = documents.Single(d => d.GetDefinition<InteractionContractDefinition>() is ReplyContractDefinition r
+                    && r.Request == request && r.Outcome == result.Id);
+                replies.Add((request, result is RequestFailureDefinition), (result, reply.Reference));
+            }
         }
     }
 
@@ -52,15 +54,19 @@ internal sealed class IngestionProcess : IProcessReferenceHost
         var initial = ProcessReferenceInterpreter.Create(plan, new ProcessContinuationIdentity(new(run), new("attempt/1")),
             Value(plan.Definition.Input, selection));
         var decision = ProcessReferenceInterpreter.Activate(plan, initial, Activate("start", ProcessActivationCause.Start), this);
+        CursorRefusal? refusal = null;
         while (decision.Disposition == ProcessActivationDisposition.DurableCut)
         {
             ct.ThrowIfCancellationRequested();
             var request = (RequestEnvelope)decision.Emissions.Single();
             var state = decision.State;
             var token = state.Tokens.Single();
-            var (result, reference) = replies[request.Contract];
             var output = await dispatch(request).ConfigureAwait(false);
-            var outcome = new RequestResultOutcome(result.Id, Value(result.Schema.Contract, output));
+            refusal = output as CursorRefusal;
+            var (result, reference) = replies[(request.Contract, refusal is not null)];
+            var value = Value(result.Schema.Contract, output);
+            RequestTerminalOutcome outcome = refusal is null
+                ? new RequestResultOutcome(result.Id, value) : new RequestFailureOutcome(result.Id, value);
             var id = "reply/" + request.Context.EmissionId.Value;
             var context = new InteractionEnvelopeContext(new(id),
                 new ProcessInteractionOrigin(plan.DefinitionReference, new("ingestion/reply"), state.Continuation, new(id), token.Id),
@@ -71,6 +77,8 @@ internal sealed class IngestionProcess : IProcessReferenceHost
                 [new(new ProcessTokenInteractionTarget(state.Continuation, token.Id), reply)]);
             decision = ProcessReferenceInterpreter.Activate(plan, state, activation, this);
         }
+        if (decision.Disposition == ProcessActivationDisposition.Failed && refusal is not null)
+            throw new IngestionRejectedException(refusal.Decision);
         if (decision.Disposition != ProcessActivationDisposition.Completed)
             throw new InvalidOperationException($"Ingestion Process ended with {decision.Disposition}.");
     }

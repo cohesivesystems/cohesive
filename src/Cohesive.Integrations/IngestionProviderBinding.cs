@@ -159,6 +159,13 @@ public static class IngestionProviderBindingDocuments
         result = IngestionDefinitionDocuments.TryLower(ingestion!, requests, out _);
         if (!result.IsValid) return result;
         var composition = ingestion!.GetDefinition<IngestionDefinition>();
+        if (composition.PublicationTarget is { } target)
+        {
+            result = definitions.ValidateReference(target.Process, "/definition/publicationTarget/process", out var command);
+            if (!result.IsValid) return result;
+            if (command!.Kind != Processes.IR.ProcessDefinitionDocuments.Kind)
+                return Error("publicationTarget", "Publication must reference an exact Process document.", "/definition/publicationTarget/process");
+        }
         if (composition.Acquire != offer!.Acquire)
             return Error("acquire", "The provider must implement the exact acquisition Request required by this binding.", "/definition/provider");
         binding = new(candidate, offer, properties, providerProperties, composition.Publish);
