@@ -15,15 +15,33 @@ public sealed partial class RootedRelation<TResult>
     // and never mutate the previous snapshot during an attempted refresh.
     internal sealed class ProjectionCache
     {
-        internal readonly Dictionary<(int Collection, string Source), (ObservationValue Input, string Key, ObservationValue Row)> Rows = [];
-        internal readonly List<ImmutableArray<(string Key, long Rank)>> Orders = [];
-        internal readonly Dictionary<RelationQueryInputId, AcquiredInput> Inputs = [];
+        internal readonly Dictionary<(int Collection, string Source), (ObservationValue Input, string Key, ObservationValue Row)> Rows;
+        internal readonly List<ImmutableArray<(string Key, long Rank)>> Orders;
+        internal readonly Dictionary<RelationQueryInputId, AcquiredInput> Inputs;
+
+        internal ProjectionCache()
+        {
+            Rows = [];
+            Orders = [];
+            Inputs = [];
+        }
+
+        // Only published caches may be shared. A normal page projection always
+        // builds fresh containers, including when it follows a parent patch.
+        internal ProjectionCache(ProjectionCache prior, RelationQueryInputId input, AcquiredInput replacement)
+        {
+            Rows = prior.Rows;
+            Orders = prior.Orders;
+            Inputs = new(prior.Inputs) { [input] = replacement };
+            Reused = Rows.Count;
+        }
+
         internal int Reused;
     }
 
     // A left traversal can multiply the flat relation without changing any sibling's values.
     // Prove that each projected field belongs to exactly one branch before removing that product.
-    sealed class IndependentCollections(NestedQueryResultAssembly assembly, Branch parent, Branch[] children,
+    sealed partial class IndependentCollections(NestedQueryResultAssembly assembly, Branch parent, Branch[] children,
         ShapeGraph graph, Shape shape)
     {
         internal static IndependentCollections? Compile(CompiledRelationQueryPlan plan)

@@ -165,23 +165,32 @@ public sealed class RootedDifferential<TRoot, TResult> where TRoot : class where
         {
             cancellationToken.ThrowIfCancellationRequested();
             var old = roots.GetValueOrDefault(id);
+            var wasVisible = Documents.TryGetValue(id, out var previous);
             if (old is not null)
             {
+                Accumulate(old, -1);
+                if (relation.TryPatchParent(inputEdit, sources, old.Cache, out var patched, out var delta))
+                {
+                    var input = wasVisible ? previous : old.Predicate!.Input;
+                    var value = ObservationValue.Changes.Apply(input, delta);
+                    roots[id] = Select(old.Root, patched, old.Dependencies, old, value, delta, out var output);
+                    reused += patched.Reused;
+                    Publish(id, wasVisible, output, delta);
+                    continue;
+                }
                 foreach (var lookup in old.Dependencies)
                 {
                     var remaining = owners[lookup].Remove(id);
                     if (remaining.IsEmpty) owners.Remove(lookup);
                     else owners[lookup] = remaining;
                 }
-                Accumulate(old, -1);
                 roots.Remove(id);
             }
 
-            documents.Remove(id);
             var root = route.Direction is not null ? old!.Root : id == newId ? after as TRoot : null;
             if (root is null)
             {
-                if (Documents.ContainsKey(id)) edits.Add((id, new ObservationChange.Remove()));
+                if (documents.Remove(id)) edits.Add((id, new ObservationChange.Remove()));
                 continue;
             }
 
@@ -196,9 +205,14 @@ public sealed class RootedDifferential<TRoot, TResult> where TRoot : class where
                 owners[lookup] = owners.GetValueOrDefault(lookup, ImmutableHashSet<string>.Empty).Add(id);
 
             reused += cache.Reused;
-            var wasVisible = Documents.TryGetValue(id, out var previous);
             roots[id] = Evaluate(root, cache, dependencies, old, page.Rows.SingleOrDefault(),
                 wasVisible ? previous : null, out var visible, out var edit);
+            Publish(id, wasVisible, visible, edit);
+        }
+
+        void Publish(string id, bool wasVisible, ObservationValue? visible, ObservationChange edit)
+        {
+            documents.Remove(id);
             if (visible is { } document)
             {
                 documents[id] = document;
@@ -248,7 +262,14 @@ public sealed class RootedDifferential<TRoot, TResult> where TRoot : class where
             // Retain the previous children for unaffected identities, including after reordering.
             value = ObservationValue.Changes.Apply(input, documentEdit);
         }
-        var edit = documentEdit;
+        return Select(root, cache, dependencies, old, value, documentEdit, out visible);
+    }
+
+    Entry Select(TRoot root, RootedRelation<TResult>.ProjectionCache cache,
+        ImmutableArray<Lookup> dependencies, Entry? old, ObservationValue value,
+        ObservationChange edit, out ObservationValue? visible)
+    {
+        visible = null;
         DifferentialState? Advance(ExprDifferential? plan, DifferentialState? state) =>
             state is null ? plan?.Initialize(value) : state.ApplyValidated(edit, value).State;
 

@@ -169,9 +169,7 @@ public sealed partial class RootedRelation<TResult>
         var dependencyCount = 0;
         var pending = contract.Traversals.ToList();
         var readers = new Dictionary<Type, RootedPageSources.Read>(bindings.Readers);
-        if (pending.Count != readers.Count || pending.Select(t => t.ResultShape).Distinct().Count() != pending.Count
-            || readers.Keys.Any(type => !sourceTypes.TryGetValue(type, out var bound)
-                || !pending.Any(edge => edge.ResultShape == bound)))
+        if (!ValidPageReaders(readers))
             throw new ArgumentException("Bind exactly one distinct CLR type per traversal.", nameof(bindings));
         var types = readers.Keys.ToDictionary(type => sourceTypes[type]);
         while (pending.Count > 0)
@@ -303,6 +301,14 @@ public sealed partial class RootedRelation<TResult>
             throw new InvalidOperationException($"Page evaluation failed: {outcome.Status}. " +
                 string.Join(" ", outcome.Diagnostics.Select(d => d.Message)));
         return new(Materialize(outcome, cancellationToken), retained, identities);
+    }
+
+    bool ValidPageReaders(Dictionary<Type, RootedPageSources.Read> readers)
+    {
+        var edges = Plan.InputContract.Traversals;
+        return readers.Count == edges.Length && edges.Select(t => t.ResultShape).Distinct().Count() == edges.Length
+            && readers.Keys.All(type => sourceTypes.TryGetValue(type, out var bound)
+                && edges.Any(t => t.ResultShape == bound));
     }
 
     readonly record struct PageOwners(string First, HashSet<string>? Others = null)

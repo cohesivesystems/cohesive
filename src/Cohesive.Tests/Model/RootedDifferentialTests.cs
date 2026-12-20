@@ -54,6 +54,66 @@ public sealed class RootedDifferentialTests
     public sealed record Route(string Id, VisitItem[] Visits);
 
     [Fact]
+    public async Task RenamePreservesChildStorageAndAdvancesFilteredStateAndEvidence()
+    {
+        var root = new Load("a", "x", "US", 5);
+        var initial = new Carrier("x", "Before");
+        carriers.Add(initial);
+        stops.Add(new("1", "a", 2));
+        var empty = Search().Differentiate<Load>(new(1, 5, 10),
+            Expr.Ne(Expr.Field("Carrier"), Expr.Const("Hidden")), Expr.Field("Carrier"), Expr.Field("Amount"));
+        var state = (await empty.ApplyAsync(null, root, Sources())).Next;
+        var original = state.Documents["a"].GetProperty("Stops").Array;
+        var hidden = new Carrier("x", "Hidden");
+        carriers[0] = hidden;
+        var off = await state.ApplyAsync(initial, hidden, Sources());
+        Assert.Empty(off.Next.Documents);
+        Assert.Empty(off.Next.Groups);
+        var renamed = new Carrier("x", "After");
+        carriers[0] = renamed;
+        var on = await off.Next.ApplyAsync(hidden, renamed, Sources());
+        Assert.Equal(5, on.Next.Groups["After"].GetProperty("Sum").GetInt64());
+        Assert.True(original == on.Next.Documents["a"].GetProperty("Stops").Array);
+        Assert.Equal(V.FromObject(on.Next.Documents), V.Changes.Apply(V.FromObject(off.Next.Documents), on.Documents));
+        await Assert.ThrowsAsync<ArgumentException>(() => on.Next.ApplyAsync(initial, renamed, Sources()));
+        await Assert.ThrowsAsync<ArgumentException>(() => state.ApplyAsync(initial, renamed, new RootedPageSources()));
+        var fork = await state.ApplyAsync(initial, renamed, Sources());
+        Assert.Equal("Carrier", Assert.Single(Assert.IsType<ObservationChange.Record>(
+            Assert.IsType<ObservationChange.Record>(fork.Documents).Fields["a"]).Fields).Key);
+        stops.Add(new("2", "a", 1));
+        var child = await on.Next.ApplyAsync(null, stops[1], Sources());
+        Assert.Equal("After", child.Next.Documents["a"].GetProperty("Carrier").GetString());
+        Assert.Equal(2, child.Next.Documents["a"].GetProperty("Stops").Array.Length);
+        Assert.Single(original);
+    }
+
+    public sealed class Normalized(string id, string carrier, Item[] stops)
+    {
+        public string Id { get; init; } = id;
+        public string Carrier { get; init; } = carrier.ToUpperInvariant();
+        public Item[] Stops { get; init; } = stops;
+    }
+
+    [Fact]
+    public async Task RenameHonorsCustomConstructor()
+    {
+        var branch = RelationQuery.Expression().Rooted<Load>(l => l.Id);
+        var carrier = branch.Optional<Carrier>(l => l.CarrierId);
+        var children = branch.Children<Stop>(s => s.LoadId);
+        var plan = branch.Project<Normalized>().Identity(d => d.Id)
+            .Field(d => d.Carrier, carrier, c => c.Name)
+            .Collection(d => d.Stops, children, s => s.Id, i => i.Id,
+                item => item.Field(i => i.Rank, children, s => s.Rank)).BuildRelation(new("Normalized"));
+        var first = new Carrier("x", "FIRST");
+        carriers.Add(first);
+        var state = (await plan.Differentiate<Load>(new(1, 5, 10))
+            .ApplyAsync(null, new Load("a", "x", "US", 1), Sources())).Next;
+        carriers[0] = new("x", "second");
+        var update = await state.ApplyAsync(first, carriers[0], Sources());
+        Assert.Equal("SECOND", update.Next.Documents["a"].GetProperty("Carrier").GetString());
+    }
+
+    [Fact]
     public async Task NestedTraversalFetchesOnlyNewKeysAndDropsUnreachableEvidence()
     {
         var branch = RelationQuery.Expression().Rooted<Load>(l => l.Id);
