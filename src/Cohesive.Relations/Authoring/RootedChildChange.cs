@@ -1,4 +1,3 @@
-using System.Collections.Immutable;
 using Cohesive.Relations.Compilation;
 using Cohesive.Relations.Execution;
 using Cohesive.Relations.IR;
@@ -62,7 +61,7 @@ public sealed partial class RootedRelation<TResult>
             delta = ObservationValue.Changes.Identity;
             if (!directChildren.Value.TryGetValue(edit.Input, out var child)) return false;
             var input = prior.Inputs[edit.Input];
-            var rows = input.Rows;
+            var rows = input.Items;
             var order = prior.Orders[child.Index];
             var before = edit.Before is { } b && input.Keys.Contains(b.Key) ? b : null;
             var after = edit.After is { } a && input.Keys.Contains(a.Key) ? a : null;
@@ -100,10 +99,9 @@ public sealed partial class RootedRelation<TResult>
                     var moved = (child.Index, last.Id);
                     index = index.SetItem(moved, index[moved] with { Position = old.Position });
                 }
-                var remaining = rows.ToBuilder();
-                remaining[old.Position] = last;
-                remaining.RemoveAt(rows.Length - 1);
-                rows = remaining.DrainToImmutable();
+                if (old.Position != rows.Length - 1)
+                    rows = rows.Splice(old.Position, old.Position, last);
+                rows = rows.Splice(rows.Length - 1, null, default);
                 change = new ObservationChange.Remove();
             }
             else
@@ -128,13 +126,13 @@ public sealed partial class RootedRelation<TResult>
                 }
                 to = position;
                 var source = found ? old.Position : rows.Length;
-                rows = found ? rows.SetItem(source, (key, after.Value)) : rows.Add((key, after.Value));
+                rows = rows.Splice(found ? source : null, source, (key, after.Value));
                 index = index.SetItem((child.Index, key), new(source, after.Value, key, row));
                 change = found ? ObservationValue.Changes.Diff(old.Row, row) : new ObservationChange.Replace(row);
             }
 
             var updated = from is int current && from == to && order[current] == sortKey
-                ? order : ObservationChange.Collection.Splice(order, from, to, sortKey);
+                ? order : order.Splice(from, to, sortKey);
             next = new(prior, edit.Input, new(input.Keys, rows))
             {
                 Rows = index, Occurrences = occurrences, Reused = prior.Rows.Count - (found ? 1 : 0),
@@ -150,7 +148,7 @@ public sealed partial class RootedRelation<TResult>
         static readonly IComparer<(string Key, long Rank)> OrderComparer =
             Comparer<(string Key, long Rank)>.Create(NestedQueryResultAssembler.ChildCollection.Compare);
 
-        static int Search(ImmutableArray<(string Key, long Rank)> order, (string Key, long Rank) item) =>
-            order.BinarySearch(item, OrderComparer);
+        static int Search(ChildSequence<(string Key, long Rank)> order, (string Key, long Rank) item) =>
+            order.Search(item, OrderComparer);
     }
 }

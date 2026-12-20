@@ -18,7 +18,7 @@ public sealed partial class RootedRelation<TResult>
     internal sealed class ProjectionCache
     {
         internal ImmutableDictionary<(int Collection, string Source), CachedChild> Rows;
-        internal List<ImmutableArray<(string Key, long Rank)>> Orders;
+        internal List<ChildSequence<(string Key, long Rank)>> Orders;
         internal readonly Dictionary<RelationQueryInputId, AcquiredInput> Inputs;
 
         internal ProjectionCache()

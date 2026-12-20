@@ -23,7 +23,7 @@ public sealed partial class RootedRelation<TResult>
         // Preserve the same binding contract even when this step needs no provider.
         if (!ValidPageReaders(sources.Readers)) return false;
 
-        next = new(prior, edit.Input, new(input.Keys, [(after.Id, after.Value)]));
+        next = new(prior, edit.Input, new(input.Keys, new([(after.Id, after.Value)])));
         return true;
     }
 

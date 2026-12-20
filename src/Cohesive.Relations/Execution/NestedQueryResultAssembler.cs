@@ -66,17 +66,17 @@ public static class NestedQueryResultAssembler
             a.Rank != b.Rank ? a.Rank.CompareTo(b.Rank) : StringComparer.Ordinal.Compare(a.Key, b.Key);
 
         internal ObservationValue Finish(QueryResultCollectionAssembly collection,
-            ImmutableArray<(string Key, long Rank)> prior = default,
-            List<ImmutableArray<(string Key, long Rank)>>? capture = null)
+            ChildSequence<(string Key, long Rank)>? prior = null,
+            List<ChildSequence<(string Key, long Rank)>>? capture = null)
         {
             if (values.Count == 0)
             {
-                capture?.Add([]);
+                capture?.Add(new([]));
                 return ObservationValue.FromImmutableArray([]);
             }
             var field = values.Count > 1 || capture is not null ? collection.OrderBy?.Segments[0].Segment : null;
             long Rank(ObservationValue value) => field is null ? 0 : value.GetProperty(field).GetInt64();
-            if (prior.IsDefaultOrEmpty)
+            if (prior is null || prior.Length == 0)
             {
                 foreach (var (key, value) in values) order.Add((key, Rank(value)));
                 order.Sort(Compare);
@@ -85,7 +85,7 @@ public static class NestedQueryResultAssembler
             {
                 // Retain the sorted subsequence. Only additions and rank changes need sorting.
                 var pending = new HashSet<string>(values.Keys, StringComparer.Ordinal);
-                foreach (var item in prior)
+                foreach (var item in prior.Array)
                     if (values.TryGetValue(item.Key, out var value) && Rank(value) == item.Rank)
                     {
                         order.Add(item);
@@ -102,7 +102,7 @@ public static class NestedQueryResultAssembler
                         order[k] = i >= 0 && Compare(order[i], added[j]) > 0 ? order[i--] : added[j--];
                 }
             }
-            capture?.Add([.. order]);
+            capture?.Add(new([.. order]));
             var items = ImmutableArray.CreateBuilder<ObservationValue>(order.Count);
             foreach (var item in order)
                 items.Add(values[item.Key]);

@@ -253,7 +253,7 @@ public sealed partial class RootedRelation<TResult>
                 rows = RefreshInput(edge, cached, edit, requests, rows, limits, cancellationToken);
                 sources.SetAdmittedTraversal(edge.Input.Id, rows);
             }
-            next?.Inputs.Add(edge.Input.Id, new(requests.Keys.ToHashSet(StringComparer.Ordinal), rows));
+            next?.Inputs.Add(edge.Input.Id, new(requests.Keys.ToHashSet(StringComparer.Ordinal), new(rows)));
             var owners = new PageOwners[rows.Length];
             for (var i = 0; i < rows.Length; i++)
             {

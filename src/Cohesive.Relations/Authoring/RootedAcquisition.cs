@@ -9,7 +9,10 @@ public sealed partial class RootedRelation<TResult>
     // Keys include misses and empty inverse groups. Only the currently reachable inputs
     // survive into the next snapshot, since detached rows no longer receive changes.
     internal sealed record AcquiredInput(HashSet<string> Keys,
-        ImmutableArray<(string Id, ObservationValue Value)> Rows);
+        ChildSequence<(string Id, ObservationValue Value)> Items)
+    {
+        internal ImmutableArray<(string Id, ObservationValue Value)> Rows => Items.Array;
+    }
 
     internal sealed record Image(string Key, string Id, ObservationValue Value);
     internal sealed record InputEdit(RelationQueryInputId Input, Image? Before, Image? After);

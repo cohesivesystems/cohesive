@@ -228,16 +228,20 @@ public sealed class RootedDifferentialTests
             .Select(item => item.GetProperty("Name").GetRequiredString()).ToArray();
     }
 
-    [Fact]
-    public async Task IncrementalOrderingMatchesFreshRankAndIdentitySort()
+    [Theory]
+    [InlineData(0)]
+    [InlineData(80)]
+    public async Task IncrementalOrderingMatchesFreshRankAndIdentitySort(int initial)
     {
         var random = new Random(400);
         var root = new Load("a", "x", "US", 1);
-        var state = (await Search().Differentiate<Load>(new(1, 50, 10))
+        for (var i = 0; i < initial; i++)
+            stops.Add(new($"item.{i}", "a", i));
+        var state = (await Search().Differentiate<Load>(new(1, 150, 10, ExecutionRows: 300))
             .ApplyAsync(null, root, Sources())).Next;
         for (var i = 0; i < 100; i++)
         {
-            var id = $"item.{random.Next(20)}";
+            var id = $"item.{random.Next(initial + 20)}";
             var old = stops.SingleOrDefault(s => s.Id == id);
             if (old is not null) stops.Remove(old);
             var row = old is not null && random.Next(3) == 0 ? null : new Stop(id, "a", random.Next(-2, 3));
@@ -249,6 +253,27 @@ public sealed class RootedDifferentialTests
             Assert.Equal(V.FromObject(update.Next.Documents), V.Changes.Apply(V.FromObject(state.Documents), update.Documents));
             state = update.Next;
         }
+    }
+
+    [Fact]
+    public async Task LargeEditsPreserveUnmaterializedForksAndStableArrayViews()
+    {
+        var root = new Load("a", "x", "US", 1);
+        for (var i = 0; i < 64; i++) stops.Add(new($"s{i}", "a", i));
+        var state = (await Search().Differentiate<Load>(new(1, 100, 10, ExecutionRows: 200))
+            .ApplyAsync(null, root, Sources())).Next;
+        var first = stops[0] with { Rank = 100 };
+        var moved = (await state.ApplyAsync(stops[0], first, Sources())).Next;
+        var items = moved.Documents["a"].GetProperty("Stops");
+        Assert.Equal(64, items.GetArrayLength());
+        var removed = (await moved.ApplyAsync(first, null, Sources())).Next;
+        var restored = (await moved.ApplyAsync(first, stops[0], Sources())).Next;
+        Assert.Equal(state.Documents["a"], restored.Documents["a"]);
+        Assert.Equal(63, removed.Documents["a"].GetProperty("Stops").GetArrayLength());
+        var views = await Task.WhenAll(Enumerable.Range(0, 8).Select(_ => Task.Run(() => items.Array)));
+        Assert.All(views, view => Assert.True(view == items.EnumerateArray()));
+        Assert.Equal(100, items.Array[^1].GetProperty("Rank").GetInt64());
+        Assert.Same(state.Documents["a"].GetProperty("Stops").Array[1].Fields, items.Array[0].Fields);
     }
 
     [Fact]
