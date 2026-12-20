@@ -160,6 +160,89 @@ will require definition pins and explicit mappings for schema evolution.
 The graph is derived, so applications gain these interfaces without writing a
 second list of nodes and wires.
 
+## First-class flows and channel capabilities
+
+[Stage 3](https://github.com/cohesivesystems/cohesive/issues/1194) introduces
+a **flow** as one named direction from an output port to an input port.
+A **channel** supplies a set of alternative configurations for carrying flows.
+A **delivery** is a runtime occurrence. Retrying a delivery does not create a
+new flow. One transition can publish to multiple independent consumers. A
+request and its reply can occupy different flows on the same channel.
+
+The [warehouse example](../Examples/Flows.lean) declares two private consumers
+of the same change projection. Each flow has an identity and revision of its
+own. Neither mentions a queue, database or worker.
+
+```lean
+def warehouseFlows := flows {
+  "warehouse/review-moves" 1 from (.changes reassignments.target) to (.subscription reviews.target) {
+    delivery := .atLeastOnce
+    recovery := .untilSettled
+  }
+  "warehouse/archive-moves" 1 from (.changes reassignments.target) to (.subscription archive.target) {
+    delivery := .atLeastOnce
+    ordering := .named "warehouse/line"
+    recovery := .replay archiveWindow
+  }
+}
+```
+
+Run the example from `lean/` to see the port types, source locations, assumptions
+and per-flow reasons for rejecting each configuration.
+
+```sh
+lake build Examples.Flows
+lake env lean Tests/Flows.lean
+```
+
+| Candidate assumptions | Reviews | Archive |
+| --- | --- | --- |
+| Queue with independent receipts until settlement | Satisfied | Missing per-line order and one day of replay |
+| Retained log with ordered replay and durable pending work for each reader | Satisfied | Satisfied |
+| Retained log without durable pending work | Missing settlement coverage | Satisfied |
+
+These are illustrative profiles. A log window can expire before a stalled
+consumer settles its last message. A queue can discard a message immediately
+after settlement. This is why the last and first rows together cannot satisfy
+a binding that requires **one** configuration to serve both flows.
+
+### Linking and matching
+
+1. Import `Cohesive.Portable` for the [flows syntax](../Cohesive/Syntax/Flow.lean).
+   Call `graph.linkFlows warehouseFlows` on an application or deployment
+   graph. For standalone operators, pass their interfaces and a graph revision
+   to `Flow.link`. The [linker](../Cohesive/Portable/Flow.lean) requires a
+   unique common boundary, then applies `Port.connect`. For example, an
+   entity supplies two images to a change projection. Select the intended one
+   with `via (.image line .before)` or `via (.image line .after)`. Missing,
+   ambiguous, incompatible and duplicate directions return structured errors.
+   The linker never picks a port by array position or infers a publisher from
+   a message's field layout.
+2. Import `Cohesive.Channel` for [channel assessment](../Cohesive/Channel.lean).
+   Pass a group of linked flows to `warehouseChannel.assess`. The assessment
+   maps at-least-once delivery to reliable retry and at-most-once to duplicate
+   suppression. Protocol exactly-once requires both in one configuration.
+   Neither establishes a single business commit. Occurrence flows also require
+   preservation of distinct logical identities. Shared use requires independent
+   routing and progress. Named order must match exactly. Positioned replay
+   requires an order and a positive window at least as large as requested.
+3. An invalid profile or malformed binding fails assessment. A well-formed
+   report can still have **no match**. Check `report.selected?` to obtain
+   the first complete variant by ID. Inspect the alternatives to explain
+   rejection. `Report.selected_complete` proves that a selection has a single
+   recorded alternative with zero gaps. The [checks](../Examples/Proofs/Flows.lean)
+   cover split evidence, missing occurrence identity, exact retention limits,
+   direct calls, replies, event subscriptions and ambiguous images.
+
+A flow adds an explicit demand to an existing interface. It does not add a
+trigger, change workflow sequencing, replace an existing storage or atomicity
+requirement, or prove that either endpoint can run. This version checks one
+proposed grouping within one local catalog. Revisioned evidence references
+identify assumptions, without verifying provider behavior. Keep the inspection
+report separate from executable export until Rust can enforce the binding.
+Cross-catalog pinning, projections between unlike ports, composing several
+channels for one flow and automatic placement remain planned.
+
 ## Architectural direction
 
 Hydro Lean's [operator signature](https://hydro.run/docs/hydro-lean/using/programs/signature/)
@@ -171,7 +254,7 @@ each computation an explicit observation boundary. The portable definitions
 remain authoritative. Graph extraction, reference evaluation, visualization,
 simulation, verification and physical planning consume them independently.
 
-The next steps below are planned. Today's port check proves no delivery grade.
+The next steps expand the local, conditional checks into system-wide reasoning.
 
 1. **Compose systems.** Add typed receivers and explicit projections between
    ports, including event-triggered processes, addressed commands and external
@@ -254,6 +337,26 @@ retention and recovery are compatible. An inherited queue of dirty locations
 loses multiplicity and fails the history requirement even when durable.
 
 ## C# reconciliation
+
+* [ChannelCapabilities](../../src/Cohesive/Execution/ChannelCapabilities.cs)
+  and its [conformance cases](../../src/Cohesive.Tests/ExecutionKernel/ChannelCapabilityConformanceTests.cs)
+  require one coherent variant. Lean checks all explicitly grouped flows
+  together and keeps every alternative for inspection. It separates the
+  consumer's delivery contract from the facilities supplying it. The C#
+  `ChannelFlowRequirement` concerns session control and completion. A Lean
+  flow names the directed application relationship itself.
+* [ChannelDefinitionValidator](../../src/Cohesive/Execution/ChannelDefinitionValidator.cs)
+  and [protocol tests](../../src/Cohesive.Tests/ExecutionKernel/ChannelProviderProtocolConformanceTests.cs)
+  distinguish ordered history, retained latest values and durability until
+  settlement. The first Lean profile covers only positioned replay. Session
+  resumption, bounds on in-flight work, security and atomic scopes need
+  additional evidence.
+* The [PostgreSQL outbox](../../src/adapters/Cohesive.Adapters.Postgres/PostgresEntityOutbox.cs)
+  retains emission identities, the [SQLite outbox](../../src/adapters/Cohesive.Adapters.SQLite/OUTBOX.md)
+  distinguishes direct publication from a process handoff and the
+  [Cosmos feed](../../src/adapters/Cohesive.Adapters.Cosmos/CosmosMaterializationChangeFeedReader.cs)
+  accepts opaque continuation tokens. None of those facts alone establishes
+  the archive's ordering, independent progress and retention window.
 
 * [ChannelRuntimePorts](../../src/Cohesive/Execution/ChannelRuntimePorts.cs)
   and its [contract tests](../../src/Cohesive.Tests/ExecutionKernel/ChannelRuntimePortContractTests.cs)

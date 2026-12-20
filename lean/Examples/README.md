@@ -10,6 +10,9 @@ reservation views for the [standalone G0 service](../../rust/examples/fulfillmen
 [Interactions](Interactions.lean) inspects its [logical graph](../design/Interactions.md).
 Run `lake env lean --run Examples/Interactions.lean fulfill` to see the workflow's
 calls and reads, or omit `fulfill` for the full graph.
+[Flows](Flows.lean) links two private warehouse subscribers and checks which
+channel configuration can serve both. Run `lake build Examples.Flows` and
+`lake env lean Tests/Flows.lean` to inspect the typed flows and rejection reasons.
 [BenchmarkApplication](BenchmarkApplication.lean) exports the application alone.
 [BenchmarkDeployment](BenchmarkDeployment.lean) composes it with PostgreSQL,
 serial replay and a bounded local queue. Run `cohesive deployment Examples/BenchmarkDeployment.lean benchmark.cohesive`

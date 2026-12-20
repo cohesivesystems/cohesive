@@ -38,14 +38,13 @@ TypeScript or HTTP handlers would create an additional source of behavior.
 
 ## Interactions and channels
 
-The [interaction plan](design/Interactions.md) covers computation nodes and
-typed ports derived from linked applications. Inspect them with
-`application.interactions` and `graph.computation?`. Next, compose systems
-with typed receivers and explicit projections, attach requirements to each
-direction and consumer, then derive physical channels from adapter capabilities.
-The warehouse and freight models exercise independent subscriptions and
-request/reply settlement. Use observable histories to justify rewrites across
-transactional, relational and future dataflow computations.
+The [interaction plan](design/Interactions.md) covers typed computation ports,
+named flows and channel capability matching. Use `application.interactions`,
+`graph.linkFlows` and `channel.assess` to inspect a proposed binding.
+[Warehouse flows](Examples/Flows.lean) exercise independent subscriptions,
+settlement and ordered replay. These are conditional Lean checks. Next, add
+typed receivers and payload mappings, then qualify real channel profiles and
+enforce their obligations in runtime admission.
 
 ## Standalone fulfillment
 
