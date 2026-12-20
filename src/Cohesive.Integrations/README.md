@@ -1132,20 +1132,25 @@ See the [PostgreSQL realization](../adapters/Cohesive.Adapters.Postgres.Integrat
 
 ### Isolate identifiable input errors
 
-A meter may send an impossible value between two usable readings. Declare a
-source normalization policy on an ordered cursor feed. Supply this argument
-to `AddCursorFeed` alongside the existing command, ledger and page mappings.
+A meter may send an impossible reading between two usable ones. Normalize
+the record to a stable identifier, revision and optional reason code.
+Declare the public properties on the typed registration from `AddCursorFeed`.
 
 ```csharp
-isolation: sp => new(sp.GetRequiredService<IIngestionIssueStore>(),
-    row => new(row.MeterId, row.Revision, row.Value < 0 ? "BelowRange" : null))
+feed.IsolateInvalid(row => row.MeterId, row => row.Revision, row => row.Issue)
+    .Live("/samples", TimeSpan.FromMinutes(1))
+    .ExposeIssues("/meters/{source}/issues", require: "readings.review",
+        project: (key, issue) => new { key.RecordId, key.Revision, issue.Reason, issue.Resolved });
 ```
 
-For direct polling, set `HttpCursorIngestion.Isolation` at construction.
-The host binds the trusted ledger address. The application supplies the
-record ID, source revision and an optional stable error code. Keep the
-classifier deterministic. Throw for unidentified or ambiguous input.
-Never include raw data in the code.
+The optional ASP.NET lookup requires a named authorization policy and
+`app.MapIngestionIssues()`. It only reads the registered live consumer.
+A different source returns 404. See [PostgreSQL registration](../adapters/Cohesive.Adapters.Postgres.Integrations/README.md#durable-record-issues).
+
+For direct polling, pass an `IngestionRecordIsolation<TRecord>` constructed
+with the issue store and `IngestionIsolationPolicy.For<TRecord>(...)`.
+The host binds the trusted ledger address. Keep normalization deterministic.
+Throw for unidentified input and never include raw data in a reason code.
 
 | Normalized record | Before the next record or checkpoint |
 |---|---|
@@ -1167,8 +1172,9 @@ repeat any of them. The command must enforce idempotency. Identical source
 keys on separate flows have separate receipts. Ordinary publication
 conflicts, authorization errors and undecodable pages still stop progress.
 
-Like the page-to-record mapping, this is a host normalization binding.
-It is visible on the bound feed and does not change the portable Process,
-decision table or checkpoint fingerprint. Existing cursors remain valid.
-Pin the host mapping with the application. To change the meaning of existing
-keys or reclassify old pages, use a new flow and an explicit backfill.
+The provider binding exposes the three field names in
+`IngestionContract.Isolation`. The application still defines normalization.
+An existing cursor adopts the mapping on its first successful advance.
+Subsequent polls and advances reject changed or removed mappings. Keep one
+owner per address. Use a fresh flow and explicit backfill for changes to
+the meaning of those fields, which the field names alone cannot detect.

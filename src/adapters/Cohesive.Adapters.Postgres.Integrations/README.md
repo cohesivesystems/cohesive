@@ -227,9 +227,22 @@ distinct and their source, destination, partition and definition stable.
 
 ### Durable record issues
 
-Call `await PostgresIngestionIssueStore.MigrateAsync(database)` before
-starting the consumers. Register `PostgresIngestionIssueStore` against a
-primary Npgsql data source as the singleton `IIngestionIssueStore`.
+With a primary `NpgsqlDataSource` registered, add persistence once.
+The host resolves both stores from DI and preserves explicit registrations.
+
+```csharp
+services.AddPostgresIngestion();
+services.AddCohesiveAuthorization().AddPolicy("readings.review",
+    p => p.RequireAuthenticatedUser().RequireClaim("role", "operator"));
+// Declare the feeds and build the app.
+await app.Services.MigratePostgresIngestionAsync();
+app.UseAuthentication();
+app.UseAuthorization();
+app.MapIngestionIssues();
+```
+
+Run the migration with a privileged connection before starting consumers.
+Use the application's authentication scheme for the named review policy.
 The runtime requires SELECT, INSERT and UPDATE on
 `public.cohesive_ingestion_issues`.
 

@@ -1,4 +1,8 @@
 using Cohesive.Integrations;
+using Cohesive.Api.Execution.Services;
+using Cohesive.Host.Services;
+using Cohesive.Execution;
+using Microsoft.Extensions.DependencyInjection;
 using Cohesive.Integrations.Authoring;
 
 namespace Cohesive.Tests.Integrations;
@@ -28,13 +32,64 @@ public sealed partial class HttpCursorIngestionTests
             => ValueTask.FromResult(Receipts.GetValueOrDefault(key));
     }
 
-    static HttpCursorIngestion<Page, int> Isolated(HttpClient client, Echo echo, InMemoryIngestionLedger ledger,
+    sealed record Reading(string Id, long Revision, string? Reason, int Value)
+    {
+        public string Alternate => Id;
+    }
+
+    static readonly IngestionIsolationPolicy Policy =
+        IngestionIsolationPolicy.For<Reading>(r => r.Id, r => r.Revision, r => r.Reason);
+
+    static Reading[] Readings(Page page) => page.Rows.Select(i =>
+        new Reading("reading", i == 0 ? 2 : 1, i < 0 ? "invalid" : null, i)).ToArray();
+
+    static IProcessPublication<Reading> ReadingCommand(Echo echo) =>
+        echo.BindSource(Identity(), "tenant", "write", "meter", (Reading _) => "read", (_, row) => row.Value)
+            .AsPublication([Status.Replay, Status.Applied], [Status.Conflict]);
+
+    static HttpCursorIngestion<Page, Reading> Isolated(HttpClient client, Echo echo, InMemoryIngestionLedger ledger,
         Issues issues, int parallel = 1) =>
-        new(Address, client, "/samples", "source/v1", p => p.Rows, p => p.Next, Publication(echo), ledger,
-            maxConcurrency: parallel)
-        {
-            Isolation = new(issues, i => new("reading", i == 0 ? 2 : 1, i < 0 ? "invalid" : null))
-        };
+        new(Address, client, "/samples", "source/v1", Readings, p => p.Next, ReadingCommand(echo), ledger,
+            maxConcurrency: parallel, isolation: new(issues, Policy));
+
+    [Fact]
+    public async Task LegacyCursorAdoptsExactPolicyAndRejectsDriftBeforeAcquisition()
+    {
+        var source = new Source(new Page([0], "a"), new Page([-1], "b"));
+        using var http = Client(source);
+        var ledger = new InMemoryIngestionLedger();
+        var echo = new Echo();
+        var issues = new Issues();
+        HttpCursorIngestion<Page, Reading> FeedWith(IngestionIsolationPolicy? policy) =>
+            new(Address, http, "/samples", "source/v1", Readings, p => p.Next, ReadingCommand(echo), ledger,
+                isolation: policy is null ? null : new(issues, policy));
+        var old = FeedWith(null);
+        var current = FeedWith(Policy);
+        var binding = current.Compile(null).Binding!;
+        Assert.NotEqual(old.Compile(null).Binding!.Reference, binding.Reference);
+        var restored = ExecutionDefinitionJsonSerializer.Deserialize(ExecutionDefinitionJsonSerializer.Serialize(binding));
+        Assert.Equal(Policy, restored.GetDefinition<IngestionProviderBinding>().Contract.Isolation);
+        Assert.Equal(binding.Reference, FeedWith(Policy).Compile(null).Binding!.Reference);
+        Assert.Equal(1, await old.PollAsync());
+        Assert.Equal(1, await current.PollAsync());
+        Assert.Equal(Policy, (await ledger.ReadAsync(Address, default))!.Isolation);
+        await Assert.ThrowsAsync<InvalidOperationException>(() => old.PollAsync());
+        await Assert.ThrowsAsync<InvalidOperationException>(() => FeedWith(Policy with { Key = "Alternate" }).PollAsync());
+        Assert.Equal(["/samples", "/samples?cursor=a"], source.Paths);
+    }
+
+    [Fact]
+    public void IsolationRejectsComputedOrMismatchedFields()
+    {
+        Assert.Throws<ArgumentException>(() => IngestionIsolationPolicy.For<Reading>(
+            r => r.Id.Trim(), r => r.Revision, r => r.Reason));
+        Assert.Throws<ArgumentException>(() => IngestionIsolationPolicy.For<Reading>(
+            r => r.Id, r => r.Revision, r => r.Id));
+        Assert.Throws<ArgumentException>(() => new IngestionRecordIsolation<Reading>(
+            new Issues(), Policy with { Key = "Value" }));
+        Assert.Throws<ArgumentException>(() => new IngestionRecordIsolation<Reading>(
+            new Issues(), Policy with { Revision = "Missing" }));
+    }
 
     [Fact]
     public async Task InvalidRecordsKeepTheirOwnReceiptsAcrossReplays()

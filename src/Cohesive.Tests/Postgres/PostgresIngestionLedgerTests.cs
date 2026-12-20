@@ -20,6 +20,33 @@ public sealed class PostgresIngestionLedgerTests
         IngestionLedgerDocuments.Create(new(address, Definition, revision, new IngestionCursorPosition("v1", next),
             new(operation, "content/" + operation, "receipt/" + operation)), Origin);
 
+    [PostgresRelationQueryCompilerTests.NativePostgresFact]
+    public async Task LegacyCursorPinsIsolationAcrossReplacementAndRejectsRemovalOrDrift()
+    {
+        var address = Address();
+        var policy = new IngestionIsolationPolicy("Id", "Revision", "Reason");
+        var next = Page(address, "second", 1, "b").GetDefinition<IngestionLedgerAdvance>();
+        var pinned = IngestionLedgerDocuments.Create(next with { Isolation = policy }, Origin);
+        await using (var db = Database())
+        {
+            await PostgresIngestionLedger.MigrateAsync(db);
+            var store = new PostgresIngestionLedger(db);
+            var legacy = Page(address, "first", 0, "a");
+            Assert.Equal(IngestionLedgerDisposition.Advanced, (await store.AdvanceAsync(legacy, default)).Disposition);
+            Assert.Equal(IngestionLedgerDisposition.Advanced, (await store.AdvanceAsync(pinned, default)).Disposition);
+        }
+
+        await using var replacement = Database();
+        var reopened = new PostgresIngestionLedger(replacement);
+        Assert.Equal(IngestionLedgerDisposition.Replayed, (await reopened.AdvanceAsync(pinned, default)).Disposition);
+        var plain = Page(address, "third", 2, "c");
+        var changed = IngestionLedgerDocuments.Create(plain.GetDefinition<IngestionLedgerAdvance>() with
+            { Isolation = policy with { Key = "OtherId" } }, Origin);
+        foreach (var proposal in new[] { plain, changed })
+            Assert.Equal(IngestionLedgerDisposition.Conflict, (await reopened.AdvanceAsync(proposal, default)).Disposition);
+        Assert.Equal(policy, (await reopened.ReadAsync(address, default))!.Isolation);
+    }
+
     [Fact]
     public void RejectAnEnvelopeThatAliasesAnotherPublicationOrConsumer()
     {
