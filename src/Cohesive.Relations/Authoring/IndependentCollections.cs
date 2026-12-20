@@ -128,6 +128,17 @@ public sealed partial class RootedRelation<TResult>
             return new(result, parent, [.. children], graph, graph.GetShape(result.Shape.ShapeId), plan);
         }
 
+        // In an optional lookup chain, only edges leaving the changed binding
+        // can redirect a descendant. Equal keys preserve hits and misses alike.
+        static bool StableReferences(Branch branch, ValueBindingId binding,
+            ObservationValue before, ObservationValue after)
+        {
+            foreach (var edge in branch.Lookups)
+                if (edge.From == binding && Reference(before, edge) != Reference(after, edge))
+                    return false;
+            return true;
+        }
+
         // Count traversal occurrences, including repeated uses of shared targets. Tight bounds
         // go through canonical acquisition and gap analysis.
         internal ObservationValue[]? TryProject(Dictionary<ValueBindingId, PageInput> inputs,
@@ -179,24 +190,23 @@ public sealed partial class RootedRelation<TResult>
                     foreach (var child in group.Positions[root.Id])
                     {
                         var source = group.Input.Rows[child];
-                        // A lookup can change without a change to the child itself. Only direct
-                        // branches have all their inputs represented by the admitted row.
-                        var cache = branch.Lookups.Count == 0 ? next : null;
-                        if (cache is not null && prior is not null
+                        // During general refresh a target may have changed independently.
+                        // Only direct branches can reuse an item from its source alone.
+                        if (next is not null && branch.Lookups.Count == 0 && prior is not null
                             && prior.Rows.TryGetValue((i, source.Id), out var old)
                             && ObservationChangeStructure.Same(old.Input, source.Value))
                         {
                             token.ThrowIfCancellationRequested();
                             items[i].Add(old.Key, old.Row);
                             retained!.Add((i, source.Id), new(child, source.Value, old.Key, old.Row));
-                            cache.Reused++;
+                            next.Reused++;
                             continue;
                         }
                         if (!Read(branch, source.Value)) return null;
                         var key = NestedQueryResultAssembler.IdentityKey(slots[branch.Identity]);
                         if (key is null) continue;
                         var row = Project(branch, ref group.Fields, 0).Finish();
-                        if (cache is not null)
+                        if (next is not null)
                         {
                             // A retained child must not pin the projection buffer of its former siblings.
                             row = ObservationValue.FromOwnedObject(new(row.Fields!, StringComparer.Ordinal));

@@ -53,6 +53,65 @@ public sealed class RootedDifferentialTests
     public sealed record VisitItem(string Id, string? Name);
     public sealed record Route(string Id, VisitItem[] Visits);
 
+    sealed record Terminal(string Id, string Name, string AreaId);
+    sealed record Leg(string Id, string LoadId, int Rank, string AreaId);
+    sealed record Segment(string Id, int Rank, string? Area);
+    sealed record Itinerary(string Id, string? Terminal, string? Area, Segment[] Legs);
+    sealed record Zone(string Id, string Name);
+
+    [Fact]
+    public async Task StableLookupKeysPreserveSiblingsAndMissesButRetargetingRebinds()
+    {
+        var root = new Load("a", "t", "US", 1);
+        var terminal = new Terminal("t", "T", "east");
+        var first = new Leg("1", "a", 1, "missing");
+        var second = new Leg("2", "a", 2, "east");
+        var branch = RelationQuery.Expression().Rooted<Load>(l => l.Id);
+        var terminals = branch.Optional<Terminal>(l => l.CarrierId);
+        var areas = branch.Optional<Terminal, Facility>(terminals, t => t.AreaId);
+        var legs = branch.Children<Leg>(l => l.LoadId);
+        var zones = branch.Optional<Leg, Zone>(legs, l => l.AreaId);
+        var plan = branch.Project<Itinerary>().Identity(i => i.Id)
+            .Field(i => i.Terminal, terminals, t => t.Name)
+            .Field(i => i.Area, areas, a => a.Name)
+            .Collection(i => i.Legs, legs, l => l.Id, s => s.Id, item =>
+            {
+                item.Field(s => s.Rank, legs, l => l.Rank).OrderBy(s => s.Rank);
+                item.Field(s => s.Area, zones, z => z.Name);
+            }).BuildRelation(new("Itinerary"));
+
+        var sources = new RootedPageSources()
+            .Bind<Terminal>((_, _) => Task.FromResult(new[] { terminal }))
+            .Bind<Leg>((_, _) => Task.FromResult(new[] { first, second }))
+            .Bind<Facility>((keys, _) => Task.FromResult(keys.Select(k => new Facility(k, k)).ToArray()))
+            .Bind<Zone>((keys, _) => Task.FromResult(keys.Where(k => k != "missing")
+                .Select(k => new Zone(k, k)).ToArray()));
+        var state = (await plan.Differentiate<Load>(new(1, 10, 15)).ApplyAsync(null, root, sources)).Next;
+        var original = state.Documents["a"].GetProperty("Legs").Array;
+        var renamed = terminal with { Name = "Changed" };
+        var rename = await state.ApplyAsync(terminal, renamed, sources);
+        Assert.Equal(2, rename.ReusedChildProjections);
+        Assert.Equal("east", rename.Next.Documents["a"].GetProperty("Area").GetString());
+        Assert.Equal("Changed", rename.Next.Documents["a"].GetProperty("Terminal").GetString());
+
+        var moved = first with { Rank = 3 };
+        var change = await rename.Next.ApplyAsync(first, moved, sources);
+        Assert.Equal(1, change.ReusedChildProjections);
+        var sorted = change.Next.Documents["a"].GetProperty("Legs").Array;
+        Assert.Same(original[1].Fields, sorted[0].Fields);
+        Assert.Equal(ObservationValueKind.Null, sorted[1].GetProperty("Area").Kind);
+
+        var late = new Zone("missing", "Late");
+        var arrived = await change.Next.ApplyAsync(null, late, sources);
+        var back = await arrived.Next.ApplyAsync(moved, first, sources);
+        Assert.Equal("Late", back.Next.Documents["a"].GetProperty("Legs").Array[0].GetProperty("Area").GetString());
+        var retarget = await back.Next.ApplyAsync(first, first with { AreaId = "west" }, sources);
+        Assert.Equal("west", retarget.Next.Documents["a"].GetProperty("Legs").Array[0].GetProperty("Area").GetString());
+        Assert.Empty((await retarget.Next.ApplyAsync(late, null, sources)).AffectedRoots);
+        var reroute = await retarget.Next.ApplyAsync(renamed, renamed with { AreaId = "north" }, sources);
+        Assert.Equal("north", reroute.Next.Documents["a"].GetProperty("Area").GetString());
+    }
+
     [Fact]
     public async Task HiddenChildEditsSurviveOwnerMoveDeletionAndLaterFullProjection()
     {

@@ -32,13 +32,13 @@ public sealed partial class RootedRelation<TResult>
         static readonly Lazy<HashSet<string>> Text = new(RootedDtoProjection<TResult>.DirectTextMembers);
 
         // IndependentCollections already proves that child outputs cannot depend on
-        // parent lookups. A terminal lookup cannot change the requested keys either.
+        // parent lookups. Downstream targets remain valid only while their keys are stable.
         internal bool TryParentChange(RelationQueryInputId input, ObservationValue before,
             ObservationValue after, out ObservationChange delta)
         {
             delta = ObservationValue.Changes.Identity;
             var edge = parent.Lookups.FirstOrDefault(e => e.Input.Id == input);
-            if (edge is null || parent.Lookups.Any(e => e.From == edge.Result)
+            if (edge is null || !StableReferences(parent, edge.Result, before, after)
                 || !shape.Constraints.IsEmpty || Text.Value.Count == 0)
                 return false;
 
