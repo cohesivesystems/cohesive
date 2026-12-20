@@ -1,3 +1,4 @@
+using System.Linq.Expressions;
 using Cohesive.Integrations;
 using Cohesive.Integrations.Authoring;
 using Microsoft.Extensions.DependencyInjection;
@@ -11,10 +12,10 @@ public static class CursorIngestionHosting
 {
     /// <summary>Declare one page contract and publication binding. Register each consumer with Live or Backfill.
     /// Factories run once per consumer and must resolve singleton-safe dependencies.</summary>
-    public static CursorFeedRegistration AddCursorFeed<TPage, TRecord>(this IServiceCollection services,
+    public static CursorFeedRegistration<TRecord> AddCursorFeed<TPage, TRecord>(this IServiceCollection services,
         IngestionLedgerAddress address, Func<IServiceProvider, HttpClient> client, string format,
         Func<TPage, IReadOnlyList<TRecord>> records, Func<TPage, string?> nextCursor,
-        Func<IServiceProvider, IProcessPublication<TRecord>> publish, Func<IServiceProvider, IIngestionLedger> ledger,
+        Func<IServiceProvider, IProcessPublication<TRecord>> publish, Func<IServiceProvider, IIngestionLedger>? ledger = null,
         string revision = "1") where TPage : class
     {
         ArgumentNullException.ThrowIfNull(services);
@@ -23,28 +24,35 @@ public static class CursorIngestionHosting
         ArgumentNullException.ThrowIfNull(records);
         ArgumentNullException.ThrowIfNull(nextCursor);
         ArgumentNullException.ThrowIfNull(publish);
-        ArgumentNullException.ThrowIfNull(ledger);
+        ledger ??= sp => sp.GetRequiredService<IIngestionLedger>();
 
-        return new(address.Flow, run =>
+        return new(services, address, (run, isolation) =>
         {
             var key = address with { Flow = run.Flow };
             if (services.Any(d => d.ServiceType == typeof(CursorRun) && key.Equals(d.ServiceKey)))
                 throw new ArgumentException("Declare a distinct cursor flow for each consumer.", nameof(run.Flow));
 
+            if (isolation is not null)
+            {
+                if (run.MaxConcurrency != 1) throw new ArgumentException("Isolated feeds publish sequentially.");
+                services.AddKeyedSingleton(key, isolation);
+            }
             services.AddKeyedSingleton<CursorRun>(key, run);
             HttpCursorIngestion<TPage, TRecord> Bind(IServiceProvider sp)
             {
                 var http = client(sp);
                 var sink = publish(sp);
                 var progress = ledger(sp);
+                var policy = isolation is null ? null
+                    : new IngestionRecordIsolation<TRecord>(sp.GetRequiredService<IIngestionIssueStore>(), isolation);
                 if (run.Post is { } post)
                     return new(key, http, post, format, records, nextCursor, sink, progress,
-                        (run as BackfillRun)?.Until, revision, run.MaxConcurrency);
+                        (run as BackfillRun)?.Until, revision, run.MaxConcurrency, policy);
                 return run is BackfillRun backfill
                     ? new(key, http, run.Path, format, records, nextCursor, sink, progress,
-                        backfill.Until, revision, run.MaxConcurrency)
+                        backfill.Until, revision, run.MaxConcurrency, policy)
                     : new(key, http, run.Path, format, records, nextCursor, sink, progress,
-                        revision, run.MaxConcurrency);
+                        revision, run.MaxConcurrency, policy);
             }
             if (run is LiveRun live)
                 services.AddCursorIngestion(live.Every, Bind);
@@ -105,14 +113,35 @@ internal sealed record LiveRun(string Flow, string Path, int MaxConcurrency, Tim
 internal sealed record BackfillRun(string Flow, string Path, int MaxConcurrency, CursorEnd Until)
     : CursorRun(Flow, Path, MaxConcurrency);
 
+/// <summary>Declare ordered isolation on a new registration. The shared prefix stays unchanged.</summary>
+public sealed class CursorFeedRegistration<TRecord> : CursorFeedRegistration
+{
+    readonly Action<CursorRun, IngestionIsolationPolicy?> bind;
+
+    internal CursorFeedRegistration(IServiceCollection services, IngestionLedgerAddress address,
+        Action<CursorRun, IngestionIsolationPolicy?> bind) : base(services, address, run => bind(run, null))
+        => this.bind = bind;
+
+    /// <summary>Persist invalid inputs and resolve them on confirmed publication of the same identity.</summary>
+    public CursorFeedRegistration IsolateInvalid(Expression<Func<TRecord, string>> key,
+        Expression<Func<TRecord, long>> revision, Expression<Func<TRecord, string?>> reason)
+    {
+        var policy = IngestionIsolationPolicy.For(key, revision, reason);
+        return new(Services, Address, run => bind(run, policy));
+    }
+}
+
 /// <summary>Host policies for independent consumers of the same page and command contract.</summary>
-public sealed class CursorFeedRegistration
+public class CursorFeedRegistration
 {
     readonly Action<CursorRun> register;
-    readonly string flow;
+    /// <summary>Host registrations for adapter-specific projections.</summary>
+    public IServiceCollection Services { get; }
+    /// <summary>The trusted live consumer address.</summary>
+    public IngestionLedgerAddress Address { get; }
 
-    internal CursorFeedRegistration(string flow, Action<CursorRun> register)
-        => (this.register, this.flow) = (register, flow);
+    internal CursorFeedRegistration(IServiceCollection services, IngestionLedgerAddress address, Action<CursorRun> register)
+        => (Services, Address, this.register) = (services, address, register);
 
     /// <summary>Poll immediately and on each tick. Transient reads retry at the next tick.</summary>
     public CursorFeedRegistration Live(string path, TimeSpan every, int maxConcurrency = 1)
@@ -126,7 +155,7 @@ public sealed class CursorFeedRegistration
     {
         CursorIngestionHosting.RequireInterval(every);
         ArgumentOutOfRangeException.ThrowIfLessThan(maxConcurrency, 1);
-        register(new LiveRun(flow, path, maxConcurrency, every) { Post = post });
+        register(new LiveRun(Address.Flow, path, maxConcurrency, every) { Post = post });
         return this;
     }
 
@@ -143,8 +172,8 @@ public sealed class CursorFeedRegistration
     {
         if (!Enum.IsDefined(until)) throw new ArgumentOutOfRangeException(nameof(until));
         ArgumentOutOfRangeException.ThrowIfLessThan(maxConcurrency, 1);
-        flow ??= this.flow + "-backfill";
-        if (flow == this.flow) throw new ArgumentException("Backfill requires an independent flow.", nameof(flow));
+        flow ??= Address.Flow + "-backfill";
+        if (flow == Address.Flow) throw new ArgumentException("Backfill requires an independent flow.", nameof(flow));
         ArgumentException.ThrowIfNullOrWhiteSpace(flow);
         register(new BackfillRun(flow, path, maxConcurrency, until) { Post = post });
         return this;

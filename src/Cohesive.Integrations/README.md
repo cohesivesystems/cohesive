@@ -1129,3 +1129,52 @@ var delivery = exports.Publish.BindIdempotentJson<ProviderReply>(
 Both a new POST and a retained GET use the same projection. For reconciliation without a POST, use `delivery.LookupForInputAsync(key, originalInput, ct)`. A projected binding rejects key-only lookup before sending HTTP. The host must retain the original input and its key together.
 
 See the [PostgreSQL realization](../adapters/Cohesive.Adapters.Postgres.Integrations/README.md#deliver-from-an-existing-entity) for worker configuration.
+
+### Isolate identifiable input errors
+
+A meter may send an impossible reading between two usable ones. Normalize
+the record to a stable identifier, revision and optional reason code.
+Declare the public properties on the typed registration from `AddCursorFeed`.
+
+```csharp
+feed.IsolateInvalid(row => row.MeterId, row => row.Revision, row => row.Issue)
+    .Live("/samples", TimeSpan.FromMinutes(1))
+    .ExposeIssues("/meters/{source}/issues", require: "readings.review",
+        project: (key, issue) => new { key.RecordId, key.Revision, issue.Reason, issue.Resolved });
+```
+
+The optional ASP.NET lookup requires a named authorization policy and
+`app.MapIngestionIssues()`. It only reads the registered live consumer.
+A different source returns 404. See [PostgreSQL registration](../adapters/Cohesive.Adapters.Postgres.Integrations/README.md#durable-record-issues).
+
+For direct polling, pass an `IngestionRecordIsolation<TRecord>` constructed
+with the issue store and `IngestionIsolationPolicy.For<TRecord>(...)`.
+The host binds the trusted ledger address. Keep normalization deterministic.
+Throw for unidentified input and never include raw data in a reason code.
+
+| Normalized record | Before the next record or checkpoint |
+|---|---|
+| Invalid | Commit the first reason under the address, ID and revision. Skip the command. |
+| Valid | Publish as usual. On confirmed acceptance or replay resolve an existing issue at that exact key. |
+| Refused by the Process | Stop the page. Keep the issue open. |
+| Classification or storage failure | Propagate the failure. Resume at the prior checkpoint. |
+
+The provider corrects a bad record under the **same revision**. A resolved
+receipt is terminal. A late bad copy cannot reopen it. Keep receipts for as
+long as replays are possible. The store tracks reported errors, not the set
+of all accepted records. This profile assumes the invalid record arrives
+before its correction and requires sequential publication. Poll counts
+include isolated records. Raw payload retention and manual resubmission are
+outside this profile.
+
+Publication, issue storage and checkpointing commit separately. A crash can
+repeat any of them. The command must enforce idempotency. Identical source
+keys on separate flows have separate receipts. Ordinary publication
+conflicts, authorization errors and undecodable pages still stop progress.
+
+The provider binding exposes the three field names in
+`IngestionContract.Isolation`. The application still defines normalization.
+An existing cursor adopts the mapping on its first successful advance.
+Subsequent polls and advances reject changed or removed mappings. Keep one
+owner per address. Use a fresh flow and explicit backfill for changes to
+the meaning of those fields, which the field names alone cannot detect.

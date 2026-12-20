@@ -47,7 +47,7 @@ public static class IngestionLedgerDocuments
     }
 
     internal static IngestionLedgerReceipt Receipt(ExecutionDefinitionReference reference, IngestionLedgerAdvance advance) =>
-        new(reference, new(advance.Address, advance.Definition, advance.ExpectedRevision + 1, advance.Position));
+        new(reference, new(advance.Address, advance.Definition, advance.ExpectedRevision + 1, advance.Position) { Isolation = advance.Isolation });
 
     /// <summary>Reopens the strict shared document envelope and validates its ledger projection.</summary>
     /// <param name="json">Persisted advancement document JSON.</param>
@@ -99,6 +99,8 @@ public static class IngestionLedgerDocuments
             IngestionLedgerAddress.Require(advance.Publication.ContentFingerprint);
             IngestionLedgerAddress.Require(advance.Publication.ReceiptReference);
             if (advance.ExpectedRevision is < 0 or long.MaxValue) return Error("revision", "Expected revision must be nonnegative with room to advance.");
+            if (advance.Isolation is { } policy && (!policy.IsValid() || advance.Position is not IngestionCursorPosition))
+                return Error("isolation", "An isolation policy requires valid fields and a cursor position.");
             return ValidatePosition(advance.Position);
         }
         catch (ArgumentException) { return Error("identity", "Ledger scope, definition and publication evidence must be complete valid identities."); }

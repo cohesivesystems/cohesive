@@ -224,3 +224,31 @@ distinct and their source, destination, partition and definition stable.
   Publication precedes progress in a separate commit. Deduplicate each
   record at the destination, including the committed prefix of a partial
   page. The feed sends no separate remote acknowledgement.
+
+### Durable record issues
+
+With a primary `NpgsqlDataSource` registered, add persistence once.
+The host resolves both stores from DI and preserves explicit registrations.
+
+```csharp
+services.AddPostgresIngestion();
+services.AddCohesiveAuthorization().AddPolicy("readings.review",
+    p => p.RequireAuthenticatedUser().RequireClaim("role", "operator"));
+// Declare the feeds and build the app.
+await app.Services.MigratePostgresIngestionAsync();
+app.UseAuthentication();
+app.UseAuthorization();
+app.MapIngestionIssues();
+```
+
+Run the migration with a privileged connection before starting consumers.
+Use the application's authentication scheme for the named review policy.
+The runtime requires SELECT, INSERT and UPDATE on
+`public.cohesive_ingestion_issues`.
+
+[Record isolation](../../Cohesive.Integrations/README.md#isolate-identifiable-input-errors)
+retains the first reason and a terminal resolution flag per consumer,
+record ID and revision. Use `FindAsync` with an `IngestionIssueKey` after
+checking reader access. No raw payload is retained. Every valid record
+attempts a conditional update, including those without an issue. Invalid
+repeats check the prior receipt. Preserve the table across worker replacement.

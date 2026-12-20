@@ -20,6 +20,33 @@ public sealed class PostgresIngestionLedgerTests
         IngestionLedgerDocuments.Create(new(address, Definition, revision, new IngestionCursorPosition("v1", next),
             new(operation, "content/" + operation, "receipt/" + operation)), Origin);
 
+    [PostgresRelationQueryCompilerTests.NativePostgresFact]
+    public async Task LegacyCursorPinsIsolationAcrossReplacementAndRejectsRemovalOrDrift()
+    {
+        var address = Address();
+        var policy = new IngestionIsolationPolicy("Id", "Revision", "Reason");
+        var next = Page(address, "second", 1, "b").GetDefinition<IngestionLedgerAdvance>();
+        var pinned = IngestionLedgerDocuments.Create(next with { Isolation = policy }, Origin);
+        await using (var db = Database())
+        {
+            await PostgresIngestionLedger.MigrateAsync(db);
+            var store = new PostgresIngestionLedger(db);
+            var legacy = Page(address, "first", 0, "a");
+            Assert.Equal(IngestionLedgerDisposition.Advanced, (await store.AdvanceAsync(legacy, default)).Disposition);
+            Assert.Equal(IngestionLedgerDisposition.Advanced, (await store.AdvanceAsync(pinned, default)).Disposition);
+        }
+
+        await using var replacement = Database();
+        var reopened = new PostgresIngestionLedger(replacement);
+        Assert.Equal(IngestionLedgerDisposition.Replayed, (await reopened.AdvanceAsync(pinned, default)).Disposition);
+        var plain = Page(address, "third", 2, "c");
+        var changed = IngestionLedgerDocuments.Create(plain.GetDefinition<IngestionLedgerAdvance>() with
+            { Isolation = policy with { Key = "OtherId" } }, Origin);
+        foreach (var proposal in new[] { plain, changed })
+            Assert.Equal(IngestionLedgerDisposition.Conflict, (await reopened.AdvanceAsync(proposal, default)).Disposition);
+        Assert.Equal(policy, (await reopened.ReadAsync(address, default))!.Isolation);
+    }
+
     [Fact]
     public void RejectAnEnvelopeThatAliasesAnotherPublicationOrConsumer()
     {
@@ -99,5 +126,31 @@ public sealed class PostgresIngestionLedgerTests
         Assert.Equal(1, await corrupt.ExecuteNonQueryAsync());
         await Assert.ThrowsAsync<InvalidDataException>(() => ledger.ReadAsync(address, default).AsTask());
         await Assert.ThrowsAsync<InvalidDataException>(() => ledger.AdvanceAsync(page, default).AsTask());
+    }
+
+    [PostgresRelationQueryCompilerTests.NativePostgresFact]
+    public async Task IssuesAreScopedAndTerminalAcrossReopen()
+    {
+        await using var db = Database();
+        await PostgresIngestionIssueStore.MigrateAsync(db);
+        var address = Address();
+        var key = new IngestionIssueKey(address, "meter/2", 3);
+        var store = new PostgresIngestionIssueStore(db);
+        await store.RecordAsync(key, "invalid", default);
+        await store.RecordAsync(key, "later", default);
+        Assert.Equal(new IngestionIssue("invalid", false), await store.FindAsync(key, default));
+        foreach (var other in new[] { address with { Source = "other" }, address with { Flow = "archive" },
+                     address with { Partition = "two" }, address with { Destination = "other" } })
+            Assert.Null(await store.FindAsync(new(other, "meter/2", 3), default));
+        var neighbor = new IngestionIssueKey(address, "meter/2", 4);
+        await store.ResolveAsync(neighbor, default);
+        Assert.Null(await store.FindAsync(neighbor, default));
+        await store.ResolveAsync(key, default);
+        await using var replacement = Database();
+        await PostgresIngestionIssueStore.MigrateAsync(replacement);
+        var reopened = new PostgresIngestionIssueStore(replacement);
+        await reopened.ResolveAsync(key, default);
+        await reopened.RecordAsync(key, "again", default);
+        Assert.Equal(new IngestionIssue("invalid", true), await reopened.FindAsync(key, default));
     }
 }

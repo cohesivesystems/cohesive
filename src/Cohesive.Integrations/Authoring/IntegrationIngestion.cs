@@ -16,6 +16,14 @@ public sealed class IngestionHandle<TSelection> where TSelection : class
     IntegrationRequest? publication, advancement, settlement;
     (ProcessPublicationTarget Target, ExecutionDefinitionDocument Document)? Destination;
 
+    internal IngestionIsolationPolicy? Isolation { get; private set; }
+
+    internal void IsolateInvalid(IngestionIsolationPolicy policy)
+    {
+        Owner.Mutable();
+        if (!policy.IsValid()) throw new ArgumentException("Invalid isolation mapping.", nameof(policy));
+        Isolation = policy;
+    }
     CursorEnd? end;
     CursorPost? post;
 
@@ -252,7 +260,7 @@ public sealed class IngestionHandle<TSelection> where TSelection : class
             var offer = IngestionProviderBindingDocuments.DeclareProvider(Owner.Identity("selections/" + selection.Metadata.Fingerprint.Value + "/providers/" + provider.Name), Owner.Revision,
                 new(requests[Acquisition], provider.Operation, provider.Medium, [.. provider.Properties.Select(p => new ContractProperty(ContractRole.Provides, properties[p]))], provider.Profile?.Reference), Owner.Origin("providers/" + provider.Name));
             documents.Add(offer);
-            var contract = new IngestionContract(ingestion.Reference, [.. requirements.Select(p => new ContractProperty(ContractRole.Requires, properties[p]))]);
+            var contract = new IngestionContract(ingestion.Reference, [.. requirements.Select(p => new ContractProperty(ContractRole.Requires, properties[p]))]) { Isolation = Isolation };
             var binding = IngestionProviderBindingDocuments.DeclareBinding(Owner.Identity("selections/" + selection.Metadata.Fingerprint.Value + "/bindings/" + Uri.EscapeDataString(consumer.Flow)),
                 Owner.Revision, contract.Bind(offer.Reference, account!, consumer, resolution?.Reference), Owner.Origin(Name + "/binding"));
             documents.Add(binding);

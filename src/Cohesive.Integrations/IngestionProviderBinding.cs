@@ -23,6 +23,10 @@ public sealed record ObservationProviderProfile(RequestContractReference Acquire
 /// <param name="Properties">Contract property uses with explicit roles; order is declaration order.</param>
 public sealed record IngestionContract(ExecutionDefinitionReference Ingestion, ImmutableArray<ContractProperty> Properties)
 {
+    /// <summary>Ordered record isolation policy, absent on consumers without isolation.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public IngestionIsolationPolicy? Isolation { get; init; }
+
     /// <summary>Binds the acquisition contribution to one configured resource and consumer.</summary>
     /// <param name="provider">Exact observation-provider profile revision.</param>
     /// <param name="resource">Configured account or quota identity.</param>
@@ -159,6 +163,8 @@ public static class IngestionProviderBindingDocuments
         result = IngestionDefinitionDocuments.TryLower(ingestion!, requests, out _);
         if (!result.IsValid) return result;
         var composition = ingestion!.GetDefinition<IngestionDefinition>();
+        if (requirement.Isolation is not null && (composition.AdvanceLedger is null || composition.PublicationTarget is null))
+            return Error("isolation", "Isolation requires a separate checkpoint and typed publication.", "/contract/isolation");
         if (composition.Post is { } post && (offer!.Medium != "HTTP" || offer.Operation != post.Operation))
             return Error("post", "The provider must implement the declared HTTP POST operation.", "/definition/provider");
         if (composition.PublicationTarget is { } target)
@@ -211,6 +217,8 @@ public static class IngestionProviderBindingDocuments
     {
         if (binding.Contract?.Ingestion is null || binding.Contract.Properties.IsDefaultOrEmpty || binding.Provider is null)
             return Error("reference", "Declare the exact ingestion, at least one property use, and provider reference.", "/");
+        if (binding.Contract.Isolation is { } policy && !policy.IsValid())
+            return Error("isolation", "Invalid record isolation policy.", "/contract/isolation");
         if (binding.Consumer is null || string.IsNullOrWhiteSpace(binding.Resource))
             return Error("identity", "Declare both an external resource and an independent consumer address.", "/");
         try

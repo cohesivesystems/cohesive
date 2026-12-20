@@ -25,6 +25,8 @@ public sealed class HttpCursorIngestion<TPage, TRecord> where TPage : class
     readonly Func<TPage, string?> nextCursor;
     readonly Func<TRecord, CancellationToken, ValueTask<PublicationDecision>> publish;
     readonly int maxConcurrency;
+    /// <summary>Optional ordered isolation policy pinned on the next successful checkpoint.</summary>
+    public IngestionRecordIsolation<TRecord>? Isolation { get; }
     // Retain at most one exact selection. Repeated idle polls reuse its verified closure.
     (string? Token, IntegrationCompilation Compilation) cached;
     int active;
@@ -52,9 +54,9 @@ public sealed class HttpCursorIngestion<TPage, TRecord> where TPage : class
     public HttpCursorIngestion(IngestionLedgerAddress address, HttpClient client, string path, string format,
         Func<TPage, IReadOnlyList<TRecord>> records, Func<TPage, string?> nextCursor,
         IProcessPublication<TRecord> publish, IIngestionLedger ledger, string revision = "1",
-        int maxConcurrency = 1)
+        int maxConcurrency = 1, IngestionRecordIsolation<TRecord>? isolation = null)
         : this(address, client, path, format, records, nextCursor, ledger, revision, maxConcurrency, null,
-            null, publish ?? throw new ArgumentNullException(nameof(publish))) { }
+            null, publish ?? throw new ArgumentNullException(nameof(publish)), isolation: isolation) { }
 
     /// <summary>Bind a finite source and a callback that confirms each record after commit.</summary>
     public HttpCursorIngestion(IngestionLedgerAddress address, HttpClient client, string path, string format,
@@ -68,17 +70,17 @@ public sealed class HttpCursorIngestion<TPage, TRecord> where TPage : class
     public HttpCursorIngestion(IngestionLedgerAddress address, HttpClient client, string path, string format,
         Func<TPage, IReadOnlyList<TRecord>> records, Func<TPage, string?> nextCursor,
         IProcessPublication<TRecord> publish, IIngestionLedger ledger, CursorEnd until,
-        string revision = "1", int maxConcurrency = 1)
+        string revision = "1", int maxConcurrency = 1, IngestionRecordIsolation<TRecord>? isolation = null)
         : this(address, client, path, format, records, nextCursor, ledger, revision, maxConcurrency, until,
-            null, publish ?? throw new ArgumentNullException(nameof(publish))) { }
+            null, publish ?? throw new ArgumentNullException(nameof(publish)), isolation: isolation) { }
 
     /// <summary>Read a live or finite source via an explicitly repeatable POST and publish to a bound Process.</summary>
     public HttpCursorIngestion(IngestionLedgerAddress address, HttpClient client, CursorPost post, string format,
         Func<TPage, IReadOnlyList<TRecord>> records, Func<TPage, string?> nextCursor,
         IProcessPublication<TRecord> publish, IIngestionLedger ledger, CursorEnd? until = null,
-        string revision = "1", int maxConcurrency = 1)
+        string revision = "1", int maxConcurrency = 1, IngestionRecordIsolation<TRecord>? isolation = null)
         : this(address, client, post?.Path ?? throw new ArgumentNullException(nameof(post)), format, records, nextCursor,
-            ledger, revision, maxConcurrency, until, null, publish ?? throw new ArgumentNullException(nameof(publish)), post) { }
+            ledger, revision, maxConcurrency, until, null, publish ?? throw new ArgumentNullException(nameof(publish)), post, isolation: isolation) { }
 
     /// <summary>Read a live or finite source via an explicitly repeatable POST and confirm records after commit.</summary>
     public HttpCursorIngestion(IngestionLedgerAddress address, HttpClient client, CursorPost post, string format,
@@ -91,7 +93,8 @@ public sealed class HttpCursorIngestion<TPage, TRecord> where TPage : class
     HttpCursorIngestion(IngestionLedgerAddress address, HttpClient client, string path, string format,
         Func<TPage, IReadOnlyList<TRecord>> records, Func<TPage, string?> nextCursor,
         IIngestionLedger ledger, string revision, int maxConcurrency, CursorEnd? until,
-        Func<TRecord, CancellationToken, Task>? callback, IProcessPublication<TRecord>? publication, CursorPost? post = null)
+        Func<TRecord, CancellationToken, Task>? callback, IProcessPublication<TRecord>? publication, CursorPost? post = null,
+        IngestionRecordIsolation<TRecord>? isolation = null)
     {
         ArgumentNullException.ThrowIfNull(address);
         ArgumentNullException.ThrowIfNull(client);
@@ -116,13 +119,16 @@ public sealed class HttpCursorIngestion<TPage, TRecord> where TPage : class
                 return PublicationDecision.Accepted;
             };
         }
+        if (isolation is not null && maxConcurrency != 1)
+            throw new ArgumentException("Record isolation requires sequential publication.", nameof(isolation));
+        Isolation = isolation;
         this.maxConcurrency = maxConcurrency;
         this.format = format;
         var site = client.BaseAddress ?? throw new ArgumentException("A feed base address is required.", nameof(client));
         endpoint = new Uri(site, ProviderJsonPath.RequireRelative(path));
         if (site.Scheme != Uri.UriSchemeHttp && site.Scheme != Uri.UriSchemeHttps || endpoint.Authority != site.Authority)
             throw new ArgumentException("The read must use the configured HTTP site.", nameof(client));
-        model = new(address, client, path, format, revision, until, post, publication?.Target, publication?.Document);
+        model = new(address, client, path, format, revision, until, post, publication?.Target, publication?.Document, isolation?.Policy);
         cached = (null, Compile(null));
         process = new(cached.Compilation);
     }
@@ -133,7 +139,7 @@ public sealed class HttpCursorIngestion<TPage, TRecord> where TPage : class
     /// <summary>Inspect the actual provider binding, page scope, requests and lowered Process without I/O.</summary>
     public IntegrationCompilation Compile(string? after) => model.Compile(after);
 
-    /// <summary>Run one page. Return the number of accepted records. Errors leave unconfirmed progress unresolved.</summary>
+    /// <summary>Run one page. Return the number of accounted records, including isolated records. Errors leave unconfirmed progress unresolved.</summary>
     public async Task<int> PollAsync(CancellationToken cancellationToken = default) =>
         (await ReadPageAsync(cancellationToken).ConfigureAwait(false)).Count;
 
@@ -158,6 +164,7 @@ public sealed class HttpCursorIngestion<TPage, TRecord> where TPage : class
             var current = await ledger.ReadAsync(address, cancellationToken).ConfigureAwait(false);
             var cursor = current?.Position as IngestionCursorPosition;
             if (current is not null && (current.Address != address || current.Definition != process.Reference
+                || current.Isolation is not null && current.Isolation != Isolation?.Policy
                 || current.Revision < 1 || cursor is null || cursor.Format != format
                 || cursor.ValidUntilUtc <= DateTimeOffset.UtcNow))
                 throw new InvalidOperationException("Incompatible or expired feed checkpoint.");
@@ -260,7 +267,7 @@ public sealed class HttpCursorIngestion<TPage, TRecord> where TPage : class
         if (terminal) next = null;
         if ((!terminal && (next is null || next == previous))
             || !IngestionLedgerReduction.ValidateSelection(current, address, process.Reference, current?.Revision ?? 0,
-                new IngestionCursorPosition(format, next)).IsValid)
+                new IngestionCursorPosition(format, next), Isolation?.Policy).IsValid)
             throw new InvalidDataException("Expected an advancing cursor or the declared end of the source.");
 
         var content = IngestionContentReference.Describe("page", JsonSerializer.SerializeToUtf8Bytes(page), "application/json");
@@ -269,8 +276,10 @@ public sealed class HttpCursorIngestion<TPage, TRecord> where TPage : class
             foreach (var item in items)
             {
                 ct.ThrowIfCancellationRequested();
-                var decision = await publish(item, ct).ConfigureAwait(false);
-                if (decision != PublicationDecision.Accepted) return new CursorRefusal(decision);
+                var decision = Isolation is null
+                    ? await publish(item, ct).ConfigureAwait(false)
+                    : await Isolation.ProcessAsync(address, item, publish, ct).ConfigureAwait(false);
+                if (decision is { } result && result != PublicationDecision.Accepted) return new CursorRefusal(result);
             }
         }
         else
@@ -296,7 +305,7 @@ public sealed class HttpCursorIngestion<TPage, TRecord> where TPage : class
         var receipt = new IngestionPublicationReceipt(FormattableString.Invariant($"page/{revision}/{page.Digest}"),
             page.Digest!, FormattableString.Invariant($"local/{revision}"));
         var document = IngestionLedgerDocuments.Create(new(address, process.Reference, revision,
-            new IngestionCursorPosition(format, page.Next), receipt), process.Origin);
+            new IngestionCursorPosition(format, page.Next), receipt) { Isolation = Isolation?.Policy }, process.Origin);
         var result = await ledger.AdvanceAsync(document, ct).ConfigureAwait(false);
         if (result.Disposition is not (IngestionLedgerDisposition.Advanced or IngestionLedgerDisposition.Replayed)
             || result.Receipt?.Advance != document.Reference)
@@ -322,7 +331,7 @@ internal sealed class CursorProtocol<TPage> : IntegrationModel<CursorSelection>
     readonly IngestionLedgerAddress address;
 
     public CursorProtocol(IngestionLedgerAddress address, HttpClient client, string path, string format, string revision,
-        CursorEnd? until, CursorPost? post, ProcessPublicationTarget? target, ExecutionDefinitionDocument? command)
+        CursorEnd? until, CursorPost? post, ProcessPublicationTarget? target, ExecutionDefinitionDocument? command, IngestionIsolationPolicy? isolation)
         : base(address.Flow, revision)
     {
         this.address = address;
@@ -343,6 +352,7 @@ internal sealed class CursorProtocol<TPage> : IntegrationModel<CursorSelection>
             .Predicate(new { AllRecords = true }).Assume(new { StableRevisions = true })
             .Subject(p => p.Source).KeyDomain(address.Flow).Boundary(publish).Cursor(p => p.After, format);
         pages = Ingestion("pages").Acquire(read).Publish(publish).AdvanceProgress(advance).Settle(settle).Requires(coverage);
+        if (isolation is not null) pages.IsolateInvalid(isolation);
         if (post is not null) pages.ReadByPost(post);
         if (until is { } rule) pages.EndAt(rule);
         if (target is not null) pages.BindDestination(target, command!);
