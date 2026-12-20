@@ -149,6 +149,7 @@ public sealed class PostgresLogicalReplicationIntegrationTests
         }
     }
 
+    sealed record Load(string Id, string Name);
     sealed record Stop(string Id, string Owner);
     sealed record StopSummary(string Id);
     sealed record Document(string Id, string Label, IReadOnlyList<StopSummary> Stops);
@@ -176,39 +177,43 @@ public sealed class PostgresLogicalReplicationIntegrationTests
         {
             await ProvisionAsync(database, loads, table, loads, loads, full, ct);
             await ProvisionAsync(database, stops, table, stops, stops, full, ct);
-            var roots = await PostgresLogicalReplicationMaterializationChangeSource.CreateTableAsync<LogicalItem>(
-                runtime, Slot(loads), loads, table, item => item.Id, MapItem, PositionAuthenticationKey,
+            var roots = await PostgresLogicalReplicationMaterializationChangeSource.CreateTableAsync<Load>(
+                runtime, Slot(loads), loads, table, item => item.Id,
+                t => t.Column(item => item.Id, "load_id", IdentityOptions())
+                    .Column(item => item.Name, "load_name").Identity(item => item.Id, "load_id", IdentityOptions()),
+                PositionAuthenticationKey,
                 TableReads, CreateLogicalReplicationPolicy(), ct);
             var children = await PostgresLogicalReplicationMaterializationChangeSource.CreateTableAsync<Stop>(
                 runtime, Slot(stops), stops, table, stop => stop.Id,
                 t => t.Column(stop => stop.Id, "load_id", IdentityOptions())
                     .Column(stop => stop.Owner, "load_name").Identity(stop => stop.Id, "load_id", IdentityOptions()),
                 PositionAuthenticationKey, TableReads, CreateLogicalReplicationPolicy(), ct);
-            var sources = new RootedPageSources().Bind<Stop>(async (ids, token) =>
+            // Adapt the replication fixture's physical columns to the typed table convention.
+            await using (var aliases = database.CreateCommand($"""
+                create view {QuoteIdentifier(loads)}.loads as
+                    select load_id as id, load_name as name from {QuoteIdentifier(loads)}.{table};
+                create view {QuoteIdentifier(loads)}.stops as
+                    select load_id as id, load_name as owner from {QuoteIdentifier(stops)}.{table};
+                """))
+                await aliases.ExecuteNonQueryAsync(ct);
+            (PostgresRootedView<Load, Document> View, RootedSubscription Worker) Bind(
+                System.Linq.Expressions.Expression<Func<Load, string>> label, bool sourceLookup)
             {
-                await using var read = database.CreateCommand(
-                    $"select load_id, load_name from {QuoteIdentifier(stops)}.{table} where load_name = any($1) limit 11");
-                read.Parameters.AddWithValue(ids.ToArray());
-                await using var reader = await read.ExecuteReaderAsync(token);
-                List<Stop> result = [];
-                while (await reader.ReadAsync(token)) result.Add(new(reader.GetString(0), reader.GetString(1)));
-                return [.. result];
-            });
-            (PostgresRootedView<LogicalItem, Document> View, RootedSubscription Worker) Bind(
-                System.Linq.Expressions.Expression<Func<LogicalItem, string>> label)
-            {
-                var root = RelationQuery.Expression().Rooted<LogicalItem>(l => l.Id);
+                var root = RelationQuery.Expression().Rooted<Load>(l => l.Id);
                 var stop = root.Children<Stop>(s => s.Owner);
                 var relation = root.Project<Document>().Identity(d => d.Id)
                     .Field(d => d.Label, root.Root, label)
                     .Collection(d => d.Stops, stop, s => s.Id, i => i.Id, _ => { })
                     .BuildRelation(new("routes"));
-                var view = new PostgresRootedView<LogicalItem, Document>(sql, "routes", relation, sources,
-                    table, "load_id", row => new LogicalItem { Id = row.GetString(0), Name = row.GetString(1) },
-                    d => d.Id, new(Roots: 10, SourceRows: 10, Dependencies: 10), loads, operatorDataSource: operators);
+                var tables = PostgresRootedView.For<Load>(sql, "loads", l => l.Id,
+                    new(Roots: 10, SourceRows: 10, Dependencies: 10), loads)
+                    .GroupDependenciesByRoot().Table<Stop>("stops", s => s.Owner);
+                if (sourceLookup) tables.UseSourceLookups();
+                var view = tables.Open("routes", relation, d => d.Id, operators);
                 var plan = Materialization.Synchronize(new("routes"), relation)
-                    .From<LogicalItem>(new("loads"), roots.Descriptor, 2, 4096)
+                    .From<Load>(new("loads"), roots.Descriptor, 2, 4096)
                     .From<Stop>(new("stops"), children.Descriptor, 2, 4096).Compile().Artifact!;
+                Assert.Equal(sourceLookup, view.Revision != plan.Revision.Value);
                 return (view, view.Subscribe(plan, new Dictionary<MaterializationChangeFeedId, MaterializationPartitionSourceBinding>
                 {
                     [new("loads")] = new(roots.Scope.Input, roots.Scope, roots),
@@ -216,7 +221,7 @@ public sealed class PostgresLogicalReplicationIntegrationTests
                 }));
             }
 
-            var first = Bind(l => l.Name);
+            var first = Bind(l => l.Name, sourceLookup: false);
             await first.View.InitializeAsync(ct);
             await first.Worker.ProvisionAsync(ct);
             await first.View.BackfillAsync(ct);
@@ -228,7 +233,7 @@ public sealed class PostgresLogicalReplicationIntegrationTests
             Assert.Equal(1, await first.Worker.PollAsync(ct));
             Assert.Single((await first.View.GetAsync("a", ct))!.Stops);
 
-            var second = Bind(l => l.Id);
+            var second = Bind(l => l.Id, sourceLookup: true);
             Assert.Equal(first.View.DependencyFingerprint, second.View.DependencyFingerprint);
             await second.View.BackfillAsync(ct);
             await using (var move = database.CreateCommand(

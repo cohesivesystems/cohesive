@@ -161,6 +161,12 @@ Use recurrence as a prompt for architectural review:
 
 Before completing a change that adds types or repeats a mechanism, perform a brief abstraction audit: inspect related implementations, identify duplicated models and behavior, consolidate what now has a stable shared meaning, and note any intentionally separate concepts whose invariants justify the distinction. Do not create an abstraction solely to satisfy this audit; the goal is fewer independent concepts, not more indirection.
 
+### Evolving Lean and Rust
+
+Before designing a Lean or Rust capability, inspect the corresponding C# implementation, shared infrastructure, sibling adapters and conformance tests. Identify the semantic rules, failure cases, and evidence accumulated there. Reuse the existing contracts, fixtures and acceptance cases wherever practical. Record substantive differences and remaining gaps in the owning documentation or PR. Keep the implementation idiomatic for its language and improve the design when stronger types or simpler mechanisms preserve those observations.
+
+For backend work, compare more than one target before deciding what belongs in the shared planner. Keep dialects, codecs, provider limits and live qualification in adapters. Derive portable requirements from the semantic model and test each new interpretation independently.
+
 ## Repository Shape
 
 The reusable toolchain is developed primarily through the `Cohesive.*` libraries:

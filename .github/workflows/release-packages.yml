@@ -178,6 +178,9 @@ jobs:
       - name: Validate NuGet package APIs
         run: bash ./eng/api-check.sh
 
+      - name: Verify SDK guides and run package-only examples
+        run: python3 eng/test-package-guides.py "artifacts/nuget" "${{ steps.version.outputs.version }}"
+
       - name: Test ASP.NET Azure runtime producer package consumer
         run: >-
           dotnet test eng/package-smoke/Cohesive.Adapters.AspNet.Azure.Infra.Consumer/Cohesive.Adapters.AspNet.Azure.Infra.Consumer.csproj

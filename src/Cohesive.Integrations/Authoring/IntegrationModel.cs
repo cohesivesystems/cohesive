@@ -8,9 +8,20 @@ namespace Cohesive.Integrations.Authoring;
 /// <summary>Application-owned integration declarations. Construct on one thread; binding a selection
 /// freezes the model. Frozen declarations support independent concurrent compilations.</summary>
 /// <typeparam name="TSelection">Application-owned structural selection source.</typeparam>
-public abstract class IntegrationModel<TSelection> where TSelection : class
+public abstract class IntegrationModel<TSelection> : IExecutionDocumentSource where TSelection : class
 {
     internal IntegrationAuthoringContext Context { get; }
+
+    /// <summary>Complete request authoring and inspect its exact interaction protocols without a client.</summary>
+    /// <remarks>Includes request protocols only. Ingestion selections still require a provider to compile.</remarks>
+    public IReadOnlyList<ExecutionDefinitionDocument> ExecutionDocuments =>
+        [.. Context.LowerRequests().SelectMany(request => request.Documents)];
+
+    /// <summary>Freeze authoring and collect the exact request contracts in declaration-name order.</summary>
+    /// <remarks>Includes every request regardless of provider or deployment. Selection declarations are excluded.</remarks>
+    /// <exception cref="InvalidOperationException">A request declaration is incomplete.</exception>
+    public ImmutableArray<RequestContractReference> RequestContracts =>
+        [.. Context.LowerRequests().Select(request => request.Request)];
 
     /// <summary>Creates a declaration namespace and explicit semantic revision.</summary>
     /// <param name="id">Stable model identity.</param>
@@ -111,6 +122,17 @@ internal sealed class IntegrationAuthoringContext
     }
 
     internal void Freeze() => frozen = true;
+
+    internal IEnumerable<(IntegrationRequest Handle, RequestContractReference Request, ImmutableArray<ExecutionDefinitionDocument> Documents)> LowerRequests()
+    {
+        Freeze();
+        foreach (var (name, handle) in Requests.OrderBy(pair => pair.Key, StringComparer.Ordinal))
+        {
+            if (handle is null) throw new InvalidOperationException($"Request '{name}' needs a result.");
+            var (request, documents) = handle.Lower();
+            yield return (handle, request, documents);
+        }
+    }
 
     internal void Reserve(string name)
     {

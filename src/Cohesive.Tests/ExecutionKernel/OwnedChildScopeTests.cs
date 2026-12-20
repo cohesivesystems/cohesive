@@ -21,8 +21,11 @@ public sealed class OwnedChildScopeTests
     static readonly ValueContract Text = new(new ScalarTypeRef(ScalarTypeKind.String));
     static readonly ValueContract Checks = new(Text.Type!, cardinality: FieldCardinality.Many);
 
+    enum StopAt { None, ChildSettlement, ParentFinalization }
+
     sealed record Fixture(CompiledProcessPlan Plan, CompiledProcessPlan Child, CompiledProcessPlan Finalizer,
-        DurableRequestBinding CheckBinding, DurableRequestBinding FinalizerBinding)
+        DurableRequestBinding CheckBinding, DurableRequestBinding FinalizerBinding,
+        CompiledProcessPlan? ChildClose, DurableRequestBinding? ChildCloseBinding, DurableRequestBinding? Gate)
     {
         public DurableTaskSequentialProcessStart NewStart() => Start(Plan, PortableValue.Concrete(Checks,
             ObservationValue.FromImmutableArray([ObservationValue.FromString("insurance"),
@@ -32,14 +35,52 @@ public sealed class OwnedChildScopeTests
 
     internal static CompiledProcessPlan ParentPlan() => Create().Plan;
 
-    static Fixture Create(bool pause = false, bool reject = false, bool wrongAttempt = false)
+    static Fixture Create(bool pause = false, bool reject = false, bool wrongAttempt = false, StopAt stop = StopAt.None)
     {
         var provenance = ProcessControlTestFixture.Provenance();
         var policy = ProcessInvocationResponsePolicy.ReconciledJoin(TimeSpan.FromDays(30));
+        var gate = stop == StopAt.None ? null : DurableOperationTestFixture.Create();
+        var childClose = stop == StopAt.ChildSettlement ? Finalizer<string>("check-withdraw", Text, gate) : null;
+        var close = Finalizer<string[]>("withdraw", Checks, stop == StopAt.ParentFinalization ? gate : null);
+
+        // The extra request lets the test stop the worker on an actual durable activity.
+        // Its position determines whether the parent still owes closure or only its own acknowledgement.
+        ProcessInvocationProtocol<ProcessCancellationFinalizationInput<T>, ProcessCancellationAcknowledgement>
+            Finalizer<T>(string name, ValueContract input, DurableOperationTestFixture? barrier)
+        {
+            var id = "carrier/" + name;
+            var entry = barrier is null ? "ack" : "confirm";
+            return ProcessAuthoring.Create<ProcessCancellationFinalizationInput<T>, ProcessCancellationAcknowledgement>(
+                new(new(id), new("1"), new(entry), ProcessRecoveryPolicy.ContinueAttempt, provenance),
+                ProcessCancellationFinalizationContracts.Input(input), ProcessCancellationFinalizationContracts.Acknowledgement,
+                p =>
+                {
+                    if (barrier != null)
+                    {
+                        p.Request(new("confirm"), barrier.RequestContract, p.Constant(name), [
+                            new(new("confirmed"), new("result"), new(p.Edge(new("confirm"), "success", new("ack")))),
+                            new(new("denied"), new("failure"), new(p.Edge(new("confirm"), "failure", new("reject"))))
+                        ]);
+                    }
+                    var ack = p.CanonicalValue<ProcessCancellationAcknowledgement>(
+                        new CallExpr(ExprFunctionNames.Object,
+                            [Expr.Const("attemptId"), wrongAttempt ? Expr.Const("another-attempt")
+                                : Expr.Field(ProcessBindingIds.Input, "cancellation.attemptId")],
+                            ProcessCancellationFinalizationContracts.Acknowledgement.Type),
+                        ProcessCancellationFinalizationContracts.Acknowledgement);
+                    p.Return(new("ack"), ack);
+                    if (barrier != null)
+                        p.Fail(new("reject"), ack);
+                })
+                .InvocationProtocol(new(id + "/request"), new("1"), policy, provenance);
+        }
+
         var check = ProcessAuthoring.Create<string, string>(
             new(new("carrier/check"), new("1"), new("result"), ProcessRecoveryPolicy.ContinueAttempt, provenance),
             p =>
             {
+                if (childClose != null)
+                    p.OnCancellation(new("close-check"), childClose);
                 if (pause)
                 {
                     p.Timer(new("result"), p.CanonicalValue<DateTimeOffset>(
@@ -54,17 +95,6 @@ public sealed class OwnedChildScopeTests
                     p.Return(new("result"), p.Input.Value);
             })
             .InvocationProtocol(new("carrier/check/request"), new("1"), policy, provenance);
-        var close = ProcessAuthoring.Create<ProcessCancellationFinalizationInput<string[]>, ProcessCancellationAcknowledgement>(
-            new(new("carrier/withdraw"), new("1"), new("ack"), ProcessRecoveryPolicy.ContinueAttempt, provenance),
-            ProcessCancellationFinalizationContracts.Input(Checks), ProcessCancellationFinalizationContracts.Acknowledgement,
-            p => p.Return(new("ack"), p.CanonicalValue<ProcessCancellationAcknowledgement>(
-                new CallExpr(ExprFunctionNames.Object,
-                    [Expr.Const("attemptId"), wrongAttempt ? Expr.Const("another-attempt")
-                        : Expr.Field(ProcessBindingIds.Input, "cancellation.attemptId")],
-                    ProcessCancellationFinalizationContracts.Acknowledgement.Type),
-                ProcessCancellationFinalizationContracts.Acknowledgement)))
-            .InvocationProtocol(new("carrier/withdraw/request"), new("1"), policy, provenance);
-
         var parent = ProcessAuthoring.Create<string[], string>(
             new(new("carrier/checks"), new("1"), new("checks"), ProcessRecoveryPolicy.ContinueAttempt, provenance),
             Checks, Text, p =>
@@ -80,15 +110,30 @@ public sealed class OwnedChildScopeTests
                 p.Return(new("approved"), p.Constant("approved"));
                 p.Fail(new("denied"), p.Constant("denied"));
             });
-        var valid = InteractionContractCatalog.TryCreate([.. check.Documents, .. close.Documents], out var catalog);
+        List<ExecutionDefinitionDocument> documents = [.. check.Documents, .. close.Documents];
+        if (childClose != null)
+            documents.AddRange(childClose.Documents);
+        if (gate != null)
+            documents.AddRange([gate.RequestDocument, gate.ResultReplyDocument, gate.FailureReplyDocument]);
+        var valid = InteractionContractCatalog.TryCreate([.. documents], out var catalog);
         Assert.True(valid.IsValid, Format(valid.Diagnostics));
-        Assert.True(ProcessDefinitionLink.TryCreateProcess(check.Process.Document, out var checkLink).IsValid);
-        Assert.True(ProcessDefinitionLink.TryCreateProcess(close.Process.Document, out var closeLink).IsValid);
-        var context = new ProcessDefinitionValidationContext(definitions: [checkLink!, closeLink!], interactionContracts: catalog);
-        var compiled = parent.Compile(context);
+        var compiledClose = childClose?.Process.Compile(new ProcessDefinitionValidationContext(interactionContracts: catalog));
+        if (compiledClose != null)
+            Assert.True(compiledClose.IsSuccessful, Format(compiledClose.Validation.Diagnostics));
+        var childFinalizer = compiledClose?.Plan;
+        var childContext = new ProcessDefinitionValidationContext(
+            definitions: childFinalizer == null ? [] : [childFinalizer.DefinitionLink], interactionContracts: catalog);
+        var child = check.Process.Compile(childContext);
+        var finalizer = close.Process.Compile(childContext);
+        Assert.True(child.IsSuccessful, Format(child.Validation.Diagnostics));
+        Assert.True(finalizer.IsSuccessful, Format(finalizer.Validation.Diagnostics));
+        var compiled = parent.Compile(new ProcessDefinitionValidationContext(
+            definitions: [child.Plan!.DefinitionLink, finalizer.Plan!.DefinitionLink,
+                .. childFinalizer == null ? [] : new[] { childFinalizer.DefinitionLink }], interactionContracts: catalog));
         Assert.True(compiled.IsSuccessful, Format(compiled.Validation.Diagnostics));
-        return new(compiled.Plan!, check.Process.Compile(context).Plan!, close.Process.Compile(context).Plan!,
-            Bind(check, "result"), Bind(close, "ack"));
+        return new(compiled.Plan!, child.Plan, finalizer.Plan, Bind(check, "result"),
+            Bind(close, stop == StopAt.ParentFinalization ? "confirm" : "ack"), childFinalizer,
+            childClose == null ? null : Bind(childClose, "confirm"), gate?.Binding);
 
         static DurableRequestBinding Bind<T, R>(ProcessInvocationProtocol<T, R> protocol, string entry) =>
             protocol.BindDurably(3, TimeSpan.FromMinutes(1), DurableOperationIdempotencyEvidence.TargetDeduplication,
@@ -151,6 +196,8 @@ public sealed class OwnedChildScopeTests
         var restored = await open().LoadAsync(context, before.ContinuationIdentity.ProcessInstanceId);
         Assert.NotNull(restored);
         VerifyTrace(restored.Checkpoint.Activations.Select(a => a.Evidence));
+        VerifyInspection(f.Plan, restored.Checkpoint, "acknowledged");
+        await VerifyLateReplay(open(), context, before, restored.Checkpoint);
         VerifyCancellationPayload(restored.Checkpoint.DurableOperations.Single(op => op.OperationId == other.RequestEmission));
         VerifyWithdrawal(state, ExecutionTerminalOutcomeKind.Completed);
         var closures = state.Children.Where(c => c.CancellationClosure != null)
@@ -235,9 +282,14 @@ public sealed class OwnedChildScopeTests
         Assert.Throws<InvalidOperationException>(() => intent.ObserveClosure(unresolved, context.UtcNow));
         Assert.Equal(ProcessControlMode.Cancelling, waiting.Control.Mode);
         Assert.Equal(ExecutionTerminalOutcomeKind.None, waiting.Continuation.Terminal.Kind);
+        var retained = Assert.Single(waiting.DurableOperations, op => op.OperationId == intent.RequestEmission);
+        Assert.Equal(DurableOperationStatus.ReconciliationRequired, retained.Status);
+        Assert.Null(retained.Acknowledgement);
+        VerifyInspection(f.Plan, waiting, null);
         var settled = await NewWorker(f, store).RunRequestsAsync(context, f.Plan, start.Receipt);
         var after = settled.Snapshot!.Checkpoint;
         VerifyWithdrawal(after.Continuation, ExecutionTerminalOutcomeKind.Cancelled);
+        VerifyInspection(f.Plan, after, "acknowledged");
         Assert.NotNull(after.DurableOperations.Single(op => op.OperationId == unresolved.OperationId).Acknowledgement);
     }
 
@@ -257,6 +309,52 @@ public sealed class OwnedChildScopeTests
         Assert.Equal(2, checkpoint.Continuation.Children.Count(c => c.Disposition == ProcessChildDisposition.CancellationSettled));
         Assert.Equal(ProcessControlMode.CancellationFailed, checkpoint.Control.Mode);
         Assert.Equal(ProcessCancellationFinalizationPhase.Failed, checkpoint.Continuation.CancellationFinalization?.Phase);
+        VerifyInspection(f.Plan, checkpoint, "failed");
+        await VerifyLateReplay(store, context, running.Snapshot.Checkpoint, checkpoint);
+    }
+
+    static async Task VerifyLateReplay(IProcessDurableStore store, OperationContext context,
+        ProcessDurableCheckpoint before, ProcessDurableCheckpoint terminal)
+    {
+        // The committed child replied before cancellation, but the parent had not consumed the reply.
+        var input = Assert.Single(before.Inbox).Input;
+        var late = Assert.Single(terminal.Inbox, item => item.Receipt?.Reason == ProcessInputAdmissionReason.Late);
+        Assert.Equal(input, late.Input);
+        var id = before.ContinuationIdentity.ProcessInstanceId;
+        var replay = await store.AdmitInputAsync(context, id, input, context.UtcNow);
+        Assert.Equal(ProcessStoreMutationDisposition.Replayed, replay.Disposition);
+        var reloaded = await store.LoadAsync(context, id);
+        Assert.NotNull(reloaded);
+        Assert.Equal(terminal.Control.Mode, reloaded.Checkpoint.Control.Mode);
+        Assert.Equal(terminal.Activations.Length, reloaded.Checkpoint.Activations.Length);
+        Assert.Equal(terminal.Inbox.Length, reloaded.Checkpoint.Inbox.Length);
+    }
+
+    static void VerifyInspection(CompiledProcessPlan plan, ProcessDurableCheckpoint checkpoint, string? resolution)
+    {
+        var projections = ProcessDurableExecutionTraceProjector.Project(checkpoint);
+        Assert.Equal(checkpoint.Activations.Length, projections.Length);
+        foreach (var projection in projections)
+        {
+            Assert.True(projection.IsSuccessful, Format(projection.Validation.Diagnostics));
+            var trace = projection.Trace!;
+            var explain = ProcessExecutionExplainProjector.ProjectArtifacts(plan, trace);
+            Assert.True(explain.Validation.IsValid, Format(explain.Validation.Diagnostics));
+            Assert.Equal(ExecutionExplainTraceReference.From(trace), explain.Artifact!.Trace);
+        }
+
+        var events = projections.SelectMany(p => p.Trace!.Events).Where(e => e.Kind is
+            "childCancellationRequested" or "childCancellationSettled" or
+            "cancellationFinalizerStarted" or "cancellationFinalizerResolved").ToArray();
+        string[] requested = ["childCancellationRequested", "childCancellationRequested"];
+        if (resolution == null)
+        {
+            Assert.Equal(requested, events.Select(e => e.Kind));
+            return;
+        }
+        Assert.Equal([.. requested, "childCancellationSettled", "childCancellationSettled",
+            "cancellationFinalizerStarted", "cancellationFinalizerResolved"], events.Select(e => e.Kind));
+        Assert.Equal(resolution, events[^1].Detail);
     }
 
     [Fact]
@@ -346,6 +444,65 @@ public sealed class OwnedChildScopeTests
         VerifyTrace(result.Evidence);
         foreach (var child in result.State.Children.Where(c => c.Disposition == ProcessChildDisposition.CancellationSettled))
             VerifyCancellationPayload(result.DurableOperations.Single(op => op.State.OperationId == child.RequestEmission).State);
+    }
+
+    [DurableTaskSchedulerFact]
+    public Task SchedulerEmulator_OwnedChildScopeRestartsDuringSettlement() => ReplaceWorker(StopAt.ChildSettlement);
+
+    [DurableTaskSchedulerFact]
+    public Task SchedulerEmulator_OwnedChildScopeRestartsDuringFinalization() => ReplaceWorker(StopAt.ParentFinalization);
+
+    static async Task ReplaceWorker(StopAt stop)
+    {
+        var f = Create(pause: true, stop: stop);
+        var adapter = new WorkerStoppingDurableOperationAdapter(
+            new ProcessChildDurableOperationAdapterTests.EchoWorkerAdapter(f.Gate!.Request));
+        var catalog = new DurableTaskSequentialProcessPlanCatalog(
+            [Physical(f.Plan), Physical(f.Child), Physical(f.Finalizer),
+                .. f.ChildClose == null ? [] : new[] { Physical(f.ChildClose) }],
+            [f.CheckBinding, f.FinalizerBinding, f.Gate,
+                .. f.ChildCloseBinding == null ? [] : new[] { f.ChildCloseBinding }],
+            operationAdapterCapabilities: new DurableOperationAdapterCatalog([adapter]));
+        var connection = Environment.GetEnvironmentVariable("DURABLE_TASK_SCHEDULER_CONNECTION_STRING")!;
+        using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes(3));
+        var token = timeout.Token;
+        var start = f.NewStart();
+        var gate = adapter.Arm();
+        using var first = SchedulerHost(connection, catalog, RejectingHost.Instance, adapter);
+        await first.StartAsync(token);
+        var client = first.Services.GetRequiredService<DurableTaskClient>();
+        var scheduled = await client.ScheduleCohesiveProcessAsync(start, token);
+        var waiting = await WaitForActiveWait(client, scheduled.InstanceId, ProcessWaitKind.PartitionBatch, token);
+        var command = ProcessCancellationCompensationTests.Withdraw(start, Expectation(waiting), DateTimeOffset.UtcNow);
+        await client.RaiseCohesiveProcessControlAsync(start, command, token);
+        await gate.WaitUntilEntered(token);
+        var interrupted = Assert.IsType<DurableOperationInvocation>(adapter.Interrupted);
+        var owner = Assert.IsType<ProcessInteractionOrigin>(interrupted.Request.Context.Origin);
+        Assert.Equal((f.ChildClose ?? f.Finalizer).DefinitionReference, owner.Definition);
+        await WaitForControlStatus(client, scheduled.InstanceId, status => status.ControlMode == ProcessControlMode.Cancelling, token);
+        var stopping = first.StopAsync(token);
+        await gate.WaitUntilCancelled(token);
+        await stopping;
+        Assert.Equal(1, gate.CancellationCount);
+        var firstWorkerCalls = adapter.Invocations.Count;
+
+        using var second = SchedulerHost(connection, catalog, RejectingHost.Instance, adapter);
+        await second.StartAsync(token);
+        var replacement = second.Services.GetRequiredService<DurableTaskClient>();
+        var done = await replacement.WaitForInstanceCompletionAsync(scheduled.InstanceId, getInputsAndOutputs: true, token);
+        await second.StopAsync(token);
+        Assert.True(done.RuntimeStatus == OrchestrationRuntimeStatus.Completed, done.FailureDetails?.ToString());
+        var result = Assert.IsType<DurableTaskSequentialProcessResult>(done.ReadOutputAs<DurableTaskSequentialProcessResult>());
+        Assert.Equal(command.Context.CommandId, result.State.CancellationFinalization?.Intent.CommandId);
+        Assert.Equal(ProcessControlMode.Cancelled, result.Control.Mode);
+        Assert.Single(result.Control.Attempts);
+        VerifyWithdrawal(result.State, ExecutionTerminalOutcomeKind.Cancelled);
+        VerifyTrace(result.Evidence);
+        var calls = adapter.Invocations;
+        Assert.Equal(stop == StopAt.ChildSettlement ? 2 : 1, calls.Select(i => i.Request.Context.EmissionId).Distinct().Count());
+        var retries = calls.Skip(firstWorkerCalls).Where(i => i.Request.Context.EmissionId == interrupted.Request.Context.EmissionId).ToArray();
+        Assert.NotEmpty(retries);
+        Assert.All(retries, retry => Assert.Equal(interrupted, retry));
     }
 
     static PortableValue Payload<T>(T value) => PortableValue.Concrete(

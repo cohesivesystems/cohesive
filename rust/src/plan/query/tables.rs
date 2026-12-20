@@ -1,0 +1,373 @@
+//! Bind coordinator tables from the admitted schema. A read observes the
+//! ledger and every external source at one PostgreSQL snapshot. Only a
+//! separate backfill grant can authorize writes to these tables.
+use super::{Check, Kind, QueryPlan};
+use crate::plan::infra::BackfillPlan;
+use crate::plan::{application::Application, infra::ReadTable};
+use crate::sql::Expr::{ClockTimestamp, Count, Number};
+use crate::sql::{
+    Cte, Dialect, Expr, Mutation, Op, Order, Scalar, Select, Table, col, field, param,
+};
+use std::collections::BTreeSet;
+
+fn identifier(name: &str) -> bool {
+    Dialect::Postgres.identifier(name).is_ok()
+}
+
+pub(crate) fn validate<'a>(
+    app: &Application,
+    tables: Option<&'a [ReadTable]>,
+) -> Check<&'a [ReadTable]> {
+    let Some(tables) = tables else { return Ok(&[]) };
+    let mut seen = BTreeSet::new();
+    if tables.is_empty() {
+        return Err("empty read table list".into());
+    }
+    for t in tables {
+        let id = &t.subject.id;
+        if !seen.insert(id)
+            || id.contains('\0')
+            || !identifier(&t.table)
+            || t.keys.is_empty()
+            || t.keys.iter().collect::<BTreeSet<_>>().len() != t.keys.len()
+            || (0..app.roots.len()).any(|i| app.root(i).entity == *id)
+        {
+            return Err(format!("{id}: invalid or duplicate read table"));
+        }
+        let mut contract = None;
+        for (_, q) in app.queries() {
+            if let Some(e) = q.source_slots().find(|e| e.id == *id) {
+                if t.subject.revision != e.revision
+                    || t.keys.iter().any(|key| {
+                        key == &e.partition
+                            || key == &e.identity
+                            || !matches!(e.fields.resolve(key), Ok((_, Kind::Text)))
+                    })
+                {
+                    return Err(format!("{id}: incompatible read table key or revision"));
+                }
+                if contract.replace(e).is_some_and(|prior| prior != e) {
+                    return Err(format!("{id}: inconsistent read table contract"));
+                }
+            }
+        }
+        if contract.is_none() {
+            return Err(format!("{id}: unused read table"));
+        }
+    }
+    Ok(tables)
+}
+
+/// Project only declared fields. The host supplies the one deployment scope.
+/// The external table is exclusively for that scope. Key tuples remain JSON
+/// arrays, so delimiters in user data cannot introduce collisions.
+pub(crate) fn statement(q: &QueryPlan, tables: &[ReadTable]) -> Check<Option<String>> {
+    let mut branches = Vec::new();
+    for e in q.source_slots() {
+        let Some(t) = tables.iter().find(|t| t.subject.id == e.id) else {
+            continue;
+        };
+        let names: Vec<_> = e
+            .fields
+            .0
+            .iter()
+            .map(|(n, _)| n)
+            .filter(|n| **n != e.identity && **n != e.partition)
+            .collect();
+        if names.iter().any(|name| !identifier(name)) || names.len() > 50 {
+            return Err(format!("{}: invalid read table columns", e.id));
+        }
+        let keys = t.keys.iter().map(|name| field(name)).collect();
+        let fields = names.into_iter().map(|n| (n.clone(), field(n))).collect();
+        let order = t
+            .keys
+            .iter()
+            .map(|name| Order::Natural(field(name).binary_text()))
+            .collect();
+        branches.push(
+            Select::from(Table::new(&t.table).in_schema("public"))
+                .project("root", Expr::Text(e.id.clone()).cast(Scalar::Text))
+                .project("key", Expr::JsonArray(keys).cast(Scalar::Text))
+                .project("route", Expr::TextArray(vec![]))
+                .project("body", Expr::JsonObject(fields))
+                .project("ordinal", Expr::RowNumber(None, order)),
+        );
+    }
+    if branches.is_empty() {
+        return Ok(None);
+    }
+    branches.push(
+        Select::from(Table::new("entities").in_schema("cohesive"))
+            .column(field("root"))
+            .column(field("key"))
+            .column(field("route"))
+            .column(field("body"))
+            .column(field("ordinal"))
+            .filter(Expr::EqualAny(
+                Box::new(field("root")),
+                Box::new(param("roots")),
+            )),
+    );
+    let template = Select::derived(branches, "sources")
+        .column(field("root"))
+        .column(field("key"))
+        .column(field("route"))
+        .column(field("body"))
+        .order_by(field("root").binary_text())
+        .order_by(field("ordinal"))
+        .limit(param("limit"))
+        .compile(Dialect::Postgres)
+        .map_err(|e| e.to_string())?;
+    if template.parameters() != ["roots", "limit"] {
+        return Err("snapshot binding mismatch".into());
+    }
+    Ok(Some(template.into_parts().0))
+}
+
+/// Prepared only for an explicit append grant. Existing read bindings by
+/// themselves confer no write access.
+#[derive(Clone)]
+pub(crate) struct BackfillSql {
+    pub(crate) start: String,
+    pub(crate) advance: String,
+    pub(crate) paths: [String; 3],
+    pub(crate) max_rate: u64,
+    pub(crate) tables: Vec<TableContract>,
+}
+
+#[derive(Clone)]
+pub(crate) struct TableContract {
+    pub(crate) name: String,
+    pub(crate) keys: Vec<String>,
+    pub(crate) columns: Vec<(String, &'static str)>,
+}
+
+fn pg_kind(kind: &Kind) -> Check<&'static str> {
+    match kind {
+        Kind::Integer => Ok("int4"),
+        Kind::Text => Ok("text"),
+        Kind::Flag => Ok("bool"),
+        _ => Err("unsupported backfill field".into()),
+    }
+}
+
+/// Only the linked table catalog may supply a destination. Recheck every
+/// assignment before quoting the identifiers and preparing the worker.
+pub(crate) fn backfill(
+    app: &Application,
+    b: &BackfillPlan,
+    tables: Option<&[ReadTable]>,
+) -> Check<BackfillSql> {
+    use crate::plan::{application::overlaps, model::check_target, validate_path};
+    check_target(&b.target)?;
+    validate_path("backfill", &b.path, false)?;
+    let paths = [
+        b.path.clone(),
+        format!("{}/pause", b.path),
+        format!("{}/resume", b.path),
+    ];
+    if b.source.is_empty()
+        || b.path.ends_with('/')
+        || b.path.contains("//")
+        || !(1..=i32::MAX as u64).contains(&b.max_rate)
+        || paths
+            .iter()
+            .any(|p| app.routes.iter().any(|r| overlaps(&r.path, p, true)))
+    {
+        return Err("invalid or overlapping backfill controls".into());
+    }
+    b.input.validate(&Default::default(), false)?;
+    if !identifier(&b.table) {
+        return Err("invalid backfill source table".into());
+    }
+    if b.outputs.is_empty() {
+        return Err("expected at least one backfill output".into());
+    }
+    if b.input.resolve(&b.batch)?.1 != Kind::Text || b.input.resolve(&b.ordinal)?.1 != Kind::Integer
+    {
+        return Err("expected batch text and integer ordinal".into());
+    }
+    let columns = b
+        .input
+        .0
+        .iter()
+        .map(|(n, k)| {
+            if !identifier(n) {
+                return Err("invalid backfill column".into());
+            }
+            Ok((n.clone(), pg_kind(k)?))
+        })
+        .collect::<Check<_>>()?;
+    let mut contracts = vec![TableContract {
+        name: b.table.clone(),
+        keys: vec![b.batch.clone(), b.ordinal.clone()],
+        columns,
+    }];
+    let tables = validate(app, tables)?;
+    let mut inputs = claim(b);
+    let mut complete = col("p", "n").binary(Op::Gt, Number(0));
+    for (i, (target, projection)) in b.outputs.iter().enumerate() {
+        let table = tables
+            .iter()
+            .find(|t| t.subject == *target)
+            .ok_or("unbound backfill output")?;
+        if contracts.iter().any(|c| c.name == table.table) {
+            return Err("backfill requires distinct tables".into());
+        }
+        let e = app
+            .queries()
+            .find_map(|(_, q)| q.source_slots().find(|e| e.id == target.id))
+            .ok_or("missing backfill contract")?;
+        let mut names = BTreeSet::new();
+        let mut columns = Vec::new();
+        let mut source = Select::from(Table::new("tickets").alias("t"));
+        for (dest, src) in projection {
+            let kind = e.fields.resolve(dest)?.1;
+            if !names.insert(dest)
+                || !identifier(dest)
+                || dest == &e.identity
+                || dest == &e.partition
+                || b.input.resolve(src)?.1 != kind
+            {
+                return Err(format!("invalid backfill assignment {}.{dest}", target.id));
+            }
+            columns.push((dest.clone(), pg_kind(&kind)?));
+            source = source.project(dest, col("t", src));
+        }
+        if columns.is_empty()
+            || e.fields
+                .0
+                .iter()
+                .any(|(n, _)| *n != e.identity && *n != e.partition && !names.contains(n))
+        {
+            return Err("incomplete backfill projection".into());
+        }
+        contracts.push(TableContract {
+            name: table.table.clone(),
+            keys: table.keys.clone(),
+            columns,
+        });
+        let name = format!("out{i}");
+        let count = Select::from(Table::new(&name)).column(Count).scalar();
+        complete = complete.and(col("p", "n").eq(count));
+        inputs.push(Cte::Write(
+            name,
+            Mutation::Insert {
+                table: Table::new(&table.table).in_schema("public"),
+                source: Box::new(source),
+                on_conflict: None,
+                returning: vec![Number(1)],
+            },
+        ));
+    }
+    inputs.push(Cte::Materialized(
+        "progress".into(),
+        Select::from(Table::new("tickets"))
+            .project("n", Count)
+            .project("last", Expr::Max(Box::new(field(&b.ordinal)))),
+    ));
+    let start = compile(start(b), &[], &["batch", "rate"])?;
+    let advance = compile(advance(complete), &inputs, &[])?;
+    Ok(BackfillSql {
+        start,
+        advance,
+        paths,
+        max_rate: b.max_rate,
+        tables: contracts,
+    })
+}
+
+// The driver binds these static commands positionally. Check that contract once
+// at admission, including after changing a nested query or an output projection.
+fn compile(statement: Mutation, inputs: &[Cte], expected: &[&str]) -> Check<String> {
+    let template = statement
+        .compile(Dialect::Postgres, inputs)
+        .map_err(|e| e.to_string())?;
+    if template.parameters() != expected {
+        return Err("backfill binding mismatch".into());
+    }
+    Ok(template.into_parts().0)
+}
+
+fn jobs() -> Table {
+    Table::new("backfills").in_schema("cohesive")
+}
+
+fn start(b: &BackfillPlan) -> Mutation {
+    let source = Select::from(Table::new(&b.table).in_schema("public"))
+        .project("batch", param("batch"))
+        .project("total", Count)
+        .project("rate", param("rate"))
+        .filter(field(&b.batch).eq(param("batch")))
+        .having(Count.binary(Op::Gt, Number(0)));
+    Mutation::Insert {
+        table: jobs(),
+        source: Box::new(source),
+        on_conflict: Some(("batch".into(), "rate".into())),
+        returning: ["batch", "paused", "imported", "total", "rate"]
+            .map(field)
+            .into(),
+    }
+}
+
+// Claims and controls take the same row lock. At most two rows per claim,
+// so low rates also have a bounded pause latency.
+fn claim(b: &BackfillPlan) -> Vec<Cte> {
+    let job = Select::from(jobs())
+        .column(field("batch"))
+        .column(field("cursor"))
+        .column(field("rate"))
+        .filter(field("paused").eq(Expr::Flag(false)))
+        .filter(field("imported").binary(Op::Lt, field("total")))
+        .filter(field("due").binary(Op::Le, ClockTimestamp))
+        .order_by(field("due"))
+        .order_by(field("batch"))
+        .limit(Number(1))
+        .for_update_skip_locked();
+
+    let chunk = Expr::Greatest(
+        Box::new(Number(1)),
+        Box::new(field("rate").binary(Op::Div, Number(8))),
+    );
+    let limit = Select::from(Table::new("job"))
+        .column(Expr::Least(Box::new(Number(2)), Box::new(chunk)))
+        .scalar();
+    let tickets = Select::from(Table::new("job").alias("j"))
+        .column(Expr::All("h".into()))
+        .join(
+            Table::new(&b.table).in_schema("public").alias("h"),
+            col("h", &b.batch).eq(col("j", "batch")),
+        )
+        .filter(Expr::IsNull(Box::new(col("j", "cursor"))).binary(
+            Op::Or,
+            col("h", &b.ordinal).binary(Op::Gt, col("j", "cursor")),
+        ))
+        .order_by(col("h", &b.ordinal))
+        .limit(limit);
+    vec![
+        Cte::Materialized("job".into(), job),
+        Cte::Materialized("tickets".into(), tickets),
+    ]
+}
+
+// A short insert produces NULL for the NOT NULL checkpoint, rolling back all
+// sibling CTEs. Paused or offline time never earns a burst of future credits.
+fn advance(complete: Expr) -> Mutation {
+    let imported = col("j", "imported").binary(Op::Add, col("p", "n"));
+    let delay = Expr::OneSecond
+        .binary(Op::Mul, col("p", "n"))
+        .binary(Op::Div, col("j", "rate"));
+    Mutation::Update {
+        table: jobs().alias("j"),
+        set: vec![
+            (
+                "imported".into(),
+                Expr::When(Box::new(complete), Box::new(imported)),
+            ),
+            ("cursor".into(), col("p", "last")),
+            ("due".into(), ClockTimestamp.binary(Op::Add, delay)),
+        ],
+        from: vec![Table::new("job"), Table::new("progress").alias("p")],
+        filter: col("j", "batch").eq(col("job", "batch")),
+    }
+}

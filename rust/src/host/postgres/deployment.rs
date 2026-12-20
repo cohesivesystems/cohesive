@@ -1,0 +1,467 @@
+//! Independent admission of the Lean deployment export. Inspect the application
+//! using its original bytes so infrastructure edits do not change its digest.
+mod advice;
+
+use super::{Application, PostgresApplication, Result, database, infra, json, qualification};
+use crate::plan::{Artifact, realization::RemotePlan, strict::Exact};
+use infra::{
+    DeploymentSpec, Durability, EntityExecution, Gap, Infrastructure, Isolation, ProcessExecution,
+};
+use serde::Serialize;
+use serde_json::value::RawValue;
+use sqlx::{Postgres, Transaction};
+
+#[derive(Clone, Serialize)]
+pub(super) struct Binding {
+    profile: &'static str,
+    pub(super) fingerprint: String,
+    pub(super) infrastructure: Infrastructure<
+        infra::Placement,
+        infra::ImportPlan,
+        infra::BackfillPlan,
+        infra::MaterializedTable,
+    >,
+    pub(super) publications: Vec<infra::PublicationPlan>,
+    #[serde(rename = "materializedGets")]
+    materialized_gets: Vec<infra::MaterializedGet>,
+    #[serde(skip)]
+    pub(super) readers: Vec<crate::plan::publication::Published>,
+    #[serde(skip)]
+    pub(super) backfill: Option<crate::plan::query::tables::BackfillSql>,
+    witnesses: Vec<infra::Witness>,
+    // Reconstructed from the linked application for inspection, never supplied by the operator.
+    #[serde(rename = "durableWorkflows")]
+    durable_workflows: Vec<crate::plan::Target>,
+    #[serde(rename = "atomicWorkflows", skip_serializing_if = "Vec::is_empty")]
+    atomic_workflows: Vec<(crate::plan::Target, Isolation)>,
+    // Aligned with atomicWorkflows in a mixed deployment. Corrections
+    // occupy their own slots even when they use the forward authority.
+    #[serde(rename = "atomicResources", skip_serializing_if = "Vec::is_empty")]
+    atomic_resources: Vec<String>,
+    #[serde(skip)]
+    pub(super) primary: infra::Postgres,
+    #[serde(skip)]
+    pub(super) imports: Vec<crate::plan::import::Prepared>,
+}
+
+impl Binding {
+    pub(super) fn uses_journal(&self) -> bool {
+        !matches!(self.infrastructure.processes, ProcessExecution::HostLocal)
+    }
+
+    pub(super) fn uses_receipt_journal(&self) -> bool {
+        matches!(
+            self.infrastructure.processes,
+            ProcessExecution::PostgresReceiptJournal(_)
+        )
+    }
+
+    pub(super) fn commit(&self) -> &'static str {
+        match self.primary.durability {
+            Durability::Synchronous => "on",
+            Durability::Asynchronous => "off",
+        }
+    }
+
+    // Validate the linked operations independently of the author's placement
+    // check. Consent to independent query results supplies no atomic snapshot.
+    fn plan_scopes(&mut self, app: &Application, remotes: &[RemotePlan]) -> Result<()> {
+        if !self.uses_receipt_journal() {
+            return Err("mixed atomic blocks require the independent receipt journal".into());
+        }
+        for op in &app.ops {
+            let super::Action::Workflow(w) = &op.action else {
+                continue;
+            };
+            let mut resources = vec![self.primary.connection.clone(); w.scopes.len()];
+            w.visit_scopes(|slot, index, single| {
+                let task = &app.ops[index];
+                let remote = remotes.iter().find(|r| match task.action {
+                    super::Action::Catalog(_) => r.reads.contains(&index),
+                    _ => app.root(task.root).entity == r.root,
+                });
+                if let Some(r) = remote {
+                    if !single || !matches!(task.action, super::Action::Command(_)) {
+                        return Err(format!("{}: independent atomic block {slot} requires one command with an explicit abort", r.root));
+                    }
+                    resources[slot].clone_from(&r.spec.offer.connection);
+                }
+                Ok(())
+            })?;
+            self.atomic_resources.extend(resources);
+        }
+        Ok(())
+    }
+
+    fn validate(&self, app: &Application) -> Result<()> {
+        let i = &self.infrastructure;
+        let mut gaps = Vec::new();
+        if i.backfill.is_some() && self.primary.durability != Durability::Synchronous {
+            gaps.push(Gap::DurabilityConflict);
+        }
+        if i.id.trim_ascii().is_empty() || !(1..1 << 53).contains(&i.revision) {
+            gaps.push(Gap::InvalidIdentity);
+        }
+        if !(1..1 << 53).contains(&self.primary.version) {
+            gaps.push(Gap::InvalidVersion);
+        }
+        if self.primary.isolation != Isolation::ReadCommitted {
+            gaps.push(Gap::UnsupportedIsolation);
+        }
+        // A transaction-level advisory lock takes a snapshot before it
+        // waits. Serialized commands require a fresh observation afterwards.
+        let fixed_snapshot = self
+            .atomic_workflows
+            .iter()
+            .any(|(_, iso)| *iso != Isolation::ReadCommitted)
+            || self.imports.iter().any(|m| {
+                m.scope
+                    .as_ref()
+                    .is_some_and(|s| s.isolation != Isolation::ReadCommitted)
+            });
+        if app.has_serialized_roots() && fixed_snapshot {
+            gaps.push(Gap::SnapshotBeforeSubjectLock);
+        }
+        match &app.receipts {
+            None => gaps.push(Gap::ReceiptsRequired),
+            Some(r) if r.durable && self.primary.durability != Durability::Synchronous => {
+                gaps.push(Gap::DurabilityConflict)
+            }
+            Some(_) => {}
+        }
+        if app.has_serialized_roots() && i.entities != EntityExecution::KeyedTransactions {
+            gaps.push(Gap::SerializedCommandsUnavailable);
+        }
+        if i.entities == EntityExecution::ExclusiveTurns {
+            gaps.push(Gap::ExclusiveTurnsUnavailable);
+        }
+        if let ProcessExecution::PostgresJournal(connection)
+        | ProcessExecution::PostgresReceiptJournal(connection) = &i.processes
+            && (connection != &self.primary.connection
+                || !app.receipts.as_ref().is_some_and(|r| r.durable)
+                || self.primary.durability != Durability::Synchronous
+                || i.placements.iter().any(|p| p.resource != *connection)
+                    != self.uses_receipt_journal()
+                || i.admission.accept_loss.is_some())
+        {
+            gaps.push(Gap::SchedulerUnavailable);
+        }
+        if !(1..=infra::ADMISSION_LIMIT).contains(&i.admission.capacity) {
+            gaps.push(Gap::InvalidCapacity);
+        }
+        if !self.uses_journal()
+            && !i.admission.accept_loss.as_ref().is_some_and(|a| {
+                !a.owner.trim_ascii().is_empty() && !a.reason.trim_ascii().is_empty()
+            })
+        {
+            gaps.push(Gap::AdmissionLossUnaccepted);
+        }
+        if !self.uses_journal() {
+            gaps.extend(
+                self.durable_workflows
+                    .iter()
+                    .cloned()
+                    .map(Gap::WorkflowDurabilityUnavailable),
+            );
+        }
+        if !gaps.is_empty() {
+            return Err(format!("deployment blocked {}", json!(gaps)));
+        }
+        Ok(())
+    }
+}
+
+/// A linked deployment, validated without opening a database or resolving a URL.
+pub struct PostgresDeployment {
+    binding: Binding,
+    app: Application,
+    rules: Vec<infra::Rule>,
+    sources: super::Sources,
+    remotes: Vec<RemotePlan>,
+}
+
+impl PostgresDeployment {
+    /// Check the envelope, policies, linked catalog and supported execution profile.
+    /// # Errors
+    /// Invalid declarations or unsupported workflows cannot be published or run.
+    pub fn load(bytes: &[u8]) -> Result<Self> {
+        let (fingerprint, raw) = Artifact::verified_parts(bytes)?;
+        let Exact(value) = serde_json::from_str(raw).map_err(|e| format!("deployment: {e}"))?;
+        let spec: DeploymentSpec<&RawValue> =
+            serde_json::from_str(raw).map_err(|e| format!("deployment: {e}"))?;
+        if spec.profile != infra::DEPLOYMENT
+            || value["infrastructure"] != json!(spec.infrastructure)
+            || value["witnesses"] != json!(spec.witnesses)
+        {
+            return Err("unsupported deployment profile or malformed infrastructure".into());
+        }
+        let mut coordinators = spec
+            .infrastructure
+            .resources
+            .iter()
+            .filter_map(|r| match r {
+                infra::Resource::Postgres(pg) => Some(pg),
+                _ => None,
+            });
+        let primary = coordinators
+            .next()
+            .filter(|_| coordinators.next().is_none())
+            .ok_or_else(|| format!("deployment blocked {}", json!([Gap::InvalidCoordinator])))?
+            .clone();
+        let program = crate::plan::package_raw(spec.program)?;
+        let mut app = Application::load(program.as_bytes())?;
+        let readers = crate::plan::publication::Published::link(
+            &mut app,
+            &spec.infrastructure,
+            &primary,
+            &spec.publications,
+            &spec.materialized_gets,
+            &fingerprint,
+        )?;
+        let mut binding = Binding {
+            atomic_resources: Vec::new(),
+            durable_workflows: app.durable_workflows.clone(),
+            atomic_workflows: app.atomic_workflows.clone(),
+            readers,
+            publications: spec.publications,
+            materialized_gets: spec.materialized_gets,
+            primary,
+            witnesses: spec.witnesses,
+            profile: infra::DEPLOYMENT,
+            fingerprint,
+            backfill: spec
+                .infrastructure
+                .backfill
+                .as_ref()
+                .map(|b| {
+                    crate::plan::query::tables::backfill(
+                        &app,
+                        b,
+                        spec.infrastructure.read_tables.as_deref(),
+                    )
+                })
+                .transpose()?,
+            imports: app.prepare_imports(&spec.infrastructure.imports)?,
+            infrastructure: spec.infrastructure,
+        };
+        binding.validate(&app)?;
+        let (app, rules) = qualification::bind(app)?;
+        let (expected, remotes) =
+            app.storage_plan(&binding.infrastructure, &binding.primary, &rules)?;
+        if binding.uses_journal() && app.ops.iter().any(|op| {
+            matches!(&op.action, super::Action::Workflow(w) if w.atomic_isolation.is_some())
+        }) {
+            return Err("whole-attempt atomic workflows require host-local admission".into());
+        }
+        if !binding.publications.is_empty() && !remotes.is_empty() {
+            return Err("publication requires a single PostgreSQL authority".into());
+        }
+        if !binding.atomic_workflows.is_empty() && !remotes.is_empty() {
+            binding.plan_scopes(&app, &remotes)?;
+        }
+        if !remotes.is_empty()
+            && binding
+                .imports
+                .iter()
+                .any(|m| m.mode != infra::ImportMode::Seed)
+        {
+            return Err("insert, upsert and invoke require a single PostgreSQL authority".into());
+        }
+        if expected != binding.witnesses {
+            return Err("deployment storage witness mismatch".into());
+        }
+        let sources = PostgresApplication::sources(
+            &app,
+            &remotes,
+            binding.infrastructure.read_tables.as_deref(),
+        )?;
+        Ok(Self {
+            binding,
+            app,
+            rules,
+            sources,
+            remotes,
+        })
+    }
+
+    /// Project read-only catalog views into a pinned TypeScript client.
+    /// # Errors
+    /// Returns an error when no views were declared.
+    pub fn view_typescript(&self) -> Result<String> {
+        self.app.view_typescript()
+    }
+
+    /// Project the admitted workflow POST and GET pairs for this deployment.
+    /// # Errors
+    /// Returns an error when no such bindings were declared.
+    pub fn workflow_typescript(&self) -> Result<String> {
+        self.app.workflow_typescript()
+    }
+
+    /// Maximum retained request identities for this deployment's polling host.
+    pub fn admission_capacity(&self) -> usize {
+        self.binding.infrastructure.admission.capacity as usize
+    }
+
+    /// Logical connection name of the sole PostgreSQL coordinator.
+    pub fn coordinator_name(&self) -> &str {
+        &self.binding.primary.connection
+    }
+
+    /// Supply the operator secret at runtime. Initialize offline or verify before serving.
+    /// # Errors
+    /// Rejects unsupported connection settings.
+    pub fn connect(self, url: &str) -> Result<PostgresApplication> {
+        let name = self.coordinator_name().to_owned();
+        self.connect_resources((&name, url), &[])
+    }
+
+    /// Bind the named coordinator and every declared item to a loopback gateway.
+    /// Each entry supplies a logical name and port. Order has no meaning.
+    /// # Errors
+    /// Reject missing, duplicated, extra or zero-port bindings before creating a pool.
+    pub fn connect_resources(
+        self,
+        primary: (&str, &str),
+        gateways: &[(&str, u16)],
+    ) -> Result<PostgresApplication> {
+        self.connect_databases(primary, gateways, &[])
+    }
+
+    /// PostgreSQL projection URLs required in addition to the coordinator.
+    pub fn projection_names(&self) -> impl Iterator<Item = &str> {
+        self.binding
+            .infrastructure
+            .resources
+            .iter()
+            .filter_map(|r| match r {
+                infra::Resource::Projection(db) => Some(db.connection.as_str()),
+                _ => None,
+            })
+    }
+
+    /// Resolve every named database and gateway before starting a worker.
+    /// # Errors
+    /// Reject missing, extra or duplicate bindings and unsupported URL settings.
+    pub fn connect_databases(
+        self,
+        primary: (&str, &str),
+        gateways: &[(&str, u16)],
+        databases: &[(&str, &str)],
+    ) -> Result<PostgresApplication> {
+        let mut projections = std::collections::BTreeMap::new();
+        for &(name, url) in databases {
+            if !self.projection_names().any(|n| n == name) || projections.contains_key(name) {
+                return Err("unknown or duplicate projection database".into());
+            }
+            projections.insert(
+                name.to_owned(),
+                PostgresApplication::postgres_pool(url, "on")?,
+            );
+        }
+        if self.projection_names().count() != projections.len() {
+            return Err("missing projection database".into());
+        }
+        if primary.0 != self.binding.primary.connection {
+            return Err("wrong coordinator connection".into());
+        }
+        let mut ports = std::collections::BTreeMap::new();
+        for &(name, port) in gateways {
+            if port == 0 || ports.insert(name, port).is_some() {
+                return Err("invalid or duplicate Cosmos connection".into());
+            }
+        }
+        let mut targets = Vec::new();
+        for plan in self.remotes {
+            let port = ports
+                .remove(plan.spec.offer.connection.as_str())
+                .ok_or("missing Cosmos connection")?;
+            targets.push((plan, port));
+        }
+        if !ports.is_empty() {
+            return Err("undeclared Cosmos connection".into());
+        }
+        let mut app = PostgresApplication::connect(
+            primary.1,
+            self.app,
+            self.rules,
+            self.sources,
+            Some(self.binding),
+        )?;
+        app.projections = projections;
+        for (plan, port) in targets {
+            let remote = super::cosmos::Remote::new(plan, app.partition(), port);
+            if !app.split_recovery() {
+                remote.bind(&app.pin())?;
+            }
+            app.remotes.insert(remote.root.clone(), remote);
+        }
+        Ok(app)
+    }
+}
+
+/// Session observations are distinct from declared policy. Probe in the same
+/// transaction as initialization or catalog inspection, using the session default for serving.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct Settings {
+    pub(super) writable: bool,
+    pub(super) fsync: bool,
+    pub(super) transaction_locks: bool,
+    pub(super) synchronous_commit: String,
+    version: i32,
+    isolation: String,
+}
+
+impl Settings {
+    pub(super) async fn read(tx: &mut Transaction<'_, Postgres>) -> Result<Self> {
+        let (writable, fsync, synchronous_commit, version, isolation, transaction_locks) =
+            sqlx::query_as(
+                "SELECT current_setting('transaction_read_only') = 'off',
+                    current_setting('fsync') = 'on', current_setting('synchronous_commit'),
+                    current_setting('server_version_num')::integer / 10000,
+                    current_setting('default_transaction_isolation'),
+                    has_function_privilege('pg_catalog.pg_advisory_xact_lock(bigint)', 'EXECUTE')",
+            )
+            .fetch_one(&mut **tx)
+            .await
+            .map_err(database)?;
+        Ok(Self {
+            writable,
+            fsync,
+            transaction_locks,
+            synchronous_commit,
+            version,
+            isolation,
+        })
+    }
+
+    pub(super) fn check_projection(&self, version: u64) -> Result<()> {
+        if self.writable
+            && self.fsync
+            && self.synchronous_commit == "on"
+            && self.isolation == "read committed"
+            && self.version as u64 == version
+        {
+            Ok(())
+        } else {
+            Err("incompatible projection database settings".into())
+        }
+    }
+
+    pub(super) fn gaps(&self, binding: &Binding) -> Vec<Gap> {
+        let mut gaps = Vec::new();
+        if self.version as u64 != binding.primary.version {
+            gaps.push(Gap::ServerVersion);
+        }
+        if self.isolation != "read committed" {
+            gaps.push(Gap::TransactionIsolation);
+        }
+        if self.synchronous_commit != binding.commit()
+            || ((binding.backfill.is_some() || !binding.publications.is_empty()) && !self.fsync)
+        {
+            gaps.push(Gap::CommitMode);
+        }
+        gaps
+    }
+}

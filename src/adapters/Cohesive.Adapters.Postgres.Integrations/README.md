@@ -22,6 +22,233 @@ var intent = await exports.ReadAsync(jobId, ct);
 
 - The first admission stores the input and a random provider key. Equal serialized input returns `Replay`, different input returns `Conflict`. The example uses a record `ExportStatus(string? Url, bool Unsupported)`. A missing intent reads as null, a pending intent has a null result.
 - The hosted worker claims one due intent at a time. A lease defaults to two seconds and an idle poll to 100 ms. More workers can share the same scope. The database releases its lock before HTTP. A replacement worker reuses the original key and fences out a late response. Use `RunOnceAsync` for manual scheduling.
-- Use a provider that deduplicates concurrent submissions and retains dispositions for the entire retry horizon. Set a finite client timeout and size the lease for normal latency. Network failures, unexpected HTTP statuses and invalid JSON leave work pending. The worker logs and retries them after lease expiry. Throw `JsonException` for unknown responses. Other projection errors propagate. Monitor pending age and intervene on persistent failures.
+- Use a provider that deduplicates concurrent submissions and retains dispositions for the entire retry horizon. Set a finite client timeout and size the lease for normal latency. Network failures, unexpected HTTP statuses and invalid JSON leave work pending. The worker logs and retries them after lease expiry. Throw `JsonException` for unknown responses. Unexpected row errors trigger a fenced attempt to park the owned intent at infinity. Manual calls propagate the error. Monitor pending age and intervene on persistent failures.
 - Keep scopes, provider account, wire settings and projection semantics stable. A scope pins the request revision, fingerprint and CLR type names. Drain pending work and migrate retained identities before changing semantics. A new scope creates independent keys. Store immutable, round-trippable records with deterministic default JSON serialization. Treat stored inputs and outputs as sensitive. Rows remain until explicitly retired by the operator.
 - Admission commits independently and rejects ambient transactions. Check stable prerequisites in the application. Use a transactional outbox when a mutable business update and an external intent must commit together. This adapter handles one keyed interaction per intent.
+
+## Deliver from an existing entity
+
+Use `DeliverFrom` when the business transaction already persists the work, input and provider keys on a mapped entity. For example, a studio admits a render and may request publication. The publication transition requires a nonempty render reference and an empty publication URL. Its state conditions become query predicates. The render receipt becomes the input to publication.
+
+```csharp
+var renderJob = jobs.RequestEffect(exports.Render,
+    key: j => j.RenderKey, input: j => new(j.Id), record: recordRender,
+    receipt: j => j.Rendered, reference: r => r.Reference);
+var publishJob = jobs.RequestEffect(exports.Publish,
+    key: j => j.PublishKey, input: j => new(j.Rendered), record: recordPublication,
+    receipt: j => j.Published, reference: r => r.Reference, outstanding: j => j.Publish);
+
+services.AddHostedService(_ => storage.DeliverFrom(jobs, "studio-a", logger, routes =>
+{
+    routes.Bind(renderJob, exports.Render.BindIdempotentJson(client, "render", "renders"));
+    routes.Bind(publishJob, exports.Publish.BindIdempotentJson(client, "publish", "publications"));
+}));
+```
+
+- Store non-null text keys and receipts, using the empty string for a missing receipt. Add the three unmapped columns below to the same table. Choose another column with `PostgresDeliveryOptions.DueColumn`. No extra intent table or admission call is needed.
+- Selectors name direct mapped fields. The first eligible request in declaration order wins for each due row. Bind each [portable request effect](../../Cohesive.Integrations/README.md#entity-request-effects) to its exact provider contract. The claim query uses the same field tests as offline inspection. Equality labels for enum or text fields must contain only ASCII letters, digits or underscores. The full transition runs under lock with the actual receipt. Supply a trusted worker identity through `context` when required.
+- Each pass claims up to `Parallelism` rows (default 32) in the specified partition, skipping locked rows. Startup and the first manual pass validate mapped columns, scheduling metadata and partition plus identity uniqueness. A partition can be empty.
+- The first claim pins the provider key before HTTP. A changed selector or stored key that disagrees with the pin parks the row before lookup. By default a successful transition must retain the exact receipt and key. A decision can explicitly consume its key as described below. That same transaction clears the pin and resets the schedule so the next step can run immediately.
+- Lookup precedes submission for providers with a lookup route. POST-only bindings repeat the original submission. Set only `RequestTimeout` for automatic scheduling. Its default is one second across lookup and submission. The default `RetryAfter` is the greater of two seconds and `RequestTimeout + 250 ms`. A two-second timeout gives a 2.25-second lease. An explicit lease must leave at least 250 ms for recording. Remove both lease overrides when increasing the timeout or raise both to cover it. Allow additional time for database latency. The first two claims use the base lease. Further claims double it up to 32 times the base. Set `MaximumRetryDelay` to cap the delay further, or set it equal to `RetryAfter` for a fixed lease. A smaller cap fails registration. This limits time to eligibility, not end-to-end latency. Attempts persist across restarts.
+- `RunOnceAsync` counts claims. Use `RunBatchAsync` to distinguish recorded, deferred, parked and superseded work. Invalid rows are parked with `next_attempt = 'infinity'`. After reconciliation, reset both the due time and the attempt count as shown below. Preserve the pin. Late replies and parking operations are fenced by the claim version.
+- Keep input, obligation, provider and meaning stable. The pin starts at first claim and covers only the outstanding key. Retain pending rows. Providers must deduplicate concurrent attempts and retain results throughout recovery. A lease reduces overlap but cannot guarantee one HTTP request.
+
+Startup configuration and schema errors prevent admission. A host with independent reads
+can opt into `PostgresDeliveryOptions.RetryTransientStartup` for transient database failures.
+The worker retries schema validation with capped backoff before its first claim, outside the
+batch error handler. `IsSchemaValidated` records successful admission, not ongoing health.
+Manual calls still report failures directly. See [partition startup](../Cohesive.Adapters.Postgres/README.md).
+After startup, the hosted loop logs a failed scan and waits before trying again. An unexpected callback failure triggers a parking attempt for that row. If the parking write fails, the worker reports the claim as deferred and logs the failure. Inspect the database before intervening. The existing lease allows recovery if the write did not commit. Shutdown cancellation and fatal runtime errors propagate.
+
+### Diagnosing parked rows
+
+Workers log a structured `ParkReason` without provider keys or receipt contents. To keep that reason across restarts, add a nullable text column before setting `PostgresDeliveryOptions.PersistParkReason = true` on every worker for the table.
+
+```sql
+ALTER TABLE jobs ADD COLUMN IF NOT EXISTS delivery_park_reason text;
+```
+
+Read `(await worker.InspectAsync(id))?.ParkReason`. An `OutstandingKeyChanged` row disagreed with its pin before dispatch. A `CompletionKeyMismatch`, `ReceiptMismatch` or `DecisionMismatch` means the provider may have committed but the local transition failed its retention check. Reconcile before retrying. The fenced parking update writes the reason atomically. A fresh claim clears it. Inspection returns null for an unparked row, missing history or disabled persistence, and `Unknown` for an unfamiliar code. Existing tables need no change with the default options.
+
+### Preparing storage
+
+For a new table, include these columns alongside the mapped fields.
+
+```sql
+next_attempt timestamptz NOT NULL DEFAULT now(),
+delivery_key text,
+delivery_attempts integer NOT NULL DEFAULT 0
+```
+
+### Upgrading an existing worker
+
+Suppose V1 selects `job.RenderKey` and V2 selects `job.NewRenderKey`. A provider may already have accepted a V1 request. Use the V1 routes **and their original order** for the export, even if the V2 worker will run the migration.
+
+1. Check out V1. If its SDK predates export, update only the SDK in a temporary V1 checkout. Build the worker using the old declarations, mapping and route order. Export once without starting it.
+
+   ```csharp
+   await File.WriteAllTextAsync("pin-v1.sql", originalWorker.KeyBackfillSql, ct);
+   ```
+
+2. Review and keep `pin-v1.sql` with the V2 migration. Only the export build needs V1 code. The deployed V2 application needs the frozen SQL and its own routes. If the old selectors or provider inputs cannot be recovered, reconcile outstanding requests before proceeding.
+3. Drain old workers and pause admissions. Keep the due column and add the two delivery columns. Apply the saved SQL once per partition before starting V2. Use the current export format, which returns one row with `missing_keys` and `pinned_rows`. Replace older uncounted exports from the same V1 source.
+
+   ```csharp
+   await using var backfill = database.CreateCommand(await File.ReadAllTextAsync("pin-v1.sql", ct));
+   backfill.Parameters.AddWithValue(partition);
+   if (await backfill.ExecuteScalarAsync(ct) is not 0L)
+       throw new InvalidOperationException("Reconcile missing original keys before starting V2.");
+   ```
+
+The first matching route determines the key, including for leased work. A null or space-only selected key prevents **all** updates to that partition. Repair the original data and rerun the same migration. Success preserves existing pins, due times and attempts. If V2 selects a different key, the worker parks the claim before contacting the provider.
+
+### Inspecting a row
+
+`await worker.InspectAsync(id, ct)` reads one row in the bound partition without claiming work or making a provider call. It returns null for a missing row. `Eligible` describes the current guards, independent of the lease. `Parked` means retries are suspended. `KeyMatches` compares the current selector against the outstanding pin and is null without both. A mismatch describes the current data. Consult the worker log for the original parking reason. Keys and payloads stay private.
+
+After confirming the original key and input with the provider, correct the underlying fault. Reset the backoff and make the row due in the same transaction as the repair. For example, for the studio table with its default due column, bind the partition, job identity and reconciled key. Require exactly one updated row. Keep `delivery_key` unchanged.
+
+```sql
+UPDATE studio_jobs
+SET delivery_attempts = 0, next_attempt = now()
+WHERE tenant = $1 AND job_id = $2
+  AND delivery_key = $3 AND next_attempt = 'infinity';
+```
+
+A row without a known pin needs manual reconciliation before it can be requeued.
+
+Index the partition, due time and entity id in that order. For mostly completed workloads consider a partial index restricted to outstanding work. Check the plan against representative data and ensure the predicate covers every bound route.
+
+### Terminal decisions without a receipt
+
+Use a decision effect when a provider declares one terminal failure alongside success.
+For example, a renderer may decline a job. An empty reference alone cannot identify pending work.
+
+```csharp
+var effect = jobs.DecisionEffect(render,
+    key: j => j.Key, input: j => new Input(j.Id), record: complete,
+    retained: j => new Disposition(j.State, j.Reference));
+routes.Bind(effect, provider, result => result switch
+{
+    ProviderDecision<Receipt, Refusal>.Accepted ok =>
+        new Disposition(DecisionState.Accepted, ok.Receipt.Reference),
+    ProviderDecision<Receipt, Refusal>.Rejected { Reason.Code: "declined" } =>
+        new Disposition(DecisionState.Refused, ""),
+    _ => throw new JsonException()
+});
+```
+
+Guard the transition with a pending condition such as `j.State == DecisionState.Pending`.
+PostgreSQL supports direct text labels consisting of ASCII letters, digits and underscores,
+including string-serialized enums. All state guards determine eligibility. After applying
+the transition the worker checks that the key is unchanged, the row left the pending state
+and the retained projection equals the entire decision by value. Use a record with value
+equality and validate provider fields in the projection. Unknown replies must never be
+translated to a refusal. The same leases, lookup, key pinning and version fencing apply.
+
+### Consuming an outstanding key
+
+A repeatable operation may clear its outstanding key as part of the completion transition.
+Use a fresh identity for the next operation, even after a refusal. For a renderer that replaces
+a document reference, the provider returns only the new reference. The transition can also
+require the original reference and the pinned key.
+
+```csharp
+var effect = jobs.DecisionEffect(render,
+    key: j => j.Key, input: j => new Input(j.Reference), record: complete,
+    consumed: (j, key, input) => new Resolution(key, input.Source, j.State, j.Reference));
+var provider = render.BindIdempotentPost(client, "render", "refused",
+    HttpStatusCode.UnprocessableEntity, new Refusal("declined"));
+routes.Bind(effect, provider, (key, input, decision) => decision switch
+{
+    ProviderDecision<Receipt, Refusal>.Accepted ok =>
+        new Resolution(key, input.Source, DecisionState.Accepted, ok.Receipt.Reference),
+    ProviderDecision<Receipt, Refusal>.Rejected =>
+        new Resolution(key, input.Source, DecisionState.Refused, input.Source),
+    _ => throw new JsonException()
+});
+```
+
+The key and typed input come from the versioned claim. Treat the input as immutable.
+The worker fences late replies before applying the transition. Under the same lock it checks
+that the key became the empty string, the pending guard no longer holds and the reconstructed
+decision equals the projected one. Read outcome fields from the resulting entity. Use the
+original key and input only for correlation. A mismatch rolls back completion and triggers
+a fenced parking attempt. The reconstruction function is application code and is trusted
+to represent persisted state accurately. The provider still needs to deduplicate submissions.
+
+### Delivery preflight
+
+Use `RequireAll` inside `DeliverFrom` when one worker owns every request in an integration.
+
+```csharp
+routes =>
+{
+    routes.RequireAll(studio);
+    routes.Bind(render, renderProvider);
+    routes.Bind(publish, publishProvider);
+}
+```
+
+The integration's request contracts are independent of the route list. At worker construction the SDK checks the exact identity, revision and fingerprint of every required request. A missing route raises `delivery.missingHandler` with all missing contracts, even for an empty route list. Extra routes remain valid. This check runs on ordinary startup and during preflight without issuing requests.
+
+This is per-worker coverage. When the model mixes providers, read-only requests or multiple workers, leave the requirement off or split the model by ownership. Unchecked subsets get the existing binding and duplicate checks only. Removing a request from the model itself removes its obligation.
+
+Resolve each registered worker to validate its bindings. Duplicate receipt targets name both operations and the mapped column. Call `PostgresDeliveryWorker.ValidateSchemaAsync(ct)` to inspect the current catalog without starting delivery, claiming work or suppressing the normal startup check. See [CLI preflight](../../Cohesive.Sdk.Cli/README.md#check-an-application-before-startup).
+
+## Resume a cursor feed
+
+If the host stops after publishing a reading but before saving the page,
+the next host must resume from the previous cursor. Install the ledger in
+the destination database before starting workers.
+
+```csharp
+await PostgresIngestionLedger.MigrateAsync(database);
+services.AddSingleton<IIngestionLedger>(new PostgresIngestionLedger(database));
+```
+
+Use `ledger: sp => sp.GetRequiredService<IIngestionLedger>()` in
+[`AddCursorFeed`](../../Cohesive.Integrations/README.md#run-live-and-backfill-consumers).
+Live and archive consumers can share the instance. Keep their flow names
+distinct and their source, destination, partition and definition stable.
+
+- Each committed advance appends one canonical document. The latest revision
+  is the checkpoint. Looking up the publication ID returns the original
+  receipt even after later advances. A terminal cursor suppresses further GETs.
+- A short PostgreSQL transaction serializes advances per address, including
+  the first insert. Read from the primary. Preserve all receipts. There is no
+  automatic pruning. Invalid evidence or a database error stops processing.
+  If commit confirmation is lost, read the checkpoint again or reconcile the
+  exact proposal. Never infer a rollback from a broken connection.
+- Keep one source owner per address. The lock protects the ledger only.
+  Publication precedes progress in a separate commit. Deduplicate each
+  record at the destination, including the committed prefix of a partial
+  page. The feed sends no separate remote acknowledgement.
+
+### Durable record issues
+
+With a primary `NpgsqlDataSource` registered, add persistence once.
+The host resolves both stores from DI and preserves explicit registrations.
+
+```csharp
+services.AddPostgresIngestion();
+services.AddCohesiveAuthorization().AddPolicy("readings.review",
+    p => p.RequireAuthenticatedUser().RequireClaim("role", "operator"));
+// Declare the feeds and build the app.
+await app.Services.MigratePostgresIngestionAsync();
+app.UseAuthentication();
+app.UseAuthorization();
+app.MapIngestionIssues();
+```
+
+Run the migration with a privileged connection before starting consumers.
+Use the application's authentication scheme for the named review policy.
+The runtime requires SELECT, INSERT and UPDATE on
+`public.cohesive_ingestion_issues`.
+
+[Record isolation](../../Cohesive.Integrations/README.md#isolate-identifiable-input-errors)
+retains the first reason and a terminal resolution flag per consumer,
+record ID and revision. Use `FindAsync` with an `IngestionIssueKey` after
+checking reader access. No raw payload is retained. Every valid record
+attempts a conditional update, including those without an issue. Invalid
+repeats check the prior receipt. Preserve the table across worker replacement.

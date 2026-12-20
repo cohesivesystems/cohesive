@@ -93,13 +93,13 @@ await using (var catchUp = changes.FollowSqlAsync(ct: ct).GetAsyncEnumerator())
     Check(await view.GetAsync("0", ct) is null);
 }
 
-// Fail inside the view transaction. Neither the document nor its position may advance.
+// Reject the document write. A rename retains its existing dependencies.
 await new NpgsqlCommand($"""
-    alter table {LoadSearch.StorageSchema}.cohesive_root_dependencies add constraint reject_refresh check (false) not valid
+    alter table {LoadSearch.StorageSchema}.cohesive_root_documents add constraint reject_refresh check (false) not valid
     """, sql).ExecuteNonQueryAsync(ct);
 await ExpectRejectedChange("reject_refresh");
 Check((await view.GetAsync("a", ct))!.Stops.Single().Name == "Dock");
-await new NpgsqlCommand($"alter table {LoadSearch.StorageSchema}.cohesive_root_dependencies drop constraint reject_refresh", sql)
+await new NpgsqlCommand($"alter table {LoadSearch.StorageSchema}.cohesive_root_documents drop constraint reject_refresh", sql)
     .ExecuteNonQueryAsync(ct);
 
 // Rejecting the checkpoint must roll back even the completed document refresh.

@@ -1,0 +1,553 @@
+import Cohesive.Portable.IR
+
+/-!
+# Process policies and adapter instructions
+
+The structured SDK and labeled continuations lower to the same process graph.
+These are the semantic families of Cohesive.Processes IR v2. The Lean transport
+uses local positive revisions and JSON, not the .NET execution document codec.
+Contracts reference the application's catalog. No host callbacks, clocks or
+credentials are captured here. A host must reject unsupported capabilities.
+-/
+namespace Cohesive.Portable.IR.Process
+
+/-- Process references use the same exact identities as other portable definitions. -/
+abbrev Ref := IR.Ref
+
+/-- A named value produced by a continuation, with its declared schema. -/
+structure Binding where
+  /-- Identifier in the process environment. -/
+  name : String
+  /-- Versioned result contract. -/
+  schema : Ref
+  deriving Lean.ToJson, BEq
+
+/-- A reference into the input, a recorded receipt, or another explicit binding. -/
+structure ValuePath where
+  /-- Binding to read. The initial input is named `input`. -/
+  binding : String := "input"
+  /-- Ordered field names. Empty selects the entire binding. -/
+  fields : List String := []
+  deriving Lean.ToJson, BEq
+
+/-- A named control transfer with an optional produced binding. -/
+structure Continuation where
+  /-- Resume at this labeled node. -/
+  target : String
+  /-- Introduce a value on this edge only. -/
+  output : Option Binding := none
+  deriving Lean.ToJson, BEq
+
+/-- Logical bounds on group work, distinct from local worker availability. -/
+structure WorkLimits where
+  /-- Upper bound on total branch or partition count. -/
+  maximumItems : Nat
+  /-- Bound on fresh starts in a single activation. -/
+  maximumStartsPerActivation : Nat
+  /-- Upper bound on concurrently active members. -/
+  maximumParallelism : Nat
+  /-- Required concurrency capacity. One permits serial interpretation. -/
+  minimumParallelism : Nat := 1
+  /-- Additional resource-specific bounds. -/
+  capacityDomains : List (String × Nat) := []
+  deriving Lean.ToJson, BEq
+
+/-- A threshold of eligible branch completions. -/
+inductive JoinMode where
+  /-- All branches. -/
+  | all
+  /-- One branch. -/
+  | any
+  /-- An explicit positive quorum. -/
+  | requiredCount (count : Nat)
+  deriving Lean.ToJson, BEq
+
+/-- How failures affect the decision. -/
+inductive JoinFailure where
+  /-- Stop the group on the first failure. -/
+  | failFast
+  /-- Wait for enough eligible results and retain failures. -/
+  | waitForRequired
+  /-- Only successful results count. -/
+  | excludeFailed
+  deriving Lean.ToJson, BEq
+
+/-- Disposition of work still running when the threshold is satisfied. -/
+inductive Remaining where
+  /-- Request cooperative cancellation. -/
+  | cancelRemaining
+  /-- Observe quiescence before advancing. -/
+  | awaitRemaining
+  /-- Allow independent work after advancing. -/
+  | continueRemaining
+  deriving Lean.ToJson, BEq
+
+/-- Observable completion order and stable tie-breaking. -/
+inductive Arbitration where
+  /-- Ignore completion order and sort by stable identity. -/
+  | branchIdentity
+  /-- Retain completion sequence but arbitrate by identity. -/
+  | observableBranchIdentity
+  /-- Order by recorded sequence, then by identity. -/
+  | completionThenBranchIdentity
+  deriving Lean.ToJson, BEq
+
+/-- Projection of winning branches for an any or required-count join. -/
+structure Winners where
+  /-- Recipient of the selected results. -/
+  output : Binding
+  /-- One result selector per named branch. -/
+  branches : List (String × ValuePath)
+  deriving Lean.ToJson, BEq
+
+/-- Explicit join semantics. The default waits for every independent branch. -/
+structure JoinPolicy where
+  /-- Minimum eligible completion set. -/
+  mode : JoinMode := .all
+  /-- Failure arbitration. -/
+  failure : JoinFailure := .excludeFailed
+  /-- Fate of work outside the winning set. -/
+  cancellation : Remaining := .awaitRemaining
+  /-- Logical ordering and tie-break. -/
+  order : Arbitration := .branchIdentity
+  /-- Optional selection of binding values. -/
+  winners : Option Winners := none
+  /-- Explicit recovery edge when the group is cancelled. -/
+  onCancellation : Option Continuation := none
+  deriving Lean.ToJson, BEq
+
+/-- Interpret the completion threshold independently of physical scheduling. -/
+def JoinMode.threshold (total : Nat) : JoinMode → Nat
+  | .all => total
+  | .any => 1
+  | .requiredCount n => n
+
+/-- Read attempts cover the entire cooperative deadline. Only explicitly
+classified adapter failures can cause another attempt. -/
+structure ReadPolicy where
+  /-- Total deadline in milliseconds, including backoff. -/
+  timeoutMs : Option Nat := none
+  /-- Maximum logical attempts, including the initial observation. -/
+  maxAttempts : Nat := 1
+  /-- Delay between retries, in milliseconds. -/
+  retryDelayMs : Nat := 0
+  /-- Stable failure codes eligible for retry. -/
+  retryableFailureCodes : List String := []
+  /-- Require recorded attempts and deadline recovery across restarts. -/
+  durableProgress : Bool := false
+  deriving Lean.ToJson, BEq
+
+/-- Why a compensating request corrects a confirmed receipt. -/
+inductive Trigger where
+  /-- A later request was refused. -/
+  | refusal
+  /-- The process failed. -/
+  | failure
+  /-- Authored withdrawal. -/
+  | explicit
+  /-- The scope was cancelled. -/
+  | cancellation
+  deriving Lean.ToJson, BEq
+
+/-- Forward effect or correction of a prior commitment in a named scope. -/
+structure Compensation where
+  /-- Owning recovery scope. -/
+  scope : String
+  /-- Optional nested scope. -/
+  nestedScope : Option String := none
+  /-- Original request node and trigger for a correction. -/
+  corrects : Option (String × Trigger) := none
+  deriving Lean.ToJson, BEq
+
+/-- Contract-owned terminal outcome and the selected continuation. -/
+structure Outcome where
+  /-- Semantic outcome case. -/
+  caseId : String
+  /-- Normal continuation. -/
+  next : Continuation
+  /-- Compensation or reconciliation during cancellation. -/
+  onCancellation : Option Continuation := none
+  deriving Lean.ToJson, BEq
+
+/-- What to do with a late, stale or duplicate input. -/
+inductive Disposition where
+  /-- Return a rejection. -/
+  | reject
+  /-- Record an observation. -/
+  | observe
+  /-- Recover the previously recorded disposition. -/
+  | reusePriorDisposition
+  deriving Lean.ToJson, BEq
+
+/-- No matching process was found. -/
+inductive MissingTarget where
+  /-- Reject the incoming delivery. -/
+  | reject
+  /-- Record without advancing a process. -/
+  | observe
+  /-- Move the delivery to a dead letter destination. -/
+  | deadLetter
+  deriving Lean.ToJson, BEq
+
+/-- An eligible interaction or timer, resolved exclusively by priority then ID. -/
+inductive AwaitSource where
+  /-- Typed interaction with optional reply obligation and guard. -/
+  | interaction (contract : Ref) (input : Binding) (obligation : Option String) (guard : Option ValuePath)
+  /-- Absolute deadline from the recorded environment. -/
+  | timer (dueAt : ValuePath)
+  deriving Lean.ToJson, BEq
+
+/-- One named candidate for an exclusive wait. -/
+structure Clause where
+  /-- Stable tie-break key. -/
+  id : String
+  /-- Arbitration priority. -/
+  priority : Int
+  /-- Interaction contract or absolute deadline. -/
+  source : AwaitSource
+  /-- Only the winning clause advances. -/
+  next : Continuation
+  deriving Lean.ToJson, BEq
+
+/-- Retention and handling of unmatched deliveries. -/
+structure AwaitPolicy where
+  /-- Retain delivery identities for at least this many milliseconds. This is not a deadline. -/
+  retentionMs : Nat
+  /-- Arrived after the deadline. -/
+  late : Disposition := .reject
+  /-- References a previous wait. -/
+  stale : Disposition := .reject
+  /-- Already recorded. -/
+  duplicate : Disposition := .reusePriorDisposition
+  /-- No such target instance. -/
+  missing : MissingTarget := .reject
+  deriving Lean.ToJson, BEq
+
+/-- Lifecycle role of a child process. -/
+inductive Purpose where
+  /-- Ordinary child. -/
+  | work
+  /-- Undo confirmed work. -/
+  | compensation
+  /-- Resolve an ambiguous result. -/
+  | reconciliation
+  deriving Lean.ToJson, BEq
+
+/-- Ownership of cancellation at a child boundary. -/
+inductive Ownership where
+  /-- Send cancellation to the child. -/
+  | propagate
+  /-- Child proceeds independently. -/
+  | detach
+  deriving Lean.ToJson, BEq
+
+/-- Exact child declaration and its terminal request protocol. -/
+structure Child where
+  /-- Process to invoke. -/
+  process : Ref
+  /-- Request contract mapping its terminal results. -/
+  contract : Ref
+  /-- Contract cases for returned and failed results. -/
+  returned : String
+  /-- Contract case for authored failure. -/
+  failed : String
+  /-- Cancellation propagation. -/
+  cancellation : Ownership := .propagate
+  deriving Lean.ToJson, BEq
+
+/-- Handling of failed partition children. -/
+inductive PartitionFailure where
+  /-- Stop starting more work. -/
+  | failFast
+  /-- Observe all outcomes. -/
+  | awaitAll
+  deriving Lean.ToJson, BEq
+
+/-- Explicitly bound work over a collection of partition values. -/
+structure Partitions where
+  /-- Collection to enumerate. -/
+  items : ValuePath
+  /-- Per-item binding. -/
+  partition : Binding
+  /-- Stable progress identity per item. -/
+  progress : ValuePath
+  /-- Child process and disposition. -/
+  child : Child
+  /-- Child payload. -/
+  payload : ValuePath
+  /-- Bounded fan-out. -/
+  limits : WorkLimits
+  /-- What to do after failure. -/
+  failure : PartitionFailure
+  /-- Optional selector of a capacity domain. -/
+  capacity : Option ValuePath := none
+  deriving Lean.ToJson, BEq
+
+/-- Optional loop-carried value with one contract across activations. -/
+structure LoopState where
+  /-- Initial value. -/
+  initial : ValuePath
+  /-- Next value, selected at each recurrence. -/
+  next : ValuePath
+  /-- Binding supplied to the next activation. -/
+  output : Binding
+  deriving Lean.ToJson, BEq
+
+/-- Cross-activation progression with explicit termination budgets. -/
+structure Recurrence where
+  /-- Boolean controlling another occurrence. -/
+  continueWhen : ValuePath
+  /-- Progress observation. -/
+  progress : ValuePath
+  /-- Contract used to compare successive progress values. -/
+  progressContract : Ref
+  /-- Hard occurrence bound. -/
+  maxOccurrences : Nat
+  /-- Consecutive unchanged progress bound. -/
+  maxUnchanged : Nat
+  /-- Optional carried state. -/
+  state : Option LoopState := none
+  deriving Lean.ToJson, BEq
+
+/-- A named branch of a scheduled fork. Its entry can lead to any instruction,
+including a wait or another scheduled fork. -/
+structure ScheduledBranch where
+  /-- Stable identity in the enclosing fork. -/
+  id : String
+  /-- Start at this continuation. -/
+  entry : Continuation
+  /-- Restrict parallelism in one named domain. -/
+  capacity : Option String := none
+  deriving Lean.ToJson, BEq
+
+/-- Adapter instructions with named continuation targets. They are visible
+to analyzers even on hosts without the corresponding execution capabilities. -/
+inductive Effect where
+  /-- Invoke a transition through a scheduler with optional immutable commit evidence. -/
+  | invokeTransition (transition : Ref) (subject payload : ValuePath)
+      (next : Continuation) (receipt : Option Binding)
+  /-- Bind an entire query result, optionally under a deadline and retry policy. -/
+  | evaluateRelation (relation : Ref) (payload : ValuePath)
+      (next : Continuation) (policy : Option ReadPolicy)
+  /-- Start named continuations with one reciprocal join label. -/
+  | fork (branches : List ScheduledBranch) (limits : WorkLimits) (join : String)
+  /-- Advance once the owning fork satisfies its completion policy. -/
+  | join (policy : JoinPolicy) (next : Continuation)
+  /-- Request a typed effect and branch on its settled outcome. -/
+  | request (contract : Ref) (payload : ValuePath) (settled : Option Binding)
+      (compensation : Option Compensation) (outcomes : List Outcome)
+  /-- Publish an event under its exact contract. -/
+  | emitEvent (contract : Ref) (payload : ValuePath) (next : Continuation)
+  /-- Deliver a signal to a selected target. -/
+  | sendSignal (contract : Ref) (target payload : ValuePath) (next : Continuation)
+  /-- Await one eligible interaction or timer, by priority then clause ID. -/
+  | awaitMatch (clauses : List Clause) (policy : AwaitPolicy)
+  /-- Wait until the selected instant. -/
+  | timer (dueAt : ValuePath) (next : Continuation)
+  /-- Discharge a specific reply obligation. -/
+  | reply (contract : Ref) (obligation : String) (payload : ValuePath) (next : Continuation)
+  /-- Record a continuation before another activation. -/
+  | durableCut (resume : Continuation)
+  /-- Start an owned process and branch on its terminal outcome. -/
+  | invokeProcess (child : Child) (payload : ValuePath) (purpose : Purpose) (outcomes : List Outcome)
+  /-- Execute bounded child work with explicit success and failure continuations. -/
+  | forEachPartition (work : Partitions) (completed failed : Continuation)
+  /-- Only a recorded activation may traverse the repeat edge. -/
+  | repeatAcrossActivation (policy : Recurrence) (again completed exhausted stalled : Continuation)
+  /-- Run the declared cleanup process on cancellation. -/
+  | cancellationFinalizer (child : Child)
+  deriving Lean.ToJson, BEq
+
+/-- Reject zero work, impossible admission bounds and ambiguous capacity identities. -/
+def WorkLimits.check (limits : WorkLimits) : Except String Unit := do
+  unless limits.maximumItems > 0 && limits.maximumStartsPerActivation > 0 &&
+      limits.minimumParallelism > 0 && limits.minimumParallelism ≤ limits.maximumParallelism do
+    throw "invalid process work limits"
+  let ids := limits.capacityDomains.map Prod.fst
+  unless ids.eraseDups.length == ids.length &&
+      limits.capacityDomains.all (fun (id, n) => !id.isEmpty && n > 0) do
+    throw "invalid capacity domains"
+
+private def Ref.check (r : Ref) : Except String Unit := do
+  if r.id.trimAscii.isEmpty || r.revision == 0 || r.revision >= 2^53 then
+    throw s!"invalid process reference '{r.id}@{r.revision}'"
+
+private def Binding.check (b : Binding) : Except String Unit := do
+  if b.name.trimAscii.isEmpty || b.name == "input" then throw "invalid process output binding"
+  b.schema.check
+
+/-- Check retry eligibility and total attempt budgets before selecting an adapter. -/
+def ReadPolicy.check (p : ReadPolicy) : Except String Unit := do
+  let codes := p.retryableFailureCodes
+  if p.maxAttempts == 0 || p.timeoutMs == some 0 || (p.maxAttempts > 1 && codes.isEmpty) ||
+      codes.contains "" || codes.eraseDups.length != codes.length then throw "invalid read policy"
+
+/-- Both structured and scheduled forks share branch identity and threshold rules. -/
+def JoinPolicy.check (p : JoinPolicy) (ids : List String) (limits : WorkLimits) :
+    Except String Unit := do
+  limits.check
+  let n := ids.length
+  let need := p.mode.threshold n
+  if n < 2 || n > limits.maximumItems || ids.eraseDups.length != n || need == 0 || need > n then
+    throw "invalid fork branches or join threshold"
+  if let some projection := p.winners then
+    projection.output.check
+    if p.mode == .all || (projection.branches.map Prod.fst).mergeSort != ids.mergeSort then
+      throw "invalid winning-branch projection"
+  if let some edge := p.onCancellation then
+    if let some output := edge.output then output.check
+
+private def Child.check (child : Child) : Except String Unit := do
+  child.process.check
+  child.contract.check
+  if child.returned.isEmpty || child.failed.isEmpty || child.returned == child.failed then
+    throw "invalid child terminal mapping"
+
+private def outcomes (branches : List Outcome) : Except String (List Continuation) := do
+  let names := branches.map (·.caseId)
+  if names.isEmpty || names.contains "" || names.eraseDups.length != names.length then
+    throw "expected distinct named process outcomes"
+  return branches.flatMap (fun b => b.next :: b.onCancellation.toList)
+
+private def transfers : Effect → Except String (List Continuation)
+  | .invokeTransition ref _ _ next receipt => do
+    ref.check
+    if let some b := receipt then b.check
+    return [next]
+  | .evaluateRelation ref _ next policy => do
+    ref.check
+    if let some p := policy then p.check
+    return [next]
+  | .fork branches limits _ => do
+    limits.check
+    for b in branches do
+      if b.id.trimAscii.isEmpty || b.capacity.any (fun c => !(limits.capacityDomains.map Prod.fst).contains c) then
+        throw "invalid scheduled branch"
+    return branches.map (·.entry)
+  | .join policy next => pure (next :: policy.onCancellation.toList)
+  | .request ref _ settled site branches => do
+    ref.check
+    if let some b := settled then b.check
+    if site.any (fun s => s.scope.isEmpty) then throw "empty compensation scope"
+    outcomes branches
+  | .emitEvent ref _ next | .sendSignal ref _ _ next => do ref.check; return [next]
+  | .reply ref obligation _ next => do
+    ref.check
+    if obligation.isEmpty then throw "missing reply obligation"
+    return [next]
+  | .awaitMatch clauses policy => do
+    let ids := clauses.map (·.id)
+    if ids.isEmpty || ids.contains "" || ids.eraseDups.length != ids.length || policy.retentionMs == 0 then
+      throw "invalid await clauses or retention"
+    for clause in clauses do
+      if let .interaction ref input _ _ := clause.source then
+        ref.check
+        input.check
+    return clauses.map (·.next)
+  | .timer _ next | .durableCut next => pure [next]
+  | .invokeProcess child _ _ branches => do child.check; outcomes branches
+  | .forEachPartition work ok bad => do
+    work.limits.check
+    work.child.check
+    work.partition.check
+    return [ok, bad]
+  | .repeatAcrossActivation policy again ok exhausted stalled => do
+    policy.progressContract.check
+    if let some s := policy.state then s.output.check
+    if policy.maxOccurrences == 0 || policy.maxUnchanged == 0 then throw "invalid recurrence bounds"
+    return [again, ok, exhausted, stalled]
+  | .cancellationFinalizer child => do child.check; return []
+
+/-- Structural validation and complete enumeration of control transfers.
+Contract resolution and durable lifecycle analysis belong to target admission. -/
+def Effect.edges (instruction : Effect) : Except String (List Continuation) := do
+  let edges ← transfers instruction
+  for edge in edges do
+    if let some b := edge.output then b.check
+  return edges
+
+/-- One observation offered to a registered child wait. Times are absolute
+milliseconds supplied by the adapter. No observation names a continuation. -/
+inductive WaitObservation where
+  /-- A new activation after a committed cut. -/
+  | «continue»
+  /-- The adapter observed time advancing, in milliseconds. -/
+  | clock : Int → WaitObservation
+  /-- A payload-free signal arrived under an exact contract at the given millisecond. -/
+  | delivered (contract : Ref) («at» : Int)
+  deriving Lean.ToJson, Lean.FromJson
+
+/-- A committed checkpoint resumes on activation. The persisted token is `continue`. -/
+@[match_pattern] abbrev WaitObservation.activate := WaitObservation.«continue»
+
+/-- Reference decision for an admitted cut, timer or signal/deadline pair.
+The adapter checks registration and deduplicates deliveries before calling.
+An ineligible observation leaves the wait active. The first accepted delivery
+wins, including a signal delivered exactly at its higher-priority boundary. -/
+def Effect.resumeWait (effect : Effect) (deadline : ValuePath → Except String Int)
+    (previous : Option Int) (observation : WaitObservation) : Except String (Option Continuation) := do
+  let time := match observation with
+    | .activate => none
+    | .clock t | .delivered _ t => some t
+  if previous.any (fun prior => time.any (· < prior)) then return none
+  match effect with
+  | .durableCut next =>
+    if let .activate := observation then return some next
+  | .timer path next =>
+    if let .clock t := observation then
+      if t ≥ (← deadline path) then return some next
+  | .awaitMatch [notice, timeout] _ =>
+    let .interaction contract _ none none := notice.source | throw "expected an unguarded signal"
+    let .timer path := timeout.source | throw "expected a deadline"
+    unless notice.priority < timeout.priority do throw "expected signal priority before deadline"
+    let due ← deadline path
+    match observation with
+    | .clock t => if t ≥ due then return some timeout.next
+    | .delivered actual t =>
+      if actual == contract && t ≤ due then
+        return some notice.next
+    | .activate => pure ()
+  | _ => throw "unsupported child wait"
+  return none
+
+/-- Explicit value dependencies for checking the workflow input and inspecting
+adapter data flow. Availability of adapter outputs is scheduler-specific. -/
+def Effect.inputs : Effect → List ValuePath
+  | .invokeTransition _ subject payload .. | .sendSignal _ subject payload _ => [subject, payload]
+  | .request _ payload .. | .emitEvent _ payload _ | .evaluateRelation _ payload ..
+  | .reply _ _ payload _ | .invokeProcess _ payload .. | .timer payload _ => [payload]
+  | .join policy _ => policy.winners.toList.flatMap (fun w => w.branches.map Prod.snd)
+  | .awaitMatch clauses _ => clauses.flatMap fun c =>
+    match c.source with
+    | .timer path => [path]
+    | .interaction _ _ _ guard => guard.toList
+  | .forEachPartition p .. => [p.items, p.progress, p.payload] ++ p.capacity.toList
+  | .repeatAcrossActivation p .. =>
+    [p.continueWhen, p.progress] ++ p.state.toList.flatMap (fun s => [s.initial, s.next])
+  | .fork .. | .durableCut .. | .cancellationFinalizer .. => []
+
+/-- Stable order for independent branches. The priority of wait clauses and
+the field order of record paths are preserved. -/
+def Effect.canonical : Effect → Effect
+  | .fork branches limits label => .fork (branches.mergeSort (fun a b => a.id ≤ b.id)) limits label
+  | other => other
+
+/-- Minimum lifetime of an accepted workflow invocation, independent of its executor. -/
+inductive WorkflowDurability where
+  /-- The application permits host-local admission. A deployment may retain more. -/
+  | optional
+  /-- Retain admission and terminal status and rediscover pending work after restart. -/
+  | required
+  deriving Lean.ToJson, BEq
+
+/-- Recovery demand for workflows crossing a host interruption. -/
+inductive Recovery where
+  /-- No explicit attempt policy. Durable admission defaults to continuing the same attempt. -/
+  | ephemeral
+  /-- Resume the recorded attempt. -/
+  | continueAttempt
+  /-- Start a fresh attempt on interruption. -/
+  | restartAttempt
+  deriving Lean.ToJson, BEq
+
+end Cohesive.Portable.IR.Process

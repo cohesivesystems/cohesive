@@ -26,15 +26,14 @@ public static class IngestionLedgerReduction
             if (priorReceipt.Entry is null || priorReceipt.Advance is null) return IngestionLedgerResult.Conflict("receipt-integrity");
             if (priorReceipt.Advance != reference || priorReceipt.Entry.Address != advance.Address)
                 return IngestionLedgerResult.Conflict("identity-conflict");
-            if (priorReceipt.Entry.Definition != advance.Definition || priorReceipt.Entry.Position != advance.Position
+            if (priorReceipt.Entry.Definition != advance.Definition || priorReceipt.Entry.Position != advance.Position || priorReceipt.Entry.Isolation != advance.Isolation
                 || priorReceipt.Entry.Revision != advance.ExpectedRevision + 1)
                 return IngestionLedgerResult.Conflict("receipt-integrity");
             return IngestionLedgerResult.Success(priorReceipt, replayed: true);
         }
-        var conflict = CheckProgress(current, advance.Address, advance.Definition, advance.ExpectedRevision, advance.Position);
+        var conflict = CheckProgress(current, advance.Address, advance.Definition, advance.ExpectedRevision, advance.Position, advance.Isolation);
         if (conflict is not null) return IngestionLedgerResult.Conflict(conflict);
-        var entry = new IngestionLedgerEntry(advance.Address, advance.Definition, advance.ExpectedRevision + 1, advance.Position);
-        return IngestionLedgerResult.Success(new(reference, entry), replayed: false);
+        return IngestionLedgerResult.Success(IngestionLedgerDocuments.Receipt(reference, advance), replayed: false);
     }
 
     /// <summary>Checks frozen acquisition work before a new source effect.</summary>
@@ -80,7 +79,7 @@ public static class IngestionLedgerReduction
             : Invalid("revision", "Separate-ledger progress requires a frozen revision.");
 
     internal static DocumentValidationResult ValidateSelection(IngestionLedgerEntry? current, IngestionLedgerAddress? address,
-        ExecutionDefinitionReference? definition, long expectedRevision, IngestionPosition? position)
+        ExecutionDefinitionReference? definition, long expectedRevision, IngestionPosition? position, IngestionIsolationPolicy? isolation = null)
     {
         if (address is null || definition is null) return Invalid("identity", "Consumer and definition are required.");
         try { address.Validate(); }
@@ -89,7 +88,7 @@ public static class IngestionLedgerReduction
             return Invalid("revision", "Revision must permit another advancement.");
         var validation = IngestionLedgerDocuments.ValidatePosition(position);
         if (!validation.IsValid) return validation;
-        var conflict = CheckProgress(current, address, definition, expectedRevision, position!);
+        var conflict = CheckProgress(current, address, definition, expectedRevision, position!, isolation);
         return conflict is null ? DocumentValidationResult.Valid : Invalid(conflict,
             "New work conflicts with observed consumer progress: " + conflict + ". Inspect progress or select an independent backfill flow.");
     }
@@ -98,7 +97,7 @@ public static class IngestionLedgerReduction
         new([new("integrations.ledger." + code, DiagnosticSeverity.Error, message)]);
 
     static string? CheckProgress(IngestionLedgerEntry? current, IngestionLedgerAddress address,
-        ExecutionDefinitionReference definition, long expectedRevision, IngestionPosition position)
+        ExecutionDefinitionReference definition, long expectedRevision, IngestionPosition position, IngestionIsolationPolicy? isolation)
     {
         if (current is not null && (current.Revision < 1 || current.Position is null || current.Definition is null))
             return "entry-integrity";
@@ -106,6 +105,7 @@ public static class IngestionLedgerReduction
         if ((current?.Revision ?? 0) != expectedRevision) return "revision-conflict";
         if (current is not null)
         {
+            if (current.Isolation is not null && current.Isolation != isolation) return "isolation-migration-required";
             if (current.Definition != definition) return "definition-migration-required";
             switch (current.Position, position)
             {

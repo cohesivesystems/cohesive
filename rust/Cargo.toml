@@ -1,0 +1,40 @@
+[package]
+name = "cohesive-host"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[features]
+default = ["host"]
+host = ["dep:axum", "dep:tokio", "dep:futures-util"]
+databases = ["host", "dep:sqlx", "dep:hmac", "dep:cursor-sha2"]
+mongodb = ["databases", "dep:mongodb"]
+
+[[bin]]
+name = "cohesive"
+required-features = ["host"]
+
+[[bin]]
+name = "cohesive-runtime"
+required-features = ["host"]
+
+[dependencies]
+# BSON 2 enables serde_json/preserve_order globally and changes query fingerprints.
+mongodb = { version = "3", optional = true, default-features = false, features = ["compat-3-3-0", "rustls-tls", "bson-3"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["raw_value"] }
+sha2 = "0.10"
+cursor-sha2 = { package = "sha2", version = "0.11", default-features = false, optional = true }
+hmac = { version = "0.13", optional = true }
+axum = { optional = true, version = "0.8", default-features = false, features = ["http1", "tokio"] }
+tokio = { optional = true, version = "1", features = ["macros", "rt-multi-thread", "time", "sync"] }
+sqlx = { optional = true, version = "0.9.1", default-features = false, features = ["runtime-tokio", "tls-rustls-ring-native-roots", "postgres", "sqlite-bundled", "json"] }
+futures-util = { optional = true, version = "0.3", default-features = false, features = ["std"] }
+
+[[example]]
+name = "freight"
+required-features = ["host"]
+
+[[example]]
+name = "freight_http"
+required-features = ["host"]

@@ -14,6 +14,25 @@ public sealed class ExprAnalysisTests
     static readonly ScalarTypeRef Int64Type = new(ScalarTypeKind.Int64);
     static readonly ValueBindingId LoadBinding = new("load");
 
+    [Fact]
+    public void Binary_capabilities_reuse_the_stable_identifier_for_each_known_operator()
+    {
+        foreach (var op in Enum.GetValues<BinaryOperator>())
+        {
+            var id = ExprCapabilities.ForBinary(op);
+            Assert.Equal("expr.operator.binary." + op.ToString().ToLowerInvariant(), id.Value);
+            Assert.Same(id.Value, ExprCapabilities.ForBinary(op).Value);
+        }
+    }
+
+    [Theory]
+    [InlineData(int.MinValue, "expr.operator.binary.unknown.-2147483648")]
+    [InlineData(int.MaxValue, "expr.operator.binary.unknown.2147483647")]
+    public void Undefined_binary_capabilities_preserve_the_numeric_identifier(int value, string expected)
+    {
+        Assert.Equal(expected, ExprCapabilities.ForBinary((BinaryOperator)value).Value);
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]

@@ -374,6 +374,188 @@ validation and preserves the physical-realization warning. Predicate evaluation,
 adapter execution and evidence qualification still require their owning interpreters. In particular,
 `.Provides(...)` records a claim; it does not establish that the provider has satisfied it.
 
+### Scope a property to one cursor page
+
+For a selection with a stable site and a nullable continuation, declare the
+request boundary and the input cursor on the property.
+
+```csharp
+var coverage = Property("coverage").Kind(ContractPropertyKinds.DataIntegrity).Invariant()
+    .Predicate(new AccountForEachRecord()).Assume(new StableRevisions())
+    .Scope(s => s.Subject(p => p.Site).KeyDomain("site/page").Boundary(publish)
+        .Cursor(p => p.After, format: "partner/v1"));
+var pages = Ingestion("pages").Acquire(read).Publish(publish).Settle(settle).Requires(coverage);
+```
+
+`Scope.Interval` references an `IntegrationCursorPage` context containing the
+format and exact token before URL encoding. The default time basis is
+`source cursor`. A null `After` selects the first page. Supply an opaque
+nonempty token of at most 16,384 UTF-8 bytes for subsequent pages. Use a
+stable subject even on the first page. A property accepts either a cursor
+or a date interval. Tokens enter the canonical selection, so keep credentials
+in connection configuration.
+
+The selection describes requested work. A null token in a committed
+`IngestionCursorPosition` still means exhaustion. For a live feed that
+repeats its token on empty pages, retain the current position and poll later.
+The source owns ordering, page completeness and overlap. Only advance after
+durable publication. See [the executable binding tests](../Cohesive.Tests/Integrations/CursorPropertyTests.cs).
+
+### Execute a live cursor feed
+
+For an HTTP GET that returns an ordered JSON page and a next token, register
+a worker with `Cohesive.Host.Services` and `Cohesive.Integrations.Authoring`.
+Each registration owns an independent timer. Supply a configured client with
+a base address and a writer that can safely accept the same record again.
+
+```csharp
+services.AddCursorIngestion(TimeSpan.FromSeconds(5), sp =>
+{
+    var usage = sp.GetRequiredService<UsageWriter>();
+    return new HttpCursorIngestion<MeterPage, Reading>(
+        new("readings", "site-a", "usage", "local"),
+        sp.GetRequiredService<HttpClient>(), "/readings", "site/v1",
+        records: page => page.Rows,
+        nextCursor: page => page.Next,
+        publish: usage.AcceptAsync,
+        ledger: sp.GetRequiredService<IIngestionLedger>());
+});
+```
+
+`Compile(after)` exposes the exact selection, property, provider binding and
+lowered Process. The interpreter dispatches the declared acquire, publish,
+advance and settle Requests. `PollAsync` executes one page. `RunAsync` polls
+immediately and retries transient GET errors at the next tick. The first GET
+omits the cursor. Subsequent requests encode the exact token in `?cursor=`.
+An empty page repeating the token is idle. A nonempty page must move forward
+to a different token. This live profile has no terminal page.
+
+Publishers receive records in order by default. Set `maxConcurrency` above
+one only for independent records. A completed callback confirms a committed
+record or an idempotent replay. No progress is submitted until every callback
+succeeds. A failed write can leave earlier records committed. The source must
+support replay and the sink must deduplicate. Cancellation, invalid input,
+publication failure and unconfirmed advances propagate to the host. A replacement
+reads the ledger again. Settlement is local confirmation, with no remote ACK.
+
+Use one active worker per address. Compare-and-swap protects progress only.
+`InMemoryIngestionLedger` lasts for its instance lifetime. Retaining the
+ledger across restarts requires a persistent implementation. The interpreter
+does not persist its continuation, retained pages or per-record evidence.
+The declaration's recovery and retention obligations still need separate
+qualification before claiming durable execution. Use a new revision or flow
+when changing the source or publication semantics. See the
+[executable tests](../Cohesive.Tests/Integrations/HttpCursorIngestionTests.cs).
+
+### Publish to a prepared atomic command
+
+Use `Cohesive.Api.Execution.Services` to bind a background worker to a
+prepared command. A scheduled job or queue consumer can call
+`command.ExecuteAsync(trustedSource, reading, ct)` directly. Only the adapter
+in `Cohesive.Host.Services` depends on the ingestion protocol.
+
+```csharp
+var command = recordReading.BindSource(
+    executeAs: meterWorker,
+    scopeKind: "tenant", capability: "reading.write", auditSource: "meter",
+    operation: (Reading row) => row.Revision == 1 ? "record" : "correct",
+    input: (site, row) => new RecordReading(site, row.Id, row.Revision, row.Value));
+
+var feed = new HttpCursorIngestion<MeterPage, Reading>(
+    new("readings", "site-a", "usage", "local"), client, "/readings", "site/v1",
+    records: page => page.Rows, nextCursor: page => page.Next,
+    publish: command.AsPublication(
+        accept: [Status.Applied, Status.Replay], reject: [Status.Conflict]),
+    ledger: ledger);
+```
+
+The host supplies the worker's fixed identity. Its explicit grant, scope,
+partition and expiration are checked on every call. This binding does not
+consult a membership directory. The ledger address supplies the audit actor
+and the input's site. Keep both out of untrusted records. The SDK creates
+a fresh operation context and change ID per attempt. Keep the same business
+key across attempts and enforce resource ownership in the prepared command.
+
+Classify each enum member once. The ingestion document carries the target
+Process reference and sorted outcome names. Inspection requires the exact
+Process document. A domain refusal or strict transition rejection takes
+the failure branch and raises `IngestionRejectedException`. Earlier commits
+can survive the failed page. Grant errors, execution faults and cancellation
+propagate separately. None confirms the page.
+See [binding and replay tests](../Cohesive.Tests/Integrations/ProcessPublicationTests.cs).
+
+### Run live and backfill consumers
+
+Declare one page contract and publication policy. Each consumer gets a
+separate hosted worker, HTTP client binding and checkpoint address. The
+same ledger can serve both. With the prepared command above, register
+the feed at startup using `Cohesive.Host.Services`.
+
+```csharp
+var readings = services.AddCursorFeed<MeterPage, Reading>(
+    new("readings", "site-a", "usage", "local"),
+    client: sp => sp.GetRequiredService<IHttpClientFactory>().CreateClient("meters"),
+    format: "site/v1",
+    records: page => page.Rows,
+    nextCursor: page => page.Next,
+    publish: _ => command.AsPublication(
+        accept: [Status.Applied, Status.Replay], reject: [Status.Conflict]),
+    ledger: sp => sp.GetRequiredService<IIngestionLedger>());
+
+readings.Live("/readings", every: TimeSpan.FromSeconds(5))
+        .Backfill("/history", until: CursorEnd.EmptyPage);
+```
+
+Some providers only accept a read-only JSON POST. For that source, use
+a separate feed address and the same command binding. Project the wire records
+to the command's input type in `records`. Choose the read protocol per endpoint.
+
+```csharp
+otherReadings.Live(new CursorPost("/query", "after"), every: TimeSpan.FromSeconds(5))
+             .Backfill(new CursorPost("/export", "pageKey"), until: CursorEnd.NullCursor);
+```
+
+The first live request sends `{"after":null}`. Later requests use the exact
+opaque token as the value of that field. The source must allow repeat reads
+without side effects and return 200 with a complete JSON page. Idle polls may
+return new data later. Do not use this with a POST that consumes records or
+executes commands. Supply a client configured for the trusted site.
+
+The POST path and case-sensitive member name are part of the ingestion
+definition. Changing either or switching between POST and GET requires a new
+ledger address or a deliberate migration. Existing GET definitions omit the
+new field. Keep the source identity stable and revise the feed when the
+meaning of the record mapping changes.
+
+| Policy | What the source sends | What the worker does |
+|---|---|---|
+| `Live` | Empty page with the same token | Leave progress alone and poll on the next tick |
+| `Backfill` with `CursorEnd.EmptyPage` | Empty page with the same token, including an initial null token | Confirm exhaustion and exit |
+| `Backfill` with `CursorEnd.NullCursor` | Null next token, with or without records | Publish the last records, confirm exhaustion and exit |
+
+All three follow an empty page with a **new non-null** token. A nonempty
+page repeating a non-null token is invalid. A missing continuation on a
+nonempty page is valid only with `NullCursor`. Use `RunBackfillAsync` on a
+finite `HttpCursorIngestion` outside a hosted service. The record count
+returned by `PollAsync` alone cannot establish completion.
+
+The live worker uses the declared flow. Backfill defaults to that flow with
+`-backfill` appended. Pass `flow:` for a stable custom name or a new import.
+Duplicate consumer addresses within these registrations fail at setup.
+Cadence and `maxConcurrency` are per-worker settings. Each worker defaults
+to one record at a time. Select a larger bound only for independent records.
+Separate consumers can write concurrently even at the default. The command
+must enforce revision ordering, idempotency and resource authorization.
+
+The compiled protocol records the end rule. Switching rules requires an
+independent flow or a checkpoint migration. Exhaustion is a confirmed null
+cursor. A worker using the same retained ledger will not fetch again after
+completion. In-memory progress disappears with the ledger. Backfill drains
+without a timer and surfaces acquisition or publication errors to the host.
+Live acquisition retries transient failures on the next tick. Neither policy
+makes per-record writes and checkpoint advancement a single transaction.
+See the [host and replacement tests](../Cohesive.Tests/Integrations/CursorBackfillTests.cs).
+
 ### Referencing an existing ingestion protocol
 
 An `IntegrationModel<TSelection>` may call `Ingestion(name, definition, dependencies)` to declare
@@ -897,3 +1079,102 @@ Bind the provider's typed SDK method with `BindSingleAttempt(client.SampleAsync)
 Each explicit invocation makes one attempt. Configure the provider client with retries disabled.
 Cancellation before dispatch skips the call, and a lost reply propagates to the caller; the host decides
 whether a new proposal is appropriate. The surrounding service owns the declared response horizon.
+
+## Entity request effects
+
+An entity can carry a durable obligation to make a keyed request. Declare the request on the entity and bind the transport and worker separately. For a publishing job, admission creates a render obligation. The user can request publication before rendering completes.
+
+```csharp
+var publish = jobs.RequestEffect(exports.Publish,
+    key: j => j.PublishKey, input: j => new(j.Rendered),
+    record: recordPublication, receipt: j => j.Published,
+    reference: r => r.Reference, outstanding: j => j.Publish);
+
+var status = publish.Definition.Inspect(ObservationValue.FromObject(job));
+```
+
+Use `outstanding: j => j.Publish` only to select a separate stored Boolean intent flag. Omit it when the transition guards already describe eligible work. Put predicates in `Requires` once. An unset flag reports `NotRequested`, while an unmet prerequisite reports `Waiting`. The receipt is empty until completion. A transition guard such as `j.Publish && j.Rendered != "" && j.Published == ""` supplies the state conditions. A guard on the incoming receipt runs at completion. The definition retains the request and transition references, input field assignments, and guard origins. It contains no provider client, polling configuration or physical column names.
+
+- **Inspection** distinguishes no request, waiting for prerequisites, eligible to try, and locally recorded. A ready row may already have a result at the provider. Inspecting a snapshot never authorizes a commit.
+- **Scope** is existing entities, stable keyed requests with one result, direct field projections, Boolean flags, empty or nonempty text and equality to a text label or declared enum member. Request and decision effects use the same tests. For example, `j.State == JobState.Pending && j.Key != "" && j.Reference == ""` limits delivery to pending jobs with a key and no recorded reference. Write dispatch requirements as independent AND terms. Only state conditions determine eligibility. Direct comparisons between state and receipt fields (equality, inequality and ordering) run when the receipt arrives, along with the full transition. Except for the same-receipt guard below, mixed ORs, conditional expressions combining both sources, unknown roots, unsupported state predicates and machine-bound transitions fail during setup.
+- **Recovery** requires latched intent and stable request inputs once eligible. Retain the key and provider disposition across worker replacement. A completion that removes a retained key or sets it to a constant fails registration, even in a branch. Computed assignments are checked against the actual key before commit. Clear a retained key when starting the next operation. Decisions that explicitly consume their keys follow their declared policy. For revocable work, retain attempted identities separately and reconcile with the bound provider's `LookupAsync` even after eligibility changes. A lookup miss never triggers a POST in that method. The application must resolve conflicts or escalate unknown outcomes. The polling worker alone does not support revocation.
+
+For example, a publication must be requested, have a rendered source and lack a URL. A provider receipt must identify the same source.
+
+```csharp
+.Requires((job, receipt) => job.Publish && job.Rendered != "" &&
+    job.Published == "" && job.Rendered == receipt.Source, (_, _) => false)
+```
+
+The first three terms determine whether to send. The last compares the response with the current state on completion. A rejected response cannot record the URL. A mixed comparison alone does not require that the source exists. Declare that prerequisite explicitly.
+
+For idempotent completion, allow the same reference to be recorded again.
+
+```csharp
+.Requires((job, receipt) => job.Publish && job.Rendered != "" &&
+    receipt.Reference != "" &&
+    (job.Published == "" || job.Published == receipt.Reference), (_, _) => false)
+```
+
+With `receipt: job => job.Published` and `reference: receipt => receipt.Reference`, the worker still requires an empty `Published` field before dispatch. The transition accepts an identical replay and rejects a different reference. Either equality and the OR can be written in either order. An OR involving another field, a computed expression or inequality fails at registration. General transition analysis has no declared receipt pair and still rejects this mixed OR.
+
+If the provider returns only a URL, use the original immutable request to construct the declared receipt. Preserve any source returned by the provider so a mismatch reaches the guard.
+
+```csharp
+var delivery = exports.Publish.BindIdempotentJson<ProviderReply>(
+    client, "publish", "publications",
+    (input, reply) => new Receipt(reply.Url, reply.Source ?? input.Source));
+```
+
+Both a new POST and a retained GET use the same projection. For reconciliation without a POST, use `delivery.LookupForInputAsync(key, originalInput, ct)`. A projected binding rejects key-only lookup before sending HTTP. The host must retain the original input and its key together.
+
+See the [PostgreSQL realization](../adapters/Cohesive.Adapters.Postgres.Integrations/README.md#deliver-from-an-existing-entity) for worker configuration.
+
+### Isolate identifiable input errors
+
+A meter may send an impossible reading between two usable ones. Normalize
+the record to a stable identifier, revision and optional reason code.
+Declare the public properties on the typed registration from `AddCursorFeed`.
+
+```csharp
+feed.IsolateInvalid(row => row.MeterId, row => row.Revision, row => row.Issue)
+    .Live("/samples", TimeSpan.FromMinutes(1))
+    .ExposeIssues("/meters/{source}/issues", require: "readings.review",
+        project: (key, issue) => new { key.RecordId, key.Revision, issue.Reason, issue.Resolved });
+```
+
+The optional ASP.NET lookup requires a named authorization policy and
+`app.MapIngestionIssues()`. It only reads the registered live consumer.
+A different source returns 404. See [PostgreSQL registration](../adapters/Cohesive.Adapters.Postgres.Integrations/README.md#durable-record-issues).
+
+For direct polling, pass an `IngestionRecordIsolation<TRecord>` constructed
+with the issue store and `IngestionIsolationPolicy.For<TRecord>(...)`.
+The host binds the trusted ledger address. Keep normalization deterministic.
+Throw for unidentified input and never include raw data in a reason code.
+
+| Normalized record | Before the next record or checkpoint |
+|---|---|
+| Invalid | Commit the first reason under the address, ID and revision. Skip the command. |
+| Valid | Publish as usual. On confirmed acceptance or replay resolve an existing issue at that exact key. |
+| Refused by the Process | Stop the page. Keep the issue open. |
+| Classification or storage failure | Propagate the failure. Resume at the prior checkpoint. |
+
+The provider corrects a bad record under the **same revision**. A resolved
+receipt is terminal. A late bad copy cannot reopen it. Keep receipts for as
+long as replays are possible. The store tracks reported errors, not the set
+of all accepted records. This profile assumes the invalid record arrives
+before its correction and requires sequential publication. Poll counts
+include isolated records. Raw payload retention and manual resubmission are
+outside this profile.
+
+Publication, issue storage and checkpointing commit separately. A crash can
+repeat any of them. The command must enforce idempotency. Identical source
+keys on separate flows have separate receipts. Ordinary publication
+conflicts, authorization errors and undecodable pages still stop progress.
+
+The provider binding exposes the three field names in
+`IngestionContract.Isolation`. The application still defines normalization.
+An existing cursor adopts the mapping on its first successful advance.
+Subsequent polls and advances reject changed or removed mappings. Keep one
+owner per address. Use a fresh flow and explicit backfill for changes to
+the meaning of those fields, which the field names alone cannot detect.

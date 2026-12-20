@@ -70,11 +70,11 @@ public sealed partial class PostgresProcessDurableStore
 
 public sealed partial class PostgresEntityRepository
 {
-    readonly PostgresProcessWorkerFence? workerFence;
+    PostgresProcessWorkerFence? workerFence;
 
     /// <summary>Scopes atomic transition receipt commits to an acquired Process worker.</summary>
     /// <param name="fence">Guard bound by the process store after worker acquisition.</param>
-    /// <returns>A repository sharing immutable preparation and the caller-owned data source with this repository.</returns>
+    /// <returns>A repository sharing preparation, exclusive command slots and the caller-owned data source.</returns>
     /// <remarks>Only atomic transition receipt commits are fenced. Read-only receipt replay remains available;
     /// ordinary CRUD is not a Process operation and receives no worker guarantee.</remarks>
     /// <exception cref="ArgumentNullException">The guard is null.</exception>
@@ -85,15 +85,11 @@ public sealed partial class PostgresEntityRepository
         ArgumentNullException.ThrowIfNull(fence);
         if (receipts is null) throw new InvalidOperationException("Worker-fenced writes require atomic transition receipts.");
         fence.RequireDataSource(runtime.DataSource);
-        return new(this, fence);
-    }
-
-    PostgresEntityRepository(PostgresEntityRepository source, PostgresProcessWorkerFence fence)
-    {
-        runtime = source.runtime; mapping = source.mapping; sql = source.sql; layout = source.layout;
-        identityOrdinal = source.identityOrdinal; partitionOrdinal = source.partitionOrdinal;
-        history = source.history; receipts = source.receipts; receiptFenceNames = source.receiptFenceNames;
-        EntityDefinition = source.EntityDefinition; BatchCapabilities = source.BatchCapabilities;
-        workerFence = fence;
+        // The fence is the only per-worker field. Share the entire prepared
+        // repository, including the thread-safe command slots, and set the
+        // new fence before exposing the copy. Never mutate the source.
+        var scoped = (PostgresEntityRepository)MemberwiseClone();
+        scoped.workerFence = fence;
+        return scoped;
     }
 }

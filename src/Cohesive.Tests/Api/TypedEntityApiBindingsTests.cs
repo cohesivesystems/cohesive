@@ -41,13 +41,15 @@ public sealed class TypedEntityApiBindingsTests
     public enum BodyCode { Applied, IdMismatch }
     public sealed record BodyOutcome(BodyCode Code);
 
-    [Fact]
-    public async Task Grouped_commands_keep_typed_responses_route_filters_and_input_validation()
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Grouped_commands_keep_typed_responses_route_filters_and_input_validation(bool registerAccessor)
     {
         var repository = new InMemoryEntityOutboxRepository(Entity, partitionKeyFieldName: "Partition");
         await repository.Upsert(OperationContext.Create(), new(Entity.CreateState("one", new Order("one", "local", "Draft")).Snapshot));
         var builder = WebApplication.CreateBuilder();
-        builder.Services.AddRequestOperationContext();
+        builder.Services.AddRequestOperationContext(registerAccessor);
         await using var app = builder.Build();
         app.UseRequestOperationContext();
         var routes = app.MapGroup("").AddEndpointFilter(async (context, next) =>

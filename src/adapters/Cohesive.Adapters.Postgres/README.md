@@ -1,5 +1,62 @@
 # Cohesive.Adapters.Postgres
 
+## Offline recovery
+
+Pass a [recoverable runtime](../../Cohesive.Storage/README.md#recover-missing-current-state)
+to `storage.Entity(runtime, mapping)`. Await `BindAsync` before admitting writes.
+It takes a write lock to enroll existing rows and installs an append-only
+`__recovery` table and triggers alongside any audit policy. Each distinct row image
+is retained in the writer transaction, including prepared local transitions, inventory
+credits on other tables in that transaction and changes through direct SQL. Multiple
+writes to one row in one transaction can produce several positions. A failed commit
+leaves none. Inventory needs its own declaration to be recoverable.
+
+Run `await registration.Recovery(items).RestoreAsync(tenant, ids, ct)` as the table
+owner with traffic stopped. The operation takes an exclusive table lock, checks every
+requested stream, then suspends only Cohesive capture triggers during insertion.
+Keep ordinary writers from modifying the private table. Use schema-qualified tables
+with stable text keys, JSONB-round-trippable rows, no generated columns or other
+side-effecting triggers. The entire physical row is retained. Plan storage and grant
+DDL privileges only for setup and maintenance. This table-backed recovery convention
+works with local transitions. The separate history attachment for event-authoritative
+repository reads is mutually exclusive with it.
+
+[Atomic changes across mapped PostgreSQL rows](postgres-transactions.md)
+
+For an existing-row change on a registration that also declares transition receipts,
+choose `storage.PrepareStateOnlyTransition(entity, transition)` only if this command
+needs no receipt or replay. Keep the existing repository for receipt-backed operations.
+Call `ApplyAsync(tx, context, partition: partition, id: id, input: input, invocation: activation)`.
+See the runnable mixed-registration example in [postgres-transactions.md](postgres-transactions.md).
+
+## Transactional entity audit
+
+Declare visible fields on the entity runtime. Bind after the mapped schema exists, before admitting writes.
+
+```csharp
+var runtime = EntityRuntime.For(items).Audit(a => a
+    .Field(x => x.Units, "In stock", name: "units")
+    .Field(x => x.Enabled, "Active", name: "active")
+    .Format(" → ", " · "));
+var bindings = PostgresPersistenceBindings.Define(new("warehouse"), b => b.Entity(runtime, mapping));
+var storage = await bindings.BindAsync(database, "warehouse", ct);
+var audit = storage.Audit(items);
+var history = await audit.ReadAsync(trustedPartition, itemId, cancellationToken: ct);
+```
+
+`PrepareAsync` also installs capture after preparing the declared schema and attachments.
+Synchronous `Bind` rejects mappings that require audit. All audit installations on the registration
+share one transaction, so a failure on a later table rolls back earlier installs. Other schema
+preparation retains its own commit boundaries. Repeat binding checks every enrolled table.
+
+The portable `Cohesive.Storage` policy renders the opening values and ordered before/after changes. Labels and separators can change without rewriting history. Omitted fields never enter snapshots. Partition and subject are retained as lookup keys. Authorize the requested subject and supply the partition from the host.
+
+The PostgreSQL installation takes a write lock for the initial copy and trigger installation. It requires a schema-qualified table and DDL permissions. Repeating it validates the layout and capture function. Field or mapping changes require explicit migration. Reserve the source name with a `__audit` suffix for the history table and function. Give writers permission to insert and update history and protect it like the source.
+
+Each transaction records its final visible state per subject, including writes through repositories, local transactions, atomic processes and direct SQL. Rollback removes provisional changes. Creation establishes the opening state. Returning to the same values produces no public change. Storage uses PostgreSQL JSON scalar encodings and UTC for timestamps. Reads reject histories above the requested snapshot limit (default 1,000, including opening and net no-ops).
+
+Use stable identities and logical deletion. The trigger rejects row deletion and key moves. Prohibit truncation and trigger bypass operationally. The timeline is a display projection. Use the separate repository history attachment for state reconstruction.
+
 ## Instance composition
 
 `PostgresPersistenceBindings.Define(databaseId, configure)` accepts inline or extracted configuration through the existing native builder and freezes the result. `bindings.Entity(entity, mapping => mapping.Table(...).Identity(...).Partition(...))` removes the need for a parallel mapping-property catalog. `Mapping(entity)` exposes a declared immutable mapping and rejects a foreign entity authority. Runtime `Bind` still attaches a caller-owned Npgsql data source and shares the frozen mappings.
@@ -102,12 +159,96 @@ An immutable mapping snapshot is independent of subsequent builder edits. The bu
 and not thread-safe. Custom version columns and batch bounds are optional `Build` arguments.
 The existing constructor remains available; neither API owns schema creation or migration.
 
+## Initialize a partition before serving requests
+
+A new campus can open after the tables have been migrated. A point read on an absent
+row cannot lock it. For required settings, declare an initial row on the entity mapping.
+
+```csharp
+storage.Entity(domain.Policies, policyMapping,
+    initialForPartition: campus => new LibraryPolicy("loans", campus, Enabled: true));
+
+// Register one PostgresPersistenceRegistration and opt in for this trusted key.
+builder.Services.AddPostgresPartition(campus);
+```
+
+Startup normally fails if PostgreSQL is unavailable. If a host can serve an independent
+published index during an outage, use `AddPostgresPartition(campus, retryTransientStartup: true)`.
+ASP.NET Core hosts can use [startup read policies](../Cohesive.Adapters.AspNet/README.md#startup-read-policies)
+to include every hosted partition and entity delivery worker automatically. Otherwise keep
+dependent operations closed until `app.Services.IsPostgresPartitionReady(campus)` is true.
+This flag records a committed startup transaction only. It cannot authorize a request or detect
+a later outage. Other hosted services have their own dependencies. For entity delivery,
+set `PostgresDeliveryOptions.RetryTransientStartup` on every affected worker.
+
+The first attempt still runs before listening. Only transient Npgsql failures defer work.
+A background service retries after 1, 2, 4, 8, 16 and then 30 seconds until success or shutdown.
+Invalid declarations fail immediately. Permanent errors found on reconnect fault the background
+service and stop the host under the default .NET policy.
+
+The factory is host configuration. Keep it deterministic and free of I/O. It runs once
+per hosted plan and must return the mapped partition key. Registration alone never
+creates a table. A host that does not register a partition does not run its defaults.
+
+`WebApplicationPreflight` prepares registered partition plans without a connection or writes.
+It checks the store, mapping, key and duplicate initial identities, including any extra
+`p.Ensure(...)` rows. It cannot verify database contents. After startup use
+`await store.ValidatePartitionRowAsync(domain.Policies, campus, "loans", ct)` for that.
+
+The generic host awaits initialization during `StartingAsync`, before workers and HTTP
+listeners enter `StartAsync`. Complete migrations before starting the host. A migration-only
+process that never starts the host does not run this declaration. For explicit bootstrap or
+multiple stores use the chosen registration directly. Both paths include mapping defaults.
+An optional callback adds rows to the same transaction.
+
+```csharp
+var created = await store.InitializePartitionAsync(campus, p =>
+    p.Ensure(domain.Policies, new LibraryPolicy("renewals", p.Key, Enabled: false)), ct);
+```
+
+Use trusted host configuration for the partition and identical defaults on every replica.
+The mapped identity and partition form the conflict key. One read-committed transaction
+creates absent rows at observation version 1 and checks the stored keys. A concurrent
+winner or an existing policy keeps its state and version, even if defaults change.
+A failure rolls back the group and prevents startup. Different partition declarations
+commit independently. This uses the repository's create-only SQL and requires ordinary
+mapped tables with a matching unique key. PostgreSQL insert triggers can still run.
+
+This API initializes configuration data without invoking a command. Do not use it for
+business actions that need authorization, creation transitions or emitted effects.
+History, receipt and outbox attachments are rejected. No DDL runs here.
+
 ## Reuse repository mappings for native queries
 
 `PostgresEntityRepositoryMapping.For(domainEntity)` accepts a typed domain handle. Once a canonical
 query is compiled and its inputs placed, `.Table(placedInput, repositoryMapping)` projects the existing
 physical table and demanded columns into its native binding. No second column catalog is required.
-Text columns use explicit C-collation equality; this projection does not assert ordinal ordering,
+Standalone repository bindings keep explicit C-collation equality. For direct, non-null text
+equality against a parameter or literal, the compiler also compares using the column's own
+collation. This allows an ordinary index scan even without catalog access. For example, a
+case-insensitive index may return both `abc` and `ABC` as candidates. The explicit comparison
+still admits only the exact spelling. Inequality cannot use this prefilter. Both tests reuse one parameter for
+the same text operand. Separately authored literals retain independent slots, even for equal values.
+The compiler emits a fixed true predicate inside the nullable side of an outer join. It becomes
+NULL when the join misses and consumes no parameter. Recompilation can change statement text,
+parameter positions and artifact fingerprints. Previously stored templates retain their own slots.
+When persistence bindings select a product schema,
+direct text equality and inequality against a parameter or literal inherit the column's collation.
+This lets PostgreSQL match ordinary indexes on both database-default and explicitly collated columns.
+Schema preparation checks `pg_collation.collisdeterministic` on every mapped text column, including
+non-key fields. A case-insensitive nondeterministic collation fails with `ColumnMismatch`. Prepare
+the schema before serving queries. Offline compilation and synchronous `Bind` do no catalog IO.
+Joins and computed expressions keep an explicit common collation because their inputs may disagree.
+For an inverse traversal with an ordinary product-schema index on the reference field
+(e.g. `schema.Index(lines, l => l.OrderId, "line_ref")`), both text join operands use
+`COLLATE "default"`. PostgreSQL's deterministic database default compares equal strings by
+bytes and allows that B-tree to serve the join. Include columns do not count. For a
+pre-existing column with C collation, declare `schema.Collation(lines, l => l.OrderId, "C")`
+so the compiler retains the ordinal comparison. Without a matching declaration a different
+physical collation may prevent index use. No query-time catalog scan or migration is added.
+Ordering still requires independent collation and domain evidence.
+
+This projection does not assert ordinal ordering,
 global identity uniqueness, foreign keys or partition isolation. Those remain explicit query/schema
 obligations. The [fulfillment example](../../../eng/examples/aspire-first/README.md) demonstrates the full pipeline.
 
@@ -133,6 +274,12 @@ retain their result objects in `PostgresQueryPreparationException`, while placem
 the existing artifact-authoring diagnostics. This convenience covers entity-backed inputs on one database;
 use the lower-level APIs for custom placement, acquisition or physical bindings.
 
+At registration, the relation compiler folds chains of simple column renames into the
+underlying SELECT. It preserves final aliases and ordinals, keeps filters and joins in their
+original scope, and stops at computed expressions, DISTINCT, grouping, ordering, paging and
+locking. In particular, a presence marker stays inside the nullable side of a left join.
+Intermediate SQL aliases may disappear. Use the artifact's result field bindings for decoding.
+
 Keep the returned `PostgresQueryReader<TInput,TResult>` for the host lifetime. HTTP code consumes its
 `IRelationQueryReader<TInput,TResult>` contract and exact `Definition`, while native composition can inspect
 its PostgreSQL artifact. `ReadAsync` performs no
@@ -140,6 +287,325 @@ compilation; it binds the input, reads bounded native rows and invokes the query
 projection. Its `Artifact` remains inspectable. The builder is registration-local and mutable, while readers
 retain immutable prepared artifacts and require concurrency-safe projection callbacks. Native data-source
 ownership remains with the caller. PostgreSQL configuration stays outside the semantic query declaration.
+
+For a direct `BuildArrayQuery` returning simple DTOs, the prepared reader can bind
+columns by their serialized field names and construct the result array directly from
+the checked provider buffer. This includes ordered pages. The factory supports ordinary
+string, Int32, Int64 and Boolean fields. It preserves row order and duplicates and
+validates the entire result before invoking any constructors. Custom result callbacks,
+outer-join presence flags, custom JSON policies and unsupported types retain canonical
+assembly. The byte and row limits apply to both paths, including transaction reads.
+
+For a canonical single-parent query with one or more sibling collections, registration can bind the
+projected column ordinals and outer-join presence flags directly to CLR constructors.
+`HasCompiledProjection` reports whether the reader prepared this factory. It supports
+unconstrained structural DTOs with ordinary string, Int32, Int64, Boolean and supported
+string-enum properties. The default JSON constructor rules still apply. Custom result callbacks,
+unsupported layouts, explicit child ordering and constrained shapes retain generic assembly.
+
+Both ordinary and transaction-bound reads use the same bounded provider decoder.
+By default all rows are buffered and checked before invoking user constructors. Rejected
+rows go to the canonical assembler on the same snapshot. The factory sorts each collection independently by
+ordinal identity and collapses equal copies from joined rows. Conflicting copies fail the read.
+
+For a short sequence of independent typed reads within one trust boundary, use
+`OpenReadSessionAsync` to retain one pool connection and command. For example,
+a caller processing two pages can write
+
+```csharp
+await using var session = await reader.OpenReadSessionAsync(token);
+var first = await session.ReadAsync(startCursor, token);
+var next = await session.ReadAsync(nextCursor, token);
+```
+
+Each call rebinds the parameters, checks the original row and byte limits and
+uses the same projection policy. Internal operations can reuse suspended async
+state. Each public task remains safe to await again and each page owns its data.
+
+Native direct arrays with a single text, Boolean, Int32 or Int64 input and
+immutable constants share a prepared command description. Each read validates
+its own input and supplies it separately when binding the provider command.
+Independent sessions can use the same reader with different inputs. Raw
+executors still receive a complete snapshot of the parameters.
+
+Compiled direct arrays retain at most one cleared workspace per projection.
+The cache holds up to 1,024 slots including list capacity. Each cell uses two
+slots for a reference and a signed number. Concurrent reads use independent
+storage. Larger pages still follow the declared query limits and discard
+their workspace after use.
+
+For finite budgets, native direct arrays use a 128-byte scratch buffer shared
+by successive scalar reads in one exclusive workspace. For a positioned,
+non-null text, varchar or bpchar column mapped to string on a UTF-8 data
+source, the reader checks the column stream's byte length before copying
+any payload. When fewer bytes remain than the scratch capacity, a resumable
+length check first rejects an oversized value without opening the stream.
+
+For short UTF-8 and fixed-width integer fields, the positioned decoder
+reads directly into the exact range of the shared scratch buffer. When the
+asynchronous read completes in full, it disposes the stream and decodes
+that range inline. A pending or partial read transfers the stream to a
+continuation that fills the remaining range before decoding. Neither path
+reads padding left by a longer field.
+
+A short field can reuse the previous row's string at the same ordinal only
+when the bytes match that string exactly as ASCII. Every occurrence counts
+against the limit. Reuse ends at the page boundary. The reader clears the
+scratch buffer on workspace return. Text above 128 bytes through 8 KiB uses
+a temporary pooled buffer cleared on return. For larger fields, the reader
+checks the entire wire length against the remaining limit before reading.
+It reads exactly that many bytes asynchronously in chunks of at most 8 KiB.
+A strict UTF-8 decoder carries partial scalars between chunks and fills
+pooled character segments. The reader charges the length once after decoding,
+builds the result string and clears the temporary arrays on return. A leading
+U+FEFF remains data. All three paths reject malformed UTF-8 and zero bytes.
+
+Other encodings and borrowed transactions keep the positioned Npgsql text
+reader and its cumulative decoded UTF-8 limit. Values spanning provider
+buffers can still be read asynchronously. Finite limits never require
+whole-row buffering.
+
+The sequential decoder charges the budget before asynchronously reading a
+binary PostgreSQL `integer`. Other physical types keep Npgsql's conversion
+path. Direct arrays retain 32-bit and 64-bit integers in typed cells through
+validation and DTO construction. All rows pass admission before the first
+constructor runs. On rejection, the reader boxes the integers at their
+original widths when copying the rows for canonical fallback.
+
+A later call can observe a concurrent commit.
+Use a transaction at the appropriate isolation level when a stable snapshot is
+required. Ambient transactions are rejected. Finish the active read before
+another call or disposal. Do not share a lease across users, since server
+session state persists. Keep capacity for other pool users, dispose before the
+data source and replace a failed connection by opening a new session. The SDK
+never retries a failed statement. Regular reads keep the pool's reset policy.
+
+
+### Reuse command text across reads
+
+Direct equality and inequality comparisons use ordinary SQL operators when both the
+semantic and mapped operands are required, non-null and independent of outer presence.
+The compiler retains null-safe comparisons when a value can be absent or null and
+rejects incompatible null meanings. The selected ordinal collation remains explicit.
+
+Preparing an unpaged row reader fixes its SQL, result column order and overflow bound.
+The validated integer maximum plus one is emitted once as a decimal literal so a
+generic PostgreSQL plan sees the bound. Runtime inputs still use typed parameters.
+A paged query retains its own SQL and ordering. A contributor-bearing query places
+presence and contributor columns before the visible fields. Each invocation still
+owns its parameter values, command and result budget. This reuse is independent
+of Npgsql auto-prepare and does not retain a connection or cache query results.
+
+For a single text, Boolean, Int32 or Int64 parameter, the reader can bind directly
+at its compiled position. It applies the canonical default, value and ordering checks
+and validates the provider encoding. Buffered typed reads and direct arrays can
+supply the scalar override during binding without copying the command template.
+Executors that can retain their inputs receive a fully bound command. Other inputs,
+including byte-array constants, retain general binding.
+
+For ordinary buffered typed reads and direct arrays, each reader keeps at most one
+idle data-source command. It clears parameter values and detaches connector-specific
+preparation state before reuse. Overlapping calls take independent commands and
+failed calls discard their commands. Each execution still acquires and releases
+a connection with the configured reset policy. Sessions and transactions never
+borrow this spare.
+
+A compiled buffered nested projection also keeps at most one small, cleared
+workspace for decoded rows and sort references. The retention cap is 1,024
+slots, independent of the query's row and byte limits. Larger results grow
+on demand and their workspace is discarded. Overlapping calls own separate
+storage. DTOs and lists belong to the caller. A rejected projection transfers
+its original rows to canonical assembly, including all duplicates in provider
+order. No constructor runs until the complete result has passed admission.
+
+### Construct children while decoding
+
+When child DTO constructors are pure, total and preserve every supplied property value,
+the caller can opt into early construction at registration.
+
+```csharp
+var reader = registration.QueryWithStreamingProjection(
+    query, maximumRows: 1_000, maximumBytes: 8_000_000);
+var details = await reader.ReadAsync(orderId, cancellationToken);
+```
+
+`UsesStreamingProjection` indicates whether the compiler selected this path. It requires
+one collection with a projected string child identity and reversible scalar child fields. Enum properties on
+the parent are supported. Other shapes keep buffered execution. The reader constructs
+children in provider order, potentially including duplicates and rows later rejected by a
+limit. Use `Query` for effectful or normalizing constructors.
+
+With `maximumBytes: long.MaxValue` and only supported text, Boolean, Int32 and Int64
+columns, Npgsql fetches each complete row asynchronously. The adapter then reads its fields
+with typed getters. Other budgets retain sequential access so oversized values can fail
+during decoding. Both paths charge UTF-8 payloads and presence flags to the result budget.
+For bounded text, the sequential reader awaits the column header with `IsDBNullAsync`
+before opening the text reader. Npgsql 10.0.3 exposes unbuffered text as a
+`StreamReader`. These fields keep incremental, cancellable reads. The other
+provider reader already holds a decoded string, so the adapter reuses it directly
+without another length lookup or asynchronous operation. SQL text validation
+returns the exact UTF-8 byte charge even when the wire encoding differs.
+Recheck the provider's reader types before upgrading Npgsql.
+
+Each call reuses a single scratch row, retains one parent row and sorts the final child list
+in place. A late admission failure reconstructs the mapped values of previously accepted
+children for canonical processing without another SQL command. The provider enforces
+row and byte limits on the entire input before returning a result, including duplicates,
+absence markers and rejected rows. HTTP response size limits remain application policy.
+When the declared query result already matches the response contract, returning it directly
+also avoids a second sort and DTO copy.
+
+### Require compiled assembly
+
+Call `var strict = reader.RequireCompiledProjection();` to exclude canonical assembly.
+This fails immediately with `NotSupportedException` if no compiled direct-array or nested projection exists.
+If a later row cannot be admitted, the read throws `PostgresProjectionRejectedException`
+before calling the canonical assembler. This also applies to transaction reads and Web JSON
+delegates prepared from `strict`. The original reader keeps its fallback behavior. This
+option leaves SQL placement, keyed decoding and other optimizations independent.
+
+Inspect `PostgresProjectionRejectedException.Reason` for the rejected identity, field or
+conflict category. Nullable parent and child strings accept explicit SQL NULL in both modes.
+Missing join bindings remain distinct from explicit nulls. Identical repeated children collapse to one item.
+Conflicting children go to canonical validation in ordinary mode and produce
+`ConflictingChild` in strict mode, including JSON reads.
+
+Enable the `Cohesive-Postgres-Projection` EventSource at Informational level to observe
+unavailable strategies (`Declined`) and row admission failures (`Rejected`). Events omit
+parameters, SQL and row values.
+
+Row and byte overruns throw `PostgresNpgsqlResultRowLimitExceededException` and
+`PostgresNpgsqlResultByteLimitExceededException` respectively. Both extend
+`InvalidOperationException` and expose the configured bound.
+
+### Prepare an optional Web JSON projection
+
+When the HTTP body is exactly the query DTO under `JsonSerializerOptions.Web`, prepare a
+writer once on a streaming reader. The normal `ReadAsync` path stays available.
+
+```csharp
+var readJson = reader.PrepareWebJson();
+var payload = await readJson(orderId, cancellationToken);
+```
+
+A missing parent returns null. Check the returned `ChildCount` and `Bytes.Length` against
+application limits before sending the complete UTF-8 body. The writer buffers the body
+to allow validation before any response bytes leave the server. Each prepared plan can
+reuse one 4 KiB scratch writer for small bodies. The caller owns the returned bytes
+even after later reads. Large bodies and calls that overlap serialization write to
+independent buffers. A growing buffer leaves the cache with its response.
+
+This opt-in contract requires pure, value-preserving constructors for the parent and
+children. The fast path constructs a parent with an empty list and skips child constructors.
+It supports one collection with a string key and up to seven scalar fields of type string,
+Int32, Int64 or Boolean. Unsupported projections fail at preparation. Serialization callbacks
+and application-specific serializer options are outside this contract.
+
+The first row uses normal provider decoding. On fully buffered rows with a repeated text
+parent and present child fields, typed getters can supply the sort tuple directly. Other
+rows use the checked scratch decoder, including all rows with a finite byte budget. The
+writer preserves ordinal ordering, duplicate checks and canonical fallback. For 32
+through 65,536 children it can sort pooled 64-bit entries instead of moving tuples.
+Each entry stores the original position and up to six one-byte code units after the
+common key prefix. If a selected code unit exceeds 255 or two prefixes tie, the
+writer uses the full ordinal comparison and duplicate checks. This routine choice emits
+`CompactOrderUnavailable` only at Verbose level. Distinct prefixes
+prove uniqueness, so the writer can emit tuples in index order without compacting
+the list. The pooled span is cleared on return. A reader can reuse one cleared
+sort list of at most 4,096 entries.
+Each output buffer belongs to its invocation. Measure this path on the target workload
+before enabling it. It trades additional preparation for potential allocation savings.
+
+For single-parent lookups, `PrepareKeyedWebJson(omitRepeatedFields: false)`
+keeps the flat query and decodes the parent once. Passing `true` also suppresses
+the parent payload after the first row. All rows share a parent, so any child can carry
+the header. The outer query orders by the unique row number used to choose that header.
+The provider uses identical SQL and checks for missing or misplaced headers with or
+without a transaction. Ordinary transaction-bound DTO reads do not request header
+suppression. The returned children always use ordinal key order.
+
+Both keyed strategies rely on PostgreSQL enforcing the mapped primary key on
+partition and identity. Preparation inspects the mapping and canonical query
+without querying the live catalog. Use them only with an enforced key. The
+current proof accepts a source with both fields fixed by conjunctive equalities,
+followed by zero or more inner or left relationship traversals and a projection
+whose parent fields refer directly to that source. Unproven shapes and finite
+byte budgets use the regular Web JSON reader. All strategies retain the original
+row limit and the writer's checks on child values and duplicates.
+
+The keyed reader can also omit redundant left-join columns when the projected
+product schema enforces the relevant NOT NULL constraints.
+
+```csharp
+var read = reader.PrepareKeyedWebJson(omitRepeatedFields: false, inferPresence: true);
+```
+
+The example keeps the original parent columns and decodes them once. For each
+outer join, preparation looks for a selected, unmodified NOT NULL field from
+that binding alone. A null value on that field means the join missed. If every
+join qualifies, the terminal projection omits the hidden presence columns.
+The decoder restores the original logical slots for the first row, incomplete
+children and canonical fallback. An unproven join or a mapping without a
+projected product schema keeps all markers. Apply and validate the schema
+before using this optimization. Preparation itself performs no catalog I/O.
+
+The two-argument overload above now requests one SELECT over eligible joins.
+Use the explicit overload to keep the nested SQL for comparison.
+
+```csharp
+var read = reader.PrepareKeyedWebJson(
+    omitRepeatedFields: false, inferPresence: true, flattenJoins: false);
+```
+
+The adapter can inline direct column projections from a chain of inner and
+left joins. It preserves the key and partition filters, collation, join order,
+result ordinals and the extra row for overflow detection. It drops only proven presence
+markers. All parameter slots must match the original binder exactly. A filtered right side, a repeated physical alias,
+a computed projection or an unsupported predicate keeps the original query.
+The optimization uses SQL syntax retained on eligible in-memory artifacts.
+Rehydrated artifacts use their persisted statement. The persisted format and
+artifact fingerprint are unchanged. Benchmark separately with auto-prepare
+because prepared requests already amortize SQL parsing.
+
+For a bounded sequence of independent reads within one trust boundary, a
+session can avoid renting and returning a connection for every command.
+
+```csharp
+await using var session = await reader.OpenKeyedWebJsonSessionAsync(
+    omitRepeatedFields: false, inferPresence: true, cancellationToken: token);
+foreach (var id in ids)
+{
+    var value = await session.ReadAsync(id, token);
+    // Consume the owned JSON before reading the next item.
+}
+```
+
+A session takes one pool slot until disposal. Each slot keeps one command and
+its typed positional parameters for the prepared SQL. A read owns the slot
+exclusively, validates and binds every value, and reads a fresh statement
+snapshot. After reader disposal the session clears the values before handing
+the slot to another caller, including on failure or cancellation. The session
+retains the command metadata until disposal. Server state persists between
+calls. A server error on the execution that first auto-prepares a statement
+can leave Npgsql 10.0.3 unable to read the next result on that connection.
+This also occurs with a new command per call. Do not retry on that session.
+Finish each read before another read or disposal. Dispose the session on
+provider failure. For concurrent requests or unrelated callers, use the
+ordinary pooled delegate. It continues to lease per invocation.
+
+The experimental `PrepareWebJson(factorParent: true)` lowers a bounded query to
+one row per distinct parent tuple in each block of 1,024 source rows. It requires
+an exposed parent identity, unconditional parent slots and supported buffered
+scalar types. Grouping uses all parent fields, with C collation for text. Ordered
+child arrays retain nulls and presence flags. The reader counts logical rows before
+deduplication and checks each group against the first parent. With a finite provider
+byte budget the reader retains the ordinary sequential path.
+
+Factoring trades server sorting and aggregation for fewer repeated parent fields
+on the wire. The block size limits array cardinality only. The database can still
+sort the entire bounded result and a single large array can exceed PostgreSQL's
+field size limit. Use the default flat reader unless measurements on the target
+database justify the tradeoff.
 
 The persistence registration is shared: `.Repository(entity)` uses the same attached entity definition,
 mapping and runtime as `.Query(...)`. Query dependencies are resolved from the compiled input contract;
@@ -219,7 +685,7 @@ Receipt validation intentionally retains canonical reserialization and hashing: 
 `src/Cohesive.Relations.Benchmarks/RESULTS.md`, separately from SQL and network latency.
 
 `PostgresQueryRowsReader` executes a prepared unpaged row artifact through the shared
-Npgsql executor. Parameters and the overflow limit have explicit provider types; results
+Npgsql executor. Parameters have explicit provider types. Results
 use sequential decoding and one-pass immutable row assembly. Its byte budget counts all
 retrieved scalar values, including presence columns and suppressed fields. Raw rows are
 bounded and invocation-owned. See [qualification](../../../docs/performance/repeated-representation-work.md).
@@ -288,12 +754,25 @@ initial DDL, prepared once with the mappings. It does not generate migrations or
 
 Use `schema.ForeignKey(domain.Reference)` to explicitly enforce a direct observation-identity relationship
 within the same database and partition. Cross-database endpoints, cyclic FK graphs and mismatched source/target
-key types or collations (including partition columns) are rejected offline. Unspecified collation means the
-database default; it is not silently treated as equivalent to an explicit `C` collation.
+key types or collations (including partition columns) are rejected offline. New columns including text partitions inherit the
+database default unless explicitly configured. An existing deterministic collation is accepted for
+an unspecified field. An explicit mapping must match the catalog exactly.
 Query correlation alone does not select a database constraint. `schema.Collation(entity, x => x.Field, "C")`
 attaches a native collation without repeating physical column names. Scalar type names come from the existing
 PostgreSQL scalar catalog; a single metadata row owns each type's semantic kind, native name/OIDs, encoding,
 parameter type and TOAST policy. Domain nullability and mapping key selections remain authoritative.
+
+Use `schema.Index(domain.Reservations, r => r.OrderId, "reservations_by_order")` to request a
+non-unique B-tree on a mapped column in the initial DDL. The column inherits its configured
+collation. Catalog admission checks the table, name, validity, access method, key, ordering,
+collation, operator class and ordered payload. A missing or incompatible declaration raises
+`PostgresSchemaDiagnosticCodes.IndexMismatch`. Undeclared indexes are ignored. Apply a reviewed
+migration before adding an index declaration to an existing table.
+
+For a read-heavy workload, `schema.Index(domain.Reservations, r => r.OrderId, "reservations_by_order",
+r => r.Id, r => r.Sku, r => r.Quantity)` adds the three mapped columns as `INCLUDE` payload.
+Only the order ID is a search key. Payload increases index size and maintenance cost, and
+recently updated pages may still require heap visits. Check the plan under representative writes.
 
 Declare simple native checks without repeating physical names or policy values:
 
@@ -643,6 +1122,27 @@ Native `Prepare(query)` selects the demanded inputs and fields for each direct r
 uses the existing placement and compilation diagnostics, and caches preparation by request.
 Read table declarations do not create tables or verify their contents.
 
+For a direct array with a final `Take`, preparation can use the page size as its row limit.
+The byte budget stays explicit. In this example `number` is a unique integer column and the
+read mapping uses ordinal text equality.
+
+```csharp
+var bindings = PostgresPersistenceBindings.Define(new("orders"), b => b.ReadTables(t =>
+{
+    t.UseOrdinalTextEquality();
+    t.Table<Header>("orders").OrderedIdentity(o => o.Number);
+}));
+var page = RelationQuery.Where((Header o, int cursor) => o.Tenant == "local" && o.Number > cursor)
+    .Array("page", rows => rows.OrderBy(o => o.Number).Take(8));
+var reader = bindings.Bind(db, "orders").Query(page, maximumBytes: 65536);
+Header[] result = await reader.ReadAsync(after);
+```
+
+`OrderedIdentity` declares exact, stable and unique ordering on a single identity column.
+Only use it when the database provides those guarantees. Use `Identity` with explicit options
+for other keys. A nested result or a query without a final page still needs an explicit
+row budget. A single parent may require many joined rows.
+
 For a group of existing tables, configure local defaults in one callback.
 
 ```csharp
@@ -667,8 +1167,174 @@ projects `g.Key` or its members with `Select`. A group exists only when it conta
 A global `Aggregate` with `All` returns true on empty input. PostgreSQL uses BOOL_AND on a
 required Boolean and supplies true when the aggregate input is empty. Ordering and tie-breakers
 lower into one order node. A positive `Take` uses the existing stable paging requirements.
+For required non-null keys independent of outer joins, the compiler emits PostgreSQL’s
+default B-tree order (`ASC NULLS LAST` or `DESC NULLS FIRST`). This lets an ordinary index
+satisfy a page limit directly. Nullable keys and keyset continuation comparisons retain
+the declared null placement.
 
 ### Local transactions across mapped entities
+
+By default a completed PostgreSQL process commits, including when its terminal
+value is a business refusal. For a Read Committed binding whose locked reads have
+no effects requiring commit, opt into releasing unused locks by rolling back:
+
+```csharp
+var binding = storage.BindAtomic(place.Definition, scope, place.Dependencies, authorize,
+    completionMode: PostgresAtomicCompletionMode.RollbackIfUnwritten,
+    writeMode: PostgresAtomicWriteMode.LockedUpdateAndPrimaryKeyCreations);
+```
+
+For example, finding a duplicate order with a different quantity can return a
+completed conflict with its full evidence. If the process has only locked rows
+and evaluated transitions without writes, the adapter awaits rollback before
+returning. A previous debit, even if staged, still commits when a later transition
+returns a handled refusal. A creation, batch or general relation query also
+requires commit for the remainder of that session. Failed executions still abort.
+
+Use this only when database policies, functions and other effects of point reads
+do not require commit and no observer relies on a physical commit for a read.
+Revisit that guarantee after schema or policy changes. Transaction admission
+callbacks and stronger isolation are excluded. In particular a Serializable
+transaction can fail at commit. The provider cannot safely report success by
+skipping that check. The policy changes no process definition or receipt semantics.
+
+An atomic Process bound with `BindAtomic` can create a mapped entity inside the same
+transaction as its point reads and updates. Declare creation once on the transition
+with `CreatesFrom`. For example, after checking that a locked source row exists:
+
+```csharp
+var created = await process.Transition(Create, input, process.RequireValue(source.Entity));
+var confirmed = await process.Transition(Confirm, input);
+```
+
+The adapter validates the candidate identity and partition and authorizes the proposed
+version-zero snapshot before inserting it. Its concurrency token is default until persistence.
+Later operations see the insert and a later failure rolls it back. An existing subject or
+a competing insert fails the operation with `processes.atomic.conflict` under Read Committed.
+Higher isolation can also produce serialization failures. To accept matching replays,
+lock a stable parent first and check for an existing child in the Process. The insert
+never replaces an existing row or infers replay from a duplicate key. Only state-only
+mappings without history, receipt or outbox attachments are supported.
+
+For independent tables, opt in with
+`storage.BindAtomic(model.Definition, scope, model.Dependencies, authorize, batchIndependentCreations: true)`.
+For example, a stock debit can determine whether to create an order, reservation and
+outbox row. The debit and decision stay separate. Adjacent creations on distinct
+tables with the same input and subject field can share a single PostgreSQL statement.
+Each insert consumes its predecessor's returned row. A reservation collision leaves
+the order provisional, suppresses the outbox insert and fails at the reservation node.
+The executor retains the completed prefix and rolls the transaction back.
+The reducer still consumes each result in process order and produces its ordinary trace.
+
+Only opt in when the creates can share one statement snapshot. Keep the default
+for tables with interdependent visibility, statement triggers, rules, or constraints
+whose behavior depends on separate statements. Authorization must be pure and
+repeatable because preflight may inspect later candidates before a conflict or
+repeat checks during sequential fallback. A physical SQL error aborts the whole
+statement, with the first undelivered operation in flight and no successful
+results from that statement. There is no retry after dispatch.
+
+To include a locked update, use the explicit write policy on the binding.
+
+```csharp
+var binding = storage.BindAtomic(place.Definition, scope, place.Dependencies, authorize,
+    writeMode: PostgresAtomicWriteMode.LockedUpdateAndCreations);
+var executor = EphemeralProcessExecutor.BindAtomic(binding);
+```
+
+The same independence and preflight requirements apply to **all** combined tables.
+For example, the reducer can use a validated stock debit to choose between returning
+a rejection and creating the order, reservation and outbox row. Only an applied
+update to a previously read, still-locked row can be staged. Its original partition,
+key, observation version and `xmin` fence are retained. The first insert consumes
+the updated row's `RETURNING` output, so a lost update cannot create any children.
+The reducer still advances once per logical operation.
+
+A read, another update, an incompatible create or the end of reduction flushes the
+staged write separately. A SQL fault leaves the first unconfirmed operation in flight
+and excludes it from completed evidence. A creation conflict still reports the
+successful provisional prefix and rolls back the transaction. The ephemeral executor
+handles flushing. Direct users of `IStagedAtomicProcessSession` must flush a remaining
+write before committing. Use `IndependentCreations` to keep the update separate,
+or leave batching off to execute each write independently.
+
+For stable schemas with infrequent conflicts, opt into
+`PostgresAtomicWriteMode.LockedUpdateAndPrimaryKeyCreations` to use ordinary
+inserts in the same dependent chain. This avoids speculative insertion and its
+extra unique-index probes. On first use of each batch the adapter checks the
+creation tables inside the transaction and caches their actual key names for
+the binding lifetime. Use schema-qualified ordinary tables with an immediate
+primary key on the mapped partition and identity, no other unique or exclusion
+indexes, no rules or user triggers, and no partition routing. Incompatible
+creation keys fail admission. Keep all mappings, constraints and tables stable
+across the data source. Drain and rebind around schema changes. Use the preceding
+policy instead when that lifetime cannot be guaranteed.
+
+The last insert consumes its predecessor's returned row and reports its affected
+row count directly. One affected row confirms every preceding operation. With
+the verified keys and no triggers or rules on the creation tables, only a lost
+update fence can supply an empty source. Unexpected counts abort the attempt.
+The `ON CONFLICT` policy still needs the exact prefix count because any of
+its inserts can silently skip a duplicate.
+
+For example, an existing reservation raises PostgreSQL 23505. Only a direct
+violation naming the verified schema, table and key is a creation conflict.
+The dependency chain proves that the debit and order produced rows before
+the reservation was attempted. The transaction is aborted, the reducer
+receives that provisional prefix and the reservation conflict, and the outbox
+cannot commit. Other database faults interrupt the attempt. The ordinary
+single-write fallback and sequential default are unchanged.
+
+Use `PipelinedPrimaryKeyWrites` to keep the lock pipeline and send a staged
+update followed by independent projected creations in one ordered Npgsql batch.
+This reduces planning of the dependent insert chain after plan invalidation.
+The primary-key admission and authorization requirements above still apply.
+Each statement can see a fresh snapshot under Read Committed. Choose this mode
+only when separate statement visibility is safe. Use `PipelinedLockedUpdates`
+when the combined final write must share a single statement snapshot.
+
+A compatible staged update can carry up to 32 independent creations in
+this mode. For example, the header, 15 reservations and event for a 15-item
+order can follow the stock update in one dispatch. The adapter still bounds
+dependent SQL chains to 16 creations. If the update is absent or incompatible
+with the longer group, the ordinary group remains available. The parameter
+limit, process edges, authorization and primary-key checks still apply.
+The larger dispatch can prepare more candidates before an early conflict.
+Only the completed prefix and the failing operation enter the evidence.
+
+Use `BatchedIndependentUpdates` for a sequence of independent changes to
+distinct rows of one mapping. This opt-in includes the requirements of
+`PipelinedPrimaryKeyWrites`. The caller must allow the transaction to lock
+later rows before earlier decisions or authorizations, even if a rejection
+will roll everything back. Use a consistent lock order across competing
+transactions. Extra locks can block or deadlock. Authorization must be pure
+and repeatable. Row policies, triggers, constraints and other database logic
+must not depend on seeing each earlier update before the next locking read
+or affect another row in the group. Use the ordinary pipeline when these
+conditions do not hold.
+
+After the first transition applies, the adapter can combine its fenced
+update with the next 3–16 locking reads in continuation order. These must
+repeat the same transition with subjects and inputs projected directly from
+immutable process input. The adapter validates each locked snapshot, checks
+authorization and runs the ordinary transition interpreter. The next
+dispatch writes all but the final row, which can share the following
+creation batch. Each update keeps its own version fence and confirmation.
+The reducer consumes one result per original node. An interrupted write
+retains the confirmed prefix and the transaction rolls back.
+
+Repeated keys within the group, missing projections, receipts, guarded
+participants and handled rejections keep the ordinary pipeline. A missing
+row or a declined transition during preparation resumes normal reduction
+under the locks already acquired. No failed write is retried.
+
+The first statement checks the exact fenced update count on the server. It
+uses a negative OFFSET on mismatch to abort the batch before any INSERT.
+The adapter reserves SQLSTATE 2201X on that statement for a lost update.
+Avoid policies or expressions which can independently raise that error.
+Every INSERT confirms one result, so a direct primary-key violation identifies
+the exact failing node even with repeated table names. A failed batch never
+returns to the pool. All work still belongs to one transaction.
 
 Prepare state-only transitions once using `storage.PrepareTransition(entity, transition)`.
 Inside `storage.InTransactionAsync(async tx => ...)`, call
@@ -738,3 +1404,116 @@ Serve from the source until StatusAsync reports a nonzero Active. Applications t
 during source outages should retain the active routing decision or read the published alias directly.
 A fixed parent is still required for WatchThrough. A changing assignment table needs its own
 invalidation strategy.
+
+### Check a migrated database
+
+Call `PostgresPersistenceRegistration.ValidateMappingsAsync(ct)` before startup to read catalog metadata without applying DDL. An owned schema uses its existing validation policy. For ordinary entity registrations this checks projected columns, version and keys while allowing extra columns. Check external read tables and worker attachments separately. See [CLI preflight](../../Cohesive.Sdk.Cli/README.md#check-an-application-before-startup).
+
+## Transactional relation queries in an atomic process
+
+Attach a bounded `ProcessQuery<TInput, TResult>` and use
+`var rows = await process.Query(balance, sku);` in the async block.
+The [atomic example](../../Cohesive.Tests/Postgres/AtomicLambdaTests.cs) reads the
+updated stock before commit. Bind the generated model with an explicit grant
+for the exact projection, including its revision and acquisition bounds.
+
+```csharp
+var read = commands.ReserveAndRead;
+var binding = storage.BindAtomic(read.Definition, scope, read.Dependencies,
+    authorizeResource, authorizeQuery: (context, reference, input) =>
+        ValueTask.FromResult(reference == commands.Balance.Reference &&
+            CanReadStock(context, scope, input.Value!.GetRequiredString())));
+```
+
+The host supplies the stock access policy. Only approve declarations whose
+source filters enforce the trusted partition for every projected row.
+The adapter cannot infer per-row authorization from a joined result.
+Omitting the grant fails binding. A denied invocation aborts the transaction.
+The query uses the existing transaction and enforces its declared row and
+byte limits. ReadCommitted gives a snapshot per statement. Use PointRead to
+lock mutable inputs before deciding a write, or select stronger isolation.
+
+### Authoritative change and business events
+
+Pass the [event runtime](../../Cohesive.Storage/README.md#authoritative-entity-events)
+to `bindings.Entity(runtime, mapping)`. Run `BindAsync` during a maintenance window. This
+locks the mapped table and enrolls existing rows once into a private sibling
+`<table>__events`. New subjects get an opening on creation. Use the bound repository,
+prepared local transitions or sequential atomic processes. The transaction locks the
+subject, folds the stream, fences the expected position and checks the current row before
+appending and projecting. Receipts, stock changes and audit rows commit together. Bulk
+SQL and arbitrary replacement updates are unsupported. Restrict table privileges to trusted
+writers. The trigger is a guard against accidental direct updates, not an access boundary.
+
+Partitioned point reads fold the stream. Relations still query the synchronous projection.
+If projections are lost, stop writes and call `registration.Recovery(items).RestoreAsync(partition, ids)`.
+Repair validates the batch and restores only missing rows under an exclusive table lock.
+It does not run commands or publish effects. A divergent existing row requires investigation.
+Replay is bounded to 10,000 entries and 16 MiB per subject. No snapshots beyond the opening,
+compaction or independent suffix-loss detection are provided. A digest detects accidental
+corruption, with no protection against an administrator replacing both data and digest.
+
+## Event totals
+
+Start with the [typed event relation](../../Cohesive.Storage/README.md#typed-event-relations).
+Bind the entity runtime as usual and await `MaterializeAsync` before serving requests.
+The name selects tables in the entity's schema. Keep event bodies and contribution tables
+private. Authorize each requested partition in the host.
+
+```csharp
+var additions = runtime.EventsOf(added);
+var daily = additions.SumByUtcDay(fact => fact.Units);
+var target = await persistence.MaterializeAsync(daily, "stock_daily", undatedDay: certifiedDay);
+var rows = await target.ReadAsync(partition, cancellationToken: ct);
+await target.CatchUpAsync(ct); // safe to repeat
+await target.RebuildAsync(ct); // reset all partitions, then catch up
+```
+
+The stream records the database statement instant at insertion, independent of the
+payload and session time zone. Migration leaves existing timestamps unknown. Supply
+a day only if the earlier matching facts belong to one certified UTC day. Without it,
+an undated contribution aborts installation. A different selector, evolution or
+date policy needs a separate target. Installation acquires a write lock on the stream
+while enrolling existing facts. Subsequent binds verify ownership and the live trigger.
+
+A trigger on the stream and an explicit replay use the same contribution statement.
+Only the first receipt per partition, subject and position increments the stored total.
+A write fault rolls back both. Rebuild clears the target and receipts together, then
+scans while live appends continue. Reads fail closed while incomplete. If interrupted,
+call `CatchUpAsync` or bind again. The scan checks interior stream gaps. Detecting a
+lost suffix still needs separate evidence. Trigger-backed totals assume the retained
+stream is trusted and protected against operator writes.
+
+For inspection, `ReadEventsAsync` returns one partition in subject and position order.
+`QueryEventsAsync` reads that bounded relation (default 1,000 events, 16 MiB) before
+evaluating the typed query locally. Both reject truncation. These limits do not cap
+the server-side aggregate scan. Example with a named `AddedRow(string Subject, int Units)`
+
+```csharp
+var query = RelationQuery.Expression().Source<RecordedEvent<StockAdded>>()
+    .Where(e => e.Position > 2)
+    .Select(e => new AddedRow(e.Subject, e.Payload.Units))
+    .BuildArrayQuery(new("stock-events"), new("StockEvents"));
+var selected = await persistence.QueryEventsAsync(additions, partition, query);
+```
+
+### Attributed event history
+
+Bind `persistence.History(runtime)` on a runtime with `EventSourced()` and
+`WithAttribution()`. See the [typed historical read](../../Cohesive.Storage/README.md#correlating-an-audited-field-with-its-event).
+The adapter uses the trusted operation's change ID on the existing append transaction.
+Actor and source remain in the protected audit data. Public timeline and event
+payload shapes stay unchanged.
+
+At bind, the first attributed writer installs a nullable UUID column and a partial
+index on partition, subject and change ID. Allow a maintenance window for DDL.
+No identity is backfilled. The private envelope covers the ID with its existing
+digest. Older strict readers may reject envelopes containing the new member.
+Upgrade all stream readers before enabling new attributed writes.
+
+The audit read covers one subject (default 1,000 stored snapshots including the
+opening). The event lookup filters in PostgreSQL by the indexed identity and
+exact evolution, reads at most two rows to detect ambiguity and verifies the
+envelope and payload contract. It never loads the entire partition into memory.
+A missing row cannot be distinguished from a legacy change without a recorded
+fact. As with recovery, the retained tables and index must stay intact.

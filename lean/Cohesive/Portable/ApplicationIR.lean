@@ -1,0 +1,206 @@
+import Cohesive.Portable.Application
+import Cohesive.Portable.QueryIR
+import Cohesive.Portable.TransitionIR
+
+/-!
+# Offline application composition
+
+An application owns typed declarations and explicit public bindings. Several
+protocols may expose the same operation. The only dispatch identity is the
+exact operation reference. A route or method never becomes a workflow target.
+-/
+namespace Cohesive.Portable.IR.Application
+
+/-- Every mapped response in the current adapter profile carries a body. -/
+def Status.supported (code : Nat) : Bool :=
+  200 ≤ code && code < 600 && ![204, 205, 304].contains code
+
+/-- An exhaustive command mapping uses semantic outcome IDs in declaration
+order. Every admitted response carries a body under the current profile. -/
+structure Status where
+  /-- Case ID or distinct legacy text outcome. -/
+  outcome : String
+  /-- HTTP response status. -/
+  code : Nat
+  /-- Informational and bodyless responses cannot carry the result. -/
+  valid : Status.supported code = true := by decide
+  deriving DecidableEq
+
+/-- A fixed value is the complete canonical command object, checked against
+the linked transition before publication and again at reader admission. -/
+inductive RequestBody where
+  /-- Decode and validate the command from the HTTP body. -/
+  | json
+  /-- Use the linked constant and require an empty body. -/
+  | fixed : Lean.Json → RequestBody
+  deriving BEq, Lean.ToJson
+
+/-- Which command result the HTTP adapter discloses. -/
+inductive Reply where
+  /-- Return the ordinary command response in application scope. -/
+  | standard
+  /-- Expose the full decision. A declared entity takes its partition from the path. -/
+  | decision
+  /-- Return a point projection of the same root on success. -/
+  | projected (query : Ref)
+  /-- Return the projected commit or the declared failure representation. -/
+  | action (query : Ref) (input : RequestBody) (errors : ErrorBody)
+  deriving BEq
+
+/-- Only commands have a case mapping and a configurable result projection. -/
+structure HttpCommand where
+  /-- Response projection independent of the operation body. -/
+  reply : Reply
+  /-- Exactly one entry per outcome, including unreachable enum cases. -/
+  statuses : List Status
+  deriving BEq
+
+/-- A resolved operation tagged by its catalog kind. The protocol supplies
+only its command-specific options. JSON Lines needs no HTTP response table. -/
+inductive Operation (options : Type) where
+  /-- Read one row by local identity. -/
+  | read (target : Ref)
+  /-- Execute a parameterized relational query. -/
+  | catalog (target : Ref)
+  /-- Create an absent subject. -/
+  | create (target : Ref)
+  /-- Execute one transition. -/
+  | command (target : Ref) (response : options)
+  /-- Invoke a named process. -/
+  | workflow (target : Ref)
+  deriving BEq
+
+/-- Address of the declaration, independent of the protocol name. -/
+def Operation.target : Operation options → Ref
+  | .read t | .catalog t | .create t | .command t _ | .workflow t => t
+
+/-- An HTTP binding after target resolution and route checks. -/
+structure Http where
+  /-- Unique within the HTTP surface, independent of JSON Lines names. -/
+  name : String
+  /-- Validated path template including any key selectors. -/
+  segments : List Segment
+  /-- Exact target and response policy. -/
+  operation : Operation HttpCommand
+  deriving BEq
+
+/-- Render the original template from its validated segments. -/
+def Http.path (route : Http) : String :=
+  String.intercalate "/" (route.segments.map fun
+    | .id => "{id}"
+    | .partition => "{partition}"
+    | .literal text => text)
+
+/-- Derive the verb from the operation once for validation and inspection. -/
+def Http.method (route : Http) : Method :=
+  match route.operation with
+  | .read _ => .get
+  | _ => .post
+
+/-- Both endpoints share one exact target. The poll path supplies the link
+in every receipt. Admission lifetime follows the workflow and deployment. -/
+structure AdmissionPolicy where
+  /-- Request identity field outside the workflow argument record. -/
+  identity : String
+  /-- Public name of the read-only client method. -/
+  pollName : String
+  /-- Validated GET template with one operation ID capture. -/
+  pollPath : String
+  /-- Ordered workflow wire tokens and their public status, or null for failure. -/
+  results : List (String × Option String)
+  deriving BEq, Lean.ToJson
+
+/-- Single-root GET. A null parent selects the bare collection. -/
+structure ViewPolicy where
+  /-- Total path to the source collection. -/
+  collection : List String
+  /-- Item text field for stable UTF-16 ordinal ordering. -/
+  orderBy : List String
+  /-- Public item labels and typed selections. -/
+  columns : List (String × Selector)
+  /-- Collection output name and root fields for a nested response. -/
+  parent : Option (String × List (String × Selector))
+  /-- Inclusive total number of projected collection items. -/
+  maxRows : Nat
+  /-- Inclusive byte limit after web JSON escaping. -/
+  maxBytes : Nat
+  /-- Numeric priority ahead of the ordinal tie breaker. -/
+  descending? : Option (List String) := none
+  /-- Semantic prefix length, independent of the response budget. -/
+  take? : Option Nat := none
+  deriving BEq, Lean.ToJson
+
+/-- The protocol boundary. Private operations have no entry here. -/
+inductive Endpoint where
+  /-- A point GET with an exact stored-result requirement. -/
+  | materialized (name path : String) (view : Materialization)
+  /-- Named route, including command response policy when applicable. -/
+  | http (route : Http)
+  /-- A read-only projection of an exact catalog query. -/
+  | view (name path : String) (target : Ref) (policy : ViewPolicy)
+  /-- Execute by path key and return the projection from the same transaction. -/
+  | transaction (name : String) (method : Method) (path : String) (target : Ref)
+      (statuses : List Status) (query : Ref)
+  /-- Paired admission and polling cannot address different workflows. -/
+  | admission (name path : String) (target : Ref) (policy : AdmissionPolicy)
+  /-- Named request on the line-oriented transport. -/
+  | jsonLines (method : String) (operation : Operation Unit)
+  deriving BEq
+
+/-- Exact operation exposed by this endpoint. -/
+def Endpoint.target : Endpoint → Ref
+  | .materialized _ _ m => m.projection.target
+  | .http route => route.operation.target
+  | .transaction _ _ _ target _ _ => target
+  | .view _ _ target _ | .admission _ _ target _ => target
+  | .jsonLines _ op => op.target
+
+/-- A receipt-backed operation must fence publication against this condition.
+An absent subject is evaluated from the exact linked initializer. -/
+inductive SubjectCondition where
+  /-- The row must still be at the version observed for this decision. -/
+  | present
+  /-- The identity must still be vacant at publication. -/
+  | absent : Ref → SubjectCondition
+  deriving Lean.ToJson
+
+/-- A command plus the dependencies and obligations of its owning module.
+These facts determine admission, without asserting that a proof was run. -/
+structure LinkedCommand where
+  /-- Exact command identity, definition and diagnostic location. -/
+  document : Transition.Document
+  /-- Enum closure of the root, references, invariant and this command. -/
+  enums : Std.TreeMap String EnumSchema
+  /-- Whether evaluation needs checked signed arithmetic and overflow evidence. -/
+  requiresArithmetic : Bool
+  /-- Ordinary repositories retain the original present-row execution path. -/
+  subject : Option SubjectCondition
+
+/-- Commands share the root, seed rows, references, reads and initializers. -/
+structure Module where
+  /-- Checked observation contracts and entity-owned operations. -/
+  state : EntityDefinition
+  /-- Every declared command, including internal workflow steps. -/
+  transitions : Array LinkedCommand
+  /-- Root-specific command concurrency retained independently of placement. -/
+  concurrency : Concurrency
+
+/-- Complete offline application in declaration order. No authoring
+closures, live adapters, solver assertions or encoded documents are retained. -/
+structure Definition where
+  /-- Stable application identity and exact revision. -/
+  target : Ref
+  /-- Trusted scope for ordinary operations. -/
+  partition : String
+  /-- Minimum per-commit repository requirement. -/
+  repository : Repository
+  /-- State owners and command declarations. -/
+  entities : Array Module
+  /-- Relational queries with their own source catalogs. -/
+  queries : Array Query.Document
+  /-- Process definitions and exact operation dependencies. -/
+  workflows : Array Process.Document
+  /-- Public protocol bindings in authoring order. -/
+  endpoints : Array Endpoint
+
+end Cohesive.Portable.IR.Application

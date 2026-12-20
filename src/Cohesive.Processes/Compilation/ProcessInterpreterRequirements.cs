@@ -122,6 +122,9 @@ public static class ProcessInterpreterGuarantees
     /// <summary>Preserve an explicitly requested whole-definition atomic scope.</summary>
     public static ProcessInterpreterRequirementKey WholeDefinitionAtomicity { get; } = Guarantee("wholeDefinitionAtomicity");
 
+    /// <summary>Explicitly selected atomic invocations can continue with their declared rejection outcomes.</summary>
+    public static ProcessInterpreterRequirementKey TypedTransitionRejection { get; } = Guarantee("typedTransitionRejection");
+
     /// <summary>Retain observational read attempts, deadlines and final evidence across restart.</summary>
     public static ProcessInterpreterRequirementKey DurableReadProgress { get; } = Guarantee("durableReadProgress");
 
@@ -157,6 +160,7 @@ public static class ProcessInterpreterGuarantees
         StatusTraceAndExplain,
         SensitiveAndOversizedPayloads,
         WholeDefinitionAtomicity,
+        TypedTransitionRejection,
         CheckpointPersistence,
         ContinuationRestoration,
         TransitionReceiptReplay,
@@ -424,6 +428,9 @@ public static class ProcessInterpreterRequirementCollector
             plan.Definition.Nodes.Where(static node => node is ForkProcessNode
                 or ForEachPartitionProcessNode
                 or RepeatAcrossActivationProcessNode));
+
+        AddWhen(ProcessInterpreterGuarantees.TypedTransitionRejection,
+            plan.Definition.Nodes.OfType<InvokeTransitionProcessNode>().Where(static n => n.ReturnRejection));
 
         if (plan.Options.AtomicScope == ProcessAtomicScopeDemand.WholeDefinition)
         {

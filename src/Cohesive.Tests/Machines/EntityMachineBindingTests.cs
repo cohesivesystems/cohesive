@@ -302,17 +302,80 @@ public sealed class EntityMachineBindingTests
         Assert.Throws<SemanticRuleViolationException>(() => model.Entity.ValidateState(invalid));
     }
 
+    [Theory]
+    [InlineData("draft", "accept", TransitionDecisionKind.Applied)]
+    [InlineData("draft", "deny", TransitionDecisionKind.AdmissionRejected)]
+    [InlineData("submitted", "accept", TransitionDecisionKind.InvalidDefinition)]
+    [InlineData("unknown", "deny", TransitionDecisionKind.InvalidDefinition)]
+    public void Creation_starts_at_the_declared_initial_state_and_uses_the_guarded_edge(
+        string state, string instruction, TransitionDecisionKind expected)
+    {
+        var machine = Machine.Define("request", "1");
+        var draft = machine.State("draft").Initial();
+        var submitted = machine.State("submitted").Final();
+        var submit = machine.Edge("submit").From(draft).To(submitted)
+            .When((TenderState current, TenderState input) => input.LoadId == "accept");
+        var entity = new MachineDiscriminatorBinding<TenderState, string>(machine.Build(), row => row.Note)
+            .Map(draft, "draft").Map(submitted, "submitted").Bind(ObjectEntityDefinition.For<TenderState>());
+        var transition = TransitionAuthoring.Create<TenderState, TenderState, string>(entity.Shape,
+            new("create"), new("1"), t => t
+                .CreatesFrom(new("initialize"), input => new TenderState(input.LoadId, false, false, false, input.Note))
+                .Move(submit, (_, _) => "Rejected")
+                .Return(new("result"), TransitionOutcomeDisposition.Applied, "Created"));
+        // A portable consumer must recover the initial configuration from the embedded machine alone.
+        var reopened = ExecutionDefinitionJsonSerializer.Deserialize(ExecutionDefinitionJsonSerializer.Serialize(transition.Document));
+        var compiled = TransitionStaticCompiler.Compile(reopened);
+        Assert.True(compiled.IsSuccessful, Diagnostics(compiled));
+        var plan = compiled.Plan!;
+        Assert.Single(plan.Analysis.GetRequirements<TransitionSubjectCreationRequirement>());
+        Assert.Empty(plan.Analysis.GetRequirements<TransitionObservationRequirement>());
+        var input = PortableValue.Concrete(transition.Definition.Input,
+            ObservationValue.FromObject(Unlinked with { LoadId = instruction, Note = state }));
+        var decision = TransitionReferenceInterpreter.DecideCreation(plan, new("creation"), input);
+        Assert.Equal(expected, decision.Kind);
+        Assert.Empty(decision.GuaranteeDemands.ConcurrencyObservations);
+        Assert.Equal(expected == TransitionDecisionKind.Applied, decision.GuaranteeDemands.CommitRequired);
+        if (expected == TransitionDecisionKind.Applied)
+        {
+            Assert.Equal("submit", Assert.Single(decision.MachineMovements).Edge.Value);
+            Assert.Equal("draft", decision.Evidence.InitialObservation!.Value!.Value.Fields!["Note"].GetString());
+            var created = TransitionStateProjector.ApplyToEntity(entity, "one", decision);
+            Assert.Equal(0, created.Version);
+            Assert.Equal("submitted", created.Fields["Note"].GetString());
+            Assert.Throws<TransitionStatePreparationException>(() =>
+                TransitionStateProjector.ApplyToEntity(entity, "one", decision, created.Snapshot));
+            return;
+        }
+
+        Assert.Empty(decision.Patch);
+        Assert.Empty(decision.MachineMovements);
+        Assert.Empty(decision.Emissions);
+        Assert.Throws<TransitionStatePreparationException>(() =>
+            TransitionStateProjector.ApplyToEntity(entity, "one", decision));
+        if (expected == TransitionDecisionKind.InvalidDefinition)
+            AssertInvalid(decision, state == "unknown" ? TransitionExecutionDiagnosticCodes.MachineClassificationInvalid
+                : TransitionExecutionDiagnosticCodes.MachineInitialStateRequired);
+        else
+            Assert.Equal("Rejected", decision.Outcome!.Value!.Value.String);
+    }
+
     [Fact]
-    public void Bound_creation_fails_explicitly_until_initialization_is_supported()
+    public void Predicate_bound_creation_can_preserve_only_the_initial_classification()
     {
         var model = new TenderEntityModel();
         var transition = TransitionAuthoring.Create<TenderState, TenderState, string>(model.Entity.Shape,
             new("create"), new("1"), t => t.CreatesFrom(new("initialize"), input => new TenderState(input.LoadId, input.Accepted, input.PendingReceipt, input.Cancelled, input.Note))
                 .PreserveMachineState().Return(new("result"), TransitionOutcomeDisposition.Applied, "Created"));
         var compiled = transition.Compile();
-        Assert.False(compiled.IsSuccessful);
-        Assert.Contains(compiled.Validation.Diagnostics, diagnostic => diagnostic.Code == TransitionCompilationDiagnosticCodes.EntityMachineCoverage
-            && diagnostic.Message.Contains("creation"));
+        Assert.True(compiled.IsSuccessful, Diagnostics(compiled));
+        TransitionDecision Create(TenderState state) => TransitionReferenceInterpreter.DecideCreation(
+            compiled.Plan!, new("initialize"), PortableValue.Concrete(transition.Definition.Input, ObservationValue.FromObject(state)));
+
+        var created = Create(Unlinked);
+        Assert.Equal(TransitionDecisionKind.Applied, created.Kind);
+        Assert.Empty(created.MachineMovements);
+        Assert.True(created.GuaranteeDemands.CommitRequired);
+        AssertInvalid(Create(Offered), TransitionExecutionDiagnosticCodes.MachineInitialStateRequired);
     }
 
     public sealed record Calculation(long Raw, long Total);

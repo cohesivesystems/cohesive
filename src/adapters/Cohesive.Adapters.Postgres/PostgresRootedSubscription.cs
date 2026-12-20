@@ -19,7 +19,7 @@ public sealed partial class PostgresRootedView<TRoot, TDocument>
         IReadOnlyDictionary<MaterializationChangeFeedId, MaterializationPartitionSourceBinding> sources)
     {
         ArgumentNullException.ThrowIfNull(plan);
-        if (plan.Id.Value != view || plan.Revision.Value != revision)
+        if (plan.Id.Value != view || plan.Revision.Value != relationRevision)
             throw new ArgumentException("Subscription must match the view name and compiled revision.", nameof(plan));
         if (relation.ChangeRoute<TRoot>().Direction is not null)
             throw new ArgumentException("The view reader must supply the planned root shape.", nameof(plan));
@@ -50,10 +50,11 @@ public sealed partial class PostgresRootedView<TRoot, TDocument>
             RootedCheckpoint next, ImmutableArray<MaterializationChangeDelivery> changes, CancellationToken ct)
         {
             await using var tx = await owner.sql.BeginTransactionAsync(System.Data.IsolationLevel.ReadCommitted, ct);
-            await owner.Gate(ct);
+
             long affected = 0;
             if (expected is null)
             {
+                await owner.Gate(ct);
                 // Never silently replace lost history on an existing scan or publication.
                 await using var insert = owner.Command($"""
                     insert into {table} (name, feed, dependencies, domain, revision, checkpoint_id, checkpoint)
@@ -70,23 +71,22 @@ public sealed partial class PostgresRootedView<TRoot, TDocument>
                 var route = input.Route;
                 var edge = route.Direction is null ? null
                     : owner.relation.Plan.InputContract.Traversals.Single(t => t.Input.Id == route.Input);
+                // Fence even an empty watermark page against the physical publication revision.
+                var publication = await owner.LockPublicationAsync(tx, edge, ct);
                 foreach (var delivery in changes)
                 {
                     string[] Lookup(FieldPath? path) => Keys(delivery.Change, path);
                     var keys = Lookup(route.Direction == RelationshipTraversalDirection.Inverse ? route.Key : null);
-                    affected += await owner.ApplyKeysAsync(edge, keys, Lookup, ct);
+                    affected += await owner.ApplyKeysAsync(publication, edge, keys, Lookup, ct);
                 }
 
-                // The same fence applies to empty pages, which never enter ApplyKeysAsync.
                 await using var update = owner.Command($"""
                     update {table} set revision=$3, checkpoint_id=$4, checkpoint=$5
                     where name=$1 and feed=$2 and checkpoint_id=$6 and dependencies=$7 and domain=$8
-                    and exists (select 1 from {owner.store}.cohesive_root_generations
-                        where name=$1 and revision=$3 and last_root is null)
                     """, owner.view, input.Feed.Value, owner.revision, next.Id.Value, JsonSerializer.Serialize(next),
                     expected.Id.Value, owner.DependencyFingerprint, input.Domain.Value);
                 if (await update.ExecuteNonQueryAsync(ct) != 1)
-                    throw new InvalidOperationException($"Publication or checkpoint changed for '{input.Feed}'. Reload before retrying.");
+                    throw new InvalidOperationException($"Checkpoint changed for '{input.Feed}'. Reload before retrying.");
             }
             await tx.CommitAsync(ct);
             return affected;
