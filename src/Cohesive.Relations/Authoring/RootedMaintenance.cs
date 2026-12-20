@@ -1,5 +1,6 @@
 using System.Collections.Immutable;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 using Cohesive.Model.Serialization;
 using Cohesive.Relations.IR;
 using Cohesive.Relations.Model;
@@ -40,7 +41,8 @@ internal sealed record RootedMaintenance(string View, string Relation, string Al
 internal sealed record RootedDependencyRoute(string Parent, string Child, string Reference, string Lookup,
     bool Inverse, bool SourceLookup);
 
-internal sealed record RootedPublication(string Operation, string TransactionOwner, string Isolation);
+internal sealed record RootedPublication(string Operation, string TransactionOwner, string Isolation,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] int? OrderedCacheRoots = null);
 
 public sealed partial class RootedRelation<TResult>
 {

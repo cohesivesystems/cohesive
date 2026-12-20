@@ -23,8 +23,7 @@ public sealed partial class RootedRelation<TResult>
         readonly Lazy<Dictionary<RelationQueryInputId, DirectChild>> directChildren =
             new(() => PrepareChildren(plan, children, assembly, shape, graph));
 
-        // A direct child has no downstream dependencies. Its source identity must also
-        // be the visible collection key, so one source edit affects exactly one item.
+        // Only the child itself may supply the visible collection key.
         static Dictionary<RelationQueryInputId, DirectChild> PrepareChildren(CompiledRelationQueryPlan plan,
             Branch[] children, NestedQueryResultAssembly assembly, Shape shape, ShapeGraph graph)
         {
@@ -33,13 +32,13 @@ public sealed partial class RootedRelation<TResult>
             for (int i = 0; i < children.Length; i++)
             {
                 var branch = children[i];
-                if (branch.Lookups.Count != 0) continue;
                 var edge = plan.InputContract.Traversals.Single(t => t.Result == branch.Start);
                 var source = plan.Provenance.ShapeDocuments.Single(d => d.Graph.Id == edge.ResultShape.GraphId)
                     .Graph.GetShape(edge.ResultShape.ShapeId);
                 var collection = assembly.Collections[i];
                 var identity = branch.Outputs.FirstOrDefault(o => o.Index == branch.Identity).Name;
-                if (identity is null || !collection.Target.TryGetDirectFieldName(out var field)
+                if (identity is null || branch.Slots[branch.Identity].Binding != branch.Start
+                    || !collection.Target.TryGetDirectFieldName(out var field)
                     || !branch.Slots[branch.Identity].Path.TryGetDirectFieldName(out var id)
                     || RelationQueryInMemorySources.DefaultStringIdentity(source) != id
                     || shape.Fields.FirstOrDefault(f => f.Name.Value == field) is not
@@ -67,6 +66,13 @@ public sealed partial class RootedRelation<TResult>
             var after = edit.After is { } a && input.Keys.Contains(a.Key) ? a : null;
             if (order.Length != rows.Length || (before is null && after is null)
                 || (before is not null && after is not null && before.Id != after.Id)) return false;
+
+            var branch = children[child.Index];
+            // Acquiring or detaching a target also changes reverse dependencies.
+            // Re-enter ordinary evaluation for inserts, removals and key changes.
+            if (branch.Lookups.Count != 0 && (before is null || after is null
+                || !StableReferences(branch, branch.Start, before.Value, after.Value)))
+                return false;
 
             var key = (before ?? after!).Id;
             var index = prior.Rows;
@@ -106,11 +112,15 @@ public sealed partial class RootedRelation<TResult>
             }
             else
             {
-                var branch = children[child.Index];
                 var fields = new Dictionary<string, ObservationValue>(StringComparer.Ordinal);
                 foreach (var (name, slotIndex) in branch.Outputs)
                 {
                     var slot = branch.Slots[slotIndex];
+                    if (slot.Binding != branch.Start)
+                    {
+                        fields.Add(name, old.Row.GetProperty(name));
+                        continue;
+                    }
                     if (!after.Value.TryGetField(slot.Path, out var value)
                         || !slot.Contract.IsSatisfiedByConstant(value)) return false;
                     fields.Add(name, NestedQueryResultAssembler.RequireField(value));

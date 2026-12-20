@@ -921,6 +921,54 @@ Custom implementations must expose the same policies used by their history prepa
 the built-in Marten configuration already does so. Conflicting policies for the same
 resource are rejected during offline service storage admission, before native preparation.
 
+### Ordered updates to a rooted view
+
+By default, `ApplyAsync` treats changes as invalidations and reads current rows.
+Declare ordering once when binding a worker to a stream that delivers complete,
+immutable before and after images in commit order across **all** inputs.
+Ordering within each partition alone is insufficient. The declaration is a
+promise by the caller. The SDK cannot detect skipped or reordered events.
+
+```csharp
+var view = PostgresRootedView.For<Load>(sql, "loads", l => l.Id, limits)
+    .ChangesFrom(RootedChangeSource.Ordered(maxCachedRoots: 256))
+    .Table<Stop>("stops", s => s.LoadId)
+    .Open(name, plan, d => d.Id, operators);
+
+await view.ApplyAsync(previousStop, updatedStop, cancellationToken);
+var stats = view.CacheStatistics;
+```
+
+Keep the worker on a dedicated open connection, process one delivery at a time
+after source commit and acknowledge only on success. Each instance retains up to
+the declared number of single-root pages in least-recently-used order. During
+a delivery it can stage up to that many additional pages. This limits root
+count, not bytes. Size it for the working set and child fanout. Inspect
+`Roots`, `Patched`, `Reacquired` and `Evicted` after deliveries. Only committed
+ordered single-root pages contribute to the activity counters.
+
+A change to the stop's
+sequence can reuse its facility while its facility ID stays equal. A carrier
+rename can likewise preserve its profile. The adapter still finds affected
+roots through the configured reverse lookup and writes the whole document.
+When the owner, key, membership or projection requires fresh input it uses
+the existing page reader and replaces dependencies in the same transaction.
+Pages with multiple roots use normal refresh.
+
+Each patch runs under the existing write gate and records any pending build
+invalidation. The update checks the published generation and the document's
+PostgreSQL row version (`xmin`) against the transaction that populated the
+cache. A full transaction-ID distance check prevents reuse across wraparound.
+The cache advances only after commit. A restart, version mismatch or new
+generation falls back to acquisition. The durable state remains the published
+documents and their dependencies. There is no new schema or durable event
+checkpoint. Use PostgreSQL 13 or later for `pg_current_xact_id()`.
+
+For caller-owned transactions, `ApplyInTransactionAsync` always refreshes from
+source so the checkpoint can commit with publication. The explicit
+`ApplyOrderedAsync` API remains available and retains one root when no capacity
+was declared.
+
 ### Rooted shadow materialization
 
 `PostgresMaterializationRelation` derives hydration, baseline and inverse-impact
