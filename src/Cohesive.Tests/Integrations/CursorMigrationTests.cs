@@ -89,6 +89,34 @@ public sealed partial class HttpCursorIngestionTests
         Assert.Equal(IngestionLedgerDisposition.Conflict, IngestionLedgerReduction.Evaluate(null, null, doc).Disposition);
     }
 
+    public sealed record ExtendedPage(int[] Rows, string? Next, string? Extra = null);
+
+    [Fact]
+    public async Task PageChangeRequiresBothExactContractPins()
+    {
+        var ledger = new Journal(new InMemoryIngestionLedger());
+        var source = new Source(new Page([0], "a"), new Page([1], "b"));
+        using var client = Client(source);
+        var old = Reader(client, ledger, "1");
+        await old.PollAsync();
+        HttpCursorIngestion<ExtendedPage, int> Extended(CursorCommandMigration change) =>
+            new(Address, client, "/samples", "v1", p => p.Rows, p => p.Next, Publication(new Echo("2")), ledger)
+            { Migration = change };
+        static IngestionDefinition Protocol(IntegrationCompilation plan) => plan.Documents
+            .Single(d => d.Kind == IngestionDefinitionDocuments.SeparateLedgerKind).GetDefinition<IngestionDefinition>();
+        var page = CursorPageUpgrade.Between(Protocol(old.Compile(null)), Protocol(Extended(Upgrade).Compile(null)));
+        await Assert.ThrowsAsync<InvalidOperationException>(() => Extended(Upgrade).PollAsync());
+        foreach (var wrong in new[] { page with { PreviousPublish = page.NextPublish },
+                                      page with { NextAcquire = page.PreviousAcquire } })
+            await Assert.ThrowsAsync<InvalidOperationException>(() => Extended(Upgrade with { Pages = [wrong] }).PollAsync());
+        Assert.Throws<ArgumentException>(() => Extended(Upgrade with { Pages = [page, page] }));
+        Assert.Single(source.Paths);
+        Assert.Single(ledger.Writes);
+        await Extended(Upgrade with { Pages = [page] }).PollAsync();
+        Assert.Equal(["/samples", "/samples?cursor=a"], source.Paths);
+        Assert.Equal(page, ledger.Writes[1].GetDefinition<IngestionLedgerAdvance>().Migration!.Page);
+    }
+
     [PostgresRelationQueryCompilerTests.NativePostgresFact]
     public async Task LostMigrationAcknowledgementResumesAfterPostgresReopenWithoutRewinding()
     {

@@ -184,7 +184,8 @@ public sealed class HttpCursorIngestion<TPage, TRecord> where TPage : class
             {
                 if (Migration is null)
                     throw new InvalidOperationException("Incompatible or expired feed checkpoint.");
-                var change = new IngestionCommandChange(Migration.Previous, process.Definition);
+                var change = new IngestionCommandChange(Migration.Previous, process.Definition)
+                    { Page = Migration.Page(process.Definition) };
                 var proposal = change.Prepare(current, process.Reference, process.Origin);
                 var result = await ledger.AdvanceAsync(proposal, cancellationToken).ConfigureAwait(false);
                 if (result.Disposition is not (IngestionLedgerDisposition.Advanced or IngestionLedgerDisposition.Replayed)
