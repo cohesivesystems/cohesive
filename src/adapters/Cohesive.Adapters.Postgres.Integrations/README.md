@@ -252,3 +252,7 @@ record ID and revision. Use `FindAsync` with an `IngestionIssueKey` after
 checking reader access. No raw payload is retained. Every valid record
 attempts a conditional update, including those without an issue. Invalid
 repeats check the prior receipt. Preserve the table across worker replacement.
+
+A [cursor command migration](../../Cohesive.Integrations/README.md#change-the-command-behind-a-cursor-feed)
+uses the ordinary ledger transaction and receipt lock. No table rewrite or
+receipt deletion is required. The extra revision records metadata only.

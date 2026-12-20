@@ -136,6 +136,18 @@ public sealed class HttpCursorIngestion<TPage, TRecord> where TPage : class
     /// <summary>The compiled source termination rule, or null for a live feed.</summary>
     public CursorEnd? End => process.Definition.End;
 
+    /// <summary>Opt into a checked command upgrade before acquisition. Invalid declarations fail at binding.
+    /// Storage errors and conflicting migrations stop polling. A replacement reads the committed result.</summary>
+    public CursorCommandMigration? Migration
+    {
+        get;
+        init
+        {
+            value?.Validate(process.Definition);
+            field = value;
+        }
+    }
+
     /// <summary>Inspect the actual provider binding, page scope, requests and lowered Process without I/O.</summary>
     public IntegrationCompilation Compile(string? after) => model.Compile(after);
 
@@ -163,11 +175,26 @@ public sealed class HttpCursorIngestion<TPage, TRecord> where TPage : class
         {
             var current = await ledger.ReadAsync(address, cancellationToken).ConfigureAwait(false);
             var cursor = current?.Position as IngestionCursorPosition;
-            if (current is not null && (current.Address != address || current.Definition != process.Reference
+            if (current is not null && (current.Address != address
                 || current.Isolation is not null && current.Isolation != Isolation?.Policy
                 || current.Revision < 1 || cursor is null || cursor.Format != format
                 || cursor.ValidUntilUtc <= DateTimeOffset.UtcNow))
                 throw new InvalidOperationException("Incompatible or expired feed checkpoint.");
+            if (current is not null && current.Definition != process.Reference)
+            {
+                if (Migration is null)
+                    throw new InvalidOperationException("Incompatible or expired feed checkpoint.");
+                var change = new IngestionCommandChange(Migration.Previous, process.Definition);
+                var proposal = change.Prepare(current, process.Reference, process.Origin);
+                var result = await ledger.AdvanceAsync(proposal, cancellationToken).ConfigureAwait(false);
+                if (result.Disposition is not (IngestionLedgerDisposition.Advanced or IngestionLedgerDisposition.Replayed)
+                    || result.Receipt?.Advance != proposal.Reference)
+                    throw new InvalidOperationException($"Checkpoint migration failed: {result.DiagnosticCode}.");
+                // A retained receipt can be older than the head. Never resume from that receipt alone.
+                current = await ledger.ReadAsync(address, cancellationToken).ConfigureAwait(false);
+                if (current != result.Receipt.Entry)
+                    throw new InvalidOperationException("Checkpoint moved during migration.");
+            }
             if (cursor is { Token: null })
             {
                 if (End is null) throw new InvalidOperationException("A live feed cannot resume an exhausted cursor.");
