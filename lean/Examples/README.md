@@ -15,7 +15,9 @@ channel configuration can serve both. Run `lake build Examples.Flows` and
 `lake env lean Tests/Flows.lean` to inspect the typed flows and rejection reasons.
 [Receivers](Receivers.lean) maps published stock facts to a keyed transition
 and a workflow start. Run `lake env lean --run Examples/Receivers.lean --inspect` to
-inspect each route with its worker policy, required facilities and channel evidence.
+inspect source and sink ports, worker policy, required facilities and channel evidence.
+[Composition checks](Proofs/Composition.lean) reuse the same named transformation
+over a snapshot and a stream, then bind it to a private workflow.
 [Settlement proofs](Proofs/Settlement.lean) separate retry safety from progress. Use `cohesive deployment Examples/Receivers.lean receivers.cohesive`
 to build the [durable PostgreSQL example](../../rust/RECOVERY.md#relational-flows). [Receiver checks](Proofs/Receivers.lean) exercise dispatch.
 [Temporal checks](Proofs/Temporal.lean) compare snapshot queries, late facts

@@ -5,7 +5,7 @@ import Cohesive.Syntax.View
 import Cohesive.Syntax.Transition
 import Cohesive.Syntax.Workflow
 import Cohesive.Portable.ApplicationJson
-import Cohesive.Syntax.Receiver
+import Cohesive.Syntax.RelationalFlow
 import Cohesive.Portable.Definitions
 import Cohesive.Portable.RuntimeStatus
 import Cohesive.Portable.PlacementWire

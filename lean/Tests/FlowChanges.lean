@@ -18,10 +18,11 @@ private def inspectOrder : Workflow Benchmark.Key Lookup :=
     require exists summary(input.orderId) else .missing
     return .found
 
-private def moved := relation {
-  from move in reassignments select { orderId := move.orderId }
+private def moved := relation fun move : reassignments.fields => {
+  select { orderId := move.orderId }
 }
-private def review := flow "warehouse/check-order" 1 from moved to inspectOrder
+private def review := flow "warehouse/check-order" 1
+  from reassignments through moved to inspectOrder
   requires { delivery := .atLeastOnce, settlement := .admissionOnce }
 
 private def service : Application :=

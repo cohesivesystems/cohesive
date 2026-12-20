@@ -120,7 +120,7 @@ private def infraNames : List Name :=
    ``Cohesive.Infra.PagePublication, ``Cohesive.Storage.ChangeImage, ``Cohesive.Storage.ChangeColumn,
    ``Cohesive.Storage.UpdateProjection, ``Cohesive.Storage.Stream, ``Cohesive.Storage.StreamView, ``Cohesive.Infra.StreamStore,
    ``Cohesive.Infra.PageInbox, ``Cohesive.Infra.Outbox, ``Cohesive.Infra.SourceBinding,
-   ``Flow.Delivery, ``Flow.Ordering, ``Flow.Recovery, ``Flow.Settlement, ``Flow.Requirements, ``Receiver.Selection,
+   ``Flow.Delivery, ``Flow.Ordering, ``Flow.Recovery, ``Flow.Settlement, ``Flow.Requirements, ``RelationalFlow.Selection,
    ``Cohesive.Channel.Facility, ``Cohesive.Channel.Variant, ``Cohesive.Infra.FlowExecution,
    ``Cohesive.Infra.FlowRealization, ``Cohesive.Infra.FlowPlan, ``Cohesive.Infra.IncrementalPages, ``Cohesive.Infra.Infrastructure, ``Cohesive.Infra.DeploymentSpec, ``Cohesive.Infra.Gap]
 

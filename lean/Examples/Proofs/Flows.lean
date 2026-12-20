@@ -19,8 +19,8 @@ private def refused (v : Channel.Variant) (gap : Channel.Gap) : Bool :=
 #guard linked.any fun fs =>
   fs.size == 2 && fs[0]?.any fun review =>
   fs[1]?.any fun history =>
-    review.declaration.source != history.declaration.source &&
-    review.send == history.send && review.declaration.destination != history.declaration.destination &&
+    review.declaration.location != history.declaration.location &&
+    review.source == history.source && review.declaration.destination != history.declaration.destination &&
     (warehouseChannel.assess #[review]).toOption.any (·.selected? == some pendingQueue) &&
     (warehouseChannel.assess fs).toOption.any (·.selected? == some retainedLog)
 #guard (check [retainedLog, pendingQueue]) == check [pendingQueue, retainedLog]
@@ -80,7 +80,7 @@ private def images := flows {
     { delivery := .atLeastOnce }
 }
 #guard failure images == none
-#guard failure (images.map fun d => { d with via := none }) == some .ambiguous
+#guard failure (images.map fun d => { d with connection := .direct none }) == some .ambiguous
 
 -- Streaming facts and direct workflow calls are both first-class directions.
 -- A protocol guarantee can cover either constituent demand, never a commit.
@@ -97,7 +97,7 @@ private def calls := flows {
     let reserve := Node.transition Benchmark.takeStock
     let full := { retainedLog with facilities := .duplicateSuppression :: retainedLog.facilities }
     let assess := fun v => ({ warehouseChannel with variants := [v] }.assess fs).toOption
-    fs.map (·.send.boundary) == #[.argument reserve, .result reserve] &&
+    fs.map (·.source.boundary) == #[.argument reserve, .result reserve] &&
     (assess retainedLog).any (·.selected?.isNone) &&
     (assess full).any (·.selected?.isSome) &&
     (assess { full with facilities := full.facilities.erase .reliableRetry }).any (·.selected?.isNone)
@@ -115,7 +115,7 @@ private def publication (publisher : Option IR.Ref) :=
     (InteractionGraph.derive app [view]).toOption.bind fun g => (g.linkFlows ds).toOption
 
 #guard (publication (some ⟨Benchmark.takeStock.id, Benchmark.takeStock.revision⟩)).any fun fs =>
-  fs.size == 1 && fs[0]?.any (·.send.boundary == .occurrence (.event Benchmark.StockReserved))
+  fs.size == 1 && fs[0]?.any (·.source.boundary == .occurrence (.event Benchmark.StockReserved))
 #guard (publication none).isSome
 #guard (publication (some ⟨Benchmark.takeStock.id, 1⟩)).isNone
 

@@ -189,35 +189,35 @@ structure StreamRelation where
   publisher : Option Handler
   /-- Output contract after all projections. -/
   result : Shape
-  /-- Combined predicate on the original source row. -/
-  predicate : Expr source.fields .nil flag
-  /-- Composed result columns in declaration order. -/
-  project : Mapping source.fields result
+  /-- Fused source-independent computation, shared with snapshot queries. -/
+  transform : Transform source.fields result
 
 namespace StreamRelation
 
 /-- Read the original stream with no projection loss. -/
 def scan (s : Stream) : StreamRelation :=
-  ⟨s, none, s.fields, .lit true, Mapping.identity _⟩
+  ⟨s, none, s.fields, .identity _⟩
 
 /-- Scan one exact publisher and require event membership during elaboration. -/
 def events {root : Entity s} {cmd : Schema} {result : EnumSchema} {es : List EventContract}
     (event : EventContract) (producer : Transition root cmd result (.named es))
     (_ : event ∈ es := by decide) : StreamRelation :=
   ⟨.published event (some ⟨producer.id, producer.revision⟩), some (.mutation (.command producer)),
-    event.fields, .lit true, Mapping.identity _⟩
+    event.fields, .identity _⟩
 
-/-- Fuse another relational selection into the source while preserving the
-original occurrence. No callbacks or intermediate untyped records survive. -/
+/-- Attach a reusable transformation without changing the original publisher,
+identity or temporal coordinates of surviving rows. -/
+def through (r : StreamRelation) (stage : Transform r.result out) : StreamRelation :=
+  ⟨r.source, r.publisher, out, r.transform.compose stage⟩
+
+/-- Inline relational syntax and named stages use one composition rule. -/
 def select (r : StreamRelation) (keep : Expr r.result .nil flag)
     (columns : Mapping r.result out) : StreamRelation :=
-  let test := Expr.subst r.project.record (fun p => Project.field p r.project)
-    (fun q => False.elim (Project.emptyPath q rfl)) keep
-  ⟨r.source, r.publisher, out, .both r.predicate test, r.project.fuse columns⟩
+  r.through ⟨keep, columns⟩
 
 /-- The ordinary positive query over a snapshot of source payloads. -/
 def query (r : StreamRelation) : Query r.source.fields r.result :=
-  .select .scan r.predicate r.project
+  r.transform.over .scan
 
 /-- Preserve both scope and exact producer while selecting from a mixed
 input. Unrelated facts are ignored, matching names with stale revisions fail. -/
@@ -239,13 +239,14 @@ def input (r : StreamRelation) (scope : IR.Ref) (partition : String) (p : Occurr
 
 private def evaluate (r : StreamRelation) (p : Occurrence) (x : Record r.source.fields) :
     Option (Row r.result) :=
-  if r.predicate.eval x () then some ⟨p, r.project.eval x ()⟩ else none
+  (r.transform.apply x).map (fun row => ⟨p, row⟩)
 
 /-- Erasing the time and provenance of a selected row agrees with ordinary
 relational evaluation on the same singleton input. -/
 theorem singleton_eq_query (r : StreamRelation) (p : Occurrence) (x : Record r.source.fields) :
     ((r.evaluate p x).toList.map Row.value) = r.query.eval [x] := by
-  cases h : r.predicate.eval x () <;> simp [evaluate, query, Query.eval, Query.evalWith, h]
+  cases h : r.transform.predicate.eval x () <;>
+    simp [evaluate, query, Transform.apply, Transform.over, Mapping.apply, Query.eval, Query.evalWith, h]
 
 /-- Evaluate one occurrence against exactly the same relational predicate
 and projection used for a snapshot. -/
@@ -279,10 +280,15 @@ end Cohesive.Portable
 
 namespace Cohesive.Storage
 
+/-- Attach a reusable stage directly to a change feed or an all-publisher scan.
+Event flows still require an exact source via StreamRelation.events. -/
+def Stream.through (s : Stream) (stage : Transform s.fields out) : Portable.StreamRelation :=
+  (Portable.StreamRelation.scan s).through stage
+
 /-- A raw change or publication stream can appear directly in a relation.
 For event destinations use StreamRelation.events to retain the typed producer. -/
 def Stream.select (s : Stream) (keep : Expr s.fields .nil flag) (columns : Mapping s.fields out) :
     Portable.StreamRelation :=
-  (Portable.StreamRelation.scan s).select keep columns
+  s.through ⟨keep, columns⟩
 
 end Cohesive.Storage

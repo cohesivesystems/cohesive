@@ -21,7 +21,7 @@ private def ids (w : Window) (facts := history) : Option (Array String) := do
   let linked ← plan.toOption
   let route ← linked.routes[0]?
   let work ← (route.prepareDuring w facts).toOption
-  return work.map fun (i : Receiver.Invocation) => i.key.origin.occurrence
+  return work.map fun (i : RelationalFlow.Invocation) => i.key.origin.occurrence
 
 #guard ids ⟨5, 10, 8, by decide⟩ == some #["a", "c"]
 #guard ids ⟨5, 10, 12, by decide⟩ == some #["a", "b", "c"]
@@ -68,7 +68,7 @@ private def other : Occurrence :=
 #guard ids cut [first, other] == some #["a"]
 private def unpinned := flow "bad/publisher" 1 from bySku to replenish
   requires { delivery := .atLeastOnce }
-#guard (app.linkReceivers [unpinned]).toOption.isNone
+#guard (app.linkFlows [unpinned]).toOption.isNone
 
 -- Reuse an ordinary catalog query with a projected row as its parameters.
 private def items := relation {

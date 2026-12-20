@@ -43,8 +43,9 @@ named flows and channel capability matching. Use `application.interactions`,
 `graph.linkFlows` and `channel.assess` to inspect a proposed binding.
 [Warehouse flows](Examples/Flows.lean) exercise independent subscriptions,
 settlement and ordered replay. [Relational flows](Examples/Receivers.lean)
-project committed publications or row changes into keyed commands and
-workflow starts. [Temporal checks](Examples/Proofs/Temporal.lean) exercise
+compose source and sink ports through [reusable transformations](Examples/Proofs/Composition.lean).
+The same filter and projection can run on a snapshot or feed a keyed command
+or workflow start from a committed publication or row change. [Temporal checks](Examples/Proofs/Temporal.lean) exercise
 late arrivals, replay and historical catalog queries in Lean. [PostgreSQL flow delivery](../rust/RECOVERY.md#relational-flows)
 commits a destination command or a workflow admission with each receipt.
 [Flow bindings](design/Interactions.md#flow-requirements-execution-and-realization)

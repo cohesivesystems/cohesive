@@ -4,14 +4,14 @@ import Cohesive.Relations.Temporal
 /-!
 # Relational flow destinations
 
-A receiver transforms an immutable occurrence into one typed command or
+A named flow transforms an immutable occurrence into one typed command or
 workflow start. Link both ends before evaluating any projection. Delivery,
 target commits, receipts and acknowledgement remain separate operations.
 -/
 namespace Cohesive.Portable
 open InteractionGraph Temporal
 
-namespace Receiver
+namespace RelationalFlow
 
 /-- Exactly one target with an expression indexed by its declared input.
 The key is independent of the command payload and cannot select a partition. -/
@@ -48,35 +48,42 @@ private def Action.mapping : Action fields → IR.Lower Mapping
   | .start _ args => do
     return ⟨none, ← Interaction.projection args⟩
 
-end Receiver
+end RelationalFlow
 
-/-- Typed source for one named direction and its receiving operation. -/
-structure Receiver where
+/-- A named composition of a producer, relational transformation and typed
+destination. Source and sink ports are resolved by Application.linkFlows. -/
+structure RelationalFlow where
   private mk ::
-  /-- Delivery obligations and exact port selectors. -/
-  direction : Flow.Declaration
+  /-- The flow owns its revision and delivery identity independently of the ports. -/
+  target : IR.Ref
+  /-- Diagnostic location of the authored composition. -/
+  location : String
+  /-- Delivery and settlement obligations at the destination. -/
+  requires : Flow.Requirements
   /-- Named relational computation over admitted source occurrences. -/
   relation : StreamRelation
   /-- The destination can only read the result of the relation. -/
-  action : Receiver.Action relation.result
+  action : RelationalFlow.Action relation.result
 
-namespace Receiver
+namespace RelationalFlow
 
 /-- Declare a destination for a relational computation. The graph derives the
 original stream boundary independently of the projected result shape. -/
 def define (id : String) (revision : Nat) (source : String) (r : StreamRelation)
-    (action : Action r.result) (policy : Flow.Requirements) : Receiver :=
-  let target : IR.Ref := ⟨id, revision⟩
-  let stream := Node.stream r.source
-  let producer := (r.source.publisher?.map (.definition .transition ·)).getD stream
-  let direction : Flow.Declaration :=
-    { target, origin := producer, destination := .receiver target
-      via := some (.occurrence stream), requires := policy, source }
-  ⟨direction, r, action⟩
+    (action : Action r.result) (policy : Flow.Requirements) : RelationalFlow :=
+  ⟨⟨id, revision⟩, source, policy, r, action⟩
+
+/-- Derive both endpoint selectors from the typed bindings. There is no
+second destination reference that can drift from the invoked operation. -/
+def direction (r : RelationalFlow) : Flow.Declaration :=
+  let stream := Node.stream r.relation.source
+  let producer := (r.relation.source.publisher?.map (.definition .transition ·)).getD stream
+  { target := r.target, origin := producer, destination := r.action.operation
+    connection := .through stream, requires := r.requires, location := r.location }
 
 /-- Immutable graph sites contributed to a deployment by this flow. -/
-def site (r : Receiver) : ReceiverSite :=
-  ⟨r.direction.target, r.relation.source, r.action.operation, r.direction.source⟩
+def site (r : RelationalFlow) : FlowSite :=
+  ⟨r.target, r.relation.source, r.action.operation, r.location⟩
 
 /-- Inspection uses the existing expression encoding for both the scan
 predicate and the relational projection. -/
@@ -88,18 +95,18 @@ structure Selection where
   deriving Lean.ToJson
 
 private def selection (r : StreamRelation) : IR.Lower Selection := do
-  let test ← IR.Transition.invariant r.predicate
-  return ⟨Wire.expression Wire.Expr.entity test, ← Interaction.projection r.project.record⟩
+  let test ← IR.Transition.invariant r.transform.predicate
+  return ⟨Wire.expression Wire.Expr.entity test, ← Interaction.projection r.transform.project.record⟩
 
 /-- One exact flow with the reference interpretation of its payload mapping. -/
 structure Route where
   private mk ::
-  /-- Checked producer and receiver ports. -/
+  /-- Checked producer and sink ports. -/
   flow : Flow
   /-- Trusted application scope for target keys. -/
   partition : String
   /-- Linked source expression for evaluation. -/
-  receiver : Receiver
+  composition : RelationalFlow
   /-- Inspection projection of the admitted expression in the shared wire vocabulary. -/
   mapping : Mapping
   /-- Checked source computation before the destination mapping. -/
@@ -108,43 +115,43 @@ structure Route where
 instance : Lean.ToJson Route where
   toJson r := .mkObj [("flow", Lean.toJson r.flow), ("partition", .str r.partition),
     ("relation", Lean.toJson r.selection),
-    ("operation", Lean.toJson r.receiver.action.operation), ("projection", Lean.toJson r.mapping)]
+    ("projection", Lean.toJson r.mapping)]
 
 /-- All public and private computation sites and the corresponding routes. -/
 structure Plan where
   private mk ::
-  /-- Receiver nodes appear between occurrences and their invoked operations. -/
+  /-- Transformation nodes appear between occurrences and their invoked operations. -/
   graph : InteractionGraph
-  /-- One direction per receiver, in declaration order. -/
+  /-- One direction per flow, in declaration order. -/
   routes : Array Route
   deriving Lean.ToJson
 
 /-- Supply only the logical demands to channel assessment. -/
 def Plan.flows (plan : Plan) := plan.routes.map (·.flow)
 
-end Receiver
+end RelationalFlow
 
 /-- Resolve all typed references with the application's existing linker.
-A private receiver never creates an API endpoint. -/
-def Application.linkReceivers (app : Application) (rs : List Receiver) :
-    Except String Receiver.Plan := do
+A private flow never creates an API endpoint. -/
+def Application.linkFlows (app : Application) (rs : List RelationalFlow) :
+    Except String RelationalFlow.Plan := do
   for r in rs do
     if let .published .. := r.relation.source then
       if r.relation.publisher.isNone then
-        throw s!"{r.direction.source}: event flow requires a typed publisher"
+        throw s!"{r.location}: event flow requires a typed publisher"
   let program ← app.lowerChecking (rs.flatMap fun r => r.action.handler :: r.relation.publisher.toList)
-  let graph ← InteractionGraph.derive program (receivers := rs.map Receiver.site)
+  let graph ← InteractionGraph.derive program (flows := rs.map RelationalFlow.site)
   let directions ← (graph.linkFlows (rs.map (·.direction))).mapError (Lean.toJson · |>.compress)
   let mut routes := #[]
   for r in rs, flow in directions do
     let (mapping, _) ← (r.action.mapping.run {}).mapError fun err =>
-      s!"{r.direction.source}: {r.direction.target.id}: {err}"
-    let (selection, _) ← ((Receiver.selection r.relation).run {}).mapError fun err =>
-      s!"{r.direction.source}: {r.direction.target.id}: {err}"
-    routes := routes.push (⟨flow, app.partition, r, mapping, selection⟩ : Receiver.Route)
+      s!"{r.location}: {r.target.id}: {err}"
+    let (selection, _) ← ((RelationalFlow.selection r.relation).run {}).mapError fun err =>
+      s!"{r.location}: {r.target.id}: {err}"
+    routes := routes.push (⟨flow, app.partition, r, mapping, selection⟩ : RelationalFlow.Route)
   return ⟨graph, routes⟩
 
-namespace Receiver
+namespace RelationalFlow
 
 /-- A subscriber scopes the original occurrence identity, never a
 projection hash, timestamp, array offset or physical cursor. -/
@@ -210,15 +217,15 @@ private def Action.prepare (partition : String) (payload : Record fields) :
     validate ({} : InputContract input) request
     return .start op request
 
-private def Route.invokeRow (r : Route) (row : Temporal.Row r.receiver.relation.result) :
+private def Route.invokeRow (r : Route) (row : Temporal.Row r.composition.relation.result) :
     Except Problem Invocation := do
-  let work ← r.receiver.action.prepare r.partition row.value
+  let work ← r.composition.action.prepare r.partition row.value
   return ⟨row.origin, r.flow.declaration.target, work⟩
 
 /-- Ignore unrelated occurrences. Fail closed on drift of either selected
 identity. A consumer checks its own input independently of all siblings. -/
 def Route.prepare (r : Route) (p : Occurrence) : Except Problem (Option Invocation) := do
-  let some row ← (r.receiver.relation.observe r.flow.scope r.partition p).mapError Problem.source
+  let some row ← (r.composition.relation.observe r.flow.scope r.partition p).mapError Problem.source
     | return none
   return some (← r.invokeRow row)
 
@@ -226,7 +233,7 @@ def Route.prepare (r : Route) (p : Occurrence) : Except Problem (Option Invocati
 work. Repeated evidence is checked before filtering. Nothing is dispatched. -/
 def Route.prepareDuring (r : Route) (window : Window) (facts : List Occurrence) :
     Except Problem (Array Invocation) := do
-  let rows ← (r.receiver.relation.during r.flow.scope r.partition window facts).mapError Problem.source
+  let rows ← (r.composition.relation.during r.flow.scope r.partition window facts).mapError Problem.source
   rows.mapM r.invokeRow
 
 /-- Reference outcomes do not constitute durable receipts. -/
@@ -283,5 +290,5 @@ def Plan.dispatch [Monad m] [MonadExceptOf String m] (plan : Plan) (p : Occurren
       observations := observations.push observation
   return observations
 
-end Receiver
+end RelationalFlow
 end Cohesive.Portable

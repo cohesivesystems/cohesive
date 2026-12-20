@@ -59,14 +59,17 @@ def replenish : Workflow Item Decision :=
 def reservationEvents := StreamRelation.events StockReserved takeStock
 
 /-- Exclude a non-stock SKU and compute a reusable demand classification. -/
-def demandSamples := relation {
-  from fact in reservationEvents
+def classifyDemand := relation fun fact : StockReserved.fields => {
   where (fact.sku == "NONSTOCK") == false
   select { sku := fact.sku, units := fact.quantity, bulk := 10 <= fact.quantity }
 }
 
+/-- The same classification is available for temporal and snapshot queries. -/
+def demandSamples := reservationEvents.through classifyDemand
+
 /-- The destination sees just the selected fields. -/
-def samples := flow "restock/samples" 1 from demandSamples as sample
+def samples := flow "restock/samples" 1
+  from reservationEvents through classifyDemand as sample
   to recordDemand(sample.sku) { units := sample.units, bulk := sample.bulk }
   requires { delivery := .atLeastOnce, settlement := .commandOnce }
 
@@ -87,7 +90,7 @@ def app : Application :=
     entities := planning :: service.entities, workflows := replenish :: service.workflows }
 
 /-- Inspect the checked graph and the two portable mappings. -/
-def plan := app.linkReceivers [samples, depleted]
+def plan := app.linkFlows [samples, depleted]
 
 open Cohesive.Infra Cohesive.Storage
 
@@ -137,7 +140,7 @@ def main (args : List String) : IO Unit := do
   if args != ["--inspect"] then return ← Restock.deployment.exportVerified
   let d := Restock.deployment
   let plans ← IO.ofExcept d.flowPlans
-  let linked ← IO.ofExcept (d.application.linkReceivers (d.flows.map (·.receiver)))
+  let linked ← IO.ofExcept (d.application.linkFlows (d.flows.map (·.flow)))
   let shared := linked.routes.size > 1
   let mut decisions := #[]
   for route in linked.routes, binding in plans do

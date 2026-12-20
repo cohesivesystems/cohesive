@@ -3,7 +3,7 @@ import Examples.Receivers
 /-! Exercise the real transition, receiver mappings and workflow interpreter.
 The fixture supplies the trusted commit and one-row repository boundaries. -/
 namespace ReceiverChecks
-open Cohesive Cohesive.Temporal Cohesive.Portable Cohesive.Portable.Receiver Restock Benchmark
+open Cohesive Cohesive.Temporal Cohesive.Portable Cohesive.Portable.RelationalFlow Restock Benchmark
 open scoped Cohesive.ExpressionSyntax Cohesive.RelationSyntax
 
 private def scope : IR.Ref := ⟨app.id, app.revision⟩
@@ -64,7 +64,7 @@ private def simulate (qty : Int) (pending : Bool) : Except String (Array Outcome
     target := ⟨"test/receiver", 1⟩
     variants := [{ target := ⟨"retained", 1⟩, evidence := ⟨"test/assumption", 1⟩
                    facilities := [.reliableRetry, .durablePending, .occurrenceIdentity, .independentFlows] }] }
-  let consumer := InteractionGraph.Node.receiver samples.direction.target
+  let consumer := InteractionGraph.Node.transform samples.target
   p.flows.size == 2 && (channel.assess p.flows).toOption.any (·.selected?.isNone) &&
   ((Cohesive.Infra.retainedChannel deployment.infrastructure.processes).assess p.flows).toOption.any (·.selected?.isSome) &&
   (p.graph.incoming consumer).any (·.origin == .event StockReserved) &&
@@ -95,7 +95,7 @@ private def review := flow "test/review" 1 from reviews to replenish
   requires { delivery := .atLeastOnce, recovery := .untilSettled }
 
 private def accept (r : Route) (p : Occurrence) := (r.prepare p).toOption.join
-#guard (app.linkReceivers [samples, review]).toOption.any fun p =>
+#guard (app.linkFlows [samples, review]).toOption.any fun p =>
   p.routes[0]?.any fun a => p.routes[1]?.any fun b =>
   (accept a (sample 1)).any fun first => (accept b (sample 1)).any fun second =>
   first.key != second.key &&
@@ -106,9 +106,9 @@ private def accept (r : Route) (p : Occurrence) := (r.prepare p).toOption.join
 -- Invalid input and interruption are separate observations. The second
 -- subscriber still receives its own independently identified invocation.
 private def dispatch (qty : Int) : Except String (Array Observation) := do
-  let p ← app.linkReceivers [samples, review]
+  let p ← app.linkFlows [samples, review]
   p.dispatch (sample qty) fun key _ =>
-    if key.flow == samples.direction.target then throw "lost acknowledgement" else pure true
+    if key.flow == samples.target then throw "lost acknowledgement" else pure true
 
 #guard (dispatch 0).toOption.any fun results => match results.toList with
   | [.invalid _ (.invalidInput _), .finished _ (.workflow "applied" false)] => true
@@ -125,10 +125,10 @@ private def startWith (w : Workflow Item Decision) :=
   flow "test/start" 1 from depletionRequests to w
     requires { delivery := .atLeastOnce }
 
-#guard (app.linkReceivers [startWith stale]).toOption.isNone
-#guard (app.linkReceivers [startWith other]).toOption.isNone
-#guard (app.linkReceivers [samples, samples]).toOption.isNone
-#guard (service.linkReceivers [samples]).toOption.isNone
+#guard (app.linkFlows [startWith stale]).toOption.isNone
+#guard (app.linkFlows [startWith other]).toOption.isNone
+#guard (app.linkFlows [samples, samples]).toOption.isNone
+#guard (service.linkFlows [samples]).toOption.isNone
 
 -- Declaring a vocabulary cannot stand in for a publication site.
 private def silent : Transition InventoryItem Adjustment ReserveResult [StockReserved, StockDepleted] :=
@@ -146,15 +146,15 @@ private def silentApp : Application :=
              workflows := [replenish], queries := [],
              apis := [{ endpoints := [.jsonLines "stock" stockSummary] }] }
 #guard silentApp.checkLinks.isOk
-#guard (silentApp.linkReceivers [missingSite]).toOption.isNone
-#guard (app.linkReceivers [missingSite]).toOption.isNone
+#guard (silentApp.linkFlows [missingSite]).toOption.isNone
+#guard (app.linkFlows [missingSite]).toOption.isNone
 
 -- Projection arithmetic remains subject to the existing admission rules.
 private def arithmetic := flow "test/double" 1 from reservationEvents as fact
   to recordDemand(fact.sku) { units := fact.quantity + fact.quantity, bulk := false }
   requires { delivery := .atLeastOnce }
 
-#guard (app.linkReceivers [arithmetic]).toOption.isNone
+#guard (app.linkFlows [arithmetic]).toOption.isNone
 
 -- Invalid command keys and wrong binders fail while elaborating the DSL.
 example : True := by

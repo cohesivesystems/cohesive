@@ -489,15 +489,27 @@ scoped syntax "from" term:max "join" term:max "on" cohesiveExpr
 scoped syntax atomic("from" ident "in") term:max ("where" cohesiveExpr)?
   "select" projectionFields : relationBody
 
+/-- A reusable selection. The binder has an input shape but no source identity. -/
+scoped syntax "relation" "fun" ident ":" term:max "=>" "{" ("where" cohesiveExpr)?
+  "select" projectionFields "}" : term
+
+private def selection (row : Ident) (condition : Option (TSyntax `cohesiveExpr))
+    (fs : TSyntax `projectionFields) : MacroM (Term × Term) := do
+  let pred ← match condition with
+    | some test => boundExpr row none test
+    | none => `(Expr.lit (k := flag) true)
+  return (pred, ← joinFields row none fs)
+
 /-- Positive relational queries over snapshot and temporal sources. -/
 scoped syntax "relation" "{" relationBody "}" : term
 
 macro_rules
   | `(relation { from $row:ident in $src:term $[where $p:cohesiveExpr]? select $fs:projectionFields }) => do
-    let pred ← match p with
-      | some condition => boundExpr row none condition
-      | none => `(Expr.lit (k := flag) true)
-    `(($src).select $pred $(← joinFields row none fs))
+    let (pred, columns) ← selection row p fs
+    `(($src).select $pred $columns)
+  | `(relation fun $row:ident : $s:term => { $[where $p:cohesiveExpr]? select $fs:projectionFields }) => do
+    let (pred, columns) ← selection row p fs
+    `(Transform.mk (input := $s) $pred $columns)
   | `(relation { scan }) => `(Query.scan)
   | `(relation { from $q:term $[where $p:cohesiveExpr]? select $fs:projectionFields }) => do
     let pred ← match p with

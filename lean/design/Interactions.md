@@ -143,7 +143,11 @@ does not create a message. State mutation remains internal to the entity
 authority. A result port describes the logical value on completion, without
 promising completion or a committed write.
 
-`send.connect recv` accepts only an output and an input. It checks nominal
+An output port plays the role of a `Source` and an input port the role of a
+`Sink`. These are aliases for `Port .output` and `Port .input`. A single
+transition accepts a command at one port and publishes facts at others.
+
+`source.connect sink` accepts only an output and an input. It checks nominal
 role, exact revision, producer filter, constraints and structural type,
 including nested layouts and enum cases. On success it returns a Lean function
 that transports the value by equality of its types. It never stores a closure
@@ -163,7 +167,7 @@ second list of nodes and wires.
 ## First-class flows and channel capabilities
 
 [Stage 3](https://github.com/cohesivesystems/cohesive/issues/1194) introduces
-a **flow** as one named direction from an output port to an input port.
+a **flow** as one named composition from a source port to a sink port.
 A **channel** supplies a set of alternative configurations for carrying flows.
 A **delivery** is a runtime occurrence. Retrying a delivery does not create a
 new flow. One transition can publish to multiple independent consumers. A
@@ -247,10 +251,13 @@ channels for one flow and automatic placement remain planned.
 
 [Stage 4](https://github.com/cohesivesystems/cohesive/issues/1197) introduced
 typed event receivers. [Stage 5](https://github.com/cohesivesystems/cohesive/issues/1199)
-moves the computation into a reusable relation. A stream supplies committed
-observations. A relation selects and transforms rows. A flow names the
-destination and the delivery requirements. The receiver is the graph node
-where those rows become invocations. A channel realizes a checked direction.
+moved the computation into a reusable relation.
+[Stage 8](https://github.com/cohesivesystems/cohesive/issues/1209)
+links the entire composition. Its source is the output of an exact publisher
+or change projection. Its sink is the actual command or workflow input.
+The intermediate transformation can drop a row or produce one result row.
+The flow owns the routing identity, input mapping and delivery requirements.
+A channel realizes the named composition.
 
 The [fulfillment example](../Examples/Receivers.lean) declares two private
 operations without adding public routes. It replaces the earlier
@@ -260,14 +267,17 @@ operations without adding public routes. It replaces the earlier
 def reservationEvents := StreamRelation.events StockReserved takeStock
 
 /-- Exclude a non-stock SKU and compute a reusable demand classification. -/
-def demandSamples := relation {
-  from fact in reservationEvents
+def classifyDemand := relation fun fact : StockReserved.fields => {
   where (fact.sku == "NONSTOCK") == false
   select { sku := fact.sku, units := fact.quantity, bulk := 10 <= fact.quantity }
 }
 
+/-- The same classification is available for temporal and snapshot queries. -/
+def demandSamples := reservationEvents.through classifyDemand
+
 /-- The destination sees just the selected fields. -/
-def samples := flow "restock/samples" 1 from demandSamples as sample
+def samples := flow "restock/samples" 1
+  from reservationEvents through classifyDemand as sample
   to recordDemand(sample.sku) { units := sample.units, bulk := sample.bulk }
   requires { delivery := .atLeastOnce, settlement := .commandOnce }
 
@@ -281,13 +291,13 @@ def depletionRequests := relation {
 def depleted := flow "restock/depleted" 1 from depletionRequests to replenish
   requires { delivery := .atLeastOnce, settlement := .admissionOnce }
 
-def plan := app.linkReceivers [samples, depleted]
+def plan := app.linkFlows [samples, depleted]
 ```
 
 ```mermaid
 flowchart LR
-    takeStock --> StockReserved --> samples --> recordDemand
-    takeStock -->|last unit| StockDepleted --> depleted --> replenish
+    takeStock --> StockReserved --> classifyDemand -->|samples| recordDemand
+    takeStock -->|last unit| StockDepleted --> depletionRequests -->|depleted| replenish
     replenish --> requestReview
 ```
 
@@ -299,6 +309,55 @@ all ten also starts replenishment. A pending review can lead to a domain
 rejection even after successful input validation. The example processes
 events in emission order for simulation. Independent consumers cannot assume
 the other one has finished.
+
+### Reuse a transformation before binding it
+
+A [Transform](../Cohesive/Relations/Mapping.lean) takes input and output
+shapes. Its predicate and column mapping contain no source, clock or
+destination. Only selected fields are available to the next stage.
+
+```lean
+def bulkItems := relation fun sample : classifyDemand.result => {
+  where sample.bulk == true
+  select { item := sample.sku }
+}
+
+def bulk := classifyDemand.compose bulkItems
+def bulkSnapshot := bulk.over (Query.scan : Query StockReserved.fields StockReserved.fields)
+def bulkStream := reservationEvents.through bulk
+
+def review := flow "restock/bulk" 1
+  from reservationEvents through bulk to replenish
+  requires { delivery := .atLeastOnce, settlement := .admissionOnce }
+```
+
+The final declaration can also say `from bulkStream to replenish`.
+`Transform.compose_apply`, `Transform.associative` and `Transform.fusion`
+prove row and snapshot equivalence, including dropped and repeated rows.
+The temporal interpreter keeps the full original occurrence for replay.
+The [composition tests](../Examples/Proofs/Composition.lean) compare executable
+bindings for an inline relation and its named equivalent. Equivalent results
+alone do not imply identical serialized expressions for arbitrary rewrites.
+
+Each named flow gets one fused transformation site in the graph. It includes
+the final argument projection, so the predicate can read the original fact
+while the destination mapping sees only the selected columns. Two named
+compositions can share both outer ports and still settle independently.
+Sharing a transformation in Lean does not allocate a queue, establish a
+checkpoint between stages or cause the host to cache intermediate rows.
+Multi-input joins, stateful windows and feedback need additional execution
+semantics and remain outside this single-occurrence fragment.
+
+### SDK migration
+
+Use `Application.linkFlows` on authored `RelationalFlow` values in place of
+`linkReceivers`. Direct imports move from `Portable.Receiver` and
+`Syntax.Receiver` to `Portable.RelationalFlow` and `Syntax.RelationalFlow`
+under `Cohesive`. The `flow … from … to …` syntax still works.
+`InteractionGraph.linkFlows` continues to support direct port connections.
+Inspection now exposes `flow.source`, `flow.sink`, `declaration.location`
+and the `transform` site. The lowered deployment still uses the existing
+`postgres-serial/14` selection, command key and argument expressions.
 
 ### Which observations count?
 
@@ -352,7 +411,7 @@ currently contains just selection, projection and destination binding.
 
 ### Linking, admission and reference execution
 
-* The [DSL](../Cohesive/Syntax/Receiver.lean) uses the existing typed path
+* The [DSL](../Cohesive/Syntax/RelationalFlow.lean) uses the existing typed path
   and expression elaborators. The binder names the only available input.
   Supply a complete flat record in target declaration order. Command keys
   must select text. The trusted partition comes from the application.
@@ -363,17 +422,19 @@ currently contains just selection, projection and destination binding.
   payload. In the destination `projection` it means the selected row.
 * The [linker](../Cohesive/Portable/Link.lean) checks the full producer and
   target definitions against the same catalog as API endpoints. An unused
-  event declaration cannot supply an output. A receiver node accepts the
-  selected occurrence through a checked flow and issues an ordinary call.
+  event declaration cannot supply an output. The [flow linker](../Cohesive/Portable/Flow.lean)
+  checks the source against the transformation input, then the transformed
+  invocation against the sink. The original event and command can have
+  different layouts. Missing, ambiguous or incompatible ports fail linking.
   Inspect `plan.graph` and pass `plan.flows` to channel assessment. A
   successful link says nothing about transport availability.
-* [Route.prepare](../Cohesive/Portable/Receiver.lean) ignores unrelated facts,
+* [Route.prepare](../Cohesive/Portable/RelationalFlow.lean) ignores unrelated facts,
   rejects foreign scope, stale contracts and missing occurrence IDs, then
   applies the projection and target input checks. The commit authority must
   supply the publication and a stable identity for each individual emission.
   A successful decision can still roll back. Supply it only after commit.
 * `plan.dispatch publication step` simulates one delivery to each matching
-  receiver in declaration order. The supplied step interpreter owns state and
+  composition in declaration order. The supplied step interpreter owns state and
   commits. Workflow starts use `Workflow.run` with its existing limitations.
   Atomic and scheduled targets requiring another interpreter stop explicitly.
   A failed validation, a completed invocation and an interrupted interpreter
@@ -572,6 +633,12 @@ loses multiplicity and fails the history requirement even when durable.
   motivate keeping stable source identity and settlement evidence separate.
   Empty windows and prepared invocations establish no durable progress.
 
+* [RelationQueryBindingFlowAnalyzer](../../src/Cohesive.Relations/IR/RelationQueryBindingFlowAnalyzer.cs)
+  replaces the input environment with the projected binding. Lean enforces
+  that same visibility through the output index of `Transform`. The
+  [reaction analysis tests](../../src/Cohesive.Tests/Machines/MachineReactionAnalysisTests.cs)
+  motivate exact revisions and unambiguous recovery identities. Each named
+  Lean flow already owns a separate subscriber and receipt history.
 * [MachineReaction](../../src/Cohesive.Processes/Machines/MachineReaction.cs)
   links a committed movement to an exact transition through a pure projection.
   [MachineReactionInvocation](../../src/Cohesive.Storage/Processes/MachineReactionInvocation.cs)

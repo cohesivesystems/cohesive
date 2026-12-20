@@ -36,8 +36,8 @@ inductive Node where
   | subscription (consumer : Ref)
   /-- Stored point projection, distinct from its query. -/
   | materialization (query : Ref)
-  /-- Typed mapping from one publication to an invocation, identified by its flow. -/
-  | receiver (flow : Ref)
+  /-- The fused relational computation and invocation projection of one named flow. -/
+  | transform (flow : Ref)
   /-- A stand-alone computation over typed data. -/
   | operator (target : Ref)
   deriving BEq, Lean.ToJson
@@ -129,6 +129,14 @@ structure Port (direction : Direction) where
   producer : Option Node := none
   deriving BEq, Lean.ToJson
 
+/-- A computation acts as a source at an output port. The computation
+itself can also consume values through any of its inputs. -/
+abbrev Source := Port .output
+
+/-- A sink is an input of a computation, including its exact protocol
+boundary, publisher restriction, payload and refinements. -/
+abbrev Sink := Port .input
+
 /-- Why a direct handoff cannot be formed. -/
 inductive Mismatch where
   /-- Different nominal targets or roles. -/
@@ -153,7 +161,7 @@ abbrev Port.Value (p : Port d) : Type :=
 /-- Check a direct output-to-input handoff and transport a typed value using
 the checked equality. This reference interpretation supplies no delivery,
 validation or authorization evidence. No function is stored in the graph. -/
-def Port.connect (send : Port .output) (recv : Port .input) :
+def Port.connect (send : Source) (recv : Sink) :
     Except Mismatch (send.Value → recv.Value) := do
   unless send.boundary == recv.boundary do throw .boundary
   if recv.producer.isSome && send.producer != recv.producer then throw .producer
@@ -169,9 +177,9 @@ structure Computation where
   /-- Identity in this graph. -/
   node : Node
   /-- Values the computation accepts. -/
-  inputs : Array (Port .input) := #[]
+  inputs : Array Sink := #[]
   /-- Values it can provide. -/
-  outputs : Array (Port .output) := #[]
+  outputs : Array Source := #[]
   deriving BEq, Lean.ToJson
 
 /-- Derive the interface of a pure expression directly from its indices.

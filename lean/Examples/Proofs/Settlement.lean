@@ -71,7 +71,7 @@ private def without (f : Channel.Facility) := { retainedVariant with
 
 private def wrong := flow "test/wrong" 1 from depletionRequests to replenish
   requires { delivery := .atLeastOnce, settlement := .commandOnce }
-#guard (app.linkReceivers [wrong]).toOption.isNone
+#guard (app.linkFlows [wrong]).toOption.isNone
 
 private def tuned (p : FlowExecution) (resource : Resource := .postgres database) :=
   { deployment with flows := [bindFlow samples resource p] }

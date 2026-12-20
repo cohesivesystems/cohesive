@@ -66,8 +66,17 @@ structure Requirements where
   settlement : Settlement := .delivery
   deriving BEq, Lean.ToJson
 
-/-- Source declaration. A unique shared boundary can be inferred from the
-two computations. Use an explicit selector for multi-port pairs. -/
+/-- Direct wiring needs a common protocol. A relational flow connects
+two distinct protocols through its own typed transformation site. -/
+inductive Connection where
+  /-- Infer a unique shared boundary or select one explicitly. -/
+  | direct (via : Option Boundary)
+  /-- Consume one occurrence and map it to the destination argument. -/
+  | through (stream : Node)
+  deriving BEq, Lean.ToJson
+
+/-- Name the outer computations. A direct connection can infer a unique shared
+boundary. A relational connection resolves two boundaries independently. -/
 structure Declaration where
   /-- Stable flow name and revision, independent of its channel. -/
   target : IR.Ref
@@ -75,12 +84,12 @@ structure Declaration where
   origin : Node
   /-- Exact owner of the input. -/
   destination : Node
-  /-- Restrict both ends to this protocol role before checking compatibility. -/
-  via : Option Boundary := none
+  /-- Direct handoff or a named composition through a relational computation. -/
+  connection : Connection := .direct none
   /-- Authored obligations for this direction only. -/
   requires : Requirements
   /-- Diagnostic location of this declaration. -/
-  source : String
+  location : String
   deriving BEq, Lean.ToJson
 
 /-- Reasons a logical flow cannot be admitted. -/
@@ -89,7 +98,7 @@ inductive Problem where
   | invalidIdentity
   /-- Each flow name selects one declaration in this scope. -/
   | duplicateIdentity
-  /-- The same output and input cannot be assigned two independent policies. -/
+  /-- The same direct handoff cannot be assigned two independent policies. -/
   | duplicateRoute
   /-- Named order must identify its semantic domain. -/
   | emptyDomain
@@ -128,7 +137,7 @@ def Ordering.valid : Ordering → Bool
 
 end Flow
 
-/-- One checked, directed connection. A request and a response are separate
+/-- One named composition between a source and a sink. A request and a response are separate
 directions. The underlying application owns their correlation and settlement. -/
 structure Flow where
   private mk ::
@@ -136,19 +145,23 @@ structure Flow where
   scope : IR.Ref
   /-- Exact source selectors, requirements and provenance. -/
   declaration : Flow.Declaration
-  /-- Resolved value at the sending computation. -/
-  send : Port .output
-  /-- Resolved input including any publisher restriction. -/
-  receive : Port .input
+  /-- Output of the original producer, before any filtering or projection. -/
+  source : Source
+  /-- Actual destination input after any transformation and argument mapping. -/
+  sink : Sink
   deriving BEq, Lean.ToJson
 
 namespace Flow
 
-/-- Exact port pair, independent of the flow name or whether via was inferred.
-The same route cannot have conflicting demands in one binding. -/
+/-- Inferring a direct boundary or naming it produces the same route.
+Independently named transformations own separate occurrence histories even
+when their outer ports agree. -/
 def sameRoute (f : Flow) (d : Declaration) (role : Boundary) : Bool :=
-  f.declaration.origin == d.origin && f.declaration.destination == d.destination &&
-    f.send.boundary == role
+  match f.declaration.connection, d.connection with
+  | .direct _, .direct _ => f.declaration.origin == d.origin &&
+      f.declaration.destination == d.destination && f.source.boundary == role
+  | .through _, .through _ => f.declaration.target == d.target
+  | _, _ => false
 
 private def resolve (catalog : Array Computation) (n : Node) : Except Problem Computation := do
   let mut found := none
@@ -159,6 +172,21 @@ private def resolve (catalog : Array Computation) (n : Node) : Except Problem Co
   let some c := found | throw (.missing n)
   return c
 
+-- Check each edge independently. Equality of a source row and the eventual
+-- argument would be too strong for projections and too weak for routing.
+private def connect (origin destination : Computation) (via : Option Boundary) :
+    Except Problem (Source × Sink) := do
+  let mut found := none
+  for source in origin.outputs do
+    if via.all (· == source.boundary) then
+      for sink in destination.inputs do
+        if sink.boundary == source.boundary then
+          if found.isSome then throw .ambiguous
+          found := some (source, sink)
+  let some (source, sink) := found | throw .disconnected
+  let _ ← (source.connect sink).mapError Problem.incompatible
+  return (source, sink)
+
 private def linkOne (scope : IR.Ref) (catalog : Array Computation) (d : Declaration)
     (prior : Array Flow) : Except Problem Flow := do
   unless validRef scope && validRef d.target do throw .invalidIdentity
@@ -168,27 +196,23 @@ private def linkOne (scope : IR.Ref) (catalog : Array Computation) (d : Declarat
     if ms == 0 || d.requires.ordering == .unordered then throw .invalidReplay
   let origin ← resolve catalog d.origin
   let destination ← resolve catalog d.destination
-  -- Never choose by declaration order, or silently skip an unresolved pair.
-  let mut found := none
-  for send in origin.outputs do
-    if d.via.all (· == send.boundary) then
-      for recv in destination.inputs do
-        if recv.boundary == send.boundary then
-          if found.isSome then throw .ambiguous
-          found := some (send, recv)
-  let some (send, recv) := found | throw .disconnected
-  if d.requires.settlement != .delivery then
-    let .receiver _ := d.destination | throw (.invalidSettlement d.requires.settlement)
-    let .occurrence _ := send.boundary | throw (.invalidSettlement d.requires.settlement)
-    unless destination.outputs.any (fun port =>
-      match port.boundary, d.requires.settlement with
-      | .argument (.definition .transition _), .commandOnce
-      | .argument (.definition .workflow _), .admissionOnce => true
-      | _, _ => false) do throw (.invalidSettlement d.requires.settlement)
-  let _ ← (send.connect recv).mapError Problem.incompatible
-  if prior.any (·.sameRoute d send.boundary) then
+  let (source, sink) ← match d.connection with
+    | .direct via => do
+      unless d.requires.settlement == .delivery do
+        throw (.invalidSettlement d.requires.settlement)
+      connect origin destination via
+    | .through stream => do
+      let stage ← resolve catalog (.transform d.target)
+      let (source, _) ← connect origin stage (some (.occurrence stream))
+      let (_, sink) ← connect stage destination (some (.argument d.destination))
+      match d.destination, d.requires.settlement with
+      | .definition .transition _, .commandOnce | .definition .workflow _, .admissionOnce
+      | _, .delivery => pure ()
+      | _, settlement => throw (.invalidSettlement settlement)
+      pure (source, sink)
+  if prior.any (·.sameRoute d source.boundary) then
     throw .duplicateRoute
-  return ⟨scope, d, send, recv⟩
+  return ⟨scope, d, source, sink⟩
 
 /-- Link a set of named directions against a standalone computation catalog.
 Retain author order, reject conflicting policies and return no partial graph. -/

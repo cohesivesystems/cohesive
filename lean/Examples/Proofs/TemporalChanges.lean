@@ -23,17 +23,17 @@ private def observe (order : String) : Except String (Option Occurrence) := do
   (moved.observe scope app.partition p).toOption.join.any fun row =>
     row.origin.sameReplay p && row.value == ("new", ())
 
-private def route := app.linkReceivers [checkOrder]
+private def route := app.linkFlows [checkOrder]
 #guard route.toOption.any fun linked =>
   (linked.graph.incoming (.changes reassignments.target)).any (·.use == .projects) &&
   linked.routes[0]?.any fun r => (observe "new").toOption.join.any fun p =>
     (r.prepare p).toOption.join.any fun i => i.key.origin == p.identity &&
-      i.key.flow == checkOrder.direction.target
+      i.key.flow == checkOrder.target
 
 -- Sharing a projection with a materialized subscription adds no second
 -- change producer. Both consumers see the exact same occurrence type.
 private def subscribed : Application := { app with apis := reviewApi :: app.apis }
-#guard (subscribed.linkReceivers [checkOrder]).toOption.any fun linked =>
+#guard (subscribed.linkFlows [checkOrder]).toOption.any fun linked =>
   let stream := InteractionGraph.Node.changes reassignments.target
   (linked.graph.incoming stream).size == 1 && (linked.graph.outgoing stream).size == 2
 

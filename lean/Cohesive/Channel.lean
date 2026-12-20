@@ -59,7 +59,7 @@ inductive Invalid where
   | mixedScopes
   /-- An already bound flow identity was supplied again. -/
   | duplicateFlow (target : IR.Ref)
-  /-- Separately linked groups still cannot assign two policies to one port pair. -/
+  /-- Separately linked groups cannot assign two policies to one direct handoff. -/
   | duplicateRoute (target : IR.Ref)
   /-- No valid channel identity or configurations. -/
   | invalidChannel
@@ -144,7 +144,7 @@ def required (f : Flow) (shared : Bool) : List Facility := Id.run do
     | .atMostOnce => [.duplicateSuppression]
     | .protocolExactlyOnce => [.reliableRetry, .duplicateSuppression]
   if r.recovery == .untilSettled then needed := needed ++ [.durablePending]
-  if let .occurrence _ := f.send.boundary then needed := needed ++ [.occurrenceIdentity]
+  if let .occurrence _ := f.source.boundary then needed := needed ++ [.occurrenceIdentity]
   if shared then needed := needed ++ [.independentFlows]
   return (needed ++ settlementNeeds r.settlement).eraseDups
 
@@ -180,7 +180,7 @@ def assess (channel : Channel) (directions : Array Flow) : Except Invalid Report
     if names.any (fun (n : IR.Ref) => n.id == target.id) then throw (.duplicateFlow target)
     for j in [:i] do
       if let some earlier := directions[j]? then
-        if earlier.sameRoute f.declaration f.send.boundary then throw (.duplicateRoute target)
+        if earlier.sameRoute f.declaration f.source.boundary then throw (.duplicateRoute target)
     names := names.push target
   unless Flow.validRef channel.target && !channel.variants.isEmpty do throw .invalidChannel
   let mut results := #[]
@@ -192,7 +192,7 @@ def assess (channel : Channel) (directions : Array Flow) : Except Invalid Report
     let mut rejected := #[]
     for f in directions do
       for gap in gaps v f (directions.size > 1) do
-        rejected := rejected.push (⟨f.declaration.target, f.declaration.source, gap⟩ : Rejection)
+        rejected := rejected.push (⟨f.declaration.target, f.declaration.location, gap⟩ : Rejection)
     results := results.push (⟨v, rejected⟩ : Assessment)
   return ⟨first.scope, channel.target, names, results⟩
 

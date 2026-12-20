@@ -457,9 +457,9 @@ private def finish (app : IR.Application.Definition) (build : Build Unit)
   let vertices := cs.toList.map (·.node) ++ edges.toList.flatMap fun e => [e.origin, e.destination]
   ⟨app.target, vertices.eraseDups.toArray, edges, cs⟩
 
-/-- Static sites contributed by a relational flow. The receiver retains
+/-- Static sites contributed by a relational flow. The flow retains
 its own mapping, while the graph tracks the two protocol boundaries. -/
-structure ReceiverSite where
+structure FlowSite where
   /-- Exact identity of the owning flow. -/
   flow : Ref
   /-- Publication or change projection supplying the relational input. -/
@@ -472,7 +472,7 @@ structure ReceiverSite where
 /-- Interpret the already linked catalog. Deployment inspection supplies
 additional semantic consumers, including subscriptions with no public GET. -/
 def derive (app : IR.Application.Definition) (streams : List Storage.StreamView := [])
-    (views : List IR.Materialization := []) (receivers : List ReceiverSite := []) :
+    (views : List IR.Materialization := []) (flows : List FlowSite := []) :
     Except String InteractionGraph := do
   let mut feeds := []
   let mut stored := []
@@ -483,15 +483,15 @@ def derive (app : IR.Application.Definition) (streams : List Storage.StreamView 
     | .http .. | .view .. | .transaction .. | .admission .. | .jsonLines .. => pure ()
   let streams := feeds.reverse ++ streams
   let views := stored.reverse ++ views
-  for r in receivers do app.checkStream r.stream
-  let subscriptions ← consumers app streams views (receivers.map (·.stream))
+  for r in flows do app.checkStream r.stream
+  let subscriptions ← consumers app streams views (flows.map (·.stream))
   return finish app (streams := streams) (views := views) do
     operations app
     modify (· ++ subscriptions)
-    for r in receivers do
+    for r in flows do
       let site : Site := { source := some r.source }
-      site.add (.stream r.stream) (.receives r.stream) (.receiver r.flow)
-      site.add (.receiver r.flow) .calls r.operation
+      site.add (.stream r.stream) (.receives r.stream) (.transform r.flow)
+      site.add (.transform r.flow) .calls r.operation
 
 end InteractionGraph
 

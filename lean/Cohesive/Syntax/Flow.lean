@@ -26,7 +26,7 @@ macro_rules
         | some r => `(some $r)
         | none => `(none)
       `(({ target := ⟨$id, $rev⟩, origin := $src, destination := $dst,
-            via := $via, requires := $req, source := location% } : Flow.Declaration))
+            connection := .direct $via, requires := $req, location := location% } : Flow.Declaration))
     `([$entries,*])
 
 end Cohesive.Portable

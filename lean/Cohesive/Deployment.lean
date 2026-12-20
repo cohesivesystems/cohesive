@@ -2,7 +2,7 @@ import Cohesive.Publication
 import Cohesive.Backfill
 import Cohesive.Assurance
 import Cohesive.Syntax.DataImport
-import Cohesive.Portable.Receiver
+import Cohesive.Portable.RelationalFlow
 import Cohesive.Channel
 
 /-!
@@ -366,19 +366,19 @@ def FlowExecution.valid (p : FlowExecution) : Bool :=
   0 < p.idleMs && p.idleMs <= flowDelayLimit &&
   0 < p.retryMs && p.retryMs <= p.maxRetryMs && p.maxRetryMs <= flowDelayLimit
 
-/-- A placement and its independent worker policy. The receiver owns only
+/-- A placement and its independent worker policy. The composition owns only
 semantic demands. The compiler derives capability evidence from the resource. -/
 structure FlowBinding where
   /-- The original typed relational direction. -/
-  receiver : Receiver
+  flow : RelationalFlow
   /-- Resource selected to provide capture, dispatch and settlement. -/
   channel : Resource
   /-- Operator tuning for this subscriber. -/
   execution : FlowExecution := {}
 
 /-- Assign a logical direction to a resource without modifying its graph. -/
-def bindFlow (receiver : Receiver) (channel : Resource) (execution : FlowExecution := {}) :
-    FlowBinding := ⟨receiver, channel, execution⟩
+def bindFlow (flow : RelationalFlow) (channel : Resource) (execution : FlowExecution := {}) :
+    FlowBinding := ⟨flow, channel, execution⟩
 
 /-- A source-level binding. The application remains independently exportable. -/
 structure Deployment where
@@ -572,7 +572,7 @@ structure FlowPlan where
   /-- Coherent physical evidence for this binding. -/
   realization : FlowRealization
   /-- Fused predicate and named columns over the source row. -/
-  selection : Receiver.Selection
+  selection : RelationalFlow.Selection
   /-- Exact transition or workflow. -/
   operation : IR.Ref
   /-- Result field selecting a command key. Workflows have no key. -/
@@ -605,11 +605,11 @@ def retainedChannel (engine : ProcessExecution) : Channel := {
 -- progress rule, remove directions reachable only from outside the remaining
 -- set. A nonempty fixed point contains a potential cycle, even across a
 -- workflow command or compensation arm.
-private def checkFeedback (plan : Receiver.Plan) : Except String Unit := do
+private def checkFeedback (plan : RelationalFlow.Plan) : Except String Unit := do
   let mut remaining := plan.routes
   for _ in [:remaining.size] do
     let next := remaining.filter fun r => (remaining.any fun upstream =>
-      let op := upstream.receiver.site.operation
+      let op := upstream.flow.declaration.destination
       let source := r.flow.declaration.origin
       op == source || (plan.graph.outgoing op).any fun e =>
         e.use == .calls && e.destination == source)
@@ -624,12 +624,12 @@ private def Deployment.prepareFlows (d : Deployment) : Except String (List FlowP
     throw "relational flows require durable command receipts"
   let some primary := d.infrastructure.coordinator? | throw "missing flow coordinator"
   for binding in d.flows do
-    let id := binding.receiver.direction.target.id
+    let id := binding.flow.target.id
     unless binding.execution.valid do throw s!"{id}: invalid flow execution policy"
     let .postgres p := binding.channel | throw s!"{id}: unsupported flow channel"
     unless p == primary do
       throw s!"{id}: flow channel requires the exact PostgreSQL coordinator"
-  let plan ← d.application.linkReceivers (d.flows.map (·.receiver))
+  let plan ← d.application.linkFlows (d.flows.map (·.flow))
   checkFeedback plan
   let channel := retainedChannel d.infrastructure.processes
   let report ← (channel.assess plan.flows).mapError (Lean.toJson · |>.compress)
@@ -638,10 +638,10 @@ private def Deployment.prepareFlows (d : Deployment) : Except String (List FlowP
   let mut plans := #[]
   for route in plan.routes, binding in d.flows do
     let decl := route.flow.declaration
-    let .definition _ operation := route.receiver.site.operation | throw "missing flow destination"
+    let .definition _ operation := decl.destination | throw "missing flow destination"
     if route.mapping.key.isNone && (d.infrastructure.processes matches .hostLocal) then
       throw s!"{decl.target.id}: flow workflow requires durable admission"
-    plans := plans.push (⟨decl.target, route.receiver.relation.source, decl.requires,
+    plans := plans.push (⟨decl.target, route.composition.relation.source, decl.requires,
       binding.execution, ⟨primary.connection, selected⟩, route.selection,
       operation, route.mapping.key, route.mapping.arguments⟩ : FlowPlan)
   return plans.toList
@@ -913,7 +913,7 @@ def Deployment.interactions (d : Deployment) : Except String InteractionGraph :=
   let _ ← d.prepare
   let streams := (d.infrastructure.streamStores?.getD []).map (·.view)
   let views ← d.infrastructure.materializations.mapM fun store => IR.Materialization.lower store.model
-  InteractionGraph.derive (← d.application.lower) streams views (d.flows.map (·.receiver.site))
+  InteractionGraph.derive (← d.application.lower) streams views (d.flows.map (·.flow.site))
 
 /-- Conditional storage satisfaction. The exact witnesses must cover all obligations
 in order and their runtime checks and residual premises must hold. This makes no
