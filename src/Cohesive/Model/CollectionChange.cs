@@ -24,11 +24,35 @@ public abstract partial record ObservationChange
         /// <summary>Only inserted, deleted, changed or explicitly repositioned children.</summary>
         public ImmutableArray<Child> Edits { get; }
 
+        // Copy contiguous ranges into the new immutable snapshot. No sibling values are inspected.
+        internal static ImmutableArray<T> Splice<T>(ImmutableArray<T> rows, int? from, int? to, T value)
+        {
+            if (from is null) return rows.Insert(to!.Value, value);
+            if (to is null) return rows.RemoveAt(from.Value);
+            if (from == to) return rows.SetItem(from.Value, value);
+
+            var copy = rows.ToArray();
+            if (from < to)
+                Array.Copy(copy, from.Value + 1, copy, from.Value, to.Value - from.Value);
+            else
+                Array.Copy(copy, to.Value, copy, to.Value + 1, from.Value - to.Value);
+            copy[to.Value] = value;
+            return System.Runtime.InteropServices.ImmutableCollectionsMarshal.AsImmutableArray(copy);
+        }
+
         internal ObservationValue Apply(ObservationValue before)
         {
             if (before.Kind != ObservationValueKind.Array || before.Array.Length != OriginalLength)
                 throw new ArgumentException("Collection edit requires its original array length.", nameof(before));
             var rows = before.Array;
+            if (Edits is [var single])
+            {
+                var prior = single.From is int index ? rows[index] : ObservationValue.Undefined;
+                if (single.From.HasValue && ChildKey(prior, Identity) != single.Key)
+                    throw new ArgumentException("Collection edit does not match the original child.", nameof(before));
+                var value = single.To.HasValue ? ObservationValue.Changes.Apply(prior, single.Change) : default;
+                return ObservationValue.FromImmutableArray(Splice(rows, single.From, single.To, value));
+            }
             var length = OriginalLength;
             foreach (var edit in Edits)
                 length += edit.From is null ? 1 : edit.To is null ? -1 : 0;

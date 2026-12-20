@@ -285,7 +285,6 @@ public sealed partial class RootedRelation<TResult>
         // A declined fast path may have filled a partial cache.
         if (next is not null)
         {
-            next.Rows.Clear();
             next.Orders.Clear();
             next.Reused = 0;
         }

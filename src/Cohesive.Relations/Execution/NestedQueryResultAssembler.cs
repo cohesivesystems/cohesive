@@ -62,7 +62,7 @@ public static class NestedQueryResultAssembler
         }
 
         // Identity breaks ties even when the child DTO omits the key.
-        static int Compare((string Key, long Rank) a, (string Key, long Rank) b) =>
+        internal static int Compare((string Key, long Rank) a, (string Key, long Rank) b) =>
             a.Rank != b.Rank ? a.Rank.CompareTo(b.Rank) : StringComparer.Ordinal.Compare(a.Key, b.Key);
 
         internal ObservationValue Finish(QueryResultCollectionAssembly collection,
@@ -74,7 +74,7 @@ public static class NestedQueryResultAssembler
                 capture?.Add([]);
                 return ObservationValue.FromImmutableArray([]);
             }
-            var field = values.Count > 1 ? collection.OrderBy?.Segments[0].Segment : null;
+            var field = values.Count > 1 || capture is not null ? collection.OrderBy?.Segments[0].Segment : null;
             long Rank(ObservationValue value) => field is null ? 0 : value.GetProperty(field).GetInt64();
             if (prior.IsDefaultOrEmpty)
             {

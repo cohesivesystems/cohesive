@@ -11,17 +11,19 @@ public sealed partial class RootedRelation<TResult>
 {
     readonly Lazy<IndependentCollections?> independent;
 
+    internal readonly record struct CachedChild(int Position, ObservationValue Input, string Key, ObservationValue Row);
+
     // Each differential page has exactly one root. Keep only the last successful page,
     // and never mutate the previous snapshot during an attempted refresh.
     internal sealed class ProjectionCache
     {
-        internal readonly Dictionary<(int Collection, string Source), (ObservationValue Input, string Key, ObservationValue Row)> Rows;
-        internal readonly List<ImmutableArray<(string Key, long Rank)>> Orders;
+        internal ImmutableDictionary<(int Collection, string Source), CachedChild> Rows;
+        internal List<ImmutableArray<(string Key, long Rank)>> Orders;
         internal readonly Dictionary<RelationQueryInputId, AcquiredInput> Inputs;
 
         internal ProjectionCache()
         {
-            Rows = [];
+            Rows = ImmutableDictionary<(int, string), CachedChild>.Empty;
             Orders = [];
             Inputs = [];
         }
@@ -33,16 +35,18 @@ public sealed partial class RootedRelation<TResult>
             Rows = prior.Rows;
             Orders = prior.Orders;
             Inputs = new(prior.Inputs) { [input] = replacement };
+            Occurrences = prior.Occurrences;
             Reused = Rows.Count;
         }
 
+        internal long Occurrences;
         internal int Reused;
     }
 
     // A left traversal can multiply the flat relation without changing any sibling's values.
     // Prove that each projected field belongs to exactly one branch before removing that product.
     sealed partial class IndependentCollections(NestedQueryResultAssembly assembly, Branch parent, Branch[] children,
-        ShapeGraph graph, Shape shape)
+        ShapeGraph graph, Shape shape, CompiledRelationQueryPlan plan)
     {
         internal static IndependentCollections? Compile(CompiledRelationQueryPlan plan)
         {
@@ -121,7 +125,7 @@ public sealed partial class RootedRelation<TResult>
             }
             if (branches.Values.Distinct().Count() != children.Count + 1) return null;
             var graph = plan.Provenance.ShapeDocuments.Single(d => d.Graph.Id == result.Shape.GraphId).Graph;
-            return new(result, parent, [.. children], graph, graph.GetShape(result.Shape.ShapeId));
+            return new(result, parent, [.. children], graph, graph.GetShape(result.Shape.ShapeId), plan);
         }
 
         // Count traversal occurrences, including repeated uses of shared targets. Tight bounds
@@ -135,6 +139,7 @@ public sealed partial class RootedRelation<TResult>
             foreach (var child in children)
                 occurrences += (long)inputs[child.Start].Rows.Length * (1 + child.Lookups.Count);
             if (occurrences > limit) return null;
+            var retained = next?.Rows.ToBuilder();
 
             var targets = new Dictionary<ValueBindingId, (PageInput Input, Dictionary<string, int> Index)>();
             foreach (var branch in children.Prepend(parent))
@@ -183,7 +188,7 @@ public sealed partial class RootedRelation<TResult>
                         {
                             token.ThrowIfCancellationRequested();
                             items[i].Add(old.Key, old.Row);
-                            cache.Rows.Add((i, source.Id), (source.Value, old.Key, old.Row));
+                            retained!.Add((i, source.Id), new(child, source.Value, old.Key, old.Row));
                             cache.Reused++;
                             continue;
                         }
@@ -195,7 +200,7 @@ public sealed partial class RootedRelation<TResult>
                         {
                             // A retained child must not pin the projection buffer of its former siblings.
                             row = ObservationValue.FromOwnedObject(new(row.Fields!, StringComparer.Ordinal));
-                            cache.Rows.Add((i, source.Id), (source.Value, key, row));
+                            retained!.Add((i, source.Id), new(child, source.Value, key, row));
                         }
                         items[i].Add(key, row);
                     }
@@ -206,6 +211,11 @@ public sealed partial class RootedRelation<TResult>
                 var document = fields.Finish();
                 if (!ObservationValidator.TryValidateAgainstShape(document, shape, out _, graph)) return null;
                 documents[position++] = document;
+            }
+            if (next is not null)
+            {
+                next.Rows = retained!.ToImmutable();
+                next.Occurrences = occurrences;
             }
             return documents;
 

@@ -83,12 +83,11 @@ sealed record RootedDtoProjection<TResult>(
                 { Format: PrimitiveFormat.None } scalar || index < 0)
                 return null;
             var target = property.PropertyType;
-            if (!DefaultClrTypeRefMapper.TryMapScalarTypeKind(target, out var kind) || kind != scalar.Kind
-                || (target != typeof(string) && target != typeof(int) && target != typeof(long) && target != typeof(bool))
+            if (!DirectScalar(target, scalar.Kind)
                 || DefaultObservationValueConverterCache.GetStrict(target) is not { } read) return null;
             var value = Expression.ArrayIndex(slots, Expression.Constant(index));
             var acceptsNull = field.Nullability == FieldNullability.Nullable && !target.IsValueType;
-            guard = Expression.AndAlso(guard, ScalarCheck(value, kind, acceptsNull));
+            guard = Expression.AndAlso(guard, ScalarCheck(value, scalar.Kind, acceptsNull));
             bindings.Add(property, Expression.Invoke(Expression.Constant(read), value));
         }
         if (scalarFields.Count != 0) return null;
@@ -133,9 +132,38 @@ sealed record RootedDtoProjection<TResult>(
 
     // Patching an observation skips the DTO round trip. Auto-properties alone do
     // not prove that its constructor preserves the inputs or leaves children alone.
-    internal static HashSet<string> DirectTextMembers()
+    internal static HashSet<string> DirectTextMembers() => DirectProperties(typeof(TResult))
+        .Where(p => p.PropertyType == typeof(string))
+        .Select(DefaultClrTypeRefMapper.GetSerializedMemberName).ToHashSet(StringComparer.Ordinal);
+
+    static bool DirectScalar(Type type, ScalarTypeKind kind) =>
+        (type == typeof(string) || type == typeof(int) || type == typeof(long) || type == typeof(bool))
+        && DefaultClrTypeRefMapper.TryMapScalarTypeKind(type, out var mapped) && mapped == kind;
+
+    internal static bool DirectChildren(string name, TypeDefinition.Structural child)
     {
-        var type = typeof(TResult);
+        if (JsonSerializerOptions.Default.RespectNullableAnnotations
+            || JsonSerializerOptions.Default.RespectRequiredConstructorParameters) return false;
+        var property = DirectProperties(typeof(TResult))
+            .FirstOrDefault(p => DefaultClrTypeRefMapper.GetSerializedMemberName(p) == name);
+        if (property is null) return false;
+        var type = property.PropertyType;
+        Type? item = null;
+        if (type.IsSZArray) item = type.GetElementType();
+        else if (type.IsGenericType && (type.GetGenericTypeDefinition() == typeof(List<>)
+            || type.GetGenericTypeDefinition() == typeof(IReadOnlyList<>)))
+            item = type.GetGenericArguments()[0];
+        if (item is null) return false;
+        var members = DirectProperties(item);
+        return members.Length == child.Fields.Length && child.Fields.All(f =>
+            f.Cardinality == FieldCardinality.Single && f.Constraints.IsEmpty
+            && f.Type is ScalarTypeRef { Format: PrimitiveFormat.None } scalar
+            && members.FirstOrDefault(p => DefaultClrTypeRefMapper.GetSerializedMemberName(p) == f.Name.Value)
+                ?.PropertyType is { } target && DirectScalar(target, scalar.Kind));
+    }
+
+    static PropertyInfo[] DirectProperties(Type type)
+    {
         if (!RuntimeFeature.IsDynamicCodeSupported || PlainProperties(type) is not { } properties
             || type.GetConstructors() is not [var constructor]
             || constructor.GetParameters().Length != properties.Length)
@@ -151,8 +179,7 @@ sealed record RootedDtoProjection<TResult>(
         }
         if (!Cohesive.Authoring.ExpressionLowerer.TryVerifyDirectConstructorProjection(constructor, [.. members], out _))
             return [];
-        return properties.Where(p => p.PropertyType == typeof(string))
-            .Select(DefaultClrTypeRefMapper.GetSerializedMemberName).ToHashSet(StringComparer.Ordinal);
+        return properties;
     }
 
     static bool CustomPolicy(MemberInfo member, bool allowName = false) => member.CustomAttributes.Any(a =>

@@ -54,6 +54,62 @@ public sealed class RootedDifferentialTests
     public sealed record Route(string Id, VisitItem[] Visits);
 
     [Fact]
+    public async Task HiddenChildEditsSurviveOwnerMoveDeletionAndLaterFullProjection()
+    {
+        var root = new Load("a", "x", "US", 0);
+        var other = new Load("b", "x", "US", 1);
+        stops.AddRange([new("1", "a", 3), new("2", "a", 2), new("3", "a", 1)]);
+        var state = Search().Differentiate<Load>(new(1, 3, 10), Expr.Gt(Expr.Field("Amount"), Expr.Const(0)));
+        state = (await state.ApplyAsync(null, root, Sources())).Next;
+        state = (await state.ApplyAsync(null, other, Sources())).Next;
+        var opening = state;
+        var moved = stops[0] with { LoadId = "b" };
+        var transfer = await state.ApplyAsync(stops[0], moved, Sources());
+        Assert.Single(transfer.Next.Documents);
+        Assert.IsType<ObservationChange.Replace>(Assert.Single(Children(transfer, "b").Edits).Change);
+        stops[0] = moved;
+        var last = stops[2];
+        stops[2] = last with { Rank = 2 };
+        var rerank = await transfer.Next.ApplyAsync(last, stops[2], Sources());
+        Assert.IsType<ObservationChange.Unchanged>(rerank.Documents);
+        await Assert.ThrowsAsync<ArgumentException>(() => rerank.Next.ApplyAsync(last, null, Sources()));
+        var activated = await rerank.Next.ApplyAsync(root, root with { Amount = 2 }, Sources());
+        var items = activated.Next.Documents["a"].GetProperty("Stops").Array;
+        Assert.Equal(["2", "3"], items.Select(i => i.GetProperty("Id").GetRequiredString()).ToArray());
+        Assert.All(items, i => Assert.Equal(2, i.GetProperty("Rank").GetInt64()));
+
+        var fork = await opening.ApplyAsync(root, root with { Amount = 2 }, Sources());
+        Assert.Equal(3, fork.Next.Documents["a"].GetProperty("Stops").Array.Length);
+        Assert.Empty(fork.Next.Documents["b"].GetProperty("Stops").Array);
+    }
+
+    public sealed class AbsoluteItem(string id, int rank)
+    {
+        public string Id { get; init; } = id;
+        public int Rank { get; init; } = Math.Abs(rank);
+    }
+
+    public sealed record AbsoluteDocument(string Id, AbsoluteItem[] Stops);
+
+    [Fact]
+    public async Task ChildChangesRespectCustomItemConstruction()
+    {
+        var branch = RelationQuery.Expression().Rooted<Load>(l => l.Id);
+        var children = branch.Children<Stop>(s => s.LoadId);
+        var plan = branch.Project<AbsoluteDocument>().Identity(d => d.Id)
+            .Collection(d => d.Stops, children, s => s.Id, i => i.Id,
+                item => item.Field(i => i.Rank, children, s => s.Rank)).BuildRelation(new("Absolute"));
+        var bindings = new RootedPageSources().Bind<Stop>((_, _) => Task.FromResult(stops.ToArray()));
+        var old = new Stop("1", "a", 2);
+        stops.Add(old);
+        var initial = await plan.Differentiate<Load>(new(1, 3, 10))
+            .ApplyAsync(null, new Load("a", "x", "US", 1), bindings);
+        stops[0] = old with { Rank = -5 };
+        var changed = await initial.Next.ApplyAsync(old, stops[0], bindings);
+        Assert.Equal(5, Assert.Single(changed.Next.Documents["a"].GetProperty("Stops").Array).GetProperty("Rank").GetInt64());
+    }
+
+    [Fact]
     public async Task RenamePreservesChildStorageAndAdvancesFilteredStateAndEvidence()
     {
         var root = new Load("a", "x", "US", 5);

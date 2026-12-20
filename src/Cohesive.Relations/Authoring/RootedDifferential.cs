@@ -169,8 +169,11 @@ public sealed class RootedDifferential<TRoot, TResult> where TRoot : class where
             if (old is not null)
             {
                 Accumulate(old, -1);
-                if (route.Direction == RelationshipTraversalDirection.Forward
-                    && relation.TryPatchParent(inputEdit, sources, old.Cache, out var patched, out var delta))
+                RootedRelation<TResult>.ProjectionCache patched;
+                ObservationChange delta;
+                if (inputEdit is not null && (route.Direction == RelationshipTraversalDirection.Forward
+                    ? relation.TryPatchParent(inputEdit, sources, old.Cache, out patched, out delta)
+                    : relation.TryPatchChild(inputEdit, sources, old.Cache, limits, out patched, out delta)))
                 {
                     var input = wasVisible ? previous : old.Predicate!.Input;
                     var value = ObservationValue.Changes.Apply(input, delta);
