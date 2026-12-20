@@ -122,7 +122,22 @@ counts these hits. The previous order is retained for surviving keys at the same
 rank. New or reranked keys are sorted and merged using ordinal identity for ties.
 Children with further lookups require fresh projection because the lookup result
 can change independently. The cache uses memory proportional to retained rows.
-Only new lookup keys require provider calls. Validation, DTO materialization
-and comparison still process the affected page. Changed arrays still require
+Only new lookup keys require provider calls. The general path validates, materializes
+and compares the affected page. Changed arrays still require
 linear space to hold the new snapshot. Shared targets can occupy space in
 multiple root snapshots.
+
+### Parent-only lookup edits
+
+Renaming an existing carrier in the Load Search example changes a parent string
+field. When the compiler proves the children are independent, the in-memory
+interpreter can apply the edit to each affected document without walking its
+stops. Filters and groups still see the updated name. A later stop change
+uses the renamed carrier, and the old snapshot remains available.
+
+This path requires an unchanged lookup identity, a terminal forward relationship,
+a verified direct DTO constructor and unconstrained mapped text fields with
+non-null new values. Inserts, deletes, custom construction, detailed evaluation
+telemetry and unsupported shapes use the general path. The retained snapshot
+still grows with the number of children. The rename cost scales with the number
+of affected parents.
