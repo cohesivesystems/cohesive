@@ -37,6 +37,7 @@ public sealed partial class PostgresProcessDurableStore : IProcessDurableStore, 
     readonly NpgsqlDataSource dataSource;
     readonly PostgresProcessDurableStoreOptions options;
     readonly PostgresProcessDurableStoreSql sql;
+    readonly PostgresProcessDurableStorePaging paging = new();
 
     /// <summary>Creates a PostgreSQL Process durability authority over a caller-owned data source.</summary>
     /// <param name="dataSource">Caller-owned PostgreSQL connection pool.</param>
@@ -92,6 +93,10 @@ public sealed partial class PostgresProcessDurableStore : IProcessDurableStore, 
         ArgumentNullException.ThrowIfNull(context);
         context.ThrowIfCancellationRequested();
         var cancellationToken = context.CancellationToken;
+        // Decide at bootstrap, never in a mutation. The clause only affects new page tables.
+        var compression = options.PreferLz4PageCompression && await SupportsLz4Async(cancellationToken).ConfigureAwait(false)
+            ? " COMPRESSION lz4"
+            : string.Empty;
         await using (var command = dataSource.CreateCommand($$"""
             CREATE SCHEMA IF NOT EXISTS {{options.QualifiedSchema}};
             CREATE TABLE IF NOT EXISTS {{options.QualifiedTable}} (
@@ -104,7 +109,7 @@ public sealed partial class PostgresProcessDurableStore : IProcessDurableStore, 
             CREATE TABLE IF NOT EXISTS {{options.QualifiedPageTable}} (
                 authority_id text NOT NULL,
                 page_fingerprint text NOT NULL,
-                content bytea NOT NULL,
+                content bytea{{compression}} NOT NULL,
                 content_bytes integer NOT NULL CHECK (content_bytes > 0),
                 created_at timestamptz NOT NULL,
                 PRIMARY KEY (authority_id, page_fingerprint),
@@ -278,14 +283,13 @@ public sealed partial class PostgresProcessDurableStore : IProcessDurableStore, 
             .ConfigureAwait(false);
         var execute = PostgresNpgsqlExecution.CreateTransactionExecutor(connection, transaction);
         var root = await LoadRootAsync(execute, instanceId, cancellationToken).ConfigureAwait(false);
-        var reference = root is null
+        var loaded = root is null ? null
+            : await LoadAggregateAsync(execute, instanceId, root, cancellationToken).ConfigureAwait(false);
+        var reference = loaded is null
             ? new InMemoryProcessDurableStore()
             : new InMemoryProcessDurableStore(new(
                 schemaVersion: ProcessDurableStoreDocument.CurrentSchemaVersion,
-                aggregates:
-                [
-                    await LoadAggregateAsync(execute, instanceId, root, cancellationToken).ConfigureAwait(false)
-                ]));
+                aggregates: [loaded]));
         var providerNow = await ReadProviderNowAsync(connection, transaction, cancellationToken).ConfigureAwait(false);
         var providerContext = context with { TimeProvider = new FixedTimeProvider(providerNow) };
         var result = await operation(reference, providerContext).ConfigureAwait(false);
@@ -306,16 +310,18 @@ public sealed partial class PostgresProcessDurableStore : IProcessDurableStore, 
                 "A PostgreSQL Process-store operation must retain exactly its addressed aggregate.");
         }
 
-        var paged = PostgresProcessDurableStorePaging.Page(replacement[0], options);
-        if (root is not null
-            && string.Equals(root.AggregateFingerprint, paged.AggregateFingerprint, StringComparison.Ordinal)
-            && root.IsTerminal == paged.IsTerminal)
+        // Every mutation published by the reference store advances its storage revision.
+        // A replay can return an older receipt, so compare the current aggregate, not the
+        // returned snapshot. Older roots still need their discovery flag repaired by CAS.
+        if (root is not null && loaded?.Revision == replacement[0].Revision
+            && root.IsTerminal == PostgresProcessDurableStorePaging.IsTerminal(replacement[0]))
         {
             await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
             return result;
         }
 
-        await PersistMissingPagesAsync(execute, paged, cancellationToken).ConfigureAwait(false);
+        var paged = PostgresProcessDurableStorePaging.Page(replacement[0], options);
+        await PersistMissingPagesAsync(transaction, execute, paged, cancellationToken).ConfigureAwait(false);
         var stored = await execute(
                 root is null
                     ? sql.InsertRoot(options.AuthorityId, instanceId.Value, paged)
@@ -326,6 +332,19 @@ public sealed partial class PostgresProcessDurableStore : IProcessDurableStore, 
             throw new PostgresProcessDurableStoreConcurrencyException(instanceId);
         await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
         return result;
+    }
+
+    async Task<bool> SupportsLz4Async(CancellationToken cancellationToken)
+    {
+        // Older PostgreSQL versions have no row for this setting. Builds without
+        // LZ4 omit it from the server's supported compression methods.
+        await using var command = dataSource.CreateCommand("""
+            SELECT EXISTS (
+                SELECT 1 FROM pg_catalog.pg_settings
+                WHERE name = 'default_toast_compression' AND 'lz4' = ANY(enumvals)
+            )
+            """);
+        return await command.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false) is true;
     }
 
     async Task MigrateLegacyDocumentAsync(OperationContext context)
@@ -391,7 +410,7 @@ public sealed partial class PostgresProcessDurableStore : IProcessDurableStore, 
                 continue;
             }
 
-            await PersistMissingPagesAsync(execute, paged, cancellationToken).ConfigureAwait(false);
+            await PersistMissingPagesAsync(transaction, execute, paged, cancellationToken).ConfigureAwait(false);
             var inserted = await execute(
                     sql.InsertRoot(options.AuthorityId, aggregate.InstanceId.Value, paged),
                     cancellationToken)
@@ -469,7 +488,7 @@ public sealed partial class PostgresProcessDurableStore : IProcessDurableStore, 
                     $"Process aggregate '{instanceId.Value}' retained malformed or duplicate page '{fingerprint}'.");
             }
         }
-        var aggregate = PostgresProcessDurableStorePaging.Reconstruct(
+        var aggregate = paging.Reconstruct(
             aggregateFingerprint: root.AggregateFingerprint,
             aggregateBytes: root.AggregateBytes,
             manifest: root.PageManifest,
@@ -483,33 +502,35 @@ public sealed partial class PostgresProcessDurableStore : IProcessDurableStore, 
         return aggregate;
     }
 
+    // At most 1 MiB of copied content per submission with the default 64 KiB page limit.
+    internal const int MaximumPagesPerBatch = 16;
+
     async ValueTask PersistMissingPagesAsync(
+        NpgsqlTransaction transaction,
         PostgresNpgsqlCommandExecutor execute,
         PostgresProcessDurablePagedAggregate aggregate,
         CancellationToken cancellationToken)
     {
-        var byFingerprint = aggregate.Pages
-            .GroupBy(static page => page.Fingerprint, StringComparer.Ordinal)
-            .ToImmutableDictionary(
-                static group => group.Key,
-                static group => group.First(),
-                StringComparer.Ordinal);
-        ImmutableArray<string> fingerprints = [.. byFingerprint.Keys.Order(StringComparer.Ordinal)];
+        var unique = aggregate.Pages
+            .DistinctBy(static page => page.Fingerprint, StringComparer.Ordinal)
+            .OrderBy(static page => page.Fingerprint, StringComparer.Ordinal)
+            .ToArray();
+        ImmutableArray<string> fingerprints = [.. unique.Select(static page => page.Fingerprint)];
         var retained = await execute(
                 sql.FindPages(options.AuthorityId, fingerprints),
                 cancellationToken)
             .ConfigureAwait(false);
-        HashSet<string> existing = retained.Rows
-            .Select(static row => (string)row[0]!)
-            .ToHashSet(StringComparer.Ordinal);
-        foreach (var pair in byFingerprint.OrderBy(static pair => pair.Key, StringComparer.Ordinal))
+        var existing = retained.Rows.Select(static row => (string)row[0]!).ToHashSet(StringComparer.Ordinal);
+        // All writers acquire page keys in the same order, including across batch boundaries.
+        // The caller publishes the root only after all submissions have completed on its transaction.
+        var missing = unique.Where(page => !existing.Contains(page.Fingerprint));
+        foreach (var pages in missing.Chunk(MaximumPagesPerBatch))
         {
-            if (existing.Contains(pair.Key))
-                continue;
-            _ = await execute(
-                    sql.InsertPage(options.AuthorityId, pair.Value),
-                    cancellationToken)
-                .ConfigureAwait(false);
+            cancellationToken.ThrowIfCancellationRequested();
+            await using var batch = new NpgsqlBatch(transaction.Connection, transaction);
+            foreach (var page in pages)
+                batch.BatchCommands.Add(sql.InsertPage(options.AuthorityId, page));
+            await batch.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
         }
     }
 

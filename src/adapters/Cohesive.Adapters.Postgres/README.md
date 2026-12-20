@@ -1093,6 +1093,26 @@ ordinal storage differs. Compilation, fixture setup, population and serializatio
 results concern attributed query rows, separately from entity snapshot metadata and value-only ingestion.
 
 
+## Durable page writes
+
+New page tables prefer LZ4 compression for the content column when PostgreSQL supports it.
+Set `PreferLz4PageCompression = false` on `PostgresProcessDurableStoreOptions` to inherit the database
+default. Existing tables keep their settings. [Page boundaries and batching](INTERNALS.md#process-durability-authority)
+reduce repeated writes while preserving atomic publication, canonical evidence and older manifests.
+
+## Repeated durable process reads
+
+Each PostgreSQL store instance keeps a weak reference to its most recently decoded aggregate and canonical
+bytes. Every operation reads the current root and pages, enforces size limits and checks all fingerprints.
+A byte-for-byte match can reuse the complete immutable document. When a lease changes or one new commit
+arrives, the reader can also [reuse identical receipt snapshots](INTERNALS.md#process-durability-authority).
+The complete history must still pass aggregate validation. Collection, restart or a different history
+shape falls back to a full decode. Worker lease and fence checks use the current transaction and provider clock.
+
+A load or replay with unchanged aggregate storage revision and terminal flag skips replacement paging.
+Every published mutation advances that revision. Changes and repairs to the terminal discovery flag
+still use the physical root compare-and-swap. The page format and recovery evidence are unchanged.
+
 ## Fenced process effect commits
 
 For a process and its entities sharing one `NpgsqlDataSource`, bind the snapshot supplied to the durable runtime's
