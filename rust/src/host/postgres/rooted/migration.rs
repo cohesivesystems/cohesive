@@ -37,7 +37,7 @@ impl MigrationPlan {
                 &mut tx,
                 "public",
                 &scan.table,
-                vec![scan.key.clone()],
+                scan.keys.clone(),
                 scan.columns.clone(),
             )
             .await?;
@@ -122,20 +122,56 @@ impl MigrationPlan {
     }
 }
 
-// Keep metadata and rows in disjoint native key domains. A BSON integer
-// can never equal the text key "0". Never coerce JSON numbers through f64.
-fn document(key: &str, value: &Json) -> Result<Document> {
+// Construct BSON directly so field names never trigger Extended JSON conversions
+// and integers never pass through f64.
+fn record(value: &Json) -> Result<Document> {
     let mut row = Document::new();
     for (field, v) in value.as_object().ok_or("expected record")? {
-        let scalar = match v {
+        let value = match v {
             Json::String(s) => Bson::String(s.clone()),
             Json::Bool(b) => Bson::Boolean(*b),
             Json::Number(n) => Bson::Int64(n.as_i64().ok_or("invalid integer")?),
+            Json::Array(items) => Bson::Array(
+                items
+                    .iter()
+                    .map(|item| record(item).map(Bson::Document))
+                    .collect::<Result<_>>()?,
+            ),
             _ => return Err("unexpected destination value".into()),
         };
-        row.insert(field, scalar);
+        row.insert(field, value);
     }
-    Ok(doc! {"_id":key, "row":row})
+    Ok(row)
+}
+
+impl Cut {
+    // Keep the singleton text key. Composite keys are native documents, with
+    // a fixed field order, in a separate domain from the integer checkpoint.
+    fn document(&self, (extent, key): (&str, &str), row: &Json) -> Result<Document> {
+        let id = if self.rows.len() == 1 {
+            Bson::String(key.to_owned())
+        } else {
+            Bson::Document(doc! {"extent":extent, "key":key})
+        };
+        Ok(doc! {"_id":id, "row":record(row)?})
+    }
+
+    fn identity<'a>(&'a self, actual: &'a Document) -> Result<(&'a str, &'a str)> {
+        let error = "invalid candidate key or checkpoint";
+        if self.rows.len() == 1 {
+            let extent = self.rows.keys().next().ok_or(error)?;
+            return Ok((extent, actual.get_str("_id").map_err(|_| error)?));
+        }
+        let id = actual.get_document("_id").map_err(|_| error)?;
+        // BSON object keys are order-sensitive in MongoDB.
+        if !id.keys().map(String::as_str).eq(["extent", "key"]) {
+            return Err(error.into());
+        }
+        Ok((
+            id.get_str("extent").map_err(|_| error)?,
+            id.get_str("key").map_err(|_| error)?,
+        ))
+    }
 }
 
 struct Candidate {
@@ -172,19 +208,15 @@ impl Candidate {
 
     // Enumerate the entire candidate, including extra keys. A crash may
     // leave exact writes from the next page ahead of the durable cursor.
-    async fn compare(
-        &self,
-        completed: usize,
-        size: usize,
-    ) -> Result<std::collections::HashSet<String>> {
+    async fn compare(&self, completed: usize, size: usize) -> Result<Vec<bool>> {
         let allowed = self
             .cut
-            .rows
             .iter()
             .take(completed + size)
-            .map(|(key, row)| (key.as_str(), row))
+            .enumerate()
+            .map(|(index, (key, row))| (key, (index, row)))
             .collect::<std::collections::BTreeMap<_, _>>();
-        let mut seen = std::collections::HashSet::new();
+        let mut seen = vec![false; allowed.len()];
         let checkpoint = self.checkpoint(completed);
         let mut metadata = false;
         let mut cursor = self
@@ -201,22 +233,14 @@ impl Candidate {
                 metadata = true;
                 continue;
             }
-            let key = actual
-                .get_str("_id")
-                .map_err(|_| "invalid candidate key or checkpoint")?;
-            let expected = allowed.get(key).ok_or("unexpected candidate key")?;
-            if actual != document(key, expected)? || !seen.insert(key.to_owned()) {
-                return Err(format!("candidate mismatch for {key}"));
+            let key = self.cut.identity(&actual)?;
+            let &(index, expected) = allowed.get(&key).ok_or("unexpected candidate key")?;
+            if seen[index] || actual != self.cut.document(key, expected)? {
+                return Err(format!("candidate mismatch for {key:?}"));
             }
+            seen[index] = true;
         }
-        if !metadata
-            || self
-                .cut
-                .rows
-                .keys()
-                .take(completed)
-                .any(|k| !seen.contains(k))
-        {
+        if !metadata || seen[..completed].contains(&false) {
             return Err("incomplete candidate generation".into());
         }
         Ok(seen)
@@ -234,7 +258,7 @@ impl Candidate {
             .ok()
             .and_then(|n| usize::try_from(n).ok())
             .ok_or("invalid migration checkpoint")?;
-        let total = self.cut.rows.len();
+        let total = self.cut.len();
         if completed > total
             || (completed != total && !completed.is_multiple_of(size))
             || saved != self.checkpoint(completed)
@@ -246,18 +270,18 @@ impl Candidate {
         }
         let seen = self.compare(completed, size).await?;
         let initial = completed;
-        let mut pending = self.cut.rows.iter().skip(completed);
+        let mut pending = self.cut.iter().enumerate().skip(completed);
         for _ in 0..pages.unwrap_or(usize::MAX) {
             if completed == total {
                 break;
             }
             let next = total.min(completed + size);
-            for (key, row) in pending.by_ref().take(next - completed) {
+            for (index, (key, row)) in pending.by_ref().take(next - completed) {
                 // The complete scan above validated every replay. Never
                 // replace an occupied key, even under a competing writer.
-                if !seen.contains(key) {
+                if !seen.get(index).copied().unwrap_or(false) {
                     self.store
-                        .insert_one(document(key, row)?)
+                        .insert_one(self.cut.document(key, row)?)
                         .await
                         .map_err(|_| "candidate write failed")?;
                 }
@@ -272,6 +296,7 @@ impl Candidate {
             }
             completed = next;
         }
+        drop(pending);
         if initial != completed && completed == total {
             self.compare(completed, 0).await?;
         }

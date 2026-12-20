@@ -11,9 +11,14 @@ LEAN = Path(__file__).resolve().parents[2] / "lean"
 def exercise(host, url, sql, directory, mongo):
     """Compare against Lean, then independently mutate and inspect the candidate."""
     with tempfile.TemporaryDirectory() as tmp:
-        artifact = Path(tmp) / "summary.cohesive"
-        subprocess.run([host.with_name("cohesive"), "migration", "Examples/Migration.lean", artifact],
-                       cwd=LEAN, check=True, timeout=90)
+        def build(example, count):
+            artifact = Path(tmp) / f"{example}.cohesive"
+            subprocess.run([host.with_name("cohesive"), "migration", f"Examples/{example}.lean", artifact],
+                           cwd=LEAN, check=True, timeout=90)
+            lines = subprocess.check_output(["lake", "env", "lean", "-DwarningAsError=true",
+                                             f"Tests/{example}.lean"], cwd=LEAN, text=True).splitlines()
+            assert len(lines) == count
+            return artifact, [json.loads(line) for line in lines]
 
         def run(*args, error=None, data=None):
             result = subprocess.run([host, "migration", artifact, *args],
@@ -26,20 +31,28 @@ def exercise(host, url, sql, directory, mongo):
             assert not result.returncode, result.stderr
             return json.loads(result.stdout)
 
-        vectors = subprocess.check_output(["lake", "env", "lean", "-DwarningAsError=true",
-                                          "Tests/Migration.lean"], cwd=LEAN, text=True).splitlines()
-        assert len(vectors) == 8
-        for line in vectors:
-            snapshot, expected = json.loads(line)
-            if expected is None:
-                run("preview", data=json.dumps(snapshot), error="Error")
-            else:
-                preview = run("preview", data=json.dumps(snapshot))
-                assert preview["rows"] == {row["id"]: row for row in expected}
-        snapshot, expected = json.loads(vectors[0])
-        baseline = run("preview", data=json.dumps(snapshot))
-        snapshot["orders"].reverse()
-        assert run("preview", data=json.dumps(snapshot)) == baseline
+        def compare(vectors):
+            def keyed(rows):
+                return {row["id"]: row for row in rows}
+
+            for snapshot, expected in vectors:
+                if expected is None:
+                    run("preview", data=json.dumps(snapshot), error="Error")
+                    continue
+                actual = run("preview", data=json.dumps(snapshot))
+                if isinstance(expected, list):
+                    assert actual["rows"] == keyed(expected)
+                else:
+                    assert actual["extents"] == {name: keyed(rows) for name, rows in expected.items()}
+            snapshot, _ = vectors[0]
+            baseline = run("preview", data=json.dumps(snapshot))
+            reversed_input = {name: rows[::-1] for name, rows in snapshot.items()}
+            assert run("preview", data=json.dumps(reversed_input)) == baseline
+            return baseline
+
+        artifact, vectors = build("Migration", 8)
+        baseline = compare(vectors)
+        expected = vectors[0][1]
         assert run("explain")["authority"] == "source"
 
         sql("""
@@ -83,3 +96,52 @@ def exercise(host, url, sql, directory, mongo):
         sql("INSERT INTO orders SELECT 'extra-' || n, 'C' FROM generate_series(1,999) n")
         run("start", error="input budget exceeded")
         print("PostgreSQL to MongoDB migration, reference parity, retry and corruption checks passed")
+
+        artifact, vectors = build("OrderSplit", 10)
+        baseline = compare(vectors)
+        assert baseline["pin"]["documents"] == 4
+        explanation = run("explain")
+        assert len(explanation["scans"]) == 3
+        assert [e["identity"] for e in explanation["extents"]] == ["derive", "preserve"]
+        sql("""
+            CREATE TABLE legacy_orders(id text PRIMARY KEY, customer text NOT NULL, name text NOT NULL);
+            CREATE TABLE legacy_lines(id text NOT NULL, owner text NOT NULL, sequence bigint NOT NULL,
+                                      sku text NOT NULL, PRIMARY KEY(owner,id));
+            CREATE TABLE legacy_products(sku text PRIMARY KEY, title text NOT NULL);
+            INSERT INTO legacy_orders VALUES ('19','17','Ada'),('18','17','Grace'),('17','17','Grace');
+            INSERT INTO legacy_lines VALUES ('a','17',2,'A'),('b','17',2,'B'),('c','17',1,'B'),('a','18',1,'A');
+            INSERT INTO legacy_products VALUES ('A','Atlas');
+        """)
+        generations = "db.getCollectionNames().filter(x=>x.startsWith('migration_')).length"
+        before = mongo(generations)
+        run("start", error="conflicting identity 17")
+        sql("UPDATE legacy_orders SET name='Grace'")
+        run("start", error="unresolved required relationship")
+        sql("INSERT INTO legacy_products VALUES ('B','Bolt')")
+        sql("INSERT INTO legacy_lines VALUES ('z','20',3,'A')")
+        run("start", error="unknown owner")
+        assert mongo(generations) == before
+        sql("DELETE FROM legacy_lines WHERE owner='20'")
+        start = run("start")
+        assert start["pin"] == baseline["pin"] and start["completed"] == 1 and not start["verified"]
+        generation = start["generation"]
+        collection = f"db.migration_{generation}"
+        sql("UPDATE legacy_products SET title='Changed' WHERE sku='A'")
+        run("resume", generation, error="cut or checkpoint changed")
+        sql("UPDATE legacy_products SET title='Atlas' WHERE sku='A'")
+        # Replay the first order across the extent boundary after its insert
+        # succeeded but the checkpoint still covers only the customer.
+        first = {"_id": {"extent": "sales/orders", "key": "17"},
+                 "row": baseline["extents"]["sales/orders"]["17"]}
+        mongo(collection + ".insertOne(" + json.dumps(first) + ")")
+        done = run("resume", generation)
+        assert done == dict(start, completed=4, verified=True) == run("verify", generation)
+        docs = json.loads(mongo("JSON.stringify(" + collection + '.find({_id:{$type:"object"}}).toArray())'))
+        assert len(docs) == 4
+        for doc in docs:
+            key = doc["_id"]
+            assert doc["row"] == baseline["extents"][key["extent"]][key["key"]]
+        mongo(collection + '.updateOne({"_id.extent":"sales/orders","_id.key":"17"},'
+              '{$set:{"row.lines.0.title":"Changed"}})')
+        run("verify", generation, error="candidate mismatch")
+        print("Split, shared scans, child joins, all-extent preflight and recovery checks passed")

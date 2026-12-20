@@ -35,7 +35,7 @@ private def names : List Name :=
    ``Wire.Relational.Mode, ``Wire.Relational.Measure, ``Wire.Relational.Node,
    ``Wire.MappingSource, ``Wire.MappingLookup, ``Wire.MappingChildren,
    ``Wire.PageError, ``Wire.PagePosition, ``Wire.HttpPage, ``Wire.RootedSpec,
-   ``Wire.SchemaMapping, ``Wire.MigrationSpec, ``Wire.MigrationPin, ``Wire.MigrationStatus,
+   ``Wire.MigrationIdentity, ``Wire.SchemaMapping, ``Wire.MigrationSpec, ``Wire.MigrationPin, ``Wire.MigrationStatus,
    ``Wire.RootedBackfill, ``Wire.UpdateSpec,
    ``Wire.Relational.QuerySpec, ``Isolation, ``Concurrency, ``Process.WorkflowDurability, ``Repository, ``Application.SubjectCondition, ``Wire.SharedState, ``Wire.OperationSpec,
    ``Application.Method, ``Application.Status, ``Application.RequestBody, ``ErrorBody, ``Application.AdmissionPolicy,

@@ -5,7 +5,7 @@ writer can read the SKU from the row. To fetch that row by reservation ID,
 the repository would need the row before it knew where to look. Changing
 the database cannot supply that missing input.
 
-For moving one versioned extent between stores, see [offline migrations](Migrations.md).
+For splitting, joining and moving versioned extents between stores, see [offline migrations](Migrations.md).
 The source keeps write authority throughout candidate verification.
 
 [Storage](../Cohesive/Storage.lean) separates three questions.

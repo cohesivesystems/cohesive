@@ -364,6 +364,14 @@ fn project_optional<'a>(
     Ok(())
 }
 
+// Ordinary reads can omit unowned children and return null for missing joins.
+// An offline migration must account for all children and resolve every path.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Coverage {
+    Read,
+    Total,
+}
+
 impl RootedPlan {
     /// Verify the artifact, exact operation identity, typed lookup keys,
     /// and uniqueness of the declared input bags and public labels.
@@ -509,8 +517,19 @@ impl RootedPlan {
         &self,
         snapshot: &Object,
         args: &[Option<&str>],
+        window: Window<i64>,
+        ordinals: &[i64],
+    ) -> Check<Mapped> {
+        self.project(snapshot, args, window, ordinals, Coverage::Read)
+    }
+
+    fn project(
+        &self,
+        snapshot: &Object,
+        args: &[Option<&str>],
         mut window: Window<i64>,
         ordinals: &[i64],
+        coverage: Coverage,
     ) -> Check<Mapped> {
         let spec = &self.spec;
         let refs = spec
@@ -540,6 +559,8 @@ impl RootedPlan {
                 }
                 if seen.contains(owner) {
                     owners.entry(owner).or_default().push(item);
+                } else if coverage == Coverage::Total {
+                    return Err(format!("{}: unknown owner {owner} for {key}", child.label));
                 }
             }
             for items in owners.values_mut() {
@@ -611,7 +632,8 @@ impl RootedPlan {
                 link.input.project(*item, &mut row);
             }
             // Reuse the scratch slots across every root and child in this snapshot.
-            project_optional(&root_optional, root, &mut row, &mut matches, None)?;
+            let required = (coverage == Coverage::Total).then(|| text(root, &spec.root.key));
+            project_optional(&root_optional, root, &mut row, &mut matches, required)?;
             for (child, (owners, optional)) in spec.children.iter().zip(&groups) {
                 let items = owners
                     .get(text(root, &spec.root.key))
@@ -620,7 +642,7 @@ impl RootedPlan {
                     .map(|item| {
                         let mut out = Object::new();
                         child.input.project(Some(item), &mut out);
-                        project_optional(optional, item, &mut out, &mut matches, None)?;
+                        project_optional(optional, item, &mut out, &mut matches, required)?;
                         Ok(Json::Object(out))
                     })
                     .collect::<Check<Vec<_>>>()?;

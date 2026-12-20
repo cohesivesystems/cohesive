@@ -617,6 +617,14 @@ pub(crate) struct RootedSpec {
 }
 
 #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub(crate) enum MigrationIdentity {
+    #[serde(rename = "derive")]
+    Derive,
+    #[serde(rename = "preserve")]
+    Preserve,
+}
+
+#[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct SchemaMapping {
     #[serde(rename = "sourceSchema")]
@@ -625,13 +633,14 @@ pub(crate) struct SchemaMapping {
     pub(in crate::plan) target_schema: Target,
     pub(in crate::plan) fields: Shape,
     pub(in crate::plan) key: String,
+    pub(in crate::plan) identity: MigrationIdentity,
     pub(in crate::plan) projection: RootedSpec,
 }
 
 #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct MigrationSpec {
-    pub(in crate::plan) mapping: SchemaMapping,
+    pub(in crate::plan) mappings: Vec<SchemaMapping>,
     pub(in crate::plan) postgres: Vec<crate::plan::codec::placement::RootedTable>,
     pub(in crate::plan) mongo: String,
     #[serde(rename = "pageSize")]
@@ -645,7 +654,7 @@ pub(crate) struct MigrationPin {
     pub(in crate::plan) plan: String,
     pub(in crate::plan) cut: String,
     pub(in crate::plan) projection: String,
-    pub(in crate::plan) roots: u64,
+    pub(in crate::plan) documents: u64,
     #[serde(rename = "pageSize")]
     pub(in crate::plan) page_size: u64,
 }
