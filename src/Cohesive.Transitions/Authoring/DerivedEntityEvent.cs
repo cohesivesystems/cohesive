@@ -162,12 +162,17 @@ internal sealed record EventDeclaration(ShapeId EntityId, ExecutionDefinitionId 
             }
             else if (step is not LetTransitionNode let || !locals.TryGetValue(let.Binding, out path))
                 continue;
-            replay.Add(substitution?.Rewrite(step, path) ?? step);
+            if (substitution is not null)
+            {
+                replay.Add(substitution.Rewrite(step, path, locals));
+                continue;
+            }
+            replay.Add(step);
             foreach (var site in sites[step.Id])
             {
                 var analysis = site.Analysis;
-                if (substitution is null && (analysis.BindingUses.Any(b => b.Binding == TransitionBindingIds.Input) ||
-                    analysis.Requirements.Fields.Any(f => f.Binding == TransitionBindingIds.Input)))
+                if (analysis.BindingUses.Any(b => b.Binding == TransitionBindingIds.Input) ||
+                    analysis.Requirements.Fields.Any(f => f.Binding == TransitionBindingIds.Input))
                     throw new NotSupportedException("Select direct command fields for replay. Whole or nested input reads require an explicit event mapping.");
                 fields?.UnionWith(analysis.Requirements.Parameters);
                 foreach (var local in analysis.Requirements.Bindings)

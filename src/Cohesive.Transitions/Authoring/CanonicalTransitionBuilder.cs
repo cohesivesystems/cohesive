@@ -6,9 +6,14 @@ using Cohesive.Transitions.IR;
 
 namespace Cohesive.Transitions.Authoring;
 
+internal interface ITransitionLocal
+{
+    Expr Read(object owner, TransitionAuthoringScope scope);
+}
+
 /// <summary>Typed authoring handle for one immutable lexical binding in canonical Transition IR.</summary>
 /// <typeparam name="TValue">CLR type projected into the local value contract.</typeparam>
-public sealed class TransitionLocal<TValue>
+public sealed class TransitionLocal<TValue> : ITransitionLocal
 {
     readonly object owner;
     readonly TransitionAuthoringScope scope;
@@ -33,6 +38,17 @@ public sealed class TransitionLocal<TValue>
 
     /// <summary>Canonical expression referencing the complete bound value.</summary>
     public Expr Expression => Expr.BoundValue(Binding);
+
+    /// <summary>References this binding inside a portable transition expression.</summary>
+    /// <exception cref="InvalidOperationException">Read outside a translated expression.</exception>
+    public TValue Value => throw new InvalidOperationException(
+        "A transition local has a value only inside a transition expression.");
+
+    Expr ITransitionLocal.Read(object expectedOwner, TransitionAuthoringScope currentScope)
+    {
+        RequireVisible(expectedOwner, currentScope);
+        return Expression;
+    }
 
     internal void RequireVisible(object expectedOwner, TransitionAuthoringScope currentScope)
     {
@@ -115,7 +131,7 @@ public class TransitionSequenceBuilder<TEntity, TInput, TOutcome>
     {
         ArgumentNullException.ThrowIfNull(fact);
         CheckEvent(fact.Declaration);
-        var mapping = new EventMapping<TEntity, TInput, TFact>(Context.TranslateEventSource);
+        var mapping = new EventMapping<TEntity, TInput, TFact>(source => Context.TranslateEventSource(source, Scope));
         configure?.Invoke(mapping);
         var payload = new DeclaredPayload(fact.Contract.Document,
             (ObjectTypeRef)fact.Contract.Definition.Payload.Contract.Type!,
@@ -133,6 +149,19 @@ public class TransitionSequenceBuilder<TEntity, TInput, TOutcome>
         if (fact.EntityId != Context.EntityId || fact.Owner != Context.ObservationContract)
             throw new ArgumentException("Derived event belongs to another entity.", nameof(fact));
     }
+
+    /// <summary>Names a calculation for reuse in later expressions in this sequence and its descendants.</summary>
+    /// <typeparam name="TValue">Type of the calculated value.</typeparam>
+    /// <param name="name">Unique binding name within the transition.</param>
+    /// <param name="value">Portable calculation evaluated once when this step executes.</param>
+    /// <param name="sourceFile">Source file for provenance.</param>
+    /// <param name="sourceLine">Source line for provenance.</param>
+    /// <param name="sourceMember">Source member for provenance.</param>
+    /// <returns>A symbolic reference to the calculation.</returns>
+    public TransitionLocal<TValue> Let<TValue>(string name, Expression<Func<TEntity, TInput, TValue>> value,
+        [CallerFilePath] string sourceFile = "", [CallerLineNumber] int sourceLine = 0,
+        [CallerMemberName] string sourceMember = "") =>
+        Let(new($"let/{name}"), new(name), value, sourceFile, sourceLine, sourceMember);
 
     /// <summary>Adds one immutable lexical local binding.</summary>
     /// <typeparam name="TValue">CLR type of the local value.</typeparam>
@@ -154,7 +183,7 @@ public class TransitionSequenceBuilder<TEntity, TInput, TOutcome>
         [CallerMemberName] string sourceMember = "")
     {
         ArgumentNullException.ThrowIfNull(value);
-        var expression = Context.Translate(value);
+        var expression = Translate(value);
         var contract = Context.ResolveContract(expression, Context.Contract<TValue>());
         var node = new LetTransitionNode(
             id,
@@ -189,7 +218,7 @@ public class TransitionSequenceBuilder<TEntity, TInput, TOutcome>
         return AddPatch(
             id,
             Context.FieldPath(field),
-            new SetTransitionPatch(Context.Translate(value)),
+            new SetTransitionPatch(Translate(value)),
             Context.Source(sourceFile, sourceLine, sourceMember, $"Set '{id.Value}'"));
     }
 
@@ -319,7 +348,7 @@ public class TransitionSequenceBuilder<TEntity, TInput, TOutcome>
         return AddPatch(
             id,
             Context.FieldPath(field),
-            new IncrementTransitionPatch(Context.Translate(amount)),
+            new IncrementTransitionPatch(Translate(amount)),
             Context.Source(sourceFile, sourceLine, sourceMember, $"Increment '{id.Value}'"));
     }
 
@@ -347,7 +376,7 @@ public class TransitionSequenceBuilder<TEntity, TInput, TOutcome>
         return AddPatch(
             id,
             Context.CollectionFieldPath(field),
-            new AddToSetTransitionPatch(Context.Translate(value)),
+            new AddToSetTransitionPatch(Translate(value)),
             Context.Source(sourceFile, sourceLine, sourceMember, $"Add-to-set '{id.Value}'"));
     }
 
@@ -375,7 +404,7 @@ public class TransitionSequenceBuilder<TEntity, TInput, TOutcome>
         return AddPatch(
             id,
             Context.CollectionFieldPath(field),
-            new AppendTransitionPatch(Context.Translate(value)),
+            new AppendTransitionPatch(Translate(value)),
             Context.Source(sourceFile, sourceLine, sourceMember, $"Append '{id.Value}'"));
     }
 
@@ -413,8 +442,8 @@ public class TransitionSequenceBuilder<TEntity, TInput, TOutcome>
             Context.CollectionFieldPath(field),
             new UpsertOwnedChildTransitionPatch(
                 TransitionAuthoringMemberPath.From(identityField),
-                Context.Translate(identity),
-                Context.Translate(value)),
+                Translate(identity),
+                Translate(value)),
             Context.Source(sourceFile, sourceLine, sourceMember, $"Owned-child upsert '{id.Value}'"));
     }
 
@@ -449,7 +478,7 @@ public class TransitionSequenceBuilder<TEntity, TInput, TOutcome>
             Context.CollectionFieldPath(field),
             new RemoveOwnedChildTransitionPatch(
                 TransitionAuthoringMemberPath.From(identityField),
-                Context.Translate(identity)),
+                Translate(identity)),
             Context.Source(sourceFile, sourceLine, sourceMember, $"Owned-child removal '{id.Value}'"));
     }
 
@@ -463,7 +492,7 @@ public class TransitionSequenceBuilder<TEntity, TInput, TOutcome>
     {
         ArgumentNullException.ThrowIfNull(field);
         ArgumentNullException.ThrowIfNull(value);
-        return AddNamedFieldSet(Context.FieldPath(field), Context.Translate(value), sourceFile, sourceLine, sourceMember);
+        return AddNamedFieldSet(Context.FieldPath(field), Translate(value), sourceFile, sourceLine, sourceMember);
     }
 
     /// <summary>Sets an entity field to a constant with identity <c>set/&lt;field-name&gt;</c>.</summary>
@@ -531,7 +560,7 @@ public class TransitionSequenceBuilder<TEntity, TInput, TOutcome>
         return AddPatch(
             id,
             Context.FieldPath(field),
-            new SetTransitionPatch(Context.Translate(value)),
+            new SetTransitionPatch(Translate(value)),
             Context.Source(sourceFile, sourceLine, sourceMember, $"Set '{id.Value}'"));
     }
 
@@ -643,7 +672,7 @@ public class TransitionSequenceBuilder<TEntity, TInput, TOutcome>
         return AddPatch(
             id,
             Context.FieldPath(field),
-            new IncrementTransitionPatch(Context.Translate(amount)),
+            new IncrementTransitionPatch(Translate(amount)),
             Context.Source(sourceFile, sourceLine, sourceMember, $"Increment '{id.Value}'"));
     }
 
@@ -671,7 +700,7 @@ public class TransitionSequenceBuilder<TEntity, TInput, TOutcome>
         return AddPatch(
             id,
             Context.CollectionFieldPath(field),
-            new AddToSetTransitionPatch(Context.Translate(value)),
+            new AddToSetTransitionPatch(Translate(value)),
             Context.Source(sourceFile, sourceLine, sourceMember, $"Add-to-set '{id.Value}'"));
     }
 
@@ -699,7 +728,7 @@ public class TransitionSequenceBuilder<TEntity, TInput, TOutcome>
         return AddPatch(
             id,
             Context.CollectionFieldPath(field),
-            new AppendTransitionPatch(Context.Translate(value)),
+            new AppendTransitionPatch(Translate(value)),
             Context.Source(sourceFile, sourceLine, sourceMember, $"Append '{id.Value}'"));
     }
 
@@ -737,8 +766,8 @@ public class TransitionSequenceBuilder<TEntity, TInput, TOutcome>
             Context.CollectionFieldPath(field),
             new UpsertOwnedChildTransitionPatch(
                 TransitionAuthoringMemberPath.From(identityField),
-                Context.Translate(identity),
-                Context.Translate(value)),
+                Translate(identity),
+                Translate(value)),
             Context.Source(sourceFile, sourceLine, sourceMember, $"Owned-child upsert '{id.Value}'"));
     }
 
@@ -773,7 +802,7 @@ public class TransitionSequenceBuilder<TEntity, TInput, TOutcome>
             Context.CollectionFieldPath(field),
             new RemoveOwnedChildTransitionPatch(
                 TransitionAuthoringMemberPath.From(identityField),
-                Context.Translate(identity)),
+                Translate(identity)),
             Context.Source(sourceFile, sourceLine, sourceMember, $"Owned-child removal '{id.Value}'"));
     }
 
@@ -823,7 +852,7 @@ public class TransitionSequenceBuilder<TEntity, TInput, TOutcome>
         ArgumentNullException.ThrowIfNull(value);
         ArgumentNullException.ThrowIfNull(configure);
         var source = Context.Source(sourceFile, sourceLine, sourceMember, $"Match '{id.Value}'");
-        var expression = Context.Translate(value);
+        var expression = Translate(value);
         var match = new TransitionMatchBuilder<TEntity, TInput, TOutcome, TValue>(
             Context,
             Scope,
@@ -916,7 +945,7 @@ public class TransitionSequenceBuilder<TEntity, TInput, TOutcome>
         if (Context.EventCatalog is { } catalog && !catalog.ContainsKey(contract))
             throw new ArgumentException("Commands require a typed event contract. Use Transition for external references.", nameof(contract));
         Add(
-            new EmitTransitionNode(id, contract, Context.Translate(payload)),
+            new EmitTransitionNode(id, contract, Translate(payload)),
             Context.Source(sourceFile, sourceLine, sourceMember, $"Emission '{id.Value}'"));
         return this;
     }
@@ -944,7 +973,7 @@ public class TransitionSequenceBuilder<TEntity, TInput, TOutcome>
         ArgumentNullException.ThrowIfNull(machine);
         ArgumentNullException.ThrowIfNull(rejection);
         Add(
-            new MoveMachineTransitionNode(id, machine, edge, Context.Translate(rejection)),
+            new MoveMachineTransitionNode(id, machine, edge, Translate(rejection)),
             Context.Source(sourceFile, sourceLine, sourceMember, $"Machine movement '{id.Value}'"));
         return this;
     }
@@ -969,7 +998,7 @@ public class TransitionSequenceBuilder<TEntity, TInput, TOutcome>
     {
         ArgumentNullException.ThrowIfNull(value);
         Add(
-            new OutcomeTransitionNode(id, disposition, Context.Translate(value)),
+            new OutcomeTransitionNode(id, disposition, Translate(value)),
             Context.Source(sourceFile, sourceLine, sourceMember, $"Outcome '{id.Value}'"));
         return this;
     }
@@ -1055,6 +1084,8 @@ public class TransitionSequenceBuilder<TEntity, TInput, TOutcome>
         Add(new UpdateTransitionNode(id, path, operation), source);
         return this;
     }
+
+    Expr Translate(LambdaExpression expression) => Context.TranslateInScope(expression, Scope);
 
     void RequireLocal<TValue>(TransitionLocal<TValue> local)
     {
@@ -1556,9 +1587,13 @@ internal sealed class TransitionAuthoringContext<TEntity, TInput, TOutcome>
 
     internal ShapeId EntityId => entityShape.Id;
 
-    internal Expr TranslateEventSource(LambdaExpression source) =>
-        source.Parameters.Count == 3 ? translator.TranslateEvent(source) :
-            translator.Translate(Expression.Lambda(source.Body, Expression.Parameter(typeof(TEntity)), source.Parameters[0]));
+    internal Expr TranslateInScope(LambdaExpression expression, TransitionAuthoringScope scope) =>
+        translator.Translate(expression, Owner, scope);
+
+    internal Expr TranslateEventSource(LambdaExpression source, TransitionAuthoringScope? scope = null) =>
+        source.Parameters.Count == 3 ? translator.TranslateEvent(source, Owner, scope) :
+            translator.Translate(Expression.Lambda(source.Body, Expression.Parameter(typeof(TEntity)), source.Parameters[0]),
+                Owner, scope);
 
     internal string ResolveEventMember(LambdaExpression member) =>
         TranslateEventSource(member)

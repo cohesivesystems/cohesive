@@ -246,6 +246,46 @@ OriginalAmount on the event, change the record and replace the emission with
 Map overrides the name convention for that target only. The reducer reads OriginalAmount
 wherever the state update read Amount, including through locals.
 
+### Sharing a calculation between an assignment and an event
+
+Use `Let` when the event records a business quantity that also appears in an assignment.
+Here the debit excludes a separate fee.
+
+```csharp
+using Cohesive.Transitions.Authoring;
+
+var accounts = new DomainModelBuilder().Entity<Account>("accounts");
+var posted = accounts.Event<PaymentPosted>();
+var pay = accounts.Transition<Pay, bool>(new("post"), new("1"), t =>
+{
+    var debit = t.Let("debit", (s, c) => c.Payment.Amount * c.Payment.ExchangeRate);
+
+    t.Set(s => s.Balance, (s, c) => s.Balance - debit.Value - c.Fee)
+        .Emit(posted, e => e
+            .Map(f => f.Debit, debit)
+            .Map(f => f.Currency, c => c.Payment.Currency))
+        .Return(true);
+});
+
+record Account(decimal Balance);
+record Pay(Payment Payment, decimal Fee);
+record Payment(decimal Amount, decimal ExchangeRate, string Currency);
+record PaymentPosted(decimal Debit, decimal Fee, string Currency);
+```
+
+For a balance of 300, a payment of 100 EUR at 1.15 and a fee of 5, the event contains
+`PaymentPosted(115, 5, "EUR")`. The balance falls by 120 to 180. Fee comes from the
+matching command property. Replay sets the balance to `s.Balance - f.Debit - f.Fee`
+without recomputing the conversion.
+
+The transition evaluates the calculation once when it reaches Let. Use `debit.Value`
+inside a translated expression or pass `debit` directly to Map. Reading Value as ordinary
+CLR code throws. A handle belongs to its declaring transition and is visible only in
+that sequence and descendant branches. Give each binding a unique name.
+
+Replay keeps any locals still required after substituting event fields. A separate use of
+the original amount or rate in another assignment still needs an event source.
+
 ### Storing a computed result
 
 A typed event can retain a calculation instead of the inputs used to obtain it. Both selectors

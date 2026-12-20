@@ -112,7 +112,7 @@ internal sealed class EventSubstitution(ExecutionDefinitionId id, Expr populatio
         return false;
     }
 
-    internal TransitionNode Rewrite(TransitionNode step, FieldPath affected)
+    internal TransitionNode Rewrite(TransitionNode step, FieldPath affected, Dictionary<ValueBindingId, FieldPath> locals)
     {
         Expr RewriteValue(Expr expr)
         {
@@ -130,6 +130,12 @@ internal sealed class EventSubstitution(ExecutionDefinitionId id, Expr populatio
                 throw new EventMappingException(EventMappingException.Replay, id, path.ToString(),
                     $"The update to '{affected}' requires this command path. Map it or the complete expression that uses it.");
             }
+            // Trace only dependencies that survive substitution. A recorded local
+            // replaces the whole calculation, including any private operands.
+            if (expr is BindingExpr local)
+                locals.TryAdd(local.Binding, affected);
+            if (expr is FieldExpr { Binding: { } binding })
+                locals.TryAdd(binding, affected);
             return expr switch
             {
                 BinaryExpr b => b with { Left = RewriteValue(b.Left), Right = RewriteValue(b.Right) },

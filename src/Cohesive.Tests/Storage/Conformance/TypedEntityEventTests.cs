@@ -26,7 +26,8 @@ public sealed class TypedEntityEventTests
             .Set(s => s.Balance, (s, c) => s.Balance - c.Amount * c.ExchangeRate)
             .Emit(fact, map).Return(true));
 
-    static void CheckReplay<TInput>(Transition<Account, TInput, bool> producer, object expectedPayload, object? command = null)
+    static void CheckReplay<TInput>(Transition<Account, TInput, bool> producer, object expectedPayload, object? command = null,
+        decimal expectedBalance = 185)
     {
         var policy = EntityRuntime.For(Accounts).EventSourced().Record(producer).Events!;
         var prior = Accounts.Definition.CreateState("a", ObservationValue.FromObject(new Account(300)).Fields!).Snapshot;
@@ -39,7 +40,7 @@ public sealed class TypedEntityEventTests
             PortableValue.Concrete(plan.Definition.Input, input),
             PortableValue.Concrete(plan.Definition.Observation, prior.Observation.Value));
         var after = TransitionStateProjector.ApplyToEntity(Accounts.Definition, "a", decision, prior).Snapshot;
-        Assert.Equal(ObservationValue.FromObject(new Account(185)), after.Observation.Value);
+        Assert.Equal(ObservationValue.FromObject(new Account(expectedBalance)), after.Observation.Value);
         var entry = policy.Prepare(opening, new(after) { Decision = decision });
         Assert.Equal(ObservationValue.FromObject(expectedPayload), entry.Fact!.Value);
         Assert.Equal(after, policy.Apply(opening, entry).State);
@@ -268,5 +269,114 @@ public sealed class TypedEntityEventTests
         Assert.Collection(decision.Emissions,
             fact => Assert.Equal(ObservationValue.FromObject(new PostedToLedger(100, "cash")), fact.Payload.Value),
             original => Assert.Equal(ObservationValue.FromObject(new Account(300)), original.Payload.Value));
+    }
+
+    public sealed record ChargedPayment(Payment Payment, decimal Fee);
+    public sealed record PaymentPosted(decimal Debit, decimal Fee, string Currency);
+
+    [Fact]
+    public void SharedCalculationRecordsTheConvertedPaymentIndependentlyOfFees()
+    {
+        var posted = Accounts.Event<PaymentPosted>();
+        var command = Accounts.Transition<ChargedPayment, bool>(new("pay"), new("1"), t =>
+        {
+            var debit = t.Let("debit", (s, c) => c.Payment.Amount * c.Payment.ExchangeRate);
+            t.Set(s => s.Balance, (s, c) => s.Balance - debit.Value - c.Fee)
+                .Emit(posted, e => e
+                    .Map(f => f.Debit, debit)
+                    .Map(f => f.Currency, c => c.Payment.Currency))
+                .Return(true);
+        });
+        CheckReplay(command, new PaymentPosted(115, 5, "EUR"),
+            new ChargedPayment(new Payment(100, 1.15m, "EUR", "private"), 5), expectedBalance: 180);
+        var body = command.Compile().Plan!.Definition.Body.Steps;
+        var local = Assert.Single(body.OfType<LetTransitionNode>());
+        var assignment = Assert.Single(body.OfType<UpdateTransitionNode>());
+        Assert.Equal(Expr.Sub(Expr.Sub(Expr.Field("Balance"), Expr.BoundValue(local.Binding)), Expr.Param("Fee")),
+            Assert.IsType<SetTransitionPatch>(assignment.Operation).Value);
+        var payload = Assert.IsType<CallExpr>(Assert.Single(body.OfType<EmitTransitionNode>()).Payload);
+        Assert.Contains(Expr.BoundValue(local.Binding), payload.Arguments);
+        var replay = command.DerivedEvent!.Evolution.GetDefinition<TransitionDefinition>();
+        Assert.Empty(replay.Body.Steps.OfType<LetTransitionNode>());
+        var update = Assert.Single(replay.Body.Steps.OfType<UpdateTransitionNode>());
+        Assert.Equal(Expr.Sub(Expr.Sub(Expr.Field("Balance"), Expr.Param("Debit")), Expr.Param("Fee")),
+            Assert.IsType<SetTransitionPatch>(update.Operation).Value);
+    }
+
+    [Fact]
+    public void SubstitutionDropsPrivateOperandsButRetainsDependentCalculations()
+    {
+        var command = Accounts.Transition<Payment, bool>(new("pay"), new("1"), t =>
+        {
+            var amount = t.Let("amount", (s, c) => c.Amount);
+            var debit = t.Let("debit", (s, c) => amount.Value * c.ExchangeRate);
+            var balance = t.Let("balance", (s, c) => s.Balance - debit.Value);
+            t.Set(new("write"), s => s.Balance, balance)
+                .Emit(Accounts.Event<Converted>(), e => e.Map(f => f.ConvertedAmount, c => debit.Value))
+                .Return(true);
+        });
+        CheckReplay(command, new Converted(115, "EUR"));
+        var replay = command.DerivedEvent!.Evolution.GetDefinition<TransitionDefinition>();
+        var retained = Assert.Single(replay.Body.Steps.OfType<LetTransitionNode>());
+        Assert.Equal(Expr.Sub(Expr.Field("Balance"), Expr.Param("ConvertedAmount")), retained.Value);
+    }
+
+    [Fact]
+    public void ARecordedLocalDoesNotCoverOtherUsesOfItsInputs()
+    {
+        var error = Assert.Throws<EventMappingException>(() =>
+            Accounts.Transition<Payment, bool>(new("pay"), new("1"), t =>
+            {
+                var debit = t.Let("debit", (s, c) => c.Amount * c.ExchangeRate);
+                t.Set(s => s.Balance, (s, c) => s.Balance - debit.Value - c.Amount)
+                    .Emit(Accounts.Event<Converted>(), e => e.Map(f => f.ConvertedAmount, debit))
+                    .Return(true);
+            }));
+        Assert.Equal(EventMappingException.Replay, error.Code);
+        Assert.Equal("Amount", error.Field);
+    }
+
+    [Fact]
+    public void LocalHandlesCannotCrossTransitionBoundariesEvenWithTheSameName()
+    {
+        TransitionLocal<decimal> foreign = null!;
+        Accounts.Transition<Payment, bool>(new("first"), new("1"), t =>
+        {
+            foreign = t.Let("amount", (s, c) => c.Amount);
+            t.Return(true);
+        });
+        Assert.Throws<InvalidOperationException>(() => foreign.Value);
+        Assert.Throws<InvalidOperationException>(() =>
+            Accounts.Transition<Payment, bool>(new("second"), new("1"), t =>
+            {
+                t.Let("amount", (s, c) => c.ExchangeRate);
+                t.Set(s => s.Balance, (s, c) => s.Balance - foreign.Value).Return(true);
+            }));
+        Assert.Throws<InvalidOperationException>(() =>
+            Accounts.Transition<Payment, bool>(new("third"), new("1"), t =>
+            {
+                t.Let("amount", (s, c) => c.ExchangeRate);
+                t.Emit(Accounts.Event<Converted>(), e => e.Map(f => f.ConvertedAmount, foreign)).Return(true);
+            }));
+    }
+
+    [Fact]
+    public void LocalFromOneBranchIsInvisibleInItsSibling()
+    {
+        TransitionLocal<decimal> debit = null!;
+        var error = Assert.Throws<InvalidOperationException>(() =>
+            Accounts.Transition<Payment, bool>(new("pay"), new("1"), t =>
+            {
+                var amount = t.Let("amount", (s, c) => c.Amount);
+                t.Choose(new("choice"), choice => choice
+                    .Case(new("positive"), (s, c) => c.Amount > 0m, branch =>
+                    {
+                        debit = branch.Let("debit", (s, c) => amount.Value * c.ExchangeRate);
+                        branch.Return(true);
+                    })
+                    .Fallback(new("other"), branch =>
+                        branch.Set(s => s.Balance, (s, c) => s.Balance - debit.Value).Return(false)));
+            }));
+        Assert.Contains("not visible", error.Message);
     }
 }

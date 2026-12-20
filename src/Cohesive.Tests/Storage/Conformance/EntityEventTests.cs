@@ -94,6 +94,22 @@ public sealed class EntityEventTests
             amount => new Arrival(new Shipment(amount + 3, 3, "internal")));
     }
 
+    [PostgresRelationQueryCompilerTests.NativePostgresFact]
+    public Task SharedLocalFeedsStoredFactsAndIncrementalDailySum()
+    {
+        var added = Entity.Event<StockAdded>();
+        var receive = Entity.Transition<Arrival, bool>(new("unload"), new("1"), t =>
+        {
+            var units = t.Let("units", (s, c) => c.Shipment.Shipped - c.Shipment.Damaged);
+            t.Set(s => s.Units, (s, c) => s.Units + units.Value)
+                .Emit(added, e => e.Map(f => f.Units, units))
+                .Return(true);
+        });
+        var runtime = EntityRuntime.For(Entity).EventSourced().Record(receive);
+        return VerifyDailySum(runtime, receive, runtime.EventsOf(added),
+            amount => new Arrival(new Shipment(amount + 3, 3, "internal")));
+    }
+
     static async Task VerifyDailySum<TInput>(EntityRuntime<Item> runtime, Transition<Item, TInput, bool> producer,
         EntityEventRelation<Item, StockAdded> events, Func<int, TInput> input)
     {

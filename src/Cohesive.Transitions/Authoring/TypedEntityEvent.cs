@@ -62,7 +62,7 @@ public class EventMapping<TInput, TFact>
             path.Segments.AsSpan().StartsWith(p.Segments.AsSpan())))
             throw new ArgumentException($"Event field '{path}' overlaps an existing mapping.", nameof(target));
         var value = translate(source);
-        if (value is BindingExpr)
+        if (value is BindingExpr binding && binding.Binding == IR.TransitionBindingIds.Input)
             throw new ArgumentException("Select individual command properties instead of the entire command.", nameof(source));
         Sources.Add(path, value);
     }
@@ -82,6 +82,19 @@ public sealed class EventMapping<TEntity, TInput, TFact> : EventMapping<TInput, 
     {
         Add(target, source);
         return this;
+    }
+
+    /// <summary>Populate an event member directly from a visible named calculation.</summary>
+    /// <typeparam name="TValue">Local and event member type.</typeparam>
+    /// <param name="target">Event property path.</param>
+    /// <param name="local">A binding from the same transition.</param>
+    /// <returns>This mapping.</returns>
+    /// <exception cref="InvalidOperationException">The local is from another transition or scope.</exception>
+    public EventMapping<TEntity, TInput, TFact> Map<TValue>(
+        Expression<Func<TFact, TValue>> target, TransitionLocal<TValue> local)
+    {
+        ArgumentNullException.ThrowIfNull(local);
+        return Map(target, _ => local.Value);
     }
 
     /// <summary>Read the observation that was admitted, independent of assignment order.</summary>
