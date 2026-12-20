@@ -125,7 +125,7 @@ public sealed partial class RootedRelation<TResult>
     internal async Task<RootedPage<TResult>> ReadPageAsync<TRoot>(
         IEnumerable<TRoot> roots, RootedPageSources bindings, RootedPageLimits limits,
         Func<RelationQueryInputId, bool>? retainDependency, CancellationToken cancellationToken,
-        ProjectionCache? prior = null, ProjectionCache? next = null) where TRoot : notnull
+        ProjectionCache? prior = null, ProjectionCache? next = null, InputEdit? edit = null) where TRoot : notnull
     {
         ArgumentNullException.ThrowIfNull(roots);
         ArgumentNullException.ThrowIfNull(bindings);
@@ -240,13 +240,22 @@ public sealed partial class RootedRelation<TResult>
                     (dependencies ??= []).Add(new(root, edge.Input.Id, key));
             }
 
-            return (edge, new(types[edge.ResultShape], requests.Keys.Order(StringComparer.Ordinal).ToArray()), requests);
+            var missing = prior is not null && prior.Inputs.TryGetValue(edge.Input.Id, out var cached)
+                ? requests.Keys.Where(key => !cached.Keys.Contains(key))
+                : requests.Keys.AsEnumerable();
+            return (edge, new(types[edge.ResultShape], missing.Order(StringComparer.Ordinal).ToArray()), requests);
         }
 
         void Attach(RelationQueryTraversalInputContract edge, Dictionary<string, PageOwners> requests)
         {
             var inverse = edge.Input.Direction == RelationshipTraversalDirection.Inverse;
             var rows = sources.Snapshot(edge.Input.Id);
+            if (prior is not null && prior.Inputs.TryGetValue(edge.Input.Id, out var cached))
+            {
+                rows = RefreshInput(edge, cached, edit, requests, rows, limits, cancellationToken);
+                sources.SetAdmittedTraversal(edge.Input.Id, rows);
+            }
+            next?.Inputs.Add(edge.Input.Id, new(requests.Keys.ToHashSet(StringComparer.Ordinal), rows));
             var owners = new PageOwners[rows.Length];
             for (var i = 0; i < rows.Length; i++)
             {

@@ -34,14 +34,83 @@ public sealed class RootedDifferentialTests
     readonly List<Stop> stops = [];
     readonly List<Load> loads = [];
     readonly List<string> requested = [];
+    readonly List<string> carrierRequests = [];
 
     RootedPageSources Sources() => new RootedPageSources()
-        .Bind<Carrier>((ids, _) => Task.FromResult(carriers.Where(c => ids.Contains(c.Id)).ToArray()))
+        .Bind<Carrier>((ids, _) =>
+        {
+            carrierRequests.AddRange(ids);
+            return Task.FromResult(carriers.Where(c => ids.Contains(c.Id)).ToArray());
+        })
         .Bind<Stop>((ids, _) =>
         {
             requested.AddRange(ids);
             return Task.FromResult(stops.Where(s => ids.Contains(s.LoadId)).ToArray());
         });
+
+    public sealed record Visit(string Id, string LoadId, string FacilityId);
+    public sealed record Facility(string Id, string Name);
+    public sealed record VisitItem(string Id, string? Name);
+    public sealed record Route(string Id, VisitItem[] Visits);
+
+    [Fact]
+    public async Task NestedTraversalFetchesOnlyNewKeysAndDropsUnreachableEvidence()
+    {
+        var branch = RelationQuery.Expression().Rooted<Load>(l => l.Id);
+        var visits = branch.Children<Visit>(v => v.LoadId);
+        var facilities = branch.Optional<Visit, Facility>(visits, v => v.FacilityId);
+        var plan = branch.Project<Route>().Identity(d => d.Id)
+            .Collection(d => d.Visits, visits, v => v.Id, i => i.Id,
+                child => child.Field(i => i.Name, facilities, f => f.Name))
+            .BuildRelation(new("Route"));
+        var root = new Load("a", "x", "US", 1);
+        var first = new Visit("1", root.Id, "east");
+        var second = new Visit("2", root.Id, "east");
+        var east = new Facility("east", "East");
+        var west = new Facility("west", "West");
+        var current = new Dictionary<string, Facility> { [east.Id] = east, [west.Id] = west };
+        int reads = 0;
+        var provider = new RootedPageSources()
+            .Bind<Visit>((ids, _) =>
+            {
+                Assert.Equal(1, ++reads);
+                return Task.FromResult(new[] { first, second });
+            })
+            .Bind<Facility>((ids, _) =>
+            {
+                requested.Add(Assert.Single(ids));
+                return Task.FromResult(ids.Where(current.ContainsKey).Select(id => current[id]).ToArray());
+            });
+        var state = (await plan.Differentiate<Load>(new(1, 3, 5)).ApplyAsync(null, root, provider)).Next;
+        Assert.Equal(["east"], requested);
+        requested.Clear();
+
+        var moved = first with { FacilityId = "west" };
+        var failing = new RootedPageSources()
+            .Bind<Visit>((_, _) => throw new InvalidOperationException("Unexpected visit read."))
+            .Bind<Facility>((_, _) => throw new IOException("Offline"));
+        await Assert.ThrowsAsync<IOException>(() => state.ApplyAsync(first, moved, failing));
+        var invalid = new RootedPageSources()
+            .Bind<Visit>((_, _) => throw new IOException("Unexpected visit read."))
+            .Bind<Facility>((_, _) => Task.FromResult(new[] { east }));
+        await Assert.ThrowsAsync<InvalidOperationException>(() => state.ApplyAsync(first, moved, invalid));
+        state = (await state.ApplyAsync(first, moved, provider)).Next;
+        Assert.Equal(["west"], requested);
+        requested.Clear();
+        Assert.Equal(["West", "East"], Names());
+        state = (await state.ApplyAsync(second, null, provider)).Next;
+        current[east.Id] = east with { Name = "Renamed" };
+        var detached = await state.ApplyAsync(east, current[east.Id], provider);
+        Assert.Empty(detached.AffectedRoots);
+        Assert.Empty(requested);
+        state = (await detached.Next.ApplyAsync(null, second, provider)).Next;
+        Assert.Equal(["east"], requested);
+        Assert.Equal(["West", "Renamed"], Names());
+        Assert.Equal(1, reads);
+
+        string[] Names() => state.Documents[root.Id].GetProperty("Visits").Array
+            .Select(item => item.GetProperty("Name").GetRequiredString()).ToArray();
+    }
 
     [Fact]
     public async Task IncrementalOrderingMatchesFreshRankAndIdentitySort()
@@ -160,9 +229,17 @@ public sealed class RootedDifferentialTests
             if (before is not null) Assert.True(table.Remove(before));
             if (after is not null) table.Add(after);
             requested.Clear();
+            carrierRequests.Clear();
             var update = await state.ApplyAsync(before, after, Sources());
             Assert.Equal(expected, update.AffectedRoots.ToArray());
-            Assert.Equal(expected.Where(id => loads.Any(l => l.Id == id)), requested);
+            if (after is Load load && before is null)
+                Assert.Equal([load.Id], requested);
+            else
+                Assert.Empty(requested);
+            if (after is Load current && (before as Load)?.CarrierId != current.CarrierId)
+                Assert.Equal([current.CarrierId], carrierRequests);
+            else
+                Assert.Empty(carrierRequests);
 
             var fresh = await plan.MapInMemoryAsync(loads, sources => sources.WithRequirementGapPolicy(RelationRequirementGapPolicy.OptionalNull).Bind(carriers).Bind(stops));
             Assert.True(fresh.IsSuccessful);
@@ -220,10 +297,16 @@ public sealed class RootedDifferentialTests
         await Assert.ThrowsAsync<OverflowException>(() =>
             state.ApplyAsync(null, new Load("b", "y", "west", 1), Sources()));
         await Assert.ThrowsAsync<ArgumentException>(() => state.ApplyAsync(null, root, Sources()));
-        stops.AddRange([new("1", "a", 2), new("2", "a", 1)]);
-        await Assert.ThrowsAsync<InvalidOperationException>(() => state.ApplyAsync(null, stops[0], Sources()));
+        stops.Add(new("1", "a", 2));
+        var first = (await state.ApplyAsync(null, stops[0], Sources())).Next;
+        stops.Add(new("2", "a", 1));
+        await Assert.ThrowsAsync<InvalidOperationException>(() => first.ApplyAsync(null, stops[1], Sources()));
         stops.RemoveAt(1);
-        var retry = await state.ApplyAsync(null, stops[0], Sources());
+        await Assert.ThrowsAsync<ArgumentException>(() => first.ApplyAsync(null, stops[0], Sources()));
+        await Assert.ThrowsAsync<ArgumentException>(() => first.ApplyAsync(stops[0] with { Rank = 9 }, null, Sources()));
+        var removed = stops[0];
+        stops.Clear();
+        var retry = await first.ApplyAsync(removed, null, Sources());
         Assert.IsType<ObservationChange.Record>(retry.Documents);
         Assert.IsType<ObservationChange.Unchanged>(retry.Groups);
         Assert.Single(state.Documents);

@@ -110,6 +110,8 @@ public sealed class RootedDifferential<TRoot, TResult> where TRoot : class where
     public ImmutableDictionary<string, ObservationValue> Groups => snapshot.Groups;
 
     /// <summary>Propagate a single insert, replacement, move or deletion. No snapshot changes on failure.</summary>
+    /// <remarks>Supply complete, ordered changes, including both images for updates.
+    /// Traversal inputs are retained. Readers supply only newly reachable keys.</remarks>
     /// <typeparam name="T">Root or unique traversal type.</typeparam>
     /// <param name="before">Prior row, null for insert. Supply the actual old image for moves.</param>
     /// <param name="after">New row, null for deletion.</param>
@@ -125,7 +127,9 @@ public sealed class RootedDifferential<TRoot, TResult> where TRoot : class where
         cancellationToken.ThrowIfCancellationRequested();
         ArgumentNullException.ThrowIfNull(sources);
         var route = relation.ChangeRoute<T>();
-        var keys = relation.ChangeKeys(before, after);
+        if (before is null && after is null)
+            throw new ArgumentException("At least one change image is required.");
+        var inputEdit = relation.AdmitEdit(route, before, after);
         var roots = snapshot.Roots.ToBuilder();
         var owners = snapshot.Owners.ToBuilder();
         var documents = Documents.ToBuilder();
@@ -138,6 +142,7 @@ public sealed class RootedDifferential<TRoot, TResult> where TRoot : class where
         if (route.Direction is null)
         {
             if (typeof(T) != typeof(TRoot)) throw new ArgumentException($"Expected {typeof(TRoot)}.");
+            var keys = relation.ChangeKeys(before, after);
             affected.UnionWith(keys);
             if (before is not null && (!roots.TryGetValue(keys[0], out var prior)
                 || !Equals(prior.Root, before)))
@@ -151,8 +156,8 @@ public sealed class RootedDifferential<TRoot, TResult> where TRoot : class where
         }
         else
         {
-            foreach (var key in keys)
-                if (owners.TryGetValue(new(route.Input, key), out var ids))
+            foreach (var image in new[] { inputEdit!.Before, inputEdit.After })
+                if (image is not null && owners.TryGetValue(new(route.Input, image.Key), out var ids))
                     affected.UnionWith(ids);
         }
 
@@ -184,7 +189,7 @@ public sealed class RootedDifferential<TRoot, TResult> where TRoot : class where
             // that renames its identity. Missing targets must stay indexed for later inserts.
             var cache = new RootedRelation<TResult>.ProjectionCache();
             var page = await relation.ReadPageAsync(new[] { root }, sources, limits, null, cancellationToken,
-                old?.Cache, cache)
+                old?.Cache, cache, inputEdit)
                 .ConfigureAwait(false);
             var dependencies = page.Dependencies.Select(d => new Lookup(d.Input, d.Key)).ToImmutableArray();
             foreach (var lookup in dependencies)

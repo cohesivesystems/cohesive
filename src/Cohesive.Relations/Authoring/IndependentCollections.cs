@@ -17,6 +17,7 @@ public sealed partial class RootedRelation<TResult>
     {
         internal readonly Dictionary<(int Collection, string Source), (ObservationValue Input, string Key, ObservationValue Row)> Rows = [];
         internal readonly List<ImmutableArray<(string Key, long Rank)>> Orders = [];
+        internal readonly Dictionary<RelationQueryInputId, AcquiredInput> Inputs = [];
         internal int Reused;
     }
 

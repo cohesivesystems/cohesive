@@ -51,16 +51,31 @@ state = update.Next;
 ```
 
 Bind `sources` using `RootedPageSources` over one consistent post-change snapshot.
-Deliver one change at a time in source order. Use null for the absent image on insert
-or delete. Supply immutable root records with value equality. The state retains them
-and checks root replacements against the prior image. It does not retain traversal
-tables, so callers are responsible for correct traversal images.
+Deliver every change once in source order. Use null for the absent image on insert
+or delete. Supply immutable root records with value equality. The interpreter
+checks the old root against its retained record and traversal before images against
+the admitted fields. A missing change can leave retained inputs stale even when
+another edit refreshes the same root. Reinitialize from a consistent snapshot if
+there is a gap in the feed.
 
-The reverse index includes missing forward targets and empty child sets. A stop move
-refreshes both owners. Each affected root gets one bounded page read, including all
-its children. A lookup change can
-produce identical documents while changing which future updates reach them.
-Always retain `Next`. Failed reads or expression errors leave the old state usable.
+### Which changes need a read?
+
+The initial insert acquires each root's complete reachable inputs. Each snapshot
+retains the admitted rows and requested keys per root, including missing targets
+and empty child sets. Later edits update those inputs before evaluating downstream
+lookups. The same `ApplyAsync` API handles all of these cases.
+
+- Renaming a carrier updates every referencing load from the supplied images.
+- A stop move removes it from the old owner and inserts it at the new owner.
+  Neither owner needs a stop read. Newly referenced facilities may need a read.
+- If two stops reference East and one switches to West, the reader gets only
+  West. Once the last reference to East disappears, the snapshot drops East.
+  Reattaching it fetches its current value.
+
+Keep all readers bound even when no keys are missing. Source and execution limits
+apply to the combined rows. A reader returning a retained or unrequested key fails
+the update. Always retain `Next`, including after a change that leaves the document
+unchanged. Failed reads or expression errors leave the old state usable.
 
 Selectors use observation field names on the projected DTO, including JSON aliases.
 The optional filter runs before grouping. A string group key enables `Count` and
@@ -107,5 +122,7 @@ counts these hits. The previous order is retained for surviving keys at the same
 rank. New or reranked keys are sorted and merged using ordinal identity for ties.
 Children with further lookups require fresh projection because the lookup result
 can change independently. The cache uses memory proportional to retained rows.
-Source reads, validation, DTO materialization and comparison still cover the affected
-page. Changed arrays still require linear space to hold the new snapshot.
+Only new lookup keys require provider calls. Validation, DTO materialization
+and comparison still process the affected page. Changed arrays still require
+linear space to hold the new snapshot. Shared targets can occupy space in
+multiple root snapshots.
