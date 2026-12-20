@@ -22,16 +22,21 @@ public sealed class EntityEventPolicy
         ExecutionDefinitionReference Reference, ExecutionDefinitionReference? Emission = null, bool Historical = false);
     readonly ImmutableDictionary<ExecutionDefinitionReference, Rule> rules;
     readonly ImmutableDictionary<ExecutionDefinitionReference, CompiledTransitionPlan> reducers;
+    // Archives have no command identity. Never add them to the writer lookup.
+    readonly ImmutableArray<Rule> archives;
+    IEnumerable<Rule> AllRules => rules.Values.Concat(archives);
     readonly EntityDefinition definition;
 
     internal EntityEventPolicy(EntityDefinition definition)
-        : this(definition, ImmutableDictionary<ExecutionDefinitionReference, Rule>.Empty) { }
+        : this(definition, ImmutableDictionary<ExecutionDefinitionReference, Rule>.Empty, []) { }
 
-    EntityEventPolicy(EntityDefinition definition, ImmutableDictionary<ExecutionDefinitionReference, Rule> rules)
+    EntityEventPolicy(EntityDefinition definition, ImmutableDictionary<ExecutionDefinitionReference, Rule> rules,
+        ImmutableArray<Rule> archives)
     {
         this.definition = definition;
         this.rules = rules;
-        reducers = rules.Values.DistinctBy(x => x.Reference).ToImmutableDictionary(x => x.Reference, x => x.Evolve);
+        this.archives = archives;
+        reducers = AllRules.DistinctBy(x => x.Reference).ToImmutableDictionary(x => x.Reference, x => x.Evolve);
     }
 
     /// <summary>Exact evolution documents required by this stream.</summary>
@@ -39,7 +44,7 @@ public sealed class EntityEventPolicy
 
     internal EventSourceDefinition Resolve(ExecutionDefinitionReference contract)
     {
-        var rule = rules.Values.FirstOrDefault(r => r.Emission == contract)
+        var rule = AllRules.FirstOrDefault(r => r.Emission == contract)
             ?? throw new ArgumentException($"No recorded producer for the exact event contract '{contract.DefinitionId.Value}'.");
         return new(rule.Reference, rule.Evolve.Definition.Input);
     }
@@ -56,6 +61,27 @@ public sealed class EntityEventPolicy
         return rules.TryGetValue(command, out var rule) && !rule.Historical && rule.Emission == contract;
     }
 
+    void RequireWritable(ExecutionDefinitionReference evolution)
+    {
+        if (archives.Any(r => r.Reference.DefinitionId == evolution.DefinitionId &&
+            r.Reference.RevisionId == evolution.RevisionId))
+            throw new ArgumentException("This revision is archived for replay only. Register an active producer instead of the archive.");
+    }
+
+    internal EntityEventPolicy Retain(DerivedEntityEvent fact)
+    {
+        ArgumentNullException.ThrowIfNull(fact);
+        var reference = fact.Evolution.Reference;
+        if (AllRules.Any(r => r.Reference.DefinitionId == reference.DefinitionId &&
+            r.Reference.RevisionId == reference.RevisionId))
+            throw new ArgumentException("An evolution is already registered for this event revision.", nameof(fact));
+        var plan = Compile(TransitionStaticCompiler.Compile(fact.Evolution));
+        if (fact.EntityId != definition.Shape.Id || plan.Definition.Observation != ValueContract.FromShape(definition.Shape))
+            throw new ArgumentException("The retained event targets a different entity or state schema.", nameof(fact));
+        EntityMachineBinding.RequireSame(definition, plan.Definition.MachineBinding);
+        return new(definition, rules, archives.Add(new(null, plan, reference, fact.Contract.Reference, Historical: true)));
+    }
+
     internal EntityEventPolicy Add<T, TInput, TOutcome>(Transition<T, TInput, TOutcome> command, bool historical = false) where T : notnull
     {
         ArgumentNullException.ThrowIfNull(command);
@@ -68,11 +94,12 @@ public sealed class EntityEventPolicy
         var reference = fact.Evolution.Reference;
         if (rules.ContainsKey(command.Reference))
             throw new ArgumentException("A command can record only one authoritative action.", nameof(command));
+        RequireWritable(reference);
         if (rules.Values.Any(r => r.Reference.DefinitionId == reference.DefinitionId &&
             r.Reference.RevisionId == reference.RevisionId && r.Reference != reference))
             throw new ArgumentException($"Incompatible payload or evolution for '{fact.Contract.Reference.DefinitionId.Value}'. Declare a new revision.");
         var plan = Compile(TransitionStaticCompiler.Compile(fact.Evolution));
-        return new(definition, rules.Add(command.Reference, new(null, plan, reference, fact.Contract.Reference, historical)));
+        return new(definition, rules.Add(command.Reference, new(null, plan, reference, fact.Contract.Reference, historical)), archives);
     }
 
     internal EntityEventPolicy Add<T, TInput, TOutcome, TFact, TResult>(DomainEntity<T> entity,
@@ -84,6 +111,7 @@ public sealed class EntityEventPolicy
         ArgumentNullException.ThrowIfNull(evolution);
         if (rules.ContainsKey(command.Reference))
             throw new ArgumentException("A command can record only one authoritative action.");
+        RequireWritable(evolution.Reference);
         if (rules.Values.Any(r => r.Emission is not null && r.Reference.DefinitionId == evolution.Reference.DefinitionId &&
             r.Reference.RevisionId == evolution.Reference.RevisionId && r.Reference != evolution.Reference))
             throw new ArgumentException("A derived event already owns this evolution revision.");
@@ -112,7 +140,7 @@ public sealed class EntityEventPolicy
             throw new ArgumentException("Event projection and reducer contracts differ.");
         if (plan.Analysis.Requirements.OfType<TransitionEmissionRequirement>().Any())
             throw new ArgumentException("Reconstitution cannot publish interactions.");
-        return new(definition, rules.Add(command.Reference, new(projection, plan, evolution.Reference)));
+        return new(definition, rules.Add(command.Reference, new(projection, plan, evolution.Reference)), archives);
     }
 
     static CompiledTransitionPlan Compile(TransitionCompilationResult result) =>
@@ -159,7 +187,12 @@ public sealed class EntityEventPolicy
                 }
                 entry = new(position, state.Version, null, [], rule.Reference, fact);
             }
-            else entry = new(position, state.Version, null, decision.Patch, null, null);
+            else
+            {
+                if (!archives.IsEmpty && decision.Emissions.Any(e => archives.Any(r => r.Emission == e.Contract)))
+                    throw new InvalidOperationException("Archived events are registered for replay only.");
+                entry = new(position, state.Version, null, decision.Patch, null, null);
+            }
         }
         if (Apply(previous, entry).State != state)
             throw new InvalidOperationException("Recorded action does not reproduce the proposed state.");

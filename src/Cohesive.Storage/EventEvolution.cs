@@ -86,14 +86,42 @@ public sealed partial class EntityEventRelation<TEntity, TFact>
     EventSourceDefinition Resolve<TOld>(EntityEvent<TEntity, TOld> previous) where TOld : notnull
     {
         ArgumentNullException.ThrowIfNull(previous);
-        if (policy is null || previous.EntityId != Entity.Definition.Shape.Id)
-            throw new ArgumentException("Expected a declared revision on this entity.", nameof(previous));
-        var source = policy.Resolve(previous.Contract.Document.Reference);
-        if (source.Evolution.DefinitionId != Definition.Evolution.DefinitionId ||
-            source.Evolution.RevisionId == Definition.Evolution.RevisionId)
-            throw new ArgumentException("Expected a different revision of the same event.", nameof(previous));
+        return Resolve(previous.EntityId, previous.Contract.Document.Reference);
+    }
+
+    EventSourceDefinition Resolve(DerivedEntityEvent previous)
+    {
+        ArgumentNullException.ThrowIfNull(previous);
+        var source = Resolve(previous.EntityId, previous.Contract.Reference);
+        if (source.Evolution != previous.Evolution.Reference)
+            throw new ArgumentException("The registered historical evolution differs from the archive.", nameof(previous));
         return source;
     }
+
+    EventSourceDefinition Resolve(ShapeId entity, ExecutionDefinitionReference contract)
+    {
+        if (policy is null || entity != Entity.Definition.Shape.Id)
+            throw new ArgumentException("Expected a declared revision on this entity.", nameof(contract));
+        var source = policy.Resolve(contract);
+        if (source.Evolution.DefinitionId != Definition.Evolution.DefinitionId ||
+            source.Evolution.RevisionId == Definition.Evolution.RevisionId)
+            throw new ArgumentException("Expected a different revision of the same event.", nameof(contract));
+        return source;
+    }
+
+    /// <summary>Compare the current schema with a registered archive without the historical CLR payload type.</summary>
+    /// <param name="previous">An exact historical event.</param>
+    /// <returns>Serialized field changes.</returns>
+    public EventCompatibility CompareRevision(DerivedEntityEvent previous) =>
+        EventCompatibility.Compare((ObjectTypeRef)Resolve(previous).Payload.Type!, (ObjectTypeRef)Definition.Payload.Type!);
+
+    /// <summary>Include a registered archive in typed reads of the current revision.</summary>
+    /// <param name="previous">An exact historical event.</param>
+    /// <param name="configure">Constants for newly required properties.</param>
+    /// <returns>A new relation covering the selected revisions.</returns>
+    /// <exception cref="ArgumentException">The revision is unknown, duplicated or incompatible.</exception>
+    public EntityEventRelation<TEntity, TFact> IncludeRevision(DerivedEntityEvent previous,
+        Action<EventDefaults<TFact>>? configure = null) => Include(Resolve(previous), configure);
 
     /// <summary>Compare a registered historical fact against the selected contract without changing the relation.</summary>
     /// <typeparam name="TOld">Payload of the registered historical revision.</typeparam>
@@ -110,11 +138,13 @@ public sealed partial class EntityEventRelation<TEntity, TFact>
     /// <returns>A new bounded relation that includes both revisions.</returns>
     /// <exception cref="ArgumentException">An unknown, duplicate, incompatible or incomplete revision.</exception>
     public EntityEventRelation<TEntity, TFact> IncludeRevision<TOld>(EntityEvent<TEntity, TOld> previous,
-        Action<EventDefaults<TFact>>? configure = null) where TOld : notnull
+        Action<EventDefaults<TFact>>? configure = null) where TOld : notnull =>
+        Include(Resolve(previous), configure);
+
+    EntityEventRelation<TEntity, TFact> Include(EventSourceDefinition source, Action<EventDefaults<TFact>>? configure)
     {
-        var source = Resolve(previous);
         if (Revisions.Any(r => r.Source.Evolution == source.Evolution))
-            throw new ArgumentException("Event revision already included.", nameof(previous));
+            throw new ArgumentException("Event revision already included.", nameof(source));
         var prior = (ObjectTypeRef)source.Payload.Type!;
         var current = (ObjectTypeRef)Definition.Payload.Type!;
         var diff = EventCompatibility.Compare(prior, current);

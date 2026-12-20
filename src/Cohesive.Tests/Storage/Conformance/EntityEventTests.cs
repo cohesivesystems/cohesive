@@ -394,9 +394,11 @@ public sealed class EntityEventTests
         var receive = Receive(old);
         var revised = Receive(current);
         var original = EntityRuntime.For(Entity).EventSourced().Record(receive);
-        var runtime = EntityRuntime.For(Entity).EventSourced().Retain(receive).Record(revised);
+        var json = receive.DerivedEvent!.ToJson();
+        var archived = DerivedEntityEvent.FromJson(json);
+        var runtime = EntityRuntime.For(Entity).EventSourced().Retain(archived).Record(revised);
         // Nonzero on purpose. Replaying the projected record would yield the wrong stock.
-        var events = runtime.EventsOf(current).IncludeRevision(old, d => d.Default(x => x.Damaged, 1));
+        var events = runtime.EventsOf(current).IncludeRevision(archived, d => d.Default(x => x.Damaged, 1));
         await using var db = NpgsqlDataSource.Create(Environment.GetEnvironmentVariable("COHESIVE_POSTGRES_TEST_CONNECTION_STRING")!);
         var schema = "ev_" + Guid.NewGuid().ToString("N");
         var table = schema + ".items";
@@ -451,7 +453,12 @@ public sealed class EntityEventTests
             await Assert.ThrowsAsync<InvalidOperationException>(() =>
                 storage.MaterializeAsync(changed.SumByUtcDay(x => x.Damaged), "damage"));
             await Execute($"BEGIN; SET LOCAL session_replication_role=replica; DELETE FROM {table}; COMMIT");
-            var restart = await bindings.BindAsync(db, "test");
+            var restored = DerivedEntityEvent.FromJson(json);
+            var fresh = EntityRuntime.For(Entity).EventSourced().Record(revised).Retain(restored);
+            var restart = await PostgresPersistenceBindings.Define(new("local"), b => b.Entity(fresh, mapping))
+                .BindAsync(db, "test");
+            var history = fresh.EventsOf(current).IncludeRevision(restored, d => d.Default(x => x.Damaged, 1));
+            Assert.Equal(rows, await restart.ReadEventsAsync(history, "a"));
             var recovered = await restart.Repository(Entity).TryGetEntity<Item>(Context, "x", new(partitionKey: "a"));
             Assert.Equal(13, recovered!.Units);
         }

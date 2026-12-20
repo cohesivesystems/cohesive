@@ -782,7 +782,7 @@ record PaymentPosted(decimal Debit, decimal Fee);
 A read of a revision 1 debit of 115 through `payments` yields `PaymentPosted(115, 0)`.
 `latest` still selects only revision 2. Neither operation rewrites the stream. Recovery
 runs each fact's original reducer, even if an application later changes a reporting default.
-Retain the original code and exact registered contracts for as long as those entries exist.
+Keep the original producer or its archived event definition for as long as those entries exist.
 
 Compatibility compares direct serialized field names, types, cardinality, presence,
 nullability and annotations. Added optional fields may be absent and new required
@@ -799,6 +799,72 @@ combined row and byte budget for PostgreSQL reads. Use `ReadEventsAsync` or
 exact sources and portable defaults. Integer daily totals apply the same defaults in
 backfill and live maintenance. Use a new target name if the selected revisions or
 the measured field's historical values change.
+
+### Retiring the original command implementation
+
+Export the event while building the release that owns its producer. The archive contains
+the entity identity, versioned event contract and exact replay transition. It excludes
+command inputs, admission rules and the code that populates the fact.
+
+```csharp
+using System.IO;
+using Cohesive.Transitions.Authoring;
+
+var accounts = new DomainModelBuilder().Entity<Account>("accounts");
+var original = accounts.Event<OriginalPayment>(new("payment-posted"), new("1"));
+var pay = accounts.Transition<Pay, bool>(new("pay"), new("1"), t =>
+{
+    var debit = t.Let("debit", (s, c) => c.Amount * c.ExchangeRate);
+    t.Set(s => s.Balance, (s, c) => s.Balance - debit.Value)
+        .Emit(original, e => e.Map(f => f.Debit, debit))
+        .Return(true);
+});
+File.WriteAllText("payment-v1.json", pay.DerivedEvent!.ToJson());
+
+record Account(decimal Balance);
+record Pay(decimal Amount, decimal ExchangeRate);
+record OriginalPayment(decimal Debit);
+```
+
+Ship that file as a trusted release artifact. A later application can remove the old
+command, its input and the old CLR event record. It needs only the current entity shape,
+the new producer and the file.
+
+```csharp
+using System.IO;
+using Cohesive.Storage;
+using Cohesive.Transitions.Authoring;
+
+var accounts = new DomainModelBuilder().Entity<Account>("accounts");
+var archived = DerivedEntityEvent.FromJson(File.ReadAllText("payment-v1.json"));
+var current = accounts.Event<PaymentPosted>(new("payment-posted"), new("2"));
+var charge = accounts.Transition<PaymentPosted, bool>(new("pay"), new("2"), t => t
+    .Set(s => s.Balance, (s, c) => s.Balance - c.Debit - c.Fee)
+    .Emit(current).Return(true));
+
+var runtime = EntityRuntime.For(accounts).EventSourced()
+    .Retain(archived)
+    .Record(charge);
+
+var payments = runtime.EventsOf(current)
+    .IncludeRevision(archived, d => d.Default(f => f.Fee, 0m));
+
+record Account(decimal Balance);
+record PaymentPosted(decimal Debit, decimal Fee);
+```
+
+`FromJson` checks the archive format, portable documents, fingerprints, payload
+agreement and replay structure. The archive fingerprint detects accidental changes.
+It does not authenticate the publisher. Load artifacts only from a trusted release.
+`Retain` compiles the reducer against the registered entity and checks its state
+contract. It adds no command to the writer lookup. For a still-active revision use
+`Record` instead. The same revision cannot be both archived and writable.
+
+`runtime.EventsOf(current).CompareRevision(archived)` reports the fields that need
+defaults before inclusion. Each archive must match its registered reducer exactly.
+The default in this example applies only to reads. Recovery still subtracts the original
+debit from the previous balance. Keep each file while its revision appears in the stream.
+A change to the entity state schema requires a separate migration.
 
 ### Correlating an audited field with its event
 

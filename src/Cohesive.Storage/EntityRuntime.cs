@@ -60,6 +60,15 @@ public sealed class EntityRuntime<T> : EntityRuntime where T : notnull
         new(Entity, AuditPolicy, events: (Events ?? throw new InvalidOperationException("Select EventSourced first."))
             .Add(command));
 
+    /// <summary>Keep a compiled event for historical reads and replay without registering a command.</summary>
+    /// <param name="fact">A derived event, typically loaded from a trusted historical release.</param>
+    /// <returns>A runtime with the exact historical reducer and no additional writer.</returns>
+    /// <exception cref="ArgumentException">The revision conflicts or the entity schema is incompatible.</exception>
+    /// <exception cref="InvalidOperationException">Event sourcing was not enabled.</exception>
+    public EntityRuntime<T> Retain(DerivedEntityEvent fact) =>
+        new(Entity, AuditPolicy, events: (Events ?? throw new InvalidOperationException("Select EventSourced first."))
+            .Retain(fact));
+
     /// <summary>Register an old producer for replay and typed historical reads only. Writes through it are rejected.</summary>
     /// <typeparam name="TInput">Original command input.</typeparam>
     /// <typeparam name="TOutcome">Original command outcome.</typeparam>
