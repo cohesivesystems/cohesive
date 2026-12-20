@@ -11,6 +11,14 @@ exercise the same semantic definitions, runtime evidence, and CLR DTO contracts.
 
 ## Benchmark groups
 
+- `InteractionFingerprintBenchmarks` measures durable request validation. Each successor check
+  fingerprints retained and incoming envelopes for every emission and durable operation. Run
+  `--filter '*InteractionFingerprintBenchmarks*' --job short` to compare fresh strict serializer
+  metadata, shared metadata with canonical byte materialization and the public digest path.
+  Setup verifies equal results and primes the shared contract. Only metadata is shared between
+  calls. Each call retains the versioned digest string and releases the temporary typed JSON
+  document. The two materializing controls also allocate an owned canonical byte array.
+
 - `EntityTransitionEndToEndBenchmarks` and `--entity-transition-allocations` measure one entity API transition from
   request bytes to response bytes through the ASP.NET binding, over in-memory and SQLite repositories, with a stage
   partition; see [results](../../docs/performance/entity-transition-end-to-end.md).
