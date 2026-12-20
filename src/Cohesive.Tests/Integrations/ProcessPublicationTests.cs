@@ -26,10 +26,10 @@ public sealed partial class HttpCursorIngestionTests
             Grants: [new(Worker, Local, [capability], "tests", expires)]);
 
     // An in-process echo command gives each record an actual disclosed terminal result.
-    sealed class Echo : IPreparedAtomicProcess<int, Status>, IProcessReferenceHost
+    sealed class Echo(string revision = "1") : IPreparedAtomicProcess<int, Status>, IProcessReferenceHost
     {
         static readonly ValueContract Number = new(new ScalarTypeRef(ScalarTypeKind.Int32));
-        public ExecutionDefinitionDocument Document { get; } = ProcessDefinitionDocuments.Create(new("meter/echo"), new("1"),
+        public ExecutionDefinitionDocument Document { get; } = ProcessDefinitionDocuments.Create(new("meter/echo"), new(revision),
             new(Number, Number, new("return"), [new ReturnProcessNode(new("return"), Expr.BoundValue(ProcessBindingIds.Input))],
                 ProcessRecoveryPolicy.ContinueAttempt), new(new("tests", "1"), new("tests/binding"), DocumentOrigin.Generated));
         public TimeSpan Timeout => TimeSpan.FromSeconds(5);

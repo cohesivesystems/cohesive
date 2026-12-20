@@ -31,6 +31,16 @@ public static class IngestionLedgerReduction
                 return IngestionLedgerResult.Conflict("receipt-integrity");
             return IngestionLedgerResult.Success(priorReceipt, replayed: true);
         }
+        if (advance.Migration is { } change)
+        {
+            // A migration is a fenced metadata append. Even exhaustion and cursor expiry are preserved.
+            if (current is null || current.Address != advance.Address || current.Revision != advance.ExpectedRevision)
+                return IngestionLedgerResult.Conflict("migration-stale");
+            if (current.Position != advance.Position || current.Isolation != advance.Isolation ||
+                current.Definition != change.Verify(advance.Definition, document.Metadata.Provenance))
+                return IngestionLedgerResult.Conflict("migration-incompatible");
+            return IngestionLedgerResult.Success(IngestionLedgerDocuments.Receipt(reference, advance), replayed: false);
+        }
         var conflict = CheckProgress(current, advance.Address, advance.Definition, advance.ExpectedRevision, advance.Position, advance.Isolation);
         if (conflict is not null) return IngestionLedgerResult.Conflict(conflict);
         return IngestionLedgerResult.Success(IngestionLedgerDocuments.Receipt(reference, advance), replayed: false);

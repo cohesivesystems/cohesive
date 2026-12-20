@@ -1178,3 +1178,46 @@ An existing cursor adopts the mapping on its first successful advance.
 Subsequent polls and advances reject changed or removed mappings. Keep one
 owner per address. Use a fresh flow and explicit backfill for changes to
 the meaning of those fields, which the field names alone cannot detect.
+
+### Change the command behind a cursor feed
+
+Save the old prepared command's `Document.Reference` before deploying the new revision.
+Supply that exact reference from a trusted release artifact, never from a failing checkpoint.
+
+```csharp
+var change = new CursorCommandMigration(previousCommand, new("3"));
+// Pass migration: change to AddCursorFeed, or set Migration = change
+// on a typed HttpCursorIngestion instance.
+```
+
+The binding must name the same Process and the specified new revision. A mismatched
+checkpoint must match the old protocol reconstructed by replacing just the command
+reference. The host appends a fenced migration receipt before source I/O, preserving
+the address, exact cursor (including expiry or exhaustion) and any pinned isolation
+policy. The ledger revision increases by one without counting a page. Earlier receipts
+remain replayable. New and already upgraded feeds skip the append. Without opt-in,
+a changed definition still fails closed.
+
+Drain old workers first. A stale checkpoint cannot advance, but in-flight external
+work cannot be recalled. Keep the same source, endpoint, cursor semantics and record
+mapping, and ensure the successor tolerates replay of the last unconfirmed page.
+The SDK checks recorded protocol identities, not the meaning of CLR delegates or
+physical endpoint configuration. A legacy feed without isolation may still adopt
+a policy on its next page. Do not use this to reset progress or switch sources.
+
+If an additive wire change also changes the page type, export both compiled
+`IngestionDefinition` values for each affected feed. After verifying compatibility
+with recorded cursors and historical payloads, opt in per pair:
+
+```csharp
+var change = new CursorCommandMigration(previousCommand, new("3"))
+{
+    Pages = [CursorPageUpgrade.Between(oldLive, live), CursorPageUpgrade.Between(oldArchive, archive)]
+};
+```
+
+This permits only the named changes to acquisition and publication fingerprints.
+The ledger reconstructs the previous protocol, including request identities,
+settlement, checkpoint, outcome classification, POST parameters and termination.
+It retains the selected pair with the migration. A pair is an operator assertion
+of compatibility. The SDK does not infer wire compatibility from two CLR types.

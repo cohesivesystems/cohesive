@@ -20,7 +20,7 @@ public static class IngestionLedgerDocuments
     public static ExecutionDefinitionDocument Create(IngestionLedgerAdvance advance, ExecutionProvenance provenance)
     {
         ArgumentNullException.ThrowIfNull(advance);
-        var validation = Validate(advance);
+        var validation = Validate(advance, provenance);
         if (!validation.IsValid) throw new ArgumentException("Invalid ledger advancement: " + validation.Diagnostics[0].Code, nameof(advance));
         return ExecutionDefinitionDocument.Create(Projection.Kind,
             ScopeId(advance.Address),
@@ -72,7 +72,7 @@ public static class IngestionLedgerDocuments
         ArgumentNullException.ThrowIfNull(document);
         advance = null;
         if (!document.Extensions.IsDefaultOrEmpty) return Error("extension", "Ledger extensions require explicit interpretation.");
-        var result = Projection.ValidateAndProject(ExecutionDefinitionDocumentValidator.Validate(document), document, Validate, out advance);
+        var result = Projection.ValidateAndProject(ExecutionDefinitionDocumentValidator.Validate(document), document, item => Validate(item, document.Metadata.Provenance), out advance);
         if (!result.IsValid) return result;
         if (document.Reference.DefinitionId == ScopeId(advance!.Address)
             && document.Reference.RevisionId.Value == advance.Publication.PublicationId) return result;
@@ -87,7 +87,7 @@ public static class IngestionLedgerDocuments
         return advance!;
     }
 
-    static DocumentValidationResult Validate(IngestionLedgerAdvance advance)
+    static DocumentValidationResult Validate(IngestionLedgerAdvance advance, ExecutionProvenance origin)
     {
         try
         {
@@ -101,6 +101,13 @@ public static class IngestionLedgerDocuments
             if (advance.ExpectedRevision is < 0 or long.MaxValue) return Error("revision", "Expected revision must be nonnegative with room to advance.");
             if (advance.Isolation is { } policy && (!policy.IsValid() || advance.Position is not IngestionCursorPosition))
                 return Error("isolation", "An isolation policy requires valid fields and a cursor position.");
+            if (advance.Migration is { } change)
+            {
+                if (change.PreviousCommand is null || advance.ExpectedRevision == 0 || advance.Position is not IngestionCursorPosition ||
+                    advance.Publication != change.Marker(advance.ExpectedRevision, advance.Definition))
+                    return Error("migration", "Invalid checkpoint migration marker or position.");
+                change.Verify(advance.Definition, origin);
+            }
             return ValidatePosition(advance.Position);
         }
         catch (ArgumentException) { return Error("identity", "Ledger scope, definition and publication evidence must be complete valid identities."); }
