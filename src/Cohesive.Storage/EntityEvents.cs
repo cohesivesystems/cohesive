@@ -16,7 +16,7 @@ public sealed record EntityStreamEntry(long Position, long Version, EntityObserv
     ImmutableArray<TransitionExecutedPatch> Changes, ExecutionDefinitionReference? Reducer, PortableValue? Fact);
 
 /// <summary>Portable event policy. The projection and evolution are compiled once, without retaining author callbacks.</summary>
-public sealed class EntityEventPolicy
+public sealed partial class EntityEventPolicy
 {
     sealed record Rule(CompiledTransitionPlan? Select, CompiledTransitionPlan Evolve,
         ExecutionDefinitionReference Reference, ExecutionDefinitionReference? Emission = null, bool Historical = false);
@@ -200,9 +200,14 @@ public sealed class EntityEventPolicy
     }
 
     /// <summary>Reconstitute one consecutive action. Never runs admission, the original command or publication.</summary>
-    public EntityStateAction Apply(EntityStateAction? previous, EntityStreamEntry entry)
+    public EntityStateAction Apply(EntityStateAction? previous, EntityStreamEntry entry) =>
+        Replay(previous, entry, out _);
+
+    EntityStateAction Replay(EntityStateAction? previous, EntityStreamEntry entry,
+        out ImmutableArray<TransitionExecutedPatch> writes)
     {
         ArgumentNullException.ThrowIfNull(entry);
+        writes = entry.Changes;
         if (entry.Position != checked((previous?.Position ?? 0) + 1) || entry.Changes.IsDefault)
             throw new InvalidOperationException("Incomplete entity event stream.");
         EntityObservationSnapshot state;
@@ -225,6 +230,7 @@ public sealed class EntityEventPolicy
                 var applied = Run(plan, before, fact);
                 if (applied.Kind != TransitionDecisionKind.Applied || !applied.Emissions.IsEmpty)
                     throw new InvalidOperationException("Invalid retained business event.");
+                writes = applied.Patch;
                 state = TransitionStateProjector.ApplyToEntity(definition, before.EntityId.Value, applied, before).Snapshot;
             }
             else
