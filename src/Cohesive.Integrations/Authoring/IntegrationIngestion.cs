@@ -17,6 +17,14 @@ public sealed class IngestionHandle<TSelection> where TSelection : class
     (ProcessPublicationTarget Target, ExecutionDefinitionDocument Document)? Destination;
 
     CursorEnd? end;
+    CursorPost? post;
+
+    internal void ReadByPost(CursorPost request)
+    {
+        Owner.Mutable();
+        if (!request.IsValid()) throw new ArgumentException("Expected a relative path and JSON cursor field.", nameof(request));
+        post = request;
+    }
 
     internal void EndAt(CursorEnd rule)
     {
@@ -235,7 +243,7 @@ public sealed class IngestionHandle<TSelection> where TSelection : class
             if (Destination is { } destination) documents.Add(destination.Document);
             var ingestion = importedDefinition ?? IngestionDefinitionDocuments.Create(Owner.Identity("ingestions/" + Name), Owner.Revision,
                 new(requests[Acquisition], requests[publication], requests[settlement], advancement is null ? null : requests[advancement], Destination?.Target)
-                { End = end }, Owner.Origin(Name));
+                { End = end, Post = post }, Owner.Origin(Name));
             if (!documents.Any(d => d.Reference == ingestion.Reference)) documents.Add(ingestion);
             documents.Add(selection);
             Dictionary<PropertyHandle<TSelection>, ExecutionDefinitionReference> properties = [];

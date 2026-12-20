@@ -506,6 +506,27 @@ readings.Live("/readings", every: TimeSpan.FromSeconds(5))
         .Backfill("/history", until: CursorEnd.EmptyPage);
 ```
 
+Some providers only accept a read-only JSON POST. For that source, use
+a separate feed address and the same command binding. Project the wire records
+to the command's input type in `records`. Choose the read protocol per endpoint.
+
+```csharp
+otherReadings.Live(new CursorPost("/query", "after"), every: TimeSpan.FromSeconds(5))
+             .Backfill(new CursorPost("/export", "pageKey"), until: CursorEnd.NullCursor);
+```
+
+The first live request sends `{"after":null}`. Later requests use the exact
+opaque token as the value of that field. The source must allow repeat reads
+without side effects and return 200 with a complete JSON page. Idle polls may
+return new data later. Do not use this with a POST that consumes records or
+executes commands. Supply a client configured for the trusted site.
+
+The POST path and case-sensitive member name are part of the ingestion
+definition. Changing either or switching between POST and GET requires a new
+ledger address or a deliberate migration. Existing GET definitions omit the
+new field. Keep the source identity stable and revise the feed when the
+meaning of the record mapping changes.
+
 | Policy | What the source sends | What the worker does |
 |---|---|---|
 | `Live` | Empty page with the same token | Leave progress alone and poll on the next tick |
