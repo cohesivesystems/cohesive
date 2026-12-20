@@ -1137,6 +1137,13 @@ where
 }
 
 impl Prepared {
+    /// The serial journal profile has no nested singleton tails outside
+    /// whole-attempt atomic workflows, which journal admission excludes.
+    #[cfg(feature = "databases")]
+    pub(in crate::plan) fn calls(&self, op: usize) -> bool {
+        self.steps.iter().any(|s| s.operation == op)
+    }
+
     // Until occurrence paths include row/branch identity, a database-backed
     // receipt slot must execute at most once per activation.
     pub(crate) fn check_serial(&self) -> Check<()> {

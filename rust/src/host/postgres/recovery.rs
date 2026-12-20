@@ -225,6 +225,34 @@ impl PostgresApplication {
             return Err("expected workflow".into());
         };
         w.bind(&self.app, object(input.clone())?)?;
+        let mut tx = self.pool.begin().await.map_err(database)?;
+        // Scope public keys separately when this store also admits private
+        // flows. Adding/removing flows changes the installation pin.
+        let external;
+        let request = if self
+            .deployment
+            .as_ref()
+            .is_some_and(|b| !b.flows.is_empty())
+        {
+            external = format!("public:{request}");
+            &external
+        } else {
+            request
+        };
+        let admission = self.admit_in(&mut tx, method, request, input).await?;
+        tx.commit().await.map_err(database)?;
+        Ok(admission)
+    }
+
+    /// Join an existing delivery transaction. Both callers validate the
+    /// exact workflow input first and share the same retained capacity.
+    pub(super) async fn admit_in(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        method: &str,
+        request: &str,
+        input: Json,
+    ) -> Result<Admission> {
         let capacity = self
             .deployment
             .as_ref()
@@ -232,19 +260,18 @@ impl PostgresApplication {
             .infrastructure
             .admission
             .capacity;
-        let mut tx = self.pool.begin().await.map_err(database)?;
         // Serialize admission alone on the singleton deployment row. At Read
         // Committed the next statement sees a preceding admitter's commit.
         // A bounded scan avoids imposing a B-tree key size on HTTP IDs.
         sqlx::query_scalar::<_, Json>("SELECT pin FROM cohesive.deployment FOR UPDATE")
-            .fetch_one(&mut *tx)
+            .fetch_one(&mut **tx)
             .await
             .map_err(database)?;
         let prior: Option<(String, String, Json)> = sqlx::query_as(
             "SELECT instance,workflow,input FROM cohesive.invocations WHERE request_id=$1",
         )
         .bind(request)
-        .fetch_optional(&mut *tx)
+        .fetch_optional(&mut **tx)
         .await
         .map_err(database)?;
         let admission = if let Some((id, workflow, args)) = prior {
@@ -255,7 +282,7 @@ impl PostgresApplication {
             }
         } else {
             let used: i64 = sqlx::query_scalar("SELECT count(*) FROM cohesive.invocations")
-                .fetch_one(&mut *tx)
+                .fetch_one(&mut **tx)
                 .await
                 .map_err(database)?;
             if used as u64 >= capacity {
@@ -269,13 +296,12 @@ impl PostgresApplication {
                 .bind(method)
                 .bind(input)
                 .bind(request)
-                .fetch_one(&mut *tx)
+                .fetch_one(&mut **tx)
                 .await
                 .map_err(database)?;
                 Admission::Accepted(id)
             }
         };
-        tx.commit().await.map_err(database)?;
         Ok(admission)
     }
 
@@ -330,12 +356,19 @@ impl PostgresApplication {
         };
         // Resolve only the exact recorded binding. HTTP does not require
         // a JSON Lines alias. The linker rejects dispatch-key collisions.
-        let slot = self
-            .app
-            .routes
-            .iter()
-            .find(|r| !r.get && r.admission().is_some_and(|p| p.key == method))
-            .map_or_else(|| self.app.method(&method), |r| Ok(r.operation))?;
+        let slot = if let Some(flow) = self
+            .deployment
+            .as_ref()
+            .and_then(|b| b.workflow_flow(&method))
+        {
+            flow.operation
+        } else {
+            self.app
+                .routes
+                .iter()
+                .find(|r| !r.get && r.admission().is_some_and(|p| p.key == method))
+                .map_or_else(|| self.app.method(&method), |r| Ok(r.operation))?
+        };
         let Action::Workflow(w) = &self.app.ops[slot].action else {
             return Err("missing durable workflow".into());
         };

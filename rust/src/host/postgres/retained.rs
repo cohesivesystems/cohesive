@@ -69,7 +69,7 @@ impl Plan {
             {
                 return Err(format!("{}: ambiguous retained update binding", f.table));
             }
-            let statement = read_statement(f)?;
+
             let mut used = false;
             for (slot, store) in b.streams().iter().enumerate() {
                 if let infra::Stream::Updates(spec) = &store.view.stream
@@ -78,7 +78,7 @@ impl Plan {
                     plan.readers.insert(
                         slot,
                         Reader {
-                            statement: statement.clone(),
+                            statement: read_statement(f, b.destinations.contains_key(&slot))?,
                             projection: json!(spec),
                             source: store.view.stream.id().to_owned(),
                         },
@@ -299,7 +299,12 @@ impl Inbox {
 // Only admitted, dialect-quoted identifiers enter SQL. The projection and
 // both identities are data parameters. Keep one payload per occurrence.
 // A changed payload for an existing ID violates the immutable feed contract.
-fn read_statement(f: &infra::Outbox) -> Result<String> {
+fn read_statement(f: &infra::Outbox, flow: bool) -> Result<String> {
+    let ledger = if flow {
+        "stream_pending"
+    } else {
+        "stream_receipts"
+    };
     let table = quoted(&f.table)?;
     let id = quoted(&f.identity)?;
     let prior = quoted(&f.before)?;
@@ -321,7 +326,7 @@ fn read_statement(f: &infra::Outbox) -> Result<String> {
             CASE WHEN existing.payload=excluded.payload THEN existing.payload END
          RETURNING stream,id
        ), delivered AS (
-         INSERT INTO cohesive.stream_receipts(stream,id,subscriber)
+         INSERT INTO cohesive.{ledger}(stream,id,subscriber)
          SELECT stream,id,$1 FROM retained ON CONFLICT DO NOTHING
        ) SELECT count(*) FROM seen"
     ))

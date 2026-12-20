@@ -3941,6 +3941,69 @@ pub(crate) mod infra {
         pub(crate) config: F,
     }
 
+    #[allow(clippy::enum_variant_names)]
+    #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+    pub(crate) enum Delivery {
+        #[serde(rename = "atLeastOnce")]
+        AtLeastOnce,
+        #[serde(rename = "atMostOnce")]
+        AtMostOnce,
+        #[serde(rename = "protocolExactlyOnce")]
+        ProtocolExactlyOnce,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+    pub(crate) enum Ordering {
+        #[serde(rename = "named")]
+        Named(String),
+        #[serde(rename = "total")]
+        Total,
+        #[serde(rename = "unordered")]
+        Unordered,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+    pub(crate) enum Recovery {
+        #[serde(rename = "none")]
+        None,
+        #[serde(rename = "replay")]
+        Replay(u64),
+        #[serde(rename = "untilSettled")]
+        UntilSettled,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
+    pub(crate) struct Requirements {
+        pub(crate) delivery: Delivery,
+        pub(crate) ordering: Ordering,
+        pub(crate) recovery: Recovery,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
+    pub(crate) struct Selection {
+        pub(crate) predicate: Expr<String>,
+        pub(crate) columns: Vec<(String, Expr<String>)>,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
+    pub(crate) struct FlowPlan {
+        pub(crate) target: Target,
+        pub(crate) stream: Stream,
+        pub(crate) requires: Requirements,
+        pub(crate) selection: Selection,
+        pub(crate) operation: Target,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::plan::model::present"
+        )]
+        pub(crate) key: Option<String>,
+        pub(crate) arguments: Vec<(String, Expr<String>)>,
+    }
+
     #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
     #[serde(deny_unknown_fields)]
     pub(crate) struct IncrementalPages {
@@ -4033,6 +4096,12 @@ pub(crate) mod infra {
             deserialize_with = "crate::plan::model::present"
         )]
         pub(crate) stream_gets: Option<Vec<MaterializedGet>>,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::plan::model::present"
+        )]
+        pub(crate) flows: Option<Vec<FlowPlan>>,
         pub(crate) program: F,
     }
 

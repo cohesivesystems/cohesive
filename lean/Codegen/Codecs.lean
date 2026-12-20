@@ -120,7 +120,8 @@ private def infraNames : List Name :=
    ``Cohesive.Infra.PagePublication, ``Cohesive.Storage.ChangeImage, ``Cohesive.Storage.ChangeColumn,
    ``Cohesive.Storage.UpdateProjection, ``Cohesive.Storage.Stream, ``Cohesive.Storage.StreamView, ``Cohesive.Infra.StreamStore,
    ``Cohesive.Infra.PageInbox, ``Cohesive.Infra.Outbox, ``Cohesive.Infra.SourceBinding,
-   ``Cohesive.Infra.IncrementalPages, ``Cohesive.Infra.Infrastructure, ``Cohesive.Infra.DeploymentSpec, ``Cohesive.Infra.Gap]
+   ``Flow.Delivery, ``Flow.Ordering, ``Flow.Recovery, ``Flow.Requirements, ``Receiver.Selection,
+   ``Cohesive.Infra.FlowPlan, ``Cohesive.Infra.IncrementalPages, ``Cohesive.Infra.Infrastructure, ``Cohesive.Infra.DeploymentSpec, ``Cohesive.Infra.Gap]
 
 private def nativeName (n : Name) := processNames.contains n || journalNames.contains n
 
@@ -181,6 +182,8 @@ private def derives (n : Name) : String :=
     else if realizationNames.contains n || infraNames.contains n || [``Wire.Kind, ``Wire.Layout, ``Wire.SharedState, ``Wire.Domain,
         ``Wire.Entity, ``Wire.Reference, ``Wire.Read, ``Wire.Expr, ``Cohesive.EnumSchema].contains n then "Clone, "
     else ""
+  -- These protocol terms are conventional and share the suffix "Once".
+  (if n == ``Flow.Delivery then "#[allow(clippy::enum_variant_names)]\n" else "") ++
   "#[derive(" ++ extra ++ "Debug, PartialEq, Eq, Deserialize, Serialize)]\n"
 
 private def snake (key : String) : String :=
@@ -460,7 +463,7 @@ private def diagnosticMappings : MetaM String := do
     method "status" "u16" (fun status _ => toString status) ++
     method "message" "&'static str" (fun _ text => reprStr text) ++ "}\n"
 
--- Keep the shared browser runtime self-contained for direct SDK consumers.
+/-- Generate the browser problem catalog for the standalone client runtime. -/
 elab "browserProblems%" : term => do
   let cases ← liftMetaM problemCodes
   let entries := cases.map fun (tag, status, _) => "  " ++ tag ++ ": " ++ toString status ++ ","
@@ -504,6 +507,7 @@ private def infraModule : MetaM String := do
     "pub(crate) const RULES: &str = " ++ reprStr (toJson Cohesive.Infra.postgres).compress ++ ";\n" ++
     String.intercalate "\n" decls ++ "}\n"
 
+/-- Generate the complete Rust contract module from reflected Lean types. -/
 elab "rustCodecs%" : term => do
   let declarations ← liftMetaM (names.mapM declaration)
   let process ← liftMetaM (processNames.mapM declaration)
@@ -529,6 +533,7 @@ elab "rustCodecs%" : term => do
     "use serde::{Deserialize, Serialize};\n\n" ++ frameConstants ++ "\n" ++
     String.intercalate "\n" declarations ++ "\n" ++ native ++ "\n" ++ pins ++ "\n" ++ journal ++ "\n" ++ planner ++ "\n" ++ runtime ++ "\n" ++ infra)
 
+/-- Write Rust codecs by default or browser diagnostics with `--typescript`. -/
 def main (args : List String) : IO Unit :=
   match args with
   | [] => IO.print rustCodecs%

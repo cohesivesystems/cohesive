@@ -57,7 +57,12 @@ impl PostgresApplication {
     pub async fn http_router<S: Clone + Send + Sync + 'static>(
         self: &Arc<Self>,
     ) -> Result<Router<S>> {
-        if self.app.routes.iter().any(|r| r.admission().is_some()) {
+        if self.app.routes.iter().any(|r| r.admission().is_some())
+            || self
+                .deployment
+                .as_ref()
+                .is_some_and(|b| b.flows.iter().any(|f| f.key.is_none()))
+        {
             self.dispatcher
                 .get_or_try_init(|| super::admission::Dispatcher::start(self))
                 .await?;

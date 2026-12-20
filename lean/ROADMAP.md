@@ -45,8 +45,9 @@ named flows and channel capability matching. Use `application.interactions`,
 settlement and ordered replay. [Relational flows](Examples/Receivers.lean)
 project committed publications or row changes into keyed commands and
 workflow starts. [Temporal checks](Examples/Proofs/Temporal.lean) exercise
-late arrivals, replay and historical catalog queries in Lean. Next, qualify durable handoff, receipt recovery and runtime
-admission against real channel profiles.
+late arrivals, replay and historical catalog queries in Lean. [PostgreSQL flow delivery](../rust/RECOVERY.md#relational-flows)
+commits a destination command or a workflow admission with each receipt.
+Next, qualify separate target authorities and bounded retention.
 
 ## Standalone fulfillment
 

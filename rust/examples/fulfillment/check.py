@@ -156,6 +156,58 @@ def qualify(test, url, artifact):
     assert "1 passed" in result.stdout, test
 
 
+def restart_flows(args, artifact):
+    """Stop the generic host while a command subscriber is unable to commit."""
+    seed = dict(orders=[dict(id="a", status="Draft"), dict(id="b", status="Draft")],
+                reservations=[], inventory=[dict(sku="widget", available=20)],
+                planning=[dict(sku="widget")])
+    first = dict(requestId="one", orderId="a", sku="widget", quantity=10)
+    second = dict(requestId='["restock/depleted",3]', orderId="b", sku="widget", quantity=10)
+
+    def wait_for(probe):
+        for _ in range(200):
+            if probe():
+                return
+            time.sleep(0.05)
+        raise AssertionError("flow did not settle")
+
+    with tempfile.TemporaryDirectory() as directory, temporary_postgres("postgres:17-alpine") as (url, sql):
+        tmp = Path(directory)
+        with serve(args, tmp, url, seed, artifact, crash=True) as host:
+            sql("ALTER TABLE cohesive.stream_receipts ADD CONSTRAINT fault CHECK (flow_result IS NULL)")
+            ack = send(host, "POST", "/fulfillment", 202, first)
+            wait_for(lambda: send(host, "GET", ack["resultUrl"], (200, 202)))
+            assert sql("SELECT count(*) FROM cohesive.stream_pending") == "1"
+            assert send(host, "GET", "/planning/widget", 200)["lastUnits"] == 0
+        sql("ALTER TABLE cohesive.stream_receipts DROP CONSTRAINT fault")
+        with serve(args, tmp, url, None, artifact) as host:
+            wait_for(lambda: send(host, "GET", "/planning/widget", 200)["bulk"])
+            assert send(host, "POST", "/fulfillment", 202, first) == ack
+            ack = send(host, "POST", "/fulfillment", 202, second)
+            wait_for(lambda: send(host, "GET", "/planning/widget", 200)["requested"])
+            assert send(host, "POST", "/fulfillment", 202, second) == ack
+            assert sql("SELECT count(*) FROM cohesive.invocations") == "3"
+            assert sql("SELECT count(*) FROM cohesive.stream_events") == "3"
+    print("Generic host recovered a pending flow and admitted a private workflow")
+
+
+def qualify_flows():
+    """Execute Lean-authored private flows on isolated PostgreSQL authorities."""
+    with tempfile.TemporaryDirectory() as directory:
+        artifact = Path(directory) / "model.json"
+        for test, source, count in [
+            ("live_relational_flows", ["--run", "Examples/Receivers.lean"], 1),
+            ("live_change_flow", ["Tests/FlowChanges.lean"], 2),
+        ]:
+            models = subprocess.check_output(["lake", "env", "lean", *source],
+                                             cwd=ROOT / "lean", text=True).splitlines()
+            assert len(models) == count, models
+            for model in models:
+                artifact.write_text(model)
+                with temporary_postgres("postgres:17-alpine") as (url, _):
+                    qualify(test, url, artifact)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--storage", action="store_true", help="run the Rust operation conformance suite")
@@ -164,6 +216,8 @@ def main():
     parser.add_argument("--artifact", type=Path, default=ROOT / "rust/target/benchmark.cohesive")
     args = parser.parse_args()
     if args.storage:
+        qualify_flows()
+        restart_flows(args, ROOT / "rust/target/receivers.cohesive")
         with temporary_postgres("postgres:17-alpine") as (url, _):
             qualify("live_storage_contract", url, args.artifact)
         with temporary_postgres("postgres:17-alpine") as (url, _):

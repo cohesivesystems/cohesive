@@ -58,6 +58,9 @@ pub use deployment::PostgresDeployment;
 use deployment::{Binding, Settings};
 mod changes;
 mod concurrency;
+#[cfg(test)]
+mod flow_tests;
+mod flows;
 mod partition;
 mod publication;
 mod qualification;
@@ -218,6 +221,9 @@ impl PostgresApplication {
             // Preserve the original update trigger ordinals independently of
             // event subscriptions, which are captured by the receipt writer.
             binding.pin_streams(&mut pin);
+            if !binding.flows.is_empty() {
+                pin["flows"] = json!(binding.flows);
+            }
             if let Some(routes) = &binding.page_impact {
                 pin["pageImpact"] = json!(routes);
             }

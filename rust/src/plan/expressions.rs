@@ -18,7 +18,7 @@ pub(super) trait Field {
     type Slot: Read;
     fn resolve(self, shape: &Shape) -> Check<(Self::Slot, Kind)>;
 }
-pub(super) trait Read {
+pub(crate) trait Read {
     fn read<'a>(&self, row: &'a [Value]) -> &'a Value;
 }
 impl Field for String {

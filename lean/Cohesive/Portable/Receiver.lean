@@ -74,7 +74,8 @@ def define (id : String) (revision : Nat) (source : String) (r : StreamRelation)
       via := some (.occurrence stream), requires := policy, source }
   ⟨direction, r, action⟩
 
-private def site (r : Receiver) : ReceiverSite :=
+/-- Immutable graph sites contributed to a deployment by this flow. -/
+def site (r : Receiver) : ReceiverSite :=
   ⟨r.direction.target, r.relation.source, r.action.operation, r.direction.source⟩
 
 /-- Inspection uses the existing expression encoding for both the scan

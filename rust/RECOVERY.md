@@ -125,6 +125,88 @@ The storage pin covers the application, authority, journal format and retained
 capacity. Inspection checks the required journal columns. There is no migration
 from the local queue, which has no durable record of the public IDs.
 
+## Relational flows
+
+The [Lean example](../lean/Examples/Receivers.lean) connects a stock reservation
+to a demand command and depletion to a private replenishment workflow.
+Build it with `bash rust/package.sh` or use `cohesive deployment Examples/Receivers.lean receivers.cohesive`
+from `lean/`. Supply a fresh PostgreSQL 17 database through
+`COHESIVE_RESOURCE_primary`. For the packaged build, run from the repository root.
+
+```sh
+cat > seed.json <<'JSON'
+{"orders":[{"id":"a","status":"Draft"}],"reservations":[],
+ "inventory":[{"sku":"widget","available":10}],"planning":[{"sku":"widget"}]}
+JSON
+COHESIVE_SETUP=1 rust/target/release/cohesive-runtime seed rust/target/receivers.cohesive seed.json
+COHESIVE_ADDR=127.0.0.1:8080 rust/target/release/cohesive-runtime serve rust/target/receivers.cohesive
+```
+
+Submit a request from another shell and read the planning view after delivery.
+
+```sh
+curl -H 'Content-Type: application/json' -d '{"requestId":"one","orderId":"a","sku":"widget","quantity":10}' http://127.0.0.1:8080/fulfillment
+curl http://127.0.0.1:8080/planning/widget
+```
+
+The 202 response acknowledges fulfillment admission. The original workflow
+can finish before either subscriber. Eventually `requested` becomes true.
+If replenishment wins the race, `recordDemand` refuses the sample and the
+receipt records that outcome. Each event follows its own originating command
+commit. Later workflow compensation does not retract an earlier publication.
+
+### Settlement and recovery
+
+* Deployment admission requires durable receipts, one synchronous coordinator
+  with Read Committed isolation, unordered at-least-once delivery and no timed
+  replay demand. A workflow requires the PostgreSQL journal. Acyclic chains
+  are allowed. The compiler rejects feedback until explicit progress rules exist.
+* The existing [capture path](src/host/postgres/changes.rs) writes publications
+  and pending deliveries with the originating receipt. For row changes a
+  trigger captures the committed update. For an inherited log the reader
+  commits its seen positions with pending work, then drains that page before
+  reading more. The externally owned log must preserve immutable IDs and
+  images for the deployment partition.
+* One subscriber lock protects the next delivery. Each receipt uses the
+  pinned subscriber and stream occurrence ID. Emissions additionally check
+  the originating instance, step, ordinal, producer and payload against
+  the command receipt. A retry compares the original row and capture time,
+  including fields omitted from the result. Distinct equal payloads retain
+  distinct IDs. The local profile uses the same PostgreSQL statement capture
+  tick in microseconds for both temporal coordinates. It provides no business
+  time or commit ordering. Historical lookups and window evaluation remain in Lean.
+* A filtered row or invalid destination input records a terminal observation
+  without executing the target. A command reuses the ordinary mutation,
+  concurrency control, receipt and outbox in the subscriber transaction.
+  Domain refusal is conclusive. A workflow commits its durable admission in
+  that transaction. The private `flow:<subscriber>` dispatch binding and request
+  identity are disjoint from public admission. The normal serial dispatcher
+  runs even if no workflow HTTP endpoints exist.
+* Inspect `cohesive.stream_pending` for unsettled deliveries. Inspect
+  `cohesive.stream_receipts.flow_result` for the decision or workflow instance,
+  then read `cohesive.invocations` for completion. Invalid source evidence,
+  a missing target, database failure or exhausted admission capacity leaves
+  the delivery pending. A persistent failure blocks this subscriber until
+  repaired. There is no dead-letter policy, automatic pruning or migration
+  of a changed flow pin. Public and private workflows share the retained
+  capacity. Size it for the installation lifetime.
+
+The [C# subscription](../src/adapters/Cohesive.Adapters.Postgres/PostgresCommandSubscriptions.cs)
+allows a crash between delivery and checkpoint. The [reaction target](../src/Cohesive.Storage/Processes/MachineReactionTarget.cs)
+resolves uncertain writes by exact receipt under fresh authorization.
+The [Cosmos tests](../src/Cohesive.Tests/Cosmos/CosmosDomainEventInboxTests.cs)
+check that a reused identity cannot change its content. This Rust profile
+closes the local settlement gap with one transaction. It assumes a trusted
+single-partition host and its database role. Cross-authority receipt resolution,
+per-subject ordering, per-call authorization and bounded recovery budgets
+require additional capabilities.
+
+The [live tests](src/host/postgres/flow_tests.rs) exercise rollback, two
+workers, replay after lost acknowledgement, altered evidence and both change
+feed modes. The [service harness](examples/fulfillment/check.py) also kills
+the generic host while a receipt constraint blocks settlement, repairs the
+constraint and restarts from the same pinned store.
+
 ## What a restart does
 
 1. [Admission](src/host/postgres/recovery.rs) locks the singleton deployment row.

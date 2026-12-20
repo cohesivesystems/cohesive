@@ -2,7 +2,8 @@ import Cohesive.Publication
 import Cohesive.Backfill
 import Cohesive.Assurance
 import Cohesive.Syntax.DataImport
-import Cohesive.Portable.InteractionGraph
+import Cohesive.Portable.Receiver
+import Cohesive.Channel
 
 /-!
 # Deploy a verified application
@@ -344,9 +345,12 @@ structure Deployment where
   application : Application
   /-- Facilities and boundary acceptance for this deployment only. -/
   infrastructure : Infrastructure
+  /-- Logical receivers bound to the coordinator's retained channel. -/
+  flows : List Receiver := []
 
 /-- Bind an application to an independently defined infrastructure declaration. -/
-def realize (app : Application) (infra : Infrastructure) : Deployment := ⟨app, infra⟩
+def realize (app : Application) (infra : Infrastructure) (flows : List Receiver := []) :
+    Deployment := ⟨app, infra, flows⟩
 
 /-- The coordinator also owns workflow identities when every entity is remote. -/
 def Infrastructure.coordinator? (i : Infrastructure P I B M) : Option Postgres :=
@@ -505,6 +509,66 @@ private def checkAuthorities (items : List IR.Ref) (position : BlockPosition) :
   | .advance | .done _ | .fail _ => pure ()
   | _ => throw "mixed atomic blocks require a finite serial workflow"
 
+/-- A retained subscription with a typed destination. The application pin
+supplies scope and exact operation bodies. Only the checked expressions travel. -/
+structure FlowPlan where
+  /-- Independent subscriber identity and revision. -/
+  target : IR.Ref
+  /-- One committed source. Event flows always select an exact publisher. -/
+  stream : Storage.Stream
+  /-- Demand checked against the selected PostgreSQL channel. -/
+  requires : Flow.Requirements
+  /-- Fused predicate and named columns over the source row. -/
+  selection : Receiver.Selection
+  /-- Exact transition or workflow. -/
+  operation : IR.Ref
+  /-- Result field selecting a command key. Workflows have no key. -/
+  key? : Option String
+  /-- Typed argument mapping over selected fields. -/
+  arguments : List (String × Wire.Expr String)
+  deriving Lean.ToJson
+
+/-- One synchronous coordinator retains each pending occurrence until its
+command commits or its workflow admission commits. No total order or timed
+history is supplied by this profile. -/
+def retainedChannel : Channel := {
+  target := ⟨"postgres/flows", 1⟩
+  variants := [{ target := ⟨"postgres/retained", 1⟩, evidence := ⟨"postgres/transaction", 1⟩
+                 facilities := [.reliableRetry, .durablePending, .occurrenceIdentity, .independentFlows] }] }
+
+-- A new commit can publish another event. Until feedback has an explicit
+-- progress rule, remove directions reachable only from outside the remaining
+-- set. A nonempty fixed point contains a potential cycle, even across a
+-- workflow command or compensation arm.
+private def checkFeedback (plan : Receiver.Plan) : Except String Unit := do
+  let mut remaining := plan.routes
+  for _ in [:remaining.size] do
+    let next := remaining.filter fun r => (remaining.any fun upstream =>
+      let op := upstream.receiver.site.operation
+      let source := r.flow.declaration.origin
+      op == source || (plan.graph.outgoing op).any fun e =>
+        e.use == .calls && e.destination == source)
+    if next.isEmpty then return
+    if next.size == remaining.size then
+      throw s!"unsupported flow feedback {next.toList.map fun r => r.flow.declaration.target.id}"
+    remaining := next
+
+private def Deployment.prepareFlows (d : Deployment) : Except String (List FlowPlan) := do
+  if d.flows.isEmpty then return []
+  unless d.application.repository matches .durableReceipts do
+    throw "relational flows require durable command receipts"
+  let plan ← d.application.linkReceivers d.flows
+  checkFeedback plan
+  let report ← (retainedChannel.assess plan.flows).mapError (Lean.toJson · |>.compress)
+  if report.selected?.isNone then throw s!"unsupported retained channel {(Lean.toJson report).compress}"
+  plan.routes.toList.mapM fun route => do
+    let decl := route.flow.declaration
+    let .definition _ operation := route.receiver.site.operation | throw "missing flow destination"
+    if route.mapping.key.isNone && (d.infrastructure.processes matches .hostLocal) then
+      throw s!"{decl.target.id}: flow workflow requires durable admission"
+    return ⟨decl.target, route.receiver.relation.source, decl.requires, route.selection,
+      operation, route.mapping.key, route.mapping.arguments⟩
+
 /-- Exact nested model bytes preserve the application's independent digest.
 The driver fingerprints the entire composition separately. -/
 structure DeploymentSpec (M : Type) where
@@ -520,6 +584,8 @@ structure DeploymentSpec (M : Type) where
   materializedGets : List MaterializedGet
   /-- Deployment-only collection GETs, keyed by stream identity. -/
   streamGets? : Option (List MaterializedGet)
+  /-- Private relational flow bindings. Omitted for existing deployments. -/
+  flows? : Option (List FlowPlan)
   /-- Verified application model. -/
   program : M
   deriving Lean.ToJson
@@ -540,7 +606,11 @@ private def Deployment.prepare (d : Deployment) : Except String (DeploymentSpec 
       destinations := t.table :: destinations
   let feeds := d.infrastructure.outboxes?.getD []
   let tables := d.infrastructure.readTables?.getD []
-  let stores := d.infrastructure.streamStores?.getD []
+  let flows ← d.prepareFlows
+  let views := d.infrastructure.streamStores?.getD []
+  let stores := views ++ flows.map fun f => ({ view := {
+    stream := f.stream, subscription? := some f.target, maintenance := .asynchronous .eventual
+  } } : StreamStore)
   let validName := fun (n : String) =>
     !n.trimAscii.isEmpty && n.utf8ByteSize <= 63 && !n.contains '\x00'
   let queues := d.infrastructure.incrementalPages?.bind (·.inboxes?)
@@ -569,7 +639,7 @@ private def Deployment.prepare (d : Deployment) : Except String (DeploymentSpec 
   let mut streamGets := []
   if d.infrastructure.incrementalPages?.isSome && d.infrastructure.pagePublication?.isNone then
     throw "incremental refresh requires page publication"
-  if d.infrastructure.streamStores?.isSome && stores.isEmpty then throw "empty stream store list"
+  if d.infrastructure.streamStores?.isSome && views.isEmpty then throw "empty stream store list"
   if d.infrastructure.pagePublication?.isSome || !stores.isEmpty ||
       d.application.apis.any (fun api => api.endpoints.any (· matches .streamGet ..)) then
     let linked ← d.application.lower
@@ -595,7 +665,7 @@ private def Deployment.prepare (d : Deployment) : Except String (DeploymentSpec 
         paths := paths ++ [path ++ "/pause", path ++ "/resume", path ++ "/replay"]
     for endpoint in linked.endpoints do
       if let .streamGet name path required := endpoint then
-        unless stores.any (·.view == required) do throw s!"{name}: missing matching stream store"
+        unless views.any (·.view == required) do throw s!"{name}: missing matching stream store"
         streamGets := MaterializedGet.mk name path required.target :: streamGets
     if let some p := d.infrastructure.pagePublication? then
       unless d.infrastructure.coordinator?.all (·.connection != p.connection) &&
@@ -747,7 +817,8 @@ private def Deployment.prepare (d : Deployment) : Except String (DeploymentSpec 
   let infra := { d.infrastructure with
     placements, imports, backfill?, materializations := materializations.toList }
   return ⟨deploymentProfile, infra, ws, publications, gets.toList,
-    if streamGets.isEmpty then none else some streamGets.reverse, ()⟩
+    if streamGets.isEmpty then none else some streamGets.reverse,
+    if flows.isEmpty then none else some flows, ()⟩
 
 /-- Compile the static part of the assurance report independently of live observations. -/
 def Deployment.assurance (d : Deployment) : Except String (List Witness) :=
@@ -760,7 +831,7 @@ def Deployment.interactions (d : Deployment) : Except String InteractionGraph :=
   let _ ← d.prepare
   let streams := (d.infrastructure.streamStores?.getD []).map (·.view)
   let views ← d.infrastructure.materializations.mapM fun store => IR.Materialization.lower store.model
-  InteractionGraph.derive (← d.application.lower) streams views
+  InteractionGraph.derive (← d.application.lower) streams views (d.flows.map Receiver.site)
 
 /-- Conditional storage satisfaction. The exact witnesses must cover all obligations
 in order and their runtime checks and residual premises must hold. This makes no

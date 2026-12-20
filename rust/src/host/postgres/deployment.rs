@@ -23,6 +23,12 @@ pub(super) struct Binding {
     >,
     #[serde(rename = "streamGets", skip_serializing_if = "Option::is_none")]
     pub(super) stream_gets: Option<Vec<infra::MaterializedGet>>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(super) flows: Vec<infra::FlowPlan>,
+    #[serde(skip)]
+    pub(super) destinations: std::collections::BTreeMap<usize, crate::plan::flow::Flow>,
+    #[serde(skip)]
+    pub(super) stores: Vec<infra::StreamStore>,
     #[serde(skip)]
     pub(super) controls: std::collections::BTreeMap<String, super::changes::Control>,
     #[serde(skip)]
@@ -230,7 +236,17 @@ impl PostgresDeployment {
             &spec.materialized_gets,
             &fingerprint,
         )?;
+        if spec.flows.as_ref().is_some_and(Vec::is_empty) {
+            return Err("empty flow binding".into());
+        }
         let mut binding = Binding {
+            flows: spec.flows.unwrap_or_default(),
+            destinations: Default::default(),
+            stores: spec
+                .infrastructure
+                .stream_stores
+                .clone()
+                .unwrap_or_default(),
             atomic_resources: Vec::new(),
             durable_workflows: app.durable_workflows.clone(),
             atomic_workflows: app.atomic_workflows.clone(),
@@ -262,6 +278,7 @@ impl PostgresDeployment {
             infrastructure: spec.infrastructure,
         };
         binding.validate(&app)?;
+        super::flows::link(&app, &mut binding)?;
         super::changes::link(&app, &mut binding)?;
         super::cutover::validate(&app, &mut binding)?;
         binding.retained = super::retained::Plan::link(&binding)?;

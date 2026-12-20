@@ -20,6 +20,8 @@ mod codec_tests;
 mod collection;
 mod entities;
 mod expressions;
+#[cfg(feature = "databases")]
+pub(crate) mod flow;
 pub(crate) mod frame;
 #[cfg(feature = "databases")]
 pub(crate) mod import;

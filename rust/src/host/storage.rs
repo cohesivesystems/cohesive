@@ -187,6 +187,13 @@ impl<'a> Occurrence<'a> {
         }
     }
 
+    /// An occurrence-keyed flow cannot collide with imports, public
+    /// commands or nonnegative workflow task slots.
+    #[cfg(feature = "databases")]
+    pub fn flow(instance: &'a str) -> Self {
+        Self { instance, step: -4 }
+    }
+
     /// Import identities are unique across all documents in this store.
     #[cfg(feature = "databases")]
     pub fn imported(instance: &'a str) -> Self {

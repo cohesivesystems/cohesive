@@ -1,4 +1,4 @@
-import Examples.Benchmark
+import Examples.Shared.LocalInfra
 import Cohesive.Channel
 
 /-! Fulfillment emits two named facts. An independent planning module
@@ -34,10 +34,16 @@ def requestReview : Transition Demand Shape.nil Decision :=
     set requested := true
     return .applied
 
+/-- Inspect the result without publishing either planning command. -/
+def demand := query Demand "restock/status" 1 {
+  select { lastUnits := entity.lastUnits, bulk := entity.bulk, requested := entity.requested }
+}
+
 /-- Both commands stay private. -/
 def planning := entityModule Demand {
   invariant := transitionExpr% 0 <= entity.lastUnits
   transitions := [recordDemand, requestReview]
+  queries := [demand]
 }
 
 /-- The workflow calls the item by its own parameter name. -/
@@ -83,9 +89,43 @@ def app : Application :=
 /-- Inspect the checked graph and the two portable mappings. -/
 def plan := app.linkReceivers [samples, depleted]
 
+open Cohesive.Infra Cohesive.Storage
+
+/-- Enroll the SKUs that participate in planning and initialize their counters. -/
+private def planningImport := dataImport {
+  sources { planning : collection (shape { sku : text }) }
+  seed Demand from planning as item {
+    sku := item.sku
+    lastUnits := 0
+    bulk := false
+    requested := false
+  }
+}
+
+/-- Bind both private destinations to the same durable authority. Only the
+source command and the planning status need local test endpoints. -/
+def deployment := realize
+  { app with apis := { name := "planning", endpoints := [
+      .jsonLines "take" takeStock, .jsonLines "demand" demand,
+      .get "planningStatus" "/planning/{id}" demand ] } :: app.apis }
+  { localInfra with
+    id := "restock/local", imports := fulfillmentImport ++ planningImport,
+    processes := .postgres database, admission := { capacity := 1000 } }
+  (flows := [samples, depleted])
+
+#guard deployment.assurance.isOk
+#guard (realize app localInfra (flows := [depleted])).assurance.toOption.isNone
+
+private def feedback := flow "restock/cycle" 1 from demandSamples as sample
+  to takeStock(sample.sku) { quantity := sample.units }
+  requires { delivery := .atLeastOnce }
+
+#guard ({ deployment with flows := [feedback] } : Deployment).assurance.toOption.isNone
+
 end Restock
 
-/-- Print the linked flows, operation identities and admitted projections. -/
-def main : IO Unit := do
+/-- Export the durable deployment, or inspect the linked routes with `--inspect`. -/
+def main (args : List String) : IO Unit := do
+  if args != ["--inspect"] then return ← Restock.deployment.exportVerified
   let linked ← IO.ofExcept Restock.plan
   IO.println (Lean.toJson linked.routes).pretty

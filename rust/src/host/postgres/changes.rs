@@ -28,10 +28,7 @@ pub(super) enum Control {
 
 impl Binding {
     pub(super) fn streams(&self) -> &[StreamStore] {
-        self.infrastructure
-            .stream_stores
-            .as_deref()
-            .unwrap_or_default()
+        &self.stores
     }
 }
 
@@ -67,10 +64,9 @@ pub(super) fn link(app: &Application, b: &mut Binding) -> Result<()> {
             add(format!("{path}/resume"), Resume(Consumer::Pages))?;
         }
     }
-    if i.stream_stores.is_some()
-        && (b.streams().is_empty()
-            || i.resources.len() != 1
-            || b.primary.durability != infra::Durability::Synchronous)
+    if i.stream_stores.as_ref().is_some_and(Vec::is_empty)
+        || !b.streams().is_empty()
+            && (i.resources.len() != 1 || b.primary.durability != infra::Durability::Synchronous)
     {
         return Err("expected nonempty streams on one synchronous coordinator".into());
     }
@@ -149,6 +145,9 @@ pub(super) fn link(app: &Application, b: &mut Binding) -> Result<()> {
             .iter()
             .position(|s| s.view.target() == &get.target)
             .ok_or("missing exact stream store")?;
+        if b.destinations.contains_key(&slot) {
+            return Err("private flow cannot back a stream GET".into());
+        }
         add(get.path.clone(), Read(slot))?;
     }
     b.outbox = outbox;
@@ -251,7 +250,7 @@ impl PostgresApplication {
 
     /// Commit membership with dequeue. Replays can insert zero receipts
     /// even for a full batch, so count dequeues when deciding whether to poll.
-    async fn deliver(&self, slot: usize) -> Result<bool> {
+    pub(super) async fn deliver(&self, slot: usize) -> Result<bool> {
         const BATCH: i64 = 64;
         let mut tx = self.pool.begin().await.map_err(database)?;
         if !self
@@ -259,6 +258,23 @@ impl PostgresApplication {
             .await?
         {
             return Ok(false);
+        }
+        if let Some(flow) = self
+            .deployment
+            .as_ref()
+            .and_then(|b| b.destinations.get(&slot))
+        {
+            // Drain a captured page before polling again. A held target
+            // cannot cause unbounded read-ahead on the external log.
+            let mut more = self.deliver_flow(&mut tx, slot, flow).await?;
+            if !more && let Some(reader) = self.retained_reader(slot) {
+                more = reader
+                    .deliver(&mut tx, self.subscriber_id(slot), BATCH)
+                    .await?
+                    > 0;
+            }
+            tx.commit().await.map_err(database)?;
+            return Ok(more);
         }
         let delivered = if let Some(reader) = self.retained_reader(slot) {
             reader
@@ -360,6 +376,31 @@ impl PostgresApplication {
         .map_err(database)?;
         if !retained {
             return Err("missing stream control or unlogged occurrence storage".into());
+        }
+        if self
+            .deployment
+            .as_ref()
+            .is_some_and(|b| !b.flows.is_empty())
+        {
+            super::qualification::verify_columns(
+                tx,
+                "cohesive",
+                "stream_events",
+                vec!["stream".into(), "id".into()],
+                vec![("captured_us".into(), "int8", true)],
+            )
+            .await?;
+            super::qualification::verify_columns(
+                tx,
+                "cohesive",
+                "stream_receipts",
+                vec!["subscriber".into(), "id".into()],
+                vec![
+                    ("flow_input".into(), "jsonb", false),
+                    ("flow_result".into(), "jsonb", false),
+                ],
+            )
+            .await?;
         }
         for table in ["stream_seen", "stream_pending", "stream_receipts"] {
             super::qualification::verify_table(

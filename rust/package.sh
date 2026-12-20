@@ -13,10 +13,10 @@ export PATH="$out/release:$PATH"
     name="$(basename "$entry" .lean | tr '[:upper:]' '[:lower:]')"
     case "$name" in
       freighthttp) lake env lean --run "$entry" > "$out/freight-http.json" ;;
-      atomic|batched|byscopesku|bysku|durablefulfillment|durablemixed|import|invoke|mixed|mixedsaga|remainder|saga|scoped|serialized)
+      atomic|batched|byscopesku|bysku|durablefulfillment|durablemixed|import|invoke|mixed|mixedsaga|receivers|remainder|saga|scoped|serialized)
         cohesive deployment "$entry" "$out/$name.cohesive" ;;
       freight) continue ;; # Single-request profile consumed by the freight example.
-      availability|demand|history|picking) continue ;; # Shared query definitions, no main.
+      availability|cutover|demand|flows|history|interactions|picking|reassignment) continue ;; # Libraries or graph inspection only.
       benchmark) continue ;; # Shared application. Two entry points below.
       benchmarkdeployment) cohesive deployment "$entry" "$out/benchmark.cohesive" ;;
       orderqueries|durablepacking|benchmarkapplication) cohesive build "$entry" "$out/$name.cohesive" ;;

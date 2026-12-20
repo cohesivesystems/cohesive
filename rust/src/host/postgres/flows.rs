@@ -1,0 +1,154 @@
+//! The subscriber lock serializes one flow. Source evidence, the target
+//! decision (or durable workflow admission) and dequeue share its transaction.
+//! A lost commit reply leaves either all three visible or the original pending row.
+use super::{
+    Admission, Application, Binding, Json, Occurrence, Postgres, PostgresApplication, Result, Step,
+    Transaction, concurrency, database, infra, json,
+};
+use crate::plan::flow::{Flow, Work};
+use infra::{Delivery, Freshness, Maintenance, Ordering, Recovery, StreamStore, StreamView};
+
+impl Binding {
+    /// Private workflow bindings never require a JSON Lines or HTTP alias.
+    pub(super) fn workflow_flow(&self, method: &str) -> Option<&Flow> {
+        let id = method.strip_prefix("flow:")?;
+        self.destinations.iter().find_map(|(&slot, flow)| {
+            (self.stores[slot].view.subscriber() == id && flow.starts_workflow()).then_some(flow)
+        })
+    }
+}
+
+pub(super) fn link(app: &Application, b: &mut Binding) -> Result<()> {
+    for spec in &b.flows {
+        let store = StreamStore {
+            view: StreamView {
+                stream: spec.stream.clone(),
+                subscription: Some(spec.target.clone()),
+                maintenance: Maintenance::Asynchronous(Freshness::Eventual),
+            },
+            control: None,
+        };
+        let id = store.view.subscriber();
+        if !app.receipts.as_ref().is_some_and(|r| r.durable)
+            || spec.requires.delivery != Delivery::AtLeastOnce
+            || spec.requires.ordering != Ordering::Unordered
+            || matches!(spec.requires.recovery, Recovery::Replay(_))
+        {
+            return Err(format!("{id}: unsupported retained flow requirements"));
+        }
+        let flow = Flow::link(app, spec).map_err(|e| format!("{id}: {e}"))?;
+        if spec.key.is_none() {
+            let method = format!("flow:{id}");
+            if !b.uses_journal()
+                || app.lines.contains_key(&method)
+                || app
+                    .routes
+                    .iter()
+                    .any(|r| r.admission().is_some_and(|a| a.key == method))
+            {
+                return Err(format!(
+                    "{id}: missing journal or ambiguous private workflow binding"
+                ));
+            }
+        }
+        b.destinations.insert(b.stores.len(), flow);
+        b.stores.push(store);
+    }
+    Flow::check_feedback(app, b.destinations.values())
+}
+
+impl PostgresApplication {
+    pub(super) async fn deliver_flow(
+        &self,
+        tx: &mut Transaction<'static, Postgres>,
+        slot: usize,
+        flow: &Flow,
+    ) -> Result<bool> {
+        let binding = self.deployment.as_ref().ok_or("missing flow deployment")?;
+        let view = &binding.stores[slot].view;
+        let subscriber = view.subscriber();
+        // Include all unprojected evidence. The deployment pin already fixes
+        // application, partition, exact publisher, source and consumer revision.
+        let next = sqlx::query_as::<_, (i64, String, Json, Option<Json>, Option<Json>, bool)>(
+            "SELECT p.id,p.stream,jsonb_build_object(
+               'payload',e.payload,'capturedUs',e.captured_us,
+               'instance',e.instance,'step',e.step,'ordinal',e.ordinal),
+               r.flow_input,r.flow_result,
+               CASE WHEN $2::text IS NULL THEN e.instance IS NULL AND e.step IS NULL AND e.ordinal IS NULL
+               ELSE e.ordinal > 0 AND EXISTS (
+                 SELECT FROM cohesive.receipts c WHERE c.instance=e.instance AND c.step=e.step
+                 AND c.operation=$2 AND c.decision->'emissions'->(e.ordinal::int-1)=e.payload
+               ) END
+             FROM cohesive.stream_pending p
+             JOIN cohesive.stream_events e USING(stream,id)
+             LEFT JOIN cohesive.stream_receipts r ON r.subscriber=p.subscriber AND r.id=p.id
+             WHERE p.subscriber=$1 ORDER BY p.id LIMIT 1 FOR UPDATE OF p FOR SHARE OF e",
+        )
+        .bind(subscriber)
+        .bind(flow.publisher(&self.app))
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(database)?;
+        let Some((id, source, input, prior, result, valid_origin)) = next else {
+            return Ok(false);
+        };
+        if !valid_origin || source != view.stream.id() {
+            return Err("foreign flow source".into());
+        }
+        if let Some(prior) = prior {
+            if prior != input || result.is_none() {
+                return Err("conflicting flow replay".into());
+            }
+        } else {
+            let work = flow.prepare(&self.app, &view.stream, input["payload"].clone())?;
+            let intent = json!([subscriber, id]).to_string();
+            let outcome = match work {
+                Work::Filtered => json!("filtered"),
+                Work::Invalid(reason) => json!({"invalid":reason}),
+                Work::Command(key, cmd) => {
+                    let op = self.app.operation(
+                        Occurrence::flow(&intent),
+                        flow.operation,
+                        &key,
+                        &cmd,
+                    )?;
+                    if self.app.serialized_root(self.app.ops[flow.operation].root) {
+                        concurrency::lock(tx, self.partition(), op.request.root, &key).await?;
+                    }
+                    let decision = op
+                        .execute(Step::in_scope(self, tx))
+                        .await?
+                        .ok_or("missing flow command subject")?;
+                    json!({"command":intent,"applied":decision["applied"],"outcome":decision["outcome"]})
+                }
+                Work::Start(args) => {
+                    let method = format!("flow:{subscriber}");
+                    match self.admit_in(tx, &method, &intent, args).await? {
+                        Admission::Accepted(instance) => json!({"workflow":instance}),
+                        Admission::Conflict => return Err("conflicting flow admission".into()),
+                        Admission::Full => return Err("flow admission capacity exhausted".into()),
+                    }
+                }
+            };
+            sqlx::query(
+                "INSERT INTO cohesive.stream_receipts
+                (stream,id,subscriber,flow_input,flow_result) VALUES ($1,$2,$3,$4,$5)",
+            )
+            .bind(&source)
+            .bind(id)
+            .bind(subscriber)
+            .bind(input)
+            .bind(outcome)
+            .execute(&mut **tx)
+            .await
+            .map_err(database)?;
+        }
+        sqlx::query("DELETE FROM cohesive.stream_pending WHERE subscriber=$1 AND id=$2")
+            .bind(subscriber)
+            .bind(id)
+            .execute(&mut **tx)
+            .await
+            .map_err(database)?;
+        Ok(true)
+    }
+}

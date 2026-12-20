@@ -10,6 +10,10 @@ CREATE TABLE IF NOT EXISTS cohesive.stream_events (
 -- A publication is identified by the receipt and its original one-based
 -- emission ordinal. Row triggers leave these fields null. Keep payloads once.
 ALTER TABLE cohesive.stream_events
+    -- Both logical coordinates default to capture time in this local
+    -- profile. Neither claims commit order or a producer business time.
+    ADD COLUMN IF NOT EXISTS captured_us bigint NOT NULL DEFAULT
+        ((extract(epoch FROM statement_timestamp()) * 1000000)::bigint),
     ADD COLUMN IF NOT EXISTS instance text COLLATE "C",
     ADD COLUMN IF NOT EXISTS step bigint,
     ADD COLUMN IF NOT EXISTS ordinal bigint;
@@ -23,6 +27,12 @@ CREATE TABLE IF NOT EXISTS cohesive.stream_receipts (
     stream text, id bigint, PRIMARY KEY(stream,id),
     FOREIGN KEY(stream,id) REFERENCES cohesive.stream_events
 );
+
+-- Input evidence and the command result or durable workflow admission
+-- commit with dequeue. Materialization receipts leave these columns null.
+ALTER TABLE cohesive.stream_receipts
+    ADD COLUMN IF NOT EXISTS flow_input jsonb,
+    ADD COLUMN IF NOT EXISTS flow_result jsonb;
 
 -- The original unnamed subscription shared its source ID. Upgrade both
 -- ledgers in place, including in-flight work. The FK still identifies the

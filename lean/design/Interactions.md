@@ -292,7 +292,7 @@ flowchart LR
 ```
 
 Run `lake build Examples.Proofs.Receivers` and
-`lake env lean --run Examples/Receivers.lean` from `lean/` to check the
+`lake env lean --run Examples/Receivers.lean --inspect` from `lean/` to check the
 [executable example](../Examples/Proofs/Receivers.lean) and inspect the two
 routes. A reservation of three out of ten units records a sample. Reserving
 all ten also starts replenishment. A pending review can lead to a domain
@@ -381,23 +381,42 @@ currently contains just selection, projection and destination binding.
   Siblings receive their own observations. Subsequent emissions require new
   committed publications. No implicit recursive dispatch occurs.
 
-### Durable handoff remains a separate qualification
+### Durable handoff on PostgreSQL
 
-The delivery key binds application revision, partition, exact stream,
-publisher when present, logical occurrence and flow revision. Check the
-original time coordinates and payload too.
-`Invocation.sameReplay` distinguishes a retry from altered content even when
-the projection drops the changed field. This comparison assumes a single
-immutable linked catalog. Durable execution will also need definition pins,
-authority checks and retention across upgrades.
+[Stage 6](https://github.com/cohesivesystems/cohesive/issues/1201) binds the
+same directions to one synchronous coordinator. The [deployment compiler](../Cohesive/Deployment.lean)
+checks the group's demands with `retainedChannel.assess`. The application
+continues to own the producer and the private targets. The operator chooses
+which directions to run with this deployment.
 
-The simulator has no persistent inbox. Replaying it can execute work again.
-The Rust [PostgreSQL stream worker](../../rust/src/host/postgres/changes.rs)
-currently materializes stream receipts. A receiver requires target admission
-or execution evidence before settlement. Test interrupted delivery after
-target commit, replay after restart, conflicting content, rejection, held
-receipts and independent subscriber progress before enabling host admission.
-Receiver plans are separate from application export in this version.
+```lean
+def deployment := realize app
+  { localInfra with
+    processes := .postgres database
+    admission := { capacity := 1000 } }
+  (flows := [samples, depleted])
+```
+
+The deployment carries the selected stream, exact subscriber and operation
+revisions, demand, predicate, columns, key and arguments. The generated
+codec and [Rust planner](../../rust/src/plan/flow.rs) resolve expression
+slots, check keys and field kinds and verify a real publication site.
+A change source uses the same column and table checks as a materialization.
+The program digest and complete flow contracts enter the storage pin.
+Changing a predicate under the same name cannot resume an existing store.
+
+An output can publish more events. Both compilers reject possible cycles
+through commands and serial workflow calls, including conditional paths.
+A filter alone cannot prove termination. This check covers the declared
+graph. External writers can still introduce feedback outside the model.
+
+The [worker](../../rust/src/host/postgres/flows.rs) preserves independent
+progress for each subscriber. A command receipt records the business
+decision. A workflow receipt records a durable admission whose execution
+can still fail. Both paths settle at the local transaction boundary.
+See [recovery and limitations](../../rust/RECOVERY.md#relational-flows)
+for source identity, clock assumptions, capacity and the crash suite.
+Lean reference dispatch remains a simulation with no persistent inbox.
 
 ## Architectural direction
 
