@@ -7,6 +7,7 @@ namespace Cohesive.Integrations;
 /// <param name="Acquire">Exact Request acquiring complete, replayable work; its payload owns range or cursor semantics.</param>
 /// <param name="Publish">Exact Request atomically accepting destination effects, application coverage, and operation evidence.</param>
 /// <param name="AdvanceLedger">Optional exact Request advancing a separate ledger from confirmed publication evidence before settlement.</param>
+/// <param name="PublicationTarget">Optional typed command bound to the publication request.</param>
 /// <param name="Settle">Exact Request settling source work after publication and any separate ledger advancement; its payload receives prior-step evidence.</param>
 /// <remarks>
 /// The surrounding execution document identifies and versions the application binding. Each Request has one
@@ -20,4 +21,5 @@ public sealed record IngestionDefinition(
     RequestContractReference Acquire,
     RequestContractReference Publish,
     RequestContractReference Settle,
-    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] RequestContractReference? AdvanceLedger = null);
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] RequestContractReference? AdvanceLedger = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] ProcessPublicationTarget? PublicationTarget = null);

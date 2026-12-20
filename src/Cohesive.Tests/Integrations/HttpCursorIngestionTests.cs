@@ -9,7 +9,7 @@ using Cohesive.Integrations.Authoring;
 
 namespace Cohesive.Tests.Integrations;
 
-public sealed class HttpCursorIngestionTests
+public sealed partial class HttpCursorIngestionTests
 {
     public sealed record Page(int[] Rows, string? Next);
     static readonly IngestionLedgerAddress Address = new("meter/feed", "site", "usage", "local");
