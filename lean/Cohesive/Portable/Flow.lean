@@ -43,6 +43,17 @@ inductive Recovery where
   | replay (minimumMs : Nat)
   deriving BEq, Lean.ToJson
 
+/-- Where one valid matching occurrence must settle. All guarantees are
+scoped to this flow revision. Progress assumes eventual target availability. -/
+inductive Settlement where
+  /-- Only delivery to the receiving port is required. -/
+  | delivery
+  /-- One durable command decision, including a conclusive domain refusal. -/
+  | commandOnce
+  /-- One durable workflow admission. Completion is a separate obligation. -/
+  | admissionOnce
+  deriving BEq, Lean.ToJson
+
 /-- Observable requirements for one direction. These contain no provider choices. -/
 structure Requirements where
   /-- Permitted loss and repetition at the receiving port. -/
@@ -51,6 +62,8 @@ structure Requirements where
   ordering : Ordering := .unordered
   /-- Lifetime required by this consumer. -/
   recovery : Recovery := .none
+  /-- Required destination boundary, independent of protocol duplicates. -/
+  settlement : Settlement := .delivery
   deriving BEq, Lean.ToJson
 
 /-- Source declaration. A unique shared boundary can be inferred from the
@@ -82,6 +95,8 @@ inductive Problem where
   | emptyDomain
   /-- Replay requires a positive duration and a defined order. -/
   | invalidReplay
+  /-- The receiving port cannot establish this destination boundary. -/
+  | invalidSettlement (required : Settlement)
   /-- Missing or stale computation, including references to contract vertices. -/
   | missing (node : Node)
   /-- Conflicting computation definitions. -/
@@ -162,6 +177,14 @@ private def linkOne (scope : IR.Ref) (catalog : Array Computation) (d : Declarat
           if found.isSome then throw .ambiguous
           found := some (send, recv)
   let some (send, recv) := found | throw .disconnected
+  if d.requires.settlement != .delivery then
+    let .receiver _ := d.destination | throw (.invalidSettlement d.requires.settlement)
+    let .occurrence _ := send.boundary | throw (.invalidSettlement d.requires.settlement)
+    unless destination.outputs.any (fun port =>
+      match port.boundary, d.requires.settlement with
+      | .argument (.definition .transition _), .commandOnce
+      | .argument (.definition .workflow _), .admissionOnce => true
+      | _, _ => false) do throw (.invalidSettlement d.requires.settlement)
   let _ ← (send.connect recv).mapError Problem.incompatible
   if prior.any (·.sameRoute d send.boundary) then
     throw .duplicateRoute

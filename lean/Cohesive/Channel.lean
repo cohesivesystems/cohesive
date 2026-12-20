@@ -26,6 +26,13 @@ inductive Facility where
   | occurrenceIdentity
   /-- Each logical flow has independent routing and progress on this channel. -/
   | independentFlows
+  /-- Serialize attempts by scoped identity, compare full evidence and
+  reuse the retained result. Conflicting evidence cannot advance. -/
+  | exactReplay
+  /-- The command decision, its effects, receipt and dequeue commit together. -/
+  | atomicCommandReceipt
+  /-- Journal admission, receipt and dequeue commit together. -/
+  | atomicAdmissionReceipt
   deriving BEq, Lean.ToJson
 
 /-- One indivisible configuration. Evidence pins the assumptions for this
@@ -120,18 +127,30 @@ private def Variant.valid (v : Variant) : Bool :=
   v.facilities.eraseDups == v.facilities &&
   v.historyMs.all (fun ms => ms > 0 && v.ordering != .unordered)
 
--- A delivery demand states an observable property. The supply describes
--- mechanisms with evidence at this exact boundary, not a provider QoS label.
+/-- Premises for a single settled outcome. A protocol duplicate filter alone
+cannot establish the atomicity of any destination. Conversely these premises
+permit repeated delivery attempts at the receiving port. -/
+def settlementNeeds : Flow.Settlement → List Facility
+  | .delivery => []
+  | .commandOnce => [.reliableRetry, .durablePending, .occurrenceIdentity, .exactReplay, .atomicCommandReceipt]
+  | .admissionOnce => [.reliableRetry, .durablePending, .occurrenceIdentity, .exactReplay, .atomicAdmissionReceipt]
+
+/-- Expand the obligations for one direction. Group sharing adds an
+independent progress requirement even if the payloads are identical. -/
+def required (f : Flow) (shared : Bool) : List Facility := Id.run do
+  let r := f.declaration.requires
+  let mut needed : List Facility := match r.delivery with
+    | .atLeastOnce => [.reliableRetry]
+    | .atMostOnce => [.duplicateSuppression]
+    | .protocolExactlyOnce => [.reliableRetry, .duplicateSuppression]
+  if r.recovery == .untilSettled then needed := needed ++ [.durablePending]
+  if let .occurrence _ := f.send.boundary then needed := needed ++ [.occurrenceIdentity]
+  if shared then needed := needed ++ [.independentFlows]
+  return (needed ++ settlementNeeds r.settlement).eraseDups
+
 private def gaps (v : Variant) (f : Flow) (shared : Bool) : Array Gap := Id.run do
   let r := f.declaration.requires
-  let mut needed : Array Facility := match r.delivery with
-    | .atLeastOnce => #[.reliableRetry]
-    | .atMostOnce => #[.duplicateSuppression]
-    | .protocolExactlyOnce => #[.reliableRetry, .duplicateSuppression]
-  if r.recovery == .untilSettled then needed := needed.push .durablePending
-  if let .occurrence _ := f.send.boundary then needed := needed.push .occurrenceIdentity
-  if shared then needed := needed.push .independentFlows
-  let mut missing := (needed.filter (!v.facilities.contains ·)).map Gap.missing
+  let mut missing := ((required f shared).filter (!v.facilities.contains ·)).toArray.map Gap.missing
   if r.ordering != .unordered && r.ordering != v.ordering then
     missing := missing.push (.order r.ordering v.ordering)
   if let .replay ms := r.recovery then

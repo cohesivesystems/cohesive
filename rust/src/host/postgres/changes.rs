@@ -12,6 +12,47 @@ use std::{
 /// Command ID → subscribed event ID → exact revision, resolved at admission.
 pub(super) type Subscriptions = BTreeMap<String, BTreeMap<String, u64>>;
 
+/// Per-worker pacing only. A restart resets the timers, never pending work.
+/// Ordinary materialized collections keep their original polling behavior.
+#[derive(Default)]
+struct Schedule {
+    consecutive: u64,
+    retry_ms: u64,
+}
+
+impl Schedule {
+    /// None continues immediately, zero yields, a positive delay sleeps.
+    fn after(
+        &mut self,
+        policy: Option<&infra::FlowExecution>,
+        result: Result<bool>,
+    ) -> Option<Duration> {
+        let Some(policy) = policy else {
+            return (!matches!(result, Ok(true))).then_some(Duration::from_millis(100));
+        };
+        if result.is_err() {
+            self.consecutive = 0;
+            self.retry_ms = if self.retry_ms == 0 {
+                policy.retry_ms
+            } else {
+                (self.retry_ms * 2).min(policy.max_retry_ms)
+            };
+            return Some(Duration::from_millis(self.retry_ms));
+        }
+        self.retry_ms = 0;
+        if matches!(result, Ok(false)) {
+            self.consecutive = 0;
+            return Some(Duration::from_millis(policy.idle_ms));
+        }
+        self.consecutive += 1;
+        if self.consecutive < policy.batch_size {
+            return None;
+        }
+        self.consecutive = 0;
+        Some(Duration::ZERO)
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(super) enum Consumer {
     Pages,
@@ -230,17 +271,25 @@ impl PostgresApplication {
             (0..self.streams().len())
                 .map(|slot| {
                     let weak = Arc::downgrade(self);
+                    let execution = self
+                        .deployment
+                        .as_ref()
+                        .and_then(|b| b.destinations.get(&slot))
+                        .map(|flow| flow.execution.clone());
                     Worker(tokio::spawn(async move {
+                        let mut schedule = Schedule::default();
                         while let Some(host) = weak.upgrade() {
-                            match host.deliver(slot).await {
-                                Ok(true) => continue,
-                                Ok(false) => (),
-                                Err(reason) => {
-                                    eprintln!("stream {} retry: {reason}", host.subscriber_id(slot))
-                                }
+                            let result = host.deliver(slot).await;
+                            if let Err(reason) = &result {
+                                eprintln!("stream {} retry: {reason}", host.subscriber_id(slot));
                             }
                             drop(host);
-                            tokio::time::sleep(Duration::from_millis(100)).await;
+                            // No lock, connection or strong host reference crosses a wait.
+                            match schedule.after(execution.as_ref(), result) {
+                                Some(delay) if delay.is_zero() => tokio::task::yield_now().await,
+                                Some(delay) => tokio::time::sleep(delay).await,
+                                None => (),
+                            }
                         }
                     }))
                 })
@@ -269,7 +318,11 @@ impl PostgresApplication {
             let mut more = self.deliver_flow(&mut tx, slot, flow).await?;
             if !more && let Some(reader) = self.retained_reader(slot) {
                 more = reader
-                    .deliver(&mut tx, self.subscriber_id(slot), BATCH)
+                    .deliver(
+                        &mut tx,
+                        self.subscriber_id(slot),
+                        flow.execution.batch_size as i64,
+                    )
                     .await?
                     > 0;
             }
@@ -446,4 +499,29 @@ impl PostgresApplication {
         }
         Ok(())
     }
+}
+
+#[test]
+fn subscriber_pacing_resets_and_caps_retries() {
+    let policy = infra::FlowExecution {
+        batch_size: 2,
+        idle_ms: 90,
+        retry_ms: 10,
+        max_retry_ms: 25,
+    };
+    let mut schedule = Schedule::default();
+    let mut next = |result| {
+        schedule
+            .after(Some(&policy), result)
+            .map(|duration| duration.as_millis())
+    };
+    assert_eq!(next(Ok(true)), None);
+    assert_eq!(next(Ok(true)), Some(0));
+    for delay in [10, 20, 25, 25] {
+        assert_eq!(next(Err("held".into())), Some(delay));
+    }
+    assert_eq!(next(Ok(false)), Some(90));
+    assert_eq!(next(Err("held".into())), Some(10));
+    assert_eq!(next(Ok(true)), None);
+    assert_eq!(next(Err("held".into())), Some(10));
 }

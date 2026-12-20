@@ -222,7 +222,21 @@ impl PostgresApplication {
             // event subscriptions, which are captured by the receipt writer.
             binding.pin_streams(&mut pin);
             if !binding.flows.is_empty() {
-                pin["flows"] = json!(binding.flows);
+                // Keep all contracts and channel evidence pinned by default.
+                // Only scheduling may change across a restart with pending work.
+                pin["flows"] = Json::Array(
+                    binding
+                        .flows
+                        .iter()
+                        .map(|spec| {
+                            let mut contract = json!(spec);
+                            if let Json::Object(fields) = &mut contract {
+                                fields.remove("execution");
+                            }
+                            contract
+                        })
+                        .collect(),
+                );
             }
             if let Some(routes) = &binding.page_impact {
                 pin["pageImpact"] = json!(routes);

@@ -120,8 +120,9 @@ private def infraNames : List Name :=
    ``Cohesive.Infra.PagePublication, ``Cohesive.Storage.ChangeImage, ``Cohesive.Storage.ChangeColumn,
    ``Cohesive.Storage.UpdateProjection, ``Cohesive.Storage.Stream, ``Cohesive.Storage.StreamView, ``Cohesive.Infra.StreamStore,
    ``Cohesive.Infra.PageInbox, ``Cohesive.Infra.Outbox, ``Cohesive.Infra.SourceBinding,
-   ``Flow.Delivery, ``Flow.Ordering, ``Flow.Recovery, ``Flow.Requirements, ``Receiver.Selection,
-   ``Cohesive.Infra.FlowPlan, ``Cohesive.Infra.IncrementalPages, ``Cohesive.Infra.Infrastructure, ``Cohesive.Infra.DeploymentSpec, ``Cohesive.Infra.Gap]
+   ``Flow.Delivery, ``Flow.Ordering, ``Flow.Recovery, ``Flow.Settlement, ``Flow.Requirements, ``Receiver.Selection,
+   ``Cohesive.Channel.Facility, ``Cohesive.Channel.Variant, ``Cohesive.Infra.FlowExecution,
+   ``Cohesive.Infra.FlowRealization, ``Cohesive.Infra.FlowPlan, ``Cohesive.Infra.IncrementalPages, ``Cohesive.Infra.Infrastructure, ``Cohesive.Infra.DeploymentSpec, ``Cohesive.Infra.Gap]
 
 private def nativeName (n : Name) := processNames.contains n || journalNames.contains n
 
@@ -500,6 +501,10 @@ private def infraModule : MetaM String := do
     "#[cfg(feature = \"databases\")]\npub(crate) mod infra {\n" ++
     "pub(crate) use super::Isolation;\nuse super::{Capability,Target,Shape,EnumSchema,Expr,Read,realization::{Offer,Feature}};\nuse serde::{Deserialize, Serialize};\n" ++
     "pub(crate) const ITEM_RULES: &str = " ++ reprStr (toJson Cohesive.Infra.itemRules).compress ++ ";\n" ++
+    "pub(crate) const RETAINED_COMMANDS: &str = " ++ reprStr (toJson Cohesive.Infra.retainedCommands).compress ++ ";\n" ++
+    "pub(crate) const RETAINED_VARIANT: &str = " ++ reprStr (toJson Cohesive.Infra.retainedVariant).compress ++ ";\n" ++
+    "pub(crate) const FLOW_BATCH_LIMIT: u64 = " ++ toString Cohesive.Infra.flowBatchLimit ++ ";\n" ++
+    "pub(crate) const FLOW_DELAY_LIMIT: u64 = " ++ toString Cohesive.Infra.flowDelayLimit ++ ";\n" ++
     "pub(crate) const DEPLOYMENT: &str = " ++ reprStr Cohesive.Infra.deploymentProfile ++ ";\n" ++
     "pub(crate) const PARTITION_LIMIT: usize = " ++ toString Cohesive.Infra.partitionLimit ++ ";\n" ++
     "pub(crate) const ADMISSION_LIMIT: u64 = " ++ toString Cohesive.Infra.admissionLimit ++ ";\n" ++

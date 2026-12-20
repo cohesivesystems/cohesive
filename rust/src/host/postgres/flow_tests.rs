@@ -28,6 +28,27 @@ async fn live_relational_flows() {
         ("/0/selection/predicate", json!({"lit":1})),
         ("/0/selection/columns/1/1", json!({"command":"quantity"})),
         ("/0/arguments/0/1", json!({"entity":"quantity"})),
+        ("/0/requires/settlement", json!("admissionOnce")),
+        ("/1/requires/settlement", json!("commandOnce")),
+        ("/0/realization/connection", json!("other")),
+        ("/0/realization/variant/evidence/revision", json!(99)),
+        (
+            "/0/realization/variant/facilities",
+            json!(["reliableRetry"]),
+        ),
+        (
+            "/1/realization/variant",
+            serde_json::from_str(infra::RETAINED_COMMANDS).unwrap(),
+        ),
+        ("/0/execution/batchSize", json!(0)),
+        ("/0/execution/batchSize", json!(infra::FLOW_BATCH_LIMIT + 1)),
+        ("/0/execution/idleMs", json!(0)),
+        ("/0/execution/retryMs", json!(0)),
+        ("/0/execution/maxRetryMs", json!(24)),
+        (
+            "/1/execution/maxRetryMs",
+            json!(infra::FLOW_DELAY_LIMIT + 1),
+        ),
         ("/1/requires/ordering", json!("total")),
         ("/1/requires/delivery", json!("protocolExactlyOnce")),
         ("/1/requires/recovery", json!({"replay":1})),
@@ -89,7 +110,12 @@ async fn live_relational_flows() {
         .await
         .unwrap();
     db.pool.close().await;
-    let db = connect();
+    // The changed artifact keeps the same scoped delivery identities and
+    // reopens live pending rows. A changed predicate above failed the pin.
+    let mut tuned = spec.clone();
+    tuned["flows"][0]["execution"]["batchSize"] = json!(1);
+    tuned["flows"][1]["execution"]["maxRetryMs"] = json!(500);
+    let db = load(&tuned).unwrap().connect(&url).unwrap();
     db.verify().await.unwrap();
     let (a, b) = tokio::join!(db.deliver(0), db.deliver(0));
     assert!(a.unwrap() && b.unwrap());
@@ -203,6 +229,19 @@ async fn live_change_flow() {
         "UPDATE public.picking_line SET quantity=3; UPDATE public.picking_line SET order_id='new'"
     };
     sqlx::raw_sql(write).execute(&db.pool).await.unwrap();
+    if inherited {
+        // The first image is unchanged. A one-row capture page must not
+        // consume the second change until after this host restarts.
+        assert!(db.deliver(0).await.unwrap());
+        let counts: (i64, i64) = sqlx::query_as(
+            "SELECT (SELECT count(*) FROM cohesive.stream_seen),
+                    (SELECT count(*) FROM cohesive.stream_pending)",
+        )
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+        assert_eq!(counts, (1, 0));
+    }
     db.pool.close().await;
     // A private workflow must run without a workflow HTTP route. Exercise
     // actual stream polling and the durable dispatch worker on restart.

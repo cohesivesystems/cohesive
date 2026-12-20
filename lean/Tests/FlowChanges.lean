@@ -22,7 +22,7 @@ private def moved := relation {
   from move in reassignments select { orderId := move.orderId }
 }
 private def review := flow "warehouse/check-order" 1 from moved to inspectOrder
-  requires { delivery := .atLeastOnce, recovery := .untilSettled }
+  requires { delivery := .atLeastOnce, settlement := .admissionOnce }
 
 private def service : Application :=
   { Remainder.service with
@@ -36,7 +36,7 @@ private def localStore := realize service
     processes := .postgres Benchmark.database
     admission := { capacity := 10 }
     readTables? := some [readTable Line "picking_line" [path% id]] }
-  (flows := [review])
+  (flows := [bindFlow review (.postgres Benchmark.database) { batchSize := 1 }])
 
 private def inherited : Deployment :=
   { localStore with infrastructure.outboxes? := some [warehouseFeed] }

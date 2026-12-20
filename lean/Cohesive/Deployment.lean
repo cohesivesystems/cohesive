@@ -16,7 +16,7 @@ namespace Cohesive.Infra
 open Portable
 
 /-- Changes to the executable deployment contract require a new profile. -/
-def deploymentProfile := "postgres-serial/13"
+def deploymentProfile := "postgres-serial/14"
 
 /-- Bound the number of ordered inputs expanded for one physical address. -/
 def partitionLimit : Nat := 8
@@ -45,7 +45,7 @@ structure Postgres where
   durability : Durability := .synchronous
   /-- Expected session default for application transactions. -/
   isolation : IR.Isolation := .readCommitted
-  deriving Lean.ToJson
+  deriving BEq, Lean.ToJson
 
 /-- A versioned deployment owns its named resources. This host needs one coordinator. -/
 inductive Resource where
@@ -339,17 +339,58 @@ inductive Gap where
   | commitMode
   deriving BEq, Lean.ToJson
 
+/-- Operator policy for one subscriber worker. Changes affect scheduling,
+never the identity or atomic scope of an individual delivery. -/
+structure FlowExecution where
+  /-- Maximum consecutive successful polls before yielding. Also bounds
+  the inherited outbox read page. Each settlement keeps its own transaction. -/
+  batchSize : Nat := 64
+  /-- Delay after an empty poll, in milliseconds. -/
+  idleMs : Nat := 100
+  /-- First delay after an unsettled attempt, in milliseconds. -/
+  retryMs : Nat := 100
+  /-- Double consecutive retry delays up to this ceiling. Set equal to
+  retryMs for a fixed delay. A successful poll resets the delay. -/
+  maxRetryMs : Nat := 100
+  deriving BEq, Lean.ToJson
+
+/-- Upper bound on a single retained page and worker turn. -/
+def flowBatchLimit : Nat := 1024
+
+/-- Bound timer configuration to one minute per sleep. -/
+def flowDelayLimit : Nat := 60000
+
+/-- Execution policy cannot disable progress, spin or overflow the adapter. -/
+def FlowExecution.valid (p : FlowExecution) : Bool :=
+  0 < p.batchSize && p.batchSize <= flowBatchLimit &&
+  0 < p.idleMs && p.idleMs <= flowDelayLimit &&
+  0 < p.retryMs && p.retryMs <= p.maxRetryMs && p.maxRetryMs <= flowDelayLimit
+
+/-- A placement and its independent worker policy. The receiver owns only
+semantic demands. The compiler derives capability evidence from the resource. -/
+structure FlowBinding where
+  /-- The original typed relational direction. -/
+  receiver : Receiver
+  /-- Resource selected to provide capture, dispatch and settlement. -/
+  channel : Resource
+  /-- Operator tuning for this subscriber. -/
+  execution : FlowExecution := {}
+
+/-- Assign a logical direction to a resource without modifying its graph. -/
+def bindFlow (receiver : Receiver) (channel : Resource) (execution : FlowExecution := {}) :
+    FlowBinding := ⟨receiver, channel, execution⟩
+
 /-- A source-level binding. The application remains independently exportable. -/
 structure Deployment where
   /-- Domain definitions and demands. -/
   application : Application
   /-- Facilities and boundary acceptance for this deployment only. -/
   infrastructure : Infrastructure
-  /-- Logical receivers bound to the coordinator's retained channel. -/
-  flows : List Receiver := []
+  /-- Operator bindings for private relational flows. -/
+  flows : List FlowBinding := []
 
 /-- Bind an application to an independently defined infrastructure declaration. -/
-def realize (app : Application) (infra : Infrastructure) (flows : List Receiver := []) :
+def realize (app : Application) (infra : Infrastructure) (flows : List FlowBinding := []) :
     Deployment := ⟨app, infra, flows⟩
 
 /-- The coordinator also owns workflow identities when every entity is remote. -/
@@ -509,6 +550,14 @@ private def checkAuthorities (items : List IR.Ref) (position : BlockPosition) :
   | .advance | .done _ | .fail _ => pure ()
   | _ => throw "mixed atomic blocks require a finite serial workflow"
 
+/-- One selected, evidence-bearing channel configuration on an exact resource. -/
+structure FlowRealization where
+  /-- Logical connection name, resolved against the deployment. -/
+  connection : String
+  /-- Selected channel configuration, including the assumption revision. -/
+  variant : Channel.Variant
+  deriving Lean.ToJson
+
 /-- A retained subscription with a typed destination. The application pin
 supplies scope and exact operation bodies. Only the checked expressions travel. -/
 structure FlowPlan where
@@ -518,6 +567,10 @@ structure FlowPlan where
   stream : Storage.Stream
   /-- Demand checked against the selected PostgreSQL channel. -/
   requires : Flow.Requirements
+  /-- Scheduling outside the semantic graph. -/
+  execution : FlowExecution
+  /-- Coherent physical evidence for this binding. -/
+  realization : FlowRealization
   /-- Fused predicate and named columns over the source row. -/
   selection : Receiver.Selection
   /-- Exact transition or workflow. -/
@@ -528,13 +581,25 @@ structure FlowPlan where
   arguments : List (String × Wire.Expr String)
   deriving Lean.ToJson
 
-/-- One synchronous coordinator retains each pending occurrence until its
-command commits or its workflow admission commits. No total order or timed
-history is supplied by this profile. -/
-def retainedChannel : Channel := {
-  target := ⟨"postgres/flows", 1⟩
-  variants := [{ target := ⟨"postgres/retained", 1⟩, evidence := ⟨"postgres/transaction", 1⟩
-                 facilities := [.reliableRetry, .durablePending, .occurrenceIdentity, .independentFlows] }] }
+/-- One synchronous transaction closes the command checkpoint gap. -/
+def retainedCommands : Channel.Variant := {
+  target := ⟨"postgres/commands", 1⟩
+  evidence := ⟨"postgres/transaction", 2⟩
+  facilities := [.reliableRetry, .durablePending, .occurrenceIdentity, .independentFlows,
+                 .exactReplay, .atomicCommandReceipt] }
+
+/-- The journal adds atomic admission, independently of workflow completion. -/
+def retainedVariant : Channel.Variant := { retainedCommands with
+  target := ⟨"postgres/retained", 2⟩
+  facilities := retainedCommands.facilities ++ [.atomicAdmissionReceipt] }
+
+/-- One coherent configuration for the configured process engine.
+No global ordering, protocol duplicate suppression or timed history. -/
+def retainedChannel (engine : ProcessExecution) : Channel := {
+  target := ⟨"postgres/flows", 2⟩
+  variants := [match engine with
+    | .hostLocal => retainedCommands
+    | .postgresJournal .. | .postgresReceiptJournal .. => retainedVariant] }
 
 -- A new commit can publish another event. Until feedback has an explicit
 -- progress rule, remove directions reachable only from outside the remaining
@@ -557,17 +622,29 @@ private def Deployment.prepareFlows (d : Deployment) : Except String (List FlowP
   if d.flows.isEmpty then return []
   unless d.application.repository matches .durableReceipts do
     throw "relational flows require durable command receipts"
-  let plan ← d.application.linkReceivers d.flows
+  let some primary := d.infrastructure.coordinator? | throw "missing flow coordinator"
+  for binding in d.flows do
+    let id := binding.receiver.direction.target.id
+    unless binding.execution.valid do throw s!"{id}: invalid flow execution policy"
+    let .postgres p := binding.channel | throw s!"{id}: unsupported flow channel"
+    unless p == primary do
+      throw s!"{id}: flow channel requires the exact PostgreSQL coordinator"
+  let plan ← d.application.linkReceivers (d.flows.map (·.receiver))
   checkFeedback plan
-  let report ← (retainedChannel.assess plan.flows).mapError (Lean.toJson · |>.compress)
-  if report.selected?.isNone then throw s!"unsupported retained channel {(Lean.toJson report).compress}"
-  plan.routes.toList.mapM fun route => do
+  let channel := retainedChannel d.infrastructure.processes
+  let report ← (channel.assess plan.flows).mapError (Lean.toJson · |>.compress)
+  let some selected := report.selected? |
+    throw s!"unsupported retained channel {(Lean.toJson report).compress}"
+  let mut plans := #[]
+  for route in plan.routes, binding in d.flows do
     let decl := route.flow.declaration
     let .definition _ operation := route.receiver.site.operation | throw "missing flow destination"
     if route.mapping.key.isNone && (d.infrastructure.processes matches .hostLocal) then
       throw s!"{decl.target.id}: flow workflow requires durable admission"
-    return ⟨decl.target, route.receiver.relation.source, decl.requires, route.selection,
-      operation, route.mapping.key, route.mapping.arguments⟩
+    plans := plans.push (⟨decl.target, route.receiver.relation.source, decl.requires,
+      binding.execution, ⟨primary.connection, selected⟩, route.selection,
+      operation, route.mapping.key, route.mapping.arguments⟩ : FlowPlan)
+  return plans.toList
 
 /-- Exact nested model bytes preserve the application's independent digest.
 The driver fingerprints the entire composition separately. -/
@@ -824,6 +901,11 @@ private def Deployment.prepare (d : Deployment) : Except String (DeploymentSpec 
 def Deployment.assurance (d : Deployment) : Except String (List Witness) :=
   d.prepare.map (·.witnesses)
 
+/-- Inspect the same statically checked flow contracts and physical bindings
+that verified export uses. No connection is opened and no live evidence is assumed. -/
+def Deployment.flowPlans (d : Deployment) : Except String (List FlowPlan) :=
+  d.prepare.map fun spec => spec.flows?.getD []
+
 /-- Include consumers with no public route after checking the composition.
 Only semantic views enter the graph. Tables, queues and poll routines stay
 in the deployment plan. No live connection or solver is needed. -/
@@ -831,7 +913,7 @@ def Deployment.interactions (d : Deployment) : Except String InteractionGraph :=
   let _ ← d.prepare
   let streams := (d.infrastructure.streamStores?.getD []).map (·.view)
   let views ← d.infrastructure.materializations.mapM fun store => IR.Materialization.lower store.model
-  InteractionGraph.derive (← d.application.lower) streams views (d.flows.map Receiver.site)
+  InteractionGraph.derive (← d.application.lower) streams views (d.flows.map (·.receiver.site))
 
 /-- Conditional storage satisfaction. The exact witnesses must cover all obligations
 in order and their runtime checks and residual premises must hold. This makes no

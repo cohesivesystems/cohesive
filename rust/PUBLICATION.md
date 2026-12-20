@@ -87,7 +87,7 @@ reads the published value from this table. Without pending work, removing
 a target row gives 404 until repair or
 another source write, even while a direct read can still return the row.
 
-Re-export deployments for `postgres-serial/13`. An existing unmaterialized
+Re-export deployments for `postgres-serial/14`. An existing unmaterialized
 source with the exact base pin can install the declared set in one step.
 Changing an installed set, including the maintenance policy,
 requires an explicit migration or a fresh store.

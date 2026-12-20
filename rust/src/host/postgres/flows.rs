@@ -7,6 +7,7 @@ use super::{
 };
 use crate::plan::flow::{Flow, Work};
 use infra::{Delivery, Freshness, Maintenance, Ordering, Recovery, StreamStore, StreamView};
+use infra::{FlowExecution, Settlement};
 
 impl Binding {
     /// Private workflow bindings never require a JSON Lines or HTTP alias.
@@ -18,7 +19,28 @@ impl Binding {
     }
 }
 
+impl FlowExecution {
+    /// Validate the generated limits before any timer or SQL limit is constructed.
+    fn valid(&self) -> bool {
+        (1..=infra::FLOW_BATCH_LIMIT).contains(&self.batch_size)
+            && (1..=infra::FLOW_DELAY_LIMIT).contains(&self.idle_ms)
+            && (1..=self.max_retry_ms).contains(&self.retry_ms)
+            && self.max_retry_ms <= infra::FLOW_DELAY_LIMIT
+    }
+}
+
 pub(super) fn link(app: &Application, b: &mut Binding) -> Result<()> {
+    if b.flows.is_empty() {
+        return Ok(());
+    }
+    // Reconstruct the allowed supply from the actual engine. The artifact
+    // cannot give itself a stronger variant by editing its facilities.
+    let variant: infra::Variant = serde_json::from_str(if b.uses_journal() {
+        infra::RETAINED_VARIANT
+    } else {
+        infra::RETAINED_COMMANDS
+    })
+    .map_err(|_| "invalid generated flow profile")?;
     for spec in &b.flows {
         let store = StreamStore {
             view: StreamView {
@@ -29,6 +51,24 @@ pub(super) fn link(app: &Application, b: &mut Binding) -> Result<()> {
             control: None,
         };
         let id = store.view.subscriber();
+        if spec.realization.connection != b.primary.connection
+            || spec.realization.variant != variant
+        {
+            return Err(format!("{id}: flow channel or evidence mismatch"));
+        }
+        if !spec.execution.valid() {
+            return Err(format!("{id}: invalid flow execution policy"));
+        }
+        // The exact selected profile supplies durable pending work, retry,
+        // identity and replay guards. The target decides the atomic cut.
+        let compatible = match spec.requires.settlement {
+            Settlement::Delivery => true,
+            Settlement::CommandOnce => spec.key.is_some(),
+            Settlement::AdmissionOnce => spec.key.is_none() && b.uses_journal(),
+        };
+        if !compatible {
+            return Err(format!("{id}: incompatible flow settlement"));
+        }
         if !app.receipts.as_ref().is_some_and(|r| r.durable)
             || spec.requires.delivery != Delivery::AtLeastOnce
             || spec.requires.ordering != Ordering::Unordered

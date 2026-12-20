@@ -3437,7 +3437,11 @@ pub(crate) mod infra {
     };
     use serde::{Deserialize, Serialize};
     pub(crate) const ITEM_RULES: &str = "[{\"assumptions\":[\"Each partition has one conditional item with its receipts retained throughout the retry horizon. Seed membership is immutable and point reads observe current versions.\"],\"features\":[\"conditionalReceipt\",\"boundedRead\"],\"requirement\":\"atomic-receipts\"},{\"assumptions\":[\"Each partition has one conditional item with its receipts retained throughout the retry horizon. Seed membership is immutable and point reads observe current versions.\",\"The account preserves acknowledged state and receipts across restart.\"],\"features\":[\"conditionalReceipt\",\"boundedRead\",\"retainedReceipts\"],\"requirement\":\"durable-receipts\"}]";
-    pub(crate) const DEPLOYMENT: &str = "postgres-serial/13";
+    pub(crate) const RETAINED_COMMANDS: &str = "{\"evidence\":{\"id\":\"postgres/transaction\",\"revision\":2},\"facilities\":[\"reliableRetry\",\"durablePending\",\"occurrenceIdentity\",\"independentFlows\",\"exactReplay\",\"atomicCommandReceipt\"],\"historyMs\":null,\"ordering\":\"unordered\",\"target\":{\"id\":\"postgres/commands\",\"revision\":1}}";
+    pub(crate) const RETAINED_VARIANT: &str = "{\"evidence\":{\"id\":\"postgres/transaction\",\"revision\":2},\"facilities\":[\"reliableRetry\",\"durablePending\",\"occurrenceIdentity\",\"independentFlows\",\"exactReplay\",\"atomicCommandReceipt\",\"atomicAdmissionReceipt\"],\"historyMs\":null,\"ordering\":\"unordered\",\"target\":{\"id\":\"postgres/retained\",\"revision\":2}}";
+    pub(crate) const FLOW_BATCH_LIMIT: u64 = 1024;
+    pub(crate) const FLOW_DELAY_LIMIT: u64 = 60000;
+    pub(crate) const DEPLOYMENT: &str = "postgres-serial/14";
     pub(crate) const PARTITION_LIMIT: usize = 8;
     pub(crate) const ADMISSION_LIMIT: u64 = 100000;
     pub(crate) const PROFILE: &str = "postgres-receipts/2";
@@ -3973,11 +3977,22 @@ pub(crate) mod infra {
     }
 
     #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+    pub(crate) enum Settlement {
+        #[serde(rename = "admissionOnce")]
+        AdmissionOnce,
+        #[serde(rename = "commandOnce")]
+        CommandOnce,
+        #[serde(rename = "delivery")]
+        Delivery,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
     #[serde(deny_unknown_fields)]
     pub(crate) struct Requirements {
         pub(crate) delivery: Delivery,
         pub(crate) ordering: Ordering,
         pub(crate) recovery: Recovery,
+        pub(crate) settlement: Settlement,
     }
 
     #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -3988,11 +4003,64 @@ pub(crate) mod infra {
     }
 
     #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+    pub(crate) enum Facility {
+        #[serde(rename = "atomicAdmissionReceipt")]
+        AtomicAdmissionReceipt,
+        #[serde(rename = "atomicCommandReceipt")]
+        AtomicCommandReceipt,
+        #[serde(rename = "duplicateSuppression")]
+        DuplicateSuppression,
+        #[serde(rename = "durablePending")]
+        DurablePending,
+        #[serde(rename = "exactReplay")]
+        ExactReplay,
+        #[serde(rename = "independentFlows")]
+        IndependentFlows,
+        #[serde(rename = "occurrenceIdentity")]
+        OccurrenceIdentity,
+        #[serde(rename = "reliableRetry")]
+        ReliableRetry,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
+    pub(crate) struct Variant {
+        pub(crate) target: Target,
+        pub(crate) evidence: Target,
+        pub(crate) facilities: Vec<Facility>,
+        pub(crate) ordering: Ordering,
+        #[serde(rename = "historyMs")]
+        pub(crate) history_ms: Option<u64>,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
+    pub(crate) struct FlowExecution {
+        #[serde(rename = "batchSize")]
+        pub(crate) batch_size: u64,
+        #[serde(rename = "idleMs")]
+        pub(crate) idle_ms: u64,
+        #[serde(rename = "retryMs")]
+        pub(crate) retry_ms: u64,
+        #[serde(rename = "maxRetryMs")]
+        pub(crate) max_retry_ms: u64,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
+    pub(crate) struct FlowRealization {
+        pub(crate) connection: String,
+        pub(crate) variant: Variant,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
     #[serde(deny_unknown_fields)]
     pub(crate) struct FlowPlan {
         pub(crate) target: Target,
         pub(crate) stream: Stream,
         pub(crate) requires: Requirements,
+        pub(crate) execution: FlowExecution,
+        pub(crate) realization: FlowRealization,
         pub(crate) selection: Selection,
         pub(crate) operation: Target,
         #[serde(

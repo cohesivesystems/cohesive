@@ -68,7 +68,7 @@ def demandSamples := relation {
 /-- The destination sees just the selected fields. -/
 def samples := flow "restock/samples" 1 from demandSamples as sample
   to recordDemand(sample.sku) { units := sample.units, bulk := sample.bulk }
-  requires { delivery := .atLeastOnce, recovery := .untilSettled }
+  requires { delivery := .atLeastOnce, settlement := .commandOnce }
 
 /-- Project depletion facts into the workflow request shape. -/
 def depletionRequests := relation {
@@ -78,7 +78,7 @@ def depletionRequests := relation {
 
 /-- Only the conditional depletion publication starts this workflow. -/
 def depleted := flow "restock/depleted" 1 from depletionRequests to replenish
-  requires { delivery := .atLeastOnce, recovery := .untilSettled }
+  requires { delivery := .atLeastOnce, settlement := .admissionOnce }
 
 /-- Extend the application privately. Routes are linked before consumption. -/
 def app : Application :=
@@ -102,6 +102,10 @@ private def planningImport := dataImport {
   }
 }
 
+/-- Operators tune the planning worker independently of both declarations. -/
+def planningWorker : FlowExecution := {
+  batchSize := 16, idleMs := 50, retryMs := 25, maxRetryMs := 1000 }
+
 /-- Bind both private destinations to the same durable authority. Only the
 source command and the planning status need local test endpoints. -/
 def deployment := realize
@@ -111,21 +115,35 @@ def deployment := realize
   { localInfra with
     id := "restock/local", imports := fulfillmentImport ++ planningImport,
     processes := .postgres database, admission := { capacity := 1000 } }
-  (flows := [samples, depleted])
+  (flows := [
+    bindFlow samples (.postgres database) planningWorker,
+    bindFlow depleted (.postgres database) ])
 
 #guard deployment.assurance.isOk
-#guard (realize app localInfra (flows := [depleted])).assurance.toOption.isNone
+-- Keep imports identical when checking a channel without durable admission.
+#guard (realize app { localInfra with imports := deployment.infrastructure.imports }
+  (flows := [bindFlow depleted (.postgres database)])).assurance.toOption.isNone
 
 private def feedback := flow "restock/cycle" 1 from demandSamples as sample
   to takeStock(sample.sku) { quantity := sample.units }
   requires { delivery := .atLeastOnce }
 
-#guard ({ deployment with flows := [feedback] } : Deployment).assurance.toOption.isNone
+#guard ({ deployment with flows := [bindFlow feedback (.postgres database)] } : Deployment).assurance.toOption.isNone
 
 end Restock
 
 /-- Export the durable deployment, or inspect the linked routes with `--inspect`. -/
 def main (args : List String) : IO Unit := do
   if args != ["--inspect"] then return ← Restock.deployment.exportVerified
-  let linked ← IO.ofExcept Restock.plan
-  IO.println (Lean.toJson linked.routes).pretty
+  let d := Restock.deployment
+  let plans ← IO.ofExcept d.flowPlans
+  let linked ← IO.ofExcept (d.application.linkReceivers (d.flows.map (·.receiver)))
+  let shared := linked.routes.size > 1
+  let mut decisions := #[]
+  for route in linked.routes, binding in plans do
+    decisions := decisions.push (Lean.Json.mkObj [
+      ("route", Lean.toJson route),
+      ("required", Lean.toJson (Cohesive.Channel.required route.flow shared)),
+      ("execution", Lean.toJson binding.execution),
+      ("realization", Lean.toJson binding.realization)])
+  IO.println (Lean.Json.arr decisions).pretty

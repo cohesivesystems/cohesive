@@ -47,7 +47,9 @@ project committed publications or row changes into keyed commands and
 workflow starts. [Temporal checks](Examples/Proofs/Temporal.lean) exercise
 late arrivals, replay and historical catalog queries in Lean. [PostgreSQL flow delivery](../rust/RECOVERY.md#relational-flows)
 commits a destination command or a workflow admission with each receipt.
-Next, qualify separate target authorities and bounded retention.
+[Flow bindings](design/Interactions.md#flow-requirements-execution-and-realization)
+separate execution policy from settlement and channel evidence. Next,
+qualify separate target authorities and bounded retention.
 
 ## Standalone fulfillment
 

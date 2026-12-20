@@ -10,6 +10,7 @@ use serde_json::{Value as Json, json};
 #[derive(Clone)]
 pub(crate) struct Flow {
     pub(crate) operation: usize,
+    pub(crate) execution: infra::FlowExecution,
     producer: Option<usize>,
     source: Shape,
     enums: Catalog,
@@ -147,6 +148,7 @@ impl Flow {
         };
         let arguments = output.projection("flow", spec.arguments.clone(), shape)?;
         Ok(Self {
+            execution: spec.execution.clone(),
             producer,
             operation,
             source,
@@ -230,7 +232,9 @@ mod tests {
             "target":{"id":"test/refund","revision":1},
             "stream":{"published":[{"id":"fulfillment/stock-reserved","revision":1},
                                      {"id":"fulfillment/reserve","revision":2}]},
-            "requires":{"delivery":"atLeastOnce","ordering":"unordered","recovery":"untilSettled"},
+            "requires":{"delivery":"atLeastOnce","ordering":"unordered","recovery":"untilSettled","settlement":"commandOnce"},
+            "execution":{"batchSize":16,"idleMs":50,"retryMs":25,"maxRetryMs":1000},
+            "realization":{"connection":"primary","variant":serde_json::from_str::<Json>(infra::RETAINED_COMMANDS).unwrap()},
             "operation":{"id":"fulfillment/release","revision":1},
             "selection":{"predicate":{"le":[{"lit":0},{"entity":"quantity"}]},
                          "columns":[["item",{"entity":"sku"}],["units",{"entity":"quantity"}]]},

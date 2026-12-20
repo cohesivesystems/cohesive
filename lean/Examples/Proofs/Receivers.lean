@@ -65,7 +65,8 @@ private def simulate (qty : Int) (pending : Bool) : Except String (Array Outcome
     variants := [{ target := ⟨"retained", 1⟩, evidence := ⟨"test/assumption", 1⟩
                    facilities := [.reliableRetry, .durablePending, .occurrenceIdentity, .independentFlows] }] }
   let consumer := InteractionGraph.Node.receiver samples.direction.target
-  p.flows.size == 2 && (channel.assess p.flows).toOption.any (·.selected?.isSome) &&
+  p.flows.size == 2 && (channel.assess p.flows).toOption.any (·.selected?.isNone) &&
+  ((Cohesive.Infra.retainedChannel deployment.infrastructure.processes).assess p.flows).toOption.any (·.selected?.isSome) &&
   (p.graph.incoming consumer).any (·.origin == .event StockReserved) &&
   (p.graph.outgoing consumer).any (·.destination == .transition recordDemand)
 

@@ -238,8 +238,8 @@ A direct flow adds an explicit demand to an existing interface. It does not add 
 trigger, change workflow sequencing, replace an existing storage or atomicity
 requirement, or prove that either endpoint can run. This version checks one
 proposed grouping within one local catalog. Revisioned evidence references
-identify assumptions, without verifying provider behavior. Keep the inspection
-report separate from executable export until Rust can enforce the binding.
+identify assumptions, without verifying provider behavior. The PostgreSQL interpreter
+accepts only the checked relational subset described below.
 Cross-catalog pinning, general projections between arbitrary ports, composing several
 channels for one flow and automatic placement remain planned.
 
@@ -269,7 +269,7 @@ def demandSamples := relation {
 /-- The destination sees just the selected fields. -/
 def samples := flow "restock/samples" 1 from demandSamples as sample
   to recordDemand(sample.sku) { units := sample.units, bulk := sample.bulk }
-  requires { delivery := .atLeastOnce, recovery := .untilSettled }
+  requires { delivery := .atLeastOnce, settlement := .commandOnce }
 
 /-- Project depletion facts into the workflow request shape. -/
 def depletionRequests := relation {
@@ -279,7 +279,7 @@ def depletionRequests := relation {
 
 /-- Only the conditional depletion publication starts this workflow. -/
 def depleted := flow "restock/depleted" 1 from depletionRequests to replenish
-  requires { delivery := .atLeastOnce, recovery := .untilSettled }
+  requires { delivery := .atLeastOnce, settlement := .admissionOnce }
 
 def plan := app.linkReceivers [samples, depleted]
 ```
@@ -294,7 +294,7 @@ flowchart LR
 Run `lake build Examples.Proofs.Receivers` and
 `lake env lean --run Examples/Receivers.lean --inspect` from `lean/` to check the
 [executable example](../Examples/Proofs/Receivers.lean) and inspect the two
-routes. A reservation of three out of ten units records a sample. Reserving
+routes, required facilities, worker policies and selected evidence. A reservation of three out of ten units records a sample. Reserving
 all ten also starts replenishment. A pending review can lead to a domain
 rejection even after successful input validation. The example processes
 events in emission order for simulation. Independent consumers cannot assume
@@ -381,29 +381,74 @@ currently contains just selection, projection and destination binding.
   Siblings receive their own observations. Subsequent emissions require new
   committed publications. No implicit recursive dispatch occurs.
 
-### Durable handoff on PostgreSQL
+### Flow requirements, execution and realization
 
-[Stage 6](https://github.com/cohesivesystems/cohesive/issues/1201) binds the
-same directions to one synchronous coordinator. The [deployment compiler](../Cohesive/Deployment.lean)
-checks the group's demands with `retainedChannel.assess`. The application
-continues to own the producer and the private targets. The operator chooses
-which directions to run with this deployment.
+[Stage 6](https://github.com/cohesivesystems/cohesive/issues/1201) introduced
+durable delivery. [Stage 7](https://github.com/cohesivesystems/cohesive/issues/1204)
+separates the application's observable guarantees from operator choices.
+The same `samples` declaration can run with different polling and retry
+policies. Its source, predicate, selected fields, command and required
+settlement remain identical.
+
+| Layer | Authoritative declaration | What changes |
+|---|---|---|
+| Flow | [Requirements](../Cohesive/Portable/Flow.lean) and the typed relational destination | What a consumer must observe |
+| Execution | [FlowExecution](../Cohesive/Deployment.lean) | How a worker schedules polls, yields and retries |
+| Realization | `bindFlow` with a declared resource | Where the obligations are discharged and which evidence applies |
 
 ```lean
-def deployment := realize app
-  { localInfra with
-    processes := .postgres database
-    admission := { capacity := 1000 } }
-  (flows := [samples, depleted])
+def planningWorker : FlowExecution := {
+  batchSize := 16, idleMs := 50, retryMs := 25, maxRetryMs := 1000 }
+
+-- Use the application's existing deployment and imports.
+def bindings := [
+  bindFlow samples (.postgres database) planningWorker,
+  bindFlow depleted (.postgres database) ]
 ```
 
-The deployment carries the selected stream, exact subscriber and operation
-revisions, demand, predicate, columns, key and arguments. The generated
-codec and [Rust planner](../../rust/src/plan/flow.rs) resolve expression
-slots, check keys and field kinds and verify a real publication site.
-A change source uses the same column and table checks as a materialization.
-The program digest and complete flow contracts enter the storage pin.
-Changing a predicate under the same name cannot resume an existing store.
+Pass `(flows := bindings)` to `realize`. The compiler checks the supplied resource
+against the actual coordinator and evaluates both flows together under one
+channel configuration. The process engine determines whether this configuration
+supplies atomic workflow admission. Inspect `deployment.flowPlans` for the compiled contracts. Run
+`lake env lean --run Examples/Receivers.lean --inspect` to compare each demand
+with its selected resource, variant, facilities and evidence revision.
+
+### What exactly happens once?
+
+For one valid, matching occurrence in one flow revision, the consumer may see
+multiple attempts. The [channel compiler](../Cohesive/Channel.lean) expands
+the optional settlement demand into independently checkable premises.
+
+| Settlement | Required evidence in addition to transport demand |
+|---|---|
+| `.delivery` (default) | No additional destination guarantee |
+| `.commandOnce` | Retry, durable pending work, stable occurrence identity, exact replay and atomic command receipt |
+| `.admissionOnce` | The same first four premises and atomic journal admission with its receipt |
+
+A command may refuse the request. The receipt retains that decision.
+An admitted workflow can still fail later. Filtered and invalid rows have no
+valid destination invocation. A transport offering protocol exactly-once
+delivery alone cannot close the gap between a target commit and a checkpoint.
+A replayable receipt also cannot make a lossy source reliable.
+
+The [Lean trace proof](../Examples/Proofs/Settlement.lean) fixes a single
+identity and serializes attempts. If receipt creation is atomic with a
+commit, receipts persist and replay guards exclude fresh commits after
+settlement, at most one commit is possible. Starting without a receipt and
+assuming eventual settlement gives exactly one. The compiler checks the
+declared premises. Progress requires an available target, capacity and a
+worker that keeps running. The theorem does not verify PostgreSQL or the
+Rust implementation. Live rollback, restart and conflict tests exercise
+the realization independently.
+
+The [deployment compiler](../Cohesive/Deployment.lean) exports the stream,
+exact subscriber and operation revisions, predicates, mappings, execution
+policy and realization. Rust checks the selected variant against the
+Lean-generated catalog and actual engine, then resolves the
+[expression slots](../../rust/src/plan/flow.rs). Scheduling changes alter the
+artifact digest while preserving the storage pin. A changed predicate,
+destination demand or channel evidence requires a compatible migration
+or a fresh store. This profile binds all flows to one synchronous coordinator.
 
 An output can publish more events. Both compilers reject possible cycles
 through commands and serial workflow calls, including conditional paths.

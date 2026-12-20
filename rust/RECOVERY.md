@@ -39,7 +39,7 @@ can redeliver an activation. That journal has no automatic startup dispatcher.
 The serial profile accepts an explicit continuation policy only with required
 admission. Unsupported policies fail before dispatch.
 
-The `postgres-serial/13` deployment names the journal connection. Rust
+The `postgres-serial/14` deployment names the journal connection. Rust
 reconstructs `deployment.durableWorkflows` from the linked program for
 `inspect-infra`. Selecting a different executor changes the deployment
 digest. Changing a workflow's demand changes its definition fingerprint too.
@@ -155,6 +155,36 @@ If replenishment wins the race, `recordDemand` refuses the sample and the
 receipt records that outcome. Each event follows its own originating command
 commit. Later workflow compensation does not retract an earlier publication.
 
+### Execution policy and channel evidence
+
+Re-export deployments for `postgres-serial/14`. Each relational flow now
+requires an explicit resource binding. Earlier flow pins lack settlement
+and channel evidence. This profile supplies no migration for those stores.
+
+The [planning worker](../lean/Examples/Receivers.lean) yields after 16 busy
+polls, sleeps 50 ms on an empty poll and retries after 25, 50, 100, 200, 400,
+800 and then 1000 ms while failures continue. A successful poll resets retry
+state. The replenishment worker uses the defaults below.
+
+| Field | Default | Constraint |
+|---|---:|---|
+| `batchSize` | 64 | 1–1024 busy polls before yielding, also the maximum inherited outbox page |
+| `idleMs` | 100 | 1–60000 ms after an empty poll |
+| `retryMs` | 100 | Positive initial retry delay at most `maxRetryMs` |
+| `maxRetryMs` | 100 | At most 60000 ms, equal to `retryMs` for fixed delay |
+
+Each occurrence still has its own transaction. Delays apply per worker
+after releasing the subscriber lock. Another host can retry sooner. These
+settings provide no distributed rate limit or elapsed-time guarantee.
+Rebuild and restart to retune them. A changed deployment digest can reopen
+the same pending deliveries when only the worker settings changed.
+
+The [binding check](src/host/postgres/flows.rs) reconstructs the expected
+channel variant from the compiled Lean catalog and the admitted process
+engine. Only a journal-backed variant supplies the workflow admission
+receipt. See the [composition rules](../lean/design/Interactions.md#what-exactly-happens-once)
+for the proof assumptions and exact scope of each guarantee.
+
 ### Settlement and recovery
 
 * Deployment admission requires durable receipts, one synchronous coordinator
@@ -190,6 +220,14 @@ commit. Later workflow compensation does not retract an earlier publication.
   repaired. There is no dead-letter policy, automatic pruning or migration
   of a changed flow pin. Public and private workflows share the retained
   capacity. Size it for the installation lifetime.
+
+The [C# delivery contract](../src/Cohesive.Tests/ExecutionKernel/ChannelDeliveryGuaranteeTests.cs)
+separates protocol delivery from application atomicity. The
+[capability suite](../src/Cohesive.Tests/ExecutionKernel/ChannelCapabilityConformanceTests.cs)
+requires evidence from one coherent configuration. The
+[atomic cut tests](../src/Cohesive.Tests/ExecutionKernel/ChannelAtomicAndRequestReplyCutConformanceTests.cs)
+motivate the rollback checks here. The C# PostgreSQL runner can schedule
+multiple subjects concurrently. This worker serializes each subscriber.
 
 The [C# subscription](../src/adapters/Cohesive.Adapters.Postgres/PostgresCommandSubscriptions.cs)
 allows a crash between delivery and checkpoint. The [reaction target](../src/Cohesive.Storage/Processes/MachineReactionTarget.cs)
