@@ -37,6 +37,13 @@ public sealed class EntityEventPolicy
     /// <summary>Exact evolution documents required by this stream.</summary>
     public IEnumerable<ExecutionDefinitionReference> Reducers => reducers.Keys;
 
+    internal EventSourceDefinition Resolve(ExecutionDefinitionReference contract)
+    {
+        var rule = rules.Values.FirstOrDefault(r => r.Emission == contract)
+            ?? throw new ArgumentException($"No recorded producer for the exact event contract '{contract.DefinitionId.Value}'.");
+        return new(rule.Reference, rule.Evolve.Definition.Input);
+    }
+
     /// <summary>Whether this exact command records this emission as its authoritative private fact.</summary>
     /// <param name="command">Exact producing transition.</param>
     /// <param name="contract">Exact domain event contract.</param>

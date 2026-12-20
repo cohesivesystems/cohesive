@@ -650,7 +650,28 @@ executed changes of applied transitions. Replay checks each before-value and app
 already resolved assignments, including state machine changes. A visible audit can select a
 smaller set of fields. Keep the private stream protected like the entity itself.
 
-For a transition with a derived event, register the producer directly.
+For a CLR event, register the producer once and select its typed relation by declaration.
+Here the command calls the quantity Amount and the event calls it Units.
+
+```csharp
+var added = items.Event<StockAdded>();
+var add = items.Transition<ReceiveStock, bool>(new("stock/receive"), new("1"), t => t
+    .Set(s => s.Units, (s, c) => s.Units + c.Amount)
+    .Emit(added, e => e.Map(f => f.Units, c => c.Amount))
+    .Return(true));
+var runtime = EntityRuntime.For(items).EventSourced().Record(add);
+var facts = runtime.EventsOf(added);
+var daily = facts.SumByUtcDay(f => f.Units);
+
+record ReceiveStock(int Amount, string PurchaseOrderId);
+record StockAdded(int Units, string PurchaseOrderId);
+```
+
+The relation resolves the exact registered contract and reducer fingerprint. It rejects
+unknown revisions and incompatible schemas. The same relation works with ReadEventsAsync,
+QueryEventsAsync and incremental daily totals. Registration alone does not dispatch events.
+
+An inferred event can also register its producer directly.
 
 ```csharp
 var added = items.Event("StockAdded");

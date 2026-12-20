@@ -89,16 +89,49 @@ public class TransitionSequenceBuilder<TEntity, TInput, TOutcome>
         [CallerFilePath] string sourceFile = "", [CallerLineNumber] int sourceLine = 0,
         [CallerMemberName] string sourceMember = "")
     {
-        ArgumentNullException.ThrowIfNull(fact);
-        if (this is not TransitionBuilder<TEntity, TInput, TOutcome> || Declaration is not null)
-            throw new InvalidOperationException("Declare one derived event at the transition root.");
-        if (fact.EntityId != Context.EntityId || fact.Owner != Context.ObservationContract)
-            throw new ArgumentException("Derived event belongs to another entity.", nameof(fact));
+        CheckEvent(fact);
         var payload = new EventPayloadBuilder<TInput>(Context.ResolveEventMember);
         configure?.Invoke(payload);
         Declaration = new(fact.EntityId, fact.Id, fact.Revision, payload.Fields.ToImmutableHashSet(StringComparer.Ordinal), steps.Count,
             Context.Source(sourceFile, sourceLine, sourceMember, $"Event '{fact.Id.Value}'"));
         return this;
+    }
+
+    /// <summary>Populate a declared event by serialized member name and derive its replay rule.</summary>
+    /// <typeparam name="TFact">Declared payload type.</typeparam>
+    /// <param name="fact">Event on this entity.</param>
+    /// <param name="configure">Optional overrides for direct property mappings.</param>
+    /// <param name="sourceFile">Source file for provenance.</param>
+    /// <param name="sourceLine">Source line for provenance.</param>
+    /// <param name="sourceMember">Source member for provenance.</param>
+    /// <returns>The same sequence.</returns>
+    /// <exception cref="ArgumentException">The event or mapping is invalid.</exception>
+    /// <exception cref="InvalidOperationException">A derived event must be unique and at the root.</exception>
+    /// <remarks>When the producer is compiled, population and replay errors raise EventMappingException.</remarks>
+    public TransitionSequenceBuilder<TEntity, TInput, TOutcome> Emit<TFact>(EntityEvent<TEntity, TFact> fact,
+        Action<EventMapping<TInput, TFact>>? configure = null,
+        [CallerFilePath] string sourceFile = "", [CallerLineNumber] int sourceLine = 0,
+        [CallerMemberName] string sourceMember = "") where TFact : notnull
+    {
+        ArgumentNullException.ThrowIfNull(fact);
+        CheckEvent(fact.Declaration);
+        var mapping = new EventMapping<TInput, TFact>();
+        configure?.Invoke(mapping);
+        var payload = new DeclaredPayload(fact.Contract.Document,
+            (ObjectTypeRef)fact.Contract.Definition.Payload.Contract.Type!,
+            mapping.Sources.ToImmutableDictionary(StringComparer.Ordinal));
+        Declaration = new(fact.EntityId, fact.Id, fact.Revision, ImmutableHashSet<string>.Empty, steps.Count,
+            Context.Source(sourceFile, sourceLine, sourceMember, $"Event '{fact.Id.Value}'"), payload);
+        return this;
+    }
+
+    void CheckEvent(EntityEvent<TEntity> fact)
+    {
+        ArgumentNullException.ThrowIfNull(fact);
+        if (this is not TransitionBuilder<TEntity, TInput, TOutcome> || Declaration is not null)
+            throw new InvalidOperationException("Declare one derived event at the transition root.");
+        if (fact.EntityId != Context.EntityId || fact.Owner != Context.ObservationContract)
+            throw new ArgumentException("Derived event belongs to another entity.", nameof(fact));
     }
 
     /// <summary>Adds one immutable lexical local binding.</summary>

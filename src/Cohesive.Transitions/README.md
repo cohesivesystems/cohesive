@@ -208,7 +208,55 @@ renumber later implicit nodes. Keep an explicit ID for any step referenced acros
 Existing field-based conventions stay in effect. Definition IDs, revisions, event contracts
 and referenced machine edges still identify the domain concepts the steps use.
 
-## Deriving a domain event from a transition
+## Declaring a CLR event and deriving its population and replay
+
+Use a record when the event fields are part of the domain vocabulary. The record fixes the
+payload before a command exists. The producer supplies the state transformation.
+
+```csharp
+using Cohesive.Transitions.Authoring;
+
+var accounts = new DomainModelBuilder().Entity<Account>("accounts");
+var applied = accounts.Event<PaymentApplied>();
+var pay = accounts.Transition<ApplyPayment, bool>(new("pay"), new("1"), t => t
+    .Requires((s, c) => c.Authorized, (_, _) => false)
+    .Set(s => s.Balance, (s, c) => s.Balance - c.Amount * c.ExchangeRate)
+    .Emit(applied)
+    .Return(true));
+
+record Account(decimal Balance);
+record ApplyPayment(decimal Amount, decimal ExchangeRate, string Currency, bool Authorized);
+record PaymentApplied(decimal Amount, decimal ExchangeRate, string Currency);
+```
+
+The event includes Currency because the record declares it. Authorized stays on the command.
+The canonical identity is `shape.entity.accounts/events/payment-applied` at revision 1.
+Use `accounts.Event<PaymentApplied>(new("billing/paid"), new("2"))` to pin both values.
+Inspect `applied.Contract.Document` before authoring and `pay.DerivedEvent!.Evolution` afterward.
+
+Matching uses ordinal serialized names, including JsonPropertyName, and requires the same
+portable type, cardinality, presence, nullability and field annotations. To rename Amount to
+OriginalAmount on the event, change the record and replace the emission with
+
+```csharp
+.Emit(applied, e => e.Map(f => f.OriginalAmount, c => c.Amount))
+```
+
+Map takes direct properties. It overrides the name convention for that target only. The
+reducer reads OriginalAmount wherever the state update read Amount, including through locals.
+Computed mappings and nested paths require an explicit projection and reducer.
+
+Authoring raises `EventMappingException` with `EventId`, `Field` and a stable `Code`.
+
+- `EventMappingException.Population` identifies an event member without a compatible source.
+  Select a compatible command property with Map or correct the declared type.
+- `EventMappingException.Replay` identifies a command member missing from the event and
+  names an affected state path. For example, removing ExchangeRate prevents replay of Balance.
+
+Typed and inferred events share the straight-line transition restrictions described below.
+Only the inferred form uses Include.
+
+## Inferring the payload from a transition
 
 Declare the business fact on the entity, then reference it from a producer.
 
@@ -232,7 +280,7 @@ It retains Amount and ExchangeRate for replay and Currency for business context.
 only gates admission. An accepted payment of 100 EUR at 1.15 reduces a 300 balance to 185.
 Replaying the event performs that calculation without checking authorization or emitting again.
 
-- `accounts.Event("PaymentApplied")` uses `finance/accounts/events/PaymentApplied` at revision 1.
+- `accounts.Event("PaymentApplied")` uses `shape.entity.finance/accounts/events/PaymentApplied` at revision 1.
   The two-argument overload above uses the exact supplied identity.
 - Inspect `pay.DerivedEvent!.Contract` for the interaction document and `pay.DerivedEvent!.Evolution`
   for the generated pure transition. Preserve both alongside the command document. The payload
@@ -247,7 +295,7 @@ Replaying the event performs that calculation without checking authorization or 
   contract to the host catalog when publishing. Private event sourcing uses
   `EntityRuntime.For(accounts).EventSourced().Record(pay)` from Cohesive.Storage.
 
-## Typed domain events
+## Explicitly projecting a typed domain event
 
 An event with the same revision for its contract and payload needs two stable identifiers.
 The shipment command and its event can have different payloads.

@@ -61,10 +61,26 @@ public sealed class EntityEventTests
     }
 
     [PostgresRelationQueryCompilerTests.NativePostgresFact]
-    public async Task DailySumMigratesRetainedFactsAndSurvivesRetryAndRollback()
+    public Task DailySumMigratesRetainedFactsAndSurvivesRetryAndRollback()
     {
         var runtime = EntityRuntime.For(Entity).EventSourced().Record(Adjust, (_, d) => new StockAdded(d.Amount), Added);
-        var events = runtime.EventsOf(Added);
+        return VerifyDailySum(runtime, Adjust, runtime.EventsOf(Added));
+    }
+
+    [PostgresRelationQueryCompilerTests.NativePostgresFact]
+    public Task TypedFactsSupportQueryAndIncrementalDailySum()
+    {
+        var added = Entity.Event<StockAdded>();
+        var adjust = Entity.Transition<Delta, bool>(new("receive"), new("1"), t => t
+            .Set(s => s.Units, (s, d) => s.Units + d.Amount)
+            .Emit(added, e => e.Map(f => f.Units, d => d.Amount)).Return(true));
+        var runtime = EntityRuntime.For(Entity).EventSourced().Record(adjust);
+        return VerifyDailySum(runtime, adjust, runtime.EventsOf(added));
+    }
+
+    static async Task VerifyDailySum(EntityRuntime<Item> runtime, Transition<Item, Delta, bool> producer,
+        EntityEventRelation<Item, StockAdded> events)
+    {
         var sum = events.SumByUtcDay(x => x.Units);
         await using var db = NpgsqlDataSource.Create(Environment.GetEnvironmentVariable("COHESIVE_POSTGRES_TEST_CONNECTION_STRING")!);
         var schema = "ev_" + Guid.NewGuid().ToString("N");
@@ -87,7 +103,7 @@ public sealed class EntityEventTests
                 INSERT INTO {table} VALUES ('x','a',5,'secret',1),('x','b',5,'other',1)
                 """);
             var storage = await bindings.BindAsync(db, "test");
-            var adjust = storage.PrepareTransition(Entity, Adjust);
+            var adjust = storage.PrepareTransition(Entity, producer);
             Task Change(string partition, int amount, bool abort = false) => storage.InTransactionAsync(async tx =>
             {
                 await adjust.ApplyAsync(tx, Context, partition, "x", new(amount), new("adjust"));
@@ -98,7 +114,7 @@ public sealed class EntityEventTests
             await Change("a", 2);
             await Execute($"ALTER TABLE {table}__events DROP COLUMN occurred_at");
             storage = await bindings.BindAsync(db, "test");
-            adjust = storage.PrepareTransition(Entity, Adjust);
+            adjust = storage.PrepareTransition(Entity, producer);
             var old = await storage.ReadEventsAsync(events, "a");
             Assert.Equal([3, 2], old.Select(e => e.Payload.Units));
             Assert.All(old, e => Assert.Null(e.OccurredAt));

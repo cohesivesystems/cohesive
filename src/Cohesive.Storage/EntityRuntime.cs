@@ -68,6 +68,19 @@ public sealed class EntityRuntime<T> : EntityRuntime where T : notnull
         new(Entity, AuditPolicy, events: (Events ?? throw new InvalidOperationException("Select EventSourced first."))
             .Add(Entity, command, select, evolution));
 
+    /// <summary>Read facts for the exact declared event and registered evolution.</summary>
+    /// <typeparam name="TFact">Declared payload.</typeparam>
+    /// <param name="fact">Event registered through a derived producer on this runtime.</param>
+    /// <returns>A typed event relation scoped to the exact reducer and schema.</returns>
+    /// <exception cref="ArgumentException">The declaration is foreign or no producer matches this revision and fingerprint.</exception>
+    public EntityEventRelation<T, TFact> EventsOf<TFact>(EntityEvent<T, TFact> fact) where TFact : notnull
+    {
+        ArgumentNullException.ThrowIfNull(fact);
+        if (Events is null || fact.EntityId != Entity.Definition.Shape.Id)
+            throw new ArgumentException("The event is not recorded on this entity.", nameof(fact));
+        return new(Entity, Events.Resolve(fact.Contract.Document.Reference));
+    }
+
     /// <summary>Select one registered business event by its evolution, including its revision and fingerprint.</summary>
     public EntityEventRelation<T, TFact> EventsOf<TFact, TResult>(Transition<T, TFact, TResult> evolution)
         where TFact : notnull
