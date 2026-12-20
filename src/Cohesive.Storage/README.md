@@ -893,3 +893,41 @@ no link and actions without that event return null. Multiple matching facts fail
 Use a fresh trusted ID for each action. An action may span subjects. Correlation
 establishes shared action identity, not field-level causality within a multi-write
 transaction. The first adapter is PostgreSQL.
+
+### Explain a field at a committed revision
+
+Declare the source order once. Use direct scalar selectors and a stable rule ID.
+The enrollment snapshot is revision zero. A source revision belongs to one
+proposal and is independent of the order of commits.
+
+```csharp
+var title = new FieldReconciliation<Listing, string>("title", "titles/v1", absent: "")
+    .PreferOverride("editor", x => x.Title, x => x.Editor)
+    .Prefer("catalog", x => x.Catalog, x => x.CatalogVersion)
+    .Prefer("vendor", x => x.Vendor, x => x.VendorVersion);
+var runtime = EntityRuntime.For(listing).Audit(title.Capture);
+var current = title.Resolve(row);
+
+// Authorize tenant and listing before looking up the enrolled audit.
+var cut = await ReconciliationSnapshot.ReadAsync(reader, tenant, id, revision);
+var then = cut is null ? null : title.Explain(cut);
+```
+
+Capture composes with an existing allowlist and honors its aliases. A blank
+override actor disables that proposal. A zero field revision means unknown.
+On assignment update the value and its contributing revision together, even
+when the value matches the old one. On omission keep both. On withdrawal
+write the absent value. Only an actual change to an audited scalar advances
+the visible history. The writer owns authentication, ordering and deduplication.
+
+A decision lists all sources in priority order, the winner and present
+alternatives in descending order. Equal values from different sources stay
+distinct. Keep the rule that was in effect at the requested revision when
+changing policy. Display labels never identify sources or fields.
+
+The reader loads one bounded timeline (1,000 snapshots by default). Reuse
+the same cut for every field in a response. A missing subject or revision
+returns null. Incomplete capture or an exceeded bound fails closed. Only
+include data the caller may see in the returned proposals. Test examples
+cover independent counters, hidden writes, rollback and storage reopen in
+[FieldReconciliationTests](../Cohesive.Tests/Storage/FieldReconciliationTests.cs).
