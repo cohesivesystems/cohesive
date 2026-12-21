@@ -4,6 +4,8 @@
 
 [Reject a command without changing state](transition-admission.md)
 
+[Coordinate a transition with related state](relation-writes.md)
+
 [Machine-bound transitions and retries](machine-replay.md)
 
 ## Instance composition
