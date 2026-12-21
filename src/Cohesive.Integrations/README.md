@@ -1255,8 +1255,14 @@ coverage. Storage errors propagate. Coverage depends on the accuracy of
 the complete manifest and on the publisher's issue recording. It does
 not prove physical destination integrity or include undisclosed work.
 
-For stable boundaries the portable reader uses point lookups. For offline
+The portable reader makes one sequential issue lookup per processed
+revision. Use it at stable boundaries with small manifests. For offline
 inspection, supply a checkpoint and all its issue evidence to
-`manifest.Evaluate(entry, issues, asOf)`. The reporting instant controls
-ages only. To reproduce past coverage, retain the matching dispatch,
-progress and issue evidence. Authorize access before resolving a manifest.
+`manifest.Evaluate(entry, issues, asOf)`. Reports compare issues by value
+in first-dispatch order, including their ages.
+
+Both built-in readers reject an `asOf` earlier than any revision's first
+dispatch before they access storage. Later retries leave that boundary
+unchanged. The instant determines ages. To reproduce past coverage,
+retain the matching dispatch, progress and issue evidence. Authorize
+access before resolving a manifest.

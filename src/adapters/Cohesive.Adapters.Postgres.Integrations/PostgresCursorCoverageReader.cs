@@ -9,9 +9,13 @@ namespace Cohesive.Adapters.Postgres.Integrations;
 /// <summary>Read the latest receipt and only matching open issues at one PostgreSQL snapshot.</summary>
 internal sealed class PostgresCursorCoverageReader(NpgsqlDataSource database) : ICursorCoverageReader
 {
+    readonly NpgsqlDataSource source = database ?? throw new ArgumentNullException(nameof(database));
+
     public async ValueTask<CursorCoverageReport?> ReadAsync(CursorCoverage coverage, DateTimeOffset asOf, CancellationToken ct)
     {
-        await using var connection = await database.OpenConnectionAsync(ct);
+        ArgumentNullException.ThrowIfNull(coverage);
+        coverage.ValidateAsOf(asOf);
+        await using var connection = await source.OpenConnectionAsync(ct);
         await using var tx = await connection.BeginTransactionAsync(IsolationLevel.RepeatableRead, ct);
         await using var latest = new NpgsqlCommand { Connection = connection, Transaction = tx };
         var entry = await PostgresIngestionLedger.ReadLatestAsync(latest, coverage.Address, ct);

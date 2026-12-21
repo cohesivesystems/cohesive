@@ -23,6 +23,49 @@ public sealed class CursorCoverageTests
         new(null, [new("d", 1, 90)])]);
 
     [Fact]
+    public void ReportsCompareIssuesByValueInDispatchOrder()
+    {
+        static CursorCoverageReport Report() => new(4, 3, 1, 1, 70,
+            [new("b", 1, "bad", 40), new("a", 2, "other", 65)]);
+
+        var report = Report();
+        Assert.Contains(Report(), new HashSet<CursorCoverageReport> { report });
+        Assert.Equal(report.GetHashCode(), Report().GetHashCode());
+        Assert.NotEqual(report, report with { Unresolved = [report.Unresolved[1], report.Unresolved[0]] });
+        Assert.NotEqual(report, report with { LagSeconds = 71 });
+    }
+
+    [Fact]
+    public async Task InvalidArgumentsFailBeforeAnyStoreRead()
+    {
+        var source = new ReadOnlySource();
+        Assert.Throws<ArgumentNullException>("ledger", () => new CursorCoverageReader(null!, source));
+        Assert.Throws<ArgumentNullException>("issues", () => new CursorCoverageReader(source, null!));
+        var reader = new CursorCoverageReader(source, source);
+        await Assert.ThrowsAsync<ArgumentNullException>("coverage", async () =>
+            await reader.ReadAsync(null!, Now, default));
+        var coverage = Manifest();
+        await Assert.ThrowsAsync<ArgumentOutOfRangeException>("asOf", async () =>
+            await reader.ReadAsync(coverage, DateTimeOffset.FromUnixTimeSeconds(59), default));
+        Assert.Equal(0, source.ProgressReads);
+        Assert.Empty(source.Reads);
+
+        // First dispatches end at 60 even though a duplicate arrives at 90.
+        Assert.NotNull(await reader.ReadAsync(coverage, DateTimeOffset.FromUnixTimeSeconds(60), default));
+        Assert.Equal(1, source.ProgressReads);
+    }
+
+    [Fact]
+    public async Task ExplicitReaderWinsOverPostgresDefaults()
+    {
+        var source = new ReadOnlySource();
+        var reader = new CursorCoverageReader(source, source);
+        await using var services = new ServiceCollection().AddSingleton<ICursorCoverageReader>(reader)
+            .AddPostgresIngestion().BuildServiceProvider();
+        Assert.Same(reader, Assert.Single(services.GetServices<ICursorCoverageReader>()));
+    }
+
+    [Fact]
     public void CountsDistinctRevisionsAndAgesTheOldestGapEvenOutOfTimeOrder()
     {
         var coverage = Manifest();
@@ -102,10 +145,12 @@ public sealed class CursorCoverageTests
     sealed class ReadOnlySource : IIngestionLedger, IIngestionIssueStore
     {
         public IngestionLedgerEntry? Position { get; set; }
+        public int ProgressReads { get; private set; }
         public List<IngestionIssueKey> Reads { get; } = [];
 
         public ValueTask<IngestionLedgerEntry?> ReadAsync(IngestionLedgerAddress address, CancellationToken cancellationToken)
         {
+            ProgressReads++;
             cancellationToken.ThrowIfCancellationRequested();
             Assert.Equal(Address, address);
             return ValueTask.FromResult(Position);

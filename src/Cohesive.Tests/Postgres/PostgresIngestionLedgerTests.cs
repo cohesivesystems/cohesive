@@ -21,6 +21,51 @@ public sealed class PostgresIngestionLedgerTests
         IngestionLedgerDocuments.Create(new(address, Definition, revision, new IngestionCursorPosition("v1", next),
             new(operation, "content/" + operation, "receipt/" + operation)), Origin);
 
+    [Fact]
+    public async Task DifferentDataSourcesUsePointReadsEvenWithIdenticalConnectionStrings()
+    {
+        await using var progress = NpgsqlDataSource.Create("Host=localhost");
+        await using var isolation = NpgsqlDataSource.Create("Host=localhost");
+        await using var services = new ServiceCollection()
+            .AddSingleton<IIngestionLedger>(new PostgresIngestionLedger(progress))
+            .AddSingleton<IIngestionIssueStore>(new PostgresIngestionIssueStore(isolation))
+            .AddPostgresIngestion().BuildServiceProvider();
+        Assert.IsType<CursorCoverageReader>(services.GetRequiredService<ICursorCoverageReader>());
+    }
+
+    [Fact]
+    public async Task SnapshotReaderValidatesArgumentsBeforeOpeningAConnection()
+    {
+        var db = NpgsqlDataSource.Create("Host=localhost");
+        await using var services = new ServiceCollection().AddSingleton(db).AddPostgresIngestion().BuildServiceProvider();
+        var reader = services.GetRequiredService<ICursorCoverageReader>();
+        await db.DisposeAsync();
+        await Assert.ThrowsAsync<ArgumentNullException>("coverage", async () =>
+            await reader.ReadAsync(null!, DateTimeOffset.UnixEpoch, default));
+        var manifest = new CursorCoverage(Address(), "v1", [new(null, [new("a", 1, 1)])]);
+        await Assert.ThrowsAsync<ArgumentOutOfRangeException>("asOf", async () =>
+            await reader.ReadAsync(manifest, DateTimeOffset.UnixEpoch, default));
+    }
+
+    [PostgresRelationQueryCompilerTests.NativePostgresFact]
+    public async Task ExhaustionCoversTheFinalPageOnlyWhenExplicitInTheManifest()
+    {
+        await using var db = Database();
+        await using var services = new ServiceCollection().AddSingleton(db).AddPostgresIngestion().BuildServiceProvider();
+        await services.MigratePostgresIngestionAsync();
+        var ledger = services.GetRequiredService<IIngestionLedger>();
+        var reader = services.GetRequiredService<ICursorCoverageReader>();
+        var address = Address();
+        var now = DateTimeOffset.FromUnixTimeSeconds(100);
+        var first = new CursorDispatchPage("a", [new("one", 1, 10)]);
+        var complete = new CursorCoverage(address, "v1", [first, new(null, [new("two", 2, 20)])]);
+        await ledger.AdvanceAsync(Page(address, "first", 0, "a"), default);
+        var last = await ledger.AdvanceAsync(Page(address, "last", 1, null), default);
+        Assert.Equal(IngestionLedgerDisposition.Advanced, last.Disposition);
+        Assert.Equal(new CursorCoverageReport(2, 2, 2, 2, 0, []), await reader.ReadAsync(complete, now, default));
+        Assert.Null(await reader.ReadAsync(new(address, "v1", [first]), now, default));
+    }
+
     [PostgresRelationQueryCompilerTests.NativePostgresFact]
     public async Task CoverageReadsOnlyCommittedKeysInTheConfiguredScopeAndTracksResolution()
     {
@@ -53,8 +98,7 @@ public sealed class PostgresIngestionLedgerTests
         Assert.Equal((4, 3, 3, 40L), (latest!.Processed, latest.Covered, latest.Through, latest.LagSeconds));
         Assert.Equal(new CursorCoverageIssue("tail", 3, "pending", 40), Assert.Single(latest.Unresolved));
         var point = await new CursorCoverageReader(ledger, issues).ReadAsync(manifest, now, default);
-        Assert.Equal(latest, point! with { Unresolved = latest.Unresolved });
-        Assert.Equal(latest.Unresolved.ToArray(), point.Unresolved.ToArray());
+        Assert.Equal(latest, point);
         await ledger.AdvanceAsync(Page(address, "third", 2, "missing"), default);
         Assert.Null(await reader.ReadAsync(manifest, now, default));
         Assert.Equal(3, (await ledger.ReadAsync(address, default))!.Revision);

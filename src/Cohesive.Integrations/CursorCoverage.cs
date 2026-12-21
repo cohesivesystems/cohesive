@@ -28,7 +28,29 @@ public sealed record CursorCoverageIssue(string ExternalId, long Revision, strin
 /// <param name="LagSeconds">Age of the oldest pending or unresolved change, zero when caught up.</param>
 /// <param name="Unresolved">Open issues in first-dispatch order.</param>
 public sealed record CursorCoverageReport(int Announced, int Processed, int Covered, int Through,
-    long LagSeconds, ImmutableArray<CursorCoverageIssue> Unresolved);
+    long LagSeconds, ImmutableArray<CursorCoverageIssue> Unresolved)
+{
+    /// <summary>Compare counts, lag and each issue in first-dispatch order.</summary>
+    /// <param name="other">The other report, if any.</param>
+    /// <returns>True when both reports describe the same coverage and issues.</returns>
+    public bool Equals(CursorCoverageReport? other) =>
+        other is not null && Announced == other.Announced && Processed == other.Processed
+        && Covered == other.Covered && Through == other.Through && LagSeconds == other.LagSeconds
+        && Unresolved.AsSpan().SequenceEqual(other.Unresolved.AsSpan());
+
+    /// <inheritdoc />
+    public override int GetHashCode()
+    {
+        var hash = new HashCode();
+        hash.Add(Announced);
+        hash.Add(Processed);
+        hash.Add(Covered);
+        hash.Add(Through);
+        hash.Add(LagSeconds);
+        foreach (var issue in Unresolved.AsSpan()) hash.Add(issue);
+        return hash.ToHashCode();
+    }
+}
 
 /// <summary>Compile a trusted, complete, bounded dispatch manifest once for repeated read-only inspection.</summary>
 public sealed class CursorCoverage
@@ -37,6 +59,7 @@ public sealed class CursorCoverage
     readonly Dictionary<string, int> ends = new(StringComparer.Ordinal);
     readonly bool exhausted;
     readonly ImmutableArray<long> published;
+    readonly long latestFirstDispatch = long.MinValue;
     readonly ImmutableArray<IngestionIssueKey> keys;
 
     /// <summary>Freeze first occurrences and index opaque checkpoint boundaries without ordering tokens.</summary>
@@ -67,6 +90,7 @@ public sealed class CursorCoverage
                 var key = new IngestionIssueKey(address, change.ExternalId, change.Revision);
                 _ = DateTimeOffset.FromUnixTimeSeconds(change.PublishedAt);
                 if (!seen.Add(key)) continue;
+                latestFirstDispatch = Math.Max(latestFirstDispatch, change.PublishedAt);
                 records.Add(key);
                 times.Add(change.PublishedAt);
             }
@@ -80,6 +104,15 @@ public sealed class CursorCoverage
 
     /// <summary>Full scope of both progress and issue evidence.</summary>
     public IngestionLedgerAddress Address { get; }
+
+    /// <summary>Check the reporting instant against first dispatches before reading a store.</summary>
+    /// <param name="asOf">Reporting instant for this manifest.</param>
+    /// <exception cref="ArgumentOutOfRangeException">An announced revision first appears after the reporting instant.</exception>
+    public void ValidateAsOf(DateTimeOffset asOf)
+    {
+        if (asOf.ToUnixTimeSeconds() < latestFirstDispatch)
+            throw new ArgumentOutOfRangeException(nameof(asOf), "Dispatch is in the future.");
+    }
 
     /// <summary>Match a checkpoint to its distinct processed records, including any unresolved issues.</summary>
     /// <param name="entry">Current ledger entry, or null before the first commit.</param>
@@ -112,6 +145,7 @@ public sealed class CursorCoverage
         IReadOnlyDictionary<IngestionIssueKey, IngestionIssue> issues, DateTimeOffset asOf)
     {
         ArgumentNullException.ThrowIfNull(issues);
+        ValidateAsOf(asOf);
         if (ProcessedKeys(entry) is not { } prefix) return null;
         var unresolved = ImmutableArray.CreateBuilder<CursorCoverageIssue>();
         var through = prefix.Length;
@@ -120,7 +154,6 @@ public sealed class CursorCoverage
         for (var i = 0; i < keys.Length; i++)
         {
             var age = now - published[i];
-            if (age < 0) throw new ArgumentOutOfRangeException(nameof(asOf), "Dispatch is in the future.");
             if (i < prefix.Length)
             {
                 var key = keys[i];
@@ -142,24 +175,32 @@ public interface ICursorCoverageReader
     /// <param name="asOf">Single reporting instant.</param>
     /// <param name="ct">Cancels storage reads.</param>
     /// <returns>Null when the cursor cannot be matched. Storage failures propagate.</returns>
+    /// <exception cref="ArgumentNullException">The manifest is null.</exception>
+    /// <exception cref="ArgumentOutOfRangeException">The instant precedes a revision's first dispatch.</exception>
     ValueTask<CursorCoverageReport?> ReadAsync(CursorCoverage coverage, DateTimeOffset asOf, CancellationToken ct);
 }
 
 /// <summary>Portable point reads for stable boundaries. Separate stores do not imply a shared snapshot.</summary>
 /// <param name="ledger">Owner of committed progress.</param>
 /// <param name="issues">Owner of record isolation receipts.</param>
+/// <exception cref="ArgumentNullException">Either store is null.</exception>
 public sealed class CursorCoverageReader(IIngestionLedger ledger, IIngestionIssueStore issues) : ICursorCoverageReader
 {
+    readonly IIngestionLedger progress = ledger ?? throw new ArgumentNullException(nameof(ledger));
+    readonly IIngestionIssueStore isolation = issues ?? throw new ArgumentNullException(nameof(issues));
+
     /// <inheritdoc />
     public async ValueTask<CursorCoverageReport?> ReadAsync(CursorCoverage coverage, DateTimeOffset asOf, CancellationToken ct)
     {
-        var entry = await ledger.ReadAsync(coverage.Address, ct).ConfigureAwait(false);
+        ArgumentNullException.ThrowIfNull(coverage);
+        coverage.ValidateAsOf(asOf);
+        var entry = await progress.ReadAsync(coverage.Address, ct).ConfigureAwait(false);
         if (coverage.ProcessedKeys(entry) is not { } keys) return null;
         var open = new Dictionary<IngestionIssueKey, IngestionIssue>();
         for (var i = 0; i < keys.Length; i++)
         {
             var key = keys.Span[i];
-            if (await issues.FindAsync(key, ct).ConfigureAwait(false) is { Resolved: false } issue)
+            if (await isolation.FindAsync(key, ct).ConfigureAwait(false) is { Resolved: false } issue)
                 open.Add(key, issue);
         }
         return coverage.Evaluate(entry, open, asOf);
