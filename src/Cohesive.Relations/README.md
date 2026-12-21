@@ -508,3 +508,41 @@ boundaries cost logarithmic time plus capture and consumer work. Reads
 use the aggregate directly. Callbacks must not reenter. If a consumer
 throws, discard both window and aggregate because external mutations
 cannot be undone. The window is in memory and provides no durable replay.
+
+### Derive membership from a relation clock
+
+A source row can declare its own validity interval. Given a record
+`Booking(long From, long Until, string Depot)`, describe active bookings
+once and compile the filter for incremental execution.
+
+```csharp
+var query = RelationQuery.Expression();
+var now = query.Clock("dispatch");
+var active = query.Source<Booking>()
+    .Where(b => b.From <= now.Value && now.Value < b.Until);
+var plan = active.CompileWindow(now);
+
+var depots = new IncrementalGroups<string, Booking, string>(b => b.Depot);
+var vehicles = depots.CountOwners();
+var live = plan.Open<string>(
+    (id, booking) => depots.Replace(id, booking is null ? null : [booking]),
+    booking => booking);
+live.Replace("truck-7", new Booking(10, 20, "north"));
+live.AdvanceTo(10);
+var report = depots.Snapshot((depot, counts) => (depot, counts[vehicles]));
+live.AdvanceTo(20);
+```
+
+The clock is a required signed 64-bit query parameter. A point query
+binds its value through `now.Parameter`. The window compiler interprets
+the same canonical filter as a point-in-interval match, exposed on
+`plan.Match`. Each Open creates independent clock state. The durable
+query carries the parameter and predicate. Monotonic advancement is
+a property of this in-memory execution mode.
+
+The compiler accepts a single direct source, two direct long properties
+and one clock with inclusive start and exclusive end. Operand reversal
+and conjunct order are immaterial. A different clock, an additional
+filter or unsupported bound fails at compilation. Replace reads the two
+bounds when ingesting a row. Pass null to remove it. The same snapshot,
+error and single-consumer rules as IncrementalWindow apply.
