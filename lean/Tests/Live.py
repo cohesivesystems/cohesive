@@ -255,6 +255,8 @@ def run(runtime, artifact, suites, package, provider, connection, verify_index, 
     ApplicationQueries.check(application, deployment, env, suites, seed)
     import DurablePacking
     DurablePacking.check(durable, deployment, env, suites, seed, application[1])
+    if provider == "postgres":
+        DurablePacking.check_keyed_postgres(durable[0], deployment, env, seed)
     # Force the read to block beyond its deadline. Neither backend may
     # publish a prefix on cancellation.
     seed(fixture)

@@ -629,3 +629,136 @@ def check_periodic(root, send, fixture, seed, interrupt):
     report = deliver("compact")["compaction"]
     assert report["covered"] == accepted and report["receipts"] == count * 3
     assert deliver(first) == state
+
+
+def check_keyed_postgres(app, deployment, env, seed):
+    """Run independent branch workers against a disposable PostgreSQL journal and fixture."""
+    from concurrent.futures import ThreadPoolExecutor
+    from time import sleep, time_ns
+
+    seed({"inventory": [], "orders": [], "reservations": [
+        ("r1", "west", "A", "X", 2, False, 0),
+        ("r2", "west", "A", "X", 3, False, 1),
+        ("r3", "west", "A", "Y", 1, False, 2)]})
+    plans = json.loads(run(RUNTIME, "explain-queries", app, deployment).stdout)
+    pins = app.parent / "keyed-pins.json"
+    pins.write_text(json.dumps({k: p["physical"] for k, p in plans.items()}))
+    settings = env | {"COHESIVE_JOURNAL_URL": env["COHESIVE_POSTGRES_URL"]}
+    repo = "packing"
+
+    def send(message=None, error=None, parent="A"):
+        """Launch a fresh runtime and require a valid reply or the requested failure."""
+        result = subprocess.run(
+            [RUNTIME, "resume-pg", app, repo, parent, deployment, pins],
+            input=json.dumps(message), env=settings, text=True, capture_output=True, timeout=20)
+        if error:
+            assert result.returncode and error in result.stderr, (error, result.stderr)
+            return None
+        assert not result.returncode, result.stderr
+        return json.loads(result.stdout)
+
+    def claim():
+        """Acquire one runnable ticket, returning None when the queue is empty."""
+        return send({"claim": 30000})
+
+    def execute(job):
+        """Run only a server-issued fence, leaving branch selection to the scheduler."""
+        return send({"run": job["run"]})
+
+    def units(key):
+        """Read the shared projection in another process."""
+        return send({"read": {"method": "pick", "id": key}})["read"]["units"]
+
+    send("install")
+    body = {"orderId": "A", "capacity": 5}
+    start = {"start": {"method": "packByChild", "body": body}}
+    first = send(start)
+    assert first["positions"] == [0, 2]
+    send(first["next"], error="requires a lease")
+    lost = send({"claim": 1})
+    sleep(0.02)
+    retry = claim()
+    assert lost["key"] == retry["key"] and lost["run"] != retry["run"]
+    send({"run": lost["run"]}, error="stale branch lease")
+    active = execute(retry)
+    assert execute(retry) == active
+    with ThreadPoolExecutor(max_workers=3) as workers:
+        jobs = list(workers.map(lambda _: claim(), range(3)))
+        ready = [job for job in jobs if job]
+        assert sorted(j["delivery"]["execute"]["position"] for j in ready) == [0, 2]
+        send({"run": ready[0]["run"]}, parent="wrong", error="stale branch lease")
+        replies = list(workers.map(execute, ready))
+        assert sorted(r["completed"] for r in replies) == [0, 1]
+    assert send()["positions"] == [1]
+    assert [units("X"), units("Y")] == [2, 1]
+    execute(claim())
+    last = claim()
+    assert last["delivery"]["execute"]["position"] == 1
+    assert claim() is None
+    final = execute(last)
+    assert final["outcome"] == "Packed" and units("X") == 5
+    send("compact")
+    assert execute(ready[0]) == send(start) == final
+    assert claim() is None
+
+    # Two independent parents share the same projection and work discovery.
+    repo = "shared"
+    for parent in ("A", "B"):
+        send(start, parent=parent)
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        admissions = list(workers.map(lambda _: send({"claim": 30000}, parent="*"), range(2)))
+        assert sorted(job["parent"] for job in admissions) == ["A", "B"]
+        for job in admissions:
+            def run_once(_):
+                """Simulate duplicate worker execution of the same claimed dispatch."""
+                return send({"run": job["run"]}, parent=job["parent"])
+
+            left, right = workers.map(run_once, range(2))
+            assert left == right
+    for _ in range(16):
+        job = send({"claim": 30000}, parent="*")
+        if job is None:
+            break
+        send({"run": job["run"]}, parent=job["parent"])
+    assert send({"claim": 30000}, parent="*") is None
+    outcomes = [send(parent=parent)["outcome"] for parent in ("A", "B")]
+    assert sorted(outcomes) == ["Unavailable", "Unavailable"], outcomes
+    assert [units("X"), units("Y")] == [4, 2]
+
+    # Leave X leased while Y suspends twice, then compact before returning X.
+    for expired in (False, True):
+        repo = "expired" if expired else "scanned"
+        due = 1 if expired else time_ns() // 1_000_000 + 120000
+        send({"start": {"method": "confirmPacking", "body": body | {"opensAt": 0, "dueAt": due}}})
+        execute(claim())
+        x, y = sorted([claim(), claim()], key=lambda j: j["delivery"]["execute"]["position"])
+        execute(y)
+        timed = execute(claim())
+        assert "timer" in timed["children"][1]["wait"]
+        suspended = execute(claim())
+        child = suspended["children"][1]
+        assert "signal" in child["wait"]
+        send("compact")
+        if expired:
+            state = execute(claim())
+        else:
+            assert claim() is None
+            observed = {"delivered": {"contract": child["wait"]["signal"]["contract"], "at": due}}
+            message = {"resume": child["resume"] | {"observation": observed}}
+            state = send(message)
+            assert send(message) == state
+        assert state["completed"] == 0 and units("X") == 0 and units("Y") == 1
+        state = execute(x)
+        for _ in range(16):
+            if "outcome" in state:
+                break
+            job = claim()
+            if job:
+                state = execute(job)
+                continue
+            waiting = next(c for c in state["children"] if "resume" in c)
+            observed = {"delivered": {"contract": waiting["wait"]["signal"]["contract"], "at": due}}
+            state = send({"resume": waiting["resume"] | {"observation": observed}})
+        assert state["outcome"] == ("Unavailable" if expired else "Packed"), state
+        assert claim() is None
+    print("PostgreSQL keyed branch recovery, concurrent joins, fencing, timers and scans passed")

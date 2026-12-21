@@ -19,6 +19,8 @@ use crate::{
 use std::{collections::BTreeMap, path::Path};
 
 mod checkpoint;
+#[cfg(feature = "databases")]
+mod postgres;
 struct Instance<'a> {
     request: Start,
     capture: String,
@@ -493,18 +495,45 @@ impl Runtime {
     /// incompatible history, concurrent writers, invalid deliveries and
     /// failed reads or writes. Retry the identical delivery after uncertain I/O.
     pub async fn resume(self, dir: &Path, instance: &str, input: &[u8]) -> Result<Json, String> {
+        let live = self.into_durable()?;
+        check_instance(instance)?;
+        let delivery = decode_delivery::<Delivery>(input)?;
+        let storage = Storage::lock(dir, "application")?;
+        let (reply, update) = live.activate(instance, storage.read()?, delivery).await?;
+        if let Some(history) = update {
+            storage.replace(&history)?;
+        }
+        storage.sync()?;
+        Ok(json!(reply))
+    }
+
+    fn into_durable(self) -> Result<Live, String> {
         let live = Arc::try_unwrap(self.0)
             .map_err(|_| "shared runtime")?
             .into_inner();
         if !live.app.durable || live.queries.pins.is_empty() {
             return Err("resume requires a bound durable application".into());
         }
-        if !valid_id(instance) || instance.len() > 128 {
-            return Err("invalid instance ID".into());
-        }
-        let mut delivery = decode_delivery::<Delivery>(input)?;
-        let storage = Storage::lock(dir, "application")?;
-        let mut history = match storage.read::<History>()? {
+        Ok(live)
+    }
+}
+
+fn check_instance(instance: &str) -> Result<(), String> {
+    if !valid_id(instance) || instance.len() > 128 {
+        return Err("invalid instance ID".into());
+    }
+    Ok(())
+}
+
+impl Live {
+    async fn activate(
+        &self,
+        instance: &str,
+        stored: Option<History>,
+        mut delivery: Option<Delivery>,
+    ) -> Result<(ParentStatus, Option<History>), String> {
+        let live = self;
+        let mut history = match stored {
             Some(stored) if stored.checkpoint.is_none() && stored.events.is_empty() => {
                 return Err("empty journal".into());
             }
@@ -551,7 +580,7 @@ impl Runtime {
                     return Err("invalid batch ticket".into());
                 }
                 if ticket.batch == state.work.completed && !state.active() {
-                    history.events.push(state.commit(&live, instance).await?);
+                    history.events.push(state.commit(live, instance).await?);
                 }
             }
             Some(
@@ -569,7 +598,7 @@ impl Runtime {
                     _ => unreachable!(),
                 };
                 let state = states.get_mut(instance).ok_or("unknown instance")?;
-                if let Some(event) = state.resolve(&live, instance, &ticket, position, resume)? {
+                if let Some(event) = state.resolve(live, instance, &ticket, position, resume)? {
                     history.events.push(event);
                 }
             }
@@ -592,14 +621,13 @@ impl Runtime {
         let state = states.get(instance).ok_or("unknown instance")?;
         let mut reply = state.status(instance, &live.app.revision)?;
         let appended = history.events.len() != count;
-        if appended || (compact && count > 0) {
+        let changed = appended || (compact && count > 0);
+        if changed {
             history.projection = live.projection_digest()?;
             if compact || history.checkpoint_due() {
-                history.compact(&live, &states)?;
+                history.compact(live, &states)?;
             }
-            storage.replace(&history)?;
         }
-        storage.sync()?;
         if compact {
             reply.compaction = Some(
                 history
@@ -610,7 +638,7 @@ impl Runtime {
             );
         }
         reply.read = projection;
-        Ok(json!(reply))
+        Ok((reply, changed.then_some(history)))
     }
 }
 

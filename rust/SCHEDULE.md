@@ -64,9 +64,11 @@ narrow migration.
 | Ownership | Concurrent claim, lease expiry, stale completion rejection | Lease renewal, supervised worker service and multi-host failure testing |
 | Evolution | Audited version-only upgrade at a signal wait | Explicit state and pending-work transformations |
 
-The next extension should give each independently runnable branch a stable
-identity in Lean. Test restart after every branch result, including cancellation
-while siblings hold leases, before allowing multiple active effects per row.
+[Keyed packing](DURABLE.md#run-independent-postgresql-workers) now covers
+dynamic bounded fan-out under a separate application profile. Its existing
+capture, batch, position and registration identify independent work. Shipping
+still uses a single dispatchable effect. Combining keyed cancellation and
+external cleanup requires explicit semantics for outstanding sibling leases.
 
 ## Reproduce the tests
 

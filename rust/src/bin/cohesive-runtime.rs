@@ -190,6 +190,30 @@ async fn main() -> Result<(), String> {
         }
         return Ok(());
     }
+    #[cfg(all(unix, feature = "databases"))]
+    if let [cmd, path, repo, instance, files @ ..] = args.as_slice()
+        && cmd == "resume-pg"
+        && files.len() == 2
+    {
+        let runtime = database::bind(Runtime::load(&read_file(path)?)?, files)?;
+        let url = env::var("COHESIVE_JOURNAL_URL").map_err(|_| "missing COHESIVE_JOURNAL_URL")?;
+        let pool = sqlx::PgPool::connect(&url)
+            .await
+            .map_err(|e| e.to_string())?;
+        let input = delivery()?;
+        if input.trim_ascii() == br#""install""# {
+            Runtime::install_keyed(&pool).await?;
+            println!("null");
+        } else {
+            println!(
+                "{}",
+                runtime
+                    .resume_postgres(&pool, repo, instance, &input)
+                    .await?
+            );
+        }
+        return Ok(());
+    }
     #[cfg(unix)]
     if let [cmd, path, dir, instance, files @ ..] = args.as_slice()
         && cmd == "resume"
@@ -225,7 +249,7 @@ async fn main() -> Result<(), String> {
         return Ok(());
     }
     let [command, path, rest @ ..] = args.as_slice() else {
-        return Err("usage: cohesive-runtime run|stdio FILE [DEPLOYMENT PINS], explain-queries FILE DEPLOYMENT, query FILE PARTITION, explain FILE [DEPLOYMENT], simulate|live FILE DEPLOYMENT PIN PARTITION or resume FILE DIR INSTANCE [DEPLOYMENT PINS]".into());
+        return Err("usage: cohesive-runtime run|stdio FILE [DEPLOYMENT PINS], explain-queries FILE DEPLOYMENT, query FILE PARTITION, explain FILE [DEPLOYMENT], simulate|live FILE DEPLOYMENT PIN PARTITION resume FILE DIR INSTANCE [DEPLOYMENT PINS] or resume-pg FILE REPO INSTANCE DEPLOYMENT PINS".into());
     };
     if command != "run" && command != "stdio" {
         return Err(format!("unknown command '{command}'"));
