@@ -613,6 +613,84 @@ different revision or body. There is no external catalog or cross-deployment
 revision registry. Identical definitions share compiled field slots. Each
 flow keeps its own destination, receipts, retries and checkpoint.
 
+### Accumulate state by key
+
+A computation can keep a separate running total for each SKU. The
+[keyed scan](../Examples/Shared/RunningDemand.lean) declares one initial
+record, one simultaneous update and a relation over the updated record.
+
+```lean
+def Totals := shape { sku : text, units : integer }
+
+/-- Emit only once the running quantity reaches ten units, then on each
+subsequent reservation. Small reservations still contribute to the total. -/
+def runningDemand := stateful "restock/running-demand" 1 StockReserved.fields Totals
+  (path% sku)
+  row{ sku := "", units := 0 }
+  (step% { sku := input.sku, units := state.units + input.quantity })
+  (relation fun total : Totals => {
+    where 10 <= total.units
+    select { sku := total.sku, units := total.units, bulk := true }
+  })
+
+def totals := runningDemand.events StockReserved takeStock
+
+def recordTotals := flow "restock/totals" 1 from totals as sample
+  to recordDemand(sample.sku) { units := sample.units, bulk := sample.bulk }
+  requires { delivery := .atLeastOnce, settlement := .commandOnce }
+```
+
+In `step%`, every `state` field refers to the **previous** checkpoint and
+every `input` field to the current occurrence. The projection reads the new
+checkpoint. Its predicate controls emission only. For the first subscriber
+the sequence below assumes delivery in the order shown.
+
+| Occurrence | Input | State after settlement | Command |
+| --- | --- | --- | --- |
+| 1 | A, 6 | A = 6 | None |
+| 2 | B, 9 | A = 6, B = 9 | None |
+| 3 | A, 4 | A = 10, B = 9 | Record 10 for A |
+| 3 again | A, 4 | A = 10, B = 9 | None, already settled |
+
+Use `runningDemand.step prior input` in Lean to inspect one transition.
+`runningDemand.advance cells input` selects and updates a cell in an immutable
+map. The [flow simulation](../Tests/StatefulFlow.lean) uses `prepareDuring`
+with fresh state at the window boundary. It checks replay evidence before
+folding distinct occurrences in supplied order. Single-occurrence `prepare`
+reports `checkpointRequired` for a matching input.
+
+From `lean/`, try the same computation outside a durable host.
+
+```sh
+cohesive computation Examples/RunningDemand.lean /tmp/totals.cohesive
+cohesive-runtime computation /tmp/totals.cohesive explain
+echo '{"input":{"sku":"A","quantity":6}}' |
+  cohesive-runtime computation /tmp/totals.cohesive step
+```
+
+The reply carries a `checkpoint` and a null `output`. To continue, send that
+checkpoint alongside the next `input`. Omission initializes a fresh cell.
+The caller owns checkpoint selection, ordering and duplicate detection.
+The runtime checks the computation fingerprint, input key, exact state
+fields and scalar types. The fingerprint binds the definition. It cannot
+authenticate caller-supplied state or establish that a checkpoint is latest.
+
+The `keyed-scan/1` profile supports a direct text key and a nonempty flat
+state. Addition and subtraction in the update check every evaluated signed
+64-bit intermediate, including before a later cancellation. Failure returns
+no candidate. The result uses ordinary row selection. There are no timers,
+window eviction, joins or feedback loops.
+
+This follows the C# [recurrence contract](../../src/Cohesive.Processes/Authoring/ProcessBuilder.Nodes.cs)
+and [continuation tests](../../src/Cohesive.Tests/ExecutionKernel/ProcessComputationAuthoringTests.cs)
+for a shared initial, current and next state type with validated restore.
+C# process recurrence can schedule further activations under progress limits.
+Here a new source occurrence drives each step. A scan requires durable
+pending work, exact replay and `atomicScanCheckpoint` evidence. The
+[PostgreSQL realization](../../rust/RECOVERY.md#keyed-computation-checkpoints)
+satisfies the requirement under one transaction authority. The existing
+stateless variants still serve deployments without scans.
+
 ### Reuse a transformation before binding it
 
 A [Transform](../Cohesive/Relations/Mapping.lean) takes input and output

@@ -47,6 +47,9 @@ inductive Facility where
   | atomicCommandReceipt
   /-- Journal admission, receipt and dequeue commit together. -/
   | atomicAdmissionReceipt
+  /-- Serialize per subscriber and commit the updated cell, any destination
+  decision, receipt and dequeue together, including filtered occurrences. -/
+  | atomicScanCheckpoint
   deriving BEq, Lean.ToJson
 
 /-- One indivisible configuration. Evidence pins the assumptions for this
@@ -165,7 +168,7 @@ def settlementNeeds : Flow.Settlement → List Facility
 /-- Expand one direction under its progress contract. Coupling must be
 witnessed by the whole configuration, even for a single projection. -/
 private def facilitiesFor (r : Flow.Requirements) (occurrence shared : Bool)
-    (progress : Progress := .independent) : List Facility := Id.run do
+    (progress : Progress := .independent) (scan := false) : List Facility := Id.run do
   let mut needed : List Facility := match r.delivery with
     | .bestEffort => [.scopedDelivery]
     | .atLeastOnce => [.reliableRetry]
@@ -175,17 +178,19 @@ private def facilitiesFor (r : Flow.Requirements) (occurrence shared : Bool)
   if occurrence then needed := needed ++ [.occurrenceIdentity]
   if progress == .coupled then needed := needed ++ [.coupledProgress]
   else if shared then needed := needed ++ [.independentFlows]
+  if scan then needed := needed ++ [.durablePending, .exactReplay, .atomicScanCheckpoint]
   return (needed ++ settlementNeeds r.settlement).eraseDups
 
 /-- Required facilities for a linked direction, including its actual source role. -/
 def required (f : Flow) (shared : Bool) (progress : Progress := .independent) : List Facility :=
   facilitiesFor f.declaration.requires (f.source.boundary matches .occurrence _) shared progress
+    (f.declaration.connection matches .scan _)
 
 /-- Transport obligations before payload adaptation. The same check can be
 specialized for a fixed protocol when generating runtime admission rules. -/
 def serviceGaps (v : Variant) (r : Flow.Requirements) (occurrence shared : Bool)
-    (progress : Progress) : Array Gap := Id.run do
-  let needs := facilitiesFor r occurrence shared progress
+    (progress : Progress) (scan := false) : Array Gap := Id.run do
+  let needs := facilitiesFor r occurrence shared progress scan
   let mut missing := (needs.filter (!v.facilities.contains ·)).toArray.map Gap.missing
   if r.ordering != .unordered && r.ordering != v.ordering then
     missing := missing.push (.order r.ordering v.ordering)
@@ -198,7 +203,7 @@ the same capability rules as application channel assessment. -/
 def gaps (payload : Payload) (v : Variant) (f : Flow) (shared : Bool)
     (progress : Progress := .independent) : Array Gap :=
   let missing := serviceGaps v f.declaration.requires (f.source.boundary matches .occurrence _)
-    shared progress
+    shared progress (f.declaration.connection matches .scan _)
   match payload, f.declaration.connection with
   | .invocation, .direct _ => missing.push .invocationRequired
   | _, _ => missing

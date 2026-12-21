@@ -8,7 +8,9 @@ uses Lean-defined imports, HTTP routes and PostgreSQL process-step receipts.
 To inspect or run a [pure row computation](../lean/design/Interactions.md#run-a-computation-without-a-channel)
 without a database, export it with `cohesive computation ENTRY FILE` and
 use `cohesive-runtime computation FILE explain` or pipe one row to
-`cohesive-runtime computation FILE eval`.
+`cohesive-runtime computation FILE eval`. For a [keyed scan](../lean/design/Interactions.md#accumulate-state-by-key)
+use `cohesive-runtime computation FILE step` with an input and the previous
+checkpoint for its key. Durable flows keep that checkpoint in PostgreSQL.
 
 For an ordered collection with optional lookups, compile a
 [rooted mapping](../lean/design/Storage.md#map-one-finite-snapshot) with

@@ -460,6 +460,12 @@ impl PostgresApplication {
                 .await
                 .map_err(database)?;
         }
+        if self.deployment.as_ref().is_some_and(|b| b.uses_scan()) {
+            sqlx::raw_sql(include_str!("postgres/scan.sql"))
+                .execute(&mut *tx)
+                .await
+                .map_err(database)?;
+        }
         self.initialize_deferred(&mut tx).await?;
         self.create_indexes(&mut tx).await?;
         if self

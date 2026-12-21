@@ -10,6 +10,11 @@ use infra::{Delivery, Freshness, Maintenance, Ordering, Recovery, StreamStore, S
 use infra::{FlowExecution, Settlement};
 
 impl Binding {
+    /// One coherent channel variant must serve every subscriber.
+    pub(super) fn uses_scan(&self) -> bool {
+        self.flows.iter().any(|f| f.computation.is_stateful())
+    }
+
     /// Private workflow bindings never require a JSON Lines or HTTP alias.
     pub(super) fn workflow_flow(&self, method: &str) -> Option<&Flow> {
         let id = method.strip_prefix("flow:")?;
@@ -35,10 +40,11 @@ pub(super) fn link(app: &Application, b: &mut Binding) -> Result<()> {
     }
     // Reconstruct the allowed supply from the actual engine. The artifact
     // cannot give itself a stronger variant by editing its facilities.
-    let variant: infra::Variant = serde_json::from_str(if b.uses_journal() {
-        infra::RETAINED_VARIANT
-    } else {
-        infra::RETAINED_COMMANDS
+    let variant: infra::Variant = serde_json::from_str(match (b.uses_journal(), b.uses_scan()) {
+        (false, false) => infra::RETAINED_COMMANDS,
+        (true, false) => infra::RETAINED_VARIANT,
+        (false, true) => infra::SCAN_COMMANDS,
+        (true, true) => infra::SCAN_VARIANT,
     })
     .map_err(|_| "invalid generated flow profile")?;
     let mut operators = crate::plan::flow::Operators::new();
@@ -144,7 +150,33 @@ impl PostgresApplication {
                 return Err("conflicting flow replay".into());
             }
         } else {
-            let work = flow.prepare(&self.app, &view.stream, input["payload"].clone())?;
+            // The consumer lock covers first use as well as updates. Fold in
+            // actual delivery order, never infer a watermark from sequence IDs.
+            let row = flow.read(&view.stream, input["payload"].clone())?;
+            let cell = flow.cell(&row)?;
+            let checkpoint = if let Some(key) = &cell {
+                sqlx::query_scalar(
+                    "SELECT checkpoint FROM cohesive.flow_cells WHERE subscriber=$1 AND cell=$2 FOR UPDATE"
+                ).bind(subscriber).bind(key).fetch_optional(&mut **tx).await.map_err(database)?
+            } else {
+                None
+            };
+            let (work, next) = flow.prepare(&self.app, &row, checkpoint)?;
+            if let Some(candidate) = next {
+                let saved = sqlx::query(
+                    "INSERT INTO cohesive.flow_cells (subscriber,cell,checkpoint) VALUES ($1,$2,$3)
+                     ON CONFLICT(subscriber,cell) DO UPDATE SET checkpoint=EXCLUDED.checkpoint",
+                )
+                .bind(subscriber)
+                .bind(&cell)
+                .bind(candidate)
+                .execute(&mut **tx)
+                .await
+                .map_err(database)?;
+                if saved.rows_affected() != 1 {
+                    return Err("flow checkpoint was not recorded".into());
+                }
+            }
             let intent = json!([subscriber, id]).to_string();
             let outcome = match work {
                 Work::Filtered => json!("filtered"),
@@ -174,18 +206,26 @@ impl PostgresApplication {
                     }
                 }
             };
-            let written = sqlx::query(
-                "INSERT INTO cohesive.stream_receipts
-                (stream,id,subscriber,flow_input,flow_result) VALUES ($1,$2,$3,$4,$5)",
-            )
-            .bind(&source)
-            .bind(id)
-            .bind(subscriber)
-            .bind(input)
-            .bind(outcome)
-            .execute(&mut **tx)
-            .await
-            .map_err(database)?;
+            // Stateless stores retain the original receipt schema.
+            let insert = if let Some(cell) = cell {
+                sqlx::query("INSERT INTO cohesive.stream_receipts
+                    (scan_cell,stream,id,subscriber,flow_input,flow_result) VALUES ($1,$2,$3,$4,$5,$6)")
+                    .bind(cell)
+            } else {
+                sqlx::query(
+                    "INSERT INTO cohesive.stream_receipts
+                    (stream,id,subscriber,flow_input,flow_result) VALUES ($1,$2,$3,$4,$5)",
+                )
+            };
+            let written = insert
+                .bind(&source)
+                .bind(id)
+                .bind(subscriber)
+                .bind(input)
+                .bind(outcome)
+                .execute(&mut **tx)
+                .await
+                .map_err(database)?;
             if written.rows_affected() != 1 {
                 return Err("flow receipt was not recorded".into());
             }

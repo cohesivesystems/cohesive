@@ -72,6 +72,8 @@ jobs:
           diff -u ../rust/src/plan/rooted_vector.json "$generated"
           lake env lean -DwarningAsError=true --run Tests/Computation.lean > "$generated"
           diff -u ../rust/src/plan/computation_vectors.jsonl "$generated"
+          lake env lean -DwarningAsError=true --run Tests/StatefulComputation.lean > "$generated"
+          diff -u ../rust/src/plan/scan_vectors.jsonl "$generated"
           lake env lean -DwarningAsError=true --run Tests/ChannelExecution.lean > "$generated"
           diff -u ../rust/src/host/execution_vectors.jsonl "$generated"
           lake env lean -DwarningAsError=true --run Tests/FeedExtension.lean > "$generated"

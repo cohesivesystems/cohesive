@@ -163,6 +163,39 @@ If replenishment wins the race, `recordDemand` refuses the sample and the
 receipt records that outcome. Each event follows its own originating command
 commit. Later workflow compensation does not retract an earlier publication.
 
+### Keyed computation checkpoints
+
+The [keyed scan](../lean/design/Interactions.md#accumulate-state-by-key)
+uses the existing subscriber lock. Each subscription has its own state even
+when multiple subscribers share the same operator. Processing follows actual
+serialized delivery order. The retained channel promises neither producer
+commit order nor event-time order. Use an order-insensitive computation if
+the application requires an invariant across possible delivery orders.
+
+For a fresh occurrence the worker reads one row of `cohesive.flow_cells`,
+using the subscriber and a fixed-size hash of the input key. The checkpoint
+also carries the original key, which must match exactly on restore. A missing
+row selects the seed. The table retains one latest checkpoint per distinct
+subscriber and key. Protect it as authoritative data and restore it with
+the corresponding receipts. A foreign key prevents deleting a cell while
+its receipts remain, even for filtered outcomes. Startup checks the
+constraint. Receipt replay alone cannot reconstruct state. There is no automatic
+eviction, repair or state migration.
+
+The candidate state, command decision or workflow admission, receipt and
+dequeue commit together. Filtering, invalid destination input and domain
+refusal are conclusive outcomes and advance the cell. A malformed source or
+checkpoint, overflow, missing target, exhausted admission capacity or storage
+failure leaves the delivery pending. A persistent error blocks that subscriber
+until repaired. An exact retry with a receipt skips evaluation entirely.
+
+The deployment pin includes the initial state, layout, update, selection
+and channel evidence. A changed definition requires a new store or an explicit
+migration. Existing stateless `postgres-serial/15` deployments retain their
+original profile and pins. The live [recovery test](src/host/postgres/flow_tests.rs)
+exercises two subscribers, concurrent workers, a fault after the target write,
+reconnection, replay, bad state and unlogged storage.
+
 ### Execution policy and channel evidence
 
 Re-export deployments for `postgres-serial/15`. Flow pins now include the

@@ -77,10 +77,11 @@ async fn main() -> Result<(), String> {
         let plan = cohesive_host::ComputationPlan::load(&read_file(path)?)?;
         let value = match rest {
             [op] if op == "explain" => plan.explain(),
+            [op] if op == "step" => plan.step(&delivery()?)?,
             [op] if op == "eval" => plan
                 .evaluate(&delivery()?)?
                 .unwrap_or(serde_json::Value::Null),
-            _ => return Err("expected computation FILE explain|eval".into()),
+            _ => return Err("expected computation FILE explain|eval|step".into()),
         };
         println!("{value}");
         return Ok(());

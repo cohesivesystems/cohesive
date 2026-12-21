@@ -319,3 +319,140 @@ async fn live_change_flow() {
     }
     panic!("private workflow was not recovered");
 }
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL from fulfillment/check.py"]
+async fn live_keyed_scan() {
+    let url = std::env::var("COHESIVE_STORAGE_TEST_URL").unwrap();
+    let bytes = std::fs::read(std::env::var("COHESIVE_STORAGE_TEST_MODEL").unwrap()).unwrap();
+    let spec: Json = serde_json::from_slice(&bytes).unwrap();
+    let mut unsupported = spec.clone();
+    unsupported["flows"][0]["realization"]["variant"] =
+        serde_json::from_str(infra::RETAINED_VARIANT).unwrap();
+    assert!(
+        load(&unsupported)
+            .err()
+            .unwrap()
+            .contains("channel or evidence mismatch")
+    );
+    let connect = || load(&spec).unwrap().connect(&url).unwrap();
+    let db = connect();
+    db.initialize_json(
+        br#"{
+        "orders": [], "reservations": [],
+        "inventory": [{"sku":"sku","available":20},{"sku":"other","available":20}],
+        "planning": [{"sku":"sku"},{"sku":"other"}]
+    }"#,
+    )
+    .await
+    .unwrap();
+    db.verify().await.unwrap();
+    let totals = async |db: &PostgresApplication| {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT (checkpoint->'state'->>'units')::bigint FROM cohesive.flow_cells
+             ORDER BY subscriber,checkpoint->>'key'",
+        )
+        .fetch_all(&db.pool)
+        .await
+        .unwrap()
+    };
+    for (id, sku, quantity) in [
+        ("first", "sku", 6),
+        ("second", "other", 9),
+        ("third", "sku", 4),
+    ] {
+        db.command_once(id, "take", sku, json!({"quantity":quantity}))
+            .await
+            .unwrap()
+            .unwrap();
+    }
+    // Two workers can claim the same subscription. Its lock serializes the fold.
+    let (left, right) = tokio::join!(db.deliver(0), db.deliver(0));
+    assert!(left.unwrap() && right.unwrap());
+    assert_eq!(totals(&db).await, [9, 6]);
+    assert!(db.deliver(1).await.unwrap());
+    assert_eq!(totals(&db).await, [6, 9, 6]);
+    // Fail after computing the new total and mutating the destination.
+    sqlx::query("ALTER TABLE cohesive.stream_receipts ADD CONSTRAINT fault CHECK (flow_result IS NULL) NOT VALID")
+        .execute(&db.pool).await.unwrap();
+    assert!(db.deliver(0).await.unwrap_err().contains("23514"));
+    assert_eq!(totals(&db).await, [6, 9, 6]);
+    assert_eq!(
+        db.get("demand", "sku").await.unwrap().unwrap()["lastUnits"],
+        0
+    );
+    sqlx::query("ALTER TABLE cohesive.stream_receipts DROP CONSTRAINT fault")
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    db.pool.close().await;
+
+    let db = connect();
+    db.verify().await.unwrap();
+    assert!(db.deliver(0).await.unwrap());
+    assert_eq!(totals(&db).await, [6, 9, 10]);
+    assert_eq!(
+        db.get("demand", "sku").await.unwrap().unwrap()["lastUnits"],
+        10
+    );
+    // Lose acknowledgements for all three steps, including the filtered rows.
+    sqlx::query("INSERT INTO cohesive.stream_pending SELECT stream,id,subscriber FROM cohesive.stream_receipts")
+        .execute(&db.pool).await.unwrap();
+    while db.deliver(0).await.unwrap() {}
+    assert_eq!(totals(&db).await, [6, 9, 10]);
+    assert!(db.deliver(1).await.unwrap());
+    assert_eq!(totals(&db).await, [6, 9, 10]); // sibling's replay
+    assert!(db.deliver(1).await.unwrap());
+    assert_eq!(totals(&db).await, [9, 6, 9, 10]); // other key
+    // A malformed prior must stop progress, never fall back to the seed.
+    sqlx::query(
+        "UPDATE cohesive.flow_cells SET checkpoint=checkpoint-'state'
+                 WHERE subscriber='restock/sibling' AND checkpoint->>'key'='sku'",
+    )
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    assert!(db.deliver(1).await.unwrap_err().contains("checkpoint"));
+    let held: i64 = sqlx::query_scalar("SELECT count(*) FROM cohesive.stream_pending")
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+    assert_eq!(held, 1);
+    let mut drift = spec.clone();
+    for flow in drift["flows"].as_array_mut().unwrap() {
+        flow["computation"]["scan"]["initial"][1] = json!(1);
+    }
+    assert!(
+        load(&drift)
+            .unwrap()
+            .connect(&url)
+            .unwrap()
+            .verify()
+            .await
+            .is_err()
+    );
+    // Even a filtered receipt must keep its cell from reverting to the seed.
+    let deletion = sqlx::query("DELETE FROM cohesive.flow_cells WHERE checkpoint->>'key'='other'")
+        .execute(&db.pool)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        deletion.as_database_error().unwrap().code().as_deref(),
+        Some("23503")
+    );
+    sqlx::query("ALTER TABLE cohesive.stream_receipts DROP CONSTRAINT retained_scan_cell")
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    assert!(
+        db.verify()
+            .await
+            .unwrap_err()
+            .contains("checkpoint constraint")
+    );
+    sqlx::query("ALTER TABLE cohesive.flow_cells SET UNLOGGED")
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    assert!(db.verify().await.unwrap_err().contains("flow_cells"));
+}

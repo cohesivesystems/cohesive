@@ -87,6 +87,8 @@ inductive Connection where
   | direct (via : Option Boundary)
   /-- Consume one occurrence and map it to the destination argument. -/
   | through (stream : Node)
+  /-- Fold each distinct delivery into private keyed state before mapping. -/
+  | scan (stream : Node)
   deriving BEq, Lean.ToJson
 
 /-- Name the outer computations. A direct connection can infer a unique shared
@@ -176,8 +178,8 @@ def sameRoute (f : Flow) (d : Declaration) (role : Boundary) : Bool :=
   match f.declaration.connection, d.connection with
   | .direct _, .direct _ => f.declaration.origin == d.origin &&
       f.declaration.destination == d.destination && f.source.boundary == role
-  | .through _, .through _ => f.declaration.target == d.target
-  | _, _ => false
+  | .direct _, _ | _, .direct _ => false
+  | _, _ => f.declaration.target == d.target
 
 private def resolve (catalog : Array Computation) (n : Node) : Except Problem Computation := do
   let mut found := none
@@ -217,7 +219,7 @@ private def linkOne (scope : IR.Ref) (catalog : Array Computation) (d : Declarat
       unless d.requires.settlement == .delivery do
         throw (.invalidSettlement d.requires.settlement)
       connect origin destination via
-    | .through stream => do
+    | .through stream | .scan stream => do
       let stage ← resolve catalog (.transform d.target)
       let (source, _) ← connect origin stage (some (.occurrence stream))
       let (_, sink) ← connect stage destination (some (.argument d.destination))

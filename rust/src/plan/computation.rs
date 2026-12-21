@@ -1,13 +1,61 @@
-//! Pure operators have no dependency on PostgreSQL, a channel, or even a host.
+//! Operators with explicit state have no dependency on PostgreSQL, a channel, or even a host.
 //! Resolve ordered ports and expressions once, then evaluate on admitted rows.
 use super::{
     Artifact, Bindings, Catalog, Check, Expr, Kind, Object, Row, Shape,
-    codec::{COMPUTATION_PROFILE, ComputationSpec, FRAME_LIMIT, Target},
+    codec::{
+        COMPUTATION_PROFILE, ComputationSpec, FRAME_LIMIT, KEYED_PROFILE, KeyedScan,
+        ScanCheckpoint, ScanRequest, ScanResult, Target,
+    },
     fingerprint,
     model::{check_target, enum_catalog},
     strict,
 };
 use serde_json::{Value as Json, json};
+
+// No mutable state in the compiled plan. A consumer supplies the previous
+// checkpoint only after identifying the input key and excluding redelivery.
+struct Scan {
+    key: usize,
+    layout: Shape,
+    initial: Row,
+    next: Vec<(String, Expr<usize>)>,
+}
+
+impl Scan {
+    fn bind(spec: KeyedScan, input: &Shape, enums: &Catalog) -> Check<Self> {
+        let (key, kind) = input.resolve(&spec.key)?;
+        super::expect(kind, Kind::Text)?;
+        let layout = spec.layout;
+        layout.validate(enums, false)?;
+        if layout.0.is_empty() || layout.0.len() != spec.initial.len() {
+            return Err("invalid scan seed arity".into());
+        }
+        // Reuse the scalar reader, including exact enum wire tokens.
+        let initial = layout.read(object(&layout, &spec.initial), enums)?;
+        let next = Bindings {
+            state: &layout,
+            command: input,
+            enums,
+            arithmetic: true,
+        }
+        .projection("scan step", spec.next, &layout)?;
+        Ok(Self {
+            key,
+            layout,
+            initial,
+            next,
+        })
+    }
+}
+
+fn object(layout: &Shape, row: &Row) -> Object {
+    layout
+        .0
+        .iter()
+        .zip(row)
+        .map(|((name, _), v)| (name.clone(), json!(v)))
+        .collect()
+}
 
 /// An admitted zero-or-one row computation. Reuse this plan across inputs.
 /// The semantic fingerprint includes both ports and the exact enum catalog.
@@ -17,6 +65,7 @@ pub struct ComputationPlan {
     pub(super) input: Shape,
     pub(super) output: Shape,
     pub(super) enums: Catalog,
+    scan: Option<Scan>,
     predicate: Expr<usize>,
     columns: Vec<Expr<usize>>,
 }
@@ -43,7 +92,12 @@ impl ComputationPlan {
     }
 
     pub(super) fn prepare(spec: ComputationSpec) -> Check<Self> {
-        if spec.profile != COMPUTATION_PROFILE {
+        let profile = if spec.scan.is_some() {
+            KEYED_PROFILE
+        } else {
+            COMPUTATION_PROFILE
+        };
+        if spec.profile != profile {
             return Err(format!(
                 "unsupported computation profile '{}'",
                 spec.profile
@@ -62,8 +116,12 @@ impl ComputationPlan {
         let enums = enum_catalog(spec.enums)?;
         spec.input.validate(&enums, false)?;
         spec.output.validate(&enums, false)?;
+        let scan = spec
+            .scan
+            .map(|s| Scan::bind(s, &spec.input, &enums))
+            .transpose()?;
         let scope = Bindings {
-            state: &spec.input,
+            state: scan.as_ref().map_or(&spec.input, |s| &s.layout),
             command: &Shape(Vec::new()),
             enums: &enums,
             arithmetic: false,
@@ -80,6 +138,7 @@ impl ComputationPlan {
             input: spec.input,
             output: spec.output,
             enums,
+            scan,
             predicate,
             columns,
         })
@@ -87,8 +146,81 @@ impl ComputationPlan {
 
     /// Describe the admitted operator without any producer, consumer or storage binding.
     pub fn explain(&self) -> Json {
-        json!({"profile":COMPUTATION_PROFILE,"target":self.target,"fingerprint":self.digest,
-               "input":self.input,"output":self.output,"enums":self.enums.values().collect::<Vec<_>>()})
+        let mut report = json!({"profile":COMPUTATION_PROFILE,"target":self.target,"fingerprint":self.digest,
+               "input":self.input,"output":self.output,"enums":self.enums.values().collect::<Vec<_>>()});
+        if let Some(scan) = &self.scan {
+            report["profile"] = json!(KEYED_PROFILE);
+            report["scan"] =
+                json!({"key":self.input.0[scan.key].0,"layout":scan.layout,"initial":scan.initial});
+        }
+        report
+    }
+
+    /// Evaluate a keyed step without writing any state. Supply an input and,
+    /// after first use, the checkpoint returned for that key. A null output
+    /// still carries a new checkpoint. The caller owns ordering and deduplication.
+    /// # Errors
+    /// Reject stateless plans, foreign or malformed checkpoints and overflow.
+    pub fn step(&self, bytes: &[u8]) -> Check<Json> {
+        let strict::Exact(value) = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
+        let request: ScanRequest =
+            serde::Deserialize::deserialize(&value).map_err(|e| e.to_string())?;
+        if json!(request) != value {
+            return Err("malformed scan request".into());
+        }
+        let row = self.input.read(request.input, &self.enums)?;
+        let (checkpoint, selected) = self.advance(&row, request.checkpoint)?;
+        Ok(json!(ScanResult {
+            checkpoint,
+            output: selected.map(|r| object(&self.output, &r))
+        }))
+    }
+
+    pub(super) fn cell<'a>(&self, row: &'a Row) -> Check<Option<&'a str>> {
+        let Some(s) = &self.scan else { return Ok(None) };
+        match &row[s.key] {
+            super::Value::Text(key) => Ok(Some(key)),
+            _ => Err("expected text scan key".into()),
+        }
+    }
+
+    pub(super) fn advance(
+        &self,
+        row: &Row,
+        prior: Option<ScanCheckpoint>,
+    ) -> Check<(ScanCheckpoint, Option<Row>)> {
+        let scan = self
+            .scan
+            .as_ref()
+            .ok_or("step requires a keyed computation")?;
+        let key = self.cell(row)?.ok_or("missing scan key")?;
+        let restored;
+        let before = if let Some(saved) = prior {
+            if saved.fingerprint != self.digest
+                || saved.key != key
+                || saved.state.len() != scan.layout.0.len()
+            {
+                return Err("incompatible computation checkpoint".into());
+            }
+            restored = scan.layout.read(saved.state, &self.enums)?;
+            &restored
+        } else {
+            &scan.initial
+        };
+        let next = scan
+            .next
+            .iter()
+            .map(|(_, expr)| expr.eval(before, row))
+            .collect::<Check<Row>>()?;
+        let selected = self.project(&next)?;
+        Ok((
+            ScanCheckpoint {
+                fingerprint: self.digest.clone(),
+                key: key.to_owned(),
+                state: object(&scan.layout, &next),
+            },
+            selected,
+        ))
     }
 
     /// Evaluate one JSON object. A filtered row returns None.
@@ -97,19 +229,21 @@ impl ComputationPlan {
     /// As in Lean record decoding, undeclared input fields are ignored.
     pub fn evaluate(&self, bytes: &[u8]) -> Check<Option<Json>> {
         let input = strict::request_object(bytes).map_err(|e| format!("computation input: {e}"))?;
+        if self.scan.is_some() {
+            return Err("keyed computation requires step".into());
+        }
         Ok(self
-            .select(input)?
+            .project(&self.input.read(input, &self.enums)?)?
             .map(|row| json!(self.output.object(&row))))
     }
 
-    pub(super) fn select(&self, input: Object) -> Check<Option<Row>> {
-        let row = self.input.read(input, &self.enums)?;
-        if !self.predicate.test(&row, &[])? {
+    pub(super) fn project(&self, row: &Row) -> Check<Option<Row>> {
+        if !self.predicate.test(row, &[])? {
             return Ok(None);
         }
         self.columns
             .iter()
-            .map(|e| e.eval(&row, &[]))
+            .map(|e| e.eval(row, &[]))
             .collect::<Check<Row>>()
             .map(Some)
     }
@@ -218,5 +352,85 @@ mod tests {
             }
             assert_ne!(admit(&model).unwrap().digest, original);
         }
+    }
+
+    fn scans() -> impl Iterator<Item = Json> {
+        include_str!("scan_vectors.jsonl")
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+    }
+
+    #[test]
+    fn checked_keyed_steps_match_lean_across_restores() {
+        for fixture in scans() {
+            let plan = admit(&fixture["definition"]).unwrap();
+            let mut cells = Object::new();
+            for case in fixture["examples"].as_array().unwrap() {
+                let mut request = json!({"input":case["input"]});
+                let key = case["input"]["sku"].as_str().unwrap();
+                if let Some(saved) = cells.get(key) {
+                    request["checkpoint"] = saved.clone();
+                }
+                let step = plan.step(request.to_string().as_bytes());
+                if case["failed"] == true {
+                    assert!(step.unwrap_err().contains("overflow"));
+                    continue;
+                }
+                let result = step.unwrap();
+                let saved = &result["checkpoint"];
+                assert_eq!(saved["key"], case["key"]);
+                assert_eq!(saved["fingerprint"], plan.explain()["fingerprint"]);
+                assert_eq!(saved["state"], case["state"]);
+                assert_eq!(result["output"], case["output"]);
+                cells.insert(key.into(), saved.clone());
+            }
+        }
+    }
+
+    #[test]
+    fn reject_profile_drift_and_invalid_checkpoints_before_advancing() {
+        let mut model = scans().next().unwrap()["definition"].take();
+        for (path, invalid) in [
+            ("/profile", json!(COMPUTATION_PROFILE)),
+            ("/scan/key", json!("quantity")),
+            ("/scan/initial", json!(["a"])),
+            ("/scan/initial/1", json!(false)),
+            ("/scan/layout/1/0", json!("sku")),
+            ("/scan/next/0/1", json!({"entity":"units"})),
+            ("/scan/next/1/1", json!({"command":"units"})),
+            ("/body/columns/1/1", json!({"entity":"quantity"})),
+        ] {
+            let mut bad = model.clone();
+            *bad.pointer_mut(path).unwrap() = invalid;
+            assert!(admit(&bad).is_err(), "{path}");
+        }
+        let plan = admit(&model).unwrap();
+        assert!(plan.evaluate(br#"{"sku":"A","quantity":1}"#).is_err());
+        let mut req = json!({"input":{"sku":"A","quantity":6}});
+        req["checkpoint"] = plan.step(req.to_string().as_bytes()).unwrap()["checkpoint"].take();
+        for (path, invalid) in [
+            ("/input/sku", json!("B")),
+            ("/checkpoint", Json::Null),
+            ("/checkpoint/fingerprint", json!("other")),
+            ("/checkpoint/state", json!({"sku":"A"})),
+            ("/checkpoint/state/units", json!("6")),
+            (
+                "/checkpoint/state",
+                json!({"sku":"A","units":6,"unknown":1}),
+            ),
+        ] {
+            let mut bad = req.clone();
+            *bad.pointer_mut(path).unwrap() = invalid;
+            assert!(plan.step(bad.to_string().as_bytes()).is_err(), "{path}");
+        }
+        model["scan"]["initial"][1] = json!(1);
+        assert!(
+            admit(&model)
+                .unwrap()
+                .step(req.to_string().as_bytes())
+                .is_err()
+        );
+        model.as_object_mut().unwrap().remove("scan");
+        assert!(admit(&model).is_err());
     }
 }

@@ -47,6 +47,12 @@ fn emits(body: &Body<usize>, event: &super::Target) -> bool {
     }
 }
 
+impl ComputationSpec {
+    pub(crate) fn is_stateful(&self) -> bool {
+        self.scan.is_some()
+    }
+}
+
 impl Flow {
     pub(crate) fn starts_workflow(&self) -> bool {
         self.key.is_none()
@@ -188,14 +194,8 @@ impl Flow {
         })
     }
 
-    /// Broken source evidence stops settlement. Invalid destination input
-    /// is a conclusive observation and must not block later occurrences.
-    pub(crate) fn prepare(
-        &self,
-        app: &Application,
-        stream: &infra::Stream,
-        raw: Json,
-    ) -> Check<Work> {
+    /// Validate the complete input before looking up private state.
+    pub(crate) fn read(&self, stream: &infra::Stream, raw: Json) -> Check<Row> {
         let fields = match stream {
             infra::Stream::Changes(_) => {
                 return Err("complete changes require a maintenance subscription".into());
@@ -212,7 +212,45 @@ impl Flow {
                 serde_json::from_value(raw).map_err(|_| "expected update row")?
             }
         };
-        let Some(selected) = self.computation.select(fields)? else {
+        self.computation.input.read(fields, &self.computation.enums)
+    }
+
+    /// Use a bounded storage key even for very long input text. The actual
+    /// key is independently checked inside the checkpoint on every restore.
+    pub(crate) fn cell(&self, row: &Row) -> Check<Option<String>> {
+        Ok(self.computation.cell(row)?.map(super::fingerprint))
+    }
+
+    /// A filtered or invalid destination is conclusive. Return the candidate
+    /// checkpoint alongside the decision so only the transaction can publish it.
+    pub(crate) fn prepare(
+        &self,
+        app: &Application,
+        input: &Row,
+        prior: Option<Json>,
+    ) -> Check<(Work, Option<Json>)> {
+        let (selected, checkpoint) = if self.computation.cell(input)?.is_some() {
+            let prior = prior
+                .map(|raw| {
+                    if !raw.is_object() {
+                        return Err("malformed scan checkpoint");
+                    }
+                    serde_json::from_value(raw).map_err(|_| "malformed scan checkpoint")
+                })
+                .transpose()?;
+            let (checkpoint, selected) = self.computation.advance(input, prior)?;
+            (selected, Some(json!(checkpoint)))
+        } else {
+            if prior.is_some() {
+                return Err("unexpected scan checkpoint".into());
+            }
+            (self.computation.project(input)?, None)
+        };
+        Ok((self.destination(app, selected)?, checkpoint))
+    }
+
+    fn destination(&self, app: &Application, selected: Option<Row>) -> Check<Work> {
+        let Some(selected) = selected else {
             return Ok(Work::Filtered);
         };
         let args = json!(payload(&self.arguments, &selected, &Vec::new())?);
@@ -290,9 +328,10 @@ mod tests {
             matches!(Flow::link(&app, &wrong, &mut Operators::new()), Err(e) if e.contains("input does not match stream"))
         );
         let prepare = |sku: &str, n: i64| {
-            plan.prepare(&app,&spec.stream,json!({
+            let row = plan.read(&spec.stream,json!({
             "type":"fulfillment/stock-reserved","revision":1,"payload":{"sku":sku,"quantity":n}
-        })).unwrap()
+        })).unwrap();
+            plan.prepare(&app, &row, None).unwrap().0
         };
         assert!(matches!(prepare("a", -1), Work::Filtered));
         assert!(matches!(prepare("a/b", 1), Work::Invalid(_)));
@@ -302,7 +341,7 @@ mod tests {
             matches!(prepare("a",7),Work::Command(id,args) if id=="a" && args==[Value::Integer(7)])
         );
         assert!(
-            plan.prepare(&app, &spec.stream, json!({"sku":"a","quantity":7}))
+            plan.read(&spec.stream, json!({"sku":"a","quantity":7}))
                 .is_err()
         );
 

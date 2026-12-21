@@ -9,7 +9,7 @@ workflow start. Link both ends before evaluating any projection. Delivery,
 target commits, receipts and acknowledgement remain separate operations.
 -/
 namespace Cohesive.Portable
-open InteractionGraph Temporal
+open InteractionGraph Temporal Storage
 
 namespace RelationalFlow
 
@@ -50,6 +50,62 @@ private def Action.mapping : Action fields → IR.Lower Mapping
 
 end RelationalFlow
 
+/-- Stateful scans require delivery history and cannot be interpreted as
+ordinary snapshot queries. Both inputs share the same flow syntax. -/
+inductive FlowSource where
+  /-- Independent row selection. -/
+  | rows (relation : StreamRelation)
+  /-- One checkpoint per consumer and input key. -/
+  | keyed (stream : Stream) (publisher : Option Handler)
+      {state output : Shape} (op : Computation.Stateful stream.fields state output)
+
+instance : Coe StreamRelation FlowSource := ⟨FlowSource.rows⟩
+
+/-- Attach a keyed scan to a change source. -/
+def InteractionGraph.Computation.Stateful.scan (s : Stream)
+    (op : Computation.Stateful s.fields state out) : FlowSource :=
+  .keyed s none op
+
+/-- Attach a keyed scan to one declared publication site. -/
+def InteractionGraph.Computation.Stateful.events {root : Entity s} {cmd : Schema}
+    {result : EnumSchema} {es : List EventContract} (e : EventContract)
+    (op : Computation.Stateful e.fields state out)
+    (producer : Transition root cmd result (.named es))
+    (h : e ∈ es := by decide) : FlowSource :=
+  let source := StreamRelation.events e producer h
+  .keyed source.source source.publisher op
+
+namespace FlowSource
+
+/-- The source occurrence contract before any projection. -/
+def source : FlowSource → Stream
+  | .rows r => r.source
+  | .keyed s .. => s
+
+/-- Publication evidence checked by the application linker. -/
+def publisher : FlowSource → Option Handler
+  | .rows r => r.publisher
+  | .keyed _ p _ => p
+
+/-- Only selected fields are in scope at the sink. -/
+def result : FlowSource → Shape
+  | .rows r => r.result
+  | .keyed (output := o) .. => o
+
+private def pureOperator (r : StreamRelation) (target : IR.Ref) :
+    Computation.Definition r.source.fields r.result :=
+  ⟨r.operator?.getD target, r.transform⟩
+
+private def ports (target : IR.Ref) : FlowSource → Computation
+  | .rows r => (pureOperator r target).ports
+  | .keyed _ _ op => op.ports
+
+private def lower (target : IR.Ref) : FlowSource → Except String Wire.ComputationSpec
+  | .rows r => (pureOperator r target).lower
+  | .keyed _ _ op => op.lower
+
+end FlowSource
+
 /-- A named composition of a producer, relational transformation and typed
 destination. Source and sink ports are resolved by Application.linkFlows. -/
 structure RelationalFlow where
@@ -61,7 +117,7 @@ structure RelationalFlow where
   /-- Delivery and settlement obligations at the destination. -/
   requires : Flow.Requirements
   /-- Named relational computation over admitted source occurrences. -/
-  relation : StreamRelation
+  relation : FlowSource
   /-- The destination can only read the result of the relation. -/
   action : RelationalFlow.Action relation.result
 
@@ -69,7 +125,7 @@ namespace RelationalFlow
 
 /-- Declare a destination for a relational computation. The graph derives the
 original stream boundary independently of the projected result shape. -/
-def define (id : String) (revision : Nat) (source : String) (r : StreamRelation)
+def define (id : String) (revision : Nat) (source : String) (r : FlowSource)
     (action : Action r.result) (policy : Flow.Requirements) : RelationalFlow :=
   ⟨⟨id, revision⟩, source, policy, r, action⟩
 
@@ -78,17 +134,15 @@ second destination reference that can drift from the invoked operation. -/
 def direction (r : RelationalFlow) : Flow.Declaration :=
   let stream := Node.stream r.relation.source
   let producer := (r.relation.source.publisher?.map (.definition .transition ·)).getD stream
+  let connection : Flow.Connection := match r.relation with
+    | .rows _ => .through stream
+    | .keyed .. => .scan stream
   { target := r.target, origin := producer, destination := r.action.operation
-    connection := .through stream, requires := r.requires, location := r.location }
-
-/-- Inline stages receive a flow-local identity. An explicitly bound operator
-keeps its own name and revision across consumers. -/
-def computation (r : RelationalFlow) : Computation.Definition r.relation.source.fields r.relation.result :=
-  ⟨r.relation.operator?.getD r.target, r.relation.transform⟩
+    connection, requires := r.requires, location := r.location }
 
 /-- Immutable graph sites contributed to a deployment by this flow. -/
 def site (r : RelationalFlow) : FlowSite :=
-  ⟨r.target, r.relation.source, r.computation.ports, r.action.operation, r.location⟩
+  ⟨r.target, r.relation.source, (r.relation.ports r.target), r.action.operation, r.location⟩
 
 /-- One exact flow with the reference interpretation of its payload mapping. -/
 structure Route where
@@ -139,7 +193,7 @@ def Application.linkFlows (app : Application) (rs : List RelationalFlow) :
   for r in rs, flow in directions do
     let (mapping, _) ← (r.action.mapping.run {}).mapError fun err =>
       s!"{r.location}: {r.target.id}: {err}"
-    let operator ← r.computation.lower.mapError fun err =>
+    let operator ← (r.relation.lower r.target).mapError fun err =>
       s!"{r.location}: {r.target.id}: {err}"
     let key := operator.target.id
     if let some prior := definitions[key]? then
@@ -191,6 +245,10 @@ def Invocation.sameReplay (a b : Invocation) : Bool :=
 inductive Problem where
   /-- Invalid temporal input or foreign source. -/
   | source (error : Temporal.Error)
+  /-- Stateful delivery requires an explicit prior checkpoint or a history. -/
+  | checkpointRequired
+  /-- The step failed before a new checkpoint could be produced. -/
+  | computation (reason : String)
   /-- Projected key cannot address the entity in this scope. -/
   | invalidKey
   /-- Target validation failed, in declared diagnostic order. -/
@@ -219,18 +277,43 @@ private def Route.invokeRow (r : Route) (row : Temporal.Row r.composition.relati
   let work ← r.composition.action.prepare r.partition row.value
   return ⟨row.origin, r.flow.declaration.target, work⟩
 
+private def observe (scope : IR.Ref) (partition : String) (p : Occurrence) :
+    (src : FlowSource) → Except Problem (Option (Temporal.Row src.result))
+  | .rows r => (r.observe scope partition p).mapError Problem.source
+  | .keyed s .. => do
+    let some _ ← ((StreamRelation.scan s).input scope partition p).mapError Problem.source
+      | return none
+    throw .checkpointRequired
+
+-- A bounded simulation starts with fresh cells at the window boundary.
+-- Deduplicate and validate the raw occurrences before applying any step.
+private def simulate (scope : IR.Ref) (partition : String) (window : Window) (facts : List Occurrence) :
+    (src : FlowSource) → Except Problem (Array (Temporal.Row src.result))
+  | .rows r => (r.during scope partition window facts).mapError Problem.source
+  | .keyed s _ op => do
+    let inputs ← ((StreamRelation.scan s).during scope partition window facts).mapError Problem.source
+    let mut cells := {}
+    let mut rows := #[]
+    for input in inputs do
+      let (updated, output) ← (op.advance cells input.value).mapError Problem.computation
+      cells := updated
+      if let some row := output then rows := rows.push ⟨input.origin, row⟩
+    return rows
+
 /-- Ignore unrelated occurrences. Fail closed on drift of either selected
-identity. A consumer checks its own input independently of all siblings. -/
+identity. A keyed operator requires a checkpoint. Use its explicit step
+or supply history to `prepareDuring` instead of resetting state here. -/
 def Route.prepare (r : Route) (p : Occurrence) : Except Problem (Option Invocation) := do
-  let some row ← (r.composition.relation.observe r.flow.scope r.partition p).mapError Problem.source
+  let some row ← observe r.flow.scope r.partition p r.composition.relation
     | return none
   return some (← r.invokeRow row)
 
 /-- Validate the complete observation window before preparing destination
-work. Repeated evidence is checked before filtering. Nothing is dispatched. -/
+work. Repeated evidence is checked before filtering. Keyed state starts
+fresh at this window boundary and advances in supplied order. -/
 def Route.prepareDuring (r : Route) (window : Window) (facts : List Occurrence) :
     Except Problem (Array Invocation) := do
-  let rows ← (r.composition.relation.during r.flow.scope r.partition window facts).mapError Problem.source
+  let rows ← simulate r.flow.scope r.partition window facts r.composition.relation
   rows.mapM r.invokeRow
 
 /-- Reference outcomes do not constitute durable receipts. -/

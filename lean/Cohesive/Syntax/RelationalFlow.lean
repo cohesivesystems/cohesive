@@ -8,6 +8,10 @@ namespace Cohesive.Portable
 open Lean
 open scoped Cohesive.ExpressionSyntax
 
+/-- Read the previous checkpoint and the current occurrence in a simultaneous update. -/
+scoped macro "step% " e:cohesiveExpr : term =>
+  ExpressionSyntax.lower "state" (some "input") e
+
 private def flowKeyword := Parser.nonReservedSymbol "flow" (includeIdent := true)
 
 /-- Address a keyed command with the result of a relational computation. -/

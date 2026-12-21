@@ -593,14 +593,22 @@ def retainedVariant : Channel.Variant := { retainedCommands with
   target := ⟨"postgres/retained", 2⟩
   facilities := retainedCommands.facilities ++ [.atomicAdmissionReceipt] }
 
-/-- One coherent configuration for the configured process engine.
+/-- The state table belongs to the same transactional authority. A separate
+variant preserves the exact deployment pin of existing stateless flows. -/
+def withScan (base : Channel.Variant) : Channel.Variant := { base with
+  target := ⟨base.target.id ++ "/scan", 1⟩
+  evidence := ⟨"postgres/transaction", 3⟩
+  facilities := base.facilities ++ [.atomicScanCheckpoint] }
+
+/-- Select the least demanding coherent configuration for the process engine.
 No global ordering, protocol duplicate suppression or timed history. -/
 def retainedChannel (engine : ProcessExecution) : Channel := {
-  target := ⟨"postgres/flows", 3⟩
+  target := ⟨"postgres/flows", 4⟩
   payload := .invocation
-  variants := [match engine with
-    | .hostLocal => retainedCommands
-    | .postgresJournal .. | .postgresReceiptJournal .. => retainedVariant] }
+  variants := let base := match engine with
+      | .hostLocal => retainedCommands
+      | .postgresJournal .. | .postgresReceiptJournal .. => retainedVariant
+    [base, withScan base] }
 
 -- A new commit can publish another event. Until feedback has an explicit
 -- progress rule, remove directions reachable only from outside the remaining

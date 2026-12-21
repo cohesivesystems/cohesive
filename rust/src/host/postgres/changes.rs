@@ -475,6 +475,39 @@ impl PostgresApplication {
             )
             .await?;
         }
+        if self.deployment.as_ref().is_some_and(|b| b.uses_scan()) {
+            super::qualification::verify_table(
+                tx,
+                "cohesive",
+                "flow_cells",
+                vec!["subscriber".into(), "cell".into()],
+                vec![
+                    ("subscriber".into(), "text"),
+                    ("cell".into(), "text"),
+                    ("checkpoint".into(), "jsonb"),
+                ],
+            )
+            .await?;
+            let protected: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT FROM pg_constraint c
+                 WHERE c.conrelid='cohesive.stream_receipts'::regclass
+                   AND c.confrelid='cohesive.flow_cells'::regclass AND c.contype='f'
+                   AND c.conname='retained_scan_cell' AND c.convalidated
+                   AND c.confdeltype='a' AND c.confupdtype='a'
+                   AND ARRAY(SELECT a.attname::text FROM unnest(c.conkey) WITH ORDINALITY k(n,i)
+                     JOIN pg_attribute a ON a.attrelid=c.conrelid AND a.attnum=k.n ORDER BY k.i)
+                     = ARRAY['subscriber','scan_cell']
+                   AND ARRAY(SELECT a.attname::text FROM unnest(c.confkey) WITH ORDINALITY k(n,i)
+                     JOIN pg_attribute a ON a.attrelid=c.confrelid AND a.attnum=k.n ORDER BY k.i)
+                     = ARRAY['subscriber','cell'])",
+            )
+            .fetch_one(&mut **tx)
+            .await
+            .map_err(database)?;
+            if !protected {
+                return Err("missing retained scan checkpoint constraint".into());
+            }
+        }
         for table in ["stream_seen", "stream_pending", "stream_receipts"] {
             super::qualification::verify_table(
                 tx,
