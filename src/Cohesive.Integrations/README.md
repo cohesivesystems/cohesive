@@ -1221,3 +1221,48 @@ The ledger reconstructs the previous protocol, including request identities,
 settlement, checkpoint, outcome classification, POST parameters and termination.
 It retains the selected pair with the migration. A pair is an operator assertion
 of compatibility. The SDK does not infer wire compatibility from two CLR types.
+
+### Inspect coverage of a cursor feed
+
+A cursor records which page committed. That page can include an isolated
+failure, and a later page can contain a retry. To report coverage, supply
+a trusted, bounded dispatch manifest in page order. Include dispatches
+that the consumer has yet to receive. Prepare it once per authorized flow,
+source, destination and partition. Refresh it when the source announces
+new work.
+
+```csharp
+var address = new IngestionLedgerAddress("live", "catalog", "search", "west");
+var manifest = new CursorCoverage(address, "catalog/v1", [
+    new("next+2", [new("a", 1, 100), new("b", 1, 110), new("c", 1, 120)]),
+    new("next+1", [new("b", 1, 150)])]);
+
+// Resolve ICursorCoverageReader from the host or use new CursorCoverageReader(ledger, issues).
+var report = await reader.ReadAsync(manifest, DateTimeOffset.FromUnixTimeSeconds(160), ct);
+```
+
+At the first cursor, an open issue for b leaves three processed, two
+covered and a contiguous prefix of one. Lag is 50 seconds. Once b is
+corrected, the retry keeps the same position and original dispatch time.
+The report observes the stored resolution. It never fetches a source
+page, retries work, changes a receipt or emits an acknowledgement.
+
+Cursor equality is ordinal. Ledger revision counts can include migrations.
+An absent checkpoint yields zero processed. A committed null cursor
+requires a final page marked with a null continuation. An unmatched
+cursor or format returns a null report so callers can report unavailable
+coverage. Storage errors propagate. Coverage depends on the accuracy of
+the complete manifest and on the publisher's issue recording. It does
+not prove physical destination integrity or include undisclosed work.
+
+The portable reader makes one sequential issue lookup per processed
+revision. Use it at stable boundaries with small manifests. For offline
+inspection, supply a checkpoint and all its issue evidence to
+`manifest.Evaluate(entry, issues, asOf)`. Reports compare issues by value
+in first-dispatch order, including their ages.
+
+Both built-in readers reject an `asOf` earlier than any revision's first
+dispatch before they access storage. Later retries leave that boundary
+unchanged. The instant determines ages. To reproduce past coverage,
+retain the matching dispatch, progress and issue evidence. Authorize
+access before resolving a manifest.
