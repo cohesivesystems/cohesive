@@ -161,7 +161,15 @@ pub(super) fn validate(entry: &Node, blocks: &BTreeMap<String, Node>, durable: b
     while let Some((node, mut available)) = stack.pop() {
         match node {
             Node::Exit { .. } => (),
-            Node::Decide(Test::Predicate(_) | Test::Task(_), yes, no) => {
+            Node::Decide(
+                Test::Predicate(_)
+                | Test::Task(_)
+                | Test::Fork {
+                    recovery: Some(_), ..
+                },
+                yes,
+                no,
+            ) => {
                 stack.push((yes, available.clone()));
                 stack.push((no, available));
             }

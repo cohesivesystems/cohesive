@@ -1,6 +1,8 @@
 //! Prepare structured workflows once. All branches, including compensation,
 //! are admitted before execution. A task references one immutable catalog slot.
 mod correction;
+mod joins;
+use joins::RoundPolicy;
 mod suspension;
 use suspension::External;
 #[cfg(all(feature = "databases", unix))]
@@ -157,6 +159,7 @@ enum Test {
     Nonempty(usize),
     Predicate(Expr<usize>),
     Fork {
+        recovery: Option<RoundPolicy>,
         branches: Vec<Vec<usize>>,
         width: usize,
         threshold: usize,
@@ -209,6 +212,7 @@ enum Node {
 
 pub(crate) struct Prepared {
     correction: Option<Correction>,
+    pub(crate) durable_forks: bool,
     // A singleton tail has its own argument layout and local step indices.
     // Its receipt slots must be disjoint from the prefix that selected it.
     receipt_base: usize,
@@ -245,6 +249,8 @@ struct Compiler<'a> {
     active: Option<Vec<usize>>,
     saga: bool,
     external: bool,
+    durable: bool,
+    durable_forks: bool,
     steps: Vec<Step>,
     outcomes: BTreeSet<String>,
     can_fail: bool,
@@ -260,6 +266,8 @@ impl<'a> Compiler<'a> {
             active: None,
             saga: false,
             external: false,
+            durable: false,
+            durable_forks: false,
             bindings: BTreeMap::new(),
             steps: vec![],
             outcomes: BTreeSet::new(),
@@ -390,14 +398,23 @@ impl<'a> Compiler<'a> {
         {
             return Err("unsupported fork limits or join threshold".into());
         }
-        if policy.cancellation != Remaining::Await
-            || policy.failure != JoinFailure::ExcludeFailed
-            || policy.order != Arbitration::BranchIdentity
+        if policy.order != Arbitration::BranchIdentity
             || policy.winners.is_some()
             || policy.on_cancellation.is_some()
         {
             return Err("join requires a scheduling adapter".into());
         }
+        let recovery = if self.durable {
+            self.durable_forks = true;
+            Some(RoundPolicy::check(&branches, &limits, &policy)?)
+        } else {
+            if policy.cancellation != Remaining::Await
+                || policy.failure != JoinFailure::ExcludeFailed
+            {
+                return Err("join requires a scheduling adapter".into());
+            }
+            None
+        };
         let mut work = Vec::with_capacity(n);
         let mut last = String::new();
         for b in branches {
@@ -413,6 +430,7 @@ impl<'a> Compiler<'a> {
             );
         }
         Ok(Test::Fork {
+            recovery,
             branches: work,
             width: usize::try_from(limits.maximum_parallelism)
                 .map_err(|_| "fork width exceeds host size")?,
@@ -443,6 +461,7 @@ impl<'a> Compiler<'a> {
         self.can_fail |= child.can_fail;
         Ok(Box::new(Prepared {
             correction: None,
+            durable_forks: false,
             receipt_base: if scope == Scope::Singleton {
                 self.steps.len()
             } else {
@@ -794,6 +813,7 @@ impl Process {
             return Err("invalid workflow field".into());
         }
         let mut compiler = Compiler::new(linker, &self.input, scope);
+        compiler.durable = self.durability.is_some();
         let entry = self.entry;
         if coordinator && !matches!(entry, Flow::Fetch(..)) {
             return Err("journal coordinator requires an initial fetch".into());
@@ -820,12 +840,17 @@ impl Process {
             return Err("saga requires durable admission".into());
         }
         let Compiler {
+            durable_forks,
             steps,
             can_fail,
             scopes,
             ..
         } = compiler;
+        if durable_forks && (!scopes.is_empty() || self.atomic_isolation.is_some()) {
+            return Err("durable forks cannot share transaction scopes".into());
+        }
         let mut program = Prepared {
+            durable_forks,
             correction: None,
             receipt_base: 0,
             atomic_isolation: self.atomic_isolation,
@@ -1151,6 +1176,15 @@ pub(crate) trait StepExecutor<E>: Sync {
     ) -> impl Future<Output = Result<bool, E>> + Send {
         action
     }
+    // One wave must be durable before any of its dependents run.
+    fn round(
+        &self,
+        _slots: &[usize],
+        action: impl Future<Output = Result<Vec<bool>, E>> + Send,
+    ) -> impl Future<Output = Result<Vec<bool>, E>> + Send {
+        action
+    }
+
     fn invoke(
         &self,
         slot: usize,
@@ -1231,7 +1265,15 @@ impl Prepared {
                 }
                 Node::Rollback(handler) => pending.push(handler),
                 Node::Advance | Node::Exit { .. } => (),
-                Node::Decide(Test::Task(_) | Test::Predicate(_), yes, no) => {
+                Node::Decide(
+                    Test::Task(_)
+                    | Test::Predicate(_)
+                    | Test::Fork {
+                        recovery: Some(_), ..
+                    },
+                    yes,
+                    no,
+                ) => {
                     pending.extend([yes.as_ref(), no.as_ref()]);
                 }
                 _ => {
@@ -1377,6 +1419,11 @@ impl Prepared {
             overrides,
         };
         request.check_groups(app, &self.entry)?;
+        if self.durable_forks {
+            for block in self.blocks.values() {
+                request.check_groups(app, block)?;
+            }
+        }
         Ok(request)
     }
 }
@@ -1750,6 +1797,17 @@ impl<'a> Request<'a> {
                             p.test(&self.input, &[]).expect("total workflow predicate")
                         }
                         Test::Fork {
+                            recovery: Some(policy),
+                            branches,
+                            width,
+                            threshold,
+                        } => {
+                            policy
+                                .run(branches, *width, *threshold, apply, task)
+                                .await?
+                        }
+                        Test::Fork {
+                            recovery: None,
                             branches,
                             width,
                             threshold,

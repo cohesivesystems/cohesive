@@ -516,3 +516,192 @@ async fn live_serial_waits() {
     }
     assert!(!db.dispatch_pending().await.unwrap());
 }
+
+#[cfg(unix)]
+#[tokio::test]
+#[ignore = "requires the DurableJoins deployment and isolated PostgreSQL"]
+async fn live_durable_joins() {
+    use super::saga_tests::{history, result, stop_after};
+    let url = std::env::var("COHESIVE_STORAGE_TEST_URL").unwrap();
+    let bytes = std::fs::read(std::env::var("COHESIVE_STORAGE_TEST_MODEL").unwrap()).unwrap();
+    let original = serde_json::from_slice::<Json>(&bytes).unwrap()["model"].take();
+    for fault in [
+        "width",
+        "starts",
+        "quorum",
+        "identity",
+        "detached",
+        "cancelWrites",
+        "failure",
+    ] {
+        let mut spec = original.clone();
+        let programs = spec["program"]["workflows"].as_array_mut().unwrap();
+        let name = if fault == "cancelWrites" {
+            "checks/reserve"
+        } else {
+            "checks/quorum"
+        };
+        let fork =
+            &mut programs.iter_mut().find(|w| w[0]["id"] == name).unwrap()[1]["entry"]["fork"];
+        match fault {
+            "width" => fork["limits"]["maximumParallelism"] = json!(9),
+            "starts" => fork["limits"]["maximumStartsPerActivation"] = json!(1),
+            "quorum" => fork["join"]["policy"]["mode"] = json!({"requiredCount":{"count":4}}),
+            "identity" => fork["branches"][1]["id"] = json!("a"),
+            "detached" => fork["join"]["policy"]["cancellation"] = json!("continueRemaining"),
+            "cancelWrites" => fork["join"]["policy"]["cancellation"] = json!("cancelRemaining"),
+            _ => fork["join"]["policy"]["failure"] = json!("failFast"),
+        }
+        assert!(load(&spec).is_err(), "accepted {fault}");
+    }
+    let open = || {
+        PostgresDeployment::load(&bytes)
+            .unwrap()
+            .connect(&url)
+            .unwrap()
+    };
+    let db = open();
+    db.initialize_json(br#"{"orders":[],"inventory":[{"sku":"A","available":5},{"sku":"B","available":3}],"reservations":[]}"#).await.unwrap();
+    db.install_effects(
+        br#"{"maxAttempts":2,"initialDelayMs":1,"maxDelayMs":5,"retryable":["timeout"]}"#,
+    )
+    .await
+    .unwrap();
+    let writes = |second| json!({"first":"A","second":second,"quantity":1});
+    assert!(
+        db.admit_workflow("reserveBoth", "collision", writes("A"))
+            .await
+            .err()
+            .unwrap()
+            .contains("conflict")
+    );
+    let checks = |first, second, third| json!({"first":first,"second":second,"third":third});
+    // The first join gates a durable request. The next join is reachable
+    // only from its acceptance continuation, even after a host restart.
+    let Admission::Accepted(id) = db
+        .admit_workflow("inspect", "approval", checks("A", "X", "B"))
+        .await
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert!(db.dispatch_pending().await.unwrap());
+    assert!(!db.dispatch_pending().await.unwrap());
+    let lease = db.claim_effect(30000).await.unwrap().unwrap();
+    assert!(matches!(
+        lease.effect(),
+        crate::Effect::Request {
+            contract: ("checks/inspect", 1),
+            ..
+        }
+    ));
+    db.complete_effect(&lease, crate::EffectResult::Accepted("ticket".into()))
+        .await
+        .unwrap();
+    db.pool.close().await;
+    let db = open();
+    assert!(db.dispatch_pending().await.unwrap());
+    result(&db, &id, "Ready").await;
+    assert_eq!(
+        history(&db, &id).await,
+        json!([{"slot":0,"passed":true},{"slot":1,"passed":false},{"slot":2,"passed":true},{"slot":3,"passed":true}])
+    );
+    assert!(db.claim_effect(30000).await.unwrap().is_none());
+    for (key, method, args, expected, slots) in [
+        ("early", "quorum", checks("A", "B", "X"), "Ready", 2),
+        ("last", "quorum", checks("A", "X", "B"), "Ready", 3),
+        ("miss", "quorum", checks("A", "X", "Y"), "Unavailable", 3),
+        ("drain", "anyStock", checks("A", "X", "Y"), "Ready", 3),
+        ("none", "anyStock", checks("X", "X", "Y"), "Unavailable", 3),
+        (
+            "failed",
+            "checkAll",
+            checks("X", "A", "B"),
+            "Unavailable",
+            2,
+        ),
+        ("all", "checkAll", checks("A", "B", "B"), "Ready", 3),
+    ] {
+        let Admission::Accepted(id) = db.admit_workflow(method, key, args).await.unwrap() else {
+            panic!()
+        };
+        assert!(db.dispatch_pending().await.unwrap());
+        result(&db, &id, expected).await;
+        assert_eq!(
+            history(&db, &id).await.as_array().unwrap().len(),
+            slots,
+            "{key}"
+        );
+    }
+    let Admission::Accepted(id) = db
+        .admit_workflow("quorum", "retry", checks("A", "X", "B"))
+        .await
+        .unwrap()
+    else {
+        panic!()
+    };
+    stop_after(&db, &id, 2).await;
+    assert_eq!(
+        history(&db, &id).await,
+        json!([{"slot":0,"passed":true},{"slot":1,"passed":false}])
+    );
+    // A later read would now miss A. The accepted first round must survive.
+    sqlx::query("UPDATE cohesive.entities SET key='hidden' WHERE key='A'")
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    db.pool.close().await;
+    let db = open();
+    assert!(db.dispatch_pending().await.unwrap());
+    result(&db, &id, "Ready").await;
+    sqlx::query("UPDATE cohesive.entities SET key='A' WHERE key='hidden'")
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    let Admission::Accepted(id) = db
+        .admit_workflow("reserveBoth", "reserve", writes("B"))
+        .await
+        .unwrap()
+    else {
+        panic!()
+    };
+    // Hold the receipt table so the test can observe two independent
+    // connections in flight, without inferring concurrency from elapsed time.
+    let mut barrier = db.pool.begin().await.unwrap();
+    sqlx::query("LOCK TABLE cohesive.receipts IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *barrier)
+        .await
+        .unwrap();
+    let observe = async {
+        let count = "SELECT count(DISTINCT pid) FROM pg_locks WHERE relation='cohesive.receipts'::regclass AND NOT granted";
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while sqlx::query_scalar::<_, i64>(count)
+                .fetch_one(&mut *barrier)
+                .await
+                .unwrap()
+                < 2
+            {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("two concurrent branches");
+        barrier.rollback().await.unwrap();
+    };
+    tokio::join!(observe, stop_after(&db, &id, 2));
+    db.pool.close().await;
+    let db = open();
+    assert!(db.dispatch_pending().await.unwrap());
+    result(&db, &id, "Ready").await;
+    let rows: Vec<(String, Json)> =
+        sqlx::query_as("SELECT key,body->'available' FROM cohesive.entities ORDER BY key")
+            .fetch_all(&db.pool)
+            .await
+            .unwrap();
+    assert_eq!(rows, vec![("A".into(), json!(4)), ("B".into(), json!(2))]);
+    assert_eq!(
+        history(&db, &id).await,
+        json!([{"slot":0,"passed":true},{"slot":2,"passed":true},{"slot":1,"passed":true},{"slot":3,"passed":true}])
+    );
+    assert!(!db.dispatch_pending().await.unwrap());
+}

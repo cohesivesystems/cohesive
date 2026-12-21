@@ -120,6 +120,9 @@ impl PostgresApplication {
         for op in &app.ops {
             if let Action::Workflow(w) = &op.action {
                 w.check_serial()?;
+                if w.durable_forks && !remotes.is_empty() {
+                    return Err("durable forks require local PostgreSQL".into());
+                }
             }
         }
         app.queries()
@@ -754,6 +757,17 @@ impl StepExecutor<TaskError> for Execution<'_> {
             Some(replay) => replay.observe(&self.0.pool, self.1, slot, action).await,
             None => action.await,
         }
+    }
+
+    async fn round(
+        &self,
+        slots: &[usize],
+        action: impl Future<Output = TaskResult<Vec<bool>>> + Send,
+    ) -> TaskResult<Vec<bool>> {
+        let replay = self
+            .2
+            .ok_or_else(|| TaskError::Deferred("fork requires durable dispatch".into()))?;
+        replay.round(&self.0.pool, self.1, slots, action).await
     }
 
     async fn invoke(

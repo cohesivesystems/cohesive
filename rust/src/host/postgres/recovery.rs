@@ -64,7 +64,7 @@ pub enum WorkflowStatus {
 }
 
 /// One walk owns this cursor. The database profile rejects loops, children
-/// and forks, so each observed slot is visited at most once per walk.
+/// and repeated task slots. A bounded fork appends decisions in branch order.
 pub(super) struct Replay {
     saved: Vec<SerialObservation>,
     next: AtomicUsize,
@@ -87,16 +87,71 @@ impl Replay {
         instance: &str,
         record: SerialObservation,
     ) -> Result<()> {
+        self.append_batch(executor, instance, &[record]).await
+    }
+
+    async fn append_batch(
+        &self,
+        executor: impl sqlx::PgExecutor<'_>,
+        instance: &str,
+        records: &[SerialObservation],
+    ) -> Result<()> {
         let index = self.next.load(Ordering::Relaxed);
         let written = sqlx::query("UPDATE cohesive.invocations
-            SET history = history || jsonb_build_array($3::jsonb)
+            SET history = history || $3::jsonb
             WHERE instance=$1 AND jsonb_array_length(history)=$2 AND outcome IS NULL AND NOT failed")
-            .bind(instance).bind(index as i64).bind(Payload(record))
+            .bind(instance).bind(index as i64).bind(Payload(records))
             .execute(executor).await.map_err(database)?;
         if written.rows_affected() != 1 {
             return Err("concurrent workflow progress".into());
         }
         Ok(())
+    }
+
+    /// Reuse the exact ordered slots of a completed round. A partial round
+    /// cannot come from our atomic append and must not authorize new work.
+    pub(super) async fn round(
+        &self,
+        pool: &PgPool,
+        instance: &str,
+        slots: &[usize],
+        action: impl Future<Output = TaskResult<Vec<bool>>> + Send,
+    ) -> TaskResult<Vec<bool>> {
+        let index = self.next.load(Ordering::Relaxed);
+        let decisions = if self.current().is_some() {
+            let records = self
+                .saved
+                .get(index..index + slots.len())
+                .ok_or_else(|| TaskError::Deferred("incomplete fork round".into()))?;
+            if records
+                .iter()
+                .zip(slots)
+                .any(|(entry, slot)| entry.slot != *slot || entry.scope.is_some())
+            {
+                return Err(TaskError::Deferred(
+                    "fork round diverged from pinned program".into(),
+                ));
+            }
+            records.iter().map(|r| r.passed).collect()
+        } else {
+            let decisions = action.await?;
+            if decisions.len() != slots.len() {
+                return Err(TaskError::Deferred("missing fork decision".into()));
+            }
+            let records: Vec<_> = slots
+                .iter()
+                .zip(&decisions)
+                .map(|(&slot, &passed)| SerialObservation {
+                    slot,
+                    passed,
+                    scope: None,
+                })
+                .collect();
+            self.append_batch(pool, instance, &records).await?;
+            decisions
+        };
+        self.next.fetch_add(slots.len(), Ordering::Relaxed);
+        Ok(decisions)
     }
 
     pub(super) async fn observe(
@@ -584,4 +639,52 @@ async fn pre_effect_failure_leaves_the_journal_cursor_at_the_committed_prefix() 
         .unwrap_err();
     assert!(matches!(error, TaskError::Deferred(_)));
     assert_eq!(replay.next.into_inner(), 1);
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn fork_replay_is_atomic_and_never_polls_saved_tasks() {
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .connect_lazy("postgres://localhost/unused")
+        .unwrap();
+    let replay = Replay {
+        saved: [(4, true), (7, false)]
+            .into_iter()
+            .map(|(slot, passed)| SerialObservation {
+                slot,
+                passed,
+                scope: None,
+            })
+            .collect(),
+        next: AtomicUsize::new(0),
+    };
+    for slots in [&[4, 7, 8][..], &[7, 4][..]] {
+        assert!(
+            replay
+                .round(&pool, "id", slots, async {
+                    panic!("invalid round was executed")
+                })
+                .await
+                .is_err()
+        );
+        assert_eq!(replay.next.load(Ordering::Relaxed), 0);
+    }
+    assert_eq!(
+        replay
+            .round(&pool, "id", &[4, 7], async {
+                panic!("replayed tasks ran twice")
+            })
+            .await
+            .unwrap(),
+        [true, false]
+    );
+    assert!(
+        replay
+            .round(&pool, "id", &[5], async {
+                Err(TaskError::Deferred("lost response".into()))
+            })
+            .await
+            .is_err()
+    );
+    assert_eq!(replay.next.load(Ordering::Relaxed), 2);
 }

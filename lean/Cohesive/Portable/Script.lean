@@ -170,6 +170,11 @@ private def guardOr (branch : Body i r → Body i r → Body i r)
     let (_, recovery) ← fallback.lower finish (label ++ "_rejected")
     return (label, branch next recovery)⟩
 
+/-- Continue only when the named task group meets its join policy. -/
+def requireGroup (branches : List (Workflow.Branch i)) (limits : WorkLimits)
+    (policy : JoinPolicy) (otherwise : Case r) : Script i r Unit :=
+  guardOr (.parallel branches limits policy) (pure otherwise)
+
 /-- Run the terminal fallback when a predicate fails. -/
 def testOr (test : Expr i .nil flag) (fallback : Script i r (Case r)) : Script i r Unit :=
   guardOr (.choice test) fallback

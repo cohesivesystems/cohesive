@@ -53,7 +53,7 @@ rejects remote placements. Identity and
 composite placements on the coordinator are eligible. The physical component
 list is part of the deployment pin. Reopening a journal with a different
 route fails qualification. The PostgreSQL
-interpreter admits only finite serial workflows. No extra scheduler service
+interpreter admits finite workflows with bounded task groups. No extra scheduler service
 or new dependency is required.
 
 ## Bounded external calls
@@ -118,8 +118,8 @@ in-flight provider call. A parked request may be resolved with
 expiry. Expired rows remain inspectable for operator follow-up. Named
 transition events do not hold up workflow completion.
 
-This profile disallows loops, parallel branches, child calls
-and transaction scopes in workflows with suspensions. It provides no
+This profile disallows loops, child calls and transaction scopes in workflows
+with suspensions. Task groups can run before and after a suspension. It provides no
 implicit compensation. Keep irreversible effects behind explicit business
 guards and idempotent receivers.
 
@@ -128,6 +128,69 @@ disposable PostgreSQL 17 database and retain the deployment path above.
 
 ```sh
 (cd rust && cargo test --locked --features databases --lib live_serial_effects -- --ignored)
+```
+
+## Bounded task groups
+
+[DurableJoins](../lean/Examples/DurableJoins.lean) checks stock in three
+locations. Two successful branches suffice. Here a successful first round
+avoids the third read.
+
+```lean
+parallel required 2 limit 2 cancelRemaining {
+  a := { exists stockSummary(item.first) }
+  b := { exists stockSummary(item.second) }
+  c := { exists stockSummary(item.third) }
+} else return .unavailable
+return .ready
+```
+
+A workflow body can use a full rejection program after `else`. In a
+`do` script, use the short form `else .unavailable`. The example also
+puts a group on each side of a durable inspection request.
+
+Choose `all`, `any` or `required N`. Each branch executes its tasks in
+order and stops on the first rejection. Only a branch reaching the end
+counts as a success. Every join needs a positive limit and a fallback.
+
+| Policy | Behavior after the current round |
+| --- | --- |
+| `awaitRemaining` (default) | Run every eligible branch to completion or rejection, even after reaching the threshold. |
+| `cancelRemaining` | Once the threshold is met, skip all remaining tasks, including unstarted branches. Read-only groups only. |
+| `failFast` | Follow the rejection edge on the first failed round. Read-only `all` groups only. |
+
+Use required durability on local PostgreSQL. The host admits up to 64
+branches, a concurrency limit of 1 through 8 and 256 tasks per group.
+Available connections can reduce concurrency. The declared item and
+activation budgets must cover the entire group. The linker rejects
+detached work, winner projections, transaction scopes, capacity domains
+and mixing a catalog scan with writes. Before admission, it checks all
+potential branches for conflicts on the same entity and key. Shared
+reads are allowed. Each written key must belong to one branch.
+
+The dispatcher starts one task per active branch in stable branch ID order,
+drains the round and appends the ordered decisions in one conditional update.
+No dependent step starts before that update commits. The pinned program
+and decisions determine the next active branches and any cancellations.
+A replay with a truncated or mismatched round fails closed. Unrecorded reads
+may repeat. Each committed command reuses its own receipt after a crash.
+A database fault never counts as a business rejection.
+
+**A join does not roll back independent commits.** Even if the group misses
+its threshold, successful writes remain committed. Use an explicit recovery
+path when the business action requires compensation. Branches contain queries
+and transitions. Timers, signals and external requests can separate groups
+but cannot run inside them.
+
+To reproduce the concurrency and crash tests, supply a fresh PostgreSQL 17
+database through `COHESIVE_STORAGE_TEST_URL` and build the database-enabled
+CLI as above. The test observes concurrent PostgreSQL lock waiters and
+interrupts journal updates before reopening the deployment.
+
+```sh
+export COHESIVE_STORAGE_TEST_MODEL="$(mktemp)"
+(cd lean && ../rust/target/debug/cohesive deployment Examples/DurableJoins.lean "$COHESIVE_STORAGE_TEST_MODEL")
+(cd rust && cargo test --locked --features databases --lib live_durable_joins -- --ignored)
 ```
 
 ## Timers and guarded signals
@@ -402,7 +465,7 @@ loop iteration or a child wait. Supporting those on PostgreSQL requires
 parent capture, batch, position and continuation identity plus typed row and
 wait observations. There is no implicit fallback. The serial profile trusts
 database integrity and dedicated writers. It retains all identities and
-updates a JSONB array per unscoped task or block. Admission scans the bounded invocation set.
+updates a JSONB array per unscoped task, fork round or block. Admission scans the bounded invocation set.
 This favors short G0 workflows. Multiple active workers, arbitrary external
 effects, database loss, journal migration and automatic pruning are out of scope.
 

@@ -10,7 +10,7 @@ async fn accept(db: &PostgresApplication, request: &str, order: &str, quantity: 
     id
 }
 
-async fn history(db: &PostgresApplication, id: &str) -> Json {
+pub(super) async fn history(db: &PostgresApplication, id: &str) -> Json {
     sqlx::query_scalar("SELECT history FROM cohesive.invocations WHERE instance=$1")
         .bind(id)
         .fetch_one(&db.pool)
@@ -18,7 +18,7 @@ async fn history(db: &PostgresApplication, id: &str) -> Json {
         .unwrap()
 }
 
-async fn result(db: &PostgresApplication, id: &str, token: &str) {
+pub(super) async fn result(db: &PostgresApplication, id: &str, token: &str) {
     assert!(matches!(db.workflow_status(id).await.unwrap(),
         Some(WorkflowStatus::Completed(value)) if value == token));
 }
@@ -27,7 +27,7 @@ async fn stock(db: &PostgresApplication) -> Json {
     db.get("stock", "A").await.unwrap().unwrap()["available"].clone()
 }
 
-async fn stop_after(db: &PostgresApplication, id: &str, count: usize) {
+pub(super) async fn stop_after(db: &PostgresApplication, id: &str, count: usize) {
     macro_rules! guard {
         ($n:literal) => { concat!("ALTER TABLE cohesive.invocations ADD CONSTRAINT interrupt CHECK (jsonb_array_length(history) <= ", stringify!($n), " AND outcome IS NULL) NOT VALID") };
     }
@@ -38,7 +38,7 @@ async fn stop_after(db: &PostgresApplication, id: &str, count: usize) {
         5 => guard!(5),
         6 => guard!(6),
         7 => guard!(7),
-        _ => panic!("unknown saga boundary"),
+        _ => panic!("unknown recovery boundary"),
     };
     sqlx::query(sql).execute(&db.pool).await.unwrap();
     assert!(db.dispatch_pending().await.unwrap_err().contains("23514"));

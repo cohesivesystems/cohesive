@@ -45,9 +45,10 @@ scoped syntax workflowTask "else" workflowElse workflowBody : workflowBody
 scoped syntax "if" cohesiveExpr "then" "{" workflowBody "}" "else" "{" workflowBody "}" : workflowBody
 /-- Exact pattern with a fallback. -/
 scoped syntax "match" ident "with" str "=>" "{" workflowBody "}" "else" "{" workflowBody "}" : workflowBody
+declare_syntax_cat workflowGroup
 /-- Bounded work in named branches. Each branch is sequential and stops at its first rejection. -/
-scoped syntax "parallel" ident (num)? "limit" num "{" (ident ":=" "{" workflowTask+ "}")+ "}"
-  "else" workflowElse workflowBody : workflowBody
+scoped syntax "parallel" ident (num)? "limit" num (ident)? "{" (ident ":=" "{" workflowTask+ "}")+ "}" : workflowGroup
+scoped syntax workflowGroup "else" workflowElse workflowBody : workflowBody
 /-- A typed scheduler instruction, referencing labeled continuations. -/
 scoped syntax "effect" term:max : workflowBody
 
@@ -75,6 +76,36 @@ private def task (t : TSyntax `workflowTask) : MacroM Term := withRef t do
     `(Workflow.Task.invoke $op $(← key k) $arg)
   | _ => Macro.throwUnsupported
 
+private def group (g : TSyntax `workflowGroup) : MacroM (Term × Term × Term) := do
+  match g with
+  | `(workflowGroup| parallel $mode:ident $[$n:num]? limit $width:num $[$disposition:ident]? {
+        $[$ids:ident := { $[$steps:workflowTask]* }]* }) =>
+      Schema.checkFieldNames ids
+      let count := ids.size
+      unless count >= 2 do Macro.throwErrorAt mode "parallel requires at least two named branches"
+      if width.getNat == 0 then Macro.throwErrorAt width "expected positive parallelism"
+      let join ← match Schema.label mode, n with
+        | "all", none => `(IR.Process.JoinMode.all)
+        | "any", none => `(IR.Process.JoinMode.any)
+        | "required", some v =>
+          if v.getNat == 0 || v.getNat > count then Macro.throwErrorAt v "invalid join threshold"
+          `(IR.Process.JoinMode.requiredCount $v)
+        | _, _ => Macro.throwErrorAt mode "expected all, any or required N"
+      let policy ← match disposition.map Schema.label with
+        | none | some "awaitRemaining" => `({ mode := $join : IR.Process.JoinPolicy })
+        | some "cancelRemaining" =>
+          `({ mode := $join, cancellation := .cancelRemaining : IR.Process.JoinPolicy })
+        | some "failFast" =>
+          unless Schema.label mode == "all" do Macro.throwErrorAt mode "failFast requires an all join"
+          `({ mode := $join, failure := .failFast, cancellation := .cancelRemaining : IR.Process.JoinPolicy })
+        | _ => Macro.throwErrorAt mode "expected awaitRemaining, cancelRemaining or failFast"
+      let mut branches := #[]
+      for id in ids, ts in steps do
+        let actions ← ts.mapM task
+        branches := branches.push (← `(Workflow.Branch.mk $(quote (Schema.label id)) [$actions,*] none))
+      return (← `([$branches,*]), ← `(⟨$(quote count), $(quote count), $width, 1, []⟩), policy)
+  | _ => Macro.throwUnsupported
+
 mutual
   private partial def fallback (b : TSyntax `workflowElse) : MacroM Term := do
     match b with
@@ -94,25 +125,9 @@ mutual
       `(Workflow.Body.choice $(← expression p) $(← body yes) $(← body no))
     | `(workflowBody| match $k:ident with $v:str => { $yes:workflowBody } else { $no:workflowBody }) =>
       `(Workflow.Body.matchText $(← key k) $v $(← body yes) $(← body no))
-    | `(workflowBody| parallel $mode:ident $[$n:num]? limit $width:num {
-        $[$ids:ident := { $[$steps:workflowTask]* }]* } else $no:workflowElse $yes:workflowBody) =>
-      Schema.checkFieldNames ids
-      let count := ids.size
-      unless count >= 2 do Macro.throwErrorAt mode "parallel requires at least two named branches"
-      if width.getNat == 0 then Macro.throwErrorAt width "expected positive parallelism"
-      let join ← match Schema.label mode, n with
-        | "all", none => `(IR.Process.JoinMode.all)
-        | "any", none => `(IR.Process.JoinMode.any)
-        | "required", some v =>
-          if v.getNat == 0 || v.getNat > count then Macro.throwErrorAt v "invalid join threshold"
-          `(IR.Process.JoinMode.requiredCount $v)
-        | _, _ => Macro.throwErrorAt mode "expected all, any or required N"
-      let mut branches := #[]
-      for id in ids, ts in steps do
-        let actions ← ts.mapM task
-        branches := branches.push (← `(Workflow.Branch.mk $(quote (Schema.label id)) [$actions,*] none))
-      `(Workflow.Body.parallel [$branches,*] ⟨$(quote count), $(quote count), $width, 1, []⟩
-        { mode := $join } $(← body yes) $(← fallback no))
+    | `(workflowBody| $g:workflowGroup else $no:workflowElse $yes:workflowBody) => do
+      let (branches, limits, policy) ← group g
+      `(Workflow.Body.parallel $branches $limits $policy $(← body yes) $(← fallback no))
     | `(workflowBody| effect $spec:term) => `(Workflow.Body.effect $spec)
     | _ => Macro.throwUnsupported
 end
@@ -194,6 +209,8 @@ scoped syntax:lead "await" term:max &"until" ident &"retainMs" num "else" "fail"
 serializes equal keys in result order. Each body runs sequentially. -/
 scoped syntax:lead "parallel" "for" ident "in" ident
   (&"partition" "by" ident)? &"limit" num "do" doSeq : term
+/-- A structured task group can precede or follow a durable suspension. -/
+scoped syntax:lead workflowGroup "else" "." ident : term
 /-- Named scheduled branches, each an ordinary Lean program returning Unit. -/
 scoped syntax:lead "parallel" &"all" "{" (ident ":=" term),+ "}" : term
 
@@ -350,6 +367,9 @@ macro_rules
           Macro.throwErrorAt id s!"partition by must select a field of '{x.getId}'"
         withRef id `(Workflow.Iteration.partitioned $n (path% $column))
     `(Workflow.Rows.iterate $rows $policy fun $x => do $body:doSeq)
+  | `($g:workflowGroup else .$outcome:ident) => do
+    let (branches, limits, policy) ← group g
+    `(Workflow.Script.requireGroup $branches $limits $policy $(← terminal outcome))
   | `(parallel all { $[$names:ident := $actions:term],* }) => do
     Schema.checkFieldNames names
     if names.size < 2 then Macro.throwError "parallel requires at least two named branches"
