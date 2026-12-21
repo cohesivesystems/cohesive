@@ -479,3 +479,32 @@ individually unique. For offline execution, bind the writer rows with
 The offline key encoding accepts integer and text components and rejects
 duplicate tuples. Operations that require scalar observation-identity
 evidence still require a scalar identity mapping.
+
+### Active intervals for incremental groups
+
+Use one logical clock to feed one or several measures. For example, count
+booked vehicles by depot as reservations start and expire.
+
+```csharp
+var groups = new IncrementalGroups<string, string, string>(depot => depot);
+var vehicles = groups.CountOwners();
+var bookings = new IncrementalWindow<string, string[]>(groups.Replace, rows => [.. rows]);
+bookings.Replace("truck-7", ["north"], from: 10, until: 20);
+bookings.AdvanceTo(10);
+var counts = groups.Snapshot((depot, g) => (depot, g[vehicles]));
+bookings.AdvanceTo(20); // north disappears without another source write
+```
+
+Each owner has one interval, inclusive at the start and exclusive at the
+end. Replace supersedes it immediately. Null cancels regardless of bounds.
+The clock starts at zero unless initialTick is supplied. It cannot rewind.
+Only membership at the requested tick matters, so jumping over an entire
+interval emits nothing. Snapshot the mutable parts of the value in capture.
+Immutable values can use the identity function. Owner equality must be stable.
+
+Use a single serial consumer. The window holds one sorted boundary per
+owner and retains captured values only until activation. Edits and due
+boundaries cost logarithmic time plus capture and consumer work. Reads
+use the aggregate directly. Callbacks must not reenter. If a consumer
+throws, discard both window and aggregate because external mutations
+cannot be undone. The window is in memory and provides no durable replay.
