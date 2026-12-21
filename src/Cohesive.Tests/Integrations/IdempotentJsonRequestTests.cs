@@ -26,6 +26,57 @@ public sealed class IdempotentJsonRequestTests
     }
 
     [Fact]
+    public void AdmissionRequiresOnePermittedAccountForEveryService()
+    {
+        using var client = new HttpClient(new Transport(_ => throw new InvalidOperationException("Unexpected I/O")))
+            { BaseAddress = new("https://partner.test") };
+        var binding = new Partner().Reserve.BindIdempotentJson(client, "reserve", "lookup");
+        var providers = new RequestProviders<Intent,Receipt>(
+            ("a", "1", binding), ("b", "2", binding), ("c", "3", binding), ("excluded", "4", binding));
+        string[] services = ["x", "x"];
+        var selection = providers.Selection([new("a", services), new("b", ["y"]), new("c", ["y"])]);
+        services[0] = "y";
+
+        Assert.Equal("a", selection.Choose([], "excluded").Destination!.Provider);
+        Assert.Equal("a", selection.Choose(["x"], "c").Destination!.Provider);
+        Assert.Equal("b", selection.Choose(["y", "y"], "a").Destination!.Provider);
+        Assert.Equal("c", selection.Choose(["y"], "c").Destination!.Provider);
+        Assert.Null(providers.Selection([]).Choose([]).Destination);
+        var split = selection.Choose(["y", "x", "X", "x"], "b");
+        Assert.Null(split.Destination);
+        Assert.Equal<string>(["X", "y"], split.Candidates[0].Missing);
+        Assert.Equal<string>(["X", "x"], split.Candidates[1].Missing);
+        Assert.All(split.Candidates, candidate => Assert.False(candidate.Eligible));
+    }
+
+    [Fact]
+    public async Task SelectionResolvesExactAccountsAndRecoveryIgnoresPolicyChanges()
+    {
+        using var oldAccount = new HttpClient(new Transport(request =>
+        {
+            Assert.Equal(HttpMethod.Get, request.Method);
+            Assert.Equal("/lookup/key", request.RequestUri!.AbsolutePath);
+            return new(HttpStatusCode.OK) { Content = JsonContent.Create(new Receipt("old")) };
+        })) { BaseAddress = new("https://old.test") };
+        using var other = new HttpClient(new Transport(_ => throw new InvalidOperationException("Wrong account")))
+            { BaseAddress = new("https://other.test") };
+        var operation = new Partner().Reserve;
+        var providers = new RequestProviders<Intent,Receipt>(
+            ("a", "1", operation.BindIdempotentJson(other, "reserve", "lookup")),
+            ("a", "2", operation.BindIdempotentJson(oldAccount, "reserve", "lookup")));
+        Assert.Throws<ArgumentException>(() => providers.Selection([new("a", [])]));
+        Assert.Throws<ArgumentException>(() => providers.Selection([new("unknown", [])]));
+        Assert.Throws<ArgumentException>(() => providers.Selection([new("a", [], "1"), new("a", ["x"], "1")]));
+        Assert.Throws<ArgumentException>(() => providers.Selection([new("a", [" "], "1")]));
+        var policy = providers.Selection([new("a", [], "1"), new("a", ["x"], "2")]);
+        Assert.Throws<ArgumentException>(() => policy.Choose([""]));
+        Assert.Equal("1", policy.Choose([], "a").Destination!.Connection);
+        var identity = policy.Choose(["x"], "a").Destination!.Pin("key");
+        Assert.Null(providers.Selection([new("a", [], "1")]).Choose(["x"]).Destination);
+        Assert.Equal(new Receipt("old"), await providers.ExecuteAsync(identity, new Intent("item")));
+    }
+
+    [Fact]
     public async Task OriginalInputProjectsBothNewAndReconciledResponsesWithoutSubmittingOnLookup()
     {
         int submits = 0;

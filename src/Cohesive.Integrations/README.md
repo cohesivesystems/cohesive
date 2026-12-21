@@ -1113,6 +1113,31 @@ account behind credentials or redirects. Disable automatic redirects.
 This binding consumes the host's authorized choice. It does not grant
 access, evaluate revocation or choose a fallback after a timeout.
 
+### Select by required services
+
+Build one policy per trusted permission scope. Offer order defines the default
+and fallbacks. Each offer must resolve to a distinct bound account. An empty
+list denies all. The host supplies only authorized accounts and remains
+responsible for access checks.
+
+```csharp
+var policy = providers.Selection([
+    new("North", ["sealed"]),
+    new("South", ["sealed", "chilled"])
+]);
+var decision = policy.Choose(["chilled", "sealed"], preferred: "North");
+// South qualifies. North is missing "chilled".
+var identityForNewWork = decision.Destination?.Pin(originalKey);
+```
+
+Choose compares service names ordinally and ignores duplicates. The first
+permitted account of the preferred provider satisfying every requirement
+wins, otherwise the first qualifying account wins. Inspect
+`decision.Candidates` for the missing services per account without making
+network calls. If the destination is null, refuse a **new** admission.
+Resolve an existing intent before acting on a refusal. Recovery always uses
+the original pinned identity, even after a change to the policy.
+
 ## Entity request effects
 
 An entity can carry a durable obligation to make a keyed request. Declare the request on the entity and bind the transport and worker separately. For a publishing job, admission creates a render obligation. The user can request publication before rendering completes.
