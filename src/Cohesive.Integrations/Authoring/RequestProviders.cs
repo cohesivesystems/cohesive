@@ -88,6 +88,12 @@ public sealed class RequestProviders<TInput,TResult>
         return selected ?? throw new ArgumentException("Unknown provider or connection.", nameof(provider));
     }
 
+    /// <summary>Freeze an ordered subset of this catalog for new admissions.</summary>
+    /// <param name="permitted">Trusted account offers in default and fallback order. Empty denies all.</param>
+    /// <returns>An offline selection policy that retains no clients.</returns>
+    /// <exception cref="ArgumentException">Invalid services, duplicate accounts or unresolved destinations.</exception>
+    public RequestProviderSelection Selection(IEnumerable<RequestProviderOffer> permitted) => new(permitted, Select);
+
     /// <summary>Recover the original exact binding before lookup or submission. Never consult current defaults.</summary>
     /// <param name="identity">Delivery identity produced by <see cref="RequestDestination.Pin"/>.</param>
     /// <param name="input">Original request payload.</param>
