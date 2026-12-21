@@ -60,6 +60,12 @@ public sealed class IncrementalGroups<TOwner, TRow, TKey>
         public Measure CountDistinctByOwnerThreshold<TValue>(Func<TRow, TValue> selector, int minimumOwners)
             => groups.CountDistinctByOwnerThreshold(selector, minimumOwners);
 
+        /// <summary>Filter only the derived measures.</summary>
+        public Selection Where(Func<TRow, bool> predicate) => groups.Where(predicate);
+
+        /// <summary>Select non-null values for distinct and owner counts.</summary>
+        public ValueSelection Values<TValue>(Func<TRow, TValue> select) => groups.Values(select);
+
         /// <summary>Replace one owner's rows and context. Null or empty rows remove its old contributions.</summary>
         public void Replace(TOwner owner, TContext context, IReadOnlyList<TRow>? rows)
             => groups.ReplaceCore(owner, rows, context, select);
@@ -71,7 +77,9 @@ public sealed class IncrementalGroups<TOwner, TRow, TKey>
 
     readonly Dictionary<TOwner, Contribution> owners = [];
     readonly Dictionary<Key, Bucket> groups = [];
-    readonly List<Measure> measures = [];
+    // One input column can update multiple output counts.
+    readonly List<Column> columns = [];
+    int countWidth;
     bool started;
     bool busy;
 
@@ -91,18 +99,32 @@ public sealed class IncrementalGroups<TOwner, TRow, TKey>
         public readonly Dictionary<(int Column, object Value), int> Frequencies = [];
     }
 
+    // Threshold zero counts contributions directly. A positive threshold tracks frequency.
+    sealed record Column(int Index, Func<TRow, object?> Select, int Threshold, bool PerOwner,
+        Dictionary<int, Measure>? Levels = null);
+
     /// <summary>A count declared on a particular accumulator before its first replacement.</summary>
     public sealed class Measure
     {
-        internal Measure(IncrementalGroups<TOwner, TRow, TKey> owner, int index, Func<TRow, object?> select, int threshold, bool perOwner)
-            => (Owner, Index, Select, Threshold, PerOwner) = (owner, index, select, threshold, perOwner);
+        internal Measure(IncrementalGroups<TOwner, TRow, TKey> owner, int index)
+            => (Owner, Index) = (owner, index);
 
         internal IncrementalGroups<TOwner, TRow, TKey> Owner { get; }
         internal int Index { get; }
-        internal Func<TRow, object?> Select { get; }
-        // Zero counts contributions directly. Positive thresholds track a frequency per value.
-        internal int Threshold { get; }
-        internal bool PerOwner { get; }
+    }
+
+    /// <summary>Measures indexed by the declared minimum number of distinct owners.</summary>
+    public sealed class OwnerThresholds
+    {
+        readonly Dictionary<int, Measure> levels;
+
+        internal OwnerThresholds(Dictionary<int, Measure> levels) => this.levels = levels;
+
+        /// <summary>Choose a measure by minimum owner count, in any order, before or during a read.</summary>
+        /// <exception cref="ArgumentOutOfRangeException">The threshold was not declared.</exception>
+        public Measure this[int minimumOwners] => levels.TryGetValue(minimumOwners, out var measure)
+            ? measure
+            : throw new ArgumentOutOfRangeException(nameof(minimumOwners), minimumOwners, "Undeclared owner threshold.");
     }
 
     /// <summary>Read counts only during the snapshot projection.</summary>
@@ -157,13 +179,89 @@ public sealed class IncrementalGroups<TOwner, TRow, TKey>
         return Declare(row => select(row), threshold: minimumOwners, perOwner: minimumOwners > 1);
     }
 
-    Measure Declare(Func<TRow, object?> select, int threshold = 0, bool perOwner = false)
+    /// <summary>Filter derived measures without changing group membership.</summary>
+    public Selection Where(Func<TRow, bool> predicate) =>
+        new(this, predicate ?? throw new ArgumentNullException(nameof(predicate)));
+
+    /// <summary>Project values once per row for a distinct or owner-frequency measure.</summary>
+    public ValueSelection Values<TValue>(Func<TRow, TValue> select)
+    {
+        ArgumentNullException.ThrowIfNull(select);
+        return new(this, row => select(row));
+    }
+
+    /// <summary>A reusable filter applied after the group's eligibility rule.</summary>
+    public sealed class Selection
+    {
+        readonly IncrementalGroups<TOwner, TRow, TKey> owner;
+        readonly Func<TRow, bool> include;
+
+        internal Selection(IncrementalGroups<TOwner, TRow, TKey> owner, Func<TRow, bool> include)
+            => (this.owner, this.include) = (owner, include);
+
+        /// <summary>Count matching rows, including duplicates.</summary>
+        public Measure Count() => owner.CountWhere(include);
+
+        /// <summary>Count owners with at least one matching row in a group.</summary>
+        public Measure CountOwners() => owner.Declare(row => include(row) ? string.Empty : null, perOwner: true);
+
+        /// <summary>Only invoke the selector for matching rows.</summary>
+        public ValueSelection Values<TValue>(Func<TRow, TValue> select)
+        {
+            ArgumentNullException.ThrowIfNull(select);
+            return new(owner, row => include(row) ? select(row) : null);
+        }
+    }
+
+    /// <summary>Non-null values contributed by eligible rows in each group.</summary>
+    public sealed class ValueSelection
+    {
+        readonly IncrementalGroups<TOwner, TRow, TKey> owner;
+        readonly Func<TRow, object?> select;
+
+        internal ValueSelection(IncrementalGroups<TOwner, TRow, TKey> owner, Func<TRow, object?> select)
+            => (this.owner, this.select) = (owner, select);
+
+        /// <summary>Count distinct values regardless of frequency.</summary>
+        public Measure CountDistinct() => owner.Declare(select, threshold: 1);
+
+        /// <summary>Count distinct values at each positive owner minimum using one shared membership index.</summary>
+        public OwnerThresholds CountByMinimumOwners(params int[] minimumOwners) =>
+            owner.DeclareLevels(select, minimumOwners);
+    }
+
+    OwnerThresholds DeclareLevels(Func<TRow, object?> select, int[] minimumOwners)
+    {
+        ArgumentNullException.ThrowIfNull(minimumOwners);
+        EnsureConfigurable();
+        if (minimumOwners.Length == 0)
+            throw new ArgumentException("Declare at least one threshold.", nameof(minimumOwners));
+
+        var levels = new Dictionary<int, Measure>(minimumOwners.Length);
+        foreach (var minimum in minimumOwners)
+        {
+            if (minimum <= 0)
+                throw new ArgumentOutOfRangeException(nameof(minimumOwners), minimum, "Thresholds must be positive.");
+            if (!levels.TryAdd(minimum, new(this, countWidth + levels.Count)))
+                throw new ArgumentException("Thresholds must be distinct.", nameof(minimumOwners));
+        }
+
+        columns.Add(new(countWidth, select, Threshold: 1, PerOwner: true, Levels: levels));
+        countWidth += levels.Count;
+        return new(levels);
+    }
+
+    void EnsureConfigurable()
     {
         if (started || busy)
             throw new InvalidOperationException("Declare counts before replacing rows.");
-        var measure = new Measure(this, measures.Count, select, threshold, perOwner);
-        measures.Add(measure);
-        return measure;
+    }
+
+    Measure Declare(Func<TRow, object?> select, int threshold = 0, bool perOwner = false)
+    {
+        EnsureConfigurable();
+        columns.Add(new(countWidth, select, threshold, perOwner));
+        return new(this, countWidth++);
     }
 
     /// <summary>
@@ -195,14 +293,14 @@ public sealed class IncrementalGroups<TOwner, TRow, TKey>
                     if (include is not null && !include(row))
                         continue;
                     // Allocate on the first match. Keep a dense prefix without re-evaluating the predicate.
-                    next ??= new(length - i, measures.Count);
+                    next ??= new(length - i, columns.Count);
                     var key = new Key(groupBy(context, row));
                     next.Keys[next.Count++] = key;
-                    foreach (var measure in measures)
+                    foreach (var column in columns)
                     {
-                        var value = measure.Select(row);
-                        if (measure.PerOwner && value is not null &&
-                            !(seen ??= []).Add((key, measure.Index, value)))
+                        var value = column.Select(row);
+                        if (column.PerOwner && value is not null &&
+                            !(seen ??= []).Add((key, column.Index, value)))
                             value = null;
                         next.Values[offset++] = value;
                     }
@@ -229,27 +327,36 @@ public sealed class IncrementalGroups<TOwner, TRow, TKey>
         foreach (var key in contribution.Keys.AsSpan(0, contribution.Count))
         {
             if (!groups.TryGetValue(key, out var bucket))
-                groups.Add(key, bucket = new(measures.Count));
+                groups.Add(key, bucket = new(countWidth));
             bucket.Rows += delta;
-            foreach (var measure in measures)
+            foreach (var column in columns)
             {
                 var value = contribution.Values[offset++];
                 if (value is null)
                     continue;
-                if (measure.Threshold > 0)
+                int index = column.Index;
+                if (column.Threshold > 0)
                 {
                     // Only a crossing of the declared frequency changes the distinct count.
-                    var member = (measure.Index, value);
+                    var member = (column.Index, value);
                     int previous = bucket.Frequencies.GetValueOrDefault(member);
                     int next = previous + delta;
                     if (next == 0)
                         bucket.Frequencies.Remove(member);
                     else
                         bucket.Frequencies[member] = next;
-                    if ((previous >= measure.Threshold) == (next >= measure.Threshold))
+                    // Each add or removal crosses exactly one frequency, including demotions.
+                    int crossed = Math.Max(previous, next);
+                    if (column.Levels is { } levels)
+                    {
+                        if (!levels.TryGetValue(crossed, out var level))
+                            continue;
+                        index = level.Index;
+                    }
+                    else if (crossed != column.Threshold)
                         continue;
                 }
-                bucket.Counts[measure.Index] += delta;
+                bucket.Counts[index] += delta;
             }
             if (bucket.Rows == 0)
                 groups.Remove(key);

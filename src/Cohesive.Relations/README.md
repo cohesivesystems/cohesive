@@ -6,7 +6,7 @@
 - Select effective versions and expiration boundaries with `AsOf`.
 - Filter and order nested collections with `Where`, `Select` and `OrderBy`.
 - Map records and DTOs with `Project` and `BuildRelation`.
-- Maintain grouped counts over replacements with `IncrementalGroups`, `CountDistinct`, `CountWhere`, `CountOwners` and `CountDistinctByOwnerThreshold`. Filter all measures before grouping with `where:`. Group with owner metadata via `WithContext` and order composite keys via `GroupOrder.By` and `ThenBy`.
+- Maintain grouped counts over replacements with `IncrementalGroups`, `CountDistinct`, `CountWhere`, `CountOwners` and `CountDistinctByOwnerThreshold`. Share membership across levels with `Values(...).CountByMinimumOwners(2, 3, 4)`. Scope a measure to matching rows with `Where(...)`. Filter all measures before grouping with `where:`. Group with owner metadata via `WithContext` and order composite keys via `GroupOrder.By` and `ThenBy`.
 - Preview sample data and trace changes with `RootedSamples`, `PreviewAsync` and `AffectedRoots`.
 - Bind PostgreSQL sources and custom readers with `PostgresRootedView` and `Input`.
 - Maintain a published view with `BackfillAsync`, `ApplyAsync` and `GetAsync`.
