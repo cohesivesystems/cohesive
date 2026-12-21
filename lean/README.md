@@ -1862,7 +1862,7 @@ shows how a sibling can finish and survive a restart before the batch joins.
 Inside the child, use `checkpoint` to commit an activation, `sleepUntil`
 with an integer input field, or `await scanned until item.dueAt retainMs
 86400000 else fail .expired`. The script derives the continuation labels.
-See [confirmReservation](Examples/DurablePacking.lean) and the
+See [confirmReservation](Examples/Shared/DurablePacking.lean) and the
 [restart driver](../rust/DURABLE.md#suspend-a-child-until-a-scan).
 `IR.Process.Effect.resumeWait` selects a continuation from an explicit
 observation in Lean. The same observation type drives the

@@ -1,5 +1,6 @@
 //! Prepare structured workflows once. All branches, including compensation,
 //! are admitted before execution. A task references one immutable catalog slot.
+mod correction;
 mod waits;
 use super::{Action, Application, Linker, Target};
 use crate::plan::codec::Isolation;
@@ -10,6 +11,7 @@ use crate::plan::{
     Bindings, Catalog, Check, Expr, Failure, Kind, Object, Row, Shape, Value, expect, valid_id,
     validation,
 };
+use correction::Correction;
 use futures_util::FutureExt;
 use serde::Deserialize;
 use serde_json::Value as Json;
@@ -84,6 +86,14 @@ pub(in crate::plan) fn dependencies(
         visit(*no, calls);
     }
     let mut calls = BTreeSet::new();
+    if let Some(value) = body.get("finalizer").filter(|v| !v.is_null()) {
+        use crate::plan::codec::process::Effect;
+        if let Effect::CancellationFinalizer { child } =
+            Effect::deserialize(value).map_err(|e| format!("finalizer dependency: {e}"))?
+        {
+            calls.insert((Kind::Workflow, child.process));
+        }
+    }
     let blocks = body["continuations"]
         .as_array()
         .ok_or("expected workflow continuations")?;
@@ -191,6 +201,7 @@ enum Node {
 }
 
 pub(crate) struct Prepared {
+    correction: Option<Correction>,
     // A singleton tail has its own argument layout and local step indices.
     // Its receipt slots must be disjoint from the prefix that selected it.
     receipt_base: usize,
@@ -422,6 +433,7 @@ impl<'a> Compiler<'a> {
         self.outcomes.extend(child.outcomes.iter().cloned());
         self.can_fail |= child.can_fail;
         Ok(Box::new(Prepared {
+            correction: None,
             receipt_base: if scope == Scope::Singleton {
                 self.steps.len()
             } else {
@@ -728,7 +740,7 @@ impl Process {
         let coordinator = scope == Scope::Coordinator;
         let child = scope == Scope::DurableChild;
         if self.recovery != expected
-            || self.finalizer.is_some()
+            || (!coordinator && self.finalizer.is_some())
             || (!child && !self.continuations.is_empty())
         {
             return Err(format!(
@@ -785,7 +797,8 @@ impl Process {
             scopes,
             ..
         } = compiler;
-        let program = Prepared {
+        let mut program = Prepared {
+            correction: None,
             receipt_base: 0,
             atomic_isolation: self.atomic_isolation,
             scopes,
@@ -825,6 +838,9 @@ impl Process {
             if columns(&query.result).count() != query.result.0.len() {
                 return Err("journal requires scalar result columns".into());
             }
+        }
+        if let Some(effect) = self.finalizer {
+            program.correction = Some(Correction::link(&program, linker, effect)?);
         }
         Ok(program)
     }
@@ -1802,6 +1818,8 @@ pub(crate) struct Work<'a> {
     request: Request<'a>,
     pass: Partition<'a>,
     children: Vec<Request<'a>>,
+    #[cfg(feature = "databases")]
+    corrections: Vec<Request<'a>>,
     rows: Vec<Row>,
     batches: Vec<Vec<usize>>,
     pub(crate) completed: usize,
@@ -1858,9 +1876,19 @@ impl<'a> Request<'a> {
         } else {
             self.preflight_rows(app, pass.action, &rows, pass.policy)?;
         }
+        #[cfg(feature = "databases")]
+        let corrections = self
+            .program
+            .correction
+            .as_ref()
+            .map(|c| c.bind(app, &children))
+            .transpose()?
+            .unwrap_or_default();
         let batches = pass.policy.batches(&rows)?;
         let terminal = rows.is_empty().then_some(pass.empty.unwrap_or(pass.done));
         Ok(Work {
+            #[cfg(feature = "databases")]
+            corrections,
             request: self,
             children,
             pass,
@@ -1874,7 +1902,6 @@ impl<'a> Request<'a> {
 
 // An activation stops at an authored wait or exit. Continuations are
 // checked separately at link time, so this search only descends decisions.
-#[cfg(unix)]
 impl Node {
     fn stop(&self, matches: &impl Fn(&Self) -> bool) -> Option<&Self> {
         match self {

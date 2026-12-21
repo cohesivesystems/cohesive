@@ -67,8 +67,9 @@ narrow migration.
 [Keyed packing](DURABLE.md#run-independent-postgresql-workers) now covers
 dynamic bounded fan-out under a separate application profile. Its existing
 capture, batch, position and registration identify independent work. Shipping
-still uses a single dispatchable effect. Combining keyed cancellation and
-external cleanup requires explicit semantics for outstanding sibling leases.
+still uses a single dispatchable effect. [Keyed cancellation](DURABLE.md#cancel-and-compensate-a-keyed-parent)
+revokes outstanding leases and corrects local writes. External cleanup remains
+specific to the separate shipping profile.
 
 ## Reproduce the tests
 

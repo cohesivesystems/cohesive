@@ -1,6 +1,7 @@
 //! PostgreSQL publication of the keyed interpreter's journal and runnable set.
 //! Independent branches evaluate on private projections. Only a validated
 //! projection can replace the shared repository at its observed generation.
+mod cancel;
 use super::*;
 use crate::host::journal::{restore, seal};
 use sqlx::{PgConnection, PgPool};
@@ -12,6 +13,7 @@ fn db(e: sqlx::Error) -> String {
 #[derive(serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 enum Worker {
+    Cancel(String),
     Claim(i32),
     Run(i64),
 }
@@ -139,6 +141,8 @@ impl Runtime {
     /// compact or deliver a registered signal. Claim with {"claim":lease_ms}
     /// and execute with {"run":fence}. Use parent "*" only to claim across
     /// all parents. A null claim means no matching ready branch.
+    /// A parent with a keyed finalizer accepts {"cancel":capture} using
+    /// the immutable capture from the first advance ticket.
     /// # Errors
     /// Rejects stale leases, conflicting observations, wrong bindings,
     /// invalid journals and database errors. Retry uncertain runs by fence.
@@ -161,7 +165,12 @@ impl Runtime {
             &serde_json::to_string(&(&live.app.revision, &live.queries.pins))
                 .map_err(|e| e.to_string())?,
         );
+        let mut cancel_capture = None;
         let (fence, external) = match worker {
+            Ok(Some(Worker::Cancel(capture))) => {
+                cancel_capture = Some(capture);
+                (None, None)
+            }
             Ok(Some(Worker::Claim(ms))) => return claim(pool, repo, parent, &binding, ms).await,
             Ok(Some(Worker::Run(token))) => (Some(token), None),
             _ => {
@@ -214,7 +223,7 @@ impl Runtime {
                 .await
                 .map_err(db)?
                 .ok_or("unknown repository or changed binding")?;
-            let stored = raw.map(|s| restore(s.as_bytes())).transpose()?;
+            let (stored, mut cancellations) = cancel::decode(raw)?;
             let mut delivery = external.clone();
             if let Some(token) = fence {
                 let (body, done, now): (String, bool, i64) = sqlx::query_as(
@@ -244,7 +253,35 @@ impl Runtime {
                     delivery = Some(job);
                 }
             }
-            let (status, update) = live.activate(parent, stored, delivery).await?;
+            let (mut status, update) = if let Some(receipt) = cancellations.get(parent) {
+                if cancel_capture
+                    .as_ref()
+                    .is_some_and(|pin| pin != &receipt.capture)
+                {
+                    return Err("stale cancellation capture".into());
+                }
+                if matches!(delivery, Some(Delivery::Resume { .. })) {
+                    // A previously committed signal may be retried after
+                    // cancellation. Replay consumes only an exact duplicate.
+                    let history = stored.ok_or("missing cancellation history")?;
+                    let states = live.restore(&history, parent, &mut delivery).await?;
+                    if delivery.is_some() {
+                        return Err("parent cancelled".into());
+                    }
+                    let state = states.get(parent).ok_or("missing cancelled instance")?;
+                    (state.status(parent, &live.app.revision)?, None)
+                } else {
+                    live.activate(parent, stored, delivery).await?
+                }
+            } else if let Some(capture) = &cancel_capture {
+                let (reply, history, receipt) = live
+                    .cancel(parent, capture, stored.ok_or("unknown parent")?)
+                    .await?;
+                cancellations.insert(parent.to_owned(), receipt);
+                (reply, Some(history))
+            } else {
+                live.activate(parent, stored, delivery).await?
+            };
             if !locked {
                 let current: i64 = sqlx::query_scalar(
                     "SELECT version FROM cohesive_keyed WHERE repo=$1 FOR UPDATE",
@@ -261,6 +298,14 @@ impl Runtime {
                     continue;
                 }
             }
+            let reply = if let Some(receipt) = cancellations.get(parent) {
+                cancel::terminal(&mut status);
+                let mut reply = json!(status);
+                reply["cancellation"] = json!(receipt);
+                reply
+            } else {
+                json!(status)
+            };
             if let Some(history) = update {
                 if let Some(token) = fence {
                     let n = sqlx::query(
@@ -281,14 +326,14 @@ impl Runtime {
                 }
                 sqlx::query("UPDATE cohesive_keyed SET version=version+1,history=$2 WHERE repo=$1")
                     .bind(repo)
-                    .bind(seal(&history)?)
+                    .bind(cancel::encode(history, cancellations)?)
                     .execute(&mut *tx)
                     .await
                     .map_err(db)?;
                 publish(&mut tx, repo, &status).await?;
             }
             tx.commit().await.map_err(db)?;
-            return Ok(json!(status));
+            return Ok(reply);
         }
         unreachable!("the locked attempt cannot conflict")
     }

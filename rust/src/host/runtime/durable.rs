@@ -497,6 +497,14 @@ impl Runtime {
     pub async fn resume(self, dir: &Path, instance: &str, input: &[u8]) -> Result<Json, String> {
         let live = self.into_durable()?;
         check_instance(instance)?;
+        if live
+            .app
+            .ops
+            .iter()
+            .any(|op| matches!(&op.action,Action::Workflow(program) if program.has_correction()))
+        {
+            return Err("keyed finalizers require PostgreSQL resume".into());
+        }
         let delivery = decode_delivery::<Delivery>(input)?;
         let storage = Storage::lock(dir, "application")?;
         let (reply, update) = live.activate(instance, storage.read()?, delivery).await?;

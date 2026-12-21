@@ -9,6 +9,7 @@ from Runtime import CLI, RUNTIME, run, write_model
 
 
 def build(directory):
+    run("lake", "build", "Examples.Shared.DurablePacking")
     app = directory / "packing.cohesive"
     run(CLI, "build", "Examples/DurablePacking.lean", app)
     run(RUNTIME, "stdio", app, error="requires journal resume")
@@ -762,3 +763,169 @@ def check_keyed_postgres(app, deployment, env, seed):
         assert state["outcome"] == ("Unavailable" if expired else "Packed"), state
         assert claim() is None
     print("PostgreSQL keyed branch recovery, concurrent joins, fencing, timers and scans passed")
+
+    # Existing applications must never acquire implicit cancellation semantics.
+    repo = "ordinary"
+    ticket = send(start)["next"]["advance"]
+    send({"cancel": ticket["capture"]}, error="no keyed cancellation contract")
+    assert claim()
+
+    app = app.parent / "cancellable.cohesive"
+    source = deployment.parent.parent / "CancellablePacking.lean"
+    run(CLI, "build", source, app)
+
+    # Reject malformed links before admitting any forward work.
+    for field, value, diagnostic in [
+        ("cancellation", "detach", "unsupported keyed compensation"),
+        ("returned", "Other", "terminal contract"),
+        ("process", {"id": "fulfillment/release-reservation", "revision": 2}, "unresolved target"),
+    ]:
+        model = json.loads(app.read_bytes())["model"]
+        model["workflows"][0][1]["finalizer"]["cancellationFinalizer"]["child"][field] = value
+        invalid = app.parent / "bad-finalizer.cohesive"
+        write_model(invalid, model)
+        run(RUNTIME, "explain-queries", invalid, deployment, error=diagnostic)
+
+    def dispatch(message=start, parent="A"):
+        """Start an isolated attempt and return its pinned cancellation request."""
+        initial = send(message, parent=parent)
+        capture = initial["next"]["advance"]["capture"]
+        job = send({"claim": 30000}, parent=parent)
+        send({"run": job["run"]}, parent=parent)
+        return {"cancel": capture}
+
+    def pair():
+        """Lease the X and Y branches in deterministic source order."""
+        return sorted([claim(), claim()], key=lambda j: j["delivery"]["execute"]["position"])
+
+    repo = "early"
+    capture = send(start)["next"]["advance"]["capture"]
+    early = claim()
+    cancelled = send({"cancel": capture})
+    assert cancelled["cancellation"]["positions"] == []
+    send({"run": early["run"]}, error="stale branch lease")
+    assert send(start) == cancelled and claim() is None
+
+    repo = "partial"
+    cancel = dispatch()
+    x, y = pair()
+    execute(x)
+    send({"cancel": "wrong"}, error="stale cancellation capture")
+    assert units("X") == 2
+    cancelled = send(cancel)
+    assert cancelled["cancellation"] == {"capture": cancel["cancel"], "positions": [0],
+                                         "outcome": "cancelled"}
+    assert not {"positions", "children", "next", "waiting"}.intersection(cancelled)
+    send({"run": y["run"]}, error="stale branch lease")
+    assert execute(x) == send(cancel) == send() == cancelled
+    assert units("X") == units("Y") == 0 and claim() is None
+
+    repo = "joined"
+    cancel = dispatch()
+    x, y = pair()
+    execute(x)
+    execute(y)
+    execute(claim())
+    later = claim()
+    send("compact")
+    cancelled = send(cancel)
+    assert cancelled["cancellation"]["positions"] == [2, 0]
+    assert units("X") == units("Y") == 0
+    send({"run": later["run"]}, error="stale branch lease")
+    assert send({"read": {"method": "pick", "id": "X"}})["read"]["orderId"] == ""
+
+    # A competing entry either commits before cancellation or loses its lease.
+    # In both histories the final projection must be empty.
+    repo = "competing"
+    cancel = dispatch()
+    x, y = pair()
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        entry = workers.submit(subprocess.run,
+            [RUNTIME, "resume-pg", app, repo, "A", deployment, pins],
+            input=json.dumps({"run": x["run"]}), env=settings, text=True,
+            capture_output=True, timeout=20)
+        cancelled = send(cancel)
+        attempt = entry.result()
+    if attempt.returncode:
+        assert "stale branch lease" in attempt.stderr, attempt.stderr
+        assert cancelled["cancellation"]["positions"] == []
+    else:
+        assert cancelled["cancellation"]["positions"] == [0]
+    assert units("X") == 0 and claim() is None
+
+    repo = "decline"
+    cancel = dispatch({"start": {"method": "packByChild", "body": body | {"capacity": 1}}})
+    x, y = pair()
+    execute(x)
+    assert send(cancel)["cancellation"]["positions"] == []
+    assert units("X") == 0
+
+    repo = "suspended"
+    due = time_ns() // 1_000_000 + 120000
+    cancel = dispatch({"start": {"method": "confirmPacking",
+                                  "body": body | {"opensAt": 0, "dueAt": due}}})
+    x, y = pair()
+    execute(x)
+    execute(claim())
+    wait = execute(claim())["children"][0]
+    send("compact")
+    assert send(cancel)["cancellation"]["positions"] == [0]
+    observed = {"delivered": {"contract": wait["wait"]["signal"]["contract"], "at": due}}
+    send({"resume": wait["resume"] | {"observation": observed}}, error="parent cancelled")
+    assert units("X") == 0 and claim() is None
+
+    repo = "acknowledged"
+    cancel = dispatch({"start": {"method": "confirmPacking",
+                                  "body": body | {"opensAt": 0, "dueAt": due}}})
+    x, y = pair()
+    execute(x)
+    execute(claim())
+    wait = execute(claim())["children"][0]
+    scan = {"resume": wait["resume"] | {"observation": observed}}
+    send(scan)
+    cancelled = send(cancel)
+    assert send(scan) == cancelled and units("X") == 0
+
+    repo = "terminal"
+    cancel = dispatch()
+    x, y = pair()
+    execute(x)
+    execute(y)
+    execute(claim())  # Dispatch the second X after the join.
+    assert execute(claim())["outcome"] == "Packed"
+    assert claim() is None
+    send(cancel, error="parent already terminal")
+    assert units("X") == 5
+
+    repo = "owners"
+    cancel = dispatch()
+    x, y = pair()
+    execute(x)
+    other = dispatch(parent="B")
+    b = sorted([send({"claim": 30000}, parent="B") for _ in range(2)],
+               key=lambda j: j["delivery"]["execute"]["position"])
+    send({"run": b[0]["run"]}, parent="B")
+    assert units("X") == 4
+    send(cancel)
+    assert units("X") == 2
+    send("compact", parent="B")
+    assert send(cancel)["cancellation"]["outcome"] == "cancelled" and units("X") == 2
+    send(other, parent="B")
+    assert units("X") == 0
+
+    # The second correction refuses after Y succeeded on the private projection.
+    # Compile an alternate verified Lean transition to exercise atomic rollback.
+    repo = "reconcile"
+    refusal = app.parent / "Refusal.lean"
+    refusal.write_text(source.read_text().replace(
+        "require slot.orderId", "require cmd.units <= 1 else .conflict\n    require slot.orderId"))
+    run(CLI, "build", refusal, app)
+    cancel = dispatch()
+    x, y = pair()
+    execute(x)
+    execute(y)
+    status = send(cancel)
+    assert status["cancellation"]["outcome"] == {"reconcile": {"position": 0, "reason": "Conflict"}}
+    assert send(cancel) == status and claim() is None
+    assert [units("X"), units("Y")] == [2, 1]
+    print("Keyed cancellation, lease fencing, correction ownership and reconciliation passed")

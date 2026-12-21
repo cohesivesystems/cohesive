@@ -8,7 +8,7 @@ out="$PWD/rust/target"
 export PATH="$out/release:$PATH"
 (
   cd lean
-  lake build Examples.FreightHttp
+  lake build Examples.FreightHttp Examples.Shared.DurablePacking
   for entry in Examples/*.lean; do
     name="$(basename "$entry" .lean | tr '[:upper:]' '[:lower:]')"
     case "$name" in
@@ -19,7 +19,7 @@ export PATH="$out/release:$PATH"
       availability|demand|history|picking) continue ;; # Shared query definitions, no main.
       benchmark) continue ;; # Shared application. Two entry points below.
       benchmarkdeployment) cohesive deployment "$entry" "$out/benchmark.cohesive" ;;
-      orderqueries|durablepacking|benchmarkapplication) cohesive build "$entry" "$out/$name.cohesive" ;;
+      orderqueries|durablepacking|cancellablepacking|benchmarkapplication) cohesive build "$entry" "$out/$name.cohesive" ;;
       queries|reservationavailability|activedemand|demandpage|reservationpage|stockpage) cohesive query "$entry" "$out/$name.cohesive" ;;
       *) cohesive build --browser "$entry" "$out/$name.cohesive" ;;
     esac

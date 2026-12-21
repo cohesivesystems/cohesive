@@ -29,6 +29,7 @@ app="$work/packing.cohesive"
 binding=Examples/Placement/sqlite.json
 pins="$work/pins.json"
 mkdir "$work/journal"
+lake build Examples.Shared.DurablePacking
 cohesive build Examples/DurablePacking.lean "$app"
 cohesive-runtime explain-queries "$app" "$binding" > "$work/plans.json"
 python3 - "$work/plans.json" "$pins" <<'PY'
@@ -122,7 +123,7 @@ the read shows five units. To automate the whole pass, follow the parent's
 
 ## Suspend a child until a scan
 
-In [confirmReservation](../lean/Examples/DurablePacking.lean) each reservation
+In [confirmReservation](../lean/Examples/Shared/DurablePacking.lean) each reservation
 updates its slot, commits a checkpoint, waits for the scan window to open,
 then needs a warehouse scan by its deadline.
 
@@ -386,11 +387,58 @@ tickets in one transaction. A competing publication forces a fresh replay
 under the repository lock. Keep all parents sharing entities in the same
 repository. This prototype serializes commits and rewrites the shared
 journal. Use `"compact"` to bound the replay tail. Completed fences remain
-in the work table for retries. There is no retention collector, arbitrary
-nested child execution or cancellation of an active keyed batch.
+in the work table for retries. The adapter has no retention collector or arbitrary nested child execution.
 
 From `lean/`, put both binaries on PATH and run
 `python3 Tests/Queries.py --live --postgres` with Docker and
 `postgres:16-alpine` available. The packing tests start a new process per
 operation and cover overlapping claims, lost workers, repeated completions,
 shared parents, checkpoint recovery, scans and expiry.
+
+## Cancel and compensate a keyed parent
+
+[CancellablePacking](../lean/Examples/CancellablePacking.lean) opts into
+the `cohesive/keyed-compensation` v1 finalizer contract. Build it in place
+of DurablePacking in the setup above, generate its query pins and use a
+fresh repository name with `resume-pg`. Keep the initial
+`next.advance.capture` from the start reply. The following request cancels
+a running parent, including one with leased or suspended children.
+
+```sh
+printf '{"cancel":"%s"}\n' "$capture" | packing_pg order-A
+```
+
+The repository lock orders cancellation against publication. If a worker
+committed first, its accepted write participates in cleanup. If cancellation
+committed first, the worker loses its fence. Unstarted children and entry
+declines have no write to correct. A terminal parent rejects cancellation.
+A repeated request with the same capture returns the recorded disposition.
+The driver also recognizes previously committed signal and worker retries.
+New observations cannot revive the parent.
+
+The [linker](src/plan/application/process/correction.rs) admits a single
+entry transition with a distinct refusal result. The private cleanup workflow
+must use one transition on the same entity and key. Its fields come from
+the frozen child input and its return and failure cases must match the
+declared contract. Both calls are bound before any work runs. The example
+subtracts only the units belonging to each accepted occurrence. See the
+[Lean proofs](../lean/Examples/Proofs/Cancellation.lean) for the remaining
+quantity and owner checks.
+
+The [driver](src/host/runtime/durable/postgres/cancel.rs) visits eligible
+positions in reverse batch and source order. It commits the corrected
+checkpoint, cancellation receipt and queue removal in one transaction.
+Inspect `cancellation.outcome` in the reply.
+
+* `"cancelled"` means every listed position was corrected.
+* `{"reconcile":{"position":0,"reason":"Conflict"}}` means a correction
+  refused. The original writes remain intact, including any positions
+  whose correction provisionally succeeded. The parent stops. An operator
+  must resolve the conflict separately.
+
+Storage or execution errors abort publication. Retry the same capture
+after an uncertain response. Cancellation runs synchronously under the
+repository lock. This profile excludes external effects, multi-write
+children, detached cleanup and suspending finalizers. Older workers cannot
+read a repository containing cancellation receipts. Deploy compatible
+workers before using the new profile.
