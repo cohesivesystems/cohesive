@@ -51,7 +51,8 @@ fn publication_admission_matches_lean() -> Result<(), String> {
         let mut full = PublicationCatalog::empty()?;
         assert!(load(&base, &full).is_err());
         full.register(&profile(&base).to_string(), Ok::<Fixture, String>)?;
-        load(&base, &full)?;
+        let expected: Value = serde_json::from_str(lines.next().unwrap()).unwrap();
+        assert_eq!(load(&base, &full)?.streams(), expected);
         for fact in profile(&base)["capabilities"]["guarantees"]
             .as_array()
             .unwrap()

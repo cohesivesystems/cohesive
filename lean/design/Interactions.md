@@ -651,6 +651,12 @@ reads the existing warehouse change projection directly. The
 [change flow](../Examples/Proofs/TemporalChanges.lean) can share that
 projection with the review subscription or run without an HTTP view.
 `StreamRelation.events` pins a typed publication site for event flows.
+[Subscription inputs](Subscriptions.md#query-a-subscription-input) use
+`Stream.changes` for complete mutations, including inserts and deletes.
+Each unfiltered scan drives all impact flows for that role. The same
+`StreamRelation` can project the images for temporal analysis while the
+maintenance graph retains the original mutation. The channel supplies
+delivery and settlement independently of the observation.
 A raw event scan supports queries but cannot establish the publisher for a
 destination. `StreamRelation.query` exposes the same selection over ordinary
 snapshot payloads. `singleton_eq_query` proves agreement on one admitted row.

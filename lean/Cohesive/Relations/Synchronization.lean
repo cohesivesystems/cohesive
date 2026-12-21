@@ -1,5 +1,6 @@
 import Cohesive.Relations.Feed
 import Cohesive.Relations.Migration
+import Cohesive.Relations.Temporal
 
 /-!
 # Incremental maintenance of rooted relations
@@ -248,8 +249,11 @@ private def collectionAt (name : String) : Shape → Except String Shape
 private def site (owner : IR.Ref) (role : String) (input := "") : IR.Ref :=
   ⟨(Lean.toJson [owner.id, role, input]).compress, owner.revision⟩
 
-private def feedNode (stream : IR.Ref) (name : String) :=
-  Node.changes (site stream "feed" name)
+-- Keep the actual scans with the linked ports. Both placement and
+-- inspection use these same sources, including shared migration inputs.
+private structure Linked where
+  scans : Std.TreeMap String StreamRelation
+  graph : Array Computation × Array Flow
 
 private def receiptNode (scope : IR.Ref) (name : String) :=
   Node.subscription (site scope "settle" name)
@@ -260,7 +264,7 @@ private def connect (id : IR.Ref) (source destination : Node) (location : String
 
 private def derive (db : Shape) (catalogRef : IR.Ref) (plans : List (Wire.RootedSpec × Shape))
     (consumer : Option Subscription) :
-    Except String (Array Computation × Array Flow) := do
+    Except String Linked := do
   let first :: _ := plans | throw "missing synchronization projection"
   -- Independent consumers share feed identities but own distinct publication
   -- and settlement nodes. An unbound graph shows all possible receipts.
@@ -276,7 +280,7 @@ private def derive (db : Shape) (catalogRef : IR.Ref) (plans : List (Wire.Rooted
   let mut nodes : Array Computation := #[{
     node := snapshot, outputs := #[{ boundary := .snapshot snapshot, payload := catalog }] }]
   let mut links := #[]
-  let mut feeds : Std.HashSet String := {}
+  let mut scans : Std.TreeMap String StreamRelation := {}
   let mut commitInputs : Array Sink := #[]
   let mut receipts : Array Source := #[]
   for (q, output) in plans do
@@ -285,16 +289,20 @@ private def derive (db : Shape) (catalogRef : IR.Ref) (plans : List (Wire.Rooted
     let project := Node.transform q.target
     let sink := Node.materialization q.target
     let mut changes : Array Sink := #[]
-    for (input, _) in q.sources do
+    for (input, owner) in q.sources do
       let name := input.name
-      let row ← collectionAt name db
-      let images := some (Contract.object (.field "before" (.optional row)
-        (.field "after" (.optional row) .nil)))
-      let feed := feedNode stream name
+      let prior := scans[name]?
+      let scan ← match prior with
+        | some prior => pure prior
+        | none => do
+          let row ← collectionAt name db
+          pure (StreamRelation.scan (.changes ⟨site stream "feed" name, row, input.key, owner⟩))
+      let feed := Node.stream scan.source
       let boundary := Boundary.occurrence feed
-      if !feeds.contains name then
-        feeds := feeds.insert name
-        nodes := nodes.push { node := feed, outputs := #[{ boundary, payload := images }] }
+      if prior.isNone then
+        scans := scans.insert name scan
+        nodes := nodes.push {
+          node := feed, outputs := #[{ boundary, payload := some (.object scan.source.fields) }] }
         if settlement.required name then
           let subscriber := receiptNode scope name
           nodes := nodes.push {
@@ -302,7 +310,7 @@ private def derive (db : Shape) (catalogRef : IR.Ref) (plans : List (Wire.Rooted
           receipts := receipts.push { boundary := .message subscriber, payload := progress }
           links := links.push (connect (site scope "receipt" name) publish subscriber first.1.source
             Wire.Runtime.receiptRequirements)
-      changes := changes.push { boundary, payload := images }
+      changes := changes.push { boundary, payload := some (.object scan.result) }
       links := links.push (connect (site q.target "change" name) feed impact q.source
         (demand.changes name))
     -- Every selected root produces one replacement or a tombstone, even
@@ -329,18 +337,18 @@ private def derive (db : Shape) (catalogRef : IR.Ref) (plans : List (Wire.Rooted
       connect (site q.target "contributions") project sink q.source,
       connect (site q.target "stage") sink publish q.source]
   if let .selected names := settlement then
-    if names.isEmpty || names.eraseDups != names || names.any (!feeds.contains ·) then
+    if names.isEmpty || names.eraseDups != names || names.any (!scans.contains ·) then
       throw "expected distinct known settlement inputs"
   nodes := nodes.push {
     node := publish, inputs := commitInputs,
     outputs := receipts }
   let flows ← (Flow.link scope nodes links.toList).mapError (Lean.toJson · |>.compress)
-  return (nodes, flows)
+  return ⟨scans, nodes, flows⟩
 
 /-- Lower the projections once and link the typed flows before admitting
 a deployment. The wire representation stores only their executable roots. -/
 private def compile (consumer : Option Subscription) : Synchronization →
-    Except String (Wire.Runtime.MaintenanceGraph × Array Computation × Array Flow)
+    Except String (Wire.Runtime.MaintenanceGraph × Linked)
   | @view db result q id source => do
     let spec ← (← q.mapping id.id id.revision source).lower
     unless spec.lookups.isEmpty do throw "maintenance requires an unfiltered view"
@@ -353,12 +361,12 @@ private def compile (consumer : Option Subscription) : Synchronization →
 
 /-- Inspect a transformation before selecting a consumer. -/
 def graph (m : Synchronization) : Except String (Array Computation × Array Flow) :=
-  Prod.snd <$> compile none m
+  (·.2.graph) <$> compile none m
 
 end Synchronization
 
 private def Subscription.compile (s : Subscription) :
-    Except String (Wire.Runtime.Subscription × Array Computation × Array Flow) := do
+    Except String (Wire.Runtime.Subscription × Synchronization.Linked) := do
   checkName "name" s.name
   checkName "source" s.source
   unless Flow.validRef s.target do throw "invalid subscription revision"
@@ -377,7 +385,49 @@ def Subscription.lower (s : Subscription) : Except String Wire.Runtime.Subscript
 /-- Inspect the linked consumer graph. Cursor-only subscriptions have no
 provider settlement flow. All destinations still share one publication. -/
 def Subscription.graph (s : Subscription) : Except String (Array Computation × Array Flow) :=
-  Prod.snd <$> s.compile
+  (·.2.graph) <$> s.compile
+
+/-- One unfiltered scan per logical input, in name order. Consumers sharing
+a source see the same occurrences even if their settlement policies differ. -/
+def Subscription.streams (s : Subscription) : Except String (List (String × StreamRelation)) := do
+  return (← s.compile).2.scans.toList
+
+/-- Portable inspection of the linked sources. Schemas remain in the rooted mappings. -/
+def Subscription.streamRefs (s : Subscription) : Except String Lean.Json := do
+  return Lean.Json.mkObj ((← s.streams).map fun (name, scan) => (name, Lean.toJson scan.source))
+
+/-- The original source catalog, before projection or physical mapping. -/
+def Synchronization.catalog : Synchronization → Shape
+  | @view db .. | @migration db .. => db
+
+/-- Resolve a typed source role to the scan used by maintenance. A path to
+an unused catalog collection cannot manufacture a new stream. -/
+def Subscription.changes (s : Subscription) (path : Path s.maintain.catalog (.collection row)) :
+    Except String StreamRelation := do
+  let some name := path.directName | throw "expected a direct subscription input"
+  let some scan := (← s.compile).2.scans[name]? | throw s!"unused subscription input {name}"
+  return scan
+
+/-- Compose a typed observation without weakening the complete images used
+for maintenance. The catalog path fixes the input type before linking. -/
+def Subscription.changesThrough (s : Subscription) (path : Path s.maintain.catalog (.collection row))
+    (stage : Transform (Storage.changeFields row) result) : Except String StreamRelation := do
+  let scan ← s.changes path
+  if h : Storage.changeFields row = scan.result then return scan.through (h ▸ stage)
+  throw "subscription change layout mismatch"
+
+/-- Bind a catalog role once for a batch of committed mutations. Supply
+each occurrence token and both logical times independently of feed progress. -/
+def Subscription.observeChanges (s : Subscription) (path : Path s.maintain.catalog (.collection row))
+    (scope : IR.Ref) (partition : String) :
+    Except String (String → Temporal.Time → Rooted.Change row → Temporal.Occurrence) := do
+  let scan ← s.changes path
+  if h : Storage.changeFields row = scan.source.fields then
+    return fun occurrence time change =>
+      let (before, after) := change.images
+      let value : Record (Storage.changeFields row) := (before, after, ())
+      ⟨scope, partition, occurrence, time, scan.source, h ▸ value⟩
+  throw "subscription change layout mismatch"
 
 private def Portable.Wire.Runtime.Subscription.inputs (spec : Wire.Runtime.Subscription) :
     List Wire.MappingSource :=
@@ -451,18 +501,14 @@ structure FeedAssessment where
 def FeedAssessment.accepted (a : FeedAssessment) : Bool :=
   a.channel.selected?.isSome && a.gaps.isEmpty
 
-private def assessInput (spec : Wire.Runtime.Subscription) (flows : Array Flow)
+private def assessInput (spec : Wire.Runtime.Subscription) (linked : Synchronization.Linked)
     (store : PublicationBinding) (resource input : String) (feed : Option String) (provider : IR.Ref)
     (delivery : FeedDelivery) : Except String FeedAssessment := do
   let publication := store.resource
-  let catalog ← match spec.maintain with
-    | .view q => pure q.target
-    | .migration (first :: _) => pure first.sourceSchema
-    | .migration [] => throw "missing migration destination"
-  let stream := Synchronization.site catalog "stream" spec.source
-  let origin := Synchronization.feedNode stream input
+  let some scan := linked.scans[input]? | throw s!"missing change stream for {input}"
+  let origin := Node.stream scan.source
   let destination := Synchronization.receiptNode spec.target input
-  let directions := flows.filter fun f =>
+  let directions := linked.graph.2.filter fun f =>
     f.declaration.origin == origin || f.declaration.destination == destination
   let receipt := directions.filter (·.declaration.destination == destination)
   let branches := spec.inputs.countP (·.name == input)
@@ -483,21 +529,21 @@ private def assessInput (spec : Wire.Runtime.Subscription) (flows : Array Flow)
 private def Subscription.plan (s : Subscription)
     (placement : Wire.Runtime.SubscriptionPlacement ChangeFeedProvider) :
     Except String (Wire.Runtime.SubscriptionDeployment × List FeedAssessment) := do
-  let (spec, _, flows) ← s.compile
+  let (spec, linked) ← s.compile
   let multiple := match spec.maintain with
     | .view _ => false
     | .migration ms => ms.length > 1
   let feedback := spec.inputs.any fun i => spec.settlement.required i.name
   let publication ← placement.publication.resolve multiple feedback
   checkName "publication resource" publication.resource
-  let assess := assessInput spec flows publication
+  let assess := assessInput spec linked publication
   match placement.source with
   | .postgres source =>
     checkName "source resource" source
     if source == publication.resource && publication.adapter.profile.capabilities.resourceKind != "postgres" then
       throw s!"mixed feed providers for {source}"
     if let .selected _ := s.settlement then throw "retained catalog requires uniform settlement"
-    let inputs := (spec.inputs.map (·.name)).eraseDups.mergeSort
+    let inputs := linked.scans.keys
     let decisions ← inputs.mapM fun input =>
       assess source input none ⟨"postgres/retained-catalog", 2⟩ Wire.Runtime.retainedDelivery
     return (⟨spec, ⟨.postgres source, placement.publication⟩⟩, decisions)

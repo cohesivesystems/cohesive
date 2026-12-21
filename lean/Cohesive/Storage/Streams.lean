@@ -58,16 +58,41 @@ def UpdateProjection.observe (stream : UpdateProjection) (before after : List (S
     return (column.label, ← read row column.field)
   return some values
 
+/-- A complete mutation input of a maintained relation. The logical role
+owns the stream identity. Row identity can be local to a parent and must
+never be used as the identity of a particular mutation. -/
+structure ChangeInput where
+  /-- Stable reference scoped by catalog revision, logical source and role. -/
+  target : IR.Ref
+  /-- Complete logical row, including columns omitted by the destination. -/
+  row : Shape
+  /-- Direct identity column. -/
+  key : String
+  /-- Scope of a child key. Moves preserve both owner images. -/
+  owner? : Option String
+  deriving BEq
+
+/-- Insert, update and delete share a layout. Absence of both images is invalid. -/
+def changeFields (row : Shape) : Shape :=
+  .field "before" (.optional row) (.field "after" (.optional row) .nil)
+
 section
+-- The maintenance roots own the input schema and key scope. As with
+-- published events, a stream reference never duplicates its declaration.
+local instance : Lean.ToJson ChangeInput := ⟨fun c => Lean.toJson c.target⟩
+
 -- The linked transition owns the canonical payload schema. Keep the full
 -- contract through Lean admission, then project only its exact reference.
 local instance : Lean.ToJson EventContract :=
   ⟨fun e => Lean.toJson (IR.Ref.mk e.id e.revision)⟩
 
 /-- A stream describes immutable occurrences independently of their storage.
-Updates observe two row images. Publications observe named facts from all
+Changes preserve full images. Updates filter and project pairs of rows.
+Publications observe named facts from all
 eligible commands or one exact producer, in transition emission order. -/
 inductive Stream where
+  /-- Every insert, replacement and deletion of one logical catalog input. -/
+  | changes : ChangeInput → Stream
   /-- Occurrences selected from committed row changes. -/
   | updates : UpdateProjection → Stream
   /-- Named event contract, optionally restricted to one exact transition. -/
@@ -75,15 +100,16 @@ inductive Stream where
   deriving BEq, Lean.ToJson
 end
 
-/-- Updates have a projection identity. Published facts inherit the event identity. -/
+/-- A change identifies a catalog role, an update a projection and a publication an event. -/
 def Stream.target : Stream → IR.Ref
+  | .changes c => c.target
   | .updates change => change.target
   | .published event _ => ⟨event.id, event.revision⟩
 
 /-- Only a publication can select an exact emitting transition. -/
 def Stream.publisher? : Stream → Option IR.Ref
   | .published _ producer => producer
-  | .updates _ => none
+  | .changes _ | .updates _ => none
 
 /-- The stable ordered layout of a committed change projection. -/
 def ChangeColumn.layout (columns : List ChangeColumn) : Shape :=
@@ -92,6 +118,7 @@ def ChangeColumn.layout (columns : List ChangeColumn) : Shape :=
 /-- The logical row type excludes occurrence identity and time. Both are
 retained separately, even when the query projects away every field. -/
 def Stream.fields : Stream → Shape
+  | .changes c => changeFields c.row
   | .published event _ => event.fields
   | .updates u => ChangeColumn.layout u.columns
 

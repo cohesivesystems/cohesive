@@ -149,6 +149,12 @@ impl SubscriptionWorker {
         })
     }
 
+    /// Inspect logical stream references by input name without resolving any
+    /// connection. Multiple destinations over one input share a single scan.
+    pub fn streams(&self) -> Json {
+        self.plan.streams(&self.stream)
+    }
+
     /// Source domains and the publication resource. Independent feeds contribute
     /// one domain per feed in ID order, so a shared domain can appear repeatedly.
     pub fn resources(&self) -> (Vec<&str>, &str) {

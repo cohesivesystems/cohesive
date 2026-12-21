@@ -82,6 +82,9 @@ impl Flow {
                 .ok_or_else(|| format!("unknown operation {}@{}", target.id, target.revision))
         };
         let (source, enums, producer) = match &spec.stream {
+            Stream::Changes(_) => {
+                return Err("complete changes require a maintenance subscription".into());
+            }
             Stream::Published(event, Some(producer)) => {
                 let slot = resolve(producer)?;
                 let Action::Command(op) = &app.ops[slot].action else {
@@ -169,6 +172,9 @@ impl Flow {
         raw: Json,
     ) -> Check<Work> {
         let fields = match stream {
+            infra::Stream::Changes(_) => {
+                return Err("complete changes require a maintenance subscription".into());
+            }
             infra::Stream::Published(event, _) => {
                 let envelope: NamedEvent<String, super::Object> =
                     serde_json::from_value(raw).map_err(|_| "malformed flow event")?;
@@ -228,7 +234,7 @@ mod tests {
         let fixture: Json = serde_json::from_str(include_str!("storage_vectors.json")).unwrap();
         let bytes = crate::package(&fixture["model"].to_string()).unwrap();
         let app = Application::load(bytes.as_bytes()).unwrap();
-        let spec: infra::FlowPlan = serde_json::from_value(json!({
+        let mut spec: infra::FlowPlan = serde_json::from_value(json!({
             "target":{"id":"test/refund","revision":1},
             "stream":{"published":[{"id":"fulfillment/stock-reserved","revision":1},
                                      {"id":"fulfillment/reserve","revision":2}]},
@@ -257,6 +263,12 @@ mod tests {
         assert!(
             plan.prepare(&app, &spec.stream, json!({"sku":"a","quantity":7}))
                 .is_err()
+        );
+
+        spec.stream =
+            serde_json::from_value(json!({"changes":{"id":"orders","revision":1}})).unwrap();
+        assert!(
+            matches!(Flow::link(&app, &spec), Err(reason) if reason.contains("maintenance subscription"))
         );
     }
 }

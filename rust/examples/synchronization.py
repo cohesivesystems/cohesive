@@ -49,14 +49,21 @@ def exercise(host, package, search, postgres):
         run([dict(pages[0], changes=[])], "empty synchronization page")
         run([dict(pages[0], changes=pages[0]["changes"] + pages[1]["changes"])], "one bounded feed")
         run([dict(pages[0], changes=[{"input": "unknown"}])], "unknown input")
+        role = pages[0]["changes"][0]["input"]
+        run([dict(pages[0], changes=[{"input": role}])], "expected before or after image")
         # Interleaving another source does not consume this input's retry window.
         assert run(pages[:2] + [pages[0]]) == run(pages[:2])
         return pages, run
 
     load = vectors("--run", "Tests/Nested.lean", "sync")
-    check([host, "mapping-backfill", search], load, [
+    movement, replay = check([host, "mapping-backfill", search], load, [
         {"load/search": roots} for roots in (["A"], ["A", "B"], ["B"], ["B"], ["B"])
     ])
+
+    for image, field in [("before", "loadId"), ("after", "id")]:
+        invalid = deepcopy(movement[:2])
+        invalid[1]["changes"][0][image][field] = ""
+        replay(invalid, f"invalid identity or owner {field}")
 
     model, *split = vectors("Tests/OrderSync.lean")
     def both(*keys):

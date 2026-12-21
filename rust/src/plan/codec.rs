@@ -4294,6 +4294,8 @@ pub(crate) mod infra {
 
     #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
     pub(crate) enum Stream {
+        #[serde(rename = "changes")]
+        Changes(Target),
         #[serde(rename = "published")]
         Published(Target, Option<Target>),
         #[serde(rename = "updates")]

@@ -127,6 +127,11 @@ pub(super) fn link(app: &Application, b: &mut Binding) -> Result<()> {
             return Err(format!("{id}: invalid stream identity or delivery policy"));
         }
         match s {
+            Stream::Changes(_) => {
+                return Err(format!(
+                    "{id}: complete changes require a maintenance subscription"
+                ));
+            }
             Stream::Published(event, producer) => {
                 let mut publishers = app.publishers(event, producer.as_ref()).peekable();
                 if publishers.peek().is_none() {

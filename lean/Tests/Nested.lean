@@ -207,6 +207,7 @@ private def replaySearch : IO Unit := do
 
 def main (args : List String) : IO Unit := do
   let m ← IO.ofExcept (search.mapping "load/search" 2 "test")
+  if args == ["streams"] then return ← IO.println (← IO.ofExcept syncSearch.streamRefs).compress
   if args == ["subscription"] then
     let deployment ← IO.ofExcept (syncSearch.realize {
       source := .postgres "events"

@@ -153,6 +153,9 @@ impl Binding {
                     external.push(s)
                 }
                 infra::Stream::Updates(s) => updates.push(s),
+                // Complete changes are rejected during application admission.
+                // Their pins belong to the maintenance graph.
+                infra::Stream::Changes(_) => continue,
                 infra::Stream::Published(event, producer) => {
                     events.push(json!({"target":event,"producer":producer}))
                 }

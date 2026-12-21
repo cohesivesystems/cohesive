@@ -24,6 +24,7 @@ private def placement (adapter : Adapter PublicationSettings PublicationCapabili
 private def exportCases (consumer : Subscription) : IO Unit := do
   let base ← IO.ofExcept (placement profile >>= consumer.realize)
   IO.println (Lean.toJson base).compress
+  IO.println (← IO.ofExcept consumer.streamRefs).compress
   let facts := profile.profile.capabilities.guarantees
   for fact in facts do
     let weaker := { profile with profile.capabilities.guarantees := facts.erase fact }
@@ -35,4 +36,8 @@ private def exportCases (consumer : Subscription) : IO Unit := do
 #eval show IO Unit from do
   for s in [LoadSearch.changes, OrderSplit.syncOrders] do
     for policy in [Wire.Runtime.SourceSettlement.cursor, .explicit] do
-      exportCases { s with settlement := policy }
+      -- Exercise exact site escaping in a scoped ID, including a literal backslash.
+      let maintain := match s.maintain, policy with
+        | .view q id loc, .cursor => .view q { id with id := "a/é\\t\x08\t\x0c" } loc
+        | m, _ => m
+      exportCases { s with maintain, settlement := policy }

@@ -123,6 +123,15 @@ def syncOrders := subscription "orders" {
   settlement := .explicit
 }
 
+/-- One full change stream feeds both customer extraction and order embedding. -/
+def orderChanges := syncOrders.changes orders
+
+/-- An independent observer can select just the new order. Deletions yield none. -/
+def replacements := syncOrders.changesThrough orders
+  (relation fun c : (Storage.changeFields customers.row) => {
+    select { current := c.after }
+  })
+
 /-- Place continuous maintenance independently of the offline transfer. -/
 def capture : Wire.Runtime.SubscriptionPlacement ChangeFeedProvider := {
   source := .postgres "events"
@@ -147,6 +156,7 @@ end OrderSplit
 def main (args : List String) : IO Unit := do
   match args with
   | [] => IO.println (Lean.toJson (← IO.ofExcept OrderSplit.plan)).compress
+  | ["streams"] => IO.println (← IO.ofExcept OrderSplit.syncOrders.streamRefs).compress
   | ["graph"] =>
     let (nodes, flows) ← IO.ofExcept OrderSplit.syncOrders.graph
     IO.println (Lean.Json.mkObj [("nodes", Lean.toJson nodes), ("flows", Lean.toJson flows)]).compress
@@ -154,4 +164,4 @@ def main (args : List String) : IO Unit := do
   | ["subscription"] => IO.println (Lean.toJson (← IO.ofExcept OrderSplit.deployment)).compress
   | ["subscription", "local"] => IO.println (Lean.toJson (← IO.ofExcept OrderSplit.localDeployment)).compress
   | ["replay"] => IO.println (Lean.toJson (← IO.ofExcept OrderSplit.replay)).compress
-  | _ => throw (IO.userError "expected graph, channels, subscription [local], replay or no argument")
+  | _ => throw (IO.userError "expected streams, graph, channels, subscription [local], replay or no argument")

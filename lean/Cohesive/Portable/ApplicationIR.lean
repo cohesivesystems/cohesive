@@ -215,6 +215,7 @@ table, so only deployment can establish availability of that source. -/
 def Definition.checkStream (app : Definition) (source : Storage.Stream) : Except String Unit := do
   unless validStreamRef source.target do throw s!"invalid stream '{source.target.id}'"
   match source with
+  | .changes c => throw s!"{c.target.id}: complete changes require a maintenance subscription"
   | .published event producer =>
     unless app.entities.any (fun group => group.transitions.any fun t =>
         let doc := t.document

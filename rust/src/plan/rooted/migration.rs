@@ -275,10 +275,13 @@ fn prepare(mappings: Vec<SchemaMapping>, revision: &str) -> Check<(Vec<Extent>, 
 }
 
 #[cfg(feature = "databases")]
-pub(super) fn retained(mappings: Vec<SchemaMapping>, revision: &str) -> Check<Vec<Extent>> {
-    let (extents, _) = prepare(mappings, revision)?;
+pub(super) fn retained(
+    mappings: Vec<SchemaMapping>,
+    revision: &str,
+) -> Check<(Vec<Extent>, Target)> {
+    let (extents, catalog) = prepare(mappings, revision)?;
     inputs(&extents)?;
-    Ok(extents)
+    Ok((extents, catalog))
 }
 
 #[cfg(feature = "host")]

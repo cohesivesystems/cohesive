@@ -57,6 +57,7 @@ def Node.event (event : EventContract) : Node :=
 /-- The logical occurrence boundary is independent of the consuming flow. -/
 def Node.stream : Storage.Stream → Node
   | .published e _ => .event e
+  | .changes c => .changes c.target
   | .updates u => .changes u.target
 
 /-- Orientation relative to the owning computation. -/

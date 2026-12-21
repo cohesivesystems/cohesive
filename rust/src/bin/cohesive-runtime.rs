@@ -46,6 +46,7 @@ async fn subscription(
             .collect::<Result<std::collections::BTreeMap<_, _>, String>>()
     };
     let value = match args {
+        [op] if op == "streams" => worker.streams(),
         [op] if op == "retain" => worker.retain(&retained()?, &delivery()?).await?,
         [op, epoch] if op == "append" => worker.append(&retained()?, epoch, &delivery()?).await?,
         [op] if op == "provision" => {
@@ -57,7 +58,8 @@ async fn subscription(
         [op] if op == "status" => worker.status(&resource(publication)?).await?,
         _ => {
             return Err(
-                "expected subscription FILE retain|append EPOCH|provision|poll|status".into(),
+                "expected subscription FILE streams|retain|append EPOCH|provision|poll|status"
+                    .into(),
             );
         }
     };

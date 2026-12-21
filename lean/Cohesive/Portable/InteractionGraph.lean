@@ -283,7 +283,7 @@ private def consumers (app : IR.Application.Definition) (streams : List Storage.
   -- flow can introduce a projection even without a materialized subscriber.
   let retained := streams.map fun v => (v.stream, some v)
   let direct := sources.filterMap fun s => match s with
-    | .published .. => none
+    | .published .. | .changes _ => none
     | .updates _ => some (s, none)
   for (stream, subscription) in retained ++ direct do
     let id := stream.target.id

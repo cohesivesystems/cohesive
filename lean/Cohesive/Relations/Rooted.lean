@@ -350,7 +350,8 @@ inductive Change (row : Shape) where
   /-- Last known row before removal. -/
   | delete (before : Record row)
 
-private def Change.images : Change row → Option (Record row) × Option (Record row)
+/-- Complete logical before and after images for both replay and stream observation. -/
+def Change.images : Change row → Option (Record row) × Option (Record row)
   | .insert a => (none, some a)
   | .update b a => (some b, some a)
   | .delete b => (some b, none)

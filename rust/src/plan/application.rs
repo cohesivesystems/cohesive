@@ -878,7 +878,7 @@ impl super::infra::Stream {
     pub(crate) fn target(&self) -> &Target {
         match self {
             Self::Updates(s) => &s.target,
-            Self::Published(event, _) => event,
+            Self::Published(target, _) | Self::Changes(target) => target,
         }
     }
 

@@ -11,7 +11,7 @@ import time
 
 from fulfillment.check import temporary_postgres
 from rooted import package_model
-from subscriptions import canonical
+from subscriptions import canonical, check_streams
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -52,6 +52,8 @@ def exercise(bin_dir):
         artifact = Path(temp) / "search.cohesive"
         subprocess.run([bin_dir/"cohesive", "subscription", "Examples/LoadSearchCdc.lean", artifact],
                        cwd=lean, check=True, timeout=120)
+        streams = check_streams(bin_dir/"cohesive-runtime", lean, "Examples/LoadSearchCdc.lean", artifact)
+        assert set(streams) == {"loads", "stops", "facilities"}
         env = dict(os.environ, COHESIVE_RESOURCE_ops=ops, COHESIVE_RESOURCE_directory=uri,
                    COHESIVE_RESOURCE_warehouse=warehouse)
 

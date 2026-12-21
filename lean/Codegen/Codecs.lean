@@ -313,8 +313,9 @@ private def operand (parent ctor : Name) (ty result : Expr) (params : Array Expr
   if ty.isConstOf ``Wire.Runtime.PublicationBinding then return "Box<PublicationBinding>"
   if parent == ``Wire.Runtime.MaintenanceGraph && ty.isConstOf ``Wire.RootedSpec then return "Box<RootedSpec>"
   if parent == ``Wire.Kind && (← isDefEq ty (mkConst ``Wire.Layout)) then return "Box<Shape>"
-  -- Stream.published references the contract already linked from its command.
-  if parent == ``Cohesive.Storage.Stream && ty.isConstOf ``Cohesive.EventContract then return "Target"
+  -- A stream references the contract already linked from a command or rooted mapping.
+  if parent == ``Cohesive.Storage.Stream &&
+      (ty.isConstOf ``Cohesive.EventContract || ty.isConstOf ``Cohesive.Storage.ChangeInput) then return "Target"
   return ← rustType ty params
 
 -- Retain exact persisted tags while avoiding repeated policy names in Rust.

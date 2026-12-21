@@ -219,6 +219,20 @@ def select (r : StreamRelation) (keep : Expr r.result .nil flag)
 def query (r : StreamRelation) : Query r.source.fields r.result :=
   r.transform.over .scan
 
+-- Rooted keys and child owners are required direct text columns. Reject
+-- invalid evidence before any temporal filter or projection can discard it.
+private def hasIdentity (field : String) : (row : Shape) → Record row → Bool
+  | .nil, _ => false
+  | .field name (.scalar .text) rest, (value, tail) =>
+    if name == field then !value.isEmpty else hasIdentity field rest tail
+  | .field _ _ rest, (_, tail) => hasIdentity field rest tail
+
+private def validImages : (s : Stream) → Record s.fields → Bool
+  | .changes c, (before, after, _) =>
+    let valid := fun row => hasIdentity c.key c.row row && c.owner?.all (hasIdentity · c.row row)
+    (before.isSome || after.isSome) && before.all valid && after.all valid
+  | _, _ => true
+
 /-- Preserve both scope and exact producer while selecting from a mixed
 input. Unrelated facts are ignored, matching names with stale revisions fail. -/
 def input (r : StreamRelation) (scope : IR.Ref) (partition : String) (p : Occurrence) :
@@ -229,12 +243,18 @@ def input (r : StreamRelation) (scope : IR.Ref) (partition : String) (p : Occurr
     if e.id != actual.id || owner.any (·.id != producer.id) then return none
     unless e == actual && owner.all (· == producer) do throw .contract
   | .published .., .published _ none => throw .contract
+  | .changes c, .changes actual =>
+    if c.target.id != actual.target.id then return none
+    unless c == actual do throw .contract
   | .updates u, .updates actual =>
     if u.target.id != actual.target.id then return none
     unless u == actual do throw .contract
   | _, _ => return none
   if p.occurrence.trimAscii.isEmpty || p.occurrence.contains '\x00' then throw .missingOccurrence
-  if h : p.stream.fields = r.source.fields then return some (h ▸ p.payload)
+  if h : p.stream.fields = r.source.fields then
+    let payload : Record r.source.fields := h ▸ p.payload
+    unless validImages r.source payload do throw .contract
+    return some payload
   else throw .contract
 
 private def evaluate (r : StreamRelation) (p : Occurrence) (x : Record r.source.fields) :

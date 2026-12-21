@@ -17,6 +17,15 @@ def canonical(value):
     return json.dumps(value, separators=(",", ":"), sort_keys=True, ensure_ascii=False).encode()
 
 
+def check_streams(host, lean, entry, config):
+    # Inspection must work without resource credentials or a running source.
+    expected = subprocess.check_output(
+        ["lake", "env", "lean", "--run", entry, "streams"], cwd=lean, timeout=45)
+    actual = subprocess.check_output([host, "subscription", config, "streams"], env={}, timeout=15)
+    assert json.loads(actual) == json.loads(expected)
+    return json.loads(actual)
+
+
 def exercise(host, lean, package, cases):
     with temporary_postgres("postgres:17-alpine") as (provider, source), \
             temporary_postgres("postgres:17-alpine") as (target, publication), \
@@ -27,6 +36,7 @@ def exercise(host, lean, package, cases):
             config = Path(tmp) / (Path(entry).stem + ".cohesive")
             subprocess.run([host.with_name("cohesive"), "subscription", entry, config],
                            cwd=lean, check=True, timeout=90)
+            streams = check_streams(host, lean, entry, config)
             model = json.loads(config.read_bytes())["model"]
             setup = model["subscription"]
             name = setup["target"]["id"]
@@ -74,6 +84,7 @@ def exercise(host, lean, package, cases):
             compare(initial, 0)
             assert run("provision") == initial
             other = changed(target=dict(setup["target"], id=name + "-reader"), settlement="cursor")
+            assert run("streams", settings=other) == streams
             run("poll", settings=other, error="missing or incompatible subscription")
             compare(run("provision", settings=other), 0)
             run("provision", settings=changed(settlement="cursor"), error="incompatible subscription")

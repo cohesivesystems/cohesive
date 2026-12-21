@@ -4,6 +4,7 @@ import Examples.LoadSearch
 def main (args : List String) : IO Unit := do
   match args with
   | [] | ["subscription"] => IO.println (Lean.toJson (← IO.ofExcept LoadSearch.deployment)).compress
+  | ["streams"] => IO.println (← IO.ofExcept LoadSearch.changes.streamRefs).compress
   | ["channels"] =>
     IO.println (Lean.toJson (← IO.ofExcept (LoadSearch.changes.channels LoadSearch.capture))).compress
-  | _ => throw (IO.userError "expected channels, subscription or no argument")
+  | _ => throw (IO.userError "expected streams, channels, subscription or no argument")

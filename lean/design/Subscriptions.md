@@ -63,6 +63,76 @@ No separately editable edge list, backfill tables or offline MongoDB
 target is needed. Changing the placement leaves the logical subscription
 unchanged. A deployed checkpoint remains tied to its original placement.
 
+## Query a subscription input
+
+Each logical input has one `Stream.changes` and one unfiltered
+`StreamRelation.scan`. In [OrderSplit](../Examples/OrderSplit.lean) both
+customer extraction and order embedding consume the same orders scan.
+The compiler links that scan to both impact operators. A separate observer
+can use the ordinary relational language over its images.
+
+```lean
+def orders : Path Sales (.collection customers.row) := path% orders
+def orderChanges := syncOrders.changes orders
+
+def replacements := syncOrders.changesThrough orders
+  (relation fun c : (Storage.changeFields customers.row) => {
+    select { current := c.after }
+  })
+```
+
+The typed path selects a catalog role. Linking returns an error for an
+unused input. Inserts have only `after`, deletes only `before`, and updates
+have both. A delete yields a row with `current := none` in this projection.
+The maintenance scan always retains both available images so it can
+invalidate the previous owner of a moved child as well as its new owner.
+
+| Identity | Source | Example |
+| --- | --- | --- |
+| Logical stream | Catalog reference, logical source and input role | Sales revision 4, `sales_v4`, `orders` |
+| Subject | Key and any owner in the image | A line ID within its order |
+| Occurrence | Authority, partition, stream and mutation token | Two edits to order 19 have distinct tokens |
+| Delivery | Bound feed and provider progress | PostgreSQL slot position or MongoDB resume token |
+| Publication | Consumer and deployment pin | `orders` and `local-orders` advance independently |
+
+For a [temporal observation](../Examples/Proofs/SubscriptionStreams.lean),
+supply a committed `Rooted.Change` and authoritative metadata.
+
+```lean
+def observeOrder : Except String Temporal.Occurrence := do
+  let observe ← syncOrders.observeChanges orders ⟨"sales", 4⟩ "sales"
+  return observe "edit-19" ⟨2, 3⟩
+    (.update ("19", "17", "Grace", ()) ("19", "C", "Ada", ()))
+```
+
+After linking, `StreamRelation.during` compares the complete original
+observation on retry. A conflicting before image fails even when the
+observer selects only `after`. The two logical time coordinates are
+effective time and recording time. A provider can advance a cursor on an
+idle page. Such a page contributes no occurrence.
+
+The Rust worker executes the complete scans through the existing rooted
+plans. Both the worker and Lean derive the same stream references from the
+roots. Inspect them with `orders_subscription streams` below or
+`lake env lean --run Examples/OrderSplit.lean streams` without credentials.
+The deployment carries no additional editable stream list. Projected
+observations currently run in the Lean reference interpreter. Live feeds
+do not promise per-mutation clock coordinates or occurrence identities,
+so the application host rejects routing these scans directly to commands.
+
+### C# correspondence
+
+[RootedSynchronization](../../src/Cohesive.Storage/Materialization/Authoring/RootedSynchronization.cs)
+binds changes by logical input role. The broader
+[materialization change contract](../../src/Cohesive.Storage/Materialization/MaterializationChangeContracts.cs)
+also supports upserts and partial previous values. This profile requires
+complete images for every mutation. It retains both identities across a
+key change, including owner moves. C# sources requiring a stable subject
+must represent a key replacement as deletion and insertion. PostgreSQL
+feedback follows durable publication. Cursor-only sources follow their own
+progress rules, as in the C# Cosmos adapter. The live Rust coverage uses
+MongoDB for the cursor-only case.
+
 ## Choose how changes reach the subscription
 
 The optional `requirements` field strengthens the maintenance plan on every
@@ -100,6 +170,7 @@ lake env lean --run Examples/OrderSplit.lean replay > "$work/input.json"
 orders_subscription() {
   "$bin/cohesive-runtime" subscription "$work/orders.cohesive" "$@"
 }
+orders_subscription streams
 epoch=$(jq -c '.baseline' "$work/input.json" | orders_subscription retain | jq -r .epoch)
 orders_subscription provision
 jq -c '.pages[0]' "$work/input.json" | orders_subscription append "$epoch"

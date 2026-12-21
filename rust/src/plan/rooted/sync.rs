@@ -181,7 +181,41 @@ impl crate::plan::runtime::Subscription {
 #[cfg(feature = "databases")]
 pub(crate) enum MaintenancePlan {
     View(Box<RootedPlan>),
-    Migration(Vec<super::migration::Extent>),
+    Migration(Vec<super::migration::Extent>, crate::plan::codec::Target),
+}
+
+// Site IDs contain a compact Lean JSON tuple. The spelling is part of
+// identity, including Lean's long escapes for backspace, tab and form feed.
+#[cfg(feature = "databases")]
+fn site(owner: &str, role: &str, input: &str) -> String {
+    use serde::Serialize;
+    use serde_json::ser::{CharEscape, CompactFormatter, Formatter, Serializer};
+    use std::io::{Result, Write};
+
+    struct Lean;
+    impl Formatter for Lean {
+        fn write_char_escape<W: Write + ?Sized>(
+            &mut self,
+            w: &mut W,
+            ch: CharEscape,
+        ) -> Result<()> {
+            use CharEscape::*;
+            CompactFormatter.write_char_escape(
+                w,
+                match ch {
+                    Backspace => AsciiControl(8),
+                    Tab => AsciiControl(9),
+                    FormFeed => AsciiControl(12),
+                    other => other,
+                },
+            )
+        }
+    }
+    let mut out = Serializer::with_formatter(Vec::new(), Lean);
+    [owner, role, input]
+        .serialize(&mut out)
+        .expect("strings into memory");
+    String::from_utf8(out.into_inner()).expect("UTF-8 JSON")
 }
 
 #[cfg(feature = "databases")]
@@ -195,16 +229,42 @@ impl MaintenancePlan {
             MaintenanceGraph::View(view) => {
                 Ok(Self::View(Box::new(RootedPlan::unplaced(*view, revision)?)))
             }
-            MaintenanceGraph::Migration(mappings) => Ok(Self::Migration(
-                super::migration::retained(mappings, &revision)?,
-            )),
+            MaintenanceGraph::Migration(mappings) => {
+                let (extents, catalog) = super::migration::retained(mappings, &revision)?;
+                Ok(Self::Migration(extents, catalog))
+            }
         }
+    }
+
+    // Project the same scoped references as Synchronization.site in Lean.
+    // This is inspection only. The typed root mappings below already hold
+    // all fields, keys and owner scopes needed to evaluate the identity scans.
+    pub(crate) fn streams(&self, source: &str) -> Json {
+        use crate::plan::{codec::Target, infra::Stream};
+        let catalog = match self {
+            Self::View(view) => &view.spec.target,
+            Self::Migration(_, catalog) => catalog,
+        };
+        let stream = site(&catalog.id, "stream", source);
+        let inputs = self
+            .program()
+            .inputs()
+            .into_keys()
+            .map(|name| {
+                let target = Target {
+                    id: site(&stream, "feed", name),
+                    revision: catalog.revision,
+                };
+                (name.to_owned(), json!(Stream::Changes(target)))
+            })
+            .collect();
+        Json::Object(inputs)
     }
 
     pub(crate) fn program(&self) -> Program<'_> {
         match self {
             Self::View(view) => Program(vec![Branch::view(view)]),
-            Self::Migration(extents) => super::migration::program(extents),
+            Self::Migration(extents, _) => super::migration::program(extents),
         }
     }
 }
