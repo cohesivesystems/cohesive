@@ -130,12 +130,29 @@ var decision = await writer.ExecuteAsync(tx, "book", "A", request, invocation, c
 await tx.CommitAsync(ct);
 ```
 
-All mutations acquire a transaction advisory lock per scope before reading.
-Use READ COMMITTED so a waiting writer sees the last commit in the next
-statement. Keep transactions short and use one scope per transaction.
-A competing first claim is serialized even when no matching row exists.
-A hash collision can serialize unrelated stores. External SQL writers that
-bypass this protocol can violate the invariants.
+Use READ COMMITTED. Each operation takes a shared scope lock compatible
+with other keyed writers and conflicting with the older exclusive scope gate.
+It locks the row identity before reading, including when creating a row.
+The writer derives further advisory locks from the frozen plan.
+
+- A replacement protects the old and new values of every indexed field
+  used by any command on this source. Moving a booking from R to S protects
+  both rooms until commit or rollback.
+- A lookup takes a shared lock on the probe key. Two bookings can read the
+  same fact concurrently. A change to that fact must wait. An exclusion
+  that writes the same key takes the stronger exclusive lock directly,
+  even for a first claim with no matching row.
+- A scan takes an exclusive source lock. All mutations take at least a
+  shared lock on the source they change, so a scan cannot miss a concurrent
+  insert. Scope, row, source and bucket locks last until transaction end.
+
+One operation orders its source and bucket locks before checking predicates
+in fresh statements. Keep transactions short. Multiple operations in one
+transaction can acquire locks in a different order or require upgrades.
+Retry the entire transaction on a PostgreSQL deadlock (40P01). Hash
+collisions can add contention. Every host must use the same plan and
+participate in this protocol. Quiesce writers before changing the rules.
+External SQL writes bypass the invariants.
 
 A leading string equality produces a parameterized JSONB containment probe
 eligible for the GIN index. The interpreter checks the complete predicate

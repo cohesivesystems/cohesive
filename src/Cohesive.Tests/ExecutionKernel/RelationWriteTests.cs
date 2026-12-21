@@ -12,10 +12,13 @@ public sealed class RelationWriteTests
     static readonly DomainEntity<Booking> Bookings = Domain.Entity<Booking>("bookings");
     internal static readonly DomainEntity<Room> Rooms = Domain.Entity<Room>("rooms");
 
-    internal static RelationWritePlan<Booking, Booking, bool> Plan()
+    internal static RelationWritePlan<Booking, Booking, bool> Plan(bool scan = false)
     {
         var exclusive = Bookings.ExcludePeers("exclusive", (a, b) =>
             a.Room == b.Room && a.Active && b.Active && a.Start < b.End && b.Start < a.End);
+        if (scan)
+            exclusive = Bookings.ExcludePeers("exclusive", (a, b) =>
+                a.Active && b.Active && a.Room == b.Room && a.Start < b.End && b.Start < a.End);
         var enabled = Bookings.RequireMatch("enabled", Rooms, (a, b) => a.Room == b.Code && b.Enabled);
         var book = OfflineTransition.Prepare(Bookings.Transition<Booking, bool>(new("book"), new("1"), t => t
             .Requires((_, input) => input.Start < input.End, (_, _) => false)

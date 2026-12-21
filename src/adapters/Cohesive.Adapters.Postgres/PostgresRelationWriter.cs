@@ -10,8 +10,8 @@ using Npgsql;
 namespace Cohesive.Adapters.Postgres;
 
 /// <summary>
-/// Executes a frozen relation write plan against shared PostgreSQL rows. All mutations in a scope
-/// use the same transaction gate. The caller commits the decision together with application effects.
+/// Executes a frozen relation write plan against shared PostgreSQL rows. Transactions protect
+/// subject identities and the relation keys they read or replace. The caller commits the decision together with application effects.
 /// </summary>
 public sealed class PostgresRelationWriter<T, TInput, TOutcome> where T : notnull
 {
@@ -40,7 +40,7 @@ public sealed class PostgresRelationWriter<T, TInput, TOutcome> where T : notnul
         await command.ExecuteNonQueryAsync(cancellationToken);
     }
 
-    async Task Gate(NpgsqlTransaction tx, string key, CancellationToken token)
+    async Task<ObservationValue?> ReadForWrite(NpgsqlTransaction tx, string source, string key, CancellationToken token)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(key);
         if (tx.Connection is null || tx.IsolationLevel != IsolationLevel.ReadCommitted)
@@ -49,11 +49,62 @@ public sealed class PostgresRelationWriter<T, TInput, TOutcome> where T : notnul
         await using var isolation = new NpgsqlCommand("show transaction_isolation", tx.Connection, tx);
         if (await isolation.ExecuteScalarAsync(token) is not "read committed")
             throw new ArgumentException("The database transaction must use READ COMMITTED.", nameof(tx));
-        // A separate statement after the wait must see the preceding writer's commit, even for an empty set.
-        await using var command = new NpgsqlCommand(
-            "select pg_advisory_xact_lock(hashtextextended($1, 1245))", tx.Connection, tx);
-        command.Parameters.AddWithValue(scope);
+        // Shared for compatibility with the original exclusive scope gate. A separate identity
+        // lock covers concurrent creation as well as updates before we know the relation keys.
+        await Lock(tx, scope, false, token);
+        await Lock(tx, JsonSerializer.Serialize(new[] { scope, source, key }), true, token);
+        await using var read = new NpgsqlCommand("""
+            select payload::text from public.cohesive_relation_rows_v1 where scope=$1 and source=$2 and id=$3
+            """, tx.Connection, tx);
+        read.Parameters.AddWithValue(scope);
+        read.Parameters.AddWithValue(source);
+        read.Parameters.AddWithValue(key);
+        return await read.ExecuteScalarAsync(token) is string current
+            ? JsonSerializer.Deserialize<ObservationValue>(current) : null;
+    }
+
+    static async Task Lock(NpgsqlTransaction tx, string identity, bool exclusive, CancellationToken token)
+    {
+        await using var command = new NpgsqlCommand(exclusive
+            ? "select pg_advisory_xact_lock(hashtextextended($1, 1245))"
+            : "select pg_advisory_xact_lock_shared(hashtextextended($1, 1245))", tx.Connection, tx);
+        command.Parameters.AddWithValue(identity);
         await command.ExecuteNonQueryAsync(token);
+    }
+
+    async Task Coordinate(NpgsqlTransaction tx, string source, ObservationValue? previous,
+        ObservationValue proposed, IEnumerable<RelationInvariant<T>> checks, CancellationToken token)
+    {
+        // Source locks protect scans. Bucket locks protect both positive and absent matches.
+        // Merge requests before acquisition so a peer check never upgrades a shared bucket lock.
+        var sets = new SortedDictionary<string, bool>(StringComparer.Ordinal) { [source] = false };
+        var buckets = new SortedDictionary<string, bool>(StringComparer.Ordinal);
+        void Bucket(string table, string field, string value, bool exclusive)
+        {
+            var id = JsonSerializer.Serialize(new[] { scope, table, field, value });
+            buckets[id] = exclusive || buckets.GetValueOrDefault(id);
+        }
+
+        foreach (var (table, field) in rules.IndexedFields)
+        {
+            if (table != source) continue;
+            if (previous is { } old && RelationEquality.Key(old, field) is { } prior)
+                Bucket(table, field, prior, true);
+            if (RelationEquality.Key(proposed, field) is { } next)
+                Bucket(table, field, next, true);
+        }
+        foreach (var check in checks)
+        {
+            if (check.Correlation.Equality is { } eq && RelationEquality.Key(proposed, eq.Proposed) is { } key)
+                Bucket(check.SourceId, eq.Related, key, false);
+            else
+                sets[check.SourceId] = true;
+        }
+        foreach (var (table, exclusive) in sets)
+            await Lock(tx, JsonSerializer.Serialize(new[] { scope, table }), exclusive, token);
+        foreach (var (id, exclusive) in buckets)
+            await Lock(tx, id, exclusive, token);
+        // Matches runs in a new READ COMMITTED statement after the last wait.
     }
 
     async Task Save(NpgsqlTransaction tx, string source, string key, ObservationValue row, CancellationToken token)
@@ -69,14 +120,16 @@ public sealed class PostgresRelationWriter<T, TInput, TOutcome> where T : notnul
         await command.ExecuteNonQueryAsync(token);
     }
 
-    /// <summary>Replace a reference fact under the same gate used by subject transitions.</summary>
+    /// <summary>Protect old and new lookup keys while replacing a reference fact.</summary>
     public async Task PutAsync<TRow>(NpgsqlTransaction tx, DomainEntity<TRow> source, string key, TRow row,
         CancellationToken cancellationToken = default) where TRow : notnull
     {
         ArgumentNullException.ThrowIfNull(row);
         var id = rules.ReferenceId(source);
-        await Gate(tx, key, cancellationToken);
-        await Save(tx, id, key, ObservationValue.FromObject(row), cancellationToken);
+        var current = await ReadForWrite(tx, id, key, cancellationToken);
+        var proposed = ObservationValue.FromObject(row);
+        await Coordinate(tx, id, current, proposed, [], cancellationToken);
+        await Save(tx, id, key, proposed, cancellationToken);
     }
 
     async Task<bool> Matches(NpgsqlTransaction tx, RelationInvariant<T> rule, string key,
@@ -108,19 +161,13 @@ public sealed class PostgresRelationWriter<T, TInput, TOutcome> where T : notnul
     public async Task<RelationWriteResult<T, TOutcome>> ExecuteAsync(NpgsqlTransaction tx, string command,
         string key, TInput input, ActivationId invocation, CancellationToken cancellationToken = default)
     {
-        await Gate(tx, key, cancellationToken);
-        await using var read = new NpgsqlCommand("""
-            select payload::text from public.cohesive_relation_rows_v1 where scope=$1 and source=$2 and id=$3
-            """, tx.Connection, tx);
-        read.Parameters.AddWithValue(scope);
-        read.Parameters.AddWithValue(rules.Table);
-        read.Parameters.AddWithValue(key);
-        var current = await read.ExecuteScalarAsync(cancellationToken) as string;
-        var decision = rules.Propose(command,
-            current is null ? null : JsonSerializer.Deserialize<ObservationValue>(current), input, invocation);
+        var current = await ReadForWrite(tx, rules.Table, key, cancellationToken);
+        var decision = rules.Propose(command, current, input, invocation);
         if (decision.Accepted is null) return decision;
         var proposed = ObservationValue.FromObject(decision.Accepted.State);
-        foreach (var rule in rules.InvariantsFor(command))
+        var checks = rules.InvariantsFor(command);
+        await Coordinate(tx, rules.Table, current, proposed, checks, cancellationToken);
+        foreach (var rule in checks)
             if (await Matches(tx, rule, key, proposed, cancellationToken) != rule.RequireMatch)
                 return new(decision.Before, null, rule.Name);
         await Save(tx, rules.Table, key, proposed, cancellationToken);

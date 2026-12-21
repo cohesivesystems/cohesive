@@ -157,6 +157,9 @@ public sealed class RelationWriter<T, TInput, TOutcome> where T : notnull
                 Add(index, key, RelationEquality.Key(row, field));
     }
 
+    // A write changes the candidate set for every command, including ones it does not execute.
+    internal IEnumerable<(string Source, string Field)> IndexedFields => indexes.Keys;
+
     /// <summary>Inspect the frozen checks in execution order, including their source IDs and predicates.</summary>
     public ImmutableArray<RelationInvariant<T>> InvariantsFor(string command) => commands[command].Rules;
 
