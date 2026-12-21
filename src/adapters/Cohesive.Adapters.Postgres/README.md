@@ -1102,8 +1102,9 @@ reduce repeated writes while preserving atomic publication, canonical evidence a
 
 ## Repeated durable process reads
 
-Each PostgreSQL store instance keeps a weak reference to its most recently decoded aggregate and canonical
-bytes. Every operation reads the current root and pages, enforces size limits and checks all fingerprints.
+Each PostgreSQL store keeps readers for up to 16 process instances, evicting the oldest admitted reader
+when another instance needs a slot. Each reader keeps a weak reference to its last verified aggregate and
+privately owned canonical bytes. Every operation reads the current root and pages, enforces size limits and checks all fingerprints.
 A byte-for-byte match can reuse the complete immutable document. When a lease changes or one new commit
 arrives, the reader can also [reuse identical receipt snapshots](INTERNALS.md#process-durability-authority).
 The complete history must still pass aggregate validation. Collection, restart or a different history

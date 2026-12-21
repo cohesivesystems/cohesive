@@ -1,6 +1,7 @@
 using System.Collections.Immutable;
 using BenchmarkDotNet.Attributes;
 using Cohesive.Adapters.Postgres;
+using Cohesive.Execution;
 using Cohesive.Storage.Processes;
 
 namespace Cohesive.Relations.Benchmarks;
@@ -10,7 +11,8 @@ namespace Cohesive.Relations.Benchmarks;
 public class PostgresCheckpointPagingBenchmarks
 {
     readonly PostgresProcessDurableStoreOptions options = new("benchmark/postgres-paging");
-    readonly PostgresProcessDurableStorePaging paging = new();
+    ProcessInstanceId instanceId;
+    PostgresProcessDurableStorePaging paging = null!;
     PostgresProcessDurablePagedAggregate root = null!;
     Dictionary<string, ImmutableArray<byte>> pages = null!;
 
@@ -22,6 +24,8 @@ public class PostgresCheckpointPagingBenchmarks
         fixture.Setup();
         var document = new ProcessDurableAggregateDocument(
             fixture.DecodeAndAdmit(), ProcessStorageRevision.Initial, null, 0, [], [], []);
+        instanceId = document.InstanceId;
+        paging = new(instanceId);
         root = PostgresProcessDurableStorePaging.Page(document, options);
         pages = root.Pages.GroupBy(page => page.Fingerprint, StringComparer.Ordinal)
             .ToDictionary(group => group.Key, group => group.First().Content, StringComparer.Ordinal);
@@ -32,7 +36,7 @@ public class PostgresCheckpointPagingBenchmarks
     [Benchmark(Baseline = true)]
     public ProcessDurableAggregateDocument DecodeAndRepage()
     {
-        var document = Read(new PostgresProcessDurableStorePaging());
+        var document = Read(new PostgresProcessDurableStorePaging(instanceId));
         _ = PostgresProcessDurableStorePaging.Page(document, options);
         return document;
     }
@@ -50,7 +54,8 @@ public class PostgresCheckpointPagingBenchmarks
 public class PostgresCheckpointHistoryBenchmarks
 {
     readonly PostgresProcessDurableStoreOptions options = new("benchmark/postgres-history");
-    readonly PostgresProcessDurableStorePaging paging = new();
+    ProcessInstanceId instanceId;
+    PostgresProcessDurableStorePaging paging = null!;
     readonly Dictionary<string, ImmutableArray<byte>> pages = new(StringComparer.Ordinal);
     PostgresProcessDurablePagedAggregate[] roots = null!;
     int index;
@@ -66,6 +71,8 @@ public class PostgresCheckpointHistoryBenchmarks
         var fixture = new ObservationCheckpointBenchmarks { Workload = "nested" };
         fixture.Setup();
         var checkpoint = fixture.DecodeAndAdmit();
+        instanceId = checkpoint.ContinuationIdentity.ProcessInstanceId;
+        paging = new(instanceId);
         var snapshot = new ProcessDurableStoreSnapshot(checkpoint, ProcessStorageRevision.Initial, null, []);
         ImmutableArray<ProcessDurableCommitReceiptDocument> receipts = [.. Enumerable.Range(0, Receipts)
             .Select(i => new ProcessDurableCommitReceiptDocument(new($"commit/{i:D4}"), null, snapshot))];
@@ -87,7 +94,7 @@ public class PostgresCheckpointHistoryBenchmarks
 
     /// <summary>Fresh store with no verified predecessor.</summary>
     [Benchmark(Baseline = true)]
-    public ProcessDurableAggregateDocument Cold() => Read(new());
+    public ProcessDurableAggregateDocument Cold() => Read(new(instanceId));
 
     /// <summary>Same store reading alternating roots with their complete evidence.</summary>
     [Benchmark]

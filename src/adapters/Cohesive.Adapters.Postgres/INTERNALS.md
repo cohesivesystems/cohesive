@@ -28,7 +28,12 @@ provide partial semantic reconstruction: memory and canonical serialization cost
 aggregate. The ordered root manifest is also rewritten on a changed aggregate, although it is substantially smaller
 than the retained evidence it references.
 
-A store holds at most one previously verified document and its privately owned bytes by weak reference.
+A store indexes at most 16 readers by process instance. This allows interleaved reads from eight active
+workers with space for turnover. FIFO eviction avoids recency updates on hits. Only reader selection
+uses the shared lock. A caller can finish with an evicted reader, but cannot replace its successor.
+Each reader holds one previously verified document and its private bytes by weak reference. A cache miss
+or collection only requires a fresh decode. The store retains at most 16 identifiers, with no strong
+references to the decoded documents in the cache. Instance identity is checked before publication.
 On an exact aggregate match it can reuse the entire immutable decode. Across revisions it can recognize
 an unchanged ordered commit history or one insertion. The reader walks both top-level receipt arrays
 under the checkpoint depth limit, comparing entire object slices byte for byte. It checks separator

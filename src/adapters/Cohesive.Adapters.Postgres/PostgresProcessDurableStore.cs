@@ -37,7 +37,7 @@ public sealed partial class PostgresProcessDurableStore : IProcessDurableStore, 
     readonly NpgsqlDataSource dataSource;
     readonly PostgresProcessDurableStoreOptions options;
     readonly PostgresProcessDurableStoreSql sql;
-    readonly PostgresProcessDurableStorePaging paging = new();
+    readonly PostgresProcessReaders readers = new();
 
     /// <summary>Creates a PostgreSQL Process durability authority over a caller-owned data source.</summary>
     /// <param name="dataSource">Caller-owned PostgreSQL connection pool.</param>
@@ -488,18 +488,12 @@ public sealed partial class PostgresProcessDurableStore : IProcessDurableStore, 
                     $"Process aggregate '{instanceId.Value}' retained malformed or duplicate page '{fingerprint}'.");
             }
         }
-        var aggregate = paging.Reconstruct(
+        return readers.For(instanceId).Reconstruct(
             aggregateFingerprint: root.AggregateFingerprint,
             aggregateBytes: root.AggregateBytes,
             manifest: root.PageManifest,
             pages: pages,
             options: options);
-        if (aggregate.InstanceId != instanceId)
-        {
-            throw new InvalidDataException(
-                $"Process aggregate root '{instanceId.Value}' reconstructed content for '{aggregate.InstanceId.Value}'.");
-        }
-        return aggregate;
     }
 
     // At most 1 MiB of copied content per submission with the default 64 KiB page limit.
