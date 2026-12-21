@@ -228,6 +228,73 @@ public sealed class PostgresEntityDeliveryTests
     static HttpClient Client(Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>> send) =>
         new(new Handler(send)) { BaseAddress = new("https://example.test/") };
 
+    public sealed record BinaryJob(string Id, string Tenant, byte[] Content, string Key, string Artifact);
+    public sealed record RenderInput(byte[] Content);
+
+    sealed class BinaryExports : IntegrationModel<RenderInput>
+    {
+        internal RequestHandle<RenderInput,Receipt> Render { get; }
+
+        internal BinaryExports() : base("binary-export", "1")
+        {
+            Render = Request<RenderInput>("render").Result<Receipt>("rendered")
+                .Recovery(Recovery("render-key").StableRequestIdentity().ReconcileAmbiguousOutcomes()
+                    .ReusePriorDisposition().RetainEvidenceFor(TimeSpan.FromDays(1)));
+        }
+    }
+
+    [PostgresRelationQueryCompilerTests.NativePostgresFact]
+    public async Task BinaryInputSurvivesEntityCreationDispatchCompletionAndReadback()
+    {
+        await using var db = NpgsqlDataSource.Create(Environment.GetEnvironmentVariable("COHESIVE_POSTGRES_TEST_CONNECTION_STRING")!);
+        var table = "binary_jobs_" + Guid.NewGuid().ToString("N");
+        var jobs = new DomainModelBuilder().Entity<BinaryJob>("studio/binary");
+        var mapping = PostgresEntityRepositoryMapping.For(jobs).Table("public", table)
+            .Identity(j => j.Id, "id").Partition(j => j.Tenant, "tenant").Column(j => j.Content, "content")
+            .Column(j => j.Key, "job_key").Column(j => j.Artifact, "artifact").Build();
+        var storage = PostgresPersistenceBindings.Define(new("binary"), p => p.Entity(jobs, mapping)).Bind(db, authority: "studio");
+        var repository = storage.Repository(jobs);
+        var render = new BinaryExports().Render;
+        var record = jobs.Transition<Receipt, bool>(new("studio/confirm"), new("1"), t => t
+            .Requires((j, _) => j.Artifact == "", (_, _) => false)
+            .Set(new("store"), j => j.Artifact, (_, r) => r.Reference).Return(true));
+        var effect = jobs.RequestEffect(render, key: j => j.Key, input: j => new(j.Content), record: record,
+            receipt: j => j.Artifact, reference: r => r.Reference);
+        byte[] bytes = [0, 255, 42, 0];
+        byte[]? received = null;
+        using var client = Client(async (request, ct) =>
+        {
+            if (request.Method == HttpMethod.Get) return new(HttpStatusCode.NotFound);
+            received = (await request.Content!.ReadFromJsonAsync<RenderInput>(ct))!.Content;
+            return Accepted("done");
+        });
+        var providers = new RequestProviders<RenderInput,Receipt>(("A", "v1", render.BindIdempotentJson(client, "render", "renders")));
+        var job = new BinaryJob("a", "one", bytes, providers.Select("A").Pin("work"), "");
+        Assert.Equal(bytes, effect.Prepare(ObservationValue.FromObject(job)).Input.Content);
+        await using var create = db.CreateCommand($"""
+            CREATE TABLE {table}(id text NOT NULL, tenant text NOT NULL, content bytea NOT NULL, job_key text NOT NULL,
+                artifact text NOT NULL, observation_version bigint NOT NULL, next_attempt timestamptz NOT NULL DEFAULT now(),
+                delivery_key text, delivery_attempts integer NOT NULL DEFAULT 0, PRIMARY KEY(tenant,id))
+            """);
+        await create.ExecuteNonQueryAsync();
+        try
+        {
+            var context = OperationContext.Create();
+            await repository.Create(context, jobs.Definition.CreateSnapshot(job.Id, job), Cohesive.Storage.EntityCreationPolicy.IfAbsent);
+            using var worker = storage.DeliverFrom(jobs, "one", NullLogger.Instance, routes => routes.Bind(effect, providers));
+            await worker.RunOnceAsync();
+            Assert.Equal(bytes, received);
+            var stored = await repository.TryGetEntity(context, "a", new(partitionKey: "one"));
+            Assert.Equal("done", stored!.Artifact);
+            Assert.Equal(bytes, stored.Content);
+        }
+        finally
+        {
+            await using var drop = db.CreateCommand($"DROP TABLE {table}");
+            await drop.ExecuteNonQueryAsync();
+        }
+    }
+
     [Fact]
     public void ProviderCatalogValidatesBindingsAndRequiresUnambiguousAdmission()
     {
