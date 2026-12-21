@@ -8,23 +8,35 @@ use crate::plan::codec::process::{Repeat, ValuePath};
 enum Source {
     Input(usize),
     State,
+    Result(String),
 }
 
-fn resolve(input: &Shape, state: Option<(&str, &Kind)>, path: &ValuePath) -> Check<(Source, Kind)> {
+fn resolve(
+    input: &Shape,
+    state: Option<(&str, &Kind)>,
+    path: &ValuePath,
+) -> Check<(Source, Option<Kind>)> {
     if let (Some((name, kind)), []) = (state, path.fields.as_slice())
         && path.binding == name
     {
-        return Ok((Source::State, kind.clone()));
+        return Ok((Source::State, Some(kind.clone())));
     }
     if let [field] = path.fields.as_slice()
         && path.binding == "input"
     {
         let (index, kind) = input.resolve(field)?;
         if matches!(kind, Kind::Flag | Kind::Integer | Kind::Text) {
-            return Ok((Source::Input(index), kind));
+            return Ok((Source::Input(index), Some(kind)));
         }
     }
-    Err("expected a scalar input field or recurrence state".into())
+    if state.is_some()
+        && path.fields.is_empty()
+        && path.binding != "input"
+        && valid_id(&path.binding)
+    {
+        return Ok((Source::Result(path.binding.clone()), None));
+    }
+    Err("expected a scalar input field, bound result or recurrence state".into())
 }
 
 #[derive(PartialEq, Eq)]
@@ -32,7 +44,7 @@ pub(super) struct Plan {
     spec: Repeat,
     guard: Source,
     progress: Source,
-    state: Option<(Source, Source)>,
+    state: Option<(Source, Source, Kind)>,
 }
 
 impl Plan {
@@ -49,7 +61,8 @@ impl Plan {
             if !valid_id(&state.output.name) || state.output.name == "input" {
                 return Err("invalid recurrence binding".into());
             }
-            Some(resolve(input, None, &state.initial)?)
+            let (source, kind) = resolve(input, None, &state.initial)?;
+            Some((source, kind.ok_or("initial state requires a direct field")?))
         } else {
             None
         };
@@ -59,18 +72,24 @@ impl Plan {
             .zip(initial.as_ref())
             .map(|(s, (_, kind))| (s.output.name.as_str(), kind));
         let (guard, kind) = resolve(input, binding, &policy.continue_when)?;
-        expect(kind, Kind::Flag)?;
+        if let Some(k) = kind {
+            expect(k, Kind::Flag)?;
+        }
         let (progress, kind) = resolve(input, binding, &policy.progress)?;
         let state = if let (Some(s), Some((start, ty))) = (&policy.state, initial) {
             let (next, next_kind) = resolve(input, Some((&s.output.name, &ty)), &s.next)?;
-            expect(next_kind, ty.clone())?;
+            if let Some(k) = next_kind {
+                expect(k, ty.clone())?;
+            }
             if matches!(progress, Source::State) && s.output.schema != policy.progress_contract {
                 return Err("state and progress contracts differ".into());
             }
-            if s.output.schema == policy.progress_contract {
-                expect(kind, ty)?;
+            if s.output.schema == policy.progress_contract
+                && let Some(kind) = kind
+            {
+                expect(kind, ty.clone())?;
             }
-            Some((start, next))
+            Some((start, next, ty))
         } else {
             None
         };
@@ -82,7 +101,37 @@ impl Plan {
         })
     }
 
-    pub(super) fn validate(&self, blocks: &BTreeMap<String, Node>) -> Check<()> {
+    // Every path returning to the decision must supply all its inputs.
+    // Receipts also carry the exact contract supplied by the request.
+    fn check_results(&self, available: &BTreeMap<&str, (&Kind, Option<&Target>)>) -> Check<()> {
+        let policy = &self.spec.policy;
+        let check =
+            |source: &Source, expected: Option<&Kind>, contract: Option<&Target>| -> Check<()> {
+                if let Source::Result(name) = source {
+                    let (kind, schema) = available
+                        .get(name.as_str())
+                        .ok_or_else(|| format!("unbound recurrence result {name}"))?;
+                    if expected.is_some_and(|k| k != *kind)
+                        || (schema.is_some() && *schema != contract)
+                    {
+                        return Err(format!("recurrence result type mismatch for {name}"));
+                    }
+                }
+                Ok(())
+            };
+        check(&self.guard, Some(&Kind::Flag), None)?;
+        if let (Some((_, next, kind)), Some(state)) = (&self.state, &policy.state) {
+            check(next, Some(kind), Some(&state.output.schema))?;
+            check(
+                &self.progress,
+                (state.output.schema == policy.progress_contract).then_some(kind),
+                Some(&policy.progress_contract),
+            )?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn validate(&self, blocks: &BTreeMap<String, Node>, steps: &[Step]) -> Check<()> {
         let s = &self.spec;
         let mut targets = BTreeSet::new();
         for edge in [&s.again, &s.completed, &s.exhausted, &s.stalled] {
@@ -93,29 +142,77 @@ impl Plan {
                 return Err("expected four distinct recurrence targets without bindings".into());
             }
         }
-        if blocks.len() != targets.len()
-            || [&s.completed, &s.exhausted, &s.stalled]
-                .iter()
-                .any(|edge| !matches!(blocks[&edge.target], Node::Exit { .. }))
+        if [&s.completed, &s.exhausted, &s.stalled]
+            .iter()
+            .any(|edge| !matches!(blocks[&edge.target], Node::Exit { .. }))
         {
-            return Err("recurrence requires three terminal exits and one body".into());
+            return Err("recurrence requires terminal exits".into());
         }
-        let mut pending = vec![&blocks[&s.again.target]];
+        let mut names = BTreeSet::from(["input"]);
+        if let Some(state) = &s.policy.state {
+            names.insert(&state.output.name);
+        }
+        let mut pending = vec![(&blocks[&s.again.target], BTreeMap::new(), 0u64)];
         let mut returns = false;
-        while let Some(node) = pending.pop() {
+        while let Some((node, mut available, calls)) = pending.pop() {
             match node {
-                Node::Decide(Test::Task(_) | Test::Predicate(_), yes, no) => {
-                    pending.extend([yes.as_ref(), no.as_ref()])
+                Node::Decide(test @ (Test::Task(_) | Test::Predicate(_)), yes, no) => {
+                    pending.push((no, available.clone(), calls));
+                    if let Test::Task(slot) = test
+                        && let Some(c) = &steps[*slot].capture
+                    {
+                        if !names.insert(&c.name) {
+                            return Err("duplicate recurrence binding".into());
+                        }
+                        available.insert(c.name.as_str(), (&c.kind, None));
+                    }
+                    pending.push((yes, available, calls));
                 }
                 Node::Exit { .. } => (),
-                Node::External(effect) if matches!(effect.as_ref(),External::Repeat(other) if other.as_ref() == self) => {
-                    returns = true
-                }
-                _ => return Err("invalid recurrence body or mismatched back edge".into()),
+                Node::External(effect) => match effect.as_ref() {
+                    External::Repeat(other) if other.as_ref() == self => {
+                        self.check_results(&available)?;
+                        returns = true;
+                    }
+                    External::Request {
+                        settled,
+                        schema,
+                        yes,
+                        no,
+                        ..
+                    } => {
+                        let accepted = &yes.next.target;
+                        let refused = &no.next.target;
+                        if !targets.insert(accepted)
+                            || !targets.insert(refused)
+                            || !matches!(blocks.get(refused), Some(Node::Exit { failed: true, .. }))
+                            || !names.insert(settled)
+                        {
+                            return Err("invalid recurrence request edges or binding".into());
+                        }
+                        // A stateful body also executes once on initialization.
+                        let passes = s.policy.max_occurrences + u64::from(self.state.is_some());
+                        if s.policy.max_occurrences + passes * (calls + 1)
+                            > suspension::MAX_BLOCKS as u64
+                        {
+                            return Err("recurrence effect budget exceeded".into());
+                        }
+                        available.insert(settled.as_str(), (&Kind::Text, Some(schema)));
+                        pending.push((
+                            blocks
+                                .get(accepted)
+                                .ok_or("missing recurrence acceptance")?,
+                            available,
+                            calls + 1,
+                        ));
+                    }
+                    _ => return Err("invalid recurrence effect or mismatched back edge".into()),
+                },
+                _ => return Err("invalid recurrence body".into()),
             }
         }
-        if !returns {
-            return Err("missing recurrence back edge".into());
+        if !returns || targets.len() != blocks.len() {
+            return Err("missing recurrence return or unreachable block".into());
         }
         Ok(())
     }
@@ -140,27 +237,36 @@ mod runtime {
     }
 
     impl Cursor {
-        fn read(&self, input: &Row, source: &Source) -> Value {
+        fn read(&self, input: &Row, frame: &Frame, source: &Source) -> Value {
             match source {
                 Source::Input(i) => input[*i].clone(),
+                Source::Result(name) => frame.results[name].clone(),
                 Source::State => self.state.clone().expect("validated state binding"),
             }
         }
 
         // Mirror ExecuteRecurrence: evaluate paths against the old binding.
         // Initialization is free. Only committed repeat transfers spend fuel.
-        pub(in super::super) fn decide<'a>(&mut self, plan: &'a Plan, input: &Row) -> Decision<'a> {
+        pub(in super::super) fn decide<'a>(
+            &mut self,
+            plan: &'a Plan,
+            input: &Row,
+            frame: &Frame,
+        ) -> Decision<'a> {
             let spec = &plan.spec;
             let policy = &spec.policy;
-            if let Some((initial, _)) = &plan.state
+            if let Some((initial, _, _)) = &plan.state
                 && self.state.is_none()
             {
-                self.state = Some(self.read(input, initial));
+                self.state = Some(self.read(input, frame, initial));
                 return Decision::Start(&spec.again.target);
             }
-            let next = plan.state.as_ref().map(|(_, next)| self.read(input, next));
-            let enabled = self.read(input, &plan.guard) == Value::Flag(true);
-            let progress = self.read(input, &plan.progress);
+            let next = plan
+                .state
+                .as_ref()
+                .map(|(_, next, _)| self.read(input, frame, next));
+            let enabled = self.read(input, frame, &plan.guard) == Value::Flag(true);
+            let progress = self.read(input, frame, &plan.progress);
             self.state = next;
             if !enabled {
                 return Decision::Exit(&spec.completed.target);
@@ -217,23 +323,24 @@ mod tests {
         let row = vec![Value::Flag(true), Value::Integer(10), Value::Integer(11)];
         let mut cursor = Cursor::default();
         assert!(matches!(
-            cursor.decide(&plan, &row),
+            cursor.decide(&plan, &row, &Frame::default()),
             Decision::Start("body")
         ));
         for progress in [10, 11] {
-            let Decision::Cut("body", checkpoint) = cursor.decide(&plan, &row) else {
+            let Decision::Cut("body", checkpoint) = cursor.decide(&plan, &row, &Frame::default())
+            else {
                 panic!()
             };
             assert_eq!(checkpoint["progress"], progress);
             assert_eq!(checkpoint["unchanged"], 0);
         }
         assert!(matches!(
-            cursor.decide(&plan, &row),
+            cursor.decide(&plan, &row, &Frame::default()),
             Decision::Exit("limit")
         ));
         let disabled = vec![Value::Flag(false), Value::Integer(10), Value::Integer(11)];
         assert!(matches!(
-            cursor.decide(&plan, &disabled),
+            cursor.decide(&plan, &disabled, &Frame::default()),
             Decision::Exit("ok")
         ));
     }

@@ -40,6 +40,7 @@ pub(in crate::plan) fn dependencies(
     use crate::plan::codec::DefinitionKind as Kind;
     fn task(t: Task) -> (Kind, Target) {
         match t {
+            Task::Capture(_, _, source) => task(*source),
             Task::SomeRows(q, _) => (Kind::Query, q),
             Task::EvaluateRelation(q, ..) => (Kind::Read, q),
             Task::InvokeTransition(op, ..) => (Kind::Transition, op),
@@ -116,7 +117,20 @@ pub(in crate::plan) fn dependencies(
     Ok(calls)
 }
 
+struct Capture {
+    name: String,
+    field: String,
+    kind: Kind,
+}
+
+#[derive(Default)]
+struct Frame {
+    base: usize,
+    results: BTreeMap<String, Value>,
+}
+
 struct Step {
+    capture: Option<Capture>,
     operation: usize,
     // Only local point reads and transitions address an entity key.
     key: Option<usize>,
@@ -327,6 +341,7 @@ impl<'a> Compiler<'a> {
     fn step(&mut self, task: Task) -> Check<usize> {
         let mut copies = Vec::new();
         let (operation, key, payload) = match task {
+            Task::Capture(..) => return Err("result binding requires a serial decision".into()),
             Task::EvaluateRelation(target, key, policy) => {
                 if policy.is_some() {
                     return Err("read policy requires a scheduling adapter".into());
@@ -368,6 +383,7 @@ impl<'a> Compiler<'a> {
             slots.push(self.steps.len());
         }
         self.steps.push(Step {
+            capture: None,
             operation,
             key,
             payload,
@@ -713,6 +729,7 @@ impl<'a> Compiler<'a> {
                     self.payload(&target.id, &child.input, &Catalog::new(), args, &mut copies)?;
                 let step = self.steps.len();
                 self.steps.push(Step {
+                    capture: None,
                     operation,
                     key: None,
                     payload: Some(payload),
@@ -730,6 +747,29 @@ impl<'a> Compiler<'a> {
                 self.can_fail |= failed;
                 self.outcomes.insert(outcome.clone());
                 return Ok(Node::Exit { outcome, failed });
+            }
+            Flow::Perform(Task::Capture(name, field, source), yes, no) => {
+                if !self.durable
+                    || self.scope != Scope::Request
+                    || self.active.is_some()
+                    || !valid_id(&name)
+                    || name == "input"
+                {
+                    return Err("invalid serial result binding".into());
+                }
+                let slot = self.step(*source)?;
+                let step = &mut self.steps[slot];
+                let kind = match &self.linker.ops[step.operation].action {
+                    Action::Query(q) => q.result.resolve(&field)?.1,
+                    Action::Command(_) if field == "applied" => Kind::Flag,
+                    Action::Command(_) if field == "outcome" => Kind::Text,
+                    _ => return Err("invalid captured task field".into()),
+                };
+                if !matches!(kind, Kind::Integer | Kind::Flag | Kind::Text) {
+                    return Err("expected scalar task result".into());
+                }
+                step.capture = Some(Capture { name, field, kind });
+                (Test::Task(slot), yes, no)
             }
             Flow::Perform(task, yes, no) => (Test::Task(self.step(task)?), yes, no),
             Flow::Choice(predicate, yes, no) => {
@@ -835,8 +875,13 @@ impl Process {
                 return Err("invalid or duplicate child continuation".into());
             }
         }
+        if compiler.steps.iter().any(|s| s.capture.is_some())
+            && !matches!(&entry,Node::External(e) if matches!(e.as_ref(),External::Repeat(_)))
+        {
+            return Err("captured tasks require a recurrence".into());
+        }
         if !child && (compiler.external || !blocks.is_empty()) {
-            suspension::validate(&entry, &blocks, durable)?;
+            suspension::validate(&entry, &blocks, durable, &compiler.steps)?;
         }
         if self.outcomes.len() != compiler.outcomes.len()
             || self
@@ -1175,6 +1220,19 @@ pub(crate) trait StepExecutor<E>: Sync {
     }
 
     fn immediate(&self) -> bool;
+
+    // Only a durable executor can persist the scalar before continuing.
+    fn capture(
+        &self,
+        _slot: usize,
+        _op: usize,
+        _key: &str,
+        _command: Option<&Row>,
+        _field: &str,
+        invalid: &(impl Fn(String) -> E + Sync),
+    ) -> impl Future<Output = Result<Option<Json>, E>> + Send {
+        async move { Err(invalid("result journal unavailable".into())) }
+    }
 
     // The interpreter, including local journal execution, owns branching.
     // A serial journal may return a captured decision without polling the
@@ -1578,7 +1636,14 @@ impl<'a> Request<'a> {
         invalid: &(impl Fn(String) -> E + Sync),
     ) -> Result<Option<(&'a str, bool)>, E> {
         match self
-            .walk_from(&self.program.entry, 0, app, apply, read, invalid)
+            .walk_from(
+                &self.program.entry,
+                &mut Frame::default(),
+                app,
+                apply,
+                read,
+                invalid,
+            )
             .await?
         {
             Stop::Finished(result) => Ok(result),
@@ -1590,12 +1655,13 @@ impl<'a> Request<'a> {
     async fn walk_from<E: Send, F: Future<Output = Result<Vec<Json>, E>> + Send>(
         &self,
         mut node: &'a Node,
-        occurrence_base: usize,
+        frame: &mut Frame,
         app: &Application,
         apply: &impl StepExecutor<E>,
         read: &(impl Fn(usize, Row) -> F + Sync),
         invalid: &(impl Fn(String) -> E + Sync),
     ) -> Result<Stop<'a>, E> {
+        let occurrence_base = frame.base;
         let payload = |i| self.payload(i);
         let invoke = |i: usize| {
             let step = &self.program.steps[i];
@@ -1802,7 +1868,34 @@ impl<'a> Request<'a> {
                 }
                 Node::Decide(test, yes, no) => {
                     let ok = match test {
-                        Test::Task(i) => apply.observe(occurrence_base + *i, task(*i)).await?,
+                        Test::Task(i) => {
+                            let step = &self.program.steps[*i];
+                            let slot = occurrence_base + *i;
+                            if let Some(capture) = &step.capture {
+                                let value = apply
+                                    .capture(
+                                        slot,
+                                        step.operation,
+                                        self.key(step.key.expect("captured point task")),
+                                        payload(*i),
+                                        &capture.field,
+                                        invalid,
+                                    )
+                                    .await?;
+                                if let Some(raw) = value {
+                                    let value: Value = serde_json::from_value(raw)
+                                        .map_err(|_| invalid("invalid recorded scalar".into()))?;
+                                    expect(value.kind().map_err(invalid)?, capture.kind.clone())
+                                        .map_err(invalid)?;
+                                    frame.results.insert(capture.name.clone(), value);
+                                    true
+                                } else {
+                                    false
+                                }
+                            } else {
+                                apply.observe(slot, task(*i)).await?
+                            }
+                        }
                         Test::Nonempty(slot) => !bags[slot].is_empty(),
                         Test::Predicate(p) => {
                             p.test(&self.input, &[]).expect("total workflow predicate")
@@ -2131,7 +2224,7 @@ impl<'a> Work<'a> {
             let stop = local_result(
                 child.walk_from(
                     start,
-                    0,
+                    &mut Frame::default(),
                     app,
                     &Local(&apply),
                     &|_, _| std::future::ready(Err("unexpected child read".to_owned())),

@@ -1,6 +1,6 @@
 # Process semantic parity
 
-Baseline at `cc216154` on the workflow recovery branch, updated for native recurrence. This compares the
+Baseline at `cc216154` on the workflow recovery branch, updated for native recurrence and scalar results. This compares the
 [C# canonical nodes](../../src/Cohesive.Processes/IR/ProcessNodes.cs) and
 [reference interpreter](../../src/Cohesive.Processes/Execution/ProcessReferenceInterpreter.cs)
 with [Lean workflow bodies](../Cohesive/Portable/Application.lean),
@@ -61,7 +61,12 @@ does not imply execution of its general effect form.
   excluded zero unchanged observations and allowed values at or above
   the repeat budget. Lean and Rust now follow the
   [C# validator](../../src/Cohesive.Processes/IR/ProcessDefinitionValidator.cs).
-* Prioritize typed result bindings across activations,
+* [Captured results](../../rust/RECOVERY.md#captured-values) cover selected
+  point columns, command decisions and accepted receipt tokens in stateful
+  recurrence. `live_typed_results` changes the source during suspension and
+  interrupts command journaling after commit. General structured result
+  forwarding and arbitrary expression evaluation remain open.
+* Prioritize typed result forwarding into subsequent operations,
   general child ownership, cancellation, reply and multi-source selection.
   Compare identical traces before claiming parity. Migration of in-flight
   instances across definition changes needs a separate compatibility policy.

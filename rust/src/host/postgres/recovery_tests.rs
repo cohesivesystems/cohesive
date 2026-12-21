@@ -1088,3 +1088,139 @@ async fn live_native_recurrence() {
     assert_eq!(remaining, json!(0));
     assert!(!db.dispatch_pending().await.unwrap());
 }
+
+#[cfg(unix)]
+#[tokio::test]
+#[ignore = "requires DurableResults and isolated PostgreSQL"]
+async fn live_typed_results() {
+    use super::saga_tests::{history, result, stop_after};
+    let url = std::env::var("COHESIVE_STORAGE_TEST_URL").unwrap();
+    let bytes = std::fs::read(std::env::var("COHESIVE_STORAGE_TEST_MODEL").unwrap()).unwrap();
+    let original = serde_json::from_slice::<Json>(&bytes).unwrap()["model"].take();
+    for fault in [
+        "field", "guard", "shadow", "unbound", "receipt", "budget", "path",
+    ] {
+        let mut spec = original.clone();
+        let w = &mut spec["program"]["workflows"][0][1];
+        let blocks = &mut w["continuations"];
+        match fault {
+            "field" => blocks[0][1]["perform"][0]["capture"][1] = json!("unknown"),
+            "guard" => blocks[1][1]["perform"][0]["capture"][1] = json!("outcome"),
+            "shadow" => blocks[1][1]["perform"][0]["capture"][0] = json!("remaining"),
+            "unbound" => blocks[0][1]["perform"][0]["capture"][0] = json!("renamed"),
+            "receipt" => {
+                blocks[0][1]["perform"][1]["request"]["settled"]["schema"]["revision"] = json!(2)
+            }
+            "budget" => {
+                blocks[1][1]["perform"][1]["repeatAcrossActivation"]["policy"]["maxOccurrences"] =
+                    json!(32);
+                w["entry"]["repeatAcrossActivation"]["policy"]["maxOccurrences"] = json!(32);
+            }
+            _ => blocks[1][1]["perform"].as_array_mut().unwrap().swap(1, 2),
+        }
+        assert!(load(&spec).is_err(), "accepted {fault}");
+    }
+    let open = || {
+        PostgresDeployment::load(&bytes)
+            .unwrap()
+            .connect(&url)
+            .unwrap()
+    };
+    let db = open();
+    db.initialize_json(
+        br#"{"orders":[],"inventory":[{"sku":"A","available":3}],"reservations":[]}"#,
+    )
+    .await
+    .unwrap();
+    db.install_effects(br#"{"maxAttempts":1,"initialDelayMs":1,"maxDelayMs":1,"retryable":[]}"#)
+        .await
+        .unwrap();
+    let args = |sku| json!({"sku":sku,"priorTicket":"initial"});
+    let Admission::Accepted(missing) = db
+        .admit_workflow("inspectStock", "none", args("B"))
+        .await
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert!(db.dispatch_pending().await.unwrap());
+    result(&db, &missing, "Missing").await;
+    assert!(db.claim_effect(30000).await.unwrap().is_none());
+
+    let Admission::Accepted(id) = db
+        .admit_workflow("inspectStock", "check", args("A"))
+        .await
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert!(db.dispatch_pending().await.unwrap());
+    let first = db.claim_effect(30000).await.unwrap().unwrap();
+    assert_eq!(
+        history(&db, &id).await,
+        json!([{"slot":0,"passed":true,"value":3}])
+    );
+    // The stock changes while the external inspector has the request.
+    sqlx::query("UPDATE cohesive.entities SET body=jsonb_set(body,'{available}','1'),version=version+1 WHERE key='A'").execute(&db.pool).await.unwrap();
+    db.complete_effect(&first, crate::EffectResult::Accepted("ticket-1".into()))
+        .await
+        .unwrap();
+    db.pool.close().await;
+    let db = open();
+    // Interrupt the command after committing its last unit. A fresh invocation
+    // would decline, whereas the recorded receipt proves it succeeded.
+    stop_after(&db, &id, 1).await;
+    db.pool.close().await;
+    let db = open();
+    assert!(db.dispatch_pending().await.unwrap());
+    let checkpoint: Json = sqlx::query_scalar(
+        "SELECT resolution FROM cohesive.effect_outbox WHERE instance=$1 AND ordinal=0 AND step=1",
+    )
+    .bind(&id)
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        checkpoint,
+        json!({"repeats":1,"unchanged":0,"progress":3,"state":"ticket-1"})
+    );
+    assert!(db.dispatch_pending().await.unwrap());
+    // Drain transition emissions before the second inspection.
+    let second = loop {
+        let lease = db.claim_effect(30000).await.unwrap().unwrap();
+        if matches!(lease.effect(), crate::Effect::Request { .. }) {
+            break lease;
+        }
+        db.complete_effect(&lease, crate::EffectResult::Published)
+            .await
+            .unwrap();
+    };
+    assert_ne!(first.key(), second.key());
+    db.complete_effect(&second, crate::EffectResult::Accepted("ticket-2".into()))
+        .await
+        .unwrap();
+    let corrupt = "UPDATE cohesive.invocations SET history=jsonb_set(history,'{0,value}',$2) WHERE instance=$1";
+    sqlx::query(corrupt)
+        .bind(&id)
+        .bind(json!("3"))
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    assert!(db.dispatch_pending().await.unwrap_err().contains("Integer"));
+    sqlx::query(corrupt)
+        .bind(&id)
+        .bind(json!(3))
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    assert!(db.dispatch_pending().await.unwrap());
+    result(&db, &id, "Complete").await;
+    assert_eq!(
+        history(&db, &id).await,
+        json!([
+            {"slot":0,"passed":true,"value":3},{"slot":1,"passed":true,"value":true},
+            {"slot":2,"passed":true,"value":0},{"slot":3,"passed":true,"value":false}
+        ])
+    );
+    assert!(!db.dispatch_pending().await.unwrap());
+}

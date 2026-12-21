@@ -386,6 +386,8 @@ instance : CoeOut (CatalogQuery db params result) CatalogQuery.Packed := ⟨.pac
 /-- A read or command in a sequential or parallel branch. Keys are read
 from the original request. Payload labels and types come from the operation. -/
 inductive Workflow.Task (input : Shape) where
+  /-- Bind one scalar from a present row or command decision. -/
+  | capture (name field : String) (source : Workflow.Task input)
   /-- Observe a point query without reserving the row. -/
   | read {s : Schema} {root : Entity s} (query : IR.PointRead root)
       (key : Path input text) (policy : Option IR.Process.ReadPolicy := none)
@@ -610,6 +612,7 @@ private def Workflow.claim (owners : Owners) (index : Nat) (accesses : List Acce
 -- reached only after other commits. Key equality is scoped to the root.
 private def Workflow.Task.access (request : Record input) :
     Task input → Except String (Option Access)
+  | .capture _ _ source => Workflow.Task.access request source
   | .someRows .. => pure none
   | .read (root := root) _ key policy => do
     if policy.isSome then throw "read policy requires an adapter"
@@ -729,6 +732,7 @@ private def Workflow.interpret [Monad m] [MonadExceptOf String m] (beginScope : 
   return result
 where
   perform {i : Shape} (x : Record i) : Task i → m Bool
+    | .capture .. => throwThe String "captured results require a process adapter"
     | .someRows q args => do return !(← read q partition (args.eval x ())).isEmpty
     | .read q k none => step (.existsRow q ⟨partition, k.read x⟩)
     | .read _ _ (some _) => throwThe String "read policy requires an adapter"

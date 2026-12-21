@@ -1423,6 +1423,8 @@ pub(in crate::plan) mod process {
     #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
     #[serde(deny_unknown_fields)]
     pub(crate) enum Task {
+        #[serde(rename = "capture")]
+        Capture(String, String, Box<Task>),
         #[serde(rename = "evaluateRelation")]
         EvaluateRelation(Target, String, Option<ReadPolicy>),
         #[serde(rename = "invokeTransition")]
@@ -1701,6 +1703,12 @@ pub(crate) mod journal {
     #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
     #[serde(deny_unknown_fields)]
     pub(crate) struct SerialObservation {
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::plan::model::present"
+        )]
+        pub(crate) value: Option<serde_json::Value>,
         pub(crate) slot: usize,
         pub(crate) passed: bool,
         #[serde(

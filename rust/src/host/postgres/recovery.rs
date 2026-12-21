@@ -63,8 +63,8 @@ pub enum WorkflowStatus {
     Failed,
 }
 
-/// One walk owns this cursor. The database profile rejects loops, children
-/// and repeated task slots. A bounded fork appends decisions in branch order.
+/// One walk owns this cursor. A recurrence gives each pass separate slots.
+/// A bounded fork appends decisions in branch order.
 pub(super) struct Replay {
     saved: Vec<SerialObservation>,
     next: AtomicUsize,
@@ -123,11 +123,9 @@ impl Replay {
                 .saved
                 .get(index..index + slots.len())
                 .ok_or_else(|| TaskError::Deferred("incomplete fork round".into()))?;
-            if records
-                .iter()
-                .zip(slots)
-                .any(|(entry, slot)| entry.slot != *slot || entry.scope.is_some())
-            {
+            if records.iter().zip(slots).any(|(entry, slot)| {
+                entry.slot != *slot || entry.scope.is_some() || entry.value.is_some()
+            }) {
                 return Err(TaskError::Deferred(
                     "fork round diverged from pinned program".into(),
                 ));
@@ -142,6 +140,7 @@ impl Replay {
                 .iter()
                 .zip(&decisions)
                 .map(|(&slot, &passed)| SerialObservation {
+                    value: None,
                     slot,
                     passed,
                     scope: None,
@@ -154,6 +153,40 @@ impl Replay {
         Ok(decisions)
     }
 
+    // Never poll the read/command future on replay. A missing row records
+    // absence. A rejected command still has a receipt with applied=false.
+    pub(super) async fn capture(
+        &self,
+        pool: &PgPool,
+        instance: &str,
+        slot: usize,
+        action: impl Future<Output = TaskResult<Option<Json>>> + Send,
+    ) -> TaskResult<Option<Json>> {
+        let value = if let Some(saved) = self.current() {
+            if saved.slot != slot || saved.scope.is_some() || saved.passed != saved.value.is_some()
+            {
+                return Err(TaskError::Deferred("divergent result history".into()));
+            }
+            saved.value.clone()
+        } else {
+            let value = action.await?;
+            self.append(
+                pool,
+                instance,
+                SerialObservation {
+                    slot,
+                    passed: value.is_some(),
+                    value: value.clone(),
+                    scope: None,
+                },
+            )
+            .await?;
+            value
+        };
+        self.advance();
+        Ok(value)
+    }
+
     pub(super) async fn observe(
         &self,
         pool: &PgPool,
@@ -164,7 +197,7 @@ impl Replay {
         // The final compare-and-set counts committed observations. A task
         // failing before its effect never consumes a position.
         if let Some(saved) = self.current() {
-            if saved.slot != slot || saved.scope.is_some() {
+            if saved.slot != slot || saved.scope.is_some() || saved.value.is_some() {
                 return Err(TaskError::Deferred(
                     "workflow observation diverged from pinned program".into(),
                 ));
@@ -180,6 +213,7 @@ impl Replay {
             pool,
             instance,
             SerialObservation {
+                value: None,
                 slot,
                 passed,
                 scope: None,
@@ -644,6 +678,7 @@ async fn pre_effect_failure_leaves_the_journal_cursor_at_the_committed_prefix() 
         .unwrap();
     let replay = Replay {
         saved: vec![SerialObservation {
+            value: None,
             slot: 2,
             passed: true,
             scope: None,
@@ -684,6 +719,7 @@ async fn fork_replay_is_atomic_and_never_polls_saved_tasks() {
         saved: [(4, true), (7, false)]
             .into_iter()
             .map(|(slot, passed)| SerialObservation {
+                value: None,
                 slot,
                 passed,
                 scope: None,
@@ -720,4 +756,50 @@ async fn fork_replay_is_atomic_and_never_polls_saved_tasks() {
             .is_err()
     );
     assert_eq!(replay.next.load(Ordering::Relaxed), 2);
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn captured_false_is_present_and_replay_never_reissues_the_command() {
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .connect_lazy("postgres://localhost/unused")
+        .unwrap();
+    let replay = Replay {
+        saved: vec![
+            SerialObservation {
+                slot: 2,
+                passed: true,
+                value: Some(Json::Bool(false)),
+                scope: None,
+            },
+            SerialObservation {
+                slot: 3,
+                passed: false,
+                value: None,
+                scope: None,
+            },
+        ],
+        next: AtomicUsize::new(0),
+    };
+    assert!(
+        replay
+            .observe(&pool, "test", 2, async { panic!("unexpected call") })
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        replay
+            .capture(&pool, "test", 2, async { panic!("duplicate command") })
+            .await
+            .unwrap(),
+        Some(Json::Bool(false))
+    );
+    assert_eq!(
+        replay
+            .capture(&pool, "test", 3, async { panic!("repeated query") })
+            .await
+            .unwrap(),
+        None
+    );
+    assert_eq!(replay.next.into_inner(), 2);
 }

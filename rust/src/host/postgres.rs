@@ -770,6 +770,29 @@ impl StepExecutor<TaskError> for Execution<'_> {
         replay.round(&self.0.pool, self.1, slots, action).await
     }
 
+    async fn capture(
+        &self,
+        slot: usize,
+        op: usize,
+        key: &str,
+        command: Option<&Row>,
+        field: &str,
+        _invalid: &(impl Fn(String) -> TaskError + Sync),
+    ) -> TaskResult<Option<Json>> {
+        let replay = self.2.ok_or("missing result journal".to_owned())?;
+        let action = async {
+            let Some(mut row) = self.result(slot, op, key, command).await? else {
+                return Ok(None);
+            };
+            let value = row
+                .get_mut(field)
+                .ok_or("missing captured field".to_owned())?
+                .take();
+            Ok(Some(value))
+        };
+        replay.capture(&self.0.pool, self.1, slot, action).await
+    }
+
     async fn invoke(
         &self,
         slot: usize,
@@ -777,21 +800,36 @@ impl StepExecutor<TaskError> for Execution<'_> {
         key: &str,
         command: Option<&Row>,
     ) -> TaskResult<bool> {
+        Ok(self
+            .result(slot, op, key, command)
+            .await?
+            .is_some_and(|v| command.is_none() || v["applied"] == true))
+    }
+}
+
+impl Execution<'_> {
+    async fn result(
+        &self,
+        slot: usize,
+        op: usize,
+        key: &str,
+        command: Option<&Row>,
+    ) -> TaskResult<Option<Json>> {
         match command {
-            Some(cmd) => Ok(self
-                .0
-                .execute_step(
-                    Occurrence {
-                        instance: self.1,
-                        step: slot as i64,
-                    },
-                    op,
-                    key,
-                    cmd,
-                )
-                .await?
-                .is_some_and(|v| v["applied"] == true)),
-            None => Ok(self.0.point(op, key).await?.is_some()),
+            Some(cmd) => {
+                self.0
+                    .execute_step(
+                        Occurrence {
+                            instance: self.1,
+                            step: slot as i64,
+                        },
+                        op,
+                        key,
+                        cmd,
+                    )
+                    .await
+            }
+            None => Ok(self.0.point(op, key).await?),
         }
     }
 }

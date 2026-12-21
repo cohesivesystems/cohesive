@@ -163,13 +163,12 @@ binding. The first applicable rule wins.
 The local Unix PostgreSQL profile admits one entry recurrence, one body
 of serial tasks and predicates, and distinct terminal completion, exhaustion
 and stall blocks. A body can exit early. Every return to the decision must
-match its full policy and targets. No nested suspensions, joins or atomic
-scopes are admitted inside that body. Choose 1–64 repeats and an unchanged
+match its full policy and targets. The body can suspend for a scoped request.
+Other nested suspensions, joins and atomic scopes are unsupported. Choose 1–64 repeats and an unchanged
 allowance from zero through one less than the repeat budget. Use a direct
 Boolean, integer or text input for the initial state. Subsequent selectors
-can read those fields or the current scalar state. The guard must be Boolean.
-Arbitrary expression updates and task result bindings remain outside this
-profile. The [pre-test loop](#bounded-iteration) retains its separate semantics.
+can read those fields, the current scalar state or a [captured value](#captured-values).
+The guard must be Boolean. Arbitrary expression updates are unsupported. The [pre-test loop](#bounded-iteration) retains its separate semantics.
 
 Install the effects journal and use one dispatcher. Each completed internal
 cut occupies ordinal zero in the existing outbox. Replay checks the captured
@@ -187,6 +186,55 @@ export COHESIVE_STORAGE_TEST_MODEL="$(mktemp -d)/recurrence.cohesive"
 ```
 
 See the [process inventory](../lean/design/ProcessParity.md) for the other targets.
+
+### Captured values
+
+[DurableResults](../lean/Examples/DurableResults.lean) checks inventory,
+waits for an inspection receipt and attempts a reservation. The recurrence
+uses the observed quantity as progress, the ticket as its next state and
+the command's applied flag as its continuation predicate.
+
+```lean
+iterate acrossActivations policy exhausted .exhausted stalled .stalled do
+  capture remaining := available from exists stockSummary(item.sku) else .missing
+  capture ticket := request inspect else fail .declined
+  capture reserved := applied from call takeStock(item.sku) { quantity := 1 } else .missing
+return .complete
+```
+
+A policy selects each scalar by name, for example
+`continueWhen := {binding := "reserved"}`. A stateful recurrence executes
+its first body before consulting these values. A stateless entry cannot
+reference a value that the body has yet to produce.
+
+| Producer | Selected value | Missing or negative result |
+| --- | --- | --- |
+| Point projection | One declared Boolean, integer or text column | Missing row follows the fallback |
+| Transition | Boolean `applied` or text `outcome` from the receipt | Missing subject follows the fallback. A rejection binds `false` or the rejection token |
+| Scoped request | Opaque accepted text receipt with an exact schema revision | Refusal follows the failure edge |
+
+Lean checks the query selector against the projection. Rust checks the
+binding names, scalar types, receipt contracts and availability on every
+path back to the decision before admission. A repeat clears the local names.
+Only the selected next state carries forward. The scoped request still sends
+the immutable workflow input. This profile does not forward arbitrary
+result objects or substitute captured values into command arguments.
+
+At most 64 combined request and repeat records may be needed along any path,
+including requests during state initialization. Each completed capture adds
+one optional scalar to the existing task history. A present `false` and an
+absent value are distinct. Replay checks the slot and scalar type, reuses
+the recorded value and checks the recurrence checkpoint. Uncaptured tasks
+keep their original history format. Task observations and confirmed
+receipts remain in PostgreSQL for the lifetime of the retained invocation.
+
+With a fresh disposable database and the same environment as above, run
+
+```sh
+export COHESIVE_STORAGE_TEST_MODEL="$(mktemp -d)/results.cohesive"
+(cd lean && lake build Examples.DurableResults && ../rust/target/debug/cohesive deployment Examples/DurableResults.lean "$COHESIVE_STORAGE_TEST_MODEL")
+(cd rust && cargo test --locked --features databases --lib live_typed_results -- --ignored)
+```
 
 ## Bounded iteration
 

@@ -180,6 +180,11 @@ scoped syntax:lead "require" cohesiveExpr "else" &"abort" "." ident : term
 scoped syntax:lead "require" &"child" ident projectionFields &"returns" "." ident "else" "." ident : term
 /-- Abort if the target point read already has a row. -/
 scoped syntax:lead "require" &"absent" ident "(" ident ")" "else" &"abort" "." ident : term
+private def captureKeyword := Parser.nonReservedSymbol "capture" (includeIdent := true)
+/-- Bind a selected scalar from the point projection or transition receipt. -/
+scoped syntax:lead atomic(captureKeyword ident ":=") ident &"from" workflowTask "else" "." ident : term
+/-- Give the accepted receipt a stable name in the recurrence policy. -/
+scoped syntax:lead atomic(captureKeyword ident ":=" &"request") term:max "else" "fail" "." ident : term
 private def iterateKeyword := Parser.nonReservedSymbol "iterate" (includeIdent := true)
 private def passedKeyword := Parser.nonReservedSymbol "taskPassed" (includeIdent := true)
 /-- Bind the decision of a read or command for use in a typed step. -/
@@ -344,6 +349,16 @@ macro_rules
     `(Workflow.Script.testOr $(← expression test) (Workflow.Script.abort $(← terminal outcome)))
   | `(require $test:cohesiveExpr else .$outcome:ident) => do
     `(Workflow.Script.requireTrue $(← expression test) $(← terminal outcome))
+  | `(capture $name:ident := request $spec:term else fail .$out:ident) => do
+    `(discard (Workflow.Script.issue $spec $(← terminal out) (some $(quote (Schema.label name)))))
+  | `(capture $name:ident := $field:ident from $action:workflowTask else .$out:ident) => do
+    let binding := quote (Schema.label name)
+    match action with
+    | `(workflowTask| exists $q:ident ($id:ident)) =>
+      `(Workflow.Script.captureRead $binding $q $(← key id) (path% $field) $(← terminal out))
+    | `(workflowTask| call $_:ident ($_:ident) $_:projectionFields) =>
+      `(Workflow.Script.requireTask (.capture $binding $(quote (Schema.label field)) $(← task action)) $(← terminal out))
+    | _ => Macro.throwErrorAt action "expected a point read or command"
   | `(taskPassed $action:workflowTask) => do
     `(Workflow.Script.taskPassed $(← task action))
   | `(iterate acrossActivations $policy:term exhausted .$budgetExit:ident stalled .$stuck:ident do $seq:doSeq) => do

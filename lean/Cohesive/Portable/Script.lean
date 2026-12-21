@@ -199,9 +199,9 @@ def requireChild (child : Workflow params out) (args : Expr i .nil (object param
       (blocks.map Prod.fst) (fun i => (blocks[i.val]'(by simpa using i.isLt)).2) args accepted rejected next)⟩
 
 /-- Issue a request. Only acceptance supplies a receipt to the next statement. -/
-def issue (spec : Request) (refusal : Case r) : Script i r (Receipt spec.receipt) :=
+def issue (spec : Request) (refusal : Case r) (binding : Option String := none) : Script i r (Receipt spec.receipt) :=
   ⟨fun k label => do
-    let name := label ++ "_receipt"
+    let name := binding.getD (label ++ "_receipt")
     let yes ← edge (k ⟨name⟩) (label ++ "_accepted")
     let no ← edge (rejected refusal) (label ++ "_refused")
     return (label, .effect (.request spec.contract {} (some ⟨name, spec.receipt⟩)
@@ -213,6 +213,12 @@ def issue (spec : Request) (refusal : Case r) : Script i r (Receipt spec.receipt
 Only success continues with the next statement of the enclosing script. -/
 def requireOr (task : Task i) (fallback : Script i r (Case r)) : Script i r Unit :=
   guardOr (.perform task) fallback
+
+/-- Select an authored query column. The missing edge never binds a value. -/
+def captureRead (name : String) (q : IR.PointRead root) (key : Path i text)
+    (field : Path q.result (.scalar k)) (missing : Case r)
+    (direct : field.directName.isSome := by rfl) : Script i r Unit :=
+  requireOr (.capture name (field.directName.get direct) (.read q key)) (pure missing)
 
 /-- Specialize the continuation on the two recorded task decisions.
 An adapter error never selects the false branch. -/

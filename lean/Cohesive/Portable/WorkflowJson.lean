@@ -21,6 +21,7 @@ private def arguments (args : Arguments) : Wire.Program.Arguments :=
     | .lit k v => .lit (encodeValue k v))⟩
 
 private def task : Task → Wire.Program.Task
+  | .capture name field source => .capture name field (task source)
   | .someRows q args => .someRows q (arguments args)
   | .evaluateRelation q key policy => .evaluateRelation q (fieldName key) policy
   | .invokeTransition op key args => .invokeTransition op (fieldName key) (arguments args)

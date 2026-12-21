@@ -123,6 +123,13 @@ private def arguments : {s : Shape} → Expr input .nil (object s) →
   | _, _ => throw "expected named workflow arguments"
 
 private def task (symbols : Symbols) : Workflow.Task input → FlowM IR.Process.Task
+  | .capture name field source => do
+    unless Get.validPartition name && name != "input" do throw "invalid result binding"
+    match source with
+    | .read q .. => unless q.result.names.contains field do throw "unknown point result field"
+    | .invoke .. => unless ["applied", "outcome"].contains field do throw "unknown command result field"
+    | _ => throw "expected point read or transition"
+    return .capture name field (← task symbols source)
   | .someRows q args => do
     let target ← ofExcept (catalogSymbol q >>= resolve symbols)
     return .someRows target (← arguments args).1

@@ -32,6 +32,8 @@ instance : Lean.ToJson Arguments := ⟨fun args =>
 
 /-- Exact targets and their projected operands. -/
 inductive Task where
+  /-- Bind one scalar from a present row or command decision. -/
+  | capture : String → String → Task → Task
   /-- Query existence. -/
   | someRows : IR.Ref → Arguments → Task
   /-- Point read and optional retry demand. -/

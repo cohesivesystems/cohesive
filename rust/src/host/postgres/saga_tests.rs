@@ -32,6 +32,7 @@ pub(super) async fn stop_after(db: &PostgresApplication, id: &str, count: usize)
         ($n:literal) => { concat!("ALTER TABLE cohesive.invocations ADD CONSTRAINT interrupt CHECK (jsonb_array_length(history) <= ", stringify!($n), " AND outcome IS NULL) NOT VALID") };
     }
     let sql = match count {
+        1 => guard!(1),
         2 => guard!(2),
         3 => guard!(3),
         4 => guard!(4),

@@ -153,7 +153,12 @@ impl External {
     }
 }
 
-pub(super) fn validate(entry: &Node, blocks: &BTreeMap<String, Node>, durable: bool) -> Check<()> {
+pub(super) fn validate(
+    entry: &Node,
+    blocks: &BTreeMap<String, Node>,
+    durable: bool,
+    steps: &[Step],
+) -> Check<()> {
     if blocks.len() > MAX_BLOCKS {
         return Err("serial continuation budget exceeded".into());
     }
@@ -161,7 +166,7 @@ pub(super) fn validate(entry: &Node, blocks: &BTreeMap<String, Node>, durable: b
         && let Node::External(effect) = entry
         && let External::Repeat(plan) = effect.as_ref()
     {
-        return plan.validate(blocks);
+        return plan.validate(blocks, steps);
     }
     let mut seen = BTreeSet::new();
     let mut stack = vec![(entry, BTreeSet::<&str>::new())];
@@ -308,14 +313,13 @@ impl<'a> Request<'a> {
         mut journal: Serial<'_>,
     ) -> Result<Activation<'a>, E> {
         let mut node = &self.program.entry;
-        let mut receipts = BTreeMap::new();
         let mut previous = None;
         let mut cursor = recurrence::Cursor::default();
-        let mut offset = 0;
+        let mut frame = Frame::default();
         // A stateful recurrence can enter once without spending a repeat.
         for index in 0..=MAX_BLOCKS + 1 {
             let effect = match self
-                .walk_from(node, offset, app, apply, read, invalid)
+                .walk_from(node, &mut frame, app, apply, read, invalid)
                 .await?
             {
                 Stop::Finished(Some(exit)) if journal.saved.is_empty() => {
@@ -328,7 +332,7 @@ impl<'a> Request<'a> {
             let work = match effect {
                 External::Repeat(plan) => {
                     use recurrence::Decision;
-                    let target = match cursor.decide(plan, &self.input) {
+                    let target = match cursor.decide(plan, &self.input, &frame) {
                         Decision::Start(label) => label,
                         Decision::Exit(label) => {
                             if !journal.saved.is_empty() {
@@ -353,7 +357,8 @@ impl<'a> Request<'a> {
                             }
                             journal.saved = rest;
                             // The next body execution owns a disjoint receipt range.
-                            offset += self.program.steps.len();
+                            frame.base += self.program.steps.len();
+                            frame.results.clear();
                             label
                         }
                     };
@@ -407,10 +412,10 @@ impl<'a> Request<'a> {
                 } => Pending::Event {
                     key,
                     event: contract.clone(),
-                    receipt: receipts
-                        .get(receipt)
-                        .cloned()
-                        .ok_or_else(|| invalid("missing receipt".into()))?,
+                    receipt: match frame.results.get(receipt) {
+                        Some(Value::Text(token)) => token.clone(),
+                        _ => return Err(invalid("missing receipt".into())),
+                    },
                 },
             };
             let Some(((prefix, Saved::Call(prior, result)), rest)) = journal.saved.split_first()
@@ -432,7 +437,9 @@ impl<'a> Request<'a> {
                         receipt: Some(token),
                     },
                 ) if *case == yes.case_id && !token.is_empty() => {
-                    receipts.insert(settled, token.clone());
+                    frame
+                        .results
+                        .insert(settled.clone(), Value::Text(token.clone()));
                     &yes.next
                 }
                 (

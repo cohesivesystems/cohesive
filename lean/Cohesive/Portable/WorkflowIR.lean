@@ -74,6 +74,8 @@ abbrev Arguments := List (String × Argument)
 
 /-- A linked operation with success and absence or rejection outcomes. -/
 inductive Task where
+  /-- Bind one scalar from a present row or command decision. -/
+  | capture (name field : String) (source : Task)
   /-- Test whether a catalog query returned any rows. -/
   | someRows (query : Ref) (args : Arguments)
   /-- Read a single entity with an optional retry policy. -/
