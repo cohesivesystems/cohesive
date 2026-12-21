@@ -14,6 +14,8 @@ public sealed class CompiledWindow<TRow> where TRow : class
     /// <summary>Symbolic clock parameter and bounds inferred from the filter.</summary>
     public TemporalPointInIntervalMatch Match { get; }
 
+    internal (long From, long Until) Bounds(TRow row) => (from(row), until(row));
+
     /// <summary>Open independent serial state. Capture must snapshot the row without changing its bounds.</summary>
     public WindowedRelation<TOwner, TRow> Open<TOwner>(Action<TOwner, TRow?> replace,
         Func<TRow, TRow> capture, long initialTick = 0) where TOwner : notnull =>

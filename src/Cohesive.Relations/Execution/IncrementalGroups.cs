@@ -23,6 +23,23 @@ public sealed class IncrementalGroups<TOwner, TRow, TKey>
     // The contextual facade supplies a typed selector directly to ReplaceCore.
     IncrementalGroups(Func<TRow, bool>? predicate) => include = predicate;
 
+    internal static IncrementalGroups<TOwner, TRow, TKey> ForProjection(Func<TRow, bool>? predicate) =>
+        new(predicate: predicate);
+
+    // A rejected expression must not leave partially registered selectors on another report.
+    internal TResult Configure<TResult>(Func<TResult> declare)
+    {
+        EnsureConfigurable();
+        int width = countWidth, count = columns.Count;
+        try { return declare(); }
+        catch
+        {
+            columns.RemoveRange(count, columns.Count - count);
+            countWidth = width;
+            throw;
+        }
+    }
+
     /// <summary>
     /// Group rows using context supplied once per owner replacement. The owner remains the
     /// replacement identity. Only selected keys and values survive the call.
@@ -131,13 +148,13 @@ public sealed class IncrementalGroups<TOwner, TRow, TKey>
     public readonly ref struct Counts
     {
         readonly IncrementalGroups<TOwner, TRow, TKey> owner;
-        readonly ReadOnlySpan<int> values;
+        internal readonly int[] Values;
 
         internal Counts(IncrementalGroups<TOwner, TRow, TKey> owner, int rows, int[] values)
         {
             this.owner = owner;
             Count = rows;
-            this.values = values;
+            Values = values;
         }
 
         /// <summary>Number of rows, including duplicates.</summary>
@@ -145,7 +162,7 @@ public sealed class IncrementalGroups<TOwner, TRow, TKey>
 
         /// <summary>Get a declared count. A measure from another instance is invalid.</summary>
         public int this[Measure measure] => measure.Owner == owner
-            ? values[measure.Index]
+            ? Values[measure.Index]
             : throw new ArgumentException("Measure belongs to another accumulator.", nameof(measure));
     }
 
@@ -278,47 +295,60 @@ public sealed class IncrementalGroups<TOwner, TRow, TKey>
         Enter();
         try
         {
-            // Capture before retracting. An input buffer may be reused immediately after this call.
-            int length = rows?.Count ?? 0;
-            Contribution? next = null;
-            if (length > 0)
-            {
-                // One Replace covers one owner. Capture only the first occurrence so retraction
-                // applies the identical membership delta without a second per-owner index.
-                HashSet<(Key Group, int Column, object Value)>? seen = null;
-                int offset = 0;
-                for (int i = 0; i < length; i++)
-                {
-                    var row = rows![i];
-                    if (include is not null && !include(row))
-                        continue;
-                    // Allocate on the first match. Keep a dense prefix without re-evaluating the predicate.
-                    next ??= new(length - i, columns.Count);
-                    var key = new Key(groupBy(context, row));
-                    next.Keys[next.Count++] = key;
-                    foreach (var column in columns)
-                    {
-                        var value = column.Select(row);
-                        if (column.PerOwner && value is not null &&
-                            !(seen ??= []).Add((key, column.Index, value)))
-                            value = null;
-                        next.Values[offset++] = value;
-                    }
-                }
-            }
-
-            started = true;
-            if (owners.Remove(owner, out var prior))
-                Apply(prior, delta: -1);
-            if (next is null)
-                return;
-            owners.Add(owner, next);
-            Apply(next, delta: 1);
+            Commit(owner, Capture(rows, context, groupBy));
         }
         finally
         {
             busy = false;
         }
+    }
+
+    // Windowed consumers capture contributions from mutable input once, before scheduling.
+    internal object? Capture<TContext>(IReadOnlyList<TRow>? rows, TContext context,
+        Func<TContext, TRow, TKey> groupBy)
+    {
+        // Capture before retracting. An input buffer may be reused immediately after this call.
+        int length = rows?.Count ?? 0;
+        Contribution? next = null;
+        if (length > 0)
+        {
+            // One Replace covers one owner. Capture only the first occurrence so retraction
+            // applies the identical membership delta without a second per-owner index.
+            HashSet<(Key Group, int Column, object Value)>? seen = null;
+            int offset = 0;
+            for (int i = 0; i < length; i++)
+            {
+                var row = rows![i];
+                if (include is not null && !include(row))
+                    continue;
+                // Allocate on the first match. Keep a dense prefix without re-evaluating the predicate.
+                next ??= new(length - i, columns.Count);
+                var key = new Key(groupBy(context, row));
+                next.Keys[next.Count++] = key;
+                foreach (var column in columns)
+                {
+                    var value = column.Select(row);
+                    if (column.PerOwner && value is not null &&
+                        !(seen ??= []).Add((key, column.Index, value)))
+                        value = null;
+                    next.Values[offset++] = value;
+                }
+            }
+        }
+
+        return next;
+    }
+
+    internal void Commit(TOwner owner, object? captured)
+    {
+        var next = (Contribution?)captured;
+        started = true;
+        if (owners.Remove(owner, out var prior))
+            Apply(prior, delta: -1);
+        if (next is null)
+            return;
+        owners.Add(owner, next);
+        Apply(next, delta: 1);
     }
 
     void Apply(Contribution contribution, int delta)

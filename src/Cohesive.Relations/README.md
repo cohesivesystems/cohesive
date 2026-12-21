@@ -546,3 +546,58 @@ and conjunct order are immaterial. A different clock, an additional
 filter or unsupported bound fails at compilation. Replace reads the two
 bounds when ingesting a row. Pass null to remove it. The same snapshot,
 error and single-consumer rules as IncrementalWindow apply.
+
+### Differentiate a grouped report
+
+A clock-filtered source can drive several reports. Declare the key of
+the replaceable source row and the aggregate expressions. For example,
+assume Booking has Id, From, Until, Confirmed, Depot and an array of
+Items with Sku and Damaged fields.
+
+```csharp
+var query = RelationQuery.Expression();
+var clock = query.Clock();
+var bookings = query.Source<Booking>()
+    .Where(b => b.From <= clock.Value && clock.Value < b.Until)
+    .Differentiate(clock, b => b.Id);
+var available = bookings.Rows
+    .Where(b => b.Confirmed)
+    .SelectMany(b => b.Items)
+    .Where(i => !i.Damaged)
+    .GroupBy((b, i) => b.Depot);
+var coverage = available.Select((depot, g) => new
+{
+    Depot = depot,
+    Bookings = g.CountOwners(),
+    Skus = g.CountDistinct(i => i.Sku),
+    Shared = g.CountShared(i => i.Sku)
+}, 2, 3);
+
+bookings.Replace(booking);
+bookings.AdvanceTo(10);
+var sharedByTwo = coverage.Snapshot(2);
+bookings.Remove(booking.Id);
+```
+
+For an unclocked source use query.Source&lt;Booking&gt;().Differentiate(b => b.Id).
+Rows.Select projects a required reference and Rows.GroupBy groups single
+rows directly. SelectMany accepts a list per owner. Reuse the grouping
+for multiple Select calls. Count counts rows, CountWhere counts matches
+within each group, and CountOwners counts each owner once. CountDistinct
+and CountShared skip null values. A shared value needs the requested
+number of distinct owners, regardless of duplicates within each owner.
+
+The clock filter uses the canonical interval plan. The rest of this
+in-memory pipeline compiles typed CLR expressions, including the aggregate
+projection, into owner contributions and counter reads. An edit evaluates
+the old and new membership via the retained contribution and a fresh
+capture. Only the edited owner's new children are enumerated. Clock
+changes consume captured contributions without rerunning selectors.
+Snapshots sort and project groups. Report declarations close on first use.
+
+Use pure, total selectors with immutable keys and selected values.
+Capture runs on ingestion even for a future activation. A failure during
+capture preserves the previous state across reports. A failure during
+publication requires rebuilding the entire instance. This serial operator
+does not persist plans or state and does not differentiate arbitrary joins,
+nested collections or user-defined aggregate functions.
