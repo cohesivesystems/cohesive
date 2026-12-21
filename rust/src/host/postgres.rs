@@ -25,7 +25,18 @@ fn literal(name: &str) -> String {
     text
 }
 
-fn database(error: sqlx::Error) -> String {
+// Confirmed writes must survive a server restart under PostgreSQL's normal
+// durable-storage assumptions, including when a caller defaults to async commit.
+pub(super) async fn synchronous_connection(url: &str) -> Result<sqlx::PgConnection> {
+    let mut db = postgres_options(url)?.connect().await.map_err(database)?;
+    sqlx::query("SET synchronous_commit = on")
+        .execute(&mut db)
+        .await
+        .map_err(database)?;
+    Ok(db)
+}
+
+pub(super) fn database(error: sqlx::Error) -> String {
     // Avoid including provider text, credentials or parameter values.
     let code = error.as_database_error().and_then(|e| e.code());
     format!(
@@ -69,7 +80,7 @@ mod recovery;
 mod recovery_tests;
 mod retained;
 mod rooted;
-pub use rooted::{BackfillSession, PostgresSubscription};
+pub use rooted::BackfillSession;
 #[cfg(test)]
 mod saga_tests;
 use concurrency::Step;

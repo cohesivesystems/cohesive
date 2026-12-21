@@ -248,7 +248,7 @@ retry the same deployment. Outstanding feedback takes the entire next
 turn. A failed local confirmation after successful feedback is safe to
 retry. A new worker needs no previous session.
 
-- **PostgreSQL.** The [adapter](../../rust/src/host/postgres/rooted/subscription/native/pg.rs)
+- **PostgreSQL.** The [adapter](../../rust/src/host/subscription/native/pg.rs)
   uses SQLx and the [logical decoding SQL functions](https://www.postgresql.org/docs/17/functions-admin.html#FUNCTIONS-REPLICATION).
   It peeks [pgoutput v1](https://www.postgresql.org/docs/17/protocol-logicalrep-message-formats.html)
   and advances the slot only to a durably saved position. An empty decode
@@ -261,7 +261,7 @@ retry. A new worker needs no previous session.
   per publication. Include all columns and mutation kinds. Supported
   columns are non-null text, varchar, integer, bigint and boolean. Missing
   images, truncation and unsupported protocol records block progress.
-- **MongoDB.** The [adapter](../../rust/src/host/postgres/rooted/subscription/native/mongo.rs)
+- **MongoDB.** The [adapter](../../rust/src/host/subscription/native/mongo.rs)
   opens a [collection change stream](https://www.mongodb.com/docs/manual/changeStreams/)
   before the baseline scan. It checks the collection UUID, maps the
   logical key to `_id` and requires exact images. A current-state lookup

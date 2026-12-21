@@ -24,7 +24,7 @@ fn delivery() -> Result<Vec<u8>, String> {
 
 #[cfg(feature = "databases")]
 async fn subscription(
-    worker: cohesive_host::PostgresSubscription,
+    worker: cohesive_host::SubscriptionWorker,
     args: &[String],
 ) -> Result<(), String> {
     let resource = |name: &str| {
@@ -74,7 +74,7 @@ async fn main() -> Result<(), String> {
         && cmd == "subscription"
     {
         return subscription(
-            cohesive_host::PostgresSubscription::load(&read_file(path)?)?,
+            cohesive_host::SubscriptionWorker::load(&read_file(path)?)?,
             rest,
         )
         .await;

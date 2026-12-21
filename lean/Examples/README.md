@@ -16,7 +16,8 @@ channel configuration can serve both. Run `lake build Examples.Flows` and
 [OrderSplit](OrderSplit.lean) reuses the same customer and order projections
 for an offline migration and a [durable subscription](../design/Subscriptions.md).
 Run `cohesive subscription Examples/OrderSplit.lean orders.cohesive` with the
-database-enabled SDK to compile the graph and its placement.
+database-enabled SDK to compile the graph and its placement. Append
+`--placement local` for a separate consumer with a SQLite warehouse.
 [Multiplex](Multiplex.lean) compares a shared ordered connection with separate sessions.
 Run `lake build Examples.Proofs.ReliableChannel Examples.Proofs.Multiplex` and
 `lake env lean Tests/Multiplex.lean` to inspect loss, retransmission and channel

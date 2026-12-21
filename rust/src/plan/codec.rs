@@ -2954,6 +2954,45 @@ pub(crate) mod runtime {
     use crate::plan::Object;
     use serde::{Deserialize, Serialize};
     #[cfg(feature = "databases")]
+    pub(crate) const PUBLICATION_FAMILY: &str =
+        "{\"id\":\"cohesive/subscription-publication\",\"revision\":1}";
+    #[cfg(feature = "databases")]
+    pub(crate) const POSTGRES_PUBLICATION: &str = "{\"capabilities\":{\"guarantees\":[\"allExtents\",\"atomicCheckpoint\",\"exclusiveWriter\",\"pendingReceipt\",\"snapshotRead\"],\"resourceKind\":\"postgres\"},\"family\":{\"id\":\"cohesive/subscription-publication\",\"revision\":1},\"provider\":{\"id\":\"postgres/checkpoint-publication\",\"revision\":1},\"schema\":{\"id\":\"publication/empty\",\"revision\":1}}";
+    #[cfg(feature = "databases")]
+    pub(crate) const SQLITE_PUBLICATION: &str = "{\"capabilities\":{\"guarantees\":[\"allExtents\",\"atomicCheckpoint\",\"exclusiveWriter\",\"pendingReceipt\",\"snapshotRead\"],\"resourceKind\":\"sqlite\"},\"family\":{\"id\":\"cohesive/subscription-publication\",\"revision\":1},\"provider\":{\"id\":\"sqlite/generation-publication\",\"revision\":1},\"schema\":{\"id\":\"publication/empty\",\"revision\":1}}";
+    #[cfg(feature = "databases")]
+    pub(crate) fn publication_needs(
+        multiple: bool,
+        feedback: bool,
+    ) -> &'static [PublicationGuarantee] {
+        match (multiple, feedback) {
+            (false, false) => &[
+                PublicationGuarantee::AtomicCheckpoint,
+                PublicationGuarantee::ExclusiveWriter,
+                PublicationGuarantee::SnapshotRead,
+            ],
+            (false, true) => &[
+                PublicationGuarantee::AtomicCheckpoint,
+                PublicationGuarantee::ExclusiveWriter,
+                PublicationGuarantee::PendingReceipt,
+                PublicationGuarantee::SnapshotRead,
+            ],
+            (true, false) => &[
+                PublicationGuarantee::AllExtents,
+                PublicationGuarantee::AtomicCheckpoint,
+                PublicationGuarantee::ExclusiveWriter,
+                PublicationGuarantee::SnapshotRead,
+            ],
+            (true, true) => &[
+                PublicationGuarantee::AllExtents,
+                PublicationGuarantee::AtomicCheckpoint,
+                PublicationGuarantee::ExclusiveWriter,
+                PublicationGuarantee::PendingReceipt,
+                PublicationGuarantee::SnapshotRead,
+            ],
+        }
+    }
+    #[cfg(feature = "databases")]
     pub(crate) const CHANGE_FEED_FAMILY: &str = "{\"id\":\"cohesive/change-feed\",\"revision\":2}";
     #[cfg(feature = "databases")]
     pub(crate) const ROOTED_FEED_MINIMUM: &str = "{\"guarantees\":[\"afterImage\",\"beforeImage\",\"checkpointReplay\",\"deletes\",\"everyMutation\",\"inputOrder\"],\"minPageCapacity\":1,\"minRetentionMs\":0}";
@@ -3340,8 +3379,57 @@ pub(crate) mod runtime {
     }
 
     #[cfg(feature = "databases")]
+    #[derive(Clone, PartialOrd, Ord, Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(try_from = "String")]
+    pub(crate) enum PublicationGuarantee {
+        #[serde(rename = "allExtents")]
+        AllExtents,
+        #[serde(rename = "atomicCheckpoint")]
+        AtomicCheckpoint,
+        #[serde(rename = "exclusiveWriter")]
+        ExclusiveWriter,
+        #[serde(rename = "pendingReceipt")]
+        PendingReceipt,
+        #[serde(rename = "snapshotRead")]
+        SnapshotRead,
+    }
+    #[cfg(feature = "databases")]
+    impl TryFrom<String> for PublicationGuarantee {
+        type Error = String;
+        fn try_from(token: String) -> Result<Self, String> {
+            match token.as_str() {
+                "allExtents" => Ok(Self::AllExtents),
+                "atomicCheckpoint" => Ok(Self::AtomicCheckpoint),
+                "exclusiveWriter" => Ok(Self::ExclusiveWriter),
+                "pendingReceipt" => Ok(Self::PendingReceipt),
+                "snapshotRead" => Ok(Self::SnapshotRead),
+                _ => Err(format!("unsupported PublicationGuarantee token '{token}'")),
+            }
+        }
+    }
+
+    #[cfg(feature = "databases")]
+    #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
+    pub(crate) struct PublicationCapabilities {
+        #[serde(rename = "resourceKind")]
+        pub(crate) resource_kind: String,
+        pub(crate) guarantees: Vec<PublicationGuarantee>,
+    }
+
+    #[cfg(feature = "databases")]
+    #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
+    pub(crate) struct PublicationBinding {
+        pub(crate) resource: String,
+        pub(crate) adapter: AdapterSelection<PublicationCapabilities>,
+    }
+
+    #[cfg(feature = "databases")]
     #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
     pub(crate) enum SubscriptionStore {
+        #[serde(rename = "binding")]
+        Binding(Box<PublicationBinding>),
         #[serde(rename = "postgres")]
         Postgres(String),
     }

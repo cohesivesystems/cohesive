@@ -2,7 +2,7 @@
 //! A locked tail, not allocation order, gives every reader the same commit order.
 //! The producer owns capture. No triggers or replication slots are installed.
 use super::{
-    Json, PgConnection, PostgresSubscription, Result, SyncPage, database, fingerprint, json,
+    Json, PgConnection, Result, SubscriptionWorker, SyncPage, database, fingerprint, json,
 };
 use sqlx::Connection;
 
@@ -32,7 +32,7 @@ CREATE TABLE IF NOT EXISTS public.cohesive_sync_receipts(
     PRIMARY KEY(epoch,consumer)
 );"#;
 
-impl PostgresSubscription {
+impl SubscriptionWorker {
     // A retry must observe the exact original baseline. Never reset an existing tail.
     pub(super) async fn seed(&self, db: &mut PgConnection, baseline: Json) -> Result<String> {
         let epoch: Option<String> = sqlx::query_scalar(

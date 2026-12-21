@@ -1,21 +1,27 @@
 //! Durable maintenance over retained logs or independent change feeds.
-//! One PostgreSQL authority owns the subscriber's keyed results and progress.
+//! One admitted publication authority owns the subscriber's keyed results and progress.
 //! No connection or in-memory progress is required to survive an attempt.
 mod feed;
 mod native;
 
-use super::{Json, PgConnection, Result, connect, database};
+use super::{
+    postgres::{database, synchronous_connection as connection},
+    publication::{
+        PublicationAccess, PublicationCatalog, PublicationRecord, PublicationWriter, Publisher,
+    },
+    storage::Result,
+};
 use crate::plan::{
     Artifact, Object, fingerprint,
     rooted::{MaintenancePlan, cdc::Feed},
     runtime::{
         FeedRequirements, SourceSettlement, SubscriptionDeployment, SubscriptionSource,
-        SubscriptionState, SubscriptionStore, SyncPage,
+        SubscriptionState, SyncPage,
     },
     strict, valid_id,
 };
-use serde_json::json;
-use sqlx::{Connection, Postgres, Transaction};
+use serde_json::{Value as Json, json};
+use sqlx::PgConnection;
 use std::collections::BTreeMap;
 
 enum Sources {
@@ -29,48 +35,24 @@ fn url<'a>(urls: &'a BTreeMap<String, String>, name: &str) -> Result<&'a str> {
         .ok_or_else(|| format!("missing subscription resource {name}"))
 }
 
-const INSTALL: &str = r#"
-CREATE TABLE IF NOT EXISTS public.cohesive_sync_publications(
-    name text COLLATE "C" PRIMARY KEY,
-    binding text NOT NULL,
-    state jsonb NOT NULL,
-    digest text NOT NULL
-);"#;
-
-enum Access {
-    Inspect,
-    Update,
-}
-
 /// A self-contained subscription, including its checked maintenance graph.
 /// Credentials and mutable progress remain outside the deployment artifact.
-pub struct PostgresSubscription {
+pub struct SubscriptionWorker {
     plan: MaintenancePlan,
     name: String,
     stream: String,
     settlement: SourceSettlement,
     source: Sources,
-    publication: String,
+    publication: Publisher,
     contract: String,
     pin: String,
-}
-
-// Confirmed writes must survive a server restart under PostgreSQL's normal
-// durable-storage assumptions, including when a caller defaults to async commit.
-async fn connection(url: &str) -> Result<PgConnection> {
-    let mut db = connect(url).await?;
-    sqlx::query("SET synchronous_commit = on")
-        .execute(&mut db)
-        .await
-        .map_err(database)?;
-    Ok(db)
 }
 
 fn status(state: &SubscriptionState) -> Json {
     json!({"epoch":state.epoch,"through":state.through,"pending":state.pending,"result":state.result})
 }
 
-impl PostgresSubscription {
+impl SubscriptionWorker {
     /// Admit a Lean deployment before resolving any resources. The stream is
     /// shared by consumers of one graph. Each publication also pins its exact
     /// consumer revision, settlement policy and placement.
@@ -87,6 +69,17 @@ impl PostgresSubscription {
     /// Rejects unknown versions, forged capabilities, invalid settings and
     /// incompatible mappings in addition to the checks in [Self::load].
     pub fn load_with(bytes: &[u8], catalog: &crate::ChangeFeedCatalog) -> Result<Self> {
+        Self::load_with_catalogs(bytes, catalog, &PublicationCatalog::builtins()?)
+    }
+
+    /// Resolve exact reader and publication profiles against host registrations.
+    /// # Errors
+    /// Unsupported evidence, changed profiles and malformed settings fail before I/O.
+    pub fn load_with_catalogs(
+        bytes: &[u8],
+        catalog: &crate::ChangeFeedCatalog,
+        publishers: &PublicationCatalog,
+    ) -> Result<Self> {
         let (artifact, model) = Artifact::verified_parts(bytes)?;
         let deployment: SubscriptionDeployment =
             strict::request_object(model.as_bytes()).map_err(|e| format!("subscription: {e}"))?;
@@ -95,14 +88,18 @@ impl PostgresSubscription {
             subscription,
             placement,
         } = deployment;
-        let SubscriptionStore::Postgres(publication) = placement.publication;
+        let publication = publishers.prepare(
+            placement.publication,
+            &subscription.maintain,
+            &subscription.settlement,
+        )?;
         let name = subscription.consumer()?.to_owned();
         let requirements = FeedRequirements::effective(subscription.requirements)?;
         let stream = subscription.source;
         for (role, id) in [
             ("name", &name),
             ("source", &stream),
-            ("publication resource", &publication),
+            ("publication resource", &publication.resource),
         ] {
             if !valid_id(id) || id.len() > 128 {
                 return Err(format!("invalid subscription {role}"));
@@ -118,6 +115,9 @@ impl PostgresSubscription {
                 {
                     return Err("invalid retained resource or settlement".into());
                 }
+                if source == publication.resource && publication.kind != "postgres" {
+                    return Err(format!("mixed feed providers for {source}"));
+                }
                 requirements.check_retained(&source)?;
                 let contract =
                     fingerprint(&json!(["retained/2", revision, stream, source]).to_string());
@@ -128,7 +128,7 @@ impl PostgresSubscription {
                     bindings,
                     &subscription.settlement,
                     &requirements,
-                    &publication,
+                    (&publication.resource, &publication.kind),
                     catalog,
                 )?;
                 (
@@ -156,7 +156,7 @@ impl PostgresSubscription {
             Sources::Retained(name) => vec![name.as_str()],
             Sources::Feeds(feeds) => feeds.iter().map(|f| f.source.domain.as_str()).collect(),
         };
-        (names, &self.publication)
+        (names, &self.publication.resource)
     }
 
     /// Return the manually populated log resource only when one was declared.
@@ -208,40 +208,32 @@ impl PostgresSubscription {
         sources: &BTreeMap<String, String>,
         publication: &str,
     ) -> Result<Json> {
-        let mut db = connection(publication).await?;
-        sqlx::raw_sql(INSTALL)
-            .execute(&mut db)
-            .await
-            .map_err(database)?;
-        let mut tx = db.begin().await.map_err(database)?;
+        let turn = self
+            .publication
+            .store
+            .acquire(publication, &self.name, PublicationAccess::Provision)
+            .await?;
         let (epoch, snapshot, cursors) = match &self.source {
             Sources::Retained(name) => {
+                // Verify the retained contract even on idempotent provisioning.
                 let (epoch, baseline) = self
                     .baseline(&mut connection(url(sources, name)?).await?)
                     .await?;
+                if let Some(record) = turn.current {
+                    let saved = self.check(record)?;
+                    if epoch != saved.epoch {
+                        return Err("retained source changed".into());
+                    }
+                    return Ok(status(&saved));
+                }
                 let Json::Object(snapshot) = baseline else {
                     return Err("invalid retained baseline".into());
                 };
                 (epoch, snapshot, None)
             }
             Sources::Feeds(feeds) => {
-                // Serialize first use even before a publication row exists.
-                sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
-                    .bind(&self.name)
-                    .execute(&mut *tx)
-                    .await
-                    .map_err(database)?;
-                let exists: bool = sqlx::query_scalar(
-                    "SELECT EXISTS(SELECT FROM public.cohesive_sync_publications WHERE name=$1)",
-                )
-                .bind(&self.name)
-                .fetch_one(&mut *tx)
-                .await
-                .map_err(database)?;
-                if exists {
-                    let (state, _) = self.read(&mut tx, Access::Update).await?;
-                    tx.commit().await.map_err(database)?;
-                    return Ok(status(&state));
+                if let Some(record) = turn.current {
+                    return Ok(status(&self.check(record)?));
                 }
                 let (snapshot, cursors) = native::baseline(feeds, sources).await?;
                 let epoch = fingerprint(&json!([self.contract, cursors]).to_string());
@@ -257,24 +249,8 @@ impl PostgresSubscription {
             pending: None,
             cursors,
         };
-        let value = json!(initial);
-        sqlx::query(
-            "INSERT INTO public.cohesive_sync_publications(name,binding,state,digest)
-             VALUES($1,$2,$3,$4) ON CONFLICT(name) DO NOTHING",
-        )
-        .bind(&self.name)
-        .bind(&self.pin)
-        .bind(&value)
-        .bind(self.digest(&value))
-        .execute(&mut *tx)
-        .await
-        .map_err(database)?;
-        let (saved, _) = self.read(&mut tx, Access::Update).await?;
-        if initial.epoch != saved.epoch {
-            return Err("retained source changed".into());
-        }
-        tx.commit().await.map_err(database)?;
-        Ok(status(&saved))
+        self.save(turn.writer, &initial).await?;
+        Ok(status(&initial))
     }
 
     fn digest(&self, value: &Json) -> String {
@@ -285,28 +261,15 @@ impl PostgresSubscription {
 
     // Compare both binding and contents. A successful read is the only basis
     // for the next commit, including after an ambiguous connection failure.
-    async fn read(
-        &self,
-        db: &mut PgConnection,
-        access: Access,
-    ) -> Result<(SubscriptionState, String)> {
-        let query = match access {
-            Access::Inspect => {
-                "SELECT state,digest FROM public.cohesive_sync_publications
-                                WHERE name=$1 AND binding=$2"
-            }
-            Access::Update => {
-                "SELECT state,digest FROM public.cohesive_sync_publications
-                               WHERE name=$1 AND binding=$2 FOR UPDATE"
-            }
-        };
-        let (value, digest): (Json, String) = sqlx::query_as(query)
-            .bind(&self.name)
-            .bind(&self.pin)
-            .fetch_optional(db)
-            .await
-            .map_err(database)?
-            .ok_or("missing or incompatible subscription")?;
+    fn check(&self, record: PublicationRecord) -> Result<SubscriptionState> {
+        let PublicationRecord {
+            binding,
+            state: value,
+            digest,
+        } = record;
+        if binding != self.pin {
+            return Err("missing or incompatible subscription".into());
+        }
         if self.digest(&value) != digest {
             return Err("subscription checkpoint changed".into());
         }
@@ -323,42 +286,47 @@ impl PostgresSubscription {
                 if feeds.iter().map(|feed| &feed.id).eq(cursors.keys()) => {}
             _ => return Err("subscription cursor identities changed".into()),
         }
-        Ok((state, digest))
+        Ok(state)
+    }
+
+    async fn acquire(
+        &self,
+        publication: &str,
+    ) -> Result<(SubscriptionState, Box<dyn PublicationWriter>)> {
+        let turn = self
+            .publication
+            .store
+            .acquire(publication, &self.name, PublicationAccess::Advance)
+            .await?;
+        let current = turn.current.ok_or("missing or incompatible subscription")?;
+        Ok((self.check(current)?, turn.writer))
     }
 
     async fn save(
         &self,
-        mut tx: Transaction<'_, Postgres>,
-        prior: &str,
+        writer: Box<dyn PublicationWriter>,
         state: &SubscriptionState,
     ) -> Result<()> {
-        let value = json!(state);
-        let saved: Option<bool> = sqlx::query_scalar(
-            "UPDATE public.cohesive_sync_publications SET state=$4,digest=$5
-             WHERE name=$1 AND binding=$2 AND digest=$3
-             RETURNING state=$4 AND digest=$5 AND binding=$2 AND name=$1",
-        )
-        .bind(&self.name)
-        .bind(&self.pin)
-        .bind(prior)
-        .bind(&value)
-        .bind(self.digest(&value))
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(database)?;
-        if saved != Some(true) {
-            return Err("subscription checkpoint was not persisted".into());
-        }
-        tx.commit().await.map_err(database)
+        let state = json!(state);
+        writer
+            .publish(PublicationRecord {
+                binding: self.pin.clone(),
+                digest: self.digest(&state),
+                state,
+            })
+            .await
     }
 
     /// Inspect all extents and their common boundary without contacting the source.
     /// # Errors
     /// Missing, corrupt or incompatible state cannot be reported as current.
     pub async fn status(&self, publication: &str) -> Result<Json> {
-        let (state, _) = self
-            .read(&mut connect(publication).await?, Access::Inspect)
-            .await?;
+        let state = self.check(
+            self.publication
+                .store
+                .inspect(publication, &self.name)
+                .await?,
+        )?;
         Ok(status(&state))
     }
 
@@ -367,9 +335,8 @@ impl PostgresSubscription {
     async fn settle(
         &self,
         sources: &BTreeMap<String, String>,
-        tx: Transaction<'_, Postgres>,
+        writer: Box<dyn PublicationWriter>,
         mut state: SubscriptionState,
-        prior: &str,
     ) -> Result<Json> {
         if let Some(receipt) = state.pending.take() {
             let input = &state
@@ -393,15 +360,13 @@ impl PostgresSubscription {
                 }
                 Sources::Feeds(feeds) => native::settle(feeds, sources, &state, input).await?,
             }
-            self.save(tx, prior, &state).await?;
-        } else {
-            tx.commit().await.map_err(database)?;
+            self.save(writer, &state).await?;
         }
         Ok(status(&state))
     }
 
     /// Commit at most one next page. A pending receipt takes the entire
-    /// turn. Concurrent callers serialize at the publication row.
+    /// turn. Concurrent callers serialize at the publication authority.
     /// # Errors
     /// Redeliver after failure. Publication may already have committed even
     /// when the source or the final confirmation is unavailable.
@@ -410,11 +375,9 @@ impl PostgresSubscription {
         sources: &BTreeMap<String, String>,
         publication: &str,
     ) -> Result<Json> {
-        let mut db = connection(publication).await?;
-        let mut tx = db.begin().await.map_err(database)?;
-        let (mut state, prior) = self.read(&mut tx, Access::Update).await?;
+        let (mut state, writer) = self.acquire(publication).await?;
         if state.pending.is_some() {
-            return self.settle(sources, tx, state, &prior).await;
+            return self.settle(sources, writer, state).await;
         }
         let (page, moved) = match &self.source {
             Sources::Retained(name) => (
@@ -431,9 +394,7 @@ impl PostgresSubscription {
         let Some(page) = page else {
             // Empty batches may still advance a token or idle WAL fence.
             if moved {
-                self.save(tx, &prior, &state).await?;
-            } else {
-                tx.commit().await.map_err(database)?;
+                self.save(writer, &state).await?;
             }
             return Ok(status(&state));
         };
@@ -449,14 +410,13 @@ impl PostgresSubscription {
         if self.settlement.required(&page.changes[0].input) {
             state.pending = Some(self.digest(&json!(state)));
         }
-        self.save(tx, &prior, &state).await?;
+        self.save(writer, &state).await?;
         if state.pending.is_none() {
             return Ok(status(&state));
         }
         // Another worker can settle or advance after our commit. Reacquire
         // and use its current state, never overwrite a newer checkpoint.
-        let mut tx = db.begin().await.map_err(database)?;
-        let (latest, digest) = self.read(&mut tx, Access::Update).await?;
-        self.settle(sources, tx, latest, &digest).await
+        let (latest, writer) = self.acquire(publication).await?;
+        self.settle(sources, writer, latest).await
     }
 }

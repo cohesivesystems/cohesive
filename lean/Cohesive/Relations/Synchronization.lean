@@ -93,12 +93,6 @@ structure Subscription where
   requirements? : Option FeedRequirements := none
   deriving Lean.ToJson
 
-/-- Providers qualified for retained images and atomic publications. -/
-inductive SubscriptionStore where
-  /-- A logical PostgreSQL connection name, resolved only by the host. -/
-  | postgres : String → SubscriptionStore
-  deriving Lean.ToJson
-
 /-- Evidence for the complete-image pull protocol. The versioned family
 requires fenced bootstrap, ordered replay and complete before/after images. -/
 structure FeedCapabilities where
@@ -392,14 +386,14 @@ private def Portable.Wire.Runtime.Subscription.inputs (spec : Wire.Runtime.Subsc
   | .migration ms => ms.flatMap fun m => m.projection.sources.map Prod.fst
 
 private def bindFeeds (spec : Wire.Runtime.Subscription)
-    (feeds : List ChangeFeedBinding) (destination : String) :
+    (feeds : List ChangeFeedBinding) (destination : PublicationBinding) :
     Except String (List (Wire.Runtime.ChangeFeedBinding Wire.Runtime.FeedPlacement)) := do
   let inputs := spec.inputs
   let mut covered := []
   let mut ids : Std.HashMap String String := {}
   let mut profiles := []
   let mut claims := []
-  let mut domains := [(destination, "postgres")]
+  let mut domains := [(destination.resource, destination.adapter.profile.capabilities.resourceKind)]
   let mut bound := []
   let mut resources := []
   for feed in feeds do
@@ -458,8 +452,9 @@ def FeedAssessment.accepted (a : FeedAssessment) : Bool :=
   a.channel.selected?.isSome && a.gaps.isEmpty
 
 private def assessInput (spec : Wire.Runtime.Subscription) (flows : Array Flow)
-    (publication resource input : String) (feed : Option String) (provider : IR.Ref)
+    (store : PublicationBinding) (resource input : String) (feed : Option String) (provider : IR.Ref)
     (delivery : FeedDelivery) : Except String FeedAssessment := do
+  let publication := store.resource
   let catalog ← match spec.maintain with
     | .view q => pure q.target
     | .migration (first :: _) => pure first.sourceSchema
@@ -481,7 +476,7 @@ private def assessInput (spec : Wire.Runtime.Subscription) (flows : Array Flow)
   let id := (Lean.toJson [spec.target.id, spec.source, resource, feed.getD "", input, publication]).compress
   let channel : Channel := {
     target := ⟨id, spec.target.revision⟩
-    variants := [delivery.channelVariant input provider] }
+    variants := [delivery.channelVariant input provider store.adapter.profile.provider] }
   let report ← (channel.assess directions .coupled).mapError (Lean.toJson · |>.compress)
   return ⟨input, feed, resource, publication, report, gaps⟩
 
@@ -489,12 +484,18 @@ private def Subscription.plan (s : Subscription)
     (placement : Wire.Runtime.SubscriptionPlacement ChangeFeedProvider) :
     Except String (Wire.Runtime.SubscriptionDeployment × List FeedAssessment) := do
   let (spec, _, flows) ← s.compile
-  let .postgres publication := placement.publication
-  checkName "publication resource" publication
+  let multiple := match spec.maintain with
+    | .view _ => false
+    | .migration ms => ms.length > 1
+  let feedback := spec.inputs.any fun i => spec.settlement.required i.name
+  let publication ← placement.publication.resolve multiple feedback
+  checkName "publication resource" publication.resource
   let assess := assessInput spec flows publication
   match placement.source with
   | .postgres source =>
     checkName "source resource" source
+    if source == publication.resource && publication.adapter.profile.capabilities.resourceKind != "postgres" then
+      throw s!"mixed feed providers for {source}"
     if let .selected _ := s.settlement then throw "retained catalog requires uniform settlement"
     let inputs := (spec.inputs.map (·.name)).eraseDups.mergeSort
     let decisions ← inputs.mapM fun input =>

@@ -99,7 +99,8 @@ private def browserNames : List Name := [``Wire.Runtime.Preview, ``Wire.Runtime.
 private def pageNames : List Name :=
   [``Wire.Runtime.PageInfo, ``Wire.Runtime.CursorPage, ``Wire.Runtime.RootedCheckpoint,
    ``Wire.Runtime.RootedStatus, ``Wire.Runtime.SourceSettlement, ``Wire.Runtime.MaintenanceGraph,
-   ``Wire.Runtime.Subscription, ``Wire.Runtime.SubscriptionStore,
+   ``Wire.Runtime.Subscription, ``Wire.Runtime.PublicationGuarantee,
+   ``Wire.Runtime.PublicationCapabilities, ``Wire.Runtime.PublicationBinding, ``Wire.Runtime.SubscriptionStore,
    ``Wire.Runtime.FeedGuarantee, ``Wire.Runtime.FeedRequirements, ``Wire.Runtime.FeedDelivery,
    ``Wire.Runtime.FeedCapabilities,
    ``Cohesive.Postgres.LogicalReplication, ``Wire.Runtime.FeedPlacement, ``Wire.Runtime.ChangeFeedBinding,
@@ -184,7 +185,7 @@ private def derives (n : Name) : String :=
   let extra :=
     if [``Capability, ``DefinitionKind, ``Schedule.Observation,
         ``Cohesive.Catalog.Direction, ``Wire.Placement.Guarantee, ``Wire.Placement.Feature].contains n then "Clone, Copy, PartialOrd, Ord, "
-    else if [``Wire.Runtime.FeedGuarantee, ``Ref, ``DefinitionRef, ``DefinitionPin, ``Cohesive.Storage.IndexUse].contains n then "Clone, PartialOrd, Ord, "
+    else if [``Wire.Runtime.PublicationGuarantee, ``Wire.Runtime.FeedGuarantee, ``Ref, ``DefinitionRef, ``DefinitionPin, ``Cohesive.Storage.IndexUse].contains n then "Clone, PartialOrd, Ord, "
     else if [``Wire.Refinements, ``Wire.Validation, ``Wire.Runtime.Issues,
         ``Wire.Runtime.Observed, ``Wire.Journal.ParentStatus].contains n then "Default, "
     else if [``Cohesive.Infra.Check, ``Isolation, ``Repository, ``Wire.Runtime.ProblemCode, ``Wire.Runtime.InputCode,
@@ -309,6 +310,7 @@ private def operand (parent ctor : Name) (ty result : Expr) (params : Array Expr
   if parent == ``Workflow.Iteration && ty.isConstOf ``Nat then return "std::num::NonZeroU32"
   if [``Cohesive.Bounds.length, ``Wire.Test.length, ``Wire.Test.count].contains ctor &&
       ty.isConstOf ``Nat then return "u32"
+  if ty.isConstOf ``Wire.Runtime.PublicationBinding then return "Box<PublicationBinding>"
   if parent == ``Wire.Runtime.MaintenanceGraph && ty.isConstOf ``Wire.RootedSpec then return "Box<RootedSpec>"
   if parent == ``Wire.Kind && (← isDefEq ty (mkConst ``Wire.Layout)) then return "Box<Shape>"
   -- Stream.published references the contract already linked from its command.
@@ -366,7 +368,8 @@ private def tokenReader (parent : Name) (ctors : List Name) : MetaM String := do
     let tag := ctor.getString!
     cases := cases.push (reprStr tag ++ " => Ok(Self::" ++ variantName parent tag ++ "),")
   let label := if parent == ``Capability then "capability profile" else rustName parent
-  let guard := if dispatchNames.contains parent then "#[cfg(feature = \"host\")]\n" else ""
+  let guard := if pageNames.contains parent then "#[cfg(feature = \"databases\")]\n"
+    else if dispatchNames.contains parent then "#[cfg(feature = \"host\")]\n" else ""
   return guard ++ "impl TryFrom<String> for " ++ rustName parent ++ " {\n" ++
     "type Error = String;\nfn try_from(token: String) -> Result<Self, String> {\n" ++
     "match token.as_str() {\n" ++ String.intercalate "\n" cases.toList ++
@@ -407,7 +410,8 @@ private def declaration (n : Name) : MetaM String := do
   -- Preserve untagged precedence and the v4 guarantee ordering. Feature
   -- sets and definition kinds use lexical wire order.
   let mut ctors := if [``Wire.Emission, ``Wire.Runtime.QueryFailure, ``Wire.Runtime.IssueCode,
-      ``Wire.Placement.Guarantee, ``Wire.Runtime.FeedGuarantee].contains n then info.ctors else
+      ``Wire.Placement.Guarantee, ``Wire.Runtime.FeedGuarantee,
+      ``Wire.Runtime.PublicationGuarantee].contains n then info.ctors else
     info.ctors.mergeSort (fun a b => a.getString! ≤ b.getString!)
   -- Prepared rules also carry catalog ranges. Reuse that constructor and
   -- exclude it from both directions of the command codec.
@@ -423,7 +427,7 @@ private def declaration (n : Name) : MetaM String := do
   let token ← if placementNames.contains n then
       ctors.allM fun ctor => do return (← getConstInfoCtor ctor).numFields == 0
     else pure ([``Capability, ``Traversal, ``Concurrency, ``Isolation, ``Process.WorkflowDurability, ``Process.Recovery,
-      ``Wire.Runtime.ProblemCode, ``Wire.Runtime.InputCode].contains n)
+      ``Wire.Runtime.ProblemCode, ``Wire.Runtime.InputCode, ``Wire.Runtime.PublicationGuarantee].contains n)
   let tagged := fun key => "#[serde(deny_unknown_fields, tag = " ++ reprStr key ++ ")]\n"
   let attr := if token then "#[serde(try_from = \"String\")]\n"
     else if n == ``Wire.Placement.Adapter then tagged Wire.Placement.profileTag
@@ -493,6 +497,25 @@ elab "browserProblems%" : term => do
     "export const problemStatus = Object.freeze({\n" ++ String.intercalate "\n" entries ++
     "\n} as const);\nexport type ProblemCode = keyof typeof problemStatus;\n// End generated diagnostics\n")
 
+-- Project the four graph shapes from the Lean demand function. Rust selects
+-- the shape from the checked graph, never from a claim in the deployment.
+private def publicationModule : MetaM String := do
+  let guard := "#[cfg(feature = \"databases\")]\n"
+  let constant := fun (name : String) (value : Json) =>
+    guard ++ "pub(crate) const " ++ name ++ ": &str = " ++ reprStr value.compress ++ ";\n"
+  let mut arms := ""
+  for multiple in [false, true] do
+    for feedback in [false, true] do
+      let facts ← (Wire.Runtime.publicationNeeds multiple feedback).mapM fun fact => do
+        let .str tag := toJson fact | throwError "expected a publication guarantee token"
+        return "PublicationGuarantee::" ++ variantName ``Wire.Runtime.PublicationGuarantee tag
+      arms := arms ++ s!"({multiple}, {feedback}) => &[" ++ String.intercalate ", " facts ++ "],\n"
+  return constant "PUBLICATION_FAMILY" (toJson Cohesive.publicationFamily) ++
+    constant "POSTGRES_PUBLICATION" (toJson Cohesive.Postgres.publication.profile) ++
+    constant "SQLITE_PUBLICATION" (toJson Cohesive.SQLite.publication.profile) ++
+    guard ++ "pub(crate) fn publication_needs(multiple:bool, feedback:bool) -> &'static [PublicationGuarantee] {\n" ++
+    "match (multiple, feedback) {\n" ++ arms ++ "}\n}\n"
+
 private def runtimeModule : MetaM String := do
   let decls ← runtimeNames.mapM fun n => do
     let guard := if dispatchNames.contains n then "#[cfg(feature = \"host\")]\n"
@@ -504,6 +527,7 @@ private def runtimeModule : MetaM String := do
     "use crate::plan::Object;\n" ++
     "#[cfg(feature = \"databases\")]\nuse super::{RootedSpec, SchemaMapping};\n" ++
     "#[cfg(feature = \"host\")]\nuse super::Target;\n" ++
+    (← publicationModule) ++
     "#[cfg(feature = \"databases\")]\npub(crate) const CHANGE_FEED_FAMILY: &str = " ++
       reprStr (toJson Cohesive.changeFeedFamily).compress ++ ";\n" ++
     "#[cfg(feature = \"databases\")]\npub(crate) const ROOTED_FEED_MINIMUM: &str = " ++

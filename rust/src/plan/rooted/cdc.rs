@@ -183,7 +183,7 @@ impl MaintenancePlan {
         bindings: Vec<ChangeFeedBinding<FeedPlacement>>,
         settlement: &SourceSettlement,
         requirements: &FeedRequirements,
-        destination: &str,
+        destination: (&str, &str),
         catalog: &ChangeFeedCatalog,
     ) -> Check<Vec<Feed>> {
         let plan = self.program();
@@ -209,7 +209,7 @@ impl MaintenancePlan {
         }
         let mut claims = BTreeSet::new();
         let mut resources = BTreeSet::new();
-        let mut domains = BTreeMap::from([(destination.to_owned(), "postgres".to_owned())]);
+        let mut domains = BTreeMap::from([(destination.0.to_owned(), destination.1.to_owned())]);
         let mut feeds = Vec::with_capacity(bindings.len());
         for ChangeFeedBinding { id, provider } in bindings {
             if !valid_id(&id) || id.len() > 128 {

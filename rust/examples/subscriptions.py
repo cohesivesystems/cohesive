@@ -1,9 +1,11 @@
 """Crash boundaries with two independent PostgreSQL servers and a fresh worker per call."""
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from copy import deepcopy
 import hashlib
 import json
 import os
+import sqlite3
 from pathlib import Path
 import subprocess
 import tempfile
@@ -153,6 +155,70 @@ def exercise(host, lean, package, cases):
             assert run("status", settings=other) == done
             assert source(f"SELECT count(*) FROM cohesive_sync_receipts WHERE consumer='{name}-reader'") == "0"
             if "migration" in graph:
+                # An independent subscription to the same PostgreSQL log
+                # promotes both destinations through one SQLite generation.
+                local = Path(tmp) / "local.cohesive"
+                compiler = [host.with_name("cohesive"), "subscription", entry, local, "--placement"]
+                subprocess.run([*compiler, "local"], cwd=lean, check=True, timeout=90)
+                local_model = json.loads(local.read_bytes())["model"]
+                assert local_model["subscription"]["maintain"] == graph
+                failed = subprocess.run([*compiler, "unknown"], cwd=lean, capture_output=True, timeout=90)
+                assert failed.returncode and json.loads(local.read_bytes())["model"] == local_model
+                file = Path(tmp) / "warehouse.db"
+                file.touch()
+                env["COHESIVE_RESOURCE_local"] = str(file)
+
+                def step(*args, error=None):
+                    return run(*args, error=error, settings=local)
+
+                local_initial = step("provision")
+                compare(local_initial, 0)
+                assert step("provision") == local_initial
+                with closing(sqlite3.connect(file)) as db:
+                    def head():
+                        return db.execute("SELECT generation FROM cohesive_sync_heads").fetchone()[0]
+
+                    def assert_single():
+                        assert db.execute("SELECT count(*) FROM cohesive_sync_generations").fetchone() == (1,)
+
+                    initial_head = head()
+                    # Reject the switch after the candidate has been staged.
+                    db.execute("""CREATE TRIGGER block BEFORE UPDATE ON cohesive_sync_heads
+                                BEGIN SELECT RAISE(IGNORE); END""")
+                    step("poll", error="checkpoint was not persisted")
+                    assert step("status") == local_initial and head() == initial_head
+                    assert_single()
+                    db.execute("DROP TRIGGER block")
+                    # Fail promotion of confirmation only. The source has
+                    # already accepted the receipt when the second switch fails.
+                    db.execute(f"""CREATE TRIGGER lost BEFORE UPDATE ON cohesive_sync_heads
+                        WHEN OLD.generation != {initial_head} BEGIN SELECT RAISE(IGNORE); END""")
+                    step("poll", error="checkpoint was not persisted")
+                    debt = step("status")
+                    compare(debt, 1)
+                    local_receipt = "SELECT ordinal,receipt FROM cohesive_sync_receipts WHERE consumer='local-orders'"
+                    assert debt["pending"] and source(local_receipt) == "1|" + debt["pending"]
+                    assert head() > initial_head and step("provision") == debt
+                    assert_single()
+                    db.execute("DROP TRIGGER lost")
+                    assert step("poll") == dict(debt, pending=None)
+                    for i in range(2, len(pages) + 1):
+                        compare(step("poll"), i)
+                    assert step("status") == done
+                    assert_single()
+                    # Racing workers serialize before inspecting the source.
+                    cursor = deepcopy(local_model)
+                    cursor["subscription"]["target"]["id"] = "sqlite-reader"
+                    cursor["subscription"]["settlement"] = "cursor"
+                    reader = package(canonical(cursor))
+                    compare(run("provision", settings=reader), 0)
+                    with ThreadPoolExecutor(2) as pool:
+                        observed = list(pool.map(lambda _: run("poll", settings=reader), pages))
+                    for i, state in enumerate(sorted(observed, key=lambda s: s["through"]), 1):
+                        compare(state, i)
+                    assert db.execute("SELECT count(*) FROM cohesive_sync_generations").fetchone() == (2,)
+                print("SQLite atomic promotion, aborted handoff, receipt retry and competing writers passed")
+
                 # Only rename one contributor to a shared customer. Failure
                 # of the derived extent blocks both extents and settlement.
                 rename = pages[2]["changes"][0]

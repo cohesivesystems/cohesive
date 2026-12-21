@@ -25,10 +25,12 @@ def syncOrders := subscription "orders" {
   settlement := .explicit
 }
 
-def deployment := syncOrders.realize {
+def capture : Wire.Runtime.SubscriptionPlacement ChangeFeedProvider := {
   source := .postgres "events"
   publication := .postgres "warehouse"
 }
+
+def deployment := syncOrders.realize capture
 ```
 
 The source `sales_v4` identifies a retained logical catalog. Its feeds are
@@ -110,9 +112,66 @@ orders_subscription status | jq '{through,pending,checkpoints:.result.checkpoint
 After both commits, `through` is 2, each changed input is at position 1
 and `pending` is null. `result.extents` contains both customers and orders.
 The latest page's affected roots are in `result.trace`. The Rust API
-is `PostgresSubscription::load(artifact_bytes)` under the `databases`
+is `SubscriptionWorker::load(artifact_bytes)` under the `databases`
 feature. The compiler passes `subscription` to the Lean entry point so
 the same module can also export its offline migration.
+
+## Choose a publication authority
+
+[Issue #1247](https://github.com/cohesivesystems/cohesive/issues/1247) separates
+publication from capture. The default OrderSplit deployment keeps its original
+PostgreSQL wire encoding, deployment pin and table. An independent consumer
+can read the same log into a different warehouse.
+
+```lean
+def localOrders := { syncOrders with name := "local-orders" }
+def localCapture := { capture with publication := .sqlite "local" }
+def localDeployment := localOrders.realize localCapture
+```
+
+The placement name belongs to the Lean entry point. The CLI forwards it
+to the entry as `["subscription", "local"]`. After the PostgreSQL example
+above has populated the retained log, run the following from the same shell.
+
+```sh
+export COHESIVE_RESOURCE_local="$work/warehouse.db"
+touch "$COHESIVE_RESOURCE_local"
+"$bin/cohesive" subscription Examples/OrderSplit.lean "$work/local.cohesive" --placement local
+"$bin/cohesive-runtime" subscription "$work/local.cohesive" provision
+"$bin/cohesive-runtime" subscription "$work/local.cohesive" poll
+"$bin/cohesive-runtime" subscription "$work/local.cohesive" poll
+```
+
+Both deployments derive their demands from the [same maintenance graph](../Cohesive/Relations/Publication.lean).
+One authority must supply durable atomic checkpoints, exclusive turns
+and a consistent snapshot read. Multiple destinations require joint
+visibility. Any input requiring feedback also needs a durable pending
+receipt. The compiler checks the entire scope before attributing coupled
+progress to a feed channel. Rust recomputes the applicable requirements
+from graph shape and settlement using the generated Lean rules. See
+[adapter registration](AdapterExtensions.md#add-a-publication-provider).
+
+| Store | Writer exclusion | Visibility and recovery |
+| --- | --- | --- |
+| [PostgreSQL](../../rust/src/host/publication/postgres.rs) | Provisioning lock, then subscription row lock | Conditional update of the same JSONB row, with synchronous commit |
+| [SQLite](../../rust/src/host/publication/sqlite.rs) | `BEGIN IMMEDIATE` on a dedicated file connection | Stage a complete generation, switch the expected head, retire its predecessor and validate the result in one transaction |
+
+SQLite requires an existing absolute file path, durable journaling and
+storage that honors synchronous writes. Every advancing turn rewrites the
+bounded snapshot, even for receipt confirmation. The file admits a single
+writer across consumers. A busy timeout can require retry. One joined read
+observes the committed head and contents. Losing the switch or failing
+cleanup rolls back the candidate. Generation IDs are private storage
+identities. They carry no rollout or source-position meaning.
+
+The C# [atomic routing manifest](../../src/Cohesive.Storage/Materialization/MaterializationAtomicRoutingManifest.cs)
+requires one authority covering the whole scope. The
+[generation tests](../../src/Cohesive.Tests/Storage/MaterializationTargetGenerationTests.cs)
+also cover competing promotions, inactive generations and explicit retirement.
+Here the candidate lives only within one database transaction. This bounded
+profile has no external serving alias, background generation build or transfer
+of writer ownership. A separate Elasticsearch serving copy would need its own
+durable handoff, admission and reconciliation after an ambiguous promotion.
 
 ## Revisions and upgrades
 
@@ -135,7 +194,7 @@ automatically resets or migrates a previous checkpoint.
 
 ## What a restart observes
 
-The [provider](../../rust/src/host/postgres/rooted/subscription/feed.rs)
+The [provider](../../rust/src/host/subscription/feed.rs)
 stores an immutable baseline and assigns its stream an epoch. The contract
 pins the artifact fingerprint, logical source and stream. A producer
 appends one complete single-input page at a time. Taking the stream lock
@@ -144,9 +203,9 @@ input also has its own contiguous position starting at 1. Retrying an
 identical append returns its original ordinal. Gaps, conflicting retries
 and writes for another epoch fail.
 
-The [subscriber](../../rust/src/host/postgres/rooted/subscription.rs)
+The [subscriber](../../rust/src/host/subscription.rs)
 binds the consumer name, publication resource and settlement policy to the
-contract. Use a unique consumer name per stream and publication database.
+contract. Use a unique consumer name per publication database and per retained source epoch.
 A new consumer can replay the same history independently. Provisioning
 inserts the initial projection at position zero once. Re-provisioning a
 compatible subscription preserves its current state, including any debt.
@@ -159,14 +218,13 @@ compatible subscription preserves its current state, including any debt.
 | Source accepted, local confirmation lost | The provider recognizes the identical receipt. Clear the debt locally without evaluating another page. |
 | Settlement confirmed, or cursor-only commit | Advance at most one page. An idle poll leaves the checkpoint unchanged. |
 
-A worker locks the subscription row, reads the last committed snapshot,
+A worker acquires exclusive publication access, reads the last committed snapshot,
 reconstructs dependency memberships and checks the keyed values against a
 fresh rebuild before applying a page. The shared interpreter checks before
-images and evaluates every affected branch. One conditional PostgreSQL
-update writes the working snapshot, all extents, input positions, latest
-trace, stream ordinal and optional receipt. It verifies the returned row
-before committing. `status` reads that boundary without locking the row
-for update or contacting the provider.
+images and evaluates every affected branch. One conditional publication
+writes the working snapshot, all extents, input positions, latest trace,
+stream ordinal and optional receipt. `status` observes that boundary
+without taking writer ownership or contacting the source.
 
 With `.explicit`, the receipt identifies the binding, epoch and exact
 committed result and progress. The worker reacquires the publication
@@ -183,11 +241,8 @@ The ordering follows the C# [rooted coordinator](https://github.com/cohesivesyst
 and [feed adapters](https://github.com/cohesivesystems/cohesive/pull/1217).
 The C# builder checks input coverage, plan revision and provider evidence
 at binding. This implementation derives every feed from the selected graph
-and can bind a retained PostgreSQL log. The source and target
-are separately named. Arbitrary per-input providers, negotiated delivery
-bounds, opaque resume tokens and idle watermark advancement remain C#
-capabilities outside this profile. This profile uses a caller-supplied
-baseline and retained PostgreSQL log with one global page per poll.
+and can bind a retained PostgreSQL log or [independent feeds](NativeCdc.md).
+The retained profile uses a caller-supplied baseline and one global page per poll.
 Capture must cover every committed change after the baseline. The adapter
 cannot detect omitted changes in a contiguous log or make independent
 inputs a single source transaction. Append checks image shape and order.

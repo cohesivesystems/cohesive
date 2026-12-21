@@ -80,7 +80,7 @@ incoming deployment.
 ```rust
 let mut catalog = ChangeFeedCatalog::builtins()?;
 catalog.register(profile, prepare)?;
-let subscription = PostgresSubscription::load_with(bytes, &catalog)?;
+let subscription = SubscriptionWorker::load_with(bytes, &catalog)?;
 ```
 
 Start with `ChangeFeedCatalog::empty()` to restrict the available providers.
@@ -112,6 +112,32 @@ publication. The default settlement implementation fails closed. The worker
 checks returned input names and progress and owns the atomic publication.
 A push-only feed or a provider without before images needs a separate
 realization that establishes those guarantees.
+
+## Add a publication provider
+
+Use `publicationStore resource adapter settings` to select an
+`Adapter Settings PublicationCapabilities`. A provider advertises the
+guarantees of one exact configuration in declaration order. The
+[Lean example](../Tests/SubscriptionPublication.lean) checks weaker
+profiles across cursor and explicit settlement for one and two destinations.
+The [Rust counterpart](../../rust/tests/publication.rs) verifies the same
+decisions through a downstream registration without opening a connection.
+
+Register a strict settings decoder and factory in `PublicationCatalog`.
+Pass the feed and publication catalogs to
+`SubscriptionWorker::load_with_catalogs`. A factory prepares a
+[PublicationStore](../../rust/src/host/publication.rs). The store inspects a
+committed record and acquires a turn that pairs the prior record with a
+single-use writer. Preserve the opaque binding, state and digest together.
+Dropping the writer must release ownership without publishing. An ambiguous
+commit requires a fresh read. The worker alone evaluates changes, checks
+receipt identity and confirms provider feedback.
+
+The [PostgreSQL and SQLite implementations](Subscriptions.md#choose-a-publication-authority)
+illustrate two visibility strategies. The Lean-generated rule table and
+20 omission cases run offline. The live subscription suite checks both
+stores against the same OrderSplit rebuilds, including a suppressed
+switch, lost receipt confirmation and concurrent workers.
 
 ## Scope and conformance
 

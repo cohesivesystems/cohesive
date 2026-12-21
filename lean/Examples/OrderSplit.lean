@@ -132,6 +132,15 @@ def capture : Wire.Runtime.SubscriptionPlacement ChangeFeedProvider := {
 /-- Publish all branches of the split at a single retained position. -/
 def deployment := syncOrders.realize capture
 
+/-- A separate consumer of the same retained stream. -/
+def localOrders := { syncOrders with name := "local-orders" }
+
+/-- Only the publication side changes provider. -/
+def localCapture := { capture with publication := .sqlite "local" }
+
+/-- Both projected extents advance under a single generation pointer. -/
+def localDeployment := localOrders.realize localCapture
+
 end OrderSplit
 
 /-- Export the artifact, its typed maintenance graph or sample replay input. -/
@@ -143,5 +152,6 @@ def main (args : List String) : IO Unit := do
     IO.println (Lean.Json.mkObj [("nodes", Lean.toJson nodes), ("flows", Lean.toJson flows)]).compress
   | ["channels"] => IO.println (Lean.toJson (← IO.ofExcept (OrderSplit.syncOrders.channels OrderSplit.capture))).compress
   | ["subscription"] => IO.println (Lean.toJson (← IO.ofExcept OrderSplit.deployment)).compress
+  | ["subscription", "local"] => IO.println (Lean.toJson (← IO.ofExcept OrderSplit.localDeployment)).compress
   | ["replay"] => IO.println (Lean.toJson (← IO.ofExcept OrderSplit.replay)).compress
-  | _ => throw (IO.userError "expected graph, channels, subscription, replay or no argument")
+  | _ => throw (IO.userError "expected graph, channels, subscription [local], replay or no argument")

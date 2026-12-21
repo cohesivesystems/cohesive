@@ -198,28 +198,35 @@ async fn drive() -> Result<(), String> {
         print!("{}", Runtime::load(&bytes)?.typescript()?);
         return Ok(());
     }
-    if let [mode, entry, path] = args.as_slice()
-        && matches!(
-            mode.as_str(),
-            "schedule"
-                | "query"
-                | "deployment"
-                | "subscription"
-                | "migration"
-                | "mapping"
-                | "mapping-update"
-                | "mapping-backfill"
-        )
+    if let [mode, entry, path, selection @ ..] = args.as_slice()
+        && (mode == "subscription"
+            || selection.is_empty()
+                && matches!(
+                    mode.as_str(),
+                    "schedule"
+                        | "query"
+                        | "deployment"
+                        | "migration"
+                        | "mapping"
+                        | "mapping-update"
+                        | "mapping-backfill"
+                ))
     {
         let compiler = Compiler::new(entry.clone())?;
-        let artifact = if mode == "subscription" {
-            compiler.export(&["subscription"])?
-        } else {
-            compiler.artifact()?
+        // The Lean entry owns placement names and emits the complete deployment.
+        let artifact = match (mode.as_str(), selection) {
+            ("subscription", []) => compiler.export(&["subscription"])?,
+            ("subscription", [flag, name]) if flag == "--placement" && !name.is_empty() => {
+                compiler.export(&["subscription", name])?
+            }
+            ("subscription", _) => {
+                return Err("expected subscription ENTRY FILE [--placement NAME]".into());
+            }
+            _ => compiler.artifact()?,
         };
         if mode == "subscription" {
             #[cfg(feature = "databases")]
-            cohesive_host::PostgresSubscription::load(artifact.as_bytes())?;
+            cohesive_host::SubscriptionWorker::load(artifact.as_bytes())?;
             #[cfg(not(feature = "databases"))]
             return Err("subscription requires the databases feature".into());
         } else if mode == "deployment" {
@@ -244,7 +251,7 @@ async fn drive() -> Result<(), String> {
     }
     const DEFAULT_ENTRY: &str = "Examples/Fleet.lean";
     let usage = format!(
-        "usage: cohesive dev|verify|build [--browser] [--framed] [{DEFAULT_ENTRY}] [fleet.cohesive (build only)] or cohesive dev ENTRY DEPLOYMENT PINS or cohesive types|inspect|preview-data FILE or cohesive workflow-types|view-types DEPLOYMENT or cohesive schedule|query|deployment|subscription|migration|mapping|mapping-update|mapping-backfill ENTRY FILE"
+        "usage: cohesive dev|verify|build [--browser] [--framed] [{DEFAULT_ENTRY}] [fleet.cohesive (build only)] or cohesive dev ENTRY DEPLOYMENT PINS or cohesive types|inspect|preview-data FILE or cohesive workflow-types|view-types DEPLOYMENT or cohesive schedule|query|deployment|migration|mapping|mapping-update|mapping-backfill ENTRY FILE or cohesive subscription ENTRY FILE [--placement NAME]"
     );
     let Some(mode) = args.first() else {
         return Err(usage);

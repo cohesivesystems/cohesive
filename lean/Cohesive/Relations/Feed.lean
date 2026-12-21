@@ -1,4 +1,4 @@
-import Cohesive.Portable.Adapter
+import Cohesive.Relations.Publication
 import Cohesive.Channel
 
 /-! # Evidence for one change input
@@ -71,12 +71,12 @@ def receiptRequirements : Flow.Requirements := {
 Stable ordered positions distinguish repeated equal-valued changes. History
 loss must stop the reader. These claims assume the source retains unsettled
 work, a fenced baseline, durable commits and idempotent feedback. -/
-def FeedDelivery.channelVariant (d : FeedDelivery) (input : String) (provider : IR.Ref) :
+def FeedDelivery.channelVariant (d : FeedDelivery) (input : String) (provider publisher : IR.Ref) :
     Channel.Variant :=
   let ordered := d.guarantees.contains .inputOrder
   let replay := d.guarantees.contains .checkpointReplay
   { target := provider
-    evidence := ⟨"postgres/checkpoint-publication", 1⟩
+    evidence := publisher
     facilities := [.coupledProgress] ++
       (if replay then [.reliableRetry, .durablePending] else []) ++
       (if ordered && replay then [.occurrenceIdentity] else [])
@@ -96,7 +96,7 @@ private def transportFacts : List FeedGuarantee := [.checkpointReplay, .inputOrd
 private def serves (facts : List FeedGuarantee) (receipt : Bool) (ms : Nat)
     (window : Option Nat) : Bool :=
   let d : FeedDelivery := ⟨facts, 1, window⟩
-  let v := d.channelVariant "input" ⟨"reader", 1⟩
+  let v := d.channelVariant "input" ⟨"reader", 1⟩ ⟨"publisher", 1⟩
   let r : FeedRequirements := { minRetentionMs := ms }
   (Channel.serviceGaps v (r.changes "input") true receipt .coupled).isEmpty &&
     (!receipt || (Channel.serviceGaps v receiptRequirements false true .coupled).isEmpty)

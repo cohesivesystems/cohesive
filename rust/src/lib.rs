@@ -41,13 +41,24 @@ pub use plan::{
 };
 #[cfg(feature = "host")]
 mod host;
+/// Compatibility name for applications using the original PostgreSQL worker.
+#[cfg(feature = "databases")]
+pub use SubscriptionWorker as PostgresSubscription;
 #[cfg(feature = "databases")]
 pub use host::postgres::{
-    Admission, BackfillSession, PostgresApplication, PostgresDeployment, PostgresSubscription,
-    StorageQualification, WorkflowStatus,
+    Admission, BackfillSession, PostgresApplication, PostgresDeployment, StorageQualification,
+    WorkflowStatus,
 };
 #[cfg(feature = "host")]
 pub use host::{Runtime, storage::MemoryCommands};
+#[cfg(feature = "databases")]
+pub use host::{
+    publication::{
+        PublicationAccess, PublicationCatalog, PublicationRecord, PublicationStore,
+        PublicationTurn, PublicationWriter,
+    },
+    subscription::SubscriptionWorker,
+};
 #[cfg(feature = "host")]
 pub use plan::adapters::AdapterCatalog;
 #[cfg(feature = "host")]
