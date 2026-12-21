@@ -1,0 +1,35 @@
+-- Install before enabling command traffic. The receipt and its outbox entries
+-- commit or roll back together, including inside a serial workflow transaction.
+LOCK TABLE cohesive.receipts IN SHARE ROW EXCLUSIVE MODE;
+CREATE TABLE IF NOT EXISTS cohesive.effect_binding (
+    singleton boolean PRIMARY KEY DEFAULT true CHECK(singleton),
+    model text NOT NULL, contracts jsonb NOT NULL, policy jsonb NOT NULL
+);
+CREATE TABLE IF NOT EXISTS cohesive.effect_outbox (
+    instance text NOT NULL, step bigint NOT NULL, ordinal bigint NOT NULL,
+    effect text UNIQUE NOT NULL DEFAULT gen_random_uuid()::text,
+    event jsonb NOT NULL, attempts integer NOT NULL DEFAULT 0,
+    ready_at timestamptz DEFAULT statement_timestamp(),
+    leased_until timestamptz, done boolean NOT NULL DEFAULT false,
+    failures jsonb NOT NULL DEFAULT '{}',
+    PRIMARY KEY(instance,step,ordinal)
+);
+CREATE INDEX IF NOT EXISTS effect_ready ON cohesive.effect_outbox(ready_at,effect)
+    WHERE NOT done AND ready_at IS NOT NULL;
+CREATE OR REPLACE FUNCTION cohesive.enqueue_effects() RETURNS trigger
+LANGUAGE plpgsql SET search_path = pg_catalog AS $$
+BEGIN
+    INSERT INTO cohesive.effect_outbox(instance,step,ordinal,event)
+    SELECT NEW.instance, NEW.step, n, item
+    FROM jsonb_array_elements(NEW.decision->'emissions') WITH ORDINALITY AS e(item,n)
+    CROSS JOIN cohesive.effect_binding b
+    WHERE b.contracts @> jsonb_build_array(jsonb_build_object(
+        'operation',NEW.operation,'id',item->>'type','revision',item->'revision'));
+    RETURN NEW;
+END
+$$;
+DROP TRIGGER IF EXISTS enqueue_effects ON cohesive.receipts;
+CREATE TRIGGER enqueue_effects AFTER INSERT ON cohesive.receipts
+FOR EACH ROW WHEN (NEW.decision->'applied'='true'::jsonb
+    AND jsonb_typeof(NEW.decision->'emissions')='array')
+EXECUTE FUNCTION cohesive.enqueue_effects();

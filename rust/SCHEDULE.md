@@ -3,7 +3,7 @@
 [Shipping](../lean/Examples/Scheduled/Shipping.lean) compiles to a finite
 activation table. The Unix journal and [PostgresSchedule](src/host/scheduled.rs)
 use the same replay, checksum, revision and observation rules. PostgreSQL
-makes pending activities and deadlines discoverable across workers. This
+makes pending effects and deadlines discoverable across workers. This
 is a Rust library API on Unix with the `databases` feature. It assumes a
 trusted Lean producer, database, clock and worker pool.
 
@@ -25,7 +25,7 @@ trusted Lean producer, database, clock and worker pool.
 4. Call `finish(instance, fence, action_bytes)` with the settlement,
    publication or cleanup action. Retry the identical completion if its
    response was lost. On transient failure, `retry(instance, fence, delay_ms)`
-   releases work on schedules without a declared activity policy. A crashed worker's lease expires using
+   releases work on schedules without a declared effect policy. A crashed worker's lease expires using
    database time. Choose a lease long enough for a normal attempt.
 5. Poll `tick()` independently. It commits one eligible clock observation
    per call. Use Unix epoch milliseconds for deadlines and trusted signal
@@ -41,10 +41,10 @@ once. Receivers must deduplicate and handle stale attempts, including a
 publication already in flight during cancellation. Retain the row for the
 full retry and retention window. There is no automatic garbage collection.
 
-## Typed activities and retry budgets
+## Typed effects and retry budgets
 
-[Activities.lean](../lean/Examples/Scheduled/Activities.lean) uses
-`compileActivities` to pin receiver idempotency and three retry budgets
+[Effects.lean](../lean/Examples/Scheduled/Effects.lean) uses
+`compileEffects` to pin receiver idempotency and three retry budgets
 alongside the request, notification, compensation and receipt contracts.
 Use the PostgreSQL driver for this profile. The Unix driver rejects it.
 Re-run `PostgresSchedule::install` before deploying the new workers to
@@ -57,19 +57,20 @@ retain their original bytes and caller-directed retries.
 | Publication | 2 | 500 ms | unavailable |
 | Compensation | 3 | 1000, 2000 ms | timeout, unavailable |
 
-Use [the typed worker API](src/host/scheduled/activity.rs) with a trusted
-adapter for each contract. Call `claim_activity(lease_ms)` and match
-`lease.activity()`. Check the contract ID and revision before invoking the
+Use [the typed worker API](src/host/scheduled/effect.rs) with a trusted
+adapter for each contract. Call `claim_effect(lease_ms)` and match
+`lease.effect()`. Check the contract ID and revision before invoking the
 receiver. Send `lease.key()` unchanged. After the call, pass the lease and
-one of the following values to `complete_activity`.
+one of the following values to `complete_effect`.
 
-| Activity | Confirmed result |
+| Effect | Confirmed result |
 | --- | --- |
 | `Request` | `Accepted(nonempty_receipt)` or `Refused` |
+| `EmitEvent` (named transition event) | `Published` |
 | `Publish` | `Published` |
 | `Compensate` | `Compensated` or `CompensationRejected` |
 
-A reported transport failure goes through `fail_activity(&lease, code)`.
+A reported transport failure goes through `fail_effect(&lease, code)`.
 The first report records the disposition for that fence. An identical
 retry returns the same delay, even after another claim. A conflicting
 report fails. The delay doubles from the initial delay up to the cap.
@@ -80,20 +81,74 @@ budget and forwards the original receipt. A confirmed compensation
 refusal follows the authored reconciliation exit.
 
 An unlisted failure, an exhausted budget or the loss of the last worker
-parks the activity. Check `activity_state(instance)`. In
-`ActivityState::Reconcile`, look up the receiver's actual result by the
-returned lease key before calling `reconcile_activity`. An absent failure
+parks the effect. Check `effect_state(instance)`. In
+`EffectState::Reconcile`, look up the receiver's actual result by the
+returned lease key before calling `reconcile_effect`. An absent failure
 code indicates lease expiry. An unknown result stays parked. No timeout
 creates a business refusal. Operators need a trusted path to the receiver
 and the instance ID. Retain the failure ledger for duplicate reports.
+
+### Generate handler interfaces
+
+Run these commands on a compiled schedule or application with named events.
+
+```sh
+cohesive effect-types rust shipping.cohesive > shipping.rs
+cohesive effect-types typescript shipping.cohesive > shipping.ts
+```
+
+The Rust worker links `cohesive-host` with `databases` on Unix, `serde` with
+`derive`, and `serde_json`. Implement the generated `EffectHandler`. Its
+`dispatch(&handler, &lease)` checks the artifact pin and contract before
+calling the handler. Forward the key unchanged. Report transport errors
+through `fail_effect` and keep contract or decoding errors out of the
+retry allowlist.
+
+TypeScript generates the handler interface and artifact revision. The
+transport adapter must validate the revision and work envelope, decode
+integers losslessly as `bigint` and route the work to the declared method.
+Ordinary JSON parsing can round 64-bit values. The Rust host owns leases.
+
+Older pinned schedules with the `activities` property remain loadable.
+Keep their original bytes and inbox tables during recovery. Recompilation
+with `effects` changes the pin. The prototype Rust worker API now uses
+`EffectLease`, `EffectResult` and `claim_effect`.
+
+### Named transition events
+
+After initializing a local PostgreSQL application and before accepting
+commands, bind a deployment retry policy once.
+
+```rust
+app.install_effects(br#"{
+    "maxAttempts": 4, "initialDelayMs": 250,
+    "maxDelayMs": 750, "retryable": ["timeout", "unavailable"]
+}"#).await?;
+```
+
+Installation locks the receipt table and requires DDL privileges. An
+identical installation is safe to repeat. A changed model or policy is
+rejected. The trigger copies each declared named event from a newly
+inserted successful command receipt into the outbox in the same transaction.
+Existing receipts are left alone. Receipt replay creates no deliveries.
+The same rule covers local command receipts inside workflows. Delivery
+requires the receipt store to meet the deployment's durability requirements.
+
+Use `app.claim_effect(lease_ms)`, `app.complete_effect` and `app.fail_effect`
+with the same worker contract. Each occurrence, step and emission ordinal
+gets an independent stable receiver key. Workers can finish out of order.
+Use `app.parked_keys("", 100)` to start paging by key and `app.parked_effect`
+to inspect an exhausted delivery. Only call `app.reconcile_effect` after
+confirming publication with the receiver. Retain completed rows and
+receiver keys for retries. This prototype has no automatic pruning.
 
 ### Receiver deduplication
 
 The `reuseResultByKey` contract requires each receiver to store and return
 the original result on redelivery. For a PostgreSQL receiver, install
-`ActivityLease::install_receiver(&receiver_pool)` once and wrap its local
+`EffectLease::install_receiver(&receiver_pool)` once and wrap its local
 write in `lease.receive_once(&receiver_pool, handler)`. The handler takes a
-mutable PostgreSQL connection and returns a typed activity result. Use
+mutable PostgreSQL connection and returns a typed effect result. Use
 only that connection for the effect. The inbox binds the key to a digest
 of the work payload. Concurrent callers wait for the first commit. A
 changed payload is rejected. An invalid result or a handler error rolls
@@ -123,7 +178,7 @@ narrow migration.
 | Recovery | Replay every shipping prefix from another process | Extend parity to the other supported workflow instructions and stores |
 | Timers and signals | Indexed deadline, recorded delivery, tie policy | Independent sleeps, buffered signals and retention collection |
 | Parallelism | Publication alongside a cancellable delivery wait | Dynamic keyed fan-out, multiple concurrent effects, general race policies |
-| Activities | Typed results, bounded retries, backoff and a PostgreSQL receiver inbox | Additional transports and operator tooling |
+| Effects | Typed results, bounded retries, backoff and a PostgreSQL receiver inbox | Additional transports and operator tooling |
 | Children | Cleanup request with receipt and terminal result | Execute separately journaled children and propagate cancellation |
 | Ownership | Concurrent claim, lease expiry, stale completion rejection | Lease renewal, supervised worker service and multi-host failure testing |
 | Evolution | Audited version-only upgrade at a signal wait | Explicit state and pending-work transformations |
@@ -150,7 +205,7 @@ export SCHEDULE_DATABASE_URL
   lake build Examples.Shared.Shipping Cohesive.Portable.Schedule
   ../rust/target/debug/cohesive schedule Examples/Scheduled/Shipping.lean "$SCHEDULE_FIXTURES/shipping.cohesive"
   ../rust/target/debug/cohesive schedule Examples/Scheduled/ShippingV2.lean "$SCHEDULE_FIXTURES/next.cohesive"
-  ../rust/target/debug/cohesive schedule Examples/Scheduled/Activities.lean "$SCHEDULE_FIXTURES/activities.cohesive"
+  ../rust/target/debug/cohesive schedule Examples/Scheduled/Effects.lean "$SCHEDULE_FIXTURES/effects.cohesive"
   lake env lean --run Examples/Scheduled/Shipping.lean fixtures > "$SCHEDULE_FIXTURES/traces.json"
 )
 cd rust
@@ -163,6 +218,6 @@ lost acknowledgments, worker failover, cancellation, clock races, incompatible
 upgrades and journal corruption. PostgreSQL stays running throughout.
 
 
-The activity suite also checks competing receiver transactions, rollback
+The effect suite also checks competing receiver transactions, rollback
 on invalid results, recovery of a lost receipt, exhausted leases, separate
 cleanup retries, cancellation during backoff and explicit reconciliation.

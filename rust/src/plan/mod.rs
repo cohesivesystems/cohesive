@@ -424,3 +424,8 @@ impl Plan {
             && !self.state_rules.iter().any(|rule| rule.failed(row, false))
     }
 }
+
+#[cfg(feature = "host")]
+pub(crate) mod effects;
+#[cfg(all(feature = "databases", unix))]
+pub(crate) use codec::process::EffectPolicy;

@@ -4,7 +4,7 @@
 use super::{
     Artifact, Catalog, Check, Kind,
     application::check_target,
-    codec::process::{ActivityPolicy, Observation, Ownership, Spec, Table},
+    codec::process::{EffectPolicy, Observation, Ownership, Spec, Table},
     expect,
     journal::{Action, Pending, Record, ScheduleStatus},
     valid_id,
@@ -15,7 +15,7 @@ use std::collections::BTreeSet;
 /// Load once per model. Replay consumes only recorded adapter observations.
 pub struct Schedule {
     pub(crate) revision: String,
-    spec: Spec,
+    pub(super) spec: Spec,
 }
 
 impl Table {
@@ -109,7 +109,7 @@ impl Schedule {
         p.input.validate(&Catalog::new(), false)?;
         expect(p.input.resolve(&p.deadline)?.1, Kind::Integer)?;
         p.machine.validate()?;
-        if let Some(roles) = &p.activities {
+        if let Some(roles) = &p.effects {
             for policy in [&roles.request, &roles.publication, &roles.compensation] {
                 policy.validate()?;
             }
@@ -258,8 +258,8 @@ impl Schedule {
     }
 }
 
-impl ActivityPolicy {
-    fn validate(&self) -> Check<()> {
+impl EffectPolicy {
+    pub(crate) fn validate(&self) -> Check<()> {
         if !(1..=64).contains(&self.max_attempts)
             || self.initial_delay_ms == 0
             || self.initial_delay_ms > self.max_delay_ms
@@ -270,7 +270,7 @@ impl ActivityPolicy {
                 .any(|s| s.is_empty() || s.len() > 128 || s.contains('\0'))
             || self.retryable.iter().collect::<BTreeSet<_>>().len() != self.retryable.len()
         {
-            return Err("invalid external activity policy".into());
+            return Err("invalid external effect policy".into());
         }
         Ok(())
     }
@@ -279,7 +279,7 @@ impl ActivityPolicy {
 impl Schedule {
     #[cfg(unix)]
     pub(crate) fn managed(&self) -> bool {
-        self.spec.activities.is_some()
+        self.spec.effects.is_some()
     }
 
     // A lost worker consumes a lease even when it never reports a failure.
@@ -291,15 +291,23 @@ impl Schedule {
         attempt: i32,
         code: Option<&str>,
     ) -> Check<Option<i32>> {
-        let Some(roles) = &self.spec.activities else {
+        let Some(roles) = &self.spec.effects else {
             return Ok(Some(0));
         };
         let policy = match work {
             Pending::Request { .. } => &roles.request,
             Pending::Event { .. } => &roles.publication,
             Pending::Child { .. } => &roles.compensation,
-            Pending::Signal { .. } => return Err("signal is not an activity".into()),
+            Pending::Signal { .. } => return Err("signal is not an effect".into()),
         };
+        policy.delay(attempt, code)
+    }
+}
+
+#[cfg(all(feature = "databases", unix))]
+impl EffectPolicy {
+    pub(crate) fn delay(&self, attempt: i32, code: Option<&str>) -> Check<Option<i32>> {
+        let policy = self;
         let n = u64::try_from(attempt).map_err(|_| "invalid attempt")?;
         if n == 0 || n > policy.max_attempts {
             return Err("invalid attempt".into());
@@ -319,7 +327,7 @@ impl Schedule {
 
 #[cfg(all(feature = "databases", unix))]
 impl super::Target {
-    pub(crate) fn activity_contract(&self) -> (&str, u64) {
+    pub(crate) fn effect_contract(&self) -> (&str, u64) {
         (&self.id, self.revision)
     }
 }

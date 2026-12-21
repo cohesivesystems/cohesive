@@ -188,6 +188,15 @@ async fn drive() -> Result<(), String> {
         );
         return Ok(());
     }
+    if let [mode, language, path] = args.as_slice()
+        && mode == "effect-types"
+    {
+        print!(
+            "{}",
+            cohesive_host::effect_types(&database::read_file(path)?, language)?
+        );
+        return Ok(());
+    }
     if let [mode, path] = args.as_slice()
         && mode == "types"
     {
@@ -222,7 +231,7 @@ async fn drive() -> Result<(), String> {
     }
     const DEFAULT_ENTRY: &str = "Examples/Fleet.lean";
     let usage = format!(
-        "usage: cohesive dev|verify|build [--browser] [--framed] [{DEFAULT_ENTRY}] [fleet.cohesive (build only)] or cohesive dev ENTRY DEPLOYMENT PINS or cohesive types|inspect|preview-data FILE or cohesive workflow-types|view-types DEPLOYMENT or cohesive schedule|query|deployment|mapping|mapping-update|mapping-backfill ENTRY FILE"
+        "usage: cohesive dev|verify|build [--browser] [--framed] [{DEFAULT_ENTRY}] [fleet.cohesive (build only)] or cohesive dev ENTRY DEPLOYMENT PINS or cohesive types|inspect|preview-data FILE or cohesive effect-types rust|typescript FILE or cohesive workflow-types|view-types DEPLOYMENT or cohesive schedule|query|deployment|mapping|mapping-update|mapping-backfill ENTRY FILE"
     );
     let Some(mode) = args.first() else {
         return Err(usage);

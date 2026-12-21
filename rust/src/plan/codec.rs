@@ -1571,7 +1571,7 @@ pub(in crate::plan) mod process {
 
     #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
     #[serde(deny_unknown_fields)]
-    pub(crate) struct ActivityPolicy {
+    pub(crate) struct EffectPolicy {
         #[serde(rename = "maxAttempts")]
         pub(in crate::plan) max_attempts: u64,
         #[serde(rename = "initialDelayMs")]
@@ -1590,11 +1590,11 @@ pub(in crate::plan) mod process {
 
     #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
     #[serde(deny_unknown_fields)]
-    pub(crate) struct Activities {
+    pub(crate) struct EffectPolicies {
         pub(in crate::plan) idempotency: Idempotency,
-        pub(in crate::plan) request: ActivityPolicy,
-        pub(in crate::plan) publication: ActivityPolicy,
-        pub(in crate::plan) compensation: ActivityPolicy,
+        pub(in crate::plan) request: EffectPolicy,
+        pub(in crate::plan) publication: EffectPolicy,
+        pub(in crate::plan) compensation: EffectPolicy,
     }
 
     #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -1617,12 +1617,13 @@ pub(in crate::plan) mod process {
         pub(in crate::plan) retention_ms: u64,
         pub(in crate::plan) cleanup: Child,
         pub(in crate::plan) machine: Table,
+        #[serde(alias = "activities")]
         #[serde(
             default,
             skip_serializing_if = "Option::is_none",
             deserialize_with = "crate::plan::model::present"
         )]
-        pub(in crate::plan) activities: Option<Activities>,
+        pub(in crate::plan) effects: Option<EffectPolicies>,
     }
 
     #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]

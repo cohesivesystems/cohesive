@@ -79,7 +79,7 @@ impl Schedule {
             return Err("invalid instance ID".into());
         }
         if self.managed() {
-            return Err("external activity policies require PostgreSQL schedule execution".into());
+            return Err("external effect policies require PostgreSQL schedule execution".into());
         }
         let delivery = decode_delivery::<ScheduleDelivery>(input)?;
         let storage = Storage::lock(dir, instance)?;

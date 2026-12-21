@@ -116,7 +116,7 @@ structure Table where
   deriving Lean.ToJson
 
 /-- Delivery budget for one external operation, including its initial lease. -/
-structure ActivityPolicy where
+structure EffectPolicy where
   maxAttempts : Nat
   initialDelayMs : Nat
   maxDelayMs : Nat
@@ -130,23 +130,23 @@ inductive Idempotency where
 
 /-- The receiver must deduplicate the stable work key across all attempts.
 Cleanup has a separate budget and always carries the accepted receipt. -/
-structure Activities where
+structure EffectPolicies where
   idempotency : Idempotency
-  request : ActivityPolicy
-  publication : ActivityPolicy
-  compensation : ActivityPolicy
+  request : EffectPolicy
+  publication : EffectPolicy
+  compensation : EffectPolicy
   deriving Lean.ToJson
 
 /-- Delay after a transient failure or an expired lease. -/
-def ActivityPolicy.delay (p : ActivityPolicy) (attempt : Nat) : Nat :=
+def EffectPolicy.delay (p : EffectPolicy) (attempt : Nat) : Nat :=
   min p.maxDelayMs (p.initialDelayMs * 2 ^ (attempt - 1))
 
-def ActivityPolicy.check (p : ActivityPolicy) : Except String Unit := do
+def EffectPolicy.check (p : EffectPolicy) : Except String Unit := do
   unless 1 ≤ p.maxAttempts && p.maxAttempts ≤ 64 && 0 < p.initialDelayMs &&
       p.initialDelayMs ≤ p.maxDelayMs && p.maxDelayMs ≤ 86400000 &&
       p.retryable.eraseDups == p.retryable &&
       p.retryable.all (fun code => !code.isEmpty && code.utf8ByteSize ≤ 128 && !code.contains (Char.ofNat 0)) do
-    throw "invalid external activity policy"
+    throw "invalid external effect policy"
 
 /-- Adapter-specific schedule derived from a linked process. -/
 structure Spec where
@@ -180,7 +180,7 @@ structure Spec where
   cleanup : Child
   /-- Reachable activation graph. -/
   machine : Table
-  activities? : Option Activities := none
+  effects? : Option EffectPolicies := none
   deriving Lean.ToJson
 
 private def table (confirmed refused timedOut : String) (child : Child) : Table :=
@@ -194,7 +194,7 @@ private def table (confirmed refused timedOut : String) (child : Child) : Table 
 publication and a timed interaction. Reject any policy or data dependency
 that the journal adapter cannot implement. The accepted outcome must lead to
 the fork and the refused outcome directly to a failure exit. -/
-private def project (activities : Option Activities) (doc : Document) : Except String Json := do
+private def project (effects : Option EffectPolicies) (doc : Document) : Except String Json := do
   let w := doc.definition
   let input := w.input
   unless input.fields.isEmpty do throw "schedule adapter does not support refined inputs"
@@ -251,7 +251,7 @@ private def project (activities : Option Activities) (doc : Document) : Except S
     workflow := doc.target, source := doc.source, input := ← lowerWorkflowInput input.shape
     request, scope := site.scope, accept := yes.caseId, refuse := no.caseId, receipt := receipt.schema
     event, signal, deadline := field, deliveryFirst, retentionMs := retention.retentionMs
-    activities? := activities, cleanup := child, machine := table resultValue.wire refused timedOut child }
+    effects? := effects, cleanup := child, machine := table resultValue.wire refused timedOut child }
   return toJson spec
 
 /-- Link once and project the admitted process IR into a schedule. -/
@@ -259,7 +259,7 @@ def compile (w : Workflow input result) : Except String Json :=
   w.lowerStandalone >>= project none
 
 /-- Pin retry rules with the exact request, event and cleanup contracts. -/
-def compileActivities (w : Workflow input result) (p : Activities) : Except String Json := do
+def compileEffects (w : Workflow input result) (p : EffectPolicies) : Except String Json := do
   for policy in [p.request, p.publication, p.compensation] do policy.check
   project (some p) (← w.lowerStandalone)
 

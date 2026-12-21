@@ -1,6 +1,6 @@
 //! PostgreSQL driver for the finite Lean schedule. Replay is the authority.
 //! Only the work index and lease are mutable outside the observation history.
-mod activity;
+mod effect;
 use super::journal::{decode_delivery, restore, seal};
 use crate::{
     Schedule,
@@ -9,7 +9,7 @@ use crate::{
         valid_id,
     },
 };
-pub use activity::*;
+pub use effect::*;
 use serde_json::{Value, json};
 use sqlx::{PgConnection, PgPool};
 
@@ -185,7 +185,7 @@ impl PostgresSchedule {
     /// # Errors
     /// Rejects invalid durations, corrupt work and storage failures.
     pub async fn claim(&self, lease_ms: i32) -> Result<Option<Value>> {
-        Ok(self.claim_activity(lease_ms).await?.map(|lease| {
+        Ok(self.claim_effect(lease_ms).await?.map(|lease| {
             let mut reply = json!(lease);
             if !self.plan.managed() {
                 // Preserve the original wire shape for existing JSON workers.
@@ -223,7 +223,7 @@ impl PostgresSchedule {
             action,
             Action::Settle { .. } | Action::Published | Action::Finalize(_)
         ) {
-            return Err("expected activity completion".into());
+            return Err("expected effect completion".into());
         }
         self.finish_action(id, fence, action, false).await
     }
@@ -253,7 +253,7 @@ impl PostgresSchedule {
                 .await
                 .map_err(db)?;
                 if !parked {
-                    return Err("activity is not awaiting reconciliation".into());
+                    return Err("effect is not awaiting reconciliation".into());
                 }
             } else {
                 self.check_lease(&mut tx, id, fence).await?;
@@ -273,7 +273,7 @@ impl PostgresSchedule {
     /// Rejects negative delays, stale leases and storage failures.
     pub async fn retry(&self, id: &str, fence: i64, delay_ms: i32) -> Result<()> {
         if self.plan.managed() {
-            return Err("use fail_activity for a policy-bound activity".into());
+            return Err("use fail_effect for a policy-bound effect".into());
         }
         if delay_ms < 0 {
             return Err("invalid delay".into());
@@ -319,7 +319,7 @@ impl PostgresSchedule {
 
     /// Explicitly re-pin a signal-only wait to an equivalent forward revision.
     /// # Errors
-    /// Rejects changed semantics, pending activities, stale pins and storage failures.
+    /// Rejects changed semantics, pending effects, stale pins and storage failures.
     pub async fn upgrade(&self, id: &str, next: &Schedule) -> Result<Value> {
         if !self.plan.permits_upgrade(next) {
             return Err("incompatible schedule".into());

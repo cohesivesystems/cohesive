@@ -5,12 +5,16 @@ use serde::Serialize;
 
 /// The contract pair is the declared identifier and semantic revision.
 #[derive(Debug)]
-pub enum Activity<'a> {
+pub enum Effect<'a> {
     Request {
         contract: (&'a str, u64),
         input: &'a serde_json::Map<String, Value>,
         scope: &'a str,
         receipt_schema: (&'a str, u64),
+    },
+    EmitEvent {
+        contract: (&'a str, u64),
+        payload: &'a Value,
     },
     Publish {
         contract: (&'a str, u64),
@@ -27,7 +31,7 @@ pub enum Activity<'a> {
 /// Confirmed domain results. A timeout is never a refusal.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub enum ActivityResult {
+pub enum EffectResult {
     Accepted(String),
     Refused,
     Published,
@@ -35,17 +39,51 @@ pub enum ActivityResult {
     CompensationRejected,
 }
 
+type NamedEvent = crate::plan::runtime::NamedEvent<String, Value>;
+
+// Keep historical schedule inbox fingerprints byte-for-byte stable.
+#[derive(Debug, Serialize)]
+#[serde(untagged)]
+enum Payload {
+    Scheduled(Pending),
+    Emitted { key: String, event: NamedEvent },
+}
+
 /// A worker cannot change the operation, instance or lease generation.
 #[derive(Debug, Serialize)]
-pub struct ActivityLease {
+pub struct EffectLease {
     instance: String,
     revision: String,
     fence: i64,
     attempt: i32,
-    work: Pending,
+    work: Payload,
 }
 
-impl ActivityLease {
+impl EffectLease {
+    pub fn revision(&self) -> &str {
+        &self.revision
+    }
+    pub(crate) fn emitted(
+        instance: String,
+        revision: String,
+        key: String,
+        attempt: i32,
+        event: NamedEvent,
+    ) -> Self {
+        Self {
+            instance,
+            revision,
+            fence: i64::from(attempt),
+            attempt,
+            work: Payload::Emitted { key, event },
+        }
+    }
+    fn scheduled(&self) -> Result<&Pending> {
+        match &self.work {
+            Payload::Scheduled(p) => Ok(p),
+            Payload::Emitted { .. } => Err("expected workflow effect".into()),
+        }
+    }
     pub fn instance(&self) -> &str {
         &self.instance
     }
@@ -57,29 +95,42 @@ impl ActivityLease {
     }
     /// Supply this key to the receiver on every invocation, including recovery.
     pub fn key(&self) -> &str {
-        match &self.work {
+        let work = match &self.work {
+            Payload::Emitted { key, .. } => return key,
+            Payload::Scheduled(work) => work,
+        };
+        match work {
             Pending::Request { key, .. }
             | Pending::Child { key, .. }
             | Pending::Event { key, .. } => key,
             Pending::Signal { .. } => unreachable!("waits are never leased"),
         }
     }
-    pub fn activity(&self) -> Activity<'_> {
-        match &self.work {
+    pub fn effect(&self) -> Effect<'_> {
+        let work = match &self.work {
+            Payload::Emitted { event, .. } => {
+                return Effect::EmitEvent {
+                    contract: (&event.r#type, event.revision),
+                    payload: &event.payload,
+                };
+            }
+            Payload::Scheduled(work) => work,
+        };
+        match work {
             Pending::Request {
                 request,
                 input,
                 scope,
                 receipt_schema,
                 ..
-            } => Activity::Request {
-                contract: request.activity_contract(),
+            } => Effect::Request {
+                contract: request.effect_contract(),
                 input,
                 scope,
-                receipt_schema: receipt_schema.activity_contract(),
+                receipt_schema: receipt_schema.effect_contract(),
             },
-            Pending::Event { event, receipt, .. } => Activity::Publish {
-                contract: event.activity_contract(),
+            Pending::Event { event, receipt, .. } => Effect::Publish {
+                contract: event.effect_contract(),
                 receipt,
             },
             Pending::Child {
@@ -88,9 +139,9 @@ impl ActivityLease {
                 receipt,
                 scope,
                 ..
-            } => Activity::Compensate {
-                process: child.activity_contract(),
-                contract: contract.activity_contract(),
+            } => Effect::Compensate {
+                process: child.effect_contract(),
+                contract: contract.effect_contract(),
                 receipt,
                 scope,
             },
@@ -98,16 +149,21 @@ impl ActivityLease {
         }
     }
 
-    fn action(&self, plan: &Schedule, result: ActivityResult) -> Result<Action> {
-        if self.revision != plan.revision {
-            return Err("wrong activity revision".into());
+    fn action(&self, plan: &Schedule, result: EffectResult) -> Result<Action> {
+        if self.scheduled().is_err() || self.revision != plan.revision {
+            return Err("wrong effect revision".into());
         }
         self.map_result(result)
     }
 
-    fn map_result(&self, result: ActivityResult) -> Result<Action> {
-        Ok(match (&self.work, result) {
-            (Pending::Request { accept, .. }, ActivityResult::Accepted(token))
+    fn map_result(&self, result: EffectResult) -> Result<Action> {
+        if matches!(self.work, Payload::Emitted { .. }) {
+            return (result == EffectResult::Published)
+                .then_some(Action::Published)
+                .ok_or("expected publication".into());
+        }
+        Ok(match (self.scheduled()?, result) {
+            (Pending::Request { accept, .. }, EffectResult::Accepted(token))
                 if !token.is_empty() =>
             {
                 Action::Settle {
@@ -115,18 +171,18 @@ impl ActivityLease {
                     receipt: Some(token),
                 }
             }
-            (Pending::Request { refuse, .. }, ActivityResult::Refused) => Action::Settle {
+            (Pending::Request { refuse, .. }, EffectResult::Refused) => Action::Settle {
                 case: refuse.clone(),
                 receipt: None,
             },
-            (Pending::Event { .. }, ActivityResult::Published) => Action::Published,
-            (Pending::Child { returned, .. }, ActivityResult::Compensated) => {
+            (Pending::Event { .. }, EffectResult::Published) => Action::Published,
+            (Pending::Child { returned, .. }, EffectResult::Compensated) => {
                 Action::Finalize(returned.clone())
             }
-            (Pending::Child { failed, .. }, ActivityResult::CompensationRejected) => {
+            (Pending::Child { failed, .. }, EffectResult::CompensationRejected) => {
                 Action::Finalize(failed.clone())
             }
-            _ => return Err("result does not match the leased activity".into()),
+            _ => return Err("result does not match the leased effect".into()),
         })
     }
 }
@@ -134,18 +190,18 @@ impl ActivityLease {
 /// Current queue disposition. Reconciliation requires independent evidence
 /// of the receiver's result before completing the parked operation.
 #[derive(Debug)]
-pub enum ActivityState {
+pub enum EffectState {
     Ready,
     Leased,
     Backoff,
     Reconcile {
-        lease: Box<ActivityLease>,
+        lease: Box<EffectLease>,
         code: Option<String>,
     },
 }
 
 fn pending(mut status: ScheduleStatus, key: &str) -> Result<Pending> {
-    let (expected, _) = work(&status)?.effect.ok_or("missing activity")?;
+    let (expected, _) = work(&status)?.effect.ok_or("missing effect")?;
     if expected != key {
         return Err("invalid work index".into());
     }
@@ -153,16 +209,16 @@ fn pending(mut status: ScheduleStatus, key: &str) -> Result<Pending> {
         .pending
         .iter()
         .position(|p| !matches!(p, Pending::Signal { .. }))
-        .ok_or("missing activity")?;
+        .ok_or("missing effect")?;
     Ok(status.pending.swap_remove(index))
 }
 
 impl PostgresSchedule {
-    /// Lease one eligible activity. Pre-schedule recovery from worker loss in
+    /// Lease one eligible effect. Pre-schedule recovery from worker loss in
     /// the same transaction, relative to lease expiry on the database clock.
     /// # Errors
     /// Rejects invalid lease times, inconsistent work and storage errors.
-    pub async fn claim_activity(&self, lease_ms: i32) -> Result<Option<ActivityLease>> {
+    pub async fn claim_effect(&self, lease_ms: i32) -> Result<Option<EffectLease>> {
         if lease_ms <= 0 {
             return Err("invalid lease".into());
         }
@@ -201,22 +257,22 @@ impl PostgresSchedule {
         .await
         .map_err(db)?;
         tx.commit().await.map_err(db)?;
-        Ok(Some(ActivityLease {
+        Ok(Some(EffectLease {
             instance,
             revision: self.plan.revision.clone(),
             fence,
             attempt,
-            work,
+            work: Payload::Scheduled(work),
         }))
     }
 
     /// Commit a confirmed response. Exact duplicates return the current state.
     /// # Errors
     /// Rejects mismatched, stale or conflicting completions and storage failures.
-    pub async fn complete_activity(
+    pub async fn complete_effect(
         &self,
-        lease: &ActivityLease,
-        result: ActivityResult,
+        lease: &EffectLease,
+        result: EffectResult,
     ) -> Result<Value> {
         let action = lease.action(&self.plan, result)?;
         self.finish_action(lease.instance(), lease.fence, action, false)
@@ -228,14 +284,14 @@ impl PostgresSchedule {
     /// the original disposition, even after a new worker has claimed it.
     /// # Errors
     /// Rejects missing policies, invalid codes, stale leases and conflicting reports.
-    pub async fn fail_activity(&self, lease: &ActivityLease, code: &str) -> Result<Option<i32>> {
+    pub async fn fail_effect(&self, lease: &EffectLease, code: &str) -> Result<Option<i32>> {
         if !self.plan.managed()
             || lease.revision != self.plan.revision
             || code.is_empty()
             || code.len() > 128
             || code.contains('\0')
         {
-            return Err("invalid activity policy, revision or failure code".into());
+            return Err("invalid effect policy, revision or failure code".into());
         }
         let id = lease.instance();
         let mut tx = self.pool.begin().await.map_err(db)?;
@@ -253,14 +309,14 @@ impl PostgresSchedule {
         .map_err(db)?;
         if let Some((old, delay)) = prior {
             if old != code {
-                return Err("conflicting activity failure".into());
+                return Err("conflicting effect failure".into());
             }
             return Ok(delay);
         }
         self.check_lease(&mut tx, id, lease.fence).await?;
         let delay = self
             .plan
-            .next_delay(&lease.work, lease.attempt, Some(code))?;
+            .next_delay(lease.scheduled()?, lease.attempt, Some(code))?;
         sqlx::query(
             "INSERT INTO cohesive_activity_failure(instance,revision,effect,fence,code,delay_ms)
             VALUES($1,$2,$3,$4,$5,$6)",
@@ -286,11 +342,11 @@ impl PostgresSchedule {
     /// Inspect the current operation, or None for a wait-only or terminal instance.
     /// # Errors
     /// Rejects unknown instances, inconsistent work and storage failures.
-    pub async fn activity_state(&self, id: &str) -> Result<Option<ActivityState>> {
+    pub async fn effect_state(&self, id: &str) -> Result<Option<EffectState>> {
         let mut tx = self.pool.begin().await.map_err(db)?;
         let j = self.read(&mut tx, id).await?;
-        type ActivityRow = (String, i32, i64, bool, bool, bool, Option<String>);
-        let row: Option<ActivityRow> = sqlx::query_as(
+        type EffectRow = (String, i32, i64, bool, bool, bool, Option<String>);
+        let row: Option<EffectRow> = sqlx::query_as(
             "SELECT s.effect,attempts,s.fence,stopped,
              coalesce(leased_until>statement_timestamp(),false),ready_at>statement_timestamp(),f.code
              FROM cohesive_schedule s LEFT JOIN cohesive_activity_failure f
@@ -303,22 +359,22 @@ impl PostgresSchedule {
         let (_, status, _) = self.plan.advance(id, Some(j), None)?;
         let work = pending(status, &key)?;
         let state = if leased {
-            ActivityState::Leased
+            EffectState::Leased
         } else if stopped {
-            ActivityState::Reconcile {
-                lease: Box::new(ActivityLease {
+            EffectState::Reconcile {
+                lease: Box::new(EffectLease {
                     instance: id.into(),
                     revision: self.plan.revision.clone(),
                     attempt,
                     fence,
-                    work,
+                    work: Payload::Scheduled(work),
                 }),
                 code,
             }
         } else if delayed {
-            ActivityState::Backoff
+            EffectState::Backoff
         } else {
-            ActivityState::Ready
+            EffectState::Ready
         };
         tx.commit().await.map_err(db)?;
         Ok(Some(state))
@@ -328,10 +384,10 @@ impl PostgresSchedule {
     /// before using this method. It never invokes the receiver.
     /// # Errors
     /// Rejects active work, changed fences, conflicting results and storage errors.
-    pub async fn reconcile_activity(
+    pub async fn reconcile_effect(
         &self,
-        lease: &ActivityLease,
-        result: ActivityResult,
+        lease: &EffectLease,
+        result: EffectResult,
     ) -> Result<Value> {
         let action = lease.action(&self.plan, result)?;
         self.finish_action(lease.instance(), lease.fence, action, true)
@@ -339,7 +395,7 @@ impl PostgresSchedule {
     }
 }
 
-impl ActivityLease {
+impl EffectLease {
     /// Install the optional inbox in the receiver's PostgreSQL database.
     /// # Errors
     /// Returns a storage error if installation fails.
@@ -363,8 +419,8 @@ impl ActivityLease {
     pub async fn receive_once(
         &self,
         pool: &PgPool,
-        handler: impl AsyncFnOnce(&mut PgConnection) -> Result<ActivityResult>,
-    ) -> Result<ActivityResult> {
+        handler: impl AsyncFnOnce(&mut PgConnection) -> Result<EffectResult>,
+    ) -> Result<EffectResult> {
         // Only the stable work envelope participates. The attempt number and
         // lease fence necessarily differ after an ambiguous acknowledgement.
         let hash = crate::plan::fingerprint(&seal(&self.work)?);
@@ -399,8 +455,8 @@ impl ActivityLease {
             .fetch_optional(&mut *tx)
             .await
             .map_err(db)?
-            .ok_or("conflicting activity payload or incomplete inbox")?;
-            let saved: ActivityResult = restore(raw.as_bytes())?;
+            .ok_or("conflicting effect payload or incomplete inbox")?;
+            let saved: EffectResult = restore(raw.as_bytes())?;
             self.map_result(saved.clone())?;
             saved
         };

@@ -777,3 +777,6 @@ impl StepExecutor<TaskError> for Execution<'_> {
         }
     }
 }
+
+#[cfg(unix)]
+mod effects;

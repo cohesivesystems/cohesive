@@ -255,7 +255,7 @@ fn quote(s: &str) -> String {
     serde_json::to_string(s).unwrap()
 }
 
-fn field_type(k: &Kind, inline: Option<&super::Catalog>) -> String {
+pub(super) fn field_type(k: &Kind, inline: Option<&super::Catalog>) -> String {
     match k {
         Kind::Flag => "boolean".to_owned(),
         Kind::Integer => "number".to_owned(),

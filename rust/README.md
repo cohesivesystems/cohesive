@@ -397,6 +397,11 @@ HTTP and volatile JSON Lines serving for this profile.
 
 The [PostgreSQL schedule adapter](SCHEDULE.md) adds shared work discovery,
 expiring worker leases and deadline polling to this same shipping profile.
+[Effect handlers](SCHEDULE.md#generate-handler-interfaces) share a worker
+API across scheduled requests, publications, compensation and opt-in
+PostgreSQL delivery of named transition events. Generate handlers with
+`cohesive effect-types rust|typescript FILE`.
+
 The following commands use the local Unix journal.
 
 On Unix, `cohesive schedule ENTRY FILE.cohesive` and

@@ -246,22 +246,22 @@ async fn live_schedule() {
 fn managed(pool: &PgPool) -> PostgresSchedule {
     PostgresSchedule::new(
         pool.clone(),
-        Schedule::load(&fixture("activities.cohesive")).unwrap(),
+        Schedule::load(&fixture("effects.cohesive")).unwrap(),
     )
 }
 
-async fn leased(driver: &PostgresSchedule) -> ActivityLease {
+async fn leased(driver: &PostgresSchedule) -> EffectLease {
     driver
-        .claim_activity(30000)
+        .claim_effect(30000)
         .await
         .unwrap()
-        .expect("eligible activity")
+        .expect("eligible effect")
 }
 
 #[tokio::test]
-#[ignore = "requires an empty PostgreSQL database and the Lean activities fixture"]
-async fn live_schedule_activities() {
-    use ActivityResult::*;
+#[ignore = "requires an empty PostgreSQL database and the Lean effects fixture"]
+async fn live_schedule_effects() {
+    use EffectResult::*;
     let url = env::var("SCHEDULE_DATABASE_URL").unwrap();
     let a = PgPool::connect(&url).await.unwrap();
     let b = PgPool::connect(&url).await.unwrap();
@@ -269,8 +269,14 @@ async fn live_schedule_activities() {
     let d = managed(&a);
     let peer = managed(&b);
     let pin = &d.plan.revision;
-    let doc: Value = serde_json::from_slice(&fixture("activities.cohesive")).unwrap();
+    let doc: Value = serde_json::from_slice(&fixture("effects.cohesive")).unwrap();
     let model = &doc["model"];
+    let mut legacy = model.clone();
+    legacy["activities"] = legacy.as_object_mut().unwrap().remove("effects").unwrap();
+    let bytes = crate::package(&legacy.to_string()).unwrap();
+    let loaded = Schedule::load(bytes.as_bytes()).unwrap();
+    assert!(loaded.managed());
+    assert_ne!(&loaded.revision, pin);
     for bad in [
         json!({"maxAttempts":0}),
         json!({"initialDelayMs":0}),
@@ -279,51 +285,48 @@ async fn live_schedule_activities() {
         json!({"maxAttempts":65}),
     ] {
         let mut invalid = model.clone();
-        invalid["activities"]["request"]
+        invalid["effects"]["request"]
             .as_object_mut()
             .unwrap()
             .extend(bad.as_object().unwrap().clone());
         assert!(Schedule::load(crate::package(&invalid.to_string()).unwrap().as_bytes()).is_err());
     }
     let mut unsupported = model.clone();
-    unsupported["activities"]["idempotency"] = json!("repeat");
+    unsupported["effects"]["idempotency"] = json!("repeat");
     assert!(Schedule::load(crate::package(&unsupported.to_string()).unwrap().as_bytes()).is_err());
     let id = "retry";
     let initial = d.deliver(id, &start(pin, 4_000_000_000_000)).await.unwrap();
     assert!(matches!(
-        d.activity_state(id).await.unwrap(),
-        Some(ActivityState::Ready)
+        d.effect_state(id).await.unwrap(),
+        Some(EffectState::Ready)
     ));
     let mut lease = leased(&d).await;
     let key = lease.key().to_owned();
     assert!(matches!(
-        lease.activity(),
-        Activity::Request {
+        lease.effect(),
+        Effect::Request {
             contract: ("shipping/request", 1),
             ..
         }
     ));
     assert!(d.retry(id, lease.fence(), 0).await.is_err());
-    assert!(d.complete_activity(&lease, Published).await.is_err());
-    assert!(d.reconcile_activity(&lease, Refused).await.is_err());
+    assert!(d.complete_effect(&lease, Published).await.is_err());
+    assert!(d.reconcile_effect(&lease, Refused).await.is_err());
     for (i, delay) in [250, 500, 750].into_iter().enumerate() {
         assert_eq!(lease.attempt(), i as i32 + 1);
         assert_eq!(lease.key(), key);
+        assert_eq!(d.fail_effect(&lease, "timeout").await.unwrap(), Some(delay));
         assert_eq!(
-            d.fail_activity(&lease, "timeout").await.unwrap(),
+            peer.fail_effect(&lease, "timeout").await.unwrap(),
             Some(delay)
         );
-        assert_eq!(
-            peer.fail_activity(&lease, "timeout").await.unwrap(),
-            Some(delay)
-        );
-        assert!(peer.fail_activity(&lease, "unavailable").await.is_err());
+        assert!(peer.fail_effect(&lease, "unavailable").await.is_err());
         assert!(matches!(
-            peer.activity_state(id).await.unwrap(),
-            Some(ActivityState::Backoff)
+            peer.effect_state(id).await.unwrap(),
+            Some(EffectState::Backoff)
         ));
-        assert!(peer.claim_activity(1000).await.unwrap().is_none());
-        assert!(d.complete_activity(&lease, Refused).await.is_err());
+        assert!(peer.claim_effect(1000).await.unwrap().is_none());
+        assert!(d.complete_effect(&lease, Refused).await.is_err());
         tokio::time::sleep(std::time::Duration::from_millis(delay as u64 + 10)).await;
         let next = leased(&managed(&b)).await;
         assert!(next.fence() > lease.fence());
@@ -331,102 +334,96 @@ async fn live_schedule_activities() {
     }
     assert_eq!(lease.attempt(), 4);
     assert!(matches!(
-        peer.activity_state(id).await.unwrap(),
-        Some(ActivityState::Leased)
+        peer.effect_state(id).await.unwrap(),
+        Some(EffectState::Leased)
     ));
-    assert_eq!(d.fail_activity(&lease, "timeout").await.unwrap(), None);
-    assert!(d.claim_activity(1000).await.unwrap().is_none());
+    assert_eq!(d.fail_effect(&lease, "timeout").await.unwrap(), None);
+    assert!(d.claim_effect(1000).await.unwrap().is_none());
     assert_eq!(peer.deliver(id, b"null").await.unwrap(), initial);
-    let Some(ActivityState::Reconcile {
+    let Some(EffectState::Reconcile {
         lease: parked,
         code,
-    }) = peer.activity_state(id).await.unwrap()
+    }) = peer.effect_state(id).await.unwrap()
     else {
         panic!()
     };
     assert_eq!(code.as_deref(), Some("timeout"));
     assert_eq!(parked.key(), key);
     let accepted = peer
-        .reconcile_activity(&parked, Accepted("receipt-42".into()))
+        .reconcile_effect(&parked, Accepted("receipt-42".into()))
         .await
         .unwrap();
     assert_eq!(
-        d.reconcile_activity(&parked, Accepted("receipt-42".into()))
+        d.reconcile_effect(&parked, Accepted("receipt-42".into()))
             .await
             .unwrap(),
         accepted
     );
-    assert!(d.reconcile_activity(&parked, Refused).await.is_err());
+    assert!(d.reconcile_effect(&parked, Refused).await.is_err());
     let publication = leased(&d).await;
     assert_eq!(publication.attempt(), 1);
     assert!(matches!(
-        publication.activity(),
-        Activity::Publish {
+        publication.effect(),
+        Effect::Publish {
             receipt: "receipt-42",
             ..
         }
     ));
     assert_eq!(
-        peer.fail_activity(&publication, "unavailable")
-            .await
-            .unwrap(),
+        peer.fail_effect(&publication, "unavailable").await.unwrap(),
         Some(500)
     );
     d.deliver(id, &input(pin, "cancel", json!("cancel")))
         .await
         .unwrap();
-    assert!(d.complete_activity(&publication, Published).await.is_err());
+    assert!(d.complete_effect(&publication, Published).await.is_err());
     let cleanup = leased(&peer).await;
     assert_ne!(cleanup.key(), publication.key());
     assert_eq!(cleanup.attempt(), 1);
     assert!(matches!(
-        cleanup.activity(),
-        Activity::Compensate {
+        cleanup.effect(),
+        Effect::Compensate {
             receipt: "receipt-42",
             scope: "shipment",
             ..
         }
     ));
     assert_eq!(
-        d.fail_activity(&cleanup, "timeout").await.unwrap(),
+        d.fail_effect(&cleanup, "timeout").await.unwrap(),
         Some(1000)
     );
     tokio::time::sleep(std::time::Duration::from_millis(1020)).await;
     let retried = leased(&peer).await;
     assert_eq!(cleanup.key(), retried.key());
     assert_eq!(
-        peer.complete_activity(&retried, Compensated).await.unwrap()["phase"],
+        peer.complete_effect(&retried, Compensated).await.unwrap()["phase"],
         "cancelled"
     );
-    assert!(d.activity_state(id).await.unwrap().is_none());
+    assert!(d.effect_state(id).await.unwrap().is_none());
 
     let id = "cleanup-refusal";
     d.deliver(id, &start(pin, 100)).await.unwrap();
     let request = leased(&d).await;
     assert!(
-        d.complete_activity(&request, Accepted(String::new()))
+        d.complete_effect(&request, Accepted(String::new()))
             .await
             .is_err()
     );
-    d.complete_activity(&request, Accepted("receipt-43".into()))
+    d.complete_effect(&request, Accepted("receipt-43".into()))
         .await
         .unwrap();
     d.deliver(id, &input(pin, "cancel", json!("cancel")))
         .await
         .unwrap();
     let correction = leased(&peer).await;
-    assert!(
-        peer.complete_activity(&correction, Published)
-            .await
-            .is_err()
-    );
+    assert!(peer.complete_effect(&correction, Published).await.is_err());
     let rejected = peer
-        .complete_activity(&correction, CompensationRejected)
+        .complete_effect(&correction, CompensationRejected)
         .await
         .unwrap();
     assert_eq!(rejected["outcome"], "reconcile");
     assert_eq!(
-        d.complete_activity(&correction, CompensationRejected)
+        d.complete_effect(&correction, CompensationRejected)
             .await
             .unwrap(),
         rejected
@@ -437,11 +434,11 @@ async fn live_schedule_activities() {
     d.deliver(id, &start(pin, 100)).await.unwrap();
     let request = leased(&d).await;
     assert_eq!(
-        peer.fail_activity(&request, "unsupported").await.unwrap(),
+        peer.fail_effect(&request, "unsupported").await.unwrap(),
         None
     );
     assert_eq!(
-        d.reconcile_activity(&request, Refused).await.unwrap()["phase"],
+        d.reconcile_effect(&request, Refused).await.unwrap()["phase"],
         "refused"
     );
 
@@ -449,18 +446,18 @@ async fn live_schedule_activities() {
     // uses exactly the same key and can retrieve the same receipt.
     let id = "crash";
     d.deliver(id, &start(pin, 100)).await.unwrap();
-    ActivityLease::install_receiver(&b).await.unwrap();
+    EffectLease::install_receiver(&b).await.unwrap();
     sqlx::query("CREATE TABLE receiver_writes (id integer)")
         .execute(&b)
         .await
         .unwrap();
-    let lost = d.claim_activity(200).await.unwrap().unwrap();
-    async fn record(conn: &mut PgConnection) -> Result<ActivityResult> {
+    let lost = d.claim_effect(200).await.unwrap().unwrap();
+    async fn record(conn: &mut PgConnection) -> Result<EffectResult> {
         sqlx::query("INSERT INTO receiver_writes VALUES (1)")
             .execute(conn)
             .await
             .map_err(db)?;
-        Ok(ActivityResult::Accepted("prior-receipt".into()))
+        Ok(EffectResult::Accepted("prior-receipt".into()))
     }
     // Reject a mismatched result before committing either the write or inbox entry.
     assert!(
@@ -475,11 +472,11 @@ async fn live_schedule_activities() {
     assert_eq!(one.unwrap(), two.unwrap());
     tokio::time::sleep(std::time::Duration::from_millis(200)).await;
     tokio::time::sleep(std::time::Duration::from_millis(12)).await;
-    assert!(peer.claim_activity(30000).await.unwrap().is_none());
+    assert!(peer.claim_effect(30000).await.unwrap().is_none());
     tokio::time::sleep(std::time::Duration::from_millis(260)).await;
     let next = leased(&peer).await;
     assert_eq!(next.attempt(), 2);
-    assert!(d.complete_activity(&lost, Refused).await.is_err());
+    assert!(d.complete_effect(&lost, Refused).await.is_err());
     let recovered = next.receive_once(&b, record).await.unwrap();
     assert_eq!(recovered, Accepted("prior-receipt".into()));
     let writes: i64 = sqlx::query_scalar("SELECT count(*) FROM receiver_writes")
@@ -487,22 +484,22 @@ async fn live_schedule_activities() {
         .await
         .unwrap();
     assert_eq!(writes, 1);
-    peer.complete_activity(&next, recovered).await.unwrap();
-    let lost = d.claim_activity(1).await.unwrap().unwrap();
+    peer.complete_effect(&next, recovered).await.unwrap();
+    let lost = d.claim_effect(1).await.unwrap().unwrap();
     d.deliver(id, &signal(pin, model)).await.unwrap();
     tokio::time::sleep(std::time::Duration::from_millis(520)).await;
-    let last = peer.claim_activity(1).await.unwrap().unwrap();
+    let last = peer.claim_effect(1).await.unwrap().unwrap();
     assert_eq!(last.key(), lost.key());
     assert_eq!(last.attempt(), 2);
     tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-    assert!(d.claim_activity(1000).await.unwrap().is_none());
-    let Some(ActivityState::Reconcile { lease, code: None }) =
-        managed(&a).activity_state(id).await.unwrap()
+    assert!(d.claim_effect(1000).await.unwrap().is_none());
+    let Some(EffectState::Reconcile { lease, code: None }) =
+        managed(&a).effect_state(id).await.unwrap()
     else {
         panic!()
     };
     assert_eq!(
-        d.reconcile_activity(&lease, Published).await.unwrap()["phase"],
+        d.reconcile_effect(&lease, Published).await.unwrap()["phase"],
         "confirmed"
     );
 }
