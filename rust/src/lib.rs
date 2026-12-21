@@ -65,3 +65,6 @@ pub use plan::schedule::Schedule;
 
 #[cfg(any(test, not(feature = "host")))]
 mod wasm;
+
+#[cfg(all(unix, feature = "databases"))]
+pub use host::scheduled::PostgresSchedule;

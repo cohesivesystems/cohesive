@@ -15,6 +15,8 @@ mod mongo;
 pub(crate) mod postgres;
 mod queries;
 mod runtime;
+#[cfg(all(unix, feature = "databases"))]
+pub mod scheduled;
 pub(crate) mod storage;
 pub use runtime::Runtime;
 

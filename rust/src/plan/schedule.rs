@@ -9,7 +9,6 @@ use super::{
     journal::{Action, Pending, Record, ScheduleStatus},
     valid_id,
 };
-use serde_json::{Value as Json, json};
 use std::collections::BTreeSet;
 
 /// A revision-pinned request, publication and timed interaction schedule.
@@ -118,7 +117,7 @@ impl Schedule {
 }
 
 impl Schedule {
-    pub(crate) fn replay(&self, instance: &str, history: &[Record]) -> Check<Json> {
+    pub(crate) fn replay(&self, instance: &str, history: &[Record]) -> Check<ScheduleStatus> {
         use Observation::*;
         let p = &self.spec;
         let mut ids = BTreeSet::new();
@@ -226,14 +225,30 @@ impl Schedule {
             .iter()
             .find(|(s, _)| s == phase)
             .map(|(_, v)| v);
-        Ok(json!(ScheduleStatus {
+        Ok(ScheduleStatus {
             revision: self.revision.clone(),
             workflow: p.workflow.clone(),
             instance: instance.into(),
             phase: phase.clone(),
             outcome: outcome.cloned(),
             pending,
-            version: history.len()
-        }))
+            version: history.len(),
+        })
+    }
+}
+
+#[cfg(all(feature = "databases", unix))]
+impl Schedule {
+    // Only source location and a forward workflow version may change.
+    pub(crate) fn permits_upgrade(&self, next: &Self) -> bool {
+        if self.spec.workflow.revision >= next.spec.workflow.revision {
+            return false;
+        }
+        let Ok(mut old) = serde_json::to_value(&self.spec) else {
+            return false;
+        };
+        old["workflow"]["revision"] = next.spec.workflow.revision.into();
+        old["source"] = next.spec.source.clone().into();
+        serde_json::to_value(&next.spec).is_ok_and(|new| old == new)
     }
 }

@@ -6,7 +6,7 @@ use crate::{
     Schedule,
     plan::{
         Artifact,
-        journal::{ScheduleDelivery, ScheduleJournal},
+        journal::{ScheduleDelivery, ScheduleJournal, ScheduleStatus},
         package_raw,
         strict::Exact,
         valid_id,
@@ -47,7 +47,12 @@ impl Write for Expected<'_> {
     }
 }
 
-fn restore<T: DeserializeOwned + Serialize>(bytes: &[u8]) -> Result<T, String> {
+pub(super) fn seal(value: &impl Serialize) -> Result<String, String> {
+    let body = serde_json::value::to_raw_value(value).map_err(|e| e.to_string())?;
+    package_raw(&body)
+}
+
+pub(super) fn restore<T: DeserializeOwned + Serialize>(bytes: &[u8]) -> Result<T, String> {
     let model = Artifact::verified_model(bytes)?;
     let value: T = serde_json::from_str(model).map_err(|e| format!("journal: {e}"))?;
     let mut expected = Expected(model.as_bytes());
@@ -75,7 +80,21 @@ impl Schedule {
         }
         let delivery = decode_delivery::<ScheduleDelivery>(input)?;
         let storage = Storage::lock(dir, instance)?;
-        let mut journal = match storage.read::<ScheduleJournal>()? {
+        let (journal, status, changed) = self.advance(instance, storage.read()?, delivery)?;
+        if changed {
+            storage.replace(&journal)?;
+        }
+        storage.sync()?;
+        serde_json::to_value(status).map_err(|e| e.to_string())
+    }
+
+    pub(super) fn advance(
+        &self,
+        instance: &str,
+        current: Option<ScheduleJournal>,
+        delivery: Option<ScheduleDelivery>,
+    ) -> Result<(ScheduleJournal, ScheduleStatus, bool), String> {
+        let mut journal = match current {
             Some(j) => {
                 if j.revision != self.revision || j.instance != instance || j.history.is_empty() {
                     return Err("journal instance or revision mismatch".into());
@@ -107,11 +126,7 @@ impl Schedule {
             }
         }
         let result = self.replay(instance, &journal.history)?;
-        if changed {
-            storage.replace(&journal)?;
-        }
-        storage.sync()?;
-        Ok(result)
+        Ok((journal, result, changed))
     }
 }
 
@@ -153,8 +168,7 @@ impl<'a> Storage<'a> {
     pub(super) fn replace(&self, value: &impl Serialize) -> Result<(), String> {
         let dir = self.dir;
         let name = self.name;
-        let body = serde_json::value::to_raw_value(value).map_err(|e| e.to_string())?;
-        let envelope = package_raw(&body)?;
+        let envelope = seal(value)?;
         let (tmp, mut file) = (0..)
             .find_map(|n| {
                 let tmp = dir.join(format!(".{name}.{}.{n}.tmp", std::process::id()));

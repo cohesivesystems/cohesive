@@ -395,6 +395,10 @@ HTTP and volatile JSON Lines serving for this profile.
 
 ### Scheduled process journal
 
+The [PostgreSQL schedule adapter](SCHEDULE.md) adds shared work discovery,
+expiring worker leases and deadline polling to this same shipping profile.
+The following commands use the local Unix journal.
+
 On Unix, `cohesive schedule ENTRY FILE.cohesive` and
 `cohesive-runtime resume FILE.cohesive DIR INSTANCE` provide a separate
 execution target for [shipping](../lean/Examples/README.md#resume-a-shipment-across-restarts).
