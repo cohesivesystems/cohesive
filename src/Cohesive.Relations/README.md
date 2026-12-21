@@ -601,3 +601,45 @@ capture preserves the previous state across reports. A failure during
 publication requires rebuilding the entire instance. This serial operator
 does not persist plans or state and does not differentiate arbitrary joins,
 nested collections or user-defined aggregate functions.
+
+### Save a differentiated report definition
+
+For owner replacements with one child collection, use the versioned
+`DifferentialPlan` in `Cohesive.Relations.IR`. The serialized document
+contains the source, owner, optional logical clock and filter, expansion,
+branch predicates, ordered group keys, named counts and supported minima.
+For example, a depot needs to know how many SKUs are shared by two or
+three confirmed bookings at a given tick.
+
+```csharp
+var q = new DifferentialQuery<Booking, Line>();
+var plan = q.Define(b => b.Id, b => b.Items, [
+    new([new(q.Row(b => b.Depot))], [
+        new("coverage", [new("shared", CountDomain.Shared, q.Item(i => i.Sku))], [2, 3])
+    ], q.Row(b => b.Confirmed), Expr.Not(q.Item(i => i.Damaged)))
+], clock => b => b.From <= clock.Value && clock.Value < b.Until);
+
+var saved = plan.Serialize();
+var live = new DifferentialExecution<string, Booking, Line>(DifferentialPlan.Deserialize(saved));
+var report = live.Report<(string Depot, int Shared)>("coverage");
+live.Replace(booking);
+live.AdvanceTo(10);
+var sharedByTwo = report.Snapshot(2);
+```
+
+Use standard relation JSON and matching CLR shapes at the receiver.
+Deserialization checks the wire version. Opening binds fields, checks
+the graph and compiles all reports before accepting edits. The constructor
+of each result takes the key columns followed by the counts in declaration
+order. Bind reports once. Snapshot order follows the key vector, with
+ordinal string comparison and explicit null placement.
+
+This execution profile accepts required property paths, string, Int32,
+Int64, Boolean and Guid identities and keys (including null string groups),
+Boolean fields, negation, conjunction, null equality and minimum list
+cardinality. Row and distinct-value counts can carry an item predicate,
+including shared-value counts. Owner counts use the entire eligible group.
+Use a branch filter to exclude contributions from every measure. The
+document carries the definition only. Restore the current owner rows and
+clock separately. The interpreter is serial and in memory. It does not
+translate arbitrary CLR callbacks, joins or custom aggregates.

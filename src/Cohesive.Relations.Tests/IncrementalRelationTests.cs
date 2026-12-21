@@ -1,3 +1,5 @@
+using Cohesive.Relations.IR;
+
 namespace Cohesive.Relations.Tests;
 
 public sealed class IncrementalRelationTests
@@ -7,6 +9,65 @@ public sealed class IncrementalRelationTests
     sealed record Reservation(long From, long Until, Load Load);
     sealed record Summary(string? Key, int Rows, int Owners, int Distinct, int Held);
     sealed record Shares(string Carrier, string? Pool, int Owners, int Shared);
+
+    static DifferentialPlan Reports()
+    {
+        var q = new DifferentialQuery<Reservation, Unit>();
+        var pool = q.Item(u => u.Pool);
+        var id = q.Item(u => u.Id);
+        var held = q.Item(u => u.Held);
+        return q.Define(r => r.Load.Id, r => r.Load.Units,
+        [
+            new([new(pool)], [new("summary", [
+                new("rows"), new("owners", CountDomain.Owners),
+                new("distinct", CountDomain.Distinct, id), new("held", Filter: held)], [])]),
+            new([new(q.Row(r => r.Load.Carrier)), new(pool)], [new("shares", [
+                new("owners", CountDomain.Owners), new("shared", CountDomain.Shared, id)], [2, 3])],
+                q.Row(r => r.Load.Eligible), Expr.Not(held))
+        ], clock => r => r.From <= clock.Value && clock.Value < r.Until);
+    }
+
+    sealed record Asset([property: System.Text.Json.Serialization.JsonPropertyName("category")] string? Category,
+        string? Name, string? Hold);
+    sealed record Inventory(int Id, IReadOnlyList<Asset> Items);
+
+    [Fact]
+    public void UnclockedPlanRetainsMappedPathsOrderAndFilteredDistinctCounts()
+    {
+        var q = new DifferentialQuery<Inventory, Asset>();
+        var plan = q.Define(r => r.Id, r => r.Items, [
+            new([new(q.Item(a => a.Category), QuerySortDirection.Descending, QueryNullPlacement.First)],
+                [new("counts", [new("available", CountDomain.Distinct, q.Item(a => a.Name),
+                    Expr.Eq(q.Item(a => a.Hold), Expr.Null()))], [])],
+                q.AtLeast<Asset>(r => r.Items, 2))
+        ]);
+        var run = new DifferentialExecution<int, Inventory, Asset>(DifferentialPlan.Deserialize(plan.Serialize()));
+        var output = run.Report<(string?, int)>("counts");
+        run.Replace(new(1, [new("A", "x", "hold"), new(null, null, null), new("B", "y", null)]));
+        Assert.Equal([(null, 0), ("B", 1), ("A", 0)], output.Snapshot());
+        run.Replace(new(1, [new("A", "x", null)]));
+        Assert.Empty(output.Snapshot());
+        Assert.Throws<ArgumentException>(() => run.Report<(string, string)>("counts"));
+    }
+
+    [Fact]
+    public void PersistedBranchControlsExecutionAndRejectsUnboundFields()
+    {
+        var plan = Reports();
+        var dispatch = plan.Groups[1];
+        var changed = plan with { Groups = [dispatch with { ItemFilter = null }] };
+        var run = new DifferentialExecution<int, Reservation, Unit>(DifferentialPlan.Deserialize(changed.Serialize()));
+        run.Replace(new(0, 2, new(1, "A", true, [new(null, 1, true)])));
+        Assert.Equal(new Shares("A", null, 1, 0), Assert.Single(run.Report<Shares>("shares").Snapshot(2)));
+        Assert.Throws<ArgumentException>(() => new DifferentialExecution<int, Reservation, Unit>(
+            plan with { Owner = plan.Owner with { Binding = plan.Expand.ItemBinding } }));
+        Assert.Throws<ArgumentException>(() => new DifferentialExecution<int, Reservation, Unit>(
+            plan with { Groups = [dispatch, dispatch] }));
+        Assert.Throws<ArgumentException>(() => new DifferentialExecution<int, Reservation, Unit>(
+            plan with { Expand = plan.Expand with { Input = plan.Source.Id } }));
+        Assert.Throws<System.Text.Json.JsonException>(() =>
+            DifferentialPlan.Deserialize((plan with { Version = 2 }).Serialize()));
+    }
 
     [Fact]
     public void DifferentialReportsMatchRecomputationAtEveryClockAndSourceEdit()
@@ -25,6 +86,12 @@ public sealed class IncrementalRelationTests
                 GroupOrder<(string, string?)>.By(k => k.Item1).ThenBy(k => k.Item2))
             .Select((key, g) => new Shares(key.Item1, key.Item2, g.CountOwners(), g.CountShared(u => u.Id)), 2, 3);
         Assert.Throws<ArgumentOutOfRangeException>(() => shares.Snapshot(4));
+        var json = Reports().Serialize();
+        var saved = DifferentialPlan.Deserialize(json);
+        Assert.Equal(json, saved.Serialize());
+        var replay = new DifferentialExecution<int, Reservation, Unit>(saved);
+        var replaySummary = replay.Report<Summary>("summary");
+        var replayShares = replay.Report<Shares>("shares");
         var random = new Random(793);
         Dictionary<int, Reservation> rows = [];
         long now = 0;
@@ -35,11 +102,13 @@ public sealed class IncrementalRelationTests
             {
                 now += random.Next(4);
                 live.AdvanceTo(now);
+                replay.AdvanceTo(now);
             }
             else if (i % 7 == 0)
             {
                 rows.Remove(id);
                 live.Remove(id);
+                replay.Remove(id);
             }
             else
             {
@@ -50,6 +119,7 @@ public sealed class IncrementalRelationTests
                 rows[id] = new(start, start + random.Next(1, 32), load);
                 var input = units.ToArray();
                 live.Replace(rows[id] with { Load = load with { Units = input } });
+                replay.Replace(rows[id] with { Load = load with { Units = input } });
                 Array.Clear(input);
             }
             var active = rows.Values.Where(r => r.From <= now && now < r.Until)
@@ -58,6 +128,7 @@ public sealed class IncrementalRelationTests
                 .Select(g => new Summary(g.Key, g.Count(), g.Select(p => p.Load.Id).Distinct().Count(),
                     g.Select(p => p.u.Id).Distinct().Count(), g.Count(p => p.u.Held))).ToArray();
             Assert.Equal(expected, summary.Snapshot());
+            Assert.Equal(expected, replaySummary.Snapshot());
             Assert.Equal(expected.Select(s => s.Owners), owners.Snapshot());
             foreach (int min in new[] { 2, 3 })
             {
@@ -67,6 +138,7 @@ public sealed class IncrementalRelationTests
                     .Select(g => new Shares(g.Key.Carrier, g.Key.Pool, g.Select(p => p.Load.Id).Distinct().Count(),
                         g.GroupBy(p => p.u.Id).Count(bucket => bucket.Select(p => p.Load.Id).Distinct().Count() >= min)));
                 Assert.Equal(eligible, shares.Snapshot(min));
+                Assert.Equal(eligible, replayShares.Snapshot(min));
             }
             Assert.Equal(rows.Values.Count(r => r.Until > now), live.BoundaryCount);
         }

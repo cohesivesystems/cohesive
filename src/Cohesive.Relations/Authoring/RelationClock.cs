@@ -52,7 +52,12 @@ public static class RelationWindowAuthoring
         if (!ReferenceEquals(clock.Parameter.Owner, binding.Owner))
             throw new ArgumentException("The clock belongs to a different relation.", nameof(clock));
         var filter = relation.Node.Owner!.WindowFilter(relation.Node, binding.Id);
-        var point = new ParameterExpr(clock.Parameter.Id.Value);
+        return Compile<TRow>(filter, binding, new ParameterExpr(clock.Parameter.Id.Value));
+    }
+
+    internal static CompiledWindow<TRow> Compile<TRow>(FilterQueryNode filter,
+        RelationQueryExpressionValueBinding<TRow> binding, ParameterExpr point) where TRow : class
+    {
         if (filter.Predicate is not BinaryExpr(BinaryOperator.And, var first, var second))
             throw Unsupported();
 
