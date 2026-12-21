@@ -12,6 +12,60 @@ namespace Cohesive.Tests.Postgres;
 public sealed class PostgresProcessDurableStoreTests
 {
     [Fact]
+    public async Task Paging_InterleavedInstancesKeepIndependentBoundedReaders()
+    {
+        var readers = new PostgresProcessReaders();
+        var id = new ProcessInstanceId("instance/first");
+        var first = readers.For(id);
+        var second = readers.For(new("instance/FIRST"));
+        Assert.NotSame(first, second);
+        var hits = await Task.WhenAll(Enumerable.Range(0, 32)
+            .Select(_ => Task.Run(() => readers.For(id))));
+        Assert.All(hits, hit => Assert.Same(first, hit));
+
+        for (int i = 2; i < PostgresProcessReaders.Capacity; i++)
+            readers.For(new($"instance/{i}"));
+        Assert.Same(first, readers.For(id));
+        readers.For(new("instance/overflow"));
+        Assert.Same(second, readers.For(new("instance/FIRST")));
+        Assert.NotSame(first, readers.For(id));
+    }
+
+    [Fact]
+    public void Paging_VerifiesCurrentRootAndBoundsAfterInterleavingAndEviction()
+    {
+        var checkpoint = ProcessDurabilityTestFixture.Create().Checkpoint;
+        var document = new ProcessDurableAggregateDocument(
+            checkpoint, ProcessStorageRevision.Initial, null, 0, [], [], []);
+        var options = new PostgresProcessDurableStoreOptions("authority/bounded");
+        var root = PostgresProcessDurableStorePaging.Page(document, options);
+        var pages = root.Pages.DistinctBy(page => page.Fingerprint)
+            .ToDictionary(page => page.Fingerprint, page => page.Content, StringComparer.Ordinal);
+        var readers = new PostgresProcessReaders();
+        var original = readers.For(document.InstanceId);
+        Assert.Equal(document.InstanceId, Read(original, options).InstanceId);
+        Assert.Throws<InvalidDataException>(() => Read(readers.For(new("different")), options));
+        var limited = new PostgresProcessDurableStoreOptions(
+            "authority/bounded", maximumAggregateBytes: root.AggregateBytes - 1);
+        Assert.Throws<InvalidOperationException>(() => Read(readers.For(document.InstanceId), limited));
+
+        for (int i = 0; i < PostgresProcessReaders.Capacity; i++)
+            readers.For(new($"other/{i}"));
+        var current = readers.For(document.InstanceId);
+        Assert.NotSame(original, current);
+        // A call already holding an evicted reader can finish without replacing the new one.
+        Assert.Equal(document.InstanceId, Read(original, options).InstanceId);
+        Assert.Same(current, readers.For(document.InstanceId));
+        Assert.Equal(document.InstanceId, Read(current, options).InstanceId);
+        pages.Clear();
+        Assert.Throws<InvalidDataException>(() => Read(current, options));
+
+        ProcessDurableAggregateDocument Read(
+            PostgresProcessDurableStorePaging reader, PostgresProcessDurableStoreOptions limits) =>
+            reader.Reconstruct(root.AggregateFingerprint, root.AggregateBytes, root.Manifest, pages, limits);
+    }
+
+    [Fact]
     public async Task Paging_ReconstructsCanonicalAggregateAndReusesUnchangedEvidencePages()
     {
         var fixture = ProcessDurabilityTestFixture.Create(
@@ -46,7 +100,7 @@ public sealed class PostgresProcessDurableStoreTests
                 static group => group.First().Content,
                 StringComparer.Ordinal);
 
-        var paging = new PostgresProcessDurableStorePaging();
+        var paging = new PostgresProcessDurableStorePaging(before.InstanceId);
         var originalPages = first.Pages.DistinctBy(page => page.Fingerprint)
             .ToDictionary(page => page.Fingerprint, page => page.Content, StringComparer.Ordinal);
         var original = paging.Reconstruct(
@@ -112,7 +166,7 @@ public sealed class PostgresProcessDurableStoreTests
         Assert.Equal(extended.AggregateFingerprint, legacy.AggregateFingerprint);
         var pages = legacy.Pages.DistinctBy(page => page.Fingerprint)
             .ToDictionary(page => page.Fingerprint, page => page.Content, StringComparer.Ordinal);
-        var restored = new PostgresProcessDurableStorePaging().Reconstruct(
+        var restored = new PostgresProcessDurableStorePaging(checkpoint.ContinuationIdentity.ProcessInstanceId).Reconstruct(
             legacy.AggregateFingerprint, legacy.AggregateBytes, legacy.Manifest, pages, options);
         Assert.Equal(Document(0).LocalMutationReceipts.ToArray(), restored.LocalMutationReceipts.ToArray());
     }
@@ -121,7 +175,7 @@ public sealed class PostgresProcessDurableStoreTests
     public void Paging_ReconstructsExactHistoryAcrossRevisionChangesAndInsertions()
     {
         var checkpoint = ProcessDurabilityTestFixture.Create().Checkpoint;
-        var paging = new PostgresProcessDurableStorePaging();
+        var paging = new PostgresProcessDurableStorePaging(checkpoint.ContinuationIdentity.ProcessInstanceId);
         var options = new PostgresProcessDurableStoreOptions("authority/history");
         var first = Receipt("commit/b");
         var last = Receipt("commit/d");
@@ -159,7 +213,7 @@ public sealed class PostgresProcessDurableStoreTests
     {
         var checkpoint = ProcessDurabilityTestFixture.Create().Checkpoint;
         var snapshot = new ProcessDurableStoreSnapshot(checkpoint, ProcessStorageRevision.Initial, null, []);
-        var paging = new PostgresProcessDurableStorePaging();
+        var paging = new PostgresProcessDurableStorePaging(checkpoint.ContinuationIdentity.ProcessInstanceId);
         var options = new PostgresProcessDurableStoreOptions("authority/verify",
             minimumPageBytes: 1024, targetPageBytes: 65536, maximumPageBytes: 1024 * 1024);
         var document = new ProcessDurableAggregateDocument(checkpoint, new("2"), null, 0, [], [],

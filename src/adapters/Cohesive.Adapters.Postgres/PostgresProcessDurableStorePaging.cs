@@ -7,8 +7,35 @@ using Cohesive.Storage.Processes;
 
 namespace Cohesive.Adapters.Postgres;
 
-/// <summary>Deterministic canonical aggregate paging owned by the PostgreSQL Process-store adapter.</summary>
-internal sealed class PostgresProcessDurableStorePaging
+/// <summary>Bound the number of independent checkpoint histories in one PostgreSQL store.</summary>
+internal sealed class PostgresProcessReaders
+{
+    internal const int Capacity = 16;
+    readonly Lock gate = new();
+    readonly Dictionary<ProcessInstanceId, PostgresProcessDurableStorePaging> readers = new(Capacity);
+    readonly Queue<ProcessInstanceId> order = new(Capacity);
+
+    // FIFO keeps hits read-only. All database access, verification and decoding
+    // happen outside the lock. An in-flight reader remains safe after eviction.
+    internal PostgresProcessDurableStorePaging For(ProcessInstanceId instanceId)
+    {
+        lock (gate)
+        {
+            if (readers.TryGetValue(instanceId, out var reader))
+                return reader;
+
+            if (readers.Count == Capacity)
+                readers.Remove(order.Dequeue());
+            reader = new(instanceId);
+            readers.Add(instanceId, reader);
+            order.Enqueue(instanceId);
+            return reader;
+        }
+    }
+}
+
+/// <summary>Deterministic canonical aggregate paging for one addressed Process instance.</summary>
+internal sealed class PostgresProcessDurableStorePaging(ProcessInstanceId instanceId)
 {
     internal const string Format = "cohesive-postgres-process-pages/content-defined-sha256-v1";
     const string FingerprintPrefix = "sha256-v1:";
@@ -47,7 +74,7 @@ internal sealed class PostgresProcessDurableStorePaging
     internal static bool IsTerminal(ProcessDurableAggregateDocument aggregate) =>
         aggregate.Checkpoint.Continuation.Terminal.Kind != ExecutionTerminalOutcomeKind.None;
 
-    // One weak entry per adapter. Neither caller-owned buffers nor uncommitted graphs
+    // One weak entry per reader. Neither caller-owned buffers nor uncommitted graphs
     // enter the cache. Collection or concurrent replacement only costs a fresh decode.
     sealed record Entry(byte[] Content, ProcessDurableAggregateDocument Aggregate);
     WeakReference<Entry>? previous;
@@ -130,6 +157,11 @@ internal sealed class PostgresProcessDurableStorePaging
             throw new InvalidDataException(
                 "The PostgreSQL Process aggregate is not a valid canonical durable-store aggregate.",
                 exception);
+        }
+        if (aggregate.InstanceId != instanceId)
+        {
+            throw new InvalidDataException(
+                $"Process aggregate root '{instanceId.Value}' reconstructed content for '{aggregate.InstanceId.Value}'.");
         }
         Volatile.Write(ref previous, new WeakReference<Entry>(new(content, aggregate)));
         return aggregate;
