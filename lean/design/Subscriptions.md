@@ -8,6 +8,43 @@ acknowledgement after that commit. A failed poll can therefore mean **the
 result is already visible and settlement is still due**. Inspect `status`
 or retry `poll` with the original binding.
 
+## Declare a change source
+
+[OrderSplit](../Examples/Shared/Sales.lean) declares its history once,
+before choosing any projections, subscriptions or providers. The shape
+`Sales` contains three collections. Each path selects a logical role and
+supplies the type of both change images.
+
+```lean
+def sales : ChangeCatalog := {
+  db := Sales
+  schema := ⟨"sales", 4⟩
+  name := "sales_v4"
+  roles := [
+    { path := path% orders, key := path% id },
+    { path := path% lines, key := path% id, owner := some (path% orderId) },
+    { path := path% products, key := path% sku }]
+}
+
+def orders := sales.input (path% orders)
+def orderChanges := orders.changes
+
+def replacements := relation {
+  from c in orderChanges
+  select { current := c.after }
+}
+```
+
+The ordinary `relation` binder infers both images from `orders`. The result
+is another `StreamRelation`, so a second projection can select `current`
+without repeating its type. An observer can run a temporal query over these
+rows directly. A durable subscription is needed only to maintain a result
+and own its recovery state.
+
+A collection can exist in the snapshot without being a change role.
+`input` requires a declared role and the catalog requires distinct names.
+Keys and owners are direct text fields. A child identity includes its owner.
+
 ## Declare a subscription
 
 [Issue #1229](https://github.com/cohesivesystems/cohesive/issues/1229)
@@ -21,7 +58,7 @@ def maintenance := Synchronization.migration destinations
 
 def syncOrders := subscription "orders" {
   maintain := maintenance
-  source := "sales_v4"
+  source := sales
   settlement := .explicit
 }
 
@@ -33,8 +70,9 @@ def capture : Wire.Runtime.SubscriptionPlacement ChangeFeedProvider := {
 def deployment := syncOrders.realize capture
 ```
 
-The source `sales_v4` identifies a retained logical catalog. Its feeds are
-derived from the roles in the projections. Both branches consume the same
+Linking checks the input layout, keys and owners against `sales`, and the
+migration source revision against `sales.schema`. Only used roles need
+feed bindings. Both branches consume the same
 orders feed. The resource `events` supplies that catalog at this deployment.
 The entire publication belongs to `warehouse`. This adapter can supply a
 local cursor or an explicit provider receipt. Credentials belong to the host.
@@ -65,24 +103,13 @@ unchanged. A deployed checkpoint remains tied to its original placement.
 
 ## Query a subscription input
 
-Each logical input has one `Stream.changes` and one unfiltered
-`StreamRelation.scan`. In [OrderSplit](../Examples/OrderSplit.lean) both
-customer extraction and order embedding consume the same orders scan.
-The compiler links that scan to both impact operators. A separate observer
-can use the ordinary relational language over its images.
+Each used role supplies one unfiltered scan. In
+[OrderSplit](../Examples/OrderSplit.lean) the compiler links the orders
+scan to both customer extraction and order embedding. To inspect the
+linked scan, use `syncOrders.changes customers.root`. Asking a consumer for
+a role it does not use fails even if the catalog declares it.
 
-```lean
-def orders : Path Sales (.collection customers.row) := path% orders
-def orderChanges := syncOrders.changes orders
-
-def replacements := syncOrders.changesThrough orders
-  (relation fun c : (Storage.changeFields customers.row) => {
-    select { current := c.after }
-  })
-```
-
-The typed path selects a catalog role. Linking returns an error for an
-unused input. Inserts have only `after`, deletes only `before`, and updates
+Inserts have only `after`, deletes only `before`, and updates
 have both. A delete yields a row with `current := none` in this projection.
 The maintenance scan always retains both available images so it can
 invalidate the previous owner of a moved child as well as its new owner.
@@ -99,13 +126,12 @@ For a [temporal observation](../Examples/Proofs/SubscriptionStreams.lean),
 supply a committed `Rooted.Change` and authoritative metadata.
 
 ```lean
-def observeOrder : Except String Temporal.Occurrence := do
-  let observe ← syncOrders.observeChanges orders ⟨"sales", 4⟩ "sales"
-  return observe "edit-19" ⟨2, 3⟩
+def observeOrder : Temporal.Occurrence :=
+  orders.observe sales.schema "sales" "edit-19" ⟨2, 3⟩
     (.update ("19", "17", "Grace", ()) ("19", "C", "Ada", ()))
 ```
 
-After linking, `StreamRelation.during` compares the complete original
+`StreamRelation.during` compares the complete original
 observation on retry. A conflicting before image fails even when the
 observer selects only `after`. The two logical time coordinates are
 effective time and recording time. A provider can advance a cursor on an
@@ -120,10 +146,41 @@ observations currently run in the Lean reference interpreter. Live feeds
 do not promise per-mutation clock coordinates or occurrence identities,
 so the application host rejects routing these scans directly to commands.
 
+### Share capture across views
+
+The [dispatch example](../Examples/LoadSearch.lean) has two views over the
+same `loads` role. One projects a reference number and one projects a key.
+Their projection IDs, revisions, settlement choices and checkpoints differ.
+Both use `source := dispatch` and lower to the same logical stream reference.
+The existing native CDC example uses the string `"dispatch"` with a
+view-derived revision. Its source and checkpoint pins remain unchanged.
+Sharing a name alone does not make those streams interchangeable.
+
+For such views the compiler includes `sourceSchema` in the subscription.
+The PostgreSQL retained log checks the source name and resource, schema
+reference, and complete set of captured roles with their ordered fields,
+nullability, keys and owner scopes. A change to any of these requires
+a fresh source. The log can serve different projections over this exact
+input set. It cannot currently serve views requesting different subsets.
+Each publication still pins the full deployment, including its projection.
+A new projection needs its own consumer to replay an existing history.
+
+Supplying only a name, as in `source := "loads"`, infers input contracts
+from the view. These views keep the original graph-scoped retained log.
+Migrations already carry their source revision and also retain their
+original log contract. Switching an existing inferred view to independent
+capture changes the pin. Use a fresh history and consumer for that cutover.
+A physical feed still needs a dedicated binding and settlement resources
+where required by its adapter.
+
 ### C# correspondence
 
 [RootedSynchronization](../../src/Cohesive.Storage/Materialization/Authoring/RootedSynchronization.cs)
-binds changes by logical input role. The broader
+binds changes by logical input role. The C# `ChangeRoute<T>()` tests
+reject ambiguous repeated shapes and self-references. Lean selects the
+collection explicitly, so pickup and drop-off can share a Facility shape
+and still have distinct streams. Both paths reject incompatible keys.
+The broader
 [materialization change contract](../../src/Cohesive.Storage/Materialization/MaterializationChangeContracts.cs)
 also supports upserts and partial previous values. This profile requires
 complete images for every mutation. It retains both identities across a
@@ -250,9 +307,10 @@ durable handoff, admission and reconciliation after an ambiguous promotion.
   a revised consumer contract. An ID and revision alone cannot establish
   that the deployed projection is unchanged.
 - `result.revision` fingerprints the complete maintenance roots, including
-  projection locations. The retained contract also pins the logical stream,
-  provider profile and source resource. Independent readers of those same
-  roots can share one log.
+  projection locations. Inferred views and migrations include this revision
+  in the retained contract. Views with an independent source pin their
+  [capture schema](#share-capture-across-views) instead. Both profiles pin
+  the logical stream and source resource.
 - The publication and provider receipts pin the exact deployment artifact,
   including both resources, consumer identity and settlement policy.
   Recompiling a changed declaration cannot silently reuse old progress.
@@ -267,8 +325,8 @@ automatically resets or migrates a previous checkpoint.
 
 The [provider](../../rust/src/host/subscription/feed.rs)
 stores an immutable baseline and assigns its stream an epoch. The contract
-pins the artifact fingerprint, logical source and stream. A producer
-appends one complete single-input page at a time. Taking the stream lock
+pins the source resource, stream name and capture or graph revision.
+A producer appends one complete single-input page at a time. Taking the stream lock
 before advancing its tail gives a total commit order across inputs. Each
 input also has its own contiguous position starting at 1. Retrying an
 identical append returns its original ordinal. Gaps, conflicting retries

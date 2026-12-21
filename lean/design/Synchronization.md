@@ -46,11 +46,12 @@ def maintenance := Synchronization.migration destinations
 
 def syncOrders := subscription "orders" {
   maintain := maintenance
-  source := "sales_v4"
+  source := sales
   settlement := .explicit
 }
 ```
 
+`sales` is the [independent change catalog](Subscriptions.md#declare-a-change-source).
 `maintenance.graph` describes the transformation before binding.
 `syncOrders.graph` scopes publication and settlement to the consumer.
 [Realization](Subscriptions.md) selects the physical resources separately.

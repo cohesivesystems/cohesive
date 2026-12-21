@@ -16,6 +16,20 @@ def Facility := shape { id : text, name : text }
 def Inputs := shape {
   loads : .collection Load, stops : .collection Stop, facilities : .collection Facility
 }
+/-- Logical dispatch history, reusable by projections with independent revisions. -/
+def dispatch : ChangeCatalog := {
+  db := Inputs
+  name := "dispatch"
+  schema := ⟨"dispatch/data", 1⟩
+  roles := [
+    { path := path% loads, key := path% id },
+    { path := path% stops, key := path% id, owner := some (path% loadId) },
+    { path := path% facilities, key := path% id }]
+}
+
+/-- Both sides of a stop move, including its previous and current owner. -/
+def stopInput := dispatch.input (path% stops)
+
 /-- A visit with an optional directory match. -/
 def Item := shape { Id : text, Sequence : integer, FacilityName : .nullable .text }
 /-- One search result per load, including loads without stops. -/
@@ -54,11 +68,38 @@ def tables := [loadsTable, stopsTable]
 /-- Use the MongoDB document key as the Facility ID. -/
 def directory := search.mongo (path% facilities) "directory" "facilities" [("id","_id"),("name","Name")]
 
-/-- Only the two SQL inputs require feedback. Facility progress is a cursor. -/
+/-- Preserve the native example's view-scoped source identity. The two
+SQL inputs require feedback. Facility progress is a cursor. -/
 def changes := subscription "load_search" {
   source := "dispatch"
   maintain := .view search ⟨"load/search", 2⟩ "Examples/LoadSearch.lean"
   settlement := .selected ["loads", "stops"]
+}
+
+/-- A projection over just the loads input. Unused roles need no feeds. -/
+def loadNumbers := relation Inputs {
+  from l in loads key l.id
+  select { Number := l.reference }
+}
+
+/-- A second projection deliberately shares the same capture and no consumer state. -/
+def loadKeys := relation Inputs {
+  from l in loads key l.id
+  select { Key := l.id }
+}
+
+/-- Independent capture identity outlives projection edits. -/
+def numbers := subscription "load-numbers" {
+  maintain := .view loadNumbers ⟨"dispatch/numbers", 2⟩ "Examples/LoadSearch.lean"
+  source := dispatch
+  settlement := .cursor
+}
+
+/-- A second reader may owe provider receipts even if the first does not. -/
+def keys := subscription "load-keys" {
+  maintain := .view loadKeys ⟨"dispatch/keys", 3⟩ "Examples/LoadSearch.lean"
+  source := dispatch
+  settlement := .explicit
 }
 
 /-- Read two single-table publications and the Facility collection directly. -/

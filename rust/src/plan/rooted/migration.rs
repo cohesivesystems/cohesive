@@ -199,12 +199,7 @@ fn inputs(extents: &[Extent]) -> Check<BTreeMap<&str, (&MappingSource, Option<&s
     let mut sources = BTreeMap::new();
     for extent in extents {
         let q = &extent.relation.spec;
-        for input in q.inputs() {
-            let owner = q
-                .children
-                .iter()
-                .find(|c| c.input.name == input.name)
-                .map(|c| c.owner.as_str());
+        for (input, owner) in q.scoped_inputs() {
             if let Some((prior, scope)) = sources.insert(input.name.as_str(), (input, owner))
                 && (scope != owner || prior.key != input.key || prior.fields != input.fields)
             {

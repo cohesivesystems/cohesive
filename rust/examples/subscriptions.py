@@ -26,6 +26,52 @@ def check_streams(host, lean, entry, config):
     return json.loads(actual)
 
 
+def shared_history(lean, package, run):
+    """Two Lean projections share capture while progress and receipts remain private."""
+    fixtures = subprocess.check_output(
+        ["lake", "env", "lean", "--run", "Tests/Nested.lean", "readers"], cwd=lean, timeout=45)
+    numbers, keys = fixtures.splitlines()
+    first, second = package(numbers), package(keys)
+    assert run("streams", settings=first) == run("streams", settings=second)
+    old = {"id": "A", "reference": "one"}
+    new = {"id": "A", "reference": "two"}
+    baseline = {"loads": [old]}
+    epoch = run("retain", value=baseline, settings=first)["epoch"]
+    assert run("retain", value=baseline, settings=second)["epoch"] == epoch
+    page = {"position": 1, "changes": [{"input": "loads", "before": old, "after": new}]}
+    assert run("append", epoch, value=page, settings=first)["ordinal"] == 1
+    assert run("append", epoch, value=page, settings=second)["ordinal"] == 1
+    left = run("provision", settings=first)
+    right = run("provision", settings=second)
+    assert left["result"]["extents"] == {"dispatch/numbers": {"A": {"Number": "one"}}}
+    assert right["result"]["extents"] == {"dispatch/keys": {"A": {"Key": "A"}}}
+    assert left["through"] == right["through"] == 0
+    latest = run("poll", settings=first)
+    assert latest["through"] == 1
+    assert latest["result"]["extents"] == {"dispatch/numbers": {"A": {"Number": "two"}}}
+    assert run("status", settings=second) == right
+    assert run("poll", settings=second)["through"] == 1
+    assert run("status", settings=first) == latest
+
+    # An independently revised view can read the source. It may never
+    # silently adopt a different publication under the same consumer ID.
+    changed = json.loads(keys)
+    changed["subscription"]["target"] = json.loads(numbers)["subscription"]["target"]
+    run("provision", settings=package(canonical(changed)), error="incompatible subscription")
+    for field in ("revision", "key", "layout"):
+        changed = json.loads(keys)
+        sub = changed["subscription"]
+        root = sub["maintain"]["view"]["root"]
+        if field == "revision":
+            sub["sourceSchema"]["revision"] += 1
+        elif field == "key":
+            root["key"] = "reference"
+        else:
+            root["fields"].append(["extra", "text"])
+        run("provision", settings=package(canonical(changed)), error="incompatible retained source")
+    print("Two independently pinned views shared a retained log and isolated their progress")
+
+
 def exercise(host, lean, package, cases):
     with temporary_postgres("postgres:17-alpine") as (provider, source), \
             temporary_postgres("postgres:17-alpine") as (target, publication), \
@@ -72,6 +118,8 @@ def exercise(host, lean, package, cases):
                 assert state["result"]["checkpoints"] == positions, state
                 assert state["result"]["revision"] == revision
 
+            if "view" in graph:
+                shared_history(lean, package, run)
             epoch = run("retain", value=baseline)["epoch"]
             assert run("retain", value=baseline)["epoch"] == epoch
             run("append", epoch, value=dict(pages[0], position=2), error="skipped retained position")

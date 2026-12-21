@@ -180,7 +180,7 @@ impl crate::plan::runtime::Subscription {
 /// Each poll borrows them to build a private working set for that attempt.
 #[cfg(feature = "databases")]
 pub(crate) enum MaintenancePlan {
-    View(Box<RootedPlan>),
+    View(Box<RootedPlan>, Option<crate::plan::codec::Target>),
     Migration(Vec<super::migration::Extent>, crate::plan::codec::Target),
 }
 
@@ -222,18 +222,54 @@ fn site(owner: &str, role: &str, input: &str) -> String {
 impl MaintenancePlan {
     pub(crate) fn prepare(
         graph: crate::plan::runtime::MaintenanceGraph,
+        source_schema: Option<crate::plan::codec::Target>,
         revision: String,
     ) -> Check<Self> {
         use crate::plan::runtime::MaintenanceGraph;
         match graph {
             MaintenanceGraph::View(view) => {
-                Ok(Self::View(Box::new(RootedPlan::unplaced(*view, revision)?)))
+                if let Some(schema) = &source_schema {
+                    super::check_target(schema)?;
+                    if schema.id.trim_matches([' ', '\n', '\r', '\t']).is_empty()
+                        || schema.id.contains('\0')
+                    {
+                        return Err("invalid change catalog identity".into());
+                    }
+                }
+                Ok(Self::View(
+                    Box::new(RootedPlan::unplaced(*view, revision)?),
+                    source_schema,
+                ))
             }
             MaintenanceGraph::Migration(mappings) => {
+                if source_schema.is_some() {
+                    return Err("migration already declares its source schema".into());
+                }
                 let (extents, catalog) = super::migration::retained(mappings, &revision)?;
                 Ok(Self::Migration(extents, catalog))
             }
         }
+    }
+
+    // A declared view can share a log with a different projection only
+    // when the complete captured input set and all identity rules agree.
+    // The publication still pins its own executable graph and deployment.
+    pub(crate) fn capture_schema(&self) -> Option<Json> {
+        let Self::View(view, Some(schema)) = self else {
+            return None;
+        };
+        let roles: BTreeMap<_, _> = view
+            .spec
+            .scoped_inputs()
+            .map(|(input, owner)| {
+                let nullable: BTreeSet<_> = input.nullable.iter().collect();
+                (
+                    &input.name,
+                    json!([input.fields, nullable, input.key, owner]),
+                )
+            })
+            .collect();
+        Some(json!([schema, roles]))
     }
 
     // Project the same scoped references as Synchronization.site in Lean.
@@ -242,7 +278,7 @@ impl MaintenancePlan {
     pub(crate) fn streams(&self, source: &str) -> Json {
         use crate::plan::{codec::Target, infra::Stream};
         let catalog = match self {
-            Self::View(view) => &view.spec.target,
+            Self::View(view, schema) => schema.as_ref().unwrap_or(&view.spec.target),
             Self::Migration(_, catalog) => catalog,
         };
         let stream = site(&catalog.id, "stream", source);
@@ -263,7 +299,7 @@ impl MaintenancePlan {
 
     pub(crate) fn program(&self) -> Program<'_> {
         match self {
-            Self::View(view) => Program(vec![Branch::view(view)]),
+            Self::View(view, _) => Program(vec![Branch::view(view)]),
             Self::Migration(extents, _) => super::migration::program(extents),
         }
     }

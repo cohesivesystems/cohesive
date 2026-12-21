@@ -53,13 +53,13 @@ open Cohesive OrderSplit
   let renameB : Record customers.row := ("18", "17", "Hopper", ())
   let initial ← IO.ofExcept replay
   -- Both contributors change within one page. No transient conflict escapes.
-  let page₃ ← IO.ofExcept (Synchronization.page orders 2 [.update a renameA, .update b renameB])
-  let page₄ ← IO.ofExcept (Synchronization.page orders 3 [.delete newOrder])
+  let page₃ ← IO.ofExcept (Synchronization.page customers.root 2 [.update a renameA, .update b renameB])
+  let page₄ ← IO.ofExcept (Synchronization.page customers.root 3 [.delete newOrder])
   let pages := initial.pages ++ [page₃, page₄]
-  let step₁ := orders.write [a, b, newOrder] fixture
+  let step₁ := customers.root.write [a, b, newOrder] fixture
   let step₂ := products.write [("A", "Map", ()), ("B", "Bolt", ())] step₁
-  let step₃ := orders.write [renameA, renameB, newOrder] step₂
-  let step₄ := orders.write [renameA, renameB] step₃
+  let step₃ := customers.root.write [renameA, renameB, newOrder] step₂
+  let step₄ := customers.root.write [renameA, renameB] step₃
   IO.println (Lean.toJson (← IO.ofExcept plan)).compress
   IO.println (Lean.toJson (← IO.ofExcept (Synchronization.replay (db := Sales) fixture pages))).compress
   for snapshot in [fixture, step₁, step₂, step₃, step₄] do

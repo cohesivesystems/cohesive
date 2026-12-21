@@ -1,3 +1,4 @@
+import Examples.Shared.Sales
 import Cohesive.Relations.Synchronization
 import Cohesive.Syntax.Relation
 import Cohesive.Syntax.Workflow
@@ -8,14 +9,13 @@ namespace OrderSplit
 open Cohesive Cohesive.Portable
 open scoped Cohesive.RelationSyntax Cohesive.ExpressionSyntax
 
-/-- Legacy product facts used by each matching line. -/
-def Product := shape { sku : text, title : text }
+/-- Observe complete order mutations before choosing any consumers. -/
+def orderChanges := orders.changes
 
-/-- Legacy orders repeat customer facts. Line identities are local to an order. -/
-def Sales := shape {
-  orders : .collection (shape { id : text, customerId : text, customerName : text }),
-  lines : .collection (shape { id : text, orderId : text, sequence : integer, sku : text }),
-  products : .collection Product
+/-- Each deletion contributes a row whose current image is absent. -/
+def replacements := relation {
+  from c in orderChanges
+  select { current := c.after }
 }
 
 /-- A customer may be represented by several identical projections. -/
@@ -52,7 +52,7 @@ def documents := relation Sales {
 def extract : Migration Sales customers.output Customer := {
   id := ⟨"sales/extract-customers", 1⟩
   source := location%
-  sourceSchema := ⟨"sales", 4⟩
+  sourceSchema := sales.schema
   targetSchema := ⟨"sales/customers", 1⟩
   projection := customers
   key := path% id
@@ -63,7 +63,7 @@ def extract : Migration Sales customers.output Customer := {
 def embed : Migration Sales documents.output Order := {
   id := ⟨"sales/embed-lines", 1⟩
   source := location%
-  sourceSchema := extract.sourceSchema
+  sourceSchema := sales.schema
   targetSchema := ⟨"sales/orders", 2⟩
   projection := documents
   key := path% id
@@ -101,16 +101,13 @@ def fixture : Record Sales :=
 /-- The two branches consume one orders feed. Products affect only documents. -/
 def maintenance := Synchronization.migration destinations
 
-/-- Source of complete order images for the replay interpreter. -/
-def orders : Path Sales (.collection customers.row) := path% orders
-
 /-- Source of product corrections affecting all matching owners. -/
 def products : Path Sales (.collection Product) := path% products
 
 /-- Move an order to a new customer, then update a product in two other orders.
 Each input begins at its own first position. -/
 def replay : Except String Wire.Runtime.SyncReplay := do
-  let change ← Synchronization.page orders 1 [
+  let change ← Synchronization.page customers.root 1 [
     .update ("19", "17", "Grace", ()) ("19", "C", "Ada", ())]
   let correction ← Synchronization.page products 1 [
     .update ("A", "Atlas", ()) ("A", "Map", ())]
@@ -119,18 +116,9 @@ def replay : Except String Wire.Runtime.SyncReplay := do
 /-- One logical consumer of both destination relations. -/
 def syncOrders := subscription "orders" {
   maintain := maintenance
-  source := "sales_v4"
+  source := sales
   settlement := .explicit
 }
-
-/-- One full change stream feeds both customer extraction and order embedding. -/
-def orderChanges := syncOrders.changes orders
-
-/-- An independent observer can select just the new order. Deletions yield none. -/
-def replacements := syncOrders.changesThrough orders
-  (relation fun c : (Storage.changeFields customers.row) => {
-    select { current := c.after }
-  })
 
 /-- Place continuous maintenance independently of the offline transfer. -/
 def capture : Wire.Runtime.SubscriptionPlacement ChangeFeedProvider := {

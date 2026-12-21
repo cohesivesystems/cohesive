@@ -45,6 +45,7 @@ fn profile(model: &Value) -> &Value {
 fn publication_admission_matches_lean() -> Result<(), String> {
     let mut lines = VECTORS.lines();
     let mut graphs = 0;
+    let mut shared = vec![];
     while let Some(line) = lines.next() {
         graphs += 1;
         let base: Value = serde_json::from_str(line).unwrap();
@@ -53,6 +54,29 @@ fn publication_admission_matches_lean() -> Result<(), String> {
         full.register(&profile(&base).to_string(), Ok::<Fixture, String>)?;
         let expected: Value = serde_json::from_str(lines.next().unwrap()).unwrap();
         assert_eq!(load(&base, &full)?.streams(), expected);
+        if let Some(schema) = base["subscription"].get("sourceSchema") {
+            shared.push(expected);
+            for invalid in [
+                Value::Null,
+                json!({"id":"  ","revision":1}),
+                json!({"id":"x\u{0}","revision":1}),
+                json!({"id":"x","revision":0}),
+            ] {
+                let mut forged = base.clone();
+                forged["subscription"]["sourceSchema"] = invalid;
+                assert!(load(&forged, &full).is_err());
+            }
+            let mut next = base.clone();
+            next["subscription"]["sourceSchema"]["revision"] =
+                json!(schema["revision"].as_u64().unwrap() + 1);
+            assert_ne!(load(&next, &full)?.streams(), *shared.last().unwrap());
+        } else if base["subscription"]["maintain"].get("migration").is_some() {
+            let mut forged = base.clone();
+            forged["subscription"]["sourceSchema"] = json!({"id":"other","revision":1});
+            assert!(
+                matches!(load(&forged, &full), Err(e) if e.contains("migration already declares"))
+            );
+        }
         for fact in profile(&base)["capabilities"]["guarantees"]
             .as_array()
             .unwrap()
@@ -80,7 +104,9 @@ fn publication_admission_matches_lean() -> Result<(), String> {
             );
         }
     }
-    assert_eq!(graphs, 4);
+    assert_eq!(graphs, 6);
+    assert_eq!(shared.len(), 2);
+    assert_eq!(shared[0], shared[1]);
     Ok(())
 }
 

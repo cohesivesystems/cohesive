@@ -2,7 +2,8 @@ import Examples.LoadSearch
 import Examples.OrderSplit
 
 /-! Admission of a downstream publication provider for the four combinations
-of one or many extents and cursor or receipt settlement. -/
+of one or many extents and cursor or receipt settlement, plus two
+views with different revisions over one independent catalog. -/
 open Cohesive Cohesive.Portable
 
 private def profile : Adapter PublicationSettings PublicationCapabilities :=
@@ -41,3 +42,5 @@ private def exportCases (consumer : Subscription) : IO Unit := do
         | .view q id loc, .cursor => .view q { id with id := "a/é\\t\x08\t\x0c" } loc
         | m, _ => m
       exportCases { s with maintain, settlement := policy }
+  exportCases LoadSearch.numbers
+  exportCases LoadSearch.keys

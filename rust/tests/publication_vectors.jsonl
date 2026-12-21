@@ -26,3 +26,17 @@
 ["exclusiveWriter","publication.guaranteeUnavailable local \"exclusiveWriter\""]
 ["pendingReceipt","publication.guaranteeUnavailable local \"pendingReceipt\""]
 ["snapshotRead","publication.guaranteeUnavailable local \"snapshotRead\""]
+{"placement":{"publication":{"binding":{"adapter":{"profile":{"capabilities":{"guarantees":["allExtents","atomicCheckpoint","exclusiveWriter","pendingReceipt","snapshotRead"],"resourceKind":"sqlite"},"family":{"id":"cohesive/subscription-publication","revision":1},"provider":{"id":"example/warehouse","revision":1},"schema":{"id":"publication/empty","revision":1}},"settings":{}},"resource":"local"}},"source":{"postgres":"events"}},"subscription":{"maintain":{"view":{"children":[],"lookups":[],"root":{"columns":[["Number","reference"]],"fields":[["id","text"],["reference","text"]],"key":"id","name":"loads","nullable":[]},"source":"Examples/LoadSearch.lean","target":{"id":"dispatch/numbers","revision":2}}},"settlement":"cursor","source":"dispatch","sourceSchema":{"id":"dispatch/data","revision":1},"target":{"id":"load-numbers","revision":1}}}
+{"loads":{"changes":{"id":"[\"[\\\"dispatch/data\\\",\\\"stream\\\",\\\"dispatch\\\"]\",\"feed\",\"loads\"]","revision":1}}}
+["allExtents",null]
+["atomicCheckpoint","publication.guaranteeUnavailable local \"atomicCheckpoint\""]
+["exclusiveWriter","publication.guaranteeUnavailable local \"exclusiveWriter\""]
+["pendingReceipt",null]
+["snapshotRead","publication.guaranteeUnavailable local \"snapshotRead\""]
+{"placement":{"publication":{"binding":{"adapter":{"profile":{"capabilities":{"guarantees":["allExtents","atomicCheckpoint","exclusiveWriter","pendingReceipt","snapshotRead"],"resourceKind":"sqlite"},"family":{"id":"cohesive/subscription-publication","revision":1},"provider":{"id":"example/warehouse","revision":1},"schema":{"id":"publication/empty","revision":1}},"settings":{}},"resource":"local"}},"source":{"postgres":"events"}},"subscription":{"maintain":{"view":{"children":[],"lookups":[],"root":{"columns":[["Key","id"]],"fields":[["id","text"],["reference","text"]],"key":"id","name":"loads","nullable":[]},"source":"Examples/LoadSearch.lean","target":{"id":"dispatch/keys","revision":3}}},"settlement":"explicit","source":"dispatch","sourceSchema":{"id":"dispatch/data","revision":1},"target":{"id":"load-keys","revision":1}}}
+{"loads":{"changes":{"id":"[\"[\\\"dispatch/data\\\",\\\"stream\\\",\\\"dispatch\\\"]\",\"feed\",\"loads\"]","revision":1}}}
+["allExtents",null]
+["atomicCheckpoint","publication.guaranteeUnavailable local \"atomicCheckpoint\""]
+["exclusiveWriter","publication.guaranteeUnavailable local \"exclusiveWriter\""]
+["pendingReceipt","publication.guaranteeUnavailable local \"pendingReceipt\""]
+["snapshotRead","publication.guaranteeUnavailable local \"snapshotRead\""]

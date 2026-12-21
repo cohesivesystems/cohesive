@@ -106,7 +106,11 @@ impl SubscriptionWorker {
             }
         }
         let revision = fingerprint(&json!(subscription.maintain).to_string());
-        let plan = MaintenancePlan::prepare(subscription.maintain, revision.clone())?;
+        let plan = MaintenancePlan::prepare(
+            subscription.maintain,
+            subscription.source_schema,
+            revision.clone(),
+        )?;
         let (source, contract) = match placement.source {
             SubscriptionSource::Postgres(source) => {
                 if !valid_id(&source)
@@ -119,8 +123,11 @@ impl SubscriptionWorker {
                     return Err(format!("mixed feed providers for {source}"));
                 }
                 requirements.check_retained(&source)?;
-                let contract =
-                    fingerprint(&json!(["retained/2", revision, stream, source]).to_string());
+                let scope = match plan.capture_schema() {
+                    Some(schema) => json!(["retained/3", schema, stream, source]),
+                    None => json!(["retained/2", revision, stream, source]),
+                };
+                let contract = fingerprint(&scope.to_string());
                 (Sources::Retained(source), contract)
             }
             SubscriptionSource::Feeds(bindings) => {

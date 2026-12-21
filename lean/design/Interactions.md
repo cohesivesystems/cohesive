@@ -651,7 +651,8 @@ reads the existing warehouse change projection directly. The
 [change flow](../Examples/Proofs/TemporalChanges.lean) can share that
 projection with the review subscription or run without an HTTP view.
 `StreamRelation.events` pins a typed publication site for event flows.
-[Subscription inputs](Subscriptions.md#query-a-subscription-input) use
+[Change catalogs](Subscriptions.md#declare-a-change-source) expose
+`orders.changes` before any subscription is declared. The scan uses
 `Stream.changes` for complete mutations, including inserts and deletes.
 Each unfiltered scan drives all impact flows for that role. The same
 `StreamRelation` can project the images for temporal analysis while the

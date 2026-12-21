@@ -1,6 +1,6 @@
 import Cohesive.Relations.Feed
 import Cohesive.Relations.Migration
-import Cohesive.Relations.Temporal
+import Cohesive.Relations.Changes
 
 /-!
 # Incremental maintenance of rooted relations
@@ -92,6 +92,9 @@ structure Subscription where
   maintain : MaintenanceGraph
   /-- Additional demand, omitted for the default retained-log contract. -/
   requirements? : Option FeedRequirements := none
+  /-- A view with an independent capture contract pins its source catalog.
+  Inferred views and migrations retain their original graph-scoped history. -/
+  sourceSchema? : Option IR.Ref := none
   deriving Lean.ToJson
 
 /-- Evidence for the complete-image pull protocol. The versioned family
@@ -210,14 +213,34 @@ inductive Synchronization where
   /-- Maintain all destinations of a migration over one catalog. -/
   | migration {db : Shape} (extents : List (Migration.Extent db))
 
+/-- Select an independent catalog or infer the source contracts from
+the maintained projections for a consumer-local declaration. -/
+inductive Subscription.Inputs where
+  /-- Derive roles and revision from the existing graph. -/
+  | inferred (name : String)
+  /-- Check every used role against an independently authored source. -/
+  | declared (catalog : ChangeCatalog)
+
+instance : Coe String Subscription.Inputs := ⟨.inferred⟩
+instance : Coe ChangeCatalog Subscription.Inputs := ⟨.declared⟩
+
+/-- History name, independent of how the input contracts were obtained. -/
+def Subscription.Inputs.name : Subscription.Inputs → String
+  | .inferred n => n
+  | .declared c => c.name
+
+private def Subscription.Inputs.catalog? : Subscription.Inputs → Option ChangeCatalog
+  | .inferred _ => none
+  | .declared c => some c
+
 /-- Requirements for a named consumer, before infrastructure selection. -/
 structure Subscription.Config where
   /-- Exact consumer contract revision. -/
   revision : Nat := 1
   /-- The view or migration that determines all feed and destination roles. -/
   maintain : Synchronization
-  /-- Stable logical stream name shared by independent consumers. -/
-  source : String
+  /-- Logical catalog or a history name for inferred inputs. -/
+  source : Subscription.Inputs
   /-- A cursor-only provider cannot satisfy explicit acknowledgement. -/
   settlement : Wire.Runtime.SourceSettlement
   /-- Additional demand on every input to this subscription. -/
@@ -245,10 +268,6 @@ private def collectionAt (name : String) : Shape → Except String Shape
   | .field n (.collection row) rest => if name == n then pure row else collectionAt name rest
   | .field _ _ rest => collectionAt name rest
 
--- Tuple encoding keeps user names containing separators unambiguous.
-private def site (owner : IR.Ref) (role : String) (input := "") : IR.Ref :=
-  ⟨(Lean.toJson [owner.id, role, input]).compress, owner.revision⟩
-
 -- Keep the actual scans with the linked ports. Both placement and
 -- inspection use these same sources, including shared migration inputs.
 private structure Linked where
@@ -269,7 +288,11 @@ private def derive (db : Shape) (catalogRef : IR.Ref) (plans : List (Wire.Rooted
   -- Independent consumers share feed identities but own distinct publication
   -- and settlement nodes. An unbound graph shows all possible receipts.
   let scope := (consumer.map (·.target)).getD catalogRef
-  let stream := (consumer.map fun s => site catalogRef "stream" s.source).getD catalogRef
+  let history := consumer.map (·.source.name)
+  let declared := consumer.bind (·.source.catalog?)
+  if let some c := declared then
+    unless c.db == db do throw "change catalog layout differs from maintenance input"
+    unless c.schema == catalogRef do throw "change catalog revision differs from migration source"
   let settlement := (consumer.map (·.settlement)).getD .explicit
   let demand := (consumer.map (·.requirements)).getD {}
   let snapshot := Node.operator (site scope "snapshot")
@@ -296,7 +319,17 @@ private def derive (db : Shape) (catalogRef : IR.Ref) (plans : List (Wire.Rooted
         | some prior => pure prior
         | none => do
           let row ← collectionAt name db
-          pure (StreamRelation.scan (.changes ⟨site stream "feed" name, row, input.key, owner⟩))
+          if let some c := declared then
+            let some role := c.lookup? name | throw s!"missing change role {name}"
+            unless role.row == row do throw s!"{name}: change role has a different row layout"
+            unless role.key == input.key do
+              throw s!"{name}: source key {role.key} differs from maintenance key {input.key}"
+            unless role.owner? == owner do
+              throw s!"{name}: source owner {role.owner?.getD "<none>"} differs from maintenance owner {owner.getD "<none>"}"
+            pure role.changes
+          else
+            let role : Storage.ChangeInput := ⟨changeRef catalogRef history name, row, input.key, owner⟩
+            pure role.changes
       let feed := Node.stream scan.source
       let boundary := Boundary.occurrence feed
       if prior.isNone then
@@ -348,35 +381,36 @@ private def derive (db : Shape) (catalogRef : IR.Ref) (plans : List (Wire.Rooted
 /-- Lower the projections once and link the typed flows before admitting
 a deployment. The wire representation stores only their executable roots. -/
 private def compile (consumer : Option Subscription) : Synchronization →
-    Except String (Wire.Runtime.MaintenanceGraph × Linked)
+    Except String (Wire.Runtime.MaintenanceGraph × Option IR.Ref × Linked)
   | @view db result q id source => do
     let spec ← (← q.mapping id.id id.revision source).lower
     unless spec.lookups.isEmpty do throw "maintenance requires an unfiltered view"
-    return (.view spec, ← derive db id [(spec, result)] consumer)
+    let schema := (consumer.bind (·.source.catalog?)).map (·.schema)
+    return (.view spec, schema, ← derive db (schema.getD id) [(spec, result)] consumer)
   | @migration db extents => do
     let specs ← Migration.lowerAll extents
     let first :: _ := specs | throw "missing migration destination"
     let plans := (specs.zip extents).map fun (s, e) => (s.projection, e.target)
-    return (.migration specs, ← derive db first.sourceSchema plans consumer)
+    return (.migration specs, none, ← derive db first.sourceSchema plans consumer)
 
 /-- Inspect a transformation before selecting a consumer. -/
 def graph (m : Synchronization) : Except String (Array Computation × Array Flow) :=
-  (·.2.graph) <$> compile none m
+  (·.2.2.graph) <$> compile none m
 
 end Synchronization
 
 private def Subscription.compile (s : Subscription) :
     Except String (Wire.Runtime.Subscription × Synchronization.Linked) := do
   checkName "name" s.name
-  checkName "source" s.source
+  checkName "source" s.source.name
   unless Flow.validRef s.target do throw "invalid subscription revision"
   let requirements ← s.requirements.normalize
-  let (roots, graph) ← Synchronization.compile (some s) s.maintain
+  let (roots, schema, graph) ← Synchronization.compile (some s) s.maintain
   let settlement := match s.settlement with
     | .selected names => .selected names.mergeSort
     | other => other
   let demand := if requirements == {} then none else some requirements
-  return (⟨s.target, s.source, settlement, roots, demand⟩, graph)
+  return (⟨s.target, s.source.name, settlement, roots, demand, schema⟩, graph)
 
 /-- Check logical requirements independently of any infrastructure. -/
 def Subscription.lower (s : Subscription) : Except String Wire.Runtime.Subscription :=
@@ -407,27 +441,6 @@ def Subscription.changes (s : Subscription) (path : Path s.maintain.catalog (.co
   let some name := path.directName | throw "expected a direct subscription input"
   let some scan := (← s.compile).2.scans[name]? | throw s!"unused subscription input {name}"
   return scan
-
-/-- Compose a typed observation without weakening the complete images used
-for maintenance. The catalog path fixes the input type before linking. -/
-def Subscription.changesThrough (s : Subscription) (path : Path s.maintain.catalog (.collection row))
-    (stage : Transform (Storage.changeFields row) result) : Except String StreamRelation := do
-  let scan ← s.changes path
-  if h : Storage.changeFields row = scan.result then return scan.through (h ▸ stage)
-  throw "subscription change layout mismatch"
-
-/-- Bind a catalog role once for a batch of committed mutations. Supply
-each occurrence token and both logical times independently of feed progress. -/
-def Subscription.observeChanges (s : Subscription) (path : Path s.maintain.catalog (.collection row))
-    (scope : IR.Ref) (partition : String) :
-    Except String (String → Temporal.Time → Rooted.Change row → Temporal.Occurrence) := do
-  let scan ← s.changes path
-  if h : Storage.changeFields row = scan.source.fields then
-    return fun occurrence time change =>
-      let (before, after) := change.images
-      let value : Record (Storage.changeFields row) := (before, after, ())
-      ⟨scope, partition, occurrence, time, scan.source, h ▸ value⟩
-  throw "subscription change layout mismatch"
 
 private def Portable.Wire.Runtime.Subscription.inputs (spec : Wire.Runtime.Subscription) :
     List Wire.MappingSource :=

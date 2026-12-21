@@ -3376,6 +3376,13 @@ pub(crate) mod runtime {
             deserialize_with = "crate::plan::model::present"
         )]
         pub(crate) requirements: Option<FeedRequirements>,
+        #[serde(rename = "sourceSchema")]
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::plan::model::present"
+        )]
+        pub(crate) source_schema: Option<Target>,
     }
 
     #[cfg(feature = "databases")]

@@ -144,15 +144,25 @@ impl RootedSpec {
     }
 
     pub(in crate::plan) fn inputs(&self) -> impl Iterator<Item = &MappingSource> {
-        std::iter::once(&self.root)
-            .chain(self.lookups.iter().map(|l| &l.input))
-            .chain(self.optional.iter().flatten().map(|l| &l.input))
-            .chain(self.children.iter().map(|c| &c.input))
+        self.scoped_inputs().map(|(input, _)| input)
+    }
+
+    // A child key is local to one owner. Lookup keys remain global even
+    // when the referring row is a child. Preserve the existing scan order.
+    fn scoped_inputs(&self) -> impl Iterator<Item = (&MappingSource, Option<&str>)> {
+        std::iter::once((&self.root, None))
+            .chain(self.lookups.iter().map(|l| (&l.input, None)))
+            .chain(self.optional.iter().flatten().map(|l| (&l.input, None)))
+            .chain(
+                self.children
+                    .iter()
+                    .map(|c| (&c.input, Some(c.owner.as_str()))),
+            )
             .chain(
                 self.children
                     .iter()
                     .flat_map(|c| c.optional.iter().flatten())
-                    .map(|l| &l.input),
+                    .map(|l| (&l.input, None)),
             )
     }
 }

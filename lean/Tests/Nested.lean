@@ -207,6 +207,14 @@ private def replaySearch : IO Unit := do
 
 def main (args : List String) : IO Unit := do
   let m ← IO.ofExcept (search.mapping "load/search" 2 "test")
+  if args == ["readers"] then
+    for reader in [LoadSearch.numbers, LoadSearch.keys] do
+      let deployed ← IO.ofExcept (reader.realize {
+        source := .postgres "events"
+        publication := .postgres "warehouse"
+      })
+      IO.println (Lean.toJson deployed).compress
+    return
   if args == ["streams"] then return ← IO.println (← IO.ofExcept syncSearch.streamRefs).compress
   if args == ["subscription"] then
     let deployment ← IO.ofExcept (syncSearch.realize {

@@ -142,7 +142,9 @@ structure Diagnostic where
 
 /-- Shared identity bound for flows, channel profiles and evidence. -/
 def validRef (r : IR.Ref) : Bool :=
-  !r.id.trimAscii.isEmpty && !r.id.contains '\x00' && r.revision > 0 && r.revision < 2^53
+  -- Also reduces in declaration proofs, where slice trimming is opaque.
+  let chars := r.id.toList
+  chars.any (!·.isWhitespace) && !chars.contains '\x00' && r.revision > 0 && r.revision < 2^53
 
 /-- A named order refers to a nonempty semantic domain. -/
 def Ordering.valid : Ordering → Bool
