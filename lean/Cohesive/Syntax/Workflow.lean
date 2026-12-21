@@ -180,6 +180,9 @@ scoped syntax:lead "require" cohesiveExpr "else" &"abort" "." ident : term
 scoped syntax:lead "require" &"child" ident projectionFields &"returns" "." ident "else" "." ident : term
 /-- Abort if the target point read already has a row. -/
 scoped syntax:lead "require" &"absent" ident "(" ident ")" "else" &"abort" "." ident : term
+private def retryKeyword := Parser.nonReservedSymbol "retry" (includeIdent := true)
+/-- Retry a rejected task on a bounded schedule of absolute timestamps. -/
+scoped syntax:lead atomic(retryKeyword workflowTask &"atMost") num &"retryAt" "[" ident,* "]" "else" "." ident : term
 /-- A local task may follow a scheduled continuation. -/
 scoped syntax:lead "require" workflowTask "else" "." ident : term
 /-- Explicit failure edge, rolling back a transaction instead of returning normally. -/
@@ -331,6 +334,13 @@ macro_rules
     `(Workflow.Script.testOr $(← expression test) (Workflow.Script.abort $(← terminal outcome)))
   | `(require $test:cohesiveExpr else .$outcome:ident) => do
     `(Workflow.Script.requireTrue $(← expression test) $(← terminal outcome))
+  | `(retry $action:workflowTask atMost $n:num retryAt [$times:ident,*] else .$outcome:ident) => do
+    if n.getNat == 0 || n.getNat > Workflow.Script.maxTaskAttempts then
+      Macro.throwErrorAt n s!"expected 1 to {Workflow.Script.maxTaskAttempts} attempts"
+    unless n.getNat == times.getElems.size + 1 do
+      Macro.throwErrorAt n "provide one retry time per attempt after the first"
+    let deadlines ← times.getElems.mapM fun t => do `(⟨$(← key t), rfl⟩)
+    `(Workflow.Script.retryTask $(← task action) $n [$deadlines,*] $(← terminal outcome))
   | `(checkpoint) => `(Workflow.Script.checkpoint)
   | `(sleepUntil $due:ident) => do
     `(Workflow.Script.sleepUntil $(← key due))

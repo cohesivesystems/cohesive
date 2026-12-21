@@ -118,7 +118,7 @@ in-flight provider call. A parked request may be resolved with
 expiry. Expired rows remain inspectable for operator follow-up. Named
 transition events do not hold up workflow completion.
 
-This profile disallows loops, child calls and transaction scopes in workflows
+This profile disallows cyclic control flow, child calls and transaction scopes in workflows
 with suspensions. Task groups can run before and after a suspension. It provides no
 implicit compensation. Keep irreversible effects behind explicit business
 guards and idempotent receivers.
@@ -128,6 +128,47 @@ disposable PostgreSQL 17 database and retain the deployment path above.
 
 ```sh
 (cd rust && cargo test --locked --features databases --lib live_serial_effects -- --ignored)
+```
+
+## Scheduled task retries
+
+[DurableRetries](../lean/Examples/DurableRetries.lean) gives a rejected
+reservation two more opportunities to succeed as inventory changes.
+
+```lean
+require exists stockSummary(item.sku) else .unknown
+retry call takeStock(item.sku) { quantity := item.quantity }
+  atMost 3 retryAt [item.retryAt, item.lastAt] else .exhausted
+return .reserved
+```
+
+The guard is the task result. Use `retry exists` to poll for data, or
+`retry call` when every domain rejection of that command permits another
+attempt. Success continues immediately. The last rejection returns the
+mandatory exhaustion case. A storage failure leaves recovery at the same
+attempt. External delivery has a separate lease and retry policy.
+
+* Choose 1–16 attempts, including the immediate first try. Supply exactly
+  one direct integer input field for each later attempt.
+* Use absolute Unix milliseconds. PostgreSQL checks positive, nondecreasing
+  deadlines within its 24-hour admission horizon before starting any work.
+  Even a past deadline requires a new dispatch. A future timer parks the
+  invocation without holding a connection.
+* Lean expands the schedule into ordinary decisions and timers. Each
+  attempt has a distinct slot. Restart replays recorded decisions, and
+  command receipts cover a crash between commit and recording the result.
+  Each success edge has its own copy of subsequent steps. Chaining retries
+  can multiply program size. The 64-block limit applies after expansion.
+
+Use required durability on local PostgreSQL and install the effect outbox
+for timers. Run the recovery test from the repository root with
+`COHESIVE_STORAGE_TEST_URL` pointing to a fresh disposable PostgreSQL 17
+database.
+
+```sh
+export COHESIVE_STORAGE_TEST_MODEL="$(mktemp -d)/retries.cohesive"
+(cd lean && lake build Examples.DurableRetries && ../rust/target/debug/cohesive deployment Examples/DurableRetries.lean "$COHESIVE_STORAGE_TEST_MODEL")
+(cd rust && cargo test --locked --features databases --lib live_bounded_retries -- --ignored)
 ```
 
 ## Bounded task groups

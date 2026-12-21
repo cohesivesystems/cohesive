@@ -705,3 +705,140 @@ async fn live_durable_joins() {
     );
     assert!(!db.dispatch_pending().await.unwrap());
 }
+
+#[cfg(unix)]
+#[tokio::test]
+#[ignore = "requires the DurableRetries deployment and isolated PostgreSQL"]
+async fn live_bounded_retries() {
+    use super::saga_tests::{history, result, stop_after};
+    let url = std::env::var("COHESIVE_STORAGE_TEST_URL").unwrap();
+    let bytes = std::fs::read(std::env::var("COHESIVE_STORAGE_TEST_MODEL").unwrap()).unwrap();
+    let open = || {
+        PostgresDeployment::load(&bytes)
+            .unwrap()
+            .connect(&url)
+            .unwrap()
+    };
+    let db = open();
+    db.initialize_json(
+        br#"{"orders":[],"inventory":[{"sku":"A","available":1}],"reservations":[]}"#,
+    )
+    .await
+    .unwrap();
+    db.install_effects(br#"{"maxAttempts":1,"initialDelayMs":1,"maxDelayMs":1,"retryable":[]}"#)
+        .await
+        .unwrap();
+    let mut tx = db.pool.begin().await.unwrap();
+    let now = super::waits::now_ms(&mut tx).await.unwrap();
+    tx.rollback().await.unwrap();
+    let args = |first, last| json!({"sku":"A","quantity":1,"retryAt":first,"lastAt":last});
+    for bad in [
+        args(0, now),
+        args(now, now - 1),
+        args(now, now + 90_000_000),
+    ] {
+        assert!(db.admit_workflow("reserve", "invalid", bad).await.is_err());
+    }
+    // Success on the first try must not schedule a future activation.
+    let Admission::Accepted(first) = db
+        .admit_workflow("reserve", "first", args(now + 60000, now + 120000))
+        .await
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert!(db.dispatch_pending().await.unwrap());
+    result(&db, &first, "Reserved").await;
+    assert_eq!(
+        history(&db, &first).await,
+        json!([{"slot":0,"passed":true},{"slot":1,"passed":true}])
+    );
+
+    // Due timers still require separate activations. Never spin inside one dispatch.
+    let Admission::Accepted(miss) = db
+        .admit_workflow("reserve", "miss", args(now - 1, now))
+        .await
+        .unwrap()
+    else {
+        panic!()
+    };
+    for count in 2..=4 {
+        assert!(db.dispatch_pending().await.unwrap());
+        assert_eq!(history(&db, &miss).await.as_array().unwrap().len(), count);
+    }
+    result(&db, &miss, "Exhausted").await;
+    assert!(!db.dispatch_pending().await.unwrap());
+
+    let Admission::Accepted(id) = db
+        .admit_workflow("reserve", "resume", args(now - 1, now))
+        .await
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert!(db.dispatch_pending().await.unwrap());
+    db.pool.close().await;
+    let db = open();
+    // Restore inventory after the first rejection. Interrupt persistence
+    // immediately after the second command commits, then replay its receipt.
+    sqlx::query("UPDATE cohesive.entities SET body=jsonb_set(body,'{available}','3'),version=version+1 WHERE key='A'").execute(&db.pool).await.unwrap();
+    stop_after(&db, &id, 2).await;
+    db.pool.close().await;
+    let db = open();
+    assert!(db.dispatch_pending().await.unwrap());
+    result(&db, &id, "Reserved").await;
+    assert_eq!(
+        history(&db, &id).await,
+        json!([{"slot":0,"passed":true},{"slot":1,"passed":false},{"slot":2,"passed":true}])
+    );
+    let remaining: Json =
+        sqlx::query_scalar("SELECT body->'available' FROM cohesive.entities WHERE key='A'")
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+    assert_eq!(remaining, json!(2));
+
+    // The first two polls miss. Only the last successful guard may enter
+    // its continuation, even if the host restarts before the last timer.
+    sqlx::query("UPDATE cohesive.entities SET key='hidden' WHERE key='A'")
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    let Admission::Accepted(poll) = db
+        .admit_workflow("poll", "poll", args(now - 1, now))
+        .await
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert!(db.dispatch_pending().await.unwrap());
+    assert!(db.dispatch_pending().await.unwrap());
+    db.pool.close().await;
+    let db = open();
+    sqlx::query("UPDATE cohesive.entities SET key='A' WHERE key='hidden'")
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    assert!(db.dispatch_pending().await.unwrap());
+    result(&db, &poll, "Reserved").await;
+    assert_eq!(
+        history(&db, &poll).await,
+        json!([
+            {"slot":0,"passed":false},{"slot":2,"passed":false},
+            {"slot":4,"passed":true},{"slot":5,"passed":true}
+        ])
+    );
+    // A missing item with a future deadline parks instead of spinning.
+    let mut input = args(now + 60000, now + 120000);
+    input["sku"] = json!("absent");
+    let Admission::Accepted(waiting) = db.admit_workflow("poll", "later", input).await.unwrap()
+    else {
+        panic!()
+    };
+    assert!(db.dispatch_pending().await.unwrap());
+    assert_eq!(
+        history(&db, &waiting).await,
+        json!([{"slot":0,"passed":false}])
+    );
+    assert!(!db.dispatch_pending().await.unwrap());
+}

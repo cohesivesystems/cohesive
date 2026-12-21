@@ -1026,7 +1026,8 @@ the preview page and proxies real commands to the native host.
   retry guarantee is implied. A durable requirement fails preparation.
 * [Receipt-backed commands](src/host/storage.rs) require an explicit
   operation occurrence. `MemoryCommands` supports direct commands for the
-  lifetime of one store. `PostgresApplication` also supports durable receipts
+  lifetime of one store. `PostgresApplication` also supports durable receipts,
+  [scheduled retries](RECOVERY.md#scheduled-task-retries)
   and [bounded parallel task groups](RECOVERY.md#bounded-task-groups). A required [workflow lifetime](RECOVERY.md)
   also needs a qualified deployment with a dispatcher. See [storage and retries](examples/fulfillment/README.md#storage-and-retries).
   The compiler can build and inspect these artifacts independently of the

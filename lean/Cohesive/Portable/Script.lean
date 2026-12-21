@@ -236,6 +236,31 @@ def sleepUntil (due : Path i integer) (direct : due.directName.isSome := by rfl)
     Script i r Unit :=
   step (.timer {fields := [due.directName.get direct]})
 
+-- Each decline consumes one deadline. Separate success edges keep any
+-- subsequent effects and their receipt bindings local to that attempt.
+private def attempts (task : Task i) (exhausted : Case r) (next : Block i r) :
+    List { p : Path i integer // p.directName.isSome } → Block i r
+  | [] => fun label => do
+    let (_, yes) ← next (label ++ "_ok")
+    return (label, .perform task yes (.done exhausted))
+  | due :: rest => fun label => do
+    let (_, yes) ← next (label ++ "_ok")
+    let retry ← edge (attempts task exhausted next rest) (label ++ "_retry")
+    let timer := IR.Process.Effect.timer {fields := [due.val.directName.get due.property]} retry
+    return (label, .perform task yes (.effect timer))
+
+/-- Limit the number of copies of a task and its success continuation. -/
+def maxTaskAttempts : Nat := 16
+
+/-- Try immediately, then only on rejection at each declared absolute time.
+The explicit attempt budget includes the first try. The finite expansion
+assigns independent journal slots without introducing a cyclic continuation. -/
+def retryTask (task : Task i) (maximum : Nat)
+    (schedule : List { p : Path i integer // p.directName.isSome }) (exhausted : Case r)
+    (_ : maximum = schedule.length + 1 := by rfl)
+    (_ : maximum ≤ maxTaskAttempts := by decide) : Script i r Unit :=
+  ⟨fun k => attempts task exhausted (k ()) schedule⟩
+
 /-- Publish a previously bound receipt and continue on acknowledgement. -/
 def publish (event : Ref) (value : Receipt schema) : Script i r Unit :=
   step (.emitEvent event {binding := value.name})
