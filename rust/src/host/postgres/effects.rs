@@ -1,4 +1,4 @@
-//! The receipt is the source of truth. Leasing never runs the transition again.
+//! One delivery queue for committed transition events and serial workflow calls.
 use super::*;
 use crate::{Effect, EffectLease, EffectResult, plan::EffectPolicy};
 
@@ -9,7 +9,41 @@ fn policy(value: Json) -> Result<EffectPolicy> {
 }
 
 impl PostgresApplication {
-    /// Bind future named emissions to a fixed retry policy before serving traffic.
+    pub(super) fn has_suspensions(&self) -> bool {
+        self.app
+            .ops
+            .iter()
+            .any(|op| matches!(&op.action,Action::Workflow(w) if w.suspends()))
+    }
+
+    fn decode_effect(
+        &self,
+        instance: String,
+        key: String,
+        attempt: i32,
+        event: Json,
+        serial: bool,
+    ) -> Result<EffectLease> {
+        if serial {
+            EffectLease::serial(
+                instance,
+                self.app.revision.clone(),
+                &key,
+                attempt,
+                serde_json::from_value(event).map_err(|e| e.to_string())?,
+            )
+        } else {
+            Ok(EffectLease::emitted(
+                instance,
+                self.app.revision.clone(),
+                key,
+                attempt,
+                serde_json::from_value(event).map_err(|e| e.to_string())?,
+            ))
+        }
+    }
+
+    /// Bind workflow calls and future named emissions to a fixed retry policy before serving traffic.
     /// # Errors
     /// Rejects remote stores, absent events, changed bindings and storage errors.
     pub async fn install_effects(&self, input: &[u8]) -> Result<()> {
@@ -17,8 +51,8 @@ impl PostgresApplication {
             crate::host::journal::decode_delivery(input)?.ok_or("missing policy")?;
         p.validate()?;
         let bindings = self.app.event_bindings();
-        if bindings == json!([]) || !self.remotes.is_empty() {
-            return Err("expected local named events".into());
+        if (bindings == json!([]) && !self.has_suspensions()) || !self.remotes.is_empty() {
+            return Err("expected local workflow effects or named events".into());
         }
         self.verify().await?;
         let mut tx = self.pool.begin().await.map_err(database)?;
@@ -44,39 +78,33 @@ impl PostgresApplication {
         tx.commit().await.map_err(database)
     }
 
-    /// Reserve a committed event. A lost worker consumes an attempt.
+    /// Reserve a committed effect for at most 60 seconds. A lost worker consumes an attempt.
     /// # Errors
     /// Rejects invalid leases, invalid stored envelopes and storage failures.
     pub async fn claim_effect(&self, lease_ms: i32) -> Result<Option<EffectLease>> {
-        if lease_ms <= 0 {
+        if !(1..=60000).contains(&lease_ms) {
             return Err("invalid lease".into());
         }
         let mut tx = self.pool.begin().await.map_err(database)?;
-        let row: Option<(String, String, Json, i32, Json)> = sqlx::query_as(
-            "SELECT instance,effect,event,attempts,policy FROM cohesive.effect_outbox q
+        let row: Option<(String, String, Json, i32, Json,bool)> = sqlx::query_as(
+            "SELECT instance,effect,event,attempts,policy,ordinal=0 FROM cohesive.effect_outbox q
              CROSS JOIN cohesive.effect_binding WHERE model=$1 AND NOT done
-             AND ready_at<=statement_timestamp() ORDER BY ready_at,effect
+             AND expires_at>statement_timestamp() AND ready_at<=statement_timestamp() ORDER BY ready_at,effect
              LIMIT 1 FOR UPDATE OF q SKIP LOCKED",
         )
         .bind(&self.app.revision)
         .fetch_optional(&mut *tx)
         .await
         .map_err(database)?;
-        let Some((instance, key, event, count, p)) = row else {
+        let Some((instance, key, event, count, p, serial)) = row else {
             return Ok(None);
         };
         let attempt = count.checked_add(1).ok_or("attempt overflow")?;
         let delay = policy(p)?.delay(attempt, None)?;
-        let lease = EffectLease::emitted(
-            instance,
-            self.app.revision.clone(),
-            key,
-            attempt,
-            serde_json::from_value(event).map_err(|e| e.to_string())?,
-        );
+        let lease = self.decode_effect(instance, key, attempt, event, serial)?;
         sqlx::query(
             "UPDATE cohesive.effect_outbox SET attempts=$2,
-            leased_until=statement_timestamp()+$3::int*interval '1 millisecond',
+            leased_until=least(expires_at,statement_timestamp()+$3::int*interval '1 millisecond'),
             ready_at=statement_timestamp()+($3::int::bigint+$4::int)*interval '1 millisecond'
             WHERE effect=$1",
         )
@@ -93,32 +121,37 @@ impl PostgresApplication {
 
     fn check_event(&self, lease: &EffectLease) -> Result<()> {
         if lease.revision() != self.app.revision
-            || !matches!(lease.effect(), Effect::EmitEvent { .. })
+            || matches!(lease.effect(), Effect::Compensate { .. })
         {
-            return Err("wrong event lease".into());
+            return Err("wrong effect lease".into());
         }
         Ok(())
     }
 
-    /// Acknowledge publication. A repeated acknowledgement is harmless.
+    /// Persist the confirmed result before making the continuation runnable.
     /// # Errors
-    /// Rejects stale, expired, failed and mismatched deliveries or storage failures.
+    /// Rejects expired leases, stale attempts and conflicting or invalid results.
     pub async fn complete_effect(&self, lease: &EffectLease, result: EffectResult) -> Result<()> {
+        self.resolve(lease, result, false).await
+    }
+
+    async fn resolve(&self, lease: &EffectLease, result: EffectResult, parked: bool) -> Result<()> {
         self.check_event(lease)?;
-        if result != EffectResult::Published {
-            return Err("expected publication".into());
+        if matches!(&result,EffectResult::Accepted(s) if s.len()>4096 || s.contains('\0')) {
+            return Err("invalid receipt".into());
         }
-        let changed = sqlx::query(
-            "UPDATE cohesive.effect_outbox SET done=true,ready_at=NULL,leased_until=NULL
-            WHERE effect=$1 AND attempts=$2 AND (done OR leased_until>statement_timestamp())",
+        let action = lease.map_result(result)?;
+        let changed=sqlx::query(
+            "UPDATE cohesive.effect_outbox SET done=true,ready_at=NULL,
+            leased_until=NULL,resolution=$3 WHERE effect=$1 AND attempts=$2 AND
+            ((done AND (resolution=$3 OR (ordinal>0 AND resolution IS NULL))) OR (NOT done AND expires_at>clock_timestamp() AND
+            (CASE WHEN $4 THEN ready_at IS NULL AND (leased_until IS NULL OR leased_until<=clock_timestamp())
+             ELSE leased_until>clock_timestamp() END)))",
         )
-        .bind(lease.key())
-        .bind(lease.attempt())
-        .execute(&self.pool)
-        .await
-        .map_err(database)?;
+            .bind(lease.key()).bind(lease.attempt()).bind(json!(action)).bind(parked)
+            .execute(&self.pool).await.map_err(database)?;
         if changed.rows_affected() != 1 {
-            return Err("stale effect lease".into());
+            return Err("stale or conflicting effect completion".into());
         }
         Ok(())
     }
@@ -179,7 +212,7 @@ impl PostgresApplication {
         }
         sqlx::query_scalar(
             "SELECT effect FROM cohesive.effect_outbox CROSS JOIN cohesive.effect_binding
-            WHERE model=$1 AND effect>$2 AND NOT done AND ready_at IS NULL
+            WHERE model=$1 AND effect>$2 AND NOT done AND (ready_at IS NULL OR expires_at<=statement_timestamp())
             AND (leased_until IS NULL OR leased_until<=statement_timestamp())
             ORDER BY effect LIMIT $3",
         )
@@ -191,43 +224,30 @@ impl PostgresApplication {
         .map_err(database)
     }
 
-    /// Inspect a parked publication by receiver key, without retrying it.
+    /// Inspect a parked effect by receiver key, without retrying it.
     /// # Errors
     /// Returns an error for missing, active or malformed publications.
     pub async fn parked_effect(&self, key: &str) -> Result<EffectLease> {
-        let (instance,attempt,event):(String,i32,Json)=sqlx::query_as(
-            "SELECT instance,attempts,event FROM cohesive.effect_outbox CROSS JOIN cohesive.effect_binding
-             WHERE model=$1 AND effect=$2 AND NOT done AND ready_at IS NULL
+        let (instance,attempt,event,serial):(String,i32,Json,bool)=sqlx::query_as(
+            "SELECT instance,attempts,event,ordinal=0 FROM cohesive.effect_outbox CROSS JOIN cohesive.effect_binding
+             WHERE model=$1 AND effect=$2 AND NOT done AND (ready_at IS NULL OR expires_at<=statement_timestamp())
              AND (leased_until IS NULL OR leased_until<=statement_timestamp())")
              .bind(&self.app.revision).bind(key).fetch_one(&self.pool).await.map_err(database)?;
-        Ok(EffectLease::emitted(
-            instance,
-            self.app.revision.clone(),
-            key.into(),
-            attempt,
-            serde_json::from_value(event).map_err(|e| e.to_string())?,
-        ))
+        self.decode_effect(instance, key.into(), attempt, event, serial)
     }
 
-    /// Confirm a parked event after independently verifying receiver success.
+    /// Confirm a parked publication after verifying receiver success.
     /// # Errors
-    /// Rejects active or stale leases and storage failures.
+    /// Rejects active, expired or stale leases and storage failures.
     pub async fn reconcile_effect(&self, lease: &EffectLease) -> Result<()> {
-        self.check_event(lease)?;
-        let changed = sqlx::query(
-            "UPDATE cohesive.effect_outbox SET done=true,leased_until=NULL
-            WHERE effect=$1 AND attempts=$2 AND ready_at IS NULL
-            AND (leased_until IS NULL OR leased_until<=statement_timestamp())",
-        )
-        .bind(lease.key())
-        .bind(lease.attempt())
-        .execute(&self.pool)
-        .await
-        .map_err(database)?;
-        if changed.rows_affected() != 1 {
-            return Err("expected parked effect".into());
-        }
-        Ok(())
+        self.resolve(lease, EffectResult::Published, true).await
+    }
+
+    /// Record independent evidence for a parked request before its deadline.
+    /// # Errors
+    /// Rejects active, expired, conflicting or invalid results.
+    pub async fn reconcile_result(&self, lease: &EffectLease, result: EffectResult) -> Result<()> {
+        self.resolve(lease, result, true).await
     }
 }
 

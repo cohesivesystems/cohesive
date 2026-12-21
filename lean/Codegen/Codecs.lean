@@ -386,10 +386,11 @@ private def declaration (n : Name) : MetaM String := do
   -- Prepared rules also carry catalog ranges. Reuse that constructor and
   -- exclude it from both directions of the command codec.
   if n == ``Wire.Test then ctors := ctors ++ [``Cohesive.Bounds.range]
-  -- Only these scheduler instructions are executable at a local child
-  -- boundary. Derive their fields from Effect instead of copying variants.
+  -- Derive supported scheduler instructions from Effect. Each interpreter
+  -- checks its own subset before admission.
   if n == ``Wire.Program.Flow then
-    ctors := ctors ++ [``Process.Effect.durableCut, ``Process.Effect.timer, ``Process.Effect.awaitMatch]
+    ctors := ctors ++ [``Process.Effect.durableCut, ``Process.Effect.timer, ``Process.Effect.awaitMatch,
+      ``Process.Effect.request, ``Process.Effect.emitEvent]
   if n == ``Capability && ctors != info.ctors then
     throwError "declare capabilities in wire token order"
   -- Pure placement enums are always string tokens. Discover them from the

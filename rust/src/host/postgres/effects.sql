@@ -14,6 +14,14 @@ CREATE TABLE IF NOT EXISTS cohesive.effect_outbox (
     failures jsonb NOT NULL DEFAULT '{}',
     PRIMARY KEY(instance,step,ordinal)
 );
+-- Ordinal zero is reserved for workflow suspensions. Transition emissions
+-- have SQL ordinality starting at one. Preserve previously installed queues.
+ALTER TABLE cohesive.effect_outbox
+    ADD COLUMN IF NOT EXISTS history_index bigint,
+    ADD COLUMN IF NOT EXISTS resolution jsonb,
+    ADD COLUMN IF NOT EXISTS expires_at timestamptz NOT NULL DEFAULT 'infinity';
+CREATE UNIQUE INDEX IF NOT EXISTS one_suspension ON cohesive.effect_outbox(instance)
+    WHERE ordinal=0 AND NOT done;
 CREATE INDEX IF NOT EXISTS effect_ready ON cohesive.effect_outbox(ready_at,effect)
     WHERE NOT done AND ready_at IS NOT NULL;
 CREATE OR REPLACE FUNCTION cohesive.enqueue_effects() RETURNS trigger

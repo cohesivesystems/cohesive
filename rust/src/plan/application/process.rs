@@ -1,6 +1,10 @@
 //! Prepare structured workflows once. All branches, including compensation,
 //! are admitted before execution. A task references one immutable catalog slot.
 mod correction;
+mod suspension;
+use suspension::External;
+#[cfg(all(feature = "databases", unix))]
+pub(crate) use suspension::{Activation, MAX_BLOCKS, Serial};
 mod waits;
 use super::{Action, Application, Linker, Target};
 use crate::plan::codec::Isolation;
@@ -75,7 +79,9 @@ pub(in crate::plan) fn dependencies(
                 visit(yes, calls);
                 return visit(no, calls);
             }
-            Flow::DurableCut { .. }
+            Flow::Request { .. }
+            | Flow::EmitEvent { .. }
+            | Flow::DurableCut { .. }
             | Flow::Timer { .. }
             | Flow::AwaitMatch { .. }
             | Flow::Advance
@@ -169,6 +175,7 @@ enum Node {
     },
     Rollback(Box<Self>),
     Wait(Box<Wait<usize>>),
+    External(Box<External>),
     // Sole action of a keyed row. The step carries the compiled input
     // projection, while the journal controls dispatch and joining.
     Child {
@@ -237,6 +244,7 @@ struct Compiler<'a> {
     scopes: Vec<Isolation>,
     active: Option<Vec<usize>>,
     saga: bool,
+    external: bool,
     steps: Vec<Step>,
     outcomes: BTreeSet<String>,
     can_fail: bool,
@@ -251,6 +259,7 @@ impl<'a> Compiler<'a> {
             scopes: vec![],
             active: None,
             saga: false,
+            external: false,
             bindings: BTreeMap::new(),
             steps: vec![],
             outcomes: BTreeSet::new(),
@@ -558,6 +567,13 @@ impl<'a> Compiler<'a> {
                 self.active = Some(subjects);
                 return Ok(Node::Rollback(Box::new(handler)));
             }
+            effect @ (Flow::Request { .. } | Flow::EmitEvent { .. }) => {
+                if self.scope != Scope::Request || self.active.is_some() {
+                    return Err("external effect requires a serial durable workflow".into());
+                }
+                self.external = true;
+                return Ok(Node::External(Box::new(External::compile(effect)?)));
+            }
             Flow::DurableCut { resume } => return self.wait(Wait::checkpoint(resume)),
             Flow::Timer { due_at, next } => {
                 return self.wait(Wait::timer(self.input, due_at, next));
@@ -739,9 +755,10 @@ impl Process {
         };
         let coordinator = scope == Scope::Coordinator;
         let child = scope == Scope::DurableChild;
+        let durable = scope == Scope::Request && self.durability.is_some() && cfg!(unix);
         if self.recovery != expected
             || (!coordinator && self.finalizer.is_some())
-            || (!child && !self.continuations.is_empty())
+            || (!child && !durable && !self.continuations.is_empty())
         {
             return Err(format!(
                 "{}: workflow requires a scheduler for recovery, finalizers or continuations (expected {name})",
@@ -779,6 +796,9 @@ impl Process {
             if !valid_id(&label) || blocks.insert(label, compiler.flow(body)?).is_some() {
                 return Err("invalid or duplicate child continuation".into());
             }
+        }
+        if !child && (compiler.external || !blocks.is_empty()) {
+            suspension::validate(&entry, &blocks, durable)?;
         }
         if self.outcomes.len() != compiler.outcomes.len()
             || self
@@ -1167,8 +1187,10 @@ impl Prepared {
         mut visit: impl FnMut(usize, usize, bool) -> Check<()>,
     ) -> Check<()> {
         let mut pending = vec![&self.entry];
+        pending.extend(self.blocks.values());
         while let Some(node) = pending.pop() {
             match node {
+                Node::External(_) => (),
                 Node::Atomic {
                     slot,
                     subjects,
@@ -1352,9 +1374,11 @@ impl Prepared {
 }
 
 // Row actions may advance. A wait can escape only from a journal-owned child.
+#[cfg_attr(not(all(feature = "databases", unix)), allow(dead_code))]
 enum Stop<'a> {
     Finished(Option<(&'a str, bool)>),
     Waiting(&'a Wait<usize>),
+    External(&'a External),
 }
 
 impl<'a> Request<'a> {
@@ -1408,7 +1432,11 @@ impl<'a> Request<'a> {
                 self.check_groups(app, empty)?;
                 return self.check_groups(app, multiple);
             }
-            Node::Wait(_) | Node::Advance | Node::Exit { .. } | Node::Child { .. } => {
+            Node::External(_)
+            | Node::Wait(_)
+            | Node::Advance
+            | Node::Exit { .. }
+            | Node::Child { .. } => {
                 return Ok(());
             }
         };
@@ -1489,6 +1517,7 @@ impl<'a> Request<'a> {
             .await?
         {
             Stop::Finished(result) => Ok(result),
+            Stop::External(_) => Err(invalid("external effect requires durable dispatch".into())),
             Stop::Waiting(_) => Err(invalid("wait requires child activation".into())),
         }
     }
@@ -1602,6 +1631,7 @@ impl<'a> Request<'a> {
                     }
                     return Ok(Stop::Finished(Some((outcome, *failed))));
                 }
+                Node::External(effect) => return Ok(Stop::External(effect)),
                 Node::Wait(wait) => return Ok(Stop::Waiting(wait)),
                 Node::Child { .. } => {
                     return Err(invalid("child requires journal dispatch".into()));
@@ -2035,6 +2065,7 @@ impl<'a> Work<'a> {
                 Stop::Finished(Some((outcome, failed))) => {
                     Ok(ChildStep::Returned(outcome.to_owned(), failed))
                 }
+                Stop::External(_) => Err("unexpected child effect".into()),
                 Stop::Waiting(wait) => Ok(ChildStep::Waiting(wait.bind(&child.input))),
                 Stop::Finished(None) => Err("child cannot advance a row".to_owned()),
             }

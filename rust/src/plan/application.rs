@@ -13,6 +13,8 @@ pub(crate) use process::Request;
 pub(crate) use process::Work;
 #[cfg(feature = "host")]
 pub(super) use process::dependencies as workflow_dependencies;
+#[cfg(all(feature = "databases", unix))]
+pub(crate) use process::{Activation, MAX_BLOCKS, Serial};
 #[cfg(feature = "databases")]
 pub(crate) use process::{StepExecutor, TransactionEnd};
 #[cfg(feature = "host")]

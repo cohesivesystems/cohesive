@@ -168,16 +168,67 @@ pub fn effect_types(bytes: &[u8], language: &str) -> Check<String> {
   compensate(work: {{ readonly key:string; readonly scope:string; readonly child:{}; readonly contract:{}; readonly receipt:string }}): Promise<"compensated" | "compensationRejected">;"#,ts_pin(&s.request),ts_pin(&s.receipt),ts_shape(&s.input,&Catalog::new()),ts_pin(&s.event),ts_pin(&s.cleanup.process),ts_pin(&s.cleanup.contract)).unwrap();
         }
     } else {
-        let app = Application::load(bytes)?;
+        let admitted = Application::load(bytes);
+        #[cfg(feature = "databases")]
+        let admitted = admitted.or_else(|e| {
+            crate::PostgresDeployment::load(bytes)
+                .map(crate::PostgresDeployment::into_application)
+                .map_err(|_| e)
+        });
+        let app = admitted?;
         revision = app.revision.clone();
         let events: BTreeMap<_, _> = app
             .named_events()
             .map(|(_, t, s, e)| (&t.id, (t.revision, s, e)))
             .collect();
-        if events.is_empty() {
+        let mut calls = BTreeMap::new();
+        for op in &app.ops {
+            if let Action::Workflow(program) = &op.action {
+                for (contract, receipt) in program.external_contracts() {
+                    let shape = receipt.map(|schema| (schema, &program.input));
+                    if calls
+                        .insert(contract, shape)
+                        .is_some_and(|prev| prev != shape)
+                    {
+                        return Err(format!("inconsistent effect contract {}", contract.id));
+                    }
+                }
+            }
+        }
+        if events.is_empty() && calls.is_empty() {
             return Err("no named effects".into());
         }
         let mut used = BTreeSet::new();
+        if rust && calls.values().any(Option::is_some) {
+            types.push_str("pub enum RequestResult { Accepted(String), Refused }\n");
+        }
+        for (i, (target, request)) in calls.into_iter().enumerate() {
+            let (id, revision) = (&target.id, target.revision);
+            let name = ident(id, &mut used);
+            match request {
+                Some((schema,input)) if rust=>{
+                    rust_shape(&mut types,&format!("RequestInput{i}"),input,&Catalog::new());
+                    writeln!(methods,"    async fn request_{name}(&self,key:&str,scope:&str,input:RequestInput{i}) -> Result<RequestResult,String>;").unwrap();
+                    writeln!(arms,r#"        Effect::Request {{ contract:({id:?},{revision}), receipt_schema:({:?},{}), input, scope }} => {{
+            let input=serde_json::from_value(serde_json::Value::Object(input.clone())).map_err(|e|e.to_string())?;
+            match handler.request_{name}(key,scope,input).await? {{
+                RequestResult::Accepted(token) if !token.is_empty()=>EffectResult::Accepted(token),
+                RequestResult::Accepted(_)=>return Err("empty receipt".into()),
+                RequestResult::Refused=>EffectResult::Refused,
+            }}
+        }}"#,schema.id,schema.revision).unwrap();
+                }
+                None if rust=>{
+                    writeln!(methods,"    async fn publish_{name}(&self,key:&str,receipt:&str) -> Result<(),String>;").unwrap();
+                    writeln!(arms,r#"        Effect::Publish {{ contract:({id:?},{revision}),receipt }} => {{
+            handler.publish_{name}(key,receipt).await?;
+            EffectResult::Published
+        }}"#).unwrap();
+                }
+                Some((schema,input))=>writeln!(methods,r#"  request_{name}(work: {{ readonly key:string; readonly scope:string; readonly request:{}; readonly receiptSchema:{}; readonly input:{} }}): Promise<{{ accepted:string }} | "refused">;"#,ts_pin(target),ts_pin(schema),ts_shape(input,&Catalog::new())).unwrap(),
+                None=>writeln!(methods,r#"  publish_{name}(work: {{ readonly key:string; readonly event:{}; readonly receipt:string }}): Promise<"published">;"#,ts_pin(target)).unwrap(),
+            }
+        }
         for (i, (id, (rev, shape, enums))) in events.into_iter().enumerate() {
             if rust {
                 let method = format!("emit_{}", ident(id, &mut used));

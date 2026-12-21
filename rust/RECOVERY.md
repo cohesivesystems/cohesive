@@ -56,6 +56,80 @@ route fails qualification. The PostgreSQL
 interpreter admits only finite serial workflows. No extra scheduler service
 or new dependency is required.
 
+## Bounded external calls
+
+[DurableEffects](../lean/Examples/DurableEffects.lean) uses the same serial
+interpreter as durable fulfillment. After checking the order and stock it
+requests a quote, publishes the confirmed receipt, then runs ordinary
+transitions. The authored refusal edge ends the workflow with a failure.
+Returning a timeout as a refusal would choose that edge without evidence.
+
+```lean
+let ticket ← request quoteRequest else fail .failed
+emit quoted ticket
+```
+
+Build the deployment and the two handler interfaces from the repository root.
+
+```sh
+(cd rust && cargo build --locked --features databases --bins)
+export COHESIVE_STORAGE_TEST_MODEL="$(mktemp)"
+(
+  cd lean
+  lake build Examples.Shared.LocalInfra
+  ../rust/target/debug/cohesive deployment Examples/DurableEffects.lean "$COHESIVE_STORAGE_TEST_MODEL"
+)
+rust/target/debug/cohesive effect-types rust "$COHESIVE_STORAGE_TEST_MODEL"
+rust/target/debug/cohesive effect-types typescript "$COHESIVE_STORAGE_TEST_MODEL"
+```
+
+On Unix, initialize a local PostgreSQL deployment and call
+[`install_effects`](SCHEDULE.md#named-transition-events) before admitting
+work. Re-run installation when upgrading a previously installed queue.
+This binds one retry policy for the application and enables delivery of
+its named transition events too. Run one `dispatch_pending` loop alongside
+effect workers using `claim_effect`, `complete_effect` and `fail_effect`.
+The dispatcher skips outstanding calls. The external handler runs outside
+the workflow transaction. Use the same receiver key on every delivery.
+
+The outbox reserves ordinal zero for workflow calls. Each row records its
+position, input envelope, task history length and eventual resolution.
+A partial unique index permits one open call per instance. Completion
+stores the confirmed result and makes the instance runnable in one update.
+Restart replays task decisions and confirmed calls from the pinned entry.
+The interpreter checks the history position, key, contract, payload and
+result before following a continuation. A repeated acknowledgement must
+match the stored result. Polling stays pending during a suspension.
+
+### Limits of the serial profile
+
+| Guard | Enforcement |
+| --- | --- |
+| Lifetime | Required durable admission and continued attempts on local PostgreSQL |
+| Graph | Up to 64 continuation blocks. Every block is reachable once. Cycles, shared targets and unresolved labels fail linking. |
+| Request | Whole immutable input, distinct acceptance and refusal cases, explicit failure exit, declared scope and receipt schema |
+| Publication | A receipt bound on the successful path. Receipt tokens are nonempty and at most 4096 UTF-8 bytes. |
+| Delivery | Leases from 1 to 60000 ms. The installed retry policy caps attempts at 64 and retries only listed failures or lost leases. |
+| Deadline | Each workflow call expires 24 hours after enqueue, including retries and reconciliation. The dispatcher records engine failure on expiry. |
+
+These are host limits for this profile. The deadline does not cancel an
+in-flight provider call. A parked request may be resolved with
+`reconcile_result` only after confirming the receiver outcome and before
+expiry. Expired rows remain inspectable for operator follow-up. Named
+transition events do not hold up workflow completion.
+
+This profile disallows loops, signal waits, parallel branches, child calls
+and transaction scopes in workflows with external calls. It provides no
+implicit compensation. Keep irreversible effects behind explicit business
+guards and idempotent receivers.
+
+To run the integration test, set `COHESIVE_STORAGE_TEST_URL` to a fresh,
+disposable PostgreSQL 17 database and retain the deployment path above.
+
+```sh
+(cd rust && cargo test --locked --features databases --lib live_serial_effects -- --ignored)
+```
+
 ## Recovery across independent authorities
 
 [DurableMixed](../lean/Examples/DurableMixed.lean) keeps the

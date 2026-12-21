@@ -1506,6 +1506,20 @@ pub(in crate::plan) mod process {
             clauses: Vec<Clause>,
             policy: AwaitPolicy,
         },
+        #[serde(rename = "request")]
+        Request {
+            contract: Target,
+            payload: ValuePath,
+            settled: Option<Binding>,
+            compensation: Option<Compensation>,
+            outcomes: Vec<Outcome>,
+        },
+        #[serde(rename = "emitEvent")]
+        EmitEvent {
+            contract: Target,
+            payload: ValuePath,
+            next: Continuation,
+        },
     }
 
     #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]

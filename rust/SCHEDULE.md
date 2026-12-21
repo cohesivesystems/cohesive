@@ -91,6 +91,8 @@ and the instance ID. Retain the failure ledger for duplicate reports.
 ### Generate handler interfaces
 
 Run these commands on a compiled schedule or application with named events.
+With the `databases` feature, the generator also accepts a PostgreSQL
+[deployment with bounded serial calls](RECOVERY.md#bounded-external-calls).
 
 ```sh
 cohesive effect-types rust shipping.cohesive > shipping.rs

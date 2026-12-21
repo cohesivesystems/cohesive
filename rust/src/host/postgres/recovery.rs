@@ -1,7 +1,7 @@
 //! PostgreSQL journal for finite serial workflows. One deployment owns one
 //! admission namespace and one active dispatcher. An admitted input and the
-//! deployment pin determine every task address. Only task decisions are
-//! nondeterministic here. Progress is durable before the interpreter moves
+//! deployment pin determine every task address. The journal retains task decisions and
+//! confirmed external outcomes. Progress is durable before the interpreter moves
 //! beyond an unscoped task or an entire transaction block.
 use super::{
     Action, Execution, Json, PgPool, Postgres, PostgresApplication, Result, TaskError, TaskResult,
@@ -225,6 +225,19 @@ impl PostgresApplication {
             return Err("expected workflow".into());
         };
         w.bind(&self.app, object(input.clone())?)?;
+        #[cfg(unix)]
+        if self.has_suspensions() {
+            let bound: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT FROM cohesive.effect_binding WHERE model=$1)",
+            )
+            .bind(&self.app.revision)
+            .fetch_one(&self.pool)
+            .await
+            .map_err(database)?;
+            if !bound {
+                return Err("install effect policy before admission".into());
+            }
+        }
         let capacity = self
             .deployment
             .as_ref()
@@ -308,7 +321,92 @@ impl PostgresApplication {
         }))
     }
 
-    /// Resume the oldest outstanding invocation. Call from one active worker.
+    // Ordinal zero is the workflow's own effect journal. A history index
+    // ties each result to exactly the task prefix that issued the call.
+    #[cfg(unix)]
+    async fn activate_serial<'a>(
+        &self,
+        instance: &str,
+        args: &crate::plan::Object,
+        request: &crate::plan::application::Request<'a>,
+        replay: &Replay,
+    ) -> TaskResult<Option<(&'a str, bool)>> {
+        use crate::plan::{
+            application::{Activation, MAX_BLOCKS, Serial},
+            journal::{Action as Observation, Pending},
+        };
+        let rows = sqlx::query_as::<_, (i64, i64, Payload<Pending>, Payload<Observation>)>(
+            "SELECT step,history_index,event,resolution FROM cohesive.effect_outbox
+                WHERE instance=$1 AND ordinal=0 AND done ORDER BY step LIMIT $2",
+        )
+        .bind(instance)
+        .bind((MAX_BLOCKS + 1) as i64)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(database)?;
+        let mut effects = Vec::new();
+        for (step, prefix, Payload(work), Payload(action)) in rows {
+            if step != effects.len() as i64 {
+                return Err(TaskError::Deferred("missing serial effect".into()));
+            }
+            effects.push((
+                usize::try_from(prefix).map_err(|_| "bad history index".to_owned())?,
+                work,
+                action,
+            ));
+        }
+        let position = || replay.next.load(Ordering::Relaxed);
+        let journal = Serial {
+            instance,
+            input: args,
+            saved: &effects,
+            position: &position,
+        };
+        let activation = request
+            .resume_serial(
+                &self.app,
+                &Execution(self, instance, Some(replay)),
+                &|i, args| async move { Ok(self.acquire(i, args).await?) },
+                &TaskError::Deferred,
+                journal,
+            )
+            .await;
+        match activation {
+            Ok(Activation::Suspend(work)) => {
+                if position() < replay.saved.len() {
+                    return Err(TaskError::Deferred(
+                        "workflow observation past suspension".into(),
+                    ));
+                }
+                let key = match work.as_ref() {
+                    Pending::Event { key, .. } | Pending::Request { key, .. } => key,
+                    _ => return Err(TaskError::Deferred("unsupported suspension".into())),
+                };
+                let insert = "INSERT INTO cohesive.effect_outbox
+                    (instance,step,ordinal,effect,event,history_index,expires_at)
+                    SELECT instance,$2,0,$3,$4,$5,statement_timestamp()+interval '24 hours'
+                    FROM cohesive.invocations WHERE instance=$1 AND outcome IS NULL AND NOT failed
+                    AND jsonb_array_length(history)=$5::bigint ON CONFLICT DO NOTHING";
+                let inserted = sqlx::query(insert)
+                    .bind(instance)
+                    .bind(effects.len() as i64)
+                    .bind(key)
+                    .bind(serde_json::json!(work))
+                    .bind(position() as i64)
+                    .execute(&self.pool)
+                    .await
+                    .map_err(database)?;
+                if inserted.rows_affected() != 1 {
+                    return Err(TaskError::Deferred("concurrent suspension".into()));
+                }
+                Ok(None)
+            }
+            Ok(Activation::Finished(exit)) => Ok(Some(exit)),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Resume the oldest runnable invocation. Call from one active worker.
     /// Returns false if idle. Completion and public result publication share a write.
     /// Definitive task failures retain Failed and allow the next dispatch.
     /// # Errors
@@ -318,13 +416,37 @@ impl PostgresApplication {
         if !self.automatic_recovery() {
             return Err("expected durable admission".into());
         }
-        let next = sqlx::query_as::<_, (String, String, Json, Payload<Vec<SerialObservation>>)>(
-            "SELECT instance,workflow,input,history FROM cohesive.invocations
-             WHERE outcome IS NULL AND NOT failed ORDER BY arrival LIMIT 1",
-        )
-        .fetch_optional(&self.pool)
-        .await
-        .map_err(database)?;
+        let select = "SELECT instance,workflow,input,history FROM cohesive.invocations
+             WHERE outcome IS NULL AND NOT failed ORDER BY arrival LIMIT 1";
+        #[cfg(unix)]
+        let select = if self.has_suspensions() {
+            // Timeouts are engine failures. They cannot prove a receiver refused.
+            if sqlx::query(
+                "UPDATE cohesive.invocations i SET failed=true
+                WHERE i.outcome IS NULL AND NOT i.failed AND EXISTS
+                (SELECT FROM cohesive.effect_outbox q WHERE q.instance=i.instance
+                 AND ordinal=0 AND NOT done AND expires_at<=statement_timestamp() FOR UPDATE)",
+            )
+            .execute(&self.pool)
+            .await
+            .map_err(database)?
+            .rows_affected()
+                > 0
+            {
+                return Ok(true);
+            }
+            "SELECT instance,workflow,input,history FROM cohesive.invocations i
+             WHERE outcome IS NULL AND NOT failed AND NOT EXISTS
+             (SELECT FROM cohesive.effect_outbox q WHERE q.instance=i.instance AND ordinal=0 AND NOT done)
+             ORDER BY arrival LIMIT 1"
+        } else {
+            select
+        };
+        let next =
+            sqlx::query_as::<_, (String, String, Json, Payload<Vec<SerialObservation>>)>(select)
+                .fetch_optional(&self.pool)
+                .await
+                .map_err(database)?;
         let Some((instance, method, input, Payload(saved))) = next else {
             return Ok(false);
         };
@@ -339,12 +461,31 @@ impl PostgresApplication {
         let Action::Workflow(w) = &self.app.ops[slot].action else {
             return Err("missing durable workflow".into());
         };
-        let request = w.bind(&self.app, object(input)?)?;
+        let input = object(input)?;
+        #[cfg(unix)]
+        let external = w.suspends().then(|| input.clone());
+        let request = w.bind(&self.app, input)?;
         let replay = Replay {
             saved,
             next: AtomicUsize::new(0),
         };
-        let result = if !w.scopes.is_empty() {
+        #[cfg(unix)]
+        let resumed = if let Some(args) = external {
+            match self
+                .activate_serial(&instance, &args, &request, &replay)
+                .await
+            {
+                Ok(None) => return Ok(true),
+                result => Some(result),
+            }
+        } else {
+            None
+        };
+        #[cfg(not(unix))]
+        let resumed = None;
+        let result = if let Some(result) = resumed {
+            result
+        } else if !w.scopes.is_empty() {
             self.recover_scopes(&instance, &request, &replay).await
         } else {
             request

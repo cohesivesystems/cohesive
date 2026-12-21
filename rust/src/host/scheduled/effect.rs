@@ -78,6 +78,24 @@ impl EffectLease {
             work: Payload::Emitted { key, event },
         }
     }
+    pub(crate) fn serial(
+        instance: String,
+        revision: String,
+        key: &str,
+        attempt: i32,
+        work: Pending,
+    ) -> Result<Self> {
+        if !matches!(&work,Pending::Request{key:k,..}|Pending::Event{key:k,..} if k==key) {
+            return Err("invalid serial delivery".into());
+        }
+        Ok(Self {
+            instance,
+            revision,
+            fence: i64::from(attempt),
+            attempt,
+            work: Payload::Scheduled(work),
+        })
+    }
     fn scheduled(&self) -> Result<&Pending> {
         match &self.work {
             Payload::Scheduled(p) => Ok(p),
@@ -156,7 +174,7 @@ impl EffectLease {
         self.map_result(result)
     }
 
-    fn map_result(&self, result: EffectResult) -> Result<Action> {
+    pub(crate) fn map_result(&self, result: EffectResult) -> Result<Action> {
         if matches!(self.work, Payload::Emitted { .. }) {
             return (result == EffectResult::Published)
                 .then_some(Action::Published)

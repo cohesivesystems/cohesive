@@ -181,6 +181,10 @@ pub struct PostgresDeployment {
 }
 
 impl PostgresDeployment {
+    pub(crate) fn into_application(self) -> Application {
+        self.app
+    }
+
     /// Check the envelope, policies, linked catalog and supported execution profile.
     /// # Errors
     /// Invalid declarations or unsupported workflows cannot be published or run.

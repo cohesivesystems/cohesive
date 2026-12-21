@@ -203,3 +203,165 @@ async fn live_durable_admission() {
             .contains("recoveryStorageMismatch")
     );
 }
+
+#[cfg(unix)]
+#[tokio::test]
+#[ignore = "requires the DurableEffects deployment and isolated PostgreSQL"]
+async fn live_serial_effects() {
+    use crate::{Effect, EffectResult::*};
+    let url = std::env::var("COHESIVE_STORAGE_TEST_URL").unwrap();
+    let bytes = std::fs::read(std::env::var("COHESIVE_STORAGE_TEST_MODEL").unwrap()).unwrap();
+    let mut spec = serde_json::from_slice::<Json>(&bytes).unwrap()["model"].take();
+    let original = spec["program"]["workflows"][0][1].clone();
+    for fault in [
+        "cycle",
+        "missing",
+        "binding",
+        "budget",
+        "unreachable",
+        "refusal",
+        "ephemeral",
+    ] {
+        let mut program = original.clone();
+        let edges = &mut program["continuations"];
+        match fault {
+            "cycle" => edges[0][1]["emitEvent"]["next"]["target"] = edges[0][0].clone(),
+            "missing" => edges[0][1]["emitEvent"]["next"]["target"] = json!("missing"),
+            "binding" => edges[0][1]["emitEvent"]["payload"]["binding"] = json!("input"),
+            "budget" => {
+                for n in 0..65 {
+                    edges
+                        .as_array_mut()
+                        .unwrap()
+                        .push(json!([format!("block{n}"),{"return":"OrderMissing"}]))
+                }
+            }
+            "unreachable" => edges
+                .as_array_mut()
+                .unwrap()
+                .push(json!(["orphan",{"return":"OrderMissing"}])),
+            "refusal" => edges[2][1] = json!({"return":"ExecutionFailed"}),
+            _ => {
+                program.as_object_mut().unwrap().remove("durability");
+            }
+        }
+        spec["program"]["workflows"][0][1] = program;
+        assert!(load(&spec).is_err(), "accepted {fault}");
+    }
+    let open = || {
+        PostgresDeployment::load(&bytes)
+            .unwrap()
+            .connect(&url)
+            .unwrap()
+    };
+    let db = open();
+    db.initialize_json(br#"{"orders":[{"id":"A","status":"Draft"},{"id":"B","status":"Draft"},{"id":"C","status":"Draft"}],"inventory":[{"sku":"sku","available":9}],"reservations":[]}"#).await.unwrap();
+    let args = |id| json!({"orderId":id,"sku":"sku","quantity":1});
+    assert!(db.admit_workflow("fulfill", "A", args("A")).await.is_err());
+    db.install_effects(
+        br#"{"maxAttempts":2,"initialDelayMs":1,"maxDelayMs":5,"retryable":["timeout"]}"#,
+    )
+    .await
+    .unwrap();
+    let Admission::Accepted(id) = db.admit_workflow("fulfill", "A", args("A")).await.unwrap()
+    else {
+        panic!()
+    };
+    assert!(db.dispatch_pending().await.unwrap());
+    assert!(!db.dispatch_pending().await.unwrap());
+    let lease = db.claim_effect(30000).await.unwrap().unwrap();
+    assert!(
+        matches!(lease.effect(),Effect::Request{contract:("carrier/quote",1),input,..} if input["orderId"]=="A")
+    );
+    assert!(db.complete_effect(&lease, Published).await.is_err());
+    assert!(
+        db.complete_effect(&lease, Accepted("x".repeat(4097)))
+            .await
+            .is_err()
+    );
+    assert!(db.claim_effect(60001).await.is_err());
+    // A suspended invocation must release the dispatcher to handle later work.
+    let Admission::Accepted(second) = db.admit_workflow("fulfill", "B", args("B")).await.unwrap()
+    else {
+        panic!()
+    };
+    db.dispatch_pending().await.unwrap();
+    let denied = db.claim_effect(30000).await.unwrap().unwrap();
+    db.complete_effect(&denied, Refused).await.unwrap();
+    db.dispatch_pending().await.unwrap();
+    assert!(matches!(
+        db.workflow_status(&second).await.unwrap(),
+        Some(WorkflowStatus::Failed)
+    ));
+    assert!(matches!(
+        db.workflow_status(&id).await.unwrap(),
+        Some(WorkflowStatus::Pending)
+    ));
+    db.complete_effect(&lease, Accepted("ticket".into()))
+        .await
+        .unwrap();
+    db.pool.close().await;
+    let db = open();
+    db.complete_effect(&lease, Accepted("ticket".into()))
+        .await
+        .unwrap();
+    assert!(
+        db.complete_effect(&lease, Accepted("changed".into()))
+            .await
+            .is_err()
+    );
+    // A valid outcome from a different task prefix cannot authorize a publication.
+    sqlx::query("UPDATE cohesive.effect_outbox SET history_index=history_index+1 WHERE effect=$1")
+        .bind(lease.key())
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    assert!(
+        db.dispatch_pending()
+            .await
+            .unwrap_err()
+            .contains("divergent effect history")
+    );
+    assert!(db.claim_effect(30000).await.unwrap().is_none());
+    sqlx::query("UPDATE cohesive.effect_outbox SET history_index=history_index-1 WHERE effect=$1")
+        .bind(lease.key())
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    db.dispatch_pending().await.unwrap();
+    let publication = db.claim_effect(30000).await.unwrap().unwrap();
+    assert!(matches!(
+        publication.effect(),
+        Effect::Publish {
+            contract: ("carrier/quoted", 1),
+            receipt: "ticket"
+        }
+    ));
+    assert_ne!(publication.key(), lease.key());
+    db.complete_effect(&publication, Published).await.unwrap();
+    db.pool.close().await;
+    let db = open();
+    db.dispatch_pending().await.unwrap();
+    assert!(
+        matches!(db.workflow_status(&id).await.unwrap(),Some(WorkflowStatus::Completed(v)) if v=="ReservedAndSubmitted")
+    );
+    assert!(!db.dispatch_pending().await.unwrap());
+    let Admission::Accepted(expired) = db.admit_workflow("fulfill", "C", args("C")).await.unwrap()
+    else {
+        panic!()
+    };
+    db.dispatch_pending().await.unwrap();
+    sqlx::query(
+        "UPDATE cohesive.effect_outbox SET expires_at=now() WHERE instance=$1 AND ordinal=0",
+    )
+    .bind(&expired)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    assert!(db.dispatch_pending().await.unwrap());
+    assert!(matches!(
+        db.workflow_status(&expired).await.unwrap(),
+        Some(WorkflowStatus::Failed)
+    ));
+    assert!(!db.dispatch_pending().await.unwrap());
+}

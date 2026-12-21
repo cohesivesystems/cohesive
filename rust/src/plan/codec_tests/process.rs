@@ -37,7 +37,7 @@ fn round_trip_workflows_and_schedule() {
         panic!("missing shipping finalizer")
     };
     assert_eq!(child, spec.cleanup);
-    // A shipping request must go through the scheduler.
+    // The parallel shipping join still requires its dedicated scheduler.
     assert!(serde_json::from_value::<Process<Flow>>(data["shipping"][1].clone()).is_err());
     let bytes = crate::plan::package(&data["schedule"].to_string()).unwrap();
     crate::plan::schedule::Schedule::load(bytes.as_bytes()).unwrap();
@@ -54,20 +54,24 @@ fn optional_catalog_preserves_omission_and_rejects_null() {
 }
 
 #[test]
-fn only_local_waits_cross_the_effect_boundary() {
+fn flow_accepts_only_child_waits_and_serial_external_effects() {
     let data = vectors();
     let mut tags = BTreeSet::new();
     for wire in data["effects"].as_array().unwrap() {
         let effect: Effect = round_trip(wire);
         let tag = wire.as_object().unwrap().keys().next().unwrap();
         tags.insert(tag);
-        let local = matches!(
+        let executable = matches!(
             effect,
-            Effect::DurableCut { .. } | Effect::Timer { .. } | Effect::AwaitMatch { .. }
+            Effect::DurableCut { .. }
+                | Effect::Timer { .. }
+                | Effect::AwaitMatch { .. }
+                | Effect::Request { .. }
+                | Effect::EmitEvent { .. }
         );
         assert_eq!(
             serde_json::from_value::<Flow>(wire.clone()).is_ok(),
-            local,
+            executable,
             "{tag}"
         );
     }
