@@ -1138,6 +1138,49 @@ network calls. If the destination is null, refuse a **new** admission.
 Resolve an existing intent before acting on a refusal. Recovery always uses
 the original pinned identity, even after a change to the policy.
 
+### Fall back only after an irrevocable refusal
+
+Some partners retain a negative decision as well as a receipt. Use this
+protocol only when a refusal permanently rules out accepting that key on
+the account, and lookup replays the exact outcome for the full recovery
+window. A 422 alone does not establish that guarantee.
+
+```csharp
+var request = reserve.Failure<Refusal>("unavailable");
+var accounts = new RequestProviders<Intent, ProviderDecision<Receipt, Refusal>>(
+    ("North", "one", request.BindIdempotentJson<Refusal>(north, "holds", "holds/by-key",
+        "unavailable", HttpStatusCode.UnprocessableEntity)),
+    ("South", "two", request.BindIdempotentJson<Refusal>(south, "holds", "holds/by-key",
+        "unavailable", HttpStatusCode.UnprocessableEntity)));
+var decision = accounts.Selection([new("North", []), new("South", [])]).Choose([]);
+var plan = decision.PinFallback(originalKey);
+var fallback = new RequestProviderFallback<Intent, Receipt, Refusal>(accounts,
+    (key, refusal) => refusal.Key == key && refusal.Code == "NotAccepted");
+```
+
+Persist the plan with the immutable intent before execution. Only the
+original key goes to each account. The selected account comes first, then
+the remaining eligible accounts in declaration order. No destination means
+there is no plan to pin. Existing single-account identities stay single.
+
+Each attempt starts at the beginning of that frozen list. A lookup miss
+permits a submission to the same account. Only a validated typed refusal
+permits the next lookup. A disconnect, timeout, unknown reply or missing
+account interrupts the attempt. Keep refused accounts reachable for replay
+until the winning receipt has been saved. This trades availability for
+safety if an earlier account becomes unreachable.
+
+Use `fallback.ExecuteAsync(plan, input, ct)` or bind the entity decision
+to the PostgreSQL delivery worker. Persist the winning identity with the
+receipt in the same completion transition. A subsequent return uses this
+single identity directly even if an earlier account is offline.
+
+```csharp
+routes.Bind(effect, fallback,
+    accepted: won => new Settlement(won.Receipt.Reference, won.Identity, false),
+    exhausted: _ => new Settlement("", "", true));
+```
+
 ## Entity request effects
 
 An entity can carry a durable obligation to make a keyed request. Declare the request on the entity and bind the transport and worker separately. For a publishing job, admission creates a render obligation. The user can request publication before rendering completes.

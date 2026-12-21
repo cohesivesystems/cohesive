@@ -35,6 +35,15 @@ public sealed record RequestDestination
         IdempotentJsonRequestKey.Validate(key);
         return $"route1:{Provider}:{Connection}:{key}";
     }
+
+    internal static (RequestDestination Destination, string Key) Unpin(string identity)
+    {
+        // The original provider key can itself contain colons.
+        var parts = identity.Split(':', 4);
+        if (parts.Length != 4 || parts[0] != "route1")
+            throw new ArgumentException("Expected a pinned request destination.", nameof(identity));
+        return (new(parts[1], parts[2]), parts[3]);
+    }
 }
 
 /// <summary>Exact destination bindings for one recoverable request. Resolve defaults only on new admissions.</summary>
@@ -66,6 +75,8 @@ public sealed class RequestProviders<TInput,TResult>
         }
         bindings = entries.ToFrozenDictionary();
     }
+
+    internal bool SupportsDecisionLookup => bindings.Values.All(request => request.SupportsDecisionLookup);
 
     /// <summary>The exact contract shared by all bindings.</summary>
     public RequestContractReference Definition { get; }
@@ -104,12 +115,9 @@ public sealed class RequestProviders<TInput,TResult>
     public Task<TResult> ExecuteAsync(string identity, TInput input, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(identity);
-        // The original provider key can itself contain colons.
-        var parts = identity.Split(':', 4);
-        if (parts.Length != 4 || parts[0] != "route1")
-            throw new ArgumentException("Expected a pinned request destination.", nameof(identity));
-        if (!bindings.TryGetValue(new(parts[1], parts[2]), out var request))
+        var (destination, key) = RequestDestination.Unpin(identity);
+        if (!bindings.TryGetValue(destination, out var request))
             throw new InvalidOperationException("The retained provider connection is unavailable.");
-        return request.ExecuteAsync(parts[3], input, cancellationToken);
+        return request.ExecuteAsync(key, input, cancellationToken);
     }
 }

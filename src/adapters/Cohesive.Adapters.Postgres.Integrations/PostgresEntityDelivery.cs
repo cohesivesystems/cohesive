@@ -249,14 +249,45 @@ public sealed class PostgresDeliveryRoutes<TEntity> where TEntity : class
         IdempotentJsonRequest<TInput,ProviderDecision<TResult,TFailure>> request,
         Func<string,TInput,ProviderDecision<TResult,TFailure>,TDisposition> project)
     {
-        ArgumentNullException.ThrowIfNull(effect);
         ArgumentNullException.ThrowIfNull(request);
+        BindDecision(effect, request.Definition, request.ExecuteAsync, project);
+    }
+
+    /// <summary>Record the winning account with its receipt, or a terminal refusal after all offers decline.</summary>
+    /// <param name="effect">Entity decision with a fenced completion transition.</param>
+    /// <param name="request">Recovery protocol for the pinned plan.</param>
+    /// <param name="accepted">Project the winning identity and receipt into retained state.</param>
+    /// <param name="exhausted">Project the last refusal when no account accepted.</param>
+    /// <exception cref="ArgumentException">Missing argument, mismatched request or invalid mapping.</exception>
+    public void Bind<TInput,TResult,TFailure,TDisposition,TOutcome>(
+        EntityDecisionEffect<TEntity,TInput,TResult,TDisposition,TOutcome> effect,
+        RequestProviderFallback<TInput,TResult,TFailure> request,
+        Func<RoutedReceipt<TResult>,TDisposition> accepted, Func<TFailure,TDisposition> exhausted)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+        ArgumentNullException.ThrowIfNull(accepted);
+        ArgumentNullException.ThrowIfNull(exhausted);
+        BindDecision<TInput,TResult,ProviderDecision<RoutedReceipt<TResult>,TFailure>,TDisposition,TOutcome>(
+            effect, request.Definition, request.ExecuteAsync, (_, _, decision) => decision switch
+            {
+                ProviderDecision<RoutedReceipt<TResult>,TFailure>.Accepted ok => accepted(ok.Receipt),
+                ProviderDecision<RoutedReceipt<TResult>,TFailure>.Rejected no => exhausted(no.Reason),
+                _ => throw new JsonException("Unknown provider disposition.")
+            });
+    }
+
+    void BindDecision<TInput,TResult,TResponse,TDisposition,TOutcome>(
+        EntityDecisionEffect<TEntity,TInput,TResult,TDisposition,TOutcome> effect,
+        RequestContractReference contract, Func<string,TInput,CancellationToken,Task<TResponse>> execute,
+        Func<string,TInput,TResponse,TDisposition> project)
+    {
+        ArgumentNullException.ThrowIfNull(effect);
         ArgumentNullException.ThrowIfNull(project);
-        if (entity != effect.Entity || effect.Request != request.Definition)
-            throw new ArgumentException("Delivery requires the declared entity and exact request contract.", nameof(request));
+        if (entity != effect.Entity || effect.Request != contract)
+            throw new ArgumentException("Delivery requires the declared entity and exact request contract.", nameof(contract));
         var key = Column(effect.Key, PostgresRelationQueryScalarType.Text);
         BindCore("decision:" + key, effect.Key, effect.Input, effect.Conditions, effect.Record, effect.Prepare,
-            request.Definition, request.ExecuteAsync, (providerKey, input, decision) =>
+            contract, execute, (providerKey, input, decision) =>
             {
                 var value = project(providerKey, input, decision) ?? throw new JsonException("Missing provider disposition.");
                 return (value, value);
