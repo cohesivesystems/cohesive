@@ -95,6 +95,32 @@ public sealed class SubjectSuccessTests
         Assert.Throws<InvalidOperationException>(() => response.Status(other));
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void TypedAndEmptySuccessesAreScopedToTheirOwnRoutes(bool reverse)
+    {
+        var builder = Service.Define(new("shop/tasks"), new("1"), AtomicOrder.Source)
+            .Subjects<Fulfilment>(new("write"), rules =>
+            {
+                if (reverse) rules.Accepted(Fulfilment.Queued).Ok(Fulfilment.Changed);
+                else rules.Ok(Fulfilment.Changed).Accepted(Fulfilment.Queued);
+                rules.NotFound(Fulfilment.Missing);
+            });
+        var group = builder.Post("queue", "/queue/{id}", new QueueOrder())
+            .Post<string>("either", "/either/{id}", new EitherResult(),
+                (_, id) => Task.FromResult(SubjectResult<string>.Ok(id))).Build();
+        Check(group.Commands[0].Responses, Fulfilment.Queued, ApiResultKind.Accepted, 202, Fulfilment.Changed);
+        var mixed = group.Commands[1].Responses;
+        Assert.Equal(ApiResultKind.Success, mixed.Endpoint.Operation.PrimaryResult.Kind);
+        Assert.Equal(typeof(string), mixed.Endpoint.Operation.ResponseType);
+        Assert.Equal(200, mixed.Status(Fulfilment.Changed));
+        Assert.Equal(202, mixed.Status(Fulfilment.Queued));
+        Assert.Equal(404, mixed.Status(Fulfilment.Missing));
+        var missing = builder.Post("either", "/either/{id}", new EitherResult());
+        Assert.Equal("services.subjectProjection", Assert.Throws<PreparationArgumentException>(() => missing.Build()).Code);
+    }
+
     [Fact]
     public void AmbiguousAndDynamicResultsAreRejectedDuringRegistration()
     {
