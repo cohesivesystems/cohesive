@@ -123,13 +123,15 @@ private def arguments : {s : Shape} → Expr input .nil (object s) →
   | _, _ => throw "expected named workflow arguments"
 
 private def task (symbols : Symbols) : Workflow.Task input → FlowM IR.Process.Task
-  | .capture name field source => do
-    unless Get.validPartition name && name != "input" do throw "invalid result binding"
-    match source with
-    | .read q .. => unless q.result.names.contains field do throw "unknown point result field"
-    | .invoke .. => unless ["applied", "outcome"].contains field do throw "unknown command result field"
-    | _ => throw "expected point read or transition"
-    return .capture name field (← task symbols source)
+  | .forward (cmd := cmd) op key args => do
+    let target ← ofExcept (commandSymbol op >>= resolve symbols)
+    unless args.length == cmd.shape.names.length do throw "invalid bound command fields"
+    let fields ← cmd.shape.names.mapM fun name => do
+      let some path := args.lookup name | throw s!"missing bound argument '{name}'"
+      unless path.fields.isEmpty && Get.validPartition path.binding && path.binding != "input" do
+        throw "expected a direct continuation binding"
+      return (name, IR.Process.Argument.bound path)
+    return .invokeTransition target (← inputField key) fields
   | .someRows q args => do
     let target ← ofExcept (catalogSymbol q >>= resolve symbols)
     return .someRows target (← arguments args).1
@@ -181,6 +183,27 @@ private def definition (input : Schema) (result : EnumSchema) (entry : IR.Proces
   -- restartAttempt remains visible for targets that can honor it.
   let policy := if durability == .required && recovery == .ephemeral then .continueAttempt else recovery
   return ⟨← input.lower, result, entry, blocks, isolation, durability, policy, finalizer⟩
+
+-- Derive the output contract from the linked producer. A script cannot
+-- assign a different schema to the selected field.
+private def projectionSchema (field : String) : Workflow.Task input → Except String IR.Ref
+  | .read q .. => column q.result
+  | .invoke .. =>
+    match field with
+    | "applied" => pure ⟨"scalar/flag", 1⟩
+    | "outcome" => pure ⟨"scalar/text", 1⟩
+    | _ => throw "unknown command result field"
+  | _ => throw "expected point read or transition"
+where
+  column : Shape → Except String IR.Ref
+    | .nil => throw "unknown point result field"
+    | .field name kind tail =>
+      if name != field then column tail else
+        match kind with
+        | .scalar .flag => pure ⟨"scalar/flag", 1⟩
+        | .scalar .integer => pure ⟨"scalar/integer", 1⟩
+        | .scalar .text => pure ⟨"scalar/text", 1⟩
+        | _ => throw "unsupported task result type"
 
 private def flow (symbols : Symbols) (scope : Scope) :
     Workflow.Body input result → FlowM (IR.Process.Flow result)
@@ -249,6 +272,12 @@ private def flow (symbols : Symbols) (scope : Scope) :
   | .fail outcome => do
     modify fun use => { use with outcomes := outcome.id :: use.outcomes }
     return .fail outcome
+  | .performInto action field name target missing => do
+    unless scope.context == .request do throw "binding requires a serial continuation"
+    unless Get.validPartition name && name != "input" do throw "invalid result binding"
+    let schema ← ofExcept (projectionSchema field action)
+    modify fun s => {s with targets := target :: s.targets, outcomes := missing.id :: s.outcomes}
+    return .performInto (← task symbols action) field ⟨target, some ⟨name, schema⟩⟩ missing
   | .perform action yes no => do
     return .perform (← task symbols action) (← flow symbols scope yes) (← flow symbols scope no)
   | .choice test yes no => do

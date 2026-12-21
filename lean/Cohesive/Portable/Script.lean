@@ -214,11 +214,18 @@ Only success continues with the next statement of the enclosing script. -/
 def requireOr (task : Task i) (fallback : Script i r (Case r)) : Script i r Unit :=
   guardOr (.perform task) fallback
 
+/-- Lower capture to a projection and an ordinary typed continuation output. -/
+def captureResult (name field : String) (action : Task i) (missing : Case r) :
+    Script i r Unit :=
+  ⟨fun k label => do
+    let next ← edge (k ()) (label ++ "_next")
+    return (label, .performInto action field name next.target missing)⟩
+
 /-- Select an authored query column. The missing edge never binds a value. -/
 def captureRead (name : String) (q : IR.PointRead root) (key : Path i text)
     (field : Path q.result (.scalar k)) (missing : Case r)
     (direct : field.directName.isSome := by rfl) : Script i r Unit :=
-  requireOr (.capture name (field.directName.get direct) (.read q key)) (pure missing)
+  captureResult name (field.directName.get direct) (.read q key) missing
 
 /-- Specialize the continuation on the two recorded task decisions.
 An adapter error never selects the false branch. -/

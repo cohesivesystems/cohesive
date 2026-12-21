@@ -103,16 +103,15 @@ impl Plan {
 
     // Every path returning to the decision must supply all its inputs.
     // Receipts also carry the exact contract supplied by the request.
-    fn check_results(&self, available: &BTreeMap<&str, (&Kind, Option<&Target>)>) -> Check<()> {
+    fn check_results(&self, available: &Environment) -> Check<()> {
         let policy = &self.spec.policy;
         let check =
             |source: &Source, expected: Option<&Kind>, contract: Option<&Target>| -> Check<()> {
                 if let Source::Result(name) = source {
-                    let (kind, schema) = available
-                        .get(name.as_str())
-                        .ok_or_else(|| format!("unbound recurrence result {name}"))?;
-                    if expected.is_some_and(|k| k != *kind)
-                        || (schema.is_some() && *schema != contract)
+                    let entry = available.resolve(name)?;
+                    let schema = entry.receipt.as_ref();
+                    if expected.is_some_and(|k| k != &entry.kind)
+                        || (schema.is_some() && schema != contract)
                     {
                         return Err(format!("recurrence result type mismatch for {name}"));
                     }
@@ -152,24 +151,37 @@ impl Plan {
         if let Some(state) = &s.policy.state {
             names.insert(&state.output.name);
         }
-        let mut pending = vec![(&blocks[&s.again.target], BTreeMap::new(), 0u64)];
+        let mut pending = vec![(&blocks[&s.again.target], Environment::default(), 0u64)];
         let mut returns = false;
         while let Some((node, mut available, calls)) = pending.pop() {
             match node {
                 Node::Decide(test @ (Test::Task(_) | Test::Predicate(_)), yes, no) => {
                     pending.push((no, available.clone(), calls));
-                    if let Test::Task(slot) = test
-                        && let Some(c) = &steps[*slot].capture
-                    {
-                        if !names.insert(&c.name) {
+                    if let Test::Task(slot) = test {
+                        let step = &steps[*slot];
+                        if let Some(c) = &step.projection
+                            && !names.insert(&c.name)
+                        {
                             return Err("duplicate recurrence binding".into());
                         }
-                        available.insert(c.name.as_str(), (&c.kind, None));
+                        available.success(step)?;
                     }
                     pending.push((yes, available, calls));
                 }
                 Node::Exit { .. } => (),
                 Node::External(effect) => match effect.as_ref() {
+                    External::Transfer(target) => {
+                        if !targets.insert(target) {
+                            return Err("shared or cyclic recurrence continuation".into());
+                        }
+                        pending.push((
+                            blocks
+                                .get(target)
+                                .ok_or("missing recurrence continuation")?,
+                            available,
+                            calls,
+                        ));
+                    }
                     External::Repeat(other) if other.as_ref() == self => {
                         self.check_results(&available)?;
                         returns = true;
@@ -197,7 +209,7 @@ impl Plan {
                         {
                             return Err("recurrence effect budget exceeded".into());
                         }
-                        available.insert(settled.as_str(), (&Kind::Text, Some(schema)));
+                        available.bind(settled, &Kind::Text, Some(schema), ())?;
                         pending.push((
                             blocks
                                 .get(accepted)
@@ -240,7 +252,12 @@ mod runtime {
         fn read(&self, input: &Row, frame: &Frame, source: &Source) -> Value {
             match source {
                 Source::Input(i) => input[*i].clone(),
-                Source::Result(name) => frame.results[name].clone(),
+                Source::Result(name) => frame
+                    .results
+                    .resolve(name)
+                    .expect("validated result")
+                    .value
+                    .clone(),
                 Source::State => self.state.clone().expect("validated state binding"),
             }
         }

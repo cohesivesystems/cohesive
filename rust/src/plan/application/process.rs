@@ -1,5 +1,7 @@
 //! Prepare structured workflows once. All branches, including compensation,
 //! are admitted before execution. A task references one immutable catalog slot.
+mod environment;
+use environment::{Environment, Operand, Projection};
 mod correction;
 mod joins;
 mod recurrence;
@@ -63,6 +65,10 @@ pub(in crate::plan) fn dependencies(
                 visit(*next, calls);
                 (empty, multiple)
             }
+            Flow::PerformInto(action, ..) => {
+                calls.insert(task(action));
+                return;
+            }
             Flow::Perform(action, yes, no) => {
                 calls.insert(task(action));
                 (yes, no)
@@ -117,20 +123,15 @@ pub(in crate::plan) fn dependencies(
     Ok(calls)
 }
 
-struct Capture {
-    name: String,
-    field: String,
-    kind: Kind,
-}
-
 #[derive(Default)]
 struct Frame {
     base: usize,
-    results: BTreeMap<String, Value>,
+    results: Environment<Value>,
 }
 
 struct Step {
-    capture: Option<Capture>,
+    projection: Option<Projection>,
+    operands: Vec<Operand>,
     operation: usize,
     // Only local point reads and transitions address an entity key.
     key: Option<usize>,
@@ -305,6 +306,7 @@ impl<'a> Compiler<'a> {
         enums: &Catalog,
         mut args: BTreeMap<String, Arg>,
         copies: &mut Vec<(usize, usize)>,
+        mut operands: Option<&mut Vec<Operand>>,
     ) -> Check<Row> {
         if args.len() != shape.0.len() {
             return Err(format!("{}: invalid workflow fields", operation));
@@ -315,6 +317,24 @@ impl<'a> Compiler<'a> {
                 .remove(name)
                 .ok_or_else(|| format!("missing argument '{name}'"))?
             {
+                Arg::Bound(path) => {
+                    if !path.fields.is_empty()
+                        || !self.durable
+                        || self.scope != Scope::Request
+                        || self.active.is_some()
+                    {
+                        return Err("expected a serial scalar binding".into());
+                    }
+                    operands
+                        .as_deref_mut()
+                        .ok_or("expected command argument")?
+                        .push(Operand {
+                            name: path.binding,
+                            slot: row.len(),
+                            kind: kind.clone(),
+                        });
+                    row.push(Value::Invalid);
+                }
                 Arg::Input(field) => {
                     let (slot, actual) = self.input.resolve(&field)?;
                     expect(actual, kind.clone())?;
@@ -340,6 +360,7 @@ impl<'a> Compiler<'a> {
 
     fn step(&mut self, task: Task) -> Check<usize> {
         let mut copies = Vec::new();
+        let mut operands = Vec::new();
         let (operation, key, payload) = match task {
             Task::Capture(..) => return Err("result binding requires a serial decision".into()),
             Task::EvaluateRelation(target, key, policy) => {
@@ -357,7 +378,7 @@ impl<'a> Compiler<'a> {
                 let Action::Catalog(q) = &self.linker.ops[i].action else {
                     return Err("workflow requires a catalog query".into());
                 };
-                let row = self.payload(q.id(), &q.params, &q.enums, args, &mut copies)?;
+                let row = self.payload(q.id(), &q.params, &q.enums, args, &mut copies, None)?;
                 (i, None, Some(row))
             }
             Task::InvokeTransition(target, key, args) => {
@@ -371,8 +392,9 @@ impl<'a> Compiler<'a> {
                     &plan.enums,
                     args,
                     &mut copies,
+                    Some(&mut operands),
                 )?;
-                if copies.is_empty() {
+                if copies.is_empty() && operands.is_empty() {
                     plan.check_workflow_command(&row)?;
                 }
                 (i, Some(self.key(&key)?), Some(row))
@@ -383,7 +405,8 @@ impl<'a> Compiler<'a> {
             slots.push(self.steps.len());
         }
         self.steps.push(Step {
-            capture: None,
+            projection: None,
+            operands,
             operation,
             key,
             payload,
@@ -443,7 +466,13 @@ impl<'a> Compiler<'a> {
             work.push(
                 b.tasks
                     .into_iter()
-                    .map(|t| self.step(t))
+                    .map(|t| {
+                        let slot = self.step(t)?;
+                        if !self.steps[slot].operands.is_empty() {
+                            return Err("bound arguments require a serial step".into());
+                        }
+                        Ok(slot)
+                    })
                     .collect::<Check<_>>()?,
             );
         }
@@ -575,6 +604,33 @@ impl<'a> Compiler<'a> {
         self.bindings = bindings;
         self.scope = outer;
         arm.map(Box::new)
+    }
+
+    fn project(
+        &mut self,
+        source: Task,
+        field: String,
+        name: String,
+        schema: Option<Target>,
+    ) -> Check<usize> {
+        if !self.durable
+            || self.scope != Scope::Request
+            || self.active.is_some()
+            || !valid_id(&name)
+            || name == "input"
+        {
+            return Err("invalid serial result binding".into());
+        }
+        let slot = self.step(source)?;
+        let step = &mut self.steps[slot];
+        let kind = match &self.linker.ops[step.operation].action {
+            Action::Query(q) => q.result.resolve(&field)?.1,
+            Action::Command(_) if field == "applied" => Kind::Flag,
+            Action::Command(_) if field == "outcome" => Kind::Text,
+            _ => return Err("invalid captured task field".into()),
+        };
+        step.projection = Some(Projection::new(name, field, kind, schema)?);
+        Ok(slot)
     }
 
     fn flow(&mut self, flow: Flow) -> Check<Node> {
@@ -725,11 +781,18 @@ impl<'a> Compiler<'a> {
                     return Err("expected a local child and declared return case".into());
                 }
                 let mut copies = Vec::new();
-                let payload =
-                    self.payload(&target.id, &child.input, &Catalog::new(), args, &mut copies)?;
+                let payload = self.payload(
+                    &target.id,
+                    &child.input,
+                    &Catalog::new(),
+                    args,
+                    &mut copies,
+                    None,
+                )?;
                 let step = self.steps.len();
                 self.steps.push(Step {
-                    capture: None,
+                    projection: None,
+                    operands: Vec::new(),
                     operation,
                     key: None,
                     payload: Some(payload),
@@ -748,29 +811,21 @@ impl<'a> Compiler<'a> {
                 self.outcomes.insert(outcome.clone());
                 return Ok(Node::Exit { outcome, failed });
             }
-            Flow::Perform(Task::Capture(name, field, source), yes, no) => {
-                if !self.durable
-                    || self.scope != Scope::Request
-                    || self.active.is_some()
-                    || !valid_id(&name)
-                    || name == "input"
-                {
-                    return Err("invalid serial result binding".into());
-                }
-                let slot = self.step(*source)?;
-                let step = &mut self.steps[slot];
-                let kind = match &self.linker.ops[step.operation].action {
-                    Action::Query(q) => q.result.resolve(&field)?.1,
-                    Action::Command(_) if field == "applied" => Kind::Flag,
-                    Action::Command(_) if field == "outcome" => Kind::Text,
-                    _ => return Err("invalid captured task field".into()),
-                };
-                if !matches!(kind, Kind::Integer | Kind::Flag | Kind::Text) {
-                    return Err("expected scalar task result".into());
-                }
-                step.capture = Some(Capture { name, field, kind });
-                (Test::Task(slot), yes, no)
+            Flow::PerformInto(source, field, next, missing) => {
+                let binding = next.output.ok_or("missing continuation output")?;
+                let slot = self.project(source, field, binding.name, Some(binding.schema))?;
+                return Ok(Node::Decide(
+                    Test::Task(slot),
+                    Box::new(Node::External(Box::new(External::Transfer(next.target)))),
+                    Box::new(self.flow(Flow::Return(missing))?),
+                ));
             }
+            // Pinned deployments used an inline success arm without a schema.
+            Flow::Perform(Task::Capture(name, field, source), yes, no) => (
+                Test::Task(self.project(*source, field, name, None)?),
+                yes,
+                no,
+            ),
             Flow::Perform(task, yes, no) => (Test::Task(self.step(task)?), yes, no),
             Flow::Choice(predicate, yes, no) => {
                 let test = Bindings {
@@ -875,10 +930,13 @@ impl Process {
                 return Err("invalid or duplicate child continuation".into());
             }
         }
-        if compiler.steps.iter().any(|s| s.capture.is_some())
-            && !matches!(&entry,Node::External(e) if matches!(e.as_ref(),External::Repeat(_)))
+        if (child || blocks.is_empty())
+            && compiler
+                .steps
+                .iter()
+                .any(|s| s.projection.is_some() || !s.operands.is_empty())
         {
-            return Err("captured tasks require a recurrence".into());
+            return Err("bindings require a serial continuation".into());
         }
         if !child && (compiler.external || !blocks.is_empty()) {
             suspension::validate(&entry, &blocks, durable, &compiler.steps)?;
@@ -1221,6 +1279,11 @@ pub(crate) trait StepExecutor<E>: Sync {
 
     fn immediate(&self) -> bool;
 
+    // A recorded input that violates the callee contract cannot improve on retry.
+    fn invalid_command(&self, reason: String, invalid: &(impl Fn(String) -> E + Sync)) -> E {
+        invalid(reason)
+    }
+
     // Only a durable executor can persist the scalar before continuing.
     fn capture(
         &self,
@@ -1475,7 +1538,9 @@ impl Prepared {
                 for &(src, dest) in &step.copies {
                     payload[dest] = input[src].clone();
                 }
-                if let Action::Command(plan) = &app.ops[step.operation].action {
+                if step.operands.is_empty()
+                    && let Action::Command(plan) = &app.ops[step.operation].action
+                {
                     plan.check_workflow_command(&payload)?;
                 }
                 overrides.insert(i, payload);
@@ -1763,7 +1828,10 @@ impl<'a> Request<'a> {
                     }
                     return Ok(Stop::Finished(Some((outcome, *failed))));
                 }
-                Node::External(effect) => return Ok(Stop::External(effect)),
+                Node::External(effect) => match effect.as_ref() {
+                    External::Transfer(label) => node = &self.program.blocks[label],
+                    _ => return Ok(Stop::External(effect)),
+                },
                 Node::Wait(wait) => return Ok(Stop::Waiting(wait)),
                 Node::Child { .. } => {
                     return Err(invalid("child requires journal dispatch".into()));
@@ -1871,27 +1939,43 @@ impl<'a> Request<'a> {
                         Test::Task(i) => {
                             let step = &self.program.steps[*i];
                             let slot = occurrence_base + *i;
-                            if let Some(capture) = &step.capture {
+                            let dynamic = step.arguments(payload(*i), frame).map_err(invalid)?;
+                            if let Some(row) = &dynamic {
+                                let Action::Command(plan) = &app.ops[step.operation].action else {
+                                    return Err(invalid("expected a bound command".into()));
+                                };
+                                plan.check_workflow_command(row)
+                                    .map_err(|reason| apply.invalid_command(reason, invalid))?;
+                            }
+                            if let Some(capture) = &step.projection {
                                 let value = apply
                                     .capture(
                                         slot,
                                         step.operation,
                                         self.key(step.key.expect("captured point task")),
-                                        payload(*i),
+                                        dynamic.as_ref().or_else(|| payload(*i)),
                                         &capture.field,
                                         invalid,
                                     )
                                     .await?;
                                 if let Some(raw) = value {
-                                    let value: Value = serde_json::from_value(raw)
-                                        .map_err(|_| invalid("invalid recorded scalar".into()))?;
-                                    expect(value.kind().map_err(invalid)?, capture.kind.clone())
-                                        .map_err(invalid)?;
-                                    frame.results.insert(capture.name.clone(), value);
+                                    frame.results.project(capture, raw).map_err(invalid)?;
                                     true
                                 } else {
                                     false
                                 }
+                            } else if let Some(row) = &dynamic {
+                                apply
+                                    .observe(
+                                        slot,
+                                        apply.invoke(
+                                            self.program.receipt_base + slot,
+                                            step.operation,
+                                            self.key(step.key.expect("bound command")),
+                                            Some(row),
+                                        ),
+                                    )
+                                    .await?
                             } else {
                                 apply.observe(slot, task(*i)).await?
                             }

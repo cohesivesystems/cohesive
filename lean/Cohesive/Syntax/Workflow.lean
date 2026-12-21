@@ -180,6 +180,9 @@ scoped syntax:lead "require" cohesiveExpr "else" &"abort" "." ident : term
 scoped syntax:lead "require" &"child" ident projectionFields &"returns" "." ident "else" "." ident : term
 /-- Abort if the target point read already has a row. -/
 scoped syntax:lead "require" &"absent" ident "(" ident ")" "else" &"abort" "." ident : term
+private def forwardKeyword := Parser.nonReservedSymbol "forward" (includeIdent := true)
+/-- Invoke a transition with named scalar continuation outputs. -/
+scoped syntax:lead atomic(forwardKeyword ident "(") ident ")" "{" (ident ":=" ident),+ "}" "else" "." ident : term
 private def captureKeyword := Parser.nonReservedSymbol "capture" (includeIdent := true)
 /-- Bind a selected scalar from the point projection or transition receipt. -/
 scoped syntax:lead atomic(captureKeyword ident ":=") ident &"from" workflowTask "else" "." ident : term
@@ -349,6 +352,12 @@ macro_rules
     `(Workflow.Script.testOr $(← expression test) (Workflow.Script.abort $(← terminal outcome)))
   | `(require $test:cohesiveExpr else .$outcome:ident) => do
     `(Workflow.Script.requireTrue $(← expression test) $(← terminal outcome))
+  | `(forward $op:ident ($id:ident) { $[$names:ident := $values:ident],* } else .$out:ident) => do
+    Schema.checkFieldNames names
+    let fields := names.map fun name => quote (Schema.label name)
+    let sources := values.map fun name => quote (Schema.label name)
+    `(Workflow.Script.requireTask (.forward $op $(← key id)
+      [$[($fields, {binding := $sources})],*]) $(← terminal out))
   | `(capture $name:ident := request $spec:term else fail .$out:ident) => do
     `(discard (Workflow.Script.issue $spec $(← terminal out) (some $(quote (Schema.label name)))))
   | `(capture $name:ident := $field:ident from $action:workflowTask else .$out:ident) => do
@@ -357,7 +366,7 @@ macro_rules
     | `(workflowTask| exists $q:ident ($id:ident)) =>
       `(Workflow.Script.captureRead $binding $q $(← key id) (path% $field) $(← terminal out))
     | `(workflowTask| call $_:ident ($_:ident) $_:projectionFields) =>
-      `(Workflow.Script.requireTask (.capture $binding $(quote (Schema.label field)) $(← task action)) $(← terminal out))
+      `(Workflow.Script.captureResult $binding $(quote (Schema.label field)) $(← task action) $(← terminal out))
     | _ => Macro.throwErrorAt action "expected a point read or command"
   | `(taskPassed $action:workflowTask) => do
     `(Workflow.Script.taskPassed $(← task action))

@@ -1103,20 +1103,40 @@ async fn live_typed_results() {
         let mut spec = original.clone();
         let w = &mut spec["program"]["workflows"][0][1];
         let blocks = &mut w["continuations"];
-        match fault {
-            "field" => blocks[0][1]["perform"][0]["capture"][1] = json!("unknown"),
-            "guard" => blocks[1][1]["perform"][0]["capture"][1] = json!("outcome"),
-            "shadow" => blocks[1][1]["perform"][0]["capture"][0] = json!("remaining"),
-            "unbound" => blocks[0][1]["perform"][0]["capture"][0] = json!("renamed"),
-            "receipt" => {
-                blocks[0][1]["perform"][1]["request"]["settled"]["schema"]["revision"] = json!(2)
+        if blocks[0][1].get("performInto").is_some() {
+            match fault {
+                "field" => blocks[0][1]["performInto"][1] = json!("unknown"),
+                "guard" => {
+                    blocks[2][1]["performInto"][1] = json!("outcome");
+                    blocks[2][1]["performInto"][2]["output"]["schema"]["id"] = json!("scalar/text");
+                }
+                "shadow" => blocks[2][1]["performInto"][2]["output"]["name"] = json!("remaining"),
+                "unbound" => blocks[0][1]["performInto"][2]["output"]["name"] = json!("renamed"),
+                "receipt" => blocks[1][1]["request"]["settled"]["schema"]["revision"] = json!(2),
+                "budget" => {
+                    blocks[3][1]["repeatAcrossActivation"]["policy"]["maxOccurrences"] = json!(32);
+                    w["entry"]["repeatAcrossActivation"]["policy"]["maxOccurrences"] = json!(32);
+                }
+                _ => blocks[2][1]["performInto"][2]["target"] = json!("entry_again"),
             }
-            "budget" => {
-                blocks[1][1]["perform"][1]["repeatAcrossActivation"]["policy"]["maxOccurrences"] =
-                    json!(32);
-                w["entry"]["repeatAcrossActivation"]["policy"]["maxOccurrences"] = json!(32);
+        } else {
+            // Exercise pinned deployments with inline capture decisions too.
+            match fault {
+                "field" => blocks[0][1]["perform"][0]["capture"][1] = json!("unknown"),
+                "guard" => blocks[1][1]["perform"][0]["capture"][1] = json!("outcome"),
+                "shadow" => blocks[1][1]["perform"][0]["capture"][0] = json!("remaining"),
+                "unbound" => blocks[0][1]["perform"][0]["capture"][0] = json!("renamed"),
+                "receipt" => {
+                    blocks[0][1]["perform"][1]["request"]["settled"]["schema"]["revision"] =
+                        json!(2)
+                }
+                "budget" => {
+                    blocks[1][1]["perform"][1]["repeatAcrossActivation"]["policy"]["maxOccurrences"] =
+                        json!(32);
+                    w["entry"]["repeatAcrossActivation"]["policy"]["maxOccurrences"] = json!(32);
+                }
+                _ => blocks[1][1]["perform"].as_array_mut().unwrap().swap(1, 2),
             }
-            _ => blocks[1][1]["perform"].as_array_mut().unwrap().swap(1, 2),
         }
         assert!(load(&spec).is_err(), "accepted {fault}");
     }
@@ -1223,4 +1243,123 @@ async fn live_typed_results() {
         ])
     );
     assert!(!db.dispatch_pending().await.unwrap());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+#[ignore = "requires DurableBindings and isolated PostgreSQL"]
+async fn live_continuation_bindings() {
+    use super::saga_tests::{history, result, stop_after};
+    let url = std::env::var("COHESIVE_STORAGE_TEST_URL").unwrap();
+    let bytes = std::fs::read(std::env::var("COHESIVE_STORAGE_TEST_MODEL").unwrap()).unwrap();
+    let original = serde_json::from_slice::<Json>(&bytes).unwrap()["model"].take();
+    load(&original).unwrap();
+    for fault in [
+        "missing", "revision", "type", "reserved", "unknown", "nested", "cycle", "operand",
+    ] {
+        let mut spec = original.clone();
+        let w = &mut spec["program"]["workflows"][0][1];
+        let edge = &mut w["entry"]["performInto"][2];
+        match fault {
+            "missing" => edge["output"] = Json::Null,
+            "revision" => edge["output"]["schema"]["revision"] = json!(2),
+            "type" => edge["output"]["schema"]["id"] = json!("scalar/text"),
+            "reserved" => edge["output"]["name"] = json!("input"),
+            "unknown" => edge["output"]["name"] = json!("renamed"),
+            "cycle" => edge["target"] = json!("entry_next_next"),
+            "nested" => {
+                w["continuations"][1][1]["perform"][0]["invokeTransition"][2]["quantity"]["bound"]
+                    ["fields"] = json!(["nested"])
+            }
+            _ => {
+                // A legitimate text projection still cannot supply an integer argument.
+                edge["output"]["schema"]["id"] = json!("scalar/text");
+                w["entry"]["performInto"][1] = json!("sku");
+            }
+        }
+        assert!(load(&spec).is_err(), "accepted {fault}");
+    }
+
+    let open = || {
+        PostgresDeployment::load(&bytes)
+            .unwrap()
+            .connect(&url)
+            .unwrap()
+    };
+    let db = open();
+    db.initialize_json(
+        br#"{"orders":[],"inventory":[{"sku":"A","available":3},{"sku":"C","available":0}],"reservations":[]}"#,
+    )
+    .await
+    .unwrap();
+    db.install_effects(br#"{"maxAttempts":1,"initialDelayMs":1,"maxDelayMs":1,"retryable":[]}"#)
+        .await
+        .unwrap();
+    let args = |sku| json!({"sku":sku,"dueAt":1});
+    let Admission::Accepted(missing) = db
+        .admit_workflow("reserveStock", "missing", args("B"))
+        .await
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert!(db.dispatch_pending().await.unwrap());
+    result(&db, &missing, "Missing").await;
+    // A present zero is forwarded. The business rule declines this command.
+    let Admission::Accepted(zero) = db
+        .admit_workflow("reserveStock", "zero", args("C"))
+        .await
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert!(db.dispatch_pending().await.unwrap());
+    assert!(db.dispatch_pending().await.unwrap());
+    result(&db, &zero, "Declined").await;
+    // The integer representation is valid, but the command only accepts i32.
+    // A permanent refinement error must not leave the queue retrying forever.
+    let Admission::Accepted(bad) = db
+        .admit_workflow("reserveStock", "range", args("A"))
+        .await
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert!(db.dispatch_pending().await.unwrap());
+    sqlx::query("UPDATE cohesive.invocations SET history=jsonb_set(history,'{0,value}','2147483648') WHERE instance=$1")
+        .bind(&bad).execute(&db.pool).await.unwrap();
+    assert!(db.dispatch_pending().await.unwrap());
+    assert!(matches!(
+        db.workflow_status(&bad).await.unwrap(),
+        Some(WorkflowStatus::Failed)
+    ));
+    assert!(!db.dispatch_pending().await.unwrap());
+
+    let Admission::Accepted(id) = db
+        .admit_workflow("reserveStock", "record", args("A"))
+        .await
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert!(db.dispatch_pending().await.unwrap());
+    assert_eq!(
+        history(&db, &id).await,
+        json!([{"slot":0,"passed":true,"value":3}])
+    );
+    sqlx::query("UPDATE cohesive.entities SET body=jsonb_set(body,'{available}','5'),version=version+1 WHERE key='A'").execute(&db.pool).await.unwrap();
+    db.pool.close().await;
+    let db = open();
+    // Lose the command observation after its commit, then replay its receipt.
+    stop_after(&db, &id, 1).await;
+    db.pool.close().await;
+    let db = open();
+    assert!(db.dispatch_pending().await.unwrap());
+    result(&db, &id, "Complete").await;
+    let remaining: Json =
+        sqlx::query_scalar("SELECT body->'available' FROM cohesive.entities WHERE key='A'")
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+    assert_eq!(remaining, json!(2));
 }

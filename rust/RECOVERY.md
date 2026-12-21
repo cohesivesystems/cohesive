@@ -189,6 +189,37 @@ See the [process inventory](../lean/design/ProcessParity.md) for the other targe
 
 ### Captured values
 
+[DurableBindings](../lean/Examples/DurableBindings.lean) passes a stored
+point-read result to a later transition across a durable timer.
+
+```lean
+capture remaining := available from exists stockSummary(item.sku) else .missing
+sleepUntil item.dueAt
+forward takeStock(item.sku) { quantity := remaining } else .declined
+return .complete
+```
+
+Lean lowers a projected task to `performInto`. Its success edge uses the
+existing `Continuation.output` binding and its absence edge names an exit.
+The linker derives the scalar contract from the selected field. Rust checks
+the schema ID and revision against the operation and resolves each `bound`
+argument through a process value path. Older inline `Task.capture` packages
+use the same checks with a contract inferred from the pinned operation.
+
+The environment belongs to one serial path. Each name is assigned once
+and is visible only after its producer succeeds. Local transfers consume
+a continuation block and add no journal records. Replay reconstructs the
+environment from task history and accepted settlements. A receipt retains
+its schema and can authorize publication. A plain text projection cannot.
+A receipt cannot be passed as an ordinary text argument.
+
+`forward` supplies named scalar arguments to a transition. The subject key
+still comes from the admitted input. Missing names, incompatible types,
+nested paths and use inside a fork or transaction fail linking. The host
+validates the assembled command against its refinements before dispatch.
+A permanent refinement error fails the invocation. An ordinary business
+rejection follows the declared `else` arm.
+
 [DurableResults](../lean/Examples/DurableResults.lean) checks inventory,
 waits for an inspection receipt and attempts a reservation. The recurrence
 uses the observed quantity as progress, the ticket as its next state and
@@ -217,8 +248,8 @@ Lean checks the query selector against the projection. Rust checks the
 binding names, scalar types, receipt contracts and availability on every
 path back to the decision before admission. A repeat clears the local names.
 Only the selected next state carries forward. The scoped request still sends
-the immutable workflow input. This profile does not forward arbitrary
-result objects or substitute captured values into command arguments.
+the immutable workflow input. Whole result objects and arbitrary result
+expressions are outside this profile.
 
 At most 64 combined request and repeat records may be needed along any path,
 including requests during state initialization. Each completed capture adds
@@ -235,6 +266,17 @@ export COHESIVE_STORAGE_TEST_MODEL="$(mktemp -d)/results.cohesive"
 (cd lean && lake build Examples.DurableResults && ../rust/target/debug/cohesive deployment Examples/DurableResults.lean "$COHESIVE_STORAGE_TEST_MODEL")
 (cd rust && cargo test --locked --features databases --lib live_typed_results -- --ignored)
 ```
+
+To test forwarding on a fresh database, run
+
+```sh
+export COHESIVE_STORAGE_TEST_MODEL="$(mktemp -d)/bindings.cohesive"
+(cd lean && lake build Examples.DurableBindings && ../rust/target/debug/cohesive deployment Examples/DurableBindings.lean "$COHESIVE_STORAGE_TEST_MODEL")
+(cd rust && cargo test --locked --features databases --lib live_continuation_bindings -- --ignored)
+```
+
+The test records 3 units, changes inventory to 5 during suspension and
+interrupts execution after the command commits. Recovery leaves 2 units.
 
 ## Bounded iteration
 

@@ -745,6 +745,14 @@ struct Execution<'a>(
 );
 
 impl StepExecutor<TaskError> for Execution<'_> {
+    fn invalid_command(
+        &self,
+        reason: String,
+        _: &(impl Fn(String) -> TaskError + Sync),
+    ) -> TaskError {
+        TaskError::Terminal(reason)
+    }
+
     fn immediate(&self) -> bool {
         false
     }

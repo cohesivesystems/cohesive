@@ -395,7 +395,7 @@ private def checkAuthorities (items : List IR.Ref) (position : BlockPosition) :
       | .read (root := root) .. =>
         if items.any (·.id == root.id) then
           throw s!"{root.id}: independent read inside an atomic block"
-      | .capture .. => throw "captured results cannot occur in an atomic block"
+      | .forward .. => throw "captured results cannot occur in an atomic block"
       | .someRows q _ =>
         let doc ← q.lower
         if items.any (fun item => scans item doc.definition.plan) then

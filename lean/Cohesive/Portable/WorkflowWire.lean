@@ -18,6 +18,8 @@ against the exact callee schema. Only the payload itself is open JSON. -/
 inductive Arg where
   /-- Copy a request or row field. -/
   | input : String → Arg
+  /-- Read a continuation output. -/
+  | bound : ValuePath → Arg
   /-- Value encoded by the declared contract. -/
   | lit : Lean.Json → Arg
   deriving Lean.ToJson
@@ -32,8 +34,6 @@ instance : Lean.ToJson Arguments := ⟨fun args =>
 
 /-- Exact targets and their projected operands. -/
 inductive Task where
-  /-- Bind one scalar from a present row or command decision. -/
-  | capture : String → String → Task → Task
   /-- Query existence. -/
   | someRows : IR.Ref → Arguments → Task
   /-- Point read and optional retry demand. -/
@@ -91,7 +91,9 @@ inductive Flow (Next : Type) where
   | «return» : String → Flow Next
   /-- Authored failure token. -/
   | fail : String → Flow Next
-  /-- Task and both possible successors. -/
+  /-- Project a present result onto the success edge or exit on absence. -/
+  | performInto : Task → String → Continuation → String → Flow Next
+  /-- Branch on the operation decision. -/
   | perform : Task → Next → Next → Flow Next
   /-- Branch on the shared scalar expression language. -/
   | choice : Expr String → Next → Next → Flow Next

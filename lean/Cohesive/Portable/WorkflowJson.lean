@@ -17,11 +17,11 @@ private def fieldName : Field → String
 
 private def arguments (args : Arguments) : Wire.Program.Arguments :=
   ⟨args.map fun (name, arg) => (name, match arg with
+    | .bound p => .bound p
     | .input p => .input (fieldName p)
     | .lit k v => .lit (encodeValue k v))⟩
 
 private def task : Task → Wire.Program.Task
-  | .capture name field source => .capture name field (task source)
   | .someRows q args => .someRows q (arguments args)
   | .evaluateRelation q key policy => .evaluateRelation q (fieldName key) policy
   | .invokeTransition op key args => .invokeTransition op (fieldName key) (arguments args)
@@ -49,6 +49,7 @@ private def flow : Flow result → Json
   | .advance => node .advance
   | .done outcome => node (.«return» outcome.wire)
   | .fail outcome => node (.fail outcome.wire)
+  | .performInto action field next missing => node (.performInto (task action) field next missing.wire)
   | .perform action yes no => node (.perform (task action) (flow yes) (flow no))
   | .choice p yes no =>
     node (.choice (Wire.expression (fun f => .entity (fieldName f)) p) (flow yes) (flow no))

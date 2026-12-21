@@ -25,7 +25,7 @@ impl Prepared {
                         contract, schema, ..
                     } => calls.push((contract, Some(schema))),
                     External::Publish { contract, .. } => calls.push((contract, None)),
-                    External::Wait { .. } | External::Repeat(_) => (),
+                    External::Transfer(_) | External::Wait { .. } | External::Repeat(_) => (),
                 },
                 _ => (),
             }
@@ -36,6 +36,8 @@ impl Prepared {
 
 #[cfg_attr(not(all(feature = "databases", unix)), allow(dead_code))]
 pub(super) enum External {
+    // A local continuation consumes no suspension or journal slot.
+    Transfer(String),
     Repeat(Box<recurrence::Plan>),
     Wait {
         plan: Wait<usize>,
@@ -169,13 +171,12 @@ pub(super) fn validate(
         return plan.validate(blocks, steps);
     }
     let mut seen = BTreeSet::new();
-    let mut stack = vec![(entry, BTreeSet::<&str>::new())];
+    let mut stack = vec![(entry, Environment::default())];
     while let Some((node, mut available)) = stack.pop() {
         match node {
             Node::Exit { .. } => (),
             Node::Decide(
                 Test::Predicate(_)
-                | Test::Task(_)
                 | Test::Fork {
                     recovery: Some(_), ..
                 },
@@ -184,6 +185,11 @@ pub(super) fn validate(
             ) => {
                 stack.push((yes, available.clone()));
                 stack.push((no, available));
+            }
+            Node::Decide(Test::Task(slot), yes, no) => {
+                stack.push((no, available.clone()));
+                available.success(&steps[*slot])?;
+                stack.push((yes, available));
             }
             Node::External(effect) if durable => {
                 let mut follow = |label: &str, env| -> Check<()> {
@@ -194,6 +200,7 @@ pub(super) fn validate(
                     Ok(())
                 };
                 match effect.as_ref() {
+                    External::Transfer(target) => follow(target, available)?,
                     External::Repeat(_) => {
                         return Err("recurrence must own the serial entry".into());
                     }
@@ -214,7 +221,11 @@ pub(super) fn validate(
                         }
                     },
                     External::Request {
-                        settled, yes, no, ..
+                        settled,
+                        schema,
+                        yes,
+                        no,
+                        ..
                     } => {
                         if !matches!(
                             blocks.get(&no.next.target),
@@ -223,13 +234,11 @@ pub(super) fn validate(
                             return Err("request requires an explicit refusal exit".into());
                         }
                         follow(&no.next.target, available.clone())?;
-                        if !available.insert(settled) {
-                            return Err("receipt shadowing".into());
-                        }
+                        available.bind(settled, &Kind::Text, Some(schema), ())?;
                         follow(&yes.next.target, available)?;
                     }
                     External::Publish { receipt, next, .. } => {
-                        if !available.contains(receipt.as_str()) {
+                        if available.resolve(receipt)?.receipt.is_none() {
                             return Err("publication requires a confirmed receipt".into());
                         }
                         follow(&next.target, available)?;
@@ -269,6 +278,7 @@ impl<'a> Request<'a> {
                     nodes.extend([(yes.as_ref(), earliest), (no.as_ref(), earliest)])
                 }
                 Node::External(effect) => match effect.as_ref() {
+                    External::Transfer(target) => follow(target, earliest),
                     External::Repeat(_) => (),
                     External::Request { yes, .. } => follow(&yes.next.target, earliest),
                     External::Publish { next, .. } => follow(&next.target, earliest),
@@ -330,6 +340,7 @@ impl<'a> Request<'a> {
             };
             let key = format!("{}:{}:serial:{index}", app.revision, journal.instance);
             let work = match effect {
+                External::Transfer(_) => unreachable!("local transfer handled by walk"),
                 External::Repeat(plan) => {
                     use recurrence::Decision;
                     let target = match cursor.decide(plan, &self.input, &frame) {
@@ -358,7 +369,7 @@ impl<'a> Request<'a> {
                             journal.saved = rest;
                             // The next body execution owns a disjoint receipt range.
                             frame.base += self.program.steps.len();
-                            frame.results.clear();
+                            frame.results = Environment::default();
                             label
                         }
                     };
@@ -412,8 +423,12 @@ impl<'a> Request<'a> {
                 } => Pending::Event {
                     key,
                     event: contract.clone(),
-                    receipt: match frame.results.get(receipt) {
-                        Some(Value::Text(token)) => token.clone(),
+                    receipt: match frame.results.resolve(receipt).map_err(invalid)? {
+                        environment::Entry {
+                            receipt: Some(_),
+                            value: Value::Text(token),
+                            ..
+                        } => token.clone(),
                         _ => return Err(invalid("missing receipt".into())),
                     },
                 },
@@ -431,7 +446,12 @@ impl<'a> Request<'a> {
             journal.saved = rest;
             let edge = match (effect, result) {
                 (
-                    External::Request { yes, settled, .. },
+                    External::Request {
+                        yes,
+                        settled,
+                        schema,
+                        ..
+                    },
                     Observation::Settle {
                         case,
                         receipt: Some(token),
@@ -439,7 +459,13 @@ impl<'a> Request<'a> {
                 ) if *case == yes.case_id && !token.is_empty() => {
                     frame
                         .results
-                        .insert(settled.clone(), Value::Text(token.clone()));
+                        .bind(
+                            settled,
+                            &Kind::Text,
+                            Some(schema),
+                            Value::Text(token.clone()),
+                        )
+                        .map_err(invalid)?;
                     &yes.next
                 }
                 (

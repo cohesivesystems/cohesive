@@ -60,11 +60,14 @@ cases and collections. They cannot evaluate arbitrary code at dispatch. -/
 inductive Argument where
   /-- Read from the invocation or current row. -/
   | input (field : Field)
+  /-- Read a continuation output. -/
+  | bound (path : ValuePath)
   /-- Preserve the contract needed to interpret the literal. -/
   | lit (kind : Contract) (value : Value kind)
 
 instance : BEq Argument where
   beq
+    | .bound a, .bound b => a == b
     | .input a, .input b => a == b
     | .lit k a, .lit l b => if h : l = k then sameValue k a (h ▸ b) else false
     | _, _ => false
@@ -74,8 +77,6 @@ abbrev Arguments := List (String × Argument)
 
 /-- A linked operation with success and absence or rejection outcomes. -/
 inductive Task where
-  /-- Bind one scalar from a present row or command decision. -/
-  | capture (name field : String) (source : Task)
   /-- Test whether a catalog query returned any rows. -/
   | someRows (query : Ref) (args : Arguments)
   /-- Read a single entity with an optional retry policy. -/
@@ -132,7 +133,9 @@ inductive Flow (result : EnumSchema) where
   | done (outcome : Case result)
   /-- Authored failure, distinct from a runtime fault. -/
   | fail (outcome : Case result)
-  /-- Branch on one operation's outcome. -/
+  /-- Project a present result onto the success edge or exit on absence. -/
+  | performInto (action : Task) (field : String) (next : Continuation) (missing : Case result)
+  /-- Branch on the operation decision. -/
   | perform (action : Task) (yes no : Flow result)
   /-- Select one successor by a pure predicate. -/
   | choice (test : Test .flag) (yes no : Flow result)

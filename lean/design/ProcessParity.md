@@ -61,11 +61,14 @@ does not imply execution of its general effect form.
   excluded zero unchanged observations and allowed values at or above
   the repeat budget. Lean and Rust now follow the
   [C# validator](../../src/Cohesive.Processes/IR/ProcessDefinitionValidator.cs).
-* [Captured results](../../rust/RECOVERY.md#captured-values) cover selected
-  point columns, command decisions and accepted receipt tokens in stateful
-  recurrence. `live_typed_results` changes the source during suspension and
-  interrupts command journaling after commit. General structured result
-  forwarding and arbitrary expression evaluation remain open.
+* [Continuation bindings](../../rust/RECOVERY.md#captured-values) carry
+  selected point columns and command decisions on the producing edge.
+  The Rust serial interpreter checks scalar command arguments and recurrence
+  inputs in the same environment. Accepted request receipts keep their
+  nominal contracts. `live_continuation_bindings` and `live_typed_results`
+  cover source changes during suspension and interruption after commit.
+  Structured outputs, general expressions and propagation through joins
+  remain open.
 * Prioritize typed result forwarding into subsequent operations,
   general child ownership, cancellation, reply and multi-source selection.
   Compare identical traces before claiming parity. Migration of in-flight

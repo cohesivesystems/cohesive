@@ -1414,6 +1414,8 @@ pub(in crate::plan) mod process {
     #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
     #[serde(deny_unknown_fields)]
     pub(crate) enum Arg {
+        #[serde(rename = "bound")]
+        Bound(ValuePath),
         #[serde(rename = "input")]
         Input(String),
         #[serde(rename = "lit")]
@@ -1495,6 +1497,8 @@ pub(in crate::plan) mod process {
         One(String, String, String, Box<Self>),
         #[serde(rename = "perform")]
         Perform(Task, Box<Self>, Box<Self>),
+        #[serde(rename = "performInto")]
+        PerformInto(Task, String, Continuation, String),
         #[serde(rename = "return")]
         Return(String),
         #[serde(rename = "rollback")]
