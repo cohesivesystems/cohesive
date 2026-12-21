@@ -1,21 +1,29 @@
 //! Compile the single-occurrence fragment. The source is checked against
 //! the pinned publisher, and only the selected row is in scope at the sink.
 use super::{
-    Bindings, Body, Catalog, Check, Expr, Kind, Row, Shape, Value, application::Action,
-    codec::Emission, expect, infra, runtime::NamedEvent, transitions::payload, valid_id,
+    Bindings, Body, Catalog, Check, Expr, Kind, Row, Shape, Value,
+    application::Action,
+    codec::{ComputationSpec, Emission},
+    computation::ComputationPlan,
+    expect, infra,
+    runtime::NamedEvent,
+    transitions::payload,
+    valid_id,
 };
 use crate::Application;
 use serde_json::{Value as Json, json};
+use std::{collections::BTreeMap, sync::Arc};
+
+/// A deployment has one exact definition per operator ID. Equal uses share
+/// prepared slots while retaining independent delivery and settlement.
+pub(crate) type Operators<'a> = BTreeMap<&'a str, (&'a ComputationSpec, Arc<ComputationPlan>)>;
 
 #[derive(Clone)]
 pub(crate) struct Flow {
     pub(crate) operation: usize,
     pub(crate) execution: infra::FlowExecution,
     producer: Option<usize>,
-    source: Shape,
-    enums: Catalog,
-    predicate: Expr<usize>,
-    columns: Vec<Expr<usize>>,
+    computation: Arc<ComputationPlan>,
     key: Option<usize>,
     arguments: Vec<(String, Expr<usize>)>,
 }
@@ -73,7 +81,11 @@ impl Flow {
         Ok(())
     }
 
-    pub(crate) fn link(app: &Application, spec: &infra::FlowPlan) -> Check<Self> {
+    pub(crate) fn link<'a>(
+        app: &Application,
+        spec: &'a infra::FlowPlan,
+        operators: &mut Operators<'a>,
+    ) -> Check<Self> {
         use infra::Stream;
         let resolve = |target: &super::Target| {
             app.ops
@@ -81,7 +93,7 @@ impl Flow {
                 .position(|op| op.id == target.id && op.revision == target.revision)
                 .ok_or_else(|| format!("unknown operation {}@{}", target.id, target.revision))
         };
-        let (source, enums, producer) = match &spec.stream {
+        let (source, mut enums, producer) = match &spec.stream {
             Stream::Changes(_) => {
                 return Err("complete changes require a maintenance subscription".into());
             }
@@ -111,53 +123,66 @@ impl Flow {
                 None,
             ),
         };
-        let empty = Shape(Vec::new());
-        let input = Bindings {
-            state: &source,
-            command: &empty,
-            enums: &enums,
-            arithmetic: false,
+        let definition = &spec.computation;
+        let id = definition.target.id.as_str();
+        let computation = if let Some((prior, plan)) = operators.get(id) {
+            if *prior != definition {
+                return Err(format!("conflicting computation '{id}'"));
+            }
+            Arc::clone(plan)
+        } else {
+            let plan = Arc::new(
+                ComputationPlan::prepare(definition.clone())
+                    .map_err(|e| format!("{id}@{}: {e}", definition.target.revision))?,
+            );
+            operators.insert(id, (definition, Arc::clone(&plan)));
+            plan
         };
-        let predicate = input.checked(spec.selection.predicate.clone(), Kind::Flag)?;
-        let mut selected = Shape(Vec::new());
-        let mut columns = Vec::new();
-        for (name, expr) in &spec.selection.columns {
-            let (bound, kind) = input.bind(expr.clone())?;
-            selected.0.push((name.clone(), kind));
-            columns.push(bound);
+        if source != computation.input {
+            return Err(format!("{id}: computation input does not match stream"));
         }
-        selected.validate(&enums, false)?;
+        for (_, kind) in &source.0 {
+            if let Kind::Enum(name) = kind
+                && enums.get(name) != computation.enums.get(name)
+            {
+                return Err(format!("{id}: incompatible source enum '{name}'"));
+            }
+        }
+        let selected = &computation.output;
         let operation = resolve(&spec.operation)?;
-        let (key, shape) = match (&app.ops[operation].action, &spec.key) {
+        let (key, shape, destination) = match (&app.ops[operation].action, &spec.key) {
             (Action::Command(op), Some(name)) => {
                 let (slot, kind) = selected.resolve(name)?;
                 expect(kind, Kind::Text)?;
-                for (_, kind) in &selected.0 {
-                    if let Kind::Enum(id) = kind
-                        && op.enums.contains_key(id)
-                        && op.enums.get(id) != enums.get(id)
-                    {
-                        return Err("incompatible flow enum".into());
-                    }
-                }
-                (Some(slot), &op.command)
+                (Some(slot), &op.command, Some(&op.enums))
             }
-            (Action::Workflow(w), None) => (None, &w.input),
+            (Action::Workflow(w), None) => (None, &w.input, None),
             _ => return Err("expected keyed command or workflow flow destination".into()),
         };
+        // Sink expressions may refer to application enum literals that the
+        // pure operator never uses. Keep those out of its standalone pin.
+        for (id, schema) in computation
+            .enums
+            .iter()
+            .chain(destination.into_iter().flatten())
+        {
+            if enums.get(id).is_some_and(|prior| prior != schema) {
+                return Err(format!("incompatible flow enum '{id}'"));
+            }
+            enums.entry(id.clone()).or_insert_with(|| schema.clone());
+        }
         let output = Bindings {
-            state: &selected,
-            ..input
+            state: selected,
+            command: &Shape(Vec::new()),
+            enums: &enums,
+            arithmetic: false,
         };
         let arguments = output.projection("flow", spec.arguments.clone(), shape)?;
         Ok(Self {
             execution: spec.execution.clone(),
             producer,
             operation,
-            source,
-            enums,
-            predicate,
-            columns,
+            computation,
             key,
             arguments,
         })
@@ -187,15 +212,9 @@ impl Flow {
                 serde_json::from_value(raw).map_err(|_| "expected update row")?
             }
         };
-        let source = self.source.read(fields, &self.enums)?;
-        if !self.predicate.test(&source, &[])? {
+        let Some(selected) = self.computation.select(fields)? else {
             return Ok(Work::Filtered);
-        }
-        let selected = self
-            .columns
-            .iter()
-            .map(|e| e.eval(&source, &[]))
-            .collect::<Check<Row>>()?;
+        };
         let args = json!(payload(&self.arguments, &selected, &Vec::new())?);
         match &app.ops[self.operation].action {
             Action::Command(op) => {
@@ -242,12 +261,34 @@ mod tests {
             "execution":{"batchSize":16,"idleMs":50,"retryMs":25,"maxRetryMs":1000},
             "realization":{"connection":"primary","variant":serde_json::from_str::<Json>(infra::RETAINED_COMMANDS).unwrap()},
             "operation":{"id":"fulfillment/release","revision":1},
-            "selection":{"predicate":{"le":[{"lit":0},{"entity":"quantity"}]},
-                         "columns":[["item",{"entity":"sku"}],["units",{"entity":"quantity"}]]},
+            "computation":{"profile":super::super::codec::COMPUTATION_PROFILE,
+                "target":{"id":"test/operator","revision":1},
+                "input":[["sku","text"],["quantity","integer"]],
+                "output":[["item","text"],["units","integer"]],"enums":[],
+                "body":{"predicate":{"le":[{"lit":0},{"entity":"quantity"}]},
+                         "columns":[["item",{"entity":"sku"}],["units",{"entity":"quantity"}]]}},
             "key":"item","arguments":[["quantity",{"entity":"units"}]]
         }))
         .unwrap();
-        let plan = Flow::link(&app, &spec).unwrap();
+        let mut operators = Operators::new();
+        let plan = Flow::link(&app, &spec, &mut operators).unwrap();
+        let mut sibling = spec.clone();
+        sibling.target.id = "test/other".into();
+        let other = Flow::link(&app, &sibling, &mut operators).unwrap();
+        assert!(Arc::ptr_eq(&plan.computation, &other.computation));
+        let standalone = crate::package(&json!(spec.computation).to_string()).unwrap();
+        let detached = ComputationPlan::load(standalone.as_bytes()).unwrap();
+        assert_eq!(plan.computation.explain(), detached.explain());
+        let mut conflict = spec.clone();
+        conflict.computation.body.predicate = Expr::Lit(Value::Flag(true));
+        assert!(
+            matches!(Flow::link(&app, &conflict, &mut operators), Err(e) if e.contains("conflicting computation"))
+        );
+        let mut wrong = spec.clone();
+        wrong.computation.input.0.swap(0, 1);
+        assert!(
+            matches!(Flow::link(&app, &wrong, &mut Operators::new()), Err(e) if e.contains("input does not match stream"))
+        );
         let prepare = |sku: &str, n: i64| {
             plan.prepare(&app,&spec.stream,json!({
             "type":"fulfillment/stock-reserved","revision":1,"payload":{"sku":sku,"quantity":n}
@@ -268,7 +309,7 @@ mod tests {
         spec.stream =
             serde_json::from_value(json!({"changes":{"id":"orders","revision":1}})).unwrap();
         assert!(
-            matches!(Flow::link(&app, &spec), Err(reason) if reason.contains("maintenance subscription"))
+            matches!(Flow::link(&app, &spec, &mut Operators::new()), Err(reason) if reason.contains("maintenance subscription"))
         );
     }
 }

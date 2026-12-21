@@ -81,24 +81,14 @@ def direction (r : RelationalFlow) : Flow.Declaration :=
   { target := r.target, origin := producer, destination := r.action.operation
     connection := .through stream, requires := r.requires, location := r.location }
 
+/-- Inline stages receive a flow-local identity. An explicitly bound operator
+keeps its own name and revision across consumers. -/
+def computation (r : RelationalFlow) : Computation.Definition r.relation.source.fields r.relation.result :=
+  ⟨r.relation.operator?.getD r.target, r.relation.transform⟩
+
 /-- Immutable graph sites contributed to a deployment by this flow. -/
 def site (r : RelationalFlow) : FlowSite :=
-  ⟨r.target, r.relation.source, r.action.operation, r.location⟩
-
-/-- Inspection uses the existing expression encoding for both the scan
-predicate and the relational projection. -/
-structure Selection where
-  /-- Source row predicate, evaluated before any destination expression. -/
-  predicate : Wire.Expr String
-  /-- Named projected fields. -/
-  columns : List (String × Wire.Expr String)
-  deriving Lean.ToJson
-
-/-- Lower a source-independent row selection for both application flows
-and timer-driven endpoint projections. -/
-def Selection.lower (stage : Transform input output) : IR.Lower Selection := do
-  let test ← IR.Transition.invariant stage.predicate
-  return ⟨Wire.expression Wire.Expr.entity test, ← Interaction.projection stage.project.record⟩
+  ⟨r.target, r.relation.source, r.computation.ports, r.action.operation, r.location⟩
 
 /-- One exact flow with the reference interpretation of its payload mapping. -/
 structure Route where
@@ -112,11 +102,11 @@ structure Route where
   /-- Inspection projection of the admitted expression in the shared wire vocabulary. -/
   mapping : Mapping
   /-- Checked source computation before the destination mapping. -/
-  selection : Selection
+  computation : Wire.ComputationSpec
 
 instance : Lean.ToJson Route where
   toJson r := .mkObj [("flow", Lean.toJson r.flow), ("partition", .str r.partition),
-    ("relation", Lean.toJson r.selection),
+    ("computation", Lean.toJson r.computation),
     ("projection", Lean.toJson r.mapping)]
 
 /-- All public and private computation sites and the corresponding routes. -/
@@ -145,12 +135,17 @@ def Application.linkFlows (app : Application) (rs : List RelationalFlow) :
   let graph ← InteractionGraph.derive program (flows := rs.map RelationalFlow.site)
   let directions ← (graph.linkFlows (rs.map (·.direction))).mapError (Lean.toJson · |>.compress)
   let mut routes := #[]
+  let mut definitions : Std.TreeMap String Wire.ComputationSpec := {}
   for r in rs, flow in directions do
     let (mapping, _) ← (r.action.mapping.run {}).mapError fun err =>
       s!"{r.location}: {r.target.id}: {err}"
-    let (selection, _) ← ((RelationalFlow.Selection.lower r.relation.transform).run {}).mapError fun err =>
+    let operator ← r.computation.lower.mapError fun err =>
       s!"{r.location}: {r.target.id}: {err}"
-    routes := routes.push (⟨flow, app.partition, r, mapping, selection⟩ : RelationalFlow.Route)
+    let key := operator.target.id
+    if let some prior := definitions[key]? then
+      unless Lean.toJson prior == Lean.toJson operator do throw s!"{r.location}: conflicting computation '{key}'"
+    definitions := definitions.insert key operator
+    routes := routes.push (⟨flow, app.partition, r, mapping, operator⟩ : RelationalFlow.Route)
   return ⟨graph, routes⟩
 
 namespace RelationalFlow

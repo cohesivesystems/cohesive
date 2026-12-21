@@ -533,12 +533,12 @@ def classifyDemand := relation fun fact : StockReserved.fields => {
   select { sku := fact.sku, units := fact.quantity, bulk := 10 <= fact.quantity }
 }
 
-/-- The same classification is available for temporal and snapshot queries. -/
-def demandSamples := reservationEvents.through classifyDemand
+def classifier := computation "restock/classify" 1 classifyDemand
+def demandSamples := classifier.events StockReserved takeStock
 
 /-- The destination sees just the selected fields. -/
 def samples := flow "restock/samples" 1
-  from reservationEvents through classifyDemand as sample
+  from demandSamples as sample
   to recordDemand(sample.sku) { units := sample.units, bulk := sample.bulk }
   requires { delivery := .atLeastOnce, settlement := .commandOnce }
 
@@ -571,6 +571,48 @@ rejection even after successful input validation. The example processes
 events in emission order for simulation. Independent consumers cannot assume
 the other one has finished.
 
+### Run a computation without a channel
+
+The [classifier](../Examples/Shared/Classification.lean) has its own identity
+and revision. Its [definition](../Cohesive/Portable/RowComputation.lean) pairs
+that reference with a typed `Transform`. Lean infers both ports from the body.
+Use `classifier.ports` for graph analysis, `classifier.eval` for the reference
+semantics and `classifier.exportComputation` for standalone execution.
+The [export entry](../Examples/DemandClassifier.lean) needs no application.
+
+Run these commands from `lean/` with the Rust binaries on your path.
+
+```sh
+cohesive computation Examples/DemandClassifier.lean /tmp/classifier.cohesive
+cohesive-runtime computation /tmp/classifier.cohesive explain
+echo '{"sku":"widget","quantity":12}' | cohesive-runtime computation /tmp/classifier.cohesive eval
+echo '{"sku":"NONSTOCK","quantity":12}' | cohesive-runtime computation /tmp/classifier.cohesive eval
+```
+
+The first row produces `{"bulk":true,"sku":"widget","units":12}`. The second
+produces `null` because the predicate filters it out. A missing or ill-typed
+field fails the invocation. As with other Lean record inputs, the decoder
+ignores extra input fields. Definition fields are strict.
+
+In [#1259](https://github.com/cohesivesystems/cohesive/issues/1259) the
+`row-selection/1` profile covers one flat input, a predicate and an ordered
+projection producing zero or one row. It supports text, flags, signed 64-bit
+integers and declared enums. Arithmetic, joins, durable state, effects and
+scheduling are outside this profile. `explain` reports the target, profile,
+ordered layouts, enum definitions and a SHA-256 fingerprint of the typed
+definition including the body. Reordering JSON object keys preserves this
+fingerprint. Changing column order or the predicate changes it. The artifact
+envelope separately checks the bytes being loaded.
+
+This follows the C# [execution document](../../src/Cohesive/Execution/ExecutionDefinitionDocument.cs)
+and [catalog](../../src/Cohesive/Execution/ExecutionDefinitionDocumentCatalog.cs)
+distinction between a definition and an installed interpreter. The current
+Lean deployment embeds definitions directly. [Rust](../../rust/src/plan/computation.rs)
+prepares one plan per operator ID per deployment and rejects reuse with a
+different revision or body. There is no external catalog or cross-deployment
+revision registry. Identical definitions share compiled field slots. Each
+flow keeps its own destination, receipts, retries and checkpoint.
+
 ### Reuse a transformation before binding it
 
 A [Transform](../Cohesive/Relations/Mapping.lean) takes input and output
@@ -600,12 +642,16 @@ The [composition tests](../Examples/Proofs/Composition.lean) compare executable
 bindings for an inline relation and its named equivalent. Equivalent results
 alone do not imply identical serialized expressions for arbitrary rewrites.
 
-Each named flow gets one fused transformation site in the graph. It includes
-the final argument projection, so the predicate can read the original fact
-while the destination mapping sees only the selected columns. Two named
-compositions can share both outer ports and still settle independently.
-Sharing a transformation in Lean does not allocate a queue, establish a
-checkpoint between stages or cause the host to cache intermediate rows.
+Each flow has a `transform` site with an `evaluates` edge to an `operator`
+node. The operator sees the original fact. The destination mapping sees only
+the selected columns. Use `classifier.events` for an emitted fact or
+`operator.scan` for a compatible change stream. Inline transformations
+inherit the flow ID and revision in the operator namespace. Appending a
+further `through` fuses a new body and drops the earlier operator identity.
+Name the composed transform with `computation` to share it explicitly.
+
+The edge represents local evaluation. It adds no queue, checkpoint or
+intermediate row cache. The channel driver still owns delivery and settlement.
 Multi-input joins, stateful windows and feedback need additional execution
 semantics and remain outside this single-occurrence fragment.
 
@@ -617,8 +663,10 @@ Use `Application.linkFlows` on authored `RelationalFlow` values in place of
 under `Cohesive`. The `flow … from … to …` syntax still works.
 `InteractionGraph.linkFlows` continues to support direct port connections.
 Inspection now exposes `flow.source`, `flow.sink`, `declaration.location`
-and the `transform` site. The lowered deployment still uses the existing
-`postgres-serial/14` selection, command key and argument expressions.
+and the `transform` site. Re-export older deployments for `postgres-serial/15`.
+The `computation` document replaces the inline `selection`. The flow still
+owns the command key and argument expressions. This changes durable flow
+pins, so plan an [explicit migration or fresh store](../../rust/RECOVERY.md#execution-policy-and-channel-evidence).
 
 ### Which observations count?
 

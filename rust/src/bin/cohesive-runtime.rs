@@ -71,6 +71,20 @@ async fn subscription(
 async fn main() -> Result<(), String> {
     let start = Instant::now();
     let args: Vec<_> = env::args().skip(1).collect();
+    if let [cmd, path, rest @ ..] = args.as_slice()
+        && cmd == "computation"
+    {
+        let plan = cohesive_host::ComputationPlan::load(&read_file(path)?)?;
+        let value = match rest {
+            [op] if op == "explain" => plan.explain(),
+            [op] if op == "eval" => plan
+                .evaluate(&delivery()?)?
+                .unwrap_or(serde_json::Value::Null),
+            _ => return Err("expected computation FILE explain|eval".into()),
+        };
+        println!("{value}");
+        return Ok(());
+    }
     #[cfg(feature = "databases")]
     if let [cmd, path, rest @ ..] = args.as_slice()
         && cmd == "subscription"

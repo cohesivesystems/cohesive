@@ -16,7 +16,7 @@ namespace Cohesive.Infra
 open Portable
 
 /-- Changes to the executable deployment contract require a new profile. -/
-def deploymentProfile := "postgres-serial/14"
+def deploymentProfile := "postgres-serial/15"
 
 /-- Bound the number of ordered inputs expanded for one physical address. -/
 def partitionLimit : Nat := 8
@@ -572,7 +572,7 @@ structure FlowPlan where
   /-- Coherent physical evidence for this binding. -/
   realization : FlowRealization
   /-- Fused predicate and named columns over the source row. -/
-  selection : RelationalFlow.Selection
+  computation : Wire.ComputationSpec
   /-- Exact transition or workflow. -/
   operation : IR.Ref
   /-- Result field selecting a command key. Workflows have no key. -/
@@ -643,7 +643,7 @@ private def Deployment.prepareFlows (d : Deployment) : Except String (List FlowP
     if route.mapping.key.isNone && (d.infrastructure.processes matches .hostLocal) then
       throw s!"{decl.target.id}: flow workflow requires durable admission"
     plans := plans.push (⟨decl.target, route.composition.relation.source, decl.requires,
-      binding.execution, ⟨primary.connection, selected⟩, route.selection,
+      binding.execution, ⟨primary.connection, selected⟩, route.computation,
       operation, route.mapping.key, route.mapping.arguments⟩ : FlowPlan)
   return plans.toList
 

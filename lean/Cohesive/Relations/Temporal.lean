@@ -1,4 +1,4 @@
-import Cohesive.Portable.Computation
+import Cohesive.Portable.RowComputation
 import Cohesive.Relations.Plan
 
 /-!
@@ -191,24 +191,46 @@ structure StreamRelation where
   result : Shape
   /-- Fused source-independent computation, shared with snapshot queries. -/
   transform : Transform source.fields result
+  /-- Name of this whole transformation, if bound as an independent operator.
+  Further fusion produces a different body and therefore drops this name. -/
+  operator? : Option IR.Ref
 
 namespace StreamRelation
 
 /-- Read the original stream with no projection loss. -/
 def scan (s : Stream) : StreamRelation :=
-  ⟨s, none, s.fields, .identity _⟩
+  ⟨s, none, s.fields, .identity _, none⟩
 
 /-- Scan one exact publisher and require event membership during elaboration. -/
 def events {root : Entity s} {cmd : Schema} {result : EnumSchema} {es : List EventContract}
     (event : EventContract) (producer : Transition root cmd result (.named es))
     (_ : event ∈ es := by decide) : StreamRelation :=
   ⟨.published event (some ⟨producer.id, producer.revision⟩), some (.mutation (.command producer)),
-    event.fields, .identity _⟩
+    event.fields, .identity _, none⟩
+
+end StreamRelation
+
+/-- Bind a named operator to a change stream. A publication used by a
+durable flow also needs its producing command, supplied by `events`. -/
+def InteractionGraph.Computation.Definition.scan (s : Stream)
+    (c : InteractionGraph.Computation.Definition s.fields out) : StreamRelation :=
+  { StreamRelation.scan s with result := out, transform := c.body, operator? := some c.target }
+
+/-- Bind an independently executable operator directly to a typed publication.
+Only the stream carries the publisher identity and temporal coordinates. -/
+def InteractionGraph.Computation.Definition.events {root : Entity s} {cmd : Schema}
+    {result : EnumSchema} {es : List EventContract}
+    (e : EventContract) (c : InteractionGraph.Computation.Definition e.fields out)
+    (producer : Transition root cmd result (.named es))
+    (h : e ∈ es := by decide) : StreamRelation :=
+  { StreamRelation.events e producer h with result := out, transform := c.body, operator? := some c.target }
+
+namespace StreamRelation
 
 /-- Attach a reusable transformation without changing the original publisher,
 identity or temporal coordinates of surviving rows. -/
 def through (r : StreamRelation) (stage : Transform r.result out) : StreamRelation :=
-  ⟨r.source, r.publisher, out, r.transform.compose stage⟩
+  ⟨r.source, r.publisher, out, r.transform.compose stage, none⟩
 
 /-- Inline relational syntax and named stages use one composition rule. -/
 def select (r : StreamRelation) (keep : Expr r.result .nil flag)

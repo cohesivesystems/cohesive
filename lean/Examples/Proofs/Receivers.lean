@@ -68,6 +68,8 @@ private def simulate (qty : Int) (pending : Bool) : Except String (Array Outcome
   p.flows.size == 2 && (channel.assess p.flows).toOption.any (·.selected?.isNone) &&
   ((Cohesive.Infra.retainedChannel deployment.infrastructure.processes).assess p.flows).toOption.any (·.selected?.isSome) &&
   (p.graph.incoming consumer).any (·.origin == .event StockReserved) &&
+  p.graph.computations.contains classifier.ports &&
+  (p.graph.outgoing consumer).any (fun e => e.use == .evaluates && e.destination == .operator classifier.target) &&
   (p.graph.outgoing consumer).any (·.destination == .transition recordDemand)
 
 private def rejected (fact : Occurrence) (problem : Problem) : Bool :=

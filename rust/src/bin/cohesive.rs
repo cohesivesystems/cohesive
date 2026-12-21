@@ -203,7 +203,8 @@ async fn drive() -> Result<(), String> {
             || selection.is_empty()
                 && matches!(
                     mode.as_str(),
-                    "schedule"
+                    "computation"
+                        | "schedule"
                         | "query"
                         | "deployment"
                         | "migration"
@@ -229,6 +230,8 @@ async fn drive() -> Result<(), String> {
             cohesive_host::SubscriptionWorker::load(artifact.as_bytes())?;
             #[cfg(not(feature = "databases"))]
             return Err("subscription requires the databases feature".into());
+        } else if mode == "computation" {
+            cohesive_host::ComputationPlan::load(artifact.as_bytes())?;
         } else if mode == "deployment" {
             #[cfg(feature = "databases")]
             cohesive_host::PostgresDeployment::load(artifact.as_bytes())?;
@@ -251,7 +254,7 @@ async fn drive() -> Result<(), String> {
     }
     const DEFAULT_ENTRY: &str = "Examples/Fleet.lean";
     let usage = format!(
-        "usage: cohesive dev|verify|build [--browser] [--framed] [{DEFAULT_ENTRY}] [fleet.cohesive (build only)] or cohesive dev ENTRY DEPLOYMENT PINS or cohesive types|inspect|preview-data FILE or cohesive workflow-types|view-types DEPLOYMENT or cohesive schedule|query|deployment|migration|mapping|mapping-update|mapping-backfill ENTRY FILE or cohesive subscription ENTRY FILE [--placement NAME]"
+        "usage: cohesive dev|verify|build [--browser] [--framed] [{DEFAULT_ENTRY}] [fleet.cohesive (build only)] or cohesive dev ENTRY DEPLOYMENT PINS or cohesive types|inspect|preview-data FILE or cohesive workflow-types|view-types DEPLOYMENT or cohesive computation|schedule|query|deployment|migration|mapping|mapping-update|mapping-backfill ENTRY FILE or cohesive subscription ENTRY FILE [--placement NAME]"
     );
     let Some(mode) = args.first() else {
         return Err(usage);

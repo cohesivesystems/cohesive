@@ -25,8 +25,15 @@ async fn live_relational_flows() {
         ("/0/operation/revision", json!(2)),
         ("/0/key", json!("units")),
         ("/0/stream/published/1", Json::Null),
-        ("/0/selection/predicate", json!({"lit":1})),
-        ("/0/selection/columns/1/1", json!({"command":"quantity"})),
+        ("/0/computation/profile", json!("unknown")),
+        ("/0/computation/target", json!(["restock/classify", 1])),
+        ("/0/computation/target/revision", json!(0)),
+        ("/0/computation/output/0/1", json!("flag")),
+        ("/0/computation/body/predicate", json!({"lit":1})),
+        (
+            "/0/computation/body/columns/1/1",
+            json!({"command":"quantity"}),
+        ),
         ("/0/arguments/0/1", json!({"entity":"quantity"})),
         ("/0/requires/settlement", json!("admissionOnce")),
         ("/1/requires/settlement", json!("commandOnce")),
@@ -58,12 +65,21 @@ async fn live_relational_flows() {
         *bad["flows"].pointer_mut(path).unwrap() = invalid;
         assert!(load(&bad).is_err(), "{path}");
     }
+    let mut conflicting = spec.clone();
+    conflicting["flows"][1]["computation"]["target"] =
+        spec["flows"][0]["computation"]["target"].clone();
+    assert!(
+        load(&conflicting)
+            .err()
+            .unwrap()
+            .contains("conflicting computation")
+    );
     let mut cycle = spec.clone();
     cycle["flows"][0]["operation"] = spec["flows"][0]["stream"]["published"][1].clone();
     cycle["flows"][0]["arguments"] = json!([["quantity",{"entity":"units"}]]);
     assert!(load(&cycle).err().unwrap().contains("feedback"));
     let mut changed = spec.clone();
-    changed["flows"][0]["selection"]["predicate"] = json!({"lit":true});
+    changed["flows"][0]["computation"]["body"]["predicate"] = json!({"lit":true});
     assert!(
         load(&changed)
             .unwrap()

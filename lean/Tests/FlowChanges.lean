@@ -21,8 +21,9 @@ private def inspectOrder : Workflow Benchmark.Key Lookup :=
 private def moved := relation fun move : reassignments.fields => {
   select { orderId := move.orderId }
 }
+private def owner := computation "warehouse/owner" 1 moved
 private def review := flow "warehouse/check-order" 1
-  from reassignments through moved to inspectOrder
+  from (owner.scan reassignments) to inspectOrder
   requires { delivery := .atLeastOnce, settlement := .admissionOnce }
 
 private def service : Application :=

@@ -90,6 +90,8 @@ inductive Use where
   | subscribes (producer : Option Ref) (maintenance : Storage.Maintenance)
   /-- Route one exact stream to its relational computation. -/
   | receives (stream : Storage.Stream)
+  /-- A flow invokes a pure row operator locally, without another delivery. -/
+  | evaluates
   /-- Entity to a maintained point projection. -/
   | maintains (maintenance : Storage.Maintenance)
   deriving BEq, Lean.ToJson
@@ -410,7 +412,7 @@ private def interfaces (app : IR.Application.Definition) (edges : Array Edge)
     let a := e.origin
     let b := e.destination
     match e.use with
-    | .owns => pure ()
+    | .owns | .evaluates => pure ()
     | .reads =>
       if let .definition .query _ := a then
         -- The dependency follows the scan. Observations flow back to the query.
@@ -451,9 +453,10 @@ private def interfaces (app : IR.Application.Definition) (edges : Array Edge)
 
 private def finish (app : IR.Application.Definition) (build : Build Unit)
     (streams : List Storage.StreamView := []) (views : List IR.Materialization := [])
-    (request : Option RequestContract := none) : InteractionGraph :=
+    (request : Option RequestContract := none)
+    (operators : List Computation := []) : InteractionGraph :=
   let edges := (build.run #[]).2
-  let cs := ((interfaces app edges streams views request).run #[]).2
+  let cs := ((interfaces app edges streams views request).run operators.eraseDups.toArray).2
   let vertices := cs.toList.map (·.node) ++ edges.toList.flatMap fun e => [e.origin, e.destination]
   ⟨app.target, vertices.eraseDups.toArray, edges, cs⟩
 
@@ -464,6 +467,8 @@ structure FlowSite where
   flow : Ref
   /-- Publication or change projection supplying the relational input. -/
   stream : Storage.Stream
+  /-- Structural ports derived from the executable definition. -/
+  operator : Computation
   /-- Operation invoked after projection. -/
   operation : Node
   /-- Location of the mapping declaration. -/
@@ -485,12 +490,13 @@ def derive (app : IR.Application.Definition) (streams : List Storage.StreamView 
   let views := stored.reverse ++ views
   for r in flows do app.checkStream r.stream
   let subscriptions ← consumers app streams views (flows.map (·.stream))
-  return finish app (streams := streams) (views := views) do
+  return finish app (streams := streams) (views := views) (operators := flows.map (·.operator)) do
     operations app
     modify (· ++ subscriptions)
     for r in flows do
       let site : Site := { source := some r.source }
       site.add (.stream r.stream) (.receives r.stream) (.transform r.flow)
+      site.add (.transform r.flow) .evaluates r.operator.node
       site.add (.transform r.flow) .calls r.operation
 
 end InteractionGraph

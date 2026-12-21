@@ -29,6 +29,7 @@ use plan::Plan;
 pub use plan::rooted::MappingWriter;
 pub use plan::{
     application::Application,
+    computation::ComputationPlan,
     package,
     query::{PhysicalPlan, QueryPlan},
     rooted::{BackfillPlan, MigrationPlan, RootedPlan, UpdatePlan},

@@ -12,6 +12,7 @@ export PATH="$out/release:$PATH"
   for entry in Examples/*.lean; do
     name="$(basename "$entry" .lean | tr '[:upper:]' '[:lower:]')"
     case "$name" in
+      demandclassifier) cohesive computation "$entry" "$out/$name.cohesive" ;;
       freighthttp) lake env lean --run "$entry" > "$out/freight-http.json" ;;
       atomic|batched|byscopesku|bysku|durablefulfillment|durablemixed|import|invoke|mixed|mixedsaga|receivers|remainder|saga|scoped|serialized)
         cohesive deployment "$entry" "$out/$name.cohesive" ;;

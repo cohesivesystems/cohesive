@@ -236,6 +236,9 @@ impl PostgresDeployment {
             &spec.materialized_gets,
             &fingerprint,
         )?;
+        if value["flows"] != json!(spec.flows) {
+            return Err("malformed deployment flows".into());
+        }
         if spec.flows.as_ref().is_some_and(Vec::is_empty) {
             return Err("empty flow binding".into());
         }

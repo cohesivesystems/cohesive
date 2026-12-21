@@ -61,11 +61,35 @@ private def inlineSamples := relation {
 private def previous := flow "restock/samples" 1 from inlineSamples as sample
   to recordDemand(sample.sku) { units := sample.units, bulk := sample.bulk }
   requires { delivery := .atLeastOnce, settlement := .commandOnce }
-private def replaceFirst (d : Infra.Deployment) : Infra.Deployment :=
+private def expanded := flow "restock/samples" 1
+  from reservationEvents through classifyDemand as sample
+  to recordDemand(sample.sku) { units := sample.units, bulk := sample.bulk }
+  requires { delivery := .atLeastOnce, settlement := .commandOnce }
+private def replaceFirst (d : Infra.Deployment) (replacement : RelationalFlow) : Infra.Deployment :=
   { d with flows := d.flows.map fun b =>
-    if b.flow.target == samples.target then { b with flow := previous } else b }
+    if b.flow.target == samples.target then { b with flow := replacement } else b }
+#guard (replaceFirst deployment expanded).flowPlans.toOption.any fun current =>
+  (replaceFirst deployment previous).flowPlans.toOption.any fun other => Lean.toJson current == Lean.toJson other
+
+-- Explicit naming replaces the anonymous operator identity. The independently
+-- executable definition is exactly the one used by the deployed flow.
 #guard deployment.flowPlans.toOption.any fun current =>
-  (replaceFirst deployment).flowPlans.toOption.any fun other => Lean.toJson current == Lean.toJson other
+  current.head?.any fun f => classifier.lower.toOption.any fun c =>
+    Lean.toJson f.computation == Lean.toJson c && f.computation.target != f.target
+#guard rows.all fun row => classifier.eval row == inlineSamples.transform.apply row
+
+-- Two consumers can share one exact operator, but the same operator name
+-- cannot acquire a second body or revision inside a deployment.
+private def sibling := flow "restock/sibling" 1 from demandSamples as sample
+  to recordDemand(sample.sku) { units := sample.units, bulk := sample.bulk }
+  requires { delivery := .atLeastOnce, settlement := .commandOnce }
+#guard (app.linkFlows [samples, sibling]).toOption.any fun p =>
+  (p.graph.computations.filter (·.node == classifier.ports.node)).size == 1
+private def conflict := computation "restock/classify" 1 allItems
+private def conflicting := flow "restock/conflict" 1
+  from (conflict.events StockReserved takeStock) to replenish
+  requires { delivery := .atLeastOnce }
+#guard (app.linkFlows [samples, conflicting]).toOption.isNone
 
 -- Mutate an inspection catalog to exercise each boundary independently.
 private def rejects (edit : Computation → Computation) (problem : Flow.Problem) : Bool :=

@@ -113,7 +113,7 @@ structure Document where
   /-- Linked data and response flows, in that order. -/
   directions : Array Flow
   /-- The timer-driven conditional projection. -/
-  retry : RelationalFlow.Selection
+  retry : Wire.Selection
   /-- Forward operation. -/
   receive : Step
   /-- Response over the receiver snapshot. -/
@@ -145,7 +145,7 @@ def lower (p : Endpoints) (scope : IR.Ref) : Except String Document := do
   let build : IR.Lower Document := do
     let receive ← lowerStep p.receive
     let confirm ← lowerStep p.confirm
-    let retry ← RelationalFlow.Selection.lower p.retry
+    let retry ← Wire.Selection.lower p.retry
     let reply ← Interaction.projection p.reply.record
     return ⟨peers, linked, retry, receive, reply, confirm⟩
   return (← build.run {}).1

@@ -39,7 +39,7 @@ can redeliver an activation. That journal has no automatic startup dispatcher.
 The serial profile accepts an explicit continuation policy only with required
 admission. Unsupported policies fail before dispatch.
 
-The `postgres-serial/14` deployment names the journal connection. Rust
+The `postgres-serial/15` deployment names the journal connection. Rust
 reconstructs `deployment.durableWorkflows` from the linked program for
 `inspect-infra`. Selecting a different executor changes the deployment
 digest. Changing a workflow's demand changes its definition fingerprint too.
@@ -165,9 +165,12 @@ commit. Later workflow compensation does not retract an earlier publication.
 
 ### Execution policy and channel evidence
 
-Re-export deployments for `postgres-serial/14`. Each relational flow now
-requires an explicit resource binding. Earlier flow pins lack settlement
-and channel evidence. This profile supplies no migration for those stores.
+Re-export deployments for `postgres-serial/15`. Flow pins now include the
+[portable computation](../lean/design/Interactions.md#run-a-computation-without-a-channel)
+with its exact input and output layouts. Earlier stores are incompatible.
+Preserve existing receipts and checkpoints for an explicit migration or
+start a fresh store with a deliberate replay boundary. There is no automatic
+migration. Each flow still needs its own binding and settlement evidence.
 
 The [planning worker](../lean/Examples/Receivers.lean) yields after 16 busy
 polls, sleeps 50 ms on an empty poll and retries after 25, 50, 100, 200, 400,

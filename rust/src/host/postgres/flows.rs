@@ -41,6 +41,7 @@ pub(super) fn link(app: &Application, b: &mut Binding) -> Result<()> {
         infra::RETAINED_COMMANDS
     })
     .map_err(|_| "invalid generated flow profile")?;
+    let mut operators = crate::plan::flow::Operators::new();
     for spec in &b.flows {
         let store = StreamStore {
             view: StreamView {
@@ -79,7 +80,7 @@ pub(super) fn link(app: &Application, b: &mut Binding) -> Result<()> {
         {
             return Err(format!("{id}: unsupported retained flow requirements"));
         }
-        let flow = Flow::link(app, spec).map_err(|e| format!("{id}: {e}"))?;
+        let flow = Flow::link(app, spec, &mut operators).map_err(|e| format!("{id}: {e}"))?;
         if spec.key.is_none() {
             let method = format!("flow:{id}");
             if !b.uses_journal()

@@ -1,3 +1,4 @@
+import Examples.Shared.Classification
 import Examples.Shared.LocalInfra
 import Cohesive.Channel
 
@@ -58,18 +59,12 @@ def replenish : Workflow Item Decision :=
 /-- Read only publications from the inventory reservation command. -/
 def reservationEvents := StreamRelation.events StockReserved takeStock
 
-/-- Exclude a non-stock SKU and compute a reusable demand classification. -/
-def classifyDemand := relation fun fact : StockReserved.fields => {
-  where (fact.sku == "NONSTOCK") == false
-  select { sku := fact.sku, units := fact.quantity, bulk := 10 <= fact.quantity }
-}
-
-/-- The same classification is available for temporal and snapshot queries. -/
-def demandSamples := reservationEvents.through classifyDemand
+/-- Bind this exact operator to a publication from the stock transition. -/
+def demandSamples := classifier.events StockReserved takeStock
 
 /-- The destination sees just the selected fields. -/
 def samples := flow "restock/samples" 1
-  from reservationEvents through classifyDemand as sample
+  from demandSamples as sample
   to recordDemand(sample.sku) { units := sample.units, bulk := sample.bulk }
   requires { delivery := .atLeastOnce, settlement := .commandOnce }
 
