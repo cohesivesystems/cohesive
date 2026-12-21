@@ -20,3 +20,17 @@ CREATE TABLE IF NOT EXISTS cohesive_schedule_upgrade (
     history_length integer NOT NULL,
     PRIMARY KEY(instance, old_revision)
 );
+
+-- Existing schedules retain their worker-directed retry behavior.
+ALTER TABLE cohesive_schedule
+    ADD COLUMN IF NOT EXISTS attempts integer NOT NULL DEFAULT 0,
+    ADD COLUMN IF NOT EXISTS stopped boolean NOT NULL DEFAULT false;
+CREATE TABLE IF NOT EXISTS cohesive_activity_failure (
+    instance text REFERENCES cohesive_schedule,
+    revision text NOT NULL,
+    effect text NOT NULL,
+    fence bigint NOT NULL,
+    code text NOT NULL,
+    delay_ms integer,
+    PRIMARY KEY(instance,fence)
+);

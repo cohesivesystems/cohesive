@@ -51,7 +51,8 @@ private def processNames : List Name :=
    ``Process.LoopState, ``Process.Recurrence, ``Process.ScheduledBranch, ``Process.Effect,
    ``Process.Recovery, ``Workflow.Iteration, ``Wire.Program.Arg, ``Wire.Program.Task,
    ``Wire.Program.Branch, ``Wire.Program.Join, ``Wire.Program.Flow, ``Wire.Program.Process,
-   ``Schedule.Observation, ``Schedule.Table, ``Schedule.Spec,
+   ``Schedule.Observation, ``Schedule.Table, ``Schedule.ActivityPolicy, ``Schedule.Idempotency,
+   ``Schedule.Activities, ``Schedule.Spec,
    ``Settlement, ``Wire.RequestSchema, ``Wire.InteractionSpec]
 
 -- The host consumes these types directly. The local filesystem profiles

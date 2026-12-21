@@ -448,6 +448,10 @@ def check_schedule(directory):
     model["machine"]["states"][0][1][0][1] = model["machine"]["initial"]
     write_model(alternate, model)
     resume("probe", artifact=alternate, error="invalid schedule edges")
+    # A local journal cannot enforce database lease and retry contracts.
+    run(CLI, "schedule", EXAMPLES / "Scheduled" / "Activities.lean", alternate)
+    resume("activities", "begin", start, pin=None, artifact=alternate, error="require PostgreSQL")
+    assert not (directory / "activities.journal").exists()
     print(f"{len(fixtures)} Lean schedules matched restart, duplicate, cancellation and deadline checks")
 
 

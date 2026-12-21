@@ -1571,6 +1571,34 @@ pub(in crate::plan) mod process {
 
     #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
     #[serde(deny_unknown_fields)]
+    pub(crate) struct ActivityPolicy {
+        #[serde(rename = "maxAttempts")]
+        pub(in crate::plan) max_attempts: u64,
+        #[serde(rename = "initialDelayMs")]
+        pub(in crate::plan) initial_delay_ms: u64,
+        #[serde(rename = "maxDelayMs")]
+        pub(in crate::plan) max_delay_ms: u64,
+        pub(in crate::plan) retryable: Vec<String>,
+    }
+
+    #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
+    pub(crate) enum Idempotency {
+        #[serde(rename = "reuseResultByKey")]
+        ReuseResultByKey,
+    }
+
+    #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
+    pub(crate) struct Activities {
+        pub(in crate::plan) idempotency: Idempotency,
+        pub(in crate::plan) request: ActivityPolicy,
+        pub(in crate::plan) publication: ActivityPolicy,
+        pub(in crate::plan) compensation: ActivityPolicy,
+    }
+
+    #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
     pub(crate) struct Spec {
         pub(in crate::plan) workflow: Target,
         pub(in crate::plan) source: String,
@@ -1589,6 +1617,12 @@ pub(in crate::plan) mod process {
         pub(in crate::plan) retention_ms: u64,
         pub(in crate::plan) cleanup: Child,
         pub(in crate::plan) machine: Table,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::plan::model::present"
+        )]
+        pub(in crate::plan) activities: Option<Activities>,
     }
 
     #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]

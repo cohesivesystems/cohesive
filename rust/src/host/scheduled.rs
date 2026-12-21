@@ -1,5 +1,6 @@
 //! PostgreSQL driver for the finite Lean schedule. Replay is the authority.
 //! Only the work index and lease are mutable outside the observation history.
+mod activity;
 use super::journal::{decode_delivery, restore, seal};
 use crate::{
     Schedule,
@@ -8,6 +9,7 @@ use crate::{
         valid_id,
     },
 };
+pub use activity::*;
 use serde_json::{Value, json};
 use sqlx::{PgConnection, PgPool};
 
@@ -92,6 +94,8 @@ impl PostgresSchedule {
         } = work(s)?;
         sqlx::query(
             "UPDATE cohesive_schedule SET journal=$2,revision=$3,effect=$4,deadline_ms=$5,
+            attempts=CASE WHEN effect=$4 THEN attempts ELSE 0 END,
+            stopped=CASE WHEN effect=$4 THEN stopped ELSE false END,
             leased_until=CASE WHEN effect=$4 THEN leased_until END,
             ready_at=CASE WHEN effect=$4 THEN ready_at ELSE clock_timestamp() END
             WHERE instance=$1",
@@ -181,31 +185,14 @@ impl PostgresSchedule {
     /// # Errors
     /// Rejects invalid durations, corrupt work and storage failures.
     pub async fn claim(&self, lease_ms: i32) -> Result<Option<Value>> {
-        if lease_ms <= 0 {
-            return Err("invalid lease".into());
-        }
-        let mut tx = self.pool.begin().await.map_err(db)?;
-        let row: Option<(String,String,i64)> = sqlx::query_as(
-            "WITH picked AS (
-            SELECT instance FROM cohesive_schedule WHERE revision=$1 AND effect IS NOT NULL
-            AND ready_at<=statement_timestamp() AND (leased_until IS NULL OR leased_until<=statement_timestamp())
-            ORDER BY ready_at,instance LIMIT 1 FOR UPDATE SKIP LOCKED)
-            UPDATE cohesive_schedule s SET fence=fence+1, leased_until=clock_timestamp()+$2::int*interval '1 millisecond'
-            FROM picked WHERE s.instance=picked.instance RETURNING s.instance,s.effect,s.fence")
-            .bind(&self.plan.revision).bind(lease_ms).fetch_optional(&mut *tx).await.map_err(db)?;
-        let Some((id, key, fence)) = row else {
-            return Ok(None);
-        };
-        let j = self.read(&mut tx, &id).await?;
-        let (_, status, _) = self.plan.advance(&id, Some(j), None)?;
-        let (expected, item) = work(&status)?.effect.ok_or("no pending work")?;
-        if expected != key {
-            return Err("invalid work index".into());
-        }
-        tx.commit().await.map_err(db)?;
-        Ok(Some(
-            json!({"instance":id,"revision":self.plan.revision,"fence":fence,"work":item}),
-        ))
+        Ok(self.claim_activity(lease_ms).await?.map(|lease| {
+            let mut reply = json!(lease);
+            if !self.plan.managed() {
+                // Preserve the original wire shape for existing JSON workers.
+                reply.as_object_mut().unwrap().remove("attempt");
+            }
+            reply
+        }))
     }
 
     async fn check_lease(&self, c: &mut PgConnection, id: &str, fence: i64) -> Result<()> {
@@ -238,6 +225,16 @@ impl PostgresSchedule {
         ) {
             return Err("expected activity completion".into());
         }
+        self.finish_action(id, fence, action, false).await
+    }
+
+    async fn finish_action(
+        &self,
+        id: &str,
+        fence: i64,
+        action: Action,
+        reconcile: bool,
+    ) -> Result<Value> {
         let mut tx = self.pool.begin().await.map_err(db)?;
         let j = self.read(&mut tx, id).await?;
         let record = Record {
@@ -245,7 +242,22 @@ impl PostgresSchedule {
             action,
         };
         if !j.history.contains(&record) {
-            self.check_lease(&mut tx, id, fence).await?;
+            if reconcile {
+                let parked: bool = sqlx::query_scalar(
+                    "SELECT stopped AND (leased_until IS NULL OR leased_until<=clock_timestamp())
+                    AND fence=$2 AND effect IS NOT NULL FROM cohesive_schedule WHERE instance=$1",
+                )
+                .bind(id)
+                .bind(fence)
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(db)?;
+                if !parked {
+                    return Err("activity is not awaiting reconciliation".into());
+                }
+            } else {
+                self.check_lease(&mut tx, id, fence).await?;
+            }
         }
         let d = ScheduleDelivery {
             revision: Some(self.plan.revision.clone()),
@@ -260,6 +272,9 @@ impl PostgresSchedule {
     /// # Errors
     /// Rejects negative delays, stale leases and storage failures.
     pub async fn retry(&self, id: &str, fence: i64, delay_ms: i32) -> Result<()> {
+        if self.plan.managed() {
+            return Err("use fail_activity for a policy-bound activity".into());
+        }
         if delay_ms < 0 {
             return Err("invalid delay".into());
         }

@@ -4,7 +4,7 @@
 use super::{
     Artifact, Catalog, Check, Kind,
     application::check_target,
-    codec::process::{Observation, Ownership, Spec, Table},
+    codec::process::{ActivityPolicy, Observation, Ownership, Spec, Table},
     expect,
     journal::{Action, Pending, Record, ScheduleStatus},
     valid_id,
@@ -109,6 +109,11 @@ impl Schedule {
         p.input.validate(&Catalog::new(), false)?;
         expect(p.input.resolve(&p.deadline)?.1, Kind::Integer)?;
         p.machine.validate()?;
+        if let Some(roles) = &p.activities {
+            for policy in [&roles.request, &roles.publication, &roles.compensation] {
+                policy.validate()?;
+            }
+        }
         Ok(Self {
             revision: artifact.sha256,
             spec: p,
@@ -250,5 +255,71 @@ impl Schedule {
         old["workflow"]["revision"] = next.spec.workflow.revision.into();
         old["source"] = next.spec.source.clone().into();
         serde_json::to_value(&next.spec).is_ok_and(|new| old == new)
+    }
+}
+
+impl ActivityPolicy {
+    fn validate(&self) -> Check<()> {
+        if !(1..=64).contains(&self.max_attempts)
+            || self.initial_delay_ms == 0
+            || self.initial_delay_ms > self.max_delay_ms
+            || self.max_delay_ms > 86_400_000
+            || self
+                .retryable
+                .iter()
+                .any(|s| s.is_empty() || s.len() > 128 || s.contains('\0'))
+            || self.retryable.iter().collect::<BTreeSet<_>>().len() != self.retryable.len()
+        {
+            return Err("invalid external activity policy".into());
+        }
+        Ok(())
+    }
+}
+
+impl Schedule {
+    #[cfg(unix)]
+    pub(crate) fn managed(&self) -> bool {
+        self.spec.activities.is_some()
+    }
+
+    // A lost worker consumes a lease even when it never reports a failure.
+    // An explicit application failure must also be on the retry allowlist.
+    #[cfg(all(feature = "databases", unix))]
+    pub(crate) fn next_delay(
+        &self,
+        work: &Pending,
+        attempt: i32,
+        code: Option<&str>,
+    ) -> Check<Option<i32>> {
+        let Some(roles) = &self.spec.activities else {
+            return Ok(Some(0));
+        };
+        let policy = match work {
+            Pending::Request { .. } => &roles.request,
+            Pending::Event { .. } => &roles.publication,
+            Pending::Child { .. } => &roles.compensation,
+            Pending::Signal { .. } => return Err("signal is not an activity".into()),
+        };
+        let n = u64::try_from(attempt).map_err(|_| "invalid attempt")?;
+        if n == 0 || n > policy.max_attempts {
+            return Err("invalid attempt".into());
+        }
+        if n == policy.max_attempts
+            || code.is_some_and(|c| !policy.retryable.iter().any(|s| s == c))
+        {
+            return Ok(None);
+        }
+        let delay = policy
+            .initial_delay_ms
+            .saturating_mul(1u64 << (n - 1))
+            .min(policy.max_delay_ms);
+        Ok(Some(i32::try_from(delay).map_err(|_| "delay overflow")?))
+    }
+}
+
+#[cfg(all(feature = "databases", unix))]
+impl super::Target {
+    pub(crate) fn activity_contract(&self) -> (&str, u64) {
+        (&self.id, self.revision)
     }
 }
