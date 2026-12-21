@@ -54,7 +54,7 @@ fn optional_catalog_preserves_omission_and_rejects_null() {
 }
 
 #[test]
-fn flow_accepts_only_child_waits_and_serial_external_effects() {
+fn flow_accepts_only_child_waits_and_supported_serial_instructions() {
     let data = vectors();
     let mut tags = BTreeSet::new();
     for wire in data["effects"].as_array().unwrap() {
@@ -63,7 +63,8 @@ fn flow_accepts_only_child_waits_and_serial_external_effects() {
         tags.insert(tag);
         let executable = matches!(
             effect,
-            Effect::DurableCut { .. }
+            Effect::RepeatAcrossActivation(_)
+                | Effect::DurableCut { .. }
                 | Effect::Timer { .. }
                 | Effect::AwaitMatch { .. }
                 | Effect::Request { .. }

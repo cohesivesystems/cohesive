@@ -411,14 +411,21 @@ impl PostgresApplication {
             if step != effects.len() as i64 {
                 return Err(TaskError::Deferred("missing serial effect".into()));
             }
+            let prefix = usize::try_from(prefix).map_err(|_| "bad history index".to_owned())?;
             effects.push((
-                usize::try_from(prefix).map_err(|_| "bad history index".to_owned())?,
+                prefix,
                 match enabled {
                     Some(flag) => Saved::Wait(
                         serde_json::from_value(work).map_err(|e| e.to_string())?,
                         flag,
                         serde_json::from_value(action).map_err(|e| e.to_string())?,
                     ),
+                    None if work == "repeatAcrossActivation" => {
+                        if prefix > replay.saved.len() {
+                            return Err(TaskError::Deferred("divergent recurrence history".into()));
+                        }
+                        Saved::Repeat(action)
+                    }
                     None => Saved::Call(
                         serde_json::from_value(work).map_err(|e| e.to_string())?,
                         serde_json::from_value(action).map_err(|e| e.to_string())?,
@@ -443,6 +450,32 @@ impl PostgresApplication {
             )
             .await;
         match activation {
+            Ok(Activation::Repeat(checkpoint)) => {
+                if position() < replay.saved.len() {
+                    return Err(TaskError::Deferred(
+                        "workflow observation past recurrence".into(),
+                    ));
+                }
+                // A completed internal cut is immediately runnable on the next
+                // dispatch. It can never be claimed by an external worker.
+                let insert = "INSERT INTO cohesive.effect_outbox
+                    (instance,step,ordinal,event,history_index,resolution,done,ready_at)
+                    SELECT instance,$2,0,to_jsonb('repeatAcrossActivation'::text),$3,$4,true,NULL
+                    FROM cohesive.invocations WHERE instance=$1 AND outcome IS NULL AND NOT failed
+                    AND jsonb_array_length(history)=$3::bigint ON CONFLICT DO NOTHING";
+                let written = sqlx::query(insert)
+                    .bind(instance)
+                    .bind(effects.len() as i64)
+                    .bind(position() as i64)
+                    .bind(Payload(checkpoint))
+                    .execute(&self.pool)
+                    .await
+                    .map_err(database)?;
+                if written.rows_affected() != 1 {
+                    return Err(TaskError::Deferred("concurrent recurrence".into()));
+                }
+                Ok(None)
+            }
             Ok(Activation::Wait(wait, enabled)) => {
                 if position() < replay.saved.len() {
                     return Err(TaskError::Deferred("workflow observation past wait".into()));

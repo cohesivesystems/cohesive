@@ -1,0 +1,67 @@
+# Process semantic parity
+
+Baseline at `cc216154` on the workflow recovery branch, updated for native recurrence. This compares the
+[C# canonical nodes](../../src/Cohesive.Processes/IR/ProcessNodes.cs) and
+[reference interpreter](../../src/Cohesive.Processes/Execution/ProcessReferenceInterpreter.cs)
+with [Lean workflow bodies](../Cohesive/Portable/Application.lean),
+[effects](../Cohesive/Portable/Process.lean) and the
+[Rust workflow compiler](../../rust/src/plan/application/process.rs).
+The C# reference handles all 19 nodes below, including the cancellation
+finalizer as lifecycle metadata. Support in an individual C# adapter can vary.
+
+Lean authors can use raw effects with labeled continuations for every
+effect row. “Edges” means structural validation and serialization only.
+“Schedule” refers to the [specialized shipping table](../Cohesive/Portable/Schedule.lean).
+Lean's ordinary body interpreters require an adapter at any effect.
+PostgreSQL means the local required-durability dispatcher on Unix.
+The Unix process journal requires redelivery. A related structured operation
+does not imply execution of its general effect form.
+
+| C# node | Lean authoring and IR | Lean reference | Rust execution | Recovery and evidence |
+|---|---|---|---|---|
+| InvokeTransition | call, perform or raw effect | Body task | Structured commands | PostgreSQL occurrence receipts, recovery_tests |
+| EvaluateRelation | exists, fetch or raw effect | Body query | Point and catalog tasks, captured rows by profile | Serial decisions, keyed journal snapshots, DurablePacking |
+| Choice | require or choice | Typed predicate | Pure predicate | Replay from input, Benchmark |
+| Match | matchText | Text cases | Text equality | Replay from input, Store |
+| Return | return, done | Result | Exit | Persisted outcome, recovery_tests |
+| Fail | abort, fail | Failure | Failure exit | Serial failure, saga_tests |
+| Request | request, request effect | Schedule | Scoped two-case serial request and shipping | Outbox replay, live_serial_effects |
+| EmitEvent | emit, emitEvent | Schedule | Bound receipt publication | Outbox and shipping journal, live_serial_effects |
+| SendSignal | sendSignal | Edges | Inbound delivery API only | No general sender, live_serial_waits covers receiver |
+| AwaitMatch | await, awaitMatch | resumeWait, schedule | One signal versus deadline, optional guard | PostgreSQL registration, live_serial_waits and ChildWait |
+| Timer | sleepUntil, timer | resumeWait | Direct input deadline | PostgreSQL timer and child waits, live_serial_waits |
+| Reply | reply | Edges | No general obligation discharge | Codec only |
+| DurableCut | checkpoint, durableCut | Child wait | Child checkpoint | Child journal, ChildWait |
+| Fork | parallel task groups or scheduled fork | Body and schedule | Structured tasks and shipping | PostgreSQL rounds, live_durable_joins |
+| Join | all, any, required or scheduled join | Body and schedule | Structured quorum and shipping | Round replay, live_durable_joins |
+| InvokeProcess | require child or raw effect | Structured child by profile | Keyed child workflow | Unix child journal, DurablePacking |
+| ForEachPartition | parallel for with partition or raw effect | Captured rows | Keyed fan-out | Unix batches, DurablePacking |
+| RepeatAcrossActivation | iterate acrossActivations, raw effect | Recurrence.decide | Native serial scalar recurrence | live_native_recurrence, separate live_bounded_iteration for expansion |
+| CancellationFinalizer | Workflow.finalizer | Schedule | Shipping cleanup | Schedule cancellation and reconciliation tests |
+
+## Evidence and remaining gaps
+
+* [Lean proof fixtures](../Examples/Proofs/Workflow.lean) and
+  [codec vectors](../Tests/ProcessCodecs.lean) cover shapes. They do not
+  establish behavioral equivalence. [Child waits](../Tests/ChildWait.lean)
+  and [packing](../Tests/DurablePacking.py) exercise narrower profiles.
+* [PostgreSQL tests](../../rust/src/host/postgres/recovery_tests.rs) and
+  [saga tests](../../rust/src/host/postgres/saga_tests.rs) cover restart,
+  receipt reuse and fault injection. The [recovery guide](../../rust/RECOVERY.md)
+  separates local transactions and compensations from suspended programs.
+* [C# recurrence tests](../../src/Cohesive.Tests/ExecutionKernel/ProcessHigherOrderReferenceInterpreterTests.cs)
+  establish initial state entry, polling, exhaustion, stalled progress and
+  recovery. The recurrence policy counts repeat transfers. A carried state
+  initializes by entering the body once before the first check. The Lean
+  pre-test loop can skip that body. Its arbitrary Lean state transformations
+  cannot in general be expressed by the existing initial and next value paths.
+* The [native profile](../../rust/RECOVERY.md#native-recurrence) adds
+  one reusable body, four decisions and a checkpoint per repeat. The
+  baseline could only decode the generic effect. The previous Lean bounds
+  excluded zero unchanged observations and allowed values at or above
+  the repeat budget. Lean and Rust now follow the
+  [C# validator](../../src/Cohesive.Processes/IR/ProcessDefinitionValidator.cs).
+* Prioritize typed result bindings across activations,
+  general child ownership, cancellation, reply and multi-source selection.
+  Compare identical traces before claiming parity. Migration of in-flight
+  instances across definition changes needs a separate compatibility policy.

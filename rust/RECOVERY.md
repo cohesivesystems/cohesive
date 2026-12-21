@@ -106,7 +106,7 @@ match the stored result. Polling stays pending during a suspension.
 | Guard | Enforcement |
 | --- | --- |
 | Lifetime | Required durable admission and continued attempts on local PostgreSQL |
-| Graph | Up to 64 continuation blocks. Every block is reachable once. Cycles, shared targets and unresolved labels fail linking. |
+| Graph | Up to 64 continuation blocks. Only a validated recurrence can reuse a block. Other cycles, shared targets and unresolved labels fail linking. |
 | Request | Whole immutable input, distinct acceptance and refusal cases, explicit failure exit, declared scope and receipt schema |
 | Publication | A receipt bound on the successful path. Receipt tokens are nonempty and at most 4096 UTF-8 bytes. |
 | Delivery | Leases from 1 to 60000 ms. The installed retry policy caps attempts at 64 and retries only listed failures or lost leases. |
@@ -118,7 +118,7 @@ in-flight provider call. A parked request may be resolved with
 expiry. Expired rows remain inspectable for operator follow-up. Named
 transition events do not hold up workflow completion.
 
-This profile disallows cyclic control flow, child calls and transaction scopes in workflows
+This profile disallows arbitrary cycles, child calls and transaction scopes in workflows
 with suspensions. Task groups can run before and after a suspension. It provides no
 implicit compensation. Keep irreversible effects behind explicit business
 guards and idempotent receivers.
@@ -129,6 +129,64 @@ disposable PostgreSQL 17 database and retain the deployment path above.
 ```sh
 (cd rust && cargo test --locked --features databases --lib live_serial_effects -- --ignored)
 ```
+
+## Native recurrence
+
+[DurableRecurrence](../lean/Examples/DurableRecurrence.lean) uses one
+`RepeatAcrossActivation` body independent of its budget. Each admitted
+repeat ends the current dispatch. A new dispatch can execute the next
+body without an external worker or timer.
+
+```lean
+iterate acrossActivations (policy maximum unchanged) exhausted .exhausted stalled .stalled do
+  require exists stockSummary(item.sku) else .declined
+  require call takeStock(item.sku) { quantity := 1 } else .declined
+return Result.member "complete"
+```
+
+**Count repeat decisions separately from body executions.** With carried
+state the runtime binds the initial value and enters the body immediately.
+Without state it checks the guard first. A repeat limit of two therefore
+permits three body executions with state and two without. Each command
+commits independently, including before exhaustion or stalling.
+
+At the decision, read the guard, progress and next value against the old
+binding. The first applicable rule wins.
+
+1. A false guard completes, even at the limit.
+2. A spent repeat budget selects the exhaustion exit.
+3. The first observation or a changed value resets the unchanged count to
+   zero. Exceeding the unchanged allowance selects the stall exit.
+4. Record the next state, observed progress, unchanged count, repeat count
+   and history position. Resume the same named body on the next activation.
+
+The local Unix PostgreSQL profile admits one entry recurrence, one body
+of serial tasks and predicates, and distinct terminal completion, exhaustion
+and stall blocks. A body can exit early. Every return to the decision must
+match its full policy and targets. No nested suspensions, joins or atomic
+scopes are admitted inside that body. Choose 1–64 repeats and an unchanged
+allowance from zero through one less than the repeat budget. Use a direct
+Boolean, integer or text input for the initial state. Subsequent selectors
+can read those fields or the current scalar state. The guard must be Boolean.
+Arbitrary expression updates and task result bindings remain outside this
+profile. The [pre-test loop](#bounded-iteration) retains its separate semantics.
+
+Install the effects journal and use one dispatcher. Each completed internal
+cut occupies ordinal zero in the existing outbox. Replay checks the captured
+values and task prefix before starting a new occurrence. Each repeat advances
+the receipt range by the compiled task count. Graph size stays fixed, while
+journal storage and replay work grow with executed steps.
+
+Set `COHESIVE_STORAGE_TEST_URL` to a fresh disposable PostgreSQL 17 database
+and run from the repository root with the database-enabled CLI built.
+
+```sh
+export COHESIVE_STORAGE_TEST_MODEL="$(mktemp -d)/recurrence.cohesive"
+(cd lean && lake build Examples.DurableRecurrence && ../rust/target/debug/cohesive deployment Examples/DurableRecurrence.lean "$COHESIVE_STORAGE_TEST_MODEL")
+(cd rust && cargo test --locked --features databases --lib live_native_recurrence -- --ignored)
+```
+
+See the [process inventory](../lean/design/ProcessParity.md) for the other targets.
 
 ## Bounded iteration
 
@@ -555,7 +613,7 @@ polling identity, final state and exact occurrences.
 | [PostgreSQL receipts](src/host/storage.rs) | Keep entity and receipt publication atomic. Unscoped tasks append progress separately before advancing. A block publishes progress with its transaction. |
 
 The Unix format stays intact. A serial slot alone cannot address a repeated
-loop iteration or a child wait. Supporting those on PostgreSQL requires
+query row or a child wait. Supporting those on PostgreSQL requires
 parent capture, batch, position and continuation identity plus typed row and
 wait observations. There is no implicit fallback. The serial profile trusts
 database integrity and dedicated writers. It retains all identities and

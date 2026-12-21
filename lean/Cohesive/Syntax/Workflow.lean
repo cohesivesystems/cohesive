@@ -184,6 +184,9 @@ private def iterateKeyword := Parser.nonReservedSymbol "iterate" (includeIdent :
 private def passedKeyword := Parser.nonReservedSymbol "taskPassed" (includeIdent := true)
 /-- Bind the decision of a read or command for use in a typed step. -/
 scoped syntax:lead atomic(passedKeyword workflowTask) : term
+/-- Use the portable across-activation policy with explicit budget and stall outcomes. -/
+scoped syntax:lead atomic(iterateKeyword &"acrossActivations") term:max
+  &"exhausted" "." ident &"stalled" "." ident "do" doSeq : term
 /-- Carry a typed state through a finite sequence of guarded steps. -/
 scoped syntax:lead atomic(iterateKeyword ident ":=") term:max "while" term:max
   &"atMost" num "else" "." ident "do" doSeq : term
@@ -343,6 +346,9 @@ macro_rules
     `(Workflow.Script.requireTrue $(← expression test) $(← terminal outcome))
   | `(taskPassed $action:workflowTask) => do
     `(Workflow.Script.taskPassed $(← task action))
+  | `(iterate acrossActivations $policy:term exhausted .$budgetExit:ident stalled .$stuck:ident do $seq:doSeq) => do
+    `(Workflow.Script.repeatAcrossActivation $policy $(← terminal budgetExit) $(← terminal stuck)
+      (do $seq:doSeq))
   | `(iterate $state:ident := $initial:term while $test:term atMost $n:num else .$outcome:ident do $seq:doSeq) => do
     if n.getNat == 0 || n.getNat > Workflow.Script.maxIterations then
       Macro.throwErrorAt n s!"expected 1 to {Workflow.Script.maxIterations} iterations"

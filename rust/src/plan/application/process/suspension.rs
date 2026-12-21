@@ -1,5 +1,5 @@
 //! Serial external calls. Only a successful request introduces a receipt.
-//! Every edge consumes a distinct continuation, bounding replay and precluding loops.
+//! Only a checked recurrence can revisit a continuation.
 use super::*;
 use crate::plan::application::check_target;
 use crate::plan::codec::process::{AwaitSource, Continuation, Outcome};
@@ -25,7 +25,7 @@ impl Prepared {
                         contract, schema, ..
                     } => calls.push((contract, Some(schema))),
                     External::Publish { contract, .. } => calls.push((contract, None)),
-                    External::Wait { .. } => (),
+                    External::Wait { .. } | External::Repeat(_) => (),
                 },
                 _ => (),
             }
@@ -36,6 +36,7 @@ impl Prepared {
 
 #[cfg_attr(not(all(feature = "databases", unix)), allow(dead_code))]
 pub(super) enum External {
+    Repeat(Box<recurrence::Plan>),
     Wait {
         plan: Wait<usize>,
         guard: Option<usize>,
@@ -156,6 +157,12 @@ pub(super) fn validate(entry: &Node, blocks: &BTreeMap<String, Node>, durable: b
     if blocks.len() > MAX_BLOCKS {
         return Err("serial continuation budget exceeded".into());
     }
+    if durable
+        && let Node::External(effect) = entry
+        && let External::Repeat(plan) = effect.as_ref()
+    {
+        return plan.validate(blocks);
+    }
     let mut seen = BTreeSet::new();
     let mut stack = vec![(entry, BTreeSet::<&str>::new())];
     while let Some((node, mut available)) = stack.pop() {
@@ -182,6 +189,9 @@ pub(super) fn validate(entry: &Node, blocks: &BTreeMap<String, Node>, durable: b
                     Ok(())
                 };
                 match effect.as_ref() {
+                    External::Repeat(_) => {
+                        return Err("recurrence must own the serial entry".into());
+                    }
                     External::Wait { plan, .. } => match plan {
                         Wait::Timer { next, .. } => follow(next, available)?,
                         Wait::Signal {
@@ -254,6 +264,7 @@ impl<'a> Request<'a> {
                     nodes.extend([(yes.as_ref(), earliest), (no.as_ref(), earliest)])
                 }
                 Node::External(effect) => match effect.as_ref() {
+                    External::Repeat(_) => (),
                     External::Request { yes, .. } => follow(&yes.next.target, earliest),
                     External::Publish { next, .. } => follow(&next.target, earliest),
                     External::Wait { plan, .. } => {
@@ -299,8 +310,14 @@ impl<'a> Request<'a> {
         let mut node = &self.program.entry;
         let mut receipts = BTreeMap::new();
         let mut previous = None;
-        for index in 0..=MAX_BLOCKS {
-            let effect = match self.walk_from(node, app, apply, read, invalid).await? {
+        let mut cursor = recurrence::Cursor::default();
+        let mut offset = 0;
+        // A stateful recurrence can enter once without spending a repeat.
+        for index in 0..=MAX_BLOCKS + 1 {
+            let effect = match self
+                .walk_from(node, offset, app, apply, read, invalid)
+                .await?
+            {
                 Stop::Finished(Some(exit)) if journal.saved.is_empty() => {
                     return Ok(Activation::Finished(exit));
                 }
@@ -309,6 +326,40 @@ impl<'a> Request<'a> {
             };
             let key = format!("{}:{}:serial:{index}", app.revision, journal.instance);
             let work = match effect {
+                External::Repeat(plan) => {
+                    use recurrence::Decision;
+                    let target = match cursor.decide(plan, &self.input) {
+                        Decision::Start(label) => label,
+                        Decision::Exit(label) => {
+                            if !journal.saved.is_empty() {
+                                return Err(invalid("trailing recurrence history".into()));
+                            }
+                            let Node::Exit { outcome, failed } = &self.program.blocks[label] else {
+                                return Err(invalid("missing recurrence exit".into()));
+                            };
+                            return Ok(Activation::Finished((outcome, *failed)));
+                        }
+                        Decision::Cut(label, checkpoint) => {
+                            let Some(((prefix, Saved::Repeat(saved)), rest)) =
+                                journal.saved.split_first()
+                            else {
+                                if !journal.saved.is_empty() {
+                                    return Err(invalid("expected recurrence history".into()));
+                                }
+                                return Ok(Activation::Repeat(checkpoint));
+                            };
+                            if *prefix != (journal.position)() || *saved != checkpoint {
+                                return Err(invalid("divergent recurrence history".into()));
+                            }
+                            journal.saved = rest;
+                            // The next body execution owns a disjoint receipt range.
+                            offset += self.program.steps.len();
+                            label
+                        }
+                    };
+                    node = &self.program.blocks[target];
+                    continue;
+                }
                 External::Wait { plan, guard } => {
                     let bound = plan.bind(&self.input);
                     let enabled = guard.is_none_or(|i| matches!(self.input[i], Value::Flag(true)));
@@ -402,6 +453,7 @@ impl<'a> Request<'a> {
 
 #[cfg(all(feature = "databases", unix))]
 pub(crate) enum Activation<'a> {
+    Repeat(Json),
     Finished((&'a str, bool)),
     Suspend(Box<Pending>),
     Wait(Wait<i64>, bool),
@@ -409,6 +461,7 @@ pub(crate) enum Activation<'a> {
 
 #[cfg(all(feature = "databases", unix))]
 pub(crate) enum Saved {
+    Repeat(Json),
     Call(Box<Pending>, Observation),
     Wait(Wait<i64>, bool, WaitObservation),
 }

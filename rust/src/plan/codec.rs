@@ -1273,6 +1273,16 @@ pub(in crate::plan) mod process {
 
     #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
     #[serde(deny_unknown_fields)]
+    pub(crate) struct Repeat {
+        pub(in crate::plan) policy: Recurrence,
+        pub(in crate::plan) again: Continuation,
+        pub(in crate::plan) completed: Continuation,
+        pub(in crate::plan) exhausted: Continuation,
+        pub(in crate::plan) stalled: Continuation,
+    }
+
+    #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
     pub(crate) struct ScheduledBranch {
         pub(in crate::plan) id: String,
         pub(in crate::plan) entry: Continuation,
@@ -1337,13 +1347,7 @@ pub(in crate::plan) mod process {
             next: Continuation,
         },
         #[serde(rename = "repeatAcrossActivation")]
-        RepeatAcrossActivation {
-            policy: Recurrence,
-            again: Continuation,
-            completed: Continuation,
-            exhausted: Continuation,
-            stalled: Continuation,
-        },
+        RepeatAcrossActivation(Repeat),
         #[serde(rename = "reply")]
         Reply {
             contract: Target,
@@ -1447,6 +1451,8 @@ pub(in crate::plan) mod process {
     #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
     #[serde(deny_unknown_fields)]
     pub(crate) enum Flow {
+        #[serde(rename = "repeatAcrossActivation")]
+        RepeatAcrossActivation(Box<Repeat>),
         #[serde(rename = "advance")]
         Advance,
         #[serde(rename = "atomic")]

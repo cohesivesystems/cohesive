@@ -931,3 +931,160 @@ async fn live_bounded_iteration() {
     );
     assert!(!db.dispatch_pending().await.unwrap());
 }
+
+#[cfg(unix)]
+#[tokio::test]
+#[ignore = "requires DurableRecurrence and isolated PostgreSQL"]
+async fn live_native_recurrence() {
+    use super::saga_tests::{history, result, stop_after};
+    let url = std::env::var("COHESIVE_STORAGE_TEST_URL").unwrap();
+    let bytes = std::fs::read(std::env::var("COHESIVE_STORAGE_TEST_MODEL").unwrap()).unwrap();
+    let original = serde_json::from_slice::<Json>(&bytes).unwrap()["model"].take();
+    for fault in [
+        "zero",
+        "large",
+        "unchanged",
+        "type",
+        "guard",
+        "contract",
+        "edge",
+        "back",
+    ] {
+        let mut spec = original.clone();
+        let w = &mut spec["program"]["workflows"][0][1];
+        let head = &mut w["entry"]["repeatAcrossActivation"];
+        match fault {
+            "zero" => head["policy"]["maxOccurrences"] = json!(0),
+            "large" => head["policy"]["maxOccurrences"] = json!(65),
+            "unchanged" => head["policy"]["maxUnchanged"] = json!(2),
+            "type" => head["policy"]["state"]["next"]["fields"] = json!(["sku"]),
+            "guard" => head["policy"]["continueWhen"] = json!({"binding":"input","fields":["sku"]}),
+            "contract" => head["policy"]["progressContract"]["revision"] = json!(2),
+            "edge" => head["stalled"]["target"] = json!("entry_again"),
+            _ => {
+                w["continuations"][0][1]["perform"][1]["perform"][1]["repeatAcrossActivation"]["policy"]
+                    ["maxOccurrences"] = json!(7)
+            }
+        }
+        assert!(load(&spec).is_err(), "accepted {fault}");
+    }
+    let open = || {
+        PostgresDeployment::load(&bytes)
+            .unwrap()
+            .connect(&url)
+            .unwrap()
+    };
+    let db = open();
+    db.initialize_json(
+        br#"{"orders":[],"inventory":[{"sku":"A","available":12}],"reservations":[]}"#,
+    )
+    .await
+    .unwrap();
+    db.install_effects(br#"{"maxAttempts":1,"initialDelayMs":1,"maxDelayMs":1,"retryable":[]}"#)
+        .await
+        .unwrap();
+    let args = |enabled, after| json!({"sku":"A","enabled":enabled,"afterFirst":after});
+    // Without state the initial guard runs before the body. The first
+    // unchanged sample stalls immediately when the allowance is zero.
+    for (key, enabled, expected) in [("skip", false, "Complete"), ("strict", true, "Stalled")] {
+        let Admission::Accepted(id) = db
+            .admit_workflow("watch", key, args(enabled, true))
+            .await
+            .unwrap()
+        else {
+            panic!()
+        };
+        assert!(db.dispatch_pending().await.unwrap());
+        assert_eq!(history(&db, &id).await, json!([]));
+        if enabled {
+            assert!(db.dispatch_pending().await.unwrap());
+            assert_eq!(history(&db, &id).await.as_array().unwrap().len(), 1);
+        }
+        result(&db, &id, expected).await;
+    }
+    // The reference enters once to initialize state. Equal progress is
+    // permitted through the threshold. Only the next equal sample stalls.
+    for (key, method, enabled, after, passes, expected) in [
+        ("initial", "bounded", false, true, 1, "Complete"),
+        ("changed", "bounded", true, false, 2, "Complete"),
+        ("limit", "bounded", true, true, 3, "Exhausted"),
+        ("stall", "guarded", true, true, 3, "Stalled"),
+    ] {
+        let Admission::Accepted(id) = db
+            .admit_workflow(method, key, args(enabled, after))
+            .await
+            .unwrap()
+        else {
+            panic!()
+        };
+        for pass in 1..=passes {
+            assert!(db.dispatch_pending().await.unwrap());
+            assert_eq!(history(&db, &id).await.as_array().unwrap().len(), 2 * pass);
+        }
+        result(&db, &id, expected).await;
+        assert!(!db.dispatch_pending().await.unwrap());
+    }
+    let Admission::Accepted(id) = db
+        .admit_workflow("bounded", "restart", args(true, true))
+        .await
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert!(db.dispatch_pending().await.unwrap());
+    db.pool.close().await;
+    let db = open();
+    let row: Json = sqlx::query_scalar(
+        "SELECT resolution FROM cohesive.effect_outbox WHERE instance=$1 AND ordinal=0 AND done",
+    )
+    .bind(&id)
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        row,
+        json!({"repeats":1,"unchanged":0,"progress":true,"state":true})
+    );
+    let update = "UPDATE cohesive.effect_outbox SET resolution=$2 WHERE instance=$1 AND ordinal=0";
+    sqlx::query(update)
+        .bind(&id)
+        .bind(json!({}))
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    assert!(
+        db.dispatch_pending()
+            .await
+            .unwrap_err()
+            .contains("divergent recurrence")
+    );
+    assert_eq!(history(&db, &id).await.as_array().unwrap().len(), 2);
+    sqlx::query(update)
+        .bind(&id)
+        .bind(row)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    // Interrupt after command two commits and before its observation lands.
+    stop_after(&db, &id, 3).await;
+    db.pool.close().await;
+    let db = open();
+    assert!(db.dispatch_pending().await.unwrap());
+    assert!(db.dispatch_pending().await.unwrap());
+    result(&db, &id, "Exhausted").await;
+    assert_eq!(
+        history(&db, &id).await,
+        json!(
+            (0..6)
+                .map(|slot| json!({"slot":slot,"passed":true}))
+                .collect::<Vec<_>>()
+        )
+    );
+    let remaining: Json =
+        sqlx::query_scalar("SELECT body->'available' FROM cohesive.entities WHERE key='A'")
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+    assert_eq!(remaining, json!(0));
+    assert!(!db.dispatch_pending().await.unwrap());
+}

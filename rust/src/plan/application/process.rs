@@ -2,6 +2,7 @@
 //! are admitted before execution. A task references one immutable catalog slot.
 mod correction;
 mod joins;
+mod recurrence;
 use joins::RoundPolicy;
 mod suspension;
 use suspension::External;
@@ -83,6 +84,7 @@ pub(in crate::plan) fn dependencies(
             }
             Flow::Request { .. }
             | Flow::EmitEvent { .. }
+            | Flow::RepeatAcrossActivation(_)
             | Flow::DurableCut { .. }
             | Flow::Timer { .. }
             | Flow::AwaitMatch { .. }
@@ -600,6 +602,14 @@ impl<'a> Compiler<'a> {
                 }
                 self.external = true;
                 return Ok(Node::External(Box::new(External::compile(effect)?)));
+            }
+            Flow::RepeatAcrossActivation(spec) => {
+                if self.scope != Scope::Request || self.active.is_some() || !self.durable {
+                    return Err("recurrence requires a durable serial workflow".into());
+                }
+                self.external = true;
+                let plan = recurrence::Plan::compile(self.input, *spec)?;
+                return Ok(Node::External(Box::new(External::Repeat(Box::new(plan)))));
             }
             Flow::DurableCut { resume } => return self.wait(Wait::checkpoint(resume)),
             Flow::Timer { due_at, next } => {
@@ -1568,7 +1578,7 @@ impl<'a> Request<'a> {
         invalid: &(impl Fn(String) -> E + Sync),
     ) -> Result<Option<(&'a str, bool)>, E> {
         match self
-            .walk_from(&self.program.entry, app, apply, read, invalid)
+            .walk_from(&self.program.entry, 0, app, apply, read, invalid)
             .await?
         {
             Stop::Finished(result) => Ok(result),
@@ -1580,6 +1590,7 @@ impl<'a> Request<'a> {
     async fn walk_from<E: Send, F: Future<Output = Result<Vec<Json>, E>> + Send>(
         &self,
         mut node: &'a Node,
+        occurrence_base: usize,
         app: &Application,
         apply: &impl StepExecutor<E>,
         read: &(impl Fn(usize, Row) -> F + Sync),
@@ -1589,7 +1600,7 @@ impl<'a> Request<'a> {
         let invoke = |i: usize| {
             let step = &self.program.steps[i];
             apply.invoke(
-                self.program.receipt_base + i,
+                self.program.receipt_base + occurrence_base + i,
                 step.operation,
                 self.key(step.key.expect("local step")),
                 payload(i),
@@ -1791,7 +1802,7 @@ impl<'a> Request<'a> {
                 }
                 Node::Decide(test, yes, no) => {
                     let ok = match test {
-                        Test::Task(i) => apply.observe(*i, task(*i)).await?,
+                        Test::Task(i) => apply.observe(occurrence_base + *i, task(*i)).await?,
                         Test::Nonempty(slot) => !bags[slot].is_empty(),
                         Test::Predicate(p) => {
                             p.test(&self.input, &[]).expect("total workflow predicate")
@@ -2120,6 +2131,7 @@ impl<'a> Work<'a> {
             let stop = local_result(
                 child.walk_from(
                     start,
+                    0,
                     app,
                     &Local(&apply),
                     &|_, _| std::future::ready(Err("unexpected child read".to_owned())),

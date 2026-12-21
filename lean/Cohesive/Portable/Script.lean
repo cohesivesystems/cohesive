@@ -222,6 +222,22 @@ def taskPassed (task : Task i) : Script i r Bool :=
     let (_, no) ← k false (label ++ "_no")
     return (label, .perform task yes no)⟩
 
+/-- One named body with an explicit return to the same recurrence.
+A carried state enters the body once to initialize it. Each later repeat
+requires another activation. Normal completion resumes the enclosing script. -/
+def repeatAcrossActivation (policy : Recurrence) (exhausted stalled : Case r)
+    (body : Script i r Unit) : Script i r Unit :=
+  ⟨fun k label => do
+    let completed ← edge (k ()) (label ++ "_completed")
+    let limit ← edge (finish exhausted) (label ++ "_exhausted")
+    let stuck ← edge (finish stalled) (label ++ "_stalled")
+    let target := label ++ "_again"
+    let decision : Body i r := .effect
+      (.repeatAcrossActivation policy {target} completed limit stuck)
+    let (_, block) ← body.lower (fun _ pos => pure (pos, decision)) target
+    modify (·.insert target block)
+    return (label, decision)⟩
+
 /-- Limit finite expansion of a multi-step loop. -/
 def maxIterations : Nat := 16
 

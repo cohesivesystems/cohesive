@@ -309,6 +309,25 @@ structure Recurrence where
   state : Option LoopState := none
   deriving Lean.ToJson, BEq
 
+/-- Decision after binding the initial state, if any. The adapter records
+only a repeat as a new activation. -/
+inductive Recurrence.Decision where
+  | completed
+  | exhausted
+  | stalled
+  | again (repeats unchanged : Nat)
+  deriving BEq
+
+/-- Reference rule for an evaluated guard and progress comparison. The first
+observation establishes the baseline. Completion wins at the exact limit. -/
+def Recurrence.decide (policy : Recurrence) (enabled : Bool)
+    (repeats unchanged : Nat) (sameProgress : Bool) : Recurrence.Decision :=
+  if !enabled then .completed
+  else if repeats ≥ policy.maxOccurrences then .exhausted
+  else
+    let count := if repeats > 0 && sameProgress then unchanged + 1 else 0
+    if count > policy.maxUnchanged then .stalled else .again (repeats + 1) count
+
 /-- A named branch of a scheduled fork. Its entry can lead to any instruction,
 including a wait or another scheduled fork. -/
 structure ScheduledBranch where
@@ -454,7 +473,7 @@ private def transfers : Effect → Except String (List Continuation)
   | .repeatAcrossActivation policy again ok exhausted stalled => do
     policy.progressContract.check
     if let some s := policy.state then s.output.check
-    if policy.maxOccurrences == 0 || policy.maxUnchanged == 0 then throw "invalid recurrence bounds"
+    unless policy.maxUnchanged < policy.maxOccurrences do throw "invalid recurrence bounds"
     return [again, ok, exhausted, stalled]
   | .cancellationFinalizer child => do child.check; return []
 
