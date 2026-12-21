@@ -122,6 +122,16 @@ def exercise(bin_dir):
             return package_model(Path(temp), canonical(model))
 
         assert run("status", config=repack()) == initial
+        # A mixed deployment needs a witness on every input. PostgreSQL
+        # cannot lend its transaction boundary or capacity to MongoDB.
+        demand = {"guarantees": ["transactionAligned"], "minPageCapacity": 2, "minRetentionMs": 0}
+        model["subscription"]["requirements"] = demand
+        run("status", 'feed facilities input facilities via mongodb/change-stream@1: '
+            r'feed.guaranteeUnavailable \"transactionAligned\", '
+            'feed.limitExceeded pageCapacity required 2, available 1', repack())
+        demand.update(guarantees=["inputOrder"], minPageCapacity=1)
+        run("poll", "incompatible subscription", repack())
+        del model["subscription"]["requirements"]
         feeds.reverse()
         run("status", "canonical order", repack())
         feeds.reverse()

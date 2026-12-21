@@ -1,4 +1,4 @@
-import Cohesive.Portable.Adapter
+import Cohesive.Relations.Feed
 import Cohesive.Relations.Migration
 
 /-!
@@ -12,9 +12,6 @@ namespace Cohesive
 open Portable InteractionGraph
 
 namespace Portable.Wire.Runtime
-
-/-- Bounded local conformance profile. Each request and each page has this limit. -/
-def syncLimit := 100
 
 /-- One atomic page from one input in a bounded synchronization replay.
 Position is a contiguous one-based ordinal local to that input. -/
@@ -92,6 +89,8 @@ structure Subscription where
   settlement : SourceSettlement
   /-- Checked graph roots, including every input and output revision. -/
   maintain : MaintenanceGraph
+  /-- Additional demand, omitted for the default retained-log contract. -/
+  requirements? : Option FeedRequirements := none
   deriving Lean.ToJson
 
 /-- Providers qualified for retained images and atomic publications. -/
@@ -107,6 +106,8 @@ structure FeedCapabilities where
   resourceKind : String
   /-- Whether successful publication owes explicit provider feedback. -/
   requiresReceipt : Bool
+  /-- Guarantees supplied by this exact reader revision. -/
+  delivery : FeedDelivery
   deriving BEq, Lean.ToJson
 
 /-- A checked provider and its physical input mapping. -/
@@ -177,10 +178,10 @@ structure SubscriptionState where
 
 end Portable.Wire.Runtime
 
-export Portable.Wire.Runtime (FeedCapabilities)
+export Portable.Wire.Runtime (FeedCapabilities FeedDelivery FeedGuarantee FeedRequirements FeedGap)
 
 /-- Pull protocol for bounded complete images with scoped resumable progress. -/
-def changeFeedFamily : IR.Ref := ⟨"cohesive/change-feed", 1⟩
+def changeFeedFamily : IR.Ref := ⟨"cohesive/change-feed", 2⟩
 
 /-- A provider declaration checks a mapping against the actual graph input.
 The validator runs only during lowering and reports exclusive resource claims. -/
@@ -224,6 +225,8 @@ structure Subscription.Config where
   source : String
   /-- A cursor-only provider cannot satisfy explicit acknowledgement. -/
   settlement : Wire.Runtime.SourceSettlement
+  /-- Additional demand on every input to this subscription. -/
+  requirements : FeedRequirements := {}
 
 /-- A logical subscription can be realized against multiple resource sets. -/
 structure Subscription extends Subscription.Config where
@@ -358,11 +361,13 @@ private def Subscription.compile (s : Subscription) :
   checkName "name" s.name
   checkName "source" s.source
   unless Flow.validRef s.target do throw "invalid subscription revision"
+  let requirements ← s.requirements.normalize
   let (roots, graph) ← Synchronization.compile (some s) s.maintain
   let settlement := match s.settlement with
     | .selected names => .selected names.mergeSort
     | other => other
-  return (⟨s.target, s.source, settlement, roots⟩, graph)
+  let demand := if requirements == {} then none else some requirements
+  return (⟨s.target, s.source, settlement, roots, demand⟩, graph)
 
 /-- Check logical requirements independently of any infrastructure. -/
 def Subscription.lower (s : Subscription) : Except String Wire.Runtime.Subscription :=
@@ -404,8 +409,10 @@ private def bindFeeds (spec : Wire.Runtime.Subscription)
     if profiles.any (fun (other : AdapterProfile FeedCapabilities) =>
         other.provider == p.provider && other != p) then throw s!"conflicting profile for {p.provider.id}"
     profiles := p :: profiles
+    let context := s!"feed {feed.id} input {i.name} via {p.provider.id}@{p.provider.revision}"
+    (spec.requirements?.getD {}).check p.capabilities.delivery context
     unless p.capabilities.requiresReceipt == spec.settlement.required i.name do
-      throw s!"incompatible settlement for {i.name}"
+      throw s!"{context}: feed.settlementMismatch incompatible settlement for {i.name}"
     if domains.any (fun (d, k) => d == t.domain && k != p.capabilities.resourceKind) then
       throw s!"mixed feed providers for {t.domain}"
     domains := (t.domain, p.capabilities.resourceKind) :: domains
@@ -429,6 +436,7 @@ def Subscription.realize (s : Subscription) (placement : Wire.Runtime.Subscripti
     | .postgres source => do
       checkName "source resource" source
       if let .selected _ := s.settlement then throw "retained catalog requires uniform settlement"
+      (spec.requirements?.getD {}).check Wire.Runtime.retainedDelivery s!"retained catalog {source}"
       pure (.postgres source)
     | .feeds feeds => .feeds <$> bindFeeds spec feeds publication
   checkName "publication resource" publication

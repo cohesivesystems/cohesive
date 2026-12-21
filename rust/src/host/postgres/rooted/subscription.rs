@@ -9,8 +9,8 @@ use crate::plan::{
     Artifact, Object, fingerprint,
     rooted::{MaintenancePlan, cdc::Feed},
     runtime::{
-        SourceSettlement, SubscriptionDeployment, SubscriptionSource, SubscriptionState,
-        SubscriptionStore, SyncPage,
+        FeedRequirements, SourceSettlement, SubscriptionDeployment, SubscriptionSource,
+        SubscriptionState, SubscriptionStore, SyncPage,
     },
     strict, valid_id,
 };
@@ -97,6 +97,7 @@ impl PostgresSubscription {
         } = deployment;
         let SubscriptionStore::Postgres(publication) = placement.publication;
         let name = subscription.consumer()?.to_owned();
+        let requirements = FeedRequirements::effective(subscription.requirements)?;
         let stream = subscription.source;
         for (role, id) in [
             ("name", &name),
@@ -117,13 +118,19 @@ impl PostgresSubscription {
                 {
                     return Err("invalid retained resource or settlement".into());
                 }
+                requirements.check_retained(&source)?;
                 let contract =
                     fingerprint(&json!(["retained/2", revision, stream, source]).to_string());
                 (Sources::Retained(source), contract)
             }
             SubscriptionSource::Feeds(bindings) => {
-                let feeds =
-                    plan.feeds(bindings, &subscription.settlement, &publication, catalog)?;
+                let feeds = plan.feeds(
+                    bindings,
+                    &subscription.settlement,
+                    &requirements,
+                    &publication,
+                    catalog,
+                )?;
                 (
                     Sources::Feeds(feeds),
                     fingerprint(&json!(["feeds/2", pin]).to_string()),

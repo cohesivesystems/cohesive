@@ -14,10 +14,10 @@ one revision of that family. An instance supplies settings. The common
 
 | Field | Meaning | Example |
 | --- | --- | --- |
-| `family` | Exact semantic port and revision | `cohesive/change-feed@1` |
+| `family` | Exact semantic port and revision | `cohesive/change-feed@2` |
 | `provider` | Implementation contract and revision | `postgres/pgoutput@1` |
 | `schema` | Exact configuration codec and revision | `postgres/logical-replication@1` |
-| `capabilities` | Evidence typed by the family | PostgreSQL resource, explicit feedback |
+| `capabilities` | Evidence typed by the family | Resource, feedback, delivery guarantees and limits |
 | `settings` | Provider-specific configuration object | Publication and slot names |
 
 The first four fields form the profile. A schema reference identifies the codec in the adapter package. The artifact carries no inline schema definition. The selection embeds that profile
@@ -56,7 +56,10 @@ structure FixtureSettings where
 
 def fixture : Adapter FixtureSettings FeedCapabilities :=
   ⟨⟨changeFeedFamily, ⟨"example/fixture", 1⟩, ⟨"example/reference", 1⟩,
-    ⟨"fixture", false⟩⟩⟩
+    ⟨"fixture", false, {
+      guarantees := [.afterImage, .beforeImage, .checkpointReplay, .deletes, .everyMutation, .inputOrder]
+      maxChanges := 1
+      retentionMs? := some 60000 }⟩⟩⟩
 
 def fixtureFeed (t : Portable.Wire.Placement.RootedTable) :=
   changeFeed (ChangeFeedProvider.define t fixture ⟨"from extension"⟩ fun _ => pure [])
@@ -94,9 +97,12 @@ in a fresh process. The worker calls the prepared reader once per operation.
 It makes no catalog lookup per change. Reader futures are boxed at the I/O
 boundary. No performance claim is made for this change.
 
-The current family assumes a fenced baseline, complete ordered image
-delivery, scoped replay and bounded pages. The reader must reject lost
-history. Validate the scope before interpreting a token. A provider
+List only supported guarantees in the declaration order of `FeedGuarantee`.
+The [subscription matcher](NativeCdc.md#match-subscription-requirements-to-delivery-evidence)
+checks the selected plan against this evidence. Supply a positive
+`maxChanges` within the interpreter limit and omit `retentionMs?` unless
+a minimum replay duration is known. The fixture assumes a 60-second window.
+The current family requires a fenced baseline. Reject lost history. Validate the scope before interpreting a token. A provider
 requiring explicit settlement must implement idempotent feedback after
 publication. The default settlement implementation fails closed. The worker
 checks returned input names and progress and owns the atomic publication.

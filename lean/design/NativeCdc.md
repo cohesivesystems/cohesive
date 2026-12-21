@@ -65,11 +65,63 @@ Renaming an ID or changing a provider changes the deployment and prevents
 reuse of existing progress. Provider cursors and logical page counters
 are updated in the same warehouse transaction.
 
-This replaces both the experimental `.native` deployment from #1232 and
-the provider tags from #1235. Rebuild those independent-feed artifacts
-and provision a fresh consumer and dedicated slots under the writer fence
-below. There is no automatic checkpoint conversion. Retained catalog
-deployments keep their existing wire format.
+## Match subscription requirements to delivery evidence
+
+[Issue #1239](https://github.com/cohesivesystems/cohesive/issues/1239)
+separates the application's demand from the evidence supplied by a reader.
+For example, to require transaction-aligned pages on every input, try
+this in a module importing `Examples.LoadSearch`.
+
+```lean
+open Cohesive LoadSearch
+
+def aligned := { LoadSearch.changes with
+  requirements := { guarantees := [.transactionAligned], minPageCapacity := 2 } }
+
+#eval aligned.requirements.effective.guarantees.map Lean.toJson
+#eval (aligned.requirements.gaps Mongo.stream.profile.capabilities.delivery).map toString
+```
+
+The second expression reports both gaps on Facilities. The collection
+reader cannot preserve multi-document transactions and delivers at most
+one change per page. Selecting a PostgreSQL reader for Stops cannot supply
+either missing fact for Facilities.
+
+| Evidence on one input | PostgreSQL pgoutput | MongoDB change stream | Retained PostgreSQL catalog |
+| --- | --- | --- | --- |
+| Complete mutations, deletes and applicable before/after images | Yes | Yes within the single-document profile | Required of producer |
+| Stable order and resumption at saved position | Per table | Per collection | One global log |
+| `transactionAligned` | One transaction on this table | Unavailable | Unavailable |
+| `retainedStart` | Unavailable | Unavailable | Baseline and full log |
+| Page capacity in changes | 100 | 1 | 100 |
+| Guaranteed history duration | Unspecified | Unspecified | Unspecified |
+| Settlement | Explicit | Cursor | Either uniform policy |
+
+The [rooted interpreter](../Cohesive/Relations/Feed.lean) imposes the first
+two rows even with empty application requirements. Moving a stop needs
+both owners. Skipping a mutation can invalidate the next before image.
+A provider that supplies only latest upserts therefore fails admission.
+`everyMutation` concerns capture. A page publishes a single result and does
+not expose every intermediate state as an audit trail.
+
+`minPageCapacity` is a required supported size within the documented byte
+and source limits. Small pages are valid. An oversized response fails
+before cursor advancement, including for third-party readers. A positive
+`minRetentionMs` requires a declared replay window in milliseconds for
+the cursor and all required images. Zero accepts an unspecified duration.
+The flow still requires recovery until settlement. A checkpoint alone
+cannot guarantee that the source will keep history for a specified time.
+No built-in advertises a duration. A bound supplied by an extension is
+conditional on its operating assumptions. This check gives no freshness SLA.
+
+Lean checks a single profile per input. Rust reconstructs the minimum
+from generated Lean data, verifies the pinned profile against trusted
+registrations, and checks it before opening resources. Missing guarantees
+and unknown or insufficient bounds are separate diagnostics. Changing
+explicit demand changes the publication pin. Default demand is omitted,
+preserving existing retained catalog deployments. Independent readers
+now implement `cohesive/change-feed@2`. Rebuild older feed artifacts and
+provision a new consumer under the writer fence described below.
 
 ## Provision a bounded Load Search deployment
 
@@ -175,10 +227,16 @@ The C# [rooted synchronization builder](../../src/Cohesive.Storage/Materializati
 also checks unique feed IDs, exact coverage and selected delivery evidence.
 Its [runtime binding](../../src/Cohesive.Storage/Materialization/MaterializationRebuildExecution.cs)
 checks source and channel identity. Lean and Rust pin the provider through
-the deployment and check the live source scope on use. The two supported
-providers have fixed image and delivery limits. Negotiated limits,
-independent channel plans, managed push feeds and additional providers
-such as Cosmos DB remain outside this profile.
+the deployment and check the live source scope on use.
+
+As in the C# [capability matcher](../../src/Cohesive.Storage/Materialization/MaterializationCapabilities.cs)
+and [channel compiler](../../src/Cohesive/Execution/ChannelRealization.cs),
+a deployment needs one coherent witness. The C# PostgreSQL adapter
+distinguishes transaction alignment from before images. The Cosmos
+managed reader illustrates latest-version delivery. This implementation
+checks fixed profiles for a single maintenance algorithm. Selecting an
+alternative algorithm, composing auxiliary channels, negotiating byte
+budgets and running managed push feeds remain separate work.
 
 This first profile uses an operator fence in place of an exported snapshot
 handoff. It relies on trusted, durable warehouse state and stable resource

@@ -2954,11 +2954,15 @@ pub(crate) mod runtime {
     use crate::plan::Object;
     use serde::{Deserialize, Serialize};
     #[cfg(feature = "databases")]
-    pub(crate) const CHANGE_FEED_FAMILY: &str = "{\"id\":\"cohesive/change-feed\",\"revision\":1}";
+    pub(crate) const CHANGE_FEED_FAMILY: &str = "{\"id\":\"cohesive/change-feed\",\"revision\":2}";
     #[cfg(feature = "databases")]
-    pub(crate) const PGOUTPUT_PROFILE: &str = "{\"capabilities\":{\"requiresReceipt\":true,\"resourceKind\":\"postgres\"},\"family\":{\"id\":\"cohesive/change-feed\",\"revision\":1},\"provider\":{\"id\":\"postgres/pgoutput\",\"revision\":1},\"schema\":{\"id\":\"postgres/logical-replication\",\"revision\":1}}";
+    pub(crate) const ROOTED_FEED_MINIMUM: &str = "{\"guarantees\":[\"afterImage\",\"beforeImage\",\"checkpointReplay\",\"deletes\",\"everyMutation\",\"inputOrder\"],\"minPageCapacity\":1,\"minRetentionMs\":0}";
+    #[cfg(feature = "databases")]
+    pub(crate) const RETAINED_DELIVERY: &str = "{\"guarantees\":[\"afterImage\",\"beforeImage\",\"checkpointReplay\",\"deletes\",\"everyMutation\",\"inputOrder\",\"retainedStart\"],\"maxChanges\":100}";
+    #[cfg(feature = "databases")]
+    pub(crate) const PGOUTPUT_PROFILE: &str = "{\"capabilities\":{\"delivery\":{\"guarantees\":[\"afterImage\",\"beforeImage\",\"checkpointReplay\",\"deletes\",\"everyMutation\",\"inputOrder\",\"transactionAligned\"],\"maxChanges\":100},\"requiresReceipt\":true,\"resourceKind\":\"postgres\"},\"family\":{\"id\":\"cohesive/change-feed\",\"revision\":2},\"provider\":{\"id\":\"postgres/pgoutput\",\"revision\":1},\"schema\":{\"id\":\"postgres/logical-replication\",\"revision\":1}}";
     #[cfg(any(feature = "mongodb", all(test, feature = "databases")))]
-    pub(crate) const MONGO_PROFILE: &str = "{\"capabilities\":{\"requiresReceipt\":false,\"resourceKind\":\"mongodb\"},\"family\":{\"id\":\"cohesive/change-feed\",\"revision\":1},\"provider\":{\"id\":\"mongodb/change-stream\",\"revision\":1},\"schema\":{\"id\":\"mongodb/empty\",\"revision\":1}}";
+    pub(crate) const MONGO_PROFILE: &str = "{\"capabilities\":{\"delivery\":{\"guarantees\":[\"afterImage\",\"beforeImage\",\"checkpointReplay\",\"deletes\",\"everyMutation\",\"inputOrder\"],\"maxChanges\":1},\"requiresReceipt\":false,\"resourceKind\":\"mongodb\"},\"family\":{\"id\":\"cohesive/change-feed\",\"revision\":2},\"provider\":{\"id\":\"mongodb/change-stream\",\"revision\":1},\"schema\":{\"id\":\"mongodb/empty\",\"revision\":1}}";
     #[cfg(feature = "host")]
     pub(crate) const REVISION_HEADER: &str = "x-cohesive-revision";
     #[cfg(feature = "host")]
@@ -3327,6 +3331,12 @@ pub(crate) mod runtime {
         pub(crate) source: String,
         pub(crate) settlement: SourceSettlement,
         pub(crate) maintain: MaintenanceGraph,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::plan::model::present"
+        )]
+        pub(crate) requirements: Option<FeedRequirements>,
     }
 
     #[cfg(feature = "databases")]
@@ -3337,6 +3347,54 @@ pub(crate) mod runtime {
     }
 
     #[cfg(feature = "databases")]
+    #[derive(Clone, PartialOrd, Ord, Debug, PartialEq, Eq, Deserialize, Serialize)]
+    pub(crate) enum FeedGuarantee {
+        #[serde(rename = "afterImage")]
+        AfterImage,
+        #[serde(rename = "beforeImage")]
+        BeforeImage,
+        #[serde(rename = "checkpointReplay")]
+        CheckpointReplay,
+        #[serde(rename = "deletes")]
+        Deletes,
+        #[serde(rename = "everyMutation")]
+        EveryMutation,
+        #[serde(rename = "inputOrder")]
+        InputOrder,
+        #[serde(rename = "retainedStart")]
+        RetainedStart,
+        #[serde(rename = "transactionAligned")]
+        TransactionAligned,
+    }
+
+    #[cfg(feature = "databases")]
+    #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
+    pub(crate) struct FeedRequirements {
+        pub(crate) guarantees: Vec<FeedGuarantee>,
+        #[serde(rename = "minPageCapacity")]
+        pub(crate) min_page_capacity: u64,
+        #[serde(rename = "minRetentionMs")]
+        pub(crate) min_retention_ms: u64,
+    }
+
+    #[cfg(feature = "databases")]
+    #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
+    pub(crate) struct FeedDelivery {
+        pub(crate) guarantees: Vec<FeedGuarantee>,
+        #[serde(rename = "maxChanges")]
+        pub(crate) max_changes: u64,
+        #[serde(rename = "retentionMs")]
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::plan::model::present"
+        )]
+        pub(crate) retention_ms: Option<u64>,
+    }
+
+    #[cfg(feature = "databases")]
     #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
     #[serde(deny_unknown_fields)]
     pub(crate) struct FeedCapabilities {
@@ -3344,6 +3402,7 @@ pub(crate) mod runtime {
         pub(crate) resource_kind: String,
         #[serde(rename = "requiresReceipt")]
         pub(crate) requires_receipt: bool,
+        pub(crate) delivery: FeedDelivery,
     }
 
     #[cfg(feature = "databases")]

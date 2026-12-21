@@ -100,6 +100,7 @@ private def pageNames : List Name :=
   [``Wire.Runtime.PageInfo, ``Wire.Runtime.CursorPage, ``Wire.Runtime.RootedCheckpoint,
    ``Wire.Runtime.RootedStatus, ``Wire.Runtime.SourceSettlement, ``Wire.Runtime.MaintenanceGraph,
    ``Wire.Runtime.Subscription, ``Wire.Runtime.SubscriptionStore,
+   ``Wire.Runtime.FeedGuarantee, ``Wire.Runtime.FeedRequirements, ``Wire.Runtime.FeedDelivery,
    ``Wire.Runtime.FeedCapabilities,
    ``Cohesive.Postgres.LogicalReplication, ``Wire.Runtime.FeedPlacement, ``Wire.Runtime.ChangeFeedBinding,
    ``Wire.Runtime.SubscriptionSource, ``Wire.Runtime.ChangeFeedCursor,
@@ -183,7 +184,7 @@ private def derives (n : Name) : String :=
   let extra :=
     if [``Capability, ``DefinitionKind, ``Schedule.Observation,
         ``Cohesive.Catalog.Direction, ``Wire.Placement.Guarantee, ``Wire.Placement.Feature].contains n then "Clone, Copy, PartialOrd, Ord, "
-    else if [``Ref, ``DefinitionRef, ``DefinitionPin, ``Cohesive.Storage.IndexUse].contains n then "Clone, PartialOrd, Ord, "
+    else if [``Wire.Runtime.FeedGuarantee, ``Ref, ``DefinitionRef, ``DefinitionPin, ``Cohesive.Storage.IndexUse].contains n then "Clone, PartialOrd, Ord, "
     else if [``Wire.Refinements, ``Wire.Validation, ``Wire.Runtime.Issues,
         ``Wire.Runtime.Observed, ``Wire.Journal.ParentStatus].contains n then "Default, "
     else if [``Cohesive.Infra.Check, ``Isolation, ``Repository, ``Wire.Runtime.ProblemCode, ``Wire.Runtime.InputCode,
@@ -406,7 +407,7 @@ private def declaration (n : Name) : MetaM String := do
   -- Preserve untagged precedence and the v4 guarantee ordering. Feature
   -- sets and definition kinds use lexical wire order.
   let mut ctors := if [``Wire.Emission, ``Wire.Runtime.QueryFailure, ``Wire.Runtime.IssueCode,
-      ``Wire.Placement.Guarantee].contains n then info.ctors else
+      ``Wire.Placement.Guarantee, ``Wire.Runtime.FeedGuarantee].contains n then info.ctors else
     info.ctors.mergeSort (fun a b => a.getString! ≤ b.getString!)
   -- Prepared rules also carry catalog ranges. Reuse that constructor and
   -- exclude it from both directions of the command codec.
@@ -505,6 +506,10 @@ private def runtimeModule : MetaM String := do
     "#[cfg(feature = \"host\")]\nuse super::Target;\n" ++
     "#[cfg(feature = \"databases\")]\npub(crate) const CHANGE_FEED_FAMILY: &str = " ++
       reprStr (toJson Cohesive.changeFeedFamily).compress ++ ";\n" ++
+    "#[cfg(feature = \"databases\")]\npub(crate) const ROOTED_FEED_MINIMUM: &str = " ++
+      reprStr (toJson Wire.Runtime.rootedFeedMinimum).compress ++ ";\n" ++
+    "#[cfg(feature = \"databases\")]\npub(crate) const RETAINED_DELIVERY: &str = " ++
+      reprStr (toJson Wire.Runtime.retainedDelivery).compress ++ ";\n" ++
     "#[cfg(feature = \"databases\")]\npub(crate) const PGOUTPUT_PROFILE: &str = " ++
       reprStr (toJson Cohesive.Postgres.pgoutput.profile).compress ++ ";\n" ++
     "#[cfg(any(feature = \"mongodb\", all(test, feature = \"databases\")))]\npub(crate) const MONGO_PROFILE: &str = " ++

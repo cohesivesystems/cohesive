@@ -63,6 +63,10 @@ unchanged. A deployed checkpoint remains tied to its original placement.
 
 ## Choose how changes reach the subscription
 
+The optional `requirements` field strengthens the maintenance plan on every
+input. See [delivery evidence](NativeCdc.md#match-subscription-requirements-to-delivery-evidence)
+for the provider matrix and the distinction between replay and settlement.
+
 For independent sources, supply `source := .feeds bindings`. Each
 `ChangeFeedBinding` associates a durable feed ID with an input mapping
 and its [versioned adapter](AdapterExtensions.md). The maintenance graph owns the logical input

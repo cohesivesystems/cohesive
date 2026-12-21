@@ -46,6 +46,12 @@ pub(super) async fn next(
         let resource = url(urls, &f.source.domain)?;
         let cursor = cursors.get_mut(&f.id).ok_or("missing feed cursor")?;
         let (changes, token) = f.reader.next(&f.source, resource, cursor).await?;
+        if changes.len() as u64 > f.max_changes {
+            return Err(format!(
+                "feed {} exceeded advertised maxChanges {}",
+                f.id, f.max_changes
+            ));
+        }
         if token.is_empty() || changes.iter().any(|c| c.input != f.source.input) {
             return Err(format!("invalid delivery for feed {}", f.id));
         }

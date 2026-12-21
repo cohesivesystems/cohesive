@@ -18,7 +18,10 @@ structure LogicalReplication where
 /-- Complete transaction images, followed by explicit LSN feedback. -/
 def pgoutput : Adapter LogicalReplication FeedCapabilities :=
   ⟨⟨changeFeedFamily, ⟨"postgres/pgoutput", 1⟩, ⟨"postgres/logical-replication", 1⟩,
-    ⟨"postgres", true⟩⟩⟩
+    ⟨"postgres", true, {
+      guarantees := [.afterImage, .beforeImage, .checkpointReplay, .deletes, .everyMutation,
+        .inputOrder, .transactionAligned]
+      maxChanges := Wire.Runtime.syncLimit }⟩⟩⟩
 
 /-- Bind one mapped PostgreSQL table. Both names must be exclusive in the resource. -/
 def logicalReplication (table : Wire.Placement.RootedTable) (settings : LogicalReplication) :
@@ -38,7 +41,9 @@ namespace Mongo
 /-- Required pre/post images and a resumable token. No external receipt. -/
 def stream : Adapter Wire.Runtime.Object FeedCapabilities :=
   ⟨⟨changeFeedFamily, ⟨"mongodb/change-stream", 1⟩, ⟨"mongodb/empty", 1⟩,
-    ⟨"mongodb", false⟩⟩⟩
+    ⟨"mongodb", false, {
+      guarantees := [.afterImage, .beforeImage, .checkpointReplay, .deletes, .everyMutation, .inputOrder]
+      maxChanges := 1 }⟩⟩⟩
 
 /-- Bind one collection. This profile accepts no additional settings. -/
 def changeStream (table : Wire.Placement.RootedTable) : ChangeFeedProvider :=

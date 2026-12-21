@@ -544,6 +544,27 @@ mod tests {
         }
         assert!(load(&model()).is_err());
 
+        let demand = |guarantees: Json, capacity: u64| {
+            json!({
+                "guarantees":guarantees, "minPageCapacity":capacity, "minRetentionMs":0
+            })
+        };
+        let mut retained = deployment.clone();
+        retained["subscription"]["requirements"] = demand(json!(["retainedStart"]), 100);
+        assert!(load(&retained).is_ok());
+        retained["subscription"]["requirements"] = demand(json!(["transactionAligned"]), 1);
+        assert!(matches!(load(&retained), Err(msg) if msg.contains("feed.guaranteeUnavailable")));
+        for invalid in [
+            demand(json!([]), 0),
+            demand(json!([]), 101),
+            demand(json!(["inputOrder", "deletes"]), 1),
+            demand(json!(["inputOrder", "inputOrder"]), 1),
+            demand(json!(["unsupported"]), 1),
+            json!(null),
+        ] {
+            retained["subscription"]["requirements"] = invalid;
+            assert!(load(&retained).is_err());
+        }
         let mut feeds = deployment;
         let table = &model()["postgres"][0];
         let profile: Json = serde_json::from_str(crate::plan::runtime::PGOUTPUT_PROFILE).unwrap();
@@ -561,6 +582,16 @@ mod tests {
         #[cfg(not(feature = "mongodb"))]
         assert!(matches!(load(&collision), Err(msg) if msg.contains("unavailable adapter")));
         assert_eq!(load(&feeds).unwrap().resources(), (vec!["pg"], "warehouse"));
+        let mut aligned = feeds.clone();
+        aligned["subscription"]["requirements"] = demand(json!(["transactionAligned"]), 100);
+        assert!(load(&aligned).is_ok());
+        aligned["subscription"]["requirements"]["minRetentionMs"] = json!(1);
+        assert!(
+            matches!(load(&aligned), Err(msg) if msg.contains("feed.limitUnavailable retentionMs"))
+        );
+        aligned["placement"]["source"]["feeds"][0]["provider"]["adapter"]["profile"]["capabilities"]
+            ["delivery"]["retentionMs"] = json!(1);
+        assert!(matches!(load(&aligned), Err(msg) if msg.contains("capabilities differ")));
         for (path, value) in [
             ("/subscription/settlement", json!("cursor")),
             ("/subscription/settlement", json!({"selected":["missing"]})),
@@ -571,7 +602,7 @@ mod tests {
             ("/placement/source/feeds", json!([])),
             (
                 "/placement/source/feeds/0/provider/adapter/profile/family/revision",
-                json!(2),
+                json!(1),
             ),
             (
                 "/placement/source/feeds/0/provider/adapter/profile/provider/revision",

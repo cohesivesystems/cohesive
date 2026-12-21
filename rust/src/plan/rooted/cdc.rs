@@ -1,5 +1,6 @@
 //! Match every graph input to one registered provider before opening sessions.
 pub(crate) mod providers;
+mod requirements;
 use super::{Check, Json, MaintenancePlan, MappingSource, valid_id};
 use crate::plan::{
     adapters::AdapterCatalog,
@@ -7,7 +8,7 @@ use crate::plan::{
     query::sql::rooted,
     runtime::{
         CHANGE_FEED_FAMILY, ChangeFeedBinding, ChangeFeedCursor, FeedCapabilities, FeedPlacement,
-        RootedChange, SourceSettlement,
+        FeedRequirements, RootedChange, SourceSettlement,
     },
 };
 use futures_util::future::BoxFuture;
@@ -36,7 +37,8 @@ pub trait ChangeFeedReader: Send + Sync {
         source: &'a FeedSource,
         url: &'a str,
     ) -> BoxFuture<'a, Check<(Vec<Json>, ChangeFeedCursor)>>;
-    /// Return a single bounded, ordered page and its next opaque token.
+    /// Return a single ordered page within the registered change limit and
+    /// its next opaque token. Honor any advertised transaction boundaries.
     /// An empty page may advance only a proven idle watermark.
     fn next<'a>(
         &'a self,
@@ -154,6 +156,7 @@ pub(crate) struct Feed {
     pub id: String,
     pub source: FeedSource,
     pub reader: Box<dyn ChangeFeedReader>,
+    pub max_changes: u64,
 }
 
 impl SourceSettlement {
@@ -171,6 +174,7 @@ impl MaintenancePlan {
         &self,
         bindings: Vec<ChangeFeedBinding<FeedPlacement>>,
         settlement: &SourceSettlement,
+        requirements: &FeedRequirements,
         destination: &str,
         catalog: &ChangeFeedCatalog,
     ) -> Check<Vec<Feed>> {
@@ -221,9 +225,17 @@ impl MaintenancePlan {
                 return Err(format!("invalid or duplicate change source {name}"));
             }
             let prepare = catalog.0.resolve(&adapter.profile)?;
+            let provider = adapter.profile.provider;
+            let context = format!(
+                "feed {id} input {name} via {}@{}",
+                provider.id, provider.revision
+            );
             let evidence = adapter.profile.capabilities;
+            requirements.check(&evidence.delivery, &context)?;
             if settlement.required(name) != evidence.requires_receipt {
-                return Err(format!("incompatible settlement for {name}"));
+                return Err(format!(
+                    "{context}: feed.settlementMismatch incompatible settlement for {name}"
+                ));
             }
             let kind = evidence.resource_kind;
             if kind.trim_ascii().is_empty()
@@ -245,6 +257,7 @@ impl MaintenancePlan {
             feeds.push(Feed {
                 id,
                 reader,
+                max_changes: evidence.delivery.max_changes,
                 source: FeedSource {
                     input: table.input,
                     domain: table.domain,
