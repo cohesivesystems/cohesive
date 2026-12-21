@@ -3368,7 +3368,7 @@ pub(crate) mod runtime {
     }
 
     #[cfg(feature = "databases")]
-    #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
     #[serde(deny_unknown_fields)]
     pub(crate) struct FeedRequirements {
         pub(crate) guarantees: Vec<FeedGuarantee>,

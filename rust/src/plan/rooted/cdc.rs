@@ -128,7 +128,9 @@ impl ChangeFeedCatalog {
     /// Pair a trusted Lean profile with its typed settings decoder and factory.
     /// Use a strict settings record. Preparation must perform no external I/O.
     /// # Errors
-    /// Rejects malformed, duplicate and wrong-family registrations.
+    /// Rejects invalid resource kinds, malformed delivery evidence, duplicate
+    /// revisions and wrong-family registrations. Subscription-specific demands
+    /// are checked when loading a deployment.
     pub fn register<C, R>(
         &mut self,
         profile: &str,
@@ -138,7 +140,7 @@ impl ChangeFeedCatalog {
         C: DeserializeOwned + 'static,
         R: ChangeFeedReader + 'static,
     {
-        self.0.register(
+        self.0.register_checked(
             profile,
             Box::new(move |mapping, settings| {
                 if !settings.is_object() {
@@ -148,6 +150,12 @@ impl ChangeFeedCatalog {
                     serde_json::from_value(settings).map_err(|_| "invalid adapter settings")?;
                 Ok(Box::new(prepare(mapping, config)?))
             }),
+            |evidence| {
+                if evidence.resource_kind.trim_ascii().is_empty() {
+                    return Err("feed.invalidEvidence resourceKind".into());
+                }
+                evidence.delivery.validate()
+            },
         )
     }
 }
@@ -238,10 +246,9 @@ impl MaintenancePlan {
                 ));
             }
             let kind = evidence.resource_kind;
-            if kind.trim_ascii().is_empty()
-                || domains
-                    .insert(table.domain.clone(), kind.clone())
-                    .is_some_and(|prior| prior != kind)
+            if domains
+                .insert(table.domain.clone(), kind.clone())
+                .is_some_and(|prior| prior != kind)
             {
                 return Err(format!("mixed feed providers for {}", table.domain));
             }

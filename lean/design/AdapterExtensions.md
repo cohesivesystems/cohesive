@@ -98,6 +98,10 @@ It makes no catalog lookup per change. Reader futures are boxed at the I/O
 boundary. No performance claim is made for this change.
 
 List only supported guarantees in the declaration order of `FeedGuarantee`.
+Registration checks this order, unique guarantees, resource kind and valid
+limits before reserving the provider revision. A rejected registration
+leaves the revision available for a corrected profile. A structurally valid
+reader may still lack a guarantee needed by a particular subscription.
 The [subscription matcher](NativeCdc.md#match-subscription-requirements-to-delivery-evidence)
 checks the selected plan against this evidence. Supply a positive
 `maxChanges` within the interpreter limit and omit `retentionMs?` unless
@@ -128,6 +132,10 @@ not been migrated. Keep a distinct realization for the retained PostgreSQL
 catalog with one global ordinal across inputs.
 
 Run `cargo test --locked --test adapter_catalog` from `rust/` for the
-driver-independent catalog. The [live CDC suite](NativeCdc.md) also runs
-the external reader using a disposable warehouse, checks that the default
-host rejects the missing registration, and resumes under a fresh worker.
+driver-independent catalog. Run `cargo test --locked --features databases
+--test change_feed` for offline registration and subscription admission.
+CI regenerates [the vectors](../../rust/tests/feed_vectors.jsonl) with
+`lake env lean -DwarningAsError=true --run Tests/FeedExtension.lean` from
+`lean/` and compares them before Rust runs. The [live CDC suite](NativeCdc.md)
+uses the same fixture for cold-worker recovery and oversized-page rejection
+against a disposable warehouse.

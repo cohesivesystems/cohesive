@@ -4,19 +4,54 @@ use super::Check;
 use crate::plan::runtime::{
     FeedDelivery, FeedRequirements, RETAINED_DELIVERY, ROOTED_FEED_MINIMUM, SYNC_LIMIT,
 };
+use std::sync::LazyLock;
+
+// Generated once per SDK revision. Independent readers are validated on
+// registration and selected only by exact profile equality.
+static RETAINED: LazyLock<Check<FeedDelivery>> = LazyLock::new(|| {
+    let delivery: FeedDelivery = serde_json::from_str(RETAINED_DELIVERY)
+        .map_err(|_| "invalid generated retained delivery")?;
+    delivery.validate()?;
+    Ok(delivery)
+});
+
+static MINIMUM: LazyLock<Check<FeedRequirements>> = LazyLock::new(|| {
+    serde_json::from_str(ROOTED_FEED_MINIMUM)
+        .map_err(|_| "invalid generated change feed minimum".into())
+});
+
+impl FeedDelivery {
+    pub(super) fn validate(&self) -> Check<()> {
+        if !self.guarantees.is_sorted_by(|a, b| a < b) {
+            return Err("feed.invalidEvidence guarantees".into());
+        }
+        if !(1..=SYNC_LIMIT as u64).contains(&self.max_changes) {
+            return Err("feed.invalidEvidence maxChanges".into());
+        }
+        if self.retention_ms == Some(0) {
+            return Err("feed.invalidEvidence retentionMs".into());
+        }
+        Ok(())
+    }
+}
 
 impl FeedRequirements {
     pub(crate) fn effective(requested: Option<Self>) -> Check<Self> {
-        let mut r: Self = serde_json::from_str(ROOTED_FEED_MINIMUM)
-            .map_err(|_| "invalid generated change feed minimum")?;
-        if let Some(extra) = requested {
+        let mut r = MINIMUM.clone()?;
+        if let Some(mut extra) = requested {
             if !(1..=SYNC_LIMIT as u64).contains(&extra.min_page_capacity) {
                 return Err(format!(
                     "feed.invalidLimit minPageCapacity expected 1..{SYNC_LIMIT}"
                 ));
             }
             if !extra.guarantees.is_sorted_by(|a, b| a < b) {
-                return Err("expected distinct feed guarantees in canonical order".into());
+                // Distinguish duplicate authored facts (even when separated)
+                // from distinct facts serialized in the wrong order.
+                extra.guarantees.sort_unstable();
+                if extra.guarantees.windows(2).any(|pair| pair[0] == pair[1]) {
+                    return Err("feed.duplicateGuarantee".into());
+                }
+                return Err("expected feed guarantees in canonical order".into());
             }
             if extra.guarantees.is_empty()
                 && extra.min_page_capacity == 1
@@ -34,21 +69,13 @@ impl FeedRequirements {
     }
 
     pub(crate) fn check_retained(&self, source: &str) -> Check<()> {
-        let delivery = serde_json::from_str(RETAINED_DELIVERY)
-            .map_err(|_| "invalid generated retained delivery")?;
-        self.check(&delivery, &format!("retained catalog {source}"))
+        self.check(
+            RETAINED.as_ref().map_err(Clone::clone)?,
+            &format!("retained catalog {source}"),
+        )
     }
 
     pub(super) fn check(&self, delivery: &FeedDelivery, context: &str) -> Check<()> {
-        if !delivery.guarantees.is_sorted_by(|a, b| a < b) {
-            return Err(format!("{context}: feed.invalidEvidence guarantees"));
-        }
-        if !(1..=SYNC_LIMIT as u64).contains(&delivery.max_changes) {
-            return Err(format!("{context}: feed.invalidEvidence maxChanges"));
-        }
-        if delivery.retention_ms == Some(0) {
-            return Err(format!("{context}: feed.invalidEvidence retentionMs"));
-        }
         let mut gaps = Vec::new();
         for fact in &self.guarantees {
             if !delivery.guarantees.contains(fact) {

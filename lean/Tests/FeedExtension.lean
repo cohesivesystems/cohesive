@@ -13,30 +13,33 @@ def fixture : Adapter FixtureSettings FeedCapabilities :=
     maxChanges := 1
     retentionMs? := some 60000 }⟩⟩⟩
 
-def fixtureFeed (t : Portable.Wire.Placement.RootedTable) :=
-  changeFeed (ChangeFeedProvider.define t fixture ⟨"from extension"⟩ fun _ => pure [])
+def fixtureFeed (delivery : FeedDelivery) (t : Portable.Wire.Placement.RootedTable) :=
+  let adapter : Adapter FixtureSettings FeedCapabilities := { fixture with profile.capabilities.delivery := delivery }
+  changeFeed (ChangeFeedProvider.define t adapter ⟨"from extension"⟩ fun _ => pure [])
 
 def localSearch := { LoadSearch.changes with
     name := "fixture"
     settlement := .cursor
     requirements := { minRetentionMs := 60000 } }
-def placed := localSearch.realize {
-  source := .feeds ([loadsTable, stopsTable, directory].map fixtureFeed)
+
+def placement (delivery : FeedDelivery) : Portable.Wire.Runtime.SubscriptionPlacement ChangeFeedProvider := {
+  source := .feeds ([directory, loadsTable, stopsTable].map (fixtureFeed delivery))
   publication := .postgres "warehouse"
 }
 
+def placed := localSearch.realize (placement fixture.profile.capabilities.delivery)
+
 #guard placed.isOk
 #guard (fixture.select ⟨"other", 1⟩ ⟨"X"⟩).toOption.isNone
-#guard (LoadSearch.changes.realize {
-  source := .feeds ([loadsTable, stopsTable, directory].map fixtureFeed)
-  publication := .postgres "warehouse" }).toOption.isNone
+#guard (LoadSearch.changes.realize (placement fixture.profile.capabilities.delivery)).toOption.isNone
 
 -- One provider revision cannot claim different settings schemas across feeds.
 #guard (do
   let other : Adapter FixtureSettings FeedCapabilities := { fixture with profile.schema.revision := 2 }
   let altered := changeFeed (ChangeFeedProvider.define directory other ⟨"X"⟩ fun _ => pure [])
+  let bind := fixtureFeed fixture.profile.capabilities.delivery
   localSearch.realize {
-    source := .feeds [fixtureFeed loadsTable, fixtureFeed stopsTable, altered]
+    source := .feeds [bind loadsTable, bind stopsTable, altered]
     publication := .postgres "warehouse"
   }) matches .error "conflicting profile for example/fixture"
 
@@ -75,6 +78,12 @@ private def cases : List (FeedRequirements × FeedDelivery) :=
     (r, { d with guarantees := d.guarantees.erase fact })
   weak ++ [
     (r, d),
+    ({}, d),
+    ({ r with guarantees := [.inputOrder, .deletes] }, d),
+    ({ r with guarantees := [.deletes, .deletes] }, d),
+    ({ r with guarantees := [.inputOrder, .deletes, .inputOrder] }, d),
+    ({ r with minPageCapacity := 0 }, d),
+    ({ r with minPageCapacity := 101 }, d),
     ({ r with minRetentionMs := 60001 }, d),
     (r, { d with retentionMs? := none }),
     ({ r with minPageCapacity := 2 }, d),
@@ -87,11 +96,30 @@ private def cases : List (FeedRequirements × FeedDelivery) :=
     (r, { d with guarantees := d.guarantees.reverse }),
     (r, { d with guarantees := d.guarantees ++ [.inputOrder] })]
 
+-- Store the canonical wire demand on success. For invalid authoring input
+-- replay the rejected values to check Rust admission on a tampered artifact.
+private structure AdmissionCase where
+  delivery : FeedDelivery
+  requirements? : Option FeedRequirements := none
+  registrationError? : Option String := none
+  loadError? : Option String := none
+  deriving Lean.ToJson
+
+private def vector (r : FeedRequirements) (d : FeedDelivery) : AdmissionCase :=
+  let consumer := { localSearch with requirements := r }
+  match consumer.lower with
+  | .error msg => { delivery := d, requirements? := some r, loadError? := some msg }
+  | .ok spec =>
+    let base : AdmissionCase := { delivery := d, requirements? := spec.requirements? }
+    match r.gaps d with
+    | [gap@(.invalid _)] => { base with registrationError? := some (toString gap) }
+    | _ =>
+      match consumer.realize (placement d) with
+      | .error msg => { base with loadError? := some msg }
+      | .ok _ => base
+
 def main : IO Unit := do
   IO.println (Lean.toJson fixture.profile).compress
   IO.println (Lean.toJson (← IO.ofExcept placed)).compress
   for (r, d) in cases do
-    let outcome := match r.check d "feed facilities input facilities via example/fixture@1" with
-      | .ok _ => ""
-      | .error msg => msg
-    IO.println (Lean.toJson (r, d, outcome)).compress
+    IO.println (Lean.toJson (vector r d)).compress

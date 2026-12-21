@@ -189,7 +189,7 @@ private def derives (n : Name) : String :=
         ``Wire.Runtime.Observed, ``Wire.Journal.ParentStatus].contains n then "Default, "
     else if [``Cohesive.Infra.Check, ``Isolation, ``Repository, ``Wire.Runtime.ProblemCode, ``Wire.Runtime.InputCode,
         ``Wire.Placement.Limits, ``Wire.Placement.Decision].contains n then "Clone, Copy, "
-    else if [``Wire.Journal.Wait, ``Process.WaitObservation, ``Wire.Journal.Start, ``Wire.Journal.Ticket,
+    else if [``Wire.Runtime.FeedRequirements, ``Wire.Journal.Wait, ``Process.WaitObservation, ``Wire.Journal.Start, ``Wire.Journal.Ticket,
         ``Wire.Journal.ChildRequest, ``Wire.Journal.ChildStep, ``Wire.Journal.Delivery].contains n then "Clone, "
     else if realizationNames.contains n || infraNames.contains n || [``Wire.Kind, ``Wire.Layout, ``Wire.SharedState, ``Wire.Domain,
         ``Wire.Entity, ``Wire.Reference, ``Wire.Read, ``Wire.Expr, ``Cohesive.EnumSchema].contains n then "Clone, "

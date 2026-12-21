@@ -554,10 +554,13 @@ mod tests {
         assert!(load(&retained).is_ok());
         retained["subscription"]["requirements"] = demand(json!(["transactionAligned"]), 1);
         assert!(matches!(load(&retained), Err(msg) if msg.contains("feed.guaranteeUnavailable")));
+        retained["subscription"]["requirements"] = demand(json!([]), 1);
+        assert!(matches!(load(&retained), Err(msg) if msg == "omit default feed requirements"));
+        retained["subscription"]["requirements"] = demand(json!(["inputOrder", "deletes"]), 1);
+        assert!(matches!(load(&retained), Err(msg) if msg.contains("canonical order")));
         for invalid in [
             demand(json!([]), 0),
             demand(json!([]), 101),
-            demand(json!(["inputOrder", "deletes"]), 1),
             demand(json!(["inputOrder", "inputOrder"]), 1),
             demand(json!(["unsupported"]), 1),
             json!(null),

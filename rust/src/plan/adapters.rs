@@ -36,6 +36,17 @@ impl<E: DeserializeOwned + Eq, H> AdapterCatalog<E, H> {
     /// # Errors
     /// Rejects invalid profiles, other families and duplicate provider revisions.
     pub fn register(&mut self, declaration: &str, handler: H) -> Check<()> {
+        self.register_checked(declaration, handler, |_| Ok(()))
+    }
+
+    // Family-specific invariants must hold before the revision becomes visible.
+    // Use the same strict decode and conflict check as ordinary registrations.
+    pub(crate) fn register_checked(
+        &mut self,
+        declaration: &str,
+        handler: H,
+        validate: impl FnOnce(&E) -> Check<()>,
+    ) -> Check<()> {
         let p: AdapterProfile<E> = strict::request_object(declaration.as_bytes())
             .map_err(|_| "invalid adapter profile")?;
         self.check(&p)?;
@@ -45,6 +56,8 @@ impl<E: DeserializeOwned + Eq, H> AdapterCatalog<E, H> {
                 p.provider.id, p.provider.revision
             ));
         }
+        validate(&p.capabilities)
+            .map_err(|e| format!("adapter {}@{}: {e}", p.provider.id, p.provider.revision))?;
         self.entries.insert(p.provider.clone(), (p, handler));
         Ok(())
     }

@@ -70,6 +70,8 @@ jobs:
           diff -u ../rust/src/plan/query_vectors.json "$generated"
           lake env lean -DwarningAsError=true --run Tests/Rooted.lean > "$generated"
           diff -u ../rust/src/plan/rooted_vector.json "$generated"
+          lake env lean -DwarningAsError=true --run Tests/FeedExtension.lean > "$generated"
+          diff -u ../rust/tests/feed_vectors.jsonl "$generated"
           lake env lean Tests/ApplicationCodecs.lean > "$generated"
           diff -u ../rust/src/plan/application_vectors.json "$generated"
           lake env lean Tests/StorageCodecs.lean > "$generated"

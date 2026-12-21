@@ -7,7 +7,20 @@ use cohesive_host::{
 use futures_util::future::BoxFuture;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::{collections::BTreeMap, env, fs};
+use std::{collections::BTreeMap, env};
+
+// Lean exports a trusted profile, a deployment, then admission cases.
+// CI regenerates this fixture before running the database-free comparison.
+const VECTORS: &str = include_str!("feed_vectors.jsonl");
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct AdmissionCase {
+    delivery: Value,
+    requirements: Option<Value>,
+    registration_error: Option<String>,
+    load_error: Option<String>,
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -68,22 +81,39 @@ impl ChangeFeedReader for Fixture {
 }
 
 #[test]
-#[ignore = "uses the Lean extension fixture from native_cdc.py"]
 fn admission_matches_lean() -> Result<(), String> {
-    let fixture = fs::read_to_string(env::var("EXTENSION_FIXTURE").unwrap()).unwrap();
-    let mut lines = fixture.lines();
-    let mut profile: Value = serde_json::from_str(lines.next().unwrap()).unwrap();
+    let mut lines = VECTORS.lines();
+    let original = lines.next().unwrap();
+    let mut profile: Value = serde_json::from_str(original).unwrap();
     let mut model: Value = serde_json::from_str(lines.next().unwrap()).unwrap();
     let mut count = 0;
     for case in lines {
-        let (demand, (delivery, expected)): (Value, (Value, String)) =
-            serde_json::from_str(case).unwrap();
+        count += 1;
+        let vector: AdmissionCase = serde_json::from_str(case).unwrap();
         // Change the trusted registration too. Otherwise a profile forgery
         // would fail before exercising the actual capability decision.
-        profile["capabilities"]["delivery"] = delivery;
+        profile["capabilities"]["delivery"] = vector.delivery;
         let mut catalog = ChangeFeedCatalog::empty()?;
-        catalog.register(&profile.to_string(), prepare)?;
-        model["subscription"]["requirements"] = demand;
+        let registration = catalog.register(&profile.to_string(), prepare);
+        if let Some(expected) = vector.registration_error {
+            assert_eq!(
+                registration.unwrap_err(),
+                format!("adapter example/fixture@1: {expected}"),
+                "{case}"
+            );
+            // A malformed declaration must leave the provider revision free.
+            catalog.register(original, prepare)?;
+            continue;
+        }
+        registration?;
+        if let Some(demand) = vector.requirements {
+            model["subscription"]["requirements"] = demand;
+        } else {
+            model["subscription"]
+                .as_object_mut()
+                .unwrap()
+                .remove("requirements");
+        }
         for feed in model["placement"]["source"]["feeds"]
             .as_array_mut()
             .unwrap()
@@ -92,33 +122,54 @@ fn admission_matches_lean() -> Result<(), String> {
         }
         let bytes = package(&model.to_string())?;
         let result = PostgresSubscription::load_with(bytes.as_bytes(), &catalog);
-        assert_eq!(result.err().unwrap_or_default(), expected, "{case}");
-        count += 1;
+        assert_eq!(result.err(), vector.load_error, "{case}");
     }
     assert!(count > 0);
     Ok(())
 }
 
-#[tokio::test]
-#[ignore = "uses the Lean extension fixture and disposable warehouse from native_cdc.py"]
-async fn downstream_reader() -> Result<(), String> {
-    let fixture = fs::read_to_string(env::var("EXTENSION_FIXTURE").unwrap()).unwrap();
-    let mut lines = fixture.lines();
+#[test]
+fn catalog_rejects_invalid_registrations_before_load() -> Result<(), String> {
+    let mut lines = VECTORS.lines();
     let profile = lines.next().unwrap();
     let artifact = package(lines.next().unwrap())?;
-    let load =
-        |catalog: &ChangeFeedCatalog| PostgresSubscription::load_with(artifact.as_bytes(), catalog);
     let mut catalog = ChangeFeedCatalog::builtins()?;
-    assert!(matches!(load(&catalog), Err(e) if e.contains("unavailable adapter")));
-    catalog.register(profile, prepare)?;
-    assert!(catalog.register(profile, prepare).is_err());
+    assert!(
+        matches!(PostgresSubscription::load(artifact.as_bytes()), Err(e) if e.contains("unavailable adapter"))
+    );
+    let mut wrong: Value = serde_json::from_str(profile).unwrap();
+    wrong["capabilities"]["resourceKind"] = json!(" ");
+    assert!(
+        catalog
+            .register(&wrong.to_string(), prepare)
+            .unwrap_err()
+            .contains("feed.invalidEvidence resourceKind")
+    );
     let mut wrong: Value = serde_json::from_str(profile).unwrap();
     wrong["family"]["revision"] = json!(1);
     assert!(
-        ChangeFeedCatalog::empty()?
+        catalog
             .register(&wrong.to_string(), prepare)
-            .is_err()
+            .unwrap_err()
+            .contains("expected adapter family")
     );
+    catalog.register(profile, prepare)?;
+    assert!(catalog.register(profile, prepare).is_err());
+    PostgresSubscription::load_with(artifact.as_bytes(), &catalog)?;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "uses a disposable warehouse from native_cdc.py"]
+async fn downstream_reader() -> Result<(), String> {
+    let mut lines = VECTORS.lines();
+    let profile = lines.next().unwrap();
+    let deployment = lines.next().unwrap();
+    let artifact = package(deployment)?;
+    let load =
+        |catalog: &ChangeFeedCatalog| PostgresSubscription::load_with(artifact.as_bytes(), catalog);
+    let mut catalog = ChangeFeedCatalog::builtins()?;
+    catalog.register(profile, prepare)?;
     let warehouse = env::var("COHESIVE_RESOURCE_warehouse").unwrap();
     let resources = BTreeMap::from([
         ("ops".into(), "fixture".into()),
@@ -135,7 +186,7 @@ async fn downstream_reader() -> Result<(), String> {
 
     // This reader returns two valid changes despite advertising a maximum
     // of one. A failed turn may advance neither the cursor nor the output.
-    let mut model: Value = serde_json::from_str(fixture.lines().nth(1).unwrap()).unwrap();
+    let mut model: Value = serde_json::from_str(deployment).unwrap();
     model["subscription"]["target"]["id"] = json!("oversized");
     for feed in model["placement"]["source"]["feeds"]
         .as_array_mut()

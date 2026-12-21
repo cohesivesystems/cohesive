@@ -178,7 +178,7 @@ structure SubscriptionState where
 
 end Portable.Wire.Runtime
 
-export Portable.Wire.Runtime (FeedCapabilities FeedDelivery FeedGuarantee FeedRequirements FeedGap)
+export Portable.Wire.Runtime (FeedCapabilities FeedDelivery FeedGuarantee FeedRequirements)
 
 /-- Pull protocol for bounded complete images with scoped resumable progress. -/
 def changeFeedFamily : IR.Ref := ⟨"cohesive/change-feed", 2⟩
