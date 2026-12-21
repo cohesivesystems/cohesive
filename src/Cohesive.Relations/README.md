@@ -6,7 +6,7 @@
 - Select effective versions and expiration boundaries with `AsOf`.
 - Filter and order nested collections with `Where`, `Select` and `OrderBy`.
 - Map records and DTOs with `Project` and `BuildRelation`.
-- Maintain grouped counts over replacements with `IncrementalGroups`, `CountDistinct`, `CountWhere`, `CountOwners` and `CountDistinctByOwnerThreshold`. Filter all measures before grouping with `where:`. Group with owner metadata via `WithContext` and order composite keys via `GroupOrder.By` and `ThenBy`.
+- Maintain grouped counts over replacements with `IncrementalGroups`, `CountDistinct`, `CountWhere`, `CountOwners` and `CountDistinctByOwnerThreshold`. Share membership across levels with `Values(...).CountByMinimumOwners(2, 3, 4)`. Scope a measure to matching rows with `Where(...)`. Filter all measures before grouping with `where:`. Group with owner metadata via `WithContext` and order composite keys via `GroupOrder.By` and `ThenBy`.
 - Preview sample data and trace changes with `RootedSamples`, `PreviewAsync` and `AffectedRoots`.
 - Bind PostgreSQL sources and custom readers with `PostgresRootedView` and `Input`.
 - Maintain a published view with `BackfillAsync`, `ApplyAsync` and `GetAsync`.
@@ -479,3 +479,183 @@ individually unique. For offline execution, bind the writer rows with
 The offline key encoding accepts integer and text components and rejects
 duplicate tuples. Operations that require scalar observation-identity
 evidence still require a scalar identity mapping.
+
+### Active intervals for incremental groups
+
+Use one logical clock to feed one or several measures. For example, count
+booked vehicles by depot as reservations start and expire.
+
+```csharp
+var groups = new IncrementalGroups<string, string, string>(depot => depot);
+var vehicles = groups.CountOwners();
+var bookings = new IncrementalWindow<string, string[]>(groups.Replace, rows => [.. rows]);
+bookings.Replace("truck-7", ["north"], from: 10, until: 20);
+bookings.AdvanceTo(10);
+var counts = groups.Snapshot((depot, g) => (depot, g[vehicles]));
+bookings.AdvanceTo(20); // north disappears without another source write
+```
+
+Each owner has one interval, inclusive at the start and exclusive at the
+end. Replace supersedes it immediately. Null cancels regardless of bounds.
+The clock starts at zero unless initialTick is supplied. It cannot rewind.
+Only membership at the requested tick matters, so jumping over an entire
+interval emits nothing. Snapshot the mutable parts of the value in capture.
+Immutable values can use the identity function. Owner equality must be stable.
+
+Use a single serial consumer. The window holds one sorted boundary per
+owner and retains captured values only until activation. Edits and due
+boundaries cost logarithmic time plus capture and consumer work. Reads
+use the aggregate directly. Callbacks must not reenter. If a consumer
+throws, discard both window and aggregate because external mutations
+cannot be undone. The window is in memory and provides no durable replay.
+
+### Derive membership from a relation clock
+
+A source row can declare its own validity interval. Given a record
+`Booking(long From, long Until, string Depot)`, describe active bookings
+once and compile the filter for incremental execution.
+
+```csharp
+var query = RelationQuery.Expression();
+var now = query.Clock("dispatch");
+var active = query.Source<Booking>()
+    .Where(b => b.From <= now.Value && now.Value < b.Until);
+var plan = active.CompileWindow(now);
+
+var depots = new IncrementalGroups<string, Booking, string>(b => b.Depot);
+var vehicles = depots.CountOwners();
+var live = plan.Open<string>(
+    (id, booking) => depots.Replace(id, booking is null ? null : [booking]),
+    booking => booking);
+live.Replace("truck-7", new Booking(10, 20, "north"));
+live.AdvanceTo(10);
+var report = depots.Snapshot((depot, counts) => (depot, counts[vehicles]));
+live.AdvanceTo(20);
+```
+
+The clock is a required signed 64-bit query parameter. A point query
+binds its value through `now.Parameter`. The window compiler interprets
+the same canonical filter as a point-in-interval match, exposed on
+`plan.Match`. Each Open creates independent clock state. The durable
+query carries the parameter and predicate. Monotonic advancement is
+a property of this in-memory execution mode.
+
+The compiler accepts a single direct source, two direct long properties
+and one clock with inclusive start and exclusive end. Operand reversal
+and conjunct order are immaterial. A different clock, an additional
+filter or unsupported bound fails at compilation. Replace reads the two
+bounds when ingesting a row. Pass null to remove it. The same snapshot,
+error and single-consumer rules as IncrementalWindow apply.
+
+### Differentiate a grouped report
+
+A clock-filtered source can drive several reports. Declare the key of
+the replaceable source row and the aggregate expressions. For example,
+assume Booking has Id, From, Until, Confirmed, Depot and an array of
+Items with Sku and Damaged fields.
+
+```csharp
+var query = RelationQuery.Expression();
+var clock = query.Clock();
+var bookings = query.Source<Booking>()
+    .Where(b => b.From <= clock.Value && clock.Value < b.Until)
+    .Differentiate(clock, b => b.Id);
+var available = bookings.Rows
+    .Where(b => b.Confirmed)
+    .SelectMany(b => b.Items)
+    .Where(i => !i.Damaged)
+    .GroupBy((b, i) => b.Depot);
+var coverage = available.Select((depot, g) => new
+{
+    Depot = depot,
+    Bookings = g.CountOwners(),
+    Skus = g.CountDistinct(i => i.Sku),
+    Shared = g.CountShared(i => i.Sku)
+}, 2, 3);
+
+bookings.Replace(booking);
+bookings.AdvanceTo(10);
+var sharedByTwo = coverage.Snapshot(2);
+bookings.Remove(booking.Id);
+```
+
+For an unclocked source use query.Source&lt;Booking&gt;().Differentiate(b => b.Id).
+Rows.Select projects a required reference and Rows.GroupBy groups single
+rows directly. SelectMany accepts a list per owner. Reuse the grouping
+for multiple Select calls. Count counts rows, CountWhere counts matches
+within each group, and CountOwners counts each owner once. CountDistinct
+and CountShared skip null values. A shared value needs the requested
+number of distinct owners, regardless of duplicates within each owner.
+
+The clock filter uses the canonical interval plan. The rest of this
+in-memory pipeline compiles typed CLR expressions, including the aggregate
+projection, into owner contributions and counter reads. An edit evaluates
+the old and new membership via the retained contribution and a fresh
+capture. Only the edited owner's new children are enumerated. Clock
+changes consume captured contributions without rerunning selectors.
+Snapshots sort and project groups. Report declarations close on first use.
+
+Use pure, total selectors with immutable keys and selected values.
+Capture runs on ingestion even for a future activation. A failure during
+capture preserves the previous state across reports. A failure during
+publication requires rebuilding the entire instance. This serial operator
+does not persist plans or state and does not differentiate arbitrary joins,
+nested collections or user-defined aggregate functions.
+
+### Save a differentiated report definition
+
+For owner replacements with one child collection, use the versioned
+`DifferentialPlan` in `Cohesive.Relations.IR`. The serialized document
+contains the source, owner, optional logical clock and filter, expansion,
+branch predicates, ordered group keys, named counts and supported minima.
+For example, a depot needs to know how many SKUs are shared by two or
+three confirmed bookings at a given tick.
+
+```csharp
+var q = new DifferentialQuery<Booking, Line>();
+var plan = q.Define(b => b.Id, b => b.Items, [
+    new([new(q.Row(b => b.Depot))], [
+        new("coverage", [new("shared", CountDomain.Shared, q.Item(i => i.Sku))], [2, 3])
+    ], q.Row(b => b.Confirmed), Expr.Not(q.Item(i => i.Damaged)))
+], clock => b => b.From <= clock.Value && clock.Value < b.Until);
+
+var saved = plan.Serialize();
+var live = new DifferentialExecution<string, Booking, Line>(DifferentialPlan.Deserialize(saved));
+var report = live.Report<(string Depot, int Shared)>("coverage");
+live.Replace(booking);
+live.AdvanceTo(10);
+var sharedByTwo = report.Snapshot(2);
+```
+
+Use standard relation JSON and matching CLR shapes at the receiver.
+Deserialization checks the wire version. Opening binds fields, checks
+the graph and compiles all reports before accepting edits. The constructor
+of each result takes the key columns followed by the counts in declaration
+order. Opening registers reductions even if a consumer binds after the
+first edit. Bind each result type once to compile its constructor against
+the typed key and maintained counts. Single keys retain their scalar type.
+Composite keys use nested value pairs. Snapshots construct the requested
+result directly without allocating intermediate column arrays per group.
+Snapshot order follows the key vector, with
+ordinal string comparison and explicit null placement.
+
+This execution profile accepts required property paths, string, Int32,
+Int64, Boolean and Guid identities and keys (including null string groups),
+Boolean fields, negation, conjunction, null equality and minimum list
+cardinality. Row and distinct-value counts can carry an item predicate,
+including shared-value counts. Owner counts use the entire eligible group.
+Use a branch filter to exclude contributions from every measure. The
+document carries the definition only. Restore the current owner rows and
+clock separately. The interpreter is serial and in memory. It does not
+translate arbitrary CLR callbacks, joins or custom aggregates.
+
+Canonical reports share one sorted array of live bucket references per
+grouping. Counts can change without changing that order. Creating or
+removing any group drops the array, even if a replacement immediately
+recreates the same key. The next read sorts again. Each snapshot still
+returns fresh results. Caller-supplied comparers are evaluated on each
+read because their behavior can change independently of the data.
+
+For up to eight input children, owner-aware measures check earlier
+captured values in the same group and column. Larger inputs use a
+temporary hash set to bound the work on high fan-out owners.

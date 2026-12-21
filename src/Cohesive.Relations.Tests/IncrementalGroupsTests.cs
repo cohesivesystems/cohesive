@@ -5,6 +5,109 @@ public sealed class IncrementalGroupsTests
     sealed record Row(string? Group, int Id, string? Label);
     sealed record Total(string? Group, int Rows, int Ids, int Labels, int Missing);
 
+    [Theory]
+    [InlineData(8)]
+    [InlineData(9)]
+    [InlineData(1024)]
+    public void RepeatedValuesRespectOwnerGroupAndColumnAcrossScanLimit(int length)
+    {
+        var groups = new IncrementalGroups<int, Row, string?>(r => r.Group);
+        var owners = groups.CountOwners();
+        var shared = groups.Values(r => r.Label).CountByMinimumOwners(1, 2, 3);
+        var ids = groups.CountDistinctByOwnerThreshold(r => r.Id, 2);
+        var rows = Enumerable.Range(0, length).Select(i => new Row(i % 2 == 0 ? "a" : null, 1, "x")).ToArray();
+        groups.Replace(1, rows);
+        groups.Replace(2, rows);
+        var before = groups.Snapshot((key, g) => (key, g[owners], g[shared[2]], g[shared[3]], g[ids]));
+        Assert.Equal([("a", 2, 1, 0, 1), (null, 2, 1, 0, 1)], before);
+        groups.Replace(1, null);
+        Assert.All(groups.Snapshot((_, g) => (g[owners], g[shared[1]], g[shared[2]], g[ids])),
+            row => Assert.Equal((1, 1, 0, 0), row));
+    }
+
+    [Fact]
+    public void UserComparerCanChangeBetweenReadsWithoutEdits()
+    {
+        int direction = 1;
+        var order = Comparer<int>.Create((x, y) => direction * x.CompareTo(y));
+        var groups = new IncrementalGroups<int, int, int>(x => x);
+        groups.Replace(1, [2, 1]);
+        Assert.Equal([1, 2], groups.Snapshot((k, _) => k, order));
+        direction = -1;
+        Assert.Equal([2, 1], groups.Snapshot((k, _) => k, order));
+    }
+
+    [Fact]
+    public void FilteredMeasuresPreserveGroupsAndCountEachOwnerOnlyOnce()
+    {
+        var groups = new IncrementalGroups<int, Row, string?>(r => r.Group);
+        var unnamed = groups.Where(r => r.Label is null);
+        var rows = unnamed.Count();
+        var loads = unnamed.CountOwners();
+        var ids = unnamed.Values(r => r.Label is null ? r.Id : throw new InvalidOperationException());
+        var distinct = ids.CountDistinct();
+        var shared = ids.CountByMinimumOwners(2, 3);
+        var snapshot = () => groups.Snapshot((k, g) =>
+            (k, g.Count, g[rows], g[loads], g[distinct], g[shared[2]], g[shared[3]]));
+        groups.Replace(1, [new("A", 1, null), new("A", 1, null), new("B", 1, "named")]);
+        groups.Replace(2, [new("A", 1, null)]);
+        Assert.Equal([("A", 3, 3, 2, 1, 1, 0), ("B", 1, 0, 0, 0, 0, 0)], snapshot());
+        groups.Replace(2, [new("A", 1, "named")]);
+        Assert.Equal(("A", 3, 2, 1, 1, 0, 0), snapshot()[0]);
+    }
+
+    [Fact]
+    public void SparseThresholdsSelectOnceAndTrackContextMovesAndRetractions()
+    {
+        var groups = new IncrementalGroups<int, Row, string>.WithContext<string>(
+            (region, row) => region + row.Group, where: row => row.Id != 0);
+        int calls = 0;
+        int[] minima = [4, 2, int.MaxValue];
+        var levels = groups.Values(row =>
+        {
+            calls++;
+            return row.Id < 0 ? throw new InvalidOperationException() : row.Label;
+        }).CountByMinimumOwners(minima);
+        minima[0] = 3;
+        var owners = groups.CountOwners();
+        var snapshot = () => groups.Snapshot((k, g) =>
+            (k, g[owners], g[levels[2]], g[levels[4]], g[levels[int.MaxValue]]));
+        Row[] rows = [new("x", 1, ""), new("x", 1, ""), new("x", 0, "skip"), new("x", 1, null)];
+        for (int i = 1; i <= 5; i++)
+            groups.Replace(i, "A", rows);
+        var saved = snapshot();
+        Assert.Equal(("Ax", 5, 1, 1, 0), Assert.Single(saved));
+        Assert.Equal(15, calls);
+        groups.Replace(1, "B", rows);
+        groups.Replace(2, "B", rows);
+        Assert.Equal([("Ax", 3, 1, 0, 0), ("Bx", 2, 1, 0, 0)], snapshot());
+        Assert.Throws<InvalidOperationException>(() => groups.Replace(2, "A", [rows[0], new("x", -1, "bad")]));
+        Assert.Equal([("Ax", 3, 1, 0, 0), ("Bx", 2, 1, 0, 0)], snapshot());
+        groups.Replace(2, "B", null);
+        Assert.Equal([("Ax", 3, 1, 0, 0), ("Bx", 1, 0, 0, 0)], snapshot());
+        Assert.Equal(23, calls);
+        Assert.Equal(("Ax", 5, 1, 1, 0), Assert.Single(saved));
+    }
+
+    [Fact]
+    public void ThresholdsRejectInvalidDeclarationsAndForeignMeasures()
+    {
+        var groups = new IncrementalGroups<int, Row, string?>(row => row.Group);
+        Assert.Throws<ArgumentNullException>(() => groups.Values<int>(null!));
+        Assert.Throws<ArgumentNullException>(() => groups.Values(r => r.Id).CountByMinimumOwners(null!));
+        Assert.Throws<ArgumentException>(() => groups.Values(r => r.Id).CountByMinimumOwners([]));
+        Assert.Throws<ArgumentException>(() => groups.Values(r => r.Id).CountByMinimumOwners(2, 2));
+        Assert.Throws<ArgumentOutOfRangeException>(() => groups.Values(r => r.Id).CountByMinimumOwners(1, 0));
+        var levels = groups.Values(r => r.Id).CountByMinimumOwners(1, 3);
+        Assert.Throws<ArgumentOutOfRangeException>(() => levels[2]);
+        var other = new IncrementalGroups<int, Row, string?>(row => row.Group);
+        var foreign = other.Values(r => r.Id).CountByMinimumOwners(1, 3);
+        groups.Replace(1, [new(null, 7, null)]);
+        Assert.Throws<InvalidOperationException>(() => groups.Values(r => r.Id).CountByMinimumOwners(2));
+        Assert.Throws<ArgumentException>(() => groups.Snapshot((_, g) => g[foreign[1]]));
+        Assert.Equal(1, Assert.Single(groups.Snapshot((_, g) => g[levels[1]])));
+    }
+
     [Fact]
     public void FilteringPrecedesGroupingAndFailedReplacementsPreserveContributions()
     {
@@ -134,6 +237,7 @@ public sealed class IncrementalGroupsTests
         var one = groups.CountDistinctByOwnerThreshold(r => r.Label, 1);
         var two = groups.CountDistinctByOwnerThreshold(r => r.Label, 2);
         var three = groups.CountDistinctByOwnerThreshold(r => r.Label, 3);
+        var levels = groups.Values(r => r.Label).CountByMinimumOwners([3, 1, 2]);
         var ids = groups.CountDistinctByOwnerThreshold(r => r.Id, 2);
         var rows = new Dictionary<int, Row[]>();
         var random = new Random(2501);
@@ -160,6 +264,8 @@ public sealed class IncrementalGroupsTests
                 });
             Assert.Equal(expected, groups.Snapshot((key, g) =>
                 (key, g.Count, g[owners], g[all], g[one], g[two], g[three], g[ids])));
+            Assert.Equal(expected, groups.Snapshot((key, g) =>
+                (key, g.Count, g[owners], g[all], g[levels[1]], g[levels[2]], g[levels[3]], g[ids])));
         }
     }
 

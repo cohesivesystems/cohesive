@@ -443,6 +443,25 @@ be positive. A minimum of one matches CountDistinct. Duplicate lines
 from one store contribute once per SKU and department. After removing
 store 10 above, Food has one store and zero shared SKUs.
 
+Use `Where` on a measure to keep groups with zero matching rows. In contrast,
+the constructor's `where:` determines which rows enter any group.
+A selection supports `Count()`, `CountOwners()` and `Values(...)`. Select
+non-null values with `Values` and choose `CountDistinct()` for one total
+or `CountByMinimumOwners` to count distinct values at several minima. Both ordinary groups and `WithContext` accept this declaration. The
+selector runs once per included row. All levels share the same per-value
+owner count. Each level counts values meeting or exceeding that minimum.
+
+```csharp
+var inventory = new IncrementalGroups<int, Stock, string?>(s => s.Department);
+var coverage = inventory.Values(s => s.Sku).CountByMinimumOwners(1, 5, 10);
+var measure = coverage[5];
+var result = inventory.Snapshot((department, counts) => (department, counts[measure]));
+```
+
+Use the actual minimum as the index. Declare distinct positive levels in any
+order. Looking up an undeclared minimum throws `ArgumentOutOfRangeException`.
+Choose the measure before calling Snapshot to validate even on empty state.
+
 Declare measures once before the first replacement. Each handle belongs
 to its instance. Replace captures the selected values and retracts the
 previous contribution for that owner. Empty or null removes an owner.
