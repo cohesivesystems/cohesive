@@ -154,8 +154,18 @@ collisions can add contention. Every host must use the same plan and
 participate in this protocol. Quiesce writers before changing the rules.
 External SQL writes bypass the invariants.
 
+Put the equality first when it is safe to do so. For example,
+`a.Room == b.Room && a.Active && b.Active` selects a room bucket.
+Writing `a.Active && b.Active && a.Room == b.Room` scans the source
+because the compiler preserves short-circuit evaluation and errors.
+Inspect `rule.Correlation.Equality` to see whether a key was derived.
+Null and non-string probes still scan.
+
 A leading string equality produces a parameterized JSONB containment probe
-eligible for the GIN index. The interpreter checks the complete predicate
+eligible for the GIN index. The indexed JSON path includes scope and
+source ahead of each payload field, so the same room in another hotel
+gets a different index key. Run InstallAsync during a maintenance window
+to build the scoped index and retire the original payload-only index. The interpreter checks the complete predicate
 including any interval conditions. Other predicates can scan the set.
 Use JSONB-compatible rows and the same schema and rules throughout a scope.
 The adapter does not migrate snapshots, deduplicate commands or deliver events.

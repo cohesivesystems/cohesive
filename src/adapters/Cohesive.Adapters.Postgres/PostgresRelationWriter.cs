@@ -22,6 +22,8 @@ public sealed class PostgresRelationWriter<T, TInput, TOutcome> where T : notnul
     public PostgresRelationWriter(string scope, RelationWritePlan<T, TInput, TOutcome> plan, T initial)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(scope);
+        ArgumentNullException.ThrowIfNull(plan);
+        ArgumentNullException.ThrowIfNull(initial);
         this.scope = scope;
         rules = plan.Open(initial);
     }
@@ -29,19 +31,28 @@ public sealed class PostgresRelationWriter<T, TInput, TOutcome> where T : notnul
     /// <summary>Install once at deployment with schema creation privileges.</summary>
     public static async Task InstallAsync(NpgsqlDataSource database, CancellationToken cancellationToken = default)
     {
+        ArgumentNullException.ThrowIfNull(database);
         await using var command = database.CreateCommand("""
             create table if not exists public.cohesive_relation_rows_v1 (
                 scope text collate "C" not null, source text collate "C" not null,
                 id text collate "C" not null, payload jsonb not null,
                 primary key(scope,source,id));
-            create index if not exists cohesive_relation_rows_v1_payload
-                on public.cohesive_relation_rows_v1 using gin(payload jsonb_path_ops);
+            -- Only text keys and an existing JSONB value are wrapped, with no session-dependent casts.
+            create or replace function public.cohesive_relation_path_v1(text, text, jsonb)
+                returns jsonb language sql immutable strict parallel safe as $path$
+                select pg_catalog.jsonb_build_object($1, pg_catalog.jsonb_build_object($2, $3))
+                $path$;
+            create index if not exists cohesive_relation_rows_v1_scoped
+                on public.cohesive_relation_rows_v1 using gin(
+                    public.cohesive_relation_path_v1(scope,source,payload) jsonb_path_ops);
+            drop index if exists public.cohesive_relation_rows_v1_payload;
             """);
         await command.ExecuteNonQueryAsync(cancellationToken);
     }
 
     async Task<ObservationValue?> ReadForWrite(NpgsqlTransaction tx, string source, string key, CancellationToken token)
     {
+        ArgumentNullException.ThrowIfNull(tx);
         ArgumentException.ThrowIfNullOrWhiteSpace(key);
         if (tx.Connection is null || tx.IsolationLevel != IsolationLevel.ReadCommitted)
             throw new ArgumentException("An active READ COMMITTED transaction is required.", nameof(tx));
@@ -124,6 +135,7 @@ public sealed class PostgresRelationWriter<T, TInput, TOutcome> where T : notnul
     public async Task PutAsync<TRow>(NpgsqlTransaction tx, DomainEntity<TRow> source, string key, TRow row,
         CancellationToken cancellationToken = default) where TRow : notnull
     {
+        ArgumentNullException.ThrowIfNull(source);
         ArgumentNullException.ThrowIfNull(row);
         var id = rules.ReferenceId(source);
         var current = await ReadForWrite(tx, id, key, cancellationToken);
@@ -142,7 +154,8 @@ public sealed class PostgresRelationWriter<T, TInput, TOutcome> where T : notnul
         command.Parameters.AddWithValue(rule.SourceId);
         if (rule.Correlation.Equality is { } eq && RelationEquality.Key(proposed, eq.Proposed) is { } value)
         {
-            command.CommandText += " and payload @> $3::jsonb";
+            command.CommandText += " and public.cohesive_relation_path_v1(scope,source,payload)" +
+                " @> public.cohesive_relation_path_v1($1,$2,$3::jsonb)";
             command.Parameters.AddWithValue(JsonSerializer.Serialize(new Dictionary<string, string> { [eq.Related] = value }));
         }
         if (rule.SourceId == rules.Table)
@@ -161,11 +174,12 @@ public sealed class PostgresRelationWriter<T, TInput, TOutcome> where T : notnul
     public async Task<RelationWriteResult<T, TOutcome>> ExecuteAsync(NpgsqlTransaction tx, string command,
         string key, TInput input, ActivationId invocation, CancellationToken cancellationToken = default)
     {
+        ArgumentException.ThrowIfNullOrWhiteSpace(command);
+        var checks = rules.InvariantsFor(command);
         var current = await ReadForWrite(tx, rules.Table, key, cancellationToken);
         var decision = rules.Propose(command, current, input, invocation);
         if (decision.Accepted is null) return decision;
         var proposed = ObservationValue.FromObject(decision.Accepted.State);
-        var checks = rules.InvariantsFor(command);
         await Coordinate(tx, rules.Table, current, proposed, checks, cancellationToken);
         foreach (var rule in checks)
             if (await Matches(tx, rule, key, proposed, cancellationToken) != rule.RequireMatch)

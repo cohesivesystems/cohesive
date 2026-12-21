@@ -48,6 +48,13 @@ rebuilt from the checkpoint when reopening the writer. Keep all
 rows available, use one writer and avoid external I/O in state accessors.
 Independent writers opened on the same snapshot do not coordinate.
 
+Put the equality first when it is safe to do so. For example,
+`a.Room == b.Room && a.Active && b.Active` selects a room bucket.
+Writing `a.Active && b.Active && a.Room == b.Room` scans the source
+because the compiler preserves short-circuit evaluation and errors.
+Inspect `rule.Correlation.Equality` to see whether a key was derived.
+Null and non-string probes still scan.
+
 Use `writer.Snapshot` to save the immutable tables and `plan.Open(initial,
 snapshot)` to restore a trusted checkpoint of the same schema. A durable
 host must serialize the complete read, decision and commit across writers,

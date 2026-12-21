@@ -53,6 +53,7 @@ public sealed class RelationWriteTests
         writer.Put(Rooms, "R", new("R", false));
         Assert.NotNull(writer.Execute("release", "a", Empty, new("release")).Accepted);
         var restored = plan.Open(Empty, JsonSerializer.Deserialize<RelationWriteSnapshot>(JsonSerializer.Serialize(writer.Snapshot)));
+        Assert.Equal("exclusive", restored.Execute("book", "c", input with { Start = 21, End = 25 }, new("restored")).ViolatedInvariant);
         Assert.Equal("enabled", restored.Execute("book", "c", input, new("disabled")).ViolatedInvariant);
         restored.Put(Rooms, "R", new("R", true));
         Assert.NotNull(restored.Execute("book", "c", input, new("c")).Accepted);
@@ -93,6 +94,25 @@ public sealed class RelationWriteTests
         var writer = new RelationWritePlan<Booking, Booking, bool>(Bookings, alternative).On("book", book).Open(Empty);
         Assert.NotNull(writer.Execute("book", "a", new("R", 10, 20, true), new("a")).Accepted);
         Assert.Equal("alternative", writer.Execute("book", "b", new("S", 10, 20, true), new("b")).ViolatedInvariant);
+    }
+
+    [Fact]
+    public void NumericEqualityChecksAllPeersAndNullDoesNotSelectAStringBucket()
+    {
+        var reserve = OfflineTransition.Prepare(Bookings.Transition<Booking, bool>(new("reserve"), new("1"), t => t
+            .Set(s => s.Start, (_, i) => i.Start)
+            .Return(true)));
+        var writer = new RelationWritePlan<Booking, Booking, bool>(Bookings,
+            Bookings.ExcludePeers("start", (a, b) => a.Start == b.Start))
+            .On("reserve", reserve).Open(Empty);
+        Assert.NotNull(Assert.Single(writer.InvariantsFor("reserve")).Correlation.Equality);
+        var input = new Booking("R", 1, 2, true);
+        Assert.NotNull(writer.Execute("reserve", "a", input, new("a")).Accepted);
+        Assert.Equal("start", writer.Execute("reserve", "b", input, new("b")).ViolatedInvariant);
+
+        // Nullable string equality is rejected by the authoring layer. Exercise the observation boundary.
+        var row = JsonSerializer.Deserialize<Cohesive.Model.ObservationValue>("""{"Room":null}""");
+        Assert.Null(Cohesive.Relations.Authoring.RelationEquality.Key(row, "Room"));
     }
 
     [Fact]

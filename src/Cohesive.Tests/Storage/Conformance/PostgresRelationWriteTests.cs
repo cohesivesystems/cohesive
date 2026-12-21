@@ -6,6 +6,39 @@ namespace Cohesive.Tests.Storage.Conformance;
 
 public sealed partial class PostgresRepositoryConformanceTests
 {
+    [Fact]
+    public async Task RelationWritesRejectNullArguments()
+    {
+        Assert.Throws<ArgumentNullException>(() => new PostgresRelationWriter<Booking, Booking, bool>("test", null!, Empty));
+        await Assert.ThrowsAsync<ArgumentNullException>(() => PostgresRelationWriter<Booking, Booking, bool>.InstallAsync(null!));
+        var writer = new PostgresRelationWriter<Booking, Booking, bool>("test", Plan(), Empty);
+        await Assert.ThrowsAsync<ArgumentNullException>(() => writer.ExecuteAsync(null!, "book", "a", Empty, new("a")));
+        await Assert.ThrowsAsync<ArgumentNullException>(() => writer.PutAsync(null!, Rooms, "1", new Room("R", true)));
+    }
+
+    [PostgresFact]
+    public async Task RelationWritesValidateCommandAndServerIsolationBeforeLocking()
+    {
+        await using var db = NpgsqlDataSource.Create(Environment.GetEnvironmentVariable(ConnectionVariable)!);
+        await using var connection = await db.OpenConnectionAsync();
+        var writer = new PostgresRelationWriter<Booking, Booking, bool>(Guid.NewGuid().ToString("N"), Plan(), Empty);
+        await using (var valid = await connection.BeginTransactionAsync())
+        {
+            await Assert.ThrowsAsync<KeyNotFoundException>(() => writer.ExecuteAsync(valid, "unknown", "a", Empty, new("bad")));
+            await using var locks = new NpgsqlCommand(
+                "select count(*) from pg_locks where pid=pg_backend_pid() and locktype='advisory'", connection, valid);
+            Assert.Equal(0L, await locks.ExecuteScalarAsync());
+            await valid.RollbackAsync();
+        }
+        await using var tx = await connection.BeginTransactionAsync(System.Data.IsolationLevel.ReadCommitted);
+        await using var sql = new NpgsqlCommand("set transaction isolation level repeatable read", connection, tx);
+        await sql.ExecuteNonQueryAsync();
+        Assert.Equal(System.Data.IsolationLevel.ReadCommitted, tx.IsolationLevel);
+        await Assert.ThrowsAsync<ArgumentException>(() => writer.ExecuteAsync(tx, "book", "a", Empty, new("valid")));
+        sql.CommandText = "select count(*) from pg_locks where pid=pg_backend_pid() and locktype='advisory'";
+        Assert.Equal(0L, await sql.ExecuteScalarAsync());
+    }
+
     [PostgresFact]
     public async Task RelationWritesSerializeCompetingHostsAndRollBackTogether()
     {
