@@ -5,17 +5,17 @@ namespace Cohesive.Tests.ExecutionKernel;
 
 public sealed class RelationWriteTests
 {
-    sealed record Booking(string Room, int Start, int End, bool Active);
-    sealed record Room(string Code, bool Enabled);
-    static readonly Booking Empty = new("", 0, 0, false);
+    internal sealed record Booking(string Room, int Start, int End, bool Active);
+    internal sealed record Room(string Code, bool Enabled);
+    internal static readonly Booking Empty = new("", 0, 0, false);
     static readonly DomainModelBuilder Domain = new();
     static readonly DomainEntity<Booking> Bookings = Domain.Entity<Booking>("bookings");
-    static readonly DomainEntity<Room> Rooms = Domain.Entity<Room>("rooms");
+    internal static readonly DomainEntity<Room> Rooms = Domain.Entity<Room>("rooms");
 
-    static RelationWritePlan<Booking, Booking, bool> Plan()
+    internal static RelationWritePlan<Booking, Booking, bool> Plan()
     {
         var exclusive = Bookings.ExcludePeers("exclusive", (a, b) =>
-            a.Active && b.Active && a.Room == b.Room && a.Start < b.End && b.Start < a.End);
+            a.Room == b.Room && a.Active && b.Active && a.Start < b.End && b.Start < a.End);
         var enabled = Bookings.RequireMatch("enabled", Rooms, (a, b) => a.Room == b.Code && b.Enabled);
         var book = OfflineTransition.Prepare(Bookings.Transition<Booking, bool>(new("book"), new("1"), t => t
             .Requires((_, input) => input.Start < input.End, (_, _) => false)
@@ -62,6 +62,7 @@ public sealed class RelationWriteTests
     {
         var writer = Plan().Open(Empty);
         Assert.Equal(["exclusive", "enabled"], writer.InvariantsFor("book").Select(rule => rule.Name));
+        Assert.Equal("Room", writer.InvariantsFor("book")[0].Correlation.Equality?.Related);
         Assert.Equal(Rooms.Definition.Shape.Id.Value, writer.InvariantsFor("book")[1].SourceId);
         Assert.False(Assert.Single(writer.InvariantsFor("release")).RequireMatch);
         writer.Put(Rooms, "1", new("R", true));
@@ -72,6 +73,23 @@ public sealed class RelationWriteTests
         Assert.NotNull(writer.Execute("book", "a", moved, new("a2")).Accepted);
         Assert.NotNull(writer.Execute("book", "b", original, new("b")).Accepted);
         Assert.Equal("exclusive", writer.Execute("book", "c", moved, new("c")).ViolatedInvariant);
+    }
+
+    [Fact]
+    public void LookupPreservesOperandOrderAndNeverPrunesAnAlternative()
+    {
+        var reversed = Bookings.RequireMatch("enabled", Rooms, (a, b) => b.Code == a.Room && b.Enabled);
+        Assert.Equal("Room", reversed.Correlation.Equality?.Proposed);
+        Assert.Equal("Code", reversed.Correlation.Equality?.Related);
+        var alternative = Bookings.ExcludePeers("alternative", (a, b) => a.Room == b.Room || a.Start == b.Start);
+        Assert.Null(alternative.Correlation.Equality);
+        var book = OfflineTransition.Prepare(Bookings.Transition<Booking, bool>(new("alternative"), new("1"), t => t
+            .Set(s => s.Room, (_, i) => i.Room)
+            .Set(s => s.Start, (_, i) => i.Start)
+            .Return(true)));
+        var writer = new RelationWritePlan<Booking, Booking, bool>(Bookings, alternative).On("book", book).Open(Empty);
+        Assert.NotNull(writer.Execute("book", "a", new("R", 10, 20, true), new("a")).Accepted);
+        Assert.Equal("alternative", writer.Execute("book", "b", new("S", 10, 20, true), new("b")).ViolatedInvariant);
     }
 
     [Fact]

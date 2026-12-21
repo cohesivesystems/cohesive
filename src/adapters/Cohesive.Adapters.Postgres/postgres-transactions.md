@@ -112,3 +112,34 @@ public sealed class Balances : QueryModel
     public RelationQuery<string, Account[]> ById { get; }
 }
 ```
+
+## Relation writes
+
+Use the [same relation plan](../../Cohesive.Transitions/relation-writes.md)
+on every host. Run `PostgresRelationWriter<Booking, Booking, bool>.InstallAsync(db)`
+once during deployment. The versioned table in public stores JSONB observations.
+Use a distinct, stable scope per independent store.
+
+```csharp
+var writer = new PostgresRelationWriter<Booking, Booking, bool>("hotel-7", plan, empty);
+await using var connection = await db.OpenConnectionAsync(ct);
+await using var tx = await connection.BeginTransactionAsync(ct);
+await writer.PutAsync(tx, Rooms, "R", new Room("R", true), ct);
+var decision = await writer.ExecuteAsync(tx, "book", "A", request, invocation, ct);
+// Persist any receipts and accepted effects in this same transaction.
+await tx.CommitAsync(ct);
+```
+
+All mutations acquire a transaction advisory lock per scope before reading.
+Use READ COMMITTED so a waiting writer sees the last commit in the next
+statement. Keep transactions short and use one scope per transaction.
+A competing first claim is serialized even when no matching row exists.
+A hash collision can serialize unrelated stores. External SQL writers that
+bypass this protocol can violate the invariants.
+
+A leading string equality produces a parameterized JSONB containment probe
+eligible for the GIN index. The interpreter checks the complete predicate
+including any interval conditions. Other predicates can scan the set.
+Use JSONB-compatible rows and the same schema and rules throughout a scope.
+The adapter does not migrate snapshots, deduplicate commands or deliver events.
+Roll back after errors. Treat an accepted result as provisional until commit.

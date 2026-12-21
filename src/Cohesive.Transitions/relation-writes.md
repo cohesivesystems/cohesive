@@ -7,7 +7,7 @@ sets the requested room and interval and activates the booking. The
 
 ```csharp
 var exclusive = Bookings.ExcludePeers("overlap", (a, b) =>
-    a.Active && b.Active && a.Room == b.Room &&
+    a.Room == b.Room && a.Active && b.Active &&
     a.Start < b.End && b.Start < a.End);
 var enabled = Bookings.RequireMatch("room-enabled", Rooms,
     (booking, room) => booking.Room == room.Code && room.Enabled);
@@ -40,7 +40,11 @@ result. Invocation IDs alone do not deduplicate retries.
 
 One in-memory gate covers proposal, reads and replacement, including
 reference updates through `Put`. The writer derives which sets to scan
-from the rules. Each check can visit the entire related set. Keep all
+from the rules. A leading equality on two direct string fields selects
+a bucket, even if the operands are reversed. The full predicate still
+runs on candidates. Disjunctions, computed keys and non-string probes
+fall back to visiting the related set. Indexes follow moves and are
+rebuilt from the checkpoint when reopening the writer. Keep all
 rows available, use one writer and avoid external I/O in state accessors.
 Independent writers opened on the same snapshot do not coordinate.
 
@@ -48,5 +52,5 @@ Use `writer.Snapshot` to save the immutable tables and `plan.Open(initial,
 snapshot)` to restore a trusted checkpoint of the same schema. A durable
 host must serialize the complete read, decision and commit across writers,
 persist receipts and downstream changes together with the snapshot, and
-discard speculative state on commit failure. This API supplies no database
-locks, schema migration or distributed transaction.
+discard speculative state on commit failure. For a shared database see the
+[PostgreSQL writer](../adapters/Cohesive.Adapters.Postgres/postgres-transactions.md#relation-writes).

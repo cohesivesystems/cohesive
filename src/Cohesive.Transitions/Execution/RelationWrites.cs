@@ -132,7 +132,8 @@ public sealed class RelationWritePlan<T, TInput, TOutcome> where T : notnull
 public sealed class RelationWriter<T, TInput, TOutcome> where T : notnull
 {
     readonly object gate = new();
-    readonly string table;
+    internal readonly string Table;
+    readonly Dictionary<(string Source, string Field), Dictionary<string, HashSet<string>>> indexes = [];
     readonly ObservationValue initial;
     readonly ImmutableDictionary<string, (OfflineTransition<T, TInput, TOutcome> Transition, ImmutableArray<RelationInvariant<T>> Rules)> commands;
     readonly ImmutableDictionary<string, object> sources;
@@ -142,11 +143,18 @@ public sealed class RelationWriter<T, TInput, TOutcome> where T : notnull
         ImmutableDictionary<string, (OfflineTransition<T, TInput, TOutcome>, ImmutableArray<RelationInvariant<T>>)> commands,
         ImmutableDictionary<string, object> sources, RelationWriteSnapshot snapshot)
     {
-        this.table = table;
+        Table = table;
         this.initial = initial;
         this.commands = commands;
         this.sources = sources;
         this.snapshot = snapshot;
+        foreach (var (_, rules) in commands.Values)
+            foreach (var rule in rules)
+                if (rule.Correlation.Equality is { } eq)
+                    indexes.TryAdd((rule.SourceId, eq.Related), new(StringComparer.Ordinal));
+        foreach (var ((source, field), index) in indexes)
+            foreach (var (key, row) in snapshot.Rows(source))
+                Add(index, key, RelationEquality.Key(row, field));
     }
 
     /// <summary>Inspect the frozen checks in execution order, including their source IDs and predicates.</summary>
@@ -163,47 +171,88 @@ public sealed class RelationWriter<T, TInput, TOutcome> where T : notnull
 
     /// <summary>Read a detached snapshot of committed subject states.</summary>
     public IEnumerable<KeyValuePair<string, T>> Read() =>
-        Snapshot.Rows(table).Select(pair => KeyValuePair.Create(pair.Key, pair.Value.Deserialize<T>()!));
+        Snapshot.Rows(Table).Select(pair => KeyValuePair.Create(pair.Key, pair.Value.Deserialize<T>()!));
 
     /// <summary>Replace one reference fact under the same gate. Subject state must use Execute.</summary>
     public void Put<TRow>(DomainEntity<TRow> source, string key, TRow row) where TRow : notnull
     {
         RejectNestedWrite();
         ArgumentException.ThrowIfNullOrWhiteSpace(key);
-        var id = source.Definition.Shape.Id.Value;
-        if (id == table || !sources.TryGetValue(id, out var registered) || registered != source)
-            throw new ArgumentException("Expected a declared reference source.", nameof(source));
+        var id = ReferenceId(source);
         ArgumentNullException.ThrowIfNull(row);
         var value = ObservationValue.FromObject(row);
         lock (gate)
             Replace(id, key, value);
     }
 
-    void Replace(string id, string key, ObservationValue value) =>
-        snapshot = new(snapshot.Tables.SetItem(id, snapshot.Rows(id).SetItem(key, value)));
+    internal string ReferenceId<TRow>(DomainEntity<TRow> source) where TRow : notnull
+    {
+        var id = source.Definition.Shape.Id.Value;
+        if (id == Table || !sources.TryGetValue(id, out var registered) || registered != source)
+            throw new ArgumentException("Expected a declared reference source.", nameof(source));
+        return id;
+    }
+
+    static void Add(Dictionary<string, HashSet<string>> index, string id, string? value)
+    {
+        if (value is null) return;
+        if (!index.TryGetValue(value, out var ids))
+            index.Add(value, ids = new(StringComparer.Ordinal));
+        ids.Add(id);
+    }
+
+    void Replace(string id, string key, ObservationValue value)
+    {
+        var rows = snapshot.Rows(id);
+        var replacement = snapshot.Tables.SetItem(id, rows.SetItem(key, value));
+        foreach (var ((source, field), index) in indexes)
+        {
+            if (source != id) continue;
+            var old = rows.TryGetValue(key, out var prior) ? RelationEquality.Key(prior, field) : null;
+            var next = RelationEquality.Key(value, field);
+            if (old == next) continue;
+            if (old is not null && index[old].Remove(key) && index[old].Count == 0)
+                index.Remove(old);
+            Add(index, key, next);
+        }
+        snapshot = new(replacement);
+    }
+
+    internal RelationWriteResult<T, TOutcome> Propose(string command, ObservationValue? current,
+        TInput input, ActivationId invocation)
+    {
+        var before = (current ?? initial).Deserialize<T>()!;
+        var result = commands[command].Transition.Execute(before, input, invocation);
+        return new(before, result.IsAccepted ? result : null, null);
+    }
+
+    IEnumerable<string> Candidates(RelationInvariant<T> rule, ObservationValue proposed)
+    {
+        if (rule.Correlation.Equality is { } eq && RelationEquality.Key(proposed, eq.Proposed) is { } key)
+            return indexes[(rule.SourceId, eq.Related)].GetValueOrDefault(key) ?? Enumerable.Empty<string>();
+        return snapshot.Rows(rule.SourceId).Keys;
+    }
 
     /// <summary>Load current state, propose a transition, check the derived read sets and publish atomically.</summary>
     public RelationWriteResult<T, TOutcome> Execute(string command, string key, TInput input, ActivationId invocation)
     {
         RejectNestedWrite();
         ArgumentException.ThrowIfNullOrWhiteSpace(key);
-        var (plan, rules) = commands[command];
         lock (gate)
         {
-            var before = snapshot.Rows(table).GetValueOrDefault(key, initial).Deserialize<T>()!;
-            var result = plan.Execute(before, input, invocation);
-            if (!result.IsAccepted)
-                return new(before, null, null);
-            var proposed = ObservationValue.FromObject(result.State);
-            foreach (var rule in rules)
+            var decision = Propose(command, snapshot.Rows(Table).TryGetValue(key, out var row) ? row : null, input, invocation);
+            if (decision.Accepted is null) return decision;
+            var proposed = ObservationValue.FromObject(decision.Accepted.State);
+            foreach (var rule in InvariantsFor(command))
             {
-                var found = snapshot.Rows(rule.SourceId).Any(pair =>
-                    (rule.SourceId != table || pair.Key != key) && rule.Correlation.Matches(proposed, pair.Value));
+                var rows = snapshot.Rows(rule.SourceId);
+                var found = Candidates(rule, proposed).Any(id =>
+                    (rule.SourceId != Table || id != key) && rule.Correlation.Matches(proposed, rows[id]));
                 if (found != rule.RequireMatch)
-                    return new(before, null, rule.Name);
+                    return new(decision.Before, null, rule.Name);
             }
-            Replace(table, key, proposed);
-            return new(before, result, null);
+            Replace(Table, key, proposed);
+            return decision;
         }
     }
 }
