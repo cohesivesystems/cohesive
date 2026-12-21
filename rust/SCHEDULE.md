@@ -41,6 +41,9 @@ once. Receivers must deduplicate and handle stale attempts, including a
 publication already in flight during cancellation. Retain the row for the
 full retry and retention window. There is no automatic garbage collection.
 
+Ordinary serial workflows also support [bounded timers and guarded
+signals](RECOVERY.md#timers-and-guarded-signals) through the PostgreSQL journal.
+
 ## Typed effects and retry budgets
 
 [Effects.lean](../lean/Examples/Scheduled/Effects.lean) uses

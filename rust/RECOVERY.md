@@ -118,8 +118,8 @@ in-flight provider call. A parked request may be resolved with
 expiry. Expired rows remain inspectable for operator follow-up. Named
 transition events do not hold up workflow completion.
 
-This profile disallows loops, signal waits, parallel branches, child calls
-and transaction scopes in workflows with external calls. It provides no
+This profile disallows loops, parallel branches, child calls
+and transaction scopes in workflows with suspensions. It provides no
 implicit compensation. Keep irreversible effects behind explicit business
 guards and idempotent receivers.
 
@@ -128,6 +128,64 @@ disposable PostgreSQL 17 database and retain the deployment path above.
 
 ```sh
 (cd rust && cargo test --locked --features databases --lib live_serial_effects -- --ignored)
+```
+
+## Timers and guarded signals
+
+[DurableWaits](../lean/Examples/DurableWaits.lean) opens an approval window
+at an absolute time and accepts one correlated confirmation. The deadline
+and the optional guard are direct fields of the immutable workflow input.
+
+```lean
+sleepUntil input.opensAt
+await confirmed when input.eligible until input.dueAt retainMs 60000 else fail .expired
+return .approved
+```
+
+* Supply positive Unix timestamps in milliseconds. At first admission the
+  host checks all branches. No deadline may exceed PostgreSQL time plus
+  24 hours or precede a timer earlier on that path. An overdue timer becomes
+  eligible on the next dispatch. Replaying an admission keeps its original times.
+* Each signal needs a deadline, a failure exit and a retention interval of
+  1 through 86,400,000 ms. A false guard disables delivery while preserving
+  the timeout. Omitting `when` leaves the correlation and deadline checks
+  in force. A timeout follows the authored failure edge and the caller sees
+  `WorkflowStatus::Failed`.
+* Initialize the deployment and run `install_effects` as above, including
+  when upgrading an existing queue. Keep calling `dispatch_pending` after
+  idle periods. Each poll wakes up to 64 due waits. Timers and signals
+  never consume worker leases, attempts or reconciliation slots.
+* A timer can fire at its deadline. A signal remains eligible throughout
+  the deadline millisecond. Its timeout can win starting the next millisecond.
+  The database records one observation under a row lock. Restart checks the
+  registered wait, the guard and the task history before following the edge.
+
+A trusted adapter can look up the current registration and pass its opaque
+identifier to an authorized sender. The adapter must authenticate senders.
+The notice has no payload. Keep the original registration and delivery ID
+on retries, including retries after completion.
+
+```rust
+if let Some(wait) = db.signal_registration(&instance).await? {
+    db.deliver_signal(
+        &instance, &wait.registration, ("approval/confirmed", 1), "notice-42",
+    ).await?;
+}
+```
+
+A different instance, registration, contract revision or competing delivery
+cannot complete the wait. An identical delivery reuses success through the
+retention interval measured from acceptance. A delivery ID is unique within
+the instance. Retention bounds the replay response window. Journal rows
+remain available for recovery. Early signals are rejected without buffering.
+
+Run the live test with a fresh disposable PostgreSQL 17 database supplied via
+`COHESIVE_STORAGE_TEST_URL` and the same database-enabled binary as above.
+
+```sh
+export COHESIVE_STORAGE_TEST_MODEL="$(mktemp)"
+(cd lean && ../rust/target/debug/cohesive deployment Examples/DurableWaits.lean "$COHESIVE_STORAGE_TEST_MODEL")
+(cd rust && cargo test --locked --features databases --lib live_serial_waits -- --ignored)
 ```
 
 ## Recovery across independent authorities

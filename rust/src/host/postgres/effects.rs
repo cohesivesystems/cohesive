@@ -89,7 +89,7 @@ impl PostgresApplication {
         let row: Option<(String, String, Json, i32, Json,bool)> = sqlx::query_as(
             "SELECT instance,effect,event,attempts,policy,ordinal=0 FROM cohesive.effect_outbox q
              CROSS JOIN cohesive.effect_binding WHERE model=$1 AND NOT done
-             AND expires_at>statement_timestamp() AND ready_at<=statement_timestamp() ORDER BY ready_at,effect
+             AND due_ms IS NULL AND expires_at>statement_timestamp() AND ready_at<=statement_timestamp() ORDER BY ready_at,effect
              LIMIT 1 FOR UPDATE OF q SKIP LOCKED",
         )
         .bind(&self.app.revision)
@@ -212,7 +212,7 @@ impl PostgresApplication {
         }
         sqlx::query_scalar(
             "SELECT effect FROM cohesive.effect_outbox CROSS JOIN cohesive.effect_binding
-            WHERE model=$1 AND effect>$2 AND NOT done AND (ready_at IS NULL OR expires_at<=statement_timestamp())
+            WHERE model=$1 AND effect>$2 AND NOT done AND due_ms IS NULL AND (ready_at IS NULL OR expires_at<=statement_timestamp())
             AND (leased_until IS NULL OR leased_until<=statement_timestamp())
             ORDER BY effect LIMIT $3",
         )
@@ -230,7 +230,7 @@ impl PostgresApplication {
     pub async fn parked_effect(&self, key: &str) -> Result<EffectLease> {
         let (instance,attempt,event,serial):(String,i32,Json,bool)=sqlx::query_as(
             "SELECT instance,attempts,event,ordinal=0 FROM cohesive.effect_outbox CROSS JOIN cohesive.effect_binding
-             WHERE model=$1 AND effect=$2 AND NOT done AND (ready_at IS NULL OR expires_at<=statement_timestamp())
+             WHERE model=$1 AND effect=$2 AND NOT done AND due_ms IS NULL AND (ready_at IS NULL OR expires_at<=statement_timestamp())
              AND (leased_until IS NULL OR leased_until<=statement_timestamp())")
              .bind(&self.app.revision).bind(key).fetch_one(&self.pool).await.map_err(database)?;
         self.decode_effect(instance, key.into(), attempt, event, serial)

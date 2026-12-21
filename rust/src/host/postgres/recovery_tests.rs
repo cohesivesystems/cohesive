@@ -365,3 +365,154 @@ async fn live_serial_effects() {
     ));
     assert!(!db.dispatch_pending().await.unwrap());
 }
+
+#[cfg(unix)]
+#[tokio::test]
+#[ignore = "requires DurableWaits and disposable PostgreSQL"]
+async fn live_serial_waits() {
+    let url = std::env::var("COHESIVE_STORAGE_TEST_URL").unwrap();
+    let bytes = std::fs::read(std::env::var("COHESIVE_STORAGE_TEST_MODEL").unwrap()).unwrap();
+    let original = serde_json::from_slice::<Json>(&bytes).unwrap()["model"].take();
+    for fault in [
+        "deadline",
+        "guard",
+        "retention",
+        "duplicate",
+        "priority",
+        "cycle",
+        "timeout",
+    ] {
+        let mut spec = original.clone();
+        let clauses = &mut spec["program"]["workflows"][0][1]["continuations"][0][1]["awaitMatch"];
+        match fault {
+            "deadline" => clauses["clauses"].as_array_mut().unwrap().truncate(1),
+            "guard" => {
+                clauses["clauses"][0]["source"]["interaction"]["guard"]["fields"] = json!(["dueAt"])
+            }
+            "retention" => clauses["policy"]["retentionMs"] = json!(86_400_001),
+            "duplicate" => clauses["policy"]["duplicate"] = json!("reject"),
+            "priority" => clauses["clauses"][1]["priority"] = json!(0),
+            "cycle" => clauses["clauses"][0]["next"]["target"] = json!("entry_next"),
+            _ => {
+                spec["program"]["workflows"][0][1]["continuations"][1][1] =
+                    json!({"return":"Expired"})
+            }
+        }
+        assert!(load(&spec).is_err(), "accepted {fault}");
+    }
+    let open = || {
+        PostgresDeployment::load(&bytes)
+            .unwrap()
+            .connect(&url)
+            .unwrap()
+    };
+    let db = open();
+    db.initialize_json(br#"{"orders":[],"inventory":[],"reservations":[]}"#)
+        .await
+        .unwrap();
+    db.install_effects(br#"{"maxAttempts":1,"initialDelayMs":1,"maxDelayMs":1,"retryable":[]}"#)
+        .await
+        .unwrap();
+    let mut tx = db.pool.begin().await.unwrap();
+    let now = super::waits::now_ms(&mut tx).await.unwrap();
+    tx.rollback().await.unwrap();
+    let args = |opens: i64, due: i64, eligible: bool| json!({"opensAt":opens,"dueAt":due,"eligible":eligible});
+    for bad in [
+        args(0, now, true),
+        args(now + 1, now, true),
+        args(now, now + 90_000_000, true),
+    ] {
+        assert!(db.admit_workflow("approve", "invalid", bad).await.is_err());
+    }
+    let Admission::Accepted(later) = db
+        .admit_workflow("approve", "later", args(now + 60000, now + 120000, true))
+        .await
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert!(db.dispatch_pending().await.unwrap());
+    assert!(!db.dispatch_pending().await.unwrap());
+    assert!(db.signal_registration(&later).await.unwrap().is_none());
+    assert!(db.claim_effect(5000).await.unwrap().is_none());
+    assert!(db.parked_keys("", 10).await.unwrap().is_empty());
+    let Admission::Accepted(id) = db
+        .admit_workflow("approve", "ready", args(now - 100, now + 60000, true))
+        .await
+        .unwrap()
+    else {
+        panic!()
+    };
+    db.dispatch_pending().await.unwrap();
+    db.pool.close().await;
+    let db = open();
+    assert!(db.dispatch_pending().await.unwrap());
+    let reg = db.signal_registration(&id).await.unwrap().unwrap();
+    assert_eq!(reg.contract, "approval/confirmed");
+    assert!(reg.enabled);
+    let contract = ("approval/confirmed", 1);
+    let key = &reg.registration;
+    assert!(
+        db.deliver_signal(&later, key, contract, "msg")
+            .await
+            .is_err()
+    );
+    assert!(
+        db.deliver_signal(&id, "stale", contract, "msg")
+            .await
+            .is_err()
+    );
+    assert!(
+        db.deliver_signal(&id, key, ("approval/confirmed", 2), "msg")
+            .await
+            .is_err()
+    );
+    let (a, b) = tokio::join!(
+        db.deliver_signal(&id, key, contract, "first"),
+        db.deliver_signal(&id, key, contract, "second")
+    );
+    assert_ne!(a.is_ok(), b.is_ok(), "{a:?} {b:?}");
+    let winner = if a.is_ok() { "first" } else { "second" };
+    db.pool.close().await;
+    let db = open();
+    assert!(db.dispatch_pending().await.unwrap());
+    assert!(
+        matches!(db.workflow_status(&id).await.unwrap(),Some(WorkflowStatus::Completed(v)) if v=="Approved")
+    );
+    db.deliver_signal(&id, key, contract, winner).await.unwrap();
+    assert!(db.signal_registration(&id).await.unwrap().is_none());
+    // Model a retry outside retention without sleeping through the window.
+    sqlx::query("UPDATE cohesive.effect_outbox SET resolution=jsonb_set(resolution,'{delivered,at}',to_jsonb($2::bigint)) WHERE effect=$1")
+        .bind(key).bind(now-61000).execute(&db.pool).await.unwrap();
+    assert!(db.deliver_signal(&id, key, contract, winner).await.is_err());
+    for (request, due, eligible) in [
+        ("disabled", now + 60000, false),
+        ("late", now - 1, true),
+        ("disabled-expired", now - 1, false),
+    ] {
+        let Admission::Accepted(id) = db
+            .admit_workflow("approve", request, args(now - 100, due, eligible))
+            .await
+            .unwrap()
+        else {
+            panic!()
+        };
+        assert!(db.dispatch_pending().await.unwrap());
+        assert!(db.dispatch_pending().await.unwrap());
+        let reg = db.signal_registration(&id).await.unwrap().unwrap();
+        assert_eq!(reg.enabled, eligible);
+        assert!(
+            db.deliver_signal(&id, &reg.registration, contract, "msg")
+                .await
+                .is_err()
+        );
+        if due < now {
+            assert!(db.dispatch_pending().await.unwrap());
+            assert!(matches!(
+                db.workflow_status(&id).await.unwrap(),
+                Some(WorkflowStatus::Failed)
+            ));
+        }
+    }
+    assert!(!db.dispatch_pending().await.unwrap());
+}

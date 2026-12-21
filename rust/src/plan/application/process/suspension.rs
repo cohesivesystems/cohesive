@@ -2,9 +2,9 @@
 //! Every edge consumes a distinct continuation, bounding replay and precluding loops.
 use super::*;
 use crate::plan::application::check_target;
-use crate::plan::codec::process::{Continuation, Outcome};
+use crate::plan::codec::process::{AwaitSource, Continuation, Outcome};
 #[cfg(all(feature = "databases", unix))]
-use crate::plan::journal::{Action as Observation, Pending};
+use crate::plan::journal::{Action as Observation, Pending, WaitObservation};
 
 pub(crate) const MAX_BLOCKS: usize = 64;
 
@@ -25,6 +25,7 @@ impl Prepared {
                         contract, schema, ..
                     } => calls.push((contract, Some(schema))),
                     External::Publish { contract, .. } => calls.push((contract, None)),
+                    External::Wait { .. } => (),
                 },
                 _ => (),
             }
@@ -35,6 +36,10 @@ impl Prepared {
 
 #[cfg_attr(not(all(feature = "databases", unix)), allow(dead_code))]
 pub(super) enum External {
+    Wait {
+        plan: Wait<usize>,
+        guard: Option<usize>,
+    },
     Request {
         contract: Target,
         settled: String,
@@ -51,6 +56,46 @@ pub(super) enum External {
 }
 
 impl External {
+    // Serial guards may read only a direct flag in the immutable admitted input.
+    // Reuse child wait validation for deadlines, priority and duplicate policy.
+    pub(super) fn wait(input: &Shape, flow: Flow) -> Check<Self> {
+        match flow {
+            Flow::Timer { due_at, next } => Ok(Self::Wait {
+                plan: Wait::timer(input, due_at, next)?,
+                guard: None,
+            }),
+            Flow::AwaitMatch {
+                mut clauses,
+                policy,
+            } => {
+                if policy.retention_ms > 86_400_000 {
+                    return Err("signal retention exceeds one day".into());
+                }
+                let guard = match clauses.first_mut().map(|c| &mut c.source) {
+                    Some(AwaitSource::Interaction { guard, .. }) => guard.take(),
+                    _ => None,
+                };
+                let guard = if let Some(path) = guard {
+                    let [name] = path.fields.as_slice() else {
+                        return Err("expected direct signal guard".into());
+                    };
+                    if path.binding != "input" {
+                        return Err("signal guard must reference input".into());
+                    }
+                    let (slot, kind) = input.resolve(name)?;
+                    expect(kind, Kind::Flag)?;
+                    Some(slot)
+                } else {
+                    None
+                };
+                Ok(Self::Wait {
+                    plan: Wait::signal(input, clauses, policy)?,
+                    guard,
+                })
+            }
+            _ => Err("expected serial wait".into()),
+        }
+    }
     pub(super) fn compile(flow: Flow) -> Check<Self> {
         match flow {
             Flow::Request {
@@ -121,19 +166,30 @@ pub(super) fn validate(entry: &Node, blocks: &BTreeMap<String, Node>, durable: b
                 stack.push((no, available));
             }
             Node::External(effect) if durable => {
-                let mut follow = |edge: &Continuation, env| -> Check<()> {
-                    if !seen.insert(edge.target.clone()) {
+                let mut follow = |label: &str, env| -> Check<()> {
+                    if !seen.insert(label.to_owned()) {
                         return Err("cyclic or shared effect continuation".into());
                     }
-                    stack.push((
-                        blocks
-                            .get(&edge.target)
-                            .ok_or("missing effect continuation")?,
-                        env,
-                    ));
+                    stack.push((blocks.get(label).ok_or("missing effect continuation")?, env));
                     Ok(())
                 };
                 match effect.as_ref() {
+                    External::Wait { plan, .. } => match plan {
+                        Wait::Timer { next, .. } => follow(next, available)?,
+                        Wait::Signal {
+                            received, expired, ..
+                        } => {
+                            if !matches!(blocks.get(expired), Some(Node::Exit { failed: true, .. }))
+                            {
+                                return Err("signal requires a timeout failure exit".into());
+                            }
+                            follow(received, available.clone())?;
+                            follow(expired, available)?;
+                        }
+                        Wait::Checkpoint { .. } => {
+                            return Err("unsupported serial checkpoint".into());
+                        }
+                    },
                     External::Request {
                         settled, yes, no, ..
                     } => {
@@ -143,17 +199,17 @@ pub(super) fn validate(entry: &Node, blocks: &BTreeMap<String, Node>, durable: b
                         ) {
                             return Err("request requires an explicit refusal exit".into());
                         }
-                        follow(&no.next, available.clone())?;
+                        follow(&no.next.target, available.clone())?;
                         if !available.insert(settled) {
                             return Err("receipt shadowing".into());
                         }
-                        follow(&yes.next, available)?;
+                        follow(&yes.next.target, available)?;
                     }
                     External::Publish { receipt, next, .. } => {
                         if !available.contains(receipt.as_str()) {
                             return Err("publication requires a confirmed receipt".into());
                         }
-                        follow(next, available)?;
+                        follow(&next.target, available)?;
                     }
                 }
             }
@@ -175,6 +231,53 @@ impl Prepared {
 
 #[cfg(all(feature = "databases", unix))]
 impl<'a> Request<'a> {
+    // Check all branches before a first mutation. Retries of an existing
+    // admission never re-evaluate these time-relative limits.
+    pub(crate) fn last_deadline(&self) -> Check<Option<i64>> {
+        if !self.program.suspends() {
+            return Ok(None);
+        }
+        let mut nodes = vec![(&self.program.entry, 1)];
+        let mut latest = None;
+        while let Some((node, earliest)) = nodes.pop() {
+            let mut follow = |label: &str, lower| nodes.push((&self.program.blocks[label], lower));
+            match node {
+                Node::Decide(_, yes, no) => {
+                    nodes.extend([(yes.as_ref(), earliest), (no.as_ref(), earliest)])
+                }
+                Node::External(effect) => match effect.as_ref() {
+                    External::Request { yes, .. } => follow(&yes.next.target, earliest),
+                    External::Publish { next, .. } => follow(&next.target, earliest),
+                    External::Wait { plan, .. } => {
+                        // A timer establishes a lower bound on later waits. A
+                        // signal may arrive early, so its deadline does not.
+                        let due = match plan.bind(&self.input) {
+                            Wait::Timer { due_at, next } => {
+                                follow(&next, due_at);
+                                due_at
+                            }
+                            Wait::Signal {
+                                due_at, received, ..
+                            } => {
+                                follow(&received, earliest);
+                                due_at
+                            }
+                            Wait::Checkpoint { .. } => unreachable!(),
+                        };
+                        if due < earliest {
+                            return Err(
+                                "deadline must be positive and cannot precede a prior timer".into(),
+                            );
+                        }
+                        latest = Some(due.max(latest.unwrap_or(due)));
+                    }
+                },
+                _ => (),
+            }
+        }
+        Ok(latest)
+    }
+
     /// Replay the same task observations on each activation. Stop before any
     /// unobserved external call and give the storage adapter its exact envelope.
     pub(crate) async fn resume_serial<E: Send, F: Future<Output = Result<Vec<Json>, E>> + Send>(
@@ -187,6 +290,7 @@ impl<'a> Request<'a> {
     ) -> Result<Activation<'a>, E> {
         let mut node = &self.program.entry;
         let mut receipts = BTreeMap::new();
+        let mut previous = None;
         for index in 0..=MAX_BLOCKS {
             let effect = match self.walk_from(node, app, apply, read, invalid).await? {
                 Stop::Finished(Some(exit)) if journal.saved.is_empty() => {
@@ -197,6 +301,32 @@ impl<'a> Request<'a> {
             };
             let key = format!("{}:{}:serial:{index}", app.revision, journal.instance);
             let work = match effect {
+                External::Wait { plan, guard } => {
+                    let bound = plan.bind(&self.input);
+                    let enabled = guard.is_none_or(|i| matches!(self.input[i], Value::Flag(true)));
+                    let Some(((prefix, Saved::Wait(prior, allowed, observation)), rest)) =
+                        journal.saved.split_first()
+                    else {
+                        if !journal.saved.is_empty() {
+                            return Err(invalid("expected wait history".into()));
+                        }
+                        return Ok(Activation::Wait(bound, enabled));
+                    };
+                    if *prefix != (journal.position)()
+                        || *prior != bound
+                        || *allowed != enabled
+                        || (!enabled && matches!(observation, WaitObservation::Delivered { .. }))
+                    {
+                        return Err(invalid("divergent wait history".into()));
+                    }
+                    let label = bound
+                        .resume(previous, observation)
+                        .ok_or_else(|| invalid("ineligible wait observation".into()))?;
+                    previous = observation.at();
+                    journal.saved = rest;
+                    node = &self.program.blocks[label];
+                    continue;
+                }
                 External::Request {
                     contract,
                     schema,
@@ -224,10 +354,14 @@ impl<'a> Request<'a> {
                         .ok_or_else(|| invalid("missing receipt".into()))?,
                 },
             };
-            let Some(((prefix, prior, result), rest)) = journal.saved.split_first() else {
+            let Some(((prefix, Saved::Call(prior, result)), rest)) = journal.saved.split_first()
+            else {
+                if !journal.saved.is_empty() {
+                    return Err(invalid("expected call history".into()));
+                }
                 return Ok(Activation::Suspend(Box::new(work)));
             };
-            if *prefix != (journal.position)() || *prior != work {
+            if *prefix != (journal.position)() || **prior != work {
                 return Err(invalid("divergent effect history".into()));
             }
             journal.saved = rest;
@@ -262,12 +396,19 @@ impl<'a> Request<'a> {
 pub(crate) enum Activation<'a> {
     Finished((&'a str, bool)),
     Suspend(Box<Pending>),
+    Wait(Wait<i64>, bool),
+}
+
+#[cfg(all(feature = "databases", unix))]
+pub(crate) enum Saved {
+    Call(Box<Pending>, Observation),
+    Wait(Wait<i64>, bool, WaitObservation),
 }
 
 #[cfg(all(feature = "databases", unix))]
 pub(crate) struct Serial<'a> {
     pub(crate) instance: &'a str,
     pub(crate) input: &'a Object,
-    pub(crate) saved: &'a [(usize, Pending, Observation)],
+    pub(crate) saved: &'a [(usize, Saved)],
     pub(crate) position: &'a (dyn Fn() -> usize + Sync),
 }

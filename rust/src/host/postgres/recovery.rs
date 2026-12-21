@@ -224,7 +224,7 @@ impl PostgresApplication {
         let Action::Workflow(w) = &self.app.ops[operation].action else {
             return Err("expected workflow".into());
         };
-        w.bind(&self.app, object(input.clone())?)?;
+        let _bound = w.bind(&self.app, object(input.clone())?)?;
         #[cfg(unix)]
         if self.has_suspensions() {
             let bound: bool = sqlx::query_scalar(
@@ -267,6 +267,13 @@ impl PostgresApplication {
                 Admission::Conflict
             }
         } else {
+            #[cfg(unix)]
+            if let Some(hi) = _bound.last_deadline()? {
+                let now = super::waits::now_ms(&mut tx).await?;
+                if hi > now + 86_400_000 {
+                    return Err("deadline must be positive and within 24 hours".into());
+                }
+            }
             let used: i64 = sqlx::query_scalar("SELECT count(*) FROM cohesive.invocations")
                 .fetch_one(&mut *tx)
                 .await
@@ -332,11 +339,11 @@ impl PostgresApplication {
         replay: &Replay,
     ) -> TaskResult<Option<(&'a str, bool)>> {
         use crate::plan::{
-            application::{Activation, MAX_BLOCKS, Serial},
-            journal::{Action as Observation, Pending},
+            application::{Activation, MAX_BLOCKS, Saved, Serial},
+            journal::Pending,
         };
-        let rows = sqlx::query_as::<_, (i64, i64, Payload<Pending>, Payload<Observation>)>(
-            "SELECT step,history_index,event,resolution FROM cohesive.effect_outbox
+        let rows = sqlx::query_as::<_, (i64, i64, Json, Json, Option<bool>)>(
+            "SELECT step,history_index,event,resolution,enabled FROM cohesive.effect_outbox
                 WHERE instance=$1 AND ordinal=0 AND done ORDER BY step LIMIT $2",
         )
         .bind(instance)
@@ -345,14 +352,23 @@ impl PostgresApplication {
         .await
         .map_err(database)?;
         let mut effects = Vec::new();
-        for (step, prefix, Payload(work), Payload(action)) in rows {
+        for (step, prefix, work, action, enabled) in rows {
             if step != effects.len() as i64 {
                 return Err(TaskError::Deferred("missing serial effect".into()));
             }
             effects.push((
                 usize::try_from(prefix).map_err(|_| "bad history index".to_owned())?,
-                work,
-                action,
+                match enabled {
+                    Some(flag) => Saved::Wait(
+                        serde_json::from_value(work).map_err(|e| e.to_string())?,
+                        flag,
+                        serde_json::from_value(action).map_err(|e| e.to_string())?,
+                    ),
+                    None => Saved::Call(
+                        serde_json::from_value(work).map_err(|e| e.to_string())?,
+                        serde_json::from_value(action).map_err(|e| e.to_string())?,
+                    ),
+                },
             ));
         }
         let position = || replay.next.load(Ordering::Relaxed);
@@ -372,6 +388,14 @@ impl PostgresApplication {
             )
             .await;
         match activation {
+            Ok(Activation::Wait(wait, enabled)) => {
+                if position() < replay.saved.len() {
+                    return Err(TaskError::Deferred("workflow observation past wait".into()));
+                }
+                self.register_wait(instance, effects.len(), position(), wait, enabled)
+                    .await?;
+                Ok(None)
+            }
             Ok(Activation::Suspend(work)) => {
                 if position() < replay.saved.len() {
                     return Err(TaskError::Deferred(
@@ -420,7 +444,8 @@ impl PostgresApplication {
              WHERE outcome IS NULL AND NOT failed ORDER BY arrival LIMIT 1";
         #[cfg(unix)]
         let select = if self.has_suspensions() {
-            // Timeouts are engine failures. They cannot prove a receiver refused.
+            self.wake_due().await?;
+            // External call timeouts are engine failures. They cannot prove a receiver refused.
             if sqlx::query(
                 "UPDATE cohesive.invocations i SET failed=true
                 WHERE i.outcome IS NULL AND NOT i.failed AND EXISTS

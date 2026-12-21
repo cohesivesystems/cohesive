@@ -19,7 +19,14 @@ CREATE TABLE IF NOT EXISTS cohesive.effect_outbox (
 ALTER TABLE cohesive.effect_outbox
     ADD COLUMN IF NOT EXISTS history_index bigint,
     ADD COLUMN IF NOT EXISTS resolution jsonb,
-    ADD COLUMN IF NOT EXISTS expires_at timestamptz NOT NULL DEFAULT 'infinity';
+    ADD COLUMN IF NOT EXISTS expires_at timestamptz NOT NULL DEFAULT 'infinity',
+    ADD COLUMN IF NOT EXISTS due_ms bigint,
+    ADD COLUMN IF NOT EXISTS enabled boolean,
+    ADD COLUMN IF NOT EXISTS delivery_id text;
+CREATE INDEX IF NOT EXISTS workflow_deadlines ON cohesive.effect_outbox(due_ms)
+    WHERE NOT done AND due_ms IS NOT NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS workflow_delivery ON cohesive.effect_outbox(instance,delivery_id)
+    WHERE delivery_id IS NOT NULL;
 CREATE UNIQUE INDEX IF NOT EXISTS one_suspension ON cohesive.effect_outbox(instance)
     WHERE ordinal=0 AND NOT done;
 CREATE INDEX IF NOT EXISTS effect_ready ON cohesive.effect_outbox(ready_at,effect)

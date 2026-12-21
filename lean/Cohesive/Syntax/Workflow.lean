@@ -188,6 +188,7 @@ scoped syntax:lead atomic(requestKeyword term:max "else" "fail") "." ident : ter
 /-- Forward an in-scope receipt to an event contract. -/
 scoped syntax:lead "emit" term:max term:max : term
 /-- Wait for a typed signal or fail at a deadline read from the request. -/
+scoped syntax:lead "await" term:max &"when" ident &"until" ident &"retainMs" num "else" "fail" "." ident : term
 scoped syntax:lead "await" term:max &"until" ident &"retainMs" num "else" "fail" "." ident : term
 /-- Admit bounded batches of independent rows. An optional direct text field
 serializes equal keys in result order. Each body runs sequentially. -/
@@ -332,6 +333,9 @@ macro_rules
     `(Workflow.Script.issue $spec $(← terminal outcome))
   | `(emit $event:term $receipt:term) =>
     `(Workflow.Script.publish $event $receipt)
+  | `(await $signal:term when $enabled:ident until $due:ident retainMs $ms:num else fail .$outcome:ident) => do
+    if ms.getNat == 0 then Macro.throwErrorAt ms "expected positive retention in milliseconds"
+    `(Workflow.Script.waitWhen $signal $(← key enabled) $(← key due) $ms $(← terminal outcome))
   | `(await $signal:term until $due:ident retainMs $ms:num else fail .$outcome:ident) => do
     if ms.getNat == 0 then Macro.throwErrorAt ms "expected positive retention in milliseconds"
     `(Workflow.Script.waitFor $signal $(← key due) $ms $(← terminal outcome))

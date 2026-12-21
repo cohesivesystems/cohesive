@@ -4,7 +4,7 @@ mod correction;
 mod suspension;
 use suspension::External;
 #[cfg(all(feature = "databases", unix))]
-pub(crate) use suspension::{Activation, MAX_BLOCKS, Serial};
+pub(crate) use suspension::{Activation, MAX_BLOCKS, Saved, Serial};
 mod waits;
 use super::{Action, Application, Linker, Target};
 use crate::plan::codec::Isolation;
@@ -566,6 +566,14 @@ impl<'a> Compiler<'a> {
                 let handler = self.flow(*handler)?;
                 self.active = Some(subjects);
                 return Ok(Node::Rollback(Box::new(handler)));
+            }
+            effect @ (Flow::Timer { .. } | Flow::AwaitMatch { .. })
+                if self.scope == Scope::Request && self.active.is_none() =>
+            {
+                self.external = true;
+                return Ok(Node::External(Box::new(External::wait(
+                    self.input, effect,
+                )?)));
             }
             effect @ (Flow::Request { .. } | Flow::EmitEvent { .. }) => {
                 if self.scope != Scope::Request || self.active.is_some() {

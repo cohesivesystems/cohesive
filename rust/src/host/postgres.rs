@@ -60,6 +60,10 @@ mod partition;
 mod publication;
 mod qualification;
 mod recovery;
+#[cfg(unix)]
+mod waits;
+#[cfg(unix)]
+pub use waits::SignalRegistration;
 #[cfg(test)]
 mod recovery_tests;
 mod rooted;

@@ -237,17 +237,28 @@ def publish (event : Ref) (value : Receipt schema) : Script i r Unit :=
 
 /-- Select a notice or an absolute deadline. Notice wins an equal-time tie.
 The retention period is in milliseconds. Time comes from the adapter. -/
-def waitFor (signal : Ref) (due : Path i integer) (retentionMs : Nat) (timeout : Case r)
-    (direct : due.directName.isSome := by rfl) : Script i r Unit :=
+private def waitWithGuard (signal : Ref) (due : Path i integer) (retentionMs : Nat)
+    (timeout : Case r) (guard : Option ValuePath) (direct : due.directName.isSome) : Script i r Unit :=
   ⟨fun k label => do
     let yes ← edge (k ()) (label ++ "_received")
     let no ← edge (rejected timeout) (label ++ "_expired")
     return (label, .effect (.awaitMatch [
       { id := "delivery", priority := 0, next := yes,
-        source := .interaction signal ⟨label ++ "_notice", signal⟩ none none },
+        source := .interaction signal ⟨label ++ "_notice", signal⟩ none guard },
       { id := "deadline", priority := 1, next := no,
         source := .timer {fields := [due.directName.get direct]} }
     ] {retentionMs}))⟩
+
+/-- Await a correlated signal with an explicit timeout edge. -/
+def waitFor (signal : Ref) (due : Path i integer) (retentionMs : Nat) (timeout : Case r)
+    (direct : due.directName.isSome := by rfl) : Script i r Unit :=
+  waitWithGuard signal due retentionMs timeout none direct
+
+/-- A false immutable guard disables delivery while preserving the timeout. -/
+def waitWhen (signal : Ref) (enabled : Path i flag) (due : Path i integer)
+    (retentionMs : Nat) (timeout : Case r) (direct : due.directName.isSome := by rfl)
+    (field : enabled.directName.isSome := by rfl) : Script i r Unit :=
+  waitWithGuard signal due retentionMs timeout (some {fields := [enabled.directName.get field]}) direct
 
 /-- Start named branches under an all-join. Each successful branch points to
 one shared join. A failure exits through its own edge. The default permits

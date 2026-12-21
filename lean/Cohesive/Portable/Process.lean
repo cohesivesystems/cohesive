@@ -485,7 +485,9 @@ The adapter checks registration and deduplicates deliveries before calling.
 An ineligible observation leaves the wait active. The first accepted delivery
 wins, including a signal delivered exactly at its higher-priority boundary. -/
 def Effect.resumeWait (effect : Effect) (deadline : ValuePath → Except String Int)
-    (previous : Option Int) (observation : WaitObservation) : Except String (Option Continuation) := do
+    (previous : Option Int) (observation : WaitObservation)
+    (enabled : ValuePath → Except String Bool := fun _ => throw "unbound signal guard") :
+    Except String (Option Continuation) := do
   let time := match observation with
     | .activate => none
     | .clock t | .delivered _ t => some t
@@ -497,7 +499,7 @@ def Effect.resumeWait (effect : Effect) (deadline : ValuePath → Except String 
     if let .clock t := observation then
       if t ≥ (← deadline path) then return some next
   | .awaitMatch [notice, timeout] _ =>
-    let .interaction contract _ none none := notice.source | throw "expected an unguarded signal"
+    let .interaction contract _ none guard := notice.source | throw "expected a signal without obligation"
     let .timer path := timeout.source | throw "expected a deadline"
     unless notice.priority < timeout.priority do throw "expected signal priority before deadline"
     let due ← deadline path
@@ -505,6 +507,8 @@ def Effect.resumeWait (effect : Effect) (deadline : ValuePath → Except String 
     | .clock t => if t ≥ due then return some timeout.next
     | .delivered actual t =>
       if actual == contract && t ≤ due then
+        if let some path := guard then
+          unless ← enabled path do return none
         return some notice.next
     | .activate => pure ()
   | _ => throw "unsupported child wait"
