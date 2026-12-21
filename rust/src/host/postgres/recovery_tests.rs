@@ -842,3 +842,92 @@ async fn live_bounded_retries() {
     );
     assert!(!db.dispatch_pending().await.unwrap());
 }
+
+#[cfg(unix)]
+#[tokio::test]
+#[ignore = "requires the DurableIteration deployment and isolated PostgreSQL"]
+async fn live_bounded_iteration() {
+    use super::saga_tests::{history, result, stop_after};
+    let url = std::env::var("COHESIVE_STORAGE_TEST_URL").unwrap();
+    let bytes = std::fs::read(std::env::var("COHESIVE_STORAGE_TEST_MODEL").unwrap()).unwrap();
+    let open = || {
+        PostgresDeployment::load(&bytes)
+            .unwrap()
+            .connect(&url)
+            .unwrap()
+    };
+    let db = open();
+    db.initialize_json(br#"{"orders":[],"inventory":[{"sku":"A","available":10},{"sku":"B","available":1}],"reservations":[]}"#)
+        .await.unwrap();
+    db.install_effects(br#"{"maxAttempts":1,"initialDelayMs":1,"maxDelayMs":1,"retryable":[]}"#)
+        .await
+        .unwrap();
+    // A past deadline still creates a distinct activation on the second pass.
+    let args = |sku, quantity| json!({"sku":sku,"quantity":quantity,"resumeAt":1});
+    for (key, sku, quantity, expected, steps) in [
+        ("negative", "A", -1, "Invalid", 0),
+        ("zero", "missing", 0, "Reserved", 0),
+        ("missing", "missing", 1, "Unknown", 1),
+        ("early", "A", 1, "Reserved", 2),
+        ("last", "A", 3, "Reserved", 6),
+        ("limit", "A", 4, "Exhausted", 6),
+        ("decline", "B", 3, "Insufficient", 4),
+    ] {
+        let Admission::Accepted(id) = db
+            .admit_workflow("reserveUnits", key, args(sku, quantity))
+            .await
+            .unwrap()
+        else {
+            panic!()
+        };
+        assert!(db.dispatch_pending().await.unwrap());
+        if steps > 2 {
+            assert_eq!(history(&db, &id).await.as_array().unwrap().len(), 3);
+            assert!(db.dispatch_pending().await.unwrap());
+        }
+        result(&db, &id, expected).await;
+        let decisions = history(&db, &id).await;
+        assert_eq!(decisions.as_array().unwrap().len(), steps, "{key}");
+        if key == "decline" {
+            assert_eq!(decisions[3]["passed"], false);
+        }
+        assert!(!db.dispatch_pending().await.unwrap());
+    }
+    let Admission::Accepted(id) = db
+        .admit_workflow("reserveUnits", "recover", args("A", 3))
+        .await
+        .unwrap()
+    else {
+        panic!()
+    };
+    // Interrupt the next pass before its read is recorded.
+    stop_after(&db, &id, 2).await;
+    db.pool.close().await;
+    let db = open();
+    assert!(db.dispatch_pending().await.unwrap());
+    assert_eq!(history(&db, &id).await.as_array().unwrap().len(), 3);
+    db.pool.close().await;
+    let db = open();
+    // Replay the timer, commit unit two, then fail its journal append.
+    stop_after(&db, &id, 3).await;
+    db.pool.close().await;
+    let db = open();
+    assert!(db.dispatch_pending().await.unwrap());
+    result(&db, &id, "Reserved").await;
+    let expected: Vec<_> = (0..6)
+        .map(|slot| json!({"slot":slot,"passed":true}))
+        .collect();
+    assert_eq!(history(&db, &id).await, json!(expected));
+    // The exhausted run kept its three writes. Across restarts the last
+    // run consumed exactly the remaining three units.
+    let remaining: Vec<(String, Json)> =
+        sqlx::query_as("SELECT key,body->'available' FROM cohesive.entities ORDER BY key")
+            .fetch_all(&db.pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        remaining,
+        vec![("A".into(), json!(0)), ("B".into(), json!(0))]
+    );
+    assert!(!db.dispatch_pending().await.unwrap());
+}

@@ -180,6 +180,13 @@ scoped syntax:lead "require" cohesiveExpr "else" &"abort" "." ident : term
 scoped syntax:lead "require" &"child" ident projectionFields &"returns" "." ident "else" "." ident : term
 /-- Abort if the target point read already has a row. -/
 scoped syntax:lead "require" &"absent" ident "(" ident ")" "else" &"abort" "." ident : term
+private def iterateKeyword := Parser.nonReservedSymbol "iterate" (includeIdent := true)
+private def passedKeyword := Parser.nonReservedSymbol "taskPassed" (includeIdent := true)
+/-- Bind the decision of a read or command for use in a typed step. -/
+scoped syntax:lead atomic(passedKeyword workflowTask) : term
+/-- Carry a typed state through a finite sequence of guarded steps. -/
+scoped syntax:lead atomic(iterateKeyword ident ":=") term:max "while" term:max
+  &"atMost" num "else" "." ident "do" doSeq : term
 private def retryKeyword := Parser.nonReservedSymbol "retry" (includeIdent := true)
 /-- Retry a rejected task on a bounded schedule of absolute timestamps. -/
 scoped syntax:lead atomic(retryKeyword workflowTask &"atMost") num &"retryAt" "[" ident,* "]" "else" "." ident : term
@@ -334,6 +341,13 @@ macro_rules
     `(Workflow.Script.testOr $(← expression test) (Workflow.Script.abort $(← terminal outcome)))
   | `(require $test:cohesiveExpr else .$outcome:ident) => do
     `(Workflow.Script.requireTrue $(← expression test) $(← terminal outcome))
+  | `(taskPassed $action:workflowTask) => do
+    `(Workflow.Script.taskPassed $(← task action))
+  | `(iterate $state:ident := $initial:term while $test:term atMost $n:num else .$outcome:ident do $seq:doSeq) => do
+    if n.getNat == 0 || n.getNat > Workflow.Script.maxIterations then
+      Macro.throwErrorAt n s!"expected 1 to {Workflow.Script.maxIterations} iterations"
+    `(Workflow.Script.iterateWhile $initial (fun $state => $test) $n $(← terminal outcome)
+      (fun $state => do $seq:doSeq))
   | `(retry $action:workflowTask atMost $n:num retryAt [$times:ident,*] else .$outcome:ident) => do
     if n.getNat == 0 || n.getNat > Workflow.Script.maxTaskAttempts then
       Macro.throwErrorAt n s!"expected 1 to {Workflow.Script.maxTaskAttempts} attempts"

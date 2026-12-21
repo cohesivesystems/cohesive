@@ -214,6 +214,39 @@ Only success continues with the next statement of the enclosing script. -/
 def requireOr (task : Task i) (fallback : Script i r (Case r)) : Script i r Unit :=
   guardOr (.perform task) fallback
 
+/-- Specialize the continuation on the two recorded task decisions.
+An adapter error never selects the false branch. -/
+def taskPassed (task : Task i) : Script i r Bool :=
+  ⟨fun k label => do
+    let (_, yes) ← k true (label ++ "_yes")
+    let (_, no) ← k false (label ++ "_no")
+    return (label, .perform task yes no)⟩
+
+/-- Limit finite expansion of a multi-step loop. -/
+def maxIterations : Nat := 16
+
+-- State is symbolic. Lower each outcome with its own next state, so the
+-- selected path through recorded decisions reconstructs progress on replay.
+private def iterations (more : σ → Expr i .nil flag) (body : σ → Script i r σ)
+    (exhausted : Case r) (next : σ → Block i r) : Nat → σ → Block i r
+  | fuel, state => fun label => do
+    let test := more state
+    -- Prune known stops before expanding another copy of the body.
+    if let .lit false := test then return ← next state label
+    let (_, yes) ← match fuel with
+      | 0 => pure (label, Body.done exhausted)
+      | n + 1 => (body state).lower (iterations more body exhausted next n) (label ++ "_step")
+    if let .lit true := test then return (label, yes)
+    let (_, no) ← next state (label ++ "_exit")
+    return (label, .choice test yes no)
+
+/-- Test before every pass, including after the last allowed pass. A false
+guard yields the final state. A true guard without fuel exits immediately. -/
+def iterateWhile (initial : σ) (more : σ → Expr i .nil flag) (maximum : Nat)
+    (exhausted : Case r) (body : σ → Script i r σ)
+    (_ : 0 < maximum ∧ maximum ≤ maxIterations := by decide) : Script i r σ :=
+  ⟨fun k => iterations more body exhausted k maximum initial⟩
+
 /-- A create-if-absent participant checks the negative edge of its point
 read in the same transaction. Concurrent insertion can still force retry. -/
 def requireAbsent (q : IR.PointRead root) (key : Path i text) (reason : Case r) : Script i r Unit :=

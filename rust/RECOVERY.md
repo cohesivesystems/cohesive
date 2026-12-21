@@ -130,6 +130,59 @@ disposable PostgreSQL 17 database and retain the deployment path above.
 (cd rust && cargo test --locked --features databases --lib live_serial_effects -- --ignored)
 ```
 
+## Bounded iteration
+
+[DurableIteration](../lean/Examples/DurableIteration.lean) reserves one unit
+at a time. Its `Progress` record tracks successful writes and a decline flag.
+The predicate `more p` asks whether the next unit is still needed and the
+previous command did not decline.
+
+```lean
+let finalState ← iterate p := ({} : Progress) while (more p) atMost 3 else .exhausted do
+  require exists stockSummary(item.sku) else .unknown
+  if p.units == 1 then
+    sleepUntil item.resumeAt
+  let accepted ← taskPassed call takeStock(item.sku) { quantity := 1 }
+  return if accepted then { p with units := p.units + 1 } else { p with declined := true }
+return if finalState.declined then Result.member "short" else Result.member "reserved"
+```
+
+The initial value fixes the Lean type returned by every pass. The guard
+returns a workflow flag expression over symbolic state and immutable input.
+Choose a literal bound from 1 through 16 and an explicit exhaustion case.
+The guard runs before the first step and after each completed body.
+
+| Guard | Budget | Action |
+| --- | --- | --- |
+| False | Any | Continue after the loop with the current state, even on entry. |
+| True | Positive | Run the body with one fewer pass remaining. |
+| True | Zero | Return the exhaustion outcome directly. |
+
+A request for three units can succeed on the last pass. A request for four
+with sufficient inventory reserves three and returns `Exhausted`. Each
+command commits independently. Use this pattern only when partial progress
+is acceptable. A rejected command selects the false branch of `taskPassed`.
+Storage faults interrupt execution and preserve the current attempt.
+
+Lean specializes the remaining program for each task decision. The journal
+stores the selected path through distinct operation slots and timer records.
+Replay reconstructs the typed state from that path and the pinned input.
+There is no separate mutable state row. State can carry symbolic fields,
+constants and recorded decisions. It cannot inspect arbitrary database rows
+or external payloads during authoring. Normal workflow predicate restrictions
+still apply. Branching on many decisions can grow the program exponentially.
+Keep the bound small and use terminal rejection edges where possible. The
+64-block limit applies to the expanded graph of suspended workflows.
+
+To run the recovery test, set `COHESIVE_STORAGE_TEST_URL` to a disposable
+PostgreSQL 17 database and run from the repository root.
+
+```sh
+export COHESIVE_STORAGE_TEST_MODEL="$(mktemp -d)/iteration.cohesive"
+(cd lean && lake build Examples.DurableIteration && ../rust/target/debug/cohesive deployment Examples/DurableIteration.lean "$COHESIVE_STORAGE_TEST_MODEL")
+(cd rust && cargo test --locked --features databases --lib live_bounded_iteration -- --ignored)
+```
+
 ## Scheduled task retries
 
 [DurableRetries](../lean/Examples/DurableRetries.lean) gives a rejected
