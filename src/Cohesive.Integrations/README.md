@@ -1163,23 +1163,35 @@ original key goes to each account. The selected account comes first, then
 the remaining eligible accounts in declaration order. No destination means
 there is no plan to pin. Existing single-account identities stay single.
 
-Each attempt starts at the beginning of that frozen list. A lookup miss
-permits a submission to the same account. Only a validated typed refusal
-permits the next lookup. A disconnect, timeout, unknown reply or missing
-account interrupts the attempt. Keep refused accounts reachable for replay
-until the winning receipt has been saved. This trades availability for
-safety if an earlier account becomes unreachable.
+A lookup miss permits submission to the same account. Only a validated
+typed refusal permits a different account. A disconnect, timeout, unknown
+reply or missing binding interrupts the attempt. Keep the input, account
+namespaces, request contract and refusal predicate stable for retained work.
 
-Use `fallback.ExecuteAsync(plan, input, ct)` or bind the entity decision
-to the PostgreSQL delivery worker. Persist the winning identity with the
-receipt in the same completion transition. A subsequent return uses this
-single identity directly even if an earlier account is offline.
+`fallback.Describe(plan)` returns the canonical Process document. Every
+account has a Request node with the same input. Success returns immediately.
+A confirmed refusal follows its declared edge to another account or ends in
+failure on exhaustion. The wire key stays out of the graph.
+
+For durable delivery, bind the entity decision to the
+[PostgreSQL worker](../adapters/Cohesive.Adapters.Postgres.Integrations/README.md#checkpointing-provider-refusals).
+Store the winning identity with its receipt for subsequent work.
 
 ```csharp
 routes.Bind(effect, fallback,
     accepted: won => new Settlement(won.Receipt.Reference, won.Identity, false),
     exhausted: _ => new Settlement("", "", true));
 ```
+
+For another store, call `fallback.AdvanceAsync(plan, input, checkpoint, ct)`
+once per claim. Start with null. On `Continue`, commit its checkpoint under
+the current claim fence before claiming the next step. On `Complete`, commit
+the terminal decision and clear the checkpoint atomically. Treat checkpoints
+as private, trusted storage. The SDK checks the exact plan, Process fingerprint
+and path of refused nodes. It does not authenticate operator edits or persist
+the original response bodies. A crash before saving a refusal still requires
+the refusing account to replay it. The convenience `ExecuteAsync` keeps
+progress only for the lifetime of the call and starts over on each retry.
 
 ## Entity request effects
 

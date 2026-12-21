@@ -187,6 +187,30 @@ after a claim parks the row even if the original wire key is unchanged.
 A missing binding also parks the row. Restore the original account before
 releasing it. The worker never reads an admission default.
 
+### Checkpointing provider refusals
+
+Only workers binding a `RequestProviderFallback` require this additional
+unmapped, nullable column. Apply the migration before starting those workers.
+
+```sql
+ALTER TABLE jobs ADD COLUMN IF NOT EXISTS delivery_fallback text;
+```
+
+The worker runs a specialized executor for the compiled Request-only Process.
+The existing claim schedules one account at a time. A validated intermediate
+refusal updates the checkpoint under the partition, row, pinned key and
+post-claim `xmin` fence. It resets backoff and makes the row due immediately.
+The next claim can reconcile the alternate even if the first account goes
+offline. HTTP never holds a transaction open. Completion clears the checkpoint
+and pin inside the fenced entity transition transaction.
+
+`DeliveryBatch.Advanced` counts intermediate commits separately from
+recorded terminal outcomes. `InspectAsync` exposes `HasFallbackCheckpoint`
+without disclosing the key. An incompatible checkpoint parks the row before
+any network attempt. Keep the checkpoint intact during repair. Stop older
+workers before switching versions. Legacy null checkpoints resume at the
+first account and require all earlier refusals to remain available.
+
 ### Delivery preflight
 
 Use `RequireAll` inside `DeliverFrom` when one worker owns every request in an integration.

@@ -76,6 +76,14 @@ public sealed class RequestProviders<TInput,TResult>
         bindings = entries.ToFrozenDictionary();
     }
 
+    internal ProviderFallbackProcess FallbackProcess()
+    {
+        var first = bindings.Values.First();
+        if (first.Refusal is null || bindings.Values.Any(binding => binding.Refusal != first.Refusal))
+            throw new ArgumentException("Fallback requires the same declared refusal on every account.");
+        return new(Definition, first.Protocol, first.Refusal);
+    }
+
     internal bool SupportsDecisionLookup => bindings.Values.All(request => request.SupportsDecisionLookup);
 
     /// <summary>The exact contract shared by all bindings.</summary>

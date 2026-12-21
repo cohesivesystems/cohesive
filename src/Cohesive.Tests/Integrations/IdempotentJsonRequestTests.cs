@@ -36,7 +36,7 @@ public sealed class IdempotentJsonRequestTests
         public readonly RequestProviderFallback<Intent,Receipt,Refusal> Fallback;
         public readonly string Plan;
 
-        public Accounts()
+        public Accounts(string failure = "unavailable")
         {
             HttpClient Client(string name) => new(new Transport(request =>
             {
@@ -49,9 +49,9 @@ public sealed class IdempotentJsonRequestTests
             })) { BaseAddress = new("https://example.test") };
             a = Client("a");
             b = Client("b");
-            var reserve = new Partner().Reserve.Failure<Refusal>("unavailable");
+            var reserve = new Partner().Reserve.Failure<Refusal>(failure);
             IdempotentJsonRequest<Intent,ProviderDecision<Receipt,Refusal>> Bind(HttpClient client) =>
-                reserve.BindIdempotentJson<Refusal>(client, "reserve", "lookup", "unavailable",
+                reserve.BindIdempotentJson<Refusal>(client, "reserve", "lookup", failure,
                     HttpStatusCode.UnprocessableEntity);
             Providers = new(("a","1",Bind(a)), ("b","2",Bind(b)), ("c","3",Bind(a)));
             Fallback = new(Providers, (key, reason) => reason.Key == key && reason.Code == "NotAccepted");
@@ -68,6 +68,41 @@ public sealed class IdempotentJsonRequestTests
             a.Dispose();
             b.Dispose();
         }
+    }
+
+    [Fact]
+    public async Task ResumeValidatesEveryEdgeAndSkipsPreviouslyRefusedAccounts()
+    {
+        using var fixture = new Accounts();
+        const string plan = "route2:b/2,c/3,a/1:wire:key";
+        var graph = fixture.Fallback.Describe(plan);
+        Assert.Equal(graph.Reference, fixture.Fallback.Describe(plan.Replace("wire:key", "other")).Reference);
+        Assert.NotEqual(graph.Reference, fixture.Fallback.Describe(fixture.Plan).Reference);
+        fixture.Refuse();
+        fixture.Refuse();
+        var first = Assert.IsType<ProviderFallbackStep<ProviderDecision<RoutedReceipt<Receipt>,Refusal>>.Continue>(
+            await fixture.Fallback.AdvanceAsync(plan, new("item"), null));
+        var second = Assert.IsType<ProviderFallbackStep<ProviderDecision<RoutedReceipt<Receipt>,Refusal>>.Continue>(
+            await fixture.Fallback.AdvanceAsync(plan, new("item"), first.Checkpoint));
+        Assert.Equal(["b/GET", "a/GET"], fixture.Calls);
+
+        using var replacement = new Accounts();
+        Task Resume(string checkpoint, string identity = plan) =>
+            replacement.Fallback.AdvanceAsync(identity, new("item"), checkpoint);
+        await Assert.ThrowsAsync<InvalidOperationException>(() => Resume(second.Checkpoint, fixture.Plan));
+        await Assert.ThrowsAsync<InvalidOperationException>(() => Resume(first.Checkpoint, plan.Replace("wire:key", "other")));
+        await Assert.ThrowsAsync<InvalidOperationException>(() => Resume(second.Checkpoint.Replace("offer/c/3", "offer/b/2")));
+        await Assert.ThrowsAsync<InvalidOperationException>(() => Resume("{"));
+        Assert.Empty(replacement.Calls);
+        using var changed = new Accounts("different");
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            changed.Fallback.AdvanceAsync(plan, new("item"), first.Checkpoint));
+        Assert.Empty(changed.Calls);
+        replacement.Refuse();
+        var end = Assert.IsType<ProviderFallbackStep<ProviderDecision<RoutedReceipt<Receipt>,Refusal>>.Complete>(
+            await replacement.Fallback.AdvanceAsync(plan, new("item"), second.Checkpoint));
+        Assert.IsType<ProviderDecision<RoutedReceipt<Receipt>,Refusal>.Rejected>(end.Decision);
+        Assert.Equal(["a/GET"], replacement.Calls);
     }
 
     [Fact]

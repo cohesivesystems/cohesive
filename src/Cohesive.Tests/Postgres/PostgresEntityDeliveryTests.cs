@@ -1412,11 +1412,10 @@ public sealed class PostgresEntityDeliveryTests
     [PostgresRelationQueryCompilerTests.NativePostgresFact]
     public Task WrongRetainedDecisionRollsBackAndParks() => CheckDecision(refuse: true, corrupt: true);
 
-    static async Task CheckDecision(bool refuse, bool corrupt)
+    static (DomainEntity<Review> Jobs, PostgresPersistenceRegistration Storage, RequestHandle<Input,Receipt> Request,
+        EntityDecisionEffect<Review,Input,Receipt,Disposition,bool> Effect) ReviewMapping(
+        NpgsqlDataSource database, string table, bool corrupt = false)
     {
-        var connection = Environment.GetEnvironmentVariable("COHESIVE_POSTGRES_TEST_CONNECTION_STRING")!;
-        await using var database = NpgsqlDataSource.Create(connection);
-        var table = $"review_{Guid.NewGuid():N}";
         var jobs = new DomainModelBuilder().Entity<Review>("studio/review");
         var mappings = PostgresPersistenceBindings.Define(new("studio"), b =>
             b.Entity(jobs, PostgresEntityRepositoryMapping.For(jobs).Table("public", table)
@@ -1430,6 +1429,87 @@ public sealed class PostgresEntityDeliveryTests
         var request = new Exports().Render.Failure<Refusal>("refused");
         var effect = jobs.DecisionEffect(request, key: j => j.Key, input: j => new Input(j.Id),
             record: complete, retained: j => new Disposition(j.State, corrupt ? "wrong" : j.Reference));
+        return (jobs, storage, request, effect);
+    }
+
+    [PostgresRelationQueryCompilerTests.NativePostgresFact]
+    public async Task FallbackCommitsUnderTheClaimFenceAndResumesAfterReplacement()
+    {
+        var connection = Environment.GetEnvironmentVariable("COHESIVE_POSTGRES_TEST_CONNECTION_STRING")!;
+        await using var database = NpgsqlDataSource.Create(connection);
+        var table = $"review_{Guid.NewGuid():N}";
+        var (jobs, storage, request, effect) = ReviewMapping(database, table);
+        async Task Sql(string text)
+        {
+            await using var command = database.CreateCommand(text);
+            await command.ExecuteNonQueryAsync();
+        }
+        var calls = new List<string>();
+        using var first = Client(async (_, _) =>
+        {
+            calls.Add("first");
+            if (calls.Count == 1)
+                await Sql($"UPDATE {table} SET next_attempt = now() WHERE tenant = 'one'");
+            return new HttpResponseMessage(HttpStatusCode.UnprocessableEntity)
+                { Content = JsonContent.Create(new Refusal("declined")) };
+        });
+        using var second = Client((message, _) =>
+        {
+            calls.Add("second/" + message.Method);
+            return Task.FromResult(calls.Count == 3 ? new HttpResponseMessage(HttpStatusCode.ServiceUnavailable) : Accepted("winner"));
+        });
+        IdempotentJsonRequest<Input,ProviderDecision<Receipt,Refusal>> Bind(HttpClient client) =>
+            request.BindIdempotentJson<Refusal>(client, "review", "lookup", "refused", HttpStatusCode.UnprocessableEntity);
+        PostgresDeliveryWorker Worker() => storage.DeliverFrom(jobs, "one", NullLogger.Instance, routes =>
+            routes.Bind(effect, new RequestProviderFallback<Input,Receipt,Refusal>(
+                new(("first","v1",Bind(first)),("second","v1",Bind(second))), (_, reason) => reason.Code == "declined"),
+                win => new Disposition(DecisionState.Accepted, win.Receipt.Reference),
+                _ => new Disposition(DecisionState.Refused, "")));
+        try
+        {
+            await Sql($"""
+                CREATE TABLE {table}(id text, tenant text, key text NOT NULL, state text NOT NULL,
+                    reference text NOT NULL, observation_version bigint NOT NULL, next_attempt timestamptz NOT NULL DEFAULT now(),
+                    delivery_key text, delivery_attempts integer NOT NULL DEFAULT 0, PRIMARY KEY(tenant,id));
+                INSERT INTO {table} VALUES ('a','one','route2:first/v1,second/v1:k','Pending','',7);
+                """);
+            using (var worker = Worker())
+            {
+                await Assert.ThrowsAsync<PostgresSchemaValidationException>(() => worker.ValidateSchemaAsync());
+                await Sql($"ALTER TABLE {table} ADD COLUMN delivery_fallback text");
+                Assert.Equal(1, (await worker.RunBatchAsync()).Superseded);
+                Assert.False((await worker.InspectAsync("a"))!.HasFallbackCheckpoint);
+                var progress = await worker.RunBatchAsync();
+                Assert.Equal(1, progress.Advanced);
+                Assert.Equal(1, progress.Claimed);
+                Assert.Equal(0, progress.Recorded);
+                Assert.Equal(["first", "first"], calls);
+                Assert.Equal(1, (await worker.RunBatchAsync()).Deferred);
+            }
+            using var replacement = Worker();
+            Assert.True((await replacement.InspectAsync("a"))!.HasFallbackCheckpoint);
+            await Sql($"UPDATE {table} SET next_attempt = now()");
+            Assert.Equal(1, (await replacement.RunBatchAsync()).Recorded);
+            Assert.Equal(["first", "first", "second/GET", "second/GET"], calls);
+            Assert.Equal(new PostgresDeliveryState(0, false, false, false, null), await replacement.InspectAsync("a"));
+            await using var query = database.CreateCommand($"SELECT state || '/' || reference || '/' || observation_version FROM {table}");
+            Assert.Equal("Accepted/winner/8", await query.ExecuteScalarAsync());
+            await Sql($"INSERT INTO {table} (id, tenant, key, state, reference, observation_version, delivery_fallback) VALUES ('b','one','route2:first/v1,second/v1:x','Pending','',1,'broken')");
+            Assert.Equal(1, (await replacement.RunBatchAsync()).Parked);
+            Assert.Equal(4, calls.Count);
+        }
+        finally
+        {
+            await Sql($"DROP TABLE IF EXISTS {table}");
+        }
+    }
+
+    static async Task CheckDecision(bool refuse, bool corrupt)
+    {
+        var connection = Environment.GetEnvironmentVariable("COHESIVE_POSTGRES_TEST_CONNECTION_STRING")!;
+        await using var database = NpgsqlDataSource.Create(connection);
+        var table = $"review_{Guid.NewGuid():N}";
+        var (jobs, storage, request, effect) = ReviewMapping(database, table, corrupt);
         var pending = new Review("a", "one", "k", DecisionState.Pending, "");
         Assert.True(effect.IsPending(ObservationValue.FromObject(pending)));
         Assert.False(effect.Retains(pending, "k", new(DecisionState.Pending, "")));
