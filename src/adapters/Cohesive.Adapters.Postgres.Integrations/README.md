@@ -177,6 +177,16 @@ original key and input only for correlation. A mismatch rolls back completion an
 a fenced parking attempt. The reconstruction function is application code and is trusted
 to represent persisted state accurately. The provider still needs to deduplicate submissions.
 
+### Retaining provider selection
+
+For a [provider catalog](../../Cohesive.Integrations/README.md#pin-a-destination-at-admission),
+store the pinned identity on the entity at creation and call
+`routes.Bind(effect, providers)`. The existing claim, migration and
+completion fences compare the entire identity. A different destination
+after a claim parks the row even if the original wire key is unchanged.
+A missing binding also parks the row. Restore the original account before
+releasing it. The worker never reads an admission default.
+
 ### Delivery preflight
 
 Use `RequireAll` inside `DeliverFrom` when one worker owns every request in an integration.

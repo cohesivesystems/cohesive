@@ -191,6 +191,18 @@ public sealed class PostgresEntityDeliveryTests
             storage.DeliverFrom(jobs, "one", NullLogger.Instance, routes =>
                 routes.Bind(PublishWithSource(), model.Publish.BindIdempotentJson(client, "publish", "publications")));
 
+        internal RequestProviders<Input,Receipt> Providers(HttpClient original, HttpClient other, bool reverse = false)
+        {
+            var a = ("A", "v1", model.Render.BindIdempotentJson(original, "render", "renders"));
+            var b = ("B", "v1", model.Render.BindIdempotentJson(other, "render", "renders"));
+            return reverse ? new(b, a) : new(a, b);
+        }
+
+        internal PostgresDeliveryWorker Routed(RequestProviders<Input,Receipt> providers) =>
+            storage.DeliverFrom(jobs, "one", NullLogger.Instance, routes =>
+                routes.Bind(jobs.RequestEffect(model.Render, key: j => j.RenderKey, input: j => new(j.Id),
+                    record: render, receipt: j => j.Rendered, reference: r => r.Reference), providers));
+
         internal PostgresDeliveryWorker Worker(HttpClient client, PostgresDeliveryOptions? options = null,
             bool wrongTransition = false, bool wrongContract = false, bool changedKey = false, ILogger? log = null) =>
             storage.DeliverFrom(jobs, "one", log ?? NullLogger.Instance, routes =>
@@ -215,6 +227,103 @@ public sealed class PostgresEntityDeliveryTests
 
     static HttpClient Client(Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>> send) =>
         new(new Handler(send)) { BaseAddress = new("https://example.test/") };
+
+    [Fact]
+    public void ProviderCatalogValidatesBindingsAndRequiresUnambiguousAdmission()
+    {
+        using var client = Client((_, _) => throw new InvalidOperationException("Unexpected request."));
+        var model = new Exports();
+        var render = model.Render.BindIdempotentJson(client, "render", "renders");
+        var publish = model.Publish.BindIdempotentJson(client, "publish", "publications");
+        Assert.Throws<ArgumentException>(() => new RequestProviders<Input,Receipt>());
+        Assert.Throws<ArgumentException>(() => new RequestProviders<Input,Receipt>(("A:B", "v1", render)));
+        Assert.Throws<ArgumentException>(() => new RequestProviders<Input,Receipt>(
+            ("A", "v1", render), ("A", "v1", render)));
+        Assert.Throws<ArgumentException>(() => new RequestProviders<Input,Receipt>(
+            ("A", "v1", render), ("B", "v1", publish)));
+        var providers = new RequestProviders<Input,Receipt>(("A", "v1", render), ("A", "v2", render));
+        Assert.Throws<ArgumentException>(() => providers.Select("A"));
+        Assert.Throws<ArgumentException>(() => providers.Select("a", "v1"));
+        Assert.Throws<ArgumentException>(() => providers.Select("B"));
+        Assert.Throws<ArgumentException>(() => providers.Select("A", "v1").Pin(".."));
+        Assert.Equal("route1:A:v1:work:42", providers.Select("A", "v1").Pin("work:42"));
+    }
+
+    [Fact]
+    public async Task MissingOrMalformedDestinationCannotReachAnotherAccount()
+    {
+        var calls = 0;
+        using var client = Client((_, _) =>
+        {
+            calls++;
+            return Task.FromResult(Accepted("wrong"));
+        });
+        var render = new Exports().Render.BindIdempotentJson(client, "render", "renders");
+        var providers = new RequestProviders<Input,Receipt>(("A", "v2", render), ("B", "v1", render));
+        foreach (var invalid in new[] { "plain-key", "route2:A:v2:key", "route1:A:v2:." })
+            await Assert.ThrowsAsync<ArgumentException>(() => providers.ExecuteAsync(invalid, new("a")));
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            providers.ExecuteAsync("route1:A:v1:work:42", new("a")));
+        Assert.Equal(0, calls);
+    }
+
+    [PostgresRelationQueryCompilerTests.NativePostgresFact]
+    public async Task ChangedDefaultAfterLostReplyRecoversOnlyThePinnedAccount()
+    {
+        await using var fixture = new Fixture();
+        await fixture.Seed();
+        var log = new List<string>();
+        var committed = false;
+        using var original = Client((request, _) =>
+        {
+            if (request.Method == HttpMethod.Get)
+            {
+                log.Add(Uri.UnescapeDataString(request.RequestUri!.AbsolutePath));
+                return Task.FromResult(committed ? Accepted("original") : new HttpResponseMessage(HttpStatusCode.NotFound));
+            }
+            log.Add(request.Headers.GetValues("Idempotency-Key").Single());
+            committed = true;
+            throw new HttpRequestException("Lost after commit");
+        });
+        using var other = Client((_, _) =>
+        {
+            log.Add("wrong destination");
+            return Task.FromResult(Accepted("other"));
+        });
+        var providers = fixture.Providers(original, other);
+        var pin = providers.Select("A").Pin("work:42");
+        await fixture.Sql($"UPDATE #table SET source_key='{pin}' WHERE tenant='one'");
+        using (var first = fixture.Routed(providers))
+            Assert.Equal(1, await first.RunOnceAsync());
+        Assert.Equal(pin, (await fixture.Claim()).Key);
+        await fixture.Due();
+        var restarted = fixture.Providers(original, other, reverse: true);
+        Assert.NotEqual(pin, restarted.Select("B").Pin("work:42"));
+        using var replacement = fixture.Routed(restarted);
+        Assert.Equal(1, await replacement.RunOnceAsync());
+        Assert.Equal(["/renders/work:42", "work:42", "/renders/work:42"], log);
+        Assert.Equal("original//8,//8", await fixture.Status());
+    }
+
+    [PostgresRelationQueryCompilerTests.NativePostgresFact]
+    public async Task ChangingDestinationAfterClaimParksBeforeDispatch()
+    {
+        await using var fixture = new Fixture();
+        await fixture.Seed();
+        var calls = 0;
+        using var client = Client((_, _) =>
+        {
+            calls++;
+            return Task.FromResult(Accepted("unexpected"));
+        });
+        using var worker = fixture.Routed(fixture.Providers(client, client));
+        await fixture.Sql("UPDATE #table SET source_key='route1:A:v1:work' WHERE tenant='one'");
+        Assert.Equal((0L, 1L), await fixture.Backfill(worker.KeyBackfillSql));
+        await fixture.Sql("UPDATE #table SET source_key='route1:B:v1:work' WHERE tenant='one'");
+        Assert.Equal(1, await worker.RunOnceAsync());
+        Assert.True((await fixture.Claim()).Parked);
+        Assert.Equal(0, calls);
+    }
 
     [Fact]
     public void OmittedLeaseTracksTimeoutAcrossRecordCopies()
