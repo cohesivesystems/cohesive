@@ -5,6 +5,38 @@ public sealed class IncrementalGroupsTests
     sealed record Row(string? Group, int Id, string? Label);
     sealed record Total(string? Group, int Rows, int Ids, int Labels, int Missing);
 
+    [Theory]
+    [InlineData(8)]
+    [InlineData(9)]
+    [InlineData(1024)]
+    public void RepeatedValuesRespectOwnerGroupAndColumnAcrossScanLimit(int length)
+    {
+        var groups = new IncrementalGroups<int, Row, string?>(r => r.Group);
+        var owners = groups.CountOwners();
+        var shared = groups.Values(r => r.Label).CountByMinimumOwners(1, 2, 3);
+        var ids = groups.CountDistinctByOwnerThreshold(r => r.Id, 2);
+        var rows = Enumerable.Range(0, length).Select(i => new Row(i % 2 == 0 ? "a" : null, 1, "x")).ToArray();
+        groups.Replace(1, rows);
+        groups.Replace(2, rows);
+        var before = groups.Snapshot((key, g) => (key, g[owners], g[shared[2]], g[shared[3]], g[ids]));
+        Assert.Equal([("a", 2, 1, 0, 1), (null, 2, 1, 0, 1)], before);
+        groups.Replace(1, null);
+        Assert.All(groups.Snapshot((_, g) => (g[owners], g[shared[1]], g[shared[2]], g[ids])),
+            row => Assert.Equal((1, 1, 0, 0), row));
+    }
+
+    [Fact]
+    public void UserComparerCanChangeBetweenReadsWithoutEdits()
+    {
+        int direction = 1;
+        var order = Comparer<int>.Create((x, y) => direction * x.CompareTo(y));
+        var groups = new IncrementalGroups<int, int, int>(x => x);
+        groups.Replace(1, [2, 1]);
+        Assert.Equal([1, 2], groups.Snapshot((k, _) => k, order));
+        direction = -1;
+        Assert.Equal([2, 1], groups.Snapshot((k, _) => k, order));
+    }
+
     [Fact]
     public void FilteredMeasuresPreserveGroupsAndCountEachOwnerOnlyOnce()
     {

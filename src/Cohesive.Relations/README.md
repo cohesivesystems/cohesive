@@ -648,3 +648,14 @@ Use a branch filter to exclude contributions from every measure. The
 document carries the definition only. Restore the current owner rows and
 clock separately. The interpreter is serial and in memory. It does not
 translate arbitrary CLR callbacks, joins or custom aggregates.
+
+Canonical reports share one sorted array of live bucket references per
+grouping. Counts can change without changing that order. Creating or
+removing any group drops the array, even if a replacement immediately
+recreates the same key. The next read sorts again. Each snapshot still
+returns fresh results. Caller-supplied comparers are evaluated on each
+read because their behavior can change independently of the data.
+
+For up to eight input children, owner-aware measures check earlier
+captured values in the same group and column. Larger inputs use a
+temporary hash set to bound the work on high fan-out owners.

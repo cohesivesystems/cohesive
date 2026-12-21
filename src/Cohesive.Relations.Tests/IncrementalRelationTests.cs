@@ -34,6 +34,32 @@ public sealed class IncrementalRelationTests
     sealed record ByUnit(string Carrier, string? Pool, int Id, bool Held, int Rows);
 
     [Fact]
+    public void CachedOrderTracksLiveCountsAndSameKeyRecreationAcrossReports()
+    {
+        var run = new DifferentialExecution<int, Reservation, Unit>(Reports());
+        var summary = run.Report<Summary>("summary");
+        var shares = run.Report<Shares>("shares");
+        void Put(int owner, long until, params Unit[] units) =>
+            run.Replace(new(0, until, new(owner, "A", true, units)));
+        Unit first = new("a", 1, false);
+        Put(1, 5, first);
+        var prior = summary.Snapshot();
+        Assert.Equal(0, Assert.Single(shares.Snapshot(2)).Shared);
+        Put(1, 5, first, first);
+        Assert.Equal(2, Assert.Single(summary.Snapshot()).Rows);
+        Put(2, 8, first);
+        Put(3, 8, first);
+        Assert.Equal(1, Assert.Single(shares.Snapshot(3)).Shared);
+        run.AdvanceTo(5);
+        Assert.Equal(0, Assert.Single(shares.Snapshot(3)).Shared);
+        Assert.Equal(1, Assert.Single(shares.Snapshot(2)).Shared);
+        Assert.Equal(1, Assert.Single(prior).Rows);
+        run.AdvanceTo(8);
+        Assert.Empty(summary.Snapshot());
+        Assert.Empty(shares.Snapshot(2));
+    }
+
+    [Fact]
     public void MixedKeysRespectEachOrderingAndAllowLateRecordAndTupleBindings()
     {
         var q = new DifferentialQuery<Load, Unit>();
@@ -59,7 +85,7 @@ public sealed class IncrementalRelationTests
     }
 
     [Fact]
-    public void ValueKeySnapshotsOnlyNeedKeyAndResultBuffersPlusFixedOverhead()
+    public void WarmValueKeySnapshotsOnlyNeedResultsAndFixedOverhead()
     {
         var q = new DifferentialQuery<Load, Unit>();
         var plan = q.Define(l => l.Id, l => l.Units, [
@@ -74,8 +100,8 @@ public sealed class IncrementalRelationTests
         var snapshot = report.Snapshot();
         long bytes = GC.GetAllocatedBytesForCurrentThread() - before;
         Assert.Equal(size, snapshot.Count);
-        // One Int32 key and two Int32 result fields per group. Leave room for sort and delegate setup.
-        Assert.True(bytes <= size * 3 * sizeof(int) + 8192, $"Snapshot allocated {bytes} bytes.");
+        // After the first read the sorted bucket array is reused. Allow fixed delegate overhead.
+        Assert.True(bytes <= size * 2 * sizeof(int) + 2048, $"Snapshot allocated {bytes} bytes.");
     }
 
     [Fact]

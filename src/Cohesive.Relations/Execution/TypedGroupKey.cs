@@ -26,6 +26,13 @@ internal static class TypedGroupKey
             .Concat(Columns(Expression.Field(key, "Item2"), width - split));
     }
 
+    // Only generated comparisons over immutable scalar components can promise a
+    // stable order. A caller-supplied comparer may change behavior between reads.
+    internal sealed class StableOrder<TKey>(Comparison<TKey> compare) : IComparer<TKey>
+    {
+        public int Compare(TKey? x, TKey? y) => compare(x!, y!);
+    }
+
     internal static IComparer<TKey> Order<TKey>(ImmutableArray<QueryOrdering> orders)
     {
         var left = Expression.Parameter(typeof(TKey));
@@ -42,6 +49,6 @@ internal static class TypedGroupKey
         }
         steps.Add(Expression.Label(done, Expression.Constant(0)));
         var body = Expression.Block([result], steps);
-        return Comparer<TKey>.Create(Expression.Lambda<Comparison<TKey>>(body, left, right).Compile());
+        return new StableOrder<TKey>(Expression.Lambda<Comparison<TKey>>(body, left, right).Compile());
     }
 }

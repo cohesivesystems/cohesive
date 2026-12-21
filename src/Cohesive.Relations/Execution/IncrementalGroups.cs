@@ -94,6 +94,9 @@ public sealed class IncrementalGroups<TOwner, TRow, TKey>
 
     readonly Dictionary<TOwner, Contribution> owners = [];
     readonly Dictionary<Key, Bucket> groups = [];
+    Bucket[]? ordered;
+    IComparer<TKey>? cachedOrder;
+
     // One input column can update multiple output counts.
     readonly List<Column> columns = [];
     int countWidth;
@@ -107,10 +110,24 @@ public sealed class IncrementalGroups<TOwner, TRow, TKey>
         public readonly Key[] Keys = new Key[capacity];
         public readonly object?[] Values = new object?[checked(capacity * columns)];
         public int Count;
+
+        // Compare the same input column in earlier accepted rows. Measure indices
+        // can span several output thresholds, so use the capture stride instead.
+        public bool Contains(Key key, int offset, object value)
+        {
+            for (int i = Count - 2; i >= 0; i--)
+            {
+                offset -= columns;
+                if (Keys[i].Equals(key) && Equals(Values[offset], value))
+                    return true;
+            }
+            return false;
+        }
     }
 
-    sealed class Bucket(int width)
+    sealed class Bucket(Key key, int width)
     {
+        public readonly Key Key = key;
         public int Rows;
         public readonly int[] Counts = new int[width];
         public readonly Dictionary<(int Column, object Value), int> Frequencies = [];
@@ -314,6 +331,8 @@ public sealed class IncrementalGroups<TOwner, TRow, TKey>
         {
             // One Replace covers one owner. Capture only the first occurrence so retraction
             // applies the identical membership delta without a second per-owner index.
+            // Bound linear work on small inputs and retain hashing for large fan-out.
+            const int scanLimit = 8;
             HashSet<(Key Group, int Column, object Value)>? seen = null;
             int offset = 0;
             for (int i = 0; i < length; i++)
@@ -329,7 +348,8 @@ public sealed class IncrementalGroups<TOwner, TRow, TKey>
                 {
                     var value = column.Select(row);
                     if (column.PerOwner && value is not null &&
-                        !(seen ??= []).Add((key, column.Index, value)))
+                        (length <= scanLimit ? next.Contains(key, offset, value)
+                            : !(seen ??= []).Add((key, column.Index, value))))
                         value = null;
                     next.Values[offset++] = value;
                 }
@@ -357,7 +377,10 @@ public sealed class IncrementalGroups<TOwner, TRow, TKey>
         foreach (var key in contribution.Keys.AsSpan(0, contribution.Count))
         {
             if (!groups.TryGetValue(key, out var bucket))
-                groups.Add(key, bucket = new(countWidth));
+            {
+                ordered = null;
+                groups.Add(key, bucket = new(key, countWidth));
+            }
             bucket.Rows += delta;
             foreach (var column in columns)
             {
@@ -389,8 +412,26 @@ public sealed class IncrementalGroups<TOwner, TRow, TKey>
                 bucket.Counts[index] += delta;
             }
             if (bucket.Rows == 0)
+            {
+                ordered = null;
                 groups.Remove(key);
+            }
         }
+    }
+
+    Bucket[] Sort(IComparer<TKey>? order)
+    {
+        var entries = new Bucket[groups.Count];
+        groups.Values.CopyTo(entries, 0);
+        Array.Sort(entries, (left, right) => order is null
+            ? GroupOrder<TKey>.CompareValues(left.Key.Value, right.Key.Value)
+            : order.Compare(left.Key.Value, right.Key.Value));
+        if (order is TypedGroupKey.StableOrder<TKey>)
+        {
+            cachedOrder = order;
+            ordered = entries;
+        }
+        return entries;
     }
 
     /// <summary>
@@ -403,16 +444,13 @@ public sealed class IncrementalGroups<TOwner, TRow, TKey>
         Enter();
         try
         {
-            var keys = new Key[groups.Count];
-            groups.Keys.CopyTo(keys, 0);
-            Array.Sort(keys, (left, right) => order is null
-                ? GroupOrder<TKey>.CompareValues(left.Value, right.Value) : order.Compare(left.Value, right.Value));
-            var result = new TResult[keys.Length];
-            for (int i = 0; i < keys.Length; i++)
+            var entries = ordered != null && ReferenceEquals(cachedOrder, order) ? ordered : Sort(order);
+            // Reuse live buckets only. Every snapshot still owns its result array.
+            var result = new TResult[entries.Length];
+            for (int i = 0; i < entries.Length; i++)
             {
-                var key = keys[i];
-                var bucket = groups[key];
-                result[i] = project(key.Value, new(this, bucket.Rows, bucket.Counts));
+                var bucket = entries[i];
+                result[i] = project(bucket.Key.Value, new(this, bucket.Rows, bucket.Counts));
             }
             return result;
         }
