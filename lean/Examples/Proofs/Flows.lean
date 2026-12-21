@@ -56,6 +56,9 @@ private def review := warehouseFlows.head (by decide)
 #guard failure [review, { review with target := ⟨"other", 2⟩ }] == some .duplicateRoute
 #guard failure [{ review with target := ⟨"bad", 0⟩ }] == some .invalidIdentity
 #guard failure [{ review with requires.recovery := .replay 1000 }] == some .invalidReplay
+#guard failure [{ review with requires.recovery := .untilSettledAndReplay 1000 }] == some .invalidReplay
+#guard failure [{ review with requires :=
+  { review.requires with ordering := .named "input", recovery := .untilSettledAndReplay 0 } }] == some .invalidReplay
 #guard failure [{ review with requires.ordering := .named "" }] == some .emptyDomain
 #guard failure [{ review with origin := review.destination, destination := review.origin }] ==
   some .disconnected

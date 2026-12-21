@@ -15,6 +15,9 @@ static RETAINED: LazyLock<Check<FeedDelivery>> = LazyLock::new(|| {
     Ok(delivery)
 });
 
+// Lean specializes the channel matcher for ordered pull readers with a
+// shared publication checkpoint. Recheck that rule against the registered
+// profile here. A compiler report is never trusted as runtime evidence.
 static MINIMUM: LazyLock<Check<FeedRequirements>> = LazyLock::new(|| {
     serde_json::from_str(ROOTED_FEED_MINIMUM)
         .map_err(|_| "invalid generated change feed minimum".into())

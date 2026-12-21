@@ -254,6 +254,12 @@ private def collectionAt (name : String) : Shape → Except String Shape
 private def site (owner : IR.Ref) (role : String) (input := "") : IR.Ref :=
   ⟨(Lean.toJson [owner.id, role, input]).compress, owner.revision⟩
 
+private def feedNode (stream : IR.Ref) (name : String) :=
+  Node.changes (site stream "feed" name)
+
+private def receiptNode (scope : IR.Ref) (name : String) :=
+  Node.subscription (site scope "settle" name)
+
 private def connect (id : IR.Ref) (source destination : Node) (location : String)
     (policy : Flow.Requirements := { delivery := .atLeastOnce }) : Flow.Declaration :=
   { target := id, origin := source, destination, location, requires := policy }
@@ -267,6 +273,7 @@ private def derive (db : Shape) (catalogRef : IR.Ref) (plans : List (Wire.Rooted
   let scope := (consumer.map (·.target)).getD catalogRef
   let stream := (consumer.map fun s => site catalogRef "stream" s.source).getD catalogRef
   let settlement := (consumer.map (·.settlement)).getD .explicit
+  let demand := (consumer.map (·.requirements)).getD {}
   let snapshot := Node.operator (site scope "snapshot")
   let publish := Node.operator (site scope "publish")
   let catalog := some (Contract.object db)
@@ -289,21 +296,21 @@ private def derive (db : Shape) (catalogRef : IR.Ref) (plans : List (Wire.Rooted
       let row ← collectionAt name db
       let images := some (Contract.object (.field "before" (.optional row)
         (.field "after" (.optional row) .nil)))
-      let feed := Node.changes (site stream "feed" name)
+      let feed := feedNode stream name
       let boundary := Boundary.occurrence feed
       if !feeds.contains name then
         feeds := feeds.insert name
         nodes := nodes.push { node := feed, outputs := #[{ boundary, payload := images }] }
         if settlement.required name then
-          let subscriber := Node.subscription (site scope "settle" name)
+          let subscriber := receiptNode scope name
           nodes := nodes.push {
             node := subscriber, inputs := #[{ boundary := .message subscriber, payload := progress }] }
           receipts := receipts.push { boundary := .message subscriber, payload := progress }
           links := links.push (connect (site scope "receipt" name) publish subscriber first.1.source
-            { delivery := .atLeastOnce, recovery := .untilSettled })
+            Wire.Runtime.receiptRequirements)
       changes := changes.push { boundary, payload := images }
       links := links.push (connect (site q.target "change" name) feed impact q.source
-        { delivery := .atLeastOnce, ordering := .named name, recovery := .untilSettled })
+        (demand.changes name))
     -- Every selected root produces one replacement or a tombstone, even
     -- when the destination groups several roots under one projected key.
     let rows := some (Contract.collection (.field "root" text (.field "value" (.optional output) .nil)))
@@ -378,12 +385,16 @@ provider settlement flow. All destinations still share one publication. -/
 def Subscription.graph (s : Subscription) : Except String (Array Computation × Array Flow) :=
   Prod.snd <$> s.compile
 
+private def Portable.Wire.Runtime.Subscription.inputs (spec : Wire.Runtime.Subscription) :
+    List Wire.MappingSource :=
+  match spec.maintain with
+  | .view q => q.sources.map Prod.fst
+  | .migration ms => ms.flatMap fun m => m.projection.sources.map Prod.fst
+
 private def bindFeeds (spec : Wire.Runtime.Subscription)
     (feeds : List ChangeFeedBinding) (destination : String) :
     Except String (List (Wire.Runtime.ChangeFeedBinding Wire.Runtime.FeedPlacement)) := do
-  let inputs : List Wire.MappingSource := match spec.maintain with
-    | .view q => q.sources.map Prod.fst
-    | .migration ms => ms.flatMap fun (m : Wire.SchemaMapping) => m.projection.sources.map Prod.fst
+  let inputs := spec.inputs
   let mut covered := []
   let mut ids : Std.HashMap String String := {}
   let mut profiles := []
@@ -410,7 +421,6 @@ private def bindFeeds (spec : Wire.Runtime.Subscription)
         other.provider == p.provider && other != p) then throw s!"conflicting profile for {p.provider.id}"
     profiles := p :: profiles
     let context := s!"feed {feed.id} input {i.name} via {p.provider.id}@{p.provider.revision}"
-    (spec.requirements?.getD {}).check p.capabilities.delivery context
     unless p.capabilities.requiresReceipt == spec.settlement.required i.name do
       throw s!"{context}: feed.settlementMismatch incompatible settlement for {i.name}"
     if domains.any (fun (d, k) => d == t.domain && k != p.capabilities.resourceKind) then
@@ -426,21 +436,100 @@ private def bindFeeds (spec : Wire.Runtime.Subscription)
     unless covered.contains i.name do throw s!"missing change feed {i.name}"
   return bound.mergeSort fun a b => a.id ≤ b.id
 
-/-- Select resources without changing the maintenance graph. The retained
-PostgreSQL provider supports both cursor-only and explicit settlement. -/
+/-- One logical ordering domain. A retained catalog can share one physical
+cursor across several such domains. The report is derived, never executable input. -/
+structure FeedAssessment where
+  /-- Logical input in the maintenance graph. -/
+  input : String
+  /-- Independent feed ID, absent for the shared retained log. -/
+  feed? : Option String
+  /-- Resource supplying changes. -/
+  resource : String
+  /-- Atomic publication and checkpoint authority. -/
+  publication : String
+  /-- Common channel decision for every impact branch and optional receipt. -/
+  channel : Channel.Report
+  /-- Reader obligations unmet by this exact configuration. -/
+  gaps : List Wire.Runtime.FeedGap
+  deriving Lean.ToJson
+
+/-- Both transport and capture evidence must hold at the same boundary. -/
+def FeedAssessment.accepted (a : FeedAssessment) : Bool :=
+  a.channel.selected?.isSome && a.gaps.isEmpty
+
+private def assessInput (spec : Wire.Runtime.Subscription) (flows : Array Flow)
+    (publication resource input : String) (feed : Option String) (provider : IR.Ref)
+    (delivery : FeedDelivery) : Except String FeedAssessment := do
+  let catalog ← match spec.maintain with
+    | .view q => pure q.target
+    | .migration (first :: _) => pure first.sourceSchema
+    | .migration [] => throw "missing migration destination"
+  let stream := Synchronization.site catalog "stream" spec.source
+  let origin := Synchronization.feedNode stream input
+  let destination := Synchronization.receiptNode spec.target input
+  let directions := flows.filter fun f =>
+    f.declaration.origin == origin || f.declaration.destination == destination
+  let receipt := directions.filter (·.declaration.destination == destination)
+  let branches := spec.inputs.countP (·.name == input)
+  unless branches > 0 && directions.size == branches + receipt.size &&
+      receipt.size == (if spec.settlement.required input then 1 else 0) do
+    throw s!"missing change or feedback direction for {input}"
+  let gaps := (spec.requirements?.getD {}).gaps delivery
+  if let [gap@(.invalid _)] := gaps then
+    throw s!"input {input} via {provider.id}@{provider.revision}: {gap}"
+  -- Validated names are nonempty. The empty feed slot marks the shared catalog.
+  let id := (Lean.toJson [spec.target.id, spec.source, resource, feed.getD "", input, publication]).compress
+  let channel : Channel := {
+    target := ⟨id, spec.target.revision⟩
+    variants := [delivery.channelVariant input provider] }
+  let report ← (channel.assess directions .coupled).mapError (Lean.toJson · |>.compress)
+  return ⟨input, feed, resource, publication, report, gaps⟩
+
+private def Subscription.plan (s : Subscription)
+    (placement : Wire.Runtime.SubscriptionPlacement ChangeFeedProvider) :
+    Except String (Wire.Runtime.SubscriptionDeployment × List FeedAssessment) := do
+  let (spec, _, flows) ← s.compile
+  let .postgres publication := placement.publication
+  checkName "publication resource" publication
+  let assess := assessInput spec flows publication
+  match placement.source with
+  | .postgres source =>
+    checkName "source resource" source
+    if let .selected _ := s.settlement then throw "retained catalog requires uniform settlement"
+    let inputs := (spec.inputs.map (·.name)).eraseDups.mergeSort
+    let decisions ← inputs.mapM fun input =>
+      assess source input none ⟨"postgres/retained-catalog", 2⟩ Wire.Runtime.retainedDelivery
+    return (⟨spec, ⟨.postgres source, placement.publication⟩⟩, decisions)
+  | .feeds feeds =>
+    let bound ← bindFeeds spec feeds publication
+    let decisions ← bound.mapM fun f => do
+      let m := f.provider.mapping
+      let p := f.provider.adapter.profile
+      assess m.domain m.input (some f.id) p.provider p.capabilities.delivery
+    return (⟨spec, ⟨.feeds bound, placement.publication⟩⟩, decisions)
+
+/-- Inspect every input, including rejected configurations, before deployment.
+Malformed bindings fail before a report can be produced. -/
+def Subscription.channels (s : Subscription)
+    (placement : Wire.Runtime.SubscriptionPlacement ChangeFeedProvider) :
+    Except String (List FeedAssessment) :=
+  Prod.snd <$> s.plan placement
+
+/-- Select a coherent channel for every logical input before emitting the
+deployment. Only graph roots and pinned provider evidence cross the wire. -/
 def Subscription.realize (s : Subscription) (placement : Wire.Runtime.SubscriptionPlacement ChangeFeedProvider) :
     Except String Wire.Runtime.SubscriptionDeployment := do
-  let spec ← s.lower
-  let .postgres publication := placement.publication
-  let source : Wire.Runtime.SubscriptionSource Wire.Runtime.FeedPlacement ← match placement.source with
-    | .postgres source => do
-      checkName "source resource" source
-      if let .selected _ := s.settlement then throw "retained catalog requires uniform settlement"
-      (spec.requirements?.getD {}).check Wire.Runtime.retainedDelivery s!"retained catalog {source}"
-      pure (.postgres source)
-    | .feeds feeds => .feeds <$> bindFeeds spec feeds publication
-  checkName "publication resource" publication
-  return ⟨spec, ⟨source, placement.publication⟩⟩
+  let (deployment, decisions) ← s.plan placement
+  for a in decisions do
+    unless a.accepted do
+      let context := match a.feed?, a.channel.alternatives[0]? with
+        | some id, some candidate =>
+          let p := candidate.variant.target
+          s!"feed {id} input {a.input} via {p.id}@{p.revision}"
+        | _, _ => s!"retained catalog {a.resource}"
+      if !a.gaps.isEmpty then throw s!"{context}: {String.intercalate ", " (a.gaps.map toString)}"
+      throw s!"{context}: incompatible channel {(Lean.toJson a.channel).compress}"
+  return deployment
 
 namespace Synchronization
 

@@ -1,4 +1,5 @@
 import Cohesive.Portable.Adapter
+import Cohesive.Channel
 
 /-! # Evidence for one change input
 
@@ -52,11 +53,71 @@ structure FeedDelivery where
   retentionMs? : Option Nat := none
   deriving BEq, Lean.ToJson
 
-/-- The rooted interpreter checks exact before images and replays a contiguous
-change history. Even a latest-state view needs this evidence with this plan. -/
-def rootedFeedMinimum : FeedRequirements := {
-  guarantees := [.afterImage, .beforeImage, .checkpointReplay, .deletes, .everyMutation, .inputOrder]
+/-- Every branch reads an ordered occurrence. A replay window strengthens
+the pending-work obligation, including during an interrupted publication. -/
+def FeedRequirements.changes (r : FeedRequirements) (input : String) : Flow.Requirements := {
+  delivery := .atLeastOnce
+  ordering := .named input
+  recovery := if r.minRetentionMs == 0 then .untilSettled else .untilSettledAndReplay r.minRetentionMs
 }
+
+/-- Feedback retries an already committed receipt. It carries no change images. -/
+def receiptRequirements : Flow.Requirements := {
+  delivery := .atLeastOnce
+  recovery := .untilSettled
+}
+
+/-- Interpret a scoped replay cursor together with atomic warehouse publication.
+Stable ordered positions distinguish repeated equal-valued changes. History
+loss must stop the reader. These claims assume the source retains unsettled
+work, a fenced baseline, durable commits and idempotent feedback. -/
+def FeedDelivery.channelVariant (d : FeedDelivery) (input : String) (provider : IR.Ref) :
+    Channel.Variant :=
+  let ordered := d.guarantees.contains .inputOrder
+  let replay := d.guarantees.contains .checkpointReplay
+  { target := provider
+    evidence := ⟨"postgres/checkpoint-publication", 1⟩
+    facilities := [.coupledProgress] ++
+      (if replay then [.reliableRetry, .durablePending] else []) ++
+      (if ordered && replay then [.occurrenceIdentity] else [])
+    ordering := if ordered then .named input else .unordered
+    historyMs := if ordered && replay then d.retentionMs? else none }
+
+/-- Capture obligations specific to the rooted interpreter. The channel
+compiler supplies transport requirements independently. -/
+def captureMinimum : List FeedGuarantee :=
+  [.afterImage, .beforeImage, .deletes, .everyMutation]
+
+-- The positioned pull protocol has two variable transport facts. Evaluate
+-- the actual matcher, including the publisher's fixed facilities. This avoids
+-- maintaining a second facility-to-guarantee mapping for the Rust interpreter.
+private def transportFacts : List FeedGuarantee := [.checkpointReplay, .inputOrder]
+
+private def serves (facts : List FeedGuarantee) (receipt : Bool) (ms : Nat)
+    (window : Option Nat) : Bool :=
+  let d : FeedDelivery := ⟨facts, 1, window⟩
+  let v := d.channelVariant "input" ⟨"reader", 1⟩
+  let r : FeedRequirements := { minRetentionMs := ms }
+  (Channel.serviceGaps v (r.changes "input") true receipt .coupled).isEmpty &&
+    (!receipt || (Channel.serviceGaps v receiptRequirements false true .coupled).isEmpty)
+
+/-- Weakest conjunction for this fixed reader and publisher. Both cursor and
+feedback modes must reduce to the same rule before it can be exported. -/
+def rootedFeedMinimum : FeedRequirements :=
+  let required := transportFacts.filter fun fact =>
+    !serves (transportFacts.erase fact) false 0 none
+  { guarantees := (captureMinimum ++ required).mergeSort (fun a b => compare a b != .gt) }
+
+-- Reject a changed protocol whose admission cannot be represented by the
+-- simple generated conjunction and inclusive retention comparison. Exercise
+-- all subsets, both receipt modes and the boundaries of a positive window.
+#guard (transportFacts.foldr (fun f sets => sets ++ sets.map (f :: ·)) [[]]).all fun facts =>
+  [false, true].all fun receipt =>
+    [0, 2].all fun ms =>
+      [none, some 1, some 2, some 3].all fun window =>
+        serves facts receipt ms window ==
+          (rootedFeedMinimum.guarantees.all (fun f => captureMinimum.contains f || facts.contains f)
+            && decide (ms ≤ window.getD 0))
 
 /-- A caller-owned complete log from a fenced baseline. It has no source
 transaction metadata and no guaranteed wall-clock retention period. -/

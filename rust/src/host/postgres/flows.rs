@@ -72,7 +72,10 @@ pub(super) fn link(app: &Application, b: &mut Binding) -> Result<()> {
         if !app.receipts.as_ref().is_some_and(|r| r.durable)
             || spec.requires.delivery != Delivery::AtLeastOnce
             || spec.requires.ordering != Ordering::Unordered
-            || matches!(spec.requires.recovery, Recovery::Replay(_))
+            || !matches!(
+                spec.requires.recovery,
+                Recovery::None | Recovery::UntilSettled
+            )
         {
             return Err(format!("{id}: unsupported retained flow requirements"));
         }

@@ -43,7 +43,19 @@ inductive Recovery where
   | untilSettled
   /-- Resume from an ordered position within the given minimum window. -/
   | replay (minimumMs : Nat)
+  /-- Keep pending work through settlement and support a bounded replay window. -/
+  | untilSettledAndReplay (minimumMs : Nat)
   deriving BEq, Lean.ToJson
+
+/-- Replay and durable pending work are independent obligations. -/
+def Recovery.history? : Recovery → Option Nat
+  | .replay ms | .untilSettledAndReplay ms => some ms
+  | .none | .untilSettled => Option.none
+
+/-- Whether unacknowledged work must survive interruption. -/
+def Recovery.requiresPending : Recovery → Bool
+  | .untilSettled | .untilSettledAndReplay _ => true
+  | .none | .replay _ => false
 
 /-- Where one valid matching occurrence must settle. All guarantees are
 scoped to this flow revision. Progress assumes eventual target availability. -/
@@ -194,7 +206,7 @@ private def linkOne (scope : IR.Ref) (catalog : Array Computation) (d : Declarat
   unless validRef scope && validRef d.target do throw .invalidIdentity
   if prior.any (·.declaration.target.id == d.target.id) then throw .duplicateIdentity
   unless d.requires.ordering.valid do throw .emptyDomain
-  if let .replay ms := d.requires.recovery then
+  if let some ms := d.requires.recovery.history? then
     if ms == 0 || d.requires.ordering == .unordered then throw .invalidReplay
   let origin ← resolve catalog d.origin
   let destination ← resolve catalog d.destination

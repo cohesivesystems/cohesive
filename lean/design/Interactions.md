@@ -233,9 +233,13 @@ a binding that requires **one** configuration to serve both flows.
    maps best-effort delivery to scoped packets, at-least-once delivery
    to reliable retry and at-most-once to duplicate suppression. Protocol exactly-once requires both in one configuration.
    Neither establishes a single business commit. Occurrence flows also require
-   preservation of distinct logical identities. Shared use requires independent
-   routing and progress. Named order must match exactly. Positioned replay
-   requires an order and a positive window at least as large as requested.
+   preservation of distinct logical identities. Shared use defaults to
+   independent routing and progress. [Materialization subscriptions](NativeCdc.md#inspect-the-channels-behind-the-subscription)
+   explicitly request `.coupled` progress for branches sharing a checkpoint.
+   The variant must then supply `.coupledProgress`. Named order must match
+   exactly. Positioned replay requires an order and a positive window at
+   least as large as requested. `.untilSettledAndReplay ms` requires both
+   that window and durable pending work in the same variant.
 3. An invalid profile or malformed binding fails assessment. A well-formed
    report can still have **no match**. Check `report.selected?` to obtain
    the first complete variant by ID. Inspect the alternatives to explain
@@ -309,7 +313,7 @@ The [assessment checks](../Examples/Proofs/Multiplex.lean) use the existing
 arbitrary loss the first profile supplies order and duplicate suppression.
 The second adds `reliableRetry` on the assumption that the session survives
 and clean rounds occur until completion. It satisfies one direction requesting
-`.protocolExactlyOnce`. Grouping two directions requires `.independentFlows`,
+`.protocolExactlyOnce`. Grouping two independent directions requires `.independentFlows`,
 which both profiles lack. The restock example still needs durable pending work
 and destination receipts. These profiles are fixtures outside deployment.
 The planner checks declared facilities and does not verify theorem references.

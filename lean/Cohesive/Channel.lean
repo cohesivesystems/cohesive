@@ -38,6 +38,8 @@ inductive Facility where
   | occurrenceIdentity
   /-- Each logical flow has independent routing and progress on this channel. -/
   | independentFlows
+  /-- All participating branches advance under one durable checkpoint. -/
+  | coupledProgress
   /-- Serialize attempts by scoped identity, compare full evidence and
   reuse the retained result. Conflicting evidence cannot advance. -/
   | exactReplay
@@ -111,6 +113,15 @@ structure Assessment where
   rejections : Array Rejection
   deriving BEq, Lean.ToJson
 
+/-- Which directions advance together. A coupled group has one checkpoint
+owner covering all its branches. Separate subscribers always use independent progress. -/
+inductive Progress where
+  /-- Each logical consumer advances without advancing another. -/
+  | independent
+  /-- Publication and any associated feedback share one progress boundary. -/
+  | coupled
+  deriving BEq, Lean.ToJson
+
 /-- Inspectable outcome. Alternatives are sorted by exact variant name. -/
 structure Report where
   /-- Linked graph revision. -/
@@ -119,6 +130,8 @@ structure Report where
   channel : IR.Ref
   /-- Directions that must coexist in the selected configuration. -/
   flows : Array IR.Ref
+  /-- The progress contract used to assess this group. -/
+  progress : Progress
   /-- Per-variant decisions, including rejected alternatives. -/
   alternatives : Array Assessment
   deriving BEq, Lean.ToJson
@@ -149,32 +162,46 @@ def settlementNeeds : Flow.Settlement → List Facility
   | .commandOnce => [.reliableRetry, .durablePending, .occurrenceIdentity, .exactReplay, .atomicCommandReceipt]
   | .admissionOnce => [.reliableRetry, .durablePending, .occurrenceIdentity, .exactReplay, .atomicAdmissionReceipt]
 
-/-- Expand the obligations for one direction. Group sharing adds an
-independent progress requirement even if the payloads are identical. -/
-def required (f : Flow) (shared : Bool) : List Facility := Id.run do
-  let r := f.declaration.requires
+/-- Expand one direction under its progress contract. Coupling must be
+witnessed by the whole configuration, even for a single projection. -/
+private def facilitiesFor (r : Flow.Requirements) (occurrence shared : Bool)
+    (progress : Progress := .independent) : List Facility := Id.run do
   let mut needed : List Facility := match r.delivery with
     | .bestEffort => [.scopedDelivery]
     | .atLeastOnce => [.reliableRetry]
     | .atMostOnce => [.duplicateSuppression]
     | .protocolExactlyOnce => [.reliableRetry, .duplicateSuppression]
-  if r.recovery == .untilSettled then needed := needed ++ [.durablePending]
-  if let .occurrence _ := f.source.boundary then needed := needed ++ [.occurrenceIdentity]
-  if shared then needed := needed ++ [.independentFlows]
+  if r.recovery.requiresPending then needed := needed ++ [.durablePending]
+  if occurrence then needed := needed ++ [.occurrenceIdentity]
+  if progress == .coupled then needed := needed ++ [.coupledProgress]
+  else if shared then needed := needed ++ [.independentFlows]
   return (needed ++ settlementNeeds r.settlement).eraseDups
+
+/-- Required facilities for a linked direction, including its actual source role. -/
+def required (f : Flow) (shared : Bool) (progress : Progress := .independent) : List Facility :=
+  facilitiesFor f.declaration.requires (f.source.boundary matches .occurrence _) shared progress
+
+/-- Transport obligations before payload adaptation. The same check can be
+specialized for a fixed protocol when generating runtime admission rules. -/
+def serviceGaps (v : Variant) (r : Flow.Requirements) (occurrence shared : Bool)
+    (progress : Progress) : Array Gap := Id.run do
+  let needs := facilitiesFor r occurrence shared progress
+  let mut missing := (needs.filter (!v.facilities.contains ·)).toArray.map Gap.missing
+  if r.ordering != .unordered && r.ordering != v.ordering then
+    missing := missing.push (.order r.ordering v.ordering)
+  if let some ms := r.recovery.history? then
+    if v.historyMs.getD 0 < ms then missing := missing.push (.history ms v.historyMs)
+  return missing
 
 /-- Compare one linked direction to an exact variant. Protocol routes use
 the same capability rules as application channel assessment. -/
-def gaps (payload : Payload) (v : Variant) (f : Flow) (shared : Bool) : Array Gap := Id.run do
-  let r := f.declaration.requires
-  let mut missing := ((required f shared).filter (!v.facilities.contains ·)).toArray.map Gap.missing
-  if payload == .invocation then
-    if let .direct _ := f.declaration.connection then missing := missing.push .invocationRequired
-  if r.ordering != .unordered && r.ordering != v.ordering then
-    missing := missing.push (.order r.ordering v.ordering)
-  if let .replay ms := r.recovery then
-    if v.historyMs.getD 0 < ms then missing := missing.push (.history ms v.historyMs)
-  return missing
+def gaps (payload : Payload) (v : Variant) (f : Flow) (shared : Bool)
+    (progress : Progress := .independent) : Array Gap :=
+  let missing := serviceGaps v f.declaration.requires (f.source.boundary matches .occurrence _)
+    shared progress
+  match payload, f.declaration.connection with
+  | .invocation, .direct _ => missing.push .invocationRequired
+  | _, _ => missing
 
 end Channel
 
@@ -204,7 +231,8 @@ def checkedVariants (channel : Channel) : Except Invalid (List Variant) := do
 
 /-- Evaluate the entire binding against each variant. No capabilities are
 borrowed from another configuration, even for different subscribers. -/
-def assess (channel : Channel) (directions : Array Flow) : Except Invalid Report := do
+def assess (channel : Channel) (directions : Array Flow)
+    (progress : Progress := .independent) : Except Invalid Report := do
   let some first := directions[0]? | throw .emptyBinding
   let mut names := #[]
   for f in directions, i in [:directions.size] do
@@ -215,14 +243,15 @@ def assess (channel : Channel) (directions : Array Flow) : Except Invalid Report
       if let some earlier := directions[j]? then
         if earlier.sameRoute f.declaration f.source.boundary then throw (.duplicateRoute target)
     names := names.push target
+  let shared := directions.size > 1
   let mut results := #[]
   for v in ← channel.checkedVariants do
     let mut rejected := #[]
     for f in directions do
-      for gap in gaps channel.payload v f (directions.size > 1) do
+      for gap in gaps channel.payload v f shared progress do
         rejected := rejected.push (⟨f.declaration.target, f.declaration.location, gap⟩ : Rejection)
     results := results.push (⟨v, rejected⟩ : Assessment)
-  return ⟨first.scope, channel.target, names, results⟩
+  return ⟨first.scope, channel.target, names, progress, results⟩
 
 end Channel
 end Cohesive

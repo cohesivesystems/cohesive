@@ -124,10 +124,13 @@ def syncOrders := subscription "orders" {
 }
 
 /-- Place continuous maintenance independently of the offline transfer. -/
-def deployment := syncOrders.realize {
+def capture : Wire.Runtime.SubscriptionPlacement ChangeFeedProvider := {
   source := .postgres "events"
   publication := .postgres "warehouse"
 }
+
+/-- Publish all branches of the split at a single retained position. -/
+def deployment := syncOrders.realize capture
 
 end OrderSplit
 
@@ -138,6 +141,7 @@ def main (args : List String) : IO Unit := do
   | ["graph"] =>
     let (nodes, flows) ← IO.ofExcept OrderSplit.syncOrders.graph
     IO.println (Lean.Json.mkObj [("nodes", Lean.toJson nodes), ("flows", Lean.toJson flows)]).compress
+  | ["channels"] => IO.println (Lean.toJson (← IO.ofExcept (OrderSplit.syncOrders.channels OrderSplit.capture))).compress
   | ["subscription"] => IO.println (Lean.toJson (← IO.ofExcept OrderSplit.deployment)).compress
   | ["replay"] => IO.println (Lean.toJson (← IO.ofExcept OrderSplit.replay)).compress
-  | _ => throw (IO.userError "expected graph, subscription, replay or no argument")
+  | _ => throw (IO.userError "expected graph, channels, subscription, replay or no argument")

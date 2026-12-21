@@ -73,9 +73,12 @@ def feeds : List ChangeFeedBinding := [
 ]
 
 /-- All three positions share a PostgreSQL commit with the search documents. -/
-def deployment := changes.realize {
+def capture : Portable.Wire.Runtime.SubscriptionPlacement ChangeFeedProvider := {
   source := .feeds feeds
   publication := .postgres "warehouse"
 }
+
+/-- Admission checks the same binding inspected by `changes.channels capture`. -/
+def deployment := changes.realize capture
 
 end LoadSearch

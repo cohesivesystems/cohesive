@@ -4292,6 +4292,8 @@ pub(crate) mod infra {
         Replay(u64),
         #[serde(rename = "untilSettled")]
         UntilSettled,
+        #[serde(rename = "untilSettledAndReplay")]
+        UntilSettledAndReplay(u64),
     }
 
     #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -4326,6 +4328,8 @@ pub(crate) mod infra {
         AtomicAdmissionReceipt,
         #[serde(rename = "atomicCommandReceipt")]
         AtomicCommandReceipt,
+        #[serde(rename = "coupledProgress")]
+        CoupledProgress,
         #[serde(rename = "duplicateSuppression")]
         DuplicateSuppression,
         #[serde(rename = "durablePending")]

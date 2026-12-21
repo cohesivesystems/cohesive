@@ -30,6 +30,20 @@ def placement (delivery : FeedDelivery) : Portable.Wire.Runtime.SubscriptionPlac
 def placed := localSearch.realize (placement fixture.profile.capabilities.delivery)
 
 #guard placed.isOk
+
+-- Losing ordered positions rejects exactly the change direction in each
+-- cursor-only binding, even with a declared retention duration.
+private def unordered : FeedDelivery :=
+  let d := fixture.profile.capabilities.delivery
+  { d with guarantees := d.guarantees.erase .inputOrder }
+#guard (localSearch.channels (placement unordered)).toOption.any fun reports =>
+  reports.length == 3 && reports.all fun p =>
+    !p.accepted && p.gaps == [.missing .inputOrder] &&
+    p.channel.alternatives.any fun a =>
+      a.rejections.map (·.reason) == #[.missing .occurrenceIdentity,
+        .order (.named p.input) .unordered, .history 60000 none] &&
+      a.rejections.all (fun gap => p.channel.flows == #[gap.flow])
+
 #guard (fixture.select ⟨"other", 1⟩ ⟨"X"⟩).toOption.isNone
 #guard (LoadSearch.changes.realize (placement fixture.profile.capabilities.delivery)).toOption.isNone
 
@@ -46,7 +60,7 @@ def placed := localSearch.realize (placement fixture.profile.capabilities.delive
 -- A checkpoint retention requirement must preserve the existing obligation
 -- to keep pending work until settlement on the three input flows.
 #guard localSearch.graph.toOption.any fun (_, flows) =>
-  (flows.filter fun f => f.declaration.requires.recovery == .untilSettled).size == 3
+  (flows.filter fun f => f.declaration.requires.recovery == .untilSettledAndReplay 60000).size == 3
 #guard localSearch.lower.toOption.any (·.requirements? == some localSearch.requirements)
 #guard ({ minPageCapacity := 0 } : FeedRequirements).gaps fixture.profile.capabilities.delivery matches
   [.invalidDemand _]

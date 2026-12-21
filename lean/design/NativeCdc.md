@@ -22,10 +22,12 @@ def feeds : List ChangeFeedBinding := [
   changeFeed (Mongo.changeStream directory)
 ]
 
-def deployment := changes.realize {
+def capture : Portable.Wire.Runtime.SubscriptionPlacement ChangeFeedProvider := {
   source := .feeds feeds
   publication := .postgres "warehouse"
 }
+
+def deployment := changes.realize capture
 ```
 
 `changes.graph` contains three feed inputs and two receipt flows.
@@ -122,6 +124,55 @@ explicit demand changes the publication pin. Default demand is omitted,
 preserving existing retained catalog deployments. Independent readers
 now implement `cohesive/change-feed@2`. Rebuild older feed artifacts and
 provision a new consumer under the writer fence described below.
+
+## Inspect the channels behind the subscription
+
+[Subscription.channels](../Cohesive/Relations/Synchronization.lean) runs the
+same assessment as `realize` and returns all decisions, including rejected
+alternatives. From `lean/`, compare these two examples.
+
+```sh
+lake env lean --run Examples/LoadSearchCdc.lean channels
+lake env lean --run Examples/OrderSplit.lean channels
+```
+
+| Logical input | Change directions | Feedback after commit | Ordering domain |
+| --- | --- | --- | --- |
+| Load Search, loads | One impact calculation | One PostgreSQL receipt | `loads`, even with feed ID `load-events` |
+| Load Search, facilities | One impact calculation | None, cursor saved with publication | `facilities` |
+| OrderSplit, orders | Two destinations | One shared receipt | `orders` within the retained catalog |
+
+Each assessment identifies the reader, publication resource and linked
+flow IDs. A channel rejection names the flow and its source location.
+`gaps` explains unmet reader requirements, including the reader facts
+needed for transport. `FeedAssessment.accepted` checks both. For example,
+a MongoDB reader can support the channel and still fail a demand for
+transaction-aligned pages.
+
+The [channel compiler](Interactions.md#linking-and-matching) checks all
+directions for one input together. A stable order and scoped replay
+positions distinguish equal-valued changes. Resumption plus durable
+publication support retry. A requested replay window adds a history
+obligation while keeping unsettled work recoverable. An explicit receipt
+needs retry until settlement, with no history requirement of its own.
+These claims assume a fenced baseline, surviving source history, durable
+warehouse commits and idempotent feedback. History loss stops processing.
+
+Like the [C# materialization channel model](../../src/Cohesive.Storage/Materialization/MaterializationChannelSemantics.cs),
+the compiler derives coupling from the maintenance plan. All destinations,
+the checkpoint and any pending receipt commit together. Provider confirmation
+can happen later. Per-input reports for a retained catalog describe the
+same physical cursor. Separately bound inputs have their own positions
+and no cross-source ordering guarantee.
+
+For [#1244](https://github.com/cohesivesystems/cohesive/issues/1244), Lean
+specializes the shared matcher for the supported pull protocol. A compile-time
+check enumerates the order and replay evidence, both settlement modes and
+representative history bounds. Rust checks the generated minimum and
+application demand against the exact registered reader. The report stays
+derived, so this change adds no second deployment authority or checkpoint
+migration. A new publication protocol or a different admission rule will
+need its own conformance checks.
 
 ## Provision a bounded Load Search deployment
 
