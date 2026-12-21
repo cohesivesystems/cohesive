@@ -173,7 +173,7 @@ impl PostgresApplication {
                     }
                 }
             };
-            sqlx::query(
+            let written = sqlx::query(
                 "INSERT INTO cohesive.stream_receipts
                 (stream,id,subscriber,flow_input,flow_result) VALUES ($1,$2,$3,$4,$5)",
             )
@@ -185,13 +185,20 @@ impl PostgresApplication {
             .execute(&mut **tx)
             .await
             .map_err(database)?;
+            if written.rows_affected() != 1 {
+                return Err("flow receipt was not recorded".into());
+            }
         }
-        sqlx::query("DELETE FROM cohesive.stream_pending WHERE subscriber=$1 AND id=$2")
-            .bind(subscriber)
-            .bind(id)
-            .execute(&mut **tx)
-            .await
-            .map_err(database)?;
+        let removed =
+            sqlx::query("DELETE FROM cohesive.stream_pending WHERE subscriber=$1 AND id=$2")
+                .bind(subscriber)
+                .bind(id)
+                .execute(&mut **tx)
+                .await
+                .map_err(database)?;
+        if removed.rows_affected() != 1 {
+            return Err("flow occurrence was not dequeued".into());
+        }
         Ok(true)
     }
 }

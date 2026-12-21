@@ -34,6 +34,17 @@ private def split := (OrderSplit.syncOrders.channels OrderSplit.capture).toOptio
 -- The common matcher refuses to infer independent progress from a coupled
 -- checkpoint or to combine a queue's durability with a different history.
 private def timed := { LoadSearch.changes with requirements.minRetentionMs := 1000 }
+#guard (timed.executionPlans LoadSearch.capture).toOption.isNone
+#guard (LoadSearch.changes.executionPlans LoadSearch.capture).toOption.any fun plans =>
+  plans.map (·.input?) == [some "facilities", some "loads", some "stops"] &&
+  plans.all fun p =>
+    p.authority == "warehouse" && p.target == LoadSearch.changes.target &&
+    if p.input? == some "facilities" then
+      p.confirmation?.isNone && p.delivery == [.acquire, .compute, .commit]
+    else
+      p.confirmation? == some [.acquire, .acknowledge, .commit] &&
+      p.delivery == [.acquire, .compute, .commit, .acquire, .acknowledge, .commit]
+
 private def timedReports := (timed.channels LoadSearch.capture).toOption
 #guard timedReports.any fun plans =>
   plans.all fun p =>

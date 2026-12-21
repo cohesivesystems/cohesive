@@ -19,6 +19,21 @@ use serde_json::{Value as Json, json};
 use sqlx::{ConnectOptions, PgPool, Postgres, Transaction, postgres::PgPoolOptions};
 use std::collections::BTreeMap;
 
+// The computation borrows the transaction. Only the common driver may
+// publish it, including when the transaction contains an admission or receipt.
+impl super::execution::Channel for PgPool {
+    type State = ();
+    type Writer = Transaction<'static, Postgres>;
+
+    async fn acquire(&self) -> Result<((), Self::Writer)> {
+        Ok(((), self.begin().await.map_err(database)?))
+    }
+
+    async fn commit(&self, writer: Self::Writer, _: &()) -> Result<()> {
+        writer.commit().await.map_err(database)
+    }
+}
+
 fn literal(name: &str) -> String {
     let mut text = String::with_capacity(name.len() + 3);
     crate::sql::Dialect::Postgres.push_literal(&mut text, name);

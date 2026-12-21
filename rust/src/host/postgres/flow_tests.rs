@@ -110,6 +110,35 @@ async fn live_relational_flows() {
         .execute(&db.pool)
         .await
         .unwrap();
+    // A BEFORE trigger can suppress a write without raising a SQL error.
+    // Neither an application effect nor a workflow admission may escape.
+    sqlx::query("CREATE FUNCTION cohesive.suppress() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN NULL; END'")
+        .execute(&db.pool).await.unwrap();
+    for (table, event, failure) in [
+        ("stream_receipts", "INSERT", "flow receipt was not recorded"),
+        (
+            "stream_pending",
+            "DELETE",
+            "flow occurrence was not dequeued",
+        ),
+    ] {
+        sqlx::query(sqlx::AssertSqlSafe(format!("CREATE TRIGGER fault BEFORE {event} ON cohesive.{table} FOR EACH ROW EXECUTE FUNCTION cohesive.suppress()")))
+            .execute(&db.pool).await.unwrap();
+        for slot in [0, 1] {
+            assert_eq!(db.deliver(slot).await.unwrap_err(), failure);
+        }
+        assert_eq!(
+            db.get("demand", "sku").await.unwrap().unwrap()["lastUnits"],
+            0
+        );
+        assert!(!db.dispatch_pending().await.unwrap());
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "DROP TRIGGER fault ON cohesive.{table}"
+        )))
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    }
     db.pool.close().await;
     // The changed artifact keeps the same scoped delivery identities and
     // reopens live pending rows. A changed predicate above failed the pin.

@@ -1,6 +1,7 @@
 //! Updates and transition publications share one retained occurrence store.
 //! A control row per consumer isolates page and stream pause barriers.
 use super::{Application, Binding, Json, PostgresApplication, Result, Worker, database, infra};
+use crate::host::execution::{self, Computation};
 use crate::plan::{application::overlaps, query::tables::stored_text, valid_id};
 use infra::{Freshness, Maintenance, Stream, StreamStore};
 use std::{
@@ -305,59 +306,73 @@ impl PostgresApplication {
     /// Commit membership with dequeue. Replays can insert zero receipts
     /// even for a full batch, so count dequeues when deciding whether to poll.
     pub(super) async fn deliver(&self, slot: usize) -> Result<bool> {
+        let (_, more) = execution::execute(&self.pool, &StreamDelivery { app: self, slot }).await?;
+        Ok(more.unwrap_or(false))
+    }
+}
+
+struct StreamDelivery<'a> {
+    app: &'a PostgresApplication,
+    slot: usize,
+}
+
+impl Computation<sqlx::PgPool> for StreamDelivery<'_> {
+    type Output = bool;
+
+    async fn compute(
+        &self,
+        _: &mut (),
+        tx: &mut sqlx::Transaction<'static, sqlx::Postgres>,
+    ) -> Result<Option<bool>> {
+        let Self { app, slot } = *self;
         const BATCH: i64 = 64;
-        let mut tx = self.pool.begin().await.map_err(database)?;
-        if !self
-            .acquire_consumer(&mut tx, Consumer::Stream(slot))
-            .await?
-        {
-            return Ok(false);
+        if !app.acquire_consumer(tx, Consumer::Stream(slot)).await? {
+            return Ok(None);
         }
-        if let Some(flow) = self
+        if let Some(flow) = app
             .deployment
             .as_ref()
             .and_then(|b| b.destinations.get(&slot))
         {
             // Drain a captured page before polling again. A held target
             // cannot cause unbounded read-ahead on the external log.
-            let mut more = self.deliver_flow(&mut tx, slot, flow).await?;
-            if !more && let Some(reader) = self.retained_reader(slot) {
+            let mut more = app.deliver_flow(tx, slot, flow).await?;
+            if !more && let Some(reader) = app.retained_reader(slot) {
                 more = reader
                     .deliver(
-                        &mut tx,
-                        self.subscriber_id(slot),
+                        tx,
+                        app.subscriber_id(slot),
                         flow.execution.batch_size as i64,
                     )
                     .await?
                     > 0;
             }
-            tx.commit().await.map_err(database)?;
-            return Ok(more);
+            return Ok(Some(more));
         }
-        let delivered = if let Some(reader) = self.retained_reader(slot) {
-            reader
-                .deliver(&mut tx, self.subscriber_id(slot), BATCH)
-                .await?
+        let delivered = if let Some(reader) = app.retained_reader(slot) {
+            reader.deliver(tx, app.subscriber_id(slot), BATCH).await?
         } else {
-            sqlx::query_scalar::<_,i64>(
-            "WITH batch AS (
-               DELETE FROM cohesive.stream_pending WHERE subscriber=$1 AND id IN
-                  (SELECT id FROM cohesive.stream_pending WHERE subscriber=$1 ORDER BY id LIMIT $2)
-               RETURNING stream,id,subscriber
-             ), receipts AS (
-               INSERT INTO cohesive.stream_receipts(stream,id,subscriber) SELECT stream,id,subscriber FROM batch ON CONFLICT DO NOTHING
-             ) SELECT count(*) FROM batch"
-        )
-        .bind(self.subscriber_id(slot))
-        .bind(BATCH)
-        .fetch_one(&mut *tx)
-        .await
-        .map_err(database)?
+            sqlx::query_scalar::<_, i64>(
+                "WITH batch AS (
+                   DELETE FROM cohesive.stream_pending WHERE subscriber=$1 AND id IN
+                      (SELECT id FROM cohesive.stream_pending WHERE subscriber=$1 ORDER BY id LIMIT $2)
+                   RETURNING stream,id,subscriber
+                 ), receipts AS (
+                   INSERT INTO cohesive.stream_receipts(stream,id,subscriber)
+                   SELECT stream,id,subscriber FROM batch ON CONFLICT DO NOTHING
+                 ) SELECT count(*) FROM batch",
+            )
+            .bind(app.subscriber_id(slot))
+            .bind(BATCH)
+            .fetch_one(&mut **tx)
+            .await
+            .map_err(database)?
         };
-        tx.commit().await.map_err(database)?;
-        Ok(delivered == BATCH)
+        Ok(Some(delivered == BATCH))
     }
+}
 
+impl PostgresApplication {
     pub(super) async fn consumer_control(&self, op: Control) -> Result<Json> {
         match op {
             Control::Read(slot) => {

@@ -1,3 +1,4 @@
+import Cohesive.ChannelExecution
 import Cohesive.Relations.Feed
 import Cohesive.Relations.Migration
 import Cohesive.Relations.Changes
@@ -575,10 +576,9 @@ def Subscription.channels (s : Subscription)
     Except String (List FeedAssessment) :=
   Prod.snd <$> s.plan placement
 
-/-- Select a coherent channel for every logical input before emitting the
-deployment. Only graph roots and pinned provider evidence cross the wire. -/
-def Subscription.realize (s : Subscription) (placement : Wire.Runtime.SubscriptionPlacement ChangeFeedProvider) :
-    Except String Wire.Runtime.SubscriptionDeployment := do
+private def Subscription.admit (s : Subscription)
+    (placement : Wire.Runtime.SubscriptionPlacement ChangeFeedProvider) :
+    Except String (Wire.Runtime.SubscriptionDeployment × List FeedAssessment) := do
   let (deployment, decisions) ← s.plan placement
   for a in decisions do
     unless a.accepted do
@@ -589,7 +589,24 @@ def Subscription.realize (s : Subscription) (placement : Wire.Runtime.Subscripti
         | _, _ => s!"retained catalog {a.resource}"
       if !a.gaps.isEmpty then throw s!"{context}: {String.intercalate ", " (a.gaps.map toString)}"
       throw s!"{context}: incompatible channel {(Lean.toJson a.channel).compress}"
-  return deployment
+  return (deployment, decisions)
+
+/-- Select a coherent channel for every logical input before emitting the
+deployment. Only graph roots and pinned provider evidence cross the wire. -/
+def Subscription.realize (s : Subscription) (placement : Wire.Runtime.SubscriptionPlacement ChangeFeedProvider) :
+    Except String Wire.Runtime.SubscriptionDeployment :=
+  Prod.fst <$> s.admit placement
+
+/-- Explain publication and recovery for each admitted input. A cursor-only
+input still shares the checkpoint with every other branch of the graph. -/
+def Subscription.executionPlans (s : Subscription)
+    (placement : Wire.Runtime.SubscriptionPlacement ChangeFeedProvider) :
+    Except String (List Channel.Execution.Plan) := do
+  let (deployment, decisions) ← s.admit placement
+  let spec := deployment.subscription
+  return decisions.map fun a =>
+    Channel.Execution.explain spec.target a.publication
+      (if spec.settlement.required a.input then .checkpoint else .local) (some a.input)
 
 namespace Synchronization
 

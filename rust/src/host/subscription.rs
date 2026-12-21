@@ -5,6 +5,7 @@ mod feed;
 mod native;
 
 use super::{
+    execution::{self, Channel, Computation},
     postgres::{database, synchronous_connection as connection},
     publication::{
         PublicationAccess, PublicationCatalog, PublicationRecord, PublicationWriter, Publisher,
@@ -343,41 +344,6 @@ impl SubscriptionWorker {
         Ok(status(&state))
     }
 
-    // The provider operation commits on a separate connection. If its reply
-    // or the following local confirmation is lost, retry the exact receipt.
-    async fn settle(
-        &self,
-        sources: &BTreeMap<String, String>,
-        writer: Box<dyn PublicationWriter>,
-        mut state: SubscriptionState,
-    ) -> Result<Json> {
-        if let Some(receipt) = state.pending.take() {
-            let input = &state
-                .result
-                .trace
-                .first()
-                .ok_or("missing settlement input")?
-                .input;
-            if !self.settlement.required(input) || receipt != self.digest(&json!(state)) {
-                return Err("incompatible settlement identity".into());
-            }
-            match &self.source {
-                Sources::Retained(name) => {
-                    self.acknowledge(
-                        &mut connection(url(sources, name)?).await?,
-                        &state.epoch,
-                        state.through as i64,
-                        &receipt,
-                    )
-                    .await?
-                }
-                Sources::Feeds(feeds) => native::settle(feeds, sources, &state, input).await?,
-            }
-            self.save(writer, &state).await?;
-        }
-        Ok(status(&state))
-    }
-
     /// Commit at most one next page. A pending receipt takes the entire
     /// turn. Concurrent callers serialize at the publication authority.
     /// # Errors
@@ -388,48 +354,115 @@ impl SubscriptionWorker {
         sources: &BTreeMap<String, String>,
         publication: &str,
     ) -> Result<Json> {
-        let (mut state, writer) = self.acquire(publication).await?;
-        if state.pending.is_some() {
-            return self.settle(sources, writer, state).await;
-        }
-        let (page, moved) = match &self.source {
+        let maintenance = Maintenance {
+            worker: self,
+            sources,
+        };
+        let channel = PublicationChannel {
+            maintenance: &maintenance,
+            publication,
+        };
+        let (state, _) = execution::execute(&channel, &maintenance).await?;
+        Ok(status(&state))
+    }
+}
+
+struct Maintenance<'a> {
+    worker: &'a SubscriptionWorker,
+    sources: &'a BTreeMap<String, String>,
+}
+
+impl Computation<PublicationChannel<'_>> for Maintenance<'_> {
+    type Output = ();
+
+    async fn compute(
+        &self,
+        state: &mut SubscriptionState,
+        _: &mut Box<dyn PublicationWriter>,
+    ) -> Result<Option<()>> {
+        let Self { worker, sources } = *self;
+        let (page, moved) = match &worker.source {
             Sources::Retained(name) => (
-                self.next(
-                    &mut connection(url(sources, name)?).await?,
-                    &state.epoch,
-                    state.through as i64,
-                )
-                .await?,
+                worker
+                    .next(
+                        &mut connection(url(sources, name)?).await?,
+                        &state.epoch,
+                        state.through as i64,
+                    )
+                    .await?,
                 false,
             ),
-            Sources::Feeds(feeds) => native::next(feeds, sources, &mut state).await?,
+            Sources::Feeds(feeds) => native::next(feeds, sources, state).await?,
         };
         let Some(page) = page else {
             // Empty batches may still advance a token or idle WAL fence.
-            if moved {
-                self.save(writer, &state).await?;
-            }
-            return Ok(status(&state));
+            return Ok(moved.then_some(()));
         };
         // Reconstruct the dependency index from the durable working set. The
         // next page must never build on a projection inconsistent with that set.
-        let mut program = self.plan.program();
+        let mut program = worker.plan.program();
         if program.start(&state.snapshot)?.extents != state.result.extents {
             return Err("subscription publication mismatch".into());
         }
         state.result.trace.clear();
         program.advance(&mut state.snapshot, &mut state.result, &page)?;
         state.through += 1;
-        if self.settlement.required(&page.changes[0].input) {
-            state.pending = Some(self.digest(&json!(state)));
+        if worker.settlement.required(&page.changes[0].input) {
+            state.pending = Some(worker.digest(&json!(state)));
         }
-        self.save(writer, &state).await?;
-        if state.pending.is_none() {
-            return Ok(status(&state));
+        Ok(Some(()))
+    }
+}
+
+/// Reacquire through the same admitted deployment. The writer is consumed
+/// at publication and cannot be reused to confirm an old checkpoint.
+struct PublicationChannel<'a> {
+    maintenance: &'a Maintenance<'a>,
+    publication: &'a str,
+}
+
+impl Channel for PublicationChannel<'_> {
+    type State = SubscriptionState;
+    type Writer = Box<dyn PublicationWriter>;
+
+    async fn acquire(&self) -> Result<(Self::State, Self::Writer)> {
+        self.maintenance.worker.acquire(self.publication).await
+    }
+
+    async fn commit(&self, writer: Self::Writer, state: &Self::State) -> Result<()> {
+        self.maintenance.worker.save(writer, state).await
+    }
+
+    fn pending(&self, state: &Self::State) -> bool {
+        state.pending.is_some()
+    }
+
+    // A lost provider reply or local confirmation must retry the same receipt.
+    async fn acknowledge(&self, state: &mut Self::State) -> Result<()> {
+        let Maintenance { worker, sources } = *self.maintenance;
+        let receipt = state.pending.take().ok_or("missing settlement receipt")?;
+        let input = &state
+            .result
+            .trace
+            .first()
+            .ok_or("missing settlement input")?
+            .input;
+        if !worker.settlement.required(input) || receipt != worker.digest(&json!(state)) {
+            return Err("incompatible settlement identity".into());
         }
-        // Another worker can settle or advance after our commit. Reacquire
-        // and use its current state, never overwrite a newer checkpoint.
-        let (latest, writer) = self.acquire(publication).await?;
-        self.settle(sources, writer, latest).await
+        match &worker.source {
+            Sources::Retained(name) => {
+                worker
+                    .acknowledge(
+                        &mut connection(url(sources, name)?).await?,
+                        &state.epoch,
+                        state.through as i64,
+                        &receipt,
+                    )
+                    .await?
+            }
+            Sources::Feeds(feeds) => native::settle(feeds, sources, state, input).await?,
+        }
+        Ok(())
     }
 }

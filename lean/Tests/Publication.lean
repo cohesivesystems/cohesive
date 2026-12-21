@@ -145,4 +145,9 @@ def separate (mode : Maintenance) (db := reporting) : Deployment :=
 #guard !(separate (.asynchronous .eventual) { reporting with durability := .asynchronous }).assurance.isOk
 #guard (separate (.asynchronous .eventual)).assurance.isOk
 #eval (separate (.asynchronous (.bounded 3000))).exportVerified
+#guard (deferred .eventual).executionPlans.toOption.any fun plans =>
+  plans.map (·.delivery) == [[.acquire, .compute, .commit]]
+#guard (separate (.asynchronous .eventual)).executionPlans.toOption.any fun plans =>
+  plans.map (·.delivery) == [[.acquire, .compute, .commit, .acknowledge]]
+#guard (separate .transactional).executionPlans.toOption.isNone
 end PublicationTests

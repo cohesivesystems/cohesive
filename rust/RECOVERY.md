@@ -127,6 +127,14 @@ from the local queue, which has no durable record of the public IDs.
 
 ## Relational flows
 
+Inspect the [common delivery and recovery plans](../lean/design/Interactions.md#executing-a-computation-on-an-admitted-channel)
+with `lake env lean --run Examples/Receivers.lean --execution` from `lean/`.
+The [driver](src/host/execution.rs) publishes the command decision or workflow
+admission only if the same transaction records a receipt and dequeues the
+occurrence. An exact replay verifies the retained receipt and only dequeues.
+A trigger that suppresses either required write causes rollback, even if the
+database reports no SQL error. Repeated failures leave the occurrence pending.
+
 The [Lean example](../lean/Examples/Receivers.lean) connects a stock reservation
 to a demand command and depletion to a private replenishment workflow.
 Build it with `bash rust/package.sh` or use `cohesive deployment Examples/Receivers.lean receivers.cohesive`

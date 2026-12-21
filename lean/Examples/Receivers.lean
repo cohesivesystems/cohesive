@@ -129,6 +129,10 @@ def deployment := realize
     bindFlow depleted (.postgres database) ])
 
 #guard deployment.assurance.isOk
+#guard deployment.executionPlans.toOption.any fun plans =>
+  plans.length == 2 && plans.all (fun p =>
+    p.authority == database.connection && p.confirmation?.isNone &&
+    p.delivery == [.acquire, .compute, .commit])
 -- Keep imports identical when checking a channel without durable admission.
 #guard (realize app { localInfra with imports := deployment.infrastructure.imports }
   (flows := [bindFlow depleted (.postgres database)])).assurance.toOption.isNone
@@ -141,8 +145,10 @@ private def feedback := flow "restock/cycle" 1 from demandSamples as sample
 
 end Restock
 
-/-- Export the durable deployment, or inspect the linked routes with `--inspect`. -/
+/-- Export the durable deployment, or inspect the linked routes with `--inspect` or their delivery steps with `--execution`. -/
 def main (args : List String) : IO Unit := do
+  if args == ["--execution"] then
+    return ← IO.println (Lean.toJson (← IO.ofExcept Restock.deployment.executionPlans)).pretty
   if args != ["--inspect"] then return ← Restock.deployment.exportVerified
   let d := Restock.deployment
   let plans ← IO.ofExcept d.flowPlans

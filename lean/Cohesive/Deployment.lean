@@ -3,7 +3,7 @@ import Cohesive.Backfill
 import Cohesive.Assurance
 import Cohesive.Syntax.DataImport
 import Cohesive.Portable.RelationalFlow
-import Cohesive.Channel
+import Cohesive.ChannelExecution
 
 /-!
 # Deploy a verified application
@@ -906,6 +906,24 @@ def Deployment.assurance (d : Deployment) : Except String (List Witness) :=
 that verified export uses. No connection is opened and no live evidence is assumed. -/
 def Deployment.flowPlans (d : Deployment) : Except String (List FlowPlan) :=
   d.prepare.map fun spec => spec.flows?.getD []
+
+/-- Inspect the asynchronous consumers of the checked deployment. Inline
+transactional views have no independent worker. A remote projection publishes
+replacements before releasing source-owned tickets. -/
+def Deployment.executionPlans (d : Deployment) : Except String (List Channel.Execution.Plan) := do
+  let spec ← d.prepare
+  let some pg := spec.infrastructure.coordinator? | throw "missing deployment coordinator"
+  let flows := (spec.flows?.getD []).map fun f =>
+    Channel.Execution.explain f.target f.realization.connection .local
+  let views := (spec.infrastructure.streamStores?.getD []).map fun s =>
+    Channel.Execution.explain s.view.target pg.connection .local
+  let mut projections := #[]
+  for model in spec.publications, table in spec.infrastructure.materializations do
+    if model.maintenance matches .asynchronous _ then
+      let progress := if table.resource == pg.connection then
+        Channel.Execution.Progress.local else .redeliverable
+      projections := projections.push (Channel.Execution.explain table.target table.resource progress)
+  return flows ++ views ++ projections.toList
 
 /-- Include consumers with no public route after checking the composition.
 Only semantic views enter the graph. Tables, queues and poll routines stay

@@ -792,6 +792,59 @@ See [recovery and limitations](../../rust/RECOVERY.md#relational-flows)
 for source identity, clock assumptions, capacity and the crash suite.
 Lean reference dispatch remains a simulation with no persistent inbox.
 
+## Executing a computation on an admitted channel
+
+A computation describes the work done for one bounded delivery. Its channel
+determines who can publish the result, where progress survives a restart
+and who still needs an acknowledgement. The existing declarations select
+these behaviors. There is no second worker graph to author.
+
+From `lean/`, inspect the plans with these commands.
+
+```sh
+lake env lean --run Examples/Receivers.lean --execution
+lake env lean --run Examples/LoadSearchCdc.lean execution
+```
+
+The first command uses `Restock.deployment.executionPlans`. The second uses
+`LoadSearch.changes.executionPlans LoadSearch.capture`. Both run the same
+admission checks as export. The [plan](../Cohesive/ChannelExecution.lean)
+is a derived explanation for a successful delivery with work available.
+The artifact, checkpoint and receipt formats stay unchanged.
+
+| Computation | Authority and successful delivery | After interruption |
+|---|---|---|
+| Restock command or workflow admission, retained collection | One PostgreSQL transaction publishes effects and progress together | An aborted transaction leaves work available. A committed workflow admission can still fail during execution. |
+| Deferred query on the source database | A local transaction claims keys and updates the view | Rollback restores the claims. |
+| Query projected to a separate PostgreSQL database | Commit replacements and deletes at the destination, then release exact source tickets | The source can redeliver current values. A concurrent edit rotates the ticket so an old acknowledgement cannot erase the edit. |
+| Load Search facilities | Publish all affected extents with the MongoDB cursor at the warehouse | Resume from committed progress. An empty batch can still move the token. |
+| Load Search loads and stops | Publish all extents, cursors and a pending receipt at the warehouse, reacquire, acknowledge PostgreSQL, commit confirmation | A pending receipt takes the whole next turn. A lost acknowledgement or confirmation retries the same receipt. |
+
+For example, if worker A publishes a load change and worker B confirms its
+receipt before A reacquires, A observes the current checkpoint. It cannot
+overwrite B's progress or poll another page. If B also published a newer
+receipt, A can confirm only the receipt it reads under the new lease.
+The inputs in Load Search share one publication authority. Per-input
+settlement does not grant independent commits to individual outputs.
+
+The [Rust driver](../../rust/src/host/execution.rs) borrows the writer for
+the computation and consumes it at commit. Only a committed replacement can
+release its ticket. Polling, retry delays and connection ownership stay with
+the host. The [Lean traces](../Tests/ChannelExecution.lean) cover every
+combination of progress and receipt observations. The [offline Rust test](../../rust/src/host/execution/tests.rs)
+compares the steps and injects interruption at each operation. The Lean
+proofs cover ordering and exclusion of fresh computation on recovery.
+Database atomicity and provider behavior remain adapter obligations.
+
+This follows the distinction in the [C# runtime ports](../../src/Cohesive/Execution/ChannelRuntimePorts.cs)
+between an atomic operation and a separately settled delivery. The Rust
+traits are internal and statically dispatched. Registered readers and
+publication stores retain their own capability checks. Neither a successful
+channel match nor the shared driver supplies a distributed transaction.
+Inline transactional views stay in their owning write. Process scheduling,
+inbox-driven page refresh, external generation cutover and general protocol
+stacks have separate lifecycles.
+
 ## Architectural direction
 
 Hydro Lean's [operator signature](https://hydro.run/docs/hydro-lean/using/programs/signature/)
