@@ -631,7 +631,12 @@ Use standard relation JSON and matching CLR shapes at the receiver.
 Deserialization checks the wire version. Opening binds fields, checks
 the graph and compiles all reports before accepting edits. The constructor
 of each result takes the key columns followed by the counts in declaration
-order. Bind reports once. Snapshot order follows the key vector, with
+order. Opening registers reductions even if a consumer binds after the
+first edit. Bind each result type once to compile its constructor against
+the typed key and maintained counts. Single keys retain their scalar type.
+Composite keys use nested value pairs. Snapshots construct the requested
+result directly without allocating intermediate column arrays per group.
+Snapshot order follows the key vector, with
 ordinal string comparison and explicit null placement.
 
 This execution profile accepts required property paths, string, Int32,

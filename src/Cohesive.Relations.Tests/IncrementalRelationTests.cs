@@ -31,6 +31,53 @@ public sealed class IncrementalRelationTests
         string? Name, string? Hold);
     sealed record Inventory(int Id, IReadOnlyList<Asset> Items);
 
+    sealed record ByUnit(string Carrier, string? Pool, int Id, bool Held, int Rows);
+
+    [Fact]
+    public void MixedKeysRespectEachOrderingAndAllowLateRecordAndTupleBindings()
+    {
+        var q = new DifferentialQuery<Load, Unit>();
+        var plan = q.Define(l => l.Id, l => l.Units, [
+            new([new(q.Row(l => l.Carrier)), new(q.Item(u => u.Pool), nullPlacement: QueryNullPlacement.First),
+                new(q.Item(u => u.Id), QuerySortDirection.Descending), new(q.Item(u => u.Held))],
+                [new("units", [new("rows")], [])])
+        ]);
+        var run = new DifferentialExecution<int, Load, Unit>(DifferentialPlan.Deserialize(plan.Serialize()));
+        run.Replace(new(1, "B", true, [new("x", 2, true), new("x", 1, true), new(null, 1, false)]));
+        run.Replace(new(2, "A", true, [new("x", 3, true)]));
+        run.Replace(new(3, "B", true, [new("x", 2, true), new("x", 2, false)]));
+        var records = run.Report<ByUnit>("units");
+        var tuples = run.Report<(string, string?, int, bool, int)>("units");
+        ByUnit[] expected = [
+            new("A", "x", 3, true, 1), new("B", null, 1, false, 1),
+            new("B", "x", 2, false, 1), new("B", "x", 2, true, 2), new("B", "x", 1, true, 1)
+        ];
+        Assert.Equal(expected, records.Snapshot());
+        Assert.Equal(expected.Select(x => (x.Carrier, x.Pool, x.Id, x.Held, x.Rows)), tuples.Snapshot());
+        run.Remove(1);
+        Assert.Equal([expected[0], expected[2], expected[3] with { Rows = 1 }], records.Snapshot());
+    }
+
+    [Fact]
+    public void ValueKeySnapshotsOnlyNeedKeyAndResultBuffersPlusFixedOverhead()
+    {
+        var q = new DifferentialQuery<Load, Unit>();
+        var plan = q.Define(l => l.Id, l => l.Units, [
+            new([new(q.Item(u => u.Id))], [new("units", [new("rows")], [])])
+        ]);
+        var run = new DifferentialExecution<int, Load, Unit>(plan);
+        var report = run.Report<(int, int)>("units");
+        const int size = 1024;
+        run.Replace(new(1, "X", true, Enumerable.Range(0, size).Select(i => new Unit(null, i, true)).ToArray()));
+        _ = report.Snapshot();
+        long before = GC.GetAllocatedBytesForCurrentThread();
+        var snapshot = report.Snapshot();
+        long bytes = GC.GetAllocatedBytesForCurrentThread() - before;
+        Assert.Equal(size, snapshot.Count);
+        // One Int32 key and two Int32 result fields per group. Leave room for sort and delegate setup.
+        Assert.True(bytes <= size * 3 * sizeof(int) + 8192, $"Snapshot allocated {bytes} bytes.");
+    }
+
     [Fact]
     public void UnclockedPlanRetainsMappedPathsOrderAndFilteredDistinctCounts()
     {

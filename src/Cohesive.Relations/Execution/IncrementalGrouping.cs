@@ -43,15 +43,30 @@ public sealed class IncrementalGrouping<TOwner, T, TKey> where TOwner : notnull
         ArgumentNullException.ThrowIfNull(projection);
         ArgumentNullException.ThrowIfNull(minimumOwners);
         var levels = minimumOwners.ToArray();
-        var compiler = new ReductionCompiler(groups, projection.Parameters[1], levels);
-        var project = groups.Configure(() =>
+        return Prepare(projection.Parameters[1], levels, compiler =>
+            Bind<TResult>(projection.Parameters[0], compiler.Visit(projection.Body), compiler, levels));
+    }
+
+    // Register all counters before the first edit, even when the consumer chooses a
+    // result constructor later. Failed declarations roll back as one configuration.
+    internal TResult Prepare<TResult>(ParameterExpression group, int[] levels, Func<ReductionCompiler, TResult> build)
+    {
+        lifetime.Configuring();
+        var compiler = new ReductionCompiler(groups, group, levels);
+        return groups.Configure(() =>
         {
-            var body = compiler.Visit(projection.Body);
+            var result = build(compiler);
             if (levels.Length > 0 && !compiler.Shared)
-                throw new ArgumentException("Owner thresholds require CountShared.", nameof(minimumOwners));
-            return Expression.Lambda<Func<TKey, int, int[], int, TResult>>(body,
-                projection.Parameters[0], compiler.Rows, compiler.Values, compiler.Minimum).Compile();
+                throw new ArgumentException("Owner thresholds require CountShared.", "minimumOwners");
+            return result;
         });
+    }
+
+    internal IncrementalReport<TResult> Bind<TResult>(ParameterExpression key, Expression body,
+        ReductionCompiler compiler, int[] levels)
+    {
+        var project = Expression.Lambda<Func<TKey, int, int[], int, TResult>>(body,
+            key, compiler.Rows, compiler.Values, compiler.Minimum).Compile();
         return new(minimum =>
         {
             using var read = lifetime.Read();
@@ -63,7 +78,7 @@ public sealed class IncrementalGrouping<TOwner, T, TKey> where TOwner : notnull
 
     // Replace symbolic reductions with reads from the maintained count vector. No input
     // rows, grouping enumeration or distinct-value scans are needed at snapshot time.
-    sealed class ReductionCompiler(IncrementalGroups<TOwner, T, TKey> groups, ParameterExpression group,
+    internal sealed class ReductionCompiler(IncrementalGroups<TOwner, T, TKey> groups, ParameterExpression group,
         int[] levels) : ExpressionVisitor
     {
         internal bool Shared { get; private set; }

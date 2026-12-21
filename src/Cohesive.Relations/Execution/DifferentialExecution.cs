@@ -11,7 +11,7 @@ public sealed class DifferentialExecution<TOwner, T, TItem>
     where TOwner : notnull where T : class where TItem : class
 {
     readonly IncrementalRelation<TOwner, T> live;
-    readonly Dictionary<string, (Type[] Columns, IncrementalReport<object?[]> Report)> outputs = new();
+    readonly Dictionary<string, IOutput> outputs = new();
 
     /// <summary>Validate bindings and compile every branch before accepting any source changes.</summary>
     public DifferentialExecution(DifferentialPlan plan, long initialTick = 0)
@@ -63,41 +63,56 @@ public sealed class DifferentialExecution<TOwner, T, TItem>
                 var field = f.Binding == source.Id ? Field(f, row, source) : Field(f, item, child);
                 return Scalar(field.Type) ? field : throw Invalid("key type");
             }).ToArray();
-            var vector = Expression.NewArrayInit(typeof(object), fields.Select(Box));
-            var key = Expression.Lambda<Func<T, TItem, Key>>(
-                Expression.New(typeof(Key).GetConstructors().Single(), vector), row, item);
-            var groups = items.GroupBy(key, Comparer<Key>.Create((a, b) =>
+            // Close the generic grouping once per branch. Reflection never runs during edits or reads.
+            var key = TypedGroupKey.Create(fields);
+            typeof(DifferentialExecution<TOwner, T, TItem>)
+                .GetMethod(nameof(Register), BindingFlags.Instance | BindingFlags.NonPublic)!
+                .MakeGenericMethod(key.Type)
+                .Invoke(this, BindingFlags.DoNotWrapExceptions, null, [items, group, key, row, item, child], null);
+        }
+    }
+
+    void Register<TKey>(IncrementalChildren<TOwner, T, TItem> items, DifferentialGroup group, Expression key,
+        ParameterExpression row, ParameterExpression item, RelationQueryExpressionValueBinding<TItem> child)
+    {
+        var selector = Expression.Lambda<Func<T, TItem, TKey>>(key, row, item);
+        var groups = items.GroupBy(selector, TypedGroupKey.Order<TKey>(group.Keys));
+        var k = Expression.Parameter(typeof(TKey));
+        var g = Expression.Parameter(typeof(GroupMeasures<TItem>));
+        foreach (var report in group.Reports)
+        {
+            if (report == null || string.IsNullOrWhiteSpace(report.Name) || outputs.ContainsKey(report.Name)
+                || report.Counts.IsDefaultOrEmpty || report.MinimumOwners.IsDefault)
+                throw Invalid("missing or duplicate report");
+            var levels = report.MinimumOwners.ToArray();
+            outputs.Add(report.Name, groups.Prepare(g, levels, compiler =>
             {
-                for (int i = 0; i < group.Keys.Length; i++)
-                {
-                    var order = group.Keys[i];
-                    var comparison = GroupOrder<Key>.CompareValues(a.Values[i], b.Values[i],
-                        order.Direction, order.NullPlacement);
-                    if (comparison != 0) return comparison;
-                }
-                return 0;
-            }));
-            foreach (var report in group.Reports)
-            {
-                if (report == null || string.IsNullOrWhiteSpace(report.Name) || outputs.ContainsKey(report.Name)
-                    || report.Counts.IsDefaultOrEmpty || report.MinimumOwners.IsDefault)
-                    throw Invalid("missing or duplicate report");
-                var k = Expression.Parameter(typeof(Key));
-                var g = Expression.Parameter(typeof(GroupMeasures<TItem>));
-                var columns = Expression.Field(k, nameof(Key.Values));
-                List<Expression> values = [.. fields.Select((_, i) => Expression.ArrayIndex(columns, Expression.Constant(i)))];
+                List<Expression> values = [.. TypedGroupKey.Columns(k, group.Keys.Length)];
                 HashSet<string> names = [];
                 foreach (var count in report.Counts)
                 {
                     if (count == null || string.IsNullOrWhiteSpace(count.Name) || !names.Add(count.Name))
                         throw Invalid("missing or duplicate count");
-                    values.Add(Box(Measure(count, g, item, child)));
+                    values.Add(compiler.Visit(Measure(count, g, item, child)));
                 }
-                var projection = Expression.Lambda<Func<Key, GroupMeasures<TItem>, object?[]>>(
-                    Expression.NewArrayInit(typeof(object), values), k, g);
-                outputs.Add(report.Name, ([.. fields.Select(f => f.Type), .. report.Counts.Select(_ => typeof(int))],
-                    groups.Select(projection, [.. report.MinimumOwners])));
-            }
+                return new Output<TKey>(groups, k, values.ToArray(), compiler, levels);
+            }));
+        }
+    }
+
+    interface IOutput
+    {
+        IncrementalReport<TResult> Bind<TResult>();
+    }
+
+    sealed class Output<TKey>(IncrementalGrouping<TOwner, TItem, TKey> groups, ParameterExpression key,
+        Expression[] columns, IncrementalGrouping<TOwner, TItem, TKey>.ReductionCompiler compiler, int[] levels) : IOutput
+    {
+        public IncrementalReport<TResult> Bind<TResult>()
+        {
+            var ctor = typeof(TResult).GetConstructor(BindingFlags.Public | BindingFlags.Instance | BindingFlags.ExactBinding,
+                null, columns.Select(c => c.Type).ToArray(), null) ?? throw Invalid("output constructor for " + typeof(TResult));
+            return groups.Bind<TResult>(key, Expression.New(ctor, columns), compiler, levels);
         }
     }
 
@@ -111,16 +126,7 @@ public sealed class DifferentialExecution<TOwner, T, TItem>
     public void AdvanceTo(long tick) => live.AdvanceTo(tick);
 
     /// <summary>Bind the ordered output columns to an exact positional constructor.</summary>
-    public IncrementalReport<TResult> Report<TResult>(string name)
-    {
-        var (columns, report) = outputs[name];
-        var ctor = typeof(TResult).GetConstructor(BindingFlags.Public | BindingFlags.Instance | BindingFlags.ExactBinding,
-            null, columns, null) ?? throw Invalid("output constructor for " + name);
-        var values = Expression.Parameter(typeof(object[]));
-        var project = Expression.Lambda<Func<object?[], TResult>>(Expression.New(ctor,
-            columns.Select((t, i) => Expression.Convert(Expression.ArrayIndex(values, Expression.Constant(i)), t))), values).Compile();
-        return new(level => report.Snapshot(level).Select(project).ToArray());
-    }
+    public IncrementalReport<TResult> Report<TResult>(string name) => outputs[name].Bind<TResult>();
 
     static Expression Measure(DifferentialCount count, ParameterExpression group, ParameterExpression item,
         RelationQueryExpressionValueBinding<TItem> binding)
@@ -199,17 +205,4 @@ public sealed class DifferentialExecution<TOwner, T, TItem>
 
     static Expression Box(Expression value) => Expression.Convert(value, typeof(object));
     static ArgumentException Invalid(string reason) => new("Invalid differential plan — " + reason);
-
-    sealed class Key(object?[] values) : IEquatable<Key>
-    {
-        public readonly object?[] Values = values;
-        public bool Equals(Key? other) => other != null && Values.AsSpan().SequenceEqual(other.Values);
-        public override bool Equals(object? obj) => obj is Key other && Equals(other);
-        public override int GetHashCode()
-        {
-            HashCode hash = new();
-            foreach (var value in Values) hash.Add(value);
-            return hash.ToHashCode();
-        }
-    }
 }

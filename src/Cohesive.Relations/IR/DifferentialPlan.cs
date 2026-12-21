@@ -34,4 +34,14 @@ public sealed record DifferentialCount(string Name, CountDomain Domain = CountDo
     FieldExpr? Value = null, Expr? Filter = null);
 
 /// <summary>Distinct and shared values exclude null. Shared values count distinct contributing owners.</summary>
-public enum CountDomain { Rows, Owners, Distinct, Shared }
+public enum CountDomain
+{
+    /// <summary>Count matching rows, including duplicates.</summary>
+    Rows,
+    /// <summary>Count contributing owners once each.</summary>
+    Owners,
+    /// <summary>Count unique non-null values.</summary>
+    Distinct,
+    /// <summary>Count non-null values reaching the selected owner minimum.</summary>
+    Shared
+}
