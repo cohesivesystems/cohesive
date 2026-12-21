@@ -200,13 +200,30 @@ public sealed class PostgresDeliveryRoutes<TEntity> where TEntity : class
     public void Bind<TInput,TReceipt,TOutcome>(EntityRequestEffect<TEntity,TInput,TReceipt,TOutcome> effect,
         IdempotentJsonRequest<TInput,TReceipt> request)
     {
-        ArgumentNullException.ThrowIfNull(effect);
         ArgumentNullException.ThrowIfNull(request);
+        BindReceipt(effect, request.Definition, request.ExecuteAsync);
+    }
+
+    /// <summary>Recover the provider and connection from the entity's pinned delivery identity.</summary>
+    /// <param name="effect">Effect whose key field stores the result of RequestDestination.Pin.</param>
+    /// <param name="providers">Exact bindings available to both new and retained work.</param>
+    /// <exception cref="ArgumentException">An entity, request contract or mapping does not match.</exception>
+    public void Bind<TInput,TReceipt,TOutcome>(EntityRequestEffect<TEntity,TInput,TReceipt,TOutcome> effect,
+        RequestProviders<TInput,TReceipt> providers)
+    {
+        ArgumentNullException.ThrowIfNull(providers);
+        BindReceipt(effect, providers.Definition, providers.ExecuteAsync);
+    }
+
+    void BindReceipt<TInput,TReceipt,TOutcome>(EntityRequestEffect<TEntity,TInput,TReceipt,TOutcome> effect,
+        RequestContractReference contract, Func<string,TInput,CancellationToken,Task<TReceipt>> execute)
+    {
+        ArgumentNullException.ThrowIfNull(effect);
         var plan = effect.Definition;
-        if (entity != effect.Entity || plan.Request != request.Definition)
-            throw new ArgumentException("Delivery requires the declared entity and exact request contract.", nameof(request));
+        if (entity != effect.Entity || plan.Request != contract)
+            throw new ArgumentException("Delivery requires the declared entity and exact request contract.", nameof(contract));
         var target = Column(plan.Receipt, PostgresRelationQueryScalarType.Text);
-        BindCore(target, plan.Key, plan.Input, plan.Conditions, effect.Record, effect.Prepare, request, (_, _, receipt) =>
+        BindCore(target, plan.Key, plan.Input, plan.Conditions, effect.Record, effect.Prepare, contract, execute, (_, _, receipt) =>
         {
             var expected = effect.Reference(receipt);
             if (string.IsNullOrWhiteSpace(expected))
@@ -239,7 +256,7 @@ public sealed class PostgresDeliveryRoutes<TEntity> where TEntity : class
             throw new ArgumentException("Delivery requires the declared entity and exact request contract.", nameof(request));
         var key = Column(effect.Key, PostgresRelationQueryScalarType.Text);
         BindCore("decision:" + key, effect.Key, effect.Input, effect.Conditions, effect.Record, effect.Prepare,
-            request, (providerKey, input, decision) =>
+            request.Definition, request.ExecuteAsync, (providerKey, input, decision) =>
             {
                 var value = project(providerKey, input, decision) ?? throw new JsonException("Missing provider disposition.");
                 return (value, value);
@@ -249,7 +266,8 @@ public sealed class PostgresDeliveryRoutes<TEntity> where TEntity : class
     void BindCore<TInput,TResponse,TCompletion,TExpected,TOutcome>(string target, FieldPath identity,
         IEnumerable<EffectInputField> fields, IEnumerable<EffectCondition> conditions,
         Transition<TEntity,TCompletion,TOutcome> record,
-        Func<ObservationValue,(string Key, TInput Input)> prepare, IdempotentJsonRequest<TInput,TResponse> request,
+        Func<ObservationValue,(string Key, TInput Input)> prepare, RequestContractReference contract,
+        Func<string,TInput,CancellationToken,Task<TResponse>> execute,
         Func<string,TInput,TResponse,(TCompletion Input, TExpected Expected)> project,
         Func<TEntity,string,TInput,TExpected,EffectRetentionFailure?> failure)
     {
@@ -259,9 +277,9 @@ public sealed class PostgresDeliveryRoutes<TEntity> where TEntity : class
                 throw new ArgumentException($"Unmapped provider input '{field.Source}'.", nameof(fields));
         var predicate = string.Join(" AND ", conditions.Select(Predicate));
         var transition = storage.PrepareTransition(entity, record);
-        if (!receipts.TryAdd(target, request.Definition))
+        if (!receipts.TryAdd(target, contract))
             throw new DuplicateDeliveryTargetException(receipts[target].Definition.DefinitionId.Value,
-                request.Definition.Definition.DefinitionId.Value, target);
+                contract.Definition.DefinitionId.Value, target);
         routes.Add(new(predicate, key, Deliver));
 
         async Task<bool> Deliver(EntitySnapshot claim, string pinnedKey, CancellationToken ct)
@@ -271,7 +289,7 @@ public sealed class PostgresDeliveryRoutes<TEntity> where TEntity : class
                 throw new DeliveryFault(DeliveryParkReason.OutstandingKeyChanged);
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
             timeout.CancelAfter(requestTimeout);
-            var response = await request.ExecuteAsync(providerKey, payload, timeout.Token).ConfigureAwait(false);
+            var response = await execute(providerKey, payload, timeout.Token).ConfigureAwait(false);
             var (result, expected) = project(providerKey, payload, response);
 
             return await storage.InTransactionAsync(async tx =>

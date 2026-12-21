@@ -60,7 +60,7 @@ public sealed class IdempotentJsonRequest<TInput,TResult>
     {
         if (requiresInput) ArgumentNullException.ThrowIfNull(input);
         if (lookupPrefix is null) throw new NotSupportedException("This provider has no lookup route.");
-        ValidateKey(key);
+        IdempotentJsonRequestKey.Validate(key);
         using var lookup = await client.GetAsync(lookupPrefix + Uri.EscapeDataString(key), cancellationToken);
         if (lookup.StatusCode == HttpStatusCode.OK)
             return (true, await readSuccess(input, lookup, cancellationToken));
@@ -70,19 +70,12 @@ public sealed class IdempotentJsonRequest<TInput,TResult>
         throw Unexpected("lookup", lookup.StatusCode);
     }
 
-    static void ValidateKey(string key)
-    {
-        ArgumentException.ThrowIfNullOrWhiteSpace(key);
-        if (key is "." or ".." || key.Any(char.IsControl))
-            throw new ArgumentException("The key must be a usable HTTP header value and lookup path segment.",nameof(key));
-    }
-
     /// <summary>Read an existing receipt or submit exactly one request with the supplied durable identity.</summary>
     /// <remarks>The provider must answer lookup with 200 or 404 and submission with 200 or 201. A 404 must
     /// mean this provider can safely accept the original key. Missing, null or malformed receipts cannot advance the caller.</remarks>
     public async Task<TResult> ExecuteAsync(string key, TInput input, CancellationToken cancellationToken = default)
     {
-        if (lookupPrefix is null) ValidateKey(key);
+        if (lookupPrefix is null) IdempotentJsonRequestKey.Validate(key);
         else
         {
             var (found, result) = await LookupForInputAsync(key, input, cancellationToken);
@@ -121,5 +114,15 @@ internal static class ProviderJsonPath
             path.Contains('\\') || path.IndexOfAny(['?','#']) >= 0)
             throw new ArgumentException("Declare a relative HTTP path without query or fragment.",nameof(path));
         return path;
+    }
+}
+
+internal static class IdempotentJsonRequestKey
+{
+    internal static void Validate(string key)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(key);
+        if (key is "." or ".." || key.Any(char.IsControl))
+            throw new ArgumentException("The key must be a usable HTTP header value and lookup path segment.",nameof(key));
     }
 }

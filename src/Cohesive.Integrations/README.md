@@ -1080,6 +1080,39 @@ Each explicit invocation makes one attempt. Configure the provider client with r
 Cancellation before dispatch skips the call, and a lost reply propagates to the caller; the host decides
 whether a new proposal is appropriate. The surrounding service owns the declared response horizon.
 
+### Pin a destination at admission
+
+If two accounts accept the same key independently, sending a retry to a
+new default account could create a second reservation. Bind each account
+once. Select from trusted configuration for **new** admissions only.
+
+```csharp
+var providers = new RequestProviders<Intent, Receipt>(
+    ("North", "account1", reserve.BindIdempotentJson(north, "holds", "holds/by-key")),
+    ("South", "account2", reserve.BindIdempotentJson(south, "holds", "holds/by-key")));
+var destination = providers.Select(configuredProvider);
+var identity = destination.Pin(originalKey);
+```
+
+Save `identity` with the immutable intent in one create-if-absent write.
+The local format is `route1:<provider>:<connection>:<original key>`.
+Names use ASCII letters, digits, dots, underscores and hyphens. The key
+can contain colons. A migration from one known legacy provider must pin
+the original keys once, before dispatch resumes. Keep the entire value
+in the entity's request key field. Use `providers.ExecuteAsync(identity,
+input, ct)` or pass the catalog to `DeliverFrom` via
+`routes.Bind(effect, providers)`. Only the original key is transmitted.
+An absent destination stops recovery before any HTTP call.
+
+Provider and connection names are stable, case-sensitive identities
+assigned by the host. Keep old bindings through the recovery window.
+When adding a second account for the same provider use
+`providers.Select("North", "account2")` for new work. Never repoint
+an existing name to another account. The SDK cannot verify the remote
+account behind credentials or redirects. Disable automatic redirects.
+This binding consumes the host's authorized choice. It does not grant
+access, evaluate revocation or choose a fallback after a timeout.
+
 ## Entity request effects
 
 An entity can carry a durable obligation to make a keyed request. Declare the request on the entity and bind the transport and worker separately. For a publishing job, admission creates a render obligation. The user can request publication before rendering completes.

@@ -159,8 +159,8 @@ public sealed class PostgresLocalTransition<TEntity, TInput, TOutcome> where TEn
         if (applied is not { } result) return null;
         if (result.Write is { } write)
             await repository.WriteLocalRow(context, tx, write).ConfigureAwait(false);
-        var state = result.State.Deserialize<TEntity>()!;
-        var outcome = (result.Decision.Outcome?.Value ?? throw new InvalidOperationException("Missing transition outcome.")).Deserialize<TOutcome>()!;
+        var state = result.State.Deserialize<TEntity>(bytesEncoding: ObservationBytesJsonEncoding.Base64String)!;
+        var outcome = (result.Decision.Outcome?.Value ?? throw new InvalidOperationException("Missing transition outcome.")).Deserialize<TOutcome>(bytesEncoding: ObservationBytesJsonEncoding.Base64String)!;
         return new(state, outcome, result.Decision.Kind);
     }
 }
