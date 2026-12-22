@@ -986,7 +986,6 @@ pub(in crate::plan) mod process {
     use serde::{Deserialize, Serialize};
 
     pub(in crate::plan) const REPLY_DEPTH: usize = 8;
-    #[cfg(feature = "databases")]
     pub(in crate::plan) const REPLY_ROWS: usize = 64;
     #[cfg(feature = "databases")]
     pub(in crate::plan) const REPLY_BYTES: usize = 65536;
@@ -1269,6 +1268,37 @@ pub(in crate::plan) mod process {
         pub(in crate::plan) capacity: Option<ValuePath>,
     }
 
+    #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
+    pub(crate) enum RowOp {
+        #[serde(rename = "all")]
+        All(Expr<Vec<String>>),
+        #[serde(rename = "any")]
+        Any(Expr<Vec<String>>),
+        #[serde(rename = "count")]
+        Count,
+        #[serde(rename = "elementAt")]
+        ElementAt { index: u64, field: Vec<String> },
+        #[serde(rename = "maximum")]
+        Maximum(Expr<Vec<String>>),
+        #[serde(rename = "minimum")]
+        Minimum(Expr<Vec<String>>),
+        #[serde(rename = "sum")]
+        Sum(Expr<Vec<String>>),
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
+    pub(crate) enum BoundOperand {
+        #[serde(rename = "rows")]
+        Rows {
+            source: Vec<String>,
+            operation: RowOp,
+        },
+        #[serde(untagged)]
+        Value(Vec<String>),
+    }
+
     #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
     #[serde(deny_unknown_fields)]
     pub(crate) struct PolicyValue {
@@ -1279,7 +1309,7 @@ pub(in crate::plan) mod process {
             skip_serializing_if = "Option::is_none",
             deserialize_with = "crate::plan::model::present"
         )]
-        pub(in crate::plan) computed: Option<Expr<Vec<String>>>,
+        pub(in crate::plan) computed: Option<Expr<BoundOperand>>,
     }
 
     #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -1441,7 +1471,7 @@ pub(in crate::plan) mod process {
         #[serde(rename = "bound")]
         Bound(ValuePath),
         #[serde(rename = "computed")]
-        Computed(Expr<Vec<String>>),
+        Computed(Expr<BoundOperand>),
         #[serde(rename = "input")]
         Input(String),
         #[serde(rename = "lit")]
@@ -1486,7 +1516,7 @@ pub(in crate::plan) mod process {
         #[serde(rename = "atomic")]
         Atomic(Isolation, Box<Self>, Box<Self>),
         #[serde(rename = "boundChoice")]
-        BoundChoice(Expr<Vec<String>>, Box<Self>, Box<Self>),
+        BoundChoice(Expr<BoundOperand>, Box<Self>, Box<Self>),
         #[serde(rename = "choice")]
         Choice(Expr<String>, Box<Self>, Box<Self>),
         #[serde(rename = "fail")]

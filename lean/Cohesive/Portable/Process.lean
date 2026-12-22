@@ -292,13 +292,50 @@ structure Partitions where
   capacity : Option ValuePath := none
   deriving Lean.ToJson, BEq
 
-/-- Use the shared scalar evaluator with recorded values and immutable input. -/
-def boundField (p : ValuePath) : Wire.Expr (List String) :=
-  if p.binding == "input" then .command p.fields else .entity (p.binding :: p.fields)
+/-- A pure selector over a single collection element. -/
+structure RowTerm (k : Scalar) where
+  term : Expression (List String) k
+  deriving BEq
+
+instance : Lean.ToJson (RowTerm k) := ⟨fun t =>
+  Lean.toJson (Wire.expression (fun path => .entity path) t.term)⟩
+
+/-- Scalar observations of a finite collection. Indices are zero-based. -/
+inductive RowOp where
+  | count
+  | elementAt (index : Nat) (field : List String)
+  | sum : RowTerm .integer → RowOp
+  | minimum : RowTerm .integer → RowOp
+  | maximum : RowTerm .integer → RowOp
+  | any : RowTerm .flag → RowOp
+  | all : RowTerm .flag → RowOp
+  deriving Lean.ToJson, BEq
+
+/-- Path dependencies remain visible to the process linker. -/
+structure BoundField extends ValuePath where
+  rows : Option RowOp := none
+  deriving BEq
+
+/-- Preserve the original array encoding for ordinary paths. -/
+inductive BoundOperand where
+  | rows (source : List String) (operation : RowOp)
+  | value : List String → BoundOperand
+  deriving Lean.ToJson
+
+attribute [-instance] instToJsonBoundOperand
+instance : Lean.ToJson BoundOperand := ⟨fun operand => match operand with
+  | .value path => Lean.toJson path
+  | .rows .. => instToJsonBoundOperand.toJson operand⟩
+
+def boundField (p : BoundField) : Wire.Expr BoundOperand :=
+  let wrap := fun path => match p.rows with
+    | none => BoundOperand.value path
+    | some op => .rows path op
+  if p.binding == "input" then .command (wrap p.fields) else .entity (wrap (p.binding :: p.fields))
 
 /-- Preserve the result index until the wire projection. -/
 inductive Computation where
-  | expr {k : Scalar} (term : Expression ValuePath k)
+  | expr {k : Scalar} (term : Expression BoundField k)
 
 instance : BEq Computation where
   beq
@@ -323,9 +360,9 @@ private def PolicyValue.inputs (v : PolicyValue) : List ValuePath :=
   | none => [v.toValuePath]
   | some (.expr e) => paths e
 where
-  paths : {k : Scalar} → Expression ValuePath k → List ValuePath
+  paths : {k : Scalar} → Expression BoundField k → List ValuePath
     | _, .lit _ => []
-    | _, .field p => [p]
+    | _, .field p => [p.toValuePath]
     | _, .eq a b | _, .le a b | _, .both a b | _, .add a b | _, .sub a b => paths a ++ paths b
     | _, .choose p a b => paths p ++ paths a ++ paths b
 

@@ -135,24 +135,37 @@ private def checkReply : Nat → Wire.Layout → Except String Unit
       | .integer | .text | .flag => pure ()
       | _ => throw "unsupported request reply field"
 
--- A bound expression can read the original request without copying it into
--- the journal. Its remaining dependencies are resolved per path at admission.
-private def checkExpression : {k : Scalar} → IR.Expression IR.Process.ValuePath k → FlowM Unit
+private def checkTerm (field : F → FlowM Unit) : {k : Scalar} → IR.Expression F k → FlowM Unit
   | .integer, .lit n => ofExcept (IR.checkInteger n)
   | .enumeration _, _ => throw "workflow enum expressions require catalog support"
   | _, .lit _ => pure ()
-  | _, .field p => do
+  | _, .field p => field p
+  | _, .eq a b | _, .le a b | _, .both a b | _, .add a b | _, .sub a b => do
+    checkTerm field a
+    checkTerm field b
+  | _, .choose test a b => do
+    checkTerm field test
+    checkTerm field a
+    checkTerm field b
+
+-- Element selectors have only the current row in scope. The host checks
+-- every field against the pinned layout, even for an empty collection.
+private def checkExpression (e : IR.Expression IR.Process.BoundField k) : FlowM Unit :=
+  checkTerm (fun p => do
     if p.binding == "input" then
       let [key] := p.fields | throw "expected direct workflow input"
       modify fun s => {s with keys := key :: s.keys}
     else unless Get.validPartition p.binding do throw "invalid result binding"
-  | _, .eq a b | _, .le a b | _, .both a b | _, .add a b | _, .sub a b => do
-    checkExpression a
-    checkExpression b
-  | _, .choose test a b => do
-    checkExpression test
-    checkExpression a
-    checkExpression b
+    let checkPath := fun (path : List String) => do
+      unless !path.isEmpty && path.all Get.validPartition do throw "invalid row selector"
+    if let some op := p.rows then
+      match op with
+      | .count => pure ()
+      | .elementAt n path =>
+        if n >= IR.Process.replyRows then throw "index exceeds reply row bound"
+        checkPath path
+      | .sum t | .minimum t | .maximum t => checkTerm checkPath t.term
+      | .any t | .all t => checkTerm checkPath t.term) e
 
 -- Match arguments by name, then emit them in the callee's declaration order.
 private def boundArguments (args : IR.Process.Arguments) : Shape → FlowM IR.Process.Arguments

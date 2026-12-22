@@ -458,7 +458,7 @@ inductive Workflow.Body : Shape → EnumSchema → Type where
   /-- Continue on success, otherwise follow the explicit absence or rejection edge. -/
   | perform (task : Workflow.Task input) (yes no : Body input result) : Body input result
   /-- A typed condition on the incoming continuation environment. -/
-  | boundChoice (test : IR.Expression IR.Process.ValuePath .flag) (yes no : Body input result) : Body input result
+  | boundChoice (test : IR.Expression IR.Process.BoundField .flag) (yes no : Body input result) : Body input result
   /-- A typed predicate over the immutable request. -/
   | choice (test : Expr input .nil flag) (yes no : Body input result) : Body input result
   /-- Exact text pattern with an explicit fallback. -/

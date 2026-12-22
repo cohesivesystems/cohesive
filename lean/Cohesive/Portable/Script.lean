@@ -73,17 +73,35 @@ structure ResultRef (row : Shape) where
   private name : String
 
 /-- Select a scalar using the producer's declared shape. -/
-def ResultRef.select (ref : ResultRef row) (p : Path row (.scalar k)) : IR.Expression ValuePath k :=
-  .field ⟨ref.name, p.segments⟩
+def ResultRef.select (ref : ResultRef row) (p : Path row (.scalar k)) : IR.Expression BoundField k :=
+  .field {binding := ref.name, fields := p.segments}
 
 /-- Count an ordered collection without indexing it or running a callback. -/
 def ResultRef.rowCount (ref : ResultRef row) (p : Path row (.collection child)) :
-    IR.Expression ValuePath .integer :=
-  .field ⟨ref.name, p.segments ++ ["$count"]⟩
+    IR.Expression BoundField .integer :=
+  .field {binding := ref.name, fields := p.segments, rows := some .count}
+
+/-- Lexical handle visible only inside a pure row projection. -/
+structure RowRef (row : Shape) where
+  private mk ::
+
+def RowRef.select (_ : RowRef row) (p : Path row (.scalar k)) : IR.Expression (List String) k :=
+  .field p.segments
+
+/-- Only an integer selector can feed an integer reduction, and only
+a Boolean selector can feed a quantifier. -/
+def ResultRef.reduceRows (ref : ResultRef row) (p : Path row (.collection child))
+    (op : RowTerm k → RowOp) (selector : RowRef child → IR.Expression (List String) k) :
+    IR.Expression BoundField k :=
+  .field {binding := ref.name, fields := p.segments, rows := some (op ⟨selector ⟨⟩⟩)}
+
+def ResultRef.elementAt (ref : ResultRef row) (p : Path row (.collection child))
+    (index : Nat) (field : Path child (.scalar k)) : IR.Expression BoundField k :=
+  .field {binding := ref.name, fields := p.segments, rows := some (.elementAt index field.segments)}
 
 /-- Select from the immutable input in the same expression as a recorded value. -/
-def Input.select (_ : Input i) (p : Path i (.scalar k)) : IR.Expression ValuePath k :=
-  .field ⟨"input", p.segments⟩
+def Input.select (_ : Input i) (p : Path i (.scalar k)) : IR.Expression BoundField k :=
+  .field {fields := p.segments}
 
 /-- Only the decision is public. The transition's attestation stays separate. -/
 def Decision := Shape.field "applied" flag (.field "outcome" text .nil)
@@ -275,7 +293,7 @@ def commandRecord (op : Transition root cmd result event) (key : Path i text)
   record (.forward op key args) missing
 
 /-- A false condition follows the authored fallback. -/
-def requireBound (test : IR.Expression ValuePath .flag) (otherwise : Case r) : Script i r Unit :=
+def requireBound (test : IR.Expression BoundField .flag) (otherwise : Case r) : Script i r Unit :=
   guardOr (.boundChoice test) (pure otherwise)
 
 /-- Select an authored query column. The missing edge never binds a value. -/

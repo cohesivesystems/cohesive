@@ -1,6 +1,8 @@
 //! Prepare structured workflows once. All branches, including compensation,
 //! are admitted before execution. A task references one immutable catalog slot.
+mod collections;
 mod environment;
+use crate::plan::codec::process::BoundOperand;
 use environment::{Environment, Formula, Operand, Projection};
 mod correction;
 mod joins;
@@ -329,9 +331,9 @@ impl<'a> Compiler<'a> {
                         .ok_or("expected command argument")?
                         .push(Operand {
                             expr: Formula::new(match arg {
-                                Arg::Bound(path) => Expr::Entity(
+                                Arg::Bound(path) => Expr::Entity(BoundOperand::Value(
                                     std::iter::once(path.binding).chain(path.fields).collect(),
-                                ),
+                                )),
                                 Arg::Computed(expr) => expr,
                                 _ => unreachable!(),
                             }),

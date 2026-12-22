@@ -6,30 +6,23 @@ use crate::plan::codec::process::{Outcome, REPLY_DEPTH};
 use crate::plan::codec::process::{REPLY_BYTES, REPLY_ROWS};
 
 impl Shape {
-    // Only cardinality is exposed for a collection. Preserve every required
-    // record slot in declaration order, including nested collection owners.
-    fn reply_layout(&self, depth: usize) -> Check<Shape> {
+    // Keep the original layout and order so selectors and replay agree.
+    fn validate_reply(&self, depth: usize) -> Check<()> {
         if depth > REPLY_DEPTH || self.0.is_empty() {
             return Err("empty or excessively nested reply shape".into());
         }
         let mut names = BTreeSet::new();
-        let mut fields = Vec::new();
         for (name, kind) in &self.0 {
             if !valid_id(name) || !names.insert(name) {
                 return Err("invalid or duplicate reply field".into());
             }
-            let slot = match kind {
-                Kind::Flag | Kind::Integer | Kind::Text => kind.clone(),
-                Kind::Object(s) => Kind::Object(Box::new(s.reply_layout(depth + 1)?)),
-                Kind::Collection(s) => {
-                    s.reply_layout(depth + 1)?;
-                    Kind::Object(Box::new(Shape(vec![("$count".into(), Kind::Integer)])))
-                }
+            match kind {
+                Kind::Flag | Kind::Integer | Kind::Text => (),
+                Kind::Object(s) | Kind::Collection(s) => s.validate_reply(depth + 1)?,
                 _ => return Err("unsupported reply field".into()),
-            };
-            fields.push((name.clone(), slot));
+            }
         }
-        Ok(Shape(fields))
+        Ok(())
     }
 
     #[cfg(feature = "databases")]
@@ -51,10 +44,10 @@ impl Shape {
                         *left = left
                             .checked_sub(rows.len())
                             .ok_or("reply row budget exceeded")?;
-                        for row in rows {
-                            s.reply_row(row, left)?;
-                        }
-                        Ok(Value::Object(vec![Value::Integer(rows.len() as i64)]))
+                        rows.iter()
+                            .map(|row| s.reply_row(row, left))
+                            .collect::<Check<Vec<_>>>()
+                            .map(Value::Records)
                     }
                     Kind::Flag | Kind::Text | Kind::Integer
                         if !value.is_array()
@@ -90,10 +83,10 @@ impl Outcome {
     pub(super) fn reply_slot(&self) -> Check<Option<(&str, Kind)>> {
         match (&self.reply, &self.next.output) {
             (None, None) => Ok(None),
-            (Some(shape), Some(binding)) => Ok(Some((
-                &binding.name,
-                Kind::Object(Box::new(shape.reply_layout(1)?)),
-            ))),
+            (Some(shape), Some(binding)) => {
+                shape.validate_reply(1)?;
+                Ok(Some((&binding.name, Kind::Object(Box::new(shape.clone())))))
+            }
             _ => Err("reply requires a typed acceptance binding".into()),
         }
     }
@@ -119,9 +112,9 @@ mod tests {
         for _ in 1..REPLY_DEPTH {
             shape = Shape(vec![("item".into(), Kind::Object(Box::new(shape)))]);
         }
-        shape.reply_layout(1).unwrap();
+        shape.validate_reply(1).unwrap();
         let too_deep = Shape(vec![("items".into(), Kind::Collection(Box::new(shape)))]);
-        assert!(too_deep.reply_layout(1).is_err());
+        assert!(too_deep.validate_reply(1).is_err());
     }
 
     #[cfg(feature = "databases")]

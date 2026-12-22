@@ -81,12 +81,12 @@ impl Projection {
 // Each expression has exactly one owner, so link its slots once when the
 // dominating environment is known, before the program can be admitted.
 pub(super) struct Formula {
-    source: Expr<Vec<String>>,
-    linked: std::sync::OnceLock<Expr<Vec<usize>>>,
+    source: Expr<BoundOperand>,
+    linked: std::sync::OnceLock<Expr<collections::Slot>>,
 }
 
 impl Formula {
-    pub(super) fn new(source: Expr<Vec<String>>) -> Self {
+    pub(super) fn new(source: Expr<BoundOperand>) -> Self {
         Self {
             source,
             linked: Default::default(),
@@ -270,7 +270,7 @@ mod tests {
         let mut present = absent.clone();
         let input = Shape(vec![]);
         present.success(&read, &input).unwrap();
-        let arg = || Formula::new(Expr::Entity(vec!["count".into()]));
+        let arg = || Formula::new(Expr::Entity(BoundOperand::Value(vec!["count".into()])));
         assert!(arg().link(&absent, &input, Kind::Integer).is_err());
         arg().link(&present, &input, Kind::Integer).unwrap();
         assert!(present.success(&read, &input).is_err());
@@ -344,10 +344,15 @@ mod tests {
             )
             .unwrap();
         let input = Shape(vec![("enabled".into(), Kind::Flag)]);
-        let field = |name: &str| Box::new(Expr::Entity(vec![name.into(), "units".into()]));
+        let field = |name: &str| {
+            Box::new(Expr::Entity(BoundOperand::Value(vec![
+                name.into(),
+                "units".into(),
+            ])))
+        };
         let overflow = Expr::Add(field("z"), Box::new(Expr::Lit(Value::Integer(i64::MAX))));
         let expr = Formula::new(Expr::Choose(
-            Box::new(Expr::Command(vec!["enabled".into()])),
+            Box::new(Expr::Command(BoundOperand::Value(vec!["enabled".into()]))),
             Box::new(Expr::Sub(field("z"), field("a"))),
             Box::new(overflow),
         ));
@@ -361,7 +366,7 @@ mod tests {
                 .unwrap_err()
                 .contains("overflow")
         );
-        let token = Formula::new(Expr::Entity(vec!["receipt".into()]));
+        let token = Formula::new(Expr::Entity(BoundOperand::Value(vec!["receipt".into()])));
         assert!(token.link(&env, &input, Kind::Text).is_err());
     }
 

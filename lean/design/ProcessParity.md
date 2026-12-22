@@ -77,10 +77,19 @@ does not imply execution of its general effect form.
 * [Structured request replies](../../rust/RECOVERY.md#structured-request-replies)
   validate the complete value before binding it on the accepted edge.
   The request contract pins required nested records and bounded collections.
-  Guards and command arguments can select scalar fields and count rows.
+  Guards and command arguments can inspect the recorded rows.
   The settlement receipt remains opaque. `live_structured_reply` exercises
   refusal, corrupt replay and recovery after commit. General reply obligations,
-  collection element processing and propagation through joins remain open.
+  durable partition dispatch over reply rows and propagation through joins remain open.
+* [Pure collection expressions](../../rust/RECOVERY.md#pure-collection-expressions)
+  follow the [C# evaluator](../../src/Cohesive/Execution/PortableExpressionReferenceEvaluator.cs)
+  for array order, zero-based selection, empty quantifiers and short-circuiting.
+  The native subset projects scalar fields at literal indices and fuses
+  single-row selectors with quantifiers and integer reductions. C# uses
+  decimal sums and averages. Rust currently requires an integer sum and
+  has no average. Empty extrema fail when evaluated because workflow scalars
+  cannot carry C# undefined. Standalone collection construction, general
+  Select, Contains and sequence edits remain open.
 * [Recurrence expressions](../../rust/RECOVERY.md#recurrence-expressions)
   use the same evaluator for initialization, next state, guard and progress.
   As in the C# interpreter, next state and guard read the old bindings.

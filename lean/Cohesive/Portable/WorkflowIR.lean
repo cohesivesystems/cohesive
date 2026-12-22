@@ -63,7 +63,7 @@ inductive Argument where
   /-- Read a continuation output. -/
   | bound (path : ValuePath)
   /-- Evaluate a checked scalar expression in the incoming environment. -/
-  | computed {k : Scalar} (expr : Expression ValuePath k)
+  | computed {k : Scalar} (expr : Expression BoundField k)
   /-- Preserve the contract needed to interpret the literal. -/
   | lit (kind : Contract) (value : Value kind)
 
@@ -141,7 +141,7 @@ inductive Flow (result : EnumSchema) where
   /-- Branch on the operation decision. -/
   | perform (action : Task) (yes no : Flow result)
   /-- Select one successor by a pure predicate. -/
-  | boundChoice (test : Expression ValuePath .flag) (yes no : Flow result)
+  | boundChoice (test : Expression BoundField .flag) (yes no : Flow result)
   /-- Select by an immutable request predicate. -/
   | choice (test : Test .flag) (yes no : Flow result)
   /-- Match an exact text value with explicit fallback. -/

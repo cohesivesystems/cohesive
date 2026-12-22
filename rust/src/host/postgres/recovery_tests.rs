@@ -1675,6 +1675,13 @@ async fn live_structured_reply() {
     let url = std::env::var("COHESIVE_STORAGE_TEST_URL").unwrap();
     let bytes = std::fs::read(std::env::var("COHESIVE_STORAGE_TEST_MODEL").unwrap()).unwrap();
     let original = serde_json::from_slice::<Json>(&bytes).unwrap()["model"].take();
+    // The first revision required only one row. Revision two also
+    // checks the SKU and quoted quantity before reserving.
+    let legacy = match original["program"]["workflows"][0][0]["revision"].as_u64() {
+        Some(1) => true,
+        Some(2) => false,
+        _ => panic!("unexpected quote workflow revision"),
+    };
     for fault in [
         "revision", "shadow", "missing", "element", "kind", "refusal",
     ] {
@@ -1694,8 +1701,8 @@ async fn live_structured_reply() {
             "kind" => outcomes[0]["reply"][0][1]["object"][0][1] = json!("text"),
             "refusal" => outcomes[1]["reply"] = outcomes[0]["reply"].clone(),
             _ => {
-                w["continuations"][0][1]["boundChoice"][0]["both"][1]["both"][0]["eq"][0]["entity"]
-                    [2] = json!("units")
+                w["continuations"][0][1]["boundChoice"][0]["both"][1]["both"][0]["eq"][0]["entity"] =
+                    json!(["entry_result", "lines", "units"])
             }
         }
         assert!(load(&spec).is_err(), "admitted {fault}");
@@ -1734,8 +1741,22 @@ async fn live_structured_reply() {
         ("empty", reply(json!([])), "Declined"),
         ("refused", Refused, "Refused"),
         ("many", reply(json!([line, line])), "Declined"),
+        (
+            "wrongSku",
+            reply(json!([{"sku":"B","units":3}])),
+            "Declined",
+        ),
+        (
+            "wrongTotal",
+            reply(json!([{"sku":"A","units":2}])),
+            "Declined",
+        ),
+        ("zero", reply(json!([{"sku":"A","units":0}])), "Declined"),
         ("ok", reply(json!([line])), "Complete"),
     ] {
+        if legacy && matches!(key, "wrongSku" | "wrongTotal" | "zero") {
+            continue;
+        }
         let Admission::Accepted(id) = db
             .admit_workflow("reserveQuote", key, json!({"sku":"A"}))
             .await
@@ -1766,8 +1787,7 @@ async fn live_structured_reply() {
         db = open();
         if key == "ok" {
             assert!(db.complete_effect(&lease, reply(json!([]))).await.is_err());
-            // Replay validates every collection member even when only its
-            // cardinality appears in the continuation.
+            // Replay validates each collection member before evaluating selectors.
             let change = "UPDATE cohesive.effect_outbox SET resolution=jsonb_set(resolution,'{replied,value,lines,0,units}',$2) WHERE effect=$1";
             sqlx::query(change)
                 .bind(lease.key())

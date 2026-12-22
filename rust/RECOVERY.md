@@ -363,8 +363,10 @@ An accepted quote with zero or multiple lines follows the decline edge.
 ```lean
 let response ← requestRecord inspect Reply else fail .refused
 requireBound response.quote.approved && rowsOf(response.lines) == 1 &&
-  1 <= response.quote.quantity else .declined
-forward takeStock(item.sku) { quantity := response.quote.quantity } else .declined
+  atRow(response.lines, 0, sku) == item.sku &&
+  allOf(response.lines, line => 1 <= line.units) &&
+  sumOf(response.lines, line => line.units) == response.quote.quantity else .declined
+forward takeStock(item.sku) { quantity := sumOf(response.lines, line => line.units) } else .declined
 ```
 
 The request ID and revision pin the reply layout. The accepted edge binds
@@ -379,8 +381,31 @@ Boolean, signed 64-bit integer and text without NUL. A reply may contain up
 to eight record levels including the root, 64 collection rows in total and
 65,536 bytes of compact JSON excluding the receipt. Completion checks the
 entire value before recording it. Replay checks the stored value again.
-The journal retains ordered rows. Expressions can use `rowsOf` to read their
-count. Element selection and iteration are unsupported.
+Replay restores ordered rows, including duplicates, from the journal.
+The evaluator reads them without scheduling work or appending observations.
+Revision one of the quote example checked only the count and used the quote
+quantity. Revision two also checks the SKU and quantities before reserving.
+
+#### Pure collection expressions
+
+| Expression | Result on an empty collection | Behavior |
+|---|---|---|
+| `rowsOf(r.lines)` | 0 | Count all rows |
+| `atRow(r.lines, 0, sku)` | Evaluation failure | Read a scalar field at a literal zero-based index |
+| `sumOf(r.lines, x => x.units)` | 0 | Sum integer projections, preserving duplicates |
+| `minOf(r.lines, x => x.units)` | Evaluation failure | Minimum integer projection |
+| `maxOf(r.lines, x => x.units)` | Evaluation failure | Maximum integer projection |
+| `anyOf(r.lines, x => 1 <= x.units)` | False | Stop at the first true result |
+| `allOf(r.lines, x => 1 <= x.units)` | True | Stop at the first false result |
+
+Selectors can use constants and scalar expressions over the current row.
+They cannot enumerate nested collections or perform effects. The linker
+checks selector types before any reply arrives. An index of 64 or greater
+exceeds the reply bound. A smaller index may still be outside the actual
+reply. Guard indexing and extrema with a count check, as in the example.
+Unselected branches stay unevaluated. Sum uses an exact wide accumulator
+and requires the final value to fit a signed 64-bit integer. Arithmetic
+inside a projection checks each intermediate result.
 
 Run the recovery test on a fresh PostgreSQL 17 database with
 `COHESIVE_STORAGE_TEST_URL` set as above.

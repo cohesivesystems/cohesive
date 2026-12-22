@@ -48,7 +48,7 @@ private def processNames : List Name :=
    ``Process.Compensation, ``Process.Outcome, ``Process.Disposition, ``Process.MissingTarget,
    ``Process.AwaitSource, ``Process.Clause, ``Process.AwaitPolicy, ``Process.Purpose,
    ``Process.Ownership, ``Process.Child, ``Process.PartitionFailure, ``Process.Partitions,
-   ``Process.PolicyValue, ``Process.LoopState, ``Process.Recurrence, ``Process.ScheduledBranch, ``Process.Effect,
+   ``Process.RowOp, ``Process.BoundOperand, ``Process.PolicyValue, ``Process.LoopState, ``Process.Recurrence, ``Process.ScheduledBranch, ``Process.Effect,
    ``Process.Recovery, ``Workflow.Iteration, ``Wire.Program.Arg, ``Wire.Program.Task,
    ``Wire.Program.Branch, ``Wire.Program.Join, ``Wire.Program.Flow, ``Wire.Program.Process,
    ``Schedule.Observation, ``Schedule.Table, ``Schedule.EffectPolicy, ``Schedule.Idempotency,
@@ -138,7 +138,8 @@ private partial def rustType (e : Expr) (params : Array Expr := #[]) : MetaM Str
   if e.isConstOf ``Process.Ref then return "Target"
   if e.isConstOf ``Bool then return "bool"
   -- Process.Computation erases the Lean scalar index using Wire.expression.
-  if e.isConstOf ``Process.Computation then return "Expr<Vec<String>>"
+  if e.isConstOf ``Process.Computation then return "Expr<BoundOperand>"
+  if e.isAppOfArity ``Process.RowTerm 1 then return "Expr<Vec<String>>"
   if e.isConstOf ``Wire.Program.Arguments then return "std::collections::BTreeMap<String, Arg>"
   if e.isAppOfArity ``Option 1 then return "Option<" ++ (← rustType e.appArg! params) ++ ">"
   if e.isConstOf ``Wire.Placement.RootedTable then return "crate::plan::codec::placement::RootedTable"
@@ -177,7 +178,7 @@ private def derives (n : Name) : String :=
         ``Wire.Runtime.Observed, ``Wire.Journal.ParentStatus].contains n then "Default, "
     else if [``Cohesive.Infra.Check, ``Isolation, ``Repository, ``Wire.Runtime.ProblemCode, ``Wire.Runtime.InputCode,
         ``Wire.Placement.Limits, ``Wire.Placement.Decision].contains n then "Clone, Copy, "
-    else if [``Wire.Journal.Wait, ``Process.WaitObservation, ``Wire.Journal.Start, ``Wire.Journal.Ticket,
+    else if [``Process.RowOp, ``Process.BoundOperand, ``Wire.Journal.Wait, ``Process.WaitObservation, ``Wire.Journal.Start, ``Wire.Journal.Ticket,
         ``Wire.Journal.ChildRequest, ``Wire.Journal.ChildStep, ``Wire.Journal.Delivery].contains n then "Clone, "
     else if realizationNames.contains n || infraNames.contains n || [``Wire.Kind, ``Wire.Layout, ``Wire.SharedState, ``Wire.Domain,
         ``Wire.Entity, ``Wire.Reference, ``Wire.Read, ``Wire.Expr, ``Cohesive.EnumSchema].contains n then "Clone, "
@@ -338,7 +339,7 @@ private def variant (parent ctor : Name) : MetaM String := do
   let annotation :=
     -- Only the semantic arm delegates to the catalog's existing tagged
     -- union. The work limit must remain an object with one named member.
-    if ctor == ``Wire.Runtime.QueryFailure.semantic then "#[serde(untagged)]\n"
+    if ctor == ``Wire.Runtime.QueryFailure.semantic || ctor == ``Process.BoundOperand.value then "#[serde(untagged)]\n"
     else if parent == ``Wire.Emission || parent == ``Wire.Runtime.IssueCode then ""
     else if parent == ``Wire.Test && ctor == ``Cohesive.Bounds.range then "#[serde(skip)]\n"
     else "#[serde(rename = \"" ++ tag ++ "\"" ++ attr ++ ")]\n"
@@ -536,7 +537,7 @@ elab "rustCodecs%" : term => do
   let native := "#[cfg(feature = \"host\")]\npub(in crate::plan) mod process {\n" ++
     "use super::{EnumSchema, Expr, Refinements, Shape, Target, Isolation, WorkflowDurability};\nuse serde::{Deserialize, Serialize};\n\n" ++
     "pub(in crate::plan) const REPLY_DEPTH: usize = " ++ toString Process.replyDepth ++ ";\n" ++
-    "#[cfg(feature = \"databases\")]\npub(in crate::plan) const REPLY_ROWS: usize = " ++ toString Process.replyRows ++ ";\n" ++
+    "pub(in crate::plan) const REPLY_ROWS: usize = " ++ toString Process.replyRows ++ ";\n" ++
     "#[cfg(feature = \"databases\")]\npub(in crate::plan) const REPLY_BYTES: usize = " ++ toString Process.replyBytes ++ ";\n" ++
     "pub(in crate::plan) const REQUEST_PROFILE: &str = " ++ reprStr Wire.requestProfile ++ ";\n" ++
     "pub(in crate::plan) const REQUEST_STAGES: [&str; 3] = [" ++

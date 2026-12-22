@@ -21,7 +21,7 @@ inductive Arg where
   /-- Read a continuation output. -/
   | bound : ValuePath → Arg
   /-- Entity paths start with a binding name. Command paths select input. -/
-  | computed : Expr (List String) → Arg
+  | computed : Expr BoundOperand → Arg
   /-- Value encoded by the declared contract. -/
   | lit : Lean.Json → Arg
   deriving Lean.ToJson
@@ -100,7 +100,7 @@ inductive Flow (Next : Type) where
   /-- Branch on the operation decision. -/
   | perform : Task → Next → Next → Flow Next
   /-- Branch on the shared scalar expression language. -/
-  | boundChoice : Expr (List String) → Next → Next → Flow Next
+  | boundChoice : Expr BoundOperand → Next → Next → Flow Next
   /-- Immutable request condition. -/
   | choice : Expr String → Next → Next → Flow Next
   /-- Exact text comparison with fallback. -/

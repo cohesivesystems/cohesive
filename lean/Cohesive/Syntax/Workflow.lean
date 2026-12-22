@@ -63,11 +63,35 @@ private def expression (e : TSyntax `cohesiveExpr) : MacroM Term :=
 
 scoped syntax "rowsOf(" ident ")" : cohesiveExpr
 
+scoped syntax "atRow(" ident "," num "," ident ")" : cohesiveExpr
+scoped syntax "sumOf(" ident "," ident "=>" cohesiveExpr ")" : cohesiveExpr
+scoped syntax "minOf(" ident "," ident "=>" cohesiveExpr ")" : cohesiveExpr
+scoped syntax "maxOf(" ident "," ident "=>" cohesiveExpr ")" : cohesiveExpr
+scoped syntax "anyOf(" ident "," ident "=>" cohesiveExpr ")" : cohesiveExpr
+scoped syntax "allOf(" ident "," ident "=>" cohesiveExpr ")" : cohesiveExpr
+
 -- Bind fields through typed result handles, preserving their individual
 -- schemas even when an expression mentions multiple previous operations.
 private partial def boundExpression (e : TSyntax `cohesiveExpr) : MacroM Term := withRef e do
   let go := boundExpression
+  let reduce := fun (id binder : Ident) (body : TSyntax `cohesiveExpr) (op : Term) => do
+    let (ref, path) ← ExpressionSyntax.splitField id "expected a recorded collection"
+    `(($ref).reduceRows (path% $path) $op (fun $binder => $(← go body)))
   match e with
+  | `(cohesiveExpr| atRow($id:ident, $idx:num, $field:ident)) => do
+    let (ref, path) ← ExpressionSyntax.splitField id "expected a recorded collection"
+    `(($ref).elementAt (path% $path) $idx (path% $field))
+  | `(cohesiveExpr| sumOf($id:ident, $x:ident => $body:cohesiveExpr)) => do
+    reduce id x body (← `(IR.Process.RowOp.sum))
+  | `(cohesiveExpr| minOf($id:ident, $x:ident => $body:cohesiveExpr)) => do
+    reduce id x body (← `(IR.Process.RowOp.minimum))
+  | `(cohesiveExpr| maxOf($id:ident, $x:ident => $body:cohesiveExpr)) => do
+    reduce id x body (← `(IR.Process.RowOp.maximum))
+  | `(cohesiveExpr| anyOf($id:ident, $x:ident => $body:cohesiveExpr)) => do
+    reduce id x body (← `(IR.Process.RowOp.any))
+  | `(cohesiveExpr| allOf($id:ident, $x:ident => $body:cohesiveExpr)) => do
+    reduce id x body (← `(IR.Process.RowOp.all))
+
   | `(cohesiveExpr| rowsOf($id:ident)) => do
     let (ref, path) ← ExpressionSyntax.splitField id "expected a recorded collection"
     `(($ref).rowCount (path% $path))
@@ -75,7 +99,7 @@ private partial def boundExpression (e : TSyntax `cohesiveExpr) : MacroM Term :=
   | `(cohesiveExpr| false) => `(IR.Expression.lit (k := .flag) false)
   | `(cohesiveExpr| $id:ident) => do
     if id.getId.eraseMacroScopes.isAtomic then
-      return ← `(IR.Expression.field (F := IR.Process.ValuePath) {binding := $(quote (Schema.label id))})
+      return ← `(IR.Expression.field (F := IR.Process.BoundField) {binding := $(quote (Schema.label id))})
     let (ref, path) ← ExpressionSyntax.splitField id "expected a result or input field"
     `(($ref).select (path% $path))
   | `(cohesiveExpr| $v:str) => `(IR.Expression.lit (k := .text) $v)
