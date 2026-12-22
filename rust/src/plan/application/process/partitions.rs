@@ -33,7 +33,9 @@ impl Process {
     pub(in crate::plan::application) fn owns_partitions(&self) -> bool {
         fn owns(flow: &Flow) -> bool {
             match flow {
-                Flow::InvokeOwned { .. } | Flow::ForEachPartition { .. } => true,
+                Flow::ForkOwned { .. }
+                | Flow::InvokeOwned { .. }
+                | Flow::ForEachPartition { .. } => true,
                 Flow::Perform(_, a, b)
                 | Flow::Choice(_, a, b)
                 | Flow::BoundChoice(_, a, b)
@@ -52,6 +54,13 @@ pub(crate) enum ChildMode {
         returned: String,
         failed: String,
         fail_fast: bool,
+    },
+    Group {
+        quorum: Option<usize>,
+        within_ms: u64,
+        identity: Json,
+        accepted: String,
+        requests: Vec<(OutboundMessage, u64)>,
     },
     Invoke {
         within_ms: u64,
@@ -143,7 +152,10 @@ impl Plan {
                     Node::External(effect)
                         if !matches!(
                             effect.as_ref(),
-                            External::Partitions(_) | External::Invoke(_) | External::Complete(_)
+                            External::Group(_)
+                                | External::Partitions(_)
+                                | External::Invoke(_)
+                                | External::Complete(_)
                         ) => {}
                     Node::Exit {
                         outcome,

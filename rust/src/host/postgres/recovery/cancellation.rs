@@ -36,7 +36,7 @@ impl PostgresApplication {
         // A retry must preserve the original emission even if a correction
         // has since been published or the attempt has already closed.
         let state: Option<(String, Json)> = sqlx::query_as(
-            "SELECT cancel_state,cancellation-'reconcile'
+            "SELECT cancel_state,cancellation-'reconcile'-'barrier'
             FROM cohesive.invocations WHERE instance=$1 AND request_id<>'' AND
             (cancel_state<>'none' OR (outcome IS NULL AND NOT failed)) FOR UPDATE",
         )
@@ -87,6 +87,20 @@ impl PostgresApplication {
             .map_err(database)?
         {
             return Err("cannot cancel with an outstanding reply obligation".into());
+        }
+        if self.has_suspensions() {
+            // Admission holds the owner lock through all emissions. Either no
+            // member has started or every correction has its original address.
+            let switched=sqlx::query("UPDATE cohesive.invocations c SET cancel_state='requested',
+                cancellation=jsonb_build_object('reconcile',q.effect)
+                FROM cohesive.partition_children p JOIN cohesive.effect_outbox q
+                ON q.instance=p.child AND q.ordinal=0 AND q.step=0
+                WHERE p.owner=$1 AND p.history_index=(SELECT jsonb_array_length(history) FROM cohesive.invocations WHERE instance=$1)
+                AND p.group_kind='settlement' AND c.instance=p.child")
+                .bind(instance).execute(&mut *tx).await.map_err(database)?;
+            if switched.rows_affected() > 0 {
+                intent["barrier"] = Json::Bool(true);
+            }
         }
         sqlx::query("UPDATE cohesive.invocations SET cancellation=$2,cancel_state='requested' WHERE instance=$1")
             .bind(instance).bind(intent).execute(&mut *tx).await.map_err(database)?;

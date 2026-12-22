@@ -411,6 +411,55 @@ def invokeOwned (spec : ChildProtocol params out) (args : List (String × Comput
     return (label, .ownedWork (params := params) child.body
       (blocks.map Prod.fst) (fun i => (blocks[i.val]'(by simpa using i.isLt)).2) instruction)⟩
 
+/-- A named set of arguments for a common, versioned branch definition. -/
+abbrev Branches := List (String × List (String × Computation))
+
+private def forkWork (child : Workflow params out) (contract : IR.Ref) (jobs : Branches)
+    (mode : JoinMode) (ms : Nat) (caseId : String) (result : Option RecordResult)
+    (success : String → Script i r α) (failure : Script i r α) : Script i r α :=
+  ⟨fun k label => do
+    let name := label ++ "_join"
+    let ok ← edge ((success name).lower k) (label ++ "_joined")
+    let bad ← edge (failure.lower k) (label ++ "_failed")
+    let instruction := Effect.forkOwned ⟨child.id, child.revision⟩ contract
+      (jobs.map fun (id, args) => ⟨id, args⟩) mode ms {
+      caseId, next := {ok with output := result.map fun s => ⟨name, s.contract⟩},
+      reply? := result.map RecordResult.layout } bad
+    let blocks := child.continuations.mergeSort (fun a b => a.1 ≤ b.1)
+    return (label, .ownedWork (params := params) child.body
+      (blocks.map Prod.fst) (fun i => (blocks[i.val]'(by simpa using i.isLt)).2) instruction)⟩
+
+private def durableBranch (spec : ChildProtocol params out) : Bool :=
+  spec.child.durability == .required && spec.child.recovery != .restartAttempt &&
+    spec.child.atomicIsolation?.isNone && spec.child.finalizer.isNone
+
+/-- Identity and structured result of a successful branch. -/
+def Winner (result : RecordResult) := Shape.field "Branch" text (.field "Result" (.object result.row) .nil)
+
+/-- Select one winner as a record. -/
+def raceRecord (spec : ChildProtocol params out) (result : RecordResult)
+    (jobs : Branches) (ms : Nat) (joined : ResultRef (Winner result) → Script i r α)
+    (failed : Script i r α) (_ : spec.result? = some result := by rfl)
+    (_ : durableBranch spec = true := by decide) : Script i r α :=
+  forkWork spec.child spec.contract jobs .any ms "completed" (some result)
+    (fun name => joined ⟨name⟩) failed
+
+/-- Select a bounded collection of successful branch records in settlement order. -/
+def forkRecords (spec : ChildProtocol params out) (result : RecordResult)
+    (jobs : Branches) (count ms : Nat)
+    (joined : ResultRef (.field "winners" (.collection (Winner result)) .nil) → Script i r α)
+    (failed : Script i r α)
+    (_ : spec.result? = some result := by rfl)
+    (_ : durableBranch spec = true := by decide) : Script i r α :=
+  forkWork spec.child spec.contract jobs (.requiredCount count) ms "completed" (some result)
+    (fun name => joined ⟨name⟩) failed
+
+/-- Await every forward receipt before normal continuation or cancellation cleanup. -/
+def settleGroup (spec : ChildProtocol params out) (jobs : Branches) (accepted : Case out)
+    (joined failed : Script i r α)
+    (_ : durableBranch spec = true := by decide) : Script i r α :=
+  forkWork spec.child spec.contract jobs .all 0 accepted.wire none (fun _ => joined) failed
+
 /-- Schedule one child per recorded row. The progress key identifies work
 across restarts. A separate domain can limit concurrent starts across keys. -/
 def forEachPartition (items : Collection row)

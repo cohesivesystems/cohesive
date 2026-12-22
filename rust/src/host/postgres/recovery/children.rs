@@ -14,12 +14,15 @@ enum Terminal {
     Terminated,
 }
 
+mod groups;
+
 struct Member {
+    reconcile: Option<String>,
     id: String,
     history: Vec<SerialObservation>,
     outcome: Option<String>,
     fault: bool,
-    waiting: bool,
+    waiting: Option<i64>,
 }
 
 impl PostgresApplication {
@@ -50,7 +53,7 @@ impl PostgresApplication {
         let mut tx = self.pool.begin().await.map_err(database)?;
         sqlx::query(
             "SELECT FROM cohesive.invocations WHERE instance=$1 AND NOT failed
-            AND cancel_state='none' AND outcome IS NULL AND jsonb_array_length(history)=$2 FOR UPDATE",
+            AND (cancel_state='none' OR cancellation ? 'barrier') AND outcome IS NULL AND jsonb_array_length(history)=$2 FOR UPDATE",
         )
         .bind(owner)
         .bind(index)
@@ -66,10 +69,20 @@ impl PostgresApplication {
         .fetch_one(&mut *tx)
         .await
         .map_err(database)?;
+        let kind = match &round.mode {
+            ChildMode::Group {
+                quorum: Some(_), ..
+            } => Some("race"),
+            ChildMode::Group { quorum: None, .. } => Some("settlement"),
+            _ => None,
+        };
         let (stop, budget) = match &round.mode {
             ChildMode::Partition {
                 failed, fail_fast, ..
             } => (fail_fast.then_some(failed.as_str()), None),
+            ChildMode::Group {
+                quorum, within_ms, ..
+            } => (None, quorum.map(|_| *within_ms as i64)),
             ChildMode::Invoke { within_ms, .. } => (None, Some(*within_ms as i64)),
         };
         if count == 0 {
@@ -91,14 +104,14 @@ impl PostgresApplication {
                     INSERT INTO cohesive.invocations(instance,workflow,input,request_id)
                     SELECT id,$2,args,'' FROM jobs RETURNING instance
                 )
-                INSERT INTO cohesive.partition_children(owner,slot,child,progress,history_index,stop_on,deadline_ms)
-                SELECT $3,slot,id,progress,$4,$5,floor(extract(epoch FROM clock_timestamp())*1000)::bigint+$6::bigint FROM jobs JOIN children ON instance=id",
+                INSERT INTO cohesive.partition_children(owner,slot,child,progress,history_index,stop_on,deadline_ms,group_kind)
+                SELECT $3,slot,id,progress,$4,$5,floor(extract(epoch FROM statement_timestamp())*1000)::bigint+$6::bigint,$7 FROM jobs JOIN children ON instance=id",
             )
             .bind(Payload(&round.jobs))
             .bind(&round.target)
             .bind(owner)
             .bind(index)
-            .bind(stop).bind(budget)
+            .bind(stop).bind(budget).bind(kind)
             .execute(&mut *tx)
             .await
             .map_err(database)?;
@@ -115,18 +128,19 @@ impl PostgresApplication {
             Payload<Vec<SerialObservation>>,
             Option<String>,
             bool,
-            bool,
+            Option<i64>,
+            Option<String>,
         );
         let rows=sqlx::query_as::<_,SavedMember>(
-            "SELECT p.slot,p.progress,c.input,c.instance,c.history,c.outcome,c.failed,EXISTS(
-                SELECT FROM cohesive.effect_outbox q WHERE q.instance=c.instance AND ordinal=0 AND NOT done)
+            "SELECT p.slot,p.progress,c.input,c.instance,c.history,c.outcome,c.failed,(
+                SELECT step FROM cohesive.effect_outbox q WHERE q.instance=c.instance AND ordinal=0 AND NOT done),c.cancellation->>'reconcile'
             FROM cohesive.partition_children p JOIN cohesive.invocations c ON c.instance=p.child
             WHERE p.owner=$1 AND p.history_index=$2 AND c.workflow=$3 AND c.request_id=''
-            AND p.stop_on IS NOT DISTINCT FROM $4 AND (p.deadline_ms IS NOT NULL)=$5 ORDER BY p.slot")
+            AND p.stop_on IS NOT DISTINCT FROM $4 AND (p.deadline_ms IS NOT NULL)=$5 AND p.group_kind IS NOT DISTINCT FROM $6 ORDER BY p.slot")
             .bind(owner)
             .bind(index)
             .bind(&round.target)
-            .bind(stop).bind(budget.is_some())
+            .bind(stop).bind(budget.is_some()).bind(kind)
             .fetch_all(&mut *tx)
             .await.map_err(database)?;
         if rows.len() != round.jobs.len() {
@@ -134,7 +148,8 @@ impl PostgresApplication {
         }
         let mut members = Vec::with_capacity(rows.len());
         for (saved, (slot, progress, args)) in rows.into_iter().zip(&round.jobs) {
-            let (rank, key, input, id, Payload(history), outcome, fault, waiting) = saved;
+            let (rank, key, input, id, Payload(history), outcome, fault, waiting, reconcile) =
+                saved;
             if rank != *slot as i64 || &key != progress || input.as_object() != Some(args) {
                 return Err("divergent child identity or input".to_owned().into());
             }
@@ -148,12 +163,26 @@ impl PostgresApplication {
                 return Err("invalid child outcome".to_owned().into());
             }
             members.push(Member {
+                reconcile,
                 id,
                 history,
                 outcome,
                 fault,
                 waiting,
             });
+        }
+        if count == 0
+            && let ChildMode::Group {
+                quorum: None,
+                requests,
+                ..
+            } = &round.mode
+        {
+            for (member, (request, ms)) in members.iter_mut().zip(requests) {
+                self.publish_member(&mut tx, &member.id, request, *ms)
+                    .await?;
+                member.waiting = Some(0);
+            }
         }
         tx.commit().await.map_err(database)?;
         Ok(members)
@@ -167,6 +196,9 @@ impl PostgresApplication {
     ) -> TaskResult<()> {
         let index = parent.next.load(Ordering::Relaxed) as i64;
         let mut members = self.register_children(owner, index, round).await?;
+        if matches!(round.mode, ChildMode::Group { .. }) {
+            return self.drive_group(owner, parent, round, members).await;
+        }
         let Action::Workflow(program) = &self.app.ops[round.operation].action else {
             unreachable!()
         };
@@ -187,7 +219,7 @@ impl PostgresApplication {
             if fault || (rejected && *fail_fast) {
                 break;
             }
-            if member.outcome.is_some() || member.waiting {
+            if member.outcome.is_some() || member.waiting.is_some() {
                 continue;
             }
             let request = program.bind(&self.app, args.clone())?;
@@ -196,7 +228,7 @@ impl PostgresApplication {
                 next: AtomicUsize::new(0),
             };
             let decision = self
-                .activate_serial(&member.id, args, &request, &replay, None)
+                .activate_serial(&member.id, args, &request, &replay, None, false)
                 .await;
             match decision {
                 Ok(None) => continue,
@@ -299,7 +331,7 @@ impl PostgresApplication {
         let (index, active) = lock_parent(&mut tx, owner).await?;
         let written = sqlx::query(
             "UPDATE cohesive.partition_children SET cancel_command=$3
-            WHERE owner=$1 AND child=$2 AND deadline_ms IS NOT NULL AND
+            WHERE owner=$1 AND child=$2 AND group_kind IS NULL AND deadline_ms IS NOT NULL AND
             (cancel_command=$3 OR (cancel_command IS NULL AND history_index=$4 AND $5
             AND deadline_ms>$6 AND NOT cancelled))",
         )
@@ -326,6 +358,13 @@ impl PostgresApplication {
         owner: &str,
         history: &[SerialObservation],
     ) -> Result<()> {
+        for (index, item) in history.iter().enumerate() {
+            if let Some(record) = &item.value
+                && record["identity"].get("jobs").is_some()
+            {
+                self.verify_group(owner, index, record).await?;
+            }
+        }
         type Exit = (
             i64,
             i64,
@@ -340,7 +379,7 @@ impl PostgresApplication {
             "SELECT p.history_index,p.slot,p.child,c.outcome,c.failed,
             p.cancelled,p.cancel_command IS NOT NULL,c.result_payload FROM cohesive.partition_children p
             JOIN cohesive.invocations c ON p.child=c.instance
-            WHERE p.owner=$1 AND p.deadline_ms IS NOT NULL AND p.history_index<$2",
+            WHERE p.owner=$1 AND p.group_kind IS NULL AND p.deadline_ms IS NOT NULL AND p.history_index<$2",
         )
         .bind(owner)
         .bind(history.len() as i64)
@@ -403,7 +442,7 @@ impl PostgresApplication {
         let mut completed = None;
         if stop.is_none() {
             tx.rollback().await.map_err(database)?;
-            if member.waiting {
+            if member.waiting.is_some() {
                 return Ok(());
             }
             let request = program.bind(&self.app, args.clone())?;
@@ -413,7 +452,7 @@ impl PostgresApplication {
             };
             proposal = Some(
                 match self
-                    .activate_serial(&member.id, args, &request, &replay, None)
+                    .activate_serial(&member.id, args, &request, &replay, None, false)
                     .await
                 {
                     Ok(None) => return Ok(()),

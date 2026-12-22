@@ -60,12 +60,42 @@ def submit : Workflow Input Result := workflow "quote/submit" 1 fun order => do
     terminated => do return .terminated
   }
 
+def Decision := enum "quote/decision" 1 { accepted => "Accepted", declined => "Declined", failed => "Failed" }
+/-- Two reviews must agree. A third outstanding registration closes on quorum. -/
+def compareQuotes : Workflow Input Decision := workflow "quote/compare" 1 fun order => do
+  forkRecords inspectQuote quotation [
+    "west" { orderId := order.orderId, dueAt := order.dueAt },
+    "east" { orderId := order.orderId, dueAt := order.dueAt },
+    "north" { orderId := order.orderId, dueAt := order.dueAt }]
+    required 2 withinMs 60000 {
+      joined as selected => do
+        requireBound rowsOf(selected.winners) == 2 &&
+          atRow(selected.winners, 0, Result.count) == atRow(selected.winners, 1, Result.count) else .declined
+        return .accepted
+      failed => do return .failed
+    }
+
+/-- Any selects a single record. Only the successful edge can inspect it. -/
+def firstQuote : Workflow Input Decision := workflow "quote/first" 1 fun order => do
+  raceRecord inspectQuote quotation [
+    "west" { orderId := order.orderId, dueAt := order.dueAt },
+    "east" { orderId := order.orderId, dueAt := order.dueAt }]
+    withinMs 60000 {
+      joined as winner => do
+        requireBound winner.Result.header.approved else .declined
+        return .accepted
+      failed => do return .failed
+    }
+
+def firstDurable := {firstQuote with durability := .required}
+def compareDurable := {compareQuotes with durability := .required}
 def durable := { submit with durability := .required }
 def api : Api where
   name := "quotes"
-  endpoints := [.jsonLines "submitQuote" durable]
+  endpoints := [.jsonLines "submitQuote" durable, .jsonLines "compareQuotes" compareDurable,
+    .jsonLines "firstQuote" firstDurable]
 def app : Application := { service with
-  id := "quote/service", revision := 1, workflows := [durable, inspectQuote.child, compute.child], apis := [api] }
+  id := "quote/service", revision := 1, workflows := [durable, inspectQuote.child, compute.child, compareDurable, firstDurable], apis := [api] }
 def deployment := realize app { localInfra with
   id := "quote/deployment"
   processes := .postgres database

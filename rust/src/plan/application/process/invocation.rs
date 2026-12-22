@@ -55,22 +55,7 @@ impl Plan {
         {
             return Err("expected bounded, durable owned child".into());
         }
-        // Closing a local wait discharges the entire cancellation obligation.
-        // Do not admit work that leaves a remote request or another owner alive.
-        let mut nodes = vec![&child.entry];
-        nodes.extend(child.blocks.values());
-        while let Some(node) = nodes.pop() {
-            match node {
-                Node::Decide(_, a, b) => nodes.extend([a.as_ref(), b.as_ref()]),
-                Node::Exit { .. } => (),
-                Node::External(e) => match e.as_ref() {
-                    External::Complete(_) | External::Transfer(_) | External::Wait { .. } => (),
-                    External::Match(plan) if !plan.accepts_requests() => (),
-                    _ => return Err("unsupported child suspension".into()),
-                },
-                _ => return Err("unsupported child execution".into()),
-            }
-        }
+        local_waits(child)?;
         if !child
             .input
             .0
@@ -257,4 +242,24 @@ impl Plan {
         }
         Ok(&route.target)
     }
+}
+
+pub(super) fn local_waits(child: &Prepared) -> Check<()> {
+    // Closing a local wait discharges the entire cancellation obligation.
+    // Do not admit work that leaves a remote request or another owner alive.
+    let mut nodes = vec![&child.entry];
+    nodes.extend(child.blocks.values());
+    while let Some(node) = nodes.pop() {
+        match node {
+            Node::Decide(_, a, b) => nodes.extend([a.as_ref(), b.as_ref()]),
+            Node::Exit { .. } => (),
+            Node::External(e) => match e.as_ref() {
+                External::Complete(_) | External::Transfer(_) | External::Wait { .. } => (),
+                External::Match(plan) if !plan.accepts_requests() => (),
+                _ => return Err("unsupported child suspension".into()),
+            },
+            _ => return Err("unsupported child execution".into()),
+        }
+    }
+    Ok(())
 }

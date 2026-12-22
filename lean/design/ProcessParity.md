@@ -32,8 +32,8 @@ does not imply execution of its general effect form.
 | Timer | sleepUntil, timer | resumeWait | Direct input deadline | PostgreSQL timer and child waits, live_serial_waits |
 | Reply | onRequest, ticket.reply, replyWith | Path validation | One typed terminal reply per winning request in a serial workflow | PostgreSQL live_inbound_requests |
 | DurableCut | checkpoint, durableCut | Child wait | Child checkpoint | Child journal, ChildWait |
-| Fork | parallel task groups or scheduled fork | Body and schedule | Structured tasks and shipping | PostgreSQL rounds, live_durable_joins |
-| Join | all, any, required or scheduled join | Body and schedule | Structured quorum and shipping | Round replay, live_durable_joins |
+| Fork | parallel, raceRecord, forkRecords, settleGroup | Scheduled or named owned branches | Structured tasks, shipping and bounded private workflows | PostgreSQL rounds, live_durable_joins, live_child_records |
+| Join | all, any, required or scheduled join | JoinMode and typed winner projections | PostgreSQL record races, quorums and receipt barriers | live_durable_joins, live_child_records, live_request_cancellation |
 | InvokeProcess | require child, invokeProcess | Typed child inputs and four exhaustive handlers | Keyed child workflow and PostgreSQL owned serial invocation | DurablePacking, DurableChild, DurableChildRecord, live_owned_invocation, live_child_records |
 | ForEachPartition | Keyed loops and typed reply collections | Captured rows | Unix keyed batches and PostgreSQL child rounds | DurablePacking, DurablePartitions |
 | RepeatAcrossActivation | iterate acrossActivations, raw effect | Recurrence.decide | Native serial scalar recurrence | live_native_recurrence, separate live_bounded_iteration for expansion |
@@ -62,9 +62,19 @@ does not imply execution of its general effect form.
   Only an admitted result can supply the receipt. A timeout cannot supply
   absence. The [PostgreSQL profile](../../rust/RECOVERY.md#request-cancellation)
   fails cancellation on an unresolved deadline. Ordinary calls without
-  cancellation routes still block cancellation while open. Shared nullable
-  bindings at parallel joins, compensation scopes spanning earlier work and
-  a separate public CancellationFailed status remain open.
+  cancellation routes still block cancellation while open. The grouped
+  form starts every request atomically and holds every cancellation edge
+  until all original requests have settled or reached their deadline.
+  Shared nullable bindings at parallel joins, compensation scopes spanning
+  earlier work and a separate public CancellationFailed status remain open.
+
+* [DurableChildRecord](../Examples/DurableChildRecord.lean) uses the
+  [PostgreSQL fork profile](../../rust/RECOVERY.md#durable-workflow-branches).
+  Any yields a single Branch and Result record. RequiredCount yields an
+  ordered collection of those records. The branch workflow computes the
+  projection at completion. The profile pins one shared definition and
+  completion contract. Heterogeneous bodies, nullable projections and
+  selectable arbitration policies remain open.
 
 * [DurableMatch](../Examples/DurableMatch.lean) checks priority and both
   identifier tie-breakers. The [PostgreSQL profile](../../rust/RECOVERY.md#bounded-awaitmatch)

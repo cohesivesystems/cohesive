@@ -103,7 +103,8 @@ for a runnable example.
 [DurableChildRecord](DurableChildRecord.lean) returns a typed quote by
 projecting nested fields and a computed count or forwarding an existing
 record. The parent sums the line items and invokes a pricing child with
-the total.
+the total. In the same deployment, `firstQuote` selects one review and
+`compareQuotes` compares two winners from three independent reviewers.
 
 [DurableChild](DurableChild.lean) invokes a private review workflow with a
 computed quantity and a mandatory lifetime. Approval and rejection are
@@ -116,7 +117,9 @@ waits compute absolute deadlines.
 
 [DurableSettlement](DurableSettlement.lean) reconciles a payment during
 cancellation. A confirmed authorization supplies a typed receipt for a
-bounded release request. A definitive refusal skips release.
+bounded release request. A definitive refusal skips release. The `payBoth`
+endpoint runs a deposit and fee together and waits for both original
+requests before releasing either authorization.
 
 [DurableExchange](DurableExchange.lean) shares one protocol between a caller,
 an external provider and a receiving workflow. See [typed requests](../../rust/RECOVERY.md#typed-outbound-requests)

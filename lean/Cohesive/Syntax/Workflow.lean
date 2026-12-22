@@ -499,6 +499,40 @@ macro_rules
       (fun $result => $(← script yes)) (fun $err => $(← script no))
       $(← script cancel) $(← script stop))
 
+/-- Select the first successful record with its branch identity. -/
+scoped syntax:lead "raceRecord" ident ident "[" (str projectionFields),+ "]"
+  &"withinMs" num "{" &"joined" "as" ident "=>" "do" doSeq
+  &"failed" "=>" "do" doSeq "}" : term
+/-- All named branches are admitted together under a single parent. -/
+scoped syntax:lead "forkRecords" ident ident "[" (str projectionFields),+ "]"
+  &"required" num &"withinMs" num "{" &"joined" "as" ident "=>" "do" doSeq
+  &"failed" "=>" "do" doSeq "}" : term
+/-- Join all request branches with cancellation-aware settlement. -/
+scoped syntax:lead "settleGroup" ident "[" (str projectionFields),+ "]"
+  &"accept" "." ident "{" &"joined" "=>" "do" doSeq &"failed" "=>" "do" doSeq "}" : term
+
+macro_rules
+  | `(raceRecord $spec:ident $result:ident [$[$ids:str $args:projectionFields],*]
+      withinMs $ms:num {
+      joined as $value:ident => do $yes:doSeq
+      failed => do $no:doSeq }) => do
+    let jobs ← args.mapM fun arg => projectedPayload arg
+    `(Workflow.Script.raceRecord $spec $result [$[($ids, $jobs)],*] $ms
+      (fun $value => $(← script yes)) $(← script no))
+  | `(forkRecords $spec:ident $result:ident [$[$ids:str $args:projectionFields],*]
+      required $count:num withinMs $ms:num {
+      joined as $value:ident => do $yes:doSeq
+      failed => do $no:doSeq }) => do
+    let jobs ← args.mapM fun arg => projectedPayload arg
+    `(Workflow.Script.forkRecords $spec $result [$[($ids, $jobs)],*] $count $ms
+      (fun $value => $(← script yes)) $(← script no))
+  | `(settleGroup $spec:ident [$[$ids:str $args:projectionFields],*] accept .$out:ident {
+      joined => do $yes:doSeq
+      failed => do $no:doSeq }) => do
+    let jobs ← args.mapM fun arg => projectedPayload arg
+    `(Workflow.Script.settleGroup $spec [$[($ids, $jobs)],*] $(← terminal out)
+      $(← script yes) $(← script no))
+
 private def outcomeKeyword := Parser.nonReservedSymbol "onOutcome" (includeIdent := true)
 /-- Handle the exact record declared by a terminal response. -/
 declare_syntax_cat requestArm

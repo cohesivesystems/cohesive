@@ -746,6 +746,51 @@ export COHESIVE_STORAGE_TEST_MODEL="$(mktemp -d)/retries.cohesive"
 (cd rust && cargo test --locked --features databases --lib live_bounded_retries -- --ignored)
 ```
 
+## Durable workflow branches
+
+[DurableChildRecord](../lean/Examples/DurableChildRecord.lean) uses
+`raceRecord` for Any and `forkRecords` for RequiredCount. Give two to eight
+distinct names, an input projection per name and a common durable child
+definition. Each member gets a separate attempt and journal. Use
+`partition_children` to address live members. They may wait for signals,
+checkpoint, take timers and complete with a computed or forwarded record.
+The parent supplies a mandatory lifetime from 1 ms through 24 hours.
+A race excludes external requests, inbound obligations, nested children,
+finalizers and writes so pending local registrations can close safely.
+
+The local PostgreSQL dispatcher polls each runnable member once per turn.
+Completions commit together in ordinal UTF-16 branch order within a turn.
+Earlier committed turns rank first. The threshold closes outstanding waits
+and records the selected results in the same transaction. Expiry or an
+impossible threshold takes the failure edge. Any binds one object with
+`Branch` and `Result`. RequiredCount binds `winners`, an ordered collection
+of those objects, even for a count of one. Replay checks the registration,
+result and order against retained children. The limit on record size and
+row count applies to each result. This provides overlapping waits with
+a single dispatcher. The host makes no CPU parallelism guarantee.
+
+[DurableSettlement](../lean/Examples/DurableSettlement.lean) uses
+`settleGroup` for All. Each branch starts with a cancellation-aware external
+request. Its normal routes must lead directly through pure decisions to
+exits. Registration and publication commit together for the complete
+group. The parent succeeds if all outcomes match the declared accepted
+case. A different definitive outcome selects the failure route. An
+unresolved deadline fails the attempt without a business decision.
+
+Cancellation before registration issues nothing. Until the join commits,
+cancellation pins every original emission, including answered members.
+Only after every forward request has resolved or expired can the dispatcher
+run the members' cancellation continuations. Each uses its own typed
+receipt. A restart between corrective publications resumes the remaining
+members even while the first correction waits for a response. The
+dispatcher drains corrective requests even if a sibling fails. Unresolved or failed cleanup fails cancellation. A later cancellation
+does not revisit a committed join. Ordinary refusal does not automatically
+reverse successful siblings. Model that business policy separately.
+
+Install the updated effects schema before dispatching these plans.
+Existing child rows keep null group and rank columns. The live tests
+`live_child_records` and `live_request_cancellation` cover these deployments.
+
 ## Bounded task groups
 
 [DurableJoins](../lean/Examples/DurableJoins.lean) checks stock in three
@@ -925,7 +970,7 @@ declared response. Partial coverage is rejected.
 
 The ordinary request API still blocks cancellation while an unprotected
 request is open. Cancellation also requires all inbound reply obligations
-to be discharged. Receipt cancellation requires a serial ContinueAttempt
+to be discharged. Each receipt handler requires a serial ContinueAttempt
 process without forks, child invocations, partitions, atomic scopes or
 a cancellation finalizer. Recovery can branch, finish, abort or issue a
 further bounded cancellation-aware request. Each correction follows its

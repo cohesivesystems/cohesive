@@ -505,6 +505,14 @@ structure ScheduledBranch where
   capacity : Option String := none
   deriving Lean.ToJson, BEq
 
+/-- A private member of a durable fork. -/
+structure ForkJob where
+  /-- Stable name used for addressing and tie breaking. -/
+  id : String
+  /-- Ordered projection into the pinned branch input schema. -/
+  arguments : List (String × Computation)
+  deriving Lean.ToJson, BEq
+
 /-- Adapter instructions with named continuation targets. They are visible
 to analyzers even on hosts without the corresponding execution capabilities. -/
 inductive Effect where
@@ -543,6 +551,9 @@ inductive Effect where
   /-- Invoke a pinned local process under one bounded, parent-owned attempt. -/
   | invokeOwned (process contract : Ref) (mapping : ChildMapping) (cancellation : Ownership)
       (arguments : List (String × Computation)) (withinMs : Nat) (branches : List Outcome)
+  /-- Named durable branches. A quorum collects records, while settlement awaits every receipt. -/
+  | forkOwned (process contract : Ref) (jobs : List ForkJob)
+      (mode : JoinMode) (withinMs : Nat) (completed : Outcome) (failed : Continuation)
   /-- Complete with a declared record, either forwarded intact or projected from scalar expressions. -/
   | completeRecord (response : Response) (source : Option String) (arguments : List (String × PolicyValue))
   /-- Execute bounded child work with explicit success and failure continuations. -/
@@ -693,6 +704,22 @@ private def transfers : Effect → Except String (List Continuation)
         (source.isNone && args.map Prod.fst != response.payload.map Prod.fst) then
       throw "invalid structured completion"
     return []
+  | .forkOwned process contract jobs mode ms ok bad => do
+    process.check
+    contract.check
+    let names := jobs.map ForkJob.id
+    JoinPolicy.check { mode } names ⟨8, 8, 8, 1, []⟩
+    unless names.all (fun id => !id.trimAscii.isEmpty) && bad.output.isNone && ok.onCancellation.isNone do
+      throw "expected named branches and plain failure edge"
+    match mode with
+    | .any | .requiredCount _ =>
+      unless ms > 0 && ms ≤ 86400000 && ok.reply?.isSome &&
+          ok.next.output.isSome && ok.caseId == "completed" do
+        throw "invalid bounded winner projection"
+    | .all =>
+      unless ms == 0 && ok.reply?.isNone && ok.next.output.isNone && !ok.caseId.isEmpty do
+        throw "invalid receipt barrier"
+    return [ok.next, bad]
   | .invokeOwned process contract mapping cancellation _ ms branches => do
     process.check
     contract.check
@@ -792,6 +819,8 @@ adapter data flow. Availability of adapter outputs is scheduler-specific. -/
 def Effect.inputs : Effect → List ValuePath
   | .completeRecord _ source args => source.toList.map (fun name => {binding := name}) ++
       args.flatMap fun (_, term) => term.inputs
+  | .forkOwned _ _ jobs .. => jobs.flatMap fun job => job.arguments.flatMap fun (_, term) =>
+      PolicyValue.inputs {computed? := some term}
   | .invokeOwned _ _ _ _ args .. => args.flatMap fun (_, term) =>
       PolicyValue.inputs {computed? := some term}
   | .exchange _ target _ args .. => target.toList ++ args.flatMap fun (_, term) =>

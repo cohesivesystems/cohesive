@@ -7,6 +7,7 @@ use crate::plan::codec::process::BoundOperand;
 use environment::{Environment, Formula, Operand, Projection};
 mod correction;
 mod finalizer;
+mod groups;
 mod invocation;
 mod joins;
 mod partitions;
@@ -68,7 +69,7 @@ pub(in crate::plan) fn dependencies(
                 calls.insert((Kind::Query, query));
                 return visit(*next, calls);
             }
-            Flow::InvokeOwned { process, .. } => {
+            Flow::ForkOwned { process, .. } | Flow::InvokeOwned { process, .. } => {
                 calls.insert((Kind::Workflow, process));
                 return;
             }
@@ -759,6 +760,15 @@ impl<'a> Compiler<'a> {
                 self.outcomes.insert(response.outcome.clone());
                 let plan = completion::Completion::compile(response, source, arguments)?;
                 return Ok(Node::External(Box::new(External::Complete(Box::new(plan)))));
+            }
+            effect @ Flow::ForkOwned { .. } => {
+                if self.scope != Scope::Request || self.active.is_some() || !self.durable {
+                    return Err("fork requires a durable serial workflow".into());
+                }
+                self.external = true;
+                self.owns_partitions = true;
+                let plan = groups::Plan::compile(self.linker, effect)?;
+                return Ok(Node::External(Box::new(External::Group(Box::new(plan)))));
             }
             effect @ Flow::InvokeOwned { .. } => {
                 if self.scope != Scope::Request || self.active.is_some() || !self.durable {

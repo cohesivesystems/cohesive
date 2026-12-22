@@ -478,6 +478,7 @@ impl PostgresApplication {
         request: &crate::plan::application::Request<'a>,
         replay: &Replay,
         reconcile: Option<&str>,
+        barrier: bool,
     ) -> TaskResult<Option<SerialExit<'a>>> {
         use crate::plan::{
             application::{Activation, MAX_BLOCKS, Saved, Serial},
@@ -514,6 +515,9 @@ impl PostgresApplication {
                         Saved::Repeat(action)
                     }
                     None if work.get("exchange").is_some() => {
+                        if barrier && action["timeout"] == true {
+                            return Err(TaskError::Terminal("unresolved group receipt".into()));
+                        }
                         let switch = switched || reconcile == Some(registration.as_str());
                         let request: crate::plan::application::OutboundMessage =
                             serde_json::from_value(work["exchange"].take())
@@ -525,7 +529,10 @@ impl PostgresApplication {
                                 ));
                             }
                             switched = true;
-                        } else if request.reconcilable && work.get("normalRoute").is_none() {
+                        } else if !barrier
+                            && request.reconcilable
+                            && work.get("normalRoute").is_none()
+                        {
                             if reconcile.is_some() {
                                 return Err(TaskError::Deferred("unrouted prior exchange".into()));
                             }
@@ -769,7 +776,7 @@ impl PostgresApplication {
         let Action::Workflow(w) = &self.app.ops[slot].action else {
             return Err("missing durable workflow".into());
         };
-        if state != "none" && reconcile.is_none() {
+        if state != "none" && state != "settling" && reconcile.is_none() {
             #[cfg(unix)]
             return self.advance_cancellation(&instance, slot).await;
             #[cfg(not(unix))]
@@ -790,7 +797,14 @@ impl PostgresApplication {
         #[cfg(unix)]
         let resumed = if let Some(args) = external {
             match self
-                .activate_serial(&instance, &args, &request, &replay, reconcile.as_deref())
+                .activate_serial(
+                    &instance,
+                    &args,
+                    &request,
+                    &replay,
+                    reconcile.as_deref(),
+                    false,
+                )
                 .await
             {
                 Ok(None) => return Ok(true),

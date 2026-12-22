@@ -1563,6 +1563,13 @@ pub(in crate::plan) mod process {
 
     #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
     #[serde(deny_unknown_fields)]
+    pub(crate) struct ForkJob {
+        pub(in crate::plan) id: String,
+        pub(in crate::plan) arguments: Vec<(String, Expr<BoundOperand>)>,
+    }
+
+    #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
     pub(crate) enum Effect {
         #[serde(rename = "awaitMatch")]
         AwaitMatch {
@@ -1614,6 +1621,17 @@ pub(in crate::plan) mod process {
             branches: Vec<ScheduledBranch>,
             limits: WorkLimits,
             join: String,
+        },
+        #[serde(rename = "forkOwned")]
+        ForkOwned {
+            process: Target,
+            contract: Target,
+            jobs: Vec<ForkJob>,
+            mode: JoinMode,
+            #[serde(rename = "withinMs")]
+            within_ms: u64,
+            completed: Outcome,
+            failed: Continuation,
         },
         #[serde(rename = "invokeOwned")]
         InvokeOwned {
@@ -1823,6 +1841,17 @@ pub(in crate::plan) mod process {
             #[serde(rename = "withinMs")]
             within_ms: u64,
             branches: Vec<Outcome>,
+        },
+        #[serde(rename = "forkOwned")]
+        ForkOwned {
+            process: Target,
+            contract: Target,
+            jobs: Vec<ForkJob>,
+            mode: JoinMode,
+            #[serde(rename = "withinMs")]
+            within_ms: u64,
+            completed: Outcome,
+            failed: Continuation,
         },
         #[serde(rename = "forEachPartition")]
         ForEachPartition {

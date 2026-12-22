@@ -39,6 +39,7 @@ impl Prepared {
                     | External::Wait { .. }
                     | External::Repeat(_)
                     | External::Complete(_)
+                    | External::Group(_)
                     | External::Invoke(_)
                     | External::Partitions(_) => (),
                 },
@@ -64,6 +65,7 @@ pub(super) enum External {
     },
     Complete(Box<completion::Completion>),
     Invoke(Box<invocation::Plan>),
+    Group(Box<groups::Plan>),
     Partitions(Box<partitions::Plan>),
     Repeat(Box<recurrence::Plan>),
     Wait {
@@ -256,7 +258,7 @@ pub(super) fn validate(
     let mut stack = vec![(entry, Environment::default())];
     while let Some((node, mut available)) = stack.pop() {
         independent_work |= matches!(node, Node::Decide(Test::Fork { .. }, ..))
-            || matches!(node,Node::External(e) if matches!(e.as_ref(), External::Partitions(_) | External::Invoke(_)));
+            || matches!(node,Node::External(e) if matches!(e.as_ref(), External::Partitions(_) | External::Group(_) | External::Invoke(_)));
         if !available.obligations.is_empty() {
             match node {
                 Node::Exit { .. } => return Err("exit with undischarged reply obligation".into()),
@@ -311,6 +313,10 @@ pub(super) fn validate(
                 match effect.as_ref() {
                     External::Transfer(target) => follow(target, available)?,
                     External::Complete(plan) => plan.link(input, &available)?,
+                    External::Group(plan) => {
+                        plan.link(input, &available, base, follow)?;
+                        base += plan.width();
+                    }
                     External::Invoke(plan) => {
                         plan.link(input, &available, base, follow)?;
                         base += 1;
@@ -422,6 +428,11 @@ impl<'a> Request<'a> {
                 Node::External(effect) => match effect.as_ref() {
                     External::Complete(_) => (),
                     External::Transfer(target) => follow(target, earliest),
+                    External::Group(plan) => {
+                        for label in plan.targets() {
+                            follow(label, earliest);
+                        }
+                    }
                     External::Invoke(plan) => {
                         for label in plan.targets() {
                             follow(label, earliest);
@@ -528,10 +539,13 @@ impl<'a> Request<'a> {
                         payload,
                     )));
                 }
-                External::Invoke(plan) => {
-                    let round = plan
-                        .job(app, &self.input, &frame.results)
-                        .map_err(invalid)?;
+                External::Group(_) | External::Invoke(_) => {
+                    let round = match effect {
+                        External::Group(plan) => plan.job(app, &self.input, &frame.results),
+                        External::Invoke(plan) => plan.job(app, &self.input, &frame.results),
+                        _ => unreachable!(),
+                    }
+                    .map_err(invalid)?;
                     if (journal.position)() >= journal.recorded {
                         if !journal.saved.is_empty() {
                             return Err(invalid("trailing invocation history".into()));
@@ -539,9 +553,12 @@ impl<'a> Request<'a> {
                         return Ok(Activation::Children(Box::new(round)));
                     }
                     let record = (journal.child)(round.jobs[0].0).map_err(invalid)?;
-                    let target = plan
-                        .resume(&round, &record, &mut frame.results)
-                        .map_err(invalid)?;
+                    let target = match effect {
+                        External::Group(plan) => plan.resume(&round, &record, &mut frame.results),
+                        External::Invoke(plan) => plan.resume(&round, &record, &mut frame.results),
+                        _ => unreachable!(),
+                    }
+                    .map_err(invalid)?;
                     node = &self.program.blocks[target];
                     continue;
                 }

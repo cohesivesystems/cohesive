@@ -144,6 +144,26 @@ impl Plan {
         !self.cancellation.is_empty()
     }
 
+    // A group owns exactly one external forward emission per member.
+    // No normal edge can race another side effect against the cancellation barrier.
+    pub(super) fn check_member(&self, blocks: &BTreeMap<String, Node>) -> Check<()> {
+        if !self.reconcilable() || self.address.is_some() {
+            return Err("expected cancellable external group request".into());
+        }
+        let mut nodes: Vec<_> = self.routes.values().map(|r| &blocks[&r.target]).collect();
+        nodes.push(&blocks[&self.expired]);
+        while let Some(node) = nodes.pop() {
+            match node {
+                Node::Exit { .. } => (),
+                Node::Decide(Test::Predicate(_) | Test::Bound(_), a, b) => {
+                    nodes.extend([a.as_ref(), b.as_ref()])
+                }
+                _ => return Err("forward member must settle directly at the barrier".into()),
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn check_cleanup(&self, blocks: &BTreeMap<String, Node>) -> Check<()> {
         let mut nodes: Vec<_> = self
             .cancellation

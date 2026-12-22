@@ -66,11 +66,24 @@ example : Workflow Charge Result := by
   exact checkout
 
 def durable := { checkout with durability := .required }
+def payment : ChildProtocol Charge Result := {
+  child := durable, contract := ⟨"payment/member", 1⟩,
+  mapping := ⟨"success", "fault", "stopped", "timeout"⟩ }
+
+def Decision := enum "payment/decision" 1 { paid => "Paid", refused => "Refused" }
+/-- Each provider owns a distinct receipt even when the amounts coincide. -/
+def both : Workflow Charge Decision := workflow "payment/both" 1 fun order => do
+  settleGroup payment ["deposit" { cents := order.cents }, "fee" { cents := 10 }] accept .paid {
+    joined => do return .paid
+    failed => do return .refused
+  }
+
+def grouped := {both with durability := .required}
 def api : Api where
   name := "payments"
-  endpoints := [.jsonLines "pay" durable]
+  endpoints := [.jsonLines "pay" durable, .jsonLines "payBoth" grouped]
 def app : Application := { service with
-  id := "payment/service", revision := 1, workflows := [durable], apis := [api] }
+  id := "payment/service", revision := 1, workflows := [durable, grouped], apis := [api] }
 def deployment := realize app { localInfra with
   id := "payment/deployment"
   processes := .postgres database

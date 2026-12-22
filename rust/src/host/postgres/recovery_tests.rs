@@ -3458,6 +3458,25 @@ async fn live_child_records() {
             json!({"lit":1}),
         ),
         ("/2/1/entry/completeRecord/source", json!("input")),
+        (
+            "/3/1/entry/forkOwned/mode",
+            json!({"requiredCount":{"count":0}}),
+        ),
+        (
+            "/3/1/entry/forkOwned/mode",
+            json!({"requiredCount":{"count":4}}),
+        ),
+        ("/3/1/entry/forkOwned/mode", json!("all")),
+        ("/3/1/entry/forkOwned/jobs/0/id", json!("east")),
+        ("/3/1/entry/forkOwned/withinMs", json!(0)),
+        (
+            "/3/1/entry/forkOwned/completed/next/output/schema/revision",
+            json!(1),
+        ),
+        (
+            "/4/1/entry/forkOwned/mode",
+            json!({"requiredCount":{"count":1}}),
+        ),
     ] {
         let mut bad = model.clone();
         let workflows = &mut bad["program"]["workflows"];
@@ -3600,6 +3619,115 @@ async fn live_child_records() {
         assert_eq!(
             saved[1]["value"]["payload"],
             json!({"total":units.iter().sum::<i64>()+2,"billable":!units.is_empty()})
+        );
+    }
+    for case in ["tie", "ordered", "deadline", "any"] {
+        let Admission::Accepted(owner) = db
+            .admit_workflow(
+                if case == "any" {
+                    "firstQuote"
+                } else {
+                    "compareQuotes"
+                },
+                case,
+                json!({"orderId":case,"dueAt":now+120_000}),
+            )
+            .await
+            .unwrap()
+        else {
+            panic!()
+        };
+        assert!(db.dispatch_pending().await.unwrap());
+        let children = db.partition_children(&owner).await.unwrap();
+        assert_eq!(
+            children.iter().map(|x| x.0.as_str()).collect::<Vec<_>>(),
+            if case == "any" {
+                vec!["east", "west"]
+            } else {
+                vec!["east", "north", "west"]
+            }
+        );
+        assert!(!db.dispatch_pending().await.unwrap());
+        if case == "deadline" {
+            sqlx::query("UPDATE cohesive.partition_children SET deadline_ms=0 WHERE owner=$1")
+                .bind(&owner)
+                .execute(&db.pool)
+                .await
+                .unwrap();
+        } else {
+            for i in (0..children.len()).rev() {
+                if case == "ordered" && i == 0 {
+                    break;
+                }
+                let child = &children[i].1;
+                let addr = db.await_registration(child).await.unwrap().unwrap();
+                db.deliver_interaction(
+                    child,
+                    &addr,
+                    ("quote/revised", 1),
+                    "offer",
+                    json!({"header":{"orderId":case,"approved":true},"lines":[],"count":i}),
+                )
+                .await
+                .unwrap();
+                if case == "ordered" && i == 2 {
+                    assert!(db.dispatch_pending().await.unwrap());
+                    assert!(!db.dispatch_pending().await.unwrap());
+                }
+            }
+        }
+        let fresh = open();
+        assert!(fresh.dispatch_pending().await.unwrap());
+        fresh.pool.close().await;
+        assert!(db.partition_children(&owner).await.unwrap().is_empty());
+        let record: Json = sqlx::query_scalar(
+            "SELECT history->0->'value' FROM cohesive.invocations WHERE instance=$1",
+        )
+        .bind(&owner)
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+        if case == "any" {
+            assert_eq!(record["winners"][0]["Branch"], "east");
+            assert_eq!(record["winners"].as_array().unwrap().len(), 1);
+        } else if case != "deadline" {
+            assert_eq!(
+                record["winners"][0]["Result"]["count"],
+                if case == "tie" { 0 } else { 2 }
+            );
+            assert_eq!(record["winners"][1]["Result"]["count"], 1);
+            let update = "UPDATE cohesive.invocations SET history=jsonb_set(history,'{0,value}',$2) WHERE instance=$1";
+            let mut corrupt = record.clone();
+            corrupt["winners"][0]["Result"]["count"] = json!(99);
+            sqlx::query(update)
+                .bind(&owner)
+                .bind(corrupt)
+                .execute(&db.pool)
+                .await
+                .unwrap();
+            assert!(
+                db.dispatch_pending()
+                    .await
+                    .unwrap_err()
+                    .contains("divergent durable join")
+            );
+            sqlx::query(update)
+                .bind(&owner)
+                .bind(record)
+                .execute(&db.pool)
+                .await
+                .unwrap();
+        }
+        assert!(db.dispatch_pending().await.unwrap());
+        let expected = if case == "any" {
+            "Accepted"
+        } else if case == "deadline" {
+            "Failed"
+        } else {
+            "Declined"
+        };
+        assert!(
+            matches!(db.workflow_status(&owner).await.unwrap(),Some(WorkflowStatus::Completed(v)) if v==expected)
         );
     }
 }
@@ -3789,5 +3917,136 @@ async fn live_request_cancellation() {
         db.cancel_workflow(&id, "cancel", "user").await.unwrap();
         assert!(db.pending_request(&id).await.unwrap().is_none());
         assert!(!db.dispatch_pending().await.unwrap());
+    }
+
+    for case in ["normal", "both", "one", "blocked", "missing", "refusal"] {
+        let Admission::Accepted(owner) = db
+            .admit_workflow("payBoth", &format!("group-{case}"), json!({"cents":500}))
+            .await
+            .unwrap()
+        else {
+            panic!()
+        };
+        assert!(db.dispatch_pending().await.unwrap());
+        let children = db.partition_children(&owner).await.unwrap();
+        assert_eq!(children.len(), 2);
+        let mut expected = Vec::new();
+        for (i, (_, child)) in children.iter().enumerate() {
+            let req = db.pending_request(child).await.unwrap().unwrap();
+            let emission = req["emissionId"].as_str().unwrap();
+            if i == 1 && case == "missing" {
+                sqlx::query("UPDATE cohesive.effect_outbox SET event=jsonb_set(event,'{issued}','1'),due_ms=60001 WHERE effect=$1")
+                    .bind(emission).execute(&db.pool).await.unwrap();
+            } else if i == 1 && matches!(case, "one" | "refusal") {
+                db.settle_request(
+                    child,
+                    emission,
+                    "denied",
+                    ("payment/denied", 1),
+                    denied.clone(),
+                )
+                .await
+                .unwrap();
+            } else {
+                let proof = json!({"authorization":child,"cents":req["payload"]["cents"]});
+                db.settle_request(
+                    child,
+                    emission,
+                    "approved",
+                    ("payment/approved", 1),
+                    proof.clone(),
+                )
+                .await
+                .unwrap();
+                expected.push((child, proof));
+            }
+            if i == 0 {
+                if !matches!(case, "normal" | "refusal" | "missing") {
+                    db.cancel_workflow(&owner, "cancel", "user").await.unwrap();
+                }
+                assert!(!db.dispatch_pending().await.unwrap());
+                assert!(db.pending_request(child).await.unwrap().is_none());
+            }
+        }
+        if case == "both" {
+            // Interrupt after the first corrective publication. The second
+            // member must still start on restart while the first is waiting.
+            sqlx::raw_sql("CREATE FUNCTION stop_correction() RETURNS trigger LANGUAGE plpgsql AS $$
+                BEGIN IF NEW.step=1 AND EXISTS(SELECT FROM cohesive.effect_outbox WHERE step=1 AND NOT done)
+                THEN RAISE EXCEPTION 'interrupt correction'; END IF; RETURN NEW; END $$;
+                CREATE TRIGGER stop_correction BEFORE INSERT ON cohesive.effect_outbox
+                FOR EACH ROW EXECUTE FUNCTION stop_correction();")
+                .execute(&db.pool).await.unwrap();
+            assert!(db.dispatch_pending().await.unwrap_err().contains("P0001"));
+            sqlx::query("DROP TRIGGER stop_correction ON cohesive.effect_outbox")
+                .execute(&db.pool)
+                .await
+                .unwrap();
+            assert!(db.pending_request(&children[0].1).await.unwrap().is_some());
+            assert!(db.pending_request(&children[1].1).await.unwrap().is_none());
+        }
+        let fresh = open();
+        assert!(fresh.dispatch_pending().await.unwrap());
+        fresh.pool.close().await;
+        if case == "missing" {
+            assert!(matches!(
+                db.workflow_status(&owner).await.unwrap(),
+                Some(WorkflowStatus::Failed)
+            ));
+            continue;
+        }
+        if case == "refusal" {
+            assert!(db.dispatch_pending().await.unwrap());
+            assert!(
+                matches!(db.workflow_status(&owner).await.unwrap(),Some(WorkflowStatus::Completed(v)) if v=="Refused")
+            );
+            continue;
+        }
+        if case == "normal" {
+            assert!(db.dispatch_pending().await.unwrap());
+            assert!(
+                matches!(db.workflow_status(&owner).await.unwrap(),Some(WorkflowStatus::Completed(v)) if v=="Paid")
+            );
+            continue;
+        }
+        db.cancel_workflow(&owner, "cancel", "user").await.unwrap();
+        for (i, (child, proof)) in expected.into_iter().enumerate() {
+            assert_eq!(db.dispatch_pending().await.unwrap(), i > 0);
+            assert!(!db.dispatch_pending().await.unwrap());
+            let req = db.pending_request(child).await.unwrap().unwrap();
+            assert_eq!(req["contract"]["id"], "payment/release");
+            assert_eq!(req["payload"], proof);
+            let emission = req["emissionId"].as_str().unwrap();
+            if case == "blocked" && i == 0 {
+                db.settle_request(
+                    child,
+                    emission,
+                    "blocked",
+                    ("payment/blocked", 1),
+                    denied.clone(),
+                )
+                .await
+                .unwrap();
+            } else {
+                db.settle_request(child, emission, "reversed", ("payment/reversed", 1), proof)
+                    .await
+                    .unwrap();
+            }
+        }
+        let resumed = open();
+        assert!(resumed.dispatch_pending().await.unwrap());
+        resumed.pool.close().await;
+        if case == "blocked" {
+            assert!(matches!(
+                db.workflow_status(&owner).await.unwrap(),
+                Some(WorkflowStatus::Failed)
+            ));
+        } else {
+            assert!(db.dispatch_pending().await.unwrap());
+            assert!(matches!(
+                db.workflow_status(&owner).await.unwrap(),
+                Some(WorkflowStatus::Cancelled)
+            ));
+        }
     }
 }

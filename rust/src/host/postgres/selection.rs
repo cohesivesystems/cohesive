@@ -140,6 +140,26 @@ impl PostgresApplication {
             .ok_or_else(|| "interaction rejected by registration".into())
     }
 
+    // Register every member of a settlement group in the owner's transaction.
+    pub(super) async fn publish_member(
+        &self,
+        tx: &mut Transaction<'static, Postgres>,
+        instance: &str,
+        request: &OutboundMessage,
+        ms: u64,
+    ) -> Result<()> {
+        Publish {
+            app: self,
+            instance,
+            step: 0,
+            prefix: 0,
+            publication: Publication::Exchange(request, ms, None),
+        }
+        .compute(&mut (), tx)
+        .await?
+        .ok_or("group request rejected".into())
+    }
+
     pub(super) async fn publish_step(
         &self,
         instance: &str,
