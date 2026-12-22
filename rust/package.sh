@@ -22,7 +22,7 @@ export PATH="$out/release:$PATH"
           cohesive subscription "$entry" "$out/$name-subscription.cohesive"
         fi ;;
       freight) continue ;; # Single-request profile consumed by the freight example.
-      availability|configurationsync|cutover|demand|flows|history|interactions|loadsearch|loadsearchcdc|multiplex|picking|protocols|reassignment) continue ;; # Libraries or graph inspection only.
+      availability|configurationsync|cutover|demand|flows|history|interactions|loadsearch|loadsearchcdc|multiplex|picking|protocols|reassignment|tender) continue ;; # Libraries or graph inspection only.
       benchmark) continue ;; # Shared application. Two entry points below.
       benchmarkdeployment) cohesive deployment "$entry" "$out/benchmark.cohesive" ;;
       orderqueries|durablepacking|benchmarkapplication) cohesive build "$entry" "$out/$name.cohesive" ;;
