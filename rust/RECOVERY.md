@@ -1543,7 +1543,18 @@ queue the next intent. On a lost reply, restart with the same store and
 identity. Never allocate a new message ID to retry an uncertain outcome.
 
 Run `python3 -B rust/examples/external_channels.py` from the repository
-root after packaging for the complete counteroffer and approval sequence.
+root after packaging for the counteroffer and approval sequence and the
+[multi-turn negotiation](../lean/design/Protocols.md#negotiate-across-multiple-turns).
+The latter uses `tenderrounds-protocol.cohesive`, `tenderrounds.cohesive`
+and the three `rounds-<role>.cohesive` participant artifacts on fresh stores.
+Run `install-effects` before processing the first offer. The workflow journal
+reserves one open turn per mailbox. Run both participant sync and workflow
+dispatch. A send awaiting a reply has no worker lease or local deadline.
+Check the carrier inbox for a pending request, then the coordinator ticket
+and deadline. The broker must echo the request's exact `replyTo` as
+`inReplyTo` on the revision. Retry a lost sync unchanged. After expiry,
+submit the coordinator timeout and sync again to wake the fallback path.
+A settled turn can survive a dispatcher crash without another network call.
 The [channel design](../lean/design/Protocols.md#external-participant-channels)
 describes which identifiers survive host and adapter changes.
 

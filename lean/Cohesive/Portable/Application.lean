@@ -457,9 +457,11 @@ inductive Workflow.Body : Shape → EnumSchema → Type where
   | done (outcome : Case result) : Body input result
   /-- Authored failure is distinct from an adapter fault. -/
   | fail (outcome : Case result) : Body input result
-  /-- Send through the participant that owns this workflow admission. -/
+  /-- Send through the admitting participant. The optional response
+  carries its contract, sender, receiver, payload shape and fallback. -/
   | sendExchange (target sender receiver : IR.Ref) (fields : Shape)
-      (args : IR.Process.Arguments) (next : IR.Process.Continuation) : Body input result
+      (args : IR.Process.Arguments) (next : IR.Process.Continuation)
+      (reply : Option (IR.Ref × IR.Ref × IR.Ref × Shape × Case result)) : Body input result
   /-- Continue with the projected result of a successful task. -/
   | performInto (action : Workflow.Task input) (field : Option String)
       (name target : String) (missing : Case result) : Body input result

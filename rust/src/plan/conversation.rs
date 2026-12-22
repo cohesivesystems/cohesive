@@ -22,6 +22,8 @@ use super::{
 };
 pub(crate) use history::Cursor;
 #[cfg(unix)]
+pub(crate) use mailbox::TurnProgress;
+#[cfg(unix)]
 pub(crate) use reaction::WaitLookup;
 pub(crate) use reaction::{Reaction, ReactionWork};
 use serde::{Serialize, de::DeserializeOwned};

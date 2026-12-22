@@ -445,9 +445,9 @@ check all branches against every start, including the branches the sample
 price never takes. An HTTP endpoint, JSON Lines method or independent flow
 cannot start this workflow. The sender needs local durable admission.
 
-This profile supports a single response on a path, followed immediately
+A plain `send` ends the interaction for this workflow and must be followed
 by an ordinary return. The response must be enabled by the phase directly
-after the initiating exchange. The carrier never supplies a mailbox key,
+after the initiating exchange or the previous awaited reply. The carrier never supplies a mailbox key,
 ticket or address. The runtime recovers the originating mailbox from
 the admission, checks the workflow against the last settlement group,
 requires the next ticket and copies a matching typed reply address.
@@ -477,8 +477,76 @@ and the workflow journal assigns the identity at the atomic publication cut.
 The [channel crash tests](../../src/Cohesive.Tests/ExecutionKernel/ChannelAtomicAndRequestReplyCutConformanceTests.cs)
 motivate testing both failure of the final mailbox write and loss of the
 remote acknowledgement. A protocol response does not discharge a workflow
-`onRequest` obligation. Multi-turn dialogues in a single workflow and waiting
-for authoritative send settlement remain open.
+`onRequest` obligation. A plain send still returns on local publication.
+
+## Negotiate across multiple turns
+
+[TenderRounds](../Examples/TenderRounds.lean) replaces the carrier's private
+review with a negotiation. Only the initial offer starts the workflow.
+The workflow keeps the original input and each typed response across
+dispatches. Here is the decision after the first revision.
+
+```lean
+let first ← send ask { cents := 21000 } awaiting revised else .declined
+ifBound 21000 <= first.cents then do
+  send Freight.counter { cents := first.cents }
+  return .ok
+else do
+  let finalOffer ← send ask { cents := 20500 } awaiting revised else .declined
+  ifBound 20500 <= finalOffer.cents && first.cents <= finalOffer.cents &&
+      input.cents <= finalOffer.cents then do
+    send Freight.counter { cents := finalOffer.cents }
+    return .ok
+  else do
+    send Freight.decline { reason := "Insufficient revision" }
+    return .declined
+```
+
+The compiler derives the bound record from the response exchange.
+Each `protocolTurn` contributes a `stages` edge and an `awaitsTurn` edge
+to the interaction graph. The linker checks both directions, exact revisions,
+payload schemas and phase transitions. The peer must be able to respond
+on the very next ticket. A subsequent send must be enabled after that
+reply. A second reaction for the same workflow and response is ambiguous.
+
+The carrier publishes its intent and opens the wait in one local PostgreSQL
+transaction. The emission ID doubles as the registration. The broker copies
+the supplied `replyTo` into `inReplyTo`. Neither side needs a workflow ID.
+The registered address changes on every turn, including repeated calls to
+the same peer with the same price. Sending again after a lost HTTP response
+retries the original intent with the original address.
+
+| Confirmed observation | Effect on the workflow |
+| --- | --- |
+| No change or only the outgoing message | Keep waiting. |
+| Matching response on the next ticket | Journal the observation and settle the inbox prefix together. The next dispatch binds the response. |
+| Authority rejects the staged request or consumes the response ticket through another choice or timeout | Record the missed turn and return the declared `else` result. |
+| Invalid address, role, payload or history | Reject the confirmation. Preserve the previous committed state. |
+
+These rules also apply when one poll contains both the outgoing message and
+its response. Replay reads the recorded answer without resending or contacting
+the coordinator. The durable journal is trusted storage. Replay checks the
+step, command prefix, recomputed request, registration, peer, reply address,
+ticket and result shape. An operator with write access to the journal could
+still change a well-typed payload. Separate host and coordinator deployments
+retain their own commit boundaries.
+
+The [C# repeated wait tests](../../src/Cohesive.Tests/ExecutionKernel/ProcessReferenceInterpreterPolicyTests.cs)
+distinguish exact old targets from unscoped delivery to a newly active wait.
+Protocol turns require an exact address throughout. The
+[Durable Task adapter](../../src/adapters/Cohesive.Adapters.DurableTask/DurableTaskSequentialProcessSdk.cs)
+also distinguishes an activation-local signal from delivery to an external
+participant. Here the existing mailbox supplies durable delivery. A local
+activation never waits on a network call.
+
+The current profile admits finite serial workflows with one pending turn per
+participant mailbox. A follow-up send must be in the response continuation,
+possibly inside a branch. Unrelated suspension between a reply and the next
+send, pipelined requests and unbounded loops need further linking rules.
+The coordinator owns expiry. A supervisor must submit the timeout for the
+current ticket. A transport timeout or an idle poll leaves the wait open.
+If the local ticket is already gone before staging, dispatch fails as for
+a plain send. Cancellation cannot retract a committed outgoing intent.
 
 ## Resume a registered workflow
 

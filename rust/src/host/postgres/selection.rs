@@ -135,6 +135,7 @@ impl PostgresApplication {
         step: usize,
         prefix: usize,
         publication: &Publication,
+        last_response: Option<u64>,
     ) -> TaskResult<()> {
         let turn = Publish {
             app: self,
@@ -142,6 +143,7 @@ impl PostgresApplication {
             step,
             prefix,
             publication,
+            last_response,
         };
         execution::execute(&self.pool, &turn)
             .await?
@@ -149,7 +151,9 @@ impl PostgresApplication {
             .ok_or_else(|| {
                 TaskError::Terminal(
                     match turn.publication {
-                        Publication::Exchange(..) => "participant.staleTurn",
+                        Publication::Turn(..) | Publication::Exchange(..) => {
+                            "participant.staleTurn"
+                        }
                         _ => "signal destination rejected delivery",
                     }
                     .into(),
@@ -303,6 +307,7 @@ struct Publish<'a> {
     step: usize,
     prefix: usize,
     publication: &'a Publication,
+    last_response: Option<u64>,
 }
 impl Computation<PgPool> for Publish<'_> {
     type Output = ();
@@ -314,7 +319,7 @@ impl Computation<PgPool> for Publish<'_> {
         let (event, value) = match self.publication {
             Publication::Repeat(value) => ("repeatAcrossActivation", value.clone()),
             Publication::Reply(value) => ("inboundReply", value.clone()),
-            Publication::Exchange(contract, payload) => {
+            Publication::Turn(contract, payload, _) | Publication::Exchange(contract, payload) => {
                 self.app.lock_participant(tx).await?;
                 ("sendExchange", json!([contract, payload]))
             }
@@ -342,10 +347,19 @@ impl Computation<PgPool> for Publish<'_> {
             .await
             .map_err(database)?
             .ok_or("concurrent workflow publication")?;
-        if let Publication::Exchange(contract, payload) = self.publication {
+        if matches!(
+            self.publication,
+            Publication::Turn(..) | Publication::Exchange(..)
+        ) {
             return self
                 .app
-                .stage_exchange(tx, self.instance, contract, payload, &emission)
+                .stage_exchange(
+                    tx,
+                    self.instance,
+                    self.publication,
+                    &emission,
+                    self.last_response,
+                )
                 .await;
         }
         if let Publication::Signal(s) = self.publication {

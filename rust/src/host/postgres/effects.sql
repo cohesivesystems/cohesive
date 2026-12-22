@@ -29,6 +29,10 @@ CREATE UNIQUE INDEX IF NOT EXISTS workflow_delivery ON cohesive.effect_outbox(in
     WHERE delivery_id IS NOT NULL;
 CREATE UNIQUE INDEX IF NOT EXISTS one_suspension ON cohesive.effect_outbox(instance)
     WHERE ordinal=0 AND NOT done;
+-- A role can hold one turn per conversation. The mailbox key includes
+-- the role and conversation instance, independent of the adapter endpoint.
+CREATE UNIQUE INDEX IF NOT EXISTS one_protocol_turn ON cohesive.effect_outbox((event->>'mailbox'))
+    WHERE ordinal=0 AND NOT done AND event ? 'protocolTurn';
 CREATE INDEX IF NOT EXISTS effect_ready ON cohesive.effect_outbox(ready_at,effect)
     WHERE NOT done AND ready_at IS NOT NULL;
 CREATE OR REPLACE FUNCTION cohesive.enqueue_effects() RETURNS trigger

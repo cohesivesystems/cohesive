@@ -2,7 +2,9 @@
 
 [StockReview](StockReview.lean) resumes an existing workflow from a participant message. [Compare notice and typed signal delivery](../design/Protocols.md#resume-a-registered-workflow).
 
-[TenderCarrier](TenderCarrier.lean) binds an incoming protocol message to a private entity transition and a durable workflow that sends a counteroffer or decline. [Run the example](../../rust/RECOVERY.md#commit-an-offer-and-schedule-review).
+[TenderRounds](TenderRounds.lean) negotiates up to two revisions in one durable workflow. [See the turn and replay rules](../design/Protocols.md#negotiate-across-multiple-turns).
+
+[TenderCarrier](TenderCarrier.lean) packages the [carrier model](Shared/Carrier.lean), which binds an incoming protocol message to a private entity transition and a durable workflow that sends a counteroffer or decline. [Run the example](../../rust/RECOVERY.md#commit-an-offer-and-schedule-review).
 
 Put the SDK binaries and Z3 on PATH and run one example from the Lean
 project directory. [Fleet](Fleet.lean) is the smallest externally keyed

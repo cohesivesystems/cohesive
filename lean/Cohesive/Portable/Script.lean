@@ -491,7 +491,17 @@ def sendExchange (target sender receiver : Ref) (fields : Shape) (args : IR.Proc
     Script i r Unit :=
   ⟨fun k label => do
     let next ← edge (k ()) (label ++ "_next")
-    return (label, .sendExchange target sender receiver fields args next)⟩
+    return (label, .sendExchange target sender receiver fields args next none)⟩
+
+/-- Atomically stage the outbound message and open a private wait. Only
+the exact next response binds a value. Other outcomes take the fallback. -/
+def sendAwaiting (target sender receiver : Ref) (fields : Shape) (args : IR.Process.Arguments)
+    (response peer owner : Ref) (row : Shape) (missed : Case r) : Script i r (ResultRef row) :=
+  ⟨fun k label => do
+    let name := label ++ "_reply"
+    let next ← edge (k ⟨name⟩) (label ++ "_next")
+    return (label, .sendExchange target sender receiver fields args
+      { next with output := some ⟨name, response⟩ } (some (response, peer, owner, row, missed)))⟩
 
 /-- Record a durable cut before the next statement. -/
 def checkpoint : Script i r Unit := step .durableCut

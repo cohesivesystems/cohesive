@@ -12,11 +12,13 @@ export PATH="$out/release:$PATH"
   for entry in Examples/*.lean; do
     name="$(basename "$entry" .lean | tr '[:upper:]' '[:lower:]')"
     case "$name" in
-      tendercarrier)
+      tendercarrier|tenderrounds)
+        prefix=tender
+        if [[ "$name" == tenderrounds ]]; then prefix=rounds; fi
         cohesive protocol "$entry" "$out/$name-protocol.cohesive" protocol
         cohesive deployment "$entry" "$out/$name.cohesive"
         for role in broker carrier manager; do
-          cohesive participant "$entry" "$out/tender-$role.cohesive" "$role"
+          cohesive participant "$entry" "$out/$prefix-$role.cohesive" "$role"
         done ;;
       tenderservice) cohesive protocol "$entry" "$out/$name.cohesive" ;;
       demandclassifier|runningdemand|windoweddemand) cohesive computation "$entry" "$out/$name.cohesive" ;;

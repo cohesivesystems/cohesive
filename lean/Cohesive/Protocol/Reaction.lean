@@ -109,6 +109,20 @@ structure ParticipantPlan (M : Type) where
   reactions : List ReactionPlan
   deriving Lean.ToJson
 
+private def checkPort (p : Conversation.Deployment) (port : IR.Process.ExchangePort)
+    (sender : IR.Ref) : Except String Unit := do
+  let some d := p.directions.find? (·.target == port.target) | throw "participant.unknownMessage"
+  unless d.sender == sender && port.sender == d.sender && port.receiver == d.receiver &&
+      port.fields == d.fields do throw "participant.wrongDirection"
+
+private def checkNext (p : Conversation.Deployment) (incoming outgoing : IR.Ref) : Except String Unit := do
+  for phase in p.phases do
+    for (message, outcome) in phase.choices do
+      if message != incoming then continue
+      let .enter next := outcome | throw "participant.noReplyTurn"
+      unless p.phases.any (fun q => q.name == next && q.choices.any (·.1 == outgoing)) do
+        throw "participant.noReplyTurn"
+
 /-- Every destination must resolve inside the application. The participant
 and application must use the very same synchronous PostgreSQL authority. -/
 def ParticipantBinding.lower (b : ParticipantBinding) (app : Application) (resource : String)
@@ -158,26 +172,31 @@ def ParticipantBinding.lower (b : ParticipantBinding) (app : Application) (resou
           (route matches .reply) || (other matches .reply))) then
         throw s!"{r.location}: participant.ambiguousReply"
     plans := plans.push plan
-  -- This profile grants the immediate next turn, never a later occurrence
-  -- of the same exchange. Check every start and every possible send branch.
+  -- Check each path against its actual predecessor. A repeated contract
+  -- may be used at multiple sites but each site owns a distinct continuation.
   for edge in graph.edges do
     let .stages port := edge.use | continue
     let .definition .workflow op := edge.origin | throw "participant.invalidSender"
     if linked.endpoints.any (·.target == op) then throw "participant.exclusiveStart"
-    let some d := b.protocol.directions.find? (·.target == port.target)
-      | throw "participant.unknownMessage"
-    unless d.sender == b.role && port.sender == d.sender && port.receiver == d.receiver &&
-        port.fields == d.fields do throw "participant.wrongDirection"
+    checkPort b.protocol port b.role
     let starts := plans.filter (fun p => p.operation == op && p.resume?.isNone && p.key?.isNone)
     if starts.isEmpty then throw "participant.missingStart"
-    for start in starts do
-      for phase in b.protocol.phases do
-        for (incoming, outcome) in phase.choices do
-          if incoming != start.message then continue
-          let .enter next := outcome | throw "participant.noReplyTurn"
-          unless b.protocol.phases.any (fun p =>
-              p.name == next && p.choices.any (·.1 == port.target)) do
-            throw "participant.noReplyTurn"
+    let turns := (graph.incoming edge.origin).filterMap fun e => match e.use with
+      | .awaitsTurn _ response next => some (next.target, response.target)
+      | _ => none
+    if let .continuation label :: _ := edge.path then
+      if !turns.isEmpty then
+        let some (_, incoming) := turns.find? (·.1 == label) | throw "participant.indirectTurn"
+        checkNext b.protocol incoming port.target
+        continue
+    for start in starts do checkNext b.protocol start.message port.target
+  for edge in graph.edges do
+    let .awaitsTurn sent response _ := edge.use | continue
+    checkPort b.protocol response response.sender
+    unless response.receiver == b.role do throw "participant.invalidReplyPort"
+    if plans.any (fun p => p.message == response.target &&
+        edge.destination == .definition .workflow p.operation) then throw "participant.ambiguousReply"
+    checkNext b.protocol sent response.target
   return ⟨Lean.toJson b.protocol, b.role, plans.toList⟩
 
 open Lean

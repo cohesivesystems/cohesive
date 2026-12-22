@@ -1773,6 +1773,14 @@ pub(in crate::plan) mod process {
         Perform(Task, Box<Self>, Box<Self>),
         #[serde(rename = "performInto")]
         PerformInto(Task, Option<String>, Continuation, String),
+        #[serde(rename = "protocolTurn")]
+        ProtocolTurn(
+            ExchangePort,
+            std::collections::BTreeMap<String, Arg>,
+            Continuation,
+            ExchangePort,
+            String,
+        ),
         #[serde(rename = "return")]
         Return(String),
         #[serde(rename = "rollback")]

@@ -239,3 +239,52 @@ fn workflow_spends_only_its_own_turn_and_preserves_typed_address() {
             .is_none()
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn only_the_addressed_next_occurrence_can_resolve_a_turn() {
+    let f: Json = serde_json::from_str(include_str!("../mailbox_vectors.json")).unwrap();
+    let mailbox: Mailbox = exact(&f["cases"][7]["before"]).unwrap();
+    let mut reply = mailbox.latest.unwrap();
+    let echo = &mut reply.view.messages[0];
+    let mut sent = Intent {
+        ticket: echo.ticket.clone(),
+        input: echo.input.clone(),
+    };
+    let counter = reply.view.send[0].clone();
+    sent.expect_reply(&counter).unwrap();
+    echo.input = sent.input.clone();
+    assert!(matches!(sent.progress(&reply), Ok(TurnProgress::Waiting)));
+    reply.position += 1;
+    // A hidden decision or timeout has consumed the ticket.
+    assert!(matches!(sent.progress(&reply), Ok(TurnProgress::Missed)));
+    let mut answer = Observation {
+        ticket: reply.view.ticket.clone().unwrap(),
+        time_ms: 30,
+        input: Input::Message(Message {
+            id: "response".into(),
+            sender: reply.view.role.clone(),
+            flow: counter,
+            payload: json!({"cents": 20000}),
+            reply_to: None,
+            in_reply_to: Some(Box::new(sent.registration().unwrap().clone())),
+        }),
+    };
+    reply.view.messages.push(answer.clone());
+    assert!(matches!(sent.progress(&reply), Ok(TurnProgress::Received(o)) if o == &answer));
+    answer.ticket.instance_id.push('2');
+    assert!(sent.answer(&answer).is_err());
+    answer.ticket = reply.view.ticket.clone().unwrap();
+    answer.ticket.position += 1;
+    assert!(sent.answer(&answer).is_err());
+    let Input::Message(m) = &mut reply.view.messages[1].input else {
+        panic!()
+    };
+    m.in_reply_to.as_mut().unwrap().registration = "earlier".into();
+    assert!(matches!(sent.progress(&reply), Err(e) if e == "participant.wrongReply"));
+    reply.view.messages.clear();
+    assert!(matches!(sent.progress(&reply), Err(e) if e == "participant.missingEcho"));
+    reply.request.pending = Some(sent.clone());
+    reply.rejection = Some(Rejection::Stale);
+    assert!(matches!(sent.progress(&reply), Ok(TurnProgress::Missed)));
+}

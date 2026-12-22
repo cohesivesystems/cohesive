@@ -474,8 +474,9 @@ scoped syntax:lead atomic(partitionKeyword ident "in") ident "by" ident
 
 private def matchKeyword := Parser.nonReservedSymbol "awaitMatch" (includeIdent := true)
 private def exchangeKeyword := Parser.nonReservedSymbol "send" (includeIdent := true)
-/-- Stage a typed exchange in the conversation that admitted this workflow. -/
-scoped syntax:lead atomic(exchangeKeyword ident projectionFields) : term
+/-- Stage a typed exchange in the admitting conversation. With
+`awaiting`, bind the peer's next response or take the declared exit. -/
+scoped syntax:lead atomic(exchangeKeyword ident projectionFields) (&"awaiting" ident "else" "." ident)? : term
 private def sendKeyword := Parser.nonReservedSymbol "sendSignal" (includeIdent := true)
 /-- The braces delimit an exclusive choice with a required deadline. -/
 scoped syntax:lead atomic(matchKeyword &"retainMs") num "{" workflowArm+ "}" : term
@@ -526,6 +527,10 @@ macro_rules
       Macro.throwErrorAt ms "expected retention of 1 to 86400000 milliseconds"
     let choices ← arms.mapM arm
     `(Workflow.Script.awaitMatch {retentionMs := $ms} [$choices,*])
+  | `(send $e:ident $args:projectionFields awaiting $reply:ident else .$missed:ident) => do
+    `(Workflow.Script.sendAwaiting ($e).target ($e).sender ($e).receiver ($e).fields
+      $(← boundArguments args) ($reply).target ($reply).sender ($reply).receiver ($reply).fields
+      $(← terminal missed))
   | `(send $exchange:ident $args:projectionFields) => do
     `(Workflow.Script.sendExchange ($exchange).target ($exchange).sender ($exchange).receiver
         ($exchange).fields $(← boundArguments args))

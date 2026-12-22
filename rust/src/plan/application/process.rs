@@ -105,7 +105,8 @@ pub(in crate::plan) fn dependencies(
                 visit(yes, calls);
                 return visit(no, calls);
             }
-            Flow::SendExchange(..)
+            Flow::ProtocolTurn(..)
+            | Flow::SendExchange(..)
             | Flow::Request { .. }
             | Flow::SendSignal { .. }
             | Flow::Reply { .. }
@@ -688,6 +689,44 @@ impl<'a> Compiler<'a> {
         Ok(slot)
     }
 
+    fn exchange(
+        &mut self,
+        port: crate::plan::codec::process::ExchangePort,
+        args: BTreeMap<String, Arg>,
+        next: crate::plan::codec::process::Continuation,
+        reply: Option<Box<suspension::Turn>>,
+    ) -> Check<Node> {
+        if !self.durable
+            || self.scope != Scope::Request
+            || self.active.is_some()
+            || next.output.is_some() != reply.is_some()
+        {
+            return Err("participant.invalidSendScope".into());
+        }
+        if !args
+            .values()
+            .all(|v| matches!(v, Arg::Computed(_) | Arg::Bound(_)))
+        {
+            return Err("participant.invalidArguments".into());
+        }
+        let mut fields = Vec::new();
+        self.payload(
+            &port.target.id,
+            &port.fields,
+            &Catalog::new(),
+            args,
+            &mut vec![],
+            Some(&mut fields),
+        )?;
+        self.external = true;
+        Ok(Node::External(Box::new(External::Exchange {
+            port,
+            fields,
+            next: next.target,
+            reply,
+        })))
+    }
+
     fn flow(&mut self, flow: Flow) -> Check<Node> {
         let failed = matches!(flow, Flow::Fail(_));
         let (test, yes, no) = match flow {
@@ -715,35 +754,25 @@ impl<'a> Compiler<'a> {
                 self.active = Some(subjects);
                 return Ok(Node::Rollback(Box::new(handler)));
             }
-            Flow::SendExchange(port, args, next) => {
-                if !self.durable
-                    || self.scope != Scope::Request
-                    || self.active.is_some()
-                    || next.output.is_some()
-                {
-                    return Err("participant.invalidSendScope".into());
+            Flow::SendExchange(port, args, next) => return self.exchange(port, args, next, None),
+            Flow::ProtocolTurn(port, args, next, response, missed) => {
+                let binding = next.output.as_ref().ok_or("participant.invalidReplyPort")?;
+                if port.sender != response.receiver || port.receiver != response.sender {
+                    return Err("participant.invalidReplyPort".into());
                 }
-                if !args
-                    .values()
-                    .all(|v| matches!(v, Arg::Computed(_) | Arg::Bound(_)))
-                {
-                    return Err("participant.invalidArguments".into());
-                }
-                let mut fields = Vec::new();
-                self.payload(
-                    &port.target.id,
-                    &port.fields,
-                    &Catalog::new(),
-                    args,
-                    &mut vec![],
-                    Some(&mut fields),
+                let projection = Projection::record(
+                    binding.name.clone(),
+                    response.fields.clone(),
+                    &response.target,
+                    Some(binding.schema.clone()),
                 )?;
-                self.external = true;
-                return Ok(Node::External(Box::new(External::Exchange {
-                    port,
-                    fields,
-                    next: next.target,
-                })));
+                self.outcomes.insert(missed.clone());
+                let reply = suspension::Turn {
+                    port: response,
+                    projection,
+                    missed,
+                };
+                return self.exchange(port, args, next, Some(Box::new(reply)));
             }
             effect @ (Flow::Timer { .. } | Flow::AwaitMatch { .. } | Flow::SendSignal { .. })
                 if self.scope == Scope::Request && self.active.is_none() =>

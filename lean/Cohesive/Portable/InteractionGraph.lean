@@ -74,6 +74,8 @@ inductive Use where
   | outcome (route : Process.Outcome)
   /-- Stage a message through the admitting participant. -/
   | stages (port : Process.ExchangePort)
+  /-- A response addressed to the exact occurrence of an outbound turn. -/
+  | awaitsTurn (sent : Ref) (port : Process.ExchangePort) (next : Process.Continuation)
   /-- Signal a registered wait via an explicit address. -/
   | sends (address payload : Process.ValuePath)
   /-- An incoming contract that may resume the waiting process. -/
@@ -228,7 +230,10 @@ private def flow (caller : Node) (site : Site) : Process.Flow result → Build U
     flow caller (site.atStep .next) next
   | .invokeProcess target .. => site.add caller .calls (.definition .workflow target)
   | .advance | .done _ | .fail _ => pure ()
-  | .sendExchange port .. => site.add caller (.stages port) (.signal port.target)
+  | .sendExchange port _ next reply => do
+    site.add caller (.stages port) (.signal port.target)
+    if let some (response, _) := reply then
+      site.add (.signal response.target) (.awaitsTurn port.target response next) caller
   | .performInto action .. => task caller site action
   | .perform action yes no => do
     task caller site action
@@ -478,6 +483,8 @@ private def interfaces (app : IR.Application.Definition) (edges : Array Edge)
     | .stages port =>
       output a { boundary := .message b, payload := (messageShape Process.replyDepth port.fields).map .object }
     | .sends .. | .replies .. => output a { boundary := .message b, payload := messageOutput edges a b e.use }
+    | .awaitsTurn _ port _ =>
+      input b { boundary := .message a, payload := (messageShape Process.replyDepth port.fields).map .object }
     | .receivesMessage _ fields .. =>
       input b { boundary := .message a, payload := (messageShape Process.replyDepth fields).map .object }
     | .awaits .. => input b { boundary := .message a, payload := none }

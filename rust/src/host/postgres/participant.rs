@@ -21,6 +21,8 @@ pub(super) struct Receiver {
     runtime: ProtocolRuntime,
     role: String,
     reactions: Vec<Reaction>,
+    #[cfg(unix)]
+    turns: bool,
     pub(super) pin: Json,
 }
 
@@ -54,6 +56,11 @@ impl Receiver {
             runtime,
             role,
             reactions,
+            #[cfg(unix)]
+            turns: app.ops.iter().any(|op| {
+                matches!(&op.action, super::Action::Workflow(w)
+                    if w.exchanges().any(|(_, _, reply)| reply.is_some()))
+            }),
             pin,
         }))
     }
@@ -97,16 +104,24 @@ impl Computation<sqlx::PgPool> for Confirmation<'_> {
                 .settlements
                 .as_mut()
                 .ok_or("participant.wrongOwner")?;
-            let messages = &mailbox
-                .latest
-                .as_ref()
-                .ok_or("participant.missingReply")?
-                .view
-                .messages;
+            let latest = mailbox.latest.as_ref().ok_or("participant.missingReply")?;
+            let messages = &latest.view.messages;
+            #[cfg(unix)]
+            let turn = if receiver.turns {
+                app.confirm_turn(tx, &key, latest).await?
+            } else {
+                None
+            };
             // Order by accepted occurrence, then declaration. Never deliver
             // an outgoing echo. Empty result groups still advance the prefix.
             for observation in &messages[receipts.len()..] {
                 let mut outcomes = Vec::new();
+                #[cfg(unix)]
+                if let Some((position, receipt)) = &turn
+                    && observation.ticket.position == *position
+                {
+                    outcomes.push(receipt.clone());
+                }
                 for handler in &receiver.reactions {
                     let Some(work) = handler.prepare(&app.app, role, observation)? else {
                         continue;
@@ -173,10 +188,16 @@ impl PostgresApplication {
         &self,
         tx: &mut Transaction<'static, Postgres>,
         instance: &str,
-        contract: &Target,
-        payload: &Json,
+        publication: &crate::plan::application::Publication,
         emission: &str,
+        last_response: Option<u64>,
     ) -> Result<Option<()>> {
+        use crate::plan::application::Publication;
+        let (contract, payload, expected) = match publication {
+            Publication::Turn(sent, payload, expected) => (sent, payload, Some(expected)),
+            Publication::Exchange(sent, payload) => (sent, payload, None),
+            _ => return Err("participant.invalidTurn".into()),
+        };
         let receiver = self.receiver()?;
         let runtime = &receiver.runtime;
         let role = &receiver.role;
@@ -197,16 +218,89 @@ impl PostgresApplication {
             .ok_or("participant.missingMailbox")?;
         let digest = current.digest.clone();
         let (id, mut mailbox) = runtime.admitting_mailbox(role, &key, current)?;
-        let Some(intent) =
-            mailbox.workflow_reply(position, instance, contract, payload, emission)?
+        let Some(mut intent) = mailbox.workflow_reply(
+            last_response.unwrap_or(position),
+            instance,
+            contract,
+            payload,
+            emission,
+        )?
         else {
             // The next turn is gone. Roll back the step and let the worker
             // record a definitive failure instead of retrying it forever.
             return Ok(None);
         };
+        if let Some(response) = expected {
+            intent.expect_reply(response)?;
+            // The sender row is never visible as complete before its wait
+            // opens. No worker lease or wall clock can settle this row.
+            let updated = sqlx::query(
+                "UPDATE cohesive.effect_outbox SET event=$2,done=false,resolution=NULL
+                WHERE effect=$1 AND ordinal=0 AND done AND instance=$3",
+            )
+            .bind(emission)
+            .bind(json!({"protocolTurn":intent,"mailbox":key}))
+            .bind(instance)
+            .execute(&mut **tx)
+            .await
+            .map_err(database)?;
+            if updated.rows_affected() != 1 {
+                return Err("participant.missingTurn".into());
+            }
+        }
         runtime.program.stage(&id, role, &mut mailbox, intent)?;
         journal::save(tx, &key, Some(digest), runtime.confirmed_record(&mailbox)?).await?;
         Ok(Some(()))
+    }
+
+    // Only the exact authenticated reply can wake the sender. Settle in
+    // the same transaction as the visible prefix, including any reactions.
+    #[cfg(unix)]
+    async fn confirm_turn(
+        &self,
+        tx: &mut Transaction<'static, Postgres>,
+        key: &str,
+        reply: &SyncReply,
+    ) -> Result<Option<(u64, Json)>> {
+        use conversation::{Intent, TurnProgress};
+        let pending: Option<(String, String, Json)> = sqlx::query_as(
+            "SELECT q.instance,q.effect,q.event->'protocolTurn'
+            FROM cohesive.effect_outbox q JOIN cohesive.invocations i ON i.instance=q.instance
+            WHERE q.ordinal=0 AND NOT q.done AND q.event ? 'protocolTurn' AND q.event->>'mailbox'=$1
+              AND i.outcome IS NULL AND NOT i.failed AND i.cancel_state='none' FOR UPDATE OF i,q",
+        )
+        .bind(key)
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(database)?;
+        let Some((instance, registration, event)) = pending else {
+            return Ok(None);
+        };
+        let intent: Intent = conversation::exact(&event)?;
+        if intent.registration()?.registration != registration {
+            return Err("participant.invalidTurn".into());
+        }
+        let response = match intent.progress(reply)? {
+            TurnProgress::Waiting => return Ok(None),
+            TurnProgress::Missed => None,
+            TurnProgress::Received(o) => Some(o),
+        };
+        sqlx::query("UPDATE cohesive.effect_outbox SET done=true,resolution=$2 WHERE effect=$1")
+            .bind(&registration)
+            .bind(json!(response))
+            .execute(&mut **tx)
+            .await
+            .map_err(database)?;
+        Ok(response.map(|o| {
+            (
+                o.ticket.position,
+                json!({
+                    "workflow": instance,
+                    "registration": registration,
+                    "disposition": "received"
+                }),
+            )
+        }))
     }
 
     // The protocol authenticates an occurrence, never a successor. Hold the

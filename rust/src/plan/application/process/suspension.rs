@@ -12,14 +12,20 @@ pub(crate) const MAX_BLOCKS: usize = 64;
 impl Prepared {
     // Traverse each admitted block once, without following continuation
     // labels. Both handler discovery and receiver binding need every arm.
-    fn external_nodes(&self) -> impl Iterator<Item = &External> {
-        let mut nodes = vec![&self.entry];
-        nodes.extend(self.blocks.values());
+    fn external_sites(&self) -> impl Iterator<Item = (Option<&str>, &External)> {
+        let mut nodes = vec![(None, &self.entry)];
+        nodes.extend(
+            self.blocks
+                .iter()
+                .map(|(name, node)| (Some(name.as_str()), node)),
+        );
         std::iter::from_fn(move || {
-            while let Some(node) = nodes.pop() {
+            while let Some((label, node)) = nodes.pop() {
                 match node {
-                    Node::Decide(_, yes, no) => nodes.extend([yes.as_ref(), no.as_ref()]),
-                    Node::External(effect) => return Some(effect.as_ref()),
+                    Node::Decide(_, yes, no) => {
+                        nodes.extend([(label, yes.as_ref()), (label, no.as_ref())])
+                    }
+                    Node::External(effect) => return Some((label, effect.as_ref())),
                     _ => (),
                 }
             }
@@ -28,18 +34,27 @@ impl Prepared {
     }
 
     #[cfg(feature = "databases")]
-    pub(crate) fn exchanges(&self) -> impl Iterator<Item = &ExchangePort> {
-        self.external_nodes().filter_map(|node| match node {
-            External::Exchange { port, .. } => Some(port),
-            _ => None,
-        })
+    pub(crate) fn exchanges(
+        &self,
+    ) -> impl Iterator<Item = (Option<&str>, &ExchangePort, Option<(&ExchangePort, &str)>)> {
+        self.external_sites()
+            .filter_map(|(label, node)| match node {
+                External::Exchange {
+                    port, reply, next, ..
+                } => Some((
+                    label,
+                    port,
+                    reply.as_ref().map(|r| (&r.port, next.as_str())),
+                )),
+                _ => None,
+            })
     }
 
     #[cfg(feature = "databases")]
     pub(in crate::plan) fn check_receiver(&self, id: &Target, shape: &Shape) -> Check<()> {
         let mut notice = false;
         let mut typed = false;
-        for node in self.external_nodes() {
+        for (_, node) in self.external_sites() {
             match node {
                 External::Wait {
                     plan: Wait::Signal { contract, .. },
@@ -68,7 +83,7 @@ impl Prepared {
         if let Some(finalizer) = &self.finalizer {
             calls.push(finalizer.signature());
         }
-        for effect in self.external_nodes() {
+        for (_, effect) in self.external_sites() {
             match effect {
                 External::Request {
                     contract,
@@ -92,6 +107,13 @@ impl Prepared {
 }
 
 #[cfg_attr(not(all(feature = "databases", unix)), allow(dead_code))]
+pub(super) struct Turn {
+    pub(super) port: ExchangePort,
+    pub(super) projection: Projection,
+    pub(super) missed: String,
+}
+
+#[cfg_attr(not(all(feature = "databases", unix)), allow(dead_code))]
 pub(super) enum External {
     // A local continuation consumes no suspension or journal slot.
     Transfer(String),
@@ -100,6 +122,7 @@ pub(super) enum External {
     Exchange {
         port: ExchangePort,
         fields: Vec<Operand>,
+        reply: Option<Box<Turn>>,
         next: String,
     },
     Send {
@@ -359,14 +382,30 @@ pub(super) fn validate(
                         return Err("recurrence must own the serial entry".into());
                     }
                     External::Match(plan) => plan.link(&available, &mut catalog, follow)?,
-                    External::Exchange { port, fields, next } => {
-                        if !matches!(blocks.get(next), Some(Node::Exit { failed: false, .. })) {
-                            return Err("participant.expectedReturn".into());
-                        }
+                    External::Exchange {
+                        port,
+                        fields,
+                        next,
+                        reply,
+                    } => {
                         for arg in fields {
                             arg.expr.link(&available, input, arg.kind.clone())?;
                         }
                         check_target(&port.target)?;
+                        if let Some(turn) = reply {
+                            check_target(&turn.port.target)?;
+                            available.bind(
+                                &turn.projection.name,
+                                &turn.projection.kind,
+                                None,
+                                (),
+                            )?;
+                        } else if !matches!(
+                            blocks.get(next),
+                            Some(Node::Exit { failed: false, .. })
+                        ) {
+                            return Err("participant.expectedReturn".into());
+                        }
                         follow(next, available)?;
                     }
                     External::Send { payload, next, .. } => {
@@ -574,16 +613,56 @@ impl<'a> Request<'a> {
                     node = &self.program.blocks[target];
                     continue;
                 }
-                External::Exchange { port, fields, next } => {
+                External::Exchange {
+                    port,
+                    fields,
+                    next,
+                    reply,
+                } => {
                     let row = fields
                         .iter()
                         .map(|arg| arg.expr.eval(frame.results.row(), &self.input))
                         .collect::<Check<Row>>()
                         .map_err(invalid)?;
                     let payload = inbound::record(&port.fields, &row).map_err(invalid)?;
-                    let publication = Publication::Exchange(port.target.clone(), payload);
-                    if !journal.replayed(&publication).map_err(invalid)? {
-                        return Ok(Activation::Publish(publication));
+                    if let Some(turn) = reply {
+                        let Some(((prefix, Saved::Turn { sent, response }), rest)) =
+                            journal.saved.split_first()
+                        else {
+                            if !journal.saved.is_empty() {
+                                return Err(invalid("expected protocol turn".into()));
+                            }
+                            return Ok(Activation::Publish(Publication::Turn(
+                                port.target.clone(),
+                                payload,
+                                turn.port.target.clone(),
+                            )));
+                        };
+                        if *prefix != (journal.position)()
+                            || !sent.is_turn(port, &payload, &turn.port.target)
+                        {
+                            return Err(invalid("divergent protocol turn".into()));
+                        }
+                        journal.saved = rest;
+                        let Some(answer) = response else {
+                            if !journal.saved.is_empty() {
+                                return Err(invalid("trailing protocol history".into()));
+                            }
+                            return Ok(Activation::Finished((&turn.missed, false)));
+                        };
+                        let message = sent.answer(answer).map_err(invalid)?;
+                        if message.sender != turn.port.sender {
+                            return Err(invalid("participant.wrongReply".into()));
+                        }
+                        frame
+                            .results
+                            .project(&turn.projection, message.payload.clone())
+                            .map_err(invalid)?;
+                    } else {
+                        let publication = Publication::Exchange(port.target.clone(), payload);
+                        if !journal.replayed(&publication).map_err(invalid)? {
+                            return Ok(Activation::Publish(publication));
+                        }
                     }
                     node = &self.program.blocks[next];
                     continue;
@@ -795,6 +874,10 @@ pub(crate) enum Activation<'a> {
 #[cfg(all(feature = "databases", unix))]
 pub(crate) enum Saved {
     Published(Publication),
+    Turn {
+        sent: Box<crate::plan::conversation::Intent>,
+        response: Option<Box<crate::plan::conversation::Observation>>,
+    },
     Call(Box<Pending>, Observation),
     Match(MatchPlan, String, Snapshot),
     Wait(Wait<i64>, bool, WaitObservation),
@@ -819,6 +902,7 @@ pub(crate) enum Publication {
     Reply(Json),
     Signal(Box<Signal>),
     Exchange(Target, Json),
+    Turn(Target, Json, Target),
 }
 
 #[cfg(all(feature = "databases", unix))]
@@ -832,7 +916,7 @@ impl Serial<'_> {
             || !matches!(prior,Saved::Published(saved) if saved==expected)
         {
             return Err(match expected {
-                Publication::Exchange(..) => "divergent protocol history",
+                Publication::Turn(..) | Publication::Exchange(..) => "divergent protocol history",
                 Publication::Signal(_) => "divergent signal history",
                 Publication::Reply(_) => "divergent reply history",
                 Publication::Repeat(_) => "divergent recurrence history",

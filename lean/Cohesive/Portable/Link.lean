@@ -91,6 +91,7 @@ private structure ContractUse where
   joins : Nat := 0
   tickets : List String := []
   sends : List String := []
+  awaitsTurn : Bool := false
   replies : Bool := false
   receives : Bool := false
 
@@ -377,12 +378,23 @@ private def flow (symbols : Symbols) (scope : Scope) :
   | .fail outcome => do
     modify fun use => { use with outcomes := outcome.id :: use.outcomes }
     return .fail outcome
-  | .sendExchange target sender receiver fields args next => do
-    unless scope.context == .request && next.output.isNone do throw "participant.invalidSendScope"
+  | .sendExchange target sender receiver fields args next reply => do
+    unless scope.context == .request do throw "participant.invalidSendScope"
     unless args.length == fields.names.length do throw "participant.invalidArguments"
     let layout ← ofExcept (lowerWorkflowInput fields)
-    modify fun s => {s with targets := next.target :: s.targets, sends := next.target :: s.sends}
-    return .sendExchange ⟨target, sender, receiver, layout⟩ (← boundArguments args fields) next
+    modify fun s => {s with targets := next.target :: s.targets}
+    let expectation ← match reply, next.output with
+      | none, none => do
+        modify fun s => {s with sends := next.target :: s.sends}
+        pure none
+      | some (ref, peer, owner, row, missed), some binding => do
+        unless binding.schema == ref && binding.name != "input" && Get.validPartition binding.name &&
+            sender == owner && receiver == peer do throw "participant.invalidReplyPort"
+        modify fun s => {s with awaitsTurn := true, outcomes := missed.id :: s.outcomes}
+        let port : IR.Process.ExchangePort := ⟨ref, peer, owner, ← ofExcept (lowerWorkflowInput row)⟩
+        pure (some (port, missed))
+      | _, _ => throw "participant.invalidReplyPort"
+    return .sendExchange ⟨target, sender, receiver, layout⟩ (← boundArguments args fields) next expectation
   | .performInto action field name target missing => do
     unless scope.context == .request do throw "binding requires a serial continuation"
     unless Get.validPartition name && name != "input" do throw "invalid result binding"
@@ -450,7 +462,9 @@ private def replyEdges (live : Debts) :
   | .fork _ _ _ yes no => do
     unless live.isEmpty do throw "cannot fork a reply obligation"
     return (← replyEdges live yes) ++ (← replyEdges live no)
-  | .sendExchange _ _ next => pure [(next.target, live)]
+  | .sendExchange _ _ next _ => do
+    unless live.isEmpty do throw "protocol send with outstanding reply obligation"
+    return [(next.target, live)]
   | .performInto _ _ next _ => do
     unless live.isEmpty do throw "missing result can exit before reply"
     return [(next.target, live)]
@@ -539,7 +553,7 @@ private def lowerWorkflow (symbols : Symbols) :
     for target in use.sends do
       unless blocks.any (fun (label, block) => label == target && (block matches .done _)) do
         throw "participant.expectedReturn"
-    if !use.sends.isEmpty && (w.durability != .required || w.recovery == .restartAttempt ||
+    if (use.awaitsTurn || !use.sends.isEmpty) && (w.durability != .required || w.recovery == .restartAttempt ||
         w.atomicIsolation?.isSome) then throw "participant.requiresJournal"
     if use.replies || !use.tickets.isEmpty then checkReplies entry blocks.toList
     let body ← definition input result entry blocks.toList w.durability w.recovery w.finalizer w.atomicIsolation?

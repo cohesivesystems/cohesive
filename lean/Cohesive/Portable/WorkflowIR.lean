@@ -42,14 +42,14 @@ def Workflow.Iteration.lower : Iteration (Path row text) → Except String (Iter
 
 namespace IR.Process
 
-/-- A workflow requires an exact outgoing direction. The protocol owns
+/-- A workflow requires an exact message direction. The protocol owns
 its delivery requirements and determines when the port is enabled. -/
 structure ExchangePort where
   /-- Versioned message contract. -/
   target : Ref
-  /-- Local role. -/
+  /-- Role originating the request or response. -/
   sender : Ref
-  /-- Intended peer. -/
+  /-- Role receiving the request or response. -/
   receiver : Ref
   /-- Ordered scalar payload. -/
   fields : Wire.Layout
@@ -149,8 +149,10 @@ inductive Flow (result : EnumSchema) where
   | done (outcome : Case result)
   /-- Authored failure, distinct from a runtime fault. -/
   | fail (outcome : Case result)
-  /-- Stage a reply for the conversation that admitted this workflow. -/
+  /-- Stage a message. When a reply port is present, bind its record on
+  the success edge or finish with the supplied outcome on a missed turn. -/
   | sendExchange (port : ExchangePort) (args : Arguments) (next : Continuation)
+      (reply : Option (ExchangePort × Case result))
   /-- Project a present result onto the success edge or exit on absence. -/
   | performInto (action : Task) (field : Option String) (next : Continuation) (missing : Case result)
   /-- Branch on the operation decision. -/

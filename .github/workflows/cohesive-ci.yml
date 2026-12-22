@@ -79,6 +79,7 @@ jobs:
           lake env lean -DwarningAsError=true --run Tests/ProtocolExecution.lean > "$generated"
           diff -u ../rust/src/plan/conversation_vectors.json "$generated"
           lake env lean -DwarningAsError=true Tests/ParticipantApplication.lean
+          lake env lean -DwarningAsError=true Tests/ParticipantTurns.lean
           lake env lean -DwarningAsError=true Tests/ParticipantWait.lean
           lake env lean -DwarningAsError=true --run Tests/Mailboxes.lean > "$generated"
           diff -u ../rust/src/plan/mailbox_vectors.json "$generated"

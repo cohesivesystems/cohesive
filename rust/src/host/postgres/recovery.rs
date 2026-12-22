@@ -489,6 +489,7 @@ impl PostgresApplication {
         .fetch_all(&self.pool)
         .await
         .map_err(database)?;
+        let mut last_response: Option<u64> = None;
         let mut effects = Vec::new();
         for (step, prefix, mut work, action, enabled, registration) in rows {
             if step != effects.len() as i64 {
@@ -508,6 +509,20 @@ impl PostgresApplication {
                             return Err(TaskError::Deferred("divergent recurrence history".into()));
                         }
                         Saved::Published(Publication::Repeat(action))
+                    }
+                    None if work.get("protocolTurn").is_some() => {
+                        use crate::plan::conversation::{self, Intent, Observation};
+                        let sent: Box<Intent> = conversation::exact(&work["protocolTurn"])?;
+                        if sent.registration()?.registration != registration
+                            || last_response.is_some_and(|position| {
+                                position.checked_add(1) != Some(sent.ticket.position)
+                            })
+                        {
+                            return Err(TaskError::Deferred("participant.invalidTurn".into()));
+                        }
+                        let response: Option<Box<Observation>> = conversation::exact(&action)?;
+                        last_response = response.as_ref().map(|o| o.ticket.position);
+                        Saved::Turn { sent, response }
                     }
                     None if work == "sendExchange" => {
                         let (contract, payload) =
@@ -561,8 +576,14 @@ impl PostgresApplication {
                         "workflow observation past internal cut".into(),
                     ));
                 }
-                self.publish_step(instance, effects.len(), position(), &publication)
-                    .await?;
+                self.publish_step(
+                    instance,
+                    effects.len(),
+                    position(),
+                    &publication,
+                    last_response,
+                )
+                .await?;
                 Ok(None)
             }
             Ok(Activation::Match(plan)) => {

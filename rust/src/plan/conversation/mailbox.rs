@@ -220,9 +220,107 @@ impl Program {
     }
 }
 
+// The send receipt is also the registration. Every occurrence carries
+// its own address, including on consecutive uses of the same contract.
+#[cfg(unix)]
+impl Intent {
+    pub(crate) fn expect_reply(&mut self, expected: &Target) -> Check<()> {
+        let Input::Message(request) = &mut self.input else {
+            return Err("participant.invalidTurn".into());
+        };
+        request.reply_to = Some(Box::new(ReplyRoute {
+            protocol: self.ticket.protocol.clone(),
+            message: expected.clone(),
+            registration: request.id.clone(),
+        }));
+        Ok(())
+    }
+
+    pub(crate) fn registration(&self) -> Check<&ReplyRoute> {
+        let Input::Message(request) = &self.input else {
+            return Err("participant.invalidTurn".into());
+        };
+        request
+            .reply_to
+            .as_deref()
+            .filter(|route| {
+                route.registration == request.id && route.protocol == self.ticket.protocol
+            })
+            .ok_or_else(|| "participant.invalidTurn".into())
+    }
+
+    pub(crate) fn is_turn(
+        &self,
+        port: &crate::plan::codec::process::ExchangePort,
+        payload: &Json,
+        expected: &Target,
+    ) -> bool {
+        matches!(&self.input, Input::Message(m)
+            if m.flow == port.target && m.sender == port.sender && &m.payload == payload)
+            && self.registration().is_ok_and(|r| &r.message == expected)
+    }
+
+    pub(crate) fn answer<'a>(&self, answer: &'a Observation) -> Check<&'a Message> {
+        let route = self.registration()?;
+        if answer.ticket.protocol == self.ticket.protocol
+            && answer.ticket.instance_id == self.ticket.instance_id
+            && Some(answer.ticket.position) == self.ticket.position.checked_add(1)
+            && let Input::Message(message) = &answer.input
+            && message.flow == route.message
+            && message.in_reply_to.as_deref() == Some(route)
+        {
+            return Ok(message);
+        }
+        Err("participant.wrongReply".into())
+    }
+
+    // A poll can cover the outbound echo, the response, or both. Only
+    // authoritative progress past the response can establish its absence.
+    pub(crate) fn progress<'a>(&self, reply: &'a SyncReply) -> Check<TurnProgress<'a>> {
+        let route = self.registration()?;
+        if reply.request.pending.as_ref() == Some(self) && reply.rejection.is_some() {
+            return Ok(TurnProgress::Missed);
+        }
+        if !reply
+            .view
+            .messages
+            .iter()
+            .any(|o| o.ticket == self.ticket && o.input == self.input)
+        {
+            return Err("participant.missingEcho".into());
+        }
+        let expected = self
+            .ticket
+            .position
+            .checked_add(1)
+            .ok_or("participant.invalidTurn")?;
+        if reply.position <= expected {
+            return Ok(TurnProgress::Waiting);
+        }
+        if let Some(observation) = reply
+            .view
+            .messages
+            .iter()
+            .find(|o| o.ticket.position == expected)
+            && matches!(&observation.input,Input::Message(m) if m.flow==route.message)
+        {
+            self.answer(observation)?;
+            return Ok(TurnProgress::Received(observation));
+        }
+        Ok(TurnProgress::Missed)
+    }
+}
+
+#[cfg(unix)]
+pub(crate) enum TurnProgress<'a> {
+    Waiting,
+    Received(&'a Observation),
+    Missed,
+}
+
 impl Mailbox {
     // An application-owned workflow can spend only the next ticket after
-    // its own start. Never borrow a later occurrence of the same phase.
+    // its own start or recorded response. Never borrow a later occurrence.
     #[cfg(unix)]
     pub(crate) fn workflow_reply(
         &self,

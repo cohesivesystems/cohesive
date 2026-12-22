@@ -154,48 +154,82 @@ impl Program {
                 method,
             });
         }
-        // A terminal response consumes only the immediate successor of
-        // its own admitting exchange. Check even untaken workflow arms.
+        // Every incoming reply belongs to one specific successor block.
+        // Repeated uses of the same direction are independent occurrences.
         for (slot, op) in app.ops.iter().enumerate() {
             let Action::Workflow(w) = &op.action else {
                 continue;
             };
-            for port in w.exchanges() {
-                let d = self
-                    .directions
-                    .get(&port.target)
-                    .ok_or("participant.unknownMessage")?;
-                if d.sender != *role
-                    || d.sender != port.sender
-                    || d.receiver != port.receiver
-                    || d.fields != port.fields
+            let mut turns = BTreeMap::new();
+            for (_, port, reply) in w.exchanges() {
+                self.check_port(port, role)?;
+                if let Some((response, next)) = reply {
+                    self.check_port(response, &port.receiver)?;
+                    self.check_next(&port.target, &response.target)?;
+                    if specs.iter().any(|s| {
+                        s.message == response.target
+                            && s.operation.id == op.id
+                            && s.operation.revision == op.revision
+                    }) {
+                        return Err("participant.ambiguousReply".into());
+                    }
+                    turns.insert(next, &response.target);
+                }
+            }
+            for (label, port, _) in w.exchanges() {
+                if let Some(label) = label
+                    && !turns.is_empty()
                 {
-                    return Err("participant.wrongDirection".into());
+                    self.check_next(
+                        turns.get(label).ok_or("participant.indirectTurn")?,
+                        &port.target,
+                    )?;
+                    continue;
                 }
                 let mut starts = out.iter().filter(|r| r.start() == Some(slot)).peekable();
                 if starts.peek().is_none() {
                     return Err("participant.missingStart".into());
                 }
                 for start in starts {
-                    for (incoming, next) in self.phases.values().flat_map(|p| &p.choices) {
-                        if incoming != &start.direction {
-                            continue;
-                        }
-                        let Next::Enter { phase } = next else {
-                            return Err("participant.noReplyTurn".into());
-                        };
-                        if !self.phases[phase]
-                            .choices
-                            .iter()
-                            .any(|(id, _)| id == &port.target)
-                        {
-                            return Err("participant.noReplyTurn".into());
-                        }
-                    }
+                    self.check_next(&start.direction, &port.target)?;
                 }
             }
         }
         Ok(out)
+    }
+
+    fn check_port(
+        &self,
+        port: &crate::plan::codec::process::ExchangePort,
+        sender: &Target,
+    ) -> Check<()> {
+        let d = self
+            .directions
+            .get(&port.target)
+            .ok_or("participant.unknownMessage")?;
+        if d.sender != *sender
+            || d.sender != port.sender
+            || d.receiver != port.receiver
+            || d.fields != port.fields
+        {
+            return Err("participant.wrongDirection".into());
+        }
+        Ok(())
+    }
+
+    fn check_next(&self, from: &Target, to: &Target) -> Check<()> {
+        for (incoming, next) in self.phases.values().flat_map(|p| &p.choices) {
+            if incoming != from {
+                continue;
+            }
+            let Next::Enter { phase } = next else {
+                return Err("participant.noReplyTurn".into());
+            };
+            if !self.phases[phase].choices.iter().any(|(id, _)| id == to) {
+                return Err("participant.noReplyTurn".into());
+            }
+        }
+        Ok(())
     }
 }
 
