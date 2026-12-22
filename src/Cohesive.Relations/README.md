@@ -505,7 +505,7 @@ Omit the capture callback to detach input when replacing an owner. For
 example, a caller can reuse the depot array before tick 10 without
 changing which depot receives the vehicle. The SDK compiles a copier
 once per value type from inferred CLR result shape metadata. It copies
-stored properties recursively, skips computed root getters and preserves
+stored properties recursively, skips computed getters at every depth and preserves
 nulls. The consumer receives its own mutable snapshot.
 
 Supported inputs include scalar leaves, one-dimensional arrays, List,
@@ -522,6 +522,40 @@ boundaries cost logarithmic time plus capture and consumer work. Reads
 use the aggregate directly. Callbacks must not reenter. If a consumer
 throws, discard both window and aggregate because external mutations
 cannot be undone. The window is in memory and provides no durable replay.
+
+### Select among overlapping intervals
+
+For each store, show the newest active promotion to staff. Shoppers
+see the newest approved promotion. Both feeds share one captured row
+and one clock. The callbacks receive null when no offer qualifies.
+
+```csharp
+var staff = new Dictionary<int, Offer?>();
+var shop = new Dictionary<int, Offer?>();
+var offers = new LatestWindow<int, string, Offer>(StringComparer.Ordinal)
+    .Select((store, offer) => staff[store] = offer)
+    .Select((store, offer) => shop[store] = offer, where: o => o.Approved);
+offers.Replace(7, "spring", new Offer("sale", true), 0, 20);
+offers.Replace(7, "flash", new Offer("preview", false), 5, 10);
+offers.AdvanceTo(5);  // staff see preview, shoppers see sale
+offers.AdvanceTo(10); // both see sale
+
+sealed record Offer(string Label, bool Approved);
+```
+
+The group and id together identify a replaceable interval. Pass null
+to cancel it. Each selection filters active rows before choosing the
+greatest start tick, breaking ties by lowest id under the supplied
+total order. Use stable keys and an order consistent with id equality.
+A correction can reveal an earlier winner. Advancing the clock emits
+only the final winner per changed group and selection. An edit replacing
+the winning row counts as a change even if its fields compare equal.
+
+Register selections before use. Each maintains a sorted set per active
+group. Updates touch only changed or due rows and their group indexes.
+Use pure predicates and treat shared snapshots as read-only. Supply
+a custom capture for unsupported types. As with IncrementalWindow,
+serialize calls and rebuild all consumers after callback failure.
 
 ### Derive membership from a relation clock
 

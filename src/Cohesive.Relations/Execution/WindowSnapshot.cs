@@ -19,8 +19,7 @@ internal static class WindowSnapshot<T> where T : class
         {
             try
             {
-                var builder = new ClrShapeGraphBuilder();
-                builder.InferResultProperties(root);
+                var builder = new ClrShapeGraphBuilder { InferNestedResults = true };
                 shape = builder.AddShape(root).BuildResult();
             }
             catch (InvalidOperationException error)

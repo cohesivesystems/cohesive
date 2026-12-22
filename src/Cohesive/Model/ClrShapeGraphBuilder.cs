@@ -324,6 +324,10 @@ public sealed class ClrShapeGraphBuilder
             fieldIdentityOrigins: fieldIdentityOrigins.ToImmutableDictionary());
     }
 
+    // Only for graphs consisting entirely of output snapshots. Mixed input/output
+    // graphs retain the opt-in convention on individual result types.
+    internal bool InferNestedResults { get; init; }
+
     Dictionary<Type, ClrPropertyShapeMetadata[]>? resultProperties;
 
     // Only inferred output DTOs opt in. Keep the shared reflection cache, input
@@ -374,6 +378,7 @@ public sealed class ClrShapeGraphBuilder
                 continue;
             }
 
+            if (InferNestedResults) InferResultProperties(current);
             var properties = PropertiesFor(current);
             if (properties.Length == 0)
             {
