@@ -18,6 +18,17 @@ public sealed class LatestWindow<TGroup, TId, TValue>
     readonly List<Selection> selections = [];
     readonly IComparer<Entry> order;
     bool started, busy, failed;
+    CorrectionsState? corrections;
+
+    // Keep original intervals separate from effective values. Resolve each touched pair
+    // once, after all layers have crossed the same clock boundary.
+    sealed class CorrectionsState
+    {
+        public readonly Dictionary<(TGroup, TId), Entry> Bases = [];
+        public readonly HashSet<(TGroup, TId)> Changed = [];
+        public readonly List<Func<(TGroup, TId), TValue, TValue>> Layers = [];
+        public readonly List<Action<long>> Clocks = [];
+    }
 
     /// <summary>Capture supported DTOs automatically, or supply a stable custom snapshot.</summary>
     public LatestWindow(IComparer<TId> tieBreak, long initialTick = 0, Func<TValue, TValue>? capture = null)
@@ -29,19 +40,72 @@ public sealed class LatestWindow<TGroup, TId, TValue>
             var start = b.From.CompareTo(a.From);
             return start != 0 ? start : tieBreak.Compare(a.Id, b.Id);
         });
-        clock = new(Change, row => row with
+        clock = new(BaseChanged, row => row with
         {
             Value = capture(row.Value) ?? throw new InvalidOperationException("A snapshot cannot be null.")
         }, initialTick);
     }
 
     /// <summary>Subscribe to winner replacements, including null on loss of the final eligible row.</summary>
-    public LatestWindow<TGroup, TId, TValue> Select(Action<TGroup, TValue?> replace, Func<TValue, bool>? where = null)
+    public LatestWindow<TGroup, TId, TValue> Select(Action<TGroup, TValue?> replace, Func<TValue, bool>? where)
+        => Select(replace, where, null);
+
+    /// <summary>Filter candidates with where, then suppress a winner with afterSelection without fallback.</summary>
+    public LatestWindow<TGroup, TId, TValue> Select(Action<TGroup, TValue?> replace,
+        Func<TValue, bool>? where = null, Func<TValue, bool>? afterSelection = null)
     {
         ArgumentNullException.ThrowIfNull(replace);
         if (started) throw new InvalidOperationException("Register selections before using the window.");
-        selections.Add(new(order, replace, where));
+        selections.Add(new(order, replace, where, afterSelection));
         return this;
+    }
+
+    /// <summary>Attach an independently ranked correction layer before writing. Active layers
+    /// transform captured base values in registration order without changing identity or rank.</summary>
+    /// <remarks>Use a pure merge function and treat snapshots as immutable. An edit can precede
+    /// the base and survives its removal. Only the parent advances time.</remarks>
+    public EffectiveCorrections<TGroup, TId, TRevision, TEdit> Corrections<TRevision, TEdit>(
+        IComparer<TRevision> tieBreak, Func<TValue, TEdit, TValue> merge, Func<TEdit, TEdit>? capture = null)
+        where TRevision : notnull where TEdit : class
+    {
+        ArgumentNullException.ThrowIfNull(merge);
+        if (started) throw new InvalidOperationException("Register corrections before using the window.");
+        var edits = new LatestWindow<(TGroup, TId), TRevision, TEdit>(tieBreak, Tick, capture);
+        var state = corrections ??= new();
+        Dictionary<(TGroup, TId), TEdit> current = [];
+        edits.Select((key, edit) =>
+        {
+            if (edit is null) current.Remove(key);
+            else current[key] = edit;
+            state.Changed.Add(key);
+        });
+        state.Clocks.Add(edits.AdvanceTo);
+        state.Layers.Add((key, value) => current.TryGetValue(key, out var edit)
+            ? merge(value, edit) ?? throw new InvalidOperationException("A correction must return a value.")
+            : value);
+        return new((group, id, revision, edit, from, until) =>
+        {
+            Enter();
+            try
+            {
+                edits.Replace((group, id), revision, edit, from, until);
+                Flush();
+            }
+            catch when (edits.failed) { failed = true; throw; }
+            finally { busy = false; }
+        });
+    }
+
+    void BaseChanged((TGroup, TId) key, Entry? next)
+    {
+        if (corrections is null)
+        {
+            Change(key, next);
+            return;
+        }
+        if (next is null) corrections.Bases.Remove(key);
+        else corrections.Bases[key] = next;
+        corrections.Changed.Add(key);
     }
 
     /// <summary>Replace one interval or cancel it with null. Endpoints are ignored for cancellation.</summary>
@@ -65,6 +129,11 @@ public sealed class LatestWindow<TGroup, TId, TValue>
         try
         {
             clock.AdvanceTo(tick);
+            if (corrections is not null)
+            {
+                try { foreach (var advance in corrections.Clocks) advance(tick); }
+                catch { failed = true; throw; }
+            }
             Flush();
         }
         finally { busy = false; }
@@ -96,12 +165,28 @@ public sealed class LatestWindow<TGroup, TId, TValue>
     {
         try
         {
+            if (corrections is not null)
+            {
+                foreach (var key in corrections.Changed)
+                {
+                    if (!corrections.Bases.TryGetValue(key, out var basis))
+                    {
+                        if (active.ContainsKey(key)) Change(key, null);
+                        continue;
+                    }
+                    var value = basis.Value;
+                    foreach (var layer in corrections.Layers) value = layer(key, value);
+                    Change(key, basis with { Value = value });
+                }
+                corrections.Changed.Clear();
+            }
             foreach (var selection in selections) selection.Flush();
         }
         catch { failed = true; throw; }
     }
 
-    sealed class Selection(IComparer<Entry> comparer, Action<TGroup, TValue?> publish, Func<TValue, bool>? eligible)
+    sealed class Selection(IComparer<Entry> comparer, Action<TGroup, TValue?> publish, Func<TValue, bool>? eligible,
+        Func<TValue, bool>? afterSelection)
     {
         readonly Dictionary<TGroup, SortedSet<Entry>> groups = [];
         readonly Dictionary<TGroup, Entry?> before = [];
@@ -125,7 +210,13 @@ public sealed class LatestWindow<TGroup, TId, TValue>
             foreach (var (group, previous) in before)
             {
                 var winner = groups.GetValueOrDefault(group)?.Min;
-                if (!ReferenceEquals(previous, winner)) publish(group, winner?.Value);
+                if (ReferenceEquals(previous, winner)) continue;
+                if (afterSelection != null)
+                {
+                    if (winner != null && !afterSelection(winner.Value)) winner = null;
+                    if (winner == null && (previous == null || !afterSelection(previous.Value))) continue;
+                }
+                publish(group, winner?.Value);
             }
             before.Clear();
         }

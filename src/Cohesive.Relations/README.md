@@ -797,3 +797,63 @@ reports admit every candidate and unknown names are rejected. The compiler
 separates reports with different eligibility into independent groups.
 Each resulting plan is ordinary v1 or v2 IR and can be serialized on its
 own. The fragment has no clock or runtime state.
+
+### Filter winners and apply effective corrections
+
+Use `eligible` to remove candidates **before** selection. Use
+`afterSelection` to hide a winner without falling back. Both dictionaries
+take outer-row predicates by report name. The compiler combines the
+second predicate with the fragment's parent filter and splits groups
+where policies differ. Both filters survive version 2 plan serialization.
+
+For example, the public report below ranks approved promotions. A
+temporarily hidden promotion still wins but contributes no products.
+The preview report has no such restrictions. Reuse the Store, Product
+and coverage fragment from the previous example.
+
+```csharp
+var query = new DifferentialQuery<Listing, Product>();
+var plan = query.DefineLatest(coverage, x => x.Store, x => x.Id,
+    clock => x => x.From <= clock.Value && clock.Value < x.Until,
+    eligible: new Dictionary<string, Expression<Func<Listing, bool>>>
+        { ["public"] = x => x.Approved },
+    afterSelection: new Dictionary<string, Expression<Func<Listing, bool>>>
+        { ["public"] = x => !x.Hidden });
+var run = new LatestDifferentialExecution<int, string, Listing, Product>(plan);
+var edits = run.Corrections<string, Review>(StringComparer.Ordinal,
+    (basis, edit) => basis with { Approved = edit.Approved, Hidden = edit.Hidden });
+edits.Replace(7, "sale", "audit", new Review(true, true), 3, 6);
+run.Replace(new Listing("sale", new Store(7, [new Product("fruit")]), 0, 10, true, false));
+run.AdvanceTo(4);
+edits.Remove(7, "sale", "audit");
+
+sealed record Listing(string Id, Store Store, long From, long Until, bool Approved, bool Hidden);
+sealed record Review(bool Approved, bool Hidden);
+```
+
+Imperative windows expose the same correction API. Each selection has
+its own candidate and winner predicates.
+
+```csharp
+var window = new LatestWindow<int, string, Listing>(StringComparer.Ordinal)
+    .Select((store, winner) => Console.WriteLine(winner?.Id),
+        where: x => x.Approved, afterSelection: x => !x.Hidden);
+var edits = window.Corrections<string, Review>(StringComparer.Ordinal,
+    (basis, edit) => basis with { Approved = edit.Approved, Hidden = edit.Hidden });
+```
+
+Register layers before the first write or advance. Within each layer,
+`Replace(group, candidateId, revisionId, edit, from, until)` addresses one
+revision. Use null or Remove to retract it. Active revisions use half-open
+intervals. Latest start wins, then lowest revision by the supplied comparer.
+Revisions can precede the base and survive its removal. Only an active
+base contributes. Advance the parent clock alone. A jump resolves all
+layers before publishing at most one visible change per group and selection.
+
+Each layer merges its winning edit in registration order, starting from
+the original captured base. The result enters selection at the original
+rank. Differential merges must preserve the owner, candidate id and
+interval. Use pure total functions over immutable snapshots. Default
+capture copies supported DTOs, or pass a custom capture. Discard the
+execution after merge or consumer failure. Corrections and merge delegates
+are runtime state. Register them again when opening a serialized plan.
