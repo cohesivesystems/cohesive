@@ -48,7 +48,7 @@ private def processNames : List Name :=
    ``Process.Compensation, ``Process.Outcome, ``Process.Disposition, ``Process.MissingTarget,
    ``Process.AwaitSource, ``Process.Clause, ``Process.AwaitPolicy, ``Process.Purpose,
    ``Process.Ownership, ``Process.Child, ``Process.PartitionFailure, ``Process.Partitions,
-   ``Process.LoopState, ``Process.Recurrence, ``Process.ScheduledBranch, ``Process.Effect,
+   ``Process.PolicyValue, ``Process.LoopState, ``Process.Recurrence, ``Process.ScheduledBranch, ``Process.Effect,
    ``Process.Recovery, ``Workflow.Iteration, ``Wire.Program.Arg, ``Wire.Program.Task,
    ``Wire.Program.Branch, ``Wire.Program.Join, ``Wire.Program.Flow, ``Wire.Program.Process,
    ``Schedule.Observation, ``Schedule.Table, ``Schedule.EffectPolicy, ``Schedule.Idempotency,
@@ -137,6 +137,8 @@ private partial def rustType (e : Expr) (params : Array Expr := #[]) : MetaM Str
   if e.isConstOf ``String || e.isConstOf ``Schedule.Phase then return "String"
   if e.isConstOf ``Process.Ref then return "Target"
   if e.isConstOf ``Bool then return "bool"
+  -- Process.Computation erases the Lean scalar index using Wire.expression.
+  if e.isConstOf ``Process.Computation then return "Expr<Vec<String>>"
   if e.isConstOf ``Wire.Program.Arguments then return "std::collections::BTreeMap<String, Arg>"
   if e.isAppOfArity ``Option 1 then return "Option<" ++ (← rustType e.appArg! params) ++ ">"
   if e.isConstOf ``Wire.Placement.RootedTable then return "crate::plan::codec::placement::RootedTable"
@@ -277,6 +279,7 @@ private def recordFields (env : Environment) (info : InductiveVal) : MetaM (Arra
 
 private def operand (parent ctor : Name) (ty result : Expr) (params : Array Expr) : MetaM String := do
   if ty == result then return "Box<Self>"
+  if ty.isConstOf ``Process.Partitions then return "Box<Partitions>"
   if parent == ``Wire.Program.Flow then
     let param := params[0]?
     if some ty == param then return "Box<Self>"
@@ -300,9 +303,9 @@ private def variantName (parent : Name) (tag : String) : String :=
   else if parent == ``Process.Arbitration then name.replace "ThenBranchIdentity" "ThenId"
   else name
 
-private def variant (parent ctor : Name) : MetaM String := do
+private def variantPayload (parent ctor : Name) (visibility : String := "") : MetaM String := do
   let c ← getConstInfoCtor ctor
-  let payload ← forallTelescope c.type fun xs result => do
+  forallTelescope c.type fun xs result => do
     let params := xs.extract 0 c.numParams
     let mut args := #[]
     for arg in xs[c.numParams:] do
@@ -314,9 +317,16 @@ private def variant (parent ctor : Name) : MetaM String := do
     -- Match Lean's derived ToJson distinction between named constructor
     -- arguments and positional operands. Schema variants predate deriving.
     if (nativeName parent || placementNames.contains parent) && args.all (fun a => !a.1.hasMacroScopes) then
-      let fields := args.toList.map fun (key, ty) => member parent key ty ""
+      let fields := args.toList.map fun (key, ty) => member parent key ty visibility
       return " {\n" ++ String.intercalate "\n" fields ++ "\n}"
     return "(" ++ String.intercalate ", " (args.toList.map Prod.snd) ++ ")"
+
+-- The scheduler and workflow interpreter use the same named recurrence
+-- payload. Box it in both readers to keep the expression trees off the stack.
+private def variant (parent ctor : Name) : MetaM String := do
+  let payload ← if ctor == ``Process.Effect.repeatAcrossActivation then
+      pure "(Box<Repeat>)"
+    else variantPayload parent ctor
   let tag :=
     if ctor == ``Transition.Trigger.nullValue then Wire.triggerTag .nullValue
     else if ctor == ``Transition.Trigger.missing then Wire.triggerTag .missing
@@ -389,7 +399,7 @@ private def declaration (n : Name) : MetaM String := do
   -- Derive supported scheduler instructions from Effect. Each interpreter
   -- checks its own subset before admission.
   if n == ``Wire.Program.Flow then
-    ctors := ctors ++ [``Process.Effect.durableCut, ``Process.Effect.timer, ``Process.Effect.awaitMatch,
+    ctors := ctors ++ [``Process.Effect.repeatAcrossActivation, ``Process.Effect.durableCut, ``Process.Effect.timer, ``Process.Effect.awaitMatch,
       ``Process.Effect.request, ``Process.Effect.emitEvent]
   if n == ``Capability && ctors != info.ctors then
     throwError "declare capabilities in wire token order"
@@ -519,12 +529,14 @@ elab "rustCodecs%" : term => do
     "use super::{Direction, Target};\nuse serde::{Deserialize, Serialize};\n" ++
     "pub(in crate::plan) const VERSION: &str = " ++ reprStr Wire.Placement.version ++ ";\n\n" ++
     String.intercalate "\n" placement ++ "}\n"
+  let repeatFields ← liftMetaM (variantPayload ``Process.Effect ``Process.Effect.repeatAcrossActivation "pub(in crate::plan) ")
+  let repeatRecord := "#[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]\n#[serde(deny_unknown_fields)]\npub(crate) struct Repeat" ++ repeatFields ++ "\n"
   let native := "#[cfg(feature = \"host\")]\npub(in crate::plan) mod process {\n" ++
     "use super::{EnumSchema, Expr, Refinements, Shape, Target, Isolation, WorkflowDurability};\nuse serde::{Deserialize, Serialize};\n\n" ++
     "pub(in crate::plan) const REQUEST_PROFILE: &str = " ++ reprStr Wire.requestProfile ++ ";\n" ++
     "pub(in crate::plan) const REQUEST_STAGES: [&str; 3] = [" ++
     String.intercalate ", " ([Wire.startMethod, Wire.successMethod, Wire.failureMethod].map reprStr) ++
-    "];\n\n" ++ String.intercalate "\n" process ++ "}\n"
+    "];\n\n" ++ String.intercalate "\n" (repeatRecord :: process) ++ "}\n"
   return toExpr ("// Generated by lean/Codegen/Codecs.lean. Do not edit.\n" ++
     "use serde::{Deserialize, Serialize};\n\n" ++ frameConstants ++ "\n" ++
     String.intercalate "\n" declarations ++ "\n" ++ native ++ "\n" ++ pins ++ "\n" ++ journal ++ "\n" ++ planner ++ "\n" ++ runtime ++ "\n" ++ infra)

@@ -150,12 +150,13 @@ Without state it checks the guard first. A repeat limit of two therefore
 permits three body executions with state and two without. Each command
 commits independently, including before exhaustion or stalling.
 
-At the decision, read the guard, progress and next value against the old
-binding. The first applicable rule wins.
+At a returning decision, evaluate the next state first, then the guard.
+Both use the current bindings. A failed next-state expression fails the
+task even when the guard would have completed the workflow.
 
 1. A false guard completes, even at the limit.
 2. A spent repeat budget selects the exhaustion exit.
-3. The first observation or a changed value resets the unchanged count to
+3. Evaluate progress against the same bindings. The first observation or a changed value resets the unchanged count to
    zero. Exceeding the unchanged allowance selects the stall exit.
 4. Record the next state, observed progress, unchanged count, repeat count
    and history position. Resume the same named body on the next activation.
@@ -165,10 +166,9 @@ of serial tasks and predicates, and distinct terminal completion, exhaustion
 and stall blocks. A body can exit early. Every return to the decision must
 match its full policy and targets. The body can suspend for a scoped request.
 Other nested suspensions, joins and atomic scopes are unsupported. Choose 1–64 repeats and an unchanged
-allowance from zero through one less than the repeat budget. Use a direct
-Boolean, integer or text input for the initial state. Subsequent selectors
-can read those fields, the current scalar state or a [captured value](#captured-values).
-The guard must be Boolean. Arbitrary expression updates are unsupported. The [pre-test loop](#bounded-iteration) retains its separate semantics.
+allowance from zero through one less than the repeat budget. The guard must be Boolean.
+State and progress may use direct paths or [scalar expressions](#recurrence-expressions).
+The [pre-test loop](#bounded-iteration) retains its separate semantics.
 
 Install the effects journal and use one dispatcher. Each completed internal
 cut occupies ordinal zero in the existing outbox. Replay checks the captured
@@ -186,6 +186,36 @@ export COHESIVE_STORAGE_TEST_MODEL="$(mktemp -d)/recurrence.cohesive"
 ```
 
 See the [process inventory](../lean/design/ProcessParity.md) for the other targets.
+
+### Recurrence expressions
+
+[DurablePolicy](../lean/Examples/DurablePolicy.lean) reserves increasing
+quantities. With offset zero, ceiling three and twenty units available,
+it reserves one, two and three units. The two checkpoints carry quantities
+two and three, with projected stock balances of nineteen and seventeen.
+
+```lean
+initial := policyExpr% (item.offset + 1)
+next := policyExpr% (units + 1)
+```
+
+```lean
+continueWhen := policyExpr% (units + 1 <= item.ceiling && units + 1 <= remaining - units)
+progress := policyExpr% (remaining - units)
+```
+
+Initialization and stateless policies can read workflow input. A returning
+stateful policy can also read the current scalar state and captures present
+on every returning path. Arithmetic uses checked signed 64-bit integers.
+Accepted request receipts remain opaque. Only the next state survives a cut.
+
+Use a fresh database as above to check recovery after the second reservation.
+
+```sh
+export COHESIVE_STORAGE_TEST_MODEL="$(mktemp -d)/policy.cohesive"
+(cd lean && lake build Examples.DurablePolicy && ../rust/target/debug/cohesive deployment Examples/DurablePolicy.lean "$COHESIVE_STORAGE_TEST_MODEL")
+(cd rust && cargo test --locked --features databases --lib live_policy_expressions -- --ignored)
+```
 
 ### Captured values
 
@@ -248,8 +278,8 @@ Lean checks the query selector against the projection. Rust checks the
 binding names, scalar types, receipt contracts and availability on every
 path back to the decision before admission. A repeat clears the local names.
 Only the selected next state carries forward. The scoped request still sends
-the immutable workflow input. Recurrence state, progress and continuation
-predicates still select scalar paths.
+the immutable workflow input. Recurrence expressions use the same
+scalar evaluator as command arguments.
 
 At most 64 combined request and repeat records may be needed along any path,
 including requests during state initialization. Each completed capture adds

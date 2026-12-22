@@ -1,4 +1,4 @@
-import Cohesive.Portable.IR
+import Cohesive.Portable.TransitionWire
 
 /-!
 # Process policies and adapter instructions
@@ -283,12 +283,49 @@ structure Partitions where
   capacity : Option ValuePath := none
   deriving Lean.ToJson, BEq
 
+/-- Use the shared scalar evaluator with recorded values and immutable input. -/
+def boundField (p : ValuePath) : Wire.Expr (List String) :=
+  if p.binding == "input" then .command p.fields else .entity (p.binding :: p.fields)
+
+/-- Preserve the result index until the wire projection. -/
+inductive Computation where
+  | expr {k : Scalar} (term : Expression ValuePath k)
+
+instance : BEq Computation where
+  beq
+    | .expr (k := k) a, .expr (k := l) b => if h : l = k then a == (h ▸ b) else false
+
+instance : Lean.ToJson Computation where
+  toJson
+    | .expr e => Lean.toJson (Wire.expression boundField e)
+
+/-- Preserve the original path encoding for pinned policies. A computation
+uses the default, empty path and supplies its own explicit operands. -/
+structure PolicyValue extends ValuePath where
+  /-- Pure expression, checked in the incoming token environment. -/
+  computed? : Option Computation := none
+  deriving Lean.ToJson, BEq
+
+instance : Coe ValuePath PolicyValue := ⟨fun p => {toValuePath := p}⟩
+
+/-- Dependencies of an expression, including both arms of a choice. -/
+private def PolicyValue.inputs (v : PolicyValue) : List ValuePath :=
+  match v.computed? with
+  | none => [v.toValuePath]
+  | some (.expr e) => paths e
+where
+  paths : {k : Scalar} → Expression ValuePath k → List ValuePath
+    | _, .lit _ => []
+    | _, .field p => [p]
+    | _, .eq a b | _, .le a b | _, .both a b | _, .add a b | _, .sub a b => paths a ++ paths b
+    | _, .choose p a b => paths p ++ paths a ++ paths b
+
 /-- Optional loop-carried value with one contract across activations. -/
 structure LoopState where
   /-- Initial value. -/
-  initial : ValuePath
+  initial : PolicyValue
   /-- Next value, selected at each recurrence. -/
-  next : ValuePath
+  next : PolicyValue
   /-- Binding supplied to the next activation. -/
   output : Binding
   deriving Lean.ToJson, BEq
@@ -296,9 +333,9 @@ structure LoopState where
 /-- Cross-activation progression with explicit termination budgets. -/
 structure Recurrence where
   /-- Boolean controlling another occurrence. -/
-  continueWhen : ValuePath
+  continueWhen : PolicyValue
   /-- Progress observation. -/
-  progress : ValuePath
+  progress : PolicyValue
   /-- Contract used to compare successive progress values. -/
   progressContract : Ref
   /-- Hard occurrence bound. -/
@@ -546,7 +583,7 @@ def Effect.inputs : Effect → List ValuePath
     | .interaction _ _ _ guard => guard.toList
   | .forEachPartition p .. => [p.items, p.progress, p.payload] ++ p.capacity.toList
   | .repeatAcrossActivation p .. =>
-    [p.continueWhen, p.progress] ++ p.state.toList.flatMap (fun s => [s.initial, s.next])
+    p.continueWhen.inputs ++ p.progress.inputs ++ p.state.toList.flatMap (fun s => s.initial.inputs ++ s.next.inputs)
   | .fork .. | .durableCut .. | .cancellationFinalizer .. => []
 
 /-- Stable order for independent branches. The priority of wait clauses and

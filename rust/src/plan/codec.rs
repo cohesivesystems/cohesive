@@ -990,6 +990,16 @@ pub(in crate::plan) mod process {
 
     #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
     #[serde(deny_unknown_fields)]
+    pub(crate) struct Repeat {
+        pub(in crate::plan) policy: Recurrence,
+        pub(in crate::plan) again: Continuation,
+        pub(in crate::plan) completed: Continuation,
+        pub(in crate::plan) exhausted: Continuation,
+        pub(in crate::plan) stalled: Continuation,
+    }
+
+    #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
     pub(crate) struct Binding {
         pub(in crate::plan) name: String,
         pub(in crate::plan) schema: Target,
@@ -1250,9 +1260,22 @@ pub(in crate::plan) mod process {
 
     #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
     #[serde(deny_unknown_fields)]
+    pub(crate) struct PolicyValue {
+        pub(in crate::plan) binding: String,
+        pub(in crate::plan) fields: Vec<String>,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::plan::model::present"
+        )]
+        pub(in crate::plan) computed: Option<Expr<Vec<String>>>,
+    }
+
+    #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
     pub(crate) struct LoopState {
-        pub(in crate::plan) initial: ValuePath,
-        pub(in crate::plan) next: ValuePath,
+        pub(in crate::plan) initial: PolicyValue,
+        pub(in crate::plan) next: PolicyValue,
         pub(in crate::plan) output: Binding,
     }
 
@@ -1260,8 +1283,8 @@ pub(in crate::plan) mod process {
     #[serde(deny_unknown_fields)]
     pub(crate) struct Recurrence {
         #[serde(rename = "continueWhen")]
-        pub(in crate::plan) continue_when: ValuePath,
-        pub(in crate::plan) progress: ValuePath,
+        pub(in crate::plan) continue_when: PolicyValue,
+        pub(in crate::plan) progress: PolicyValue,
         #[serde(rename = "progressContract")]
         pub(in crate::plan) progress_contract: Target,
         #[serde(rename = "maxOccurrences")]
@@ -1269,16 +1292,6 @@ pub(in crate::plan) mod process {
         #[serde(rename = "maxUnchanged")]
         pub(in crate::plan) max_unchanged: u64,
         pub(in crate::plan) state: Option<LoopState>,
-    }
-
-    #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
-    #[serde(deny_unknown_fields)]
-    pub(crate) struct Repeat {
-        pub(in crate::plan) policy: Recurrence,
-        pub(in crate::plan) again: Continuation,
-        pub(in crate::plan) completed: Continuation,
-        pub(in crate::plan) exhausted: Continuation,
-        pub(in crate::plan) stalled: Continuation,
     }
 
     #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -1316,7 +1329,7 @@ pub(in crate::plan) mod process {
         },
         #[serde(rename = "forEachPartition")]
         ForEachPartition {
-            work: Partitions,
+            work: Box<Partitions>,
             completed: Continuation,
             failed: Continuation,
         },
@@ -1347,7 +1360,7 @@ pub(in crate::plan) mod process {
             next: Continuation,
         },
         #[serde(rename = "repeatAcrossActivation")]
-        RepeatAcrossActivation(Repeat),
+        RepeatAcrossActivation(Box<Repeat>),
         #[serde(rename = "reply")]
         Reply {
             contract: Target,
@@ -1428,7 +1441,7 @@ pub(in crate::plan) mod process {
     #[serde(deny_unknown_fields)]
     pub(crate) enum Task {
         #[serde(rename = "capture")]
-        Capture(String, String, Box<Task>),
+        Capture(String, String, Box<Self>),
         #[serde(rename = "evaluateRelation")]
         EvaluateRelation(Target, String, Option<ReadPolicy>),
         #[serde(rename = "invokeTransition")]
@@ -1457,16 +1470,14 @@ pub(in crate::plan) mod process {
     #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
     #[serde(deny_unknown_fields)]
     pub(crate) enum Flow {
-        #[serde(rename = "repeatAcrossActivation")]
-        RepeatAcrossActivation(Box<Repeat>),
         #[serde(rename = "advance")]
         Advance,
         #[serde(rename = "atomic")]
         Atomic(Isolation, Box<Self>, Box<Self>),
-        #[serde(rename = "choice")]
-        Choice(Expr<String>, Box<Self>, Box<Self>),
         #[serde(rename = "boundChoice")]
         BoundChoice(Expr<Vec<String>>, Box<Self>, Box<Self>),
+        #[serde(rename = "choice")]
+        Choice(Expr<String>, Box<Self>, Box<Self>),
         #[serde(rename = "fail")]
         Fail(String),
         #[serde(rename = "fetch")]
@@ -1509,6 +1520,8 @@ pub(in crate::plan) mod process {
         Rollback(String, Box<Self>),
         #[serde(rename = "saga")]
         Saga(Isolation, Box<Self>, Isolation, Box<Self>, Box<Self>),
+        #[serde(rename = "repeatAcrossActivation")]
+        RepeatAcrossActivation(Box<Repeat>),
         #[serde(rename = "durableCut")]
         DurableCut { resume: Continuation },
         #[serde(rename = "timer")]

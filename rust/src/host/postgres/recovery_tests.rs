@@ -1097,6 +1097,24 @@ async fn live_typed_results() {
     let url = std::env::var("COHESIVE_STORAGE_TEST_URL").unwrap();
     let bytes = std::fs::read(std::env::var("COHESIVE_STORAGE_TEST_MODEL").unwrap()).unwrap();
     let original = serde_json::from_slice::<Json>(&bytes).unwrap()["model"].take();
+    // Neither a newly accepted receipt nor one carried from the last
+    // activation may be reinterpreted as ordinary text.
+    for name in ["ticket", "lastTicket"] {
+        let mut spec = original.clone();
+        let w = &mut spec["program"]["workflows"][0][1];
+        let mut policy = w["entry"]["repeatAcrossActivation"]["policy"].clone();
+        policy["progress"] = json!({"binding":"input","fields":[],"computed":{"entity":[name]}});
+        policy["progressContract"] = json!({"id":"scalar/text","revision":1});
+        w["entry"]["repeatAcrossActivation"]["policy"] = policy.clone();
+        let blocks = &mut w["continuations"];
+        let decision = if blocks[0][1].get("performInto").is_some() {
+            &mut blocks[3][1]
+        } else {
+            &mut blocks[1][1]["perform"][1]
+        };
+        decision["repeatAcrossActivation"]["policy"] = policy;
+        assert!(load(&spec).is_err(), "exposed {name} as text");
+    }
     for fault in [
         "field", "guard", "shadow", "unbound", "receipt", "budget", "path",
     ] {
@@ -1523,5 +1541,127 @@ async fn live_structured_results() {
             .await
             .unwrap();
     assert_eq!(remaining, json!(5));
+    assert!(!db.dispatch_pending().await.unwrap());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+#[ignore = "requires DurablePolicy and isolated PostgreSQL"]
+async fn live_policy_expressions() {
+    use super::saga_tests::{history, result, stop_after};
+    let url = std::env::var("COHESIVE_STORAGE_TEST_URL").unwrap();
+    let bytes = std::fs::read(std::env::var("COHESIVE_STORAGE_TEST_MODEL").unwrap()).unwrap();
+    let original = serde_json::from_slice::<Json>(&bytes).unwrap()["model"].take();
+    load(&original).unwrap();
+    // Change both occurrences so policy equality cannot mask a typing error.
+    for fault in [
+        "guard",
+        "initial",
+        "next",
+        "progress",
+        "unbound",
+        "ambiguous",
+        "revision",
+    ] {
+        let mut spec = original.clone();
+        let w = &mut spec["program"]["workflows"][0][1];
+        let mut policy = w["entry"]["repeatAcrossActivation"]["policy"].clone();
+        match fault {
+            "guard" => policy["continueWhen"]["computed"] = json!({"lit":1}),
+            "initial" => policy["state"]["initial"]["computed"] = json!({"entity":["remaining"]}),
+            "next" => policy["state"]["next"]["computed"] = json!({"lit":"bad"}),
+            "progress" => policy["progress"]["computed"] = json!({"lit":false}),
+            "unbound" => policy["progress"]["computed"] = json!({"entity":["missing"]}),
+            "ambiguous" => policy["continueWhen"]["fields"] = json!(["ceiling"]),
+            _ => policy["state"]["output"]["schema"]["revision"] = json!(2),
+        }
+        w["entry"]["repeatAcrossActivation"]["policy"] = policy.clone();
+        w["continuations"][1][1]["boundChoice"][1]["perform"][1]["repeatAcrossActivation"]["policy"] =
+            policy;
+        assert!(load(&spec).is_err(), "accepted {fault}");
+    }
+    let open = || {
+        PostgresDeployment::load(&bytes)
+            .unwrap()
+            .connect(&url)
+            .unwrap()
+    };
+    let db = open();
+    db.initialize_json(
+        br#"{"orders":[],"inventory":[{"sku":"A","available":20}],"reservations":[]}"#,
+    )
+    .await
+    .unwrap();
+    db.install_effects(br#"{"maxAttempts":1,"initialDelayMs":1,"maxDelayMs":1,"retryable":[]}"#)
+        .await
+        .unwrap();
+    let args = |offset: i64, ceiling: i64| json!({"sku":"A","offset":offset,"ceiling":ceiling});
+    let Admission::Accepted(bad) = db
+        .admit_workflow("reserveStock", "overflow", args(i64::MAX, 3))
+        .await
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert!(db.dispatch_pending().await.unwrap());
+    assert!(matches!(
+        db.workflow_status(&bad).await.unwrap(),
+        Some(WorkflowStatus::Failed)
+    ));
+    assert_eq!(history(&db, &bad).await, json!([]));
+    let Admission::Accepted(id) = db
+        .admit_workflow("reserveStock", "recover", args(0, 3))
+        .await
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert!(db.dispatch_pending().await.unwrap());
+    let checkpoint = "SELECT resolution FROM cohesive.effect_outbox WHERE instance=$1 AND ordinal=0 ORDER BY step";
+    let first: Json = sqlx::query_scalar(checkpoint)
+        .bind(&id)
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        first,
+        json!({"repeats":1,"unchanged":0,"progress":19,"state":2})
+    );
+    // Lose the second task decision after committing two units.
+    stop_after(&db, &id, 3).await;
+    db.pool.close().await;
+    let db = open();
+    assert!(db.dispatch_pending().await.unwrap());
+    let checkpoints: Vec<Json> = sqlx::query_scalar(checkpoint)
+        .bind(&id)
+        .fetch_all(&db.pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        checkpoints,
+        vec![
+            first,
+            json!({"repeats":2,"unchanged":0,"progress":17,"state":3})
+        ]
+    );
+    assert!(db.dispatch_pending().await.unwrap());
+    result(&db, &id, "Complete").await;
+    let remaining: Json =
+        sqlx::query_scalar("SELECT body->'available' FROM cohesive.entities WHERE key='A'")
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+    assert_eq!(remaining, json!(14));
+    let Admission::Accepted(limit) = db
+        .admit_workflow("reserveStock", "limit", args(0, 9))
+        .await
+        .unwrap()
+    else {
+        panic!()
+    };
+    for _ in 0..3 {
+        assert!(db.dispatch_pending().await.unwrap());
+    }
+    result(&db, &limit, "Exhausted").await;
     assert!(!db.dispatch_pending().await.unwrap());
 }

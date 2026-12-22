@@ -339,6 +339,13 @@ private def flow (symbols : Symbols) (scope : Scope) :
     return .fork linked.toList limits policy (← flow symbols scope yes) (← flow symbols scope no)
   | .effect spec => do
     if scope.context != .request then throw "row actions cannot suspend"
+    if let .repeatAcrossActivation policy .. := spec then
+      let operands := [policy.continueWhen, policy.progress] ++
+        policy.state.toList.flatMap (fun state => [state.initial, state.next])
+      for v in operands do
+        if let some (.expr e) := v.computed? then
+          unless v.binding == "input" && v.fields.isEmpty do throw "ambiguous recurrence operand"
+          checkExpression e
     let edges ← ofExcept spec.edges
     for path in spec.inputs do
       if path.binding.trimAscii.isEmpty || path.fields.any (·.trimAscii.isEmpty) then

@@ -54,7 +54,7 @@ does not imply execution of its general effect form.
   recovery. The recurrence policy counts repeat transfers. A carried state
   initializes by entering the body once before the first check. The Lean
   pre-test loop can skip that body. Its arbitrary Lean state transformations
-  cannot in general be expressed by the existing initial and next value paths.
+  extend beyond the portable scalar expression language.
 * The [native profile](../../rust/RECOVERY.md#native-recurrence) adds
   one reusable body, four decisions and a checkpoint per repeat. The
   baseline could only decode the generic effect. The previous Lean bounds
@@ -74,8 +74,14 @@ does not imply execution of its general effect form.
   admits flat point projections and transition decisions. Guards and command
   arguments use the shared scalar evaluator. `live_structured_results` checks
   both waits, rejection, overflow, corrupt replay and recovery after commit.
-  Nested outputs, structured external replies, expressions in recurrence
-  policies and propagation through joins remain open.
+  Nested outputs, structured external replies and propagation through joins
+  remain open.
+* [Recurrence expressions](../../rust/RECOVERY.md#recurrence-expressions)
+  use the same evaluator for initialization, next state, guard and progress.
+  As in the C# interpreter, next state and guard read the old bindings.
+  Completion and exhaustion skip progress evaluation. The native test
+  `live_policy_expressions` checks typed admission, overflow, checkpoint
+  values and restart after a committed command.
 * Prioritize general child ownership, cancellation, reply and multi-source selection.
   Compare identical traces before claiming parity. Migration of in-flight
   instances across definition changes needs a separate compatibility policy.

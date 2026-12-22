@@ -15,9 +15,6 @@ private def fieldName : Field → String
   | .request name => name
   | .row name => "$row." ++ name
 
-private def boundField (p : ValuePath) : Wire.Expr (List String) :=
-  if p.binding == "input" then .command p.fields else .entity (p.binding :: p.fields)
-
 private def arguments (args : Arguments) : Wire.Program.Arguments :=
   ⟨args.map fun (name, arg) => (name, match arg with
     | .computed e => .computed (Wire.expression boundField e)

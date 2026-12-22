@@ -87,6 +87,12 @@ private partial def boundExpression (e : TSyntax `cohesiveExpr) : MacroM Term :=
   | `(cohesiveExpr| $a:cohesiveExpr && $b:cohesiveExpr) => `(IR.Expression.both $(← go a) $(← go b))
   | _ => Macro.throwErrorAt e "expected a scalar expression over input and recorded results"
 
+/-- A scalar expression evaluated at a bounded recurrence decision. -/
+scoped syntax "policyExpr% " "(" cohesiveExpr ")" : term
+macro_rules
+  | `(policyExpr% ($e:cohesiveExpr)) => do
+    `(({computed? := some (.expr $(← boundExpression e))} : IR.Process.PolicyValue))
+
 private def boundArguments (args : TSyntax `projectionFields) : MacroM Term := do
   let `(projectionFields| { $[$names:ident := $values:cohesiveExpr],* }) := args
     | Macro.throwUnsupported

@@ -25,6 +25,8 @@ abbrev Index := Nat
 decisions remain in the atomic receipt store. The deployment pin and input
 identify the meaning of every task slot. -/
 structure SerialObservation where
+  /-- Optional selected scalar or projected record, validated against the pinned slot. -/
+  value? : Option Runtime.Payload := none
   /-- Compiled once per occurrence in the admitted serial workflow. -/
   slot : Index
   /-- Task decision, or whether the enclosing block committed. -/

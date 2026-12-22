@@ -347,7 +347,10 @@ impl<'a> Request<'a> {
                 External::Transfer(_) => unreachable!("local transfer handled by walk"),
                 External::Repeat(plan) => {
                     use recurrence::Decision;
-                    let target = match cursor.decide(plan, &self.input, &frame) {
+                    let target = match cursor
+                        .decide(plan, &self.input, &frame)
+                        .map_err(|reason| apply.invalid_binding(reason, invalid))?
+                    {
                         Decision::Start(label) => label,
                         Decision::Exit(label) => {
                             if !journal.saved.is_empty() {
@@ -373,10 +376,12 @@ impl<'a> Request<'a> {
                             journal.saved = rest;
                             // The next body execution owns a disjoint receipt range.
                             frame.base += self.program.steps.len();
-                            frame.results = Environment::default();
                             label
                         }
                     };
+                    cursor
+                        .enter(plan, &self.program.steps, &mut frame)
+                        .map_err(invalid)?;
                     node = &self.program.blocks[target];
                     continue;
                 }

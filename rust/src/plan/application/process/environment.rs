@@ -93,17 +93,23 @@ impl Formula {
         }
     }
     pub(super) fn link(&self, env: &Environment, input: &Shape, expected: Kind) -> Check<()> {
-        expected.scalar()?;
-        let expr = Bindings {
+        expect(self.infer(env, input)?, expected)
+    }
+
+    // Initial state and progress obtain their scalar type from the expression.
+    pub(super) fn infer(&self, env: &Environment, input: &Shape) -> Check<Kind> {
+        let (expr, kind) = Bindings {
             state: &env.layout,
             command: input,
             enums: &Catalog::new(),
             arithmetic: true,
         }
-        .checked(self.source.clone(), expected)?;
+        .bind(self.source.clone())?;
+        kind.scalar()?;
         self.linked
             .set(expr)
-            .map_err(|_| "shared process expression".to_owned())
+            .map_err(|_| "shared process expression".to_owned())?;
+        Ok(kind)
     }
     pub(super) fn eval(&self, values: &[Value], input: &[Value]) -> Check<Value> {
         self.linked
