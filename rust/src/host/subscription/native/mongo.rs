@@ -141,29 +141,78 @@ impl Stream<'_> {
     }
 }
 
-async fn acquire(
-    feed: &Feed,
-    fields: &[(String, String)],
-    url: &str,
-    prior: Option<&ChangeFeedCursor>,
-) -> Result<(Vec<Json>, Vec<RootedChange>, ChangeFeedCursor)> {
-    let client = crate::host::mongo::majority_client(url).await?;
-    let result = match client.default_database() {
-        Some(db) => Stream { feed, fields, db }.read(prior).await,
-        None => Err("expected a MongoDB database".into()),
-    };
-    client.shutdown().await;
-    result
+// Cache only the driver pool. Every poll still checks the collection UUID
+// and opens a new change stream at the transactionally committed cursor.
+struct Reader {
+    mapping: Mongo,
+    connection: tokio::sync::Mutex<Option<Connection>>,
 }
 
-impl ChangeFeedReader for Mongo {
+struct Connection {
+    runtime: tokio::runtime::Id,
+    resource: String,
+    db: Database,
+}
+
+impl Mongo {
+    pub(crate) fn reader(self) -> impl ChangeFeedReader {
+        Reader {
+            mapping: self,
+            connection: Default::default(),
+        }
+    }
+}
+
+impl Reader {
+    async fn database(&self, url: &str) -> Result<Database> {
+        let runtime = tokio::runtime::Handle::current().id();
+        let resource = fingerprint(url);
+        let mut slot = self.connection.lock().await;
+        if let Some(c) = slot.as_ref()
+            && c.runtime == runtime
+            && c.resource == resource
+        {
+            return Ok(c.db.clone());
+        }
+        let client = crate::host::mongo::majority_client(url).await?;
+        let db = client
+            .default_database()
+            .ok_or("expected a MongoDB database")?;
+        // Replace only after successful binding. Dropping the old handle
+        // allows outstanding clones to finish without shutting down their pool.
+        *slot = Some(Connection {
+            runtime,
+            resource,
+            db: db.clone(),
+        });
+        Ok(db)
+    }
+
+    async fn acquire(
+        &self,
+        feed: &Feed,
+        url: &str,
+        prior: Option<&ChangeFeedCursor>,
+    ) -> Result<(Vec<Json>, Vec<RootedChange>, ChangeFeedCursor)> {
+        let db = self.database(url).await?;
+        Stream {
+            feed,
+            fields: &self.mapping.0,
+            db,
+        }
+        .read(prior)
+        .await
+    }
+}
+
+impl ChangeFeedReader for Reader {
     fn baseline<'a>(
         &'a self,
         feed: &'a Feed,
         url: &'a str,
     ) -> BoxFuture<'a, Result<(Vec<Json>, ChangeFeedCursor)>> {
         Box::pin(async move {
-            let (rows, _, cursor) = acquire(feed, &self.0, url, None).await?;
+            let (rows, _, cursor) = self.acquire(feed, url, None).await?;
             Ok((rows, cursor))
         })
     }
@@ -175,8 +224,22 @@ impl ChangeFeedReader for Mongo {
         cursor: &'a ChangeFeedCursor,
     ) -> BoxFuture<'a, Result<(Vec<RootedChange>, String)>> {
         Box::pin(async move {
-            let (_, changes, next) = acquire(feed, &self.0, url, Some(cursor)).await?;
+            let (_, changes, next) = self.acquire(feed, url, Some(cursor)).await?;
             Ok((changes, next.token))
         })
     }
+}
+
+#[tokio::test]
+async fn rebind_only_after_a_valid_resource_change() {
+    let reader = Reader {
+        mapping: Mongo(Vec::new()),
+        connection: Default::default(),
+    };
+    let first = "mongodb://127.0.0.1:1/first";
+    let other = "mongodb://127.0.0.1:1/other";
+    assert_eq!(reader.database(first).await.unwrap().name(), "first");
+    assert!(reader.database("bad url").await.is_err());
+    assert_eq!(reader.database(first).await.unwrap().name(), "first");
+    assert_eq!(reader.database(other).await.unwrap().name(), "other");
 }

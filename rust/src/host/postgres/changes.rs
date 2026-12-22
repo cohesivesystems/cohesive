@@ -372,19 +372,59 @@ impl Computation<sqlx::PgPool> for StreamDelivery<'_> {
     }
 }
 
+const STREAM_BYTES: usize = 16 * 1024 * 1024;
+
+// A stream GET promises the entire visible membership. Never return a
+// truncated prefix as success. Bound both the query and the encoded body.
+pub(super) async fn read_receipts(
+    pool: &sqlx::PgPool,
+    subscriber: &str,
+    limit: usize,
+    bytes: usize,
+) -> Result<Vec<u8>> {
+    use futures_util::TryStreamExt;
+    let mut rows = sqlx::query_scalar::<_, Option<String>>(
+        "SELECT CASE WHEN octet_length(body) <= $3 THEN body END FROM (
+            SELECT id, (payload || jsonb_build_object('id',id::text))::text AS body
+            FROM cohesive.stream_receipts JOIN cohesive.stream_events USING(stream,id)
+            WHERE subscriber=$1 ORDER BY id LIMIT $2
+         ) events ORDER BY id",
+    )
+    .bind(subscriber)
+    .bind(limit as i64 + 1)
+    .bind(bytes as i64)
+    .fetch(pool);
+    let mut body = vec![b'['];
+    let mut count = 0;
+    while let Some(row) = rows.try_next().await.map_err(database)? {
+        if count == limit {
+            return Err(format!("stream snapshot exceeds {limit} rows"));
+        }
+        if count != 0 {
+            body.push(b',');
+        }
+        let row = row.ok_or("stream event exceeds byte limit")?;
+        if body.len() + row.len() >= bytes {
+            return Err(format!("stream snapshot exceeds {bytes} bytes"));
+        }
+        body.extend_from_slice(row.as_bytes());
+        count += 1;
+    }
+    body.push(b']');
+    Ok(body)
+}
+
 impl PostgresApplication {
-    pub(super) async fn consumer_control(&self, op: Control) -> Result<Json> {
+    pub(super) async fn consumer_control(&self, op: Control) -> Result<Vec<u8>> {
         match op {
             Control::Read(slot) => {
-                let rows = sqlx::query_scalar(
-                    "SELECT payload || jsonb_build_object('id',id::text) FROM cohesive.stream_events
-                     JOIN cohesive.stream_receipts USING(stream,id) WHERE subscriber=$1 ORDER BY id"
+                return read_receipts(
+                    &self.pool,
+                    self.subscriber_id(slot),
+                    crate::host::SNAPSHOT_ROWS,
+                    STREAM_BYTES,
                 )
-                .bind(self.subscriber_id(slot))
-                .fetch_all(&self.pool)
-                .await
-                .map_err(database)?;
-                return Ok(Json::Array(rows));
+                .await;
             }
             Control::Replay(slot) => {
                 let mut tx = self.pool.begin().await.map_err(database)?;
@@ -418,7 +458,7 @@ impl PostgresApplication {
                     .fetch_one(&self.pool).await.map_err(database)?;
             }
         }
-        Ok(Json::Null)
+        Ok(b"null".to_vec())
     }
 
     /// Check logged storage and consumer controls before opening the listener.

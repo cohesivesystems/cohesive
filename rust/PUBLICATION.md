@@ -451,6 +451,13 @@ nothing. A later abort in the same workflow transaction also discards the
 reservation fact. Compensation in a subsequent transaction leaves previously
 committed facts intact. Unsubscribed commands incur no additional SQL.
 
+A stream GET reads one complete, ordered snapshot. This host accepts at most
+20,000 receipts and 16 MiB of encoded JSON including array delimiters. It
+fetches at most one extra row to detect overflow and rejects the entire
+request with `repositoryUnavailable` if either budget is exceeded. The
+host records the reason. An occurrence ID orders the observed set but
+cannot serve as a commit watermark because older IDs can commit later.
+
 The same worker, pending set, replay, GET and controls apply to both sources.
 The pending set tolerates late commits without advancing a global sequence
 cursor. Delivery to the local occurrence collection is idempotent. There is
