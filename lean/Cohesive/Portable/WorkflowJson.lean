@@ -15,8 +15,12 @@ private def fieldName : Field → String
   | .request name => name
   | .row name => "$row." ++ name
 
+private def boundField (p : ValuePath) : Wire.Expr (List String) :=
+  if p.binding == "input" then .command p.fields else .entity (p.binding :: p.fields)
+
 private def arguments (args : Arguments) : Wire.Program.Arguments :=
   ⟨args.map fun (name, arg) => (name, match arg with
+    | .computed e => .computed (Wire.expression boundField e)
     | .bound p => .bound p
     | .input p => .input (fieldName p)
     | .lit k v => .lit (encodeValue k v))⟩
@@ -51,6 +55,8 @@ private def flow : Flow result → Json
   | .fail outcome => node (.fail outcome.wire)
   | .performInto action field next missing => node (.performInto (task action) field next missing.wire)
   | .perform action yes no => node (.perform (task action) (flow yes) (flow no))
+  | .boundChoice p yes no =>
+    node (.boundChoice (Wire.expression boundField p) (flow yes) (flow no))
   | .choice p yes no =>
     node (.choice (Wire.expression (fun f => .entity (fieldName f)) p) (flow yes) (flow no))
   | .matchText key pattern yes no => node (.«match» (fieldName key) pattern (flow yes) (flow no))

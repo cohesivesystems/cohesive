@@ -1363,3 +1363,165 @@ async fn live_continuation_bindings() {
             .unwrap();
     assert_eq!(remaining, json!(2));
 }
+
+#[cfg(unix)]
+#[tokio::test]
+#[ignore = "requires DurableStructured and isolated PostgreSQL"]
+async fn live_structured_results() {
+    use super::saga_tests::{history, result, stop_after};
+    let url = std::env::var("COHESIVE_STORAGE_TEST_URL").unwrap();
+    let bytes = std::fs::read(std::env::var("COHESIVE_STORAGE_TEST_MODEL").unwrap()).unwrap();
+    let original = serde_json::from_slice::<Json>(&bytes).unwrap()["model"].take();
+    load(&original).unwrap();
+    for fault in [
+        "revision", "field", "source", "type", "guard", "private", "object", "future",
+    ] {
+        let mut spec = original.clone();
+        let w = &mut spec["program"]["workflows"][0][1];
+        let guard = &mut w["continuations"][1][1]["boundChoice"];
+        let step = &mut guard[1]["performInto"];
+        let future = step[2]["output"]["name"].clone();
+        let expr = &mut step[0]["invokeTransition"][2]["quantity"]["computed"];
+        match fault {
+            "revision" => w["entry"]["performInto"][2]["output"]["schema"]["revision"] = json!(2),
+            "field" => expr["sub"][0]["entity"][1] = json!("private"),
+            "source" => expr["sub"][0]["entity"][0] = json!("unknown"),
+            "type" => expr["sub"][0]["entity"][1] = json!("sku"),
+            "guard" => guard[0] = json!({"lit":0}),
+            "private" => {
+                w["continuations"][3][1]["boundChoice"][0]["both"][0]["entity"][1] = json!("state")
+            }
+            "object" => *expr = json!({"entity":["entry_result"]}),
+            _ => guard[0] = json!({"entity":[future,"applied"]}),
+        }
+        assert!(load(&spec).is_err(), "accepted {fault}");
+    }
+    let open = || {
+        PostgresDeployment::load(&bytes)
+            .unwrap()
+            .connect(&url)
+            .unwrap()
+    };
+    let db = open();
+    db.initialize_json(
+        br#"{"orders":[],"inventory":[{"sku":"A","available":5}],"reservations":[]}"#,
+    )
+    .await
+    .unwrap();
+    db.install_effects(br#"{"maxAttempts":1,"initialDelayMs":1,"maxDelayMs":1,"retryable":[]}"#)
+        .await
+        .unwrap();
+    let args = |sku: &str, keep: i64| json!({"sku":sku,"keep":keep,"dueAt":1,"verifyAt":2});
+    for (key, sku, keep, passes, expected) in [
+        ("absent", "B", 1, 1, "Missing"),
+        ("guard", "A", 6, 2, "Declined"),
+        ("rejected", "A", 5, 3, "Declined"),
+        ("overflow", "A", i64::MIN, 2, "Failed"),
+    ] {
+        let Admission::Accepted(id) = db
+            .admit_workflow("reserveStock", key, args(sku, keep))
+            .await
+            .unwrap()
+        else {
+            panic!()
+        };
+        for _ in 0..passes {
+            assert!(db.dispatch_pending().await.unwrap());
+        }
+        if expected == "Failed" {
+            assert!(matches!(
+                db.workflow_status(&id).await.unwrap(),
+                Some(WorkflowStatus::Failed)
+            ));
+        } else {
+            result(&db, &id, expected).await;
+        }
+        if key == "rejected" {
+            assert_eq!(
+                history(&db, &id).await[1]["value"],
+                json!({"applied":false,"outcome":"Insufficient"})
+            );
+        } else {
+            assert_eq!(history(&db, &id).await.as_array().unwrap().len(), 1);
+        }
+    }
+    let Admission::Accepted(id) = db
+        .admit_workflow("reserveStock", "success", args("A", 2))
+        .await
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert!(db.dispatch_pending().await.unwrap());
+    let saved = history(&db, &id).await;
+    assert_eq!(
+        saved,
+        json!([{"slot":0,"passed":true,"value":{"sku":"A","available":5}}])
+    );
+    sqlx::query("UPDATE cohesive.entities SET body=jsonb_set(body,'{available}','8'),version=version+1 WHERE key='A'").execute(&db.pool).await.unwrap();
+    db.pool.close().await;
+    let db = open();
+    // Even an unused extra field or a bad primitive must fail before a write.
+    let update = "UPDATE cohesive.invocations SET history=$2 WHERE instance=$1";
+    for value in [
+        json!({"sku":"A","available":5,"other":0}),
+        json!({"sku":"A","available":"5"}),
+        json!({"sku":"A"}),
+    ] {
+        let mut corrupt = saved.clone();
+        corrupt[0]["value"] = value;
+        sqlx::query(update)
+            .bind(&id)
+            .bind(corrupt)
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        assert!(db.dispatch_pending().await.is_err());
+    }
+    sqlx::query(update)
+        .bind(&id)
+        .bind(saved)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    stop_after(&db, &id, 1).await;
+    db.pool.close().await;
+    let db = open();
+    assert!(db.dispatch_pending().await.unwrap());
+    assert_eq!(
+        history(&db, &id).await[1],
+        json!({"slot":1,"passed":true,"value":{"applied":true,"outcome":"Reserved"}})
+    );
+    let decisions = history(&db, &id).await;
+    let mut invalid_decision = decisions.clone();
+    invalid_decision[1]["value"]["outcome"] = json!("Invented");
+    sqlx::query(update)
+        .bind(&id)
+        .bind(invalid_decision)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    assert!(
+        db.dispatch_pending()
+            .await
+            .unwrap_err()
+            .contains("undeclared recorded transition outcome")
+    );
+    sqlx::query(update)
+        .bind(&id)
+        .bind(decisions)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    db.pool.close().await;
+    let db = open();
+    assert!(db.dispatch_pending().await.unwrap());
+    result(&db, &id, "Complete").await;
+    let remaining: Json =
+        sqlx::query_scalar("SELECT body->'available' FROM cohesive.entities WHERE key='A'")
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+    assert_eq!(remaining, json!(5));
+    assert!(!db.dispatch_pending().await.unwrap());
+}

@@ -67,6 +67,22 @@ structure Receipt (schema : Ref) where
   private mk ::
   private name : String
 
+/-- An immutable result visible only to its success continuation. -/
+structure ResultRef (row : Shape) where
+  private mk ::
+  private name : String
+
+/-- Select a scalar using the producer's declared shape. -/
+def ResultRef.select (ref : ResultRef row) (p : Path row (.scalar k)) : IR.Expression ValuePath k :=
+  .field ⟨ref.name, p.segments⟩
+
+/-- Select from the immutable input in the same expression as a recorded value. -/
+def Input.select (_ : Input i) (p : Path i (.scalar k)) : IR.Expression ValuePath k :=
+  .field ⟨"input", p.segments⟩
+
+/-- Only the decision is public. The transition's attestation stays separate. -/
+def Decision := Shape.field "applied" flag (.field "outcome" text .nil)
+
 -- A block chooses its entry and accumulates the remaining labeled nodes.
 -- All successful paths out of a branch share the same named join. Labels
 -- depend on lexical edges and length-delimited branch IDs, never locations,
@@ -219,7 +235,27 @@ def captureResult (name field : String) (action : Task i) (missing : Case r) :
     Script i r Unit :=
   ⟨fun k label => do
     let next ← edge (k ()) (label ++ "_next")
-    return (label, .performInto action field name next.target missing)⟩
+    return (label, .performInto action (some field) name next.target missing)⟩
+
+private def record (action : Task i) (missing : Case r) : Script i r (ResultRef row) :=
+  ⟨fun k label => do
+    let name := label ++ "_result"
+    let next ← edge (k ⟨name⟩) (label ++ "_next")
+    return (label, .performInto action none name next.target missing)⟩
+
+/-- Bind the complete declared query projection on presence. -/
+def readRecord (q : IR.PointRead root) (key : Path i text) (missing : Case r) :
+    Script i r (ResultRef q.result) :=
+  record (.read q key) missing
+
+/-- Bind both applied and rejected decisions on subject presence. -/
+def commandRecord (op : Transition root cmd result event) (key : Path i text)
+    (args : IR.Process.Arguments) (missing : Case r) : Script i r (ResultRef Decision) :=
+  record (.forward op key args) missing
+
+/-- A false condition follows the authored fallback. -/
+def requireBound (test : IR.Expression ValuePath .flag) (otherwise : Case r) : Script i r Unit :=
+  guardOr (.boundChoice test) (pure otherwise)
 
 /-- Select an authored query column. The missing edge never binds a value. -/
 def captureRead (name : String) (q : IR.PointRead root) (key : Path i text)

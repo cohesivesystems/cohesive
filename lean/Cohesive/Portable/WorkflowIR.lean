@@ -62,11 +62,14 @@ inductive Argument where
   | input (field : Field)
   /-- Read a continuation output. -/
   | bound (path : ValuePath)
+  /-- Evaluate a checked scalar expression in the incoming environment. -/
+  | computed {k : Scalar} (expr : Expression ValuePath k)
   /-- Preserve the contract needed to interpret the literal. -/
   | lit (kind : Contract) (value : Value kind)
 
 instance : BEq Argument where
   beq
+    | .computed (k := k) a, .computed (k := l) b => if h : l = k then a == (h ▸ b) else false
     | .bound a, .bound b => a == b
     | .input a, .input b => a == b
     | .lit k a, .lit l b => if h : l = k then sameValue k a (h ▸ b) else false
@@ -134,10 +137,12 @@ inductive Flow (result : EnumSchema) where
   /-- Authored failure, distinct from a runtime fault. -/
   | fail (outcome : Case result)
   /-- Project a present result onto the success edge or exit on absence. -/
-  | performInto (action : Task) (field : String) (next : Continuation) (missing : Case result)
+  | performInto (action : Task) (field : Option String) (next : Continuation) (missing : Case result)
   /-- Branch on the operation decision. -/
   | perform (action : Task) (yes no : Flow result)
   /-- Select one successor by a pure predicate. -/
+  | boundChoice (test : Expression ValuePath .flag) (yes no : Flow result)
+  /-- Select by an immutable request predicate. -/
   | choice (test : Test .flag) (yes no : Flow result)
   /-- Match an exact text value with explicit fallback. -/
   | matchText (field : Field) (pattern : String) (yes no : Flow result)
@@ -152,7 +157,7 @@ recovery path requires a reader that can execute cardinality handlers. -/
 def Flow.hasCardinalityHandlers : Flow result → Bool
   | .one _ (.done _) (.done _) _ => false
   | .one .. => true
-  | .perform _ a b | .choice _ a b | .matchText _ _ a b | .fork _ _ _ a b =>
+  | .perform _ a b | .boundChoice _ a b | .choice _ a b | .matchText _ _ a b | .fork _ _ _ a b =>
     a.hasCardinalityHandlers || b.hasCardinalityHandlers
   | .fetch _ _ _ next | .nonempty _ _ next | .forEach _ _ _ next => next.hasCardinalityHandlers
   | _ => false
@@ -160,14 +165,14 @@ def Flow.hasCardinalityHandlers : Flow result → Bool
 /-- Find lexical transactions in the serial profile, including handler paths. -/
 def Flow.hasScopes : Flow result → Bool
   | .atomic .. | .saga .. => true
-  | .perform _ a b | .choice _ a b | .matchText _ _ a b => a.hasScopes || b.hasScopes
+  | .perform _ a b | .boundChoice _ a b | .choice _ a b | .matchText _ _ a b => a.hasScopes || b.hasScopes
   | .rollback _ h => h.hasScopes
   | _ => false
 
 /-- The compensation requirement includes all statically reachable branches. -/
 def Flow.hasSaga : Flow result → Bool
   | .saga .. => true
-  | .atomic _ a b | .perform _ a b | .choice _ a b | .matchText _ _ a b =>
+  | .atomic _ a b | .perform _ a b | .boundChoice _ a b | .choice _ a b | .matchText _ _ a b =>
     a.hasSaga || b.hasSaga
   | .rollback _ h => h.hasSaga
   | _ => false

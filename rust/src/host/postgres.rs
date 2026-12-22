@@ -745,7 +745,7 @@ struct Execution<'a>(
 );
 
 impl StepExecutor<TaskError> for Execution<'_> {
-    fn invalid_command(
+    fn invalid_binding(
         &self,
         reason: String,
         _: &(impl Fn(String) -> TaskError + Sync),
@@ -784,7 +784,7 @@ impl StepExecutor<TaskError> for Execution<'_> {
         op: usize,
         key: &str,
         command: Option<&Row>,
-        field: &str,
+        field: Option<&str>,
         _invalid: &(impl Fn(String) -> TaskError + Sync),
     ) -> TaskResult<Option<Json>> {
         let replay = self.2.ok_or("missing result journal".to_owned())?;
@@ -792,11 +792,20 @@ impl StepExecutor<TaskError> for Execution<'_> {
             let Some(mut row) = self.result(slot, op, key, command).await? else {
                 return Ok(None);
             };
-            let value = row
-                .get_mut(field)
-                .ok_or("missing captured field".to_owned())?
-                .take();
-            Ok(Some(value))
+            if let Some(field) = field {
+                return Ok(Some(
+                    row.get_mut(field)
+                        .ok_or("missing captured field".to_owned())?
+                        .take(),
+                ));
+            }
+            if command.is_some() {
+                // Never expose the private snapshot, events or attestation.
+                return Ok(Some(
+                    serde_json::json!({"applied":row["applied"],"outcome":row["outcome"]}),
+                ));
+            }
+            Ok(Some(row))
         };
         replay.capture(&self.0.pool, self.1, slot, action).await
     }

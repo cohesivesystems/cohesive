@@ -215,7 +215,7 @@ A receipt cannot be passed as an ordinary text argument.
 
 `forward` supplies named scalar arguments to a transition. The subject key
 still comes from the admitted input. Missing names, incompatible types,
-nested paths and use inside a fork or transaction fail linking. The host
+invalid field paths and use inside a fork or transaction fail linking. The host
 validates the assembled command against its refinements before dispatch.
 A permanent refinement error fails the invocation. An ordinary business
 rejection follows the declared `else` arm.
@@ -248,13 +248,13 @@ Lean checks the query selector against the projection. Rust checks the
 binding names, scalar types, receipt contracts and availability on every
 path back to the decision before admission. A repeat clears the local names.
 Only the selected next state carries forward. The scoped request still sends
-the immutable workflow input. Whole result objects and arbitrary result
-expressions are outside this profile.
+the immutable workflow input. Recurrence state, progress and continuation
+predicates still select scalar paths.
 
 At most 64 combined request and repeat records may be needed along any path,
 including requests during state initialization. Each completed capture adds
-one optional scalar to the existing task history. A present `false` and an
-absent value are distinct. Replay checks the slot and scalar type, reuses
+one optional scalar or record to the existing task history. A present
+`false` and an absent value are distinct. Replay checks the slot and type, reuses
 the recorded value and checks the recurrence checkpoint. Uncaptured tasks
 keep their original history format. Task observations and confirmed
 receipts remain in PostgreSQL for the lifetime of the retained invocation.
@@ -277,6 +277,53 @@ export COHESIVE_STORAGE_TEST_MODEL="$(mktemp -d)/bindings.cohesive"
 
 The test records 3 units, changes inventory to 5 during suspension and
 interrupts execution after the command commits. Recovery leaves 2 units.
+
+### Structured results and expressions
+
+[DurableStructured](../lean/Examples/DurableStructured.lean) uses the same
+continuation output to bind a record. The source operation and revision pin
+its shape. The local handle exists only after a present observation.
+
+```lean
+let stock ← captureRecord exists stockSummary(item.sku) else .missing
+sleepUntil item.dueAt
+requireBound stock.sku == item.sku && item.keep <= stock.available else .declined
+let decision ← captureRecord call takeStock(item.sku) {
+  quantity := stock.available - item.keep } else .missing
+sleepUntil item.verifyAt
+requireBound decision.applied && decision.outcome == "Reserved" else .declined
+return .complete
+```
+
+A point read supplies exactly its declared projection. A transition supplies
+`applied` and the declared `outcome` token, including a rejected decision.
+The entity snapshot, emissions and receipt stay outside this expression
+environment. The host checks the stored fields and outcome on replay.
+
+Use `requireBound` for a guard, `forward` for a command with a rejection
+edge, or `captureRecord call` to inspect the decision. Expressions support
+Boolean, text and integer fields, equality, integer comparison with `<=`,
+short-circuit `&&` and `||`, conditional selection, addition and subtraction.
+The Rust linker resolves paths against the bindings visible at each use and
+the immutable request. The shared evaluator checks signed 64-bit arithmetic.
+Overflow fails the invocation before dispatch. An unselected conditional
+arm cannot cause overflow.
+
+This profile supports flat point and decision records in serial durable
+flows. Nested payloads, collections, cross-branch bindings and general
+external reply bodies remain outside the profile.
+
+To test both waits on a fresh PostgreSQL database, run
+
+```sh
+export COHESIVE_STORAGE_TEST_MODEL="$(mktemp -d)/structured.cohesive"
+(cd lean && lake build Examples.DurableStructured && ../rust/target/debug/cohesive deployment Examples/DurableStructured.lean "$COHESIVE_STORAGE_TEST_MODEL")
+(cd rust && cargo test --locked --features databases --lib live_structured_results -- --ignored)
+```
+
+The test records 5 units with a request to keep 2. Inventory changes to 8
+during the wait. After an interruption between command commit and journal
+append, the host recovers the decision and leaves 5 units in inventory.
 
 ## Bounded iteration
 

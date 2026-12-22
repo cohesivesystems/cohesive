@@ -105,19 +105,19 @@ impl Plan {
     // Receipts also carry the exact contract supplied by the request.
     fn check_results(&self, available: &Environment) -> Check<()> {
         let policy = &self.spec.policy;
-        let check =
-            |source: &Source, expected: Option<&Kind>, contract: Option<&Target>| -> Check<()> {
-                if let Source::Result(name) = source {
-                    let entry = available.resolve(name)?;
-                    let schema = entry.receipt.as_ref();
-                    if expected.is_some_and(|k| k != &entry.kind)
-                        || (schema.is_some() && schema != contract)
-                    {
-                        return Err(format!("recurrence result type mismatch for {name}"));
-                    }
+        let check = |source: &Source,
+                     expected: Option<&Kind>,
+                     contract: Option<&Target>|
+         -> Check<()> {
+            if let Source::Result(name) = source {
+                let (kind, schema, _) = available.resolve(name)?;
+                kind.scalar()?;
+                if expected.is_some_and(|k| k != kind) || (schema.is_some() && schema != contract) {
+                    return Err(format!("recurrence result type mismatch for {name}"));
                 }
-                Ok(())
-            };
+            }
+            Ok(())
+        };
         check(&self.guard, Some(&Kind::Flag), None)?;
         if let (Some((_, next, kind)), Some(state)) = (&self.state, &policy.state) {
             check(next, Some(kind), Some(&state.output.schema))?;
@@ -130,7 +130,12 @@ impl Plan {
         Ok(())
     }
 
-    pub(super) fn validate(&self, blocks: &BTreeMap<String, Node>, steps: &[Step]) -> Check<()> {
+    pub(super) fn validate(
+        &self,
+        blocks: &BTreeMap<String, Node>,
+        steps: &[Step],
+        input: &Shape,
+    ) -> Check<()> {
         let s = &self.spec;
         let mut targets = BTreeSet::new();
         for edge in [&s.again, &s.completed, &s.exhausted, &s.stalled] {
@@ -155,7 +160,11 @@ impl Plan {
         let mut returns = false;
         while let Some((node, mut available, calls)) = pending.pop() {
             match node {
-                Node::Decide(test @ (Test::Task(_) | Test::Predicate(_)), yes, no) => {
+                Node::Decide(
+                    test @ (Test::Task(_) | Test::Predicate(_) | Test::Bound(_)),
+                    yes,
+                    no,
+                ) => {
                     pending.push((no, available.clone(), calls));
                     if let Test::Task(slot) = test {
                         let step = &steps[*slot];
@@ -164,7 +173,9 @@ impl Plan {
                         {
                             return Err("duplicate recurrence binding".into());
                         }
-                        available.success(step)?;
+                        available.success(step, input)?;
+                    } else if let Test::Bound(expr) = test {
+                        expr.link(&available, input, Kind::Flag)?;
                     }
                     pending.push((yes, available, calls));
                 }
@@ -256,7 +267,7 @@ mod runtime {
                     .results
                     .resolve(name)
                     .expect("validated result")
-                    .value
+                    .2
                     .clone(),
                 Source::State => self.state.clone().expect("validated state binding"),
             }

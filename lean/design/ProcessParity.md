@@ -67,9 +67,15 @@ does not imply execution of its general effect form.
   inputs in the same environment. Accepted request receipts keep their
   nominal contracts. `live_continuation_bindings` and `live_typed_results`
   cover source changes during suspension and interruption after commit.
-  Structured outputs, general expressions and propagation through joins
-  remain open.
-* Prioritize typed result forwarding into subsequent operations,
-  general child ownership, cancellation, reply and multi-source selection.
+* [Structured results](../../rust/RECOVERY.md#structured-results-and-expressions)
+  follow the [C# interpreter](../../src/Cohesive.Processes/Execution/ProcessReferenceInterpreter.cs)
+  for contract-checked outputs and expression evaluation against the current
+  token. Rust keeps single assignment within a serial path. The native profile
+  admits flat point projections and transition decisions. Guards and command
+  arguments use the shared scalar evaluator. `live_structured_results` checks
+  both waits, rejection, overflow, corrupt replay and recovery after commit.
+  Nested outputs, structured external replies, expressions in recurrence
+  policies and propagation through joins remain open.
+* Prioritize general child ownership, cancellation, reply and multi-source selection.
   Compare identical traces before claiming parity. Migration of in-flight
   instances across definition changes needs a separate compatibility policy.

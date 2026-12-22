@@ -1416,6 +1416,8 @@ pub(in crate::plan) mod process {
     pub(crate) enum Arg {
         #[serde(rename = "bound")]
         Bound(ValuePath),
+        #[serde(rename = "computed")]
+        Computed(Expr<Vec<String>>),
         #[serde(rename = "input")]
         Input(String),
         #[serde(rename = "lit")]
@@ -1463,6 +1465,8 @@ pub(in crate::plan) mod process {
         Atomic(Isolation, Box<Self>, Box<Self>),
         #[serde(rename = "choice")]
         Choice(Expr<String>, Box<Self>, Box<Self>),
+        #[serde(rename = "boundChoice")]
+        BoundChoice(Expr<Vec<String>>, Box<Self>, Box<Self>),
         #[serde(rename = "fail")]
         Fail(String),
         #[serde(rename = "fetch")]
@@ -1498,7 +1502,7 @@ pub(in crate::plan) mod process {
         #[serde(rename = "perform")]
         Perform(Task, Box<Self>, Box<Self>),
         #[serde(rename = "performInto")]
-        PerformInto(Task, String, Continuation, String),
+        PerformInto(Task, Option<String>, Continuation, String),
         #[serde(rename = "return")]
         Return(String),
         #[serde(rename = "rollback")]

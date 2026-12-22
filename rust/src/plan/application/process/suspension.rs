@@ -160,6 +160,7 @@ pub(super) fn validate(
     blocks: &BTreeMap<String, Node>,
     durable: bool,
     steps: &[Step],
+    input: &Shape,
 ) -> Check<()> {
     if blocks.len() > MAX_BLOCKS {
         return Err("serial continuation budget exceeded".into());
@@ -168,7 +169,7 @@ pub(super) fn validate(
         && let Node::External(effect) = entry
         && let External::Repeat(plan) = effect.as_ref()
     {
-        return plan.validate(blocks, steps);
+        return plan.validate(blocks, steps, input);
     }
     let mut seen = BTreeSet::new();
     let mut stack = vec![(entry, Environment::default())];
@@ -186,9 +187,14 @@ pub(super) fn validate(
                 stack.push((yes, available.clone()));
                 stack.push((no, available));
             }
+            Node::Decide(Test::Bound(expr), yes, no) if durable && !blocks.is_empty() => {
+                expr.link(&available, input, Kind::Flag)?;
+                stack.push((yes, available.clone()));
+                stack.push((no, available));
+            }
             Node::Decide(Test::Task(slot), yes, no) => {
                 stack.push((no, available.clone()));
-                available.success(&steps[*slot])?;
+                available.success(&steps[*slot], input)?;
                 stack.push((yes, available));
             }
             Node::External(effect) if durable => {
@@ -238,9 +244,7 @@ pub(super) fn validate(
                         follow(&yes.next.target, available)?;
                     }
                     External::Publish { receipt, next, .. } => {
-                        if available.resolve(receipt)?.receipt.is_none() {
-                            return Err("publication requires a confirmed receipt".into());
-                        }
+                        available.receipt(receipt)?;
                         follow(&next.target, available)?;
                     }
                 }
@@ -423,12 +427,8 @@ impl<'a> Request<'a> {
                 } => Pending::Event {
                     key,
                     event: contract.clone(),
-                    receipt: match frame.results.resolve(receipt).map_err(invalid)? {
-                        environment::Entry {
-                            receipt: Some(_),
-                            value: Value::Text(token),
-                            ..
-                        } => token.clone(),
+                    receipt: match frame.results.receipt(receipt).map_err(invalid)? {
+                        Value::Text(token) => token.clone(),
                         _ => return Err(invalid("missing receipt".into())),
                     },
                 },

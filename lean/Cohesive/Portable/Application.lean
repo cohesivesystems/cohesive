@@ -389,7 +389,7 @@ inductive Workflow.Task (input : Shape) where
   /-- Supply named arguments from earlier continuation outputs. -/
   | forward {s : Schema} {root : Entity s} {cmd : Schema} {result : EnumSchema} {event : Events}
       (op : Transition root cmd result event) (key : Path input text)
-      (args : List (String × IR.Process.ValuePath))
+      (args : IR.Process.Arguments)
   /-- Observe a point query without reserving the row. -/
   | read {s : Schema} {root : Entity s} (query : IR.PointRead root)
       (key : Path input text) (policy : Option IR.Process.ReadPolicy := none)
@@ -452,11 +452,13 @@ inductive Workflow.Body : Shape → EnumSchema → Type where
   | done (outcome : Case result) : Body input result
   /-- Authored failure is distinct from an adapter fault. -/
   | fail (outcome : Case result) : Body input result
-  /-- Project a scalar onto the successful continuation only. -/
-  | performInto (action : Workflow.Task input) (field : String)
+  /-- Bind a selected scalar or the declared result on the presence edge. -/
+  | performInto (action : Workflow.Task input) (field : Option String)
       (name target : String) (missing : Case result) : Body input result
   /-- Continue on success, otherwise follow the explicit absence or rejection edge. -/
   | perform (task : Workflow.Task input) (yes no : Body input result) : Body input result
+  /-- A typed condition on the incoming continuation environment. -/
+  | boundChoice (test : IR.Expression IR.Process.ValuePath .flag) (yes no : Body input result) : Body input result
   /-- A typed predicate over the immutable request. -/
   | choice (test : Expr input .nil flag) (yes no : Body input result) : Body input result
   /-- Exact text pattern with an explicit fallback. -/
@@ -498,7 +500,7 @@ def Workflow.atomic (isolation : IR.Isolation) (w : Workflow input result) : Wor
 private def Workflow.Body.isolations : Body i r → List IR.Isolation
   | .saga level _ undoLevel _ next => level :: undoLevel :: next.isolations
   | .atomic level body next => level :: (body.isolations ++ next.isolations)
-  | .perform _ a b | .choice _ a b | .matchText _ _ a b | .parallel _ _ _ a b =>
+  | .perform _ a b | .boundChoice _ a b | .choice _ a b | .matchText _ _ a b | .parallel _ _ _ a b =>
     a.isolations ++ b.isolations
   | .rollback _ h | .fetch _ _ _ h | .nonempty _ _ _ h => h.isolations
   | .one _ _ empty many h => empty.isolations ++ many.isolations ++ h.isolations
@@ -512,7 +514,7 @@ def Workflow.isolations (w : Workflow input result) : List IR.Isolation :=
 /-- A saga has durable ownership of its confirmed effects. -/
 def Workflow.Body.hasSaga : Body i r → Bool
   | .saga .. => true
-  | .atomic _ a b | .perform _ a b | .choice _ a b | .matchText _ _ a b =>
+  | .atomic _ a b | .perform _ a b | .boundChoice _ a b | .choice _ a b | .matchText _ _ a b =>
     a.hasSaga || b.hasSaga
   | .rollback _ h => h.hasSaga
   | _ => false
@@ -663,7 +665,7 @@ private def Workflow.checkBody {i : Shape} {result : EnumSchema} (request : Reco
   | .one _ _ empty many _ => do
     -- Only the success continuation depends on the observed row.
     return (← checkBody request inParallelRow empty) ++ (← checkBody request inParallelRow many)
-  | .performInto .. | .effect _ => throw "workflow requires a process adapter"
+  | .boundChoice .. | .performInto .. | .effect _ => throw "workflow requires a process adapter"
   | .perform task yes no => do
     let access ← checkAccess request task
     return access.toList ++ (← checkBody request inParallelRow no) ++ (← checkBody request inParallelRow yes)
@@ -841,7 +843,7 @@ where
     | .perform task yes no => do if ← perform x task then go undo x bags yes else go undo x bags no
     | .choice test yes no => if test.eval x () then go undo x bags yes else go undo x bags no
     | .matchText key pattern yes no => if key.read x == pattern then go undo x bags yes else go undo x bags no
-    | .performInto .. | .effect _ => throwThe String "workflow requires a process adapter"
+    | .boundChoice .. | .performInto .. | .effect _ => throwThe String "workflow requires a process adapter"
     | .parallel branches _ join yes no => do
       let mut count := 0
       for b in branches.mergeSort (fun a b => a.id ≤ b.id) do

@@ -61,6 +61,44 @@ private def key (id : Ident) : MacroM Term := withRef id do
 private def expression (e : TSyntax `cohesiveExpr) : MacroM Term :=
   ExpressionSyntax.lowerWith (fun id => do `(Expr.left $(← key id))) e
 
+-- Bind fields through typed result handles, preserving their individual
+-- schemas even when an expression mentions multiple previous operations.
+private partial def boundExpression (e : TSyntax `cohesiveExpr) : MacroM Term := withRef e do
+  let go := boundExpression
+  match e with
+  | `(cohesiveExpr| true) => `(IR.Expression.lit (k := .flag) true)
+  | `(cohesiveExpr| false) => `(IR.Expression.lit (k := .flag) false)
+  | `(cohesiveExpr| $id:ident) => do
+    if id.getId.eraseMacroScopes.isAtomic then
+      return ← `(IR.Expression.field (F := IR.Process.ValuePath) {binding := $(quote (Schema.label id))})
+    let (ref, path) ← ExpressionSyntax.splitField id "expected a result or input field"
+    `(($ref).select (path% $path))
+  | `(cohesiveExpr| $v:str) => `(IR.Expression.lit (k := .text) $v)
+  | `(cohesiveExpr| $v:num) => `(IR.Expression.lit (k := .integer) $v)
+  | `(cohesiveExpr| - $v:num) => `(IR.Expression.lit (k := .integer) (-$v))
+  | `(cohesiveExpr| ($v:cohesiveExpr)) => go v
+  | `(cohesiveExpr| if $p:cohesiveExpr then $a:cohesiveExpr else $b:cohesiveExpr) =>
+    `(IR.Expression.choose $(← go p) $(← go a) $(← go b))
+  | `(cohesiveExpr| $a:cohesiveExpr + $b:cohesiveExpr) => `(IR.Expression.add $(← go a) $(← go b))
+  | `(cohesiveExpr| $a:cohesiveExpr - $b:cohesiveExpr) => `(IR.Expression.sub $(← go a) $(← go b))
+  | `(cohesiveExpr| $a:cohesiveExpr || $b:cohesiveExpr) => `(IR.Expression.choose $(← go a) (.lit true) $(← go b))
+  | `(cohesiveExpr| $a:cohesiveExpr == $b:cohesiveExpr) => `(IR.Expression.eq $(← go a) $(← go b))
+  | `(cohesiveExpr| $a:cohesiveExpr <= $b:cohesiveExpr) => `(IR.Expression.le $(← go a) $(← go b))
+  | `(cohesiveExpr| $a:cohesiveExpr && $b:cohesiveExpr) => `(IR.Expression.both $(← go a) $(← go b))
+  | _ => Macro.throwErrorAt e "expected a scalar expression over input and recorded results"
+
+private def boundArguments (args : TSyntax `projectionFields) : MacroM Term := do
+  let `(projectionFields| { $[$names:ident := $values:cohesiveExpr],* }) := args
+    | Macro.throwUnsupported
+  Schema.checkFieldNames names
+  let fields := names.map fun name => quote (Schema.label name)
+  let sources ← values.mapM fun (value : TSyntax `cohesiveExpr) => do
+    if let `(cohesiveExpr| $id:ident) := value then
+      if id.getId.eraseMacroScopes.isAtomic then
+        return ← `(IR.Process.Argument.bound {binding := $(quote (Schema.label id))})
+    `(IR.Process.Argument.computed $(← boundExpression value))
+  `([$[($fields, $sources)],*])
+
 private def terminal (id : Ident) : MacroM Term :=
   `(EnumSchema.member _ $(quote (Schema.label id)))
 
@@ -182,7 +220,11 @@ scoped syntax:lead "require" &"child" ident projectionFields &"returns" "." iden
 scoped syntax:lead "require" &"absent" ident "(" ident ")" "else" &"abort" "." ident : term
 private def forwardKeyword := Parser.nonReservedSymbol "forward" (includeIdent := true)
 /-- Invoke a transition with named scalar continuation outputs. -/
-scoped syntax:lead atomic(forwardKeyword ident "(") ident ")" "{" (ident ":=" ident),+ "}" "else" "." ident : term
+scoped syntax:lead atomic(forwardKeyword ident "(") ident ")" projectionFields "else" "." ident : term
+/-- A present row or decision supplies a symbolic record on this edge. -/
+scoped syntax:lead "captureRecord" workflowTask "else" "." ident : term
+/-- Test a typed expression over earlier results and request fields. -/
+scoped syntax:lead "requireBound" cohesiveExpr "else" "." ident : term
 private def captureKeyword := Parser.nonReservedSymbol "capture" (includeIdent := true)
 /-- Bind a selected scalar from the point projection or transition receipt. -/
 scoped syntax:lead atomic(captureKeyword ident ":=") ident &"from" workflowTask "else" "." ident : term
@@ -352,12 +394,17 @@ macro_rules
     `(Workflow.Script.testOr $(← expression test) (Workflow.Script.abort $(← terminal outcome)))
   | `(require $test:cohesiveExpr else .$outcome:ident) => do
     `(Workflow.Script.requireTrue $(← expression test) $(← terminal outcome))
-  | `(forward $op:ident ($id:ident) { $[$names:ident := $values:ident],* } else .$out:ident) => do
-    Schema.checkFieldNames names
-    let fields := names.map fun name => quote (Schema.label name)
-    let sources := values.map fun name => quote (Schema.label name)
-    `(Workflow.Script.requireTask (.forward $op $(← key id)
-      [$[($fields, {binding := $sources})],*]) $(← terminal out))
+  | `(forward $op:ident ($id:ident) $args:projectionFields else .$out:ident) => do
+    `(Workflow.Script.requireTask (.forward $op $(← key id) $(← boundArguments args)) $(← terminal out))
+  | `(requireBound $test:cohesiveExpr else .$out:ident) => do
+    `(Workflow.Script.requireBound $(← boundExpression test) $(← terminal out))
+  | `(captureRecord $action:workflowTask else .$out:ident) => do
+    match action with
+    | `(workflowTask| exists $q:ident ($id:ident)) =>
+      `(Workflow.Script.readRecord $q $(← key id) $(← terminal out))
+    | `(workflowTask| call $op:ident ($id:ident) $args:projectionFields) =>
+      `(Workflow.Script.commandRecord $op $(← key id) $(← boundArguments args) $(← terminal out))
+    | _ => Macro.throwErrorAt action "expected a point read or transition"
   | `(capture $name:ident := request $spec:term else fail .$out:ident) => do
     `(discard (Workflow.Script.issue $spec $(← terminal out) (some $(quote (Schema.label name)))))
   | `(capture $name:ident := $field:ident from $action:workflowTask else .$out:ident) => do

@@ -122,16 +122,46 @@ private def arguments : {s : Shape} → Expr input .nil (object s) →
     return ((name, arg) :: args, Prod.mk <$> value <*> rest)
   | _, _ => throw "expected named workflow arguments"
 
+-- A bound expression can read the original request without copying it into
+-- the journal. Its remaining dependencies are resolved per path at admission.
+private def checkExpression : {k : Scalar} → IR.Expression IR.Process.ValuePath k → FlowM Unit
+  | .integer, .lit n => ofExcept (IR.checkInteger n)
+  | .enumeration _, _ => throw "workflow enum expressions require catalog support"
+  | _, .lit _ => pure ()
+  | _, .field p => do
+    if p.binding == "input" then
+      let [key] := p.fields | throw "expected direct workflow input"
+      modify fun s => {s with keys := key :: s.keys}
+    else unless Get.validPartition p.binding do throw "invalid result binding"
+  | _, .eq a b | _, .le a b | _, .both a b | _, .add a b | _, .sub a b => do
+    checkExpression a
+    checkExpression b
+  | _, .choose test a b => do
+    checkExpression test
+    checkExpression a
+    checkExpression b
+
+-- Match arguments by name, then emit them in the callee's declaration order.
+private def boundArguments (args : IR.Process.Arguments) : Shape → FlowM IR.Process.Arguments
+  | .nil => pure []
+  | .field name (.scalar expected) tail => do
+    let some arg := args.lookup name | throw s!"missing bound argument '{name}'"
+    match arg with
+    | .computed (k := actual) e =>
+      unless expected == actual do throw s!"incompatible argument '{name}'"
+      checkExpression e
+    | .bound path =>
+      unless Get.validPartition path.binding && path.binding != "input" do
+        throw "expected a continuation binding"
+    | _ => throw "expected a bound expression"
+    return (name, arg) :: (← boundArguments args tail)
+  | .field name _ _ => throw s!"expected a scalar command argument '{name}'"
+
 private def task (symbols : Symbols) : Workflow.Task input → FlowM IR.Process.Task
   | .forward (cmd := cmd) op key args => do
     let target ← ofExcept (commandSymbol op >>= resolve symbols)
     unless args.length == cmd.shape.names.length do throw "invalid bound command fields"
-    let fields ← cmd.shape.names.mapM fun name => do
-      let some path := args.lookup name | throw s!"missing bound argument '{name}'"
-      unless path.fields.isEmpty && Get.validPartition path.binding && path.binding != "input" do
-        throw "expected a direct continuation binding"
-      return (name, IR.Process.Argument.bound path)
-    return .invokeTransition target (← inputField key) fields
+    return .invokeTransition target (← inputField key) (← boundArguments args cmd.shape)
   | .someRows q args => do
     let target ← ofExcept (catalogSymbol q >>= resolve symbols)
     return .someRows target (← arguments args).1
@@ -275,11 +305,22 @@ private def flow (symbols : Symbols) (scope : Scope) :
   | .performInto action field name target missing => do
     unless scope.context == .request do throw "binding requires a serial continuation"
     unless Get.validPartition name && name != "input" do throw "invalid result binding"
-    let schema ← ofExcept (projectionSchema field action)
+    let linked ← task symbols action
+    let schema ← match field, linked with
+      | some column, _ => ofExcept (projectionSchema column action)
+      | none, .evaluateRelation producer .. => do
+        if let .read q .. := action then ofExcept (checkWorkflowInput q.result)
+        pure producer
+      | none, .invokeTransition producer .. => pure producer
+      | _, _ => throw "expected point read or transition"
     modify fun s => {s with targets := target :: s.targets, outcomes := missing.id :: s.outcomes}
-    return .performInto (← task symbols action) field ⟨target, some ⟨name, schema⟩⟩ missing
+    return .performInto linked field ⟨target, some ⟨name, schema⟩⟩ missing
   | .perform action yes no => do
     return .perform (← task symbols action) (← flow symbols scope yes) (← flow symbols scope no)
+  | .boundChoice test yes no => do
+    unless scope.context == .request do throw "bound condition requires a serial continuation"
+    checkExpression test
+    return .boundChoice test (← flow symbols scope yes) (← flow symbols scope no)
   | .choice test yes no => do
     return .choice (← predicate test) (← flow symbols scope yes) (← flow symbols scope no)
   | .matchText key pattern yes no => do

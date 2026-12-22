@@ -1,7 +1,7 @@
 //! Prepare structured workflows once. All branches, including compensation,
 //! are admitted before execution. A task references one immutable catalog slot.
 mod environment;
-use environment::{Environment, Operand, Projection};
+use environment::{Environment, Formula, Operand, Projection};
 mod correction;
 mod joins;
 mod recurrence;
@@ -78,6 +78,7 @@ pub(in crate::plan) fn dependencies(
                 (undo, next)
             }
             Flow::Atomic(_, yes, no)
+            | Flow::BoundChoice(_, yes, no)
             | Flow::Choice(_, yes, no)
             | Flow::Match(_, _, yes, no)
             | Flow::ForEach(_, _, yes, no) => (yes, no),
@@ -175,6 +176,7 @@ enum Test {
     Task(usize),
     Nonempty(usize),
     Predicate(Expr<usize>),
+    Bound(Box<Formula>),
     Fork {
         recovery: Option<RoundPolicy>,
         branches: Vec<Vec<usize>>,
@@ -317,19 +319,21 @@ impl<'a> Compiler<'a> {
                 .remove(name)
                 .ok_or_else(|| format!("missing argument '{name}'"))?
             {
-                Arg::Bound(path) => {
-                    if !path.fields.is_empty()
-                        || !self.durable
-                        || self.scope != Scope::Request
-                        || self.active.is_some()
-                    {
+                arg @ (Arg::Bound(_) | Arg::Computed(_)) => {
+                    if !self.durable || self.scope != Scope::Request || self.active.is_some() {
                         return Err("expected a serial scalar binding".into());
                     }
                     operands
                         .as_deref_mut()
                         .ok_or("expected command argument")?
                         .push(Operand {
-                            name: path.binding,
+                            expr: Formula::new(match arg {
+                                Arg::Bound(path) => Expr::Entity(
+                                    std::iter::once(path.binding).chain(path.fields).collect(),
+                                ),
+                                Arg::Computed(expr) => expr,
+                                _ => unreachable!(),
+                            }),
                             slot: row.len(),
                             kind: kind.clone(),
                         });
@@ -609,7 +613,7 @@ impl<'a> Compiler<'a> {
     fn project(
         &mut self,
         source: Task,
-        field: String,
+        field: Option<String>,
         name: String,
         schema: Option<Target>,
     ) -> Check<usize> {
@@ -621,15 +625,34 @@ impl<'a> Compiler<'a> {
         {
             return Err("invalid serial result binding".into());
         }
+        let producer = match &source {
+            Task::EvaluateRelation(target, ..) | Task::InvokeTransition(target, ..) => {
+                target.clone()
+            }
+            _ => return Err("invalid captured task".into()),
+        };
         let slot = self.step(source)?;
         let step = &mut self.steps[slot];
-        let kind = match &self.linker.ops[step.operation].action {
-            Action::Query(q) => q.result.resolve(&field)?.1,
-            Action::Command(_) if field == "applied" => Kind::Flag,
-            Action::Command(_) if field == "outcome" => Kind::Text,
-            _ => return Err("invalid captured task field".into()),
-        };
-        step.projection = Some(Projection::new(name, field, kind, schema)?);
+        let action = &self.linker.ops[step.operation].action;
+        step.projection = Some(if let Some(field) = field {
+            let kind = match action {
+                Action::Query(q) => q.result.resolve(&field)?.1,
+                Action::Command(_) if field == "applied" => Kind::Flag,
+                Action::Command(_) if field == "outcome" => Kind::Text,
+                _ => return Err("invalid captured task field".into()),
+            };
+            Projection::new(name, field, kind, schema)?
+        } else {
+            let shape = match action {
+                Action::Query(q) => q.result.clone(),
+                Action::Command(_) => Shape(vec![
+                    ("applied".into(), Kind::Flag),
+                    ("outcome".into(), Kind::Text),
+                ]),
+                _ => return Err("invalid result producer".into()),
+            };
+            Projection::record(name, shape, &producer, schema)?
+        });
         Ok(slot)
     }
 
@@ -822,11 +845,18 @@ impl<'a> Compiler<'a> {
             }
             // Pinned deployments used an inline success arm without a schema.
             Flow::Perform(Task::Capture(name, field, source), yes, no) => (
-                Test::Task(self.project(*source, field, name, None)?),
+                Test::Task(self.project(*source, Some(field), name, None)?),
                 yes,
                 no,
             ),
             Flow::Perform(task, yes, no) => (Test::Task(self.step(task)?), yes, no),
+            Flow::BoundChoice(expr, yes, no) => {
+                if !self.durable || self.scope != Scope::Request || self.active.is_some() {
+                    return Err("bound condition requires a serial durable workflow".into());
+                }
+                self.external = true;
+                (Test::Bound(Box::new(Formula::new(expr))), yes, no)
+            }
             Flow::Choice(predicate, yes, no) => {
                 let test = Bindings {
                     arithmetic: false,
@@ -939,7 +969,7 @@ impl Process {
             return Err("bindings require a serial continuation".into());
         }
         if !child && (compiler.external || !blocks.is_empty()) {
-            suspension::validate(&entry, &blocks, durable, &compiler.steps)?;
+            suspension::validate(&entry, &blocks, durable, &compiler.steps, &self.input)?;
         }
         if self.outcomes.len() != compiler.outcomes.len()
             || self
@@ -1279,19 +1309,19 @@ pub(crate) trait StepExecutor<E>: Sync {
 
     fn immediate(&self) -> bool;
 
-    // A recorded input that violates the callee contract cannot improve on retry.
-    fn invalid_command(&self, reason: String, invalid: &(impl Fn(String) -> E + Sync)) -> E {
+    // Arithmetic overflow or a failed refinement on recorded data cannot improve on retry.
+    fn invalid_binding(&self, reason: String, invalid: &(impl Fn(String) -> E + Sync)) -> E {
         invalid(reason)
     }
 
-    // Only a durable executor can persist the scalar before continuing.
+    // Only a durable executor can persist the selected result before continuing.
     fn capture(
         &self,
         _slot: usize,
         _op: usize,
         _key: &str,
         _command: Option<&Row>,
-        _field: &str,
+        _field: Option<&str>,
         invalid: &(impl Fn(String) -> E + Sync),
     ) -> impl Future<Output = Result<Option<Json>, E>> + Send {
         async move { Err(invalid("result journal unavailable".into())) }
@@ -1399,6 +1429,7 @@ impl Prepared {
                 Node::Decide(
                     Test::Task(_)
                     | Test::Predicate(_)
+                    | Test::Bound(_)
                     | Test::Fork {
                         recovery: Some(_), ..
                     },
@@ -1939,13 +1970,15 @@ impl<'a> Request<'a> {
                         Test::Task(i) => {
                             let step = &self.program.steps[*i];
                             let slot = occurrence_base + *i;
-                            let dynamic = step.arguments(payload(*i), frame).map_err(invalid)?;
+                            let dynamic = step
+                                .arguments(payload(*i), frame, &self.input)
+                                .map_err(|reason| apply.invalid_binding(reason, invalid))?;
                             if let Some(row) = &dynamic {
                                 let Action::Command(plan) = &app.ops[step.operation].action else {
                                     return Err(invalid("expected a bound command".into()));
                                 };
                                 plan.check_workflow_command(row)
-                                    .map_err(|reason| apply.invalid_command(reason, invalid))?;
+                                    .map_err(|reason| apply.invalid_binding(reason, invalid))?;
                             }
                             if let Some(capture) = &step.projection {
                                 let value = apply
@@ -1954,11 +1987,14 @@ impl<'a> Request<'a> {
                                         step.operation,
                                         self.key(step.key.expect("captured point task")),
                                         dynamic.as_ref().or_else(|| payload(*i)),
-                                        &capture.field,
+                                        capture.field.as_deref(),
                                         invalid,
                                     )
                                     .await?;
                                 if let Some(raw) = value {
+                                    capture
+                                        .check_outcome(&app.ops[step.operation].action, &raw)
+                                        .map_err(invalid)?;
                                     frame.results.project(capture, raw).map_err(invalid)?;
                                     true
                                 } else {
@@ -1981,6 +2017,11 @@ impl<'a> Request<'a> {
                             }
                         }
                         Test::Nonempty(slot) => !bags[slot].is_empty(),
+                        Test::Bound(expr) => {
+                            expr.eval(frame.results.row(), &self.input)
+                                .map_err(|reason| apply.invalid_binding(reason, invalid))?
+                                == Value::Flag(true)
+                        }
                         Test::Predicate(p) => {
                             p.test(&self.input, &[]).expect("total workflow predicate")
                         }
