@@ -207,6 +207,16 @@ internal static class DifferentialExpressions
                 return Expression.Not(Expression.Property(member, "HasValue"));
             throw Invalid("null comparison");
         }
+        if (expr is BinaryExpr(BinaryOperator.Eq, var lhs, var rhs))
+        {
+            // Literals are operands here, not standalone eligibility policies.
+            Expression BooleanOperand(Expr value) =>
+                value is ConstantExpr { Value.Kind: ObservationValueKind.Bool } literal
+                    ? Expression.Constant(literal.Value.Bool)
+                    : Test(value, row, binding);
+
+            return Expression.Equal(BooleanOperand(lhs), BooleanOperand(rhs));
+        }
         if (expr is BinaryExpr(BinaryOperator.Ge, AggregateExpr { Operator: AggregateOperator.Count,
                 GroupBy.Length: 0, ReturnType: ScalarTypeRef result } count, ConstantExpr minimum)
             && result == new ScalarTypeRef(ScalarTypeKind.Int64) && minimum.Value.TryGetInt32(out int n))
