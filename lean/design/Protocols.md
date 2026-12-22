@@ -284,6 +284,81 @@ only their own resource, interrupts a local commit, loses an HTTP reply,
 races duplicate requests and resumes pricing a year later. See the
 [host instructions](../../rust/RECOVERY.md#run-a-participant-over-http).
 
+## External participant channels
+
+The [carrier example](../Examples/TenderCarrier.lean) emits a separate artifact
+for each role. The deployment describes one decision journal, the three
+mailboxes and the application that owns carrier settlement. Each participant
+then chooses how to reach the authority.
+
+```lean
+def participant (name : String) : Except String (Conversation.ExternalParticipant Lean.Json) := do
+  let d ← protocol
+  match name with
+  | "broker" => d.participant Freight.broker "offers"
+  | "carrier" => d.participant Freight.carrier "bids"
+  | "manager" => d.participant Freight.manager "approvals" (timeoutMs := 10000)
+  | _ => throw "unknown tender participant"
+```
+
+```mermaid
+flowchart LR
+    B[Broker · SQLite] <-->|offers| C[Coordinator · PostgreSQL]
+    A[Carrier · PostgreSQL] <-->|bids| C
+    M[Manager · SQLite] <-->|approvals| C
+    A --> W[Local bid and workflow]
+```
+
+The [Lean contract](../Cohesive/Protocol/External.lean) selects a versioned
+adapter using the existing adapter family model. A unary exchange must
+carry the full bounded poll and reply. A smaller limit fails admission.
+The [Rust catalog](../../rust/src/host/conversation/external.rs) matches
+the entire profile to a trusted registration and decodes its settings
+before opening a store or contacting an endpoint. The adapter implements
+one asynchronous call over exact frames. The authority decides one step,
+the sender retains its original intent, and each recipient commits its own
+projection. The resulting durable interaction depends on all three.
+
+The outer participant artifact binds one role, its endpoint alias, attempt
+timeout and adapter. The nested deployment bytes pin every poll, journal
+and application binding. Changing the transport or endpoint preserves that
+pin, so the same mailbox can retry a staged send after a route change.
+Changing the choreography, mailbox bindings or application owner changes
+the inner pin. Each process still knows the complete static program and
+logical storage aliases. Each receives only its own credentials and sees
+only its role's projection at runtime. Do not distribute an operator's
+database access with a participant artifact.
+
+A participant reads its intent and releases the local transaction before
+contacting the coordinator. It checks the exact echoed request, including
+any pending send, before normal mailbox admission. The application path
+checks the owner and pin before dispatch, then revalidates local state
+under the normal confirmation lock. A timeout leaves the remote outcome
+unknown. A failed local transaction can follow a successful HTTP response.
+In both cases restart from the same mailbox. A transport timeout never
+injects a conversation timeout or chooses a workflow successor.
+
+The [four-process test](../../rust/examples/external_channels.py) uses separate
+PostgreSQL servers for the authority and the carrier. It interrupts the
+response after commit, rejects a token for a different instance or role,
+faults local publication, races duplicate polls and restarts the authority.
+A manager waiting on another process sees no negotiation payloads.
+See [running the roles](../../rust/RECOVERY.md#deploy-the-tender-roles).
+
+### C# reconciliation
+
+The [unary and settlement ports](../../src/Cohesive/Execution/ChannelRuntimePorts.cs)
+and [provider conformance cases](../../src/Cohesive.Tests/ExecutionKernel/ChannelProviderProtocolConformanceTests.cs)
+separate logical identity, invocation failure and settlement. The Rust port
+implements just the unary capability. The durable mailbox and coordinator
+supply replay and exact admission. As in the
+[atomic cut tests](../../src/Cohesive.Tests/ExecutionKernel/ChannelAtomicAndRequestReplyCutConformanceTests.cs),
+the execution boundary determines which writes are atomic.
+This profile has no leased broker receipts, consumer offsets, peer consensus
+or cross-database commit. The built-in transport assumes trusted loopback
+or a local security sidecar. Production identity, remote TLS and credential
+rotation are deployment responsibilities.
+
 ## Transactional participant reactions
 
 [The carrier](../Examples/TenderCarrier.lean) owns a bid per tender. On

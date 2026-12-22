@@ -5,6 +5,10 @@ mod history;
 mod mailbox;
 mod reaction;
 pub(crate) use super::codec::conversation::{
+    EXCHANGE_FAMILY, ExchangeLimits, ExternalParticipant, LOOPBACK_HTTP, LoopbackHttp,
+    MAX_EXCHANGE_MS, REPLY_LIMIT, REQUEST_LIMIT,
+};
+pub(crate) use super::codec::conversation::{
     Input, Intent, JournalRecord, Mailbox, Message, Observation, Rejection, ReplyRoute, SyncReply,
     SyncRequest,
 };
@@ -17,7 +21,6 @@ use super::{
     strict,
 };
 pub(crate) use history::Cursor;
-pub(crate) use mailbox::{REPLY_LIMIT, REQUEST_LIMIT};
 #[cfg(unix)]
 pub(crate) use reaction::WaitLookup;
 pub(crate) use reaction::{Reaction, ReactionWork};

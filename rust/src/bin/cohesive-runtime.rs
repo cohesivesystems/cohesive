@@ -79,6 +79,11 @@ async fn main() -> Result<(), String> {
     let args: Vec<_> = env::args().skip(1).collect();
     #[cfg(feature = "databases")]
     match args.as_slice() {
+        [cmd, path, rest @ ..] if cmd == "participant" => {
+            let participant = cohesive_host::ProtocolParticipant::load(&read_file(path)?)?;
+            println!("{}", protocol::participant(participant, rest).await?);
+            return Ok(());
+        }
         [cmd, path, id] if cmd == "receive" => {
             let pg =
                 database::connect(cohesive_host::PostgresDeployment::load(&read_file(path)?)?)?;

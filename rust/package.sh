@@ -14,7 +14,10 @@ export PATH="$out/release:$PATH"
     case "$name" in
       tendercarrier)
         cohesive protocol "$entry" "$out/$name-protocol.cohesive" protocol
-        cohesive deployment "$entry" "$out/$name.cohesive" ;;
+        cohesive deployment "$entry" "$out/$name.cohesive"
+        for role in broker carrier manager; do
+          cohesive participant "$entry" "$out/tender-$role.cohesive" "$role"
+        done ;;
       tenderservice) cohesive protocol "$entry" "$out/$name.cohesive" ;;
       demandclassifier|runningdemand|windoweddemand) cohesive computation "$entry" "$out/$name.cohesive" ;;
       freighthttp) lake env lean --run "$entry" > "$out/freight-http.json" ;;

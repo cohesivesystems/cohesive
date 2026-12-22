@@ -2,11 +2,6 @@
 //! require an authenticated authority. A transport ACK alone settles nothing.
 use super::*;
 
-// Reserve space in one frame for the exact echoed request, the complete
-// projected view and envelope metadata. Terminal states stay readable.
-pub(crate) const REQUEST_LIMIT: usize = FRAME_LIMIT / 4;
-pub(crate) const REPLY_LIMIT: usize = FRAME_LIMIT;
-
 fn bounded(value: &impl Serialize, limit: usize) -> Check<()> {
     // Leave room for a line terminator on the CLI.
     if serde_json::to_vec(value).map_err(|e| e.to_string())?.len() >= limit {
@@ -34,6 +29,13 @@ impl Program {
             .iter()
             .find(|r| r.role.id == role)
             .ok_or_else(|| "protocol.unknownRole".into())
+    }
+
+    pub(crate) fn bound_role(&self, target: &Target) -> Check<String> {
+        if self.actor(&target.id)?.role != *target || !self.remote_roles.contains(&target.id) {
+            return Err("protocol.unboundRole".into());
+        }
+        Ok(target.id.clone())
     }
 
     pub(crate) fn request(

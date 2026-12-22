@@ -1,4 +1,4 @@
-import Cohesive.Protocol.Mailbox
+import Cohesive.Protocol.External
 import Lean
 import Cohesive.Deployment
 import Cohesive.IndexAdvice
@@ -144,7 +144,7 @@ open Cohesive.Protocol Cohesive.Protocol.Conversation in
 private def conversationNames : List Name :=
   [``Next, ``Phase, ``LocalStep, ``Participant, ``Direction, ``MailboxBinding, ``Deployment,
    ``Ticket, ``ReplyRoute, ``Cohesive.Protocol.Conversation.Message, ``Input, ``Observation, ``Rejection, ``JournalRecord, ``Status, ``View,
-   ``Intent, ``SyncRequest, ``SyncReply, ``Mailbox]
+   ``Intent, ``SyncRequest, ``SyncReply, ``Mailbox, ``ExchangeLimits, ``LoopbackHttp, ``ExternalParticipant]
 
 private def nativeName (n : Name) := processNames.contains n || journalNames.contains n || conversationNames.contains n
 
@@ -207,7 +207,7 @@ private def derives (n : Name) : String :=
     else if [``Wire.Runtime.FeedRequirements, ``Process.RowOp, ``Process.RowSelection, ``Process.BoundOperand, ``Wire.Journal.Wait, ``Process.WaitObservation, ``Wire.Journal.Start, ``Wire.Journal.Ticket,
         ``Wire.Journal.ChildRequest, ``Wire.Journal.ChildStep, ``Wire.Journal.Delivery].contains n then "Clone, "
     else if (conversationNames.contains n && n != ``Cohesive.Protocol.Conversation.Deployment &&
-        n != ``Cohesive.Protocol.Conversation.MailboxBinding) ||
+        n != ``Cohesive.Protocol.Conversation.MailboxBinding && n != ``Cohesive.Protocol.Conversation.ExternalParticipant) ||
         realizationNames.contains n || infraNames.contains n || [``Wire.Selection, ``Wire.Tumbling, ``Wire.KeyedScan, ``Wire.ComputationSpec, ``Wire.Kind, ``Wire.Layout, ``Wire.SharedState, ``Wire.Domain,
         ``Wire.Entity, ``Wire.Reference, ``Wire.Read, ``Wire.Expr, ``Cohesive.EnumSchema].contains n then "Clone, "
     else ""
@@ -623,10 +623,17 @@ elab "rustCodecs%" : term => do
     return "#[cfg(feature = \"host\")]\n/// Approved physical fingerprints by query identity.\n" ++
       "pub type QueryPins = " ++ (← rustType d.value) ++ ";\n"
   let protocol ← liftMetaM (conversationNames.mapM declaration)
+  let channelConstant := fun (name : String) (value : Json) =>
+    "pub(crate) const " ++ name ++ ": &str = " ++ reprStr value.compress ++ ";\n"
   let conversations := "#[cfg(feature = \"databases\")]\npub(crate) mod conversation {\n" ++
-    "use super::{Shape, Target, infra::Requirements, runtime::PublicationBinding};\n" ++
+    "use super::{Shape, Target, infra::Requirements, runtime::{AdapterSelection,PublicationBinding}};\n" ++
     "use serde::{Deserialize, Serialize};\n" ++
     "pub(crate) const PROFILE: &str = " ++ reprStr Cohesive.Protocol.Conversation.profile ++ ";\n" ++
+    channelConstant "EXCHANGE_FAMILY" (toJson Cohesive.Protocol.Conversation.exchangeFamily) ++
+    channelConstant "LOOPBACK_HTTP" (toJson Cohesive.Protocol.Conversation.httpExchange.profile) ++
+    "pub(crate) const MAX_EXCHANGE_MS: u64 = " ++ toString Cohesive.Protocol.Conversation.maxExchangeMs ++ ";\n" ++
+    "pub(crate) const REQUEST_LIMIT: usize = " ++ toString Cohesive.Protocol.Conversation.exchangeLimits.requestBytes ++ ";\n" ++
+    "pub(crate) const REPLY_LIMIT: usize = " ++ toString Cohesive.Protocol.Conversation.exchangeLimits.replyBytes ++ ";\n" ++
     String.intercalate "\n" protocol ++ "}\n"
   let journal ← liftMetaM journalModule
   let runtime ← liftMetaM runtimeModule

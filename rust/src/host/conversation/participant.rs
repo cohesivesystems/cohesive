@@ -88,6 +88,23 @@ impl ProtocolRuntime {
         ))
     }
 
+    pub(in crate::host) fn restored_poll(
+        &self,
+        role: &str,
+        id: &str,
+        current: Option<PublicationRecord>,
+    ) -> Result<SyncRequest> {
+        let snapshot = current
+            .map(|r| verified(&self.program.pin, r))
+            .transpose()?;
+        let operation = Participant {
+            role: role.into(),
+            operation: Local::Open,
+        };
+        let mailbox = operation.restore(&self.program, id, snapshot)?;
+        self.program.request(id, role, mailbox.pending)
+    }
+
     // The application borrows its own transaction. Reuse exactly the local
     // admission and replay checks before allowing any destination to run.
     pub(in crate::host) fn prepare_confirmation(
@@ -176,8 +193,12 @@ impl ProtocolRuntime {
     /// # Errors
     /// Reject an invalid mailbox or resource failure.
     pub async fn request(&self, resource: &str, id: &str, role: &str) -> Result<Json> {
+        Ok(json!(self.poll(resource, id, role).await?))
+    }
+
+    pub(super) async fn poll(&self, resource: &str, id: &str, role: &str) -> Result<SyncRequest> {
         let mailbox = self.local(resource, id, role, Local::Open).await?;
-        Ok(json!(self.program.request(id, role, mailbox.pending)?))
+        self.program.request(id, role, mailbox.pending)
     }
 
     /// Atomically install an authenticated coordinator reply locally. The
@@ -191,7 +212,17 @@ impl ProtocolRuntime {
         role: &str,
         bytes: &[u8],
     ) -> Result<Json> {
-        let reply = conversation::decode(bytes)?;
+        self.confirm_reply(resource, id, role, conversation::decode(bytes)?)
+            .await
+    }
+
+    pub(super) async fn confirm_reply(
+        &self,
+        resource: &str,
+        id: &str,
+        role: &str,
+        reply: SyncReply,
+    ) -> Result<Json> {
         Ok(json!(
             self.local(resource, id, role, Local::Confirm(Box::new(reply)))
                 .await?

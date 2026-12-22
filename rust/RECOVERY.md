@@ -1457,6 +1457,81 @@ business settlement require separate integrations. See the
 [projection contract](../lean/design/Protocols.md#participant-projection)
 and [cross-process test](examples/protocol.py).
 
+## Deploy the tender roles
+
+`bash rust/package.sh` builds the following files under `rust/target`.
+Use `cohesive-runtime` from the release directory on each host. To rebuild a
+single role from `lean/`, run
+`cohesive participant Examples/TenderCarrier.lean tender-broker.cohesive broker`.
+Keep the original role files for existing instances. Adding the broker and
+manager mailboxes changes the sample's previous carrier-only deployment pin.
+
+| Host | Artifact | Local resource environment variable | Channel environment variable |
+| --- | --- | --- | --- |
+| Coordinator | `tendercarrier-protocol.cohesive` | `COHESIVE_RESOURCE_tenders` | Owns the listener |
+| Broker | `tender-broker.cohesive` | `COHESIVE_RESOURCE_broker` | `COHESIVE_CHANNEL_offers` |
+| Carrier | `tender-carrier.cohesive` and `tendercarrier.cohesive` | `COHESIVE_RESOURCE_carrier` | `COHESIVE_CHANNEL_bids` |
+| Pricing manager | `tender-manager.cohesive` | `COHESIVE_RESOURCE_pricing` | `COHESIVE_CHANNEL_approvals` |
+
+On the coordinator, configure a PostgreSQL URL and independent high-entropy
+secrets in `COHESIVE_PROTOCOL_TOKEN_B`, `COHESIVE_PROTOCOL_TOKEN_C` and
+`COHESIVE_PROTOCOL_TOKEN_M`. Each grant names one existing instance, role
+and credential alias. A repeated secret fails listener startup.
+
+```sh
+cohesive-runtime protocol tendercarrier-protocol.cohesive start demo 10
+cohesive-runtime protocol tendercarrier-protocol.cohesive serve 8791 \
+  demo freight/broker B demo freight/carrier C demo freight/pricing-manager M
+```
+
+Give each participant just its own secret as `COHESIVE_PROTOCOL_TOKEN`.
+For a single-machine test set the role's channel variable to `127.0.0.1:8791`.
+The adapter accepts only numeric loopback socket addresses and posts to
+`/exchange`. For separate machines use trusted local sidecars that authenticate
+the remote connection, encrypt the external leg and protect the listener.
+The built-in client sends the bearer credential to the configured local
+endpoint. It never follows redirects. Neither authentication nor storage
+credentials belong in the portable model.
+
+Use separate persistent SQLite files for broker and manager. Create the
+empty files once. The broker obtains a ticket, stages a typed offer and
+synchronizes it. The deployment command `explain` requires no secrets.
+
+```sh
+cohesive-runtime participant tender-broker.cohesive explain
+cohesive-runtime participant tender-broker.cohesive sync demo
+cohesive-runtime participant tender-broker.cohesive stage demo <<'JSON'
+{"ticket":{"protocol":{"id":"freight/tender","revision":1},"instanceId":"demo","position":0},"input":{"message":{"id":"quote","sender":{"id":"freight/broker","revision":1},"flow":{"id":"tender/offer","revision":1},"payload":{"cents":20000}}}}
+JSON
+cohesive-runtime participant tender-broker.cohesive sync demo
+```
+
+On the carrier use a separate PostgreSQL database. Enroll the bid once,
+then pass the application to every sync. The local inbox, offer and process
+admission commit together. Drive admitted workflows separately.
+
+```sh
+printf '%s\n' '{"bids":[{"id":"demo"}]}' > bids.json
+COHESIVE_SETUP=1 cohesive-runtime seed tendercarrier.cohesive bids.json
+cohesive-runtime participant tender-carrier.cohesive sync demo tendercarrier.cohesive
+cohesive-runtime dispatch-pending tendercarrier.cohesive
+```
+
+For continuous operation replace `sync demo` with `follow demo 1000`.
+The process makes one attempt at a time, sleeps for the specified positive
+number of milliseconds after each successful turn and prints changes in
+position or rejection. A supervisor owns restart and backoff on failure.
+Stop it explicitly when the conversation is over. Empty role permissions
+can also mean a private step or an indefinite human wait.
+Use `inbox demo` to inspect the complete local record and `stage demo` to
+queue the next intent. On a lost reply, restart with the same store and
+identity. Never allocate a new message ID to retry an uncertain outcome.
+
+Run `python3 -B rust/examples/external_channels.py` from the repository
+root after packaging for the complete counteroffer and approval sequence.
+The [channel design](../lean/design/Protocols.md#external-participant-channels)
+describes which identifiers survive host and adapter changes.
+
 ## Run a participant over HTTP
 
 The [tender service](../lean/Examples/TenderService.lean) has a

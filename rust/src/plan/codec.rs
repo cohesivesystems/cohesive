@@ -5008,9 +5008,18 @@ pub(crate) mod infra {
 
 #[cfg(feature = "databases")]
 pub(crate) mod conversation {
-    use super::{Shape, Target, infra::Requirements, runtime::PublicationBinding};
+    use super::{
+        Shape, Target,
+        infra::Requirements,
+        runtime::{AdapterSelection, PublicationBinding},
+    };
     use serde::{Deserialize, Serialize};
     pub(crate) const PROFILE: &str = "journal-conversation/1";
+    pub(crate) const EXCHANGE_FAMILY: &str = "{\"id\":\"protocol/unary-exchange\",\"revision\":1}";
+    pub(crate) const LOOPBACK_HTTP: &str = "{\"capabilities\":{\"replyBytes\":8388608,\"requestBytes\":2097152},\"family\":{\"id\":\"protocol/unary-exchange\",\"revision\":1},\"provider\":{\"id\":\"http/loopback-exchange\",\"revision\":1},\"schema\":{\"id\":\"protocol/loopback\",\"revision\":1}}";
+    pub(crate) const MAX_EXCHANGE_MS: u64 = 120000;
+    pub(crate) const REQUEST_LIMIT: usize = 2097152;
+    pub(crate) const REPLY_LIMIT: usize = 8388608;
     #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
     #[serde(deny_unknown_fields)]
     pub(crate) enum Next {
@@ -5281,5 +5290,30 @@ pub(crate) mod conversation {
             deserialize_with = "crate::plan::model::present"
         )]
         pub(crate) settlements: Option<Vec<Vec<serde_json::Value>>>,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
+    pub(crate) struct ExchangeLimits {
+        #[serde(rename = "requestBytes")]
+        pub(crate) request_bytes: u64,
+        #[serde(rename = "replyBytes")]
+        pub(crate) reply_bytes: u64,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
+    pub(crate) struct LoopbackHttp {}
+
+    #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(bound(deserialize = "F: Deserialize<'de>"))]
+    #[serde(deny_unknown_fields)]
+    pub(crate) struct ExternalParticipant<F> {
+        pub(crate) protocol: F,
+        pub(crate) role: Target,
+        pub(crate) endpoint: String,
+        #[serde(rename = "timeoutMs")]
+        pub(crate) timeout_ms: u64,
+        pub(crate) channel: AdapterSelection<ExchangeLimits>,
     }
 }

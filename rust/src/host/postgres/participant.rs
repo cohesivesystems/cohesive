@@ -201,12 +201,44 @@ impl PostgresApplication {
     /// Reject incompatible deployments or evidence, missing subjects, full
     /// admission queues and storage failures. Retry ambiguous commits unchanged.
     pub async fn confirm_participant(&self, id: &str, bytes: &[u8]) -> Result<Json> {
-        let receiver = self
-            .deployment
+        self.accept_participant(id, conversation::decode(bytes)?)
+            .await
+    }
+
+    fn receiver(&self) -> Result<&Receiver> {
+        self.deployment
             .as_ref()
             .and_then(|d| d.participant.as_deref())
-            .ok_or("participant.unbound")?;
-        let reply: SyncReply = conversation::decode(bytes)?;
+            .ok_or_else(|| "participant.unbound".into())
+    }
+
+    // Read the pending intent through the same pool that will settle it.
+    // Release the transaction before dispatch. Confirmation rechecks the pin
+    // and outstanding intent under exclusion after the remote call.
+    pub(in crate::host) async fn participant_poll(
+        &self,
+        pin: &str,
+        role: &str,
+        id: &str,
+    ) -> Result<conversation::SyncRequest> {
+        let receiver = self.receiver()?;
+        if receiver.role != role || receiver.runtime.program.pin != pin {
+            return Err("participant.wrongOwner".into());
+        }
+        let key = receiver.runtime.mailbox_key(id, role)?;
+        let mut tx = self.pool.begin().await.map_err(database)?;
+        self.inspect_transaction(&mut tx).await?.verify()?;
+        let current = journal::read(&mut tx, &key, false).await?;
+        tx.commit().await.map_err(database)?;
+        receiver.runtime.restored_poll(role, id, current)
+    }
+
+    pub(in crate::host) async fn accept_participant(
+        &self,
+        id: &str,
+        reply: SyncReply,
+    ) -> Result<Json> {
+        let receiver = self.receiver()?;
         receiver
             .runtime
             .program

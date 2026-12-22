@@ -74,7 +74,18 @@ def database : Infra.Postgres where
 def protocol : Except String Conversation.Deployment := do
   let p ← (Freight.tender.bind (·.compile)).mapError (Lean.toJson · |>.compress)
   let d ← p.deploy (.postgres "tenders")
-  d.withApplication Freight.carrier app (.postgres database.connection)
+  let d ← d.withApplication Freight.carrier app (.postgres database.connection)
+  d.withMailboxes [(Freight.broker, .sqlite "broker"), (Freight.manager, .sqlite "pricing")]
+
+/-- Export the independently configured role alongside the original decision
+journal contract. These aliases resolve inside each participant process. -/
+def participant (name : String) : Except String (Conversation.ExternalParticipant Lean.Json) := do
+  let d ← protocol
+  match name with
+  | "broker" => d.participant Freight.broker "offers"
+  | "carrier" => d.participant Freight.carrier "bids"
+  | "manager" => d.participant Freight.manager "approvals" (timeoutMs := 10000)
+  | _ => throw "unknown tender participant"
 
 /-- Both reactions are independent obligations of an accepted offer. -/
 def reactions : List Reaction := [
@@ -106,6 +117,8 @@ end Carrier
 
 /-- Export the coordinator contract or the verified carrier application. -/
 def main (args : List String) : IO Unit := do
-  if args == ["protocol"] then
-    IO.println (Lean.toJson (← IO.ofExcept Carrier.protocol)).compress
-  else (← IO.ofExcept Carrier.deployment).exportVerified
+  match args with
+  | ["protocol"] => IO.println (Lean.toJson (← IO.ofExcept Carrier.protocol)).compress
+  | ["participant", name] => IO.println (Lean.toJson (← IO.ofExcept (Carrier.participant name))).compress
+  | [] => (← IO.ofExcept Carrier.deployment).exportVerified
+  | _ => throw (IO.userError "expected protocol or participant NAME")

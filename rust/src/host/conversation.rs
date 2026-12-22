@@ -1,6 +1,7 @@
 //! The journal is both the serial decision authority and the durable mailbox.
 //! One transaction makes the sender's receipt, receiver's message and next
 //! registration visible. Authentication belongs to the calling adapter.
+mod external;
 mod participant;
 use super::{
     execution::{self, Channel, Computation},
@@ -14,6 +15,7 @@ use crate::{
         runtime::publication_needs,
     },
 };
+pub use external::{ProtocolChannel, ProtocolChannels, ProtocolParticipant};
 use serde_json::{Value as Json, json};
 use std::{collections::BTreeMap, sync::Arc};
 

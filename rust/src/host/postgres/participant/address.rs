@@ -69,11 +69,7 @@ impl PostgresApplication {
         &self,
         instance: &str,
     ) -> Result<Vec<WorkflowReplyAddress>> {
-        let receiver = self
-            .deployment
-            .as_ref()
-            .and_then(|d| d.participant.as_deref())
-            .ok_or("participant.unbound")?;
+        let receiver = self.receiver()?;
         let sql = active!(
             "i.instance=$2 AND EXISTS (
             SELECT 1 FROM cohesive.deployment WHERE pin->'participant'=$3)"

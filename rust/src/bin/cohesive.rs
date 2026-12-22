@@ -208,7 +208,7 @@ async fn drive() -> Result<(), String> {
         return Ok(());
     }
     if let [mode, entry, path, selection @ ..] = args.as_slice()
-        && (matches!(mode.as_str(), "subscription" | "protocol")
+        && (matches!(mode.as_str(), "subscription" | "protocol" | "participant")
             || selection.is_empty()
                 && matches!(
                     mode.as_str(),
@@ -225,6 +225,8 @@ async fn drive() -> Result<(), String> {
         let compiler = Compiler::new(entry.clone())?;
         // The Lean entry owns placement names and emits the complete deployment.
         let artifact = match (mode.as_str(), selection) {
+            ("participant", [role]) => compiler.export(&["participant", role])?,
+            ("participant", _) => return Err("expected participant ENTRY FILE ROLE".into()),
             ("protocol", []) => compiler.artifact()?,
             ("protocol", [provider]) => compiler.export(&[provider])?,
             ("protocol", _) => return Err("expected protocol ENTRY FILE [PROFILE]".into()),
@@ -237,7 +239,12 @@ async fn drive() -> Result<(), String> {
             }
             _ => compiler.artifact()?,
         };
-        if mode == "protocol" {
+        if mode == "participant" {
+            #[cfg(feature = "databases")]
+            cohesive_host::ProtocolParticipant::load(artifact.as_bytes())?;
+            #[cfg(not(feature = "databases"))]
+            return Err("participant requires the databases feature".into());
+        } else if mode == "protocol" {
             #[cfg(feature = "databases")]
             cohesive_host::ProtocolRuntime::load(artifact.as_bytes())?;
             #[cfg(not(feature = "databases"))]
@@ -271,7 +278,7 @@ async fn drive() -> Result<(), String> {
     }
     const DEFAULT_ENTRY: &str = "Examples/Fleet.lean";
     let usage = format!(
-        "usage: cohesive dev|verify|build [--browser] [--framed] [{DEFAULT_ENTRY}] [fleet.cohesive (build only)] or cohesive dev ENTRY DEPLOYMENT PINS or cohesive types|inspect|preview-data FILE or cohesive effect-types rust|typescript FILE or cohesive workflow-types|view-types DEPLOYMENT or cohesive computation|schedule|query|deployment|migration|mapping|mapping-update|mapping-backfill ENTRY FILE or cohesive protocol ENTRY FILE [PROFILE] or cohesive subscription ENTRY FILE [--placement NAME]"
+        "usage: cohesive dev|verify|build [--browser] [--framed] [{DEFAULT_ENTRY}] [fleet.cohesive (build only)] or cohesive dev ENTRY DEPLOYMENT PINS or cohesive types|inspect|preview-data FILE or cohesive effect-types rust|typescript FILE or cohesive workflow-types|view-types DEPLOYMENT or cohesive computation|schedule|query|deployment|migration|mapping|mapping-update|mapping-backfill ENTRY FILE or cohesive participant ENTRY FILE ROLE or cohesive protocol ENTRY FILE [PROFILE] or cohesive subscription ENTRY FILE [--placement NAME]"
     );
     let Some(mode) = args.first() else {
         return Err(usage);

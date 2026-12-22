@@ -71,12 +71,15 @@ def qualify(binary, tmp, pg, sql):
                      (SELECT count(*) FROM public.cohesive_sync_publications),
                      (SELECT sum(version) FROM cohesive.entities)""")
 
+    def carrier(p):
+        return next(m for m in p["protocol"]["mailboxes"] if m["role"]["id"] == role)
+
     # Recompute the outer digest so each failure exercises the Rust linker.
     bad = tmp / "bad.cohesive"
     for error, mutate in [
         ("participant.wrongOwner", lambda p: p["role"].update(revision=2)),
-        ("participant.wrongOwner", lambda p: p["protocol"]["mailboxes"][0]["owner"].update(revision=2)),
-        ("participant.wrongAuthority", lambda p: p["protocol"]["mailboxes"][0]["publication"].update(resource="other")),
+        ("participant.wrongOwner", lambda p: carrier(p)["owner"].update(revision=2)),
+        ("participant.wrongAuthority", lambda p: carrier(p)["publication"].update(resource="other")),
         ("participant.wrongMessage", lambda p: p["reactions"][0]["message"].update(id="tender/counter")),
         ("participant.unknownMessage", lambda p: p["reactions"][0]["message"].update(revision=2)),
         ("unknown operation", lambda p: p["reactions"][0]["operation"].update(revision=2)),

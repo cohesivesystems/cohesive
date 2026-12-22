@@ -55,7 +55,7 @@ pub use host::postgres::{
 pub use host::{Runtime, storage::MemoryCommands};
 #[cfg(feature = "databases")]
 pub use host::{
-    conversation::ProtocolRuntime,
+    conversation::{ProtocolChannel, ProtocolChannels, ProtocolParticipant, ProtocolRuntime},
     publication::{
         PublicationAccess, PublicationCatalog, PublicationRecord, PublicationStore,
         PublicationTurn, PublicationWriter,
