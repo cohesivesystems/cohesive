@@ -8,6 +8,7 @@ using Cohesive.Model.Expressions;
 using Cohesive.Model.Serialization;
 using Cohesive.Model;
 using Cohesive.Transitions.Authoring;
+using Cohesive.Transitions.Execution;
 
 namespace Cohesive.Integrations.Authoring;
 
@@ -94,7 +95,24 @@ public sealed class EntityEventSubscription<TEntity, TFact> where TEntity : notn
         return new(this, filter.Value);
     }
 
-    bool Matches(ObservationValue fact)
+    /// <summary>Bind a configuration value as a literal in a portable equality filter.</summary>
+    /// <typeparam name="TValue">Portable scalar type of the selected value.</typeparam>
+    /// <param name="field">Typed selector over the event payload.</param>
+    /// <param name="value">Non-null comparison value frozen into the filter fingerprint at declaration time.</param>
+    /// <returns>A new subscription with the same semantics as a literal equality in <see cref="Where"/>.</returns>
+    /// <exception cref="ArgumentNullException">The selector or value is null.</exception>
+    /// <exception cref="InvalidOperationException">The selected type does not support equality.</exception>
+    /// <exception cref="ExpressionAuthoringException">The comparison cannot be lowered.</exception>
+    public EntityEventSubscription<TEntity, TFact> WhereEquals<TValue>(
+        Expression<Func<TFact, TValue>> field, TValue value) where TValue : notnull
+    {
+        ArgumentNullException.ThrowIfNull(field);
+        ArgumentNullException.ThrowIfNull(value);
+        var comparison = Expression.Equal(field.Body, Expression.Constant(value, typeof(TValue)));
+        return Where(Expression.Lambda<Func<TFact, bool>>(comparison, field.Parameters));
+    }
+
+    bool PassesFilter(ObservationValue fact)
     {
         if (Filter is null) return true;
         PortableExpressionValue Resolve(ValueBindingId id) => id == FactBinding
@@ -116,6 +134,17 @@ public sealed class EntityEventSubscription<TEntity, TFact> where TEntity : notn
     /// <summary>Exact event identity, revision and fingerprint, independent of the producing command revision.</summary>
     public DomainEventContractReference Contract { get; }
 
+    /// <summary>Test one staged emission against this exact event contract and its filters without delivery.</summary>
+    /// <param name="emission">An intent from a decision on the subscription's source entity.</param>
+    /// <returns>True when the proposed event would pass the payload filter. No cursor, grant or delivery is evaluated.</returns>
+    /// <exception cref="ArgumentNullException">The emission is null.</exception>
+    /// <exception cref="InvalidDataException">A matching revision has a different fingerprint or invalid payload.</exception>
+    public bool Matches(TransitionEmissionIntent emission)
+    {
+        ArgumentNullException.ThrowIfNull(emission);
+        return TryDecode(emission.Contract, emission.Payload, out _);
+    }
+
     /// <summary>Decode only the declared event. A corrupt matching payload must stop checkpoint advancement.</summary>
     /// <param name="envelope">A committed interaction from the bound entity.</param>
     /// <param name="fact">The decoded fact on a match, otherwise the default value.</param>
@@ -125,15 +154,22 @@ public sealed class EntityEventSubscription<TEntity, TFact> where TEntity : notn
     public bool TryRead(InteractionEnvelope envelope, [MaybeNullWhen(false)] out TFact fact)
     {
         ArgumentNullException.ThrowIfNull(envelope);
+        if (envelope is DomainEventEnvelope emission)
+            return TryDecode(emission.Contract.Definition, emission.Payload, out fact);
         fact = default;
-        if (envelope is not DomainEventEnvelope emission ||
-            emission.Contract.Definition.DefinitionId != Contract.Definition.DefinitionId ||
-            emission.Contract.Definition.RevisionId != Contract.Definition.RevisionId)
+        return false;
+    }
+
+    bool TryDecode(ExecutionDefinitionReference definition, PortableValue body, [MaybeNullWhen(false)] out TFact fact)
+    {
+        fact = default;
+        if (definition.DefinitionId != Contract.Definition.DefinitionId ||
+            definition.RevisionId != Contract.Definition.RevisionId)
             return false;
-        if (emission.Contract != Contract || emission.Payload.Contract != payload ||
-            emission.Payload.Value is not { } value || decode(value) is not { } decoded)
+        if (definition != Contract.Definition || body.Contract != payload ||
+            body.Value is not { } value || decode(value) is not { } decoded)
             throw new InvalidDataException($"Event does not match the declared contract for subscription '{Name}'.");
-        if (!Matches(value)) return false;
+        if (!PassesFilter(value)) return false;
         fact = decoded;
         return true;
     }

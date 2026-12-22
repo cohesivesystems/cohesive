@@ -1116,7 +1116,7 @@ access, evaluate revocation or choose a fallback after a timeout.
 ### Select by required services
 
 Build one policy per trusted permission scope. Offer order defines the default
-and fallbacks. Each offer must resolve to a distinct bound account. An empty
+and fallbacks. For live admission each offer must resolve to a distinct bound account. An empty
 list denies all. The host supplies only authorized accounts and remains
 responsible for access checks.
 
@@ -1137,6 +1137,42 @@ wins, otherwise the first qualifying account wins. Inspect
 network calls. If the destination is null, refuse a **new** admission.
 Resolve an existing intent before acting on a refusal. Recovery always uses
 the original pinned identity, even after a change to the policy.
+
+### Preview routing and subscriber eligibility
+
+For a preview without a provider catalog, supply the exact connection
+on each offer. Both forms of selection use the same eligibility rules.
+The standalone policy cannot verify a live binding, authorize an account
+or determine current availability. At admission use the bound catalog.
+
+```csharp
+RequestProviderOffer[] offers = [
+    new("North", ["sealed"], "primary"),
+    new("South", ["sealed", "chilled"], "backup")
+];
+var preview = new RequestProviderSelection(offers);
+var choice = preview.Choose(["sealed", "chilled"], preferred: "North");
+// South qualifies. North lacks chilled handling.
+```
+
+Use a bound scalar in a subscription when configuration supplies its
+value. The SDK lowers it once as a literal, so the same value and field
+produce the same fingerprint as a literal equality in `Where`. Omit the
+filter for an unrestricted field.
+
+```csharp
+var local = publish.Subscribe("regional", routed)
+    .WhereEquals(fact => fact.Site, configuredSite);
+var forecast = OfflineTransition.Prepare(publish.Transition);
+var proposed = forecast.Execute(before, input, new("preview"));
+var wouldMatch = proposed.Decision.Emissions.Any(local.Matches);
+```
+
+Call `Matches` on each staged emission from the subscription's source
+entity. It shares event revision, fingerprint, payload and predicate
+checks with `TryRead`. No message identity, envelope or transport is
+needed. Check grants separately. A matching proposal says nothing about
+commit, subscriber position, retries or receipt of a delivery.
 
 ### Fall back only after an irrevocable refusal
 

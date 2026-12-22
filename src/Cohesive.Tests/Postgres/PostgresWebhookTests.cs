@@ -14,6 +14,8 @@ using Cohesive.Prelude;
 using Microsoft.AspNetCore.Http.Metadata;
 using Microsoft.AspNetCore.Routing;
 using Cohesive.Transitions.Authoring;
+using Cohesive.Transitions.Execution;
+using Cohesive.Execution;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Http;
 using Microsoft.Extensions.DependencyInjection;
@@ -144,6 +146,64 @@ public sealed class PostgresWebhookTests
 
     static bool Arbitrary(int _) => throw new InvalidOperationException("Host code must never execute.");
 
+    [Fact]
+    public void ConfiguredEqualityFreezesTheSameFilterAsALiteral()
+    {
+        var source = change.Subscribe("reader", recorded).After(new("anchor"));
+        var configured = 2;
+        var filter = source.WhereEquals(e => e.Delta, configured).Where(e => e.Start > 0);
+        configured++;
+        Assert.Equal(source.StartAfter, filter.StartAfter);
+        Assert.Null(source.Filter);
+        Assert.Equal(source.Where(e => e.Delta == 2).Where(e => e.Start > 0).FilterFingerprint, filter.FilterFingerprint);
+        Assert.NotEqual(source.WhereEquals(e => e.Delta, configured).Where(e => e.Start > 0).FilterFingerprint, filter.FilterFingerprint);
+        Assert.Throws<ArgumentNullException>(() => source.WhereEquals<int>(null!, 2));
+        Assert.Throws<Cohesive.Authoring.ExpressionAuthoringException>(() => source.WhereEquals(e => Arbitrary(e.Start), true));
+        var run = OfflineTransition.Prepare(change.Transition);
+        var accepted = run.Execute(new("a", "one", 3), new("key", 2), new("preview"));
+        Assert.Equal(2, accepted.Decision.Emissions.Length);
+        Assert.Single(accepted.Decision.Emissions, filter.Matches);
+        Assert.DoesNotContain(run.Execute(new("a", "one", 3), new("key", 3), new("other")).Decision.Emissions, filter.Matches);
+        Assert.Empty(run.Execute(new("a", "one", 3), new("key", 0), new("invalid")).Decision.Emissions);
+    }
+
+    public record Routed(string Site);
+
+    [Fact]
+    public void ConfiguredStringFilterMatchesEachProposedEmissionIndependently()
+    {
+        var routed = meters.Event<Routed>();
+        var publish = meters.Command<Change, Code>(t => t
+            .Emit(routed.Contract, (m, input) => new Routed(m.Tenant))
+            .Emit(routed.Contract, (m, input) => new Routed(input.Key))
+            .Return(Code.Applied), id: "meters/route");
+        var all = publish.Subscribe("sites", routed);
+        var site = "east";
+        var selected = all.WhereEquals(f => f.Site, site);
+        Assert.Equal(all.Where(f => f.Site == "east").FilterFingerprint, selected.FilterFingerprint);
+        Assert.Throws<ArgumentNullException>(() => all.WhereEquals(f => f.Site, null!));
+        var result = OfflineTransition.Prepare(publish.Transition)
+            .Execute(new("a", "East", 1), new("east", 2), new("preview"));
+        Assert.Collection(result.Decision.Emissions,
+            first => Assert.False(selected.Matches(first)),
+            second => Assert.True(selected.Matches(second)));
+    }
+
+    [Fact]
+    public void OfflineMatchSkipsOtherRevisionsAndRejectsDamagedMatchingFacts()
+    {
+        var source = change.Subscribe("reader", recorded);
+        var run = OfflineTransition.Prepare(change.Transition);
+        var emissions = run.Execute(new("a", "one", 3), new("key", 2), new("preview")).Decision.Emissions;
+        var fact = Assert.Single(emissions, source.Matches);
+        var contract = fact.Contract;
+        Assert.Throws<ArgumentNullException>(() => source.Matches(null!));
+        Assert.False(source.Matches(new(fact.Node, new(contract.DefinitionId, new("next"), contract.Fingerprint), fact.Payload)));
+        var drift = new ExecutionDefinitionReference(contract.DefinitionId, contract.RevisionId, change.Transition.Reference.Fingerprint);
+        Assert.Throws<InvalidDataException>(() => source.Matches(new(fact.Node, drift, fact.Payload)));
+        Assert.Throws<InvalidDataException>(() => source.Matches(new(fact.Node, contract, PortableValue.Unknown(fact.Payload.Contract))));
+    }
+
     [PostgresRelationQueryCompilerTests.NativePostgresFact]
     public Task FilterSelectsStoredFactsAndCheckpointsExcludedCommits() =>
         WithStore(async (db, schema, store) =>
@@ -163,6 +223,12 @@ public sealed class PostgresWebhookTests
             var selected = all.Where(f => f.Start >= 5).Where(f => f.Delta > 1);
             var facts = page.SelectMany(row => row.Commit.Envelopes).ToArray();
             Assert.Equal(3, facts.Count(e => all.TryRead(e, out _)));
+            var middle = all.WhereEquals(e => e.Delta, 3);
+            var run = OfflineTransition.Prepare(change.Transition);
+            bool Predict(int delta) => run.Execute(new("a", "one", 0), new("key", delta), new("preview"))
+                .Decision.Emissions.Any(middle.Matches);
+            Assert.Equal(new[] { 2, 3, 1 }.Select(Predict),
+                page.Select(row => row.Commit.Envelopes.Any(e => middle.TryRead(e, out _))));
             Assert.Single(facts, e => selected.TryRead(e, out _));
             var delivered = new ConcurrentQueue<Recorded>();
             async Task Read(EntityEventSubscription<Meter, Recorded> subscription)

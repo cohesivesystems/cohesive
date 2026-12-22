@@ -200,6 +200,47 @@ public sealed class IdempotentJsonRequestTests
     }
 
     [Fact]
+    public void OfflineOffersPreserveCatalogPriorityEligibilityAndAccountIdentity()
+    {
+        using var client = new HttpClient(new Transport(_ => throw new InvalidOperationException("Unexpected I/O")))
+            { BaseAddress = new("https://partner.test") };
+        var binding = new Partner().Reserve.BindIdempotentJson(client, "reserve", "lookup");
+        var providers = new RequestProviders<Intent, Receipt>(
+            ("a", "one", binding), ("a", "two", binding), ("b", "three", binding));
+        string[] services = ["x", "x"];
+        RequestProviderOffer[] offers = [new("a", services, "one"), new("a", ["y"], "two"), new("b", ["x"], "three")];
+        var bound = providers.Selection(offers);
+        var offline = new RequestProviderSelection(offers);
+        services[0] = "y";
+        offers[0] = new("b", [], "three");
+        foreach (string[] required in new string[][] { [], ["x"], ["y"], ["y", "x", "x"] })
+        foreach (var preference in new[] { null, "a", "b", "unknown" })
+        {
+            var expected = bound.Choose(required, preference);
+            var actual = offline.Choose(required, preference);
+            Assert.Equal(expected.Destination, actual.Destination);
+            Assert.Equal(expected.Candidates.Length, actual.Candidates.Length);
+            foreach (var (left, right) in expected.Candidates.Zip(actual.Candidates))
+            {
+                Assert.Equal(left.Destination, right.Destination);
+                Assert.Equal<string>(left.Missing, right.Missing);
+            }
+        }
+        Assert.Equal("one", offline.Choose(["x"]).Destination!.Connection);
+        Assert.Null(new RequestProviderSelection([]).Choose([]).Destination);
+    }
+
+    [Fact]
+    public void OfflineOffersRequireExplicitDistinctValidAccounts()
+    {
+        Assert.Throws<ArgumentNullException>(() => new RequestProviderSelection(null!));
+        Assert.Throws<ArgumentException>(() => new RequestProviderSelection([new("a", [])]));
+        Assert.Throws<ArgumentException>(() => new RequestProviderSelection([new("a", [], "bad/key")]));
+        Assert.Throws<ArgumentException>(() => new RequestProviderSelection([new("a", [" "], "one")]));
+        Assert.Throws<ArgumentException>(() => new RequestProviderSelection([new("a", [], "one"), new("a", ["x"], "one")]));
+    }
+
+    [Fact]
     public async Task SelectionResolvesExactAccountsAndRecoveryIgnoresPolicyChanges()
     {
         using var oldAccount = new HttpClient(new Transport(request =>
