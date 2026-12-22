@@ -187,6 +187,87 @@ public sealed class PostgresWebhookTests
             Assert.Single(delivered);
         });
 
+    static async Task<List<T>> CollectAsync<T>(IAsyncEnumerable<T> source, CancellationToken ct)
+    {
+        var result = new List<T>();
+        await foreach (var item in source.WithCancellation(ct)) result.Add(item);
+        return result;
+    }
+
+    [PostgresRelationQueryCompilerTests.NativePostgresFact]
+    public Task HistoryStopsAtEnumerationBoundaryAcrossPagesAndDoesNotBindAConsumer() =>
+        WithStore(async (db, schema, store) =>
+        {
+            using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(45));
+            var ct = deadline.Token;
+            var context = OperationContext.Create(cancellationToken: ct);
+            var command = new PreparedEntityCommand<Meter, Change, Code>(change, store.Repository, new("lab", "one"),
+                (_, _) => ValueTask.FromResult(true));
+            var history = store.ReadHistoryAsync(recorded, ct);
+            Assert.Empty(await CollectAsync(history, ct));
+            for (var i = 0; i < 101; i++)
+                await command.ExecuteAsync("a", new($"read-{i}", 1), $"read-{i}", context);
+
+            // The second page must not absorb a new commit while the reader is paused.
+            var ids = new List<string>();
+            await foreach (var entry in history)
+            {
+                if (ids.Count == 0)
+                    await command.ExecuteAsync("a", new("later", 2), "later", context);
+                Assert.Equal(new Recorded(3 + ids.Count, 1), entry.Fact);
+                ids.Add(entry.Id.Value);
+            }
+            Assert.Equal(101, ids.Count);
+            Assert.Equal(ids.Count, ids.Distinct().Count());
+            var again = await CollectAsync(history, ct);
+            Assert.Equal(102, again.Count);
+            Assert.Equal(ids, again.Take(101).Select(row => row.Id.Value));
+            Assert.Equal(new Recorded(104, 2), again[^1].Fact);
+            var filtered = change.Subscribe("unbound", recorded).Where(f => f.Delta == 2).After(again[0].Id);
+            Assert.Equal(again[^1], Assert.Single(await CollectAsync(store.ReadHistoryAsync(filtered), ct)));
+            await using var count = db.CreateCommand($"""
+                SELECT (SELECT count(*) FROM {schema}.meters_subscribers) + (SELECT count(*) FROM {schema}.meters_delivery)
+                """);
+            Assert.Equal(0L, await count.ExecuteScalarAsync(ct));
+        });
+
+    [PostgresRelationQueryCompilerTests.NativePostgresFact]
+    public Task HistoryRespectsScopeBoundaryIntegrityAndCancellation() =>
+        WithStore(async (db, schema, store) =>
+        {
+            using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+            var ct = deadline.Token;
+            var command = new PreparedEntityCommand<Meter, Change, Code>(change, store.Repository, new("lab", "one"),
+                (_, _) => ValueTask.FromResult(true));
+            var context = OperationContext.Create(cancellationToken: ct);
+            await command.ExecuteAsync("a", new("one", 1), "one", context);
+            await command.ExecuteAsync("a", new("two", 2), "two", context);
+            var page = await store.Repository.ReadOutbox(context);
+            var source = change.Subscribe("read", recorded);
+            var unrelated = page[0].Commit.Envelopes[0].Context.EmissionId;
+            await Assert.ThrowsAsync<InvalidOperationException>(() =>
+                CollectAsync(store.ReadHistoryAsync(source.After(unrelated)), ct));
+            await Assert.ThrowsAsync<InvalidOperationException>(() =>
+                CollectAsync(store.ReadHistoryAsync(source.After(new("missing"))), ct));
+            var other = new DomainModelBuilder().Entity<Meter>("other").Event<Recorded>(recorded.Id, recorded.Revision);
+            await Assert.ThrowsAsync<ArgumentException>(() => CollectAsync(store.ReadHistoryAsync(other), ct));
+            await using var services = new ServiceCollection().BuildServiceProvider();
+            var foreign = await PostgresCommandStore.OpenAsync(meters, services, db, "meters", "other", "one", schema: schema);
+            await Assert.ThrowsAsync<InvalidOperationException>(() =>
+                CollectAsync(foreign.ReadHistoryAsync(recorded), ct));
+
+            using var stop = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            await using var reader = store.ReadHistoryAsync(recorded).GetAsyncEnumerator(stop.Token);
+            Assert.True(await reader.MoveNextAsync());
+            await stop.CancelAsync();
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => reader.MoveNextAsync().AsTask());
+
+            await using var corrupt = db.CreateCommand($"UPDATE {schema}.meters_events_commits SET content_hash='incorrect'");
+            await corrupt.ExecuteNonQueryAsync(ct);
+            await Assert.ThrowsAsync<InvalidOperationException>(() =>
+                CollectAsync(store.ReadHistoryAsync(recorded), ct));
+        });
+
     [Fact]
     public void PositionAndFilterComposeInEitherOrder()
     {
@@ -234,6 +315,10 @@ public sealed class PostgresWebhookTests
             using var stop = CancellationTokenSource.CreateLinkedTokenSource(ct);
             var worker = Run(positioned, stop.Token);
             await WaitForCheckpoint(db, schema, "from", page[2].Sequence, worker, ct);
+            // Even a running reader with the same name and advanced checkpoint cannot hide history.
+            var retained = await CollectAsync(store.ReadHistoryAsync(positioned), ct);
+            Assert.Equal(page[2].Commit.Envelopes[1].Context.EmissionId, Assert.Single(retained).Id);
+            Assert.Equal(2, (await CollectAsync(store.ReadHistoryAsync(source), ct)).Count);
             await stop.CancelAsync();
             await Assert.ThrowsAnyAsync<OperationCanceledException>(() => worker);
             Assert.Equal(page[2].Commit.Envelopes[1].Context.EmissionId.Value, Assert.Single(delivered));
@@ -294,6 +379,9 @@ public sealed class PostgresWebhookTests
             var anchor = first.Commit.Envelopes[0].Context.EmissionId;
             var suffix = first.Commit.Envelopes[1].Context.EmissionId;
             var source = pair.Subscribe("split", recorded).After(anchor);
+            var historical = Assert.Single(await CollectAsync(store.ReadHistoryAsync(source), ct));
+            Assert.Equal(suffix, historical.Id);
+            Assert.Equal(new Recorded(3, 3), historical.Fact);
             var delivered = new ConcurrentQueue<string>();
             async Task Read(bool live)
             {

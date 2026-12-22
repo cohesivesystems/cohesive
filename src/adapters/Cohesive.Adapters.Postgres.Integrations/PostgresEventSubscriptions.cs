@@ -1,4 +1,7 @@
+using System.Runtime.CompilerServices;
 using Cohesive.Execution;
+using Cohesive.Prelude;
+using Cohesive.Transitions.Authoring;
 using Cohesive.Integrations.Authoring;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
@@ -11,6 +14,64 @@ namespace Cohesive.Adapters.Postgres.Integrations;
 /// <summary>Bind typed subscriptions to the durable direct-command outbox and its per-subject progress.</summary>
 public static class PostgresEventSubscriptions
 {
+    /// <summary>Read a finite history of one event across all its direct-command producers.</summary>
+    /// <typeparam name="TEntity">Entity owning the declared event.</typeparam>
+    /// <typeparam name="TFact">Payload of the exact event revision.</typeparam>
+    /// <param name="store">Single-authority command store with a retained outbox.</param>
+    /// <param name="fact">Typed event handle from the entity definition.</param>
+    /// <param name="cancellationToken">Cancel the read, including between events of one commit.</param>
+    /// <returns>Original emission IDs and typed facts in commit and envelope order through the
+    /// last commit visible when enumeration begins. Each enumeration starts a fresh read.</returns>
+    /// <exception cref="ArgumentException">An argument is absent or the event belongs to another entity.</exception>
+    /// <exception cref="InvalidOperationException">A retained commit fails scope or integrity checks.</exception>
+    /// <exception cref="InvalidDataException">A matching event contradicts the declared payload contract.</exception>
+    public static IAsyncEnumerable<(EmissionId Id, TFact Fact)> ReadHistoryAsync<TEntity, TFact>(
+        this PostgresCommandStore store, EntityEvent<TEntity, TFact> fact, CancellationToken cancellationToken = default)
+        where TEntity : notnull where TFact : notnull
+    {
+        ArgumentNullException.ThrowIfNull(fact);
+        // The event ID labels decoding errors only. Historical reads never bind a consumer.
+        return store.ReadHistoryAsync(new EntityEventSubscription<TEntity, TFact>(fact.Id.Value, fact), cancellationToken);
+    }
+
+    /// <summary>Read retained facts using the subscription's exact contract, exclusive start and filters.
+    /// Does not bind its name, acquire a delivery lease, inspect progress or acknowledge any event.</summary>
+    /// <typeparam name="TEntity">Entity owning the declared event.</typeparam>
+    /// <typeparam name="TFact">Payload of the exact event revision.</typeparam>
+    /// <param name="store">Single-authority command store with a retained outbox.</param>
+    /// <param name="subscription">Selection to evaluate independently of any running delivery worker.</param>
+    /// <param name="cancellationToken">Cancel the read, including between events of one commit.</param>
+    /// <returns>Original emission IDs and facts in commit and envelope order. Each enumeration
+    /// captures its own upper bound. Only publish a rebuilt view after successful completion.</returns>
+    /// <exception cref="ArgumentException">An argument is absent or the entity does not match.</exception>
+    /// <exception cref="InvalidOperationException">The boundary is invalid or a commit fails scope or integrity checks.</exception>
+    /// <exception cref="InvalidDataException">A matching event contradicts the declared payload contract.</exception>
+    public static async IAsyncEnumerable<(EmissionId Id, TFact Fact)> ReadHistoryAsync<TEntity, TFact>(
+        this PostgresCommandStore store, EntityEventSubscription<TEntity, TFact> subscription,
+        [EnumeratorCancellation] CancellationToken cancellationToken = default)
+        where TEntity : notnull where TFact : notnull
+    {
+        Validate(store, subscription);
+        cancellationToken.ThrowIfCancellationRequested();
+        var start = await store.ResolveStartAsync(subscription.StartAfter, subscription.Contract, cancellationToken)
+            .ConfigureAwait(false);
+        var context = OperationContext.Create(cancellationToken: cancellationToken);
+        await foreach (var page in store.ReadPassAsync(context, start.Cursor).ConfigureAwait(false))
+        {
+            foreach (var row in page)
+            {
+                var envelopes = row.Commit.Envelopes;
+                for (var i = start.FirstEnvelope(row.Sequence); i < envelopes.Length; i++)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    var envelope = envelopes[i];
+                    if (subscription.TryRead(envelope, out var fact))
+                        yield return (envelope.Context.EmissionId, fact);
+                }
+            }
+        }
+    }
+
     /// <summary>Read matching events in commit order per subject. A false result retries the entire commit.</summary>
     /// <typeparam name="TEntity">Entity stored in the outbox.</typeparam>
     /// <typeparam name="TFact">Typed event payload.</typeparam>
