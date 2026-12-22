@@ -2,6 +2,9 @@ using Cohesive.Execution;
 using Cohesive.Integrations.Authoring;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
+using Npgsql;
 
 namespace Cohesive.Adapters.Postgres.Integrations;
 
@@ -18,6 +21,7 @@ public static class PostgresEventSubscriptions
     /// <param name="parallelism">Maximum concurrent subjects.</param>
     /// <returns>The running subscription until cancellation or a non-retryable error.</returns>
     /// <exception cref="ArgumentException">A required argument is absent or the entity does not match.</exception>
+    /// <exception cref="InvalidOperationException">Another reader owns the name or its persisted binding differs.</exception>
     public static Task SubscribeAsync<TEntity, TFact>(this PostgresCommandStore store,
         EntityEventSubscription<TEntity, TFact> subscription,
         Func<EmissionId, TFact, CancellationToken, Task<bool>> deliver,
@@ -26,15 +30,22 @@ public static class PostgresEventSubscriptions
     {
         Validate(store, subscription);
         ArgumentNullException.ThrowIfNull(deliver);
-        return store.SubscribeAsync(subscription.Name, async (entry, ct) =>
+        return store.RunSubscriptionAsync(new(subscription.Name, subscription.Contract),
+            Handler(subscription, deliver), cancellationToken, parallelism);
+    }
+
+    static Func<PostgresEntityOutboxEntry, CancellationToken, Task<bool>> Handler<TEntity, TFact>(
+        EntityEventSubscription<TEntity, TFact> subscription,
+        Func<EmissionId, TFact, CancellationToken, Task<bool>> deliver)
+        where TEntity : notnull where TFact : notnull =>
+        async (entry, ct) =>
         {
             foreach (var envelope in entry.Commit.Envelopes)
                 if (subscription.TryRead(envelope, out var fact) &&
                     !await deliver(envelope.Context.EmissionId, fact, ct).ConfigureAwait(false))
                     return false;
             return true;
-        }, cancellationToken, parallelism);
-    }
+        };
 
     static void Validate<TEntity, TFact>(PostgresCommandStore store, EntityEventSubscription<TEntity, TFact> subscription)
         where TEntity : notnull where TFact : notnull
@@ -46,6 +57,8 @@ public static class PostgresEventSubscriptions
     }
 
     /// <summary>Register one hosted sender. Resolve the prepared store before starting the host.</summary>
+    /// <remarks>Startup checks exclusive ownership and pins the contract, destination and acknowledgement.
+    /// After startup a permanent reader error stops this subscription and leaves unacknowledged work pending.</remarks>
     /// <typeparam name="TEntity">Source entity.</typeparam>
     /// <typeparam name="TFact">Committed payload.</typeparam>
     /// <param name="services">Host registrations.</param>
@@ -63,21 +76,62 @@ public static class PostgresEventSubscriptions
         ArgumentNullException.ThrowIfNull(source);
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(parallelism);
         var name = webhook.Subscription.Name;
-        if (services.Any(d => d.ServiceType == typeof(Subscriber) && Equals(d.ServiceKey, name)))
+        if (services.Any(d => d.ServiceType == typeof(Registration) && Equals(d.ServiceKey, name)))
             throw new ArgumentException($"Webhook subscriber '{name}' is already registered.", nameof(webhook));
-        services.AddKeyedSingleton(name, new Subscriber());
+        services.AddKeyedSingleton(name, new Registration());
         return services.AddSingleton<IHostedService>(provider =>
         {
             var store = source(provider);
             Validate(store, webhook.Subscription);
-            return new Worker(ct => store.SubscribeAsync(webhook.Subscription, webhook.DeliverAsync, ct, parallelism));
+            var binding = new PostgresCommandStore.Subscriber(name, webhook.Subscription.Contract,
+                FormattableString.Invariant($"webhook/v1:{(int)webhook.Acknowledgement}:{webhook.Destination.AbsoluteUri}"));
+            var handler = Handler(webhook.Subscription, webhook.DeliverAsync);
+            return new Worker(name, provider.GetService<ILogger<Worker>>() ?? NullLogger<Worker>.Instance,
+                (bound, ct) => store.RunSubscriptionAsync(binding, handler, ct, parallelism, bound));
         });
     }
 
-    sealed class Subscriber;
+    sealed class Registration;
 
-    sealed class Worker(Func<CancellationToken, Task> run) : BackgroundService
+    sealed class Worker(string name, ILogger logger, Func<Action, CancellationToken, Task> run) : BackgroundService
     {
-        protected override Task ExecuteAsync(CancellationToken stoppingToken) => run(stoppingToken);
+        readonly TaskCompletionSource ready = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public override async Task StartAsync(CancellationToken cancellationToken)
+        {
+            await base.StartAsync(cancellationToken).ConfigureAwait(false);
+            await ready.Task.WaitAsync(cancellationToken).ConfigureAwait(false);
+        }
+
+        protected override async Task ExecuteAsync(CancellationToken stoppingToken)
+        {
+            while (!stoppingToken.IsCancellationRequested)
+            {
+                try
+                {
+                    await run(() => ready.TrySetResult(), stoppingToken).ConfigureAwait(false);
+                    return;
+                }
+                catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
+                {
+                    return;
+                }
+                catch (Exception error) when (DeliveryLoop.CanIsolate(error, stoppingToken))
+                {
+                    // Startup must report conflicting ownership. Once bound, a failed reader
+                    // cannot take down unrelated API commands or other subscriptions.
+                    if (error is not (NpgsqlException { IsTransient: true } or TimeoutException))
+                    {
+                        if (!ready.TrySetException(error))
+                            logger.LogError("Webhook reader {Subscriber} stopped after {Failure}. Progress remains pending.",
+                                name, DeliveryLoop.FailureCode(error));
+                        return;
+                    }
+                    logger.LogWarning("Webhook reader {Subscriber} reconnecting after {Failure}.",
+                        name, DeliveryLoop.FailureCode(error));
+                    await Task.Delay(TimeSpan.FromSeconds(1), stoppingToken).ConfigureAwait(false);
+                }
+            }
+        }
     }
 }

@@ -13,6 +13,7 @@ using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Http;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.Logging;
 using Npgsql;
 
 namespace Cohesive.Tests.Postgres;
@@ -88,21 +89,36 @@ public sealed class PostgresWebhookTests
             slow.DeliverAsync(new("a"), new(3, 1), new CancellationToken(true)));
     }
 
-    [PostgresRelationQueryCompilerTests.NativePostgresFact]
-    public async Task PublishedReceiptResumesWithStableIdentityAndFiltersOtherEvents()
+    async Task WithStore(Func<NpgsqlDataSource, string, PostgresCommandStore, Task> test)
     {
-        await using var db = NpgsqlDataSource.Create(Environment.GetEnvironmentVariable("COHESIVE_POSTGRES_TEST_CONNECTION_STRING")!);
         var schema = "wh_" + Guid.NewGuid().ToString("N");
-        await using var app = WebApplication.Create();
-        app.Urls.Add("http://127.0.0.1:0");
+        var settings = new NpgsqlConnectionStringBuilder(Environment.GetEnvironmentVariable("COHESIVE_POSTGRES_TEST_CONNECTION_STRING")!)
+            { ApplicationName = schema };
+        await using var db = NpgsqlDataSource.Create(settings.ConnectionString);
+        await using var services = new ServiceCollection().BuildServiceProvider();
         await using var create = db.CreateCommand($"CREATE SCHEMA {schema}");
         await create.ExecuteNonQueryAsync();
         try
         {
-            var store = await PostgresCommandStore.OpenAsync(meters, app.Services, db, "meters", "lab", "one",
+            var store = await PostgresCommandStore.OpenAsync(meters, services, db, "meters", "lab", "one",
                 PostgresSchemaInitialization.CreateIfMissing, schema);
             await using var seed = db.CreateCommand($"INSERT INTO {schema}.meters(id,tenant,reading,observation_version) VALUES ('a','one',3,1)");
             await seed.ExecuteNonQueryAsync();
+            await test(db, schema, store);
+        }
+        finally
+        {
+            await using var drop = db.CreateCommand($"DROP SCHEMA {schema} CASCADE");
+            await drop.ExecuteNonQueryAsync();
+        }
+    }
+
+    [PostgresRelationQueryCompilerTests.NativePostgresFact]
+    public Task PublishedReceiptResumesWithStableIdentityAndFiltersOtherEvents() =>
+        WithStore(async (db, schema, store) =>
+        {
+            await using var app = WebApplication.Create();
+            app.Urls.Add("http://127.0.0.1:0");
             var permitted = true;
             var command = new PreparedEntityCommand<Meter, Change, Code>(change, store.Repository, new("lab", "one"),
                 (_, _) => ValueTask.FromResult(permitted));
@@ -160,11 +176,184 @@ public sealed class PostgresWebhookTests
             Assert.Equal(attempts[0].Id, body.GetProperty("eventId").GetString());
             Assert.Equal(3, body.GetProperty("start").GetInt32());
             Assert.Equal(2, body.GetProperty("delta").GetInt32());
-        }
-        finally
+        });
+
+    [PostgresRelationQueryCompilerTests.NativePostgresFact]
+    public Task OneReaderOwnsTheNameAndReplacementMustMatchTheRetainedBinding() =>
+        WithStore(async (db, schema, store) =>
         {
-            await using var drop = db.CreateCommand($"DROP SCHEMA {schema} CASCADE");
-            await drop.ExecuteNonQueryAsync();
+            using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+            var ct = deadline.Token;
+            await using var services = new ServiceCollection().BuildServiceProvider();
+            var other = await PostgresCommandStore.OpenAsync(meters, services, db, "meters", "lab", "one", schema: schema);
+            var subscription = change.Subscribe("customer", recorded);
+            var destination = new Uri("https://example.org/inbox?key=private");
+            var webhook = subscription.ToWebhook(destination, (id, e) => e);
+            // The prior schema retained only progress. Initial registration must leave it untouched.
+            await using var seed = db.CreateCommand($"INSERT INTO {schema}.meters_delivery VALUES ('customer','legacy',42)");
+            await seed.ExecuteNonQueryAsync(ct);
+
+            async Task Start(WebhookDelivery<Meter, Recorded> hook, bool conflict)
+            {
+                await using var provider = new ServiceCollection().AddPostgresWebhook(hook, _ => other).BuildServiceProvider();
+                var reader = provider.GetRequiredService<IHostedService>();
+                if (conflict)
+                {
+                    var error = await Assert.ThrowsAsync<InvalidOperationException>(() => reader.StartAsync(ct));
+                    Assert.DoesNotContain("private", error.Message);
+                    return;
+                }
+                await reader.StartAsync(ct);
+                await reader.StopAsync(ct);
+            }
+
+            await using var first = new ServiceCollection().AddPostgresWebhook(webhook, _ => store).BuildServiceProvider();
+            var original = first.GetRequiredService<IHostedService>();
+            await original.StartAsync(ct);
+            await Start(webhook, conflict: true);
+            await Assert.ThrowsAsync<InvalidOperationException>(() =>
+                other.SubscribeAsync("customer", (_, _) => Task.FromResult(true), ct));
+            await original.StopAsync(ct);
+
+            await Start(subscription.ToWebhook(new Uri("https://example.org/other"), (id, e) => e), conflict: true);
+            var otherEvent = meters.Event<Recorded>(new("other"), new("1"));
+            await Start(change.Subscribe("customer", otherEvent).ToWebhook(destination, (id, e) => e), conflict: true);
+            await Start(subscription.ToWebhook(destination, (id, e) => e, HttpStatusCode.OK), conflict: true);
+            await Assert.ThrowsAsync<InvalidOperationException>(() =>
+                other.SubscribeAsync(subscription, (_, _, _) => Task.FromResult(true), ct));
+            await Assert.ThrowsAsync<InvalidOperationException>(() =>
+                other.SubscribeAsync("customer", (_, _) => Task.FromResult(true), ct));
+            await Start(webhook, conflict: false);
+            await using var check = db.CreateCommand($"SELECT through FROM {schema}.meters_delivery WHERE subject='legacy'");
+            Assert.Equal(42L, await check.ExecuteScalarAsync(ct));
+            await using var pin = db.CreateCommand($"SELECT binding FROM {schema}.meters_subscribers WHERE subscriber='customer'");
+            Assert.DoesNotContain("private", (string)(await pin.ExecuteScalarAsync(ct))!);
+        });
+
+    sealed class ReaderLog : ILoggerProvider, ILogger
+    {
+        public TaskCompletionSource<(LogLevel Level, string Message)> Entry { get; } =
+            new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public ILogger CreateLogger(string categoryName) => this;
+        public void Dispose() { }
+        public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
+        public bool IsEnabled(LogLevel logLevel) => true;
+        public void Log<TState>(LogLevel level, EventId id, TState state, Exception? error,
+            Func<TState, Exception?, string> format)
+        {
+            var message = format(state, error);
+            if (message.StartsWith("Webhook reader ", StringComparison.Ordinal))
+                Entry.TrySetResult((level, message));
         }
     }
+
+    [PostgresRelationQueryCompilerTests.NativePostgresFact]
+    public Task ProjectionFailureStopsOnlyTheHostedReader() => CheckReaderFailure(Fault.Projection);
+
+    [PostgresRelationQueryCompilerTests.NativePostgresFact]
+    public Task MissingCursorTableDoesNotStopTheCommandApi() => CheckReaderFailure(Fault.MissingTable);
+
+    [PostgresRelationQueryCompilerTests.NativePostgresFact]
+    public Task TransientCheckpointFailureResumesFromDurableProgress() => CheckReaderFailure(Fault.Checkpoint);
+
+    [PostgresRelationQueryCompilerTests.NativePostgresFact]
+    public Task LostSessionReacquiresTheLeaseAndResumesDelivery() => CheckReaderFailure(Fault.Disconnect);
+
+    enum Fault { Projection, MissingTable, Checkpoint, Disconnect }
+
+    Task CheckReaderFailure(Fault failure) =>
+        WithStore(async (db, schema, store) =>
+        {
+            using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+            var ct = deadline.Token;
+            var builder = WebApplication.CreateBuilder();
+            var log = new ReaderLog();
+            builder.Logging.ClearProviders().AddProvider(log);
+            await using var receiver = WebApplication.Create();
+            receiver.Urls.Add("http://127.0.0.1:0");
+            var attempts = new ConcurrentQueue<string>();
+            receiver.MapPost("/", (HttpContext http) =>
+            {
+                attempts.Enqueue(http.Request.Headers["Idempotency-Key"].ToString());
+                return Results.NoContent();
+            });
+            await receiver.StartAsync(ct);
+            var webhook = change.Subscribe("customer", recorded).ToWebhook(new Uri(receiver.Urls.Single()),
+                (id, e) => failure == Fault.Projection ? throw new InvalidOperationException("private") : e);
+            builder.Services.AddPostgresWebhook(webhook, _ => store);
+            await using var app = builder.Build();
+            app.Urls.Add("http://127.0.0.1:0");
+            var command = new PreparedEntityCommand<Meter, Change, Code>(change, store.Repository, new("lab", "one"),
+                (_, _) => ValueTask.FromResult(true));
+            app.MapCommand(command, c => c.Key, (meter, _) => Results.Ok(meter), "lab",
+                errors => errors.InvalidInput(Code.Invalid, "Invalid", "Positive only")
+                    .Conflict(Code.Limit, "Limit", "Too much").NotRejected(Code.Applied));
+            await app.StartAsync(ct);
+            if (failure == Fault.Disconnect)
+            {
+                // Target only the advisory-lock holder tagged with this test's random application name.
+                await using var terminate = db.CreateCommand("""
+                    SELECT pg_terminate_backend(pid) FROM pg_stat_activity
+                    WHERE application_name=$1 AND pid IN
+                        (SELECT pid FROM pg_locks WHERE locktype='advisory' AND granted)
+                    """);
+                terminate.Parameters.AddWithValue(schema);
+                Assert.True(await terminate.ExecuteScalarAsync(ct) is true);
+            }
+            if (failure == Fault.MissingTable)
+            {
+                await using var hide = db.CreateCommand($"ALTER TABLE {schema}.meters_delivery RENAME TO hidden");
+                await hide.ExecuteNonQueryAsync(ct);
+            }
+            if (failure == Fault.Checkpoint)
+            {
+                // Sequences survive rollback. Refuse just the first acknowledgement after actual delivery.
+                await using var fail = db.CreateCommand($"""
+                    CREATE SEQUENCE {schema}.acks;
+                    CREATE FUNCTION {schema}.fail_once() RETURNS trigger LANGUAGE plpgsql AS $$
+                    BEGIN
+                        IF nextval('{schema}.acks') = 1 THEN RAISE serialization_failure; END IF;
+                        RETURN NEW;
+                    END $$;
+                    CREATE TRIGGER fail_once BEFORE INSERT ON {schema}.meters_delivery
+                    FOR EACH ROW EXECUTE FUNCTION {schema}.fail_once();
+                    """);
+                await fail.ExecuteNonQueryAsync(ct);
+            }
+            using var client = new HttpClient { BaseAddress = new Uri(app.Urls.Single()) };
+            Assert.Equal(HttpStatusCode.OK, (await client.PostAsJsonAsync("/a/change", new Change("one", 2), ct)).StatusCode);
+            var entry = await log.Entry.Task.WaitAsync(ct);
+            if (failure != Fault.Disconnect)
+                Assert.Contains(failure switch
+                {
+                    Fault.Projection => nameof(InvalidOperationException),
+                    Fault.MissingTable => "42P01",
+                    Fault.Checkpoint => "40001",
+                    _ => throw new ArgumentOutOfRangeException(nameof(failure))
+                }, entry.Message);
+            Assert.DoesNotContain("private", entry.Message);
+            Assert.False(app.Lifetime.ApplicationStopping.IsCancellationRequested);
+            Assert.Equal(HttpStatusCode.OK, (await client.PostAsJsonAsync("/a/change", new Change("two", 1), ct)).StatusCode);
+            if (failure is Fault.Checkpoint or Fault.Disconnect)
+            {
+                Assert.Equal(LogLevel.Warning, entry.Level);
+                await using var progress = db.CreateCommand($"SELECT max(through) FROM {schema}.meters_delivery");
+                while (await progress.ExecuteScalarAsync(ct) is not long through || through < 2)
+                    await Task.Delay(25, ct);
+                var ids = attempts.ToArray();
+                Assert.Equal(failure == Fault.Checkpoint ? 3 : 2, ids.Length);
+                if (failure == Fault.Checkpoint) Assert.Equal(ids[0], ids[1]);
+                Assert.NotEqual(ids[0], ids[^1]);
+            }
+            else
+            {
+                Assert.Equal(LogLevel.Error, entry.Level);
+                Assert.Empty(attempts);
+                var table = failure == Fault.MissingTable ? "hidden" : "meters_delivery";
+                await using var progress = db.CreateCommand($"SELECT count(*) FROM {schema}.{table}");
+                Assert.Equal(0L, await progress.ExecuteScalarAsync(ct));
+            }
+            await app.StopAsync(ct);
+        });
 }
