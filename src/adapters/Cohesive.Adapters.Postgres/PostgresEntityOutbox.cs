@@ -87,7 +87,7 @@ public sealed class PostgresEntityOutboxStorage
     internal PostgresEntityOutboxOptions Options { get; }
 }
 
-/// <summary>One retained direct-transition commit. Process receipts use their own publication authority.</summary>
+/// <summary>One retained entity commit, including changes published by a local atomic Process.</summary>
 /// <param name="Sequence">Native cursor with possible gaps.</param>
 /// <param name="Commit">Original state and delivery envelopes.</param>
 public sealed record PostgresEntityOutboxEntry(long Sequence, EntityCommitResult Commit);
@@ -199,7 +199,7 @@ public sealed partial class PostgresEntityRepository
         var options = storage.Options;
         await using var connection = await runtime.DataSource.OpenConnectionAsync(context.CancellationToken).ConfigureAwait(false);
         await using var transaction = await connection.BeginTransactionAsync(context.CancellationToken).ConfigureAwait(false);
-        await LockOutbox(context, options, connection, transaction).ConfigureAwait(false);
+        await LockOutbox(context.CancellationToken, options, connection, transaction).ConfigureAwait(false);
         var ids = commit.Envelopes.Select(e => e.Context.EmissionId.Value).ToArray();
         long? retained = null;
         var matches = 0;
@@ -229,11 +229,11 @@ public sealed partial class PostgresEntityRepository
         }
         var snapshot = await UpsertCore(context, connection, transaction, commit.Write).ConfigureAwait(false);
         var result = new EntityCommitResult(snapshot, commit.Envelopes);
-        await AppendOutbox(context, options, connection, transaction, result).ConfigureAwait(false);
+        await AppendOutbox(context.CancellationToken, options, connection, transaction, result).ConfigureAwait(false);
         await transaction.CommitAsync(context.CancellationToken).ConfigureAwait(false);
         return result;
     }
-    static async Task LockOutbox(OperationContext context, PostgresEntityOutboxOptions options,
+    internal static async Task LockOutbox(CancellationToken ct, PostgresEntityOutboxOptions options,
         NpgsqlConnection connection, NpgsqlTransaction transaction)
     {
         // A table-scoped commit gate makes the monotonically allocated cursor safe for tailing: no
@@ -241,11 +241,11 @@ public sealed partial class PostgresEntityRepository
         await using (var cursorGate = new NpgsqlCommand("SELECT pg_advisory_xact_lock(hashtextextended($1,0))", connection, transaction))
         {
             Add(cursorGate, options.Commits);
-            await cursorGate.ExecuteNonQueryAsync(context.CancellationToken).ConfigureAwait(false);
+            await cursorGate.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
         }
     }
 
-    async Task AppendOutbox(OperationContext context, PostgresEntityOutboxOptions options,
+    internal async Task AppendOutbox(CancellationToken ct, PostgresEntityOutboxOptions options,
         NpgsqlConnection connection, NpgsqlTransaction transaction, EntityCommitResult result)
     {
         if (result.Envelopes.Length > 0)
@@ -254,12 +254,12 @@ public sealed partial class PostgresEntityRepository
             if (bytes.Length > options.MaximumCommitBytes) throw new InvalidOperationException("Outbox commit exceeds its byte bound.");
             await using var insert = new NpgsqlCommand(options.InsertCommitSql, connection, transaction);
             Add(insert, EntityType, bytes, Hash(bytes), EntityStorageJson.FormatVersion);
-            var sequence = (long)(await insert.ExecuteScalarAsync(context.CancellationToken).ConfigureAwait(false))!;
+            var sequence = (long)(await insert.ExecuteScalarAsync(ct).ConfigureAwait(false))!;
             foreach (var envelope in result.Envelopes)
             {
                 await using var emission = new NpgsqlCommand(options.InsertEmissionSql, connection, transaction);
                 Add(emission, envelope.Context.EmissionId.Value, sequence);
-                await emission.ExecuteNonQueryAsync(context.CancellationToken).ConfigureAwait(false);
+                await emission.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
             }
         }
     }

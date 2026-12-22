@@ -32,7 +32,7 @@ public sealed class ProposedEntityEvent<TEntity, TFact> where TEntity : notnull 
 /// <typeparam name="TInput">Transition input.</typeparam>
 /// <typeparam name="TOutcome">Transition outcome.</typeparam>
 /// <typeparam name="TFact">Proposed event payload.</typeparam>
-public sealed class OfflineChangePreview<TEntity, TInput, TOutcome, TFact>
+public class OfflineChangePreview<TEntity, TInput, TOutcome, TFact>
     where TEntity : notnull where TFact : notnull
 {
     static readonly PortableExpressionReferenceEvaluator Evaluator = new(
@@ -42,6 +42,11 @@ public sealed class OfflineChangePreview<TEntity, TInput, TOutcome, TFact>
     internal OfflineChangePreview(OfflineTransition<TEntity, TInput, TOutcome> runner,
         EntityEvent<TEntity, TFact> fact, LambdaExpression field, Expression<Func<TEntity, TEntity, TFact>> payload)
     {
+        ArgumentNullException.ThrowIfNull(field);
+        ArgumentNullException.ThrowIfNull(fact);
+        ArgumentNullException.ThrowIfNull(payload);
+        if (fact.EntityId != runner.EntityId || fact.Declaration.Owner != runner.Plan.Definition.Observation)
+            throw new ArgumentException("The event must belong to the transition entity.", nameof(fact));
         this.runner = runner;
         Event = fact;
         var author = new ExpressionAuthoring();
@@ -84,11 +89,20 @@ public sealed class OfflineChangePreview<TEntity, TInput, TOutcome, TFact>
         Execute(TEntity before, TInput input, ActivationId invocation)
     {
         var result = runner.Execute(before, input, invocation, out var original, out var candidate);
-        if (!result.IsAccepted) return (result, null);
+        var value = Project(result.Decision, original, candidate);
+        return (result, value is { } payload ? new(Event, payload) : null);
+    }
+
+    internal ObservationValue? Project(TransitionDecision decision,
+        ObservationValue original, ObservationValue candidate)
+    {
+        if (decision.Evidence.Definition != runner.Reference)
+            throw new ArgumentException("Expected the exact transition used for this projection.", nameof(decision));
+        if (!decision.IsAccepted) return null;
         var hadValue = original.TryGetField(Field, out var left);
         var hasValue = candidate.TryGetField(Field, out var right);
         if (hadValue == hasValue && left == right)
-            return (result, null);
+            return null;
 
         PortableExpressionValue Resolve(ValueBindingId id) => PortableExpressionValue.FromObservation(
             id == TransitionBindingIds.Before ? original :
@@ -100,6 +114,6 @@ public sealed class OfflineChangePreview<TEntity, TInput, TOutcome, TFact>
             Field = (id, path) => Resolve(id ?? TransitionBindingIds.Before).Project(path),
             Parameter = _ => throw new InvalidOperationException("Change previews accept only before and after states.")
         });
-        return (result, new(Event, value.RequireObservation("Proposed event")));
+        return value.RequireObservation("Projected event");
     }
 }

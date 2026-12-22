@@ -69,9 +69,9 @@ public static class OfflineTransition
 public sealed class OfflineTransition<TEntity, TInput, TOutcome> where TEntity : notnull
 {
     readonly CompiledTransitionPlan plan;
-    readonly ShapeId entityId;
+    internal ShapeId EntityId { get; }
     internal OfflineTransition(CompiledTransitionPlan plan, ShapeId entityId) =>
-        (this.plan, this.entityId) = (plan, entityId);
+        (this.plan, EntityId) = (plan, entityId);
     /// <summary>Compiled exact model available for other non-executing interpretations.</summary>
     public CompiledTransitionPlan Plan => plan;
     /// <summary>Exact definition/revision/fingerprint authority.</summary>
@@ -90,11 +90,6 @@ public sealed class OfflineTransition<TEntity, TInput, TOutcome> where TEntity :
         Expression<Func<TEntity, TValue>> field, EntityEvent<TEntity, TFact> fact,
         Expression<Func<TEntity, TEntity, TFact>> payload) where TFact : notnull
     {
-        ArgumentNullException.ThrowIfNull(field);
-        ArgumentNullException.ThrowIfNull(fact);
-        ArgumentNullException.ThrowIfNull(payload);
-        if (fact.EntityId != entityId || fact.Declaration.Owner != plan.Definition.Observation)
-            throw new ArgumentException("The event must belong to the transition entity.", nameof(fact));
         return new(this, fact, field, payload);
     }
 

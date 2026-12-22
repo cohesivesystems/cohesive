@@ -1,0 +1,152 @@
+using System.Security.Cryptography;
+using System.Text.Json;
+using Cohesive.Execution;
+using Cohesive.Model;
+using Cohesive.Storage;
+using Cohesive.Transitions.Authoring;
+using Cohesive.Transitions.Execution;
+using Cohesive.Transitions.Model;
+using Npgsql;
+
+namespace Cohesive.Adapters.Postgres;
+
+internal sealed record ChangePublication(object Declaration, EntityDefinition Entity, string Partition, PostgresSchemaInitialization Initialization,
+    ExecutionDefinitionReference Transition, FieldPath Field, DomainEventContractReference Contract,
+    Func<TransitionDecision, ObservationValue, ObservationValue, PortableValue?> Project);
+
+public sealed partial class PostgresPersistenceBindings
+{
+    readonly Dictionary<ExecutionDefinitionId, ChangePublication> publications = [];
+
+    /// <summary>Publish a watched field change from an existing-row transition in a sequential atomic Process.</summary>
+    /// <remarks>Declare one projection per transition. The outbox is dedicated to the mapped entity, authority
+    /// and partition. Direct repository writes and other transitions do not trigger this declaration.</remarks>
+    /// <typeparam name="TEntity">Registered entity.</typeparam>
+    /// <typeparam name="TInput">Transition input.</typeparam>
+    /// <typeparam name="TOutcome">Transition outcome.</typeparam>
+    /// <typeparam name="TFact">Event payload.</typeparam>
+    /// <param name="entity">Previously mapped entity.</param>
+    /// <param name="change">Exact transition and shared event projection.</param>
+    /// <param name="partition">Tenant served by this publication.</param>
+    /// <param name="initialization">Outbox and subscription table admission policy.</param>
+    /// <returns>This binding for further configuration.</returns>
+    /// <exception cref="ArgumentException">An argument, mapping or publication is invalid or duplicated.</exception>
+    /// <exception cref="InvalidOperationException">Configuration has already completed.</exception>
+    public PostgresPersistenceBindings PublishChanges<TEntity, TInput, TOutcome, TFact>(
+        DomainEntity<TEntity> entity, TransitionChange<TEntity, TInput, TOutcome, TFact> change,
+        string partition, PostgresSchemaInitialization initialization = PostgresSchemaInitialization.ValidateOnly)
+        where TEntity : notnull where TFact : notnull
+    {
+        ArgumentNullException.ThrowIfNull(change);
+        ArgumentException.ThrowIfNullOrWhiteSpace(partition);
+        if (!Enum.IsDefined(initialization)) throw new ArgumentOutOfRangeException(nameof(initialization));
+        return state.Edit(() =>
+        {
+            var mapping = Mapping(entity);
+            if (mapping.Table.SchemaName is null || change.Event.EntityId != entity.Definition.Shape.Id)
+                throw new ArgumentException("Change publication needs a schema-qualified mapping for the event owner.", nameof(entity));
+            var reference = change.Transition.Reference;
+            publications.Add(reference.DefinitionId, new(change, entity.Definition, partition, initialization, reference,
+                change.Field, change.Event.Contract.Reference, change.ProjectPayload));
+            return this;
+        });
+    }
+}
+
+public sealed partial class PostgresPersistenceRegistration
+{
+    sealed record Publication(ChangePublication Rule, InteractionAuthorityScope Scope,
+        PostgresEntityOutboxStorage Storage, PostgresCommandStore Store);
+    readonly Dictionary<ExecutionDefinitionId, Publication> publications = [];
+
+    internal async Task InstallPublication(ChangePublication rule, CancellationToken ct)
+    {
+        var mapping = tables[rule.Entity.StateShape.QualifiedId].Mapping;
+        var db = runtime.DataSource;
+        var scope = new InteractionAuthorityScope(runtime.Authority, rule.Partition);
+        var schema = mapping.Table.SchemaName!.Value.Value;
+        // Separate subscriber cursors and history by authority, subject type, physical table and tenant.
+        var table = "changes_" + Identity(mapping.Table.TableName.Value, rule.Entity.Shape.Id.Value,
+            scope.Authority, rule.Partition)[..32];
+        var storage = await PostgresSchemaPreparation.PrepareAsync(db, new PostgresEntityOutboxOptions(schema, table),
+            rule.Initialization, static options => options.SchemaSql,
+            static (options, source, policy, token) => options.AdmitAsync(source, policy, token), ct).ConfigureAwait(false);
+        var repo = new PostgresEntityOutboxRepository(ResolveRepository(ValueContract.FromShape(rule.Entity.Shape)), storage!);
+        var store = await PostgresCommandStore.OpenReadersAsync(db, schema, table, scope, rule.Initialization,
+            repo, storage!, ct).ConfigureAwait(false);
+        publications.Add(rule.Transition.DefinitionId, new(rule, scope, storage!, store));
+    }
+
+    static string Identity(params string[] parts) =>
+        Convert.ToHexStringLower(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(parts)));
+
+    Publication? PublicationFor(ExecutionDefinitionReference transition)
+    {
+        if (!publications.TryGetValue(transition.DefinitionId, out var publication)) return null;
+        if (publication.Rule.Transition != transition)
+            throw new ArgumentException("The registered publication requires the exact transition revision and fingerprint.");
+        return publication;
+    }
+
+    /// <summary>Resolve the retained event log for a registered change, including typed history and subscriptions.</summary>
+    /// <typeparam name="TEntity">Registered entity.</typeparam>
+    /// <typeparam name="TInput">Transition input.</typeparam>
+    /// <typeparam name="TOutcome">Transition outcome.</typeparam>
+    /// <typeparam name="TFact">Event payload.</typeparam>
+    /// <param name="change">Registered publication declaration.</param>
+    /// <returns>The command store shared by publications for this source and partition.</returns>
+    /// <exception cref="ArgumentException">The declaration is missing or differs from the registered publication.</exception>
+    public PostgresCommandStore Publications<TEntity, TInput, TOutcome, TFact>(
+        TransitionChange<TEntity, TInput, TOutcome, TFact> change) where TEntity : notnull where TFact : notnull
+    {
+        ArgumentNullException.ThrowIfNull(change);
+        var source = PublicationFor(change.Transition.Reference);
+        if (source is null || !ReferenceEquals(source.Rule.Declaration, change))
+            throw new ArgumentException("The change is not registered for publication.", nameof(change));
+        return source.Store;
+    }
+
+    // Defer the commit gate until business row locks and updates are complete. A later refusal
+    // discards this session and its unpublished snapshots. Keep invocation order within each log.
+    sealed partial class Session
+    {
+        List<(PostgresEntityOutboxOptions Log, PostgresEntityRepository Repository, EntityCommitResult Result)>? events;
+
+        internal void Stage(Publication publication, PostgresEntityRepository repository, TransitionDecision decision,
+            EntitySnapshot before, EntitySnapshot saved, ExecutionProvenance provenance)
+        {
+            var rule = publication.Rule;
+            var payload = rule.Project(decision, before.Entity.Observation.Value, saved.Entity.Observation.Value);
+            if (payload is null) return;
+
+            var entity = saved.Entity;
+            var subject = new InteractionEntityReference(new(repository.EntityType), entity.EntityId);
+            var node = decision.Patch.First(p => p.Changed && p.Path.Overlaps(rule.Field)).Node;
+            var outcome = decision.Evidence.Trace.Last(t => t.Kind == TransitionTraceEventKind.OutcomeReturned).Node;
+            var key = Identity("change/v1", publication.Scope.Authority, rule.Partition, repository.EntityType,
+                entity.EntityId.Value, entity.Version.ToString(System.Globalization.CultureInfo.InvariantCulture),
+                rule.Contract.Definition.DefinitionId.Value, rule.Contract.Definition.RevisionId.Value);
+            var envelope = new DomainEventEnvelope(InteractionEnvelope.CurrentSchemaVersion,
+                new(new(key), new TransitionInteractionOrigin(rule.Transition, node, subject, outcome),
+                    new(decision.Evidence.Activation.Value), null, publication.Scope, new(key), null,
+                    new(InteractionDurabilityDemand.Durable, InteractionVisibilityDemand.AfterOriginCommit), provenance),
+                rule.Contract, payload);
+            (events ??= []).Add((publication.Storage.Options, repository, new(saved, [envelope])));
+        }
+
+        async ValueTask PublishAndCommit(CancellationToken ct)
+        {
+            string? locked = null;
+            foreach (var item in events!.OrderBy(e => e.Log.Commits, StringComparer.Ordinal))
+            {
+                if (item.Log.Commits != locked)
+                {
+                    await PostgresEntityRepository.LockOutbox(ct, item.Log, connection, transaction).ConfigureAwait(false);
+                    locked = item.Log.Commits;
+                }
+                await item.Repository.AppendOutbox(ct, item.Log, connection, transaction, item.Result).ConfigureAwait(false);
+            }
+            await transaction.CommitAsync(ct).ConfigureAwait(false);
+        }
+    }
+}

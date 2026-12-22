@@ -1174,31 +1174,47 @@ checks with `TryRead`. No message identity, envelope or transport is
 needed. Check grants separately. A matching proposal says nothing about
 commit, subscriber position, retries or receipt of a delivery.
 
-### Preview an event from a state-only assignment
+### Preview and publish the same field change
 
-If a live transition only writes state, derive a possible event from the
-same offline execution. The selector names the field that matters. The
-payload expression reads the original and final values, including any
-normalization performed by the transition.
+Declare the watched field and event on the transition. The expression
+reads the original and final values, including any normalization.
 
 ```csharp
-var preview = OfflineTransition.Prepare(assign).WhenChanged(
+var move = assign.WhenChanged(
     order => order.Site, orders.Event<SiteChanged>(),
     (before, after) => new SiteChanged(before.Site, after.Site));
-var local = preview.Subscribe("regional").WhereEquals(e => e.To, configuredSite);
-var (result, change) = preview.Execute(order, edit, new("review"));
-var wouldMatch = local.MatchesPreview(change);
+var regional = move.Subscribe("regional").WhereEquals(e => e.To, configuredSite);
+var (result, change) = move.Execute(order, edit, new("review"));
+var wouldMatch = regional.MatchesPreview(change);
 ```
 
-Here `SiteChanged` is a record with `From` and `To` fields. An owner-only
-edit can succeed while `change` is null. Rejections and edits that normalize
-to the original site also produce no proposal. The application still checks
-authorization and the business outcome before returning a forecast.
+An owner-only edit can succeed while `change` is null. Rejections and
+edits that normalize to the original site also produce no proposal.
+The caller still checks authorization and the business outcome.
+Offline evaluation never assigns an emission ID or writes a cursor.
 
-This projection adds no emission to the decision and changes no stored
-transition identity. It supplies no outbox or delivery obligation. Use
-`Emit` and a compatible commit binding when actual publication is required.
-For an existing emitting command, inspect its staged emissions directly.
+For PostgreSQL, register the change after mapping the entity, then call
+`BindAsync`. The default validates existing tables. Use
+`PostgresSchemaInitialization.CreateIfMissing` to provision a new log.
+
+```csharp
+storage.PublishChanges(orders, move, tenant);
+```
+
+Use `await process.Transition(move.Transition, edit.Id, edit)` in the
+sequential atomic Process. Each accepted step that changes the field
+stages one event. A later failure rolls back every write and event.
+After commit, `persistence.Publications(move)` exposes the command store
+for history and subscription readers, including the same regional filter.
+Delivery requires a separately configured consumer.
+
+Register one change per transition with one authority and partition per
+binding. This targets updates of existing rows through that Process binding.
+Raw writes and unrelated transitions bypass the rule. The projection does
+not change the underlying transition identity. Keep the preview-only
+`OfflineTransition.Prepare(assign).WhenChanged(...)` form for experiments
+that never need publication. For an existing emitting command, inspect
+its staged emissions directly.
 
 ### Fall back only after an irrevocable refusal
 
