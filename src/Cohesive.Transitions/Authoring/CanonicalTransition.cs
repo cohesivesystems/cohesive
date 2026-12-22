@@ -176,7 +176,7 @@ public static class TransitionAuthoring
     /// <param name="sourceMember">Compiler-supplied member.</param>
     /// <returns>A canonical transition with the singleton Unit input contract.</returns>
     /// <remarks>Unit retains its existing portable wire value "()". No new domain enum or optional payload
-    /// convention is introduced. Only this no-input overload opts into the singleton contract; default CLR
+    /// convention is introduced. This overload and direct Unit commands opt into the singleton contract. Default CLR
     /// mapping and payload-bearing Unit declarations retain their existing contracts. Typed HTTP and Process
     /// bindings supply Unit automatically.</remarks>
     /// <exception cref="ArgumentException">Shape or metadata is invalid.</exception>
@@ -187,13 +187,24 @@ public static class TransitionAuthoring
         Action<TransitionBuilder<TEntity, Cohesive.Prelude.Unit, TOutcome>> configure,
         [CallerFilePath] string sourceFile = "", [CallerLineNumber] int sourceLine = 0,
         [CallerMemberName] string sourceMember = "") where TEntity : notnull =>
-        Create(entityShape, new TransitionAuthoringMetadata(id, revision, new($"{id.Value}/body"),
-                new(new(Producer), new(id.Value), DocumentOrigin.Generated)),
-            configure, sourceFile, sourceLine, sourceMember,
-            typeRefMapper: new DefaultClrTypeRefMapper(new Dictionary<Type, TypeRef>
-            {
-                [typeof(Cohesive.Prelude.Unit)] = new EnumTypeRef("Unit", [Cohesive.Prelude.Unit.Value.ToString()])
-            }));
+        CreateCommand(entityShape, id, revision, configure, sourceFile, sourceLine, sourceMember);
+
+    // Direct commands and the no-input transition overload share singleton semantics.
+    // Explicit payload-bearing Transition<TInput, TOutcome> keeps its original CLR mapper.
+    internal static Transition<TEntity, TInput, TOutcome> CreateCommand<TEntity, TInput, TOutcome>(
+        Shape entityShape, ExecutionDefinitionId id, ExecutionRevisionId revision,
+        Action<TransitionBuilder<TEntity, TInput, TOutcome>> configure,
+        string sourceFile, int sourceLine, string sourceMember) where TEntity : notnull =>
+        Create(entityShape, ConventionalMetadata(id, revision), configure, sourceFile, sourceLine, sourceMember,
+            typeRefMapper: typeof(TInput) == typeof(Cohesive.Prelude.Unit)
+                ? new DefaultClrTypeRefMapper(new Dictionary<Type, TypeRef>
+                {
+                    [typeof(Cohesive.Prelude.Unit)] = new EnumTypeRef("Unit", [Cohesive.Prelude.Unit.Value.ToString()])
+                })
+                : null);
+
+    static TransitionAuthoringMetadata ConventionalMetadata(ExecutionDefinitionId id, ExecutionRevisionId revision) =>
+        new(id, revision, new($"{id.Value}/body"), new(new(Producer), new(id.Value), DocumentOrigin.Generated));
 
     /// <summary>Authors a transition with conventional body identity and generated producer provenance.</summary>
     /// <remarks>The caller owns stable definition and revision identities. Node defaults depend on authoring
@@ -203,9 +214,7 @@ public static class TransitionAuthoring
         Action<TransitionBuilder<TEntity, TInput, TOutcome>> configure,
         [CallerFilePath] string sourceFile = "", [CallerLineNumber] int sourceLine = 0,
         [CallerMemberName] string sourceMember = "") where TEntity : notnull =>
-        Create(entityShape, new TransitionAuthoringMetadata(id, revision, new($"{id.Value}/body"),
-                new(new(Producer), new(id.Value), DocumentOrigin.Generated)),
-            configure, sourceFile, sourceLine, sourceMember);
+        Create(entityShape, ConventionalMetadata(id, revision), configure, sourceFile, sourceLine, sourceMember);
 
     /// <summary>Authors one canonical Transition from an existing entity observation shape.</summary>
     /// <typeparam name="TEntity">Entity type used by typed observation-field selectors.</typeparam>

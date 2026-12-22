@@ -190,6 +190,10 @@ with the entity's exact declared shape and caller attribution; no parallel model
 compilation is introduced. Instance methods retain the entity type without repeating it as a method
 argument; generic extension receivers cannot partially infer explicit method type arguments here.
 
+For direct commands without payloads use `entity.Command<TOutcome>(configure, id: "meters/reset")`.
+The explicit `Command<Unit, TOutcome>` spelling produces the same contract. Both require
+an ID and collect typed events for [prepared execution and bodyless POST binding](../Cohesive.Storage/README.md#direct-commands-with-postgresql).
+
 ## Optional transition node IDs
 
 Import `Cohesive.Transitions.Authoring` to omit node IDs, including on nested choices,
