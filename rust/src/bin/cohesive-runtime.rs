@@ -3,20 +3,26 @@
 //! starts from the artifact's seeds or replays a revision-pinned local journal.
 #[path = "shared/database.rs"]
 mod database;
+#[cfg(feature = "databases")]
+#[path = "shared/protocol.rs"]
+mod protocol;
 use cohesive_host::{QueryPlan, Runtime};
 use database::read_file;
 use std::io::BufRead;
 use std::{env, time::Instant};
 
 fn delivery() -> Result<Vec<u8>, String> {
+    read_delivery(2 * 1024 * 1024)
+}
+
+fn read_delivery(limit: usize) -> Result<Vec<u8>, String> {
     use std::io::Read;
     let mut input = Vec::new();
-    const LIMIT: u64 = 2 * 1024 * 1024;
     std::io::stdin()
-        .take(LIMIT + 1)
+        .take(limit as u64 + 1)
         .read_to_end(&mut input)
         .map_err(|e| e.to_string())?;
-    if input.len() as u64 > LIMIT {
+    if input.len() > limit {
         return Err("oversize delivery".into());
     }
     Ok(input)
@@ -76,29 +82,8 @@ async fn main() -> Result<(), String> {
         && cmd == "protocol"
     {
         let runtime = cohesive_host::ProtocolRuntime::load(&read_file(path)?)?;
-        let resource = || {
-            env::var(format!("COHESIVE_RESOURCE_{}", runtime.resource()))
-                .map_err(|_| format!("missing protocol resource {}", runtime.resource()))
-        };
-        const USAGE: &str = "expected protocol FILE explain|start ID MS|status ID|view ID ROLE|send ID ROLE|timeout ID";
-        let value = match rest {
-            [op] if op == "explain" => runtime.explain(),
-            [op, id, ms] if op == "start" => {
-                runtime
-                    .start(
-                        &resource()?,
-                        id,
-                        ms.parse().map_err(|_| "expected milliseconds")?,
-                    )
-                    .await?
-            }
-            [op, id] if op == "status" => runtime.status(&resource()?, id).await?,
-            [op, id, role] if op == "view" => runtime.view(&resource()?, id, role).await?,
-            [op, id, role] if op == "send" => {
-                runtime.send(&resource()?, id, role, &delivery()?).await?
-            }
-            [op, id] if op == "timeout" => runtime.timeout(&resource()?, id, &delivery()?).await?,
-            _ => return Err(USAGE.into()),
+        let Some(value) = protocol::run(runtime, rest).await? else {
+            return Ok(());
         };
         println!("{value}");
         return Ok(());

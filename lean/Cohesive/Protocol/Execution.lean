@@ -50,6 +50,15 @@ structure Direction where
   location : String
   deriving Lean.ToJson
 
+/-- A local participant owns its projected inbox and a single durable send.
+Its database can differ from the decision authority. -/
+structure MailboxBinding where
+  /-- Exact role whose observations are retained. -/
+  role : IR.Ref
+  /-- Independent atomic publisher for this role. -/
+  publication : PublicationBinding
+  deriving Lean.ToJson
+
 /-- Executable projection of one checked program. -/
 structure Deployment where
   /-- Version of the shared authority interpreter. -/
@@ -66,6 +75,8 @@ structure Deployment where
   participants : List Participant
   /-- One configured authority for progress and delivery. -/
   publication : PublicationBinding
+  /-- Only roles deployed behind a participant exchange need a local store. -/
+  mailboxes? : Option (List MailboxBinding) := none
   deriving Lean.ToJson
 
 /-- One committed prefix. The outer publication pins deployment and digest.
@@ -102,13 +113,18 @@ def journalVariant : Channel.Variant := {
   ordering := .total
 }
 
+/-- Resolve a durable protocol authority and check the host resource alias. -/
+def resolveJournal (store : Wire.Runtime.SubscriptionStore) : Except String PublicationBinding := do
+  let binding ← store.resolve false true
+  unless !binding.resource.isEmpty && binding.resource.toList.all
+      (fun c => c.isAlphanum || c == '_') do throw "protocol.invalidResource"
+  return binding
+
 /-- Alternative to binding separate external channels. Only a shared
 atomic authority can run this profile. Retry requires an active client. -/
 def Program.deploy (p : Program) (store : Wire.Runtime.SubscriptionStore) :
     Except String Deployment := do
-  let binding ← store.resolve false true
-  unless !binding.resource.isEmpty && binding.resource.toList.all
-      (fun c => c.isAlphanum || c == '_') do throw "protocol.invalidResource"
+  let binding ← resolveJournal store
   let channel : Channel := ⟨⟨"protocol/journal", 1⟩, [journalVariant], .any⟩
   let report ← (channel.assess p.flows .coupled).mapError (Lean.toJson · |>.compress)
   unless report.selected?.isSome do throw (Lean.toJson report).compress
@@ -121,7 +137,7 @@ def Program.deploy (p : Program) (store : Wire.Runtime.SubscriptionStore) :
   let participants ← p.roles.toList.mapM fun r => do
     let .operator role := r.node | throw "protocol.invalidRole"
     p.project role
-  return ⟨profile, p.target, p.initial, p.phases, directions, participants, binding⟩
+  return ⟨profile, p.target, p.initial, p.phases, directions, participants, binding, none⟩
 
 /-- Only schedulers and operators can see the global phase and timeout target. -/
 structure Status where
@@ -150,7 +166,7 @@ structure View (entry : Type) where
   deadlineMs? : Option Nat := none
   /-- An exact forwarding obligation reuses the previous message. -/
   forward? : Option Wire.Runtime.Payload := none
-  deriving Lean.ToJson
+  deriving BEq, Lean.ToJson
 
 /-- Observe a global decision without inventing a timeout for a closed instance. -/
 def Instance.status (s : Instance) : Status :=

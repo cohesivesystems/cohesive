@@ -31,6 +31,7 @@ Run `lake env lean Tests/Tender.lean` to inspect [the three roles, six direction
 and separate journal assumption](../design/Protocols.md).
 [TenderService](TenderService.lean) deploys the same agreement to a
 [shared journal on SQLite or PostgreSQL](../../rust/RECOVERY.md#run-a-durable-conversation).
+Its `participants` profile runs [three independently hosted mailboxes](../../rust/RECOVERY.md#run-a-participant-over-http).
 [Receivers](Receivers.lean) maps published stock facts to a keyed transition
 and a workflow start. Run `lake env lean --run Examples/Receivers.lean --inspect` to
 inspect source and sink ports, worker policy, required facilities and channel evidence.

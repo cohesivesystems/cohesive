@@ -2,7 +2,10 @@
 //! offers derived from the global graph. A local trace alone cannot tell
 //! whether an unobserved choice advanced or timed out.
 mod history;
-pub(crate) use super::codec::conversation::{Input, JournalRecord, Observation, Rejection};
+mod mailbox;
+pub(crate) use super::codec::conversation::{
+    Input, Intent, JournalRecord, Mailbox, Observation, Rejection, SyncReply, SyncRequest,
+};
 use super::{
     Artifact, Catalog, Check, Kind, Target,
     codec::{FRAME_LIMIT, conversation::*},
@@ -12,6 +15,7 @@ use super::{
     strict,
 };
 pub(crate) use history::Cursor;
+pub(crate) use mailbox::{REPLY_LIMIT, REQUEST_LIMIT};
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Value as Json, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -23,6 +27,7 @@ pub(crate) struct Program {
     phases: BTreeMap<String, Phase<Target>>,
     directions: BTreeMap<Target, Direction>,
     participants: Vec<Participant>,
+    remote_roles: Vec<String>,
 }
 
 // Serde accepts positional records and missing nullable fields. Compare
@@ -55,17 +60,12 @@ fn reference(t: &Target) -> Check<()> {
 }
 
 impl Program {
-    pub(crate) fn load(bytes: &[u8]) -> Check<(Self, PublicationBinding)> {
+    pub(crate) fn load(bytes: &[u8]) -> Check<(Self, PublicationBinding, Vec<MailboxBinding>)> {
         let (pin, model) = Artifact::verified_parts(bytes)?;
         let spec: Deployment = decode(model.as_bytes())?;
-        if spec.profile != PROFILE
-            || spec.publication.resource.is_empty()
-            || !spec
-                .publication
-                .resource
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'_')
-        {
+        let valid_resource =
+            |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
+        if spec.profile != PROFILE || !valid_resource(&spec.publication.resource) {
             return Err("protocol.invalidProfileOrResource".into());
         }
         reference(&spec.target)?;
@@ -91,9 +91,29 @@ impl Program {
                 .map(|d| (d.target.clone(), d))
                 .collect(),
             participants: spec.participants,
+            remote_roles: spec
+                .mailboxes
+                .iter()
+                .flatten()
+                .map(|m| m.role.id.clone())
+                .collect(),
         };
         plan.validate()?;
-        Ok((plan, spec.publication))
+        let mut resources = BTreeSet::from([&spec.publication.resource]);
+        if let Some(bindings) = &spec.mailboxes {
+            if bindings.is_empty() || !bindings.is_sorted_by(|a, b| a.role.id < b.role.id) {
+                return Err("protocol.invalidMailboxes".into());
+            }
+            for b in bindings {
+                if plan.actor(&b.role.id)?.role != b.role
+                    || !valid_resource(&b.publication.resource)
+                    || !resources.insert(&b.publication.resource)
+                {
+                    return Err("protocol.invalidMailboxes".into());
+                }
+            }
+        }
+        Ok((plan, spec.publication, spec.mailboxes.unwrap_or_default()))
     }
 
     fn validate(&self) -> Check<()> {

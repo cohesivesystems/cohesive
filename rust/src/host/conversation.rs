@@ -1,6 +1,7 @@
 //! The journal is both the serial decision authority and the durable mailbox.
 //! One transaction makes the sender's receipt, receiver's message and next
 //! registration visible. Authentication belongs to the calling adapter.
+mod participant;
 use super::{
     execution::{self, Channel, Computation},
     publication::{PublicationAccess, PublicationRecord, PublicationWriter, Publisher, digest},
@@ -14,12 +15,14 @@ use crate::{
     },
 };
 use serde_json::{Value as Json, json};
+use std::{collections::BTreeMap, sync::Arc};
 
 /// An admitted conversation. The caller supplies the resource at execution
 /// and a trusted role separately from each untrusted message.
 pub struct ProtocolRuntime {
-    program: Program,
-    publication: Publisher,
+    program: Arc<Program>,
+    publication: Arc<Publisher>,
+    mailboxes: BTreeMap<String, Arc<Publisher>>,
 }
 
 fn rejection(reason: Rejection) -> String {
@@ -41,11 +44,20 @@ impl ProtocolRuntime {
     /// # Errors
     /// The same checks as [Self::load] apply to custom registrations.
     pub fn load_with(bytes: &[u8], catalog: &PublicationCatalog) -> Result<Self> {
-        let (program, binding) = Program::load(bytes)?;
+        let (program, binding, roles) = Program::load(bytes)?;
+        let mut mailboxes = BTreeMap::new();
+        for b in roles {
+            let (name, store) = b.into_parts();
+            mailboxes.insert(
+                name,
+                Arc::new(catalog.prepare_binding(store, publication_needs(false, true))?),
+            );
+        }
         let publication = catalog.prepare_binding(binding, publication_needs(false, true))?;
         Ok(Self {
-            program,
-            publication,
+            program: Arc::new(program),
+            publication: Arc::new(publication),
+            mailboxes,
         })
     }
 
@@ -59,21 +71,26 @@ impl ProtocolRuntime {
         let mut v = self.program.explain();
         v["resource"] = json!(self.resource());
         v["kind"] = json!(self.publication.kind);
-        v
-    }
-
-    fn restore(&self, id: &str, r: PublicationRecord) -> Result<Cursor> {
-        if r.binding != self.program.pin || r.digest != digest(&r.binding, &r.state) {
-            return Err("protocol.incompatibleJournal".into());
+        if !self.mailboxes.is_empty() {
+            v["mailboxes"] = json!(
+                self.mailboxes
+                    .iter()
+                    .map(|(role, b)| json!({"role":role,"resource":b.resource,"kind":b.kind}))
+                    .collect::<Vec<_>>()
+            );
         }
-        self.program
-            .restore(id, conversation::exact(&r.state)?)
-            .map_err(rejection)
+        v
     }
 
     async fn read(&self, resource: &str, id: &str) -> Result<Cursor> {
         let name = self.program.key(id)?;
-        self.restore(id, self.publication.store.inspect(resource, &name).await?)
+        let raw = verified(
+            &self.program.pin,
+            self.publication.store.inspect(resource, &name).await?,
+        )?;
+        self.program
+            .restore(id, conversation::exact(&raw)?)
+            .map_err(rejection)
     }
 
     /// Read the scheduler's current outcome or open registration and deadline.
@@ -91,16 +108,35 @@ impl ProtocolRuntime {
         self.read(resource, id).await?.view(&self.program, role)
     }
 
-    async fn apply(&self, resource: &str, id: &str, action: Action) -> Result<Cursor> {
+    async fn decide(
+        &self,
+        resource: &str,
+        id: &str,
+        action: Action,
+    ) -> Result<(Cursor, Option<Rejection>)> {
         let turn = Turn {
-            runtime: self,
-            id,
-            resource,
+            program: self.program.clone(),
+            publisher: self.publication.clone(),
+            id: id.into(),
+            resource: resource.into(),
             key: self.program.key(id)?,
+            access: if matches!(action, Action::Start(_)) {
+                PublicationAccess::Provision
+            } else {
+                PublicationAccess::Advance
+            },
             action,
         };
-        let (state, _) = execution::execute(&turn, &turn).await?;
-        state.ok_or_else(|| "protocol.missingInstance".into())
+        let ((cursor, refusal), _) = execution::execute(&turn, &turn).await?;
+        Ok((cursor.ok_or("protocol.missingInstance")?, refusal))
+    }
+
+    async fn apply(&self, resource: &str, id: &str, action: Action) -> Result<Cursor> {
+        let (cursor, refusal) = self.decide(resource, id, action).await?;
+        if let Some(reason) = refusal {
+            return Err(rejection(reason));
+        }
+        Ok(cursor)
     }
 
     /// Start or recover the exact original execution with the same initial time.
@@ -144,39 +180,56 @@ enum Action {
     Start(u64),
     Accept(Observation),
 }
-struct Turn<'a> {
-    runtime: &'a ProtocolRuntime,
-    id: &'a str,
-    resource: &'a str,
+
+// Both authorities use the same pin, fence and publish-on-change rule.
+// Every turn touches one database and ends before any transport operation.
+struct Turn<A> {
+    program: Arc<Program>,
+    publisher: Arc<Publisher>,
+    id: String,
+    resource: String,
     key: String,
-    action: Action,
+    access: PublicationAccess,
+    action: A,
 }
 
-impl Channel for Turn<'_> {
-    type State = Option<Cursor>;
+fn verified(pin: &str, r: PublicationRecord) -> Result<Json> {
+    if r.binding != pin || r.digest != digest(&r.binding, &r.state) {
+        return Err("protocol.incompatibleJournal".into());
+    }
+    Ok(r.state)
+}
+
+trait Decision {
+    type State;
+    fn restore(&self, p: &Program, id: &str, snapshot: Option<Json>) -> Result<Self::State>;
+    fn record(program: &Program, state: &Self::State) -> Result<Json>;
+    fn advance(&self, p: &Program, id: &str, state: &mut Self::State) -> Result<bool>;
+}
+
+impl<A: Decision> Channel for Turn<A> {
+    type State = A::State;
     type Writer = Box<dyn PublicationWriter>;
 
     async fn acquire(&self) -> Result<(Self::State, Self::Writer)> {
-        let access = match self.action {
-            Action::Start(_) => PublicationAccess::Provision,
-            Action::Accept(_) => PublicationAccess::Advance,
-        };
-        let turn = self
-            .runtime
-            .publication
+        let acquired = self
+            .publisher
             .store
-            .acquire(self.resource, &self.key, access)
+            .acquire(&self.resource, &self.key, self.access)
             .await?;
-        let state = turn
+        let raw = acquired
             .current
-            .map(|r| self.runtime.restore(self.id, r))
+            .map(|r| verified(&self.program.pin, r))
             .transpose()?;
-        Ok((state, turn.writer))
+        Ok((
+            self.action.restore(&self.program, &self.id, raw)?,
+            acquired.writer,
+        ))
     }
 
     async fn commit(&self, writer: Self::Writer, state: &Self::State) -> Result<()> {
-        let binding = self.runtime.program.pin.clone();
-        let state = json!(state.as_ref().ok_or("protocol.missingInstance")?.record);
+        let binding = self.program.pin.clone();
+        let state = A::record(&self.program, state)?;
         writer
             .publish(PublicationRecord {
                 digest: digest(&binding, &state),
@@ -187,25 +240,54 @@ impl Channel for Turn<'_> {
     }
 }
 
-impl Computation<Self> for Turn<'_> {
+impl<A: Decision> Computation<Self> for Turn<A> {
     type Output = ();
     async fn compute(
         &self,
-        state: &mut Option<Cursor>,
+        state: &mut A::State,
         _: &mut Box<dyn PublicationWriter>,
     ) -> Result<Option<()>> {
-        let p = &self.runtime.program;
-        match (&self.action, state.as_mut()) {
-            (Action::Start(ms), Some(s)) if s.record.started_ms == *ms => Ok(None),
+        Ok(self
+            .action
+            .advance(&self.program, &self.id, state)?
+            .then_some(()))
+    }
+}
+
+impl Decision for Action {
+    type State = (Option<Cursor>, Option<Rejection>);
+
+    fn restore(&self, p: &Program, id: &str, snapshot: Option<Json>) -> Result<Self::State> {
+        let cursor = snapshot
+            .map(|v| p.restore(id, conversation::exact(&v)?).map_err(rejection))
+            .transpose()?;
+        Ok((cursor, None))
+    }
+
+    fn record(program: &Program, (cursor, _): &Self::State) -> Result<Json> {
+        let cursor = cursor.as_ref().ok_or("protocol.missingInstance")?;
+        program.check_views(cursor)?;
+        Ok(json!(cursor.record))
+    }
+
+    fn advance(&self, p: &Program, id: &str, (cursor, refusal): &mut Self::State) -> Result<bool> {
+        match (self, cursor.as_mut()) {
+            (Action::Start(ms), Some(s)) if s.record.started_ms == *ms => Ok(false),
             (Action::Start(_), Some(_)) => Err("protocol.conflictingStart".into()),
             (Action::Start(ms), None) => {
-                *state = Some(p.start(self.id, *ms).map_err(rejection)?);
-                Ok(Some(()))
+                *cursor = Some(p.start(id, *ms).map_err(rejection)?);
+                Ok(true)
             }
             (Action::Accept(_), None) => Err("protocol.missingInstance".into()),
-            (Action::Accept(o), Some(s)) => {
-                Ok(s.accept(p, o.clone()).map_err(rejection)?.then_some(()))
-            }
+            (Action::Accept(o), Some(s)) => match s.accept(p, o.clone()) {
+                Ok(changed) => Ok(changed),
+                // Only stable negative evidence can settle a remote outbox.
+                Err(reason @ (Rejection::Conflict | Rejection::Stale)) => {
+                    *refusal = Some(reason);
+                    Ok(false)
+                }
+                Err(reason) => Err(rejection(reason)),
+            },
         }
     }
 }

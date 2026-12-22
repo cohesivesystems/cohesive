@@ -210,6 +210,80 @@ exercise the views and decisions on all four outcomes. The
 [live harness](../../rust/examples/protocol.py) races a timer with a reply,
 restarts between observations and interrupts publication on both providers.
 
+## Independently hosted participants
+
+[Issue #1277](https://github.com/cohesivesystems/cohesive/issues/1277)
+moves the participant side of the conversation behind a request/reply
+channel. The [Lean mailbox](../Cohesive/Protocol/Mailbox.lean) adds three
+operations. A role can choose an enabled message while offline, the
+authority can decide a poll or send, and the role can confirm the reply.
+The [tender deployment](../Examples/TenderService.lean) binds each
+participant to a separate resource. These bindings are optional, sorted
+by role and part of the deployment pin. Existing deployments without
+mailboxes keep their original encoding.
+
+```lean
+import Examples.Tender
+open Cohesive Cohesive.Portable Cohesive.Protocol Cohesive.Protocol.Conversation
+open scoped Cohesive.ExpressionSyntax
+
+def participants (d : Deployment) := d.withMailboxes [
+  (Freight.broker, .sqlite "broker"),
+  (Freight.carrier, .postgres "carrier"),
+  (Freight.manager, .sqlite "pricing")]
+
+def propose (localState : Mailbox) :=
+  localState.choose Freight.counter "reply" row{ cents := 21000 }
+```
+
+The carrier can save its choice when disconnected. The coordinator
+timestamps arrival and resolves the race with the timer. Staging a
+counteroffer before its deadline gives the carrier no reservation.
+Only a committed decision chooses the next phase.
+
+```mermaid
+sequenceDiagram
+    participant C as Carrier store
+    participant A as Decision journal
+    participant B as Broker store
+    C->>C: Commit pending counteroffer
+    C->>A: Poll with exact ticket and message
+    A->>A: Commit one winner
+    A--xC: Reply lost
+    B->>A: Poll
+    A-->>B: Price and exact forwarding obligation
+    B->>B: Commit broker inbox
+    C->>A: Retry same input
+    A-->>C: Current carrier view with original receipt
+    C->>C: Commit inbox and clear pending send
+```
+
+Three local commits can occur at different times. The receiver can see a
+message while the sender is still waiting for confirmation. No role can
+publish a successor. On the sender, a successful receipt must include the
+exact input at its ticket. A stale ticket needs an advanced position. A
+conflicting occurrence ID is final because the authority retains the
+original history. A late arrival remains unresolved until an explicit
+timer or another choice closes the registration. Replay precedes deadline
+checks. Unchanged polls retain the most recent receipt.
+
+The [Rust participant](../../rust/src/host/conversation/participant.rs)
+stores one projected inbox and at most one pending intent per instance and
+role. Each local turn uses the same fenced publication driver as the
+decision journal. No lock spans an RPC. The [local validator](../../rust/src/plan/conversation/mailbox.rs)
+checks scope, sender, layout, visible history prefix, active choices and
+exact forwarding. The participant must trust the authority about invisible
+events, including why a competing choice won. Authenticate replies before
+confirmation. Even an authenticated participant learns that hidden progress
+occurred from the position. The common deployment also exposes the static
+protocol to all hosts.
+
+[Lean cases](../Tests/Mailboxes.lean) exercise the settlement rules against
+Rust. The [live test](../../rust/examples/participants.py) gives processes
+only their own resource, interrupts a local commit, loses an HTTP reply,
+races duplicate requests and resumes pricing a year later. See the
+[host instructions](../../rust/RECOVERY.md#run-a-participant-over-http).
+
 ## Reconciliation with C#
 
 | Existing evidence | Application here |
@@ -228,14 +302,24 @@ classifying a retry. [Continuation validation](../../src/Cohesive.Processes/Exec
 keeps the winner attached to its registration. Rust re-derives that winner
 from the serial prefix. The [PostgreSQL recovery profile](../../src/adapters/Cohesive.Adapters.Postgres/PostgresProcessRecoveryProfile.cs)
 ties ownership to the store. The [Durable Task interpreter](../../src/adapters/Cohesive.Adapters.DurableTask/DurableTaskDurableOperationInterpreter.cs)
-illustrates a different execution authority. This implementation requires
-one database authority per conversation and has no independently deployed
-participant workers.
+illustrates a different execution authority. One authority still decides each conversation.
+Participant stores can now be deployed and recovered independently.
+
+The [SQLite outbox](../../src/adapters/Cohesive.Adapters.SQLite/OUTBOX.md)
+separates direct and process publication ownership. Similarly only the
+authority admits a message. The participant outbox preserves intent across
+attempts. The [Cosmos inbox](../../src/adapters/Cohesive.Adapters.Cosmos/CosmosDomainEventInbox.cs)
+compares full canonical evidence before reusing a receipt. This motivates
+the exact ticket and input comparison. The [channel delivery model](../../src/Cohesive/Execution/ChannelDeliverySemantics.cs)
+also separates transport attempts, durable progress and settlement.
+Here the coordinator retains all accepted evidence and a role polls a full
+projection. There are no provider leases or independently advancing broker
+offsets in this profile.
 
 ## Next boundaries
 
 1. Check whether each local role can decide from its own observations
-   before distributing a choreography. A single serial history currently mediates
+   before removing the shared decision authority. A single serial history currently mediates
    all choices. Parallel obligations, compensation and independent journals
    require additional semantics.
 2. Generalize exact forwarding to typed projections and predicates where

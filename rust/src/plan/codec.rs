@@ -4808,6 +4808,13 @@ pub(crate) mod conversation {
 
     #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
     #[serde(deny_unknown_fields)]
+    pub(crate) struct MailboxBinding {
+        pub(crate) role: Target,
+        pub(crate) publication: PublicationBinding,
+    }
+
+    #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
     pub(crate) struct Deployment {
         pub(crate) profile: String,
         pub(crate) target: Target,
@@ -4816,6 +4823,12 @@ pub(crate) mod conversation {
         pub(crate) directions: Vec<Direction>,
         pub(crate) participants: Vec<Participant>,
         pub(crate) publication: PublicationBinding,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::plan::model::present"
+        )]
+        pub(crate) mailboxes: Option<Vec<MailboxBinding>>,
     }
 
     #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -4925,5 +4938,58 @@ pub(crate) mod conversation {
             deserialize_with = "crate::plan::model::present"
         )]
         pub(crate) forward: Option<serde_json::Value>,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
+    pub(crate) struct Intent {
+        pub(crate) ticket: Ticket,
+        pub(crate) input: Input,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
+    pub(crate) struct SyncRequest {
+        pub(crate) pin: String,
+        #[serde(rename = "instanceId")]
+        pub(crate) instance_id: String,
+        pub(crate) role: Target,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::plan::model::present"
+        )]
+        pub(crate) pending: Option<Intent>,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
+    pub(crate) struct SyncReply {
+        pub(crate) request: SyncRequest,
+        pub(crate) position: u64,
+        pub(crate) view: View<Observation>,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::plan::model::present"
+        )]
+        pub(crate) rejection: Option<Rejection>,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
+    pub(crate) struct Mailbox {
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::plan::model::present"
+        )]
+        pub(crate) latest: Option<SyncReply>,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::plan::model::present"
+        )]
+        pub(crate) pending: Option<Intent>,
     }
 }

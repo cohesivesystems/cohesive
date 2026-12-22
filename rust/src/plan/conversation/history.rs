@@ -60,6 +60,18 @@ impl Program {
         Ok(state)
     }
 
+    pub(super) fn payload(&self, direction: &Direction, payload: &Json) -> Result<(), Reject> {
+        let fields = payload.as_object().ok_or(Reject::Malformed)?;
+        if fields.len() != direction.fields.0.len() {
+            return Err(Reject::Malformed);
+        }
+        direction
+            .fields
+            .read(fields.clone(), &Catalog::new())
+            .map_err(|_| Reject::Malformed)?;
+        Ok(())
+    }
+
     fn message(
         &self,
         phase: &Phase<Target>,
@@ -77,14 +89,7 @@ impl Program {
         if sender != &direction.sender {
             return Err(Reject::WrongSender);
         }
-        let fields = payload.as_object().ok_or(Reject::Malformed)?;
-        if fields.len() != direction.fields.0.len() {
-            return Err(Reject::Malformed);
-        }
-        direction
-            .fields
-            .read(fields.clone(), &Catalog::new())
-            .map_err(|_| Reject::Malformed)?;
+        self.payload(direction, payload)?;
         if let Some(expected) = &phase.forward_from {
             let Some(Input::Message {
                 flow,
@@ -198,17 +203,17 @@ impl Cursor {
     // A role cannot infer the next local state from its transcript. Only the
     // authority can publish its current options across an invisible branch.
     pub(crate) fn view(&self, p: &Program, role: &str) -> Check<Json> {
-        let actor = p
-            .participants
-            .iter()
-            .find(|r| r.role.id == role)
-            .ok_or("protocol.unknownRole")?;
+        Ok(json!(self.projection(p, role)?))
+    }
+
+    pub(crate) fn projection(&self, p: &Program, role: &str) -> Check<View<Observation>> {
+        let actor = p.actor(role)?;
         let mut visible = Vec::new();
         for o in &self.record.history {
             if let Input::Message { flow, .. } = &o.input {
                 let d = &p.directions[flow];
                 if d.sender == actor.role || d.receiver == actor.role {
-                    visible.push(o);
+                    visible.push(o.clone());
                 }
             }
         }
@@ -237,6 +242,6 @@ impl Cursor {
                 }
             }
         }
-        Ok(json!(view))
+        Ok(view)
     }
 }

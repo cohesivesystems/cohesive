@@ -9,6 +9,13 @@ def main (args : List String) : IO Unit := do
   let program ← IO.ofExcept ((Freight.tender.bind (·.compile)).mapError (Lean.toJson · |>.compress))
   let store : Wire.Runtime.SubscriptionStore ← match args with
     | [] => pure (.sqlite "tenders")
-    | ["postgres"] => pure (.postgres "tenders")
-    | _ => throw (IO.userError "expected no argument or postgres")
-  IO.println (Lean.toJson (← IO.ofExcept (program.deploy store))).compress
+    | ["postgres"] | ["participants"] => pure (.postgres "tenders")
+    | _ => throw (IO.userError "expected no argument, postgres or participants")
+  let deployment ← IO.ofExcept (program.deploy store)
+  let result ← IO.ofExcept <| if args == ["participants"] then
+    deployment.withMailboxes [
+      (Freight.broker, .sqlite "broker"),
+      (Freight.carrier, .postgres "carrier"),
+      (Freight.manager, .sqlite "pricing")]
+    else pure deployment
+  IO.println (Lean.toJson result).compress

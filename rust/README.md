@@ -20,6 +20,8 @@ For a [multiparty conversation](RECOVERY.md#run-a-durable-conversation),
 compile a Lean deployment with `cohesive protocol ENTRY FILE`. The Rust
 host serializes competing decisions and reconstructs each participant’s
 available actions and messages on SQLite or PostgreSQL.
+[Independent participants](RECOVERY.md#run-a-participant-over-http) can stage
+a send offline and synchronize through a role-scoped HTTP exchange.
 
 For an ordered collection with optional lookups, compile a
 [rooted mapping](../lean/design/Storage.md#map-one-finite-snapshot) with

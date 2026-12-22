@@ -84,3 +84,91 @@ fn restore_rejects_noncanonical_evidence() {
     assert_eq!(s.accept(&p, o), Err(Rejection::Clock));
     assert!(s.record.history.is_empty());
 }
+
+#[test]
+fn mailbox_confirmation_matches_lean_and_keeps_pending_on_failure() {
+    let fixture: Json = serde_json::from_str(include_str!("../mailbox_vectors.json")).unwrap();
+    for case in fixture["cases"].as_array().unwrap() {
+        let mut mailbox: Mailbox = exact(&case["before"]).unwrap();
+        let reply: SyncReply = exact(&case["reply"]).unwrap();
+        let expected = &case["expected"];
+        match mailbox.confirm(reply) {
+            Ok(changed) => {
+                assert_eq!(json!(mailbox), expected["after"]);
+                assert_eq!(changed, case["before"] != expected["after"]);
+            }
+            Err(e) => {
+                assert_eq!(json!(e), expected["error"]);
+                assert_eq!(json!(mailbox), case["before"]);
+            }
+        }
+    }
+}
+
+#[test]
+fn independent_bindings_and_incident_messages_are_checked() {
+    let f: Json = serde_json::from_str(include_str!("../mailbox_vectors.json")).unwrap();
+    let model = &f["program"];
+    let mut p = load(model).unwrap();
+    for (path, value) in [
+        ("/mailboxes", json!([])),
+        ("/mailboxes/0/role/revision", json!(9)),
+        ("/mailboxes/0/publication/resource", json!("journal")),
+        ("/mailboxes/0/publication/resource", json!("remote")),
+        ("/mailboxes/0/publication/resource", json!("bad-name")),
+        ("/mailboxes/0/role", model["mailboxes"][1]["role"].clone()),
+    ] {
+        let mut bad = model.clone();
+        *bad.pointer_mut(path).unwrap() = value;
+        assert!(load(&bad).is_err(), "{path}");
+    }
+    // The synthetic fixture uses the short pin "pin" for readability.
+    p.pin = "pin".into();
+    let ack = &f["cases"][2]["reply"];
+    let role = ack["view"]["role"]["id"].as_str().unwrap();
+    p.validate_reply("t1", role, &exact(ack).unwrap()).unwrap();
+    for (path, value) in [
+        ("/request/role/revision", json!(2)),
+        ("/view/messages/0/ticket/position", json!(1)),
+        ("/view/messages/0/input/message/payload/cents", json!("bad")),
+        ("/view/receive", json!([{"id":"unknown","revision":1}])),
+        (
+            "/view/messages/0/input/message/flow/id",
+            json!("tender/counter"),
+        ),
+        ("/view/role/id", json!("freight/carrier")),
+        ("/view/messages/0/ticket/instanceId", json!("elsewhere")),
+    ] {
+        let mut bad = ack.clone();
+        *bad.pointer_mut(path).unwrap() = value;
+        assert!(
+            p.validate_reply("t1", role, &exact(&bad).unwrap()).is_err(),
+            "{path}"
+        );
+    }
+}
+
+#[test]
+fn exchange_frame_limits_apply_before_publication() {
+    let f: Json = serde_json::from_str(include_str!("../mailbox_vectors.json")).unwrap();
+    let p = load(&f["program"]).unwrap();
+    let role = f["cases"][0]["reply"]["view"]["role"]["id"]
+        .as_str()
+        .unwrap();
+    // A raw intent can fit the input bound but become too large inside a poll.
+    let mut intent: Intent = exact(&f["cases"][1]["before"]["pending"]).unwrap();
+    let padding = REQUEST_LIMIT - serde_json::to_vec(&intent).unwrap().len() - 1;
+    let Input::Message { id, .. } = &mut intent.input else {
+        panic!()
+    };
+    id.push_str(&"i".repeat(padding));
+    assert!(serde_json::to_vec(&intent).unwrap().len() < REQUEST_LIMIT);
+    let mut mailbox: Mailbox = exact(&f["cases"][0]["expected"]["after"]).unwrap();
+    assert_eq!(
+        p.stage("t1", role, &mut mailbox, intent).unwrap_err(),
+        "protocol.oversize"
+    );
+    assert!(mailbox.pending.is_none());
+    let cursor = p.start(&"t".repeat(REPLY_LIMIT / 2), 10).unwrap();
+    assert_eq!(p.check_views(&cursor).unwrap_err(), "protocol.oversize");
+}

@@ -578,3 +578,72 @@ journal mailbox. External effects, notification, authentication and
 business settlement require separate integrations. See the
 [projection contract](../lean/design/Protocols.md#participant-projection)
 and [cross-process test](examples/protocol.py).
+
+## Run a participant over HTTP
+
+The [tender service](../lean/Examples/TenderService.lean) has a
+`participants` profile. One PostgreSQL database decides the conversation.
+The broker and pricing manager use local SQLite files and the carrier uses
+another PostgreSQL database. Give each process only its own resource.
+All hosts load the same artifact. Changing a role binding changes its pin.
+Keep the original deployment and resource mapping for existing instances.
+
+For a local demonstration, use the release tools above from `lean/`.
+Set `COHESIVE_RESOURCE_tenders` to a development PostgreSQL URL on the
+authority. Give the listener and its authorized broker client the same
+fresh `COHESIVE_PROTOCOL_TOKEN`. Use a different token per role and
+instance. In the authority shell run the following commands.
+
+```sh
+cohesive protocol Examples/TenderService.lean /tmp/roles.cohesive participants
+cohesive-runtime protocol /tmp/roles.cohesive start demo 10
+cohesive-runtime protocol /tmp/roles.cohesive listen demo freight/broker 8791
+```
+
+The listener exposes one loopback endpoint for this instance and role.
+It stamps requests with Unix milliseconds at arrival. Use the same clock
+domain for timeouts. This development adapter assumes a trusted machine.
+For deployment, authenticate both sides, bind the principal to an authorized
+instance and role, and route authenticated replies to `ProtocolRuntime::confirm`.
+The artifact pin and receipt checks alone do not establish sender identity.
+
+In a separate broker shell, poll once to obtain the offer ticket. Stage
+the offer locally, then poll again to send it and install the receipt.
+The broker shell needs only the artifact, client token and SQLite file.
+
+```sh
+set -o pipefail
+export COHESIVE_RESOURCE_broker="$(mktemp)"
+sync_broker() {
+  cohesive-runtime protocol /tmp/roles.cohesive request demo freight/broker |
+    curl --silent --show-error --fail http://127.0.0.1:8791/exchange \
+      -H "Authorization: Bearer $COHESIVE_PROTOCOL_TOKEN" \
+      -H 'Content-Type: application/json' --data-binary @- |
+    cohesive-runtime protocol /tmp/roles.cohesive confirm demo freight/broker
+}
+sync_broker
+cohesive-runtime protocol /tmp/roles.cohesive stage demo freight/broker <<'JSON'
+{"ticket":{"protocol":{"id":"freight/tender","revision":1},"instanceId":"demo","position":0},"input":{"message":{"id":"quote","sender":{"id":"freight/broker","revision":1},"flow":{"id":"tender/offer","revision":1},"payload":{"cents":20000}}}}
+JSON
+sync_broker
+cohesive-runtime protocol /tmp/roles.cohesive inbox demo freight/broker
+```
+
+Keep the SQLite path on restart. To recover after an interrupted exchange,
+repeat `sync_broker` with that same file. The top-level `pending` field holds
+unresolved work. `latest.request.pending` is evidence of a past submission.
+Inspect `latest.rejection` for a stale choice or occurrence conflict before
+assuming success. A locally queued input may still lose to an explicit
+timeout. Only the coordinator records that decision. An adapter with its
+own clock and transport can pipe the same request through
+`cohesive-runtime protocol FILE exchange ID ROLE MS` on the authority.
+
+The exchange uses compact JSON. The local host bounds a poll including
+its pending send to less than 2 MiB. Before committing a decision the
+authority verifies each configured role's projected view fits below
+4 MiB, leaving room for the echoed request and metadata in an 8 MiB
+reply. Oversized progress fails closed. A conversation that reaches the
+projection limit can require operator intervention. Use this profile for
+short histories. Polling, retries and timeouts need an external driver.
+Confirmation settles delivery to the role mailbox. Invoking a business
+transition exactly once requires separate receipt and transaction support.

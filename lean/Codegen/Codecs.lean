@@ -1,4 +1,4 @@
-import Cohesive.Protocol.Execution
+import Cohesive.Protocol.Mailbox
 import Lean
 import Cohesive.Deployment
 import Cohesive.IndexAdvice
@@ -141,8 +141,9 @@ private def infraNames : List Name :=
 
 open Cohesive.Protocol Cohesive.Protocol.Conversation in
 private def conversationNames : List Name :=
-  [``Next, ``Phase, ``LocalStep, ``Participant, ``Direction, ``Deployment,
-   ``Ticket, ``Input, ``Observation, ``Rejection, ``JournalRecord, ``Status, ``View]
+  [``Next, ``Phase, ``LocalStep, ``Participant, ``Direction, ``MailboxBinding, ``Deployment,
+   ``Ticket, ``Input, ``Observation, ``Rejection, ``JournalRecord, ``Status, ``View,
+   ``Intent, ``SyncRequest, ``SyncReply, ``Mailbox]
 
 private def nativeName (n : Name) := processNames.contains n || journalNames.contains n || conversationNames.contains n
 
@@ -200,7 +201,8 @@ private def derives (n : Name) : String :=
         ``Wire.Placement.Limits, ``Wire.Placement.Decision].contains n then "Clone, Copy, "
     else if [``Wire.Runtime.FeedRequirements, ``Wire.Journal.Wait, ``Process.WaitObservation, ``Wire.Journal.Start, ``Wire.Journal.Ticket,
         ``Wire.Journal.ChildRequest, ``Wire.Journal.ChildStep, ``Wire.Journal.Delivery].contains n then "Clone, "
-    else if (conversationNames.contains n && n != ``Cohesive.Protocol.Conversation.Deployment) ||
+    else if (conversationNames.contains n && n != ``Cohesive.Protocol.Conversation.Deployment &&
+        n != ``Cohesive.Protocol.Conversation.MailboxBinding) ||
         realizationNames.contains n || infraNames.contains n || [``Wire.Selection, ``Wire.Tumbling, ``Wire.KeyedScan, ``Wire.ComputationSpec, ``Wire.Kind, ``Wire.Layout, ``Wire.SharedState, ``Wire.Domain,
         ``Wire.Entity, ``Wire.Reference, ``Wire.Read, ``Wire.Expr, ``Cohesive.EnumSchema].contains n then "Clone, "
     else ""

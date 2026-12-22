@@ -14,6 +14,7 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "lean/Tests"))
 from Live import temporary_postgres
+from participants import participants
 
 VECTORS = json.loads((ROOT / "rust/src/plan/conversation_vectors.json").read_text())
 BROKER, CARRIER, MANAGER = (p["role"]["id"] for p in VECTORS["program"]["participants"])
@@ -157,6 +158,7 @@ def main():
                 qualify(binary, pg, url,
                         lambda: sql("ALTER TABLE public.cohesive_sync_publications ADD CONSTRAINT fault CHECK(false) NOT VALID"),
                         lambda: sql("ALTER TABLE public.cohesive_sync_publications DROP CONSTRAINT fault"))
+                participants(binary, build("participants"), tmp, url, sql, VECTORS)
             print("PostgreSQL participant views, fault rollback, deadline race and restart passed")
 
 
