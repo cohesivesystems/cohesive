@@ -4,6 +4,10 @@
 
 The normal PostgreSQL connection checks the reader profile. `connect_online` adds mandatory migration evidence from the host before a connection can serve legacy and precise writers together. The migration operator must explicitly choose this mode. Live qualification still checks source columns and capture. The host owns verification of writer hooks and backfill. A scaled reader alone cannot make those guarantees.
 
+For a selective PostgreSQL route, the trigger may skip the first fill of a missing precise column only when its value exactly equals the old scaled fallback and every other column is unchanged. It compares both row images after writer hooks run. Moves, actual quantity changes and subsequent overwrites still invalidate pages. Broad capture stays conservative. This optimization relies on the admitted scaled read being the only binding for this table.
+
+After upgrading a physical read mapping, reapply `rust/src/host/postgres/impact.sql` in a transaction against the updated deployment while the publication host is stopped, then verify the binding before resuming. Existing conservative triggers remain valid. A trigger carrying a different scale from the admitted binding fails startup. This changes publication work only. Continue to enforce writer intent and validate migration progress independently.
+
 ## Standalone incremental pages
 
 ```lean

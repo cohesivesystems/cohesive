@@ -331,6 +331,10 @@ impl PostgresApplication {
             } else {
                 "cohesive.invalidate_pages()"
             };
+            // Older installs invalidate every physical change and remain safe.
+            // An optimized trigger must use exactly the admitted scaled read.
+            let scale =
+                route.and_then(|_| tables.iter().find(|t| t.table == name)?.scaled.as_ref());
             let valid: bool = sqlx::query_scalar(
                 "SELECT count(*)=CASE WHEN $3 THEN 3 ELSE 2 END - ($7::boolean)::int
                  FROM pg_trigger t JOIN pg_class c ON c.oid=t.tgrelid
@@ -341,8 +345,12 @@ impl PostgresApplication {
                        SELECT FROM pg_trigger duplicate WHERE duplicate.tgrelid=c.oid
                        AND duplicate.tgname='cohesive_invalidate'))
                    AND ((NOT $7 AND t.tgname='cohesive_invalidate' AND t.tgtype=29
-                        AND t.tgfoid=to_regprocedure($5) AND t.tgargs=CASE WHEN $6::jsonb IS NULL
-                        THEN ''::bytea ELSE convert_to($6::jsonb::text,'UTF8')||decode('00','hex') END)
+                        AND t.tgfoid=to_regprocedure($5) AND (
+                          t.tgargs=CASE WHEN $6::jsonb IS NULL THEN ''::bytea
+                              ELSE convert_to($6::jsonb::text,'UTF8')||decode('00','hex') END
+                          OR ($8::jsonb IS NOT NULL AND t.tgargs=convert_to(
+                              ($6::jsonb || jsonb_build_object('scaled',$8::jsonb))::text,'UTF8')
+                              ||decode('00','hex'))))
                     OR (t.tgname='cohesive_truncated' AND t.tgtype=32
                         AND t.tgfoid='cohesive.invalidate_pages()'::regprocedure)
                     OR ($3 AND t.tgname='cohesive_enroll' AND t.tgtype=21 AND
@@ -354,8 +362,9 @@ impl PostgresApplication {
             .bind(enroll)
             .bind(&target.plan.column)
             .bind(trigger)
-            .bind(ledger.map(|r| json!(r)).or_else(||route.map(|r| json!(r))))
+            .bind(ledger.map(|r| json!(r)).or_else(|| route.map(|r| json!(r))))
             .bind(inbox)
+            .bind(scale.map(|s| json!(s)))
             .fetch_one(&mut **tx)
             .await
             .map_err(database)?;

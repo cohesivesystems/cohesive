@@ -24,7 +24,23 @@ DECLARE
     before_key text;
     after_key text;
     changed bigint;
+    scale jsonb := route->'scaled';
+    previous jsonb;
+    current_row jsonb;
 BEGIN
+    -- A first fill can materialize the exact fallback already visible to
+    -- every reader. Check both AFTER images before taking the epoch lock.
+    -- Never suppress moves, scanner overwrites or an actual fraction.
+    IF TG_OP='UPDATE' AND scale IS NOT NULL THEN
+        previous := to_jsonb(OLD);
+        current_row := to_jsonb(NEW);
+        IF previous->(scale->>'precise') = 'null'::jsonb
+           AND (current_row->>(scale->>'precise'))::bigint =
+               (previous->>(scale->>'field'))::bigint * (scale->>'factor')::bigint
+           AND previous - (scale->>'precise') = current_row - (scale->>'precise') THEN
+            RETURN NULL;
+        END IF;
+    END IF;
     UPDATE cohesive.page_epoch SET epoch=epoch+1 RETURNING epoch INTO STRICT changed;
     IF TG_OP <> 'INSERT' THEN before_key := to_jsonb(OLD)->>(route->>'column'); END IF;
     IF TG_OP <> 'DELETE' THEN after_key := to_jsonb(NEW)->>(route->>'column'); END IF;
@@ -95,6 +111,7 @@ DO $install$
 DECLARE
     routes jsonb;
     source_table text;
+    scale jsonb;
     route jsonb;
 BEGIN
     SELECT pin->'entityImpact' INTO STRICT routes FROM cohesive.deployment;
@@ -113,6 +130,13 @@ BEGIN
             CONTINUE;
         END IF;
         IF route->>'strategy' = 'all'  THEN CONTINUE; END IF;
+        -- Multiple bindings to one table are classified as broad above.
+        SELECT input->'scaled' INTO STRICT scale FROM cohesive.deployment d
+            CROSS JOIN LATERAL jsonb_array_elements(d.pin->'readTables') AS input
+            WHERE input->>'table'=source_table;
+        IF scale IS NOT NULL THEN
+            route := route || jsonb_build_object('scaled',scale);
+        END IF;
         EXECUTE format('CREATE OR REPLACE TRIGGER cohesive_invalidate
             AFTER INSERT OR UPDATE OR DELETE ON public.%I FOR EACH ROW
             EXECUTE FUNCTION cohesive.invalidate_related_pages(%L)', source_table,route::text);
