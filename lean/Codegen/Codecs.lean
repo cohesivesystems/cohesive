@@ -402,7 +402,7 @@ private def declaration (n : Name) : MetaM String := do
   -- Derive supported scheduler instructions from Effect. Each interpreter
   -- checks its own subset before admission.
   if n == ``Wire.Program.Flow then
-    ctors := ctors ++ [``Process.Effect.repeatAcrossActivation, ``Process.Effect.durableCut, ``Process.Effect.timer, ``Process.Effect.awaitMatch,
+    ctors := ctors ++ [``Process.Effect.forEachPartition, ``Process.Effect.repeatAcrossActivation, ``Process.Effect.durableCut, ``Process.Effect.timer, ``Process.Effect.awaitMatch,
       ``Process.Effect.request, ``Process.Effect.emitEvent]
   if n == ``Capability && ctors != info.ctors then
     throwError "declare capabilities in wire token order"

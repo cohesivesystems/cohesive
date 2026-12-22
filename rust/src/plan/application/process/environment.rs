@@ -130,7 +130,7 @@ pub(super) struct Operand {
 // Receipts share the namespace but have no slot in the expression layout.
 #[derive(Clone)]
 pub(super) struct Environment<T = ()> {
-    layout: Shape,
+    pub(super) layout: Shape,
     values: Vec<T>,
     receipts: BTreeMap<String, (Target, T)>,
 }

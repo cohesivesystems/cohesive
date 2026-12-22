@@ -83,6 +83,15 @@ structure RowRef (row : Shape) where
 def RowRef.select (_ : RowRef row) (p : Path row (.scalar k)) : IR.Expression (List String) k :=
   .field p.segments
 
+/-- Child inputs are either the complete row or a required subrecord. -/
+inductive PartitionInput (row : Shape) : Shape → Type where
+  | whole : PartitionInput row row
+  | field (path : Path row (.object child)) : PartitionInput row child
+
+private def PartitionInput.fields : PartitionInput row child → List String
+  | .whole => []
+  | .field p => p.segments
+
 /-- A symbolic collection over an ordered result. Filtering preserves the
 original row type and never increases the admitted cardinality bound. -/
 structure Collection (row : Shape) where
@@ -293,6 +302,32 @@ def requireChild (child : Workflow params out) (args : Expr i .nil (object param
     let blocks := child.continuations.mergeSort (fun a b => a.1 ≤ b.1)
     return (label, .invokeProcess (params := params) ⟨child.id, child.revision⟩ child.body
       (blocks.map Prod.fst) (fun i => (blocks[i.val]'(by simpa using i.isLt)).2) args accepted rejected next)⟩
+
+/-- Schedule one child per recorded row. The progress key identifies work
+across restarts. A separate domain can limit concurrent starts across keys. -/
+def forEachPartition (items : Collection row)
+    (progress : Path row text) (child : Workflow params out)
+    (payload : PartitionInput row params.shape) (returned failed : Case out)
+    (limits : WorkLimits) (failure : PartitionFailure) (otherwise : Case r)
+    (capacity : Option (Path row text) := none)
+    (_ : items.predicate.isNone = true := by rfl)
+    (_ : (child.continuations.isEmpty && child.atomicIsolation?.isNone &&
+      child.durability == .optional && child.recovery == .ephemeral && child.finalizer.isNone) = true :=
+        by decide) : Script i r Unit :=
+  ⟨fun k label => do
+    let yes ← edge (k ()) (label ++ "_completed")
+    let no ← edge (finish otherwise) (label ++ "_failed")
+    let name := label ++ "_partition"
+    let target : IR.Ref := ⟨child.id, child.revision⟩
+    let work : Partitions := {
+      items := items.source
+      partition := ⟨name, target⟩
+      progress := ⟨name, progress.segments⟩
+      child := ⟨target, target, returned.wire, failed.wire, .propagate⟩
+      payload := ⟨name, payload.fields⟩
+      limits, failure
+      capacity := capacity.map fun p => ⟨name, p.segments⟩ }
+    return (label, .partitionWork (params := params) child.body work yes no)⟩
 
 /-- Issue a request. Only acceptance supplies a receipt to the next statement. -/
 def issue (spec : Request) (refusal : Case r) (binding : Option String := none) : Script i r (Receipt spec.receipt) :=

@@ -28,7 +28,10 @@ impl Prepared {
                         ..
                     } => calls.push((contract, Some((schema, &self.input, yes.reply.as_ref())))),
                     External::Publish { contract, .. } => calls.push((contract, None)),
-                    External::Transfer(_) | External::Wait { .. } | External::Repeat(_) => (),
+                    External::Transfer(_)
+                    | External::Wait { .. }
+                    | External::Repeat(_)
+                    | External::Partitions(_) => (),
                 },
                 _ => (),
             }
@@ -41,6 +44,7 @@ impl Prepared {
 pub(super) enum External {
     // A local continuation consumes no suspension or journal slot.
     Transfer(String),
+    Partitions(Box<partitions::Plan>),
     Repeat(Box<recurrence::Plan>),
     Wait {
         plan: Wait<usize>,
@@ -180,6 +184,7 @@ pub(super) fn validate(
         return plan.validate(blocks, steps, input);
     }
     let mut seen = BTreeSet::new();
+    let mut base = steps.len();
     let mut stack = vec![(entry, Environment::default())];
     while let Some((node, mut available)) = stack.pop() {
         match node {
@@ -215,6 +220,11 @@ pub(super) fn validate(
                 };
                 match effect.as_ref() {
                     External::Transfer(target) => follow(target, available)?,
+                    External::Partitions(plan) => {
+                        base = plan.link(&available, base)?;
+                        follow(&plan.completed, available.clone())?;
+                        follow(&plan.failed, available)?;
+                    }
                     External::Repeat(_) => {
                         return Err("recurrence must own the serial entry".into());
                     }
@@ -291,6 +301,10 @@ impl<'a> Request<'a> {
                 }
                 Node::External(effect) => match effect.as_ref() {
                     External::Transfer(target) => follow(target, earliest),
+                    External::Partitions(plan) => {
+                        follow(&plan.completed, earliest);
+                        follow(&plan.failed, earliest);
+                    }
                     External::Repeat(_) => (),
                     External::Request { yes, .. } => follow(&yes.next.target, earliest),
                     External::Publish { next, .. } => follow(&next.target, earliest),
@@ -353,6 +367,16 @@ impl<'a> Request<'a> {
             let key = format!("{}:{}:serial:{index}", app.revision, journal.instance);
             let work = match effect {
                 External::Transfer(_) => unreachable!("local transfer handled by walk"),
+                External::Partitions(plan) => {
+                    let Some(target) = plan
+                        .run(app, frame.results.row(), apply, invalid, &journal)
+                        .await?
+                    else {
+                        return Ok(Activation::Yield);
+                    };
+                    node = &self.program.blocks[target];
+                    continue;
+                }
                 External::Repeat(plan) => {
                     use recurrence::Decision;
                     let target = match cursor
@@ -520,6 +544,7 @@ impl<'a> Request<'a> {
 
 #[cfg(all(feature = "databases", unix))]
 pub(crate) enum Activation<'a> {
+    Yield,
     Repeat(Json),
     Finished((&'a str, bool)),
     Suspend(Box<Pending>),
@@ -538,5 +563,6 @@ pub(crate) struct Serial<'a> {
     pub(crate) instance: &'a str,
     pub(crate) input: &'a Object,
     pub(crate) saved: &'a [(usize, Saved)],
+    pub(crate) recorded: usize,
     pub(crate) position: &'a (dyn Fn() -> usize + Sync),
 }

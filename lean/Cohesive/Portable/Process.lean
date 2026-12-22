@@ -561,6 +561,11 @@ private def transfers : Effect → Except String (List Continuation)
   | .invokeProcess child _ _ branches => do child.check; outcomes branches
   | .forEachPartition work ok bad => do
     work.limits.check
+    unless work.limits.maximumStartsPerActivation ≤ work.limits.maximumItems &&
+        work.limits.maximumParallelism ≤ work.limits.maximumItems &&
+        work.capacity.isNone == work.limits.capacityDomains.isEmpty &&
+        work.limits.capacityDomains.all (fun d => !d.1.trimAscii.isEmpty) do
+      throw "invalid partition limits or capacity domains"
     work.child.check
     work.partition.check
     return [ok, bad]

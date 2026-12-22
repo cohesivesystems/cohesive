@@ -472,6 +472,7 @@ impl PostgresApplication {
             instance,
             input: args,
             saved: &effects,
+            recorded: replay.saved.len(),
             position: &position,
         };
         let activation = request
@@ -484,6 +485,8 @@ impl PostgresApplication {
             )
             .await;
         match activation {
+            // The committed round itself is the checkpoint. No external wait.
+            Ok(Activation::Yield) => Ok(None),
             Ok(Activation::Repeat(checkpoint)) => {
                 if position() < replay.saved.len() {
                     return Err(TaskError::Deferred(

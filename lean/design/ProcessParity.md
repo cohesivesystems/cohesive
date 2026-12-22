@@ -35,7 +35,7 @@ does not imply execution of its general effect form.
 | Fork | parallel task groups or scheduled fork | Body and schedule | Structured tasks and shipping | PostgreSQL rounds, live_durable_joins |
 | Join | all, any, required or scheduled join | Body and schedule | Structured quorum and shipping | Round replay, live_durable_joins |
 | InvokeProcess | require child or raw effect | Structured child by profile | Keyed child workflow | Unix child journal, DurablePacking |
-| ForEachPartition | parallel for with partition or raw effect | Captured rows | Keyed fan-out | Unix batches, DurablePacking |
+| ForEachPartition | Keyed loops and typed reply collections | Captured rows | Unix keyed batches and PostgreSQL command rounds | DurablePacking, DurablePartitions |
 | RepeatAcrossActivation | iterate acrossActivations, raw effect | Recurrence.decide | Native serial scalar recurrence | live_native_recurrence, separate live_bounded_iteration for expansion |
 | CancellationFinalizer | Workflow.finalizer | Schedule | Shipping cleanup | Schedule cancellation and reconciliation tests |
 
@@ -79,8 +79,14 @@ does not imply execution of its general effect form.
   The request contract pins required nested records and bounded collections.
   Guards and command arguments can inspect the recorded rows.
   The settlement receipt remains opaque. `live_structured_reply` exercises
-  refusal, corrupt replay and recovery after commit. General reply obligations,
-  durable partition dispatch over reply rows and propagation through joins remain open.
+  refusal, corrupt replay and recovery after commit. General reply obligations
+  and propagation through joins remain open.
+* [Partition work](../../rust/RECOVERY.md#partition-work) follows the
+  [C# process interpreter](../../src/Cohesive.Processes/Execution/ProcessReferenceInterpreter.cs)
+  for unique ordinal progress identities, per-domain capacity, bounded starts
+  and both failure modes. The native PostgreSQL profile restricts each child
+  to a local command. Fail-fast drains the current round. Independently
+  suspended children and cancellation of in-flight work remain open.
 * [Pure collection expressions](../../rust/RECOVERY.md#pure-collection-expressions)
   follow the [C# evaluator](../../src/Cohesive/Execution/PortableExpressionReferenceEvaluator.cs)
   for array order, zero-based selection, empty quantifiers and short-circuiting.

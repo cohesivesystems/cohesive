@@ -262,6 +262,37 @@ where
         | .scalar .text => pure ⟨"scalar/text", 1⟩
         | _ => throw "unsupported task result type"
 
+private def linkEffect (input : Shape) (scope : Scope) (spec : IR.Process.Effect) :
+    FlowM (IR.Process.Flow result) := do
+  if scope.context != .request then throw "row actions cannot suspend"
+  if let .request _ _ _ _ branches := spec then
+    for branch in branches do
+      if let some fields := branch.reply? then
+        ofExcept (checkReply IR.Process.replyDepth fields)
+  if let .repeatAcrossActivation policy .. := spec then
+    let operands := [policy.continueWhen, policy.progress] ++
+      policy.state.toList.flatMap (fun state => [state.initial, state.next])
+    for v in operands do
+      if let some (.expr e) := v.computed? then
+        unless v.binding == "input" && v.fields.isEmpty do throw "ambiguous recurrence operand"
+        checkExpression e
+  let edges ← ofExcept spec.edges
+  for path in spec.inputs do
+    if path.binding.trimAscii.isEmpty || path.fields.any (·.trimAscii.isEmpty) then
+      throw "invalid process value path"
+    if path.binding == "input" then
+      match path.fields with
+      | [] => modify fun s => {s with keys := input.names ++ s.keys}
+      | [field] => modify fun s => {s with keys := field :: s.keys}
+      | _ => throw "nested process input is unsupported"
+  modify fun s => {s with targets := edges.map (·.target) ++ s.targets}
+  match spec with
+  | .fork branches limits label =>
+    modify fun s => {s with forks := (label, branches.map (·.id), limits) :: s.forks}
+  | .join .. => modify fun s => {s with joins := s.joins + 1}
+  | _ => pure ()
+  return .effect spec.canonical
+
 private def flow (symbols : Symbols) (scope : Scope) :
     Workflow.Body input result → FlowM (IR.Process.Flow result)
   | .saga level body undoLevel undo next => do
@@ -364,35 +395,14 @@ private def flow (symbols : Symbols) (scope : Scope) :
         throw s!"invalid fork branch '{branch.id}'"
       linked := linked.push ⟨branch.id, branch.capacity, ← branch.tasks.mapM (task symbols)⟩
     return .fork linked.toList limits policy (← flow symbols scope yes) (← flow symbols scope no)
-  | .effect spec => do
-    if scope.context != .request then throw "row actions cannot suspend"
-    if let .request _ _ _ _ branches := spec then
-      for branch in branches do
-        if let some fields := branch.reply? then
-          ofExcept (checkReply IR.Process.replyDepth fields)
-    if let .repeatAcrossActivation policy .. := spec then
-      let operands := [policy.continueWhen, policy.progress] ++
-        policy.state.toList.flatMap (fun state => [state.initial, state.next])
-      for v in operands do
-        if let some (.expr e) := v.computed? then
-          unless v.binding == "input" && v.fields.isEmpty do throw "ambiguous recurrence operand"
-          checkExpression e
-    let edges ← ofExcept spec.edges
-    for path in spec.inputs do
-      if path.binding.trimAscii.isEmpty || path.fields.any (·.trimAscii.isEmpty) then
-        throw "invalid process value path"
-      if path.binding == "input" then
-        match path.fields with
-        | [] => modify fun s => {s with keys := input.names ++ s.keys}
-        | [field] => modify fun s => {s with keys := field :: s.keys}
-        | _ => throw "nested process input is unsupported"
-    modify fun s => {s with targets := edges.map (·.target) ++ s.targets}
-    match spec with
-    | .fork branches limits label =>
-      modify fun s => {s with forks := (label, branches.map (·.id), limits) :: s.forks}
-    | .join .. => modify fun s => {s with joins := s.joins + 1}
-    | _ => pure ()
-    return .effect spec.canonical
+  | .partitionWork (params := params) (out := out) entry work completed failed => do
+    let (child, uses) ← ofExcept ((flow symbols {} entry).run {})
+    unless uses.children.isEmpty do throw "nested partition child"
+    let model ← ofExcept (definition params out child [] .optional .ephemeral none)
+    let expected : Symbol := ⟨work.child.process, .workflow model⟩
+    modify fun s => {s with children := expected :: s.children}
+    linkEffect input scope (.forEachPartition work completed failed)
+  | .effect spec => linkEffect input scope spec
 
 private def workflowSymbol (doc : IR.Process.Document) : Symbol :=
   ⟨doc.target, .workflow doc.definition⟩

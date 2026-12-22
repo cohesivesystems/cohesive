@@ -507,15 +507,23 @@ impl Application {
                     Scope::DurableChild
                 }
             };
-            // Private children have no child dependencies and must link first.
-            let mut workflows = spec.workflows;
-            workflows.sort_by_key(|(target, _)| scope(target) == Scope::Coordinator);
-            for (target, raw) in workflows {
-                // Decode the complete tree once the target is known, so even
-                // malformed nested blocks carry the workflow identity.
+            // Link local child definitions before durable callers regardless
+            // of declaration order. Transport-owned coordinators still follow
+            // their private journal children.
+            let mut workflows = Vec::with_capacity(spec.workflows.len());
+            for (target, raw) in spec.workflows {
                 let body: process::Process = serde_json::from_str(raw.get()).map_err(|e| {
                     format!("{}: unsupported or invalid process node: {e}", target.id)
                 })?;
+                workflows.push((target, body));
+            }
+            workflows.sort_by_key(|(target, body)| {
+                (
+                    scope(target) == Scope::Coordinator,
+                    body.durability.is_some(),
+                )
+            });
+            for (target, body) in workflows {
                 if body.durability.is_some() {
                     durable_workflows.push(target.clone());
                 }

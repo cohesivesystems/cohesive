@@ -1571,6 +1571,12 @@ pub(in crate::plan) mod process {
         Rollback(String, Box<Self>),
         #[serde(rename = "saga")]
         Saga(Isolation, Box<Self>, Isolation, Box<Self>, Box<Self>),
+        #[serde(rename = "forEachPartition")]
+        ForEachPartition {
+            work: Box<Partitions>,
+            completed: Continuation,
+            failed: Continuation,
+        },
         #[serde(rename = "repeatAcrossActivation")]
         RepeatAcrossActivation(Box<Repeat>),
         #[serde(rename = "durableCut")]

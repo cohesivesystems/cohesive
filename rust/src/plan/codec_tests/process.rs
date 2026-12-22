@@ -64,6 +64,7 @@ fn flow_accepts_only_child_waits_and_supported_serial_instructions() {
         let executable = matches!(
             effect,
             Effect::RepeatAcrossActivation(_)
+                | Effect::ForEachPartition { .. }
                 | Effect::DurableCut { .. }
                 | Effect::Timer { .. }
                 | Effect::AwaitMatch { .. }
@@ -99,6 +100,23 @@ fn dependency_walk_distinguishes_calls_from_payloads() {
     parent["entry"]["fetch"][2]["minimum"] =
         json!({"lit":{"invokeProcess":[{"id":"not-a-call","revision":1}]}});
     assert_eq!(workflow_dependencies(parent).unwrap(), expected);
+}
+
+#[test]
+fn partition_dependency_is_the_pinned_child() {
+    let data = vectors();
+    let partition = data["effects"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|v| v.get("forEachPartition").is_some())
+        .unwrap();
+    let child: Target = round_trip(&partition["forEachPartition"]["work"]["child"]["process"]);
+    let body = json!({"entry":partition,"continuations":[]});
+    assert_eq!(
+        workflow_dependencies(&body).unwrap(),
+        BTreeSet::from([(DefinitionKind::Workflow, child)])
+    );
 }
 
 #[test]

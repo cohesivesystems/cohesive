@@ -6,6 +6,7 @@ use crate::plan::codec::process::BoundOperand;
 use environment::{Environment, Formula, Operand, Projection};
 mod correction;
 mod joins;
+mod partitions;
 mod recurrence;
 mod reply;
 use joins::RoundPolicy;
@@ -56,6 +57,10 @@ pub(in crate::plan) fn dependencies(
             Flow::Fetch(_, query, _, next) => {
                 calls.insert((Kind::Query, query));
                 return visit(*next, calls);
+            }
+            Flow::ForEachPartition { work, .. } => {
+                calls.insert((Kind::Workflow, work.child.process));
+                return;
             }
             Flow::InvokeProcess(child, ..) => {
                 calls.insert((Kind::Workflow, child));
@@ -233,6 +238,8 @@ enum Node {
 }
 
 pub(crate) struct Prepared {
+    // Parent-owned partition jobs cannot bypass independent admission.
+    requires_admission: bool,
     correction: Option<Correction>,
     pub(crate) durable_forks: bool,
     // A singleton tail has its own argument layout and local step indices.
@@ -514,6 +521,7 @@ impl<'a> Compiler<'a> {
         self.outcomes.extend(child.outcomes.iter().cloned());
         self.can_fail |= child.can_fail;
         Ok(Box::new(Prepared {
+            requires_admission: false,
             correction: None,
             durable_forks: false,
             receipt_base: if scope == Scope::Singleton {
@@ -700,6 +708,21 @@ impl<'a> Compiler<'a> {
                 }
                 self.external = true;
                 return Ok(Node::External(Box::new(External::compile(effect)?)));
+            }
+            Flow::ForEachPartition {
+                work,
+                completed,
+                failed,
+            } => {
+                if self.scope != Scope::Request || self.active.is_some() || !self.durable {
+                    return Err("partition work requires a durable serial workflow".into());
+                }
+                self.external = true;
+                self.durable_forks = true;
+                let plan = partitions::Plan::compile(self.linker, *work, completed, failed)?;
+                return Ok(Node::External(Box::new(External::Partitions(Box::new(
+                    plan,
+                )))));
             }
             Flow::RepeatAcrossActivation(spec) => {
                 if self.scope != Scope::Request || self.active.is_some() || !self.durable {
@@ -996,6 +1019,7 @@ impl Process {
             return Err("durable forks cannot share transaction scopes".into());
         }
         let mut program = Prepared {
+            requires_admission: self.durability.is_some(),
             durable_forks,
             correction: None,
             receipt_base: 0,

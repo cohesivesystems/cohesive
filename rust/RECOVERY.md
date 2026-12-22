@@ -444,6 +444,48 @@ export COHESIVE_STORAGE_TEST_MODEL="$(mktemp -d)/reply.cohesive"
 (cd rust && cargo test --locked --features databases --lib live_structured_reply -- --ignored)
 ```
 
+## Partition work
+
+[DurablePartitions](../lean/Examples/DurablePartitions.lean) uses
+`Workflow.Script.forEachPartition` to reserve each line in a recorded
+reply. The line ID identifies progress. The warehouse limits concurrency.
+Two lines at the same warehouse are distinct work even when they reserve
+the same SKU. Use `.whole` to pass an entire row or `.field (path% line)`
+to pass a required nested record matching the child input.
+
+The serial PostgreSQL profile accepts an unfiltered recorded collection,
+a text progress path and an optional text capacity path. At activation,
+the runtime binds all inputs from the immutable reply before starting work.
+An empty collection succeeds. Blank or duplicate progress keys, undeclared
+domains, excessive item counts and invalid command bindings fail the
+invocation before any child starts. A business rejection takes the authored
+failure continuation.
+
+* Declare 1–64 items, positive starts and parallelism bounded by the item
+  limit, at most eight concurrent commands and minimum parallelism one.
+  Capacity limits apply within this group. Every selected domain must have
+  a positive declared limit.
+* Sort by ordinal UTF-16 progress key as in C#. Each activation starts at
+  most one fresh round per group, bounded by both starts and parallelism.
+  Skip saturated domains and conflicting entity keys when filling the round.
+* Each child is one local transition with a return and a failure exit.
+  The process reference pins the local contract. Each sorted position owns
+  a distinct command receipt slot. The parent records the round decisions
+  together. Replay validates the slots and skips recorded rounds. After an
+  interruption before recording a round, committed commands reuse receipts.
+* `awaitAll` continues after a rejection. `failFast` stops after the first
+  round containing a rejection. Started commands drain and earlier commits
+  stand. Detached children, child waits and mid-command cancellation are
+  unsupported.
+
+Run on a fresh PostgreSQL 17 database with `COHESIVE_STORAGE_TEST_URL` set.
+
+```sh
+export COHESIVE_STORAGE_TEST_MODEL="$(mktemp -d)/partitions.cohesive"
+(cd lean && lake build Examples.DurablePartitions && ../rust/target/debug/cohesive deployment Examples/DurablePartitions.lean "$COHESIVE_STORAGE_TEST_MODEL")
+(cd rust && cargo test --locked --features databases --lib live_captured_partitions -- --ignored)
+```
+
 ## Bounded iteration
 
 [DurableIteration](../lean/Examples/DurableIteration.lean) reserves one unit

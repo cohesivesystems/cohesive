@@ -1859,3 +1859,179 @@ async fn live_structured_reply() {
             .unwrap();
     assert_eq!(remaining, json!(2));
 }
+
+#[tokio::test]
+#[ignore = "requires DurablePartitions and isolated PostgreSQL"]
+async fn live_captured_partitions() {
+    use super::saga_tests::{history, result, stop_after};
+    let url = std::env::var("COHESIVE_STORAGE_TEST_URL").unwrap();
+    let bytes = std::fs::read(std::env::var("COHESIVE_STORAGE_TEST_MODEL").unwrap()).unwrap();
+    let original = serde_json::from_slice::<Json>(&bytes).unwrap()["model"].take();
+    load(&original).unwrap();
+    let mut reversed = original.clone();
+    reversed["program"]["workflows"]
+        .as_array_mut()
+        .unwrap()
+        .reverse();
+    load(&reversed).unwrap();
+    let mut independent = original.clone();
+    let workflows = &mut independent["program"]["workflows"];
+    workflows[0][1]["durability"] = workflows[1][1]["durability"].clone();
+    workflows[0][1]["recovery"] = workflows[1][1]["recovery"].clone();
+    assert!(load(&independent).is_err());
+    for (path, bad) in [
+        ("/progress/fields", json!(["line", "units"])),
+        ("/payload/fields", json!(["warehouse"])),
+        ("/items/binding", json!("missing")),
+        ("/child/returned", json!("Wrong")),
+        ("/child/cancellation", json!("detach")),
+        ("/limits/maximumItems", json!(65)),
+        ("/limits/maximumParallelism", json!(9)),
+        ("/limits/maximumStartsPerActivation", json!(9)),
+        ("/limits/minimumParallelism", json!(2)),
+        ("/capacity", Json::Null),
+        ("/limits/maximumStartsPerActivation", json!(0)),
+        ("/limits/capacityDomains", json!([["east", 1], ["east", 2]])),
+    ] {
+        let mut spec = original.clone();
+        let work = &mut spec["program"]["workflows"][1][1]["continuations"][0][1]["forEachPartition"]
+            ["work"];
+        *work.pointer_mut(path).unwrap() = bad;
+        assert!(load(&spec).is_err(), "admitted {path}");
+    }
+    let open = || {
+        PostgresDeployment::load(&bytes)
+            .unwrap()
+            .connect(&url)
+            .unwrap()
+    };
+    let mut db = open();
+    db.initialize_json(br#"{"orders":[],"inventory":[{"sku":"A","available":5},{"sku":"B","available":5},{"sku":"C","available":5}],"reservations":[]}"#).await.unwrap();
+    db.install_effects(br#"{"maxAttempts":1,"initialDelayMs":1,"maxDelayMs":1,"retryable":[]}"#)
+        .await
+        .unwrap();
+    let line = |id: &str, warehouse: &str, sku: &str, units: i64| json!({"id":id,"warehouse":warehouse,"line":{"sku":sku,"units":units}});
+    let a = line("a", "east", "A", 1);
+    let b = line("b", "east", "B", 1);
+    let c = line("c", "west", "C", 1);
+    let rejected = line("a", "east", "A", 100);
+    for (key, lines) in [
+        ("empty", json!([])),
+        ("duplicate", json!([a, a])),
+        ("blank", json!([a, line(" ", "west", "B", 1)])),
+        ("unknown", json!([a, line("b", "other", "B", 1)])),
+        (
+            "large",
+            json!(
+                (0..9)
+                    .map(|i| line(&i.to_string(), "east", "A", 1))
+                    .collect::<Vec<_>>()
+            ),
+        ),
+        ("fast", json!([b, rejected, c])),
+        ("all", json!([b, rejected, c])),
+        ("recover", json!([c, b, a])),
+        ("conflict", json!([line("b", "west", "A", 1), a])),
+    ] {
+        // The stock command publishes events on the same outbox.
+        while let Some(event) = db.claim_effect(30000).await.unwrap() {
+            db.complete_effect(&event, crate::EffectResult::Published)
+                .await
+                .unwrap();
+        }
+        let endpoint = if key == "fast" {
+            "reserveFast"
+        } else {
+            "reserveQuote"
+        };
+        let Admission::Accepted(id) = db
+            .admit_workflow(endpoint, key, json!({"sku":"A"}))
+            .await
+            .unwrap()
+        else {
+            panic!()
+        };
+        assert!(db.dispatch_pending().await.unwrap());
+        let lease = db.claim_effect(30000).await.unwrap().unwrap();
+        db.complete_effect(
+            &lease,
+            crate::EffectResult::Replied {
+                receipt: key.into(),
+                value: json!({"lines":lines}),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(db.dispatch_pending().await.unwrap());
+        let first = history(&db, &id).await;
+        match key {
+            "empty" => {
+                result(&db, &id, "Complete").await;
+                assert_eq!(first, json!([]));
+            }
+            "conflict" => {
+                assert_eq!(first, json!([{"slot":0,"passed":true}]));
+                assert!(db.dispatch_pending().await.unwrap());
+                result(&db, &id, "Complete").await;
+                assert_eq!(history(&db, &id).await[1], json!({"slot":1,"passed":true}));
+            }
+            "all" | "fast" | "recover" => {
+                // b shares a domain with a. c starts first despite source order.
+                assert_eq!(
+                    first,
+                    json!([{"slot":0,"passed":key=="recover"},{"slot":2,"passed":true}])
+                );
+                if key == "fast" {
+                    result(&db, &id, "Declined").await;
+                    continue;
+                }
+                if key == "recover" {
+                    // Corrupt a recorded slot before resuming. The scheduler
+                    // must reject it without issuing the next command.
+                    sqlx::query("UPDATE cohesive.invocations SET history=jsonb_set(history,'{1,slot}','1') WHERE instance=$1")
+                        .bind(&id).execute(&db.pool).await.unwrap();
+                    assert!(
+                        db.dispatch_pending()
+                            .await
+                            .unwrap_err()
+                            .contains("diverged")
+                    );
+                    sqlx::query("UPDATE cohesive.invocations SET history=$2 WHERE instance=$1")
+                        .bind(&id)
+                        .bind(&first)
+                        .execute(&db.pool)
+                        .await
+                        .unwrap();
+                    stop_after(&db, &id, 2).await;
+                }
+                db.pool.close().await;
+                db = open();
+                assert!(db.dispatch_pending().await.unwrap());
+                result(
+                    &db,
+                    &id,
+                    if key == "recover" {
+                        "Complete"
+                    } else {
+                        "Declined"
+                    },
+                )
+                .await;
+                assert_eq!(history(&db, &id).await[2], json!({"slot":1,"passed":true}));
+            }
+            _ => {
+                assert!(matches!(
+                    db.workflow_status(&id).await.unwrap(),
+                    Some(WorkflowStatus::Failed)
+                ));
+                assert_eq!(first, json!([]));
+            }
+        }
+    }
+    let stock: Vec<Json> =
+        sqlx::query_scalar("SELECT body->'available' FROM cohesive.entities ORDER BY key")
+            .fetch_all(&db.pool)
+            .await
+            .unwrap();
+    assert_eq!(stock, vec![json!(2), json!(3), json!(2)]);
+}
