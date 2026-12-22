@@ -12,7 +12,7 @@ import tempfile
 import threading
 import time
 
-from check import ROOT, send, serve, temporary_postgres
+from check import ROOT, qualify, send, serve, temporary_postgres
 
 
 def fixture():
@@ -643,6 +643,7 @@ if __name__ == "__main__":
         advice(args, tmp)
         picking(args, tmp)
         with temporary_postgres("postgres:17-alpine") as (url, sql):
+            qualify("live_page_gate", url, args.artifact)
             exercise(args, tmp, url, sql)
         with temporary_postgres("postgres:17-alpine") as (url, sql):
             cardinality(args, tmp, url, sql)

@@ -309,8 +309,10 @@ logs an error. Size the deployment before use.
 Use one synchronous PostgreSQL authority, one serving process and one
 exclusively owned Elasticsearch alias. Supply `COHESIVE_RESOURCE_search`
 as a loopback port and the coordinator as usual. The conformance adapter
-uses pooled in-process HTTP/1 with no proxy, redirect or automatic retry,
-a 1.2 second request deadline and a 4 MiB response limit per request.
+uses pooled in-process HTTP/1 with no proxy or redirects. The pool may
+reconnect if a stale socket returns an unwritten request. A lost reply
+remains unconfirmed. Each request has a 1.2 second deadline including
+reconnection and a 4 MiB response limit.
 This profile has no credentials or TLS. Use an isolated test cluster. The generation stores documents for realtime GET by
 ID, with field indexing disabled. Full-text queries are outside this profile.
 
@@ -334,10 +336,19 @@ transactional change counter for all participating tables. This also covers
 indirect changes such as a line moving between orders. Zero-row polls leave
 the counter alone. Truncation explicitly invalidates the set.
 
-By default the worker serializes on the publication row and reevaluates every enrolled
-key once per observed change epoch. Each page sees one committed catalog
-snapshot. Writers can continue during replacement. A final counter lock
-fences promotion. A changed counter causes another pass. An acknowledged
+Use a direct connection or a session-preserving proxy. Transaction pooling
+cannot carry the session advisory lock across requests. Stop publishers
+using the previous row-lock protocol before starting the new workers.
+
+Admission checks the pause and publication rows, takes the database-wide
+page advisory lock and commits before sending any document. This keeps
+document delivery outside a SQL transaction. Each page reads one committed
+catalog snapshot. A second publisher skips the pass while the first owns
+the lock. A failed or cancelled attempt drops the session, releasing the lock.
+A final transaction checks the epoch under a row lock. A changed counter
+causes another pass. The initial alias promotion still holds this final lock
+until the checkpoint commits so writers cannot invalidate the staged
+generation between validation and activation. An acknowledged
 alias swap can be rediscovered after a lost local commit. A separate
 PostgreSQL sequence supplies increasing external versions to fence late
 requests. Only the committed checkpoint enables the new reader. There is
@@ -396,9 +407,13 @@ receipts to the captured payloads. IDs can have gaps and the ordering
 assumes a serial writer. A global sequence cannot establish concurrent
 commit order. History and collection reads grow without a retention limit.
 
-Each worker holds a separate control row through commit. POST `/pause`
-and `/resume` return 200. Pause waits for the local attempt to settle and
-survives restart. It cannot recall an already sent Elasticsearch request.
+Stream workers lock a control row through commit. Page pause and resume
+try to take the publication gate in a short transaction. While a publisher
+owns it, the host releases its connection and retries every 25 ms. A full
+pass can exceed the 15-second SQL statement timeout. No overall wait bound
+is promised. The successful transaction holds the gate until the control
+row commits. POST `/pause` and `/resume` return 200 after commit. A pause
+survives restart and cannot recall a request already sent to Elasticsearch.
 Only occurrence stores expose POST `/replay` (202).
 
 ### Named publications and transactional outbox

@@ -257,7 +257,8 @@ impl PostgresApplication {
         }
     }
 
-    /// Hold until commit, including any remote acknowledgements.
+    /// Stream delivery holds the row until commit. Page admission hands
+    /// off to a session lock before the first remote operation.
     pub(super) async fn acquire_consumer(
         &self,
         tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
@@ -468,9 +469,14 @@ impl PostgresApplication {
                 tx.commit().await.map_err(database)?;
             }
             Control::Pause(c) | Control::Resume(c) => {
+                let mut tx = match c {
+                    Consumer::Pages => super::cutover::begin_control(&self.pool).await?,
+                    Consumer::Stream(_) => self.pool.begin().await.map_err(database)?,
+                };
                 sqlx::query("UPDATE cohesive.consumer_control SET paused=$2 WHERE consumer=$1 RETURNING consumer")
                     .bind(self.consumer_name(c)).bind(matches!(op, Control::Pause(_)))
-                    .fetch_one(&self.pool).await.map_err(database)?;
+                    .fetch_one(&mut *tx).await.map_err(database)?;
+                tx.commit().await.map_err(database)?;
             }
         }
         Ok(axum::body::Body::from("null"))

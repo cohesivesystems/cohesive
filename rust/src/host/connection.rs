@@ -1,4 +1,4 @@
-//! Pooled HTTP/1 on operator-bound loopback only. No proxies, redirects or retries.
+//! Pooled loopback HTTP/1. Never redirect or replay a possibly sent request.
 use crate::plan::strict::Exact;
 use axum::{
     body::{Body, to_bytes},
@@ -18,7 +18,10 @@ static CLIENT: LazyLock<Client<HttpConnector, Full<axum::body::Bytes>>> = LazyLo
         .pool_timer(TokioTimer::new())
         .pool_idle_timeout(Duration::from_secs(30))
         .pool_max_idle_per_host(4)
-        .retry_canceled_requests(false)
+        // Hyper can return the intact, unwritten request when a reused
+        // socket closes at checkout. Let the pool reconnect only then.
+        // Never retry an interrupted response, including a lost POST reply.
+        .retry_canceled_requests(true)
         .build_http()
 });
 
@@ -117,7 +120,112 @@ pub(crate) async fn send(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::{BufRead, BufReader, Write};
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::{Shutdown, TcpStream};
+
+    fn read_post(socket: &mut BufReader<TcpStream>) -> bool {
+        let mut line = String::new();
+        if socket.read_line(&mut line).unwrap() == 0 {
+            return false;
+        }
+        assert_eq!(line, "POST / HTTP/1.1\r\n");
+        loop {
+            line.clear();
+            assert!(socket.read_line(&mut line).unwrap() > 0);
+            if line == "\r\n" {
+                break;
+            }
+        }
+        let mut body = [0; 2];
+        socket.read_exact(&mut body).unwrap();
+        assert_eq!(&body, b"{}");
+        true
+    }
+
+    #[tokio::test]
+    async fn reuse_racing_eof_never_replays_a_written_post() {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let send = || post(port, "/", serde_json::json!({}), 3000, 64);
+        let accept = || async {
+            let socket = listener.accept().await.unwrap().0.into_std().unwrap();
+            socket.set_nonblocking(false).unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(4)))
+                .unwrap();
+            BufReader::new(socket)
+        };
+        let reply = |peer: &mut BufReader<TcpStream>| {
+            peer.get_mut()
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}")
+                .unwrap();
+        };
+        // Two successful POSTs on one socket prove actual keep-alive reuse.
+        let (mut peer, ()) = tokio::join!(
+            async {
+                let mut peer = accept().await;
+                tokio::task::spawn_blocking(move || {
+                    for _ in 0..2 {
+                        assert!(read_post(&mut peer));
+                        reply(&mut peer);
+                    }
+                    peer
+                })
+                .await
+                .unwrap()
+            },
+            async {
+                assert_eq!(send().await.unwrap().0, 200);
+                assert_eq!(send().await.unwrap().0, 200);
+            }
+        );
+
+        // Keep the read half open to tell which side won the race. A POST
+        // written to the old socket has an ambiguous outcome. Otherwise
+        // the intact request must reach a fresh socket exactly once.
+        peer.get_mut().shutdown(Shutdown::Write).unwrap();
+        let old = tokio::task::spawn_blocking(move || read_post(&mut peer));
+        let attempt = send();
+        tokio::pin!(attempt);
+        tokio::select! {
+            result = &mut attempt => {
+                assert!(result.is_err());
+                assert!(old.await.unwrap(), "unwritten request was dropped");
+            }
+            mut fresh = accept() => {
+                let server = tokio::task::spawn_blocking(move || {
+                    assert!(read_post(&mut fresh));
+                    reply(&mut fresh);
+                });
+                assert_eq!(attempt.await.unwrap().0, 200);
+                server.await.unwrap();
+                assert!(!old.await.unwrap(), "request sent on both sockets");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn lost_post_reply_is_unconfirmed() {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let peer = std::thread::spawn(move || {
+            // Read the whole write, then disconnect before acknowledging it.
+            let mut socket = BufReader::new(listener.accept().unwrap().0);
+            assert!(read_post(&mut socket));
+            drop(socket);
+            listener
+        });
+        let result = post(port, "/", serde_json::json!({}), 1000, 64).await;
+        assert_eq!(result.unwrap_err(), "unconfirmed HTTP outcome");
+        let listener = peer.join().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+    }
 
     async fn probe(body: &'static str, limit: u64) -> Result<(u16, Value), String> {
         let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();

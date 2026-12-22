@@ -14,6 +14,7 @@ use crate::plan::{
     view::Projected,
 };
 use infra::PagePublication;
+use sqlx::{Connection, PgConnection};
 use std::{
     sync::{
         Arc, OnceLock,
@@ -22,12 +23,49 @@ use std::{
     time::Duration,
 };
 
+// Two-int advisory keys are disjoint from the bigint entity locks. This
+// database owns one publication. All page publishers and pause controls
+// must use the same gate, including across independent host processes.
+const PAGE_GATE: (i32, i32) = (i32::from_be_bytes(*b"COHE"), i32::from_be_bytes(*b"PAGE"));
+
+async fn claim_publisher(db: &mut PgConnection) -> Result<bool> {
+    sqlx::query_scalar("SELECT pg_try_advisory_lock($1,$2)")
+        .bind(PAGE_GATE.0)
+        .bind(PAGE_GATE.1)
+        .fetch_one(db)
+        .await
+        .map_err(database)
+}
+
+// Controls must not spend a long publication pass blocked in one SQL
+// statement. Between attempts release the connection and all locks.
+// The successful transaction owns the gate through the control-row commit.
+pub(super) async fn begin_control(
+    pool: &sqlx::PgPool,
+) -> Result<sqlx::Transaction<'static, sqlx::Postgres>> {
+    loop {
+        let mut tx = pool.begin().await.map_err(database)?;
+        let claimed: bool = sqlx::query_scalar("SELECT pg_try_advisory_xact_lock($1,$2)")
+            .bind(PAGE_GATE.0)
+            .bind(PAGE_GATE.1)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(database)?;
+        if claimed {
+            return Ok(tx);
+        }
+        tx.rollback().await.map_err(database)?;
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
 pub(super) struct Publication {
     pub(super) plan: PagePublication,
     port: u16,
     index: OnceLock<String>,
     active: AtomicBool,
     worker: OnceLock<Worker>,
+    session: tokio::sync::Mutex<Option<PgConnection>>,
 }
 
 pub(super) fn validate(app: &Application, b: &mut Binding) -> Result<()> {
@@ -98,6 +136,7 @@ impl Publication {
             plan,
             active: AtomicBool::new(false),
             worker: OnceLock::new(),
+            session: Default::default(),
         }
     }
 
@@ -164,12 +203,28 @@ impl Publication {
 
     async fn tick(&self, host: &PostgresApplication) -> Result<()> {
         host.poll_inboxes().await?;
-        let mut tx = host.pool.begin().await.map_err(database)?;
+        // A session lock must never escape to an unrelated pool borrower.
+        // Failure or cancellation drops the private socket with its lock.
+        let mut slot = self.session.lock().await;
+        let mut db = match slot.take() {
+            Some(db) => db,
+            None => PgConnection::connect_with(&host.pool.connect_options())
+                .await
+                .map_err(database)?,
+        };
+        self.attempt(host, &mut db).await?;
+        *slot = Some(db);
+        Ok(())
+    }
+
+    async fn attempt(&self, host: &PostgresApplication, db: &mut PgConnection) -> Result<()> {
+        let mut tx = db.begin().await.map_err(database)?;
         let selective = host
             .deployment
             .as_ref()
             .is_some_and(|b| b.page_impact.is_some());
         if selective && !host.acquire_consumer(&mut tx, Consumer::Pages).await? {
+            tx.commit().await.map_err(database)?;
             return Ok(());
         }
         // Serialize publishers separately from writers. Each complete page
@@ -182,12 +237,20 @@ impl Publication {
         .await
         .map_err(database)?
         else {
+            tx.commit().await.map_err(database)?;
             return Ok(());
         };
         if published > 0 {
             self.active.store(true, Ordering::Release);
         }
         if published == epoch {
+            tx.commit().await.map_err(database)?;
+            return Ok(());
+        }
+        // Hand off from the admission row to the session gate before
+        // releasing either row lock. Never wait here against a pause.
+        if !claim_publisher(&mut tx).await? {
+            tx.commit().await.map_err(database)?;
             return Ok(());
         }
         // Count even clean and retired keys against the deployment budget.
@@ -222,13 +285,14 @@ impl Publication {
         let Action::Catalog(query) = &host.app.ops[route.operation].action else {
             return Err("expected page query".into());
         };
-        if published == 0 && !self.bound().await? {
-            self.ensure().await?;
-        }
         let attempt: i64 = sqlx::query_scalar("SELECT nextval('cohesive.page_attempt')")
             .fetch_one(&mut *tx)
             .await
             .map_err(database)?;
+        tx.commit().await.map_err(database)?;
+        if published == 0 && !self.bound().await? {
+            self.ensure().await?;
+        }
         for (key, dirty) in keys {
             if !dirty {
                 continue;
@@ -239,7 +303,7 @@ impl Publication {
                     route.operation,
                     query,
                     view.arguments(key.clone()),
-                    Some(&mut tx),
+                    Some(&mut *db),
                 )
                 .await?;
             let Projected::Body(body) = view.project(rows)? else {
@@ -250,6 +314,21 @@ impl Publication {
             }
             self.replace(&key, body, attempt).await?;
         }
+        self.checkpoint(db, published, epoch).await?;
+        let released: bool = sqlx::query_scalar("SELECT pg_advisory_unlock($1,$2)")
+            .bind(PAGE_GATE.0)
+            .bind(PAGE_GATE.1)
+            .fetch_one(db)
+            .await
+            .map_err(database)?;
+        if !released {
+            return Err("page publisher lost its PostgreSQL session".into());
+        }
+        Ok(())
+    }
+
+    async fn checkpoint(&self, db: &mut PgConnection, published: i64, epoch: i64) -> Result<()> {
+        let mut tx = db.begin().await.map_err(database)?;
         // Fence writers only for the closing check and initial alias promotion.
         // An ambiguous remote acknowledgement leaves the PG checkpoint behind.
         let now: i64 = sqlx::query_scalar("SELECT epoch FROM cohesive.page_epoch FOR UPDATE")
@@ -257,7 +336,7 @@ impl Publication {
             .await
             .map_err(database)?;
         if now != epoch {
-            return Ok(());
+            return tx.rollback().await.map_err(database);
         }
         if published == 0 {
             self.promote().await?;
@@ -348,4 +427,60 @@ impl PostgresApplication {
         }
         Ok(())
     }
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL from fulfillment/remainder.py"]
+async fn live_page_gate() {
+    let url = std::env::var("COHESIVE_STORAGE_TEST_URL").unwrap();
+    let mut publisher = super::synchronous_connection(&url).await.unwrap();
+    let mut peer = super::synchronous_connection(&url).await.unwrap();
+    let mut admission = publisher.begin().await.unwrap();
+    let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *admission)
+        .await
+        .unwrap();
+    assert!(claim_publisher(&mut admission).await.unwrap());
+    admission.commit().await.unwrap();
+
+    // During remote delivery the publisher is idle outside a transaction.
+    let idle: bool =
+        sqlx::query_scalar("SELECT xact_start IS NULL FROM pg_stat_activity WHERE pid=$1")
+            .bind(pid)
+            .fetch_one(&mut peer)
+            .await
+            .unwrap();
+    assert!(idle);
+    assert!(!claim_publisher(&mut peer).await.unwrap());
+    // A delivery longer than the SQL timeout must not fail the control or
+    // monopolize the single connection while the publisher has the gate.
+    let options = super::postgres_options(&url)
+        .unwrap()
+        .options([("statement_timeout", "100")]);
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .connect_with(options)
+        .await
+        .unwrap();
+    let waiting = begin_control(&pool);
+    tokio::pin!(waiting);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(250), &mut waiting)
+            .await
+            .is_err()
+    );
+    tokio::select! {
+        _ = &mut waiting => panic!("control crossed the active publisher"),
+        result = sqlx::query("SELECT 1").execute(&pool) => { result.unwrap(); }
+    }
+    // Closing the private session releases the gate. The successful
+    // control then excludes other publishers until its own commit.
+    drop(publisher);
+    let pause = tokio::time::timeout(Duration::from_secs(5), waiting)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!claim_publisher(&mut peer).await.unwrap());
+    pause.commit().await.unwrap();
+    assert!(claim_publisher(&mut peer).await.unwrap());
 }
