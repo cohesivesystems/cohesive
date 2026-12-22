@@ -129,7 +129,9 @@ and scored evaluation remain open under #725.
    the reservation keyed by the order. Follow an explicit release edge on
    submission rejection. Compare Lean and Rust traces including the ordering
    of failures. Direct submit must bypass stock and reservation writes.
-3. **Serve the two views.** Derive order details and reservation availability
+3. **Serve the two views.** Follow the [relational programming plan](design/relational-programming.md)
+   for typed sources, correlated queries, aggregation and execution placement.
+   Derive order details and reservation availability
    from the same live facts. Compare to `Query.eval` for missing rows, empty
    arrays, joins and multiplicity. Check ordinal ordering and the exact count
    and encoded byte limits independently per endpoint. Return no partial reads.

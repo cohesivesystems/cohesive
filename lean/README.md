@@ -6,6 +6,8 @@ tracks which semantics reach the runtime. The [interaction graph](design/Interac
 shows which computations a linked application uses and the typed inputs and
 outputs of each. Run `lake env lean --run Examples/Interactions.lean reserve`
 after building the examples to inspect the inventory command.
+The [relational programming study](design/relational-programming.md) records
+the original acceptance criteria for queries, Datalog and placement.
 
 From this directory with Lean 4.36.0, use `lake build Cohesive` for the SDK,
 `lake build Examples` for the examples and proofs, or `lake build` for both
