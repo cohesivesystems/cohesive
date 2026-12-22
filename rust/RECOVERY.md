@@ -480,7 +480,7 @@ continuations. Each child waits for approval before reserving stock. The
 child must declare one return case and one authored failure case. Lean
 checks the complete definition including continuation bodies. The native
 adapter rejects nested partition work, transaction scopes, detached
-ownership, replacement attempts and cancellation finalizers.
+ownership, replacement attempts and finalizers on the child itself.
 
 Install the effect policy before admission. This creates
 `cohesive.partition_children`. Registration commits the entire round
@@ -503,7 +503,7 @@ transaction. Engine faults fail the parent and close outstanding siblings
 under either policy. Cancellation is cooperative. It prevents future
 continuations and rejects late completions. It cannot revoke an external
 action already taken by a worker. Committed writes and their emissions
-remain durable. There is no public parent cancellation endpoint.
+remain durable. The parent can also receive an explicit cancellation command.
 
 Run on a fresh PostgreSQL 17 database with `COHESIVE_STORAGE_TEST_URL` set.
 
@@ -513,6 +513,75 @@ export COHESIVE_STORAGE_TEST_MODEL="$(mktemp -d)/partitions.cohesive"
 (cd rust && cargo test --locked --features databases --lib live_captured_partitions -- --ignored)
 # Point COHESIVE_STORAGE_TEST_URL at another fresh database before the next test.
 (cd rust && cargo test --locked --features databases --lib live_owned_partitions -- --ignored)
+```
+
+## Parent cancellation
+
+For an automatically admitted workflow on local PostgreSQL, call the
+Rust host API on Unix with the public instance ID, a stable command ID
+and a reason code. Both command fields must be nonblank and at most
+256 bytes. Keep the same values when retrying after a lost response.
+
+```rust
+db.cancel_workflow(&instance, "cancel-42", "withdrawn").await?;
+```
+
+The committed intent changes the polling status to `Cancelling`. The
+running activation can finish work before the dispatcher takes its next
+turn. The cancellation command and normal completion compete on the same
+parent row. An identical retry succeeds even after closure. A conflicting
+command, unknown or private instance, or previously completed workflow
+rejects cancellation. The API is for the trusted host. HTTP polling exposes
+the status, and applications own authorization for submitting commands.
+
+At the next safe point the dispatcher closes outstanding child waits,
+parent waits and serial leases. Already committed writes and their
+emissions stand. With no finalizer the parent becomes `Cancelled` in that
+transaction. With a finalizer the same transaction publishes one request
+to the durable outbox. Cleanup never races a still-runnable owned child.
+
+The [Lean example](../lean/Examples/DurablePartitions.lean) declares a
+versioned external process and request contract with two mapped outcomes.
+
+```lean
+def reviewAll := reviewAllBase.onCancellation cleanup 60000
+```
+
+The timeout is mandatory, from 1 to 86,400,000 milliseconds. The budget
+starts when the dispatcher publishes cleanup. Install the effect policy
+before admission. The usual bounded retry policy and the same deadline
+cover all deliveries. Deduplicate by the stable lease key. Cancellation
+cannot revoke an action a receiver has already performed.
+
+The worker receives the declared request contract and the cleanup process
+reference as the receipt schema, with scope `cancellation`. The immutable
+payload contains `input` and `cancellation`. The latter carries `attemptId`,
+`processInstanceId`, `commandId` and `reasonCode`. This profile has one
+attempt per instance and uses the same ID for both. It omits the optional
+C# reason detail. Rust and TypeScript handler generation includes the
+input and acknowledgement shapes.
+
+Return `EffectResult::Replied` with a nonempty receipt and a value containing
+only the matching string `attemptId`. This produces `Cancelled`. A refusal,
+wrong attempt or expiry produces `Failed`. The database clock determines
+whether a reply arrived in time, even if dispatch resumes after expiry.
+A malformed response fails validation and leaves the deadline in force.
+The original workflow never resumes after cancellation.
+
+### Upgrading an existing automatic journal
+
+Stop the old worker, apply [cancellation.sql](src/host/postgres/recovery/cancellation.sql)
+to the journal database and verify the deployment before dispatching.
+The additive migration is idempotent and preserves existing inputs, results
+and histories. New installations run it automatically. Older workers cannot
+interpret cancellation state and must stay stopped. The deployment pin
+still governs which model can resume existing invocations.
+
+To check cancellation, use a fresh PostgreSQL 17 database and the
+`DurablePartitions` model built above.
+
+```sh
+(cd rust && cargo test --locked --features databases --lib live_parent_cancellation -- --ignored)
 ```
 
 ## Bounded iteration
@@ -813,7 +882,8 @@ from the local queue, which has no durable record of the public IDs.
 2. The [worker](src/host/postgres/admission.rs) checks for pending work on startup
    and after completion. A wakeup reduces latency. A one-second idle poll
    covers lost notifications. One active host runs one dispatcher and drains
-   pending invocations in admission order. Concurrent admissions are supported.
+   pending invocations in admission order, giving cancellation requests priority.
+   Concurrent admissions are supported.
 3. [Request.walk](src/plan/application/process.rs) owns predicates, branching
    and compensation. At each task it gives the executor the compiled slot
    and a lazy operation. The journal checks the next saved slot and returns

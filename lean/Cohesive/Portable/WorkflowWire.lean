@@ -132,6 +132,8 @@ structure Process (Block : Type) where
   recovery : Recovery
   /-- Optional cleanup effect. -/
   finalizer : Option Effect
+  /-- Absent on the original keyed correction protocol. -/
+  finalizerTimeoutMs? : Option Nat
   deriving Lean.ToJson
 
 end Cohesive.Portable.Wire.Program

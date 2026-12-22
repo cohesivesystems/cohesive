@@ -494,8 +494,16 @@ structure Workflow (input : Schema) (result : EnumSchema) where
   recovery : IR.Process.Recovery := .ephemeral
   /-- Optional cancellation cleanup process. -/
   finalizer : Option IR.Process.Child := none
+  /-- Deadline for one request-backed finalizer, including retries. -/
+  finalizerTimeoutMs? : Option Nat := none
   /-- Source location captured by the workflow syntax. -/
   source : String := ""
+
+/-- Close owned work before requesting cleanup of this exact attempt.
+The request contract carries the original input and cancellation context. -/
+def Workflow.onCancellation (w : Workflow i r) (child : IR.Process.Child)
+    (timeoutMs : Nat) : Workflow i r :=
+  { w with finalizer := some child, finalizerTimeoutMs? := some timeoutMs }
 
 /-- Require a single transaction per attempt. An ordinary return commits
 and an authored failure rolls back, independently of the outcome token. -/

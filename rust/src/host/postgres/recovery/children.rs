@@ -198,23 +198,7 @@ impl PostgresApplication {
         }
         let mut tx = self.pool.begin().await.map_err(database)?;
         if stopping {
-            // Close pending serial waits and leases, preserving completed
-            // decisions and all emissions of previously committed commands.
-            sqlx::query(
-                "WITH stopped AS (
-                UPDATE cohesive.invocations c SET failed=true FROM cohesive.partition_children p
-                WHERE p.owner=$1 AND p.history_index=$2 AND p.child=c.instance
-                AND c.outcome IS NULL AND NOT c.failed RETURNING c.instance),
-                cancelled AS (UPDATE cohesive.partition_children SET cancelled=true
-                WHERE child IN (SELECT instance FROM stopped) RETURNING child)
-                UPDATE cohesive.effect_outbox SET done=true,ready_at=NULL,leased_until=NULL
-                WHERE ordinal=0 AND NOT done AND instance IN (SELECT child FROM cancelled)",
-            )
-            .bind(owner)
-            .bind(index)
-            .execute(&mut *tx)
-            .await
-            .map_err(database)?;
+            close_children(&mut tx, owner, Some(index)).await?;
             if fault {
                 tx.commit().await.map_err(database)?;
                 return Err(TaskError::Terminal("owned child execution failed".into()));
@@ -235,4 +219,29 @@ impl PostgresApplication {
         tx.commit().await.map_err(database)?;
         Ok(())
     }
+}
+
+pub(super) async fn close_children(
+    tx: &mut Transaction<'_, Postgres>,
+    owner: &str,
+    index: Option<i64>,
+) -> Result<()> {
+    // Close pending serial waits and leases, preserving completed
+    // decisions and all emissions of previously committed commands.
+    sqlx::query(
+                "WITH stopped AS (
+                UPDATE cohesive.invocations c SET failed=true FROM cohesive.partition_children p
+                WHERE p.owner=$1 AND ($2::bigint IS NULL OR p.history_index=$2) AND p.child=c.instance
+                AND c.outcome IS NULL AND NOT c.failed RETURNING c.instance),
+                cancelled AS (UPDATE cohesive.partition_children SET cancelled=true
+                WHERE child IN (SELECT instance FROM stopped) RETURNING child)
+                UPDATE cohesive.effect_outbox SET done=true,ready_at=NULL,leased_until=NULL
+                WHERE ordinal=0 AND NOT done AND instance IN (SELECT child FROM cancelled)",
+            )
+            .bind(owner)
+            .bind(index)
+            .execute(&mut **tx)
+            .await
+            .map_err(database)?;
+    Ok(())
 }

@@ -4,6 +4,8 @@
 //! confirmed external outcomes. Progress is durable before the interpreter moves
 //! beyond an unscoped task or an entire transaction block.
 #[cfg(unix)]
+mod cancellation;
+#[cfg(unix)]
 mod children;
 use super::{
     Action, Execution, Json, PgPool, Postgres, PostgresApplication, Result, TaskError, TaskResult,
@@ -26,6 +28,10 @@ pub(super) async fn install(tx: &mut Transaction<'_, Postgres>) -> Result<()> {
     .execute(&mut **tx)
     .await
     .map_err(database)?;
+    sqlx::query(include_str!("recovery/cancellation.sql"))
+        .execute(&mut **tx)
+        .await
+        .map_err(database)?;
     Ok(())
 }
 
@@ -33,11 +39,13 @@ pub(super) async fn install(tx: &mut Transaction<'_, Postgres>) -> Result<()> {
 // inspection read-only even when the database has not been provisioned.
 pub(super) async fn installed(tx: &mut Transaction<'_, Postgres>) -> Result<bool> {
     sqlx::query_scalar(
-        "SELECT count(*) = 4 FROM pg_catalog.pg_attribute
+        "SELECT count(*) = 6 FROM pg_catalog.pg_attribute
          WHERE attrelid=to_regclass('cohesive.invocations') AND attnotnull AND NOT attisdropped
            AND ((attname='request_id' AND atttypid='text'::regtype)
              OR (attname='arrival' AND atttypid='bigint'::regtype AND attidentity='a')
              OR (attname='history' AND atttypid='jsonb'::regtype)
+             OR (attname='cancel_state' AND atttypid='text'::regtype)
+             OR (attname='cancellation' AND atttypid='jsonb'::regtype)
              OR (attname='failed' AND atttypid='boolean'::regtype))",
     )
     .fetch_one(&mut **tx)
@@ -59,6 +67,10 @@ pub enum Admission {
 pub enum WorkflowStatus {
     /// The scheduler can resume this invocation.
     Pending,
+    /// A durable cancellation command is awaiting closure or acknowledgement.
+    Cancelling,
+    /// All propagated children and any required finalizer have settled.
+    Cancelled,
     /// Includes business rejections.
     Completed(String),
     /// The interpreter reached an authored failure exit.
@@ -407,17 +419,21 @@ impl PostgresApplication {
         if !self.automatic_recovery() {
             return Err("expected durable admission".into());
         }
-        let row: Option<(Option<String>, bool)> =
-            sqlx::query_as("SELECT outcome, failed FROM cohesive.invocations WHERE instance=$1 AND request_id<>'' AND ($2::text IS NULL OR workflow=$2)")
+        let row: Option<(Option<String>, bool, String)> =
+            sqlx::query_as("SELECT outcome, failed, cancel_state FROM cohesive.invocations WHERE instance=$1 AND request_id<>'' AND ($2::text IS NULL OR workflow=$2)")
                 .bind(instance)
                 .bind(binding)
                 .fetch_optional(&self.pool)
                 .await
                 .map_err(database)?;
-        Ok(row.map(|(outcome, failed)| match (outcome, failed) {
-            (_, true) => WorkflowStatus::Failed,
-            (Some(value), false) => WorkflowStatus::Completed(value),
-            (None, false) => WorkflowStatus::Pending,
+        Ok(row.map(|(outcome, failed, state)| match state.as_str() {
+            "cancelled" => WorkflowStatus::Cancelled,
+            "requested" | "active" => WorkflowStatus::Cancelling,
+            _ => match (outcome, failed) {
+                (_, true) => WorkflowStatus::Failed,
+                (Some(value), false) => WorkflowStatus::Completed(value),
+                (None, false) => WorkflowStatus::Pending,
+            },
         }))
     }
 
@@ -573,15 +589,16 @@ impl PostgresApplication {
         if !self.automatic_recovery() {
             return Err("expected durable admission".into());
         }
-        let select = "SELECT instance,workflow,input,history FROM cohesive.invocations
-             WHERE outcome IS NULL AND NOT failed ORDER BY arrival LIMIT 1";
+        let select = "SELECT instance,workflow,input,history,cancel_state FROM cohesive.invocations
+             WHERE outcome IS NULL AND NOT failed AND cancel_state IN ('none','requested')
+             ORDER BY (cancel_state='requested') DESC,arrival LIMIT 1";
         #[cfg(unix)]
         let select = if self.has_suspensions() {
             self.wake_due().await?;
             // External call timeouts are engine failures. They cannot prove a receiver refused.
             if sqlx::query(
                 "UPDATE cohesive.invocations i SET failed=true
-                WHERE i.outcome IS NULL AND NOT i.failed AND EXISTS
+                WHERE i.outcome IS NULL AND NOT i.failed AND i.cancel_state='none' AND EXISTS
                 (SELECT FROM cohesive.effect_outbox q WHERE q.instance=i.instance
                  AND ordinal=0 AND NOT done AND expires_at<=statement_timestamp() FOR UPDATE)",
             )
@@ -601,20 +618,30 @@ impl PostgresApplication {
             {
                 include_str!("recovery/runnable.sql")
             } else {
-                "SELECT instance,workflow,input,history FROM cohesive.invocations i
-                 WHERE outcome IS NULL AND NOT failed AND NOT EXISTS
-                 (SELECT FROM cohesive.effect_outbox q WHERE q.instance=i.instance AND ordinal=0 AND NOT done)
-                 ORDER BY arrival LIMIT 1"
+                "SELECT instance,workflow,input,history,cancel_state FROM cohesive.invocations i
+                 WHERE outcome IS NULL AND NOT failed AND cancel_state<>'cancelled'
+                 AND (cancel_state='requested' OR NOT EXISTS
+                 (SELECT FROM cohesive.effect_outbox q WHERE q.instance=i.instance AND ordinal=0
+                  AND NOT done AND (i.cancel_state<>'active' OR expires_at>statement_timestamp())))
+                 ORDER BY (cancel_state='requested') DESC,arrival LIMIT 1"
             }
         } else {
             select
         };
-        let next =
-            sqlx::query_as::<_, (String, String, Json, Payload<Vec<SerialObservation>>)>(select)
-                .fetch_optional(&self.pool)
-                .await
-                .map_err(database)?;
-        let Some((instance, method, input, Payload(saved))) = next else {
+        let next = sqlx::query_as::<
+            _,
+            (
+                String,
+                String,
+                Json,
+                Payload<Vec<SerialObservation>>,
+                String,
+            ),
+        >(select)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(database)?;
+        let Some((instance, method, input, Payload(saved), state)) = next else {
             return Ok(false);
         };
         // Resolve only the exact recorded binding. HTTP does not require
@@ -628,6 +655,12 @@ impl PostgresApplication {
         let Action::Workflow(w) = &self.app.ops[slot].action else {
             return Err("missing durable workflow".into());
         };
+        if state != "none" {
+            #[cfg(unix)]
+            return self.advance_cancellation(&instance, slot).await;
+            #[cfg(not(unix))]
+            return Err("cancellation requires Unix".into());
+        }
         let input = object(input)?;
         #[cfg(unix)]
         let external = w.suspends().then(|| input.clone());
@@ -680,10 +713,17 @@ impl PostgresApplication {
             return Err("workflow observation past exit".into());
         }
         let written = sqlx::query("UPDATE cohesive.invocations SET outcome=$2,failed=$3
-            WHERE instance=$1 AND outcome IS NULL AND NOT failed AND jsonb_array_length(history)=$4")
-            .bind(instance).bind(outcome).bind(outcome.is_none()).bind(count as i64)
+            WHERE instance=$1 AND outcome IS NULL AND NOT failed AND cancel_state='none' AND jsonb_array_length(history)=$4")
+            .bind(&instance).bind(outcome).bind(outcome.is_none()).bind(count as i64)
             .execute(&self.pool).await.map_err(database)?;
         if written.rows_affected() != 1 {
+            // An intent can win the row lock while this activation is running.
+            if matches!(
+                self.workflow_status(&instance).await?,
+                Some(WorkflowStatus::Cancelling)
+            ) {
+                return Ok(true);
+            }
             return Err("concurrent workflow completion".into());
         }
         Ok(true)

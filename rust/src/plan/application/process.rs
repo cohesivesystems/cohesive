@@ -5,6 +5,7 @@ mod environment;
 use crate::plan::codec::process::BoundOperand;
 use environment::{Environment, Formula, Operand, Projection};
 mod correction;
+mod finalizer;
 mod joins;
 mod partitions;
 #[cfg(all(feature = "databases", unix))]
@@ -114,7 +115,11 @@ pub(in crate::plan) fn dependencies(
         visit(*no, calls);
     }
     let mut calls = BTreeSet::new();
-    if let Some(value) = body.get("finalizer").filter(|v| !v.is_null()) {
+    // Only the keyed correction calls a local definition. A bounded
+    // finalizer pins the external process and contract in the parent body.
+    if body.get("finalizerTimeoutMs").is_none()
+        && let Some(value) = body.get("finalizer").filter(|v| !v.is_null())
+    {
         use crate::plan::codec::process::Effect;
         if let Effect::CancellationFinalizer { child } =
             Effect::deserialize(value).map_err(|e| format!("finalizer dependency: {e}"))?
@@ -245,6 +250,7 @@ pub(crate) struct Prepared {
     #[cfg_attr(not(all(feature = "databases", unix)), allow(dead_code))]
     pub(crate) owns_partitions: bool,
     correction: Option<Correction>,
+    pub(crate) finalizer: Option<Box<finalizer::Finalizer>>,
     pub(crate) durable_forks: bool,
     // A singleton tail has its own argument layout and local step indices.
     // Its receipt slots must be disjoint from the prefix that selected it.
@@ -530,6 +536,7 @@ impl<'a> Compiler<'a> {
             requires_admission: false,
             owns_partitions: false,
             correction: None,
+            finalizer: None,
             durable_forks: false,
             receipt_base: if scope == Scope::Singleton {
                 self.steps.len()
@@ -953,7 +960,8 @@ impl Process {
         let child = scope == Scope::DurableChild;
         let durable = scope == Scope::Request && self.durability.is_some() && cfg!(unix);
         if self.recovery != expected
-            || (!coordinator && self.finalizer.is_some())
+            || (!coordinator && !durable && self.finalizer.is_some())
+            || (self.finalizer_timeout_ms.is_some() && (!durable || self.finalizer.is_none()))
             || (!child && !durable && !self.continuations.is_empty())
         {
             return Err(format!(
@@ -1002,7 +1010,9 @@ impl Process {
         {
             return Err("bindings require a serial continuation".into());
         }
-        if !child && (compiler.external || !blocks.is_empty()) {
+        if !child
+            && (compiler.external || !blocks.is_empty() || (durable && self.finalizer.is_some()))
+        {
             suspension::validate(&entry, &blocks, durable, &compiler.steps, &self.input)?;
         }
         if self.outcomes.len() != compiler.outcomes.len()
@@ -1032,6 +1042,7 @@ impl Process {
             owns_partitions,
             durable_forks,
             correction: None,
+            finalizer: None,
             receipt_base: 0,
             atomic_isolation: self.atomic_isolation,
             scopes,
@@ -1073,7 +1084,15 @@ impl Process {
             }
         }
         if let Some(effect) = self.finalizer {
-            program.correction = Some(Correction::link(&program, linker, effect)?);
+            if coordinator {
+                program.correction = Some(Correction::link(&program, linker, effect)?);
+            } else {
+                program.finalizer = Some(Box::new(finalizer::Finalizer::link(
+                    &program,
+                    effect,
+                    self.finalizer_timeout_ms,
+                )?));
+            }
         }
         Ok(program)
     }

@@ -37,7 +37,7 @@ does not imply execution of its general effect form.
 | InvokeProcess | require child or raw effect | Structured child by profile | Keyed child workflow | Unix child journal, DurablePacking |
 | ForEachPartition | Keyed loops and typed reply collections | Captured rows | Unix keyed batches and PostgreSQL child rounds | DurablePacking, DurablePartitions |
 | RepeatAcrossActivation | iterate acrossActivations, raw effect | Recurrence.decide | Native serial scalar recurrence | live_native_recurrence, separate live_bounded_iteration for expansion |
-| CancellationFinalizer | Workflow.finalizer | Schedule | Shipping cleanup | Schedule cancellation and reconciliation tests |
+| CancellationFinalizer | Workflow.onCancellation, Workflow.finalizer | Schedule | PostgreSQL bounded request and shipping cleanup | live_parent_cancellation, schedule cancellation and reconciliation tests |
 
 ## Evidence and remaining gaps
 
@@ -88,7 +88,14 @@ does not imply execution of its general effect form.
   commands and parent-owned serial children with independent journals.
   `live_owned_partitions` covers signal routing, restart, fail-fast closure
   and late delivery. The dispatcher uses bounded rounds. Detachment,
-  nested partition work and cancellation finalizers remain open.
+  nested partition work and per-child cancellation finalizers remain open.
+* [Parent cancellation](../../rust/RECOVERY.md#parent-cancellation) follows the
+  [C# interpreter](../../src/Cohesive.Processes/Execution/ProcessReferenceInterpreter.cs)
+  for command identity, closing owned children before cleanup and requiring
+  an acknowledgement for the exact attempt. The Unix PostgreSQL profile
+  supports one external request with a mandatory deadline. It uses the
+  retained instance ID as the sole attempt ID. Optional JSON reason detail,
+  replacement attempts and child detachment remain outside this profile.
 * [Pure collection expressions](../../rust/RECOVERY.md#pure-collection-expressions)
   follow the [C# evaluator](../../src/Cohesive/Execution/PortableExpressionReferenceEvaluator.cs)
   for array order, zero-based selection, empty quantifiers and short-circuiting.
@@ -108,6 +115,6 @@ does not imply execution of its general effect form.
   Completion and exhaustion skip progress evaluation. The native test
   `live_policy_expressions` checks typed admission, overflow, checkpoint
   values and restart after a committed command.
-* Prioritize cancellation finalizers, reply and multi-source selection.
+* Prioritize reply obligations and multi-source selection.
   Compare identical traces before claiming parity. Migration of in-flight
   instances across definition changes needs a separate compatibility policy.

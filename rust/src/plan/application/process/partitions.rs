@@ -108,7 +108,8 @@ impl Plan {
         let Action::Workflow(program) = &linker.ops[operation].action else {
             return Err("expected partition workflow".into());
         };
-        if program.validation.is_some()
+        if program.finalizer.is_some()
+            || program.validation.is_some()
             || program.atomic_isolation.is_some()
             || !program.scopes.is_empty()
         {

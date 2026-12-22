@@ -75,7 +75,8 @@ def Document.toWire (doc : Document) : Except String (Ref × Wire.Program.Proces
     atomicIsolation? := d.atomicIsolation
     durability? := if d.durability == .required then some .required else none
     recovery := d.recovery
-    finalizer := d.finalizer.map Effect.cancellationFinalizer }
+    finalizer := d.finalizer.map Effect.cancellationFinalizer
+    finalizerTimeoutMs? := d.finalizerTimeoutMs }
   return (doc.target, body)
 
 /-- Inspect the same target and body as the published application. -/

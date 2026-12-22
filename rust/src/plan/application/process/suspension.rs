@@ -12,6 +12,9 @@ impl Prepared {
     /// The handler generator consumes the linked calls, including guarded branches.
     pub(in crate::plan) fn external_contracts(&self) -> Vec<crate::plan::effects::Call<'_>> {
         let mut calls = Vec::new();
+        if let Some(finalizer) = &self.finalizer {
+            calls.push(finalizer.signature());
+        }
         if self.blocks.is_empty() {
             return calls;
         }
@@ -279,7 +282,7 @@ pub(super) fn validate(
 #[cfg(all(feature = "databases", unix))]
 impl Prepared {
     pub(crate) fn suspends(&self) -> bool {
-        !self.blocks.is_empty()
+        !self.blocks.is_empty() || self.finalizer.is_some()
     }
 }
 

@@ -242,6 +242,9 @@ inductive Purpose where
   | reconciliation
   deriving Lean.ToJson, BEq
 
+/-- Maximum wall-clock budget for a serial cancellation finalizer, including retries. -/
+def maxFinalizerMs : Nat := 86400000
+
 /-- Ownership of cancellation at a child boundary. -/
 inductive Ownership where
   /-- Send cancellation to the child. -/

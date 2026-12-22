@@ -196,11 +196,14 @@ structure Definition where
   recovery : Recovery
   /-- Optional cancellation cleanup. -/
   finalizer : Option Child
+  /-- Bound for the external cancellation request. -/
+  finalizerTimeoutMs : Option Nat
 
 instance : BEq Definition where
   beq a b :=
     a.input == b.input && a.atomicIsolation == b.atomicIsolation &&
     a.durability == b.durability && a.recovery == b.recovery && a.finalizer == b.finalizer &&
+    a.finalizerTimeoutMs == b.finalizerTimeoutMs &&
     if h : b.result = a.result then
       a.entry == (h ▸ b.entry) && a.continuations == (h ▸ b.continuations)
     else false

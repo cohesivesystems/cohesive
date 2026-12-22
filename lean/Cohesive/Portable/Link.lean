@@ -239,7 +239,7 @@ private def definition (input : Schema) (result : EnumSchema) (entry : IR.Proces
   -- An accepted invocation must have a restart policy. A separately authored
   -- restartAttempt remains visible for targets that can honor it.
   let policy := if durability == .required && recovery == .ephemeral then .continueAttempt else recovery
-  return ⟨← input.lower, result, entry, blocks, isolation, durability, policy, finalizer⟩
+  return ⟨← input.lower, result, entry, blocks, isolation, durability, policy, finalizer, none⟩
 
 -- Derive the output contract from the linked producer. A script cannot
 -- assign a different schema to the selected field.
@@ -460,7 +460,14 @@ private def lowerWorkflow (symbols : Symbols) :
     unless (result.cases.map Prod.fst).mergeSort == use.outcomes.eraseDups.mergeSort do
       throw s!"{w.id}: every workflow result case must occur in the body"
     let body ← definition input result entry blocks.toList w.durability w.recovery w.finalizer w.atomicIsolation?
-    return (⟨⟨w.id, w.revision⟩, w.source, body⟩, use.children)
+    if let some timeout := w.finalizerTimeoutMs? then
+      let some child := w.finalizer | throw "missing cancellation finalizer"
+      unless w.durability == .required && w.recovery != .restartAttempt &&
+          child.cancellation == .propagate && timeout > 0 && timeout ≤ IR.Process.maxFinalizerMs do
+        throw s!"expected durable cancellation with a deadline from 1 to {IR.Process.maxFinalizerMs} ms"
+    else if w.finalizer.isSome && w.durability == .required then
+      throw "durable cancellation finalizer requires a deadline"
+    return (⟨⟨w.id, w.revision⟩, w.source, {body with finalizerTimeoutMs := w.finalizerTimeoutMs?}⟩, use.children)
 
 /-- Verify an exact typed dependency independently of declaration order. -/
 private def checkChildren (symbols : Symbols) (children : List Symbol) : Except String Unit := do

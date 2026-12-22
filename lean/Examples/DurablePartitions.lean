@@ -60,7 +60,14 @@ def review (name : String) (failure : IR.Process.PartitionFailure) : Workflow In
       failure (Result.member "declined")
     return Result.member "complete"
 
-def reviewAll := { review "partitions/review-all" .awaitAll with durability := .required }
+def cleanup : IR.Process.Child where
+  process := ⟨"partitions/cleanup", 1⟩
+  contract := ⟨"partitions/cancel", 1⟩
+  returned := "acknowledged"
+  failed := "rejected"
+
+def reviewAllBase := { review "partitions/review-all" .awaitAll with durability := .required }
+def reviewAll := reviewAllBase.onCancellation cleanup 60000
 def reviewFast := { review "partitions/review-fast" .failFast with durability := .required }
 
 def durable := { reserve "partitions/reserve" .awaitAll with durability := .required }
@@ -70,15 +77,24 @@ def api : Api where
   endpoints := [.jsonLines "reserveQuote" durable, .jsonLines "reserveFast" fast,
     .jsonLines "reviewAll" reviewAll, .jsonLines "reviewFast" reviewFast]
 def app : Application := { service with
-  id := "partitions/service", revision := 5, workflows := [reserveLine, durable, fast, reviewAll, reviewFast, owned], apis := [api] }
+  id := "partitions/service", revision := 6, workflows := [reserveLine, durable, fast, reviewAll, reviewFast, owned], apis := [api] }
 
 def deployment := realize app { localInfra with
   id := "partitions/deployment"
-  revision := 4
+  revision := 5
   processes := .postgres database
   admission := { capacity := 100 } }
 
 #guard deployment.diagnostics.isEmpty
+
+private def links (parent : Workflow Input Result) : Bool :=
+  let endpoints : Api := {api with endpoints := [.jsonLines "reviewAll" parent]}
+  ({app with workflows := [owned, parent], apis := [endpoints]} : Application).checkLinks.isOk
+
+#guard links reviewAll
+#guard !links (reviewAllBase.onCancellation cleanup 0)
+#guard !links (reviewAllBase.onCancellation cleanup (IR.Process.maxFinalizerMs + 1))
+#guard !links (reviewAllBase.onCancellation {cleanup with cancellation := .detach} 5000)
 
 -- A different definition under the same child identity must fail linking.
 private def changed : Workflow OrderLine ChildResult :=

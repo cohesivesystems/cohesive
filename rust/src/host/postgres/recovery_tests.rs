@@ -154,6 +154,11 @@ async fn live_durable_admission() {
     assert!(
         matches!(pg.workflow_status(&next).await.unwrap(), Some(WorkflowStatus::Completed(s)) if s == "InventoryMissing")
     );
+    #[cfg(unix)]
+    {
+        assert!(pg.cancel_workflow(&id, "late", "closed").await.is_err());
+        assert!(pg.cancel_workflow(&next, "late", "closed").await.is_err());
+    }
     // Claim before a send, then reconnect without having received any
     // provider response. The claim alone fences both route and intent.
     let mut tx = pg.pool.begin().await.unwrap();
@@ -192,6 +197,29 @@ async fn live_durable_admission() {
     request.occurrence.step += 1;
     reopened.claim_intent(&request).await.unwrap();
 
+    // A pre-cancellation journal must fail verification until migrated.
+    sqlx::query(
+        "ALTER TABLE cohesive.invocations DROP COLUMN cancel_state, DROP COLUMN cancellation",
+    )
+    .execute(&pg.pool)
+    .await
+    .unwrap();
+    assert!(
+        pg.verify()
+            .await
+            .unwrap_err()
+            .contains("recoveryStorageMismatch")
+    );
+    for _ in 0..2 {
+        sqlx::query(include_str!("recovery/cancellation.sql"))
+            .execute(&pg.pool)
+            .await
+            .unwrap();
+    }
+    pg.verify().await.unwrap();
+    assert!(
+        matches!(pg.workflow_status(&next).await.unwrap(),Some(WorkflowStatus::Completed(s)) if s=="InventoryMissing")
+    );
     sqlx::query("ALTER TABLE cohesive.invocations DROP COLUMN history")
         .execute(&pg.pool)
         .await
@@ -2200,4 +2228,198 @@ async fn live_owned_partitions() {
             .await
             .unwrap();
     assert_eq!(stock, vec![json!(4), json!(3), json!(3)]);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+#[ignore = "requires DurablePartitions and isolated PostgreSQL"]
+async fn live_parent_cancellation() {
+    use crate::{
+        Effect,
+        EffectResult::{Refused, Replied},
+    };
+    let url = std::env::var("COHESIVE_STORAGE_TEST_URL").unwrap();
+    let bytes = std::fs::read(std::env::var("COHESIVE_STORAGE_TEST_MODEL").unwrap()).unwrap();
+    let original = serde_json::from_slice::<Json>(&bytes).unwrap()["model"].take();
+    load(&original).unwrap();
+    for budget in [0, 86400001] {
+        let mut spec = original.clone();
+        spec["program"]["workflows"][3][1]["finalizerTimeoutMs"] = json!(budget);
+        assert!(load(&spec).is_err());
+    }
+    let mut missing = original.clone();
+    missing["program"]["workflows"][3][1]
+        .as_object_mut()
+        .unwrap()
+        .remove("finalizerTimeoutMs");
+    assert!(load(&missing).is_err());
+    for lang in ["rust", "typescript"] {
+        let api = crate::effect_types(&bytes, lang).unwrap();
+        assert!(
+            api.contains("attemptId")
+                && api.contains("processInstanceId")
+                && api.contains("reasonCode")
+        );
+    }
+    let open = || {
+        PostgresDeployment::load(&bytes)
+            .unwrap()
+            .connect(&url)
+            .unwrap()
+    };
+    let mut db = open();
+    db.initialize_json(br#"{"orders":[],"inventory":[{"sku":"A","available":5},{"sku":"B","available":5}],"reservations":[]}"#).await.unwrap();
+    db.install_effects(br#"{"maxAttempts":2,"initialDelayMs":1,"maxDelayMs":1,"retryable":[]}"#)
+        .await
+        .unwrap();
+    let mut tx = db.pool.begin().await.unwrap();
+    let due = super::waits::now_ms(&mut tx).await.unwrap() + 120000;
+    tx.rollback().await.unwrap();
+    for key in ["plain", "wrong", "refuse", "expire", "children", "early"] {
+        let endpoint = if key == "plain" {
+            "reviewFast"
+        } else {
+            "reviewAll"
+        };
+        let Admission::Accepted(id) = db
+            .admit_workflow(endpoint, key, json!({"sku":"A"}))
+            .await
+            .unwrap()
+        else {
+            panic!()
+        };
+        let mut late = None;
+        let mut old = None;
+        if key != "early" {
+            assert!(db.dispatch_pending().await.unwrap());
+            let lease = db.claim_effect(30000).await.unwrap().unwrap();
+            if key == "children" {
+                let lines = ["A", "B"]
+                    .map(|sku| json!({"id":sku,"line":{"sku":sku,"units":1,"dueAt":due}}));
+                db.complete_effect(
+                    &lease,
+                    Replied {
+                        receipt: "ticket".into(),
+                        value: json!({"lines":lines}),
+                    },
+                )
+                .await
+                .unwrap();
+                assert!(db.dispatch_pending().await.unwrap());
+                let children = db.partition_children(&id).await.unwrap();
+                assert_eq!(children.len(), 2);
+                let child = children[0].1.clone();
+                assert!(
+                    db.cancel_workflow(&child, "stop", "withdrawn")
+                        .await
+                        .is_err()
+                );
+                let reg = db.signal_registration(&child).await.unwrap().unwrap();
+                late = Some((child, reg));
+            } else {
+                old = Some(lease);
+            }
+        }
+        assert!(db.cancel_workflow(&id, "", "withdrawn").await.is_err());
+        db.cancel_workflow(&id, "stop", "withdrawn").await.unwrap();
+        db.cancel_workflow(&id, "stop", "withdrawn").await.unwrap();
+        assert!(db.cancel_workflow(&id, "other", "withdrawn").await.is_err());
+        assert!(db.cancel_workflow(&id, "stop", "changed").await.is_err());
+        assert!(matches!(
+            db.workflow_status(&id).await.unwrap(),
+            Some(WorkflowStatus::Cancelling)
+        ));
+        db.pool.close().await;
+        db = open();
+        if key == "children" {
+            // Force a crash between closing the children and publishing
+            // cleanup. Both changes must roll back as a unit.
+            sqlx::query("ALTER TABLE cohesive.effect_outbox ADD CONSTRAINT interrupt_cleanup CHECK(step<>-1) NOT VALID")
+                .execute(&db.pool).await.unwrap();
+            assert!(db.dispatch_pending().await.unwrap_err().contains("23514"));
+            assert_eq!(db.partition_children(&id).await.unwrap().len(), 2);
+            sqlx::query("ALTER TABLE cohesive.effect_outbox DROP CONSTRAINT interrupt_cleanup")
+                .execute(&db.pool)
+                .await
+                .unwrap();
+        }
+        assert!(db.dispatch_pending().await.unwrap());
+        if let Some(lease) = old {
+            assert!(db.complete_effect(&lease, Refused).await.is_err());
+        }
+        if let Some((child, reg)) = late {
+            assert!(db.partition_children(&id).await.unwrap().is_empty());
+            assert!(
+                db.deliver_signal(
+                    &child,
+                    &reg.registration,
+                    ("partitions/confirmed", 1),
+                    "late"
+                )
+                .await
+                .is_err()
+            );
+        }
+        if key != "plain" {
+            assert!(!db.dispatch_pending().await.unwrap());
+            let mut lease = db.claim_effect(30000).await.unwrap().unwrap();
+            let Effect::Request {
+                contract,
+                input,
+                scope,
+                receipt_schema,
+            } = lease.effect()
+            else {
+                panic!()
+            };
+            assert_eq!(contract, ("partitions/cancel", 1));
+            assert_eq!(scope, "cancellation");
+            assert_eq!(receipt_schema, ("partitions/cleanup", 1));
+            assert_eq!(input["input"], json!({"sku":"A"}));
+            assert_eq!(
+                input["cancellation"],
+                json!({"attemptId":id,"processInstanceId":id,"commandId":"stop","reasonCode":"withdrawn"})
+            );
+            let reply = |attempt: &str| Replied {
+                receipt: "ack".into(),
+                value: json!({"attemptId":attempt}),
+            };
+            db.cancel_workflow(&id, "stop", "withdrawn").await.unwrap();
+            if key == "children" {
+                sqlx::query("UPDATE cohesive.effect_outbox SET ready_at=now(),leased_until=now() WHERE effect=$1").bind(lease.key()).execute(&db.pool).await.unwrap();
+                let retry = db.claim_effect(30000).await.unwrap().unwrap();
+                assert_eq!(retry.key(), lease.key());
+                assert!(db.complete_effect(&lease, reply(&id)).await.is_err());
+                lease = retry;
+            }
+            if key == "expire" {
+                sqlx::query("UPDATE cohesive.effect_outbox SET expires_at=now() WHERE effect=$1")
+                    .bind(lease.key())
+                    .execute(&db.pool)
+                    .await
+                    .unwrap();
+                assert!(db.complete_effect(&lease, reply(&id)).await.is_err());
+            } else {
+                let response = match key {
+                    "wrong" => reply("different"),
+                    "refuse" => Refused,
+                    _ => reply(&id),
+                };
+                db.complete_effect(&lease, response).await.unwrap();
+            }
+            db.pool.close().await;
+            db = open();
+            assert!(db.dispatch_pending().await.unwrap());
+        }
+        let status = db.workflow_status(&id).await.unwrap().unwrap();
+        if matches!(key, "refuse" | "wrong" | "expire") {
+            assert!(matches!(status, WorkflowStatus::Failed));
+        } else {
+            assert!(matches!(status, WorkflowStatus::Cancelled));
+        }
+        db.cancel_workflow(&id, "stop", "withdrawn").await.unwrap();
+        assert!(db.cancel_workflow(&id, "new", "withdrawn").await.is_err());
+        assert!(!db.dispatch_pending().await.unwrap());
+        assert!(db.claim_effect(1000).await.unwrap().is_none());
+    }
 }

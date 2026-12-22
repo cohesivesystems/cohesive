@@ -1,0 +1,127 @@
+//! An intent competes with normal completion on the parent's row. Only
+//! the dispatcher applies it, between activations. The finalizer owns a
+//! reserved outbox address outside the ordinary serial step sequence.
+use super::*;
+
+impl PostgresApplication {
+    /// Request cancellation of a public PostgreSQL workflow. The retained
+    /// command identity and reason must be identical on every retry.
+    /// A currently running activation can finish its committed work.
+    /// # Errors
+    /// Rejects invalid identities, conflicting intents, unknown/private
+    /// instances, terminal attempts without this intent and storage failures.
+    pub async fn cancel_workflow(
+        &self,
+        instance: &str,
+        command_id: &str,
+        reason_code: &str,
+    ) -> Result<()> {
+        if !self.automatic_recovery()
+            || !self.remotes.is_empty()
+            || ![instance, command_id, reason_code]
+                .iter()
+                .all(|s| opaque(s) && s.len() <= 256)
+        {
+            return Err(
+                "expected local durable parent and bounded cancellation identifiers".into(),
+            );
+        }
+        // ContinueAttempt has exactly one attempt per invocation. A replacement
+        // attempt would need a separate address before it could use this API.
+        let intent = serde_json::json!({"attemptId":instance,"processInstanceId":instance,
+            "commandId":command_id,"reasonCode":reason_code});
+        let accepted = sqlx::query(
+            "UPDATE cohesive.invocations SET cancellation=$2,
+            cancel_state=CASE WHEN cancel_state='none' THEN 'requested' ELSE cancel_state END
+            WHERE instance=$1 AND request_id<>'' AND
+            ((cancel_state='none' AND outcome IS NULL AND NOT failed) OR cancellation=$2)",
+        )
+        .bind(instance)
+        .bind(intent)
+        .execute(&self.pool)
+        .await
+        .map_err(database)?;
+        if accepted.rows_affected() != 1 {
+            return Err("unknown, terminal or conflicting cancellation target".into());
+        }
+        Ok(())
+    }
+
+    pub(super) async fn advance_cancellation(&self, id: &str, slot: usize) -> Result<bool> {
+        let Action::Workflow(program) = &self.app.ops[slot].action else {
+            return Err("invalid cancellation target".into());
+        };
+        let mut tx = self.pool.begin().await.map_err(database)?;
+        let (state, input, context): (String, Json, Json) = sqlx::query_as(
+            "SELECT cancel_state,input,cancellation FROM cohesive.invocations
+             WHERE instance=$1 AND outcome IS NULL AND NOT failed AND request_id<>'' FOR UPDATE",
+        )
+        .bind(id)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(database)?;
+        if context["attemptId"] != id || context["processInstanceId"] != id {
+            return Err("divergent cancellation target".into());
+        }
+        let key = format!("{}:{id}:cancellation", self.app.revision);
+        let next = match state.as_str() {
+            "requested" => {
+                if program.owns_partitions {
+                    super::children::close_children(&mut tx, id, None).await?;
+                }
+                if program.suspends() {
+                    // Keep committed command emissions (positive ordinals).
+                    sqlx::query("UPDATE cohesive.effect_outbox SET done=true,ready_at=NULL,leased_until=NULL
+                        WHERE instance=$1 AND ordinal=0 AND NOT done")
+                        .bind(id).execute(&mut *tx).await.map_err(database)?;
+                }
+                if let Some(finalizer) = &program.finalizer {
+                    let request = finalizer.request(key.clone(), input, context);
+                    sqlx::query("INSERT INTO cohesive.effect_outbox
+                        (instance,step,ordinal,effect,event,expires_at)
+                        VALUES($1,-1,0,$2,$3,statement_timestamp()+$4::bigint*interval '1 millisecond')")
+                        .bind(id).bind(key).bind(Payload(request)).bind(finalizer.timeout_ms)
+                        .execute(&mut *tx).await.map_err(database)?;
+                    "active"
+                } else {
+                    "cancelled"
+                }
+            }
+            "active" => {
+                let finalizer = program
+                    .finalizer
+                    .as_ref()
+                    .ok_or("missing pinned finalizer")?;
+                let (event,done,expired,reply):(Json,bool,bool,Option<Json>)=sqlx::query_as(
+                    "SELECT event,done,expires_at<=clock_timestamp(),resolution FROM cohesive.effect_outbox
+                    WHERE instance=$1 AND step=-1 AND ordinal=0 AND effect=$2 FOR UPDATE")
+                    .bind(id).bind(&key).fetch_one(&mut *tx).await.map_err(database)?;
+                if event != serde_json::json!(finalizer.request(key.clone(), input, context)) {
+                    return Err("divergent finalizer request".into());
+                }
+                // A timely reply still wins if the dispatcher restarts after
+                // the deadline. The lease update checked the database clock.
+                if done {
+                    let action = serde_json::from_value(reply.ok_or("missing finalizer result")?)
+                        .map_err(|e| e.to_string())?;
+                    if finalizer.acknowledged(&action, id) {
+                        "cancelled"
+                    } else {
+                        "failed"
+                    }
+                } else if expired {
+                    sqlx::query("UPDATE cohesive.effect_outbox SET done=true,ready_at=NULL,leased_until=NULL WHERE effect=$1")
+                        .bind(key).execute(&mut *tx).await.map_err(database)?;
+                    "failed"
+                } else {
+                    return Ok(false);
+                }
+            }
+            _ => return Err("unexpected cancellation state".into()),
+        };
+        sqlx::query("UPDATE cohesive.invocations SET cancel_state=$2,failed=($2='failed') WHERE instance=$1")
+            .bind(id).bind(next).execute(&mut *tx).await.map_err(database)?;
+        tx.commit().await.map_err(database)?;
+        Ok(true)
+    }
+}

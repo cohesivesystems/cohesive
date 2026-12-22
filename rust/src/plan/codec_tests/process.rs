@@ -120,6 +120,21 @@ fn partition_dependency_is_the_pinned_child() {
 }
 
 #[test]
+fn external_finalizer_is_not_a_local_workflow_dependency() {
+    let data = vectors();
+    let cleanup = data["effects"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|v| v.get("cancellationFinalizer").is_some())
+        .unwrap();
+    let mut body = json!({"entry":{"return":"Done"},"continuations":[],"finalizer":cleanup});
+    assert_eq!(workflow_dependencies(&body).unwrap().len(), 1);
+    body["finalizerTimeoutMs"] = json!(60000);
+    assert!(workflow_dependencies(&body).unwrap().is_empty());
+}
+
+#[test]
 fn reject_bad_operands_and_missing_wait_members() {
     for bad in [
         json!({"parallel":{"limit":0}}),

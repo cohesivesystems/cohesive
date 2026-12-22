@@ -985,6 +985,7 @@ pub(in crate::plan) mod process {
     use super::{EnumSchema, Expr, Isolation, Refinements, Shape, Target, WorkflowDurability};
     use serde::{Deserialize, Serialize};
 
+    pub(in crate::plan) const MAX_FINALIZER_MS: u64 = 86400000;
     pub(in crate::plan) const REPLY_DEPTH: usize = 8;
     pub(in crate::plan) const REPLY_ROWS: usize = 64;
     #[cfg(feature = "databases")]
@@ -1638,6 +1639,13 @@ pub(in crate::plan) mod process {
         pub(in crate::plan) durability: Option<WorkflowDurability>,
         pub(in crate::plan) recovery: Recovery,
         pub(in crate::plan) finalizer: Option<Effect>,
+        #[serde(rename = "finalizerTimeoutMs")]
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::plan::model::present"
+        )]
+        pub(in crate::plan) finalizer_timeout_ms: Option<u64>,
     }
 
     #[derive(Clone, Copy, PartialOrd, Ord, Debug, PartialEq, Eq, Deserialize, Serialize)]
