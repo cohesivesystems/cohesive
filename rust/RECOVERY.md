@@ -745,7 +745,7 @@ export COHESIVE_STORAGE_TEST_MODEL="$(mktemp)"
 
 [DurableMatch](../lean/Examples/DurableMatch.lean) shows a required serial
 workflow using `Workflow.Script.awaitMatch`. Give every alternative a unique
-nonblank ID, a signed priority and a continuation. A signal names a versioned
+nonblank ID, a signed priority and a continuation. A signal or request names a versioned
 contract and a record layout. The continuation receives a typed record.
 An optional direct flag in the input or the payload guards each delivery.
 Clauses using the same contract must agree on the record layout.
@@ -778,8 +778,54 @@ binding the payload. An exact retry during retention returns `buffered`,
 `consumed` or `superseded`. Missing registrations, false guards on every
 matching clause, conflicting duplicates, full buffers and new arrivals after
 closure are rejected. Retention limits retries and does not delete history.
-This profile handles one-way signals. The simple signal API below keeps
+The simple signal API below keeps
 its own registration and deadline rules.
+
+## Inbound requests and replies
+
+[DurableInbound](../lean/Examples/DurableInbound.lean) declares two
+`ReplyCase` values with versioned contracts, terminal outcomes and record
+shapes. Each winning request creates one obligation. A timeout or losing
+request creates none. An eligible delivery is still only buffered until
+arbitration commits.
+
+```lean
+onRequest "check" 5 confirmed Notice [accepted, refused] (fun notice ticket => do
+  let yes ← decideBound (notice.select (path% approved))
+  if yes then
+    replyWith ticket accepted notice
+    return Result.member "approved"
+  else
+    replyWith ticket refused notice
+    Workflow.Script.abort (Result.member "expired")) (.input (path% eligible))
+```
+
+Declare 1 to 16 response cases per request. A reply uses one complete
+bound record of the selected shape, including nested records and collections.
+The handle is scoped to the winning continuation. Each path must consume it
+once before a return or failure. The Lean linker and Rust admission check
+both branches. Independent requests can have simultaneous obligations.
+A live obligation cannot cross a fork, partition dispatch, recurrence or
+outbound call. Cancellation is rejected until all winning requests have
+a durable response. Infrastructure faults never synthesize a business reply.
+
+```rust
+db.deliver_interaction(
+    &instance, &registration, ("approval/check", 1), "request-42",
+    serde_json::json!({"approved": true}),
+).await?;
+// The dispatcher continues independently. Read again after it advances.
+let response = db.request_reply(&instance, &registration, "request-42").await?;
+```
+
+The local PostgreSQL adapter stores the envelope as a completed workflow
+journal step. It includes the request contract, request emission, registration,
+reply contract, outcome and payload. The row identity supplies the stable
+reply emission ID. Replay reconstructs the response and checks it against
+the journal before advancing. Retrying the read returns the same envelope.
+A pending, losing or unknown request returns `None`. Use the delivery
+disposition to distinguish a superseded request. The API is pull-based
+and does not publish to an external transport.
 
 ## Timers and guarded signals
 

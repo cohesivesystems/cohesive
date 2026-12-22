@@ -203,12 +203,22 @@ def maxAwaitClauses := 16
 /-- Maximum distinct deliveries retained per registration. -/
 def maxAwaitDeliveries := 64
 
+/-- A terminal response contract declared by a particular inbound request. -/
+structure Response where
+  contract : Ref
+  outcome : String
+  payload : Wire.Layout
+  deriving Lean.ToJson, BEq
+
 /-- An eligible interaction or timer, resolved exclusively by priority then ID. -/
 inductive AwaitSource where
   /-- Typed interaction with optional reply obligation and guard. -/
   | interaction (contract : Ref) (input : Binding) (obligation : Option String) (guard : Option ValuePath)
   /-- A one-way interaction carrying a checked record local to its branch. -/
   | signal (input : Binding) (payload : Wire.Layout) (guard : Option ValuePath)
+  /-- A winning request creates exactly one obligation for its response family. -/
+  | inbound (input : Binding) (payload : Wire.Layout) (guard : Option ValuePath)
+      (ticket : String) (responses : List Response)
   /-- Absolute deadline from the recorded environment. -/
   | timer (dueAt : ValuePath)
   deriving Lean.ToJson, BEq
@@ -582,7 +592,7 @@ private def transfers : Effect → Except String (List Continuation)
     if ids.isEmpty || ids.contains "" || ids.eraseDups.length != ids.length || policy.retentionMs == 0 then
       throw "invalid await clauses or retention"
     let legacy := clauses.any (fun c => c.source matches .interaction ..)
-    if legacy && clauses.any (fun c => c.source matches .signal ..) then
+    if legacy && clauses.any (fun c => (c.source matches .signal ..) || (c.source matches .inbound ..)) then
       throw "cannot mix typed signals and legacy interactions"
     unless legacy do
       unless clauses.length ≤ maxAwaitClauses && policy.retentionMs ≤ 86400000 &&
@@ -590,6 +600,15 @@ private def transfers : Effect → Except String (List Continuation)
         throw "expected bounded alternatives with a mandatory timer"
     for clause in clauses do
       if clause.id.trimAscii.isEmpty then throw "blank clause id"
+      if let .inbound input _ _ ticket responses := clause.source then
+        input.check
+        if ticket.trimAscii.isEmpty || responses.isEmpty || responses.length > maxAwaitClauses ||
+            (responses.map (·.contract)).eraseDups.length != responses.length ||
+            (responses.map (·.outcome)).eraseDups.length != responses.length then
+          throw "invalid request obligation or response family"
+        for response in responses do
+          response.contract.check
+          if response.outcome.trimAscii.isEmpty then throw "blank response outcome"
       if let .signal input _ _ := clause.source then
         input.check
       if let .interaction ref input _ _ := clause.source then
@@ -681,7 +700,7 @@ def Effect.inputs : Effect → List ValuePath
   | .awaitMatch clauses _ => clauses.flatMap fun c =>
     match c.source with
     | .timer path => [path]
-    | .signal _ _ guard | .interaction _ _ _ guard => guard.toList
+    | .inbound _ _ guard .. | .signal _ _ guard | .interaction _ _ _ guard => guard.toList
   | .forEachPartition p .. => [p.items, p.progress, p.payload] ++ p.capacity.toList
   | .repeatAcrossActivation p .. =>
     p.continueWhen.inputs ++ p.progress.inputs ++ p.state.toList.flatMap (fun s => s.initial.inputs ++ s.next.inputs)

@@ -1183,7 +1183,24 @@ pub(in crate::plan) mod process {
 
     #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
     #[serde(deny_unknown_fields)]
+    pub(crate) struct Response {
+        pub(in crate::plan) contract: Target,
+        pub(in crate::plan) outcome: String,
+        pub(in crate::plan) payload: Shape,
+    }
+
+    #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
     pub(crate) enum AwaitSource {
+        #[serde(rename = "inbound")]
+        Inbound {
+            input: Binding,
+            payload: Shape,
+            #[serde(deserialize_with = "Option::deserialize")]
+            guard: Option<ValuePath>,
+            ticket: String,
+            responses: Vec<Response>,
+        },
         #[serde(rename = "interaction")]
         Interaction {
             contract: Target,
@@ -1614,6 +1631,13 @@ pub(in crate::plan) mod process {
         #[serde(rename = "emitEvent")]
         EmitEvent {
             contract: Target,
+            payload: ValuePath,
+            next: Continuation,
+        },
+        #[serde(rename = "reply")]
+        Reply {
+            contract: Target,
+            obligation: String,
             payload: ValuePath,
             next: Continuation,
         },

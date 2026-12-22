@@ -30,6 +30,9 @@ impl PostgresApplication {
         // attempt would need a separate address before it could use this API.
         let intent = serde_json::json!({"attemptId":instance,"processInstanceId":instance,
             "commandId":command_id,"reasonCode":reason_code});
+        // Arbitration locks the same invocation row. Check obligations in a
+        // fresh statement after taking that lock, including winners that just committed.
+        let mut tx = self.pool.begin().await.map_err(database)?;
         let accepted = sqlx::query(
             "UPDATE cohesive.invocations SET cancellation=$2,
             cancel_state=CASE WHEN cancel_state='none' THEN 'requested' ELSE cancel_state END
@@ -38,13 +41,30 @@ impl PostgresApplication {
         )
         .bind(instance)
         .bind(intent)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await
         .map_err(database)?;
         if accepted.rows_affected() != 1 {
             return Err("unknown, terminal or conflicting cancellation target".into());
         }
-        Ok(())
+        if self.has_suspensions()
+            && sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS(SELECT FROM cohesive.effect_outbox q
+             WHERE q.instance=$1 AND q.ordinal=0 AND q.done AND q.event ? 'awaitMatch'
+             AND q.resolution->'winner' ? 'ticket' AND NOT EXISTS (
+                SELECT FROM cohesive.effect_outbox r WHERE r.instance=q.instance AND r.ordinal=0
+                AND r.done AND r.event=to_jsonb('inboundReply'::text)
+                AND r.resolution->>'registration'=q.effect
+                AND r.resolution->>'requestEmission'=q.resolution->'winner'->>'emission'))",
+            )
+            .bind(instance)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(database)?
+        {
+            return Err("cannot cancel with an outstanding reply obligation".into());
+        }
+        tx.commit().await.map_err(database)
     }
 
     pub(super) async fn advance_cancellation(&self, id: &str, slot: usize) -> Result<bool> {

@@ -32,6 +32,7 @@ impl Prepared {
                     } => calls.push((contract, Some((schema, &self.input, yes.reply.as_ref())))),
                     External::Publish { contract, .. } => calls.push((contract, None)),
                     External::Transfer(_)
+                    | External::Reply(_)
                     | External::Match(_)
                     | External::Wait { .. }
                     | External::Repeat(_)
@@ -49,6 +50,7 @@ pub(super) enum External {
     // A local continuation consumes no suspension or journal slot.
     Transfer(String),
     Match(selection::Plan),
+    Reply(inbound::Reply),
     Partitions(Box<partitions::Plan>),
     Repeat(Box<recurrence::Plan>),
     Wait {
@@ -163,6 +165,20 @@ impl External {
                     no: Box::new(no),
                 })
             }
+            Flow::Reply {
+                contract,
+                obligation,
+                payload,
+                next,
+            } if payload.fields.is_empty() && next.output.is_none() => {
+                check_target(&contract)?;
+                Ok(Self::Reply(inbound::Reply {
+                    contract,
+                    ticket: obligation,
+                    payload: payload.binding,
+                    next: next.target,
+                }))
+            }
             Flow::EmitEvent {
                 contract,
                 payload,
@@ -196,10 +212,31 @@ pub(super) fn validate(
     {
         return plan.validate(blocks, steps, input);
     }
+    let mut catalog = inbound::Catalog::default();
     let mut seen = BTreeSet::new();
     let mut base = steps.len();
     let mut stack = vec![(entry, Environment::default())];
     while let Some((node, mut available)) = stack.pop() {
+        if !available.obligations.is_empty() {
+            match node {
+                Node::Exit { .. } => return Err("exit with undischarged reply obligation".into()),
+                Node::Decide(Test::Fork { .. }, ..) => {
+                    return Err("cannot fork a reply obligation".into());
+                }
+                Node::External(e)
+                    if !matches!(
+                        e.as_ref(),
+                        External::Match(_)
+                            | External::Wait { .. }
+                            | External::Transfer(_)
+                            | External::Reply(_)
+                    ) =>
+                {
+                    return Err("external work with outstanding obligation".into());
+                }
+                _ => (),
+            }
+        }
         match node {
             Node::Exit { .. } => (),
             Node::Decide(
@@ -241,7 +278,11 @@ pub(super) fn validate(
                     External::Repeat(_) => {
                         return Err("recurrence must own the serial entry".into());
                     }
-                    External::Match(plan) => plan.link(&available, follow)?,
+                    External::Match(plan) => plan.link(&available, &mut catalog, follow)?,
+                    External::Reply(reply) => {
+                        reply.discharge(&mut available)?;
+                        follow(&reply.next, available)?;
+                    }
                     External::Wait { plan, .. } => match plan {
                         Wait::Timer { next, .. } => follow(next, available)?,
                         Wait::Signal {
@@ -315,6 +356,7 @@ impl<'a> Request<'a> {
                 }
                 Node::External(effect) => match effect.as_ref() {
                     External::Transfer(target) => follow(target, earliest),
+                    External::Reply(reply) => follow(&reply.next, earliest),
                     External::Partitions(plan) => {
                         follow(&plan.completed, earliest);
                         follow(&plan.failed, earliest);
@@ -376,7 +418,9 @@ impl<'a> Request<'a> {
                 .walk_from(node, &mut frame, app, apply, read, invalid)
                 .await?
             {
-                Stop::Finished(Some(exit)) if journal.saved.is_empty() => {
+                Stop::Finished(Some(exit))
+                    if journal.saved.is_empty() && frame.results.obligations.is_empty() =>
+                {
                     return Ok(Activation::Finished(exit));
                 }
                 Stop::External(effect) => effect,
@@ -438,9 +482,25 @@ impl<'a> Request<'a> {
                     node = &self.program.blocks[target];
                     continue;
                 }
+                External::Reply(reply) => {
+                    let envelope = reply.emit(&mut frame.results).map_err(invalid)?;
+                    let Some(((prefix, Saved::Reply(prior)), rest)) = journal.saved.split_first()
+                    else {
+                        if !journal.saved.is_empty() {
+                            return Err(invalid("expected issued reply".into()));
+                        }
+                        return Ok(Activation::Reply(envelope));
+                    };
+                    if *prefix != (journal.position)() || *prior != envelope {
+                        return Err(invalid("divergent reply history".into()));
+                    }
+                    journal.saved = rest;
+                    node = &self.program.blocks[&reply.next];
+                    continue;
+                }
                 External::Match(plan) => {
                     let bound = plan.freeze(&self.input);
-                    let Some(((prefix, Saved::Match(prior, snapshot)), rest)) =
+                    let Some(((prefix, Saved::Match(prior, registration, snapshot)), rest)) =
                         journal.saved.split_first()
                     else {
                         if !journal.saved.is_empty() {
@@ -452,7 +512,7 @@ impl<'a> Request<'a> {
                         return Err(invalid("divergent await registration".into()));
                     }
                     let (label, at) = bound
-                        .resume(snapshot, previous, &mut frame.results)
+                        .resume(snapshot, registration, previous, &mut frame.results)
                         .map_err(invalid)?;
                     previous = Some(at);
                     journal.saved = rest;
@@ -592,6 +652,7 @@ pub(crate) enum Activation<'a> {
     Finished((&'a str, bool)),
     Suspend(Box<Pending>),
     Match(MatchPlan),
+    Reply(Json),
     Wait(Wait<i64>, bool),
 }
 
@@ -599,7 +660,8 @@ pub(crate) enum Activation<'a> {
 pub(crate) enum Saved {
     Repeat(Json),
     Call(Box<Pending>, Observation),
-    Match(MatchPlan, Snapshot),
+    Match(MatchPlan, String, Snapshot),
+    Reply(Json),
     Wait(Wait<i64>, bool, WaitObservation),
 }
 

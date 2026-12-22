@@ -70,6 +70,7 @@ fn flow_accepts_only_child_waits_and_supported_serial_instructions() {
                 | Effect::AwaitMatch { .. }
                 | Effect::Request { .. }
                 | Effect::EmitEvent { .. }
+                | Effect::Reply { .. }
         );
         assert_eq!(
             serde_json::from_value::<Flow>(wire.clone()).is_ok(),

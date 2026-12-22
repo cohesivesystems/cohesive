@@ -18,6 +18,8 @@ struct BranchSpec<T, G> {
     id: String,
     priority: i64,
     next: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    family: Option<inbound::Family>,
     source: Source<T, G>,
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -50,14 +52,33 @@ impl Plan {
             return Err("unsupported await bounds or disposition policy".into());
         }
         let mut ids = BTreeSet::new();
-        let mut contracts = BTreeMap::new();
         let mut branches = Vec::new();
         let mut timer = false;
         for c in clauses {
             if c.id.trim().is_empty() || !ids.insert(c.id.clone()) || c.next.output.is_some() {
                 return Err("invalid await clause identity or continuation".into());
             }
-            let source = match c.source {
+            let (raw, family) = match c.source {
+                AwaitSource::Inbound {
+                    input,
+                    payload,
+                    guard,
+                    ticket,
+                    responses,
+                } => {
+                    let family = inbound::Family::prepare(ticket, input.schema.clone(), responses)?;
+                    (
+                        AwaitSource::Signal {
+                            input,
+                            payload,
+                            guard,
+                        },
+                        Some(family),
+                    )
+                }
+                other => (other, None),
+            };
+            let source = match raw {
                 AwaitSource::Timer { due_at } => {
                     timer = true;
                     Source::Timer(waits::deadline(input, due_at)?)
@@ -70,12 +91,6 @@ impl Plan {
                     let contract = binding.schema;
                     super::super::check_target(&contract)?;
                     shape.validate_reply(1)?;
-                    if contracts
-                        .insert(contract.clone(), shape.clone())
-                        .is_some_and(|prior| prior != shape)
-                    {
-                        return Err("conflicting signal layouts".into());
-                    }
                     let guard = if let Some(path) = guard {
                         let [field] = path.fields.as_slice() else {
                             return Err("expected direct signal guard".into());
@@ -106,6 +121,7 @@ impl Plan {
                 id: c.id,
                 priority: c.priority.try_into().map_err(|_| "invalid priority")?,
                 next: c.next.target,
+                family,
                 source,
             });
         }
@@ -121,11 +137,23 @@ impl Plan {
     pub(super) fn link(
         &self,
         available: &Environment,
+        catalog: &mut inbound::Catalog,
         mut follow: impl FnMut(&str, Environment) -> Check<()>,
     ) -> Check<()> {
         for branch in &self.branches {
             let mut env = available.clone();
-            if let Source::Signal { name, shape, .. } = &branch.source {
+            if let Some(f) = &branch.family {
+                env.obligations
+                    .insert(f.ticket.clone(), inbound::Obligation::declared(f));
+            }
+            if let Source::Signal {
+                contract,
+                name,
+                shape,
+                ..
+            } = &branch.source
+            {
+                catalog.register(contract, shape, branch.family.as_ref())?;
                 env.bind(name, &Kind::Object(Box::new(shape.clone())), None, ())?;
             }
             follow(&branch.next, env)?;
@@ -149,6 +177,7 @@ mod runtime {
                     id: b.id.clone(),
                     priority: b.priority,
                     next: b.next.clone(),
+                    family: b.family.clone(),
                     source: match &b.source {
                         Source::Timer(slot) => {
                             let Value::Integer(at) = input[*slot] else {
@@ -195,6 +224,8 @@ mod runtime {
         at: i64,
         clause: String,
         emission: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ticket: Option<String>,
     }
     #[derive(Debug, Default, Serialize, Deserialize)]
     #[serde(deny_unknown_fields)]
@@ -357,6 +388,7 @@ mod runtime {
                 at,
                 clause: branch.id.clone(),
                 emission: id.map(String::from),
+                ticket: branch.family.as_ref().map(|f| f.ticket.clone()),
             })
         }
 
@@ -371,6 +403,7 @@ mod runtime {
         pub(in super::super) fn resume(
             &self,
             s: &Snapshot,
+            registration: &str,
             previous: Option<i64>,
             env: &mut Environment<Value>,
         ) -> Check<(&str, i64)> {
@@ -391,6 +424,12 @@ mod runtime {
                     .iter()
                     .find(|d| Some(&d.id) == w.emission.as_ref())
                     .ok_or("missing emission")?;
+                if let Some(f) = &b.family {
+                    env.obligations.insert(
+                        f.ticket.clone(),
+                        inbound::Obligation::received(f, registration, &d.id),
+                    );
+                }
                 env.bind(
                     name,
                     &Kind::Object(Box::new(shape.clone())),
@@ -421,18 +460,21 @@ mod runtime {
                 retention: 20,
                 branches: vec![
                     BranchSpec {
+                        family: None,
                         id: "z".into(),
                         priority: -1,
                         next: "second".into(),
                         source: signal.clone(),
                     },
                     BranchSpec {
+                        family: None,
                         id: "a".into(),
                         priority: -1,
                         next: "first".into(),
                         source: signal,
                     },
                     BranchSpec {
+                        family: None,
                         id: "timer".into(),
                         priority: 0,
                         next: "timeout".into(),
@@ -476,15 +518,19 @@ mod runtime {
             assert_eq!(retry(&mut s, 110, "0").unwrap(), "consumed");
             assert!(retry(&mut s, 111, "0").is_err());
             assert_eq!(
-                plan.resume(&s, None, &mut Environment::default()).unwrap(),
+                plan.resume(&s, "reg", None, &mut Environment::default())
+                    .unwrap(),
                 ("first", 90)
             );
             assert!(
-                plan.resume(&s, Some(91), &mut Environment::default())
+                plan.resume(&s, "reg", Some(91), &mut Environment::default())
                     .is_err()
             );
             s.winner.as_mut().unwrap().emission = Some("1".into());
-            assert!(plan.resume(&s, None, &mut Environment::default()).is_err());
+            assert!(
+                plan.resume(&s, "reg", None, &mut Environment::default())
+                    .is_err()
+            );
         }
     }
 }

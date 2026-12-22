@@ -28,9 +28,9 @@ does not imply execution of its general effect form.
 | Request | request, requestRecord | Schedule for receipt-only calls | Scoped two-case serial request with optional public reply | live_serial_effects, live_structured_reply |
 | EmitEvent | emit, emitEvent | Schedule | Bound receipt publication | Outbox and shipping journal, live_serial_effects |
 | SendSignal | sendSignal | Edges | Inbound delivery API only | No general sender, live_serial_waits covers receiver |
-| AwaitMatch | await, awaitMatch | awaitWinner, resumeWait, schedule | Bounded typed signals and timers in serial workflows, simple child waits | PostgreSQL live_await_match, live_serial_waits and ChildWait |
+| AwaitMatch | await, awaitMatch | awaitWinner, resumeWait, schedule | Bounded typed signals, requests and timers in serial workflows, simple child waits | PostgreSQL live_await_match, live_serial_waits and ChildWait |
 | Timer | sleepUntil, timer | resumeWait | Direct input deadline | PostgreSQL timer and child waits, live_serial_waits |
-| Reply | reply | Edges | No general obligation discharge | Codec only |
+| Reply | onRequest, replyWith, reply | Path validation | One typed terminal reply per winning request in a serial workflow | PostgreSQL live_inbound_requests |
 | DurableCut | checkpoint, durableCut | Child wait | Child checkpoint | Child journal, ChildWait |
 | Fork | parallel task groups or scheduled fork | Body and schedule | Structured tasks and shipping | PostgreSQL rounds, live_durable_joins |
 | Join | all, any, required or scheduled join | Body and schedule | Structured quorum and shipping | Round replay, live_durable_joins |
@@ -43,12 +43,18 @@ does not imply execution of its general effect form.
 
 * [DurableMatch](../Examples/DurableMatch.lean) checks priority and both
   identifier tie-breakers. The [PostgreSQL profile](../../rust/RECOVERY.md#bounded-awaitmatch)
-  supports registered one-way inputs with direct flag guards and absolute
+  supports registered signals and requests with direct flag guards and absolute
   timers. It rejects stale and late deliveries, reuses exact duplicates
-  and retains the winning clause and emission. Inbound request obligations,
-  arbitrary guard expressions, pre-registration buffering and alternative
+  and retains the winning clause and emission. Arbitrary guard expressions, pre-registration buffering and alternative
   disposition policies remain outside this profile.
 
+* [DurableInbound](../Examples/DurableInbound.lean) checks the winning
+  request branch, typed responses and missing or repeated discharge.
+  C# checks producer identity, visibility, contract ownership and fork
+  restrictions. This serial profile additionally requires discharge on
+  every authored exit, including failure. It rejects cancellation while
+  a request is owed a reply. The [local reply API](../../rust/RECOVERY.md#inbound-requests-and-replies)
+  exposes the persisted envelope by registration and request emission.
 * [Lean proof fixtures](../Examples/Proofs/Workflow.lean) and
   [codec vectors](../Tests/ProcessCodecs.lean) cover shapes. They do not
   establish behavioral equivalence. [Child waits](../Tests/ChildWait.lean)

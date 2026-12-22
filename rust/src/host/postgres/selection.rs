@@ -94,6 +94,24 @@ impl PostgresApplication {
         Ok(status)
     }
 
+    /// Read a durable response by the exact registration and request emission.
+    /// A pending, superseded or unknown request has no response.
+    /// # Errors
+    /// Reports storage failures while looking up the immutable envelope.
+    pub async fn request_reply(
+        &self,
+        instance: &str,
+        registration: &str,
+        emission: &str,
+    ) -> Result<Option<Json>> {
+        sqlx::query_scalar("SELECT resolution || jsonb_build_object('emissionId',effect)
+            FROM cohesive.effect_outbox CROSS JOIN cohesive.effect_binding
+            WHERE model=$1 AND instance=$2 AND ordinal=0 AND done AND event=to_jsonb('inboundReply'::text)
+            AND resolution->>'registration'=$3 AND resolution->>'requestEmission'=$4")
+            .bind(&self.app.revision).bind(instance).bind(registration).bind(emission)
+            .fetch_optional(&self.pool).await.map_err(database)
+    }
+
     pub(super) async fn wake_matches(
         &self,
         tx: &mut Transaction<'_, Postgres>,
@@ -101,8 +119,10 @@ impl PostgresApplication {
     ) -> Result<()> {
         // Only eligible emissions are buffered. Empty registrations sleep until
         // their first deadline. Read the activation clock after acquiring locks.
-        let select = "SELECT effect,event->'awaitMatch',resolution FROM cohesive.effect_outbox
-            WHERE NOT done AND ordinal=0 AND due_ms IS NOT NULL AND event ? 'awaitMatch'
+        let select = "SELECT effect,event->'awaitMatch',resolution FROM cohesive.effect_outbox q
+            JOIN cohesive.invocations i ON i.instance=q.instance
+            WHERE i.cancel_state='none' AND NOT i.failed AND i.outcome IS NULL
+            AND NOT done AND ordinal=0 AND due_ms IS NOT NULL AND event ? 'awaitMatch'
             AND (due_ms<=$1 OR resolution IS NOT NULL)
             ORDER BY due_ms,effect LIMIT 64 FOR UPDATE SKIP LOCKED";
         let rows =

@@ -398,6 +398,13 @@ def captureRead (name : String) (q : IR.PointRead root) (key : Path i text)
     (direct : field.directName.isSome := by rfl) : Script i r Unit :=
   captureResult name (field.directName.get direct) (.read q key) missing
 
+/-- Branch on a typed value without an implicit terminal failure edge. -/
+def decideBound (test : IR.Expression BoundField .flag) : Script i r Bool :=
+  ⟨fun k label => do
+    let (_, yes) ← k true (label ++ "_yes")
+    let (_, no) ← k false (label ++ "_no")
+    return (label, .boundChoice test yes no)⟩
+
 /-- Specialize the continuation on the two recorded task decisions.
 An adapter error never selects the false branch. -/
 def taskPassed (task : Task i) : Script i r Bool :=
@@ -511,17 +518,50 @@ structure Alternative (i : Shape) (r : EnumSchema) (α : Type) where
   private priority : Int
   private build : String → AwaitSource × Script i r α
 
+private def SignalGuard.path (name : String) : SignalGuard i row → Option ValuePath
+  | .always => none
+  | .payload p h => some {binding := name, fields := [p.directName.get h]}
+  | .input p h => some {fields := [p.directName.get h]}
+
 /-- Bind the selected signal record only within its continuation. -/
 def onSignal (id : String) (priority : Int) (contract : Ref) (row : Shape)
     (run : ResultRef row → Script i r α) (guard : SignalGuard i row := .always)
     (valid : ((Wire.nestedFields row).run {}).toOption.isSome := by rfl) : Alternative i r α :=
   ⟨id, priority, fun name =>
     let fields := (((Wire.nestedFields row).run {}).toOption.get valid).1
-    let condition : Option ValuePath := match guard with
-      | .always => none
-      | .payload p h => some {binding := name, fields := [p.directName.get h]}
-      | .input p h => some {fields := [p.directName.get h]}
-    (.signal ⟨name, contract⟩ fields condition, run ⟨name⟩)⟩
+    (.signal ⟨name, contract⟩ fields (guard.path name), run ⟨name⟩)⟩
+
+/-- One versioned reply contract and its typed terminal payload. -/
+structure ReplyCase where
+  contract : Ref
+  outcome : String
+  row : Shape
+  valid : ((Wire.nestedFields row).run {}).toOption.isSome := by rfl
+
+private def ReplyCase.lower (c : ReplyCase) : Response :=
+  ⟨c.contract, c.outcome, (((Wire.nestedFields c.row).run {}).toOption.get c.valid).1⟩
+
+/-- Only the winning branch receives this handle. The linker checks linear use. -/
+structure ReplyTo (responses : List ReplyCase) where
+  private mk ::
+  private name : String
+
+/-- Accept a request with a finite family of terminal responses. -/
+def onRequest (id : String) (priority : Int) (contract : Ref) (row : Shape)
+    (responses : List ReplyCase) (run : ResultRef row → ReplyTo responses → Script i r α)
+    (guard : SignalGuard i row := .always)
+    (valid : ((Wire.nestedFields row).run {}).toOption.isSome := by rfl) : Alternative i r α :=
+  ⟨id, priority, fun name =>
+    let fields := (((Wire.nestedFields row).run {}).toOption.get valid).1
+    let ticket := name ++ "_reply"
+    (.inbound ⟨name, contract⟩ fields (guard.path name) ticket (responses.map ReplyCase.lower),
+      run ⟨name⟩ ⟨ticket⟩)⟩
+
+/-- Emit one response from the request's declared family and consume the handle. -/
+def replyWith {responses : List ReplyCase} (ticket : ReplyTo responses) (choice : ReplyCase)
+    (value : ResultRef choice.row) (_ : choice ∈ responses := by simp) :
+    Script i r Unit :=
+  step (.reply choice.contract ticket.name {binding := value.name})
 
 /-- An absolute timer competes at its declared priority once due. -/
 def onTimer (id : String) (priority : Int) (due : Path i integer) (run : Script i r α)

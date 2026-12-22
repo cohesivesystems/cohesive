@@ -46,7 +46,7 @@ private def processNames : List Name :=
    ``Process.JoinMode, ``Process.JoinFailure, ``Process.Remaining, ``Process.Arbitration,
    ``Process.Winners, ``Process.JoinPolicy, ``Process.ReadPolicy, ``Process.Trigger,
    ``Process.Compensation, ``Process.Outcome, ``Process.Disposition, ``Process.MissingTarget,
-   ``Process.AwaitSource, ``Process.Clause, ``Process.AwaitPolicy, ``Process.Purpose,
+   ``Process.Response, ``Process.AwaitSource, ``Process.Clause, ``Process.AwaitPolicy, ``Process.Purpose,
    ``Process.Ownership, ``Process.Child, ``Process.PartitionFailure, ``Process.Partitions,
    ``Process.RowOp, ``Process.RowSelection, ``Process.BoundOperand, ``Process.PolicyValue, ``Process.LoopState, ``Process.Recurrence, ``Process.ScheduledBranch, ``Process.Effect,
    ``Process.Recovery, ``Workflow.Iteration, ``Wire.Program.Arg, ``Wire.Program.Task,
@@ -403,7 +403,7 @@ private def declaration (n : Name) : MetaM String := do
   -- checks its own subset before admission.
   if n == ``Wire.Program.Flow then
     ctors := ctors ++ [``Process.Effect.forEachPartition, ``Process.Effect.repeatAcrossActivation, ``Process.Effect.durableCut, ``Process.Effect.timer, ``Process.Effect.awaitMatch,
-      ``Process.Effect.request, ``Process.Effect.emitEvent]
+      ``Process.Effect.request, ``Process.Effect.emitEvent, ``Process.Effect.reply]
   if n == ``Capability && ctors != info.ctors then
     throwError "declare capabilities in wire token order"
   -- Pure placement enums are always string tokens. Discover them from the

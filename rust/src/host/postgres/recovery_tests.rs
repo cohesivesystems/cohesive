@@ -2576,3 +2576,145 @@ async fn live_await_match() {
         "superseded"
     );
 }
+
+#[cfg(unix)]
+#[tokio::test]
+#[ignore = "requires DurableInbound and disposable PostgreSQL"]
+async fn live_inbound_requests() {
+    let url = std::env::var("COHESIVE_STORAGE_TEST_URL").unwrap();
+    let bytes = std::fs::read(std::env::var("COHESIVE_STORAGE_TEST_MODEL").unwrap()).unwrap();
+    let original = serde_json::from_slice::<Json>(&bytes).unwrap()["model"].take();
+    load(&original).unwrap();
+    for fault in [
+        "success",
+        "failure",
+        "duplicate",
+        "wrong ticket",
+        "contract",
+        "shape",
+        "missing",
+        "outside",
+    ] {
+        let mut spec = original.clone();
+        let flow = &mut spec["program"]["workflows"][0][1];
+        let blocks = &mut flow["continuations"];
+        let reply = blocks[0][1]["boundChoice"][1].clone();
+        match fault {
+            "success" | "failure" => {
+                let (arm, index) = if fault == "success" { (1, 2) } else { (2, 1) };
+                let exit = blocks.as_array_mut().unwrap().remove(index);
+                blocks[0][1]["boundChoice"][arm] = exit[1].clone();
+            }
+            "duplicate" | "outside" => {
+                let index = if fault == "duplicate" { 2 } else { 3 };
+                let old = blocks[index][1].take();
+                blocks[index][1] = reply;
+                blocks[index][1]["reply"]["next"]["target"] = json!("after");
+                blocks.as_array_mut().unwrap().push(json!(["after", old]));
+            }
+            "wrong ticket" => {
+                blocks[0][1]["boundChoice"][1]["reply"]["obligation"] = json!("missing")
+            }
+            "contract" => {
+                blocks[0][1]["boundChoice"][1]["reply"]["contract"]["revision"] = json!(2)
+            }
+            "shape" => {
+                flow["entry"]["awaitMatch"]["clauses"][0]["source"]["inbound"]["responses"][0]["payload"]
+                    [0][1] = json!("integer")
+            }
+            _ => {
+                flow["entry"]["awaitMatch"]["clauses"][0]["source"]["inbound"]["responses"] =
+                    json!([])
+            }
+        }
+        assert!(load(&spec).is_err(), "accepted {fault}");
+    }
+    let open = || {
+        PostgresDeployment::load(&bytes)
+            .unwrap()
+            .connect(&url)
+            .unwrap()
+    };
+    let db = open();
+    db.initialize_json(br#"{"orders":[],"inventory":[],"reservations":[]}"#)
+        .await
+        .unwrap();
+    db.install_effects(br#"{"maxAttempts":1,"initialDelayMs":1,"maxDelayMs":1,"retryable":[]}"#)
+        .await
+        .unwrap();
+    let mut tx = db.pool.begin().await.unwrap();
+    let now = super::waits::now_ms(&mut tx).await.unwrap();
+    tx.rollback().await.unwrap();
+    let contract = ("approval/check", 1);
+    for (case, approved) in [("accepted", true), ("refused", false), ("timeout", false)] {
+        let due = if case == "timeout" {
+            now
+        } else {
+            now + 120_000
+        };
+        let Admission::Accepted(id) = db
+            .admit_workflow("approve", case, json!({"dueAt":due,"eligible":true}))
+            .await
+            .unwrap()
+        else {
+            panic!()
+        };
+        assert!(db.dispatch_pending().await.unwrap());
+        let reg = db.await_registration(&id).await.unwrap().unwrap();
+        let body = json!({"approved":approved});
+        db.deliver_interaction(&id, &reg, contract, "z", json!({"approved":!approved}))
+            .await
+            .unwrap();
+        db.deliver_interaction(&id, &reg, contract, "a", body.clone())
+            .await
+            .unwrap();
+        db.wake_due().await.unwrap();
+        assert!(db.request_reply(&id, &reg, "a").await.unwrap().is_none());
+        if case == "timeout" {
+            assert!(db.dispatch_pending().await.unwrap());
+            assert!(db.request_reply(&id, &reg, "a").await.unwrap().is_none());
+            assert!(
+                matches!(db.workflow_status(&id).await.unwrap(),Some(WorkflowStatus::Completed(v)) if v=="Expired")
+            );
+            continue;
+        }
+        assert!(db.cancel_workflow(&id, "cancel", "operator").await.is_err());
+        let restarted = open();
+        assert!(restarted.dispatch_pending().await.unwrap());
+        restarted.pool.close().await;
+        let response = db.request_reply(&id, &reg, "a").await.unwrap().unwrap();
+        assert_eq!(response["requestEmission"], "a");
+        assert_eq!(
+            response["requestContract"],
+            json!({"id":contract.0,"revision":1})
+        );
+        assert_eq!(
+            response["contract"],
+            json!({"id":format!("approval/{case}"),"revision":1})
+        );
+        assert_eq!(response["outcome"], case);
+        assert_eq!(response["payload"], body);
+        assert!(response["emissionId"].as_str().is_some_and(opaque));
+        assert!(db.request_reply(&id, &reg, "z").await.unwrap().is_none());
+        assert!(db.request_reply(&id, "wrong", "a").await.unwrap().is_none());
+        assert_eq!(
+            db.deliver_interaction(&id, &reg, contract, "a", body)
+                .await
+                .unwrap(),
+            "consumed"
+        );
+        assert!(db.dispatch_pending().await.unwrap());
+        let status = db.workflow_status(&id).await.unwrap();
+        if approved {
+            assert!(matches!(status,Some(WorkflowStatus::Completed(v)) if v=="Approved"))
+        } else {
+            assert!(matches!(status, Some(WorkflowStatus::Failed)))
+        }
+        assert_eq!(
+            db.request_reply(&id, &reg, "a").await.unwrap(),
+            Some(response)
+        );
+        assert!(db.claim_effect(5000).await.unwrap().is_none());
+        assert!(!db.dispatch_pending().await.unwrap());
+    }
+}

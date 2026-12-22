@@ -88,6 +88,8 @@ private structure ContractUse where
   targets : List String := []
   forks : List (String × List String × IR.Process.WorkLimits) := []
   joins : Nat := 0
+  tickets : List String := []
+  replies : Bool := false
 
 private abbrev FlowM := StateT ContractUse (Except String)
 
@@ -265,8 +267,14 @@ where
 private def linkEffect (input : Shape) (scope : Scope) (spec : IR.Process.Effect) :
     FlowM (IR.Process.Flow result) := do
   if scope.context != .request then throw "row actions cannot suspend"
+  if let .reply .. := spec then modify fun s => {s with replies := true}
   if let .awaitMatch clauses _ := spec then
     for clause in clauses do
+      if let .inbound _ fields _ ticket responses := clause.source then
+        if (← get).tickets.contains ticket then throw "duplicate obligation producer"
+        modify fun s => {s with tickets := ticket :: s.tickets}
+        ofExcept (checkReply IR.Process.replyDepth fields)
+        for response in responses do ofExcept (checkReply IR.Process.replyDepth response.payload)
       if let .signal _ fields _ := clause.source then
         ofExcept (checkReply IR.Process.replyDepth fields)
   if let .request _ _ _ _ branches := spec then
@@ -416,6 +424,51 @@ private def flow (symbols : Symbols) (scope : Scope) :
 private def workflowSymbol (doc : IR.Process.Document) : Symbol :=
   ⟨doc.target, .workflow doc.definition⟩
 
+private abbrev Debts := List (String × List IR.Process.Response)
+
+-- Each alternative owns its obligations independently. A missing task result
+-- can exit immediately, so a live obligation cannot cross that edge.
+private def replyEdges (live : Debts) :
+    IR.Process.Flow r → Except String (List (String × Debts))
+  | .done _ | .fail _ | .advance => do
+    unless live.isEmpty do throw "exit with undischarged reply obligation"
+    return []
+  | .choice _ yes no | .boundChoice _ yes no | .matchText _ _ yes no
+  | .perform _ yes no => do
+    return (← replyEdges live yes) ++ (← replyEdges live no)
+  | .fork _ _ _ yes no => do
+    unless live.isEmpty do throw "cannot fork a reply obligation"
+    return (← replyEdges live yes) ++ (← replyEdges live no)
+  | .performInto _ _ next _ => do
+    unless live.isEmpty do throw "missing result can exit before reply"
+    return [(next.target, live)]
+  | .effect (.awaitMatch clauses _) => clauses.mapM fun c =>
+    match c.source with
+    | .inbound _ _ _ ticket responses => pure (c.next.target, (ticket, responses) :: live)
+    | _ => pure (c.next.target, live)
+  | .effect (.reply contract ticket payload next) => do
+    let some choices := live.lookup ticket | throw "unavailable or discharged reply obligation"
+    unless choices.any (·.contract == contract) && payload.fields.isEmpty && next.output.isNone do
+      throw "unexpected reply contract or projection"
+    return [(next.target, live.filter (·.1 != ticket))]
+  | .effect e => do
+    unless live.isEmpty || (e matches .timer ..) || (e matches .durableCut ..) do
+      throw "external work cannot take ownership of a pending reply"
+    return (← e.edges).map fun k => (k.target, live)
+  | _ => throw "expected finite serial reply flow"
+
+private def checkReplies (entry : IR.Process.Flow r) (blocks : List (String × IR.Process.Flow r)) :
+    Except String Unit := do
+  let mut pending ← replyEdges [] entry
+  let mut seen : Std.TreeSet String := {}
+  for _ in [:blocks.length] do
+    let (label, live) :: rest := pending | break
+    if seen.contains label then throw "cyclic or shared reply continuation"
+    seen := seen.insert label
+    let some block := blocks.lookup label | throw "unknown reply continuation"
+    pending := (← replyEdges live block) ++ rest
+  unless pending.isEmpty && seen.size == blocks.length do throw "invalid reply flow"
+
 private def lowerWorkflow (symbols : Symbols) :
     Workflow.Packed → Except String (IR.Process.Document × List Symbol)
   | .pack (input := input) (result := result) w => do
@@ -463,6 +516,7 @@ private def lowerWorkflow (symbols : Symbols) :
       throw s!"{w.id}: invalid workflow inputs"
     unless (result.cases.map Prod.fst).mergeSort == use.outcomes.eraseDups.mergeSort do
       throw s!"{w.id}: every workflow result case must occur in the body"
+    if use.replies || !use.tickets.isEmpty then checkReplies entry blocks.toList
     let body ← definition input result entry blocks.toList w.durability w.recovery w.finalizer w.atomicIsolation?
     if let some timeout := w.finalizerTimeoutMs? then
       let some child := w.finalizer | throw "missing cancellation finalizer"

@@ -133,6 +133,7 @@ pub(super) struct Environment<T = ()> {
     pub(super) layout: Shape,
     values: Vec<T>,
     receipts: BTreeMap<String, (Target, T)>,
+    pub(super) obligations: BTreeMap<String, inbound::Obligation>,
 }
 
 impl<T> Default for Environment<T> {
@@ -141,6 +142,7 @@ impl<T> Default for Environment<T> {
             layout: Shape(vec![]),
             values: vec![],
             receipts: BTreeMap::new(),
+            obligations: BTreeMap::new(),
         }
     }
 }

@@ -451,8 +451,8 @@ impl PostgresApplication {
             application::{Activation, MAX_BLOCKS, Saved, Serial},
             journal::Pending,
         };
-        let rows = sqlx::query_as::<_, (i64, i64, Json, Json, Option<bool>)>(
-            "SELECT step,history_index,event,resolution,enabled FROM cohesive.effect_outbox
+        let rows = sqlx::query_as::<_, (i64, i64, Json, Json, Option<bool>, String)>(
+            "SELECT step,history_index,event,resolution,enabled,effect FROM cohesive.effect_outbox
                 WHERE instance=$1 AND ordinal=0 AND done ORDER BY step LIMIT $2",
         )
         .bind(instance)
@@ -461,7 +461,7 @@ impl PostgresApplication {
         .await
         .map_err(database)?;
         let mut effects = Vec::new();
-        for (step, prefix, mut work, action, enabled) in rows {
+        for (step, prefix, mut work, action, enabled, registration) in rows {
             if step != effects.len() as i64 {
                 return Err(TaskError::Deferred("missing serial effect".into()));
             }
@@ -480,9 +480,11 @@ impl PostgresApplication {
                         }
                         Saved::Repeat(action)
                     }
+                    None if work == "inboundReply" => Saved::Reply(action),
                     None if work.get("awaitMatch").is_some() => Saved::Match(
                         serde_json::from_value(work["awaitMatch"].take())
                             .map_err(|e| e.to_string())?,
+                        registration,
                         serde_json::from_value(action).map_err(|e| e.to_string())?,
                     ),
                     None => Saved::Call(
@@ -516,17 +518,22 @@ impl PostgresApplication {
                 Box::pin(self.drive_children(instance, replay, &round)).await?;
                 Ok(None)
             }
-            Ok(Activation::Repeat(checkpoint)) => {
+            Ok(cut @ (Activation::Repeat(_) | Activation::Reply(_))) => {
+                let (event, checkpoint) = match cut {
+                    Activation::Repeat(value) => ("repeatAcrossActivation", value),
+                    Activation::Reply(envelope) => ("inboundReply", envelope),
+                    _ => unreachable!(),
+                };
                 if position() < replay.saved.len() {
                     return Err(TaskError::Deferred(
-                        "workflow observation past recurrence".into(),
+                        "workflow observation past internal cut".into(),
                     ));
                 }
                 // A completed internal cut is immediately runnable on the next
                 // dispatch. It can never be claimed by an external worker.
                 let insert = "INSERT INTO cohesive.effect_outbox
                     (instance,step,ordinal,event,history_index,resolution,done,ready_at)
-                    SELECT instance,$2,0,to_jsonb('repeatAcrossActivation'::text),$3,$4,true,NULL
+                    SELECT instance,$2,0,to_jsonb($5::text),$3,$4,true,NULL
                     FROM cohesive.invocations WHERE instance=$1 AND outcome IS NULL AND NOT failed
                     AND jsonb_array_length(history)=$3::bigint ON CONFLICT DO NOTHING";
                 let written = sqlx::query(insert)
@@ -534,11 +541,12 @@ impl PostgresApplication {
                     .bind(effects.len() as i64)
                     .bind(position() as i64)
                     .bind(Payload(checkpoint))
+                    .bind(event)
                     .execute(&self.pool)
                     .await
                     .map_err(database)?;
                 if written.rows_affected() != 1 {
-                    return Err(TaskError::Deferred("concurrent recurrence".into()));
+                    return Err(TaskError::Deferred("concurrent internal cut".into()));
                 }
                 Ok(None)
             }

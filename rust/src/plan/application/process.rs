@@ -10,6 +10,7 @@ mod joins;
 mod partitions;
 #[cfg(all(feature = "databases", unix))]
 pub(crate) use partitions::ChildRound;
+mod inbound;
 mod recurrence;
 mod reply;
 use joins::RoundPolicy;
@@ -105,6 +106,7 @@ pub(in crate::plan) fn dependencies(
                 return visit(no, calls);
             }
             Flow::Request { .. }
+            | Flow::Reply { .. }
             | Flow::EmitEvent { .. }
             | Flow::RepeatAcrossActivation(_)
             | Flow::DurableCut { .. }
@@ -719,7 +721,7 @@ impl<'a> Compiler<'a> {
                     self.input, effect,
                 )?)));
             }
-            effect @ (Flow::Request { .. } | Flow::EmitEvent { .. }) => {
+            effect @ (Flow::Reply { .. } | Flow::Request { .. } | Flow::EmitEvent { .. }) => {
                 if self.scope != Scope::Request || self.active.is_some() {
                     return Err("external effect requires a serial durable workflow".into());
                 }
