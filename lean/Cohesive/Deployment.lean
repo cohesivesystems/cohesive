@@ -167,8 +167,11 @@ structure Admission where
 /-- Read a nullable precise column, scaling the original whole value until converted.
 The table owner remains responsible for synchronizing both writers. -/
 structure ScaledRead where
+  /-- Integer field backed by the original whole-unit column. -/
   field : String
+  /-- Nullable physical column containing the converted quantity, when known. -/
   precise : String
+  /-- Positive number of precise units per original unit. -/
   factor : Nat
   deriving Lean.ToJson
 
@@ -181,6 +184,7 @@ structure ReadTable where
   table : String
   /-- Nonempty unique tuple of direct text columns, also the source order. -/
   keys : List String
+  /-- Optional precise read with checked fallback to the original column. -/
   scaled? : Option ScaledRead := none
   deriving Lean.ToJson
 

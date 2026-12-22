@@ -40,14 +40,18 @@ pub trait PageDestination: Sync {
 
 /// A bounded source pass. All known keys count, including clean and retired ones.
 pub struct PageBatch {
+    /// Known keys paired with a flag indicating pending work.
     pub keys: Vec<(String, bool)>,
+    /// Maximum number of keys admitted in this pass.
     pub limit: u64,
+    /// Prepare and promote a staging generation, including clean keys.
     pub initial: bool,
+    /// Positive attempt version allocated by the source for every replacement.
     pub version: i64,
 }
 
 impl PageBatch {
-    /// Stream one page at a time, then fence the source before promotion and
+    /// Deliver bounded batches, then fence the source before promotion and
     /// checkpoint. The fence must remain held until the checkpoint commits.
     /// Dropping the supplied transaction must leave progress unchanged.
     /// # Errors

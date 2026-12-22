@@ -4706,26 +4706,37 @@ pub(crate) mod infra {
         pub(crate) scaled: Option<ScaledRead>,
     }
 
+    #[doc = "Guarantees concern observable behavior across restart, not SQL features."]
     #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
     pub enum PageSourceGuarantee {
+        #[doc = "Serialize both writers and the conditional backfill on a logical record."]
         #[serde(rename = "atomicCorrection")]
         AtomicCorrection,
+        #[doc = "Resolve dependencies by key or equivalent bounded access."]
         #[serde(rename = "boundedLookup")]
         BoundedLookup,
+        #[doc = "Capture committed changes durably, including deletion and rollback semantics."]
         #[serde(rename = "committedCapture")]
         CommittedCapture,
+        #[doc = "Assemble one complete page at a consistent source version."]
         #[serde(rename = "consistentPage")]
         ConsistentPage,
+        #[doc = "Checked signed 64-bit arithmetic with exact integral representation."]
         #[serde(rename = "exactScale")]
         ExactScale,
+        #[doc = "A stale worker cannot clear newer work, including after an external ACK."]
         #[serde(rename = "fencedProgress")]
         FencedProgress,
+        #[doc = "Remember previously published keys even after their last member moves."]
         #[serde(rename = "persistentKeys")]
         PersistentKeys,
+        #[doc = "Derive both affected keys for moves, even for concurrent changes to a parent."]
         #[serde(rename = "previousAndCurrentKeys")]
         PreviousAndCurrentKeys,
+        #[doc = "Restart safely from durable partial conversion in bounded transactions."]
         #[serde(rename = "resumableBatches")]
         ResumableBatches,
+        #[doc = "Detect an explicit legacy assignment even when the display value repeats."]
         #[serde(rename = "writerIntent")]
         WriterIntent,
     }

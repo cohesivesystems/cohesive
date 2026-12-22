@@ -254,7 +254,7 @@ private def member (owner : Name) (name : Name) (ty : String) (vis : String) : S
   let label := if positional owner then "" else ident ++ ": "
   return attrs ++ vis ++ label ++ ty ++ ","
 
--- Downstream feed readers exchange these two generated types directly.
+-- Public adapter contracts carry the Lean documentation into Rust.
 private def exposed (n : Name) := [``Cohesive.Infra.PageSourceGuarantee, ``Wire.Runtime.ChangeFeedCursor, ``Wire.Runtime.RootedChange].contains n
 
 private def rustDoc (env : Environment) (n : Name) : MetaM String := do
@@ -475,8 +475,12 @@ private def declaration (n : Name) : MetaM String := do
     else if nativeName n then "#[serde(deny_unknown_fields)]\n" else ""
   let reader ← if token then tokenReader n ctors else pure ""
   let vis := if exposed n then "pub" else if n == ``Cohesive.Storage.ImportField then "pub(in crate::plan)" else "pub(crate)"
-  return derives n ++ attr ++ vis ++ " enum " ++ name ++ " {\n" ++
-    String.intercalate "\n" (← ctors.mapM (variant n)) ++ "\n}\n" ++ reader
+  let doc ← if exposed n then rustDoc env n else pure ""
+  let cases ← ctors.mapM fun ctor => do
+    let description ← if exposed n then rustDoc env ctor else pure ""
+    return description ++ (← variant n ctor)
+  return doc ++ derives n ++ attr ++ vis ++ " enum " ++ name ++ " {\n" ++
+    String.intercalate "\n" cases ++ "\n}\n" ++ reader
 
 -- Frame syntax and bounds cross the same generation boundary as JSON fields.
 private def frameConstants : String :=

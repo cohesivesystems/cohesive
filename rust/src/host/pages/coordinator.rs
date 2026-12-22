@@ -6,23 +6,31 @@ use serde_json::Value;
 /// One consistent projection input with the exclusive right or revision
 /// needed to commit it. Dropping the writer must leave work pending.
 pub struct PageSnapshot<W> {
+    /// Stable page identity to replace, even if projection yields no rows.
     pub key: String,
+    /// Source partition for the admitted query.
     pub partition: String,
+    /// Complete input records for this key at the acquired revision.
     pub rows: Value,
+    /// Commit handle tied to the same revision as the inputs.
     pub writer: W,
 }
 
 /// Only a proven source checkpoint conflict is retryable. External writes may already be visible.
 #[derive(Debug, PartialEq, Eq)]
 pub enum PageCommit {
+    /// The source acknowledged the replacement and its checkpoint.
     Applied,
+    /// The revision changed before commit. Reacquire the snapshot before retrying.
     Conflict,
 }
 
 /// Replace one complete page and retire only its observed work atomically.
 /// An unknown commit outcome is an error, never a conflict.
 pub trait PageWriter {
+    /// Adapter failure, including uncertain commit outcomes.
     type Error;
+    /// Commit this replacement against the acquired source revision.
     fn commit(
         self,
         key: String,
@@ -33,10 +41,13 @@ pub trait PageWriter {
 /// Acquire the next pending key and its input in a consistent source snapshot.
 /// The writer may borrow a transaction from the source until commit or drop.
 pub trait PageSource {
+    /// Source error type that also accepts evaluation diagnostics.
     type Error: From<String>;
+    /// Single-use commit handle for the lifetime of the acquired snapshot.
     type Writer<'a>: PageWriter<Error = Self::Error> + Send
     where
         Self: 'a;
+    /// Read the next complete snapshot, returning None when no work is pending.
     fn acquire(
         &mut self,
     ) -> impl Future<Output = Result<Option<PageSnapshot<Self::Writer<'_>>>, Self::Error>> + Send;
@@ -47,7 +58,9 @@ pub trait PageSource {
 /// when productive, plus one final check for exhaustion or contention.
 #[derive(Clone, Copy)]
 pub struct PageSchedule {
+    /// Upper limit on acknowledged page replacements.
     pub max_commits: std::num::NonZeroUsize,
+    /// Maximum number of fresh acquisitions after a revision conflict.
     pub max_conflicts: usize,
 }
 
@@ -64,8 +77,11 @@ impl Default for PageSchedule {
 /// explicit empty read sets idle. Concurrent arrivals can make it stale.
 #[derive(Default, Debug, PartialEq, Eq, serde::Serialize)]
 pub struct PageProgress {
+    /// Number of acknowledged page commits.
     pub completed: usize,
+    /// Number of observed source revision conflicts.
     pub conflicts: usize,
+    /// Whether the final acquisition found no pending work.
     pub idle: bool,
 }
 
