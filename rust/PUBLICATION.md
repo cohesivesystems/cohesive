@@ -309,8 +309,16 @@ logs an error. Size the deployment before use.
 Use one synchronous PostgreSQL authority, one serving process and one
 exclusively owned Elasticsearch alias. Supply `COHESIVE_RESOURCE_search`
 as a loopback port and the coordinator as usual. The conformance adapter
-uses the existing bounded system curl transport, with a 1.2 second timeout
-and 4 MiB response limit. This profile has no credentials or TLS. Use an
+uses pooled in-process HTTP/1 with no proxy, redirect or automatic retry,
+a 1.2 second request deadline and a 4 MiB response limit per request.
+The coordinator retains at most 32 projected pages at once and honors
+smaller destination limits. Elasticsearch sends up to 32 replacements
+per bulk request with at most 1 MiB of encoded NDJSON. A larger individual
+page uses a separate versioned PUT under the original page limit.
+Bulk success requires matching ordered item acknowledgments for every
+generation, ID and version with no failed shards. A partial or ambiguous
+outcome can leave visible writes but cannot advance progress. Replay
+uses a fresh higher external version. This profile has no credentials or TLS. Use an
 isolated test cluster. The generation stores documents for realtime GET by
 ID, with field indexing disabled. Full-text queries are outside this profile.
 

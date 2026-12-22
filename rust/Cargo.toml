@@ -6,8 +6,8 @@ publish = false
 
 [features]
 default = ["host"]
-host = ["dep:axum", "dep:tokio", "dep:futures-util"]
-databases = ["host", "dep:hyper", "dep:hyper-util", "dep:sqlx", "dep:hmac", "dep:cursor-sha2"]
+host = ["dep:hyper-util", "dep:http-body-util", "dep:axum", "dep:tokio", "dep:futures-util"]
+databases = ["host", "dep:hyper", "dep:sqlx", "dep:hmac", "dep:cursor-sha2"]
 mongodb = ["databases", "dep:mongodb"]
 
 [[bin]]
@@ -19,6 +19,7 @@ name = "cohesive-runtime"
 required-features = ["host"]
 
 [dependencies]
+http-body-util = { version = "0.1", optional = true }
 # BSON 2 enables serde_json/preserve_order globally and changes query fingerprints.
 mongodb = { version = "3", optional = true, default-features = false, features = ["compat-3-3-0", "rustls-tls", "bson-3"] }
 serde = { version = "1", features = ["derive"] }
@@ -27,7 +28,7 @@ sha2 = "0.10"
 cursor-sha2 = { package = "sha2", version = "0.11", default-features = false, optional = true }
 hmac = { version = "0.13", optional = true }
 hyper = { version = "1.13.1", optional = true, default-features = false, features = ["client", "http1"] }
-hyper-util = { version = "0.1.22", optional = true, default-features = false, features = ["tokio"] }
+hyper-util = { version = "0.1.22", optional = true, default-features = false, features = ["client-legacy", "http1", "tokio"] }
 axum = { optional = true, version = "0.8", default-features = false, features = ["http1", "tokio"] }
 tokio = { optional = true, version = "1", features = ["macros", "rt-multi-thread", "time", "sync"] }
 sqlx = { optional = true, version = "0.9.1", default-features = false, features = ["runtime-tokio", "tls-rustls-ring-native-roots", "postgres", "sqlite-bundled", "json"] }

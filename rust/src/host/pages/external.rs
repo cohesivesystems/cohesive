@@ -16,6 +16,24 @@ pub trait PageDestination: Sync {
         body: Value,
         version: i64,
     ) -> impl Future<Output = Result<(), String>> + Send;
+    /// Maximum projected pages to retain together. Existing sinks stay single-page.
+    fn batch_size(&self) -> usize {
+        1
+    }
+
+    /// Success acknowledges every page. Failure leaves the whole pass pending.
+    fn replace_batch(
+        &self,
+        pages: Vec<(String, Value)>,
+        version: i64,
+    ) -> impl Future<Output = Result<(), String>> + Send {
+        async move {
+            for (key, body) in pages {
+                self.replace(&key, body, version).await?;
+            }
+            Ok(())
+        }
+    }
     /// Make the staged generation readable. Must be idempotent after reply loss.
     fn promote(&self) -> impl Future<Output = Result<(), String>> + Send;
 }
@@ -57,12 +75,22 @@ impl PageBatch {
         if self.initial {
             destination.prepare().await?;
         }
+        let width = destination.batch_size().clamp(1, 32);
+        let mut pending = Vec::with_capacity(width);
         for (key, dirty) in self.keys {
             if self.initial || dirty {
                 let (next, body) = project(transaction, key.clone()).await?;
                 transaction = next;
-                destination.replace(&key, body, self.version).await?;
+                pending.push((key, body));
+                if pending.len() == width {
+                    destination
+                        .replace_batch(std::mem::take(&mut pending), self.version)
+                        .await?;
+                }
             }
+        }
+        if !pending.is_empty() {
+            destination.replace_batch(pending, self.version).await?;
         }
         let Some(transaction) = fence(transaction).await? else {
             return Ok(PageCommit::Conflict);
