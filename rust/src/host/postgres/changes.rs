@@ -250,7 +250,7 @@ impl PostgresApplication {
         self.streams()[slot].view.subscriber()
     }
 
-    fn consumer_name(&self, consumer: Consumer) -> String {
+    pub(super) fn consumer_name(&self, consumer: Consumer) -> String {
         match consumer {
             Consumer::Pages => "pages".into(),
             Consumer::Stream(slot) => format!("stream:{}", self.subscriber_id(slot)),
@@ -472,6 +472,16 @@ impl PostgresApplication {
                     ("flow_input".into(), "jsonb", false),
                     ("flow_result".into(), "jsonb", false),
                 ],
+            )
+            .await?;
+        }
+        if self.deployment.as_ref().is_some_and(|b| b.uses_windows()) {
+            super::qualification::verify_table(
+                tx,
+                "cohesive",
+                "consumer_control",
+                vec!["consumer".into()],
+                vec![("watermark_ms".into(), "int8")],
             )
             .await?;
         }

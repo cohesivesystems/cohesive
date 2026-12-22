@@ -600,15 +600,23 @@ def withScan (base : Channel.Variant) : Channel.Variant := { base with
   evidence := ⟨"postgres/transaction", 3⟩
   facilities := base.facilities ++ [.atomicScanCheckpoint] }
 
+/-- Retain only live cells while keeping durable occurrence evidence. -/
+def withWindows (base : Channel.Variant) : Channel.Variant :=
+  let scan := withScan base
+  { scan with
+    target := ⟨scan.target.id ++ "/windows", 1⟩
+    evidence := ⟨"postgres/transaction", 4⟩
+    facilities := scan.facilities ++ [.atomicWindowEviction] }
+
 /-- Select the least demanding coherent configuration for the process engine.
 No global ordering, protocol duplicate suppression or timed history. -/
 def retainedChannel (engine : ProcessExecution) : Channel := {
-  target := ⟨"postgres/flows", 4⟩
+  target := ⟨"postgres/flows", 5⟩
   payload := .invocation
   variants := let base := match engine with
       | .hostLocal => retainedCommands
       | .postgresJournal .. | .postgresReceiptJournal .. => retainedVariant
-    [base, withScan base] }
+    [base, withScan base, withWindows base] }
 
 -- A new commit can publish another event. Until feedback has an explicit
 -- progress rule, remove directions reachable only from outside the remaining

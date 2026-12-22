@@ -456,3 +456,140 @@ async fn live_keyed_scan() {
         .unwrap();
     assert!(db.verify().await.unwrap_err().contains("flow_cells"));
 }
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL from fulfillment/check.py"]
+async fn live_event_windows() {
+    const PRIMARY: &str = "restock/minutes";
+    let url = std::env::var("COHESIVE_STORAGE_TEST_URL").unwrap();
+    let bytes = std::fs::read(std::env::var("COHESIVE_STORAGE_TEST_MODEL").unwrap()).unwrap();
+    let spec: Json = serde_json::from_slice(&bytes).unwrap();
+    let mut unsupported = spec.clone();
+    unsupported["flows"][0]["realization"]["variant"] =
+        serde_json::from_str(infra::SCAN_VARIANT).unwrap();
+    assert!(
+        load(&unsupported)
+            .err()
+            .unwrap()
+            .contains("channel or evidence mismatch")
+    );
+    let connect = || load(&spec).unwrap().connect(&url).unwrap();
+    let db = connect();
+    db.initialize_json(
+        br#"{
+        "orders": [], "reservations": [],
+        "inventory": [{"sku":"sku","available":100},{"sku":"other","available":100}],
+        "planning": [{"sku":"sku"},{"sku":"other"}]
+    }"#,
+    )
+    .await
+    .unwrap();
+    db.verify().await.unwrap();
+    let counts = async |db: &PostgresApplication| {
+        sqlx::query_as::<_, (i64, i64, i64, i64)>(
+            "SELECT (SELECT count(*) FROM cohesive.flow_cells WHERE subscriber=$1),
+                    (SELECT count(*) FROM cohesive.flow_cells WHERE subscriber<>$1),
+                    count(scan_cell), count(*) FILTER (WHERE flow_result->>'result'='late')
+             FROM cohesive.stream_receipts WHERE subscriber=$1",
+        )
+        .bind(PRIMARY)
+        .fetch_one(&db.pool)
+        .await
+        .unwrap()
+    };
+    let reserve =
+        async |db: &PostgresApplication, id: &str, sku: &str, quantity: i64, time: i64| {
+            db.command_once(
+                id,
+                "takeAt",
+                sku,
+                json!({"quantity":quantity, "occurredMs":time}),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        };
+    reserve(&db, "first", "sku", 6, 59999).await;
+    assert!(
+        db.advance_watermark(PRIMARY, 65000)
+            .await
+            .unwrap_err()
+            .contains("pending")
+    );
+    reserve(&db, "second", "sku", 7, 60000).await;
+    reserve(&db, "third", "other", 4, 0).await;
+    while db.deliver(0).await.unwrap() {}
+    while db.deliver(1).await.unwrap() {}
+    assert_eq!(db.advance_watermark(PRIMARY, 64999).await.unwrap(), 0);
+    reserve(&db, "delayed", "sku", 4, 59000).await;
+    assert!(db.deliver(0).await.unwrap());
+    assert_eq!(
+        db.get("demand", "sku").await.unwrap().unwrap()["lastUnits"],
+        10
+    );
+    assert_eq!(counts(&db).await, (3, 3, 4, 0));
+
+    // A corrupted open checkpoint must not be retired as an earlier bucket.
+    let move_start = async |from: i64, to: i64| {
+        let result = sqlx::query(
+            "UPDATE cohesive.flow_cells SET checkpoint=jsonb_set(checkpoint,'{startMs}',to_jsonb($3::bigint))
+             WHERE subscriber=$1 AND (checkpoint->>'startMs')::bigint=$2"
+        ).bind(PRIMARY).bind(from).bind(to).execute(&db.pool).await.unwrap();
+        assert_eq!(result.rows_affected(), 1);
+    };
+    move_start(60000, 1).await;
+    assert!(
+        db.advance_watermark(PRIMARY, 65001)
+            .await
+            .unwrap_err()
+            .contains("23503")
+    );
+    assert_eq!(counts(&db).await, (3, 3, 4, 0));
+    move_start(1, 60000).await;
+
+    // Fail the final progress write after detaching the receipts and deleting cells.
+    sqlx::query("ALTER TABLE cohesive.consumer_control ADD CONSTRAINT fault CHECK (watermark_ms < 65000) NOT VALID")
+        .execute(&db.pool).await.unwrap();
+    assert!(
+        db.advance_watermark(PRIMARY, 65000)
+            .await
+            .unwrap_err()
+            .contains("23514")
+    );
+    assert_eq!(counts(&db).await, (3, 3, 4, 0));
+    sqlx::query("ALTER TABLE cohesive.consumer_control DROP CONSTRAINT fault")
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    let (a, b) = tokio::join!(
+        db.advance_watermark(PRIMARY, 65000),
+        db.advance_watermark(PRIMARY, 65000)
+    );
+    assert_eq!(a.unwrap() + b.unwrap(), 2);
+    assert_eq!(counts(&db).await, (1, 3, 1, 0));
+    db.pool.close().await;
+
+    let db = connect();
+    db.verify().await.unwrap();
+    assert!(db.advance_watermark(PRIMARY, 64999).await.is_err());
+    // Replaying an exact occurrence after retirement must preserve its outcome.
+    sqlx::query("INSERT INTO cohesive.stream_pending SELECT stream,id,subscriber FROM cohesive.stream_receipts WHERE subscriber=$1")
+        .bind(PRIMARY).execute(&db.pool).await.unwrap();
+    while db.deliver(0).await.unwrap() {}
+    assert_eq!(counts(&db).await, (1, 3, 1, 0));
+    reserve(&db, "late", "sku", 11, 1).await;
+    assert!(db.deliver(0).await.unwrap());
+    assert_eq!(counts(&db).await, (1, 3, 1, 1));
+    assert_eq!(
+        db.get("demand", "sku").await.unwrap().unwrap()["lastUnits"],
+        10
+    );
+    reserve(&db, "next", "sku", 4, 60001).await;
+    assert!(db.deliver(0).await.unwrap());
+    assert_eq!(
+        db.get("demand", "sku").await.unwrap().unwrap()["lastUnits"],
+        11
+    );
+    assert_eq!(db.advance_watermark(PRIMARY, 125000).await.unwrap(), 1);
+    assert_eq!(counts(&db).await, (0, 3, 0, 1));
+}

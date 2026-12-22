@@ -30,7 +30,8 @@ private def names : List Name :=
    ``Wire.Kind, ``Wire.Layout, ``Cohesive.EnumSchema, ``Cohesive.Bounds,
    ``Cohesive.Refinement, ``Wire.Refinements, ``Wire.Entity, ``Wire.Reference,
    ``Wire.Domain, ``Wire.Read, ``Wire.Expr, ``Wire.Outputs, ``Wire.Emission,
-   ``Wire.Selection, ``Wire.KeyedScan, ``Wire.ComputationSpec, ``Wire.ScanCheckpoint, ``Wire.ScanRequest, ``Wire.ScanResult,
+   ``Wire.Selection, ``Wire.Tumbling, ``Wire.KeyedScan, ``Wire.ComputationSpec, ``Wire.ScanCheckpoint, ``Wire.ScanRequest, ``Wire.ScanResult,
+   ``Wire.WindowUpdate, ``Wire.WindowResult,
    ``Wire.Body, ``Transition.Trigger, ``Wire.Substitution, ``Wire.Test, ``Wire.Rule,
    ``Wire.Validation, ``Cohesive.Catalog.Direction, ``Cohesive.Catalog.PageColumn, ``Cohesive.Catalog.Page,
    ``Wire.Relational.Mode, ``Wire.Relational.Measure, ``Wire.Relational.Node,
@@ -193,7 +194,7 @@ private def derives (n : Name) : String :=
         ``Wire.Placement.Limits, ``Wire.Placement.Decision].contains n then "Clone, Copy, "
     else if [``Wire.Runtime.FeedRequirements, ``Wire.Journal.Wait, ``Process.WaitObservation, ``Wire.Journal.Start, ``Wire.Journal.Ticket,
         ``Wire.Journal.ChildRequest, ``Wire.Journal.ChildStep, ``Wire.Journal.Delivery].contains n then "Clone, "
-    else if realizationNames.contains n || infraNames.contains n || [``Wire.Selection, ``Wire.KeyedScan, ``Wire.ComputationSpec, ``Wire.Kind, ``Wire.Layout, ``Wire.SharedState, ``Wire.Domain,
+    else if realizationNames.contains n || infraNames.contains n || [``Wire.Selection, ``Wire.Tumbling, ``Wire.KeyedScan, ``Wire.ComputationSpec, ``Wire.Kind, ``Wire.Layout, ``Wire.SharedState, ``Wire.Domain,
         ``Wire.Entity, ``Wire.Reference, ``Wire.Read, ``Wire.Expr, ``Cohesive.EnumSchema].contains n then "Clone, "
     else ""
   "#[derive(" ++ extra ++ "Debug, PartialEq, Eq, Deserialize, Serialize)]\n"
@@ -445,6 +446,7 @@ private def declaration (n : Name) : MetaM String := do
 
 -- Frame syntax and bounds cross the same generation boundary as JSON fields.
 private def frameConstants : String :=
+  "pub(super) const WINDOW_PROFILE: &str = " ++ reprStr Wire.windowProfile ++ ";\n" ++
   "pub(super) const KEYED_PROFILE: &str = " ++ reprStr Wire.keyedProfile ++ ";\n" ++
   "pub(super) const COMPUTATION_PROFILE: &str = " ++ reprStr Wire.computationProfile ++ ";\n" ++
   "/// Interpreter profile requested from Lean for framed publication.\n" ++
@@ -567,6 +569,8 @@ private def infraModule : MetaM String := do
     "pub(crate) const RETAINED_VARIANT: &str = " ++ reprStr (toJson Cohesive.Infra.retainedVariant).compress ++ ";\n" ++
     "pub(crate) const SCAN_COMMANDS: &str = " ++ reprStr (toJson (Cohesive.Infra.withScan Cohesive.Infra.retainedCommands)).compress ++ ";\n" ++
     "pub(crate) const SCAN_VARIANT: &str = " ++ reprStr (toJson (Cohesive.Infra.withScan Cohesive.Infra.retainedVariant)).compress ++ ";\n" ++
+    "pub(crate) const WINDOW_COMMANDS: &str = " ++ reprStr (toJson (Cohesive.Infra.withWindows Cohesive.Infra.retainedCommands)).compress ++ ";\n" ++
+    "pub(crate) const WINDOW_VARIANT: &str = " ++ reprStr (toJson (Cohesive.Infra.withWindows Cohesive.Infra.retainedVariant)).compress ++ ";\n" ++
     "pub(crate) const FLOW_BATCH_LIMIT: u64 = " ++ toString Cohesive.Infra.flowBatchLimit ++ ";\n" ++
     "pub(crate) const FLOW_DELAY_LIMIT: u64 = " ++ toString Cohesive.Infra.flowDelayLimit ++ ";\n" ++
     "pub(crate) const DEPLOYMENT: &str = " ++ reprStr Cohesive.Infra.deploymentProfile ++ ";\n" ++

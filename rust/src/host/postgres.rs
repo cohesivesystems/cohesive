@@ -95,6 +95,7 @@ mod recovery;
 mod recovery_tests;
 mod retained;
 mod rooted;
+mod windows;
 pub use rooted::BackfillSession;
 #[cfg(test)]
 mod saga_tests;
@@ -462,6 +463,12 @@ impl PostgresApplication {
         }
         if self.deployment.as_ref().is_some_and(|b| b.uses_scan()) {
             sqlx::raw_sql(include_str!("postgres/scan.sql"))
+                .execute(&mut *tx)
+                .await
+                .map_err(database)?;
+        }
+        if self.deployment.as_ref().is_some_and(|b| b.uses_windows()) {
+            sqlx::raw_sql(include_str!("postgres/windows.sql"))
                 .execute(&mut *tx)
                 .await
                 .map_err(database)?;

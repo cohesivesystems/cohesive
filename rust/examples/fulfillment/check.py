@@ -198,6 +198,7 @@ def qualify_flows():
         for test, source, count in [
             ("live_relational_flows", ["--run", "Examples/Receivers.lean"], 1),
             ("live_keyed_scan", ["Tests/StatefulFlow.lean"], 1),
+            ("live_event_windows", ["Tests/WindowFlow.lean"], 1),
             ("live_change_flow", ["Tests/FlowChanges.lean"], 2),
         ]:
             models = subprocess.check_output(["lake", "env", "lean", *source],

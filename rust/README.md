@@ -11,6 +11,10 @@ use `cohesive-runtime computation FILE explain` or pipe one row to
 `cohesive-runtime computation FILE eval`. For a [keyed scan](../lean/design/Interactions.md#accumulate-state-by-key)
 use `cohesive-runtime computation FILE step` with an input and the previous
 checkpoint for its key. Durable flows keep that checkpoint in PostgreSQL.
+For [event-time windows](../lean/design/Interactions.md#window-a-scan-by-event-time)
+use `cohesive-runtime computation FILE timeline` with an array of distinct
+inputs and explicit watermark advances. The [PostgreSQL host](RECOVERY.md#advance-an-event-time-watermark)
+commits progress and state eviction atomically for each subscriber.
 
 For an ordered collection with optional lookups, compile a
 [rooted mapping](../lean/design/Storage.md#map-one-finite-snapshot) with

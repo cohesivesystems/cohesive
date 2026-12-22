@@ -1,20 +1,23 @@
 //! Operators with explicit state have no dependency on PostgreSQL, a channel, or even a host.
 //! Resolve ordered ports and expressions once, then evaluate on admitted rows.
+pub(crate) mod windows;
 use super::{
     Artifact, Bindings, Catalog, Check, Expr, Kind, Object, Row, Shape,
     codec::{
         COMPUTATION_PROFILE, ComputationSpec, FRAME_LIMIT, KEYED_PROFILE, KeyedScan,
-        ScanCheckpoint, ScanRequest, ScanResult, Target,
+        ScanCheckpoint, ScanRequest, ScanResult, Target, WINDOW_PROFILE,
     },
     fingerprint,
     model::{check_target, enum_catalog},
     strict,
 };
 use serde_json::{Value as Json, json};
+use windows::{Clock, Window};
 
 // No mutable state in the compiled plan. A consumer supplies the previous
 // checkpoint only after identifying the input key and excluding redelivery.
 struct Scan {
+    clock: Option<Clock>,
     key: usize,
     layout: Shape,
     initial: Row,
@@ -40,6 +43,7 @@ impl Scan {
         }
         .projection("scan step", spec.next, &layout)?;
         Ok(Self {
+            clock: spec.window.map(|w| Clock::bind(w, input)).transpose()?,
             key,
             layout,
             initial,
@@ -92,7 +96,9 @@ impl ComputationPlan {
     }
 
     pub(super) fn prepare(spec: ComputationSpec) -> Check<Self> {
-        let profile = if spec.scan.is_some() {
+        let profile = if spec.scan.as_ref().is_some_and(|s| s.window.is_some()) {
+            WINDOW_PROFILE
+        } else if spec.scan.is_some() {
             KEYED_PROFILE
         } else {
             COMPUTATION_PROFILE
@@ -153,6 +159,10 @@ impl ComputationPlan {
             report["scan"] =
                 json!({"key":self.input.0[scan.key].0,"layout":scan.layout,"initial":scan.initial});
         }
+        if let Some(clock) = self.clock() {
+            report["profile"] = json!(WINDOW_PROFILE);
+            report["scan"]["window"] = json!(clock.policy);
+        }
         report
     }
 
@@ -162,6 +172,9 @@ impl ComputationPlan {
     /// # Errors
     /// Reject stateless plans, foreign or malformed checkpoints and overflow.
     pub fn step(&self, bytes: &[u8]) -> Check<Json> {
+        if self.clock().is_some() {
+            return Err("windowed scan requires a timeline".into());
+        }
         let strict::Exact(value) = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
         let request: ScanRequest =
             serde::Deserialize::deserialize(&value).map_err(|e| e.to_string())?;
@@ -169,7 +182,7 @@ impl ComputationPlan {
             return Err("malformed scan request".into());
         }
         let row = self.input.read(request.input, &self.enums)?;
-        let (checkpoint, selected) = self.advance(&row, request.checkpoint)?;
+        let (checkpoint, selected) = self.advance(&row, request.checkpoint, None)?;
         Ok(json!(ScanResult {
             checkpoint,
             output: selected.map(|r| object(&self.output, &r))
@@ -188,15 +201,21 @@ impl ComputationPlan {
         &self,
         row: &Row,
         prior: Option<ScanCheckpoint>,
+        window: Option<Window>,
     ) -> Check<(ScanCheckpoint, Option<Row>)> {
         let scan = self
             .scan
             .as_ref()
             .ok_or("step requires a keyed computation")?;
         let key = self.cell(row)?.ok_or("missing scan key")?;
+        if window.is_some() != scan.clock.is_some() {
+            return Err("scan window mismatch".into());
+        }
+        let start_ms = window.map(|w| w.start as u64);
         let restored;
         let before = if let Some(saved) = prior {
             if saved.fingerprint != self.digest
+                || saved.start_ms != start_ms
                 || saved.key != key
                 || saved.state.len() != scan.layout.0.len()
             {
@@ -217,6 +236,7 @@ impl ComputationPlan {
             ScanCheckpoint {
                 fingerprint: self.digest.clone(),
                 key: key.to_owned(),
+                start_ms,
                 state: object(&scan.layout, &next),
             },
             selected,

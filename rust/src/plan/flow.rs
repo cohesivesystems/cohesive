@@ -4,7 +4,7 @@ use super::{
     Bindings, Body, Catalog, Check, Expr, Kind, Row, Shape, Value,
     application::Action,
     codec::{ComputationSpec, Emission},
-    computation::ComputationPlan,
+    computation::{ComputationPlan, windows::Window},
     expect, infra,
     runtime::NamedEvent,
     transitions::payload,
@@ -30,6 +30,7 @@ pub(crate) struct Flow {
 
 pub(crate) enum Work {
     Filtered,
+    Late,
     Invalid(Json),
     Command(String, Row),
     Start(Json),
@@ -48,6 +49,10 @@ fn emits(body: &Body<usize>, event: &super::Target) -> bool {
 }
 
 impl ComputationSpec {
+    pub(crate) fn windowed(&self) -> bool {
+        self.scan.as_ref().is_some_and(|scan| scan.window.is_some())
+    }
+
     pub(crate) fn is_stateful(&self) -> bool {
         self.scan.is_some()
     }
@@ -215,10 +220,21 @@ impl Flow {
         self.computation.input.read(fields, &self.computation.enums)
     }
 
+    pub(crate) fn window(&self, row: &Row) -> Check<Option<Window>> {
+        self.computation.window(row)
+    }
+
+    pub(crate) fn closed_through(&self, watermark: i64) -> Check<i64> {
+        self.computation.closed_through(watermark)
+    }
+
     /// Use a bounded storage key even for very long input text. The actual
     /// key is independently checked inside the checkpoint on every restore.
-    pub(crate) fn cell(&self, row: &Row) -> Check<Option<String>> {
-        Ok(self.computation.cell(row)?.map(super::fingerprint))
+    pub(crate) fn cell(&self, row: &Row, window: Option<Window>) -> Check<Option<String>> {
+        Ok(self.computation.cell(row)?.map(|key| match window {
+            None => super::fingerprint(key),
+            Some(w) => super::fingerprint(&format!("{}:{key}", w.start)),
+        }))
     }
 
     /// A filtered or invalid destination is conclusive. Return the candidate
@@ -228,6 +244,7 @@ impl Flow {
         app: &Application,
         input: &Row,
         prior: Option<Json>,
+        window: Option<Window>,
     ) -> Check<(Work, Option<Json>)> {
         let (selected, checkpoint) = if self.computation.cell(input)?.is_some() {
             let prior = prior
@@ -238,7 +255,7 @@ impl Flow {
                     serde_json::from_value(raw).map_err(|_| "malformed scan checkpoint")
                 })
                 .transpose()?;
-            let (checkpoint, selected) = self.computation.advance(input, prior)?;
+            let (checkpoint, selected) = self.computation.advance(input, prior, window)?;
             (selected, Some(json!(checkpoint)))
         } else {
             if prior.is_some() {
@@ -331,7 +348,7 @@ mod tests {
             let row = plan.read(&spec.stream,json!({
             "type":"fulfillment/stock-reserved","revision":1,"payload":{"sku":sku,"quantity":n}
         })).unwrap();
-            plan.prepare(&app, &row, None).unwrap().0
+            plan.prepare(&app, &row, None, None).unwrap().0
         };
         assert!(matches!(prepare("a", -1), Work::Filtered));
         assert!(matches!(prepare("a/b", 1), Work::Invalid(_)));

@@ -691,6 +691,67 @@ pending work, exact replay and `atomicScanCheckpoint` evidence. The
 satisfies the requirement under one transaction authority. The existing
 stateless variants still serve deployments without scans.
 
+### Window a scan by event time
+
+[Minute demand](../Examples/Shared/WindowedDemand.lean) keeps one total
+per SKU and minute. The clock is a typed field on the reservation event.
+
+```lean
+def minuteDemand :=
+  (stateful "restock/minute-demand" 1 ReservedAt.fields Totals
+    (path% sku)
+    row{ sku := "", units := 0 }
+    (step% { sku := input.sku, units := state.units + input.quantity })
+    runningDemand.result).tumbling (path% occurredMs) (widthMs := 60000) (allowedLatenessMs := 5000)
+```
+
+The `tumbling-scan/1` profile uses fixed intervals aligned to zero.
+An event at 59,999 ms contributes to [0, 60,000). One at 60,000 ms
+starts a separate total. The fold follows delivery order inside each
+interval. Each accepted occurrence runs the normal output projection.
+Closing a window emits nothing. Use a positive width and nonnegative
+timestamps and grace (default zero). Times through the end plus grace
+must fit signed 64-bit milliseconds.
+
+A watermark is an explicit, monotone source progress assertion per subscriber.
+At 64,999 ms the first interval still accepts delayed events. At 65,000 ms
+the runtime retires every key in that interval. A new occurrence in a
+closed interval produces a late observation without running the scan or
+destination, even for a previously unseen key. An equal advance is a no-op.
+Neither the highest event time observed nor elapsed wall time advances progress.
+
+Use `minuteDemand.observe` and `Timeline.advanceTo` in Lean, or run the
+same sequence from the `lean` directory with the Rust binaries on PATH.
+
+```sh
+cohesive computation Examples/WindowedDemand.lean /tmp/minutes.cohesive
+cohesive-runtime computation /tmp/minutes.cohesive timeline <<'JSON'
+[{"input":{"sku":"A","quantity":6,"occurredMs":59999}},
+ {"watermarkMs":64999},
+ {"input":{"sku":"A","quantity":4,"occurredMs":0}},
+ {"watermarkMs":65000},
+ {"input":{"sku":"A","quantity":9,"occurredMs":1}}]
+JSON
+```
+
+The third observation emits ten units. The fourth evicts one cell. The
+fifth records a late input. Each standalone input denotes a distinct
+occurrence. The [durable flow](../Tests/WindowFlow.lean) requires
+`atomicWindowEviction` alongside scan evidence and checks replay first.
+See [source progress and recovery](../../rust/RECOVERY.md#advance-an-event-time-watermark)
+before advancing a live subscriber.
+
+The C# [trace monitor](../../src/Cohesive.Assurance/TraceMonitor.cs) and
+[tests](../../src/Cohesive.Assurance.Tests/TraceMonitorTests.cs) separate
+redelivery from late evidence and require coverage of contributing
+partitions. Here the source owner supplies one combined frontier. A late
+receipt is terminal. Correction lineage remains outside this profile.
+[Temporal queries](../../src/Cohesive.Relations/Execution/RelationQueryTemporalSemantics.cs)
+also make boundary inclusion explicit. This scan fixes the end as exclusive.
+A [replication checkpoint](../../src/adapters/Cohesive.Adapters.Postgres/PostgresLogicalReplicationMaterializationChangeSource.cs)
+or [publication freshness](../../src/adapters/Cohesive.Adapters.Postgres/PostgresRowsSchedule.cs)
+alone cannot establish event-time completeness.
+
 ### Reuse a transformation before binding it
 
 A [Transform](../Cohesive/Relations/Mapping.lean) takes input and output
@@ -730,7 +791,7 @@ Name the composed transform with `computation` to share it explicitly.
 
 The edge represents local evaluation. It adds no queue, checkpoint or
 intermediate row cache. The channel driver still owns delivery and settlement.
-Multi-input joins, stateful windows and feedback need additional execution
+Multi-input joins, sliding windows and feedback need additional execution
 semantics and remain outside this single-occurrence fragment.
 
 ### SDK migration

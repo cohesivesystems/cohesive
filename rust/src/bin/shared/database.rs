@@ -15,6 +15,7 @@ pub(super) async fn deployment(args: &[String]) -> Result<bool, String> {
         cmd,
         "seed"
             | "import"
+            | "watermark"
             | "resync"
             | "recommend-indexes"
             | "prepare-indexes"
@@ -27,6 +28,23 @@ pub(super) async fn deployment(args: &[String]) -> Result<bool, String> {
     return Err(format!("{cmd} requires the databases feature"));
     #[cfg(feature = "databases")]
     {
+        if let [_, path, subscriber, ms] = args
+            && cmd == "watermark"
+        {
+            let watermark = ms
+                .parse::<i64>()
+                .map_err(|_| "expected watermark in milliseconds")?;
+            let pg = connect(cohesive_host::PostgresDeployment::load(&read_file(path)?)?)?;
+            let evicted = pg.advance_watermark(subscriber, watermark).await?;
+            println!(
+                "{}",
+                serde_json::json!({"subscriber":subscriber,"watermarkMs":watermark,"evicted":evicted})
+            );
+            return Ok(true);
+        }
+        if cmd == "watermark" {
+            return Err("usage: watermark DEPLOYMENT SUBSCRIBER MILLISECONDS".into());
+        }
         let advice = cmd == "recommend-indexes";
         let writes = matches!(cmd, "seed" | "import");
         let (path, document) = match args {

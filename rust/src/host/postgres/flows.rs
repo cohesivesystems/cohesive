@@ -15,6 +15,10 @@ impl Binding {
         self.flows.iter().any(|f| f.computation.is_stateful())
     }
 
+    pub(super) fn uses_windows(&self) -> bool {
+        self.flows.iter().any(|f| f.computation.windowed())
+    }
+
     /// Private workflow bindings never require a JSON Lines or HTTP alias.
     pub(super) fn workflow_flow(&self, method: &str) -> Option<&Flow> {
         let id = method.strip_prefix("flow:")?;
@@ -40,13 +44,16 @@ pub(super) fn link(app: &Application, b: &mut Binding) -> Result<()> {
     }
     // Reconstruct the allowed supply from the actual engine. The artifact
     // cannot give itself a stronger variant by editing its facilities.
-    let variant: infra::Variant = serde_json::from_str(match (b.uses_journal(), b.uses_scan()) {
-        (false, false) => infra::RETAINED_COMMANDS,
-        (true, false) => infra::RETAINED_VARIANT,
-        (false, true) => infra::SCAN_COMMANDS,
-        (true, true) => infra::SCAN_VARIANT,
-    })
-    .map_err(|_| "invalid generated flow profile")?;
+    let variant: infra::Variant =
+        serde_json::from_str(match (b.uses_journal(), b.uses_scan(), b.uses_windows()) {
+            (false, _, true) => infra::WINDOW_COMMANDS,
+            (true, _, true) => infra::WINDOW_VARIANT,
+            (false, false, false) => infra::RETAINED_COMMANDS,
+            (true, false, false) => infra::RETAINED_VARIANT,
+            (false, true, false) => infra::SCAN_COMMANDS,
+            (true, true, false) => infra::SCAN_VARIANT,
+        })
+        .map_err(|_| "invalid generated flow profile")?;
     let mut operators = crate::plan::flow::Operators::new();
     for spec in &b.flows {
         let store = StreamStore {
@@ -153,7 +160,15 @@ impl PostgresApplication {
             // The consumer lock covers first use as well as updates. Fold in
             // actual delivery order, never infer a watermark from sequence IDs.
             let row = flow.read(&view.stream, input["payload"].clone())?;
-            let cell = flow.cell(&row)?;
+            let window = flow.window(&row)?;
+            let timing = if let Some(w) = window {
+                let watermark = self.read_watermark(tx, slot).await?;
+                Some((w, watermark))
+            } else {
+                None
+            };
+            let late = timing.is_some_and(|(w, ms)| w.closed(ms));
+            let cell = if late { None } else { flow.cell(&row, window)? };
             let checkpoint = if let Some(key) = &cell {
                 sqlx::query_scalar(
                     "SELECT checkpoint FROM cohesive.flow_cells WHERE subscriber=$1 AND cell=$2 FOR UPDATE"
@@ -161,7 +176,11 @@ impl PostgresApplication {
             } else {
                 None
             };
-            let (work, next) = flow.prepare(&self.app, &row, checkpoint)?;
+            let (work, next) = if late {
+                (Work::Late, None)
+            } else {
+                flow.prepare(&self.app, &row, checkpoint, window)?
+            };
             if let Some(candidate) = next {
                 let saved = sqlx::query(
                     "INSERT INTO cohesive.flow_cells (subscriber,cell,checkpoint) VALUES ($1,$2,$3)
@@ -179,6 +198,7 @@ impl PostgresApplication {
             }
             let intent = json!([subscriber, id]).to_string();
             let outcome = match work {
+                Work::Late => json!("late"),
                 Work::Filtered => json!("filtered"),
                 Work::Invalid(reason) => json!({"invalid":reason}),
                 Work::Command(key, cmd) => {
@@ -205,6 +225,12 @@ impl PostgresApplication {
                         Admission::Full => return Err("flow admission capacity exhausted".into()),
                     }
                 }
+            };
+            // Keep the time decision after eviction. An exact replay follows
+            // the receipt path above, even when its window is closed now.
+            let outcome = match timing {
+                Some((w, ms)) => json!({"startMs":w.start,"watermarkMs":ms,"result":outcome}),
+                None => outcome,
             };
             // Stateless stores retain the original receipt schema.
             let insert = if let Some(cell) = cell {

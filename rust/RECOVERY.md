@@ -179,8 +179,8 @@ row selects the seed. The table retains one latest checkpoint per distinct
 subscriber and key. Protect it as authoritative data and restore it with
 the corresponding receipts. A foreign key prevents deleting a cell while
 its receipts remain, even for filtered outcomes. Startup checks the
-constraint. Receipt replay alone cannot reconstruct state. There is no automatic
-eviction, repair or state migration.
+constraint. Receipt replay alone cannot reconstruct state. Unwindowed cells have no automatic
+eviction. Repair and state migration require operator intervention.
 
 The candidate state, command decision or workflow admission, receipt and
 dequeue commit together. Filtering, invalid destination input and domain
@@ -195,6 +195,42 @@ migration. Existing stateless `postgres-serial/15` deployments retain their
 original profile and pins. The live [recovery test](src/host/postgres/flow_tests.rs)
 exercises two subscribers, concurrent workers, a fault after the target write,
 reconnection, replay, bad state and unlogged storage.
+
+### Advance an event-time watermark
+
+[Windowed scans](../lean/design/Interactions.md#window-a-scan-by-event-time)
+add the interval start to each cell identity. Progress begins at zero and
+survives restart even when every cell has expired. A trusted source owner
+may advance one subscriber with `PostgresApplication::advance_watermark`
+or the database-enabled host. For the [test deployment](../lean/Tests/WindowFlow.lean)
+the first minute closes at the following advance.
+
+```sh
+cohesive-runtime watermark DEPLOYMENT restock/minutes 65000
+```
+
+Use the same resource configuration as the serving deployment. Establish
+a safe lower bound across **all** contributing partitions and in-flight
+producers first. The host rejects a new advance while paused or while
+deliveries are queued. An empty queue alone cannot establish completeness.
+A premature advance is irreversible and can classify valid data as late.
+With no progress assertions, open state can grow without bound.
+
+The worker and the advance share a subscriber lock. One transaction
+detaches receipt references for closed cells, deletes those cells and
+persists progress. The cutoff is inclusive at start + width + grace.
+If the receipt and checkpoint disagree on the interval start, the
+reference stays attached and blocks deletion. Any failure rolls back all
+three changes. Retry the same value after a
+lost acknowledgement. An equal request returns zero evictions. A smaller
+value fails. Large advances hold the lock for the entire retirement, so
+prefer regular increments to infrequent sweeps.
+
+The receipt retains the input, window start, observed watermark and
+original outcome. Exact retries skip classification and evaluation.
+A distinct late occurrence records a terminal `late` outcome and dequeues
+without touching state or the destination. Eviction bounds the lifetime
+of accumulator cells only. Receipts have no pruning policy here.
 
 ### Execution policy and channel evidence
 
@@ -248,7 +284,8 @@ for the proof assumptions and exact scope of each guarantee.
   including fields omitted from the result. Distinct equal payloads retain
   distinct IDs. The local profile uses the same PostgreSQL statement capture
   tick in microseconds for both temporal coordinates. It provides no business
-  time or commit ordering. Historical lookups and window evaluation remain in Lean.
+  time or commit ordering. Historical lookups remain in Lean. Event-time scans use an
+  explicit payload field independent of these capture ticks.
 * A filtered row or invalid destination input records a terminal observation
   without executing the target. A command reuses the ordinary mutation,
   concurrency control, receipt and outbox in the subscriber transaction.

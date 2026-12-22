@@ -29,6 +29,20 @@ def Selection.lower (stage : Transform input output) : IR.Lower Selection := do
 /-- Versioned interpreter contract. Unknown profiles fail admission. -/
 def computationProfile := "row-selection/1"
 
+/-- Fixed, zero-aligned event-time windows. All coordinates use nonnegative
+signed 64-bit milliseconds in one declared source clock domain. -/
+structure Tumbling where
+  /-- Direct integer field of the original input. -/
+  eventTime : String
+  /-- Positive length of a half-open interval. -/
+  widthMs : Nat
+  /-- Keep accepting observations until the watermark reaches end plus grace. -/
+  allowedLatenessMs : Nat
+  deriving Lean.ToJson
+
+/-- An event-time scan requires explicit progress and retirement support. -/
+def windowProfile := "tumbling-scan/1"
+
 /-- A per-key scan, applied before the result selection. Expressions read
 the previous checkpoint on the left and the current input on the right. -/
 structure KeyedScan where
@@ -40,6 +54,8 @@ structure KeyedScan where
   initial : List Literal
   /-- Simultaneous next-state projection with checked arithmetic. -/
   next : List (String × Expr String)
+  /-- Absent for an unbounded lifetime per key. -/
+  window? : Option Tumbling := none
   deriving Lean.ToJson
 
 /-- Interpreters must support stateful stepping explicitly. -/
@@ -72,6 +88,8 @@ structure ScanCheckpoint where
   key : String
   /-- Exactly the declared state fields, including enum wire tokens. -/
   state : RowValue
+  /-- Bind restored state to one exact window as well as its key. -/
+  startMs? : Option Nat := none
   deriving Lean.ToJson
 
 /-- Standalone stepping is explicit about the previous checkpoint. -/
@@ -88,6 +106,30 @@ structure ScanResult where
   checkpoint : ScanCheckpoint
   /-- Null when filtered. -/
   output : Option RowValue
+  deriving Lean.ToJson
+
+/-- A source observation or an independent progress assertion. -/
+inductive WindowUpdate where
+  /-- Exactly one distinct delivery, already deduplicated. -/
+  | input : RowValue → WindowUpdate
+  /-- Monotone exclusive event-time frontier for this consumer. -/
+  | watermarkMs : Nat → WindowUpdate
+  deriving Lean.ToJson
+
+/-- Observable progress after one input or one frontier advance. -/
+structure WindowResult where
+  /-- Current exclusive frontier. -/
+  watermarkMs : Nat
+  /-- Inclusive window start for a data input. -/
+  startMs? : Option Nat := none
+  /-- A new delivery reached a closed window. -/
+  late : Bool := false
+  /-- Emitted projection, absent on filtering, late input or progress. -/
+  output? : Option RowValue := none
+  /-- Number of surviving key-window pairs. -/
+  active : Nat
+  /-- Number of retired pairs in this step. -/
+  evicted : Nat := 0
   deriving Lean.ToJson
 
 end Wire
@@ -120,7 +162,9 @@ private def lowerOperator (target : IR.Ref) (i : Shape) (body : Transform s o)
     let scan? ← step
     let selection ← Wire.Selection.lower body
     return {
-      profile := if scan?.isSome then Wire.keyedProfile else Wire.computationProfile
+      profile := match scan? with
+        | none => Wire.computationProfile
+        | some spec => if spec.window?.isSome then Wire.windowProfile else Wire.keyedProfile
       target, input, output, scan?, body := selection
       enums := (← get).toList.map Prod.snd }
   return (← (build.run {}).mapError fun err => s!"{target.id}@{target.revision}: {err}").1
@@ -145,6 +189,16 @@ def exportComputation (c : Definition i o) : IO Unit := do
 
 end InteractionGraph.Computation.Definition
 
+/-- A typed clock selector and retention rule. Width and grace are validated
+during lowering, independently of the streaming engine. -/
+structure EventWindow (input : Shape) where
+  /-- The event's own time, independent of delivery and commit time. -/
+  eventTime : Path input integer
+  /-- Size of each interval in milliseconds. -/
+  widthMs : Nat
+  /-- Additional milliseconds retained after the exclusive end. -/
+  allowedLatenessMs : Nat
+
 /-- A keyed scan is a pure step over explicitly supplied state. Each flow
 owns a separate checkpoint per key, even when it shares this definition. -/
 structure InteractionGraph.Computation.Stateful (input state output : Shape) where
@@ -158,14 +212,22 @@ structure InteractionGraph.Computation.Stateful (input state output : Shape) whe
   next : Expr state input (object state)
   /-- Filtering output never discards a successful state update. -/
   result : Transform state output
+  /-- An explicit lifetime for each cell, or a single lifetime per key. -/
+  window? : Option (EventWindow input) := none
 
 /-- Declare an inclusive scan. The result relation runs on the new state. -/
 def stateful (id : String) (revision : Nat) (input state : Shape) (key : Path input text)
     (initial : Record state) (next : Expr state input (object state)) (result : Transform state o) :
     Computation.Stateful input state o :=
-  ⟨⟨id, revision⟩, key, initial, next, result⟩
+  ⟨⟨id, revision⟩, key, initial, next, result, none⟩
 
 namespace InteractionGraph.Computation.Stateful
+
+/-- Group a scan by input key and fixed event-time interval. A watermark
+advances only through an explicit upstream completeness assertion. -/
+def tumbling (c : Stateful i s o) (eventTime : Path i integer) (widthMs : Nat)
+    (allowedLatenessMs : Nat := 0) : Stateful i s o :=
+  { c with window? := some ⟨eventTime, widthMs, allowedLatenessMs⟩ }
 
 /-- Checkpoints are private to the operator and never become channel ports. -/
 def ports (c : Stateful i s o) : Computation :=
@@ -185,9 +247,46 @@ def step (c : Stateful i s o) (prior : Record s) (input : Record i) :
 map only when the enclosing occurrence settles. -/
 def advance (c : Stateful i s o) (cells : Std.TreeMap String (Record s)) (input : Record i) :
     Except String (Std.TreeMap String (Record s) × Option (Record o)) := do
+  if c.window?.isSome then throw "windowed scan requires a timeline"
   let key := c.key.read input
   let (state, row) ← c.step (cells.getD key c.initial) input
   return (cells.insert key state, row)
+
+private def checkWindow (w : EventWindow i) : Except String Unit := do
+  unless w.widthMs > 0 && w.widthMs + w.allowedLatenessMs < 2^63 do
+    throw "invalid event-time window width or lateness"
+
+/-- Reference progress for one subscriber. Index by expiry then exact key. -/
+structure Timeline (s : Shape) where
+  /-- Monotone progress in the source clock. -/
+  watermarkMs : Nat := 0
+  /-- Only open windows retain state. -/
+  cells : Std.HashMap (Nat × String) (Record s) := {}
+
+/-- Advance the frontier without evaluating a row. Equality is idempotent.
+A key is retired exactly when its interval and grace have both elapsed. -/
+def Timeline.advanceTo (t : Timeline s) (ms : Nat) : Except String (Timeline s × Wire.WindowResult) := do
+  unless t.watermarkMs ≤ ms && ms < 2^63 do throw "invalid or regressing watermark"
+  let cells := t.cells.filter fun k _ => ms < k.1
+  return (⟨ms, cells⟩, { watermarkMs := ms, active := cells.size, evicted := t.cells.size - cells.size })
+
+/-- Fold one distinct occurrence into its half-open window. Closed windows
+are never recreated, even after the last associated cell has been evicted. -/
+def observe (c : Stateful i s o) (t : Timeline s) (input : Record i) :
+    Except String (Timeline s × Option (Record o) × Wire.WindowResult) := do
+  let some w := c.window? | throw "expected a windowed scan"
+  checkWindow w
+  let time := w.eventTime.read input
+  unless time ≥ 0 && (Arithmetic.inputs .nil i).eval () input do throw "invalid event-time input"
+  let start := time.toNat / w.widthMs * w.widthMs
+  let expiry := start + w.widthMs + w.allowedLatenessMs
+  unless expiry < 2^63 do throw "event-time window expiry overflow"
+  let info : Wire.WindowResult := { watermarkMs := t.watermarkMs, startMs? := some start, active := t.cells.size }
+  if expiry ≤ t.watermarkMs then return (t, none, { info with late := true })
+  let slot := (expiry, c.key.read input)
+  let (state, output) ← c.step (t.cells.getD slot c.initial) input
+  let cells := t.cells.insert slot state
+  return ({ t with cells }, output, { info with active := cells.size, output? := output.map (⟨o, ·⟩) })
 
 private def seed : (s : Shape) → Record s → IR.Lower (List Wire.Literal)
   | .nil, _ => pure []
@@ -201,8 +300,11 @@ def lower (c : Stateful i s o) : Except String Wire.ComputationSpec :=
     let layout ← Wire.fields false s
     if layout.isEmpty then throw "empty scan state"
     unless (Arithmetic.inputs s .nil).eval c.initial () do throw "scan seed outside i64"
+    let window? ← c.window?.mapM fun w => do
+      liftM (checkWindow w)
+      return (⟨← IR.direct w.eventTime, w.widthMs, w.allowedLatenessMs⟩ : Wire.Tumbling)
     return some ⟨← IR.direct c.key, layout, ← seed s c.initial,
-      Wire.columns (← IR.Transition.recordFields c.next)⟩
+      Wire.columns (← IR.Transition.recordFields c.next), window?⟩
 
 /-- Export a standalone keyed operator without installing a state store. -/
 def exportComputation (c : Stateful i s o) : IO Unit := do

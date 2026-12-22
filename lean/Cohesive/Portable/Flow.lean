@@ -89,6 +89,8 @@ inductive Connection where
   | through (stream : Node)
   /-- Fold each distinct delivery into private keyed state before mapping. -/
   | scan (stream : Node)
+  /-- Per-window state with authoritative progress and safe retirement. -/
+  | windowed (stream : Node)
   deriving BEq, Lean.ToJson
 
 /-- Name the outer computations. A direct connection can infer a unique shared
@@ -219,7 +221,7 @@ private def linkOne (scope : IR.Ref) (catalog : Array Computation) (d : Declarat
       unless d.requires.settlement == .delivery do
         throw (.invalidSettlement d.requires.settlement)
       connect origin destination via
-    | .through stream | .scan stream => do
+    | .through stream | .scan stream | .windowed stream => do
       let stage ← resolve catalog (.transform d.target)
       let (source, _) ← connect origin stage (some (.occurrence stream))
       let (_, sink) ← connect stage destination (some (.argument d.destination))

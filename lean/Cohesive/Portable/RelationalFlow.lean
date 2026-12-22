@@ -136,7 +136,7 @@ def direction (r : RelationalFlow) : Flow.Declaration :=
   let producer := (r.relation.source.publisher?.map (.definition .transition ·)).getD stream
   let connection : Flow.Connection := match r.relation with
     | .rows _ => .through stream
-    | .keyed .. => .scan stream
+    | .keyed _ _ op => if op.window?.isSome then .windowed stream else .scan stream
   { target := r.target, origin := producer, destination := r.action.operation
     connection, requires := r.requires, location := r.location }
 
@@ -293,11 +293,18 @@ private def simulate (scope : IR.Ref) (partition : String) (window : Window) (fa
   | .keyed s _ op => do
     let inputs ← ((StreamRelation.scan s).during scope partition window facts).mapError Problem.source
     let mut cells := {}
+    let mut timeline := {}
     let mut rows := #[]
     for input in inputs do
-      let (updated, output) ← (op.advance cells input.value).mapError Problem.computation
-      cells := updated
-      if let some row := output then rows := rows.push ⟨input.origin, row⟩
+      -- A history cut supplies no evidence of event-time completeness.
+      if op.window?.isSome then
+        let (updated, output, _) ← (op.observe timeline input.value).mapError Problem.computation
+        timeline := updated
+        if let some row := output then rows := rows.push ⟨input.origin, row⟩
+      else
+        let (updated, output) ← (op.advance cells input.value).mapError Problem.computation
+        cells := updated
+        if let some row := output then rows := rows.push ⟨input.origin, row⟩
     return rows
 
 /-- Ignore unrelated occurrences. Fail closed on drift of either selected
