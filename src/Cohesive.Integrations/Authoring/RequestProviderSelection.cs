@@ -22,6 +22,13 @@ public sealed record RequestProviderCandidate(RequestDestination Destination, Im
 /// <param name="Candidates">All permitted accounts in declared order, including rejected accounts.</param>
 public sealed record RequestProviderDecision(RequestDestination? Destination, ImmutableArray<RequestProviderCandidate> Candidates)
 {
+    /// <summary>Pin the eligible destinations in tie-breaking order and require a quote round before delivery.</summary>
+    /// <param name="key">Immutable reservation key. Only the selected account receives it after ranking.</param>
+    /// <returns>Local admission identity for a worker with a quote binding.</returns>
+    /// <exception cref="InvalidOperationException">Missing or inconsistent selection.</exception>
+    /// <exception cref="ArgumentException">Invalid key.</exception>
+    public string PinForQuotes(string key) => "quote1:" + PinFallback(key);
+
     /// <summary>Freeze the selected account first, followed by the remaining eligible accounts in offer order.</summary>
     /// <param name="key">Stable key passed to each account. May contain colons.</param>
     /// <returns>One local identity for durable admission. Single-account decisions keep the original format.</returns>
@@ -33,8 +40,13 @@ public sealed record RequestProviderDecision(RequestDestination? Destination, Im
         var eligible = Candidates.Where(c => c.Eligible).Select(c => c.Destination).ToArray();
         if (Destination is null || !eligible.Contains(Destination) || eligible.Distinct().Count() != eligible.Length)
             throw new InvalidOperationException("Expected a selected account and distinct eligible candidates.");
-        if (eligible.Length == 1) return Destination.Pin(key);
-        var names = eligible.OrderByDescending(d => d == Destination).Select(d => $"{d.Provider}/{d.Connection}");
+        return PinOrdered(eligible.OrderByDescending(d => d == Destination).ToArray(), key);
+    }
+
+    internal static string PinOrdered(RequestDestination[] accounts, string key)
+    {
+        if (accounts.Length == 1) return accounts[0].Pin(key);
+        var names = accounts.Select(d => $"{d.Provider}/{d.Connection}");
         return $"route2:{string.Join(",", names)}:{key}";
     }
 }

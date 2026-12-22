@@ -1193,6 +1193,36 @@ the original response bodies. A crash before saving a refusal still requires
 the refusing account to replay it. The convenience `ExecuteAsync` keeps
 progress only for the lifetime of the call and starts over on each retry.
 
+### Compare read-only offers before reserving
+
+Use a separate single-attempt observation contract for providers that can
+price the same request without committing it. Bind each exact account.
+The application defines comparable units and checks response correlation.
+
+```csharp
+var quotes = new ProviderQuoteRound<Intent, Estimate>(
+    TimeSpan.FromMilliseconds(650),
+    (input, offer) => offer.Id == input.Id && offer.Cents > 0 ? offer.Cents : null,
+    (providers.Select("a"), estimate.BindSingleAttemptJson(clientA, "quotes")),
+    (providers.Select("b"), estimate.BindSingleAttemptJson(clientB, "quotes")));
+var identity = decision.PinForQuotes(key);
+var step = await quotes.AdvanceAsync(fallback, identity, input, checkpoint,
+    accepted: Receipt, exhausted: Declined, noOffer: NoOffers, cancellationToken: ct);
+```
+
+Persist the identity at admission. Commit each Continue checkpoint under the
+delivery fence before advancing. A round may be repeated after interruption
+before the first checkpoint. Only use side-effect-free offers. The window
+covers concurrent observations together. A timeout, transport error, invalid
+JSON or null price discards that offer. Caller cancellation abandons the round.
+Use asynchronous bindings that return promptly and honor cancellation.
+
+Selection sorts by ascending price, breaking ties by pinned eligibility order.
+An empty round yields noOffer. Otherwise only the first ranked provider receives
+a keyed request. The existing Process advances to another valid offer only on
+a confirmed refusal. Recovery retains prices and progress, including the
+original account versions. Pre-existing unquoted plans bypass observation.
+
 ## Entity request effects
 
 An entity can carry a durable obligation to make a keyed request. Declare the request on the entity and bind the transport and worker separately. For a publishing job, admission creates a render obligation. The user can request publication before rendering completes.

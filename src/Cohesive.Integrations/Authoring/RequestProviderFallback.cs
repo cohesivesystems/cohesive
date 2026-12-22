@@ -120,7 +120,7 @@ public sealed class RequestProviderFallback<TInput,TResult,TFailure>
             : new ProviderFallbackStep<ProviderDecision<RoutedReceipt<TResult>,TFailure>>.Continue(next);
     }
 
-    static (RequestDestination[] Accounts, string Key) Parse(string identity)
+    internal static (RequestDestination[] Accounts, string Key) Parse(string identity)
     {
         ArgumentNullException.ThrowIfNull(identity);
         if (identity.StartsWith("route1:", StringComparison.Ordinal))
