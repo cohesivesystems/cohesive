@@ -175,9 +175,10 @@ impl Reader {
             return Ok(c.db.clone());
         }
         let client = crate::host::mongo::majority_client(url).await?;
-        let db = client
-            .default_database()
-            .ok_or("expected a MongoDB database")?;
+        let Some(db) = client.default_database() else {
+            client.shutdown().await;
+            return Err("expected a MongoDB database".into());
+        };
         // Replace only after successful binding. Dropping the old handle
         // allows outstanding clones to finish without shutting down their pool.
         *slot = Some(Connection {
@@ -238,8 +239,16 @@ async fn rebind_only_after_a_valid_resource_change() {
     };
     let first = "mongodb://127.0.0.1:1/first";
     let other = "mongodb://127.0.0.1:1/other";
-    assert_eq!(reader.database(first).await.unwrap().name(), "first");
-    assert!(reader.database("bad url").await.is_err());
-    assert_eq!(reader.database(first).await.unwrap().name(), "first");
-    assert_eq!(reader.database(other).await.unwrap().name(), "other");
+    // Clones of a driver Database share the same client reference. Keep the
+    // original alive so an allocator cannot recycle its address on rebind.
+    let original = reader.database(first).await.unwrap();
+    assert_eq!(original.name(), "first");
+    for invalid in ["bad url", "mongodb://127.0.0.1:1/"] {
+        assert!(reader.database(invalid).await.is_err());
+        let reused = reader.database(first).await.unwrap();
+        assert!(std::ptr::eq(original.client(), reused.client()));
+    }
+    let replacement = reader.database(other).await.unwrap();
+    assert_eq!(replacement.name(), "other");
+    assert!(!std::ptr::eq(original.client(), replacement.client()));
 }

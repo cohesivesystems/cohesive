@@ -247,7 +247,7 @@ dependencies = [
  "axum",
  "futures-util",
  "hmac",
- "hyper",
+ "http-body-util",
  "hyper-util",
  "mongodb",
  "serde",
@@ -840,12 +840,19 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "94af64f0498600fb68aac31ebe9a148489f3f12b989fc22072be2b82368e268a"
 dependencies = [
  "bytes",
+ "futures-channel",
+ "futures-util",
  "http",
  "http-body",
+ "httparse",
  "hyper",
+ "libc",
  "pin-project-lite",
+ "socket2",
+ "sync_wrapper",
  "tokio",
  "tower-service",
+ "tracing",
 ]
 
 [[package]]

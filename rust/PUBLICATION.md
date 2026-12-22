@@ -309,9 +309,9 @@ logs an error. Size the deployment before use.
 Use one synchronous PostgreSQL authority, one serving process and one
 exclusively owned Elasticsearch alias. Supply `COHESIVE_RESOURCE_search`
 as a loopback port and the coordinator as usual. The conformance adapter
-uses the existing bounded system curl transport, with a 1.2 second timeout
-and 4 MiB response limit. This profile has no credentials or TLS. Use an
-isolated test cluster. The generation stores documents for realtime GET by
+uses pooled in-process HTTP/1 with no proxy, redirect or automatic retry,
+a 1.2 second request deadline and a 4 MiB response limit per request.
+This profile has no credentials or TLS. Use an isolated test cluster. The generation stores documents for realtime GET by
 ID, with field indexing disabled. Full-text queries are outside this profile.
 
 Create the external source tables before seeding. For an existing installation,
@@ -443,12 +443,18 @@ nothing. A later abort in the same workflow transaction also discards the
 reservation fact. Compensation in a subsequent transaction leaves previously
 committed facts intact. Unsubscribed commands incur no additional SQL.
 
-A stream GET reads one complete, ordered snapshot. This host accepts at most
-20,000 receipts and 16 MiB of encoded JSON including array delimiters. It
-fetches at most one extra row to detect overflow and rejects the entire
-request with `repositoryUnavailable` if either budget is exceeded. The
-host records the reason. An occurrence ID orders the observed set but
-cannot serve as a commit watermark because older IDs can commit later.
+A stream GET returns one ordered JSON array from a single PostgreSQL
+statement. The host buffers about 64 KiB plus one event at a time and
+streams larger histories on demand. The read holds a pool connection and
+a statement snapshot while streaming. Slow readers can occupy connections,
+and the work per full read grows with retained history. Replay preserves
+receipts. An occurrence ID orders the observed set but cannot serve as a
+commit watermark because older IDs can commit later.
+
+A failure before headers returns `repositoryUnavailable`. A later failure
+aborts the body. Consumers must discard incomplete arrays and retry the
+whole read. The 20,000-row limit for in-memory projection inputs does
+not apply to stream receipts.
 
 The same worker, pending set, replay, GET and controls apply to both sources.
 The pending set tolerates late commits without advancing a global sequence
