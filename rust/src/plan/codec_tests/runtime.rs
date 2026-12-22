@@ -8,6 +8,24 @@ fn vectors() -> Value {
     serde_json::from_str(include_str!("../runtime_vectors.json")).unwrap()
 }
 
+#[cfg(feature = "host")]
+#[test]
+fn pending_requests_use_optional_reply_layouts() {
+    use crate::plan::journal::Pending;
+    let data = vectors();
+    let requests: Vec<Pending> = round_trip(&data["pending"]);
+    assert!(matches!(requests[0], Pending::Request { reply: None, .. }));
+    assert!(matches!(
+        requests[1],
+        Pending::Request { reply: Some(_), .. }
+    ));
+    for key in ["reply", "reply?"] {
+        let mut invalid = data["pending"][0].clone();
+        invalid[key] = Value::Null;
+        assert!(serde_json::from_value::<Pending>(invalid).is_err());
+    }
+}
+
 #[test]
 fn preview_decision_and_validation_use_the_lean_shapes() {
     let data = vectors();

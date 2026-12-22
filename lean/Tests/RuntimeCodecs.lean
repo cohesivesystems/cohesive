@@ -33,6 +33,15 @@ private def vectors : Except String Json := do
     { method := "create" }, { method := "create", body? := some .null },
     ⟨"reserve", some "one", some "revision", some command⟩]
   for m in messages do roundTrip Message (toJson m)
+  let request (reply : Option Json) : Journal.Pending :=
+    .request "key" ⟨"req", 1⟩ {} "scope" "yes" "no" ⟨"receipt", 1⟩ reply
+  let plain := toJson (request none)
+  let layout := toJson [("distance", "integer")]
+  let pending := [plain, toJson (request (some layout))]
+  for effect in pending do roundTrip Journal.Pending effect
+  for key in ["reply", "reply?"] do
+    if (fromJson? (α := Journal.Pending) (plain.setObjVal! key .null)).isOk then
+      throw s!"accepted malformed request field {key}"
   let codes := [InputCode.required, .null, .type, .enum]
   let issues : Issues := ⟨[⟨"/lines/0/a~1b", .structural .required, "Supply a value."⟩], false⟩
   let lines : List (LineReply Json) := [
@@ -58,7 +67,8 @@ private def vectors : Except String Json := do
   check "problem" (toJson lines[3])
   for result in results do check "query" (toJson result)
   return Json.mkObj [
-    ("inputs", toJson codes), ("messages", toJson messages), ("lines", toJson lines), ("decision", toJson decision),
+    ("pending", toJson pending), ("inputs", toJson codes),
+    ("messages", toJson messages), ("lines", toJson lines), ("decision", toJson decision),
     ("delta", toJson delta), ("layout", toJson layout),
     ("preview", toJson (Preview.mk row command)), ("validated", toJson (Validated.mk command)),
     ("rejection", toJson (Rejection.mk "Unavailable")), ("queries", toJson results),
