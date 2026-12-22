@@ -6,6 +6,8 @@ namespace Cohesive.Storage;
 /// <summary>Reusable direct command binding. Authorization runs even on receipt replay.</summary>
 public sealed class PreparedEntityCommand<TEntity, TInput, TOutcome> where TEntity : notnull
 {
+    /// <summary>Canonical state shape used to project committed receipts without rereading live state.</summary>
+    public Cohesive.Transitions.Model.EntityDefinition EntityDefinition => command.Entity;
     readonly EntityTransitionClient client;
     readonly ExecutionDefinitionReference? replayFrom;
     readonly EntityCommand<TEntity, TInput, TOutcome> command;
@@ -22,6 +24,8 @@ public sealed class PreparedEntityCommand<TEntity, TInput, TOutcome> where TEnti
             throw new ArgumentException("Replay requires the same command ID.", nameof(replayFrom));
         this.replayFrom = replayFrom;
         client = new(repository, authority, authorize, command.Contracts);
+        if (repository.EntityDefinition.Shape.Id != command.Entity.Shape.Id)
+            throw new ArgumentException("Command and repository belong to different entities.", nameof(repository));
         client.Prepare(command.Transition);
     }
 

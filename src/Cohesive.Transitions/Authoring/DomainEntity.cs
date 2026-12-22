@@ -58,7 +58,7 @@ public sealed class DomainEntity<T> where T : notnull
                 steps.Context.EventCatalog = events;
                 configure(steps);
             }, sourceFile, sourceLine, sourceMember);
-        return new(transition, events.Values);
+        return new(Definition, transition, events.Values);
     }
 
     /// <summary>Authors a transition with a typed invocation payload.</summary>

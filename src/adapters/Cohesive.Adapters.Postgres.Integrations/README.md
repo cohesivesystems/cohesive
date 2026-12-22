@@ -305,3 +305,32 @@ one commit. Prepare both tables before serving reports.
 A custom reader registration takes precedence. With separate data sources
 or custom stores the default uses their point reads. A caller requiring a
 consistent snapshot across such stores must provide an appropriate reader.
+
+## Deliver committed entity events to a webhook
+
+Declare an event once and use the same handle for emission and subscription.
+The command below emits with `.Emit(recorded.Contract, ...)`. The subscription checks that the command declares the event,
+then consumes that contract across all commands on the bound entity.
+
+```csharp
+using Cohesive.Integrations.Authoring;
+using Cohesive.Adapters.Postgres.Integrations;
+
+var webhook = change.Subscribe("meter-readings", recorded)
+    .ToWebhook(destination, (eventId, reading) => new { eventId, reading.Delta });
+
+services.AddPostgresWebhook(webhook, sp => sp.GetRequiredService<PostgresCommandStore>());
+```
+
+Supply the same prepared direct-command store that commits the state and outbox.
+The equivalent non-HTTP binding is `store.SubscribeAsync(subscription, deliver, cancellationToken)`.
+Each consumer starts at the first retained commit and resumes by name and subject.
+Run one reader per consumer. Different subjects can progress concurrently.
+Other revisions are skipped. A matching revision with incompatible contract evidence stops the reader.
+
+Use a trusted, configured destination. Delivery sends JSON with the emission ID as
+`Idempotency-Key`. It follows no redirects. The default deadline is two seconds and
+only HTTP 204 acknowledges a delivery. Both are configurable in `ToWebhook`.
+A failed attempt leaves the entire commit pending for retry, including earlier acknowledged
+events in that commit. Keep projections deterministic across deployments and deduplicate
+at the receiver. A persistently unacknowledged event blocks later commits for that subject.
