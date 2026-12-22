@@ -76,6 +76,11 @@ structure ResultRef (row : Shape) where
 def ResultRef.select (ref : ResultRef row) (p : Path row (.scalar k)) : IR.Expression ValuePath k :=
   .field ⟨ref.name, p.segments⟩
 
+/-- Count an ordered collection without indexing it or running a callback. -/
+def ResultRef.rowCount (ref : ResultRef row) (p : Path row (.collection child)) :
+    IR.Expression ValuePath .integer :=
+  .field ⟨ref.name, p.segments ++ ["$count"]⟩
+
 /-- Select from the immutable input in the same expression as a recorded value. -/
 def Input.select (_ : Input i) (p : Path i (.scalar k)) : IR.Expression ValuePath k :=
   .field ⟨"input", p.segments⟩
@@ -223,6 +228,22 @@ def issue (spec : Request) (refusal : Case r) (binding : Option String := none) 
     return (label, .effect (.request spec.contract {} (some ⟨name, spec.receipt⟩)
       (some {scope := spec.scope}) [
         {caseId := spec.accepted, next := yes},
+        {caseId := spec.refused, next := no}]))⟩
+
+/-- A successful request binds the declared reply on the accepted edge.
+The receipt remains in the recovery scope under its own nominal contract. -/
+def requestRecord (spec : Request) (row : Shape) (refusal : Case r)
+    (valid : ((Wire.nestedFields row).run {}).toOption.isSome := by rfl) :
+    Script i r (ResultRef row) :=
+  ⟨fun k label => do
+    let name := label ++ "_result"
+    let yes ← edge (k ⟨name⟩) (label ++ "_accepted")
+    let no ← edge (rejected refusal) (label ++ "_refused")
+    let fields := (((Wire.nestedFields row).run {}).toOption.get valid).1
+    return (label, .effect (.request spec.contract {} (some ⟨label ++ "_receipt", spec.receipt⟩)
+      (some {scope := spec.scope}) [
+        {caseId := spec.accepted, reply? := some fields,
+         next := {yes with output := some ⟨name, spec.contract⟩}},
         {caseId := spec.refused, next := no}]))⟩
 
 /-- A missing row or rejected command runs a separate terminal program.

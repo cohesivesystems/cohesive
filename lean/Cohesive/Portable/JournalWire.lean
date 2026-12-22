@@ -48,6 +48,8 @@ inductive Action where
   | start : Object → Action
   /-- A successful settlement requires a receipt. A refusal carries none. -/
   | settle («case» : String) (receipt : Option String)
+  /-- The opaque receipt remains separate from the contract-checked reply. -/
+  | replied («case» receipt : String) (value : Runtime.Payload)
   /-- Notification acknowledged. -/
   | published
   /-- A signal under the declared contract, with absolute millisecond time. -/

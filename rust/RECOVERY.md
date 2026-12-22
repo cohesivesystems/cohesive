@@ -272,7 +272,7 @@ reference a value that the body has yet to produce.
 | --- | --- | --- |
 | Point projection | One declared Boolean, integer or text column | Missing row follows the fallback |
 | Transition | Boolean `applied` or text `outcome` from the receipt | Missing subject follows the fallback. A rejection binds `false` or the rejection token |
-| Scoped request | Opaque accepted text receipt with an exact schema revision | Refusal follows the failure edge |
+| Scoped request | Opaque receipt and optional [structured reply](#structured-request-replies) on acceptance | Refusal follows the failure edge |
 
 Lean checks the query selector against the projection. Rust checks the
 binding names, scalar types, receipt contracts and availability on every
@@ -339,9 +339,8 @@ the immutable request. The shared evaluator checks signed 64-bit arithmetic.
 Overflow fails the invocation before dispatch. An unselected conditional
 arm cannot cause overflow.
 
-This profile supports flat point and decision records in serial durable
-flows. Nested payloads, collections, cross-branch bindings and general
-external reply bodies remain outside the profile.
+Point and decision records are flat. A scoped request can return a nested
+record. Each binding stays within its serial continuation.
 
 To test both waits on a fresh PostgreSQL database, run
 
@@ -354,6 +353,43 @@ export COHESIVE_STORAGE_TEST_MODEL="$(mktemp -d)/structured.cohesive"
 The test records 5 units with a request to keep 2. Inventory changes to 8
 during the wait. After an interruption between command commit and journal
 append, the host recovers the decision and leaves 5 units in inventory.
+
+### Structured request replies
+
+[DurableReply](../lean/Examples/DurableReply.lean) uses an accepted quote
+to determine the quantity to reserve. A refusal ends the workflow.
+An accepted quote with zero or multiple lines follows the decline edge.
+
+```lean
+let response ← requestRecord inspect Reply else fail .refused
+requireBound response.quote.approved && rowsOf(response.lines) == 1 &&
+  1 <= response.quote.quantity else .declined
+forward takeStock(item.sku) { quantity := response.quote.quantity } else .declined
+```
+
+The request ID and revision pin the reply layout. The accepted edge binds
+the public value through its continuation output. The separate receipt keeps
+its nominal schema and stays opaque. A worker uses `EffectResult::Replied`
+with a nonempty receipt and the public JSON value. A request that declares
+no reply still uses `Accepted`. Generate the worker interface with
+`cohesive effect-types rust FILE` or `cohesive effect-types typescript FILE`.
+
+Every record must contain exactly its declared fields. Supported leaves are
+Boolean, signed 64-bit integer and text without NUL. A reply may contain up
+to eight record levels including the root, 64 collection rows in total and
+65,536 bytes of compact JSON excluding the receipt. Completion checks the
+entire value before recording it. Replay checks the stored value again.
+The journal retains ordered rows. Expressions can use `rowsOf` to read their
+count. Element selection and iteration are unsupported.
+
+Run the recovery test on a fresh PostgreSQL 17 database with
+`COHESIVE_STORAGE_TEST_URL` set as above.
+
+```sh
+export COHESIVE_STORAGE_TEST_MODEL="$(mktemp -d)/reply.cohesive"
+(cd lean && lake build Examples.DurableReply && ../rust/target/debug/cohesive deployment Examples/DurableReply.lean "$COHESIVE_STORAGE_TEST_MODEL")
+(cd rust && cargo test --locked --features databases --lib live_structured_reply -- --ignored)
+```
 
 ## Bounded iteration
 

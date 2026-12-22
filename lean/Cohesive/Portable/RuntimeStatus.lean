@@ -10,12 +10,15 @@ A timer or signal instead supplies an address awaiting an observation.
 namespace Cohesive.Portable.Wire.Journal
 open Lean (ToJson FromJson Json toJson fromJson?)
 
+/-- Serialized Wire.Layout pinned by an accepted request continuation. -/
+abbrev ReplyLayout := Runtime.Payload
+
 /-- The four pending effects exposed by a local schedule. The existing
 protocol distinguishes them by request, event, signal or child identity. -/
 inductive Pending where
   /-- Offer a typed request with the admitted receipt and decision cases. -/
   | request (key : String) (request : IR.Ref) (input : Object) (scope accept refuse : String)
-      (receiptSchema : IR.Ref)
+      (receiptSchema : IR.Ref) (reply? : Option ReplyLayout := none)
   /-- Publish the accepted receipt. -/
   | event (key : String) (event : IR.Ref) (receipt : String)
   /-- Wait until the deadline, with explicit tie breaking and retention. -/

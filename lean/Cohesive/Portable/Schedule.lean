@@ -207,7 +207,7 @@ private def project (effects : Option EffectPolicies) (doc : Document) : Except 
     | throw "expected a scoped request with a receipt and two outcomes"
   plain entry
   unless payload.binding == "input" && payload.fields.isEmpty && site.corrects.isNone &&
-      site.nestedScope.isNone && x.onCancellation.isNone && y.onCancellation.isNone do
+      site.nestedScope.isNone && x.reply?.isNone && y.reply?.isNone && x.onCancellation.isNone && y.onCancellation.isNone do
     throw "unsupported request bindings or compensation"
   let (yes, no) := match ← node w x.next.target with
     | .fail _ => (y, x)

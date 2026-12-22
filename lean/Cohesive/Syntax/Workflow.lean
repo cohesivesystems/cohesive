@@ -61,11 +61,16 @@ private def key (id : Ident) : MacroM Term := withRef id do
 private def expression (e : TSyntax `cohesiveExpr) : MacroM Term :=
   ExpressionSyntax.lowerWith (fun id => do `(Expr.left $(← key id))) e
 
+scoped syntax "rowsOf(" ident ")" : cohesiveExpr
+
 -- Bind fields through typed result handles, preserving their individual
 -- schemas even when an expression mentions multiple previous operations.
 private partial def boundExpression (e : TSyntax `cohesiveExpr) : MacroM Term := withRef e do
   let go := boundExpression
   match e with
+  | `(cohesiveExpr| rowsOf($id:ident)) => do
+    let (ref, path) ← ExpressionSyntax.splitField id "expected a recorded collection"
+    `(($ref).rowCount (path% $path))
   | `(cohesiveExpr| true) => `(IR.Expression.lit (k := .flag) true)
   | `(cohesiveExpr| false) => `(IR.Expression.lit (k := .flag) false)
   | `(cohesiveExpr| $id:ident) => do
@@ -227,6 +232,8 @@ scoped syntax:lead "require" &"absent" ident "(" ident ")" "else" &"abort" "." i
 private def forwardKeyword := Parser.nonReservedSymbol "forward" (includeIdent := true)
 /-- Invoke a transition with named scalar continuation outputs. -/
 scoped syntax:lead atomic(forwardKeyword ident "(") ident ")" projectionFields "else" "." ident : term
+/-- Require a structured reply under the request contract. -/
+scoped syntax:lead "requestRecord" ident ident "else" "fail" "." ident : term
 /-- A present row or decision supplies a symbolic record on this edge. -/
 scoped syntax:lead "captureRecord" workflowTask "else" "." ident : term
 /-- Test a typed expression over earlier results and request fields. -/
@@ -404,6 +411,8 @@ macro_rules
     `(Workflow.Script.requireTask (.forward $op $(← key id) $(← boundArguments args)) $(← terminal out))
   | `(requireBound $test:cohesiveExpr else .$out:ident) => do
     `(Workflow.Script.requireBound $(← boundExpression test) $(← terminal out))
+  | `(requestRecord $spec:ident $row:ident else fail .$out:ident) => do
+    `(Workflow.Script.requestRecord $spec $row $(← terminal out))
   | `(captureRecord $action:workflowTask else .$out:ident) => do
     match action with
     | `(workflowTask| exists $q:ident ($id:ident)) =>

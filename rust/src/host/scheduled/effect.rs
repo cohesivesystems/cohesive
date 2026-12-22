@@ -33,6 +33,11 @@ pub enum Effect<'a> {
 #[serde(rename_all = "camelCase")]
 pub enum EffectResult {
     Accepted(String),
+    /// Accepted request with an independently typed public value.
+    Replied {
+        receipt: String,
+        value: Value,
+    },
     Refused,
     Published,
     Compensated,
@@ -181,14 +186,32 @@ impl EffectLease {
                 .ok_or("expected publication".into());
         }
         Ok(match (self.scheduled()?, result) {
-            (Pending::Request { accept, .. }, EffectResult::Accepted(token))
-                if !token.is_empty() =>
-            {
-                Action::Settle {
+            (
+                Pending::Request {
+                    accept,
+                    reply: Some(shape),
+                    ..
+                },
+                EffectResult::Replied { receipt, value },
+            ) if !receipt.is_empty() && receipt.len() <= 4096 && !receipt.contains('\0') => {
+                shape.decode_reply(&value)?;
+                Action::Replied {
                     case: accept.clone(),
-                    receipt: Some(token),
+                    receipt,
+                    value,
                 }
             }
+            (
+                Pending::Request {
+                    accept,
+                    reply: None,
+                    ..
+                },
+                EffectResult::Accepted(token),
+            ) if !token.is_empty() => Action::Settle {
+                case: accept.clone(),
+                receipt: Some(token),
+            },
             (Pending::Request { refuse, .. }, EffectResult::Refused) => Action::Settle {
                 case: refuse.clone(),
                 receipt: None,

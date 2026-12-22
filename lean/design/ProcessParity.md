@@ -25,7 +25,7 @@ does not imply execution of its general effect form.
 | Match | matchText | Text cases | Text equality | Replay from input, Store |
 | Return | return, done | Result | Exit | Persisted outcome, recovery_tests |
 | Fail | abort, fail | Failure | Failure exit | Serial failure, saga_tests |
-| Request | request, request effect | Schedule | Scoped two-case serial request and shipping | Outbox replay, live_serial_effects |
+| Request | request, requestRecord | Schedule for receipt-only calls | Scoped two-case serial request with optional public reply | live_serial_effects, live_structured_reply |
 | EmitEvent | emit, emitEvent | Schedule | Bound receipt publication | Outbox and shipping journal, live_serial_effects |
 | SendSignal | sendSignal | Edges | Inbound delivery API only | No general sender, live_serial_waits covers receiver |
 | AwaitMatch | await, awaitMatch | resumeWait, schedule | One signal versus deadline, optional guard | PostgreSQL registration, live_serial_waits and ChildWait |
@@ -74,8 +74,13 @@ does not imply execution of its general effect form.
   admits flat point projections and transition decisions. Guards and command
   arguments use the shared scalar evaluator. `live_structured_results` checks
   both waits, rejection, overflow, corrupt replay and recovery after commit.
-  Nested outputs, structured external replies and propagation through joins
-  remain open.
+* [Structured request replies](../../rust/RECOVERY.md#structured-request-replies)
+  validate the complete value before binding it on the accepted edge.
+  The request contract pins required nested records and bounded collections.
+  Guards and command arguments can select scalar fields and count rows.
+  The settlement receipt remains opaque. `live_structured_reply` exercises
+  refusal, corrupt replay and recovery after commit. General reply obligations,
+  collection element processing and propagation through joins remain open.
 * [Recurrence expressions](../../rust/RECOVERY.md#recurrence-expressions)
   use the same evaluator for initialization, next state, guard and progress.
   As in the C# interpreter, next state and guard read the old bindings.

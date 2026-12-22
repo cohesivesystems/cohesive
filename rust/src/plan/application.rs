@@ -828,7 +828,7 @@ impl Application {
         {
             return Err("journal requires workflow and optional point-read methods only".into());
         }
-        Ok(Self {
+        let app = Self {
             durable,
             #[cfg(feature = "host")]
             durable_workflows,
@@ -849,7 +849,10 @@ impl Application {
             ops: linker.ops,
             routes,
             lines,
-        })
+        };
+        #[cfg(feature = "host")]
+        app.effect_calls()?;
+        Ok(app)
     }
 
     #[cfg(feature = "host")]

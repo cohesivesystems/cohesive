@@ -287,7 +287,12 @@ impl Plan {
                         {
                             return Err("recurrence effect budget exceeded".into());
                         }
-                        available.bind(settled, &Kind::Text, Some(schema), ())?;
+                        if let Some(output) = &yes.next.output
+                            && !names.insert(&output.name)
+                        {
+                            return Err("duplicate recurrence reply binding".into());
+                        }
+                        available.accept(yes, settled, schema)?;
                         pending.push((
                             blocks
                                 .get(accepted)

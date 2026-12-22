@@ -159,12 +159,21 @@ structure Compensation where
   corrects : Option (String × Trigger) := none
   deriving Lean.ToJson, BEq
 
+/-- Required record levels including the root. -/
+def replyDepth := 8
+/-- Total rows across all collections in a single reply. -/
+def replyRows := 64
+/-- Maximum compact JSON payload in bytes, excluding the receipt. -/
+def replyBytes := 65536
+
 /-- Contract-owned terminal outcome and the selected continuation. -/
 structure Outcome where
   /-- Semantic outcome case. -/
   caseId : String
   /-- Normal continuation. -/
   next : Continuation
+  /-- Record returned on acceptance, under the pinned request contract. -/
+  reply? : Option Wire.Layout := none
   /-- Compensation or reconciliation during cancellation. -/
   onCancellation : Option Continuation := none
   deriving Lean.ToJson, BEq
@@ -485,6 +494,10 @@ private def transfers : Effect → Except String (List Continuation)
     ref.check
     if let some b := settled then b.check
     if site.any (fun s => s.scope.isEmpty) then throw "empty compensation scope"
+    for b in branches do
+      if let some fields := b.reply? then
+        unless !fields.isEmpty && b.next.output.any (·.schema == ref) do
+          throw "expected a nonempty reply under the request contract"
     outcomes branches
   | .emitEvent ref _ next | .sendSignal ref _ _ next => do ref.check; return [next]
   | .reply ref obligation _ next => do

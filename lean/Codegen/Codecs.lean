@@ -149,6 +149,7 @@ private partial def rustType (e : Expr) (params : Array Expr := #[]) : MetaM Str
   if e.isAppOfArity ``Wire.Placement.ById 1 then
     return "std::collections::BTreeMap<String, " ++ (← rustType e.appArg! params) ++ ">"
   if e.isConstOf ``Wire.Journal.Object || e.isConstOf ``Wire.Runtime.Object then return "Object"
+  if e.isConstOf ``Wire.Journal.ReplyLayout then return "super::Shape"
   if e.isConstOf ``Wire.Runtime.Payload then return "serde_json::Value"
   if e.isConstOf ``Nat then return "u64"
   if e.isConstOf ``Int then return "i64"
@@ -278,6 +279,7 @@ private def recordFields (env : Environment) (info : InductiveVal) : MetaM (Arra
   return lines
 
 private def operand (parent ctor : Name) (ty result : Expr) (params : Array Expr) : MetaM String := do
+  if ty.isAppOfArity ``optParam 2 then return ← rustType ty.appFn!.appArg! params
   if ty == result then return "Box<Self>"
   if ty.isConstOf ``Process.Partitions then return "Box<Partitions>"
   if parent == ``Wire.Program.Flow then
@@ -533,6 +535,9 @@ elab "rustCodecs%" : term => do
   let repeatRecord := "#[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]\n#[serde(deny_unknown_fields)]\npub(crate) struct Repeat" ++ repeatFields ++ "\n"
   let native := "#[cfg(feature = \"host\")]\npub(in crate::plan) mod process {\n" ++
     "use super::{EnumSchema, Expr, Refinements, Shape, Target, Isolation, WorkflowDurability};\nuse serde::{Deserialize, Serialize};\n\n" ++
+    "pub(in crate::plan) const REPLY_DEPTH: usize = " ++ toString Process.replyDepth ++ ";\n" ++
+    "#[cfg(feature = \"databases\")]\npub(in crate::plan) const REPLY_ROWS: usize = " ++ toString Process.replyRows ++ ";\n" ++
+    "#[cfg(feature = \"databases\")]\npub(in crate::plan) const REPLY_BYTES: usize = " ++ toString Process.replyBytes ++ ";\n" ++
     "pub(in crate::plan) const REQUEST_PROFILE: &str = " ++ reprStr Wire.requestProfile ++ ";\n" ++
     "pub(in crate::plan) const REQUEST_STAGES: [&str; 3] = [" ++
     String.intercalate ", " ([Wire.startMethod, Wire.successMethod, Wire.failureMethod].map reprStr) ++

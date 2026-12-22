@@ -198,6 +198,7 @@ impl Schedule {
                     accept: p.accept.clone(),
                     refuse: p.refuse.clone(),
                     receipt_schema: p.receipt.clone(),
+                    reply: None,
                 },
                 Published => Pending::Event {
                     key: key("event"),

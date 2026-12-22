@@ -1,10 +1,31 @@
-//! Resolve only named events declared by the admitted command.
+//! Link versioned effect signatures and emit matching worker interfaces.
 use super::{
     Catalog,
     application::{Action, Application},
     codec::{Shape, Target},
 };
+type Reply<'a> = Option<(&'a Target, &'a Shape, Option<&'a Shape>)>;
+pub(super) type Call<'a> = (&'a Target, Reply<'a>);
+
 impl Application {
+    // Admission and handler generation share the same revision check.
+    pub(super) fn effect_calls(&self) -> Check<BTreeMap<&Target, Reply<'_>>> {
+        let mut calls = BTreeMap::new();
+        for op in &self.ops {
+            if let Action::Workflow(program) = &op.action {
+                for (contract, shape) in program.external_contracts() {
+                    if calls
+                        .insert(contract, shape)
+                        .is_some_and(|prev| prev != shape)
+                    {
+                        return Err(format!("inconsistent effect contract {}", contract.id));
+                    }
+                }
+            }
+        }
+        Ok(calls)
+    }
+
     fn named_events(&self) -> impl Iterator<Item = (&str, &Target, &Shape, &Catalog)> {
         self.ops
             .iter()
@@ -59,6 +80,10 @@ fn ident(name: &str, used: &mut BTreeSet<String>) -> String {
 }
 
 fn rust_shape(out: &mut String, name: &str, shape: &Shape, enums: &Catalog) {
+    rust_record(out, name, shape, enums, "Deserialize")
+}
+
+fn rust_record(out: &mut String, name: &str, shape: &Shape, enums: &Catalog, derive: &str) {
     let mut fields = String::new();
     let mut used = BTreeSet::new();
     for (i, (field, kind)) in shape.0.iter().enumerate() {
@@ -76,7 +101,7 @@ fn rust_shape(out: &mut String, name: &str, shape: &Shape, enums: &Catalog) {
                 nested
             }
             Kind::Object(s) | Kind::Optional(s) | Kind::Collection(s) => {
-                rust_shape(out, &nested, s, enums);
+                rust_record(out, &nested, s, enums, derive);
                 match kind {
                     Kind::Optional(_) => format!("Option<{nested}>"),
                     Kind::Collection(_) => format!("Vec<{nested}>"),
@@ -91,7 +116,7 @@ fn rust_shape(out: &mut String, name: &str, shape: &Shape, enums: &Catalog) {
         )
         .unwrap();
     }
-    writeln!(out,"#[derive(serde::Deserialize)]\n#[serde(deny_unknown_fields)]\npub struct {name} {{\n{fields}}}").unwrap();
+    writeln!(out,"#[derive(serde::{derive})]\n#[serde(deny_unknown_fields)]\npub struct {name} {{\n{fields}}}").unwrap();
 }
 
 fn ts_shape(shape: &Shape, enums: &Catalog) -> String {
@@ -181,32 +206,36 @@ pub fn effect_types(bytes: &[u8], language: &str) -> Check<String> {
             .named_events()
             .map(|(_, t, s, e)| (&t.id, (t.revision, s, e)))
             .collect();
-        let mut calls = BTreeMap::new();
-        for op in &app.ops {
-            if let Action::Workflow(program) = &op.action {
-                for (contract, receipt) in program.external_contracts() {
-                    let shape = receipt.map(|schema| (schema, &program.input));
-                    if calls
-                        .insert(contract, shape)
-                        .is_some_and(|prev| prev != shape)
-                    {
-                        return Err(format!("inconsistent effect contract {}", contract.id));
-                    }
-                }
-            }
-        }
+        let calls = app.effect_calls()?;
         if events.is_empty() && calls.is_empty() {
             return Err("no named effects".into());
         }
         let mut used = BTreeSet::new();
-        if rust && calls.values().any(Option::is_some) {
+        if rust
+            && calls
+                .values()
+                .any(|entry| matches!(entry, Some((_, _, None))))
+        {
             types.push_str("pub enum RequestResult { Accepted(String), Refused }\n");
         }
         for (i, (target, request)) in calls.into_iter().enumerate() {
             let (id, revision) = (&target.id, target.revision);
             let name = ident(id, &mut used);
             match request {
-                Some((schema,input)) if rust=>{
+                Some((schema,input,Some(reply))) if rust=>{
+                    rust_shape(&mut types,&format!("RequestInput{i}"),input,&Catalog::new());
+                    rust_record(&mut types,&format!("Reply{i}"),reply,&Catalog::new(),"Serialize");
+                    writeln!(types,"pub enum Decision{i} {{ Accepted(String, Reply{i}), Refused }}").unwrap();
+                    writeln!(methods,"    async fn request_{name}(&self,key:&str,scope:&str,input:RequestInput{i}) -> Result<Decision{i},String>;").unwrap();
+                    writeln!(arms,r#"        Effect::Request {{ contract:({id:?},{revision}), receipt_schema:({:?},{}), input, scope }} => {{
+            let input=serde_json::from_value(serde_json::Value::Object(input.clone())).map_err(|e|e.to_string())?;
+            match handler.request_{name}(key,scope,input).await? {{
+                Decision{i}::Accepted(receipt,reply)=>EffectResult::Replied{{receipt,value:serde_json::to_value(reply).map_err(|e|e.to_string())?}},
+                Decision{i}::Refused=>EffectResult::Refused,
+            }}
+        }}"#,schema.id,schema.revision).unwrap();
+                }
+                Some((schema,input,None)) if rust=>{
                     rust_shape(&mut types,&format!("RequestInput{i}"),input,&Catalog::new());
                     writeln!(methods,"    async fn request_{name}(&self,key:&str,scope:&str,input:RequestInput{i}) -> Result<RequestResult,String>;").unwrap();
                     writeln!(arms,r#"        Effect::Request {{ contract:({id:?},{revision}), receipt_schema:({:?},{}), input, scope }} => {{
@@ -225,7 +254,8 @@ pub fn effect_types(bytes: &[u8], language: &str) -> Check<String> {
             EffectResult::Published
         }}"#).unwrap();
                 }
-                Some((schema,input))=>writeln!(methods,r#"  request_{name}(work: {{ readonly key:string; readonly scope:string; readonly request:{}; readonly receiptSchema:{}; readonly input:{} }}): Promise<{{ accepted:string }} | "refused">;"#,ts_pin(target),ts_pin(schema),ts_shape(input,&Catalog::new())).unwrap(),
+                Some((schema,input,Some(reply)))=>writeln!(methods,r#"  request_{name}(work: {{ readonly key:string; readonly scope:string; readonly request:{}; readonly receiptSchema:{}; readonly input:{} }}): Promise<{{ replied: {{ receipt:string; value:{} }} }} | "refused">;"#,ts_pin(target),ts_pin(schema),ts_shape(input,&Catalog::new()),ts_shape(reply,&Catalog::new())).unwrap(),
+                Some((schema,input,None))=>writeln!(methods,r#"  request_{name}(work: {{ readonly key:string; readonly scope:string; readonly request:{}; readonly receiptSchema:{}; readonly input:{} }}): Promise<{{ accepted:string }} | "refused">;"#,ts_pin(target),ts_pin(schema),ts_shape(input,&Catalog::new())).unwrap(),
                 None=>writeln!(methods,r#"  publish_{name}(work: {{ readonly key:string; readonly event:{}; readonly receipt:string }}): Promise<"published">;"#,ts_pin(target)).unwrap(),
             }
         }

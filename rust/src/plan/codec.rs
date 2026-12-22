@@ -985,6 +985,11 @@ pub(in crate::plan) mod process {
     use super::{EnumSchema, Expr, Isolation, Refinements, Shape, Target, WorkflowDurability};
     use serde::{Deserialize, Serialize};
 
+    pub(in crate::plan) const REPLY_DEPTH: usize = 8;
+    #[cfg(feature = "databases")]
+    pub(in crate::plan) const REPLY_ROWS: usize = 64;
+    #[cfg(feature = "databases")]
+    pub(in crate::plan) const REPLY_BYTES: usize = 65536;
     pub(in crate::plan) const REQUEST_PROFILE: &str = "transition-request/1";
     pub(in crate::plan) const REQUEST_STAGES: [&str; 3] = ["start", "success", "failure"];
 
@@ -1141,6 +1146,12 @@ pub(in crate::plan) mod process {
         #[serde(rename = "caseId")]
         pub(in crate::plan) case_id: String,
         pub(in crate::plan) next: Continuation,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::plan::model::present"
+        )]
+        pub(in crate::plan) reply: Option<Shape>,
         #[serde(rename = "onCancellation")]
         pub(in crate::plan) on_cancellation: Option<Continuation>,
     }
@@ -1753,6 +1764,12 @@ pub(crate) mod journal {
         Finalize(String),
         #[serde(rename = "published")]
         Published,
+        #[serde(rename = "replied")]
+        Replied {
+            case: String,
+            receipt: String,
+            value: serde_json::Value,
+        },
         #[serde(rename = "settle")]
         Settle {
             case: String,
@@ -2028,6 +2045,12 @@ pub(crate) mod journal {
             refuse: String,
             #[serde(rename = "receiptSchema")]
             receipt_schema: Target,
+            #[serde(
+                default,
+                skip_serializing_if = "Option::is_none",
+                deserialize_with = "crate::plan::model::present"
+            )]
+            reply: Option<super::Shape>,
         },
         #[serde(rename = "signal")]
         Signal {

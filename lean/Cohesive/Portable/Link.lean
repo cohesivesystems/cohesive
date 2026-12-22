@@ -122,6 +122,19 @@ private def arguments : {s : Shape} → Expr input .nil (object s) →
     return ((name, arg) :: args, Prod.mk <$> value <*> rest)
   | _, _ => throw "expected named workflow arguments"
 
+-- Keep public response fields disjoint from the synthetic collection count.
+private def checkReply : Nat → Wire.Layout → Except String Unit
+  | 0, _ => throw "reply nesting limit exceeded"
+  | fuel + 1, fields => do
+    let names := fields.map Prod.fst
+    unless !names.isEmpty && names.all Get.validPartition && names.eraseDups.length == names.length do
+      throw "invalid reply record fields"
+    for (_, kind) in fields do
+      match kind with
+      | .object child | .collection child => checkReply fuel child
+      | .integer | .text | .flag => pure ()
+      | _ => throw "unsupported request reply field"
+
 -- A bound expression can read the original request without copying it into
 -- the journal. Its remaining dependencies are resolved per path at admission.
 private def checkExpression : {k : Scalar} → IR.Expression IR.Process.ValuePath k → FlowM Unit
@@ -339,6 +352,10 @@ private def flow (symbols : Symbols) (scope : Scope) :
     return .fork linked.toList limits policy (← flow symbols scope yes) (← flow symbols scope no)
   | .effect spec => do
     if scope.context != .request then throw "row actions cannot suspend"
+    if let .request _ _ _ _ branches := spec then
+      for branch in branches do
+        if let some fields := branch.reply? then
+          ofExcept (checkReply IR.Process.replyDepth fields)
     if let .repeatAcrossActivation policy .. := spec then
       let operands := [policy.continueWhen, policy.progress] ++
         policy.state.toList.flatMap (fun state => [state.initial, state.next])

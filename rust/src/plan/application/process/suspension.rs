@@ -10,7 +10,7 @@ pub(crate) const MAX_BLOCKS: usize = 64;
 
 impl Prepared {
     /// The handler generator consumes the linked calls, including guarded branches.
-    pub(in crate::plan) fn external_contracts(&self) -> Vec<(&Target, Option<&Target>)> {
+    pub(in crate::plan) fn external_contracts(&self) -> Vec<crate::plan::effects::Call<'_>> {
         let mut calls = Vec::new();
         if self.blocks.is_empty() {
             return calls;
@@ -22,8 +22,11 @@ impl Prepared {
                 Node::Decide(_, yes, no) => nodes.extend([yes.as_ref(), no.as_ref()]),
                 Node::External(effect) => match effect.as_ref() {
                     External::Request {
-                        contract, schema, ..
-                    } => calls.push((contract, Some(schema))),
+                        contract,
+                        schema,
+                        yes,
+                        ..
+                    } => calls.push((contract, Some((schema, &self.input, yes.reply.as_ref())))),
                     External::Publish { contract, .. } => calls.push((contract, None)),
                     External::Transfer(_) | External::Wait { .. } | External::Repeat(_) => (),
                 },
@@ -121,11 +124,16 @@ impl External {
                     || site.corrects.is_some()
                     || site.nested_scope.is_some()
                     || yes.case_id == no.case_id
-                    || [&yes, &no].iter().any(|o| {
-                        o.case_id.trim().is_empty()
-                            || o.on_cancellation.is_some()
-                            || o.next.output.is_some()
-                    })
+                    || no.reply.is_some()
+                    || no.next.output.is_some()
+                    || yes
+                        .next
+                        .output
+                        .as_ref()
+                        .is_some_and(|b| b.schema != contract)
+                    || [&yes, &no]
+                        .iter()
+                        .any(|o| o.case_id.trim().is_empty() || o.on_cancellation.is_some())
                 {
                     return Err("unsupported durable request contract".into());
                 }
@@ -240,7 +248,7 @@ pub(super) fn validate(
                             return Err("request requires an explicit refusal exit".into());
                         }
                         follow(&no.next.target, available.clone())?;
-                        available.bind(settled, &Kind::Text, Some(schema), ())?;
+                        available.accept(yes, settled, schema)?;
                         follow(&yes.next.target, available)?;
                     }
                     External::Publish { receipt, next, .. } => {
@@ -426,6 +434,7 @@ impl<'a> Request<'a> {
                     accept: yes.case_id.clone(),
                     refuse: no.case_id.clone(),
                     receipt_schema: schema.clone(),
+                    reply: yes.reply.clone(),
                 },
                 External::Publish {
                     contract, receipt, ..
@@ -457,11 +466,31 @@ impl<'a> Request<'a> {
                         schema,
                         ..
                     },
-                    Observation::Settle {
+                    observation @ (Observation::Settle {
                         case,
                         receipt: Some(token),
-                    },
-                ) if *case == yes.case_id && !token.is_empty() => {
+                    }
+                    | Observation::Replied {
+                        case,
+                        receipt: token,
+                        ..
+                    }),
+                ) if *case == yes.case_id
+                    && !token.is_empty()
+                    && token.len() <= 4096
+                    && !token.contains('\0') =>
+                {
+                    match (yes.reply_slot().map_err(invalid)?, &yes.reply, observation) {
+                        (Some((name, kind)), Some(shape), Observation::Replied { value, .. }) => {
+                            let row = shape.decode_reply(value).map_err(invalid)?;
+                            frame
+                                .results
+                                .bind(name, &kind, None, row)
+                                .map_err(invalid)?;
+                        }
+                        (None, None, Observation::Settle { .. }) => (),
+                        _ => return Err(invalid("missing or unexpected request reply".into())),
+                    }
                     frame
                         .results
                         .bind(

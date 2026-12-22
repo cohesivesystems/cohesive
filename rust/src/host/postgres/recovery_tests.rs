@@ -1665,3 +1665,141 @@ async fn live_policy_expressions() {
     result(&db, &limit, "Exhausted").await;
     assert!(!db.dispatch_pending().await.unwrap());
 }
+
+#[cfg(unix)]
+#[tokio::test]
+#[ignore = "requires DurableReply and isolated PostgreSQL"]
+async fn live_structured_reply() {
+    use super::saga_tests::{result, stop_after};
+    use crate::EffectResult::{Accepted, Refused, Replied};
+    let url = std::env::var("COHESIVE_STORAGE_TEST_URL").unwrap();
+    let bytes = std::fs::read(std::env::var("COHESIVE_STORAGE_TEST_MODEL").unwrap()).unwrap();
+    let original = serde_json::from_slice::<Json>(&bytes).unwrap()["model"].take();
+    for fault in [
+        "revision", "shadow", "missing", "element", "kind", "refusal",
+    ] {
+        let mut spec = original.clone();
+        let w = &mut spec["program"]["workflows"][0][1];
+        let outcomes = &mut w["entry"]["request"]["outcomes"];
+        match fault {
+            "revision" => outcomes[0]["next"]["output"]["schema"]["revision"] = json!(2),
+            "shadow" => outcomes[0]["next"]["output"]["name"] = json!("entry_receipt"),
+            "missing" => {
+                outcomes[0]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("reply")
+                    .unwrap();
+            }
+            "kind" => outcomes[0]["reply"][0][1]["object"][0][1] = json!("text"),
+            "refusal" => outcomes[1]["reply"] = outcomes[0]["reply"].clone(),
+            _ => {
+                w["continuations"][0][1]["boundChoice"][0]["both"][1]["both"][0]["eq"][0]["entity"]
+                    [2] = json!("units")
+            }
+        }
+        assert!(load(&spec).is_err(), "admitted {fault}");
+    }
+    assert!(
+        crate::effect_types(&bytes, "rust")
+            .unwrap()
+            .contains("pub field_lines: Vec<Reply")
+    );
+    assert!(
+        crate::effect_types(&bytes, "typescript")
+            .unwrap()
+            .contains("ReadonlyArray<")
+    );
+    let open = || {
+        PostgresDeployment::load(&bytes)
+            .unwrap()
+            .connect(&url)
+            .unwrap()
+    };
+    let mut db = open();
+    db.initialize_json(
+        br#"{"orders":[],"inventory":[{"sku":"A","available":5}],"reservations":[]}"#,
+    )
+    .await
+    .unwrap();
+    db.install_effects(br#"{"maxAttempts":1,"initialDelayMs":1,"maxDelayMs":1,"retryable":[]}"#)
+        .await
+        .unwrap();
+    let line = json!({"sku":"A","units":3});
+    let reply = |lines: Json| Replied {
+        receipt: "ticket".into(),
+        value: json!({"quote":{"approved":true,"quantity":3},"lines":lines}),
+    };
+    for (key, answer, expected) in [
+        ("empty", reply(json!([])), "Declined"),
+        ("refused", Refused, "Refused"),
+        ("many", reply(json!([line, line])), "Declined"),
+        ("ok", reply(json!([line])), "Complete"),
+    ] {
+        let Admission::Accepted(id) = db
+            .admit_workflow("reserveQuote", key, json!({"sku":"A"}))
+            .await
+            .unwrap()
+        else {
+            panic!()
+        };
+        assert!(db.dispatch_pending().await.unwrap());
+        let lease = db.claim_effect(30000).await.unwrap().unwrap();
+        if key == "ok" {
+            for invalid in [
+                Accepted("ticket".into()),
+                reply(json!([{"sku":"A","units":"3"}])),
+                reply(json!([{"sku":"A","units":3,"extra":false}])),
+                reply(json!(vec![line.clone(); 65])),
+                reply(json!([{"sku":"a".repeat(65536),"units":3}])),
+                Replied {
+                    receipt: "ticket".into(),
+                    value: json!({"quote":{"approved":true},"lines":[]}),
+                },
+            ] {
+                assert!(db.complete_effect(&lease, invalid).await.is_err());
+            }
+        }
+        db.complete_effect(&lease, answer.clone()).await.unwrap();
+        db.complete_effect(&lease, answer).await.unwrap();
+        db.pool.close().await;
+        db = open();
+        if key == "ok" {
+            assert!(db.complete_effect(&lease, reply(json!([]))).await.is_err());
+            // Replay validates every collection member even when only its
+            // cardinality appears in the continuation.
+            let change = "UPDATE cohesive.effect_outbox SET resolution=jsonb_set(resolution,'{replied,value,lines,0,units}',$2) WHERE effect=$1";
+            sqlx::query(change)
+                .bind(lease.key())
+                .bind(json!("3"))
+                .execute(&db.pool)
+                .await
+                .unwrap();
+            assert!(db.dispatch_pending().await.unwrap_err().contains("units"));
+            sqlx::query(change)
+                .bind(lease.key())
+                .bind(json!(3))
+                .execute(&db.pool)
+                .await
+                .unwrap();
+            stop_after(&db, &id, 1).await;
+            db.pool.close().await;
+            db = open();
+        }
+        assert!(db.dispatch_pending().await.unwrap());
+        if key == "refused" {
+            assert!(matches!(
+                db.workflow_status(&id).await.unwrap(),
+                Some(WorkflowStatus::Failed)
+            ));
+        } else {
+            result(&db, &id, expected).await;
+        }
+    }
+    let remaining: Json =
+        sqlx::query_scalar("SELECT body->'available' FROM cohesive.entities WHERE key='A'")
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+    assert_eq!(remaining, json!(2));
+}
