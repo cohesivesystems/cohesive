@@ -359,3 +359,18 @@ fault after binding logs the subscriber and failure code and stops that reader.
 Fix the fault and restart the reader with the same binding. Manual subscriptions
 propagate errors to their callers. The lock protects checkpoint writes but cannot
 recall an HTTP request already sent during a disconnect.
+
+### Authenticate a webhook
+
+Bind each recipient's credential at startup. A signed binding uses the same subscription and cursor on a drained restart, including when the key changes.
+
+```csharp
+var signed = command.Subscribe(consumer, fact)
+    .ToWebhook(destination, (id, value) => new { eventId = id, value })
+    .SignWith(new WebhookSigningKey(keyId, Convert.FromBase64String(secret)));
+services.AddPostgresWebhook(signed, sp => sp.GetRequiredService<PostgresCommandStore>());
+```
+
+The sender sets `X-Webhook-Key-Id` and `X-Webhook-Signature` (v1= followed by lowercase hexadecimal HMAC-SHA256 over the exact body). Use a distinct random 32-byte key per destination. The receiver should verify the original bytes with its own active key, compare the signed event ID with Idempotency-Key and deduplicate before acknowledging. Headers and delivery time are outside the signed body.
+
+The credential belongs to the host. Keep secrets out of projections and consumer names. Drain old readers before changing keys and require the configured credential on every replica. Unsigned bindings remain available for existing deployments. Cursor ownership does not enforce a signing policy or synchronize rolling updates.

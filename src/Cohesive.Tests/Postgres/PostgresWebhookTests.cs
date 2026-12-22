@@ -1,6 +1,7 @@
 using System.Collections.Concurrent;
 using System.Net;
 using System.Net.Http.Json;
+using System.Security.Cryptography;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using Cohesive.Adapters.AspNet;
@@ -139,6 +140,56 @@ public sealed class PostgresWebhookTests
         var webhook = source.ToWebhook(new Uri("https://example.org"), (_, e) => e);
         var services = new ServiceCollection().AddPostgresWebhook(webhook, _ => throw new Exception());
         Assert.Throws<ArgumentException>(() => services.AddPostgresWebhook(webhook, _ => throw new Exception()));
+    }
+
+    [Fact]
+    public async Task AttemptSignsExactBytesWithTheRecipientCredentialAndRetainsIdentity()
+    {
+        await using var app = WebApplication.Create();
+        app.Urls.Add("http://127.0.0.1:0");
+        var requests = new ConcurrentQueue<(string Label, string Signature, string Id, byte[] Body)>();
+        app.MapPost("/", async (HttpContext ctx) =>
+        {
+            using var buffer = new MemoryStream();
+            await ctx.Request.Body.CopyToAsync(buffer);
+            var headers = ctx.Request.Headers;
+            requests.Enqueue((headers["X-Webhook-Key-Id"].ToString(), headers["X-Webhook-Signature"].ToString(),
+                headers["Idempotency-Key"].ToString(), buffer.ToArray()));
+            return Results.NoContent();
+        });
+        await app.StartAsync();
+        int calls = 0;
+        var hook = change.Subscribe("one", recorded).ToWebhook(new Uri(app.Urls.Single()), (id, e) =>
+        {
+            calls++;
+            return new { id, e.Delta, text = "café & tea" };
+        });
+        Assert.Throws<ArgumentNullException>(() => hook.SignWith(null!));
+        Assert.Throws<ArgumentException>(() => new WebhookSigningKey("bad\nheader", new byte[32]));
+        Assert.Throws<ArgumentException>(() => new WebhookSigningKey("id", new byte[31]));
+        var secret = RandomNumberGenerator.GetBytes(32);
+        var copy = secret.ToArray();
+        var first = hook.SignWith(new("a", secret));
+        Array.Clear(secret);
+        var next = RandomNumberGenerator.GetBytes(32);
+        var rotated = first.SignWith(new("b", next));
+        foreach (var sender in new[] { first, rotated, first, hook })
+            Assert.True(await sender.DeliverAsync(new("event"), new(1, 2), default));
+        Assert.Equal(4, calls);
+        var observed = requests.ToArray();
+        Assert.Equal(new[] { "a", "b", "a", "" }, observed.Select(r => r.Label));
+        foreach (var item in observed)
+        {
+            Assert.Equal("event", item.Id);
+            Assert.Equal(observed[0].Body, item.Body);
+            if (item.Label == "")
+                Assert.Empty(item.Signature);
+            else
+            {
+                using var verifier = new HMACSHA256(item.Label == "a" ? copy : next);
+                Assert.Equal("v1=" + Convert.ToHexStringLower(verifier.ComputeHash(item.Body)), item.Signature);
+            }
+        }
     }
 
     [Fact]
