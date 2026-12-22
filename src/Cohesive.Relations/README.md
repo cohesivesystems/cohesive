@@ -773,7 +773,7 @@ var scheduled = offers.Define(coverage, o => o.Store,
     clock => o => o.From <= clock.Value && clock.Value < o.Until);
 var latest = offers.DefineLatest(coverage, o => o.Store, o => o.Id,
     clock => o => o.From <= clock.Value && clock.Value < o.Until,
-    eligible: new Dictionary<string, Expr> { ["public"] = offers.Row(o => o.Approved) });
+    eligible: new Dictionary<string, Expression<Func<Promotion, bool>>> { ["public"] = o => o.Approved });
 
 var current = new DifferentialExecution<int, Store, Product>(coverage.Plan);
 var timed = new DifferentialExecution<int, Promotion, Product>(scheduled);
@@ -788,7 +788,11 @@ sealed record Promotion(string Id, Store Store, long From, long Until, bool Appr
 
 Binding prefixes the owner, collection and parent fields with the source
 path. Item fields stay relative to the expanded item. Eligibility applies
-to the outer row before selection. Use exact report names. Unspecified
+to the outer row before selection. Supply typed predicates over the outer
+row using System.Linq.Expressions. To test a nested flag, select its path
+explicitly, for example `o => o.Store.Published` if Store declares Published.
+Fragment creation requires unique ordinal report names. Binding rejects
+unsupported predicates such as constants before opening the execution. Unspecified
 reports admit every candidate and unknown names are rejected. The compiler
 separates reports with different eligibility into independent groups.
 Each resulting plan is ordinary v1 or v2 IR and can be serialized on its

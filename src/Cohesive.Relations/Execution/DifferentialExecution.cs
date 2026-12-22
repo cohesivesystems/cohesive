@@ -3,6 +3,7 @@ using System.Linq.Expressions;
 using System.Reflection;
 using Cohesive.Relations.Authoring;
 using Cohesive.Relations.IR;
+using static Cohesive.Relations.Execution.DifferentialExpressions;
 
 namespace Cohesive.Relations.Execution;
 
@@ -183,6 +184,12 @@ public sealed class DifferentialExecution<TOwner, T, TItem> : IDifferentialRepor
         return Expression.Call(group, method, null, Expression.Lambda<Func<TItem, object?>>(value, item));
     }
 
+    static Expression Box(Expression value) => Expression.Convert(value, typeof(object));
+}
+
+// Authoring and execution must accept the same predicate domain.
+internal static class DifferentialExpressions
+{
     internal static Expression Test(Expr expr, ParameterExpression row, RelationQueryExpressionValueBinding binding)
     {
         if (expr is FieldExpr flag && Field(flag, row, binding) is { Type: var type } boolean && type == typeof(bool))
@@ -237,6 +244,5 @@ public sealed class DifferentialExecution<TOwner, T, TItem> : IDifferentialRepor
     internal static bool Scalar(Type t) => t == typeof(string) || t == typeof(int) || t == typeof(long)
         || t == typeof(bool) || t == typeof(Guid);
 
-    static Expression Box(Expression value) => Expression.Convert(value, typeof(object));
-    static ArgumentException Invalid(string reason) => new("Invalid differential plan — " + reason);
+    internal static ArgumentException Invalid(string reason) => new("Invalid differential plan — " + reason);
 }
