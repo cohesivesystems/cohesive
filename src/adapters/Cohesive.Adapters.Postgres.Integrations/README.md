@@ -324,7 +324,7 @@ services.AddPostgresWebhook(webhook, sp => sp.GetRequiredService<PostgresCommand
 
 Supply the same prepared direct-command store that commits the state and outbox.
 The equivalent non-HTTP binding is `store.SubscribeAsync(subscription, deliver, cancellationToken)`.
-Each consumer starts at the first retained commit and resumes by name and subject.
+By default a consumer starts at the first retained commit and resumes by name and subject.
 Each active consumer uses one dedicated PostgreSQL session for an advisory lock and
 cursor writes. Use session-affine PostgreSQL connections. A competing reader fails
 at startup even in a different process. Different subjects can deliver concurrently.
@@ -336,6 +336,31 @@ only HTTP 204 acknowledges a delivery. Both are configurable in `ToWebhook`.
 A failed attempt leaves the entire commit pending for retry, including earlier acknowledged
 events in that commit. Keep projections deterministic across deployments and deduplicate
 at the receiver. A persistently unacknowledged event blocks later commits for that subject.
+
+### Start after an authorized event
+
+```csharp
+var readings = change.Subscribe("meter-export", recorded)
+    .After(new EmissionId(authorizedEventId))
+    .Where(reading => reading.Delta > 0);
+```
+
+Authorize the requested interval in the application before binding the reader.
+Use the original event ID from `Cohesive.Execution.EmissionId`. The position
+is exclusive across this source. Delivery includes later events in the same
+commit and continues with live commits. The boundary itself need not satisfy
+the predicate. Either order of `After` and `Where` has the same meaning.
+Only the reader interprets position. `TryRead` on an isolated envelope checks
+its contract and filter.
+
+The PostgreSQL reader looks up the indexed emission on each start, verifies
+the retained commit, authority, partition and exact event contract, then
+pins the position to the consumer name. Missing or mismatched events fail
+startup before delivery. Keep the boundary retained for the reader's lifetime.
+Per-subject acknowledgements resume beyond the boundary without initializing
+a cursor for every earlier subject. Changing, adding or removing the position
+on an already bound consumer requires a new consumer identity. Consumers
+without a position keep their existing binding.
 
 ### Filter on the committed fact
 

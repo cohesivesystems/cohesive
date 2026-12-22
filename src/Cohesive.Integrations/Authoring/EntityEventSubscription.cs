@@ -32,13 +32,38 @@ public sealed class EntityEventSubscription<TEntity, TFact> where TEntity : notn
         payload = fact.Contract.Definition.Payload.Contract;
     }
 
-    EntityEventSubscription(EntityEventSubscription<TEntity, TFact> source, Expr predicate)
+    EntityEventSubscription(EntityEventSubscription<TEntity, TFact> source)
     {
         Name = source.Name;
         EntityId = source.EntityId;
         Contract = source.Contract;
         decode = source.decode;
         payload = source.payload;
+        Filter = source.Filter;
+        FilterFingerprint = source.FilterFingerprint;
+        StartAfter = source.StartAfter;
+    }
+
+    /// <summary>Exclusive event boundary, or null to consume from the beginning of retained history.</summary>
+    public EmissionId? StartAfter { get; private init; }
+
+    /// <summary>Start immediately after a retained emission of this event, before applying any filters.
+    /// The caller authorizes the boundary. The store validates it and pins it to the consumer name.</summary>
+    /// <param name="emission">Original event identity, independent of any customer projection.</param>
+    /// <returns>A new subscription retaining the existing filters.</returns>
+    /// <exception cref="ArgumentException">The emission identity is uninitialized.</exception>
+    /// <exception cref="InvalidOperationException">A boundary has already been declared.</exception>
+    public EntityEventSubscription<TEntity, TFact> After(EmissionId emission)
+    {
+        if (string.IsNullOrWhiteSpace(emission.Value))
+            throw new ArgumentException("A retained emission ID is required.", nameof(emission));
+        if (StartAfter is not null)
+            throw new InvalidOperationException("The subscription already declares a starting position.");
+        return new(this) { StartAfter = emission };
+    }
+
+    EntityEventSubscription(EntityEventSubscription<TEntity, TFact> source, Expr predicate) : this(source)
+    {
         Filter = source.Filter is null ? predicate : Expr.And(source.Filter, predicate);
         var analysis = ExprAnalyzer.Analyze(new(new("subscription.filter"), Filter,
             new ExprScope(bindings: [new(FactBinding, payload)], implicitBinding: FactBinding),

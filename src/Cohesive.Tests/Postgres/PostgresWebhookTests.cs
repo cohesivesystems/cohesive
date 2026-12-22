@@ -173,12 +173,7 @@ public sealed class PostgresWebhookTests
                     delivered.Enqueue(fact);
                     return Task.FromResult(true);
                 }, stop.Token);
-                await using var through = db.CreateCommand($"SELECT through FROM {schema}.meters_delivery WHERE subscriber='reader'");
-                do
-                {
-                    await Task.Delay(30, ct);
-                    if (worker.IsCompleted) await worker;
-                } while ((long?)await through.ExecuteScalarAsync(ct) != page[^1].Sequence);
+                await WaitForCheckpoint(db, schema, "reader", page[^1].Sequence, worker, ct);
                 await stop.CancelAsync();
                 await Assert.ThrowsAnyAsync<OperationCanceledException>(() => worker);
             }
@@ -191,6 +186,151 @@ public sealed class PostgresWebhookTests
             await Read(all.Where(x => x.Start >= 5).Where(x => x.Delta > 1));
             Assert.Single(delivered);
         });
+
+    [Fact]
+    public void PositionAndFilterComposeInEitherOrder()
+    {
+        var all = change.Subscribe("reader", recorded);
+        var positioned = all.After(new("first")).Where(f => f.Delta > 1);
+        var reversed = all.Where(f => f.Delta > 1).After(new("first"));
+        Assert.Null(all.StartAfter);
+        Assert.Equal("first", positioned.StartAfter?.Value);
+        Assert.Equal(positioned.StartAfter, reversed.StartAfter);
+        Assert.Equal(positioned.FilterFingerprint, reversed.FilterFingerprint);
+        Assert.Throws<ArgumentException>(() => all.After(default));
+        Assert.Throws<InvalidOperationException>(() => positioned.After(new("second")));
+    }
+
+    [PostgresRelationQueryCompilerTests.NativePostgresFact]
+    public Task ExclusiveStartChecksContractBeforeBindingAndPinsTheBoundary() =>
+        WithStore(async (db, schema, store) =>
+        {
+            using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+            var ct = deadline.Token;
+            var context = OperationContext.Create(cancellationToken: ct);
+            var command = new PreparedEntityCommand<Meter, Change, Code>(change, store.Repository, new("lab", "one"),
+                (_, _) => ValueTask.FromResult(true));
+            await command.ExecuteAsync("a", new("one", 3), "one", context);
+            await command.ExecuteAsync("a", new("two", 1), "two", context);
+            await command.ExecuteAsync("a", new("three", 4), "three", context);
+            var page = await store.Repository.ReadOutbox(context);
+            var source = change.Subscribe("from", recorded).Where(f => f.Delta > 2);
+            var anchor = page[1].Commit.Envelopes[1].Context.EmissionId;
+            var positioned = source.After(anchor);
+            // A boundary identifies an event in the source, even when the filter excludes it.
+            var delivered = new ConcurrentQueue<string>();
+            Task Run(EntityEventSubscription<Meter, Recorded> subscription, CancellationToken token) =>
+                store.SubscribeAsync(subscription, (id, _, _) =>
+                {
+                    delivered.Enqueue(id.Value);
+                    return Task.FromResult(true);
+                }, token);
+
+            await Assert.ThrowsAsync<InvalidOperationException>(() => Run(source.After(new("unknown")), ct));
+            var unrelated = page[1].Commit.Envelopes[0].Context.EmissionId;
+            await Assert.ThrowsAsync<InvalidOperationException>(() => Run(source.After(unrelated), ct));
+            await using var count = db.CreateCommand($"SELECT count(*) FROM {schema}.meters_subscribers");
+            Assert.Equal(0L, await count.ExecuteScalarAsync(ct));
+            using var stop = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            var worker = Run(positioned, stop.Token);
+            await WaitForCheckpoint(db, schema, "from", page[2].Sequence, worker, ct);
+            await stop.CancelAsync();
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => worker);
+            Assert.Equal(page[2].Commit.Envelopes[1].Context.EmissionId.Value, Assert.Single(delivered));
+            await Assert.ThrowsAsync<InvalidOperationException>(() => Run(source, ct));
+            await Assert.ThrowsAsync<InvalidOperationException>(() =>
+                Run(source.After(page[0].Commit.Envelopes[1].Context.EmissionId), ct));
+        });
+
+    [PostgresRelationQueryCompilerTests.NativePostgresFact]
+    public Task HostedBoundaryRejectsForeignAuthorityAndChangesBeforeStarting() =>
+        WithStore(async (db, schema, store) =>
+        {
+            using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+            var ct = deadline.Token;
+            var command = new PreparedEntityCommand<Meter, Change, Code>(change, store.Repository, new("lab", "one"),
+                (_, _) => ValueTask.FromResult(true));
+            var context = OperationContext.Create(cancellationToken: ct);
+            await command.ExecuteAsync("a", new("one", 2), "one", context);
+            var row = Assert.Single(await store.Repository.ReadOutbox(context));
+            var source = change.Subscribe("hosted", recorded);
+            var positioned = source.After(row.Commit.Envelopes[1].Context.EmissionId);
+
+            async Task Start(PostgresCommandStore reader, EntityEventSubscription<Meter, Recorded> subscription)
+            {
+                var hook = subscription.ToWebhook(new Uri("http://127.0.0.1:1/unused"), (_, fact) => fact);
+                await using var provider = new ServiceCollection().AddPostgresWebhook(hook, _ => reader).BuildServiceProvider();
+                var worker = provider.GetRequiredService<IHostedService>();
+                await worker.StartAsync(ct);
+                await worker.StopAsync(ct);
+            }
+
+            await using var services = new ServiceCollection().BuildServiceProvider();
+            var foreign = await PostgresCommandStore.OpenAsync(meters, services, db, "meters", "other", "one", schema: schema);
+            await Assert.ThrowsAsync<InvalidOperationException>(() => Start(foreign, positioned));
+            await Start(store, positioned);
+            await Assert.ThrowsAsync<InvalidOperationException>(() => Start(store, source));
+            await Start(store, positioned);
+            await using var count = db.CreateCommand($"SELECT count(*) FROM {schema}.meters_delivery WHERE subscriber='hosted'");
+            Assert.Equal(0L, await count.ExecuteScalarAsync(ct));
+        });
+
+    [PostgresRelationQueryCompilerTests.NativePostgresFact]
+    public Task StartInsideCommitRetriesOnlyTheSuffixAndResumesAtLiveEvents() =>
+        WithStore(async (db, schema, store) =>
+        {
+            using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+            var ct = deadline.Token;
+            var context = OperationContext.Create(cancellationToken: ct);
+            var pair = meters.Command<Change, Code>(t => t
+                .Set(m => m.Reading, (m, c) => m.Reading + c.Delta)
+                .Emit(recorded.Contract, (m, c) => new Recorded(m.Reading, c.Delta))
+                .Emit(recorded.Contract, (m, c) => new Recorded(m.Reading, c.Delta + 1))
+                .Return(Code.Applied));
+            var command = new PreparedEntityCommand<Meter, Change, Code>(pair, store.Repository, new("lab", "one"),
+                (_, _) => ValueTask.FromResult(true));
+            await command.ExecuteAsync("a", new("one", 2), "one", context);
+            var first = Assert.Single(await store.Repository.ReadOutbox(context));
+            var anchor = first.Commit.Envelopes[0].Context.EmissionId;
+            var suffix = first.Commit.Envelopes[1].Context.EmissionId;
+            var source = pair.Subscribe("split", recorded).After(anchor);
+            var delivered = new ConcurrentQueue<string>();
+            async Task Read(bool live)
+            {
+                using var stop = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                var worker = store.SubscribeAsync(source, (id, _, _) =>
+                {
+                    delivered.Enqueue(id.Value);
+                    return Task.FromResult(delivered.Count > 1);
+                }, stop.Token);
+                var through = first.Sequence;
+                if (live)
+                {
+                    await command.ExecuteAsync("a", new("two", 5), "two", context);
+                    through = Assert.Single(await store.Repository.ReadOutbox(context, first.Sequence)).Sequence;
+                }
+                await WaitForCheckpoint(db, schema, "split", through, worker, ct);
+                await stop.CancelAsync();
+                await Assert.ThrowsAnyAsync<OperationCanceledException>(() => worker);
+            }
+            await Read(false);
+            await Read(true);
+            var next = Assert.Single(await store.Repository.ReadOutbox(context, first.Sequence));
+            Assert.Equal([suffix.Value, suffix.Value, .. next.Commit.Envelopes.Select(e => e.Context.EmissionId.Value)],
+                delivered.ToArray());
+        });
+
+    static async Task WaitForCheckpoint(NpgsqlDataSource db, string schema, string name, long expected,
+        Task worker, CancellationToken ct)
+    {
+        await using var through = db.CreateCommand($"SELECT through FROM {schema}.meters_delivery WHERE subscriber=$1 AND subject='a'");
+        through.Parameters.AddWithValue(name);
+        do
+        {
+            await Task.Delay(30, ct);
+            if (worker.IsCompleted) await worker;
+        } while ((long?)await through.ExecuteScalarAsync(ct) != expected);
+    }
 
     [Fact]
     public void ContractAndDuplicateChecksRunBeforeHosting()
