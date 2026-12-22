@@ -98,7 +98,18 @@ impl PostgresApplication {
                 WHERE p.owner=$1 AND p.history_index=(SELECT jsonb_array_length(history) FROM cohesive.invocations WHERE instance=$1)
                 AND p.group_kind='settlement' AND c.instance=p.child")
                 .bind(instance).execute(&mut *tx).await.map_err(database)?;
-            if switched.rows_affected() > 0 {
+            // A scoped owner can be between groups or already reversing.
+            // Keep its current receipt identities and resume the same suffix.
+            let scoped: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT FROM cohesive.partition_children p
+                JOIN cohesive.invocations i ON p.owner=i.instance WHERE p.owner=$1
+                AND p.history_index=jsonb_array_length(i.history) AND p.group_kind='scope')",
+            )
+            .bind(instance)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(database)?;
+            if scoped || switched.rows_affected() > 0 {
                 intent["barrier"] = Json::Bool(true);
             }
         }

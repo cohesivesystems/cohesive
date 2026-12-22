@@ -530,6 +530,24 @@ structure ProjectedJob where
   projection : List (String × PolicyValue)
   deriving Lean.ToJson, BEq
 
+/-- One dependency level in a finite compensation scope. -/
+structure ReceiptGroup where
+  /-- Stable identity within the scope. -/
+  id : String
+  /-- Pinned request handler. -/
+  process : Ref
+  /-- Invocation contract. -/
+  contract : Ref
+  /-- Independent requests started together. -/
+  jobs : List ForkJob
+  /-- Successful forward handler outcome. -/
+  accepted : String
+  /-- Provider evidence authorizing reversal. -/
+  receipt : Response
+  /-- Provider evidence completing reversal. -/
+  acknowledgement : Response
+  deriving Lean.ToJson, BEq
+
 /-- Adapter instructions with named continuation targets. They are visible
 to analyzers even on hosts without the corresponding execution capabilities. -/
 inductive Effect where
@@ -574,6 +592,9 @@ inductive Effect where
   /-- Select heterogeneous branch results under a single output contract. -/
   | forkProjected (branches : List ProjectedJob) (mode : JoinMode) (withinMs : Nat)
       (completed : Outcome) (failed : Continuation)
+  /-- Close a finite sequence of receipt groups or reverse its confirmed prefix. -/
+  | compensationScope (name : String) (groups : List ReceiptGroup)
+      (completed refused intervention : Continuation) (withdraw : Option (Computation × Continuation))
   /-- Complete with a declared record, either forwarded intact or projected from scalar expressions. -/
   | completeRecord (response : Response) (source : Option String) (arguments : List (String × PolicyValue))
   /-- Execute bounded child work with explicit success and failure continuations. -/
@@ -724,6 +745,23 @@ private def transfers : Effect → Except String (List Continuation)
         (source.isNone && args.map Prod.fst != response.payload.map Prod.fst) then
       throw "invalid structured completion"
     return []
+  | .compensationScope name groups ok refused review withdraw => do
+    let ids := groups.map (·.id)
+    unless !name.trimAscii.isEmpty && !groups.isEmpty && groups.length ≤ 8 &&
+        ids.eraseDups == ids && [ok, refused, review].all (·.output.isNone) do
+      throw "expected one to eight distinct compensation groups and unbound exits"
+    for g in groups do
+      g.process.check
+      g.contract.check
+      g.receipt.contract.check
+      g.acknowledgement.contract.check
+      unless !g.id.trimAscii.isEmpty && !g.id.contains "/" && !g.accepted.isEmpty && !g.receipt.outcome.isEmpty &&
+          !g.acknowledgement.outcome.isEmpty && g.jobs.all (fun j => !j.id.trimAscii.isEmpty) do
+        throw "invalid scoped request or correction"
+      JoinPolicy.check {mode := .all} (g.jobs.map (·.id)) ⟨8, 8, 8, 1, []⟩
+    if let some (.expr (k := kind) _, edge) := withdraw then
+      unless (kind matches .flag) && edge.output.isNone do throw "invalid compensation guard"
+    return [ok, refused, review] ++ withdraw.toList.map Prod.snd
   | .forkProjected branches mode ms ok bad => do
     JoinPolicy.check { mode } (branches.map (·.job.id)) ⟨8, 8, 8, 1, []⟩
     let some layout := ok.reply? | throw "missing projection layout"
@@ -852,6 +890,10 @@ adapter data flow. Availability of adapter outputs is scheduler-specific. -/
 def Effect.inputs : Effect → List ValuePath
   | .completeRecord _ source args => source.toList.map (fun name => {binding := name}) ++
       args.flatMap fun (_, term) => term.inputs
+  | .compensationScope _ groups _ _ _ withdraw =>
+      (withdraw.toList.flatMap fun (term, _) => PolicyValue.inputs {computed? := some term}) ++
+      groups.flatMap fun g => g.jobs.flatMap fun job =>
+        job.arguments.flatMap fun (_, term) => PolicyValue.inputs {computed? := some term}
   | .forkProjected branches .. => branches.flatMap fun b =>
       (b.job.arguments.flatMap fun (_, term) => PolicyValue.inputs {computed? := some term}) ++
       ((b.projection.flatMap fun (_, term) => term.inputs).filter (·.binding != b.source.name))

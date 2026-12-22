@@ -14,6 +14,7 @@ enum Terminal {
     Terminated,
 }
 
+mod compensation;
 mod groups;
 
 struct Member {
@@ -50,9 +51,13 @@ impl PostgresApplication {
         index: i64,
         round: &ChildRound,
     ) -> TaskResult<Vec<Member>> {
+        let scoped =
+            matches!(&round.mode,ChildMode::Group{identity,..} if identity.get("scope").is_some());
+        let first = round.jobs[0].slot as i64;
+        let end = first + round.jobs.len() as i64;
         let mut tx = self.pool.begin().await.map_err(database)?;
-        sqlx::query(
-            "SELECT FROM cohesive.invocations WHERE instance=$1 AND NOT failed
+        let active:bool=sqlx::query_scalar(
+            "SELECT cancel_state='none' FROM cohesive.invocations WHERE instance=$1 AND NOT failed
             AND (cancel_state='none' OR cancellation ? 'barrier') AND outcome IS NULL AND jsonb_array_length(history)=$2 FOR UPDATE",
         )
         .bind(owner)
@@ -62,10 +67,13 @@ impl PostgresApplication {
         .map_err(database)?;
         let count: i64 = sqlx::query_scalar(
             "SELECT count(*) FROM cohesive.partition_children
-            WHERE owner=$1 AND history_index=$2",
+            WHERE owner=$1 AND history_index=$2 AND (NOT $3 OR (slot>=$4 AND slot<$5))",
         )
         .bind(owner)
         .bind(index)
+        .bind(scoped)
+        .bind(first)
+        .bind(end)
         .fetch_one(&mut *tx)
         .await
         .map_err(database)?;
@@ -73,6 +81,7 @@ impl PostgresApplication {
             ChildMode::Group {
                 quorum: Some(_), ..
             } => Some("race"),
+            ChildMode::Group { quorum: None, .. } if scoped => Some("scope"),
             ChildMode::Group { quorum: None, .. } => Some("settlement"),
             _ => None,
         };
@@ -86,6 +95,10 @@ impl PostgresApplication {
             ChildMode::Invoke { within_ms, .. } => (None, Some(*within_ms as i64)),
         };
         if count == 0 {
+            // Cancellation can win between the scope snapshot and admission.
+            if scoped && !active {
+                return Ok(Vec::new());
+            }
             if let Some(due) = round.deadline
                 && due > now_ms(&mut tx).await? + 86_400_000
             {
@@ -136,10 +149,11 @@ impl PostgresApplication {
                 SELECT step FROM cohesive.effect_outbox q WHERE q.instance=c.instance AND ordinal=0 AND NOT done),c.cancellation->>'reconcile',c.workflow
             FROM cohesive.partition_children p JOIN cohesive.invocations c ON c.instance=p.child
             WHERE p.owner=$1 AND p.history_index=$2 AND c.request_id=''
-            AND p.stop_on IS NOT DISTINCT FROM $3 AND (p.deadline_ms IS NOT NULL)=$4 AND p.group_kind IS NOT DISTINCT FROM $5 ORDER BY p.slot")
+            AND p.stop_on IS NOT DISTINCT FROM $3 AND (p.deadline_ms IS NOT NULL)=$4 AND p.group_kind IS NOT DISTINCT FROM $5
+            AND (NOT $6 OR (p.slot>=$7 AND p.slot<$8)) ORDER BY p.slot")
             .bind(owner)
             .bind(index)
-            .bind(stop).bind(budget.is_some()).bind(kind)
+            .bind(stop).bind(budget.is_some()).bind(kind).bind(scoped).bind(first).bind(end)
             .fetch_all(&mut *tx)
             .await.map_err(database)?;
         if rows.len() != round.jobs.len() {
@@ -373,6 +387,11 @@ impl PostgresApplication {
         history: &[SerialObservation],
     ) -> Result<()> {
         for (index, item) in history.iter().enumerate() {
+            if let Some(record) = &item.value
+                && record.get("compensationLevels").is_some()
+            {
+                self.verify_scope(owner, index, record).await?;
+            }
             if let Some(record) = &item.value
                 && record["identity"].get("jobs").is_some()
             {

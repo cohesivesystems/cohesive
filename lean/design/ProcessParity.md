@@ -33,6 +33,7 @@ does not imply execution of its general effect form.
 | Reply | onRequest, ticket.reply, replyWith | Path validation | One typed terminal reply per winning request in a serial workflow | PostgreSQL live_inbound_requests |
 | DurableCut | checkpoint, durableCut | Child wait | Child checkpoint | Child journal, ChildWait |
 | Fork | parallel, raceRecord, forkRecords, settleGroup | Scheduled or named owned branches | Structured tasks, shipping and bounded private workflows | PostgreSQL rounds, live_durable_joins, live_child_records |
+| Compensation scope | compensationScope, compensateWhen | Checked receipt groups and guarded exits | Flat, bounded reverse traversal over typed requests | PostgreSQL live_compensation_scope |
 | Join | all, any, required or scheduled join | JoinMode and typed winner projections | PostgreSQL record races, quorums and receipt barriers | live_durable_joins, live_child_records, live_request_cancellation |
 | InvokeProcess | require child, invokeProcess | Typed child inputs and four exhaustive handlers | Keyed child workflow and PostgreSQL owned serial invocation | DurablePacking, DurableChild, DurableChildRecord, live_owned_invocation, live_child_records |
 | ForEachPartition | Keyed loops and typed reply collections | Captured rows | Unix keyed batches and PostgreSQL child rounds | DurablePacking, DurablePartitions |
@@ -65,8 +66,15 @@ does not imply execution of its general effect form.
   cancellation routes still block cancellation while open. The grouped
   form starts every request atomically and holds every cancellation edge
   until all original requests have settled or reached their deadline.
-  Shared nullable bindings at parallel joins, compensation scopes spanning
-  earlier work and a separate public CancellationFailed status remain open.
+* The same example's `staged` endpoint retains committed receipts across
+  [bounded compensation groups](../../rust/RECOVERY.md#compensation-scopes).
+  Like the [C# parallel compensation tests](../../src/Cohesive.Tests/ExecutionKernel/ParallelCompensationTests.cs),
+  it reverses complete groups together and partial groups one receipt at a
+  time, newest group first. Refusal and cancellation trigger cleanup.
+  A typed `compensateWhen` guard can request it after successful work.
+  This flat profile leaves nested scopes, individual steps interleaved with
+  groups, mixed protocols within a group, shared nullable join bindings
+  and a distinct public CancellationFailed status open.
 
 * [DurableChildRecord](../Examples/DurableChildRecord.lean) uses the
   [PostgreSQL fork profile](../../rust/RECOVERY.md#durable-workflow-branches).

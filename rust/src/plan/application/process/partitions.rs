@@ -33,7 +33,8 @@ impl Process {
     pub(in crate::plan::application) fn owns_partitions(&self) -> bool {
         fn owns(flow: &Flow) -> bool {
             match flow {
-                Flow::ForkProjected { .. }
+                Flow::CompensationScope { .. }
+                | Flow::ForkProjected { .. }
                 | Flow::ForkOwned { .. }
                 | Flow::InvokeOwned { .. }
                 | Flow::ForEachPartition { .. } => true,
@@ -163,7 +164,8 @@ impl Plan {
                     Node::External(effect)
                         if !matches!(
                             effect.as_ref(),
-                            External::Group(_)
+                            External::Compensation(_)
+                                | External::Group(_)
                                 | External::Partitions(_)
                                 | External::Invoke(_)
                                 | External::Complete(_)

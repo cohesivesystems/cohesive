@@ -39,6 +39,7 @@ impl Prepared {
                     | External::Wait { .. }
                     | External::Repeat(_)
                     | External::Complete(_)
+                    | External::Compensation(_)
                     | External::Group(_)
                     | External::Invoke(_)
                     | External::Partitions(_) => (),
@@ -66,6 +67,7 @@ pub(super) enum External {
     Complete(Box<completion::Completion>),
     Invoke(Box<invocation::Plan>),
     Group(Box<groups::Plan>),
+    Compensation(Box<groups::ScopePlan>),
     Partitions(Box<partitions::Plan>),
     Repeat(Box<recurrence::Plan>),
     Wait {
@@ -258,7 +260,7 @@ pub(super) fn validate(
     let mut stack = vec![(entry, Environment::default())];
     while let Some((node, mut available)) = stack.pop() {
         independent_work |= matches!(node, Node::Decide(Test::Fork { .. }, ..))
-            || matches!(node,Node::External(e) if matches!(e.as_ref(), External::Partitions(_) | External::Group(_) | External::Invoke(_)));
+            || matches!(node,Node::External(e) if matches!(e.as_ref(), External::Partitions(_) | External::Compensation(_) | External::Group(_) | External::Invoke(_)));
         if !available.obligations.is_empty() {
             match node {
                 Node::Exit { .. } => return Err("exit with undischarged reply obligation".into()),
@@ -313,6 +315,9 @@ pub(super) fn validate(
                 match effect.as_ref() {
                     External::Transfer(target) => follow(target, available)?,
                     External::Complete(plan) => plan.link(input, &available)?,
+                    External::Compensation(plan) => {
+                        base = plan.link(input, &available, base, follow)?;
+                    }
                     External::Group(plan) => {
                         plan.link(input, &available, base, follow)?;
                         base += plan.width();
@@ -428,6 +433,11 @@ impl<'a> Request<'a> {
                 Node::External(effect) => match effect.as_ref() {
                     External::Complete(_) => (),
                     External::Transfer(target) => follow(target, earliest),
+                    External::Compensation(plan) => {
+                        for label in &plan.targets {
+                            follow(label, earliest);
+                        }
+                    }
                     External::Group(plan) => {
                         for label in plan.targets() {
                             follow(label, earliest);
@@ -538,6 +548,21 @@ impl<'a> Request<'a> {
                         &plan.response.outcome,
                         payload,
                     )));
+                }
+                External::Compensation(plan) => {
+                    let levels = plan
+                        .rounds(app, &self.input, &frame.results)
+                        .map_err(invalid)?;
+                    if (journal.position)() >= journal.recorded {
+                        if !journal.saved.is_empty() {
+                            return Err(invalid("trailing compensation history".into()));
+                        }
+                        return Ok(Activation::Compensation(levels));
+                    }
+                    let record = (journal.child)(levels[0].jobs[0].slot).map_err(invalid)?;
+                    let target = plan.resume(&levels, &record).map_err(invalid)?;
+                    node = &self.program.blocks[target];
+                    continue;
                 }
                 External::Group(_) | External::Invoke(_) => {
                     let round = match effect {
@@ -887,6 +912,7 @@ pub(crate) enum Activation<'a> {
     Exchange(Box<OutboundMessage>, u64),
     Send(Box<OutboundMessage>),
     Children(Box<ChildRound>),
+    Compensation(Vec<ChildRound>),
     Yield,
     Repeat(Json),
     Finished(SerialExit<'a>),

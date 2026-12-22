@@ -86,6 +86,12 @@ pub(super) struct Formula {
 }
 
 impl Formula {
+    // Scoped corrections must forward at least one field of their own
+    // committed receipt directly, even if other fields are computed.
+    pub(super) fn forwards(&self, binding: &str) -> bool {
+        matches!(&self.source,Expr::Entity(BoundOperand::Value(path)) if path.len()>1 && path[0]==binding)
+    }
+
     pub(super) fn new(source: Expr<BoundOperand>) -> Self {
         Self {
             source,

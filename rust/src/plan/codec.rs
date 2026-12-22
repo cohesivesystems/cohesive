@@ -1581,6 +1581,18 @@ pub(in crate::plan) mod process {
 
     #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
     #[serde(deny_unknown_fields)]
+    pub(crate) struct ReceiptGroup {
+        pub(in crate::plan) id: String,
+        pub(in crate::plan) process: Target,
+        pub(in crate::plan) contract: Target,
+        pub(in crate::plan) jobs: Vec<ForkJob>,
+        pub(in crate::plan) accepted: String,
+        pub(in crate::plan) receipt: Response,
+        pub(in crate::plan) acknowledgement: Response,
+    }
+
+    #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
     pub(crate) enum Effect {
         #[serde(rename = "awaitMatch")]
         AwaitMatch {
@@ -1589,6 +1601,15 @@ pub(in crate::plan) mod process {
         },
         #[serde(rename = "cancellationFinalizer")]
         CancellationFinalizer { child: Child },
+        #[serde(rename = "compensationScope")]
+        CompensationScope {
+            name: String,
+            groups: Vec<ReceiptGroup>,
+            completed: Continuation,
+            refused: Continuation,
+            intervention: Continuation,
+            withdraw: Option<(Expr<BoundOperand>, Continuation)>,
+        },
         #[serde(rename = "completeRecord")]
         CompleteRecord {
             response: Response,
@@ -1881,6 +1902,15 @@ pub(in crate::plan) mod process {
             within_ms: u64,
             completed: Outcome,
             failed: Continuation,
+        },
+        #[serde(rename = "compensationScope")]
+        CompensationScope {
+            name: String,
+            groups: Vec<ReceiptGroup>,
+            completed: Continuation,
+            refused: Continuation,
+            intervention: Continuation,
+            withdraw: Option<(Expr<BoundOperand>, Continuation)>,
         },
         #[serde(rename = "forEachPartition")]
         ForEachPartition {

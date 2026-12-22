@@ -816,6 +816,40 @@ Install the updated effects schema before dispatching these plans.
 Existing child rows keep null group and rank columns. The live tests
 `live_child_records` and `live_request_cancellation` cover these deployments.
 
+## Compensation scopes
+
+Use `compensationScope` when later work depends on earlier authorizations.
+The [staged payment example](../lean/Examples/DurableSettlement.lean)
+declares one to eight sequential groups of two to eight named requests.
+Each group pins one child protocol, its accepted exit, the reply case
+carrying a committed receipt and the acknowledgement of its correction.
+The correction must forward data from that member's own typed receipt.
+Inputs and the optional Boolean `compensateWhen` expression use inherited
+bindings and are checked before the first group starts.
+
+The dispatcher admits one group at a time. It waits for all replies,
+retaining each original emission and decision until the parent commits
+the scope observation. A definitive refusal prevents the next group
+from starting. An approved receipt still needs cleanup if the child's
+business check rejected its contents. After all groups succeed, a true
+guard requests withdrawal. Otherwise the scope takes `completed` and
+later cancellation cannot reopen it.
+
+Cleanup proceeds newest group first. A fully committed group reverses
+together and drains its siblings even if a correction fails. A partially
+committed group skips denied members and reverses one at a time in
+descending ordinal branch-name order. Stop on the first failed reversal
+before touching older groups. An ambiguous forward timeout or unsuccessful
+cleanup requires `intervention`. Successful cleanup routes to `refused`
+or the guard's continuation according to its cause. Cancellation during
+the scope joins any cleanup in progress and ends in Cancelled or Failed.
+
+The registered children and outbox form the durable record. Restart reuses
+their identities, and replay checks the scope plan, emission IDs and final
+decision. Providers still need to deduplicate deliveries. Each correction
+is a separate business request and cannot make the scope atomic. See
+`live_compensation_scope` for restart, ordering and cancellation cases.
+
 ## Bounded task groups
 
 [DurableJoins](../lean/Examples/DurableJoins.lean) checks stock in three
