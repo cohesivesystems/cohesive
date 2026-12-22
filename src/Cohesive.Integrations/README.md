@@ -1113,6 +1113,86 @@ account behind credentials or redirects. Disable automatic redirects.
 This binding consumes the host's authorized choice. It does not grant
 access, evaluate revocation or choose a fallback after a timeout.
 
+### Select by required services
+
+Build one policy per trusted permission scope. Offer order defines the default
+and fallbacks. Each offer must resolve to a distinct bound account. An empty
+list denies all. The host supplies only authorized accounts and remains
+responsible for access checks.
+
+```csharp
+var policy = providers.Selection([
+    new("North", ["sealed"]),
+    new("South", ["sealed", "chilled"])
+]);
+var decision = policy.Choose(["chilled", "sealed"], preferred: "North");
+// South qualifies. North is missing "chilled".
+var identityForNewWork = decision.Destination?.Pin(originalKey);
+```
+
+Choose compares service names ordinally and ignores duplicates. The first
+permitted account of the preferred provider satisfying every requirement
+wins, otherwise the first qualifying account wins. Inspect
+`decision.Candidates` for the missing services per account without making
+network calls. If the destination is null, refuse a **new** admission.
+Resolve an existing intent before acting on a refusal. Recovery always uses
+the original pinned identity, even after a change to the policy.
+
+### Fall back only after an irrevocable refusal
+
+Some partners retain a negative decision as well as a receipt. Use this
+protocol only when a refusal permanently rules out accepting that key on
+the account, and lookup replays the exact outcome for the full recovery
+window. A 422 alone does not establish that guarantee.
+
+```csharp
+var request = reserve.Failure<Refusal>("unavailable");
+var accounts = new RequestProviders<Intent, ProviderDecision<Receipt, Refusal>>(
+    ("North", "one", request.BindIdempotentJson<Refusal>(north, "holds", "holds/by-key",
+        "unavailable", HttpStatusCode.UnprocessableEntity)),
+    ("South", "two", request.BindIdempotentJson<Refusal>(south, "holds", "holds/by-key",
+        "unavailable", HttpStatusCode.UnprocessableEntity)));
+var decision = accounts.Selection([new("North", []), new("South", [])]).Choose([]);
+var plan = decision.PinFallback(originalKey);
+var fallback = new RequestProviderFallback<Intent, Receipt, Refusal>(accounts,
+    (key, refusal) => refusal.Key == key && refusal.Code == "NotAccepted");
+```
+
+Persist the plan with the immutable intent before execution. Only the
+original key goes to each account. The selected account comes first, then
+the remaining eligible accounts in declaration order. No destination means
+there is no plan to pin. Existing single-account identities stay single.
+
+A lookup miss permits submission to the same account. Only a validated
+typed refusal permits a different account. A disconnect, timeout, unknown
+reply or missing binding interrupts the attempt. Keep the input, account
+namespaces, request contract and refusal predicate stable for retained work.
+
+`fallback.Describe(plan)` returns the canonical Process document. Every
+account has a Request node with the same input. Success returns immediately.
+A confirmed refusal follows its declared edge to another account or ends in
+failure on exhaustion. The wire key stays out of the graph.
+
+For durable delivery, bind the entity decision to the
+[PostgreSQL worker](../adapters/Cohesive.Adapters.Postgres.Integrations/README.md#checkpointing-provider-refusals).
+Store the winning identity with its receipt for subsequent work.
+
+```csharp
+routes.Bind(effect, fallback,
+    accepted: won => new Settlement(won.Receipt.Reference, won.Identity, false),
+    exhausted: _ => new Settlement("", "", true));
+```
+
+For another store, call `fallback.AdvanceAsync(plan, input, checkpoint, ct)`
+once per claim. Start with null. On `Continue`, commit its checkpoint under
+the current claim fence before claiming the next step. On `Complete`, commit
+the terminal decision and clear the checkpoint atomically. Treat checkpoints
+as private, trusted storage. The SDK checks the exact plan, Process fingerprint
+and path of refused nodes. It does not authenticate operator edits or persist
+the original response bodies. A crash before saving a refusal still requires
+the refusing account to replay it. The convenience `ExecuteAsync` keeps
+progress only for the lifetime of the call and starts over on each retry.
+
 ## Entity request effects
 
 An entity can carry a durable obligation to make a keyed request. Declare the request on the entity and bind the transport and worker separately. For a publishing job, admission creates a render obligation. The user can request publication before rendering completes.

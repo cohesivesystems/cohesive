@@ -35,6 +35,15 @@ public sealed record RequestDestination
         IdempotentJsonRequestKey.Validate(key);
         return $"route1:{Provider}:{Connection}:{key}";
     }
+
+    internal static (RequestDestination Destination, string Key) Unpin(string identity)
+    {
+        // The original provider key can itself contain colons.
+        var parts = identity.Split(':', 4);
+        if (parts.Length != 4 || parts[0] != "route1")
+            throw new ArgumentException("Expected a pinned request destination.", nameof(identity));
+        return (new(parts[1], parts[2]), parts[3]);
+    }
 }
 
 /// <summary>Exact destination bindings for one recoverable request. Resolve defaults only on new admissions.</summary>
@@ -67,6 +76,16 @@ public sealed class RequestProviders<TInput,TResult>
         bindings = entries.ToFrozenDictionary();
     }
 
+    internal ProviderFallbackProcess FallbackProcess()
+    {
+        var first = bindings.Values.First();
+        if (first.Refusal is null || bindings.Values.Any(binding => binding.Refusal != first.Refusal))
+            throw new ArgumentException("Fallback requires the same declared refusal on every account.");
+        return new(Definition, first.Protocol, first.Refusal);
+    }
+
+    internal bool SupportsDecisionLookup => bindings.Values.All(request => request.SupportsDecisionLookup);
+
     /// <summary>The exact contract shared by all bindings.</summary>
     public RequestContractReference Definition { get; }
 
@@ -88,6 +107,12 @@ public sealed class RequestProviders<TInput,TResult>
         return selected ?? throw new ArgumentException("Unknown provider or connection.", nameof(provider));
     }
 
+    /// <summary>Freeze an ordered subset of this catalog for new admissions.</summary>
+    /// <param name="permitted">Trusted account offers in default and fallback order. Empty denies all.</param>
+    /// <returns>An offline selection policy that retains no clients.</returns>
+    /// <exception cref="ArgumentException">Invalid services, duplicate accounts or unresolved destinations.</exception>
+    public RequestProviderSelection Selection(IEnumerable<RequestProviderOffer> permitted) => new(permitted, Select);
+
     /// <summary>Recover the original exact binding before lookup or submission. Never consult current defaults.</summary>
     /// <param name="identity">Delivery identity produced by <see cref="RequestDestination.Pin"/>.</param>
     /// <param name="input">Original request payload.</param>
@@ -98,12 +123,9 @@ public sealed class RequestProviders<TInput,TResult>
     public Task<TResult> ExecuteAsync(string identity, TInput input, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(identity);
-        // The original provider key can itself contain colons.
-        var parts = identity.Split(':', 4);
-        if (parts.Length != 4 || parts[0] != "route1")
-            throw new ArgumentException("Expected a pinned request destination.", nameof(identity));
-        if (!bindings.TryGetValue(new(parts[1], parts[2]), out var request))
+        var (destination, key) = RequestDestination.Unpin(identity);
+        if (!bindings.TryGetValue(destination, out var request))
             throw new InvalidOperationException("The retained provider connection is unavailable.");
-        return request.ExecuteAsync(parts[3], input, cancellationToken);
+        return request.ExecuteAsync(key, input, cancellationToken);
     }
 }

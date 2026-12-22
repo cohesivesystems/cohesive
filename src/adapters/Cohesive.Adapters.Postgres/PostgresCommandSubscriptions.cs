@@ -1,3 +1,7 @@
+using System.Buffers.Binary;
+using System.Security.Cryptography;
+using System.Text.Json;
+using Cohesive.Execution;
 using Cohesive.Prelude;
 using Npgsql;
 
@@ -11,31 +15,151 @@ public sealed partial class PostgresCommandStore
     /// <remarks>One active runner per named subscription. Orders by commit within each subject.
     /// Independent keys share bounded parallelism and a page barrier. A stalled handler can delay later pages.
     /// A crash after delivery and before checkpointing replays the commit. No automatic retention.</remarks>
-    public async Task SubscribeAsync(string subscriber,
+    /// <param name="subscriber">Stable identity of this raw commit handler within the store.</param>
+    /// <param name="deliver">Acknowledge a complete commit or request another delivery.</param>
+    /// <param name="cancellationToken">Stop reading and relinquish the session lease.</param>
+    /// <param name="parallelism">Maximum number of concurrently delivered subjects.</param>
+    /// <returns>Runs until cancelled or until a reader or handler fails.</returns>
+    /// <exception cref="ArgumentException">The name is blank, handler missing or parallelism nonpositive.</exception>
+    /// <exception cref="InvalidOperationException">The consumer is active or already bound to a different purpose.</exception>
+    public Task SubscribeAsync(string subscriber,
         Func<PostgresEntityOutboxEntry, CancellationToken, Task<bool>> deliver,
         CancellationToken cancellationToken, int parallelism = 4)
     {
+        ArgumentNullException.ThrowIfNull(deliver);
+        return RunSubscriptionAsync(new(subscriber), (row, _, ct) => deliver(row, ct), cancellationToken, parallelism);
+    }
+
+    // A raw commit handler, typed event handler and hosted destination must never share progress.
+    internal sealed record Subscriber(string Name, DomainEventContractReference? Contract = null, string? Delivery = null, string? Filter = null,
+        EmissionId? StartAfter = null);
+
+    internal string BindingFingerprint(Subscriber consumer)
+    {
+        var definition = consumer.Contract?.Definition;
+        var fields = new List<string?>
+        {
+            "subscription/v1", scope.Authority, scope.Tenant, Repository.EntityDefinition.Shape.Id.Value,
+            definition?.DefinitionId.Value, definition?.RevisionId.Value, definition?.Fingerprint.ToCanonicalString(),
+            consumer.Delivery
+        };
+        // Append only declared options to preserve existing consumer identities.
+        if (consumer.Filter is not null) fields.Add("filter/v1:" + consumer.Filter);
+        if (consumer.StartAfter is { } id) fields.Add("after/v1:" + id.Value);
+        return Convert.ToHexStringLower(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(fields)));
+    }
+
+    void RequireScope(PostgresEntityOutboxEntry row)
+    {
+        if (row.Commit.Entity.PartitionKey != scope.Tenant ||
+            row.Commit.Envelopes.Any(e => e.Context.AuthorityScope != scope))
+            throw new InvalidOperationException("Subscription encountered a different authority or partition.");
+    }
+
+    // Checkpoints cover whole commits. If the boundary splits one, retry only its eligible suffix.
+    readonly record struct Start(long Sequence, int Offset)
+    {
+        public long Cursor => Offset == 0 ? Sequence : Sequence - 1;
+        public int FirstEnvelope(long sequence) => sequence == Sequence ? Offset : 0;
+    }
+
+    async Task<Start> ResolveStartAsync(Subscriber consumer, CancellationToken ct)
+    {
+        if (consumer.StartAfter is not { } id) return default;
+        var row = await Repository.ReadEmissionCommitAsync(id, ct).ConfigureAwait(false);
+        RequireScope(row);
+        var envelopes = row.Commit.Envelopes;
+        for (var i = 0; i < envelopes.Length; i++)
+        {
+            if (envelopes[i].Context.EmissionId != id) continue;
+            if (envelopes[i] is not DomainEventEnvelope fact || fact.Contract != consumer.Contract)
+                throw new InvalidOperationException("Subscription starting emission has a different event contract.");
+            return i + 1 == envelopes.Length ? new(row.Sequence, 0) : new(row.Sequence, i + 1);
+        }
+        throw new InvalidOperationException("Subscription starting emission is missing from its indexed commit.");
+    }
+
+    async Task<PostgresSessionLease> BindAsync(Subscriber consumer, CancellationToken ct)
+    {
+        var binding = BindingFingerprint(consumer);
+        var key = BinaryPrimitives.ReadInt64LittleEndian(SHA256.HashData(
+            JsonSerializer.SerializeToUtf8Bytes(new[] { "subscription", subscribers, consumer.Name })));
+        await using var template = await database.OpenConnectionAsync(ct).ConfigureAwait(false);
+        var lease = await PostgresSessionLease.AcquireIsolatedAsync(template, key, ct).ConfigureAwait(false);
+        try
+        {
+            await PostgresSessionLease.ValidateOperatorAsync(template, lease.Connection, ct).ConfigureAwait(false);
+            // Preserve pre-registration cursors on upgrade. The first upgraded reader pins the binding.
+            await using var pin = new NpgsqlCommand($"""
+                INSERT INTO {subscribers} (subscriber, binding) VALUES ($1, $2)
+                ON CONFLICT (subscriber) DO NOTHING
+                """, lease.Connection);
+            pin.Parameters.AddWithValue(consumer.Name);
+            pin.Parameters.AddWithValue(binding);
+            await pin.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+            await using var check = new NpgsqlCommand(
+                $"SELECT binding FROM {subscribers} WHERE subscriber=$1", lease.Connection);
+            check.Parameters.AddWithValue(consumer.Name);
+            if (await check.ExecuteScalarAsync(ct).ConfigureAwait(false) as string != binding)
+                throw new InvalidOperationException($"Subscription '{consumer.Name}' is bound to another consumer.");
+            return lease;
+        }
+        catch
+        {
+            await lease.DisposeAsync().ConfigureAwait(false);
+            throw;
+        }
+    }
+
+    internal async Task RunSubscriptionAsync(Subscriber consumer,
+        Func<PostgresEntityOutboxEntry, int, CancellationToken, Task<bool>> deliver,
+        CancellationToken cancellationToken, int parallelism, Action? bound = null)
+    {
+        var subscriber = consumer.Name;
         ArgumentException.ThrowIfNullOrWhiteSpace(subscriber);
         ArgumentNullException.ThrowIfNull(deliver);
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(parallelism);
+        // Resolve against the append-only log before reserving the name or reporting readiness.
+        var start = await ResolveStartAsync(consumer, cancellationToken).ConfigureAwait(false);
+        await using var lease = await BindAsync(consumer, cancellationToken).ConfigureAwait(false);
+        using var checkpoint = new SemaphoreSlim(1);
+        async Task AdvanceAsync(string subject, long sequence, CancellationToken ct)
+        {
+            // Delivery remains parallel. Only the lock-owning session may advance progress.
+            await checkpoint.WaitAsync(ct).ConfigureAwait(false);
+            try
+            {
+                await using var ack = new NpgsqlCommand($"""
+                    INSERT INTO {positions} AS p (subscriber,subject,through) VALUES ($1,$2,$3)
+                    ON CONFLICT (subscriber,subject) DO UPDATE SET through=GREATEST(p.through,excluded.through)
+                    """, lease.Connection);
+                ack.Parameters.AddWithValue(subscriber);
+                ack.Parameters.AddWithValue(subject);
+                ack.Parameters.AddWithValue(sequence);
+                await ack.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+            }
+            finally
+            {
+                checkpoint.Release();
+            }
+        }
+
+        bound?.Invoke();
         var context = OperationContext.Create(cancellationToken: cancellationToken);
         var options = new ParallelOptions { MaxDegreeOfParallelism = parallelism, CancellationToken = cancellationToken };
-        long cursor = 0;
+        var cursor = start.Cursor;
         while (true)
         {
             long? retry = null;
             var blocked = new HashSet<string>(StringComparer.Ordinal);
             // Bound this pass so continuous appends cannot starve retries on earlier subjects.
-            await using var latest = database.CreateCommand($"SELECT max(sequence) FROM {commits}");
+            await using var latest = new NpgsqlCommand($"SELECT max(sequence) FROM {commits}", lease.Connection);
             var end = await latest.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false) as long? ?? 0L;
             while (cursor < end)
             {
                 var page = await Repository.ReadOutbox(context, cursor).ConfigureAwait(false);
                 if (page.IsEmpty) break;
-                foreach (var row in page)
-                    if (row.Commit.Entity.PartitionKey != scope.Tenant ||
-                        row.Commit.Envelopes.Any(e => e.Context.AuthorityScope != scope))
-                        throw new InvalidOperationException("Subscription encountered a different authority or partition.");
+                foreach (var row in page) RequireScope(row);
                 var pending = page.GroupBy(row => row.Commit.Entity.Entity.EntityId.Value)
                     .Where(group => !blocked.Contains(group.Key)).ToArray();
                 var failed = new System.Collections.Concurrent.ConcurrentBag<string>();
@@ -49,24 +173,18 @@ public sealed partial class PostgresCommandStore
                     foreach (var row in group)
                     {
                         if (row.Sequence <= through) continue;
-                        if (!await deliver(row, ct).ConfigureAwait(false))
+                        var first = start.FirstEnvelope(row.Sequence);
+                        if (!await deliver(row, first, ct).ConfigureAwait(false))
                         {
                             // Retry a transient failure without waiting for unrelated slow subjects on this page.
                             await Task.Delay(250, ct).ConfigureAwait(false);
-                            if (!await deliver(row, ct).ConfigureAwait(false))
+                            if (!await deliver(row, first, ct).ConfigureAwait(false))
                             {
                                 failed.Add(group.Key);
                                 break;
                             }
                         }
-                        await using var ack = database.CreateCommand($"""
-                            INSERT INTO {positions} AS p (subscriber,subject,through) VALUES ($1,$2,$3)
-                            ON CONFLICT (subscriber,subject) DO UPDATE SET through=GREATEST(p.through,excluded.through)
-                            """);
-                        ack.Parameters.AddWithValue(subscriber);
-                        ack.Parameters.AddWithValue(group.Key);
-                        ack.Parameters.AddWithValue(row.Sequence);
-                        await ack.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+                        await AdvanceAsync(group.Key, row.Sequence, ct).ConfigureAwait(false);
                     }
                 }).ConfigureAwait(false);
                 if (!failed.IsEmpty) retry ??= cursor;

@@ -130,7 +130,10 @@ internal sealed class DeliveryFault(DeliveryParkReason reason) : InvalidOperatio
     internal DeliveryParkReason Reason { get; } = reason;
 }
 
-internal sealed record DeliveryRoute(string Predicate, string Key, Func<EntitySnapshot, string, CancellationToken, Task<bool>> Deliver);
+internal sealed record DeliveryRoute(string Predicate, string Key, bool Fallback,
+    Func<EntitySnapshot, string, string?, CancellationToken, Task<DeliveryResult>> Deliver);
+
+internal readonly record struct DeliveryResult(bool Recorded, string? Checkpoint = null);
 
 /// <summary>Physical bindings between declared keyed requests and existing receipt transitions.</summary>
 public sealed class PostgresDeliveryRoutes<TEntity> where TEntity : class
@@ -142,6 +145,7 @@ public sealed class PostgresDeliveryRoutes<TEntity> where TEntity : class
     readonly DomainEntity<TEntity> entity;
     readonly PostgresEntityRepositoryMapping mapping;
     readonly string release;
+    readonly string releaseFallback;
     readonly TimeSpan requestTimeout;
     readonly Func<CancellationToken, OperationContext> context;
 
@@ -155,9 +159,11 @@ public sealed class PostgresDeliveryRoutes<TEntity> where TEntity : class
         requestTimeout = options.RequestTimeout;
         var dialect = PostgresSqlDialect.Instance;
         var due = PostgresSqlDialect.Identifier(options.DueColumn).ToSql(dialect);
-        release = $"""
+        release = Release("");
+        releaseFallback = Release(", delivery_fallback = NULL");
+        string Release(string extra) => $"""
             UPDATE {mapping.Table.ToSql(dialect)}
-            SET delivery_key = NULL, delivery_attempts = 0, {due} = statement_timestamp()
+            SET delivery_key = NULL, delivery_attempts = 0{extra}, {due} = statement_timestamp()
             WHERE {mapping.FieldByName[mapping.PartitionField].Column.ToSql(dialect)} = $1
               AND {mapping.FieldByName[mapping.IdentityField].Column.ToSql(dialect)} = $2
             """;
@@ -223,7 +229,7 @@ public sealed class PostgresDeliveryRoutes<TEntity> where TEntity : class
         if (entity != effect.Entity || plan.Request != contract)
             throw new ArgumentException("Delivery requires the declared entity and exact request contract.", nameof(contract));
         var target = Column(plan.Receipt, PostgresRelationQueryScalarType.Text);
-        BindCore(target, plan.Key, plan.Input, plan.Conditions, effect.Record, effect.Prepare, contract, execute, (_, _, receipt) =>
+        BindCore(target, plan.Key, plan.Input, plan.Conditions, effect.Record, effect.Prepare, contract, Single(execute), (_, _, receipt) =>
         {
             var expected = effect.Reference(receipt);
             if (string.IsNullOrWhiteSpace(expected))
@@ -249,27 +255,69 @@ public sealed class PostgresDeliveryRoutes<TEntity> where TEntity : class
         IdempotentJsonRequest<TInput,ProviderDecision<TResult,TFailure>> request,
         Func<string,TInput,ProviderDecision<TResult,TFailure>,TDisposition> project)
     {
-        ArgumentNullException.ThrowIfNull(effect);
         ArgumentNullException.ThrowIfNull(request);
+        BindDecision(effect, request.Definition,
+            Single<TInput,ProviderDecision<TResult,TFailure>>(request.ExecuteAsync), project);
+    }
+
+    /// <summary>Record the winning account with its receipt, or a terminal refusal after all offers decline.</summary>
+    /// <remarks>Requires a nullable, unmapped delivery_fallback text column. Each validated intermediate
+    /// refusal commits under the claim fence. The next claim resumes without contacting earlier accounts.</remarks>
+    /// <param name="effect">Entity decision with a fenced completion transition.</param>
+    /// <param name="request">Recovery protocol for the pinned plan.</param>
+    /// <param name="accepted">Project the winning identity and receipt into retained state.</param>
+    /// <param name="exhausted">Project the last refusal when no account accepted.</param>
+    /// <exception cref="ArgumentException">Missing argument, mismatched request or invalid mapping.</exception>
+    public void Bind<TInput,TResult,TFailure,TDisposition,TOutcome>(
+        EntityDecisionEffect<TEntity,TInput,TResult,TDisposition,TOutcome> effect,
+        RequestProviderFallback<TInput,TResult,TFailure> request,
+        Func<RoutedReceipt<TResult>,TDisposition> accepted, Func<TFailure,TDisposition> exhausted)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+        ArgumentNullException.ThrowIfNull(accepted);
+        ArgumentNullException.ThrowIfNull(exhausted);
+        BindDecision<TInput,TResult,ProviderDecision<RoutedReceipt<TResult>,TFailure>,TDisposition,TOutcome>(
+            effect, request.Definition, request.AdvanceAsync, (_, _, decision) => decision switch
+            {
+                ProviderDecision<RoutedReceipt<TResult>,TFailure>.Accepted ok => accepted(ok.Receipt),
+                ProviderDecision<RoutedReceipt<TResult>,TFailure>.Rejected no => exhausted(no.Reason),
+                _ => throw new JsonException("Unknown provider disposition.")
+            }, fallback: true);
+    }
+
+    delegate Task<ProviderFallbackStep<TResponse>> Execute<TInput,TResponse>(
+        string identity, TInput input, string? checkpoint, CancellationToken ct);
+
+    static Execute<TInput,TResponse> Single<TInput,TResponse>(
+        Func<string,TInput,CancellationToken,Task<TResponse>> execute) =>
+        async (identity, input, _, ct) => new ProviderFallbackStep<TResponse>.Complete(
+            await execute(identity, input, ct).ConfigureAwait(false));
+
+    void BindDecision<TInput,TResult,TResponse,TDisposition,TOutcome>(
+        EntityDecisionEffect<TEntity,TInput,TResult,TDisposition,TOutcome> effect,
+        RequestContractReference contract, Execute<TInput,TResponse> execute,
+        Func<string,TInput,TResponse,TDisposition> project, bool fallback = false)
+    {
+        ArgumentNullException.ThrowIfNull(effect);
         ArgumentNullException.ThrowIfNull(project);
-        if (entity != effect.Entity || effect.Request != request.Definition)
-            throw new ArgumentException("Delivery requires the declared entity and exact request contract.", nameof(request));
+        if (entity != effect.Entity || effect.Request != contract)
+            throw new ArgumentException("Delivery requires the declared entity and exact request contract.", nameof(contract));
         var key = Column(effect.Key, PostgresRelationQueryScalarType.Text);
         BindCore("decision:" + key, effect.Key, effect.Input, effect.Conditions, effect.Record, effect.Prepare,
-            request.Definition, request.ExecuteAsync, (providerKey, input, decision) =>
+            contract, execute, (providerKey, input, decision) =>
             {
                 var value = project(providerKey, input, decision) ?? throw new JsonException("Missing provider disposition.");
                 return (value, value);
-            }, effect.RetentionFailure);
+            }, effect.RetentionFailure, fallback);
     }
 
     void BindCore<TInput,TResponse,TCompletion,TExpected,TOutcome>(string target, FieldPath identity,
         IEnumerable<EffectInputField> fields, IEnumerable<EffectCondition> conditions,
         Transition<TEntity,TCompletion,TOutcome> record,
         Func<ObservationValue,(string Key, TInput Input)> prepare, RequestContractReference contract,
-        Func<string,TInput,CancellationToken,Task<TResponse>> execute,
+        Execute<TInput,TResponse> execute,
         Func<string,TInput,TResponse,(TCompletion Input, TExpected Expected)> project,
-        Func<TEntity,string,TInput,TExpected,EffectRetentionFailure?> failure)
+        Func<TEntity,string,TInput,TExpected,EffectRetentionFailure?> failure, bool fallback = false)
     {
         var key = Column(identity, PostgresRelationQueryScalarType.Text);
         foreach (var field in fields)
@@ -280,19 +328,24 @@ public sealed class PostgresDeliveryRoutes<TEntity> where TEntity : class
         if (!receipts.TryAdd(target, contract))
             throw new DuplicateDeliveryTargetException(receipts[target].Definition.DefinitionId.Value,
                 contract.Definition.DefinitionId.Value, target);
-        routes.Add(new(predicate, key, Deliver));
+        routes.Add(new(predicate, key, fallback, Deliver));
 
-        async Task<bool> Deliver(EntitySnapshot claim, string pinnedKey, CancellationToken ct)
+        async Task<DeliveryResult> Deliver(EntitySnapshot claim, string pinnedKey, string? checkpoint, CancellationToken ct)
         {
             var (providerKey, payload) = prepare(claim.Entity.Observation.Value);
             if (!string.Equals(providerKey, pinnedKey, StringComparison.Ordinal))
                 throw new DeliveryFault(DeliveryParkReason.OutstandingKeyChanged);
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
             timeout.CancelAfter(requestTimeout);
-            var response = await execute(providerKey, payload, timeout.Token).ConfigureAwait(false);
+            if (!fallback && checkpoint != null)
+                throw new DeliveryFault(DeliveryParkReason.OutstandingKeyChanged);
+            var step = await execute(providerKey, payload, checkpoint, timeout.Token).ConfigureAwait(false);
+            if (step is ProviderFallbackStep<TResponse>.Continue progress)
+                return new(false, progress.Checkpoint);
+            var response = ((ProviderFallbackStep<TResponse>.Complete)step).Decision;
             var (result, expected) = project(providerKey, payload, response);
 
-            return await storage.InTransactionAsync(async tx =>
+            var recorded = await storage.InTransactionAsync(async tx =>
             {
                 var applied = await transition.ApplyIfCurrentAsync(tx, context(ct), claim.PartitionKey,
                     claim.Entity.EntityId.Value, result, new(providerKey), claim.ConcurrencyToken).ConfigureAwait(false);
@@ -307,13 +360,14 @@ public sealed class PostgresDeliveryRoutes<TEntity> where TEntity : class
                     });
                 // We still hold the row lock. Make a dependent effect immediately eligible on commit.
                 var transaction = tx.Borrow(storage);
-                await using var clear = new NpgsqlCommand(release, transaction.Connection, transaction);
+                await using var clear = new NpgsqlCommand(fallback ? releaseFallback : release, transaction.Connection, transaction);
                 clear.Parameters.AddWithValue(claim.PartitionKey);
                 clear.Parameters.AddWithValue(claim.Entity.EntityId.Value);
                 if (await clear.ExecuteNonQueryAsync(ct).ConfigureAwait(false) != 1)
                     throw new InvalidOperationException("Lost the entity row while releasing the delivery claim.");
                 return true;
             }, ct).ConfigureAwait(false);
+            return new(recorded);
         }
     }
 

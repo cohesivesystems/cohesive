@@ -613,6 +613,34 @@ app.MapGroup("/orders").MapCommand(command, c => c.Key, respond);
 await store.SubscribeAsync("carrier", deliver, stoppingToken);
 ```
 
+For a command with no request body, supply a stable ID and only the outcome type.
+The authoring overload uses the same portable singleton input as a parameterless
+transition. A prepared command can also run directly with
+`await prepared.ExecuteAsync(subjectId, operationId, context)`.
+
+```csharp
+var reset = meters.Command<ResetOutcome>(t => t
+    .Requires((m, _) => m.Reading > 0, (_, _) => ResetOutcome.Empty)
+    .Set(m => m.Reading, 0)
+    .Emit(recorded.Contract, (m, _) => new Recorded(m.Reading, 0))
+    .Return(ResetOutcome.Reset), id: "meters/reset");
+var prepared = new PreparedEntityCommand<Meter, Unit, ResetOutcome>(
+    reset, store.Repository, new("lab", "one"), authorize);
+app.MapCommand("/meters/{id}/reset", prepared,
+    http => http.Request.Headers["Idempotency-Key"].ToString(),
+    (meter, _) => Results.Ok(meter),
+    (_, outcome) => Results.Conflict(outcome), retryConflicts: 2);
+```
+
+The route reads the key once and supplies Unit internally. It neither reads nor
+advertises a JSON body. Blank keys return 400. The caller must reuse its key
+for HTTP retries. A new key asks for another decision. The applied callback
+receives the retained snapshot and the rejection callback receives the subject
+ID and outcome. Existing enum classifications also work with an explicit route
+pattern. Both bindings use the request operation context when registered.
+Configure its middleware before endpoints. Otherwise the principal and request
+cancellation token supply the context.
+
 The transition and its Events are canonical exportable documents. IDs derive from the
 entity shape and kebab-case CLR names. Pin command and typed event IDs before renaming
 types and pin node IDs when changing step order across durable versions. A reused key is
