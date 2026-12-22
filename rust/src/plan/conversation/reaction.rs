@@ -6,7 +6,7 @@ use crate::{
     Application,
     plan::{
         flow::{Destination, Work},
-        infra::ReactionPlan,
+        infra::{ReactionPlan, WaitRoute},
     },
 };
 
@@ -19,20 +19,26 @@ pub(crate) struct Reaction {
 
 enum Handler {
     Invoke(Destination),
-    Resume {
-        operation: usize,
-        instance: String,
-        registration: String,
-    },
+    Resume { operation: usize, route: WaitRoute },
 }
 
-pub(crate) enum ReactionWork {
-    Invoke(usize, Work),
+#[cfg(unix)]
+pub(crate) enum WaitLookup {
+    Registration {
+        instance: Option<String>,
+        registration: String,
+    },
+    Domain(Json),
+}
+
+pub(crate) enum ReactionWork<'a> {
+    Invoke(&'a Destination, Work),
     #[cfg(unix)]
     Resume {
         operation: usize,
-        instance: String,
-        signal: crate::plan::application::Signal,
+        lookup: WaitLookup,
+        message: &'a Message,
+        fields: &'a Shape,
     },
 }
 
@@ -54,6 +60,7 @@ impl Program {
             return Err("participant.empty".into());
         }
         let mut seen = BTreeSet::new();
+        let mut resumes = BTreeMap::new();
         let mut out = Vec::with_capacity(specs.len());
         for (slot, spec) in specs.iter().enumerate() {
             let d = self
@@ -71,17 +78,19 @@ impl Program {
             }
             let mut fields = d.fields.clone();
             fields.0.insert(0, ("instanceId".into(), Kind::Text));
-            let action = if let Some((instance, registration)) = &spec.resume {
+            let action = if let Some(route) = &spec.resume {
+                // A single return address cannot denote two distinct waits.
+                let reply = matches!(route, WaitRoute::Reply);
+                if resumes
+                    .insert(&spec.message, reply)
+                    .is_some_and(|prior| prior || reply)
+                {
+                    return Err("participant.ambiguousReply".into());
+                }
                 if !cfg!(unix) {
                     return Err("participant.unsupportedWaitHost".into());
                 }
-                if spec.key.is_some()
-                    || !spec.arguments.is_empty()
-                    || instance == registration
-                    || [instance, registration]
-                        .iter()
-                        .any(|name| !matches!(fields.resolve(name), Ok((_, Kind::Text))))
-                {
+                if spec.key.is_some() || !spec.arguments.is_empty() {
                     return Err("participant.invalidAddress".into());
                 }
                 let operation = flow::resolve(app, &spec.operation)?;
@@ -92,11 +101,28 @@ impl Program {
                     return Err("participant.requiresJournal".into());
                 }
                 w.check_receiver(&d.target, &d.fields)?;
+                let text = |s: &Shape, name: &str| matches!(s.resolve(name), Ok((_, Kind::Text)));
+                let valid = match route {
+                    WaitRoute::Exact {
+                        instance_id,
+                        registration,
+                    } => {
+                        instance_id != registration
+                            && text(&fields, instance_id)
+                            && text(&fields, registration)
+                    }
+                    WaitRoute::Correlate { key, value } => {
+                        text(&w.input, key) && text(&fields, value)
+                    }
+                    WaitRoute::Reply => true,
+                };
+                if !valid {
+                    return Err("participant.invalidAddress".into());
+                }
                 fields = d.fields.clone();
                 Handler::Resume {
                     operation,
-                    instance: instance.clone(),
-                    registration: registration.clone(),
+                    route: route.clone(),
                 }
             } else {
                 Handler::Invoke(
@@ -144,21 +170,28 @@ impl Reaction {
         }
     }
 
-    pub(crate) fn prepare(
-        &self,
+    #[cfg(unix)]
+    pub(crate) fn reply_contract(&self, op: usize) -> Option<&Target> {
+        matches!(self.action, Handler::Resume { operation, route: WaitRoute::Reply } if operation == op)
+            .then_some(&self.direction)
+    }
+
+    pub(crate) fn prepare<'a>(
+        &'a self,
         app: &Application,
         role: &str,
-        observation: &Observation,
-    ) -> Check<Option<ReactionWork>> {
-        let Input::Message {
+        observation: &'a Observation,
+    ) -> Check<Option<ReactionWork<'a>>> {
+        let Input::Message(message) = &observation.input else {
+            return Err("participant.invalidMessage".into());
+        };
+        let Message {
             sender,
             flow,
             payload,
+            in_reply_to,
             ..
-        } = &observation.input
-        else {
-            return Err("participant.invalidMessage".into());
-        };
+        } = message;
         if sender.id == role || *flow != self.direction {
             return Ok(None);
         }
@@ -170,14 +203,10 @@ impl Reaction {
                     .clone();
                 fields.insert("instanceId".into(), json!(observation.ticket.instance_id));
                 let row = self.fields.read(fields, &Catalog::new())?;
-                ReactionWork::Invoke(sink.operation, sink.prepare(app, Some(row))?)
+                ReactionWork::Invoke(sink, sink.prepare(app, Some(row))?)
             }
             #[cfg(unix)]
-            Handler::Resume {
-                operation,
-                instance,
-                registration,
-            } => {
+            Handler::Resume { operation, route } => {
                 let text = |name: &str| {
                     if name == "instanceId" {
                         Ok(observation.ticket.instance_id.clone())
@@ -189,16 +218,32 @@ impl Reaction {
                             .ok_or("participant.invalidAddress")
                     }
                 };
-                let signal = crate::plan::application::Signal {
-                    registration: text(registration)?,
-                    contract: self.direction.clone(),
-                    shape: self.fields.clone(),
-                    payload: payload.clone(),
+                // A stale exact reply must never fall back to a domain match.
+                let lookup = match (route, in_reply_to) {
+                    (WaitRoute::Reply, Some(address)) => WaitLookup::Registration {
+                        instance: None,
+                        registration: address.registration.clone(),
+                    },
+                    (
+                        WaitRoute::Exact {
+                            instance_id,
+                            registration,
+                        },
+                        None,
+                    ) => WaitLookup::Registration {
+                        instance: Some(text(instance_id)?),
+                        registration: text(registration)?,
+                    },
+                    (WaitRoute::Correlate { key, value }, None) => {
+                        WaitLookup::Domain(json!({ (key): text(value)? }))
+                    }
+                    _ => return Err("participant.invalidAddress".into()),
                 };
                 ReactionWork::Resume {
                     operation: *operation,
-                    instance: text(instance)?,
-                    signal,
+                    lookup,
+                    message,
+                    fields: &self.fields,
                 }
             }
             #[cfg(not(unix))]

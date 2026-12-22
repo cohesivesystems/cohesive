@@ -1585,11 +1585,21 @@ workflow host with a separate SQLite conversation authority. The
 1. Load the application deployment, initialize storage and call
    `install_effects` with an explicit retry policy before admission.
 2. Use `admit_workflow` to start `review` or `receipt`. Run `dispatch_pending`
-   until the workflow registers its wait. Share only the authorized
-   destination from `workflow_destinations` for a typed signal or
-   `signal_registration` for a simple notice. Obtain a new address after
-   each suspension.
-3. Send the instance ID and registration in the authored message. Deliver
+   until the workflow registers its wait. Select the authored addressing mode.
+   * For a direct response, call `db.workflow_reply_addresses(&instance).await?`.
+     Select the address by `contract()` and serialize it as `replyTo` on the
+     outgoing message. The manager echoes the projected address as
+     `inReplyTo`. Retain the same request envelope on retry. The host
+     derives addresses from the open wait. The adapter owns outbound delivery.
+   * For an independent notification, send the declared business key.
+     PostgreSQL matches immutable input with a bound JSONB containment
+     predicate, checks the stored operation and current contract, and
+     requires one registration. This can scan and lock multiple candidates
+     in the bounded admission table. No secondary index is provisioned here.
+   * For an explicit address, use `workflow_destinations` for a typed signal
+     or `signal_registration` for a notice. Supply the workflow ID and
+     registration in the declared fields.
+3. Obtain a new address for every suspension. Deliver
    the authenticated coordinator reply with `confirm_participant`. Check
    the local settlement for the workflow ID, registration, stable emission
    and disposition. A rejection rolls back the local transaction. Replaying
@@ -1597,6 +1607,11 @@ workflow host with a separate SQLite conversation authority. The
 4. Continue driving `dispatch_pending`. A buffered signal competes with
    other candidates until the next activation. Read `workflow_status`
    for the eventual result. Process restarts do not require redelivery.
+
+The unpublished pair encoding of `resume` has become a tagged selector.
+Rebuild affected deployments. A changed participant pin requires explicit
+storage migration or fresh test storage. Ordinary protocol messages without
+routing metadata retain their original encoding.
 
 Only local inbox progress and wait admission share a transaction. The
 conversation can finish while the workflow is still waiting for its worker.

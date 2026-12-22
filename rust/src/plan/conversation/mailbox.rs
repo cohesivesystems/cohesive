@@ -67,15 +67,19 @@ impl Program {
     }
 
     fn incident(&self, role: &Target, input: &Input) -> Check<&Direction> {
-        let Input::Message {
+        let Input::Message(message) = input else {
+            return Err("protocol.expectedMessage".into());
+        };
+        if !message.addressed_to(self) {
+            return Err("protocol.wrongTarget".into());
+        }
+        let Message {
             id,
             sender,
             flow,
             payload,
-        } = input
-        else {
-            return Err("protocol.expectedMessage".into());
-        };
+            ..
+        } = message;
         let d = self.directions.get(flow).ok_or("protocol.unexpected")?;
         if sender != &d.sender || (role != sender && role != &d.receiver) {
             return Err("protocol.wrongSender".into());
@@ -123,9 +127,17 @@ impl Program {
         if view.ticket.as_ref() != Some(&intent.ticket) {
             return Err("protocol.wrongTarget".into());
         }
-        let Input::Message { flow, payload, .. } = &intent.input else {
+        let Input::Message(message) = &intent.input else {
             return Err("protocol.expectedMessage".into());
         };
+        let Message { flow, payload, .. } = message;
+        if !message.follows(
+            view.messages
+                .last()
+                .filter(|o| o.ticket.position.checked_add(1) == Some(intent.ticket.position)),
+        ) {
+            return Err("protocol.wrongTarget".into());
+        }
         if !view.send.contains(flow) {
             return Err("protocol.unexpected".into());
         }
@@ -158,19 +170,24 @@ impl Program {
         let mut previous = None;
         for o in &v.messages {
             self.incident(&v.role, &o.input)?;
-            let Input::Message { id: key, .. } = &o.input else {
+            let Input::Message(message) = &o.input else {
                 return Err("protocol.expectedMessage".into());
             };
             if o.ticket.protocol != self.target
                 || o.ticket.instance_id != id
                 || o.ticket.position >= reply.position
                 || o.time_ms > i64::MAX as u64
-                || !seen.insert(key)
-                || previous.is_some_and(|(at, ms)| at >= o.ticket.position || ms > o.time_ms)
+                || !seen.insert(&message.id)
+                || previous.is_some_and(|prior: &Observation| {
+                    prior.ticket.position >= o.ticket.position || prior.time_ms > o.time_ms
+                })
+                || !message.follows(previous.filter(|prior| {
+                    prior.ticket.position.checked_add(1) == Some(o.ticket.position)
+                }))
             {
                 return Err("protocol.invalidProjection".into());
             }
-            previous = Some((o.ticket.position, o.time_ms));
+            previous = Some(o);
         }
         let enabled = if v.send.is_empty() && v.receive.is_empty() {
             v.forward.is_none() && v.deadline_ms.is_none()
@@ -186,7 +203,7 @@ impl Program {
                     (Some(from), Some(value)) if v.ticket.is_some() => {
                         v.messages.last().is_some_and(|o| {
                             o.ticket.position + 1 == reply.position &&
-                            matches!(&o.input, Input::Message {flow, payload, ..} if flow == from && payload == value)
+                            matches!(&o.input, Input::Message(Message {flow, payload, ..}) if flow == from && payload == value)
                         })
                     }
                     (_, None) => phase.forward_from.is_none() || v.ticket.is_none(),

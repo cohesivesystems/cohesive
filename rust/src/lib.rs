@@ -83,7 +83,7 @@ pub use plan::schedule::Schedule;
 mod wasm;
 
 #[cfg(all(unix, feature = "databases"))]
-pub use host::postgres::{SignalRegistration, WorkflowDestination};
+pub use host::postgres::{SignalRegistration, WorkflowDestination, WorkflowReplyAddress};
 #[cfg(all(feature = "databases", unix))]
 pub use host::scheduled::{Effect, EffectLease, EffectResult, EffectState, PostgresSchedule};
 #[cfg(feature = "databases")]

@@ -66,17 +66,22 @@ structure Mailbox where
 /-- Choose a typed message using the current local ticket. Retry the
 stored intent verbatim until the coordinator confirms its disposition. -/
 def Mailbox.choose (m : Mailbox) (e : Exchange) (id : String)
-    (payload : Record e.fields) : Except String Mailbox := do
+    (payload : Record e.fields) (inReplyTo : Option (ReplyAddress e) := none)
+    (replyTo : Option ReplyRoute := none) : Except String Mailbox := do
   let some reply := m.latest? | throw "protocol.pollFirst"
   let some ticket := reply.view.ticket? | throw "protocol.wrongTarget"
   unless Flow.validRef ⟨id, 1⟩ do throw "protocol.malformed"
   unless e.sender == reply.view.role do throw "protocol.wrongSender"
   unless (Arithmetic.inputs .nil e.fields).eval () payload do throw "protocol.malformed"
+  if inReplyTo.any (·.route.protocol != ticket.protocol) || replyTo.any (·.protocol != ticket.protocol) then
+    throw "protocol.wrongTarget"
   let value := encode e.fields payload
-  let intent : Intent := ⟨ticket, .message id e.sender e.target value⟩
+  let msg : Message := ⟨id, e.sender, e.target, value, replyTo, inReplyTo.map (·.route)⟩
+  let intent : Intent := ⟨ticket, .message msg⟩
   if let some pending := m.pending? then
     if pending == intent then return m
     throw "protocol.busy"
+  unless msg.follows ticket.position reply.view.messages.back? do throw "protocol.wrongTarget"
   unless reply.view.send.contains e.target do throw "protocol.unexpected"
   if reply.view.forward?.any (· != value) then throw "protocol.changedPayload"
   return { m with pending? := some intent }
@@ -89,8 +94,8 @@ def Instance.exchange (s : Instance) (request : SyncRequest) (ms : Nat) :
   let mut result := s
   let mut rejected := none
   if let some intent := request.pending? then
-    let .message _ sender .. := intent.input | throw "protocol.expectedMessage"
-    unless sender == request.role do throw "protocol.wrongSender"
+    let .message m := intent.input | throw "protocol.expectedMessage"
+    unless m.sender == request.role do throw "protocol.wrongSender"
     match s.accept ⟨intent.ticket, ms, intent.input⟩ with
     | .ok next => result := next
     | .error reason =>
@@ -111,6 +116,11 @@ def Mailbox.confirm (m : Mailbox) (reply : SyncReply) : Except String Mailbox :=
         prior.view.messages.toList.isPrefixOf reply.view.messages.toList &&
         (prior.position != reply.position || prior.view == reply.view) do throw "protocol.regression"
     if m.pending?.isNone && prior.position == reply.position && reply.rejection?.isNone then return m
+  let mut previous := none
+  for o in reply.view.messages do
+    let .message msg := o.input | throw "protocol.expectedMessage"
+    unless msg.follows o.ticket.position previous do throw "protocol.invalidProjection"
+    previous := some o
   match m.pending?, reply.rejection? with
   | none, none => pure ()
   | some intent, result =>

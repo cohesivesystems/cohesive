@@ -6,6 +6,16 @@ use super::*;
 const ROLE: &str = "stock/inventory";
 
 async fn exchange(db: &PostgresApplication, id: &str, flow: &str, payload: Json) -> Vec<u8> {
+    addressed(db, id, flow, payload, None).await
+}
+
+async fn addressed(
+    db: &PostgresApplication,
+    id: &str,
+    flow: &str,
+    payload: Json,
+    address: Option<&WorkflowReplyAddress>,
+) -> Vec<u8> {
     let local = std::env::var("COHESIVE_STORAGE_TEST_URL").unwrap();
     let remote = std::env::var("COHESIVE_TEST_COORDINATOR").unwrap();
     let runtime = &db
@@ -17,11 +27,30 @@ async fn exchange(db: &PostgresApplication, id: &str, flow: &str, payload: Json)
         .unwrap()
         .runtime;
     runtime.start(&remote, id, 10).await.unwrap();
-    let message = json!({
+    let mut message = json!({
         "input":{"message":{"flow":{"id":flow,"revision":1},"id":"reply",
             "sender":{"id":"stock/manager","revision":1},"payload":payload}},
         "ticket":{"instanceId":id,"position":0,"protocol":{"id":"stock/review","revision":1}},
         "timeMs":20});
+    if flow == "stock/answer" {
+        let mut request = json!({
+            "input":{"message":{"flow":{"id":"stock/ask","revision":1},"id":"ask",
+                "sender":{"id":ROLE,"revision":1},"payload":{"orderId":"A-1"}}},
+            "ticket":message["ticket"],"timeMs":15});
+        if let Some(address) = address {
+            request["input"]["message"]["replyTo"] = json!(address);
+        }
+        runtime
+            .send(&remote, id, ROLE, request.to_string().as_bytes())
+            .await
+            .unwrap();
+        // The manager has access only to their role's projected request.
+        let view = runtime.view(&remote, id, "stock/manager").await.unwrap();
+        message["ticket"] = view["ticket"].clone();
+        if let Some(route) = view["messages"][0]["input"]["message"].get("replyTo") {
+            message["input"]["message"]["inReplyTo"] = route.clone();
+        }
+    }
     runtime
         .send(&remote, id, "stock/manager", message.to_string().as_bytes())
         .await
@@ -39,7 +68,7 @@ async fn start(db: &PostgresApplication, method: &str, key: &str) -> String {
     let due = now_ms(&mut tx).await.unwrap() + 120_000;
     tx.rollback().await.unwrap();
     let Admission::Accepted(id) = db
-        .admit_workflow(method, key, json!({"dueAt":due}))
+        .admit_workflow(method, key, json!({"dueAt":due,"orderId":"A-1"}))
         .await
         .unwrap()
     else {
@@ -58,12 +87,22 @@ async fn live_participant_wait() {
     for (field, value, reason) in [
         (
             "resume",
-            json!(["approved", "registration"]),
+            json!({"exact":{"instanceId":"approved", "registration":"registration"}}),
             "invalidAddress",
         ),
         (
             "resume",
-            json!(["workflowId", "workflowId"]),
+            json!({"exact":{"instanceId":"workflowId", "registration":"workflowId"}}),
+            "invalidAddress",
+        ),
+        (
+            "resume",
+            json!({"correlate":{"key":"dueAt","value":"workflowId"}}),
+            "invalidAddress",
+        ),
+        (
+            "resume",
+            json!({"correlate":{"key":"orderId","value":"approved"}}),
             "invalidAddress",
         ),
         ("key", json!("workflowId"), "invalidAddress"),
@@ -82,6 +121,16 @@ async fn live_participant_wait() {
         edited["participant"]["reactions"][0][field] = value;
         assert!(load(&edited).err().unwrap().contains(reason));
     }
+    let mut edited = model.clone();
+    edited["participant"]["reactions"][0]["message"] = json!({"id":"stock/answer","revision":1});
+    edited["participant"]["reactions"][0]["resume"] = json!("reply");
+    edited["participant"]["reactions"][2]["operation"] = json!({"id":"stock/receipt","revision":1});
+    assert!(
+        load(&edited)
+            .err()
+            .unwrap()
+            .contains("participant.ambiguousReply")
+    );
     let open = || load(&model).unwrap().connect(&url).unwrap();
     let db = open();
     db.initialize_json(br#"{"orders":[],"inventory":[],"reservations":[]}"#)
@@ -92,7 +141,7 @@ async fn live_participant_wait() {
         .unwrap();
     let id = start(&db, "review", "one").await;
     let endpoints = db.workflow_destinations(&id).await.unwrap();
-    assert_eq!(endpoints.len(), 1);
+    assert_eq!(endpoints.len(), 3);
     assert_eq!(endpoints[0].contract, "stock/decision");
     assert!(!endpoints[0].requires_reply);
     let reg = endpoints[0].registration.clone();
@@ -203,13 +252,114 @@ async fn live_participant_wait() {
         .unwrap();
     assert_eq!(count, 2);
 
+    // Same order and workflow, two active waits. Never select an arbitrary
+    // registration. An exact return address disambiguates the first one.
+    let first = start(&db, "review", "alpha").await;
+    let second = start(&db, "review", "beta").await;
+    let addresses = db.workflow_reply_addresses(&first).await.unwrap();
+    let [address] = &addresses[..] else {
+        panic!("one response contract")
+    };
+    assert_eq!(address.contract(), ("stock/answer", 1));
+    assert_eq!(
+        open().workflow_reply_addresses(&first).await.unwrap(),
+        addresses
+    );
+    assert_ne!(
+        db.workflow_reply_addresses(&second).await.unwrap(),
+        addresses
+    );
+    assert!(
+        db.workflow_reply_addresses(&other)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let release = |order: &str| json!({"order": order});
+    for (key, order, reason) in [
+        ("ambiguous", "A-1", "participant.ambiguousWait"),
+        ("absent", "A-2", "participant.inactiveWait"),
+        ("empty", "", "participant.invalidAddress"),
+    ] {
+        let msg = exchange(&db, key, "stock/released", release(order)).await;
+        assert_eq!(db.confirm_participant(key, &msg).await.unwrap_err(), reason);
+    }
+    let body = json!({"approved":false});
+    let no_route = exchange(&db, "unaddressed", "stock/answer", body.clone()).await;
+    assert_eq!(
+        db.confirm_participant("unaddressed", &no_route)
+            .await
+            .unwrap_err(),
+        "participant.invalidAddress"
+    );
+    let answer = addressed(&db, "response", "stock/answer", body.clone(), Some(address)).await;
+    // Even a structurally well-formed registration from the same operation
+    // cannot replace the address offered on this projected request.
+    let mut tampered: Json = serde_json::from_slice(&answer).unwrap();
+    tampered["view"]["messages"][1]["input"]["message"]["inReplyTo"] =
+        json!(db.workflow_reply_addresses(&second).await.unwrap()[0]);
+    assert_eq!(
+        db.confirm_participant("response", tampered.to_string().as_bytes())
+            .await
+            .unwrap_err(),
+        "protocol.invalidProjection"
+    );
+    let receipt = db.confirm_participant("response", &answer).await.unwrap();
+    assert_eq!(receipt["settlements"][1][0]["workflow"], first);
+    assert!(db.dispatch_pending().await.unwrap());
+    assert!(matches!(db.workflow_status(&first).await.unwrap(),
+        Some(WorkflowStatus::Completed(status)) if status=="declined"));
+    assert!(
+        db.workflow_reply_addresses(&first)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let stale = addressed(&db, "old", "stock/answer", body, Some(address)).await;
+    assert_eq!(
+        db.confirm_participant("old", &stale).await.unwrap_err(),
+        "participant.inactiveWait"
+    );
+
+    let released = exchange(&db, "release", "stock/released", release("A-1")).await;
+    let (left, right) = tokio::join!(
+        db.confirm_participant("release", &released),
+        db.confirm_participant("release", &released)
+    );
+    let matched = left.unwrap();
+    assert_eq!(right.unwrap(), matched);
+    assert_eq!(matched["settlements"][0][0]["workflow"], second);
+    assert!(db.dispatch_pending().await.unwrap());
+    assert!(matches!(db.workflow_status(&second).await.unwrap(),
+        Some(WorkflowStatus::Completed(status)) if status=="approved"));
+    // Redelivery must consult the mailbox before evaluating a now different join.
+    let third = start(&db, "review", "gamma").await;
+    assert_eq!(
+        open()
+            .confirm_participant("release", &released)
+            .await
+            .unwrap(),
+        matched
+    );
+    assert_eq!(
+        db.confirm_participant("response", &answer).await.unwrap(),
+        receipt
+    );
+    assert!(
+        !db.workflow_reply_addresses(&third)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(!db.dispatch_pending().await.unwrap());
+
     // The authority's timestamp is early. The local database nevertheless
     // rejects a notice after its own deadline, leaving the timer runnable.
     let mut tx = db.pool.begin().await.unwrap();
     let due = now_ms(&mut tx).await.unwrap() - 1;
     tx.rollback().await.unwrap();
     let Admission::Accepted(expired) = db
-        .admit_workflow("receipt", "expired", json!({"dueAt":due}))
+        .admit_workflow("receipt", "expired", json!({"dueAt":due,"orderId":"A-1"}))
         .await
         .unwrap()
     else {

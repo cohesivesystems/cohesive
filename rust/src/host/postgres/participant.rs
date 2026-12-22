@@ -125,16 +125,27 @@ impl Computation<sqlx::PgPool> for Confirmation<'_> {
                     ])
                     .to_string();
                     outcomes.push(match work {
-                        ReactionWork::Invoke(op, work) => {
-                            app.settle(tx, op, &handler.method, &intent, work).await?
+                        ReactionWork::Invoke(sink, work) => {
+                            app.settle(tx, sink.operation, &handler.method, &intent, work)
+                                .await?
                         }
                         #[cfg(unix)]
                         ReactionWork::Resume {
                             operation,
-                            instance,
-                            signal,
+                            lookup,
+                            message,
+                            fields,
                         } => {
-                            app.resume_participant(tx, operation, &instance, &signal, &intent)
+                            let (instance, registration, notice) = app
+                                .resolve_wait(tx, operation, lookup, &message.flow)
+                                .await?;
+                            let signal = crate::plan::application::Signal {
+                                registration,
+                                contract: message.flow.clone(),
+                                shape: fields.clone(),
+                                payload: message.payload.clone(),
+                            };
+                            app.resume_participant(tx, notice, &instance, &signal, &intent)
                                 .await?
                         }
                     });
@@ -155,28 +166,11 @@ impl PostgresApplication {
     async fn resume_participant(
         &self,
         tx: &mut Transaction<'static, Postgres>,
-        operation: usize,
+        notice: bool,
         instance: &str,
         signal: &crate::plan::application::Signal,
         intent: &str,
     ) -> Result<Json> {
-        let (method, notice): (String, bool) = sqlx::query_as(
-            "SELECT i.workflow,q.enabled IS NOT NULL FROM cohesive.invocations i
-             JOIN cohesive.effect_outbox q ON q.instance=i.instance
-             WHERE i.instance=$1 AND q.effect=$2 AND q.ordinal=0 AND NOT q.done
-               AND i.outcome IS NULL AND NOT i.failed AND i.cancel_state='none'
-               AND q.history_index=jsonb_array_length(i.history)
-             FOR UPDATE OF i,q",
-        )
-        .bind(instance)
-        .bind(&signal.registration)
-        .fetch_optional(&mut **tx)
-        .await
-        .map_err(database)?
-        .ok_or("participant.inactiveWait")?;
-        if self.workflow_slot(&method)? != operation {
-            return Err("participant.wrongWorkflow".into());
-        }
         let emission = format!("protocol:{}", crate::plan::fingerprint(intent));
         let disposition = if notice {
             self.deliver_signal_in(
@@ -229,6 +223,11 @@ impl PostgresApplication {
             .ok_or_else(|| "participant.missingReply".into())
     }
 }
+
+#[cfg(unix)]
+mod address;
+#[cfg(unix)]
+pub use address::WorkflowReplyAddress;
 
 #[cfg(all(unix, test))]
 mod tests;

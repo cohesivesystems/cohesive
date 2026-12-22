@@ -344,18 +344,62 @@ and [failure tests](../../rust/examples/participant_application.py).
 ## Resume a registered workflow
 
 [StockReview](../Examples/StockReview.lean) starts a review independently.
-The inventory service gives the manager a workflow ID and an opaque address
-for this particular suspension. A conversation has its own identity. Two
-conversations can refer to the same wait, and the same workflow can later
-open a new wait for the same contract.
+A workflow may receive a reply to its own request, an independently
+published notification, or a message from an explicitly addressed sender.
+The participant declares which rule applies to each incoming direction.
 
 ```lean
 def reactions : List Reaction := [
+  onMessage answer resume review via reply,
+  onMessage released as msg resume review matching input => input.orderId == msg.order,
   onMessage decision as msg resume review(msg.workflowId, msg.registration),
   onMessage acknowledged as msg resume receipt(msg.workflowId, msg.registration)]
 ```
 
-Both address selectors must be distinct text fields. A ticket's
+### Direct reply
+
+Inventory obtains the current return address from its durable wait and
+attaches it to the outgoing `ask` envelope as `replyTo`. The manager sees
+the request in its role projection. Given that message, the current
+conversation ticket and the observation time, its Lean adapter can write
+
+```lean
+let address ← request.replyAddress answer
+address.reply ticket now "decision-42" row{ approved := true }
+```
+
+The type `ReplyAddress answer` fixes the response schema. The helper puts
+the address in `inReplyTo`. The sender supplies a fresh emission ID and a
+business value. It never needs to look up a workflow ID. The address holds
+the exact protocol and response references and a journal-issued opaque
+registration. A conversation ticket still addresses one visit to a phase.
+
+The coordinator checks the reverse direction and that the next phase
+offers the advertised response. For that response the immediately preceding
+offer must be echoed exactly. Other authored choices and timers remain
+available. A participant can also receive a direct reply with an address
+issued outside the conversation. No implicit propagation crosses unrelated
+phases. A reply direction has at most one workflow resumption target.
+A delayed reply cannot fall back to a domain lookup.
+
+### Independent notification
+
+The `matching` clause joins the received record to the immutable input
+of the named workflow, restricted to current waits for this exact exchange.
+This profile supports one direct text field on each side. Empty keys fail.
+Durable signal receivers may retain text inputs solely for external
+correlation. The participant linker checks the selected fields independently
+in Lean and Rust. The guard and deadline are checked after address selection.
+
+Zero candidates produce `participant.inactiveWait`. Two or more produce
+`participant.ambiguousWait`. Neither case consumes the local inbox prefix.
+Before a successful commit, retrying may see a changed set of registrations.
+After commit, replay reads the receipt and never repeats the join. Use an
+occurrence-specific reply whenever a reused business key could misdirect
+a delayed notification. Include the tenancy boundary in the key or scope
+the deployment to a single tenant.
+
+Explicit addressing still accepts two distinct text selectors. A ticket's
 `instanceId` is also available when the protocol and workflow share an ID.
 Authenticate the coordinator and authorize the sender to address this
 workflow before confirming. Possession of an address alone grants no permission.
@@ -430,6 +474,16 @@ delivers external signals to a resolved process target. This PostgreSQL
 profile supports live serial registrations and reuses their existing
 arbitration. It has no implicit correlation by contract, no delivery to
 paused processes and no cross-database atomic resume.
+
+The [C# interaction envelopes](../../src/Cohesive/Execution/InteractionEnvelopes.cs)
+separate the process token target, correlation ID and causative emission.
+The [interpreter policy tests](../../src/Cohesive.Tests/ExecutionKernel/ProcessReferenceInterpreterPolicyTests.cs)
+exercise repeated waits and late targets. Here the direct return address
+uses the unique registration as the request identity. The conversation
+retains the request and reply emission IDs separately. Domain correlation
+is an explicit current-wait query. This profile omits unscoped early buffering
+and tombstone routing. The workflow's own inbound request and reply
+obligations remain separate from protocol delivery of one-way signals.
 
 ## Next boundaries
 

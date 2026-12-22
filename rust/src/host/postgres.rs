@@ -97,6 +97,8 @@ mod selection;
 #[cfg(unix)]
 mod waits;
 #[cfg(unix)]
+pub use participant::WorkflowReplyAddress;
+#[cfg(unix)]
 pub use selection::WorkflowDestination;
 #[cfg(unix)]
 pub use waits::SignalRegistration;

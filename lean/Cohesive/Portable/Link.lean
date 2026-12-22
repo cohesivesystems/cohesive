@@ -90,6 +90,7 @@ private structure ContractUse where
   joins : Nat := 0
   tickets : List String := []
   replies : Bool := false
+  receives : Bool := false
 
 private abbrev FlowM := StateT ContractUse (Except String)
 
@@ -275,6 +276,8 @@ private def linkEffect (input : Shape) (scope : Scope) (spec : IR.Process.Effect
         modify fun s => {s with tickets := ticket :: s.tickets}
         ofExcept (checkReply IR.Process.replyDepth fields)
         for response in responses do ofExcept (checkReply IR.Process.replyDepth response.payload)
+      if (clause.source matches .signal .. | .interaction _ _ none _) then
+        modify fun s => {s with receives := true}
       if let .signal _ fields _ := clause.source then
         ofExcept (checkReply IR.Process.replyDepth fields)
   if let .request _ _ _ _ branches := spec then
@@ -469,6 +472,13 @@ private def checkReplies (entry : IR.Process.Flow r) (blocks : List (String × I
     pending := (← replyEdges live block) ++ rest
   unless pending.isEmpty && seen.size == blocks.length do throw "invalid reply flow"
 
+-- A durable receiver also exposes its immutable text keys to participant
+-- correlation. A binding is separately linked and need not exist locally.
+private def correlationKeys : Shape → List String
+  | .nil => []
+  | .field name (.scalar .text) tail => name :: correlationKeys tail
+  | .field _ _ tail => correlationKeys tail
+
 private def lowerWorkflow (symbols : Symbols) :
     Workflow.Packed → Except String (IR.Process.Document × List Symbol)
   | .pack (input := input) (result := result) w => do
@@ -511,8 +521,9 @@ private def lowerWorkflow (symbols : Symbols) :
     unless joins.isEmpty do throw s!"{w.id}: join without fork"
     if let some f := w.finalizer then
       let _ ← (IR.Process.Effect.cancellationFinalizer f).edges
+    let externallyUsed := if use.receives && w.durability == .required then correlationKeys input.shape else []
     unless input.shape.names.eraseDups == input.shape.names && input.shape.names.all Get.validPartition &&
-        (input.shape.names.mergeSort == use.keys.eraseDups.mergeSort) do
+        (input.shape.names.mergeSort == (use.keys ++ externallyUsed).eraseDups.mergeSort) do
       throw s!"{w.id}: invalid workflow inputs"
     unless (result.cases.map Prod.fst).mergeSort == use.outcomes.eraseDups.mergeSort do
       throw s!"{w.id}: every workflow result case must occur in the body"

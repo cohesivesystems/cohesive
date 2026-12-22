@@ -41,9 +41,9 @@ private def exercise (p : Program) : Except Rejection Bool := do
     rejected (waiting.accept { response with ticket.position := 9 }) == some .wrongTarget &&
     rejected (waiting.accept decision) == some .wrongTarget &&
     rejected (waiting.accept { decision with ticket := t }) == some .unexpected &&
-    rejected (waiting.accept ⟨t, 30, .message "bad" carrier counter.target .null⟩) == some .malformed &&
+    rejected (waiting.accept ⟨t, 30, .message ⟨"bad", carrier, counter.target, .null, none, none⟩⟩) == some .malformed &&
     rejected (waiting.accept (observe counter t 30 "huge" row{ cents := 2^63 })) == some .malformed &&
-    rejected (waiting.accept { response with input := .message "bad" broker counter.target .null }) ==
+    rejected (waiting.accept { response with input := .message ⟨"bad", broker, counter.target, .null, none, none⟩ }) ==
       some .wrongSender &&
     expired.state == .finish "expired" && rejected (expired.accept response) == some .stale &&
     rejected (proposed.accept ⟨t, due, .timeout⟩) == some .stale &&

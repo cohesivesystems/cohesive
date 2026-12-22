@@ -138,12 +138,12 @@ private def infraNames : List Name :=
    ``Cohesive.Infra.PageInbox, ``Cohesive.Infra.Outbox, ``Cohesive.Infra.SourceBinding,
    ``Flow.Delivery, ``Flow.Ordering, ``Flow.Recovery, ``Flow.Settlement, ``Flow.Requirements,
    ``Cohesive.Channel.Facility, ``Cohesive.Channel.Variant, ``Cohesive.Infra.FlowExecution,
-   ``Cohesive.Protocol.ReactionPlan, ``Cohesive.Protocol.ParticipantPlan, ``Cohesive.Infra.FlowRealization, ``Cohesive.Infra.FlowPlan, ``Cohesive.Infra.IncrementalPages, ``Cohesive.Infra.Infrastructure, ``Cohesive.Infra.DeploymentSpec, ``Cohesive.Infra.Gap]
+   ``Cohesive.Protocol.WaitRoute, ``Cohesive.Protocol.ReactionPlan, ``Cohesive.Protocol.ParticipantPlan, ``Cohesive.Infra.FlowRealization, ``Cohesive.Infra.FlowPlan, ``Cohesive.Infra.IncrementalPages, ``Cohesive.Infra.Infrastructure, ``Cohesive.Infra.DeploymentSpec, ``Cohesive.Infra.Gap]
 
 open Cohesive.Protocol Cohesive.Protocol.Conversation in
 private def conversationNames : List Name :=
   [``Next, ``Phase, ``LocalStep, ``Participant, ``Direction, ``MailboxBinding, ``Deployment,
-   ``Ticket, ``Input, ``Observation, ``Rejection, ``JournalRecord, ``Status, ``View,
+   ``Ticket, ``ReplyRoute, ``Cohesive.Protocol.Conversation.Message, ``Input, ``Observation, ``Rejection, ``JournalRecord, ``Status, ``View,
    ``Intent, ``SyncRequest, ``SyncReply, ``Mailbox]
 
 private def nativeName (n : Name) := processNames.contains n || journalNames.contains n || conversationNames.contains n
@@ -281,12 +281,17 @@ private def recordFields (env : Environment) (info : InductiveVal) : MetaM (Arra
           return some ("std::collections::BTreeSet<" ++ (← rustType list.appArg!) ++ ">")
       if owner == ``Wire.Placement.Table && field == `allowPartitionDriver? &&
           type.isAppOfArity ``Option 1 && type.appArg!.isConstOf ``Bool then return some "bool"
+      -- Ordinary messages keep the envelope compact. Allocate only for replies.
+      if owner == ``Cohesive.Protocol.Conversation.Message && [`replyTo?, `inReplyTo?].contains field &&
+          type.isAppOfArity ``Option 1 then
+        return some ("Option<Box<" ++ (← rustType type.appArg!) ++ ">>")
       -- Only captured query rows and a materialized call payload are
       -- dynamically shaped. The linked operation validates both on replay.
       if owner == ``Wire.Journal.Registration && field == `rows &&
           type.isAppOfArity ``List 1 && type.appArg!.isConstOf ``Json then
         return some "Vec<serde_json::Value>"
-      if owner == ``Wire.Journal.ChildRequest && field == `input && type.isConstOf ``Json then
+      if (owner == ``Wire.Journal.ChildRequest && field == `input ||
+          owner == ``Cohesive.Protocol.Conversation.Message && field == `payload) && type.isConstOf ``Json then
         return some "serde_json::Value"
       if owner == ``Wire.CommandFields && field == `version && type.isConstOf ``Nat then
         return some "u32"
@@ -325,7 +330,7 @@ private def operand (parent ctor : Name) (ty result : Expr) (params : Array Expr
     if some ty == param then return "Box<Self>"
     if ty.isAppOfArity ``Wire.Program.Join 1 && some ty.appArg! == param then
       return "Box<Join<Self>>"
-  if (parent == ``Cohesive.Protocol.Conversation.Input || parent == ``Wire.Program.Arg || parent == ``Application.RequestBody) && ty.isConstOf ``Json then return "serde_json::Value"
+  if (parent == ``Wire.Program.Arg || parent == ``Application.RequestBody) && ty.isConstOf ``Json then return "serde_json::Value"
   if (parent == ``Cohesive.Catalog.QueryError || parent == ``Wire.Runtime.QueryFailure) &&
       ty.isConstOf ``Nat then return "usize"
   if parent == ``Workflow.Iteration && ty.isConstOf ``Nat then return "std::num::NonZeroU32"
@@ -361,7 +366,7 @@ private def variantPayload (parent ctor : Name) (visibility : String := "") : Me
     if args.isEmpty then return ""
     -- Match Lean's derived ToJson distinction between named constructor
     -- arguments and positional operands. Schema variants predate deriving.
-    if (nativeName parent || placementNames.contains parent) && args.all (fun a => !a.1.hasMacroScopes) then
+    if (nativeName parent || placementNames.contains parent || parent == ``Cohesive.Protocol.WaitRoute) && args.all (fun a => !a.1.hasMacroScopes) then
       let fields := args.toList.map fun (key, ty) => member parent key ty visibility
       return " {\n" ++ String.intercalate "\n" fields ++ "\n}"
     return "(" ++ String.intercalate ", " (args.toList.map Prod.snd) ++ ")"

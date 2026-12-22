@@ -10,6 +10,35 @@ open Portable
 This profile reserves the name at linking time. -/
 abbrev Exchange.delivery (e : Exchange) : Shape := .field "instanceId" text e.fields
 
+/-- Addressing belongs to the receiver. Business correlation uses an
+equality between immutable workflow input and an authenticated delivery. -/
+inductive WaitAddress (input fields : Shape) where
+  /-- Compatibility with senders that explicitly carry both identifiers. -/
+  | exact (instanceId registration : Path fields text)
+  /-- Consume the opaque return address on the reply envelope. -/
+  | reply
+  /-- Resolve exactly one current registration by a domain key. -/
+  | correlate (key : Path input text) (value : Path fields text)
+
+/-- Portable selectors checked against the linked workflow and exchange. -/
+inductive WaitRoute where
+  /-- Two direct fields on the delivery. -/
+  | exact (instanceId registration : String)
+  /-- An occurrence-specific return address. -/
+  | reply
+  /-- A direct text field on each side of the equality. -/
+  | correlate (key value : String)
+  deriving Lean.ToJson
+
+private def WaitAddress.lower : WaitAddress input fields → IR.Lower WaitRoute
+  | .exact instanceId registration => do
+    let subject ← IR.direct instanceId
+    let token ← IR.direct registration
+    if subject == token then throw "participant.invalidAddress"
+    return .exact subject token
+  | .reply => pure .reply
+  | .correlate key value => do return .correlate (← IR.direct key) (← IR.direct value)
+
 /-- An invocation supplies fresh arguments. A resumption targets a specific
 existing registration and never allocates a workflow instance. -/
 inductive Reaction.Action (fields : Shape) where
@@ -17,7 +46,7 @@ inductive Reaction.Action (fields : Shape) where
   | invoke (action : RelationalFlow.Action fields)
   /-- Deliver this exchange to an exact workflow instance and wait. -/
   | resume {input : Schema} {result : EnumSchema} (op : Workflow input result)
-      (instanceId registration : Path fields text)
+      (address : WaitAddress input.shape fields)
 
 private def Reaction.Action.handler : Action fields → Handler
   | .invoke action => action.handler
@@ -63,9 +92,8 @@ structure ReactionPlan where
   key? : Option String
   /-- Checked projections from the delivery record. -/
   arguments : List (String × Wire.Expr String)
-  /-- Direct text selectors for an existing workflow instance and registration.
-  The exchange itself supplies the exact contract and signal record. -/
-  resume? : Option (String × String)
+  /-- Resolve an existing wait before delivering the exact exchange. -/
+  resume? : Option WaitRoute
   /-- Receiver declaration site. -/
   location : String
   deriving Lean.ToJson
@@ -109,7 +137,7 @@ def ParticipantBinding.lower (b : ParticipantBinding) (app : Application) (resou
         let (mapping, _) ← action.mapping.run {}
         if mapping.key.isNone && !durable then throw s!"{r.location}: participant.requiresJournal"
         pure (ReactionPlan.mk e.target op mapping.key mapping.arguments none r.location)
-      | .resume op instanceId registration => do
+      | .resume op address => do
         unless durable && op.durability == .required do throw s!"{r.location}: participant.requiresJournal"
         let incoming := graph.incoming (.workflow op)
         let signals := incoming.filter (·.origin == .signal e.target)
@@ -121,11 +149,14 @@ def ParticipantBinding.lower (b : ParticipantBinding) (app : Application) (resou
           | _ => false
         unless (notice && signals.isEmpty) || (!notice && typed) do
           throw s!"{r.location}: participant.incompatibleWait"
-        let ((subject, token), _) ← (do pure (← IR.direct instanceId, ← IR.direct registration) : IR.Lower _).run {}
-        if subject == token then throw s!"{r.location}: participant.invalidAddress"
-        pure (ReactionPlan.mk e.target ⟨op.id, op.revision⟩ none [] (some (subject, token)) r.location)
+        let (route, _) ← address.lower.run {} |>.mapError fun reason => s!"{r.location}: {reason}"
+        pure (ReactionPlan.mk e.target ⟨op.id, op.revision⟩ none [] (some route) r.location)
     if plans.any (fun p => p.message == e.target && p.operation == plan.operation) then
       throw s!"{r.location}: participant.duplicateReaction"
+    if let some route := plan.resume? then
+      if plans.any (fun p => p.message == e.target && p.resume?.any (fun other =>
+          (route matches .reply) || (other matches .reply))) then
+        throw s!"{r.location}: participant.ambiguousReply"
     plans := plans.push plan
   return ⟨Lean.toJson b.protocol, b.role, plans.toList⟩
 
@@ -141,11 +172,24 @@ scoped syntax:lead "onMessage " term:max &"as" ident &"start" ident projectionFi
 The message never chooses a continuation or supplies the admission clock. -/
 scoped syntax:lead "onMessage " term:max &"as" ident &"resume" ident "(" ident "," ident ")" : term
 
+/-- Require the typed reply address issued for the wait. -/
+scoped syntax:lead "onMessage " term:max &"resume" ident &"via" &"reply" : term
+/-- Match an immutable workflow input to a message by a domain key. -/
+scoped syntax:lead "onMessage " term:max &"as" ident &"resume" ident
+  &"matching" ident " => " ident " == " ident : term
+
 macro_rules
+  | `(onMessage $e:term resume $op:ident via reply) =>
+    `(Reaction.mk $e (.resume $op .reply) location%)
+  | `(onMessage $e:term as $row:ident resume $op:ident matching $input:ident => $k:ident == $v:ident) => do
+    if input.getId == row.getId then Macro.throwErrorAt input "expected distinct input and message binders"
+    let key ← ExpressionSyntax.scopedPath input k
+    let value ← ExpressionSyntax.scopedPath row v
+    `(Reaction.mk $e (.resume $op (.correlate (path% $key) (path% $value))) location%)
   | `(onMessage $e:term as $row:ident resume $op:ident ($inst:ident, $reg:ident)) => do
     let subject ← ExpressionSyntax.scopedPath row inst
     let token ← ExpressionSyntax.scopedPath row reg
-    `(Reaction.mk $e (.resume $op (path% $subject) (path% $token)) location%)
+    `(Reaction.mk $e (.resume $op (.exact (path% $subject) (path% $token))) location%)
   | `(onMessage $e:term as $row:ident call $op:ident ($key:ident) $args:projectionFields) => do
     let path ← ExpressionSyntax.scopedPath row key
     let cmd ← RelationSyntax.boundExpr row none (← `(cohesiveExpr| $args:projectionFields))

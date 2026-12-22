@@ -33,17 +33,26 @@ private def vectors : Except String Json := do
   let ask := observe review (atStep 2) due "task" row{ cents := 21000 }
   let later := due + 365 * 86400000
   let approved := observe approve (atStep 3) later "approval" ()
+  let route : ReplyRoute := ⟨p.target, counter.target, "wait-1"⟩
+  let request := observe offer (atStep 0) 20 "quote" row{ cents := 20000 } (some route)
+  let .message received := request.input | throw "expected request"
+  let addressed ← (← received.replyAddress counter).reply (atStep 1) due "response" row{ cents := 21000 }
+  let changed ← (← {route with registration := "wait-2"}.bind counter).reply
+    (atStep 1) due "response" row{ cents := 21000 }
+  let wrong : Observation := ⟨atStep 1, due, .message
+    ⟨"wrong", Freight.carrier, counter.target, .null, none, some { route with message := offer.target }⟩⟩
   let paths ← [
     [sent, sent, { timer with timeMs := due - 1 }, { proposed with timeMs := due + 1 },
      { proposed with timeMs := 19 }, { proposed with ticket.instanceId := "foreign" },
      { proposed with ticket.protocol.revision := 9 }, { approved with ticket := atStep 1 },
-     ⟨atStep 1, due, .message "bad" manager counter.target .null⟩,
-     ⟨atStep 1, due, .message "bad" Freight.carrier counter.target .null⟩,
+     ⟨atStep 1, due, .message ⟨"bad", manager, counter.target, .null, none, none⟩⟩,
+     ⟨atStep 1, due, .message ⟨"bad", Freight.carrier, counter.target, .null, none, none⟩⟩,
      proposed, timer, observe counter (atStep 1) due "reply" row{ cents := 21001 },
      observe review (atStep 2) due "task" row{ cents := 21001 }, ask,
      ⟨atStep 3, later, .timeout⟩, approved, { proposed with timeMs := later }, approved,
      ⟨atStep 4, later, .timeout⟩],
     [sent, timer, timer, proposed],
+    [request, wrong, proposed, changed, addressed, addressed, changed, ask],
     [sent, observe decline (atStep 1) 21 "decline" row{ reason := "busy" }],
     [sent, proposed, ask, observe refuse (atStep 3) later "no" row{ reason := "budget" }]
   ].mapM (cases p)

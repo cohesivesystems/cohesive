@@ -16,11 +16,51 @@ structure Ticket where
   position : Nat
   deriving BEq, Lean.ToJson, Lean.FromJson
 
+/-- Serialized return address issued from a live workflow wait. The opaque
+registration identifies one occurrence. It grants no authority to send. -/
+structure ReplyRoute where
+  /-- Exact conversation revision. -/
+  protocol : IR.Ref
+  /-- Exact exchange revision. -/
+  message : IR.Ref
+  /-- Identity assigned by the durable workflow journal. -/
+  registration : String
+  deriving BEq, Lean.ToJson, Lean.FromJson
+
+/-- A reply address binds the sender to the exchange's payload schema. -/
+structure ReplyAddress (e : Exchange) where
+  private mk ::
+  /-- Transport metadata kept separate from business fields. -/
+  route : ReplyRoute
+
+/-- Check the nominal exchange before constructing a typed return address. -/
+def ReplyRoute.bind (r : ReplyRoute) (e : Exchange) : Except String (ReplyAddress e) := do
+  unless r.message == e.target && Flow.validRef r.protocol && Flow.validRef ⟨r.registration, 1⟩ do
+    throw "protocol.invalidReplyAddress"
+  return ⟨r⟩
+
+/-- An occurrence and its optional direct request identity. Ordinary
+messages retain their original encoding and replay identity. -/
+structure Message where
+  /-- Stable emission within this conversation instance. -/
+  id : String
+  /-- Authenticated role. -/
+  sender : IR.Ref
+  /-- Nominal message contract. -/
+  flow : IR.Ref
+  /-- Normalized business record. -/
+  payload : Lean.Json
+  /-- A request offers this return address to its direct recipient. -/
+  replyTo? : Option ReplyRoute := none
+  /-- Present only for a reply to a specific wait. -/
+  inReplyTo? : Option ReplyRoute := none
+  deriving BEq, Lean.ToJson, Lean.FromJson
+
 /-- The scheduler can deliver a typed message or report a timer firing.
 The adapter owns authentication. A role name is not a credential. -/
 inductive Input where
   /-- Stable identity scoped to the instance, exact sender and direction, normalized fields. -/
-  | message (id : String) (sender flow : IR.Ref) (payload : Lean.Json)
+  | message : Message → Input
   /-- Explicit expiry evidence for the addressed registration. -/
   | timeout
   deriving BEq, Lean.ToJson, Lean.FromJson
@@ -36,11 +76,31 @@ structure Observation where
   input : Input
   deriving BEq, Lean.ToJson, Lean.FromJson
 
+/-- A role projection can omit other participants' messages. Only adjacent
+positions constitute a direct response to an advertised address. -/
+def Message.follows (m : Message) (position : Nat) (previous : Option Observation) : Bool :=
+  match previous with
+  | some ⟨t, _, .message prior⟩ =>
+    t.position + 1 != position || !prior.replyTo?.any (·.message == m.flow) || prior.replyTo? == m.inReplyTo?
+  | _ => true
+
 /-- Typed constructor for simulations and adapters. Admission still checks
 the lowered direction, origin and record against the pinned program. -/
 def observe (e : Exchange) (ticket : Ticket) (timeMs : Nat) (id : String)
-    (payload : Record e.fields) : Observation :=
-  ⟨ticket, timeMs, .message id e.sender e.target (encode e.fields payload)⟩
+    (payload : Record e.fields) (replyTo : Option ReplyRoute := none) : Observation :=
+  ⟨ticket, timeMs, .message ⟨id, e.sender, e.target, encode e.fields payload, replyTo, none⟩⟩
+
+/-- Bind the address received with a request to its expected reply schema. -/
+def Message.replyAddress (m : Message) (e : Exchange) : Except String (ReplyAddress e) := do
+  let some r := m.replyTo? | throw "protocol.missingReplyAddress"
+  r.bind e
+
+/-- Emit a fresh occurrence on an existing ticket with the address the
+requester supplied. Reuse the same ID and address when retrying. -/
+def ReplyAddress.reply {e : Exchange} (a : ReplyAddress e) (ticket : Ticket)
+    (timeMs : Nat) (id : String) (payload : Record e.fields) : Except String Observation := do
+  unless ticket.protocol == a.route.protocol do throw "protocol.wrongTarget"
+  return ⟨ticket, timeMs, .message ⟨id, e.sender, e.target, encode e.fields payload, none, some a.route⟩⟩
 
 /-- Rejected observations never publish a new state. -/
 inductive Rejection where
@@ -123,10 +183,20 @@ private def checkMessage (p : Program) (sender flow : IR.Ref) (payload : Lean.Js
 
 private def checkIdentity (s : Instance) (o : Observation) : Except Rejection Unit := do
   unless o.ticket.protocol == s.program.target && o.ticket.instanceId == s.id do throw .wrongTarget
-  if let .message id .. := o.input then
+  if let .message m := o.input then
+    let id := m.id
     unless Flow.validRef ⟨id, 1⟩ do throw .malformed
+    if let some r := m.inReplyTo? then
+      unless r.protocol == o.ticket.protocol && r.message == m.flow && Flow.validRef ⟨r.registration, 1⟩ do
+        throw .wrongTarget
+    if let some r := m.replyTo? then
+      let some request := s.program.flows.find? (·.declaration.target == m.flow) | throw .wrongTarget
+      let some response := s.program.flows.find? (·.declaration.target == r.message) | throw .wrongTarget
+      unless r.protocol == o.ticket.protocol && Flow.validRef ⟨r.registration, 1⟩ &&
+          request.declaration.origin == response.declaration.destination &&
+          request.declaration.destination == response.declaration.origin do throw .wrongTarget
     if let some old := s.history.find? fun prior => match prior.input with
-        | .message key .. => key == id
+        | .message priorMsg => priorMsg.id == id
         | .timeout => false then
       unless old.ticket == o.ticket && old.input == o.input do throw .conflict
 
@@ -139,14 +209,19 @@ private def advance (s : Instance) (o : Observation) (phase : Phase IR.Ref) : Ex
       let some (_, next) := phase.timeout | throw .premature
       unless due.any (· ≤ o.timeMs) do throw .premature
       pure next
-    | .message _ sender flow payload => do
-      let some (_, next) := phase.choices.find? (·.1 == flow) | throw .unexpected
-      checkMessage s.program sender flow payload
+    | .message m => do
+      let some (_, next) := phase.choices.find? (·.1 == m.flow) | throw .unexpected
+      checkMessage s.program m.sender m.flow m.payload
+      if let some address := m.replyTo? then
+        let .enter name := next | throw .wrongTarget
+        unless s.program.phases.any (fun p => p.name == name && p.choices.any (·.1 == address.message)) do
+          throw .wrongTarget
+      unless m.follows o.ticket.position s.history.back? do throw .wrongTarget
       if let some ref := phase.forwardFrom then
         let some prior := s.history.back? | throw .history
-        let .message _ _ actual original := prior.input | throw .history
-        unless actual == ref do throw .history
-        unless original == payload do throw .changedPayload
+        let .message original := prior.input | throw .history
+        unless original.flow == ref do throw .history
+        unless original.payload == m.payload do throw .changedPayload
       if due.any (· < o.timeMs) then throw .late
       pure next
   let updated := { s with state := next, history := s.history.push o }

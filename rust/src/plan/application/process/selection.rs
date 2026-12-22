@@ -276,19 +276,12 @@ mod runtime {
     }
 
     impl Bound {
-        pub(crate) fn destinations(
-            &self,
-        ) -> impl Iterator<Item = (&str, (&str, u64), &Shape, bool)> {
+        pub(crate) fn destinations(&self) -> impl Iterator<Item = (&str, &Target, &Shape, bool)> {
             self.branches.iter().filter_map(|b| match &b.source {
                 Source::Timer(_) => None,
                 Source::Signal {
                     contract, shape, ..
-                } => Some((
-                    b.id.as_str(),
-                    contract.effect_contract(),
-                    shape,
-                    b.family.is_some(),
-                )),
+                } => Some((b.id.as_str(), contract, shape, b.family.is_some())),
             })
         }
 

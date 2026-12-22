@@ -4789,6 +4789,20 @@ pub(crate) mod infra {
     }
 
     #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+    pub(crate) enum WaitRoute {
+        #[serde(rename = "correlate")]
+        Correlate { key: String, value: String },
+        #[serde(rename = "exact")]
+        Exact {
+            #[serde(rename = "instanceId")]
+            instance_id: String,
+            registration: String,
+        },
+        #[serde(rename = "reply")]
+        Reply,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
     #[serde(deny_unknown_fields)]
     pub(crate) struct ReactionPlan {
         pub(crate) message: Target,
@@ -4805,7 +4819,7 @@ pub(crate) mod infra {
             skip_serializing_if = "Option::is_none",
             deserialize_with = "crate::plan::model::present"
         )]
-        pub(crate) resume: Option<(String, String)>,
+        pub(crate) resume: Option<WaitRoute>,
         pub(crate) location: String,
     }
 
@@ -5086,14 +5100,40 @@ pub(crate) mod conversation {
 
     #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
     #[serde(deny_unknown_fields)]
+    pub(crate) struct ReplyRoute {
+        pub(crate) protocol: Target,
+        pub(crate) message: Target,
+        pub(crate) registration: String,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
+    pub(crate) struct Message {
+        pub(crate) id: String,
+        pub(crate) sender: Target,
+        pub(crate) flow: Target,
+        pub(crate) payload: serde_json::Value,
+        #[serde(rename = "replyTo")]
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::plan::model::present"
+        )]
+        pub(crate) reply_to: Option<Box<ReplyRoute>>,
+        #[serde(rename = "inReplyTo")]
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::plan::model::present"
+        )]
+        pub(crate) in_reply_to: Option<Box<ReplyRoute>>,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
     pub(crate) enum Input {
         #[serde(rename = "message")]
-        Message {
-            id: String,
-            sender: Target,
-            flow: Target,
-            payload: serde_json::Value,
-        },
+        Message(Message),
         #[serde(rename = "timeout")]
         Timeout,
     }

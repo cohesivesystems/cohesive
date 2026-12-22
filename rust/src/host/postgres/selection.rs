@@ -44,16 +44,17 @@ impl PostgresApplication {
         };
         Ok(plan
             .destinations()
-            .map(
-                |(clause, (contract, revision), shape, requires_reply)| WorkflowDestination {
+            .map(|(clause, target, shape, requires_reply)| {
+                let (contract, revision) = target.effect_contract();
+                WorkflowDestination {
                     registration: registration.clone(),
                     clause: clause.into(),
                     contract: contract.into(),
                     revision,
                     payload: json!(shape),
                     requires_reply,
-                },
-            )
+                }
+            })
             .collect())
     }
 

@@ -5,7 +5,8 @@ mod history;
 mod mailbox;
 mod reaction;
 pub(crate) use super::codec::conversation::{
-    Input, Intent, JournalRecord, Mailbox, Observation, Rejection, SyncReply, SyncRequest,
+    Input, Intent, JournalRecord, Mailbox, Message, Observation, Rejection, ReplyRoute, SyncReply,
+    SyncRequest,
 };
 use super::{
     Artifact, Catalog, Check, Kind, Target,
@@ -17,6 +18,8 @@ use super::{
 };
 pub(crate) use history::Cursor;
 pub(crate) use mailbox::{REPLY_LIMIT, REQUEST_LIMIT};
+#[cfg(unix)]
+pub(crate) use reaction::WaitLookup;
 pub(crate) use reaction::{Reaction, ReactionWork};
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Value as Json, json};
@@ -49,6 +52,38 @@ pub(crate) fn decode<T: DeserializeOwned + Serialize>(bytes: &[u8]) -> Check<T> 
     }
     let strict::Exact(raw) = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
     exact(&raw)
+}
+
+impl Message {
+    // Only a directly preceding offer constrains the returned address.
+    // Unrelated choices in the same phase retain their authored meaning.
+    fn follows(&self, prior: Option<&Observation>) -> bool {
+        let Some(Input::Message(request)) = prior.map(|o| &o.input) else {
+            return true;
+        };
+        request
+            .reply_to
+            .as_ref()
+            .is_none_or(|r| r.message != self.flow || request.reply_to == self.in_reply_to)
+    }
+
+    // Both the coordinator and an independently deployed mailbox check
+    // address metadata before accepting a new occurrence.
+    fn addressed_to(&self, p: &Program) -> bool {
+        let valid = |a: &ReplyRoute| a.protocol == p.target && named(&a.registration);
+        self.in_reply_to
+            .as_deref()
+            .is_none_or(|a| valid(a) && a.message == self.flow)
+            && self.reply_to.as_deref().is_none_or(|a| {
+                valid(a)
+                    && p.directions
+                        .get(&self.flow)
+                        .zip(p.directions.get(&a.message))
+                        .is_some_and(|(send, reply)| {
+                            send.sender == reply.receiver && send.receiver == reply.sender
+                        })
+            })
+    }
 }
 
 fn named(s: &str) -> bool {
@@ -271,7 +306,7 @@ impl Program {
 
 impl Program {
     pub(crate) fn sender(&self, role: &str, o: &Observation) -> Check<()> {
-        let Input::Message { sender, .. } = &o.input else {
+        let Input::Message(Message { sender, .. }) = &o.input else {
             return Err("protocol.expectedMessage".into());
         };
         if sender.id != role || !self.participants.iter().any(|r| &r.role == sender) {

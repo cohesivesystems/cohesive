@@ -75,11 +75,15 @@ impl Program {
     fn message(
         &self,
         phase: &Phase<Target>,
-        sender: &Target,
-        flow: &Target,
-        payload: &Json,
+        message: &Message,
         prior: Option<&Observation>,
     ) -> Result<Next, Reject> {
+        let Message {
+            sender,
+            flow,
+            payload,
+            ..
+        } = message;
         let (_, next) = phase
             .choices
             .iter()
@@ -90,12 +94,27 @@ impl Program {
             return Err(Reject::WrongSender);
         }
         self.payload(direction, payload)?;
+        if let Some(address) = &message.reply_to {
+            let Next::Enter { phase } = next else {
+                return Err(Reject::WrongTarget);
+            };
+            if !self.phases[phase]
+                .choices
+                .iter()
+                .any(|(id, _)| id == &address.message)
+            {
+                return Err(Reject::WrongTarget);
+            }
+        }
+        if !message.follows(prior) {
+            return Err(Reject::WrongTarget);
+        }
         if let Some(expected) = &phase.forward_from {
-            let Some(Input::Message {
+            let Some(Input::Message(Message {
                 flow,
                 payload: original,
                 ..
-            }) = prior.map(|p| &p.input)
+            })) = prior.map(|p| &p.input)
             else {
                 return Err(Reject::History);
             };
@@ -117,9 +136,13 @@ impl Cursor {
         if o.ticket.protocol != p.target || o.ticket.instance_id != self.record.instance_id {
             return Err(Reject::WrongTarget);
         }
-        if let Input::Message { id, .. } = &o.input {
+        if let Input::Message(message) = &o.input {
+            let id = &message.id;
             if !named(id) {
                 return Err(Reject::Malformed);
+            }
+            if !message.addressed_to(p) {
+                return Err(Reject::WrongTarget);
             }
             if let Some(&at) = self.occurrences.get(id)
                 && (history[at].ticket != o.ticket || history[at].input != o.input)
@@ -160,13 +183,8 @@ impl Cursor {
                 }
                 next.clone()
             }
-            Input::Message {
-                sender,
-                flow,
-                payload,
-                ..
-            } => {
-                let next = p.message(phase, sender, flow, payload, history.last())?;
+            Input::Message(message) => {
+                let next = p.message(phase, message, history.last())?;
                 if self.due.is_some_and(|ms| ms < o.time_ms) {
                     return Err(Reject::Late);
                 }
@@ -175,7 +193,7 @@ impl Cursor {
         };
         let due = p.deadline(&next, o.time_ms)?;
         // Publish nothing to the in-memory cursor until every check succeeds.
-        if let Input::Message { id, .. } = &o.input {
+        if let Input::Message(Message { id, .. }) = &o.input {
             self.occurrences.insert(id.clone(), at);
         }
         self.state = next;
@@ -210,7 +228,7 @@ impl Cursor {
         let actor = p.actor(role)?;
         let mut visible = Vec::new();
         for o in &self.record.history {
-            if let Input::Message { flow, .. } = &o.input {
+            if let Input::Message(Message { flow, .. }) = &o.input {
                 let d = &p.directions[flow];
                 if d.sender == actor.role || d.receiver == actor.role {
                     visible.push(o.clone());
@@ -235,7 +253,7 @@ impl Cursor {
                 view.ticket = self.ticket(p);
                 view.deadline_ms = self.due;
                 if p.phases[phase].forward_from.is_some()
-                    && let Some(Input::Message { payload, .. }) =
+                    && let Some(Input::Message(Message { payload, .. })) =
                         self.record.history.last().map(|o| &o.input)
                 {
                     view.forward = Some(payload.clone());

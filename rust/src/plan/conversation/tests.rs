@@ -158,7 +158,7 @@ fn exchange_frame_limits_apply_before_publication() {
     // A raw intent can fit the input bound but become too large inside a poll.
     let mut intent: Intent = exact(&f["cases"][1]["before"]["pending"]).unwrap();
     let padding = REQUEST_LIMIT - serde_json::to_vec(&intent).unwrap().len() - 1;
-    let Input::Message { id, .. } = &mut intent.input else {
+    let Input::Message(Message { id, .. }) = &mut intent.input else {
         panic!()
     };
     id.push_str(&"i".repeat(padding));

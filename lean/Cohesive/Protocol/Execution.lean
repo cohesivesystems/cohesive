@@ -180,7 +180,7 @@ def Instance.view (s : Instance) (role : IR.Ref) : Except String (View Observati
   let actor ← s.program.project role
   let messages := s.history.filter fun o => match o.input with
     | .timeout => false
-    | .message _ _ id _ => actor.steps.any fun p => p.send.contains id || p.receive.contains id
+    | .message m => actor.steps.any fun p => p.send.contains m.flow || p.receive.contains m.flow
   let idle : View Observation := { role, messages, send := [], receive := [] }
   let .enter name := s.state | return idle
   let some step := actor.steps.find? (·.phase == name) | return idle
@@ -189,8 +189,8 @@ def Instance.view (s : Instance) (role : IR.Ref) : Except String (View Observati
   let forward? := do
     let phase ← s.program.phases.find? (·.name == name)
     let _ ← phase.forwardFrom
-    let .message _ _ _ payload := (← s.history.back?).input | none
-    some payload
+    let .message m := (← s.history.back?).input | none
+    some m.payload
   return { active with ticket? := s.ticket?, deadlineMs? := s.status.deadlineMs, forward? }
 
 end Cohesive.Protocol.Conversation
