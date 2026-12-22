@@ -3122,3 +3122,133 @@ async fn live_typed_exchange() {
         matches!(db.workflow_status(&id).await.unwrap(),Some(WorkflowStatus::Completed(v)) if v=="Expired")
     );
 }
+
+#[tokio::test]
+#[ignore = "requires DurableGuarded and isolated PostgreSQL"]
+async fn live_guarded_await() {
+    let url = std::env::var("COHESIVE_STORAGE_TEST_URL").unwrap();
+    let bytes = std::fs::read(std::env::var("COHESIVE_STORAGE_TEST_MODEL").unwrap()).unwrap();
+    let original = serde_json::from_slice::<Json>(&bytes).unwrap()["model"].take();
+    for (operand, value) in [
+        ("/0/source/signal/guard/computed", json!({"lit":1})),
+        ("/0/source/signal/guard/fields", json!(["fee"])),
+        ("/1/source/timer/dueAt/computed", json!({"lit":true})),
+        (
+            "/1/source/timer/dueAt/computed",
+            json!({"entity":["entry_case0_signal","expiresAt"]}),
+        ),
+    ] {
+        let mut bad = original.clone();
+        let clauses = &mut bad["program"]["workflows"][0][1]["entry"]["awaitMatch"]["clauses"];
+        *clauses.pointer_mut(operand).unwrap() = value;
+        assert!(load(&bad).is_err(), "accepted {operand}");
+    }
+    let open = || {
+        PostgresDeployment::load(&bytes)
+            .unwrap()
+            .connect(&url)
+            .unwrap()
+    };
+    let db = open();
+    db.initialize_json(br#"{"orders":[],"inventory":[],"reservations":[]}"#)
+        .await
+        .unwrap();
+    db.install_effects(br#"{"maxAttempts":1,"initialDelayMs":1,"maxDelayMs":1,"retryable":[]}"#)
+        .await
+        .unwrap();
+    let mut tx = db.pool.begin().await.unwrap();
+    let now = super::waits::now_ms(&mut tx).await.unwrap();
+    tx.rollback().await.unwrap();
+    let args =
+        |base: i64, window: i64| json!({"orderId":"A","openedAt":base,"windowMs":window,"fee":3});
+    for bad in [args(now, 90_000_000), args(1, -1), args(i64::MAX, 1)] {
+        assert!(db.admit_workflow("checkout", "invalid", bad).await.is_err());
+    }
+    let deadline = "SELECT due_ms FROM cohesive.effect_outbox WHERE effect=$1";
+    for (case, expires) in [
+        ("ok", now + 90_000),
+        ("expired", now),
+        ("horizon", now + 90_000_000),
+        ("negative", 500),
+    ] {
+        let Admission::Accepted(id) = db
+            .admit_workflow("checkout", case, args(now, 120_000))
+            .await
+            .unwrap()
+        else {
+            panic!()
+        };
+        assert!(db.dispatch_pending().await.unwrap());
+        let first = db.await_registration(&id).await.unwrap().unwrap();
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>(deadline)
+                .bind(&first)
+                .fetch_one(&db.pool)
+                .await
+                .unwrap(),
+            now + 120_000
+        );
+        let quote =
+            |key: &str, amount: i64| json!({"orderId":key,"amount":amount,"expiresAt":expires});
+        for bad in [quote("B", 10), quote("A", -1)] {
+            assert!(
+                db.deliver_interaction(&id, &first, ("checkout/quote", 1), "q", bad)
+                    .await
+                    .is_err()
+            );
+        }
+        db.deliver_interaction(&id, &first, ("checkout/quote", 1), "q", quote("A", 10))
+            .await
+            .unwrap();
+        let restarted = open();
+        assert!(restarted.dispatch_pending().await.unwrap());
+        restarted.pool.close().await;
+        if matches!(case, "horizon" | "negative") {
+            assert!(matches!(
+                db.workflow_status(&id).await.unwrap(),
+                Some(WorkflowStatus::Failed)
+            ));
+            assert!(db.await_registration(&id).await.unwrap().is_none());
+            continue;
+        }
+        let second = db.await_registration(&id).await.unwrap().unwrap();
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>(deadline)
+                .bind(&second)
+                .fetch_one(&db.pool)
+                .await
+                .unwrap(),
+            expires - 1000
+        );
+        let pay = |key: &str, amount: i64| json!({"orderId":key,"amount":amount});
+        for bad in [pay("B", 13), pay("A", 12)] {
+            assert!(
+                db.deliver_interaction(&id, &second, ("checkout/pay", 1), "p", bad)
+                    .await
+                    .is_err()
+            );
+        }
+        if case == "ok" {
+            db.deliver_interaction(&id, &second, ("checkout/pay", 1), "p", pay("A", 13))
+                .await
+                .unwrap();
+        }
+        db.wake_due().await.unwrap();
+        let resumed = open();
+        assert!(resumed.dispatch_pending().await.unwrap());
+        resumed.pool.close().await;
+        let reply = db.request_reply(&id, &second, "p").await.unwrap();
+        if case == "ok" {
+            assert_eq!(reply.unwrap()["payload"], pay("A", 13));
+            assert!(db.dispatch_pending().await.unwrap());
+            assert!(
+                matches!(db.workflow_status(&id).await.unwrap(),Some(WorkflowStatus::Completed(v)) if v=="Paid")
+            );
+        } else {
+            assert!(reply.is_none());
+            assert!(
+                matches!(db.workflow_status(&id).await.unwrap(),Some(WorkflowStatus::Completed(v)) if v=="Expired")
+            );
+        }
+    }
+}

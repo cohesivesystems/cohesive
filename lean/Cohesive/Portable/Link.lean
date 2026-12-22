@@ -270,6 +270,15 @@ private def linkEffect (input : Shape) (scope : Scope) (spec : IR.Process.Effect
   if let .reply .. := spec then modify fun s => {s with replies := true}
   if let .awaitMatch clauses _ := spec then
     for clause in clauses do
+      let checkOperand (p : IR.Process.PolicyValue) (expected : Scalar) : FlowM Unit := do
+        if let some (.expr (k := k) e) := p.computed? then
+          unless p.binding == "input" && p.fields.isEmpty && k == expected do
+            throw "invalid await expression or result type"
+          checkExpression e
+      match clause.source with
+      | .timer due => checkOperand due .integer
+      | .signal _ _ (some g) | .inbound _ _ (some g) .. => checkOperand g .flag
+      | _ => pure ()
       if let .inbound _ fields _ ticket responses := clause.source then
         if (← get).tickets.contains ticket then throw "duplicate obligation producer"
         modify fun s => {s with tickets := ticket :: s.tickets}

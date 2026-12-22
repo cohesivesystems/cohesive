@@ -1,4 +1,4 @@
-//! A serial AwaitMatch freezes input guards and timer slots on registration.
+//! Freeze deadlines and non-candidate reads on entry. Test each matching payload independently.
 //! Only committed deliveries in the locked registration compete at activation.
 use super::*;
 use crate::plan::codec::process::{
@@ -35,10 +35,34 @@ enum Source<T, G> {
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 enum Guard<G> {
-    Input(G),
+    Input(bool),
+    Predicate(Box<G>),
     Payload(String),
 }
-pub(super) type Plan = Selection<usize, Option<usize>>;
+pub(super) struct Deadline {
+    formula: Formula,
+    input_only: bool,
+}
+pub(super) type Plan = Selection<Deadline, Expr<BoundOperand>>;
+
+fn expression(value: crate::plan::codec::process::PolicyValue) -> Check<Expr<BoundOperand>> {
+    if let Some(e) = value.computed {
+        if value.binding != "input" || !value.fields.is_empty() {
+            return Err("ambiguous await operand".into());
+        }
+        return Ok(e);
+    }
+    if value.fields.len() != 1 {
+        return Err("expected a direct await field or expression".into());
+    }
+    Ok(if value.binding == "input" {
+        Expr::Command(BoundOperand::Value(value.fields))
+    } else {
+        Expr::Entity(BoundOperand::Value(
+            [vec![value.binding], value.fields].concat(),
+        ))
+    })
+}
 
 impl Plan {
     pub(super) fn prepare(input: &Shape, clauses: Vec<Clause>, policy: AwaitPolicy) -> Check<Self> {
@@ -81,7 +105,20 @@ impl Plan {
             let source = match raw {
                 AwaitSource::Timer { due_at } => {
                     timer = true;
-                    Source::Timer(waits::deadline(input, due_at)?)
+                    let formula = Formula::new(expression(due_at)?);
+                    // Keep a successful input-only link for admission. Otherwise
+                    // link against the actual incoming path before admitting it.
+                    let input_only = if let Ok(kind) = formula.infer(&Environment::default(), input)
+                    {
+                        expect(kind, Kind::Integer)?;
+                        true
+                    } else {
+                        false
+                    };
+                    Source::Timer(Deadline {
+                        formula,
+                        input_only,
+                    })
                 }
                 AwaitSource::Signal {
                     input: binding,
@@ -91,22 +128,17 @@ impl Plan {
                     let contract = binding.schema;
                     super::super::check_target(&contract)?;
                     shape.validate_reply(1)?;
-                    let guard = if let Some(path) = guard {
-                        let [field] = path.fields.as_slice() else {
-                            return Err("expected direct signal guard".into());
-                        };
-                        if path.binding == "input" {
-                            let (slot, kind) = input.resolve(field)?;
-                            expect(kind, Kind::Flag)?;
-                            Guard::Input(Some(slot))
-                        } else if path.binding == binding.name {
-                            expect(shape.resolve(field)?.1, Kind::Flag)?;
-                            Guard::Payload(field.clone())
-                        } else {
-                            return Err("unknown signal guard binding".into());
+                    let guard = match guard {
+                        None => Guard::Input(true),
+                        Some(p)
+                            if p.computed.is_none()
+                                && p.binding == binding.name
+                                && p.fields.len() == 1 =>
+                        {
+                            expect(shape.resolve(&p.fields[0])?.1, Kind::Flag)?;
+                            Guard::Payload(p.fields[0].clone())
                         }
-                    } else {
-                        Guard::Input(None)
+                        Some(p) => Guard::Predicate(Box::new(expression(p)?)),
                     };
                     Source::Signal {
                         contract,
@@ -136,6 +168,7 @@ impl Plan {
 
     pub(super) fn link(
         &self,
+        input: &Shape,
         available: &Environment,
         catalog: &mut inbound::Catalog,
         mut follow: impl FnMut(&str, Environment) -> Check<()>,
@@ -146,15 +179,23 @@ impl Plan {
                 env.obligations
                     .insert(f.ticket.clone(), inbound::Obligation::declared(f));
             }
+            if let Source::Timer(deadline) = &branch.source
+                && !deadline.input_only
+            {
+                deadline.formula.link(available, input, Kind::Integer)?;
+            }
             if let Source::Signal {
                 contract,
                 name,
                 shape,
-                ..
+                guard,
             } = &branch.source
             {
                 catalog.register(contract, shape, branch.family.as_ref())?;
                 env.bind(name, &Kind::Object(Box::new(shape.clone())), None, ())?;
+                if let Guard::Predicate(e) = guard {
+                    Formula::new((**e).clone()).link(&env, input, Kind::Flag)?;
+                }
             }
             follow(&branch.next, env)?;
         }
@@ -163,51 +204,93 @@ impl Plan {
 }
 
 #[cfg(all(feature = "databases", unix))]
+mod predicate;
+
+#[cfg(all(feature = "databases", unix))]
 mod runtime {
+    use super::predicate::{FrozenField, freeze};
     use super::*;
     use crate::plan::codec::process::MAX_AWAIT_DELIVERIES;
-    pub(crate) type Bound = Selection<i64, bool>;
+    type Predicate = Expr<FrozenField>;
+    pub(crate) type Bound = Selection<i64, Predicate>;
+
+    impl Deadline {
+        fn evaluate(&self, values: &[Value], input: &Row) -> Check<i64> {
+            let Value::Integer(at) = self.formula.eval(values, input)? else {
+                return Err("expected integer deadline".into());
+            };
+            if at <= 0 {
+                return Err("invalid await deadline".into());
+            }
+            Ok(at)
+        }
+    }
 
     impl Plan {
-        pub(in super::super) fn freeze(&self, input: &Row) -> Bound {
-            let branches = self
-                .branches
-                .iter()
-                .map(|b| BranchSpec {
+        pub(in super::super) fn deadlines(
+            &self,
+            input: &Row,
+            earliest: i64,
+            mut follow: impl FnMut(&str, i64),
+        ) -> Check<i64> {
+            let mut latest = earliest;
+            for b in &self.branches {
+                let mut lower = earliest;
+                if let Source::Timer(d) = &b.source
+                    && d.input_only
+                {
+                    lower = d.evaluate(&[], input)?;
+                    if lower < earliest {
+                        return Err("invalid await deadline".into());
+                    }
+                    latest = latest.max(lower);
+                }
+                follow(&b.next, lower);
+            }
+            Ok(latest)
+        }
+
+        pub(in super::super) fn freeze(
+            &self,
+            shape: &Shape,
+            input: &Row,
+            env: &Environment<Value>,
+        ) -> Check<Bound> {
+            let mut branches = Vec::with_capacity(self.branches.len());
+            for b in &self.branches {
+                let source = match &b.source {
+                    Source::Timer(d) => Source::Timer(d.evaluate(env.row(), input)?),
+                    Source::Signal {
+                        contract,
+                        name,
+                        shape: payload,
+                        guard,
+                    } => Source::Signal {
+                        contract: contract.clone(),
+                        name: name.clone(),
+                        shape: payload.clone(),
+                        guard: match guard {
+                            Guard::Input(value) => Guard::Input(*value),
+                            Guard::Payload(field) => Guard::Payload(field.clone()),
+                            Guard::Predicate(e) => match freeze(e, name, shape, input, env)? {
+                                Expr::Lit(Value::Flag(v)) => Guard::Input(v),
+                                term => Guard::Predicate(Box::new(term)),
+                            },
+                        },
+                    },
+                };
+                branches.push(BranchSpec {
                     id: b.id.clone(),
                     priority: b.priority,
                     next: b.next.clone(),
                     family: b.family.clone(),
-                    source: match &b.source {
-                        Source::Timer(slot) => {
-                            let Value::Integer(at) = input[*slot] else {
-                                unreachable!()
-                            };
-                            Source::Timer(at)
-                        }
-                        Source::Signal {
-                            contract,
-                            name,
-                            shape,
-                            guard,
-                        } => Source::Signal {
-                            contract: contract.clone(),
-                            name: name.clone(),
-                            shape: shape.clone(),
-                            guard: match guard {
-                                Guard::Input(slot) => Guard::Input(
-                                    slot.is_none_or(|i| matches!(input[i], Value::Flag(true))),
-                                ),
-                                Guard::Payload(field) => Guard::Payload(field.clone()),
-                            },
-                        },
-                    },
-                })
-                .collect();
-            Bound {
+                    source,
+                });
+            }
+            Ok(Bound {
                 retention: self.retention,
                 branches,
-            }
+            })
         }
     }
     #[derive(Debug, Serialize, Deserialize)]
@@ -240,7 +323,7 @@ mod runtime {
         }
     }
     impl Delivery {
-        fn eligible(&self, b: &BranchSpec<i64, bool>) -> Check<bool> {
+        fn eligible(&self, b: &BranchSpec<i64, Predicate>) -> Check<bool> {
             let Source::Signal {
                 contract,
                 shape,
@@ -253,9 +336,10 @@ mod runtime {
             if self.contract != *contract {
                 return Ok(false);
             }
-            shape.decode_reply(&self.payload)?;
+            let value = shape.decode_reply(&self.payload)?;
             Ok(match guard {
                 Guard::Input(value) => *value,
+                Guard::Predicate(expr) => super::predicate::test(expr, shape, value)?,
                 Guard::Payload(field) => self.payload[field] == true,
             })
         }
@@ -298,25 +382,15 @@ mod runtime {
                 .min()
                 .expect("mandatory timer")
         }
-        pub(in super::super) fn deadlines(
-            &self,
-            earliest: i64,
-            mut follow: impl FnMut(&str, i64),
-        ) -> Check<i64> {
-            let mut latest = earliest;
-            for b in &self.branches {
-                let lower = if let Source::Timer(at) = b.source {
-                    if at < earliest {
-                        return Err("invalid await deadline".into());
-                    }
-                    latest = latest.max(at);
-                    at
-                } else {
-                    earliest
-                };
-                follow(&b.next, lower);
-            }
-            Ok(latest)
+        pub(crate) fn latest_due(&self) -> i64 {
+            self.branches
+                .iter()
+                .filter_map(|b| match b.source {
+                    Source::Timer(at) => Some(at),
+                    _ => None,
+                })
+                .max()
+                .expect("mandatory timer")
         }
 
         pub(crate) fn deliver(
@@ -357,11 +431,15 @@ mod runtime {
             if s.winner.is_some() || s.deliveries.len() >= MAX_AWAIT_DELIVERIES {
                 return Err("closed or full registration".into());
             }
+            // Arbitration will evaluate every compatible clause. Never buffer
+            // a delivery that faults on a later clause and would block the wait.
+            let mut eligible = false;
             for b in &self.branches {
-                if delivery.eligible(b)? {
-                    s.deliveries.push(delivery);
-                    return Ok("buffered");
-                }
+                eligible |= delivery.eligible(b)?;
+            }
+            if eligible {
+                s.deliveries.push(delivery);
+                return Ok("buffered");
             }
             Err("unknown contract or stale delivery".into())
         }
@@ -508,6 +586,28 @@ mod runtime {
                     },
                 ],
             }
+        }
+
+        #[test]
+        fn an_earlier_match_cannot_hide_a_faulting_guard() {
+            let mut bound = plan();
+            let Source::Signal { guard, .. } = &mut bound.branches[1].source else {
+                panic!()
+            };
+            let literal = |v| Box::new(Expr::Lit(Value::Integer(v)));
+            *guard = Guard::Predicate(Box::new(Expr::Le(
+                Box::new(Expr::Add(literal(i64::MAX), literal(1))),
+                literal(0),
+            )));
+            let mut s = Snapshot::default();
+            assert!(
+                bound
+                    .deliver(&mut s, 90, ("notice", 1), "id", json!({"ready":true}))
+                    .is_err()
+            );
+            assert!(s.deliveries.is_empty());
+            bound.settle(&mut s, 100).unwrap();
+            assert_eq!(s.winner.unwrap().clause, "timer");
         }
 
         #[test]

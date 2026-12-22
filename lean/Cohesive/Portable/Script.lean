@@ -526,6 +526,8 @@ def publish (event : Ref) (value : Receipt schema) : Script i r Unit :=
 inductive SignalGuard (i row : Shape) where
   /-- Accept every well-typed delivery. -/
   | always
+  /-- Evaluate against one candidate and the enclosing continuation bindings. -/
+  | predicate (test : ResultRef row → IR.Expression BoundField .flag)
   /-- Require a direct flag on the incoming record. -/
   | payload (p : Path row flag) (direct : p.directName.isSome := by rfl)
   /-- Require a direct flag on the immutable workflow input. -/
@@ -538,8 +540,19 @@ structure Alternative (i : Shape) (r : EnumSchema) (α : Type) where
   private priority : Int
   private build : String → AwaitSource × Script i r α
 
-private def SignalGuard.path (name : String) : SignalGuard i row → Option ValuePath
+-- Preserve the compact path form of existing direct guards and deadlines.
+private def waitOperand (expr : IR.Expression BoundField k) (candidate : Option String := none) : PolicyValue :=
+  match expr with
+  | .field p =>
+    if p.rows.isNone && p.fields.length == 1 &&
+        (p.binding == "input" || candidate == some p.binding) then
+      {toValuePath := p.toValuePath}
+    else {computed? := some (.expr expr)}
+  | _ => {computed? := some (.expr expr)}
+
+private def SignalGuard.path (name : String) : SignalGuard i row → Option PolicyValue
   | .always => none
+  | .predicate test => some (waitOperand (test ⟨name⟩) (some name))
   | .payload p h => some {binding := name, fields := [p.directName.get h]}
   | .input p h => some {fields := [p.directName.get h]}
 
@@ -651,6 +664,11 @@ def sendSignal (contract : Ref) (registration : Path i text) (value : ResultRef 
 def onTimer (id : String) (priority : Int) (due : Path i integer) (run : Script i r α)
     (direct : due.directName.isSome := by rfl) : Alternative i r α :=
   ⟨id, priority, fun _ => (.timer {fields := [due.directName.get direct]}, run)⟩
+
+/-- Compute an absolute Unix millisecond deadline from the entering token. -/
+def onDeadline (id : String) (priority : Int) (due : IR.Expression BoundField .integer)
+    (run : Script i r α) : Alternative i r α :=
+  ⟨id, priority, fun _ => (.timer (waitOperand due), run)⟩
 
 /-- Highest priority wins, breaking ties by ordinal clause and emission IDs. -/
 def awaitMatch (policy : AwaitPolicy) (choices : List (Alternative i r α)) : Script i r α :=

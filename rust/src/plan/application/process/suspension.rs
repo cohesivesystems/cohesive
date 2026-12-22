@@ -313,7 +313,7 @@ pub(super) fn validate(
                     External::Exchange(plan) => {
                         plan.link(&available, input, &mut catalog, follow)?
                     }
-                    External::Match(plan) => plan.link(&available, &mut catalog, follow)?,
+                    External::Match(plan) => plan.link(input, &available, &mut catalog, follow)?,
                     External::Send { payload, next, .. } => {
                         let (Kind::Object(shape), _, _) = available.resolve(payload)? else {
                             return Err("expected bound signal record".into());
@@ -413,7 +413,7 @@ impl<'a> Request<'a> {
                     External::Request { yes, .. } => follow(&yes.next.target, earliest),
                     External::Publish { next, .. } => follow(&next.target, earliest),
                     External::Match(plan) => {
-                        let due = plan.freeze(&self.input).deadlines(earliest, follow)?;
+                        let due = plan.deadlines(&self.input, earliest, follow)?;
                         latest = Some(due.max(latest.unwrap_or(due)));
                     }
                     External::Wait { plan, .. } => {
@@ -607,7 +607,9 @@ impl<'a> Request<'a> {
                     continue;
                 }
                 External::Match(plan) => {
-                    let bound = plan.freeze(&self.input);
+                    let bound = plan
+                        .freeze(&self.program.input, &self.input, &frame.results)
+                        .map_err(|reason| apply.invalid_binding(reason, invalid))?;
                     let Some(((prefix, Saved::Match(prior, registration, snapshot)), rest)) =
                         journal.saved.split_first()
                     else {

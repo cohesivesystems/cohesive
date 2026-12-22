@@ -213,66 +213,6 @@ structure Response where
   payload : Wire.Layout
   deriving Lean.ToJson, BEq
 
-/-- An eligible interaction or timer, resolved exclusively by priority then ID. -/
-inductive AwaitSource where
-  /-- Typed interaction with optional reply obligation and guard. -/
-  | interaction (contract : Ref) (input : Binding) (obligation : Option String) (guard : Option ValuePath)
-  /-- A one-way interaction carrying a checked record local to its branch. -/
-  | signal (input : Binding) (payload : Wire.Layout) (guard : Option ValuePath)
-  /-- A winning request creates exactly one obligation for its response family. -/
-  | inbound (input : Binding) (payload : Wire.Layout) (guard : Option ValuePath)
-      (ticket : String) (responses : List Response)
-  /-- Absolute deadline from the recorded environment. -/
-  | timer (dueAt : ValuePath)
-  deriving Lean.ToJson, BEq
-
-/-- One named candidate for an exclusive wait. -/
-structure Clause where
-  /-- Stable tie-break key. -/
-  id : String
-  /-- Arbitration priority. -/
-  priority : Int
-  /-- Interaction contract or absolute deadline. -/
-  source : AwaitSource
-  /-- Only the winning clause advances. -/
-  next : Continuation
-  deriving Lean.ToJson, BEq
-
-/-- Eligible candidate from one activation. Timers have no emission. -/
-structure AwaitCandidate where
-  /-- Eligible alternative in the active wait. -/
-  clause : Clause
-  /-- Stable delivery identity, absent for a timer. -/
-  emission : Option String
-
--- The C# reference uses ordinal UTF-16 ordering even for non-BMP identifiers.
-private def ordinalUnits (s : String) : List Nat := s.toList.flatMap fun c =>
-  let n := c.toNat
-  if n < 65536 then [n] else
-    let offset := n - 65536
-    [55296 + offset / 1024, 56320 + offset % 1024]
-
-/-- Arbitrate all eligible clauses together, independent of delivery order. -/
-def awaitWinner (eligible : List AwaitCandidate) : Option AwaitCandidate :=
-  (eligible.mergeSort fun a b =>
-    if a.clause.priority != b.clause.priority then decide (a.clause.priority > b.clause.priority)
-    else if a.clause.id != b.clause.id then decide (ordinalUnits a.clause.id < ordinalUnits b.clause.id)
-    else decide (ordinalUnits (a.emission.getD "") ≤ ordinalUnits (b.emission.getD ""))).head?
-
-/-- Retention and handling of unmatched deliveries. -/
-structure AwaitPolicy where
-  /-- Retain delivery identities for at least this many milliseconds. This is not a deadline. -/
-  retentionMs : Nat
-  /-- Arrived after the deadline. -/
-  late : Disposition := .reject
-  /-- References a previous wait. -/
-  stale : Disposition := .reject
-  /-- Already recorded. -/
-  duplicate : Disposition := .reusePriorDisposition
-  /-- No such target instance. -/
-  missing : MissingTarget := .reject
-  deriving Lean.ToJson, BEq
-
 /-- Lifecycle role of a child process. -/
 inductive Purpose where
   /-- Ordinary child. -/
@@ -432,6 +372,66 @@ where
     | _, .field p => [p.toValuePath]
     | _, .eq a b | _, .le a b | _, .both a b | _, .add a b | _, .sub a b => paths a ++ paths b
     | _, .choose p a b => paths p ++ paths a ++ paths b
+
+/-- An eligible interaction or timer, resolved exclusively by priority then ID. -/
+inductive AwaitSource where
+  /-- Typed interaction with optional reply obligation and guard. -/
+  | interaction (contract : Ref) (input : Binding) (obligation : Option String) (guard : Option ValuePath)
+  /-- A one-way interaction carrying a checked record local to its branch. -/
+  | signal (input : Binding) (payload : Wire.Layout) (guard : Option PolicyValue)
+  /-- A winning request creates exactly one obligation for its response family. -/
+  | inbound (input : Binding) (payload : Wire.Layout) (guard : Option PolicyValue)
+      (ticket : String) (responses : List Response)
+  /-- Absolute deadline from the recorded environment. -/
+  | timer (dueAt : PolicyValue)
+  deriving Lean.ToJson, BEq
+
+/-- One named candidate for an exclusive wait. -/
+structure Clause where
+  /-- Stable tie-break key. -/
+  id : String
+  /-- Arbitration priority. -/
+  priority : Int
+  /-- Interaction contract or absolute deadline. -/
+  source : AwaitSource
+  /-- Only the winning clause advances. -/
+  next : Continuation
+  deriving Lean.ToJson, BEq
+
+/-- Eligible candidate from one activation. Timers have no emission. -/
+structure AwaitCandidate where
+  /-- Eligible alternative in the active wait. -/
+  clause : Clause
+  /-- Stable delivery identity, absent for a timer. -/
+  emission : Option String
+
+-- The C# reference uses ordinal UTF-16 ordering even for non-BMP identifiers.
+private def ordinalUnits (s : String) : List Nat := s.toList.flatMap fun c =>
+  let n := c.toNat
+  if n < 65536 then [n] else
+    let offset := n - 65536
+    [55296 + offset / 1024, 56320 + offset % 1024]
+
+/-- Arbitrate all eligible clauses together, independent of delivery order. -/
+def awaitWinner (eligible : List AwaitCandidate) : Option AwaitCandidate :=
+  (eligible.mergeSort fun a b =>
+    if a.clause.priority != b.clause.priority then decide (a.clause.priority > b.clause.priority)
+    else if a.clause.id != b.clause.id then decide (ordinalUnits a.clause.id < ordinalUnits b.clause.id)
+    else decide (ordinalUnits (a.emission.getD "") ≤ ordinalUnits (b.emission.getD ""))).head?
+
+/-- Retention and handling of unmatched deliveries. -/
+structure AwaitPolicy where
+  /-- Retain delivery identities for at least this many milliseconds. This is not a deadline. -/
+  retentionMs : Nat
+  /-- Arrived after the deadline. -/
+  late : Disposition := .reject
+  /-- References a previous wait. -/
+  stale : Disposition := .reject
+  /-- Already recorded. -/
+  duplicate : Disposition := .reusePriorDisposition
+  /-- No such target instance. -/
+  missing : MissingTarget := .reject
+  deriving Lean.ToJson, BEq
 
 /-- Optional loop-carried value with one contract across activations. -/
 structure LoopState where
@@ -648,6 +648,8 @@ private def transfers : Effect → Except String (List Continuation)
         throw "expected bounded alternatives with a mandatory timer"
     for clause in clauses do
       if clause.id.trimAscii.isEmpty then throw "blank clause id"
+      if let .timer due := clause.source then
+        if legacy && due.computed?.isSome then throw "legacy waits require a direct deadline"
       if let .inbound input _ _ ticket responses := clause.source then
         input.check
         if ticket.trimAscii.isEmpty || responses.isEmpty || responses.length > maxAwaitClauses ||
@@ -726,7 +728,8 @@ def Effect.resumeWait (effect : Effect) (deadline : ValuePath → Except String 
     let .interaction contract _ none guard := notice.source | throw "expected a signal without obligation"
     let .timer path := timeout.source | throw "expected a deadline"
     unless notice.priority < timeout.priority do throw "expected signal priority before deadline"
-    let due ← deadline path
+    if path.computed?.isSome then throw "expected direct deadline"
+    let due ← deadline path.toValuePath
     match observation with
     | .clock t => if t ≥ due then return some timeout.next
     | .delivered actual t =>
@@ -749,8 +752,9 @@ def Effect.inputs : Effect → List ValuePath
   | .join policy _ => policy.winners.toList.flatMap (fun w => w.branches.map Prod.snd)
   | .awaitMatch clauses _ => clauses.flatMap fun c =>
     match c.source with
-    | .timer path => [path]
-    | .inbound _ _ guard .. | .signal _ _ guard | .interaction _ _ _ guard => guard.toList
+    | .timer path => path.inputs
+    | .inbound _ _ guard .. | .signal _ _ guard => guard.toList.flatMap PolicyValue.inputs
+    | .interaction _ _ _ guard => guard.toList
   | .forEachPartition p .. => [p.items, p.progress, p.payload] ++ p.capacity.toList
   | .repeatAcrossActivation p .. =>
     p.continueWhen.inputs ++ p.progress.inputs ++ p.state.toList.flatMap (fun s => s.initial.inputs ++ s.next.inputs)

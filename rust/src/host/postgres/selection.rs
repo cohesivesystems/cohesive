@@ -63,23 +63,35 @@ impl PostgresApplication {
         step: usize,
         prefix: usize,
         plan: MatchPlan,
-    ) -> Result<()> {
-        let insert = "INSERT INTO cohesive.effect_outbox
+    ) -> TaskResult<()> {
+        // A captured result can supply a deadline unknown at admission. Check
+        // the latest timer once on registration, never against a replay clock.
+        let insert = "WITH window_check AS (
+            SELECT $6::bigint <= floor(extract(epoch FROM clock_timestamp())*1000)::bigint + 86400000 AS valid
+            ), registered AS (INSERT INTO cohesive.effect_outbox
             (instance,step,ordinal,event,history_index,due_ms,ready_at)
             SELECT instance,$2,0,$3,$4,$5,NULL FROM cohesive.invocations
             WHERE instance=$1 AND outcome IS NULL AND NOT failed AND cancel_state='none'
-            AND jsonb_array_length(history)=$4::bigint ON CONFLICT DO NOTHING";
-        let result = sqlx::query(insert)
+            AND (SELECT valid FROM window_check)
+            AND jsonb_array_length(history)=$4::bigint ON CONFLICT DO NOTHING RETURNING effect)
+            SELECT valid, EXISTS(SELECT FROM registered) FROM window_check";
+        let (valid, inserted) = sqlx::query_as::<_, (bool, bool)>(insert)
             .bind(instance)
             .bind(step as i64)
             .bind(json!({"awaitMatch":plan}))
             .bind(prefix as i64)
             .bind(plan.due())
-            .execute(&self.pool)
+            .bind(plan.latest_due())
+            .fetch_one(&self.pool)
             .await
             .map_err(database)?;
-        if result.rows_affected() != 1 {
-            return Err("concurrent match registration".into());
+        if !valid {
+            return Err(TaskError::Terminal(
+                "await deadline exceeds 24 hours".into(),
+            ));
+        }
+        if !inserted {
+            return Err(TaskError::Deferred("concurrent match registration".into()));
         }
         Ok(())
     }

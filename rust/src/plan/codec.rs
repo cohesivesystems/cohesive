@@ -1368,7 +1368,7 @@ pub(in crate::plan) mod process {
             input: Binding,
             payload: Shape,
             #[serde(deserialize_with = "Option::deserialize")]
-            guard: Option<ValuePath>,
+            guard: Option<PolicyValue>,
             ticket: String,
             responses: Vec<Response>,
         },
@@ -1386,12 +1386,12 @@ pub(in crate::plan) mod process {
             input: Binding,
             payload: Shape,
             #[serde(deserialize_with = "Option::deserialize")]
-            guard: Option<ValuePath>,
+            guard: Option<PolicyValue>,
         },
         #[serde(rename = "timer")]
         Timer {
             #[serde(rename = "dueAt")]
-            due_at: ValuePath,
+            due_at: PolicyValue,
         },
     }
 

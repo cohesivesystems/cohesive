@@ -1,6 +1,6 @@
 # Process semantic parity
 
-Baseline at `cc216154` on the workflow recovery branch, updated through typed local request/reply. This compares the
+Baseline at `cc216154` on the workflow recovery branch, updated through typed guard and deadline expressions. This compares the
 [C# canonical nodes](../../src/Cohesive.Processes/IR/ProcessNodes.cs) and
 [reference interpreter](../../src/Cohesive.Processes/Execution/ProcessReferenceInterpreter.cs)
 with [Lean workflow bodies](../Cohesive/Portable/Application.lean),
@@ -28,7 +28,7 @@ does not imply execution of its general effect form.
 | Request | request, requestRecord | Schedule for receipt-only calls | Scoped two-case calls and projected requests with typed terminal branches | live_serial_effects, live_structured_reply, live_typed_exchange |
 | EmitEvent | emit, emitEvent | Schedule | Bound receipt publication | Outbox and shipping journal, live_serial_effects |
 | SendSignal | sendSignal | Typed message ports | Serial handoff to an open local signal registration | PostgreSQL live_workflow_channel |
-| AwaitMatch | await, awaitMatch | awaitWinner, resumeWait, schedule | Bounded typed signals, requests and timers in serial workflows, simple child waits | PostgreSQL live_await_match, live_serial_waits and ChildWait |
+| AwaitMatch | await, awaitMatch | awaitWinner, resumeWait, schedule | Bounded typed signals, requests and expression timers in serial workflows, simple child waits | PostgreSQL live_guarded_await, live_await_match, live_serial_waits and ChildWait |
 | Timer | sleepUntil, timer | resumeWait | Direct input deadline | PostgreSQL timer and child waits, live_serial_waits |
 | Reply | onRequest, ticket.reply, replyWith | Path validation | One typed terminal reply per winning request in a serial workflow | PostgreSQL live_inbound_requests |
 | DurableCut | checkpoint, durableCut | Child wait | Child checkpoint | Child journal, ChildWait |
@@ -61,10 +61,16 @@ does not imply execution of its general effect form.
 
 * [DurableMatch](../Examples/DurableMatch.lean) checks priority and both
   identifier tie-breakers. The [PostgreSQL profile](../../rust/RECOVERY.md#bounded-awaitmatch)
-  supports registered signals and requests with direct flag guards and absolute
-  timers. It rejects stale and late deliveries, reuses exact duplicates
-  and retains the winning clause and emission. Arbitrary guard expressions, pre-registration buffering and alternative
-  disposition policies remain outside this profile.
+  rejects stale and late deliveries, reuses exact duplicates and retains
+  the winning clause and emission.
+* [DurableGuarded](../Examples/DurableGuarded.lean) follows the
+  [C# interpreter](../../src/Cohesive.Processes/Execution/ProcessReferenceInterpreter.cs)
+  for evaluating timers on the entering token and guards on the candidate
+  token. The serial PostgreSQL adapter uses positive absolute Unix
+  milliseconds in place of C# instants. It checks eligibility before buffering
+  and again at arbitration and replay. Only a winning request creates a debt.
+  Pre-registration buffering, alternative disposition policies and the full
+  C# expression type system remain outside this profile.
 
 * [DurableInbound](../Examples/DurableInbound.lean) checks the winning
   request branch, typed responses and missing or repeated discharge.
@@ -147,6 +153,6 @@ does not imply execution of its general effect form.
   Completion and exhaustion skip progress evaluation. The native test
   `live_policy_expressions` checks typed admission, overflow, checkpoint
   values and restart after a committed command.
-* Prioritize expression guards and child process outcome mapping.
+* Prioritize child process outcome mapping and cancellation.
   Compare identical traces before claiming parity. Migration of in-flight
   instances across definition changes needs a separate compatibility policy.

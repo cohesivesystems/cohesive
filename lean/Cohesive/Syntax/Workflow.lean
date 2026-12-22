@@ -488,15 +488,15 @@ private def onRequestKeyword := Parser.nonReservedSymbol "onRequest" (includeIde
 declare_syntax_cat workflowArm
 /-- Bind an incoming signal record for the duration of this arm. -/
 scoped syntax onSignalKeyword str term:max "as" ident ":" term:max &"priority" term:max
-  (&"when" ident)? "=>" "do" doSeq : workflowArm
+  (&"when" cohesiveExpr)? "=>" "do" doSeq : workflowArm
 /-- Bind a request and the handle for its declared response family. -/
 scoped syntax onRequestKeyword str term:max "as" ident ":" term:max &"reply" ident term:max
-  &"priority" term:max (&"when" ident)? "=>" "do" doSeq : workflowArm
+  &"priority" term:max (&"when" cohesiveExpr)? "=>" "do" doSeq : workflowArm
 /-- Receive the same protocol used by the outbound caller. -/
 scoped syntax onRequestKeyword str ident "as" ident &"reply" ident
-  &"priority" term:max (&"when" ident)? "=>" "do" doSeq : workflowArm
-/-- An absolute deadline from the immutable input. -/
-scoped syntax onTimerKeyword str ident &"priority" term:max "=>" "do" doSeq : workflowArm
+  &"priority" term:max (&"when" cohesiveExpr)? "=>" "do" doSeq : workflowArm
+/-- An absolute deadline from the entering token. -/
+scoped syntax onTimerKeyword str cohesiveExpr &"priority" term:max "=>" "do" doSeq : workflowArm
 
 private def partitionKeyword := Parser.nonReservedSymbol "forEachPartition" (includeIdent := true)
 /-- Start one bounded child per item, optionally limiting starts by a row field. -/
@@ -513,32 +513,29 @@ scoped syntax:lead atomic(sendKeyword term:max ident ident) : term
 /-- Branch on an expression over input and bound records. -/
 scoped syntax:lead "ifBound" cohesiveExpr "then" "do" doSeq "else" "do" doSeq : term
 
--- A payload guard lives outside the handler lambda. Resolve that binder here,
--- while input guards continue to use the lexical Lean input (including aliases).
-private def armGuard (binder : Ident) (field : Option Ident) : MacroM Term := do
-  let some id := field | `(.always)
-  let (owner, path) ← ExpressionSyntax.splitField id "expected a message or input flag"
-  if owner.getId == binder.getId then `(.payload (path% $path))
-  else `(.input $(← key id))
+-- Only the candidate payload is visible here. A request ticket exists after arbitration.
+private def armGuard (binder : Ident) (test : Option (TSyntax `cohesiveExpr)) : MacroM Term := do
+  let some e := test | `(.always)
+  `(.predicate (fun $binder => $(← boundExpression e)))
 
 private def arm (a : TSyntax `workflowArm) : MacroM Term := withRef a do
   match a with
   | `(workflowArm| onSignal $id:str $contract:term as $x:ident : $row:term priority $p:term
-      $[when $flag:ident]? => do $body:doSeq) =>
+      $[when $flag:cohesiveExpr]? => do $body:doSeq) =>
     `(Workflow.Script.onSignal $id $p $contract $row (fun $x => $(← script body))
       $(← armGuard x flag))
   | `(workflowArm| onRequest $id:str $contract:term as $x:ident : $row:term reply $ticket:ident
-      $cases:term priority $p:term $[when $flag:ident]? => do $body:doSeq) => do
+      $cases:term priority $p:term $[when $flag:cohesiveExpr]? => do $body:doSeq) => do
     if ticket.getId == x.getId then Macro.throwErrorAt ticket "use a distinct reply handle"
     `(Workflow.Script.onRequest $id $p $contract $row $cases
       (fun $x $ticket => $(← script body)) $(← armGuard x flag))
   | `(workflowArm| onRequest $id:str $spec:ident as $x:ident reply $ticket:ident
-      priority $p:term $[when $flag:ident]? => do $body:doSeq) => do
+      priority $p:term $[when $flag:cohesiveExpr]? => do $body:doSeq) => do
     if ticket.getId == x.getId then Macro.throwErrorAt ticket "use a distinct reply handle"
     `(Workflow.Script.onRequest $id $p ($spec).contract ($spec).row ($spec).responses
       (fun $x $ticket => $(← script body)) $(← armGuard x flag) ($spec).valid)
-  | `(workflowArm| onTimer $id:str $due:ident priority $p:term => do $body:doSeq) =>
-    `(Workflow.Script.onTimer $id $p $(← key due) $(← script body))
+  | `(workflowArm| onTimer $id:str $due:cohesiveExpr priority $p:term => do $body:doSeq) =>
+    `(Workflow.Script.onDeadline $id $p $(← boundExpression due) $(← script body))
   | _ => Macro.throwUnsupported
 
 macro_rules

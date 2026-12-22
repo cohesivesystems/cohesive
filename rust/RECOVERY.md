@@ -852,12 +852,44 @@ no automatic external worker, compensation or cancellation continuation.
 workflow using `awaitMatch retainMs 60000 { ... }`. Give every alternative a unique
 nonblank ID, a signed priority and a continuation. A signal or request names a versioned
 contract and a record layout. The continuation receives a typed record.
-An optional direct flag in the input or the payload guards each delivery.
 Clauses using the same contract must agree on the record layout.
 
+[DurableGuarded](../lean/Examples/DurableGuarded.lean) first records a matching
+quote. The next wait uses the quote, original input and candidate payment.
+
+```lean
+awaitMatch retainMs 60000 {
+  onRequest "pay" pay as payment reply ticket priority 1
+      when payment.orderId == quote.orderId && payment.amount >= quote.amount + order.fee => do
+    ticket.reply accepted payment
+    return .paid
+  onTimer "expiry" quote.expiresAt - 1000 priority 2 => do
+    return .expired
+}
+```
+
+Both `onSignal` and `onRequest` accept a Boolean `when` expression.
+Use the same checked arithmetic, comparisons, conditional expressions
+and bounded collection selectors as in `requireBound`. A guard sees
+only its own candidate, the workflow input and prior visible results.
+A reply handle becomes available inside the winning request handler.
+A timer uses only the input and prior results.
+
+At registration the interpreter computes each absolute deadline and
+records just the prior scalar reads needed by each guard. Candidate reads
+remain symbolic. Delivery checks every compatible guard before buffering.
+A guard evaluation error rejects that emission. Short-circuiting skips
+unused branches, including invalid collection projections. Replay verifies
+the frozen expressions and deadlines against the original observations
+and checks the winner at the recorded decision time.
+
 * Declare up to 16 alternatives including at least one absolute timer.
-  Use the same positive Unix milliseconds and 24-hour admission horizon
-  as simple waits. The duplicate retention interval is 1 to 86,400,000 ms.
+  Deadlines are positive Unix milliseconds. Input-only expressions are
+  checked at admission, including the 24-hour horizon. A deadline that
+  depends on an earlier result must be within 24 hours of registration.
+  Overflow, nonpositive results or a deadline beyond that horizon fail
+  the activation before the wait opens. Already due timers compete on
+  the next activation. Duplicate retention is 1 to 86,400,000 ms.
 * After dispatch registers a wait, obtain its address with
   `db.await_registration(&instance).await?`. Deliver up to 64 distinct
   eligible emissions per registration. Each record has the same 64 KiB,

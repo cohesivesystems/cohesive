@@ -151,6 +151,13 @@ def instructions : List (IR.Process.Effect × Nat) :=
     (.timer { fields := ["dueAt"] } next, 1),
     (.durableCut next, 1),
     (.sendSignal delivered key {} next, 1),
+    (.awaitMatch [
+      { id := "notice", priority := 1, next,
+        source := .signal ⟨"notice", delivered⟩ [("units", .integer)]
+          (some {computed? := some (.expr (.le (.lit 1) (.field {binding := "notice", fields := ["units"]})))}) },
+      { id := "expiry", priority := 2, next := { target := "expired" },
+        source := .timer {computed? := some (.expr (.add (.field {fields := ["dueAt"]}) (.lit 10)))} }]
+      {retentionMs := 1000}, 2),
     (.exchange shipment.contract (some key) [("units", .integer)]
       [("units", .expr (.lit (k := .integer) 3))] 1000 { target := "expired" } [
         { caseId := "sent", next := {next with output := some tracking},

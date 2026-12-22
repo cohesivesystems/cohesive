@@ -64,6 +64,9 @@ impl Wait<usize> {
             return Err("expected unguarded child signal followed by deadline".into());
         };
         check_target(&contract)?;
+        if due_at.computed.is_some() {
+            return Err("legacy child wait requires a direct deadline".into());
+        }
         if delivery.id != "delivery"
             || timeout.id != "deadline"
             || delivery.priority < 0
@@ -82,7 +85,13 @@ impl Wait<usize> {
         }
         Ok(Self::Signal {
             contract,
-            due_at: deadline(input, due_at)?,
+            due_at: deadline(
+                input,
+                ValuePath {
+                    binding: due_at.binding,
+                    fields: due_at.fields,
+                },
+            )?,
             retention_ms: policy.retention_ms,
             received: target(delivery.next)?,
             expired: target(timeout.next)?,
