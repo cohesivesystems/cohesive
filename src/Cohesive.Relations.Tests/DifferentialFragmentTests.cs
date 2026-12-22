@@ -101,6 +101,63 @@ public sealed class DifferentialFragmentTests
     }
 
     [Fact]
+    public void BooleanEqualitySurvivesRoundTripAndTracksParentAndItemEdits()
+    {
+        var q = new DifferentialQuery<Store, Item>();
+        var hidden = q.Item(i => i.Hidden);
+        var published = q.Row(s => s.Published);
+        var fragment = q.Fragment(s => s.Id, s => s.Items,
+        [
+            new([new(q.Row(s => s.Region))], [new("public", [
+                new("owners", CountDomain.Owners),
+                new("codes", CountDomain.Distinct, q.Item(i => i.Code)),
+                new("visible", Filter: Expr.Eq(Expr.Const(false), hidden))], [])],
+                ParentFilter: Expr.Eq(published, Expr.Const(true)),
+                ItemFilter: Expr.Eq(hidden, Expr.Const(false)))
+        ]);
+        var run = new DifferentialExecution<int, Store, Item>(DifferentialPlan.Deserialize(fragment.Plan.Serialize()));
+        var totals = run.Report<Total>("public");
+        var store = new Store(1, "west", [new("a", false), new("b", true)]);
+        run.Replace(store);
+        Assert.Empty(totals.Snapshot());
+        run.Replace(store with { Published = true });
+        Assert.Equal(new Total("west", 1, 1, 1), Assert.Single(totals.Snapshot()));
+        run.Replace(store with { Published = true, Items = [new("a", true)] });
+        Assert.Empty(totals.Snapshot());
+    }
+
+    [Fact]
+    public void RankedEligibilityComparesOuterAndNestedFlagsBeforeChoosingWinner()
+    {
+        var q = new DifferentialQuery<Offer, Item>();
+        var plan = q.DefineLatest(Fragment(), o => o.Store, o => o.Id,
+            c => o => o.From <= c.Value && c.Value < o.Until,
+            new Dictionary<string, Expression<Func<Offer, bool>>>
+            {
+                ["public"] = o => o.Published == o.Store.Published
+            });
+        var run = new LatestDifferentialExecution<int, string, Offer, Item>(DifferentialPlan.Deserialize(plan.Serialize()));
+        var report = run.Report<Total>("public");
+        var store = new Store(1, "west", [new("a", false)]);
+        run.Replace(new(store, "A", 0, 5, false));
+        var next = new Offer(store with { Region = "east" }, "B", 1, 4, true);
+        run.Replace(next);
+        run.AdvanceTo(1);
+        Assert.Equal("west", Assert.Single(report.Snapshot()).Region);
+        run.Replace(next with { Store = next.Store with { Published = true } });
+        Assert.Equal("east", Assert.Single(report.Snapshot()).Region);
+    }
+
+    [Fact]
+    public void BooleanEqualityDoesNotCoerceStringFields()
+    {
+        var q = new DifferentialQuery<Store, Item>();
+        var group = Fragment().Plan.Groups[0] with { ItemFilter = Expr.Eq(q.Item(i => i.Code), Expr.Const(false)) };
+        var plan = q.Fragment(s => s.Id, s => s.Items, [group]).Plan;
+        Assert.Throws<NotSupportedException>(() => new DifferentialExecution<int, Store, Item>(plan));
+    }
+
+    [Fact]
     public void InvalidPoliciesFailAtBindWithReportAndParameter()
     {
         var q = new DifferentialQuery<Offer, Item>();
