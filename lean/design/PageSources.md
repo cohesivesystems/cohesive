@@ -8,11 +8,21 @@ The normal PostgreSQL connection checks the reader profile. `connect_online` add
 
 For a selective PostgreSQL page route, the query compiler supplies the fields decoded by the snapshot reader and the physical key columns. This includes inputs used for validation, ordering, filters and owner lookup. The adapter compares those inputs on both UPDATE images after writer hooks, before taking the epoch lock. A scaled field compares the effective value on each side using the precise column when present and the widened whole value times its factor otherwise.
 
-For example, a page reading quantity 1 as 1000 milli-units stays current if the first fill stores 1000, a scanner repeats 1, or an extra audit column changes. A scanner writing 1 over 375 milli-units must invalidate even when the prior scanner display was already 1. Changing a parent reference still dirties both owners. Inserts, deletes and truncation retain their existing capture. Multiple bindings, broad routes, inboxes and ledger capture retain their own policies.
+For example, a page reading quantity 1 as 1000 milli-units stays current if the first fill stores 1000, a scanner repeats 1, or an extra audit column changes. A scanner writing 1 over 375 milli-units must invalidate even when the prior scanner display was already 1. Changing a parent reference still dirties both owners. Inserts, deletes and truncation retain their existing capture. Multiple bindings, broad table routes and inboxes retain their own policies.
+
+Ledger page capture compares the full snapshot row. Root, key, route, ordinal and serialized JSON body must all agree before skipping an update. The decoder validates the entire body, so even a field omitted from the final projection can matter. Comparing serialized JSON also preserves numeric representation changes that JSONB equality can hide. The version counter alone does not feed this reader. The ledger still records each version and other subscribers keep their own event semantics.
 
 The guarantee concerns equal input rows. A projected change can leave a particular ranked page unchanged and still require evaluation. No analysis of final result equality is assumed. Other adapters need equivalent source images and comparison semantics before they can elide work.
 
 Initialization installs the derived plan. For an offline upgrade, load the target deployment, render `PostgresDeployment::page_capture_sql()` and apply the returned SQL in a transaction against the matching upgraded pin with publication stopped. Verify before resuming. The host accepts existing conservative and scale-only bindings. It rejects field lists or scaling rules that disagree with the deployment. Running `impact.sql` alone retains the standalone policy comparing all other columns. Keep writer intent and migration progress checks independent from publication.
+
+## PostgreSQL transaction batching
+
+The first relevant row takes the epoch lock before resolving owners. Its transaction ID marks the epoch for reuse by later row triggers in the same transaction. Each affected key is marked once per epoch. A broad change sets the full refresh fence even if selective edits precede or follow it. The writer lock stays held through commit. A publisher still checks the closing epoch. Independent writers cannot share this marker.
+
+The deferred constraint trigger clears the marker before commit so no live transaction identity is exported in a normal checkpoint. This costs an additional epoch tuple update even for a single change. Savepoint rollback undoes both the marker and pending dirty keys. Immediate constraints can close the batch early and consume extra epochs without dropping changes. Retained inbox delivery has its own checkpoint protocol.
+
+This optimization combines dirty writes. Row triggers still inspect each relevant change and resolve owners. It assumes the PostgreSQL transactional row lock, rollback and deferred trigger behavior. Other adapters can combine work only inside an equivalent atomic visibility boundary.
 
 ## Standalone incremental pages
 

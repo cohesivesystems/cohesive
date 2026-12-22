@@ -8,12 +8,41 @@ UPDATE cohesive.page_epoch SET full_since=epoch WHERE full_since IS NULL;
 ALTER TABLE cohesive.page_epoch ALTER COLUMN full_since SET NOT NULL;
 ALTER TABLE cohesive.page_keys ADD COLUMN IF NOT EXISTS dirty bigint NOT NULL DEFAULT 0;
 
+-- Only the transaction holding the epoch row may see its own marker. Clear it
+-- before commit so backup/restore cannot copy a reusable transaction identity.
+-- Immediate constraint mode shortens the window and safely does more work.
+ALTER TABLE cohesive.page_epoch ADD COLUMN IF NOT EXISTS writer xid8;
+CREATE OR REPLACE FUNCTION cohesive.finish_page_batch() RETURNS trigger
+LANGUAGE plpgsql SET search_path=pg_catalog AS $$
+BEGIN
+    UPDATE cohesive.page_epoch SET writer=NULL WHERE writer=NEW.writer;
+    RETURN NULL;
+END $$;
+DROP TRIGGER IF EXISTS cohesive_finish_batch ON cohesive.page_epoch;
+CREATE CONSTRAINT TRIGGER cohesive_finish_batch AFTER UPDATE OF writer ON cohesive.page_epoch
+    DEFERRABLE INITIALLY DEFERRED FOR EACH ROW WHEN (NEW.writer IS NOT NULL)
+    EXECUTE FUNCTION cohesive.finish_page_batch();
+
+CREATE OR REPLACE FUNCTION cohesive.page_change() RETURNS bigint
+LANGUAGE plpgsql SET search_path=pg_catalog AS $$
+DECLARE
+    changed bigint;
+BEGIN
+    SELECT epoch INTO changed FROM cohesive.page_epoch WHERE writer=pg_current_xact_id();
+    IF NOT FOUND THEN
+        UPDATE cohesive.page_epoch SET epoch=epoch+1, writer=pg_current_xact_id()
+            RETURNING epoch INTO STRICT changed;
+    END IF;
+    RETURN changed;
+END $$;
+
 -- The publisher must remember a broad invalidation across later selective
 -- changes, including when a mutable parent changes in the same transaction.
 CREATE OR REPLACE FUNCTION cohesive.invalidate_pages() RETURNS trigger
 LANGUAGE plpgsql SET search_path=pg_catalog AS $$
 BEGIN
-    UPDATE cohesive.page_epoch SET epoch=epoch+1, full_since=epoch+1;
+    PERFORM cohesive.page_change();
+    UPDATE cohesive.page_epoch SET full_since=epoch WHERE full_since<>epoch;
     RETURN NULL;
 END $$;
 
@@ -60,7 +89,7 @@ BEGIN
             IF equivalent THEN RETURN NULL; END IF;
         END IF;
     END IF;
-    UPDATE cohesive.page_epoch SET epoch=epoch+1 RETURNING epoch INTO STRICT changed;
+    changed := cohesive.page_change();
     IF TG_OP <> 'INSERT' THEN before_key := to_jsonb(OLD)->>(route->>'column'); END IF;
     IF TG_OP <> 'DELETE' THEN after_key := to_jsonb(NEW)->>(route->>'column'); END IF;
     IF (TG_OP <> 'INSERT' AND before_key IS NULL) OR (TG_OP <> 'DELETE' AND after_key IS NULL) THEN
@@ -68,9 +97,9 @@ BEGIN
     END IF;
     CASE route->>'strategy'
     WHEN 'direct' THEN
-        UPDATE cohesive.page_keys SET dirty=changed WHERE key IN (before_key,after_key);
+        UPDATE cohesive.page_keys SET dirty=changed WHERE dirty<>changed AND key IN (before_key,after_key);
     WHEN 'through' THEN
-        EXECUTE format('UPDATE cohesive.page_keys SET dirty=$1 WHERE key IN
+        EXECUTE format('UPDATE cohesive.page_keys SET dirty=$1 WHERE dirty<>$1 AND key IN
             (SELECT %I FROM public.%I WHERE %I IN ($2,$3))',
             route->>'page',route->>'parent',route->>'key') USING changed,before_key,after_key;
     ELSE RAISE EXCEPTION 'unknown page impact';
@@ -92,6 +121,14 @@ DECLARE
     prior_key text;
     i integer;
 BEGIN
+    -- The page snapshot consumes the complete validated body, identity,
+    -- placement and ordering. Version and physical metadata are not inputs.
+    -- Compare serialized jsonb too strictly rather than equating 1 and 1.0.
+    IF TG_OP='UPDATE' AND OLD.root=NEW.root AND OLD.key=NEW.key
+       AND OLD.route=NEW.route AND OLD.ordinal=NEW.ordinal
+       AND OLD.body::text COLLATE "C" = NEW.body::text COLLATE "C" THEN
+        RETURN NULL;
+    END IF;
     FOR i IN 1..2 LOOP
         IF i=1 THEN
             IF TG_OP='INSERT' THEN CONTINUE; END IF;
@@ -108,17 +145,17 @@ BEGIN
         route := routes->image_root;
         IF route IS NULL THEN CONTINUE; END IF;
         IF changed IS NULL THEN
-            UPDATE cohesive.page_epoch SET epoch=epoch+1 RETURNING epoch INTO STRICT changed;
+            changed := cohesive.page_change();
         END IF;
         CASE route->>'strategy'
         WHEN 'direct' THEN
-            UPDATE cohesive.page_keys SET dirty=changed WHERE key=image_key;
+            UPDATE cohesive.page_keys SET dirty=changed WHERE dirty<>changed AND key=image_key;
         WHEN 'through' THEN
-            EXECUTE format('UPDATE cohesive.page_keys SET dirty=$1 WHERE key IN
+            EXECUTE format('UPDATE cohesive.page_keys SET dirty=$1 WHERE dirty<>$1 AND key IN
                 (SELECT %I FROM public.%I WHERE %I=$2)',
                 route->>'page',route->>'parent',route->>'key') USING changed,image_key;
         WHEN 'all' THEN
-            UPDATE cohesive.page_epoch SET full_since=changed;
+            UPDATE cohesive.page_epoch SET full_since=changed WHERE full_since<>changed;
             RETURN NULL;
         ELSE RAISE EXCEPTION 'unknown entity impact';
         END CASE;
