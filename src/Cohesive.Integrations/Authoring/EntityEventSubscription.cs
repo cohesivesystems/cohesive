@@ -63,7 +63,7 @@ public sealed class EntityEventSubscription<TEntity, TFact> where TEntity : notn
         return new(this) { StartAfter = emission };
     }
 
-    EntityEventSubscription(EntityEventSubscription<TEntity, TFact> source, Expr predicate) : this(source)
+    internal EntityEventSubscription(EntityEventSubscription<TEntity, TFact> source, Expr predicate) : this(source)
     {
         Filter = source.Filter is null ? predicate : Expr.And(source.Filter, predicate);
         var analysis = ExprAnalyzer.Analyze(new(new("subscription.filter"), Filter,

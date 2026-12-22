@@ -582,6 +582,156 @@ public sealed class PostgresWebhookTests
             slow.DeliverAsync(new("a"), new(3, 1), new CancellationToken(true)));
     }
 
+    [Fact]
+    public void PolicyPinsPortableFiltersAndRejectsAmbiguousMembership()
+    {
+        var address = new Uri("https://example.org/events");
+        var a = change.Subscribe("a", recorded).WhereEquals(e => e.Delta, 2).Where(e => e.Start > 0);
+        var b = change.Subscribe("b", recorded);
+        var policy = new WebhookPolicy<Meter, Recorded>("live", recorded, [(b, address), (a, address)]);
+        Assert.Equal(new WebhookPolicy<Meter, Recorded>("live", recorded, [(a, address), (b, address)]).Snapshot,
+            policy.Snapshot);
+        var hooks = policy.Restore(policy.Snapshot, (_, fact) => fact).ToArray();
+        Assert.Equal(a.FilterFingerprint, hooks[0].Subscription.FilterFingerprint);
+        Assert.Null(hooks[1].Subscription.Filter);
+        Assert.Empty(policy.Recipients(null));
+        Assert.Throws<ArgumentException>(() =>
+            new WebhookPolicy<Meter, Recorded>("live", recorded, [(a, address), (a, address)]));
+        Assert.Throws<ArgumentException>(() =>
+            new WebhookPolicy<Meter, Recorded>("live", recorded, [(a.After(new("id")), address)]));
+        Assert.Throws<ArgumentException>(() =>
+            new WebhookPolicy<Meter, Recorded>("live", recorded, [(a, new Uri(address, "?token=x"))]));
+        Assert.Throws<ArgumentException>(() =>
+            new WebhookPolicy<Meter, Recorded>("live", meters.Event<Recorded>(new("other"), new("1")), [(a, address)]));
+    }
+
+    [PostgresRelationQueryCompilerTests.NativePostgresFact]
+    public Task PolicyRetiresOnlyAfterOriginalRecipientAcknowledgesAcrossRestart() =>
+        WithStore(async (db, schema, store) =>
+        {
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(25));
+            var ct = timeout.Token;
+            var context = OperationContext.Create(cancellationToken: ct);
+            var command = new PreparedEntityCommand<Meter, Change, Code>(change, store.Repository, new("lab", "one"),
+                (_, _) => ValueTask.FromResult(true));
+            var calls = new ConcurrentQueue<(string Path, string Key, int Delta)>();
+            var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            await using var app = WebApplication.Create();
+            app.Urls.Add("http://127.0.0.1:0");
+            app.MapPost("/{path}", async (string path, Recorded body, HttpContext http) =>
+            {
+                calls.Enqueue((path, http.Request.Headers["Idempotency-Key"].ToString(), body.Delta));
+                if (path == "old") await release.Task.WaitAsync(http.RequestAborted);
+                return Results.NoContent();
+            });
+            await app.StartAsync(ct);
+            var root = new Uri(app.Urls.Single());
+            var target = change.Subscribe("target", recorded);
+            var peer = change.Subscribe("peer", recorded);
+            var old = new WebhookPolicy<Meter, Recorded>("moves", recorded,
+                [(target.WhereEquals(e => e.Delta, 2), new(root, "old")), (peer, new(root, "peer"))]);
+            var next = new WebhookPolicy<Meter, Recorded>("moves", recorded,
+                [(target.WhereEquals(e => e.Delta, 3), new(root, "new"))]);
+
+            async Task Run(WebhookPolicy<Meter, Recorded> policy, Func<Task> work)
+            {
+                await using var provider = new ServiceCollection()
+                    .AddPostgresWebhookPolicy(policy, _ => store, (_, fact) => fact).BuildServiceProvider();
+                var worker = provider.GetRequiredService<IHostedService>();
+                await worker.StartAsync(ct);
+                try { await work(); }
+                finally { await worker.StopAsync(ct); }
+            }
+
+            async Task Until(string condition)
+            {
+                await using var check = db.CreateCommand($"SELECT {condition}");
+                while (!Equals(await check.ExecuteScalarAsync(ct), true)) await Task.Delay(15, ct);
+            }
+
+            async Task Retired(long revision, long after)
+            {
+                while (true)
+                {
+                    var retained = await store.ReadPolicyVersionsAsync("moves", ct);
+                    if (retained.Length == 1)
+                    {
+                        Assert.Equal(new PostgresSubscriptionVersion(revision, after, null), retained[0]);
+                        return;
+                    }
+                    await Task.Delay(15, ct);
+                }
+            }
+
+            var progress = $"{schema}.meters_delivery";
+            await command.ExecuteAsync("a", new("past", 2), "past", context);
+            await Run(old, async () =>
+            {
+                await command.ExecuteAsync("a", new("move", 2), "move", context);
+                await Until($"(SELECT count(*) FROM {progress}) = 1");
+                while (!calls.Any(c => c.Path == "old")) await Task.Delay(10, ct);
+            });
+            await Run(next, async () =>
+            {
+                Assert.Equal(new PostgresSubscriptionVersion[] { new(1, 1, 2), new(2, 2, null) },
+                    await store.ReadPolicyVersionsAsync("moves", ct));
+                await command.ExecuteAsync("a", new("changed", 3), "changed", context);
+                while (calls.Count(c => c.Path == "old") < 2) await Task.Delay(10, ct);
+                Assert.DoesNotContain(calls, c => c.Path == "new");
+                release.SetResult();
+                await Retired(2, 2);
+                await Until($"(SELECT max(through) FROM {progress}) = 3");
+            });
+            await Run(next, () => Retired(2, 2));
+            await Run(new("moves", recorded, []), async () =>
+            {
+                await command.ExecuteAsync("a", new("silent", 3), "silent", context);
+                await Retired(3, 3);
+            });
+            await Run(old, async () =>
+            {
+                await Retired(4, 4);
+                await command.ExecuteAsync("a", new("again", 1), "again", context);
+                await Until($"(SELECT min(through) FROM {progress}) = 5");
+            });
+            Assert.Equal(new[] { 2, 1 }, calls.Where(c => c.Path == "peer").Select(c => c.Delta));
+            Assert.Equal(3, Assert.Single(calls, c => c.Path == "new").Delta);
+            var original = Assert.Single(calls.Where(c => c.Path == "old").Distinct());
+            Assert.Equal(2, original.Delta);
+            Assert.Equal(original.Key, calls.Single(c => c.Path == "peer" && c.Delta == 2).Key);
+        });
+
+    [PostgresRelationQueryCompilerTests.NativePostgresFact]
+    public Task PolicyActivationWaitsForTheAppendGateAndRejectsCompetingOwnership() =>
+        WithStore(async (db, schema, store) =>
+        {
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+            var ct = timeout.Token;
+            var policy = new WebhookPolicy<Meter, Recorded>("live", recorded, []);
+            await using var provider = new ServiceCollection()
+                .AddPostgresWebhookPolicy(policy, _ => store, (_, fact) => fact).BuildServiceProvider();
+            var worker = provider.GetRequiredService<IHostedService>();
+            await using var writer = await db.OpenConnectionAsync(ct);
+            await using var tx = await writer.BeginTransactionAsync(ct);
+            await PostgresEntityRepository.LockOutbox(ct, new(schema, "meters_events"), writer, tx);
+            var activation = worker.StartAsync(ct);
+            await using var waiting = db.CreateCommand("""
+                SELECT EXISTS (SELECT FROM pg_stat_activity WHERE $1=ANY(pg_blocking_pids(pid)))
+                """);
+            waiting.Parameters.AddWithValue(writer.ProcessID);
+            while (!Equals(await waiting.ExecuteScalarAsync(ct), true)) await Task.Delay(15, ct);
+            Assert.False(activation.IsCompleted);
+            await tx.RollbackAsync(ct);
+            await activation;
+            Assert.Equal(new PostgresSubscriptionVersion(1, 0, null),
+                Assert.Single(await store.ReadPolicyVersionsAsync("live", ct)));
+            await Assert.ThrowsAsync<InvalidOperationException>(() =>
+                store.SubscribeAsync("live", (_, _) => Task.FromResult(true), ct));
+            await worker.StopAsync(ct);
+            await Assert.ThrowsAsync<InvalidOperationException>(() =>
+                store.SubscribeAsync("live", (_, _) => Task.FromResult(true), ct));
+        });
+
     async Task WithStore(Func<NpgsqlDataSource, string, PostgresCommandStore, Task> test)
     {
         var schema = "wh_" + Guid.NewGuid().ToString("N");

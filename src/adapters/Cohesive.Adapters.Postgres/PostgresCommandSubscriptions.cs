@@ -86,13 +86,7 @@ public sealed partial class PostgresCommandStore
     internal async IAsyncEnumerable<ImmutableArray<PostgresEntityOutboxEntry>> ReadPassAsync(
         OperationContext context, long cursor, NpgsqlConnection? lease = null)
     {
-        var sql = $"SELECT max(sequence) FROM {commits} WHERE entity_type=$1";
-        long end;
-        await using (var latest = lease is null ? database.CreateCommand(sql) : new NpgsqlCommand(sql, lease))
-        {
-            latest.Parameters.AddWithValue(Repository.EntityType);
-            end = await latest.ExecuteScalarAsync(context.CancellationToken).ConfigureAwait(false) as long? ?? 0L;
-        }
+        var end = await LatestAsync(lease, context.CancellationToken).ConfigureAwait(false);
         while (cursor < end)
         {
             var page = await Repository.ReadPageAsync(context, cursor, end).ConfigureAwait(false);
@@ -101,6 +95,14 @@ public sealed partial class PostgresCommandStore
             yield return page;
             cursor = page[^1].Sequence;
         }
+    }
+
+    async Task<long> LatestAsync(NpgsqlConnection? lease, CancellationToken ct, NpgsqlTransaction? transaction = null)
+    {
+        var sql = $"SELECT max(sequence) FROM {commits} WHERE entity_type=$1";
+        await using var latest = lease is null ? database.CreateCommand(sql) : new NpgsqlCommand(sql, lease, transaction);
+        latest.Parameters.AddWithValue(Repository.EntityType);
+        return await latest.ExecuteScalarAsync(ct).ConfigureAwait(false) as long? ?? 0L;
     }
 
     async Task<PostgresSessionLease> BindAsync(Subscriber consumer, CancellationToken ct)
@@ -146,6 +148,19 @@ public sealed partial class PostgresCommandStore
         // Resolve against the append-only log before reserving the name or reporting readiness.
         var start = await ResolveStartAsync(consumer.StartAfter, consumer.Contract, cancellationToken).ConfigureAwait(false);
         await using var lease = await BindAsync(consumer, cancellationToken).ConfigureAwait(false);
+        DeliveryRoute[] single = [new(null, deliver)];
+        await PumpAsync(subscriber, lease, start, _ => single, parallelism, bound, cancellationToken).ConfigureAwait(false);
+    }
+
+    internal sealed record DeliveryRoute(string? Recipient,
+        Func<PostgresEntityOutboxEntry, int, CancellationToken, Task<bool>> Deliver);
+
+    // Key progress by logical recipient and subject across policy revisions. A failed recipient
+    // cannot block a peer or be overtaken on the same subject after a filter change.
+    async Task PumpAsync(string subscriber, PostgresSessionLease lease, Start start,
+        Func<long, DeliveryRoute[]> routes, int parallelism, Action? bound, CancellationToken cancellationToken,
+        Func<long, Task>? retire = null)
+    {
         using var checkpoint = new SemaphoreSlim(1);
         async Task AdvanceAsync(string subject, long sequence, CancellationToken ct)
         {
@@ -178,9 +193,14 @@ public sealed partial class PostgresCommandStore
             var blocked = new HashSet<string>(StringComparer.Ordinal);
             await foreach (var page in ReadPassAsync(context, cursor, lease.Connection).ConfigureAwait(false))
             {
-                var pending = page.GroupBy(row => row.Commit.Entity.Entity.EntityId.Value)
+                var pending = page.SelectMany(row => routes(row.Sequence), (row, route) =>
+                {
+                    var subject = row.Commit.Entity.Entity.EntityId.Value;
+                    var key = route.Recipient is null ? subject : JsonSerializer.Serialize((string[])[route.Recipient, subject]);
+                    return (key, row, route.Deliver);
+                }).GroupBy(item => item.key)
                     .Where(group => !blocked.Contains(group.Key)).ToArray();
-                var failed = new System.Collections.Concurrent.ConcurrentBag<string>();
+                var failed = new System.Collections.Concurrent.ConcurrentBag<(string Key, long Before)>();
                 await Parallel.ForEachAsync(pending, options, async (group, ct) =>
                 {
                     await using var read = database.CreateCommand(
@@ -188,28 +208,29 @@ public sealed partial class PostgresCommandStore
                     read.Parameters.AddWithValue(subscriber);
                     read.Parameters.AddWithValue(group.Key);
                     var through = (long?)await read.ExecuteScalarAsync(ct).ConfigureAwait(false) ?? 0;
-                    foreach (var row in group)
+                    foreach (var (_, row, send) in group)
                     {
                         if (row.Sequence <= through) continue;
                         var first = start.FirstEnvelope(row.Sequence);
-                        if (!await deliver(row, first, ct).ConfigureAwait(false))
+                        if (!await send(row, first, ct).ConfigureAwait(false))
                         {
                             // Retry a transient failure without waiting for unrelated slow subjects on this page.
                             await Task.Delay(250, ct).ConfigureAwait(false);
-                            if (!await deliver(row, first, ct).ConfigureAwait(false))
+                            if (!await send(row, first, ct).ConfigureAwait(false))
                             {
-                                failed.Add(group.Key);
+                                failed.Add((group.Key, row.Sequence - 1));
                                 break;
                             }
                         }
                         await AdvanceAsync(group.Key, row.Sequence, ct).ConfigureAwait(false);
                     }
                 }).ConfigureAwait(false);
-                if (!failed.IsEmpty) retry ??= cursor;
-                blocked.UnionWith(failed);
+                if (!failed.IsEmpty) retry ??= failed.Min(item => item.Before);
+                blocked.UnionWith(failed.Select(item => item.Key));
                 cursor = page[^1].Sequence;
             }
             cursor = retry ?? cursor;
+            if (retire is not null) await retire(cursor).ConfigureAwait(false);
             await Task.Delay(retry.HasValue ? 250 : 50, cancellationToken).ConfigureAwait(false);
         }
     }

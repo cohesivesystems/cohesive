@@ -17,10 +17,7 @@ public sealed class WebhookDelivery<TEntity, TFact> where TEntity : notnull wher
         Func<string, TFact, byte[]> encode, HttpStatusCode acknowledgement, TimeSpan timeout,
         WebhookSigningKey? signingKey = null)
     {
-        ArgumentNullException.ThrowIfNull(destination);
-        if (!destination.IsAbsoluteUri || destination.Scheme is not ("http" or "https") ||
-            destination.UserInfo.Length != 0 || destination.Fragment.Length != 0)
-            throw new ArgumentException("A webhook requires an absolute HTTP(S) URL without credentials or fragment.", nameof(destination));
+        WebhookDelivery.ValidateDestination(destination);
         if ((int)acknowledgement is < 200 or > 299)
             throw new ArgumentOutOfRangeException(nameof(acknowledgement));
         if (timeout.TotalMilliseconds is < 1 or > int.MaxValue)
@@ -92,6 +89,14 @@ public sealed class WebhookDelivery<TEntity, TFact> where TEntity : notnull wher
 /// <summary>Bind a customer-facing JSON representation to an event subscription.</summary>
 public static class WebhookDelivery
 {
+    internal static void ValidateDestination(Uri destination)
+    {
+        ArgumentNullException.ThrowIfNull(destination);
+        if (!destination.IsAbsoluteUri || destination.Scheme is not ("http" or "https") ||
+            destination.UserInfo.Length != 0 || destination.Fragment.Length != 0)
+            throw new ArgumentException("A webhook requires an absolute HTTP(S) URL without credentials or fragment.", nameof(destination));
+    }
+
     internal static readonly HttpClient Client = new(new SocketsHttpHandler
     {
         AllowAutoRedirect = false, UseCookies = false, PooledConnectionLifetime = TimeSpan.FromMinutes(5)

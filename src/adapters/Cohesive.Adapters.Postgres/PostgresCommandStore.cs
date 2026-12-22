@@ -13,14 +13,27 @@ public sealed partial class PostgresCommandStore
     readonly string positions;
     readonly string subscribers;
     readonly string commits;
+    readonly PostgresEntityOutboxStorage outbox;
+    readonly string policies;
+    readonly PostgresSchemaInitialization initialization;
     readonly Cohesive.Execution.InteractionAuthorityScope scope;
     /// <summary>Committed entity snapshots and their ordered, atomic event log.</summary>
     public PostgresEntityOutboxRepository Repository { get; }
 
-    PostgresCommandStore(NpgsqlDataSource database, string positions, string subscribers, string commits,
+    PostgresCommandStore(NpgsqlDataSource database, string positions, string subscribers, PostgresEntityOutboxStorage outbox,
+        string policies, PostgresSchemaInitialization initialization,
         Cohesive.Execution.InteractionAuthorityScope scope, PostgresEntityOutboxRepository repository)
-        => (this.database, this.positions, this.subscribers, this.commits, this.scope, Repository) =
-            (database, positions, subscribers, commits, scope, repository);
+    {
+        this.database = database;
+        this.positions = positions;
+        this.subscribers = subscribers;
+        this.outbox = outbox;
+        commits = outbox.Options.Commits;
+        this.policies = policies;
+        this.initialization = initialization;
+        this.scope = scope;
+        Repository = repository;
+    }
 
     /// <summary>Prepare defaults for Id and Tenant fields with snake-case columns. Schema creation is opt-in.
     /// Use an exclusive table prefix per authority and partition. Existing receipts are not backfilled.</summary>
@@ -67,6 +80,7 @@ public sealed partial class PostgresCommandStore
             new(positions, [new("subscriber", "text", true), new("subject", "text", true), new("through", "bigint", true)],
                 [new(["subscriber", "subject"], PostgresCatalogSchema.PrimaryKey)], RequireDeterministicText: true)]);
         await catalog.ValidateAsync(database, PostgresSchemaInitialization.ValidateOnly, cancellationToken).ConfigureAwait(false);
-        return new(database, positions, subscribers, outbox.Options.Commits, scope, repository);
+        var policies = new SqlQualifiedTable(schema, table + "_policies").ToSql(PostgresSqlDialect.Instance);
+        return new(database, positions, subscribers, outbox, policies, initialization, scope, repository);
     }
 }

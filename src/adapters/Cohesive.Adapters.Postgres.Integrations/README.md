@@ -408,6 +408,43 @@ The consumer binding includes the filter fingerprint. Changing or removing a fil
 requires a new consumer name and replays retained history. Unfiltered subscriptions
 keep their existing binding identity.
 
+### Change a live recipient set and retire earlier rules
+
+Use one stable policy name and event contract across deployments. Declare only
+the current targets, including an empty set to stop new deliveries and drain old ones.
+
+```csharp
+var readings = new WebhookPolicy<Meter, Recorded>("reading-alerts", recorded,
+    [(change.Subscribe("desk", recorded).Where(e => e.Delta > 1), destination)]);
+var predicted = readings.Recipients(proposal);
+services.AddPostgresWebhookPolicy(readings, sp => sp.GetRequiredService<PostgresCommandStore>(),
+    (eventId, reading) => new { eventId, reading.Delta });
+```
+
+The first activation starts after the current head. Each different set of names,
+portable filters or destination URLs opens a new interval under the same gate
+as appends. Declaration order is immaterial. Reverting to a previous set after
+a change opens another interval. One host owns the policy, so stop the previous
+owner before starting its replacement. Treat startup configuration as authoritative.
+Use a dedicated policy name, and drain any pre-existing standalone subscriptions
+separately before switching.
+
+Delivery stays ordered per recipient and subject across intervals. A crash can
+repeat an uncheckpointed send with the original emission ID. The old filter
+and destination stay in trusted storage until all commits through the cutover
+have cleared. An unavailable destination can keep an earlier interval pending.
+Keep the webhook body projection deterministic and stable across deployments.
+Policies use JSON POST, a two-second deadline and HTTP 204 acknowledgement.
+Use non-secret destinations without query strings. Signing and targeted replay
+remain features of standalone webhook bindings.
+
+After startup, `await store.ReadPolicyVersionsAsync("reading-alerts")` returns
+the retained intervals in order. Only the active revision has a null upper
+bound. Draining removes old configurations and keeps delivery watermarks.
+With validate-only schema initialization provision the store's `_policies`
+table with non-null `subscriber text`, `revision bigint`, `start_after bigint`,
+`snapshot text` and primary key `(subscriber, revision)`.
+
 ### Consumer identity and failure handling
 
 The first reader reserves the consumer name in `<prefix>_subscribers`. A binding

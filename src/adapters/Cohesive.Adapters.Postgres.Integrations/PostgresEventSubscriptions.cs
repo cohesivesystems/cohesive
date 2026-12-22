@@ -150,9 +150,7 @@ public static class PostgresEventSubscriptions
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(parallelism);
         if (historyRecipient is not null) ArgumentException.ThrowIfNullOrWhiteSpace(historyRecipient);
         var name = webhook.Subscription.Name;
-        if (services.Any(d => d.ServiceType == typeof(Registration) && Equals(d.ServiceKey, name)))
-            throw new ArgumentException($"Webhook subscriber '{name}' is already registered.", nameof(webhook));
-        services.AddKeyedSingleton(name, new Registration());
+        Register(services, name);
         return services.AddSingleton<IHostedService>(provider =>
         {
             var store = source(provider);
@@ -166,6 +164,51 @@ public static class PostgresEventSubscriptions
             var handler = Handler(webhook.Subscription, deliver);
             return new Worker(name, provider.GetService<ILogger<Worker>>() ?? NullLogger<Worker>.Instance,
                 (bound, ct) => store.RunSubscriptionAsync(binding, handler, ct, parallelism, bound));
+        });
+    }
+
+    static void Register(IServiceCollection services, string name)
+    {
+        if (services.Any(d => d.ServiceType == typeof(Registration) && Equals(d.ServiceKey, name)))
+            throw new ArgumentException($"Webhook subscriber '{name}' is already registered.", nameof(name));
+        services.AddKeyedSingleton(name, new Registration());
+    }
+
+    /// <summary>Activate a versioned set of live webhook recipients before serving requests.
+    /// A changed set takes effect after the last committed position. Older deliveries drain
+    /// under their retained filters and destinations, even after a restart.</summary>
+    /// <typeparam name="TEntity">Source entity.</typeparam>
+    /// <typeparam name="TFact">Event payload.</typeparam>
+    /// <typeparam name="TBody">Projected webhook body.</typeparam>
+    /// <param name="services">Host registrations.</param>
+    /// <param name="policy">Desired recipients. Supply an empty policy to finish outstanding work.</param>
+    /// <param name="source">Resolve the store used by the producer.</param>
+    /// <param name="body">Deterministic projection of emission ID and event, stable across versions.</param>
+    /// <param name="parallelism">Maximum concurrent recipient and subject pairs.</param>
+    /// <returns>The original service collection.</returns>
+    /// <exception cref="ArgumentException">Missing arguments, duplicate name or invalid parallelism.</exception>
+    public static IServiceCollection AddPostgresWebhookPolicy<TEntity, TFact, TBody>(
+        this IServiceCollection services, WebhookPolicy<TEntity, TFact> policy,
+        Func<IServiceProvider, PostgresCommandStore> source, Func<string, TFact, TBody> body, int parallelism = 4)
+        where TEntity : notnull where TFact : notnull
+    {
+        ArgumentNullException.ThrowIfNull(services);
+        ArgumentNullException.ThrowIfNull(policy);
+        ArgumentNullException.ThrowIfNull(source);
+        ArgumentNullException.ThrowIfNull(body);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(parallelism);
+        var name = policy.Source.Name;
+        Register(services, name);
+        return services.AddSingleton<IHostedService>(provider =>
+        {
+            var store = source(provider);
+            Validate(store, policy.Source);
+            var binding = Binding(policy.Source, "webhook-policy/v1");
+            PostgresCommandStore.DeliveryRoute[] Restore(string snapshot) =>
+                policy.Restore(snapshot, body).Select(hook => new PostgresCommandStore.DeliveryRoute(
+                    hook.Subscription.Name, Handler(hook.Subscription, hook.DeliverAsync))).ToArray();
+            return new Worker(name, provider.GetService<ILogger<Worker>>() ?? NullLogger<Worker>.Instance,
+                (bound, ct) => store.RunPolicyAsync(binding, policy.Snapshot, Restore, ct, parallelism, bound));
         });
     }
 
