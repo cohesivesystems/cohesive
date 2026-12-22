@@ -172,9 +172,28 @@ def qualify(binary, tmp, pg, sql):
     print("Participant command, durable admission, atomic rollback and replay passed")
 
 
+def qualify_wait(binaries, tmp, url):
+    """Drive the existing workflow APIs and the participant in one real database."""
+    artifact = tmp / "review.cohesive"
+    coordinator = tmp / "reviews.db"
+    coordinator.touch()
+    subprocess.run([binaries / "cohesive", "deployment", "Examples/StockReview.lean", artifact],
+                   cwd=ROOT / "lean", check=True)
+    result = subprocess.run(["cargo", "test", "--locked", "--features", "databases", "--lib",
+                             "live_participant_wait", "--", "--ignored"], cwd=ROOT / "rust",
+                            env=dict(os.environ, COHESIVE_STORAGE_TEST_URL=url,
+                                     COHESIVE_STORAGE_TEST_MODEL=str(artifact),
+                                     COHESIVE_TEST_COORDINATOR=str(coordinator)),
+                            stdout=subprocess.PIPE, text=True, check=True)
+    print(result.stdout)
+    assert "1 passed" in result.stdout, result.stdout
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--bin", type=Path, default=ROOT / "rust/target/release")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory() as tmp, temporary_postgres("postgres:17-alpine") as (url, sql):
         qualify(args.bin.resolve() / "cohesive-runtime", Path(tmp), url, sql)
+    with tempfile.TemporaryDirectory() as tmp, temporary_postgres("postgres:17-alpine") as (url, _):
+        qualify_wait(args.bin.resolve(), Path(tmp), url)

@@ -9,7 +9,7 @@ use crate::{
     },
     plan::{
         Target,
-        conversation::{self, Reaction, SyncReply},
+        conversation::{self, Reaction, ReactionWork, SyncReply},
         package_raw,
     },
 };
@@ -43,7 +43,7 @@ impl Receiver {
         let reactions = runtime
             .program
             .reactions(app, &plan.role, &plan.reactions)?;
-        if reactions.iter().any(|r| r.starts)
+        if reactions.iter().any(Reaction::needs_journal)
             && (!binding.uses_journal() || binding.uses_receipt_journal())
         {
             return Err("participant.requiresJournal".into());
@@ -61,8 +61,8 @@ impl Receiver {
     pub(super) fn workflow(&self, method: &str) -> Option<usize> {
         self.reactions
             .iter()
-            .find(|r| r.starts && r.method == method)
-            .map(|r| r.sink.operation)
+            .find(|r| r.method == method)
+            .and_then(Reaction::start)
     }
 }
 
@@ -124,10 +124,20 @@ impl Computation<sqlx::PgPool> for Confirmation<'_> {
                         handler.method
                     ])
                     .to_string();
-                    outcomes.push(
-                        app.settle(tx, handler.sink.operation, &handler.method, &intent, work)
-                            .await?,
-                    );
+                    outcomes.push(match work {
+                        ReactionWork::Invoke(op, work) => {
+                            app.settle(tx, op, &handler.method, &intent, work).await?
+                        }
+                        #[cfg(unix)]
+                        ReactionWork::Resume {
+                            operation,
+                            instance,
+                            signal,
+                        } => {
+                            app.resume_participant(tx, operation, &instance, &signal, &intent)
+                                .await?
+                        }
+                    });
                 }
                 receipts.push(outcomes);
             }
@@ -138,8 +148,59 @@ impl Computation<sqlx::PgPool> for Confirmation<'_> {
 }
 
 impl PostgresApplication {
+    // The protocol authenticates an occurrence, never a successor. Hold the
+    // exact live registration through publication and reuse the workflow's
+    // own clock, guard, duplicate policy and bounded arbitration.
+    #[cfg(unix)]
+    async fn resume_participant(
+        &self,
+        tx: &mut Transaction<'static, Postgres>,
+        operation: usize,
+        instance: &str,
+        signal: &crate::plan::application::Signal,
+        intent: &str,
+    ) -> Result<Json> {
+        let (method, notice): (String, bool) = sqlx::query_as(
+            "SELECT i.workflow,q.enabled IS NOT NULL FROM cohesive.invocations i
+             JOIN cohesive.effect_outbox q ON q.instance=i.instance
+             WHERE i.instance=$1 AND q.effect=$2 AND q.ordinal=0 AND NOT q.done
+               AND i.outcome IS NULL AND NOT i.failed AND i.cancel_state='none'
+               AND q.history_index=jsonb_array_length(i.history)
+             FOR UPDATE OF i,q",
+        )
+        .bind(instance)
+        .bind(&signal.registration)
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(database)?
+        .ok_or("participant.inactiveWait")?;
+        if self.workflow_slot(&method)? != operation {
+            return Err("participant.wrongWorkflow".into());
+        }
+        let emission = format!("protocol:{}", crate::plan::fingerprint(intent));
+        let disposition = if notice {
+            self.deliver_signal_in(
+                tx,
+                instance,
+                &signal.registration,
+                signal.contract.effect_contract(),
+                &emission,
+            )
+            .await?;
+            "received"
+        } else {
+            super::selection::Delivery::signal(self, Some(instance), signal, &emission)
+                .compute(&mut (), tx)
+                .await?
+                .ok_or("participant.signalRejected")?
+        };
+        Ok(
+            json!({"workflow":instance,"registration":signal.registration,"emission":emission,"disposition":disposition}),
+        )
+    }
+
     /// Confirm one authenticated reply for the deployed role. All new inbox
-    /// messages, command decisions, workflow admissions and settlement evidence
+    /// messages, command decisions, workflow admissions, wait deliveries and settlement evidence
     /// become visible together. Retrying an exact reply reuses local outcomes.
     /// The caller must authorize the instance and authenticate the coordinator.
     /// # Errors
@@ -168,3 +229,6 @@ impl PostgresApplication {
             .ok_or_else(|| "participant.missingReply".into())
     }
 }
+
+#[cfg(all(unix, test))]
+mod tests;

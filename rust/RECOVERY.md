@@ -1569,3 +1569,32 @@ Failed admission leaves the whole new prefix unconfirmed. Admission
 capacity limits the lifetime number of retained requests. Finishing a
 workflow does not free a slot. See [the reaction contract](../lean/design/Protocols.md#transactional-participant-reactions)
 and [the live rollback tests](examples/participant_application.py).
+
+## Deliver a protocol signal to an existing wait
+
+[StockReview](../lean/Examples/StockReview.lean) runs on the Unix PostgreSQL
+workflow host with a separate SQLite conversation authority. The
+[example test](src/host/postgres/participant/tests.rs) uses these steps.
+
+1. Load the application deployment, initialize storage and call
+   `install_effects` with an explicit retry policy before admission.
+2. Use `admit_workflow` to start `review` or `receipt`. Run `dispatch_pending`
+   until the workflow registers its wait. Share only the authorized
+   destination from `workflow_destinations` for a typed signal or
+   `signal_registration` for a simple notice. Obtain a new address after
+   each suspension.
+3. Send the instance ID and registration in the authored message. Deliver
+   the authenticated coordinator reply with `confirm_participant`. Check
+   the local settlement for the workflow ID, registration, stable emission
+   and disposition. A rejection rolls back the local transaction. Replaying
+   a committed reply uses the original receipt.
+4. Continue driving `dispatch_pending`. A buffered signal competes with
+   other candidates until the next activation. Read `workflow_status`
+   for the eventual result. Process restarts do not require redelivery.
+
+Only local inbox progress and wait admission share a transaction. The
+conversation can finish while the workflow is still waiting for its worker.
+See the [binding rules](../lean/design/Protocols.md#resume-a-registered-workflow).
+Run `python3 -B rust/examples/participant_application.py` from the repository
+root after packaging. It uses disposable PostgreSQL databases and a
+temporary SQLite file.

@@ -66,7 +66,7 @@ impl ComputationSpec {
 
 impl Flow {
     pub(crate) fn starts_workflow(&self) -> bool {
-        self.sink.key.is_none()
+        self.sink.starts_workflow()
     }
     pub(crate) fn publisher<'a>(&self, app: &'a Application) -> Option<&'a str> {
         self.producer.map(|i| app.ops[i].id.as_str())
@@ -244,7 +244,7 @@ impl Flow {
     }
 }
 
-fn resolve(app: &Application, target: &super::Target) -> Check<usize> {
+pub(super) fn resolve(app: &Application, target: &super::Target) -> Check<usize> {
     app.ops
         .iter()
         .position(|op| op.id == target.id && op.revision == target.revision)
@@ -252,6 +252,10 @@ fn resolve(app: &Application, target: &super::Target) -> Check<usize> {
 }
 
 impl Destination {
+    pub(crate) fn starts_workflow(&self) -> bool {
+        self.key.is_none()
+    }
+
     pub(crate) fn link(
         app: &Application,
         selected: &Shape,

@@ -17,7 +17,7 @@ use super::{
 };
 pub(crate) use history::Cursor;
 pub(crate) use mailbox::{REPLY_LIMIT, REQUEST_LIMIT};
-pub(crate) use reaction::Reaction;
+pub(crate) use reaction::{Reaction, ReactionWork};
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Value as Json, json};
 use std::collections::{BTreeMap, BTreeSet};

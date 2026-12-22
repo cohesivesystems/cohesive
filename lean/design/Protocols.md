@@ -341,6 +341,49 @@ receipt groups and workflow admissions are retained. This profile targets
 bounded conversations. See the [host walkthrough](../../rust/RECOVERY.md#commit-an-offer-and-schedule-review)
 and [failure tests](../../rust/examples/participant_application.py).
 
+## Resume a registered workflow
+
+[StockReview](../Examples/StockReview.lean) starts a review independently.
+The inventory service gives the manager a workflow ID and an opaque address
+for this particular suspension. A conversation has its own identity. Two
+conversations can refer to the same wait, and the same workflow can later
+open a new wait for the same contract.
+
+```lean
+def reactions : List Reaction := [
+  onMessage decision as msg resume review(msg.workflowId, msg.registration),
+  onMessage acknowledged as msg resume receipt(msg.workflowId, msg.registration)]
+```
+
+Both address selectors must be distinct text fields. A ticket's
+`instanceId` is also available when the protocol and workflow share an ID.
+Authenticate the coordinator and authorize the sender to address this
+workflow before confirming. Possession of an address alone grants no permission.
+
+The workflow owns what happens next. The compiler derives incoming edges
+from the linked interaction graph and checks the exact exchange revision
+and operation. A one-way signal must match the full ordered payload layout
+declared by `onSignal`. A simple `await` observes only the contract. Mixing
+those roles for one exchange in one workflow is ambiguous. A request
+carrying a reply obligation requires its own request handling.
+
+| Wait | Local confirmation commits | Next activation |
+| --- | --- | --- |
+| `await acknowledged.target until input.dueAt …` | The workflow journal records an eligible notice as `received`. | Replay follows the declared success edge. |
+| `awaitMatch` with `onSignal … decision.target decision.fields …` | The journal retains the typed record as a `buffered` candidate. | The workflow arbitrates among eligible signals and timers. Only the winning branch sees its record. |
+
+The database clock governs admission and arbitration. In particular a
+coordinator timestamp cannot revive an expired notice. Each emission is
+derived from the local mailbox, ticket position and pinned handler slot.
+The receiver locks the live invocation and registration, checks their
+history position and resolves the stored method to the exact workflow.
+Inactive, mismatched or ineligible delivery leaves the whole new prefix
+unconfirmed. The application cannot skip a bad input by confirming the
+mailbox separately. An operator must reconcile a permanently stale target.
+An exact retry of the last committed reply returns its original local
+receipt, including after the workflow finishes. See the
+[recovery test](../../rust/src/host/postgres/participant/tests.rs).
+
 ## Reconciliation with C#
 
 | Existing evidence | Application here |
@@ -380,8 +423,13 @@ The Rust receiver borrows the application transaction and reuses flow
 dispatch. It stores command outcomes and admission IDs alongside the local
 prefix, so a lost reply needs no re-evaluation. As in the
 [process control executor](../../src/Cohesive/Execution/ProcessControlReferenceExecutor.cs),
-a retry must not advance work twice. This first binding starts new
-workflows. Correlation to an existing workflow wait remains separate.
+a retry must not advance work twice. The [C# process interpreter](../../src/Cohesive.Processes/Execution/ProcessReferenceInterpreter.cs)
+classifies repeated emissions and verifies attempt, token and exact wait
+identity. The [Durable Task adapter](../../src/adapters/Cohesive.Adapters.DurableTask/DurableTaskSequentialProcessSdk.cs)
+delivers external signals to a resolved process target. This PostgreSQL
+profile supports live serial registrations and reuses their existing
+arbitration. It has no implicit correlation by contract, no delivery to
+paused processes and no cross-database atomic resume.
 
 ## Next boundaries
 
@@ -393,7 +441,7 @@ workflows. Correlation to an existing workflow wait remains separate.
    the next message needs a different shape. Approval alone cannot assign
    a load. A business transaction must also declare its
    acceptable intermediate states, success conditions and failure remedies.
-3. Connect role actions to existing workflow waits and external inboxes.
+3. Connect role actions to inbound workflow requests with reply obligations and external inboxes.
    Test interruption before and after publishing each effect, including external and human actions.
 4. Qualify reusable request/reply and retained-log constructions. Prove
    safety by projecting implementation histories onto the visible contract.

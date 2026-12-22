@@ -9,37 +9,72 @@ use crate::plan::journal::{Action as Observation, Pending, WaitObservation};
 pub(crate) const MAX_BLOCKS: usize = 64;
 
 impl Prepared {
+    // Traverse each admitted block once, without following continuation
+    // labels. Both handler discovery and receiver binding need every arm.
+    fn external_nodes(&self) -> impl Iterator<Item = &External> {
+        let mut nodes = vec![&self.entry];
+        nodes.extend(self.blocks.values());
+        std::iter::from_fn(move || {
+            while let Some(node) = nodes.pop() {
+                match node {
+                    Node::Decide(_, yes, no) => nodes.extend([yes.as_ref(), no.as_ref()]),
+                    Node::External(effect) => return Some(effect.as_ref()),
+                    _ => (),
+                }
+            }
+            None
+        })
+    }
+
+    #[cfg(feature = "databases")]
+    pub(in crate::plan) fn check_receiver(&self, id: &Target, shape: &Shape) -> Check<()> {
+        let mut notice = false;
+        let mut typed = false;
+        for node in self.external_nodes() {
+            match node {
+                External::Wait {
+                    plan: Wait::Signal { contract, .. },
+                    ..
+                } if contract == id => notice = true,
+                External::Match(plan) => {
+                    for layout in plan.signal_layouts(id) {
+                        if layout != shape {
+                            return Err("participant.incompatibleWait".into());
+                        }
+                        typed = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if notice == typed {
+            return Err("participant.incompatibleWait".into());
+        }
+        Ok(())
+    }
+
     /// The handler generator consumes the linked calls, including guarded branches.
     pub(in crate::plan) fn external_contracts(&self) -> Vec<crate::plan::effects::Call<'_>> {
         let mut calls = Vec::new();
         if let Some(finalizer) = &self.finalizer {
             calls.push(finalizer.signature());
         }
-        if self.blocks.is_empty() {
-            return calls;
-        }
-        let mut nodes = vec![&self.entry];
-        nodes.extend(self.blocks.values());
-        while let Some(node) = nodes.pop() {
-            match node {
-                Node::Decide(_, yes, no) => nodes.extend([yes.as_ref(), no.as_ref()]),
-                Node::External(effect) => match effect.as_ref() {
-                    External::Request {
-                        contract,
-                        schema,
-                        yes,
-                        ..
-                    } => calls.push((contract, Some((schema, &self.input, yes.reply.as_ref())))),
-                    External::Publish { contract, .. } => calls.push((contract, None)),
-                    External::Transfer(_)
-                    | External::Send { .. }
-                    | External::Reply(_)
-                    | External::Match(_)
-                    | External::Wait { .. }
-                    | External::Repeat(_)
-                    | External::Partitions(_) => (),
-                },
-                _ => (),
+        for effect in self.external_nodes() {
+            match effect {
+                External::Request {
+                    contract,
+                    schema,
+                    yes,
+                    ..
+                } => calls.push((contract, Some((schema, &self.input, yes.reply.as_ref())))),
+                External::Publish { contract, .. } => calls.push((contract, None)),
+                External::Transfer(_)
+                | External::Send { .. }
+                | External::Reply(_)
+                | External::Match(_)
+                | External::Wait { .. }
+                | External::Repeat(_)
+                | External::Partitions(_) => (),
             }
         }
         calls

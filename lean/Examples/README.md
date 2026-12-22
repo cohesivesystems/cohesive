@@ -1,5 +1,7 @@
 # Lean examples
 
+[StockReview](StockReview.lean) resumes an existing workflow from a participant message. [Compare notice and typed signal delivery](../design/Protocols.md#resume-a-registered-workflow).
+
 [TenderCarrier](TenderCarrier.lean) binds an incoming protocol message to a private entity transition and a durable workflow start. [Run the example](../../rust/RECOVERY.md#commit-an-offer-and-schedule-review).
 
 Put the SDK binaries and Z3 on PATH and run one example from the Lean

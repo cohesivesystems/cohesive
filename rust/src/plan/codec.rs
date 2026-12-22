@@ -4800,6 +4800,12 @@ pub(crate) mod infra {
         )]
         pub(crate) key: Option<String>,
         pub(crate) arguments: Vec<(String, Expr<String>)>,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::plan::model::present"
+        )]
+        pub(crate) resume: Option<(String, String)>,
         pub(crate) location: String,
     }
 

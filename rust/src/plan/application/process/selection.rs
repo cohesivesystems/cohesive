@@ -40,6 +40,20 @@ enum Guard<G> {
 }
 pub(super) type Plan = Selection<usize, Option<usize>>;
 
+impl<T, G> Selection<T, G> {
+    // Inbound requests create reply obligations. A protocol signal must
+    // never be accepted for a request with a coincidentally identical shape.
+    #[cfg(feature = "databases")]
+    pub(super) fn signal_layouts<'a>(&'a self, id: &'a Target) -> impl Iterator<Item = &'a Shape> {
+        self.branches.iter().filter_map(move |b| match &b.source {
+            Source::Signal {
+                contract, shape, ..
+            } if b.family.is_none() && contract == id => Some(shape),
+            _ => None,
+        })
+    }
+}
+
 impl Plan {
     pub(super) fn prepare(input: &Shape, clauses: Vec<Clause>, policy: AwaitPolicy) -> Check<Self> {
         if clauses.len() > MAX_AWAIT_CLAUSES
@@ -280,8 +294,8 @@ mod runtime {
 
         // A one-way sender cannot accidentally accept a request obligation.
         pub(crate) fn accepts_signal(&self, signal: &Signal) -> bool {
-            self.branches.iter().any(|b| b.family.is_none() && matches!(&b.source,
-                Source::Signal{contract,shape,..} if contract==&signal.contract && shape==&signal.shape))
+            self.signal_layouts(&signal.contract)
+                .any(|s| s == &signal.shape)
         }
 
         pub(crate) fn due(&self) -> i64 {

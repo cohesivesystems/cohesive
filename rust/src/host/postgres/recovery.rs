@@ -619,6 +619,28 @@ impl PostgresApplication {
         }
     }
 
+    pub(super) fn workflow_slot(&self, method: &str) -> Result<usize> {
+        // Resolve only the exact recorded binding. HTTP does not require
+        // a JSON Lines alias. The linker rejects dispatch-key collisions.
+        if let Some(binding) = &self.deployment {
+            if let Some(flow) = binding.workflow_flow(method) {
+                return Ok(flow.sink.operation);
+            }
+            if let Some(slot) = binding
+                .participant
+                .as_ref()
+                .and_then(|p| p.workflow(method))
+            {
+                return Ok(slot);
+            }
+        }
+        self.app
+            .routes
+            .iter()
+            .find(|r| !r.get && r.admission().is_some_and(|p| p.key == method))
+            .map_or_else(|| self.app.method(method), |r| Ok(r.operation))
+    }
+
     /// Resume the oldest runnable invocation. Call from one active worker.
     /// Returns false if idle. Completion and public result publication share a write.
     /// Definitive task failures retain Failed and allow the next dispatch.
@@ -684,28 +706,7 @@ impl PostgresApplication {
         let Some((instance, method, input, Payload(saved), state)) = next else {
             return Ok(false);
         };
-        // Resolve only the exact recorded binding. HTTP does not require
-        // a JSON Lines alias. The linker rejects dispatch-key collisions.
-        let slot = if let Some(flow) = self
-            .deployment
-            .as_ref()
-            .and_then(|b| b.workflow_flow(&method))
-        {
-            flow.sink.operation
-        } else if let Some(slot) = self
-            .deployment
-            .as_ref()
-            .and_then(|b| b.participant.as_ref())
-            .and_then(|p| p.workflow(&method))
-        {
-            slot
-        } else {
-            self.app
-                .routes
-                .iter()
-                .find(|r| !r.get && r.admission().is_some_and(|p| p.key == method))
-                .map_or_else(|| self.app.method(&method), |r| Ok(r.operation))?
-        };
+        let slot = self.workflow_slot(&method)?;
         let Action::Workflow(w) = &self.app.ops[slot].action else {
             return Err("missing durable workflow".into());
         };

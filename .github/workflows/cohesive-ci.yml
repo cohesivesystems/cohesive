@@ -79,6 +79,7 @@ jobs:
           lake env lean -DwarningAsError=true --run Tests/ProtocolExecution.lean > "$generated"
           diff -u ../rust/src/plan/conversation_vectors.json "$generated"
           lake env lean -DwarningAsError=true Tests/ParticipantApplication.lean
+          lake env lean -DwarningAsError=true Tests/ParticipantWait.lean
           lake env lean -DwarningAsError=true --run Tests/Mailboxes.lean > "$generated"
           diff -u ../rust/src/plan/mailbox_vectors.json "$generated"
           lake env lean -DwarningAsError=true --run Tests/ChannelExecution.lean > "$generated"
@@ -105,7 +106,7 @@ jobs:
       - name: Check Lean SDK and Rust library documentation
         run: |
           export LEAN_PATH="$(lake env printenv LEAN_PATH)"
-          for module in Cohesive/Adapters/*.lean Cohesive/ChannelExecution.lean Cohesive/Protocol/{Execution,Mailbox,Reaction}.lean Examples/TenderCarrier.lean Cohesive/Backfill.lean Cohesive/Relations/{Changes,Feed,Migration,Rooted,Synchronization,Temporal}.lean Cohesive/Storage/Streams.lean Cohesive/Assurance.lean Cohesive/Realization.lean Cohesive/Deployment.lean Cohesive/Storage.lean Cohesive/Infra.lean Cohesive/Portable.lean Cohesive/{Portable,Model}/*.lean \
+          for module in Cohesive/Adapters/*.lean Cohesive/ChannelExecution.lean Cohesive/Protocol/{Execution,Mailbox,Reaction}.lean Examples/TenderCarrier.lean Examples/StockReview.lean Cohesive/Backfill.lean Cohesive/Relations/{Changes,Feed,Migration,Rooted,Synchronization,Temporal}.lean Cohesive/Storage/Streams.lean Cohesive/Assurance.lean Cohesive/Realization.lean Cohesive/Deployment.lean Cohesive/Storage.lean Cohesive/Infra.lean Cohesive/Portable.lean Cohesive/{Portable,Model}/*.lean \
             Cohesive/Transitions/{Events,Transition,Wp}.lean Cohesive/Processes/Process.lean Cohesive/Syntax/{Entity,Query,Relation,Flow,RelationalFlow,Shape,Transition,Workflow,Expression,View}.lean; do
             lean -Dlinter.missingDocs=true -DwarningAsError=true "$module"
           done

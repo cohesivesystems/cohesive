@@ -1,7 +1,7 @@
-//! Compile an incoming direction into the same destination used by a flow.
+//! Link each exchange to a flow destination or an existing workflow registration.
 //! The key comes from the trusted ticket or payload, never a CLI argument.
 use super::*;
-use crate::plan::Shape;
+use crate::plan::{Shape, application::Action, flow};
 use crate::{
     Application,
     plan::{
@@ -13,9 +13,27 @@ use crate::{
 pub(crate) struct Reaction {
     direction: Target,
     fields: Shape,
-    pub(crate) sink: Destination,
+    action: Handler,
     pub(crate) method: String,
-    pub(crate) starts: bool,
+}
+
+enum Handler {
+    Invoke(Destination),
+    Resume {
+        operation: usize,
+        instance: String,
+        registration: String,
+    },
+}
+
+pub(crate) enum ReactionWork {
+    Invoke(usize, Work),
+    #[cfg(unix)]
+    Resume {
+        operation: usize,
+        instance: String,
+        signal: crate::plan::application::Signal,
+    },
 }
 
 impl Program {
@@ -53,16 +71,47 @@ impl Program {
             }
             let mut fields = d.fields.clone();
             fields.0.insert(0, ("instanceId".into(), Kind::Text));
-            let sink = Destination::link(
-                app,
-                &fields,
-                &spec.operation,
-                &spec.key,
-                &spec.arguments,
-                Catalog::new(),
-                &Catalog::new(),
-            )
-            .map_err(|e| format!("{}: {e}", spec.location))?;
+            let action = if let Some((instance, registration)) = &spec.resume {
+                if !cfg!(unix) {
+                    return Err("participant.unsupportedWaitHost".into());
+                }
+                if spec.key.is_some()
+                    || !spec.arguments.is_empty()
+                    || instance == registration
+                    || [instance, registration]
+                        .iter()
+                        .any(|name| !matches!(fields.resolve(name), Ok((_, Kind::Text))))
+                {
+                    return Err("participant.invalidAddress".into());
+                }
+                let operation = flow::resolve(app, &spec.operation)?;
+                let Action::Workflow(w) = &app.ops[operation].action else {
+                    return Err("participant.incompatibleWait".into());
+                };
+                if !app.durable_workflows.contains(&spec.operation) {
+                    return Err("participant.requiresJournal".into());
+                }
+                w.check_receiver(&d.target, &d.fields)?;
+                fields = d.fields.clone();
+                Handler::Resume {
+                    operation,
+                    instance: instance.clone(),
+                    registration: registration.clone(),
+                }
+            } else {
+                Handler::Invoke(
+                    Destination::link(
+                        app,
+                        &fields,
+                        &spec.operation,
+                        &spec.key,
+                        &spec.arguments,
+                        Catalog::new(),
+                        &Catalog::new(),
+                    )
+                    .map_err(|e| format!("{}: {e}", spec.location))?,
+                )
+            };
             let method = format!("participant:{slot}");
             if app.lines.contains_key(&method)
                 || app
@@ -75,9 +124,8 @@ impl Program {
             out.push(Reaction {
                 direction: d.target.clone(),
                 fields,
-                sink,
+                action,
                 method,
-                starts: spec.key.is_none(),
             });
         }
         Ok(out)
@@ -85,12 +133,23 @@ impl Program {
 }
 
 impl Reaction {
+    pub(crate) fn needs_journal(&self) -> bool {
+        !matches!(&self.action, Handler::Invoke(sink) if !sink.starts_workflow())
+    }
+
+    pub(crate) fn start(&self) -> Option<usize> {
+        match &self.action {
+            Handler::Invoke(sink) if sink.starts_workflow() => Some(sink.operation),
+            _ => None,
+        }
+    }
+
     pub(crate) fn prepare(
         &self,
         app: &Application,
         role: &str,
         observation: &Observation,
-    ) -> Check<Option<Work>> {
+    ) -> Check<Option<ReactionWork>> {
         let Input::Message {
             sender,
             flow,
@@ -103,12 +162,47 @@ impl Reaction {
         if sender.id == role || *flow != self.direction {
             return Ok(None);
         }
-        let mut fields = payload
-            .as_object()
-            .ok_or("participant.invalidMessage")?
-            .clone();
-        fields.insert("instanceId".into(), json!(observation.ticket.instance_id));
-        let row = self.fields.read(fields, &Catalog::new())?;
-        self.sink.prepare(app, Some(row)).map(Some)
+        Ok(Some(match &self.action {
+            Handler::Invoke(sink) => {
+                let mut fields = payload
+                    .as_object()
+                    .ok_or("participant.invalidMessage")?
+                    .clone();
+                fields.insert("instanceId".into(), json!(observation.ticket.instance_id));
+                let row = self.fields.read(fields, &Catalog::new())?;
+                ReactionWork::Invoke(sink.operation, sink.prepare(app, Some(row))?)
+            }
+            #[cfg(unix)]
+            Handler::Resume {
+                operation,
+                instance,
+                registration,
+            } => {
+                let text = |name: &str| {
+                    if name == "instanceId" {
+                        Ok(observation.ticket.instance_id.clone())
+                    } else {
+                        payload[name]
+                            .as_str()
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_owned)
+                            .ok_or("participant.invalidAddress")
+                    }
+                };
+                let signal = crate::plan::application::Signal {
+                    registration: text(registration)?,
+                    contract: self.direction.clone(),
+                    shape: self.fields.clone(),
+                    payload: payload.clone(),
+                };
+                ReactionWork::Resume {
+                    operation: *operation,
+                    instance: text(instance)?,
+                    signal,
+                }
+            }
+            #[cfg(not(unix))]
+            Handler::Resume { .. } => return Err("participant.unsupportedWaitHost".into()),
+        }))
     }
 }
