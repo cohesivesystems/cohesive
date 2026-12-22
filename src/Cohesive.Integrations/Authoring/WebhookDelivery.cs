@@ -11,8 +11,11 @@ public sealed class WebhookDelivery<TEntity, TFact> where TEntity : notnull wher
 {
     readonly Func<string, TFact, byte[]> encode;
 
+    readonly WebhookSigningKey? signingKey;
+
     internal WebhookDelivery(EntityEventSubscription<TEntity, TFact> subscription, Uri destination,
-        Func<string, TFact, byte[]> encode, HttpStatusCode acknowledgement, TimeSpan timeout)
+        Func<string, TFact, byte[]> encode, HttpStatusCode acknowledgement, TimeSpan timeout,
+        WebhookSigningKey? signingKey = null)
     {
         ArgumentNullException.ThrowIfNull(destination);
         if (!destination.IsAbsoluteUri || destination.Scheme is not ("http" or "https") ||
@@ -27,6 +30,7 @@ public sealed class WebhookDelivery<TEntity, TFact> where TEntity : notnull wher
         Acknowledgement = acknowledgement;
         Timeout = timeout;
         this.encode = encode;
+        this.signingKey = signingKey;
     }
 
     /// <summary>Logical event consumer.</summary>
@@ -37,6 +41,16 @@ public sealed class WebhookDelivery<TEntity, TFact> where TEntity : notnull wher
     public HttpStatusCode Acknowledgement { get; }
     /// <summary>Per-attempt HTTP deadline.</summary>
     public TimeSpan Timeout { get; }
+
+    /// <summary>Sign the exact JSON bytes of each attempt, including pending events after rotation.</summary>
+    /// <param name="key">Credential for this destination. Never stored with the event or its cursor.</param>
+    /// <returns>A new delivery binding with the same subscription and acknowledgement policy.</returns>
+    /// <exception cref="ArgumentNullException">The credential is missing.</exception>
+    public WebhookDelivery<TEntity, TFact> SignWith(WebhookSigningKey key)
+    {
+        ArgumentNullException.ThrowIfNull(key);
+        return new(Subscription, Destination, encode, Acknowledgement, Timeout, key);
+    }
 
     /// <summary>Send one attempt using the original emission ID as Idempotency-Key.</summary>
     /// <param name="id">Stable identity of the committed event.</param>
@@ -49,9 +63,18 @@ public sealed class WebhookDelivery<TEntity, TFact> where TEntity : notnull wher
         cancellationToken.ThrowIfCancellationRequested();
         ArgumentNullException.ThrowIfNull(fact);
         IdempotentJsonRequestKey.Validate(id.Value);
+        return await SendAsync(id, Encode(id, fact), cancellationToken).ConfigureAwait(false);
+    }
+
+    internal byte[] Encode(EmissionId id, TFact fact) => encode(id.Value, fact);
+
+    internal async Task<bool> SendAsync(EmissionId id, byte[] body, CancellationToken cancellationToken)
+    {
+        IdempotentJsonRequestKey.Validate(id.Value);
         using var request = new HttpRequestMessage(HttpMethod.Post, Destination);
         request.Headers.Add("Idempotency-Key", id.Value);
-        request.Content = new ByteArrayContent(encode(id.Value, fact));
+        signingKey?.Sign(request, body);
+        request.Content = new ByteArrayContent(body);
         request.Content.Headers.ContentType = new("application/json");
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         deadline.CancelAfter(Timeout);

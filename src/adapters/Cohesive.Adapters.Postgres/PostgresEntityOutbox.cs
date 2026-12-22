@@ -152,6 +152,24 @@ public sealed class PostgresEntityOutboxRepository : IEntityOutboxRepository, IE
     public Task<EntityTransitionOperationResult> TryGetCreationTransitionOperation(OperationContext context, EntityTransitionOperationRequest request) => entities.TryGetCreationTransitionOperation(context, request);
     /// <inheritdoc />
     public Task<EntityTransitionOperationResult> ResolveTransitionOperation(OperationContext context, EntityTransitionOperationReference reference) => entities.ResolveTransitionOperation(context, reference);
+    // Use the unique emission index, then verify the same retained bytes as a sequential read.
+    internal async Task<PostgresEntityOutboxEntry> ReadEmissionCommitAsync(EmissionId id, CancellationToken ct)
+    {
+        var options = storage.Options;
+        await using var command = storage.DataSource.CreateCommand($"""
+            SELECT c.content,c.content_hash,c.format_version,c.sequence
+            FROM {options.Emissions} e JOIN {options.Commits} c ON c.sequence=e.sequence
+            WHERE e.emission_id=$1 AND c.entity_type=$2
+            """);
+        command.Parameters.AddWithValue(id.Value);
+        command.Parameters.AddWithValue(EntityType);
+        await using var reader = await command.ExecuteReaderAsync(System.Data.CommandBehavior.SequentialAccess, ct).ConfigureAwait(false);
+        if (!await reader.ReadAsync(ct).ConfigureAwait(false))
+            throw new InvalidOperationException("Subscription starting emission is not retained for this entity.");
+        var commit = entities.DecodeOutbox(reader, options, out _);
+        return new(reader.GetInt64(3), commit);
+    }
+
     /// <summary>Reads retained commits without acknowledging delivery. Writes through this adapter serialize cursor allocation
     /// through commit; external writers bypassing that gate are unsupported.</summary>
     /// <param name="context">Cancellation and invocation context.</param>
@@ -250,7 +268,7 @@ public sealed partial class PostgresEntityRepository
                 != InteractionEnvelopeJsonSerializer.ComputeContentFingerprint(right[index])) return false;
         return true;
     }
-    EntityCommitResult DecodeOutbox(NpgsqlDataReader reader, PostgresEntityOutboxOptions options, out int size)
+    internal EntityCommitResult DecodeOutbox(NpgsqlDataReader reader, PostgresEntityOutboxOptions options, out int size)
     {
         var length = reader.GetBytes(0, 0, null, 0, 0);
         if (length <= 0 || length > options.MaximumCommitBytes) throw new InvalidOperationException("Outbox payload exceeds bounds.");

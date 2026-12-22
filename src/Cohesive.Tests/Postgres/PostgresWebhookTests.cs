@@ -1,6 +1,7 @@
 using System.Collections.Concurrent;
 using System.Net;
 using System.Net.Http.Json;
+using System.Security.Cryptography;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using Cohesive.Adapters.AspNet;
@@ -126,6 +127,212 @@ public sealed class PostgresWebhookTests
         });
 
     [Fact]
+    public void SubscriptionFiltersHaveStablePortableIdentity()
+    {
+        var source = change.Subscribe("reader", recorded);
+        var filtered = source.Where(f => f.Start > 3);
+        Assert.Null(source.Filter);
+        Assert.Null(source.FilterFingerprint);
+        Assert.NotNull(filtered.Filter);
+        Assert.NotNull(filtered.FilterFingerprint);
+        Assert.Equal(filtered.FilterFingerprint, source.Where(other => other.Start > 3).FilterFingerprint);
+        Assert.NotEqual(filtered.FilterFingerprint, source.Where(f => f.Start > 4).FilterFingerprint);
+        Assert.NotEqual(filtered.FilterFingerprint, filtered.Where(f => f.Delta == 1).FilterFingerprint);
+        Assert.Throws<ArgumentNullException>(() => source.Where(null!));
+        Assert.Throws<Cohesive.Authoring.ExpressionAuthoringException>(() => source.Where(f => Arbitrary(f.Start)));
+    }
+
+    static bool Arbitrary(int _) => throw new InvalidOperationException("Host code must never execute.");
+
+    [PostgresRelationQueryCompilerTests.NativePostgresFact]
+    public Task FilterSelectsStoredFactsAndCheckpointsExcludedCommits() =>
+        WithStore(async (db, schema, store) =>
+        {
+            using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+            var ct = deadline.Token;
+            var command = new PreparedEntityCommand<Meter, Change, Code>(change, store.Repository, new("lab", "one"),
+                (_, _) => ValueTask.FromResult(true));
+            // Commit all inputs before attaching a subscriber. Only the middle event qualifies.
+            var context = OperationContext.Create(cancellationToken: ct);
+            await command.ExecuteAsync("a", new("one", 2), "one", context);
+            await command.ExecuteAsync("a", new("two", 3), "two", context);
+            await command.ExecuteAsync("a", new("three", 1), "three", context);
+            var page = await store.Repository.ReadOutbox(context, 0);
+            Assert.Equal(3, page.Length);
+            var all = change.Subscribe("reader", recorded);
+            var selected = all.Where(f => f.Start >= 5).Where(f => f.Delta > 1);
+            var facts = page.SelectMany(row => row.Commit.Envelopes).ToArray();
+            Assert.Equal(3, facts.Count(e => all.TryRead(e, out _)));
+            Assert.Single(facts, e => selected.TryRead(e, out _));
+            var delivered = new ConcurrentQueue<Recorded>();
+            async Task Read(EntityEventSubscription<Meter, Recorded> subscription)
+            {
+                using var stop = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                var worker = store.SubscribeAsync(subscription, (_, fact, _) =>
+                {
+                    delivered.Enqueue(fact);
+                    return Task.FromResult(true);
+                }, stop.Token);
+                await WaitForCheckpoint(db, schema, "reader", page[^1].Sequence, worker, ct);
+                await stop.CancelAsync();
+                await Assert.ThrowsAnyAsync<OperationCanceledException>(() => worker);
+            }
+            await Read(selected);
+            Assert.Equal(new Recorded(5, 3), Assert.Single(delivered));
+            await Assert.ThrowsAsync<InvalidOperationException>(() =>
+                store.SubscribeAsync(all, (_, _, _) => Task.FromResult(true), ct));
+            await Assert.ThrowsAsync<InvalidOperationException>(() =>
+                store.SubscribeAsync(all.Where(f => f.Start < 5), (_, _, _) => Task.FromResult(true), ct));
+            await Read(all.Where(x => x.Start >= 5).Where(x => x.Delta > 1));
+            Assert.Single(delivered);
+        });
+
+    [Fact]
+    public void PositionAndFilterComposeInEitherOrder()
+    {
+        var all = change.Subscribe("reader", recorded);
+        var positioned = all.After(new("first")).Where(f => f.Delta > 1);
+        var reversed = all.Where(f => f.Delta > 1).After(new("first"));
+        Assert.Null(all.StartAfter);
+        Assert.Equal("first", positioned.StartAfter?.Value);
+        Assert.Equal(positioned.StartAfter, reversed.StartAfter);
+        Assert.Equal(positioned.FilterFingerprint, reversed.FilterFingerprint);
+        Assert.Throws<ArgumentException>(() => all.After(default));
+        Assert.Throws<InvalidOperationException>(() => positioned.After(new("second")));
+    }
+
+    [PostgresRelationQueryCompilerTests.NativePostgresFact]
+    public Task ExclusiveStartChecksContractBeforeBindingAndPinsTheBoundary() =>
+        WithStore(async (db, schema, store) =>
+        {
+            using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+            var ct = deadline.Token;
+            var context = OperationContext.Create(cancellationToken: ct);
+            var command = new PreparedEntityCommand<Meter, Change, Code>(change, store.Repository, new("lab", "one"),
+                (_, _) => ValueTask.FromResult(true));
+            await command.ExecuteAsync("a", new("one", 3), "one", context);
+            await command.ExecuteAsync("a", new("two", 1), "two", context);
+            await command.ExecuteAsync("a", new("three", 4), "three", context);
+            var page = await store.Repository.ReadOutbox(context);
+            var source = change.Subscribe("from", recorded).Where(f => f.Delta > 2);
+            var anchor = page[1].Commit.Envelopes[1].Context.EmissionId;
+            var positioned = source.After(anchor);
+            // A boundary identifies an event in the source, even when the filter excludes it.
+            var delivered = new ConcurrentQueue<string>();
+            Task Run(EntityEventSubscription<Meter, Recorded> subscription, CancellationToken token) =>
+                store.SubscribeAsync(subscription, (id, _, _) =>
+                {
+                    delivered.Enqueue(id.Value);
+                    return Task.FromResult(true);
+                }, token);
+
+            await Assert.ThrowsAsync<InvalidOperationException>(() => Run(source.After(new("unknown")), ct));
+            var unrelated = page[1].Commit.Envelopes[0].Context.EmissionId;
+            await Assert.ThrowsAsync<InvalidOperationException>(() => Run(source.After(unrelated), ct));
+            await using var count = db.CreateCommand($"SELECT count(*) FROM {schema}.meters_subscribers");
+            Assert.Equal(0L, await count.ExecuteScalarAsync(ct));
+            using var stop = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            var worker = Run(positioned, stop.Token);
+            await WaitForCheckpoint(db, schema, "from", page[2].Sequence, worker, ct);
+            await stop.CancelAsync();
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => worker);
+            Assert.Equal(page[2].Commit.Envelopes[1].Context.EmissionId.Value, Assert.Single(delivered));
+            await Assert.ThrowsAsync<InvalidOperationException>(() => Run(source, ct));
+            await Assert.ThrowsAsync<InvalidOperationException>(() =>
+                Run(source.After(page[0].Commit.Envelopes[1].Context.EmissionId), ct));
+        });
+
+    [PostgresRelationQueryCompilerTests.NativePostgresFact]
+    public Task HostedBoundaryRejectsForeignAuthorityAndChangesBeforeStarting() =>
+        WithStore(async (db, schema, store) =>
+        {
+            using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+            var ct = deadline.Token;
+            var command = new PreparedEntityCommand<Meter, Change, Code>(change, store.Repository, new("lab", "one"),
+                (_, _) => ValueTask.FromResult(true));
+            var context = OperationContext.Create(cancellationToken: ct);
+            await command.ExecuteAsync("a", new("one", 2), "one", context);
+            var row = Assert.Single(await store.Repository.ReadOutbox(context));
+            var source = change.Subscribe("hosted", recorded);
+            var positioned = source.After(row.Commit.Envelopes[1].Context.EmissionId);
+
+            async Task Start(PostgresCommandStore reader, EntityEventSubscription<Meter, Recorded> subscription)
+            {
+                var hook = subscription.ToWebhook(new Uri("http://127.0.0.1:1/unused"), (_, fact) => fact);
+                await using var provider = new ServiceCollection().AddPostgresWebhook(hook, _ => reader).BuildServiceProvider();
+                var worker = provider.GetRequiredService<IHostedService>();
+                await worker.StartAsync(ct);
+                await worker.StopAsync(ct);
+            }
+
+            await using var services = new ServiceCollection().BuildServiceProvider();
+            var foreign = await PostgresCommandStore.OpenAsync(meters, services, db, "meters", "other", "one", schema: schema);
+            await Assert.ThrowsAsync<InvalidOperationException>(() => Start(foreign, positioned));
+            await Start(store, positioned);
+            await Assert.ThrowsAsync<InvalidOperationException>(() => Start(store, source));
+            await Start(store, positioned);
+            await using var count = db.CreateCommand($"SELECT count(*) FROM {schema}.meters_delivery WHERE subscriber='hosted'");
+            Assert.Equal(0L, await count.ExecuteScalarAsync(ct));
+        });
+
+    [PostgresRelationQueryCompilerTests.NativePostgresFact]
+    public Task StartInsideCommitRetriesOnlyTheSuffixAndResumesAtLiveEvents() =>
+        WithStore(async (db, schema, store) =>
+        {
+            using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+            var ct = deadline.Token;
+            var context = OperationContext.Create(cancellationToken: ct);
+            var pair = meters.Command<Change, Code>(t => t
+                .Set(m => m.Reading, (m, c) => m.Reading + c.Delta)
+                .Emit(recorded.Contract, (m, c) => new Recorded(m.Reading, c.Delta))
+                .Emit(recorded.Contract, (m, c) => new Recorded(m.Reading, c.Delta + 1))
+                .Return(Code.Applied));
+            var command = new PreparedEntityCommand<Meter, Change, Code>(pair, store.Repository, new("lab", "one"),
+                (_, _) => ValueTask.FromResult(true));
+            await command.ExecuteAsync("a", new("one", 2), "one", context);
+            var first = Assert.Single(await store.Repository.ReadOutbox(context));
+            var anchor = first.Commit.Envelopes[0].Context.EmissionId;
+            var suffix = first.Commit.Envelopes[1].Context.EmissionId;
+            var source = pair.Subscribe("split", recorded).After(anchor);
+            var delivered = new ConcurrentQueue<string>();
+            async Task Read(bool live)
+            {
+                using var stop = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                var worker = store.SubscribeAsync(source, (id, _, _) =>
+                {
+                    delivered.Enqueue(id.Value);
+                    return Task.FromResult(delivered.Count > 1);
+                }, stop.Token);
+                var through = first.Sequence;
+                if (live)
+                {
+                    await command.ExecuteAsync("a", new("two", 5), "two", context);
+                    through = Assert.Single(await store.Repository.ReadOutbox(context, first.Sequence)).Sequence;
+                }
+                await WaitForCheckpoint(db, schema, "split", through, worker, ct);
+                await stop.CancelAsync();
+                await Assert.ThrowsAnyAsync<OperationCanceledException>(() => worker);
+            }
+            await Read(false);
+            await Read(true);
+            var next = Assert.Single(await store.Repository.ReadOutbox(context, first.Sequence));
+            Assert.Equal([suffix.Value, suffix.Value, .. next.Commit.Envelopes.Select(e => e.Context.EmissionId.Value)],
+                delivered.ToArray());
+        });
+
+    static async Task WaitForCheckpoint(NpgsqlDataSource db, string schema, string name, long expected,
+        Task worker, CancellationToken ct)
+    {
+        await using var through = db.CreateCommand($"SELECT through FROM {schema}.meters_delivery WHERE subscriber=$1 AND subject='a'");
+        through.Parameters.AddWithValue(name);
+        do
+        {
+            await Task.Delay(30, ct);
+            if (worker.IsCompleted) await worker;
+        } while ((long?)await through.ExecuteScalarAsync(ct) != expected);
+    }
+
+    [Fact]
     public void ContractAndDuplicateChecksRunBeforeHosting()
     {
         var revision = meters.Event<Recorded>(recorded.Id, new("2"));
@@ -139,6 +346,56 @@ public sealed class PostgresWebhookTests
         var webhook = source.ToWebhook(new Uri("https://example.org"), (_, e) => e);
         var services = new ServiceCollection().AddPostgresWebhook(webhook, _ => throw new Exception());
         Assert.Throws<ArgumentException>(() => services.AddPostgresWebhook(webhook, _ => throw new Exception()));
+    }
+
+    [Fact]
+    public async Task AttemptSignsExactBytesWithTheRecipientCredentialAndRetainsIdentity()
+    {
+        await using var app = WebApplication.Create();
+        app.Urls.Add("http://127.0.0.1:0");
+        var requests = new ConcurrentQueue<(string Label, string Signature, string Id, byte[] Body)>();
+        app.MapPost("/", async (HttpContext ctx) =>
+        {
+            using var buffer = new MemoryStream();
+            await ctx.Request.Body.CopyToAsync(buffer);
+            var headers = ctx.Request.Headers;
+            requests.Enqueue((headers["X-Webhook-Key-Id"].ToString(), headers["X-Webhook-Signature"].ToString(),
+                headers["Idempotency-Key"].ToString(), buffer.ToArray()));
+            return Results.NoContent();
+        });
+        await app.StartAsync();
+        int calls = 0;
+        var hook = change.Subscribe("one", recorded).ToWebhook(new Uri(app.Urls.Single()), (id, e) =>
+        {
+            calls++;
+            return new { id, e.Delta, text = "café & tea" };
+        });
+        Assert.Throws<ArgumentNullException>(() => hook.SignWith(null!));
+        Assert.Throws<ArgumentException>(() => new WebhookSigningKey("bad\nheader", new byte[32]));
+        Assert.Throws<ArgumentException>(() => new WebhookSigningKey("id", new byte[31]));
+        var secret = RandomNumberGenerator.GetBytes(32);
+        var copy = secret.ToArray();
+        var first = hook.SignWith(new("a", secret));
+        Array.Clear(secret);
+        var next = RandomNumberGenerator.GetBytes(32);
+        var rotated = first.SignWith(new("b", next));
+        foreach (var sender in new[] { first, rotated, first, hook })
+            Assert.True(await sender.DeliverAsync(new("event"), new(1, 2), default));
+        Assert.Equal(4, calls);
+        var observed = requests.ToArray();
+        Assert.Equal(new[] { "a", "b", "a", "" }, observed.Select(r => r.Label));
+        foreach (var item in observed)
+        {
+            Assert.Equal("event", item.Id);
+            Assert.Equal(observed[0].Body, item.Body);
+            if (item.Label == "")
+                Assert.Empty(item.Signature);
+            else
+            {
+                using var verifier = new HMACSHA256(item.Label == "a" ? copy : next);
+                Assert.Equal("v1=" + Convert.ToHexStringLower(verifier.ComputeHash(item.Body)), item.Signature);
+            }
+        }
     }
 
     [Fact]
@@ -261,6 +518,72 @@ public sealed class PostgresWebhookTests
         });
 
     [PostgresRelationQueryCompilerTests.NativePostgresFact]
+    public Task HistoryRetainsBytesAndDoesNotMoveTheAutomaticCursor() =>
+        WithStore(async (db, schema, store) =>
+        {
+            using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+            var ct = deadline.Token;
+            await using var receiver = WebApplication.Create();
+            receiver.Urls.Add("http://127.0.0.1:0");
+            var calls = new ConcurrentQueue<(string Id, string Body)>();
+            receiver.MapPost("/", async (HttpContext ctx) =>
+            {
+                using var reader = new StreamReader(ctx.Request.Body);
+                calls.Enqueue((ctx.Request.Headers["Idempotency-Key"].ToString(), await reader.ReadToEndAsync()));
+                return calls.Count == 2 ? Results.StatusCode(503) : Results.NoContent();
+            });
+            await receiver.StartAsync(ct);
+            var changed = false;
+            var hook = change.Subscribe("consumer", recorded).ToWebhook(new Uri(receiver.Urls.Single()),
+                (id, fact) => new { id, fact.Start, changed });
+            var command = new PreparedEntityCommand<Meter, Change, Code>(change, store.Repository, new("lab", "one"),
+                (_, _) => ValueTask.FromResult(true));
+            await using var sender = WebApplication.Create();
+            sender.Urls.Add("http://127.0.0.1:0");
+            sender.MapCommand(command, c => c.Key, (meter, _) => Results.Ok(meter), "lab",
+                errors => errors.InvalidInput(Code.Invalid, "Invalid", "Positive only")
+                    .Conflict(Code.Limit, "Limit", "Too much").NotRejected(Code.Applied));
+            await sender.StartAsync(ct);
+            using var client = new HttpClient { BaseAddress = new Uri(sender.Urls.Single()) };
+            using var receipt = await client.PostAsJsonAsync("/a/change", new Change("one", 2), ct);
+            receipt.EnsureSuccessStatusCode();
+            async Task<long> Position()
+            {
+                await using var progress = db.CreateCommand($"SELECT through FROM {schema}.meters_delivery WHERE subscriber='consumer'");
+                return (long?)await progress.ExecuteScalarAsync(ct) ?? 0;
+            }
+            for (var pass = 0; pass < 2; pass++)
+            {
+                var history = new PostgresWebhookHistory(db, schema);
+                await history.InitializeAsync(ct);
+                await using var provider = new ServiceCollection().AddSingleton(history)
+                    .AddPostgresWebhook(hook, _ => store, historyRecipient: "alice").BuildServiceProvider();
+                var worker = provider.GetRequiredService<IHostedService>();
+                await worker.StartAsync(ct);
+                while (await Position() == 0) await Task.Delay(25, ct);
+                var position = await Position();
+                var id = new Cohesive.Execution.EmissionId(calls.First().Id);
+                Assert.Null(await history.RedeliverAsync("bob", id, ct));
+                Assert.Empty(await history.ReadAsync("bob", id, ct));
+                Assert.Null(await history.RedeliverAsync("alice", new("missing"), ct));
+                changed = true;
+                Assert.Equal(pass == 1, await history.RedeliverAsync("alice", id, ct));
+                var entries = await history.ReadAsync("alice", id, ct);
+                Assert.Equal(pass + 2, entries.Count);
+                Assert.Equal(entries.Count, entries.Select(x => x.Id).Distinct().Count());
+                Assert.False(entries[0].Manual);
+                Assert.Equal(WebhookAttemptOutcome.Acknowledged, entries[0].Outcome);
+                Assert.All(entries.Skip(1), entry => Assert.True(entry.Manual));
+                Assert.Equal(WebhookAttemptOutcome.Failed, entries[1].Outcome);
+                if (pass == 1) Assert.Equal(WebhookAttemptOutcome.Acknowledged, entries[2].Outcome);
+                Assert.Equal(position, await Position());
+                await worker.StopAsync(ct);
+            }
+            Assert.Equal(3, calls.Count);
+            Assert.Single(calls.Distinct());
+        });
+
+    [PostgresRelationQueryCompilerTests.NativePostgresFact]
     public Task OneReaderOwnsTheNameAndReplacementMustMatchTheRetainedBinding() =>
         WithStore(async (db, schema, store) =>
         {
@@ -298,6 +621,7 @@ public sealed class PostgresWebhookTests
             await original.StopAsync(ct);
 
             await Start(subscription.ToWebhook(new Uri("https://example.org/other"), (id, e) => e), conflict: true);
+            await Start(subscription.Where(e => e.Delta > 1).ToWebhook(destination, (id, e) => e), conflict: true);
             var otherEvent = meters.Event<Recorded>(new("other"), new("1"));
             await Start(change.Subscribe("customer", otherEvent).ToWebhook(destination, (id, e) => e), conflict: true);
             await Start(subscription.ToWebhook(destination, (id, e) => e, HttpStatusCode.OK), conflict: true);

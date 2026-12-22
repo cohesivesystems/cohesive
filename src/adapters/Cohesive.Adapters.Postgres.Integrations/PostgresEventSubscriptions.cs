@@ -21,7 +21,8 @@ public static class PostgresEventSubscriptions
     /// <param name="parallelism">Maximum concurrent subjects.</param>
     /// <returns>The running subscription until cancellation or a non-retryable error.</returns>
     /// <exception cref="ArgumentException">A required argument is absent or the entity does not match.</exception>
-    /// <exception cref="InvalidOperationException">Another reader owns the name or its persisted binding differs.</exception>
+    /// <exception cref="InvalidOperationException">Another reader owns the name, its persisted binding differs,
+    /// or the starting emission cannot be resolved within the declared scope and contract.</exception>
     public static Task SubscribeAsync<TEntity, TFact>(this PostgresCommandStore store,
         EntityEventSubscription<TEntity, TFact> subscription,
         Func<EmissionId, TFact, CancellationToken, Task<bool>> deliver,
@@ -30,20 +31,29 @@ public static class PostgresEventSubscriptions
     {
         Validate(store, subscription);
         ArgumentNullException.ThrowIfNull(deliver);
-        return store.RunSubscriptionAsync(new(subscription.Name, subscription.Contract),
+        return store.RunSubscriptionAsync(Binding(subscription),
             Handler(subscription, deliver), cancellationToken, parallelism);
     }
 
-    static Func<PostgresEntityOutboxEntry, CancellationToken, Task<bool>> Handler<TEntity, TFact>(
+    static PostgresCommandStore.Subscriber Binding<TEntity, TFact>(
+        EntityEventSubscription<TEntity, TFact> subscription, string? delivery = null)
+        where TEntity : notnull where TFact : notnull =>
+        new(subscription.Name, subscription.Contract, delivery, subscription.FilterFingerprint, subscription.StartAfter);
+
+    static Func<PostgresEntityOutboxEntry, int, CancellationToken, Task<bool>> Handler<TEntity, TFact>(
         EntityEventSubscription<TEntity, TFact> subscription,
         Func<EmissionId, TFact, CancellationToken, Task<bool>> deliver)
         where TEntity : notnull where TFact : notnull =>
-        async (entry, ct) =>
+        async (entry, first, ct) =>
         {
-            foreach (var envelope in entry.Commit.Envelopes)
+            var envelopes = entry.Commit.Envelopes;
+            for (var i = first; i < envelopes.Length; i++)
+            {
+                var envelope = envelopes[i];
                 if (subscription.TryRead(envelope, out var fact) &&
                     !await deliver(envelope.Context.EmissionId, fact, ct).ConfigureAwait(false))
                     return false;
+            }
             return true;
         };
 
@@ -57,7 +67,7 @@ public static class PostgresEventSubscriptions
     }
 
     /// <summary>Register one hosted sender. Resolve the prepared store before starting the host.</summary>
-    /// <remarks>Startup checks exclusive ownership and pins the contract, destination and acknowledgement.
+    /// <remarks>Startup checks the starting emission and exclusive ownership, then pins the consumer binding.
     /// After startup a permanent reader error stops this subscription and leaves unacknowledged work pending.</remarks>
     /// <typeparam name="TEntity">Source entity.</typeparam>
     /// <typeparam name="TFact">Committed payload.</typeparam>
@@ -65,16 +75,19 @@ public static class PostgresEventSubscriptions
     /// <param name="webhook">Typed consumer, transport and acknowledgement policy.</param>
     /// <param name="source">Resolve the store used for committing the producer commands.</param>
     /// <param name="parallelism">Maximum number of concurrent subjects.</param>
+    /// <param name="historyRecipient">Opt into durable history under this recipient. Register a singleton
+    /// PostgresWebhookHistory and initialize it before starting the host.</param>
     /// <returns>The same collection.</returns>
     /// <exception cref="ArgumentException">A required argument is missing, parallelism is invalid or the name is reused.</exception>
     public static IServiceCollection AddPostgresWebhook<TEntity, TFact>(this IServiceCollection services,
         WebhookDelivery<TEntity, TFact> webhook, Func<IServiceProvider, PostgresCommandStore> source,
-        int parallelism = 4) where TEntity : notnull where TFact : notnull
+        int parallelism = 4, string? historyRecipient = null) where TEntity : notnull where TFact : notnull
     {
         ArgumentNullException.ThrowIfNull(services);
         ArgumentNullException.ThrowIfNull(webhook);
         ArgumentNullException.ThrowIfNull(source);
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(parallelism);
+        if (historyRecipient is not null) ArgumentException.ThrowIfNullOrWhiteSpace(historyRecipient);
         var name = webhook.Subscription.Name;
         if (services.Any(d => d.ServiceType == typeof(Registration) && Equals(d.ServiceKey, name)))
             throw new ArgumentException($"Webhook subscriber '{name}' is already registered.", nameof(webhook));
@@ -83,9 +96,13 @@ public static class PostgresEventSubscriptions
         {
             var store = source(provider);
             Validate(store, webhook.Subscription);
-            var binding = new PostgresCommandStore.Subscriber(name, webhook.Subscription.Contract,
+            var binding = Binding(webhook.Subscription,
                 FormattableString.Invariant($"webhook/v1:{(int)webhook.Acknowledgement}:{webhook.Destination.AbsoluteUri}"));
-            var handler = Handler(webhook.Subscription, webhook.DeliverAsync);
+            Func<EmissionId, TFact, CancellationToken, Task<bool>> deliver = webhook.DeliverAsync;
+            if (historyRecipient is not null)
+                deliver = provider.GetRequiredService<PostgresWebhookHistory>().Bind(
+                    historyRecipient, store.BindingFingerprint(binding), webhook);
+            var handler = Handler(webhook.Subscription, deliver);
             return new Worker(name, provider.GetService<ILogger<Worker>>() ?? NullLogger<Worker>.Instance,
                 (bound, ct) => store.RunSubscriptionAsync(binding, handler, ct, parallelism, bound));
         });

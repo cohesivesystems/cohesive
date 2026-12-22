@@ -324,7 +324,7 @@ services.AddPostgresWebhook(webhook, sp => sp.GetRequiredService<PostgresCommand
 
 Supply the same prepared direct-command store that commits the state and outbox.
 The equivalent non-HTTP binding is `store.SubscribeAsync(subscription, deliver, cancellationToken)`.
-Each consumer starts at the first retained commit and resumes by name and subject.
+By default a consumer starts at the first retained commit and resumes by name and subject.
 Each active consumer uses one dedicated PostgreSQL session for an advisory lock and
 cursor writes. Use session-affine PostgreSQL connections. A competing reader fails
 at startup even in a different process. Different subjects can deliver concurrently.
@@ -336,6 +336,48 @@ only HTTP 204 acknowledges a delivery. Both are configurable in `ToWebhook`.
 A failed attempt leaves the entire commit pending for retry, including earlier acknowledged
 events in that commit. Keep projections deterministic across deployments and deduplicate
 at the receiver. A persistently unacknowledged event blocks later commits for that subject.
+
+### Start after an authorized event
+
+```csharp
+var readings = change.Subscribe("meter-export", recorded)
+    .After(new EmissionId(authorizedEventId))
+    .Where(reading => reading.Delta > 0);
+```
+
+Authorize the requested interval in the application before binding the reader.
+Use the original event ID from `Cohesive.Execution.EmissionId`. The position
+is exclusive across this source. Delivery includes later events in the same
+commit and continues with live commits. The boundary itself need not satisfy
+the predicate. Either order of `After` and `Where` has the same meaning.
+Only the reader interprets position. `TryRead` on an isolated envelope checks
+its contract and filter.
+
+The PostgreSQL reader looks up the indexed emission on each start, verifies
+the retained commit, authority, partition and exact event contract, then
+pins the position to the consumer name. Missing or mismatched events fail
+startup before delivery. Keep the boundary retained for the reader's lifetime.
+Per-subject acknowledgements resume beyond the boundary without initializing
+a cursor for every earlier subject. Changing, adding or removing the position
+on an already bound consumer requires a new consumer identity. Consumers
+without a position keep their existing binding.
+
+### Filter on the committed fact
+
+```csharp
+var increases = change.Subscribe("meter-increases", recorded)
+    .Where(reading => reading.Delta > 0);
+```
+
+Each `Where` adds a portable predicate to a new subscription. Multiple predicates
+must all match. The reader checks the recorded payload before projecting a webhook
+or invoking a typed handler. It never fetches current entity state. Excluded events
+advance the cursor without a delivery. A decoding or evaluation error leaves the
+commit pending. Unsupported expressions fail during declaration.
+
+The consumer binding includes the filter fingerprint. Changing or removing a filter
+requires a new consumer name and replays retained history. Unfiltered subscriptions
+keep their existing binding identity.
 
 ### Consumer identity and failure handling
 
@@ -359,3 +401,32 @@ fault after binding logs the subscriber and failure code and stops that reader.
 Fix the fault and restart the reader with the same binding. Manual subscriptions
 propagate errors to their callers. The lock protects checkpoint writes but cannot
 recall an HTTP request already sent during a disconnect.
+
+### Authenticate a webhook
+
+Bind each recipient's credential at startup. A signed binding uses the same subscription and cursor on a drained restart, including when the key changes.
+
+```csharp
+var signed = command.Subscribe(consumer, fact)
+    .ToWebhook(destination, (id, value) => new { eventId = id, value })
+    .SignWith(new WebhookSigningKey(keyId, Convert.FromBase64String(secret)));
+services.AddPostgresWebhook(signed, sp => sp.GetRequiredService<PostgresCommandStore>());
+```
+
+The sender sets `X-Webhook-Key-Id` and `X-Webhook-Signature` (v1= followed by lowercase hexadecimal HMAC-SHA256 over the exact body). Use a distinct random 32-byte key per destination. The receiver should verify the original bytes with its own active key, compare the signed event ID with Idempotency-Key and deduplicate before acknowledging. Headers and delivery time are outside the signed body.
+
+The credential belongs to the host. Keep secrets out of projections and consumer names. Drain old readers before changing keys and require the configured credential on every replica. Unsigned bindings remain available for existing deployments. Cursor ownership does not enforce a signing policy or synchronize rolling updates.
+
+### Retained attempts and targeted redelivery
+
+For an operator who needs to resend a previously acknowledged notification, bind one history per deployment and give each recipient a stable ID. Use the same recipient across distinct event subscriptions. One event can have only one route to a given recipient.
+
+```csharp
+services.AddSingleton(sp => new PostgresWebhookHistory(sp.GetRequiredService<NpgsqlDataSource>()));
+services.AddPostgresWebhook(signed, sp => sp.GetRequiredService<PostgresCommandStore>(),
+    historyRecipient: "dispatch");
+```
+
+Resolve the singleton and call `await history.InitializeAsync(ct)` before starting the host. After startup, authorize the operator and the recipient before calling `ReadAsync(recipient, emissionId, ct)` or `RedeliverAsync(recipient, emissionId, ct)`. Only a currently registered route with the original binding and an automatic acknowledgement can resend. A manual operation makes one attempt with the original bytes, original identity and current credential, independently of the automatic cursor. A failed manual attempt requires a new operator request.
+
+The journal commits intent before HTTP and outcome after HTTP. Unknown means either step of dispatch or reply recording could have been interrupted. The receiver must still deduplicate by emission ID. Retention begins when enabled. This facility keeps exact payloads and all attempts indefinitely, so restrict access to the schema and plan retention before deployment. It stores no signing keys. Use a separate journal schema for each deployment and remove access when retiring a subscription.
