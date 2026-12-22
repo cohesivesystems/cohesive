@@ -3,11 +3,19 @@ using System.Linq.Expressions;
 using System.Reflection;
 using Cohesive.Relations.Authoring;
 using Cohesive.Relations.IR;
+using static Cohesive.Relations.Execution.DifferentialExpressions;
 
 namespace Cohesive.Relations.Execution;
 
+/// <summary>Bind named aggregate projections independently of source update policy.</summary>
+public interface IDifferentialReports
+{
+    /// <summary>Bind ordered report columns to an exact positional constructor.</summary>
+    IncrementalReport<TResult> Report<TResult>(string name);
+}
+
 /// <summary>Serial execution of a persisted owner-replacement plan. All reports are bound at open.</summary>
-public sealed class DifferentialExecution<TOwner, T, TItem>
+public sealed class DifferentialExecution<TOwner, T, TItem> : IDifferentialReports
     where TOwner : notnull where T : class where TItem : class
 {
     readonly IncrementalRelation<TOwner, T> live;
@@ -176,6 +184,12 @@ public sealed class DifferentialExecution<TOwner, T, TItem>
         return Expression.Call(group, method, null, Expression.Lambda<Func<TItem, object?>>(value, item));
     }
 
+    static Expression Box(Expression value) => Expression.Convert(value, typeof(object));
+}
+
+// Authoring and execution must accept the same predicate domain.
+internal static class DifferentialExpressions
+{
     internal static Expression Test(Expr expr, ParameterExpression row, RelationQueryExpressionValueBinding binding)
     {
         if (expr is FieldExpr flag && Field(flag, row, binding) is { Type: var type } boolean && type == typeof(bool))
@@ -230,6 +244,5 @@ public sealed class DifferentialExecution<TOwner, T, TItem>
     internal static bool Scalar(Type t) => t == typeof(string) || t == typeof(int) || t == typeof(long)
         || t == typeof(bool) || t == typeof(Guid);
 
-    static Expression Box(Expression value) => Expression.Convert(value, typeof(object));
-    static ArgumentException Invalid(string reason) => new("Invalid differential plan — " + reason);
+    internal static ArgumentException Invalid(string reason) => new("Invalid differential plan — " + reason);
 }

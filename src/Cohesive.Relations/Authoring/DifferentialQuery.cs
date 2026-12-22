@@ -4,9 +4,10 @@ using Cohesive.Relations.IR;
 namespace Cohesive.Relations.Authoring;
 
 /// <summary>Map typed property selectors to bound paths in a portable differential plan.</summary>
-public sealed class DifferentialQuery<T, TItem> where T : class where TItem : class
+public sealed partial class DifferentialQuery<T, TItem> where T : class where TItem : class
 {
     readonly RelationQueryExpressionAuthoring query = RelationQuery.Expression();
+    RelationClock? clock;
     internal readonly RelationQueryExpressionBoundNode<SourceQueryNode, T> Root;
     internal readonly RelationQueryExpressionValueBinding<TItem> Child;
 
@@ -50,17 +51,23 @@ public sealed class DifferentialQuery<T, TItem> where T : class where TItem : cl
         Expression<Func<T, IReadOnlyList<TItem>>> items, DifferentialGroup[] groups,
         Func<RelationClock, Expression<Func<T, bool>>>? membership = null) where TOwner : notnull
     {
+        return Build(Row(owner), Row(items), groups, membership);
+    }
+
+    DifferentialPlan Build(FieldExpr owner, FieldExpr items, DifferentialGroup[] groups,
+        Func<RelationClock, Expression<Func<T, bool>>>? membership)
+    {
         var source = new SourceQueryNode(Root.Node.Id, Root.Binding.Id, Root.Binding.Shape!.Value);
         DifferentialClock? time = null;
         if (membership != null)
         {
-            var clock = query.Clock();
+            clock ??= query.Clock();
             var active = Root.Where(membership(clock));
             var filter = active.Node.Owner!.WindowFilter(active.Node, Root.Binding.Id);
             time = new(new ParameterExpr(clock.Parameter.Id.Value), filter);
         }
         var expand = new ExpandCollectionQueryNode(new("items"), time?.Filter.Id ?? source.Id,
-            Row(items), Child.Id, Child.Type, Child.Shape);
-        return new(1, source, Row(owner), time, expand, [.. groups]);
+            items, Child.Id, Child.Type, Child.Shape);
+        return new(1, source, owner, time, expand, [.. groups]);
     }
 }

@@ -5,7 +5,7 @@ using Cohesive.Relations.IR;
 namespace Cohesive.Relations.Execution;
 
 /// <summary>Compile a timed, owner-partitioned winner plan into one clock and incremental report branches.</summary>
-public sealed class LatestDifferentialExecution<TOwner, TId, T, TItem>
+public sealed class LatestDifferentialExecution<TOwner, TId, T, TItem> : IDifferentialReports
     where TOwner : notnull where TId : notnull where T : class where TItem : class
 {
     readonly Func<T, TOwner> owner;
@@ -20,7 +20,7 @@ public sealed class LatestDifferentialExecution<TOwner, TId, T, TItem>
         ArgumentNullException.ThrowIfNull(plan);
         if (plan.Version != 2 || plan.LatestBy is not { Key: FieldExpr id } order ||
             !Enum.IsDefined(order.Direction) || !Enum.IsDefined(order.NullPlacement) ||
-            !DifferentialExecution<TOwner, T, TItem>.Scalar(typeof(TId)))
+            !DifferentialExpressions.Scalar(typeof(TId)))
             throw new ArgumentException("Expected a version 2 plan with a scalar candidate id.", nameof(plan));
 
         var schema = new DifferentialQuery<T, TItem>();
@@ -28,7 +28,7 @@ public sealed class LatestDifferentialExecution<TOwner, TId, T, TItem>
             ?? throw new ArgumentException("Winner selection requires a clock.", nameof(plan));
         var source = schema.Root.Binding;
         var row = Expression.Parameter(typeof(T));
-        var field = DifferentialExecution<TOwner, T, TItem>.Field(id, row, source);
+        var field = DifferentialExpressions.Field(id, row, source);
         if (field.Type != typeof(TId))
             throw new ArgumentException("Candidate id type does not match the field.", nameof(plan));
         candidate = Expression.Lambda<Func<T, TId>>(field, row).Compile();
@@ -46,7 +46,7 @@ public sealed class LatestDifferentialExecution<TOwner, TId, T, TItem>
                     throw new ArgumentException("Duplicate report name " + report.Name, nameof(plan));
 
             var eligible = group.Eligible == null ? null : Expression.Lambda<Func<T, bool>>(
-                DifferentialExecution<TOwner, T, TItem>.Test(group.Eligible, row, source), row).Compile();
+                DifferentialExpressions.Test(group.Eligible, row, source), row).Compile();
             winners.Select((key, winner) =>
             {
                 if (winner == null) branch.Remove(key);
