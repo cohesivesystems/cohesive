@@ -87,11 +87,7 @@ impl Computation<sqlx::PgPool> for Confirmation<'_> {
         let key = runtime.mailbox_key(self.id, role)?;
         // Serialize admission before mailbox and subject locks. This also
         // fences an absent first mailbox and protects the installed binding.
-        sqlx::query_scalar::<_, Json>("SELECT pin FROM cohesive.deployment FOR UPDATE")
-            .fetch_one(&mut **tx)
-            .await
-            .map_err(database)?;
-        app.inspect_transaction(tx).await?.verify()?;
+        app.lock_participant(tx).await?;
         let current = journal::read(tx, &key, true).await?;
         let prior = current.as_ref().map(|r| r.digest.clone());
         let (mut mailbox, changed) =
@@ -159,6 +155,60 @@ impl Computation<sqlx::PgPool> for Confirmation<'_> {
 }
 
 impl PostgresApplication {
+    // Both inbox and workflow publication take the deployment fence
+    // before locking either the invocation or its mailbox.
+    pub(super) async fn lock_participant(
+        &self,
+        tx: &mut Transaction<'static, Postgres>,
+    ) -> Result<()> {
+        sqlx::query_scalar::<_, Json>("SELECT pin FROM cohesive.deployment FOR UPDATE")
+            .fetch_one(&mut **tx)
+            .await
+            .map_err(database)?;
+        self.inspect_transaction(tx).await?.verify()
+    }
+
+    #[cfg(unix)]
+    pub(super) async fn stage_exchange(
+        &self,
+        tx: &mut Transaction<'static, Postgres>,
+        instance: &str,
+        contract: &Target,
+        payload: &Json,
+        emission: &str,
+    ) -> Result<Option<()>> {
+        let receiver = self.receiver()?;
+        let runtime = &receiver.runtime;
+        let role = &receiver.role;
+        let (method, request): (String, String) = sqlx::query_as(
+            "SELECT workflow,request_id FROM cohesive.invocations WHERE instance=$1",
+        )
+        .bind(instance)
+        .fetch_one(&mut **tx)
+        .await
+        .map_err(database)?;
+        let (origin, key, position, source): (String, String, u64, String) =
+            serde_json::from_str(&request).map_err(|_| "participant.invalidOrigin")?;
+        if origin != "participant" || method != source || receiver.workflow(&method).is_none() {
+            return Err("participant.invalidOrigin".into());
+        }
+        let current = journal::read(tx, &key, true)
+            .await?
+            .ok_or("participant.missingMailbox")?;
+        let digest = current.digest.clone();
+        let (id, mut mailbox) = runtime.admitting_mailbox(role, &key, current)?;
+        let Some(intent) =
+            mailbox.workflow_reply(position, instance, contract, payload, emission)?
+        else {
+            // The next turn is gone. Roll back the step and let the worker
+            // record a definitive failure instead of retrying it forever.
+            return Ok(None);
+        };
+        runtime.program.stage(&id, role, &mut mailbox, intent)?;
+        journal::save(tx, &key, Some(digest), runtime.confirmed_record(&mailbox)?).await?;
+        Ok(Some(()))
+    }
+
     // The protocol authenticates an occurrence, never a successor. Hold the
     // exact live registration through publication and reuse the workflow's
     // own clock, guard, duplicate policy and bounded arbitration.

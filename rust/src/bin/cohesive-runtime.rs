@@ -91,6 +91,16 @@ async fn main() -> Result<(), String> {
             println!("{}", pg.confirm_participant(id, &input).await?);
             return Ok(());
         }
+        #[cfg(unix)]
+        [cmd, path] if cmd == "install-effects" => {
+            let pg =
+                database::connect(cohesive_host::PostgresDeployment::load(&read_file(path)?)?)?;
+            pg.install_effects(&read_delivery(
+                cohesive_host::ProtocolRuntime::REQUEST_LIMIT,
+            )?)
+            .await?;
+            return Ok(());
+        }
         [cmd, path] if cmd == "dispatch-pending" => {
             let pg =
                 database::connect(cohesive_host::PostgresDeployment::load(&read_file(path)?)?)?;

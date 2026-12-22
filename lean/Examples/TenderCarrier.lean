@@ -16,7 +16,7 @@ def Bid := entitySchema "carrier/bid" 1 {
 def Price := shape { cents : integer }
 
 /-- The workflow addresses the existing tender. -/
-def Review := shape { bid : text }
+def Review := shape { bid : text, cents : integer }
 
 /-- Repeated offers can be declined by the domain independently of transport retries. -/
 def Decision := enum "carrier/decision" 1 { ok, declined }
@@ -47,11 +47,20 @@ def bids := entityModule Bid {
   queries := [status]
 }
 
-/-- Start pricing work for a tender. -/
+/-- Review the quote and stage an immediate response to the broker.
+A successful local return says nothing about coordinator acceptance. -/
 def reviewBid : Workflow Review Decision :=
-  workflow "carrier/review" 1 fun input => do
-    require call markReview(input.bid) {} else .declined
-    return .ok
+  let w : Workflow Review Decision := workflow "carrier/review" 2 fun input => do
+    require call markReview(input.bid) {} else do
+      send Freight.decline { reason := "Already reviewing" }
+      return .declined
+    ifBound 20000 <= input.cents && input.cents <= 100000000 then do
+      send Freight.counter { cents := input.cents + 1000 }
+      return .ok
+    else do
+      send Freight.decline { reason := "Outside pricing range" }
+      return .declined
+  { w with durability := .required }
 
 /-- The carrier owns one public read and private handlers. -/
 def app : Application where
@@ -90,7 +99,7 @@ def participant (name : String) : Except String (Conversation.ExternalParticipan
 /-- Both reactions are independent obligations of an accepted offer. -/
 def reactions : List Reaction := [
   onMessage Freight.offer as quote call recordOffer(quote.instanceId) { cents := quote.cents },
-  onMessage Freight.offer as quote start reviewBid { bid := quote.instanceId }]
+  onMessage Freight.offer as quote start reviewBid { bid := quote.instanceId, cents := quote.cents }]
 
 /-- Enroll bids before receiving offers. -/
 def setup : Infrastructure where

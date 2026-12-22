@@ -485,6 +485,14 @@ private def step (instruction : Continuation → IR.Process.Effect) : Script i r
     let next ← edge (k ()) (label ++ "_next")
     return (label, .effect (instruction next))⟩
 
+/-- Publish through the participant mailbox. No workflow input can
+supply a conversation address, ticket, emission identity or credentials. -/
+def sendExchange (target sender receiver : Ref) (fields : Shape) (args : IR.Process.Arguments) :
+    Script i r Unit :=
+  ⟨fun k label => do
+    let next ← edge (k ()) (label ++ "_next")
+    return (label, .sendExchange target sender receiver fields args next)⟩
+
 /-- Record a durable cut before the next statement. -/
 def checkpoint : Script i r Unit := step .durableCut
 

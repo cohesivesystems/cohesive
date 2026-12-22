@@ -1513,9 +1513,24 @@ admission commit together. Drive admitted workflows separately.
 ```sh
 printf '%s\n' '{"bids":[{"id":"demo"}]}' > bids.json
 COHESIVE_SETUP=1 cohesive-runtime seed tendercarrier.cohesive bids.json
+cohesive-runtime install-effects tendercarrier.cohesive <<'JSON'
+{"maxAttempts":1,"initialDelayMs":1,"maxDelayMs":1,"retryable":[]}
+JSON
+cohesive-runtime participant tender-carrier.cohesive sync demo tendercarrier.cohesive
+cohesive-runtime dispatch-pending tendercarrier.cohesive
+cohesive-runtime participant tender-carrier.cohesive inbox demo
 cohesive-runtime participant tender-carrier.cohesive sync demo tendercarrier.cohesive
 cohesive-runtime dispatch-pending tendercarrier.cohesive
 ```
+
+The first dispatch stages the 21,000-cent counteroffer in the mailbox.
+Sync sends it to the coordinator. The second dispatch replays the receipt
+and records the local workflow result. The last two commands can run in
+either order. `install-effects` takes a fixed workflow effect policy on
+standard input. Run it after database setup and before the first admission.
+The policy installs the workflow journal. Participant sync owns transport
+retries independently. The updated carrier deployment needs a new
+installation or an explicit migration from the old program pin.
 
 For continuous operation replace `sync demo` with `follow demo 1000`.
 The process makes one attempt at a time, sleeps for the specified positive
@@ -1623,6 +1638,9 @@ coordinator() {
 carrier() {
   COHESIVE_RESOURCE_carrier="$CARRIER_URL" cohesive-runtime "$@"
 }
+carrier install-effects /tmp/carrier.cohesive <<'JSON'
+{"maxAttempts":1,"initialDelayMs":1,"maxDelayMs":1,"retryable":[]}
+JSON
 coordinator start t1 10
 coordinator send t1 freight/broker <<'JSON'
 {"input":{"message":{"flow":{"id":"tender/offer","revision":1},"id":"quote","payload":{"cents":20000},"sender":{"id":"freight/broker","revision":1}}},"ticket":{"instanceId":"t1","position":0,"protocol":{"id":"freight/tender","revision":1}},"timeMs":20}
@@ -1633,6 +1651,10 @@ carrier protocol /tmp/carrier-protocol.cohesive request t1 freight/carrier |
   carrier receive /tmp/carrier.cohesive t1
 carrier dispatch-pending /tmp/carrier.cohesive
 carrier protocol /tmp/carrier-protocol.cohesive inbox t1 freight/carrier
+carrier protocol /tmp/carrier-protocol.cohesive request t1 freight/carrier |
+  coordinator exchange t1 freight/carrier 40 |
+  carrier receive /tmp/carrier.cohesive t1
+carrier dispatch-pending /tmp/carrier.cohesive
 ```
 
 The pipe stands in for authenticated transport. A host must authorize
@@ -1642,7 +1664,10 @@ inbox prefix, the bid's price and command receipt, and a review invocation.
 Its first `settlements` group contains the decision and workflow ID.
 A single active worker can call `dispatch-pending` repeatedly to execute
 admitted work. It prints `false` when there is no pending work. Review
-sets `reviewing` later and does not alter the original settlement.
+sets `reviewing` later and does not alter the original settlement. The
+[workflow response](../lean/design/Protocols.md#respond-from-the-admitted-workflow)
+and its journal receipt share the next commit. A late offer acknowledgement
+cannot clear that pending response.
 
 If a local write fails, retry the same reply. After an ambiguous commit,
 inspect the mailbox or resubmit the reply before staging a new intent.

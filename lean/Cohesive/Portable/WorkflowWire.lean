@@ -95,6 +95,8 @@ inductive Flow (Next : Type) where
   | «return» : String → Flow Next
   /-- Authored failure token. -/
   | fail : String → Flow Next
+  /-- Stage a reply for the conversation that admitted this workflow. -/
+  | sendExchange : ExchangePort → Arguments → Continuation → Flow Next
   /-- Project a present result onto the success edge or exit on absence. -/
   | performInto : Task → Option String → Continuation → String → Flow Next
   /-- Branch on the operation decision. -/

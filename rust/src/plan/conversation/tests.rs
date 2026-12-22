@@ -172,3 +172,70 @@ fn exchange_frame_limits_apply_before_publication() {
     let cursor = p.start(&"t".repeat(REPLY_LIMIT / 2), 10).unwrap();
     assert_eq!(p.check_views(&cursor).unwrap_err(), "protocol.oversize");
 }
+
+#[cfg(unix)]
+#[test]
+fn workflow_spends_only_its_own_turn_and_preserves_typed_address() {
+    let f: Json = serde_json::from_str(include_str!("../mailbox_vectors.json")).unwrap();
+    let program = load(&f["program"]).unwrap();
+    let mut mailbox: Mailbox = exact(&f["cases"][7]["before"]).unwrap();
+    mailbox.pending = None;
+    mailbox.settlements = Some(vec![vec![json!({"workflow":"review"})]]);
+    let view = &mut mailbox.latest.as_mut().unwrap().view;
+    let counter = view.send[0].clone();
+    let decline = view.send[1].clone();
+    let address = Box::new(ReplyRoute {
+        protocol: program.target.clone(),
+        message: counter.clone(),
+        registration: "wait-1".into(),
+    });
+    let Input::Message(request) = &mut view.messages[0].input else {
+        panic!()
+    };
+    request.reply_to = Some(address.clone());
+    let payload = json!({"cents":21000});
+    assert!(
+        mailbox
+            .workflow_reply(0, "other", &counter, &payload, "e")
+            .is_err()
+    );
+    let response = mailbox
+        .workflow_reply(0, "review", &counter, &payload, "e")
+        .unwrap()
+        .unwrap();
+    let Input::Message(message) = &response.input else {
+        panic!()
+    };
+    assert_eq!(message.in_reply_to, Some(address));
+    let alternative = mailbox
+        .workflow_reply(0, "review", &decline, &json!({"reason":"margin"}), "e")
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        alternative.input,
+        Input::Message(Message {
+            in_reply_to: None,
+            ..
+        })
+    ));
+    assert!(
+        program
+            .stage("t1", "freight/carrier", &mut mailbox, response)
+            .unwrap()
+    );
+    mailbox
+        .latest
+        .as_mut()
+        .unwrap()
+        .view
+        .ticket
+        .as_mut()
+        .unwrap()
+        .position += 1;
+    assert!(
+        mailbox
+            .workflow_reply(0, "review", &counter, &payload, "e")
+            .unwrap()
+            .is_none()
+    );
+}

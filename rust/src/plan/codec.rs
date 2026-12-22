@@ -1676,6 +1676,15 @@ pub(in crate::plan) mod process {
 
     #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
     #[serde(deny_unknown_fields)]
+    pub(crate) struct ExchangePort {
+        pub(in crate::plan) target: Target,
+        pub(in crate::plan) sender: Target,
+        pub(in crate::plan) receiver: Target,
+        pub(in crate::plan) fields: Shape,
+    }
+
+    #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
     pub(crate) enum Arg {
         #[serde(rename = "bound")]
         Bound(ValuePath),
@@ -1770,6 +1779,12 @@ pub(in crate::plan) mod process {
         Rollback(String, Box<Self>),
         #[serde(rename = "saga")]
         Saga(Isolation, Box<Self>, Isolation, Box<Self>, Box<Self>),
+        #[serde(rename = "sendExchange")]
+        SendExchange(
+            ExchangePort,
+            std::collections::BTreeMap<String, Arg>,
+            Continuation,
+        ),
         #[serde(rename = "forEachPartition")]
         ForEachPartition {
             work: Box<Partitions>,

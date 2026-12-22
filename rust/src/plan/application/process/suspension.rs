@@ -2,6 +2,7 @@
 //! Only a checked recurrence can revisit a continuation.
 use super::*;
 use crate::plan::application::check_target;
+use crate::plan::codec::process::ExchangePort;
 use crate::plan::codec::process::{AwaitSource, Continuation, Outcome};
 #[cfg(all(feature = "databases", unix))]
 use crate::plan::journal::{Action as Observation, Pending, WaitObservation};
@@ -23,6 +24,14 @@ impl Prepared {
                 }
             }
             None
+        })
+    }
+
+    #[cfg(feature = "databases")]
+    pub(crate) fn exchanges(&self) -> impl Iterator<Item = &ExchangePort> {
+        self.external_nodes().filter_map(|node| match node {
+            External::Exchange { port, .. } => Some(port),
+            _ => None,
         })
     }
 
@@ -69,6 +78,7 @@ impl Prepared {
                 } => calls.push((contract, Some((schema, &self.input, yes.reply.as_ref())))),
                 External::Publish { contract, .. } => calls.push((contract, None)),
                 External::Transfer(_)
+                | External::Exchange { .. }
                 | External::Send { .. }
                 | External::Reply(_)
                 | External::Match(_)
@@ -87,6 +97,11 @@ pub(super) enum External {
     Transfer(String),
     Match(selection::Plan),
     Reply(inbound::Reply),
+    Exchange {
+        port: ExchangePort,
+        fields: Vec<Operand>,
+        next: String,
+    },
     Send {
         contract: Target,
         address: usize,
@@ -344,6 +359,16 @@ pub(super) fn validate(
                         return Err("recurrence must own the serial entry".into());
                     }
                     External::Match(plan) => plan.link(&available, &mut catalog, follow)?,
+                    External::Exchange { port, fields, next } => {
+                        if !matches!(blocks.get(next), Some(Node::Exit { failed: false, .. })) {
+                            return Err("participant.expectedReturn".into());
+                        }
+                        for arg in fields {
+                            arg.expr.link(&available, input, arg.kind.clone())?;
+                        }
+                        check_target(&port.target)?;
+                        follow(next, available)?;
+                    }
                     External::Send { payload, next, .. } => {
                         let (Kind::Object(shape), _, _) = available.resolve(payload)? else {
                             return Err("expected bound signal record".into());
@@ -428,7 +453,9 @@ impl<'a> Request<'a> {
                 }
                 Node::External(effect) => match effect.as_ref() {
                     External::Transfer(target) => follow(target, earliest),
-                    External::Send { next, .. } => follow(next, earliest),
+                    External::Exchange { next, .. } | External::Send { next, .. } => {
+                        follow(next, earliest)
+                    }
                     External::Reply(reply) => follow(&reply.next, earliest),
                     External::Partitions(plan) => {
                         follow(&plan.completed, earliest);
@@ -532,18 +559,10 @@ impl<'a> Request<'a> {
                             return Ok(Activation::Finished((outcome, *failed)));
                         }
                         Decision::Cut(label, checkpoint) => {
-                            let Some(((prefix, Saved::Repeat(saved)), rest)) =
-                                journal.saved.split_first()
-                            else {
-                                if !journal.saved.is_empty() {
-                                    return Err(invalid("expected recurrence history".into()));
-                                }
-                                return Ok(Activation::Repeat(checkpoint));
-                            };
-                            if *prefix != (journal.position)() || *saved != checkpoint {
-                                return Err(invalid("divergent recurrence history".into()));
+                            let publication = Publication::Repeat(checkpoint);
+                            if !journal.replayed(&publication).map_err(invalid)? {
+                                return Ok(Activation::Publish(publication));
                             }
-                            journal.saved = rest;
                             // The next body execution owns a disjoint receipt range.
                             frame.base += self.program.steps.len();
                             label
@@ -553,6 +572,20 @@ impl<'a> Request<'a> {
                         .enter(plan, &self.program.steps, &mut frame)
                         .map_err(invalid)?;
                     node = &self.program.blocks[target];
+                    continue;
+                }
+                External::Exchange { port, fields, next } => {
+                    let row = fields
+                        .iter()
+                        .map(|arg| arg.expr.eval(frame.results.row(), &self.input))
+                        .collect::<Check<Row>>()
+                        .map_err(invalid)?;
+                    let payload = inbound::record(&port.fields, &row).map_err(invalid)?;
+                    let publication = Publication::Exchange(port.target.clone(), payload);
+                    if !journal.replayed(&publication).map_err(invalid)? {
+                        return Ok(Activation::Publish(publication));
+                    }
+                    node = &self.program.blocks[next];
                     continue;
                 }
                 External::Send {
@@ -576,33 +609,19 @@ impl<'a> Request<'a> {
                         shape: *shape.clone(),
                         payload,
                     };
-                    let Some(((prefix, Saved::Send(prior)), rest)) = journal.saved.split_first()
-                    else {
-                        if !journal.saved.is_empty() {
-                            return Err(invalid("expected signal handoff".into()));
-                        }
-                        return Ok(Activation::Send(Box::new(signal)));
-                    };
-                    if *prefix != (journal.position)() || **prior != signal {
-                        return Err(invalid("divergent signal history".into()));
+                    let publication = Publication::Signal(Box::new(signal));
+                    if !journal.replayed(&publication).map_err(invalid)? {
+                        return Ok(Activation::Publish(publication));
                     }
-                    journal.saved = rest;
                     node = &self.program.blocks[next];
                     continue;
                 }
                 External::Reply(reply) => {
                     let envelope = reply.emit(&mut frame.results).map_err(invalid)?;
-                    let Some(((prefix, Saved::Reply(prior)), rest)) = journal.saved.split_first()
-                    else {
-                        if !journal.saved.is_empty() {
-                            return Err(invalid("expected issued reply".into()));
-                        }
-                        return Ok(Activation::Reply(envelope));
-                    };
-                    if *prefix != (journal.position)() || *prior != envelope {
-                        return Err(invalid("divergent reply history".into()));
+                    let publication = Publication::Reply(envelope);
+                    if !journal.replayed(&publication).map_err(invalid)? {
+                        return Ok(Activation::Publish(publication));
                     }
-                    journal.saved = rest;
                     node = &self.program.blocks[&reply.next];
                     continue;
                 }
@@ -764,24 +783,20 @@ pub(crate) struct Signal {
 
 #[cfg(all(feature = "databases", unix))]
 pub(crate) enum Activation<'a> {
-    Send(Box<Signal>),
+    Publish(Publication),
     Children(Box<ChildRound>),
     Yield,
-    Repeat(Json),
     Finished((&'a str, bool)),
     Suspend(Box<Pending>),
     Match(MatchPlan),
-    Reply(Json),
     Wait(Wait<i64>, bool),
 }
 
 #[cfg(all(feature = "databases", unix))]
 pub(crate) enum Saved {
-    Send(Box<Signal>),
-    Repeat(Json),
+    Published(Publication),
     Call(Box<Pending>, Observation),
     Match(MatchPlan, String, Snapshot),
-    Reply(Json),
     Wait(Wait<i64>, bool, WaitObservation),
 }
 
@@ -792,4 +807,39 @@ pub(crate) struct Serial<'a> {
     pub(crate) saved: &'a [(usize, Saved)],
     pub(crate) recorded: usize,
     pub(crate) position: &'a (dyn Fn() -> usize + Sync),
+}
+
+// A local publication and its replay evidence have the same semantics.
+// The database adapter owns encoding and the transaction that makes the
+// specific handoff visible. No transport call is part of this step.
+#[cfg(all(feature = "databases", unix))]
+#[derive(PartialEq, Eq)]
+pub(crate) enum Publication {
+    Repeat(Json),
+    Reply(Json),
+    Signal(Box<Signal>),
+    Exchange(Target, Json),
+}
+
+#[cfg(all(feature = "databases", unix))]
+impl Serial<'_> {
+    // Only an exhausted history permits publishing a fresh effect.
+    fn replayed(&mut self, expected: &Publication) -> Check<bool> {
+        let Some(((prefix, prior), rest)) = self.saved.split_first() else {
+            return Ok(false);
+        };
+        if *prefix != (self.position)()
+            || !matches!(prior,Saved::Published(saved) if saved==expected)
+        {
+            return Err(match expected {
+                Publication::Exchange(..) => "divergent protocol history",
+                Publication::Signal(_) => "divergent signal history",
+                Publication::Reply(_) => "divergent reply history",
+                Publication::Repeat(_) => "divergent recurrence history",
+            }
+            .into());
+        }
+        self.saved = rest;
+        Ok(true)
+    }
 }

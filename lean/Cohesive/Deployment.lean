@@ -660,6 +660,8 @@ private def Deployment.prepareFlows (d : Deployment) : Except String (List FlowP
   for route in plan.routes, binding in d.flows do
     let decl := route.flow.declaration
     let .definition _ operation := decl.destination | throw "missing flow destination"
+    if (plan.graph.outgoing decl.destination).any (·.use matches .stages _) then
+      throw "participant.exclusiveStart"
     if route.mapping.key.isNone && (d.infrastructure.processes matches .hostLocal) then
       throw s!"{decl.target.id}: flow workflow requires durable admission"
     plans := plans.push (⟨decl.target, route.composition.relation.source, decl.requires,
@@ -973,6 +975,9 @@ def Deployment.exportVerified (d : Deployment) : IO Unit := do
   let spec ← IO.ofExcept d.prepare
   let infra := spec.infrastructure
   let (linked, program) ← d.application.verifiedDeployment
+  if spec.participant?.isNone && linked.workflows.any (fun w => !w.definition.continuations.isEmpty) then
+    let graph ← IO.ofExcept (InteractionGraph.derive linked)
+    if graph.edges.any (·.use matches .stages _) then throw (IO.userError "participant.unbound")
   for p in infra.placements do
     if infra.coordinator?.any (·.connection == p.resource) then continue
     let actual := linked.queries.toList.filterMap fun q =>

@@ -154,6 +154,47 @@ impl Program {
                 method,
             });
         }
+        // A terminal response consumes only the immediate successor of
+        // its own admitting exchange. Check even untaken workflow arms.
+        for (slot, op) in app.ops.iter().enumerate() {
+            let Action::Workflow(w) = &op.action else {
+                continue;
+            };
+            for port in w.exchanges() {
+                let d = self
+                    .directions
+                    .get(&port.target)
+                    .ok_or("participant.unknownMessage")?;
+                if d.sender != *role
+                    || d.sender != port.sender
+                    || d.receiver != port.receiver
+                    || d.fields != port.fields
+                {
+                    return Err("participant.wrongDirection".into());
+                }
+                let mut starts = out.iter().filter(|r| r.start() == Some(slot)).peekable();
+                if starts.peek().is_none() {
+                    return Err("participant.missingStart".into());
+                }
+                for start in starts {
+                    for (incoming, next) in self.phases.values().flat_map(|p| &p.choices) {
+                        if incoming != &start.direction {
+                            continue;
+                        }
+                        let Next::Enter { phase } = next else {
+                            return Err("participant.noReplyTurn".into());
+                        };
+                        if !self.phases[phase]
+                            .choices
+                            .iter()
+                            .any(|(id, _)| id == &port.target)
+                        {
+                            return Err("participant.noReplyTurn".into());
+                        }
+                    }
+                }
+            }
+        }
         Ok(out)
     }
 }

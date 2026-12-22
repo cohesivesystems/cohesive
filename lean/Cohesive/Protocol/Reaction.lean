@@ -158,6 +158,26 @@ def ParticipantBinding.lower (b : ParticipantBinding) (app : Application) (resou
           (route matches .reply) || (other matches .reply))) then
         throw s!"{r.location}: participant.ambiguousReply"
     plans := plans.push plan
+  -- This profile grants the immediate next turn, never a later occurrence
+  -- of the same exchange. Check every start and every possible send branch.
+  for edge in graph.edges do
+    let .stages port := edge.use | continue
+    let .definition .workflow op := edge.origin | throw "participant.invalidSender"
+    if linked.endpoints.any (·.target == op) then throw "participant.exclusiveStart"
+    let some d := b.protocol.directions.find? (·.target == port.target)
+      | throw "participant.unknownMessage"
+    unless d.sender == b.role && port.sender == d.sender && port.receiver == d.receiver &&
+        port.fields == d.fields do throw "participant.wrongDirection"
+    let starts := plans.filter (fun p => p.operation == op && p.resume?.isNone && p.key?.isNone)
+    if starts.isEmpty then throw "participant.missingStart"
+    for start in starts do
+      for phase in b.protocol.phases do
+        for (incoming, outcome) in phase.choices do
+          if incoming != start.message then continue
+          let .enter next := outcome | throw "participant.noReplyTurn"
+          unless b.protocol.phases.any (fun p =>
+              p.name == next && p.choices.any (·.1 == port.target)) do
+            throw "participant.noReplyTurn"
   return ⟨Lean.toJson b.protocol, b.role, plans.toList⟩
 
 open Lean

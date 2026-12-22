@@ -321,6 +321,22 @@ impl PostgresDeployment {
                 plan,
             )?);
         }
+        for (slot, op) in app.ops.iter().enumerate() {
+            if matches!(&op.action,super::Action::Workflow(w) if w.exchanges().next().is_some()) {
+                if binding.participant.is_none() {
+                    return Err("participant.unbound".into());
+                }
+                if app.lines.values().any(|s| *s == slot)
+                    || app.routes.iter().any(|r| r.operation == slot)
+                    || binding
+                        .destinations
+                        .values()
+                        .any(|f| f.sink.operation == slot)
+                {
+                    return Err("participant.exclusiveStart".into());
+                }
+            }
+        }
         if binding.uses_journal() && app.ops.iter().any(|op| {
             matches!(&op.action, super::Action::Workflow(w) if w.atomic_isolation.is_some())
         }) {

@@ -12,7 +12,7 @@ import select
 import subprocess
 import tempfile
 
-from participant_application import ROOT, package, temporary_postgres
+from participant_application import EFFECT_POLICY, ROOT, package, temporary_postgres
 
 TARGET = ROOT / "rust/target"
 HOST = TARGET / "release/cohesive-runtime"
@@ -106,6 +106,7 @@ def qualify(tmp, authority, pg, sql):
     seed = tmp / "seed.json"
     seed.write_text(json.dumps({"bids": [{"id": "t1"}]}))
     run(local["carrier"] | {"COHESIVE_SETUP": "1"}, "seed", APP, seed)
+    run(local["carrier"], "install-effects", APP, body=EFFECT_POLICY)
     for instance in ("t1", "t2"):
         run(authority, "protocol", AUTHORITY, "start", instance, "10")
 
@@ -165,8 +166,20 @@ def qualify(tmp, authority, pg, sql):
         assert sql("SELECT body->>'offered' FROM cohesive.entities") == "20000"
         run(local["carrier"], "dispatch-pending", APP)
         assert sql("SELECT body->>'reviewing' FROM cohesive.entities") == "true"
-        stage("carrier", "tender/counter", {"cents": 21000})
-        sync("carrier", endpoint)
+        pending = inbox("carrier")
+        message = pending["pending"]["input"]["message"]
+        assert message["flow"]["id"] == "tender/counter" and message["payload"] == {"cents": 21000}
+        accepted = lose_reply(endpoint, lambda addr: sync("carrier", addr, error="exchangeInterrupted"))
+        assert accepted["request"]["pending"] == pending["pending"]
+        assert inbox("carrier") == pending
+        settled = sync("carrier", endpoint)
+        assert "pending" not in settled
+        # Restart the workflow only after delivery. Replay must use its
+        # receipt even though the conversation has advanced by then.
+        assert run(local["carrier"], "dispatch-pending", APP)
+        assert not run(local["carrier"], "dispatch-pending", APP)
+        assert inbox("carrier") == settled
+        assert sql("SELECT outcome FROM cohesive.invocations") == "ok"
         # Repackage only the physical channel. A new alias and budget must
         # still be able to settle the exact intent in the old mailbox.
         moved = tmp / "moved.cohesive"

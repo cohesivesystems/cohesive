@@ -368,7 +368,7 @@ operation needs a public command route.
 ```lean
 def reactions : List Reaction := [
   onMessage Freight.offer as quote call recordOffer(quote.instanceId) { cents := quote.cents },
-  onMessage Freight.offer as quote start reviewBid { bid := quote.instanceId }]
+  onMessage Freight.offer as quote start reviewBid { bid := quote.instanceId, cents := quote.cents }]
 
 def deployment : Except String Deployment := do
   return { realize app setup with participant? := some ⟨← protocol, Freight.carrier, reactions⟩ }
@@ -404,8 +404,8 @@ different times. A pending local reaction cannot reverse a global decision.
    still run. Put dependent steps inside a workflow if the second step
    requires the first to succeed. A missing subject, exhausted admission
    capacity or failed write rolls back the entire new prefix.
-4. A retry of the latest confirmation returns retained results, even after
-   later business writes. Regressive replies cannot rewind the mailbox.
+4. While idle, a retry of the latest confirmation returns retained results.
+   After staging a new intent, the previous reply cannot clear it. Regressive replies cannot rewind the mailbox.
    A worker executes the admitted workflow after commit. The sender gets
    no implied business response. Model such a response as another exchange.
 
@@ -415,6 +415,70 @@ protects the first insert and shared admission limit. Full projections,
 receipt groups and workflow admissions are retained. This profile targets
 bounded conversations. See the [host walkthrough](../../rust/RECOVERY.md#commit-an-offer-and-schedule-review)
 and [failure tests](../../rust/examples/participant_application.py).
+
+## Respond from the admitted workflow
+
+The carrier adds ten dollars to an eligible quote. Prices are integer cents.
+The bid command and the response are separate workflow steps. The workflow
+can refuse the offer on either a business decision or a pricing rule.
+
+```lean
+def reviewBid : Workflow Review Decision :=
+  let w : Workflow Review Decision := workflow "carrier/review" 2 fun input => do
+    require call markReview(input.bid) {} else do
+      send Freight.decline { reason := "Already reviewing" }
+      return .declined
+    ifBound 20000 <= input.cents && input.cents <= 100000000 then do
+      send Freight.counter { cents := input.cents + 1000 }
+      return .ok
+    else do
+      send Freight.decline { reason := "Outside pricing range" }
+      return .declined
+  { w with durability := .required }
+```
+
+`send` takes an exchange and a named scalar projection. The same expression
+language as `forward` reads immutable input and recorded results. Lean
+lowers the exchange to an exact target, sender, receiver and layout.
+The interaction graph exposes a `stages` edge for each site. Lean and Rust
+check all branches against every start, including the branches the sample
+price never takes. An HTTP endpoint, JSON Lines method or independent flow
+cannot start this workflow. The sender needs local durable admission.
+
+This profile supports a single response on a path, followed immediately
+by an ordinary return. The response must be enabled by the phase directly
+after the initiating exchange. The carrier never supplies a mailbox key,
+ticket or address. The runtime recovers the originating mailbox from
+the admission, checks the workflow against the last settlement group,
+requires the next ticket and copies a matching typed reply address.
+The normal mailbox checks still enforce the role, shape and exact forwarding.
+A workflow cannot spend a later occurrence of the same phase.
+
+| Boundary | Durable evidence |
+| --- | --- |
+| Offer confirmation | The bid command and workflow admission are recorded with the inbox prefix. |
+| Workflow command | The review flag and its command receipt survive a later send failure. |
+| Send | One local PostgreSQL transaction inserts the workflow step and stages the outgoing intent. The receipt ID is the message ID. |
+| Workflow return | Replay checks the history position, exact exchange and recomputed payload. It can finish before or after coordinator delivery. |
+| Participant sync | The adapter retries the retained intent until authoritative acceptance or rejection. Only a matching response can clear it. |
+
+If the local view already lost the turn, dispatch rolls back the send and
+fails that workflow. If the authority advances while the participant is
+offline, a local return can precede a stale rejection. Inspect the mailbox
+for that disposition. A local return alone establishes no business approval.
+An outstanding intent blocks another send, so run the sync worker alongside
+the workflow dispatcher. The manual stage API remains an operator capability.
+Avoid competing with the workflow for the same ticket.
+
+The C# [process interpreter](../../src/Cohesive.Processes/Execution/ProcessReferenceInterpreter.cs)
+resolves a signal target, evaluates the typed payload and assigns an emission
+identity per occurrence. Here the admitting exchange supplies the target,
+and the workflow journal assigns the identity at the atomic publication cut.
+The [channel crash tests](../../src/Cohesive.Tests/ExecutionKernel/ChannelAtomicAndRequestReplyCutConformanceTests.cs)
+motivate testing both failure of the final mailbox write and loss of the
+remote acknowledgement. A protocol response does not discharge a workflow
+`onRequest` obligation. Multi-turn dialogues in a single workflow and waiting
+for authoritative send settlement remain open.
 
 ## Resume a registered workflow
 

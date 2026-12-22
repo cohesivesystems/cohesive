@@ -20,7 +20,7 @@ pub(crate) use selection::{Bound as MatchPlan, Snapshot};
 mod suspension;
 use suspension::External;
 #[cfg(all(feature = "databases", unix))]
-pub(crate) use suspension::{Activation, MAX_BLOCKS, Saved, Serial, Signal};
+pub(crate) use suspension::{Activation, MAX_BLOCKS, Publication, Saved, Serial, Signal};
 mod waits;
 use super::{Action, Application, Linker, Target};
 use crate::plan::codec::Isolation;
@@ -105,7 +105,8 @@ pub(in crate::plan) fn dependencies(
                 visit(yes, calls);
                 return visit(no, calls);
             }
-            Flow::Request { .. }
+            Flow::SendExchange(..)
+            | Flow::Request { .. }
             | Flow::SendSignal { .. }
             | Flow::Reply { .. }
             | Flow::EmitEvent { .. }
@@ -713,6 +714,36 @@ impl<'a> Compiler<'a> {
                 let handler = self.flow(*handler)?;
                 self.active = Some(subjects);
                 return Ok(Node::Rollback(Box::new(handler)));
+            }
+            Flow::SendExchange(port, args, next) => {
+                if !self.durable
+                    || self.scope != Scope::Request
+                    || self.active.is_some()
+                    || next.output.is_some()
+                {
+                    return Err("participant.invalidSendScope".into());
+                }
+                if !args
+                    .values()
+                    .all(|v| matches!(v, Arg::Computed(_) | Arg::Bound(_)))
+                {
+                    return Err("participant.invalidArguments".into());
+                }
+                let mut fields = Vec::new();
+                self.payload(
+                    &port.target.id,
+                    &port.fields,
+                    &Catalog::new(),
+                    args,
+                    &mut vec![],
+                    Some(&mut fields),
+                )?;
+                self.external = true;
+                return Ok(Node::External(Box::new(External::Exchange {
+                    port,
+                    fields,
+                    next: next.target,
+                })));
             }
             effect @ (Flow::Timer { .. } | Flow::AwaitMatch { .. } | Flow::SendSignal { .. })
                 if self.scope == Scope::Request && self.active.is_none() =>

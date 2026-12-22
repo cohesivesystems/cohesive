@@ -477,7 +477,7 @@ impl PostgresApplication {
         replay: &Replay,
     ) -> TaskResult<Option<(&'a str, bool)>> {
         use crate::plan::{
-            application::{Activation, MAX_BLOCKS, Saved, Serial},
+            application::{Activation, MAX_BLOCKS, Publication, Saved, Serial},
             journal::Pending,
         };
         let rows = sqlx::query_as::<_, (i64, i64, Json, Json, Option<bool>, String)>(
@@ -507,12 +507,17 @@ impl PostgresApplication {
                         if prefix > replay.saved.len() {
                             return Err(TaskError::Deferred("divergent recurrence history".into()));
                         }
-                        Saved::Repeat(action)
+                        Saved::Published(Publication::Repeat(action))
                     }
-                    None if work == "sendSignal" => {
-                        Saved::Send(serde_json::from_value(action).map_err(|e| e.to_string())?)
+                    None if work == "sendExchange" => {
+                        let (contract, payload) =
+                            serde_json::from_value(action).map_err(|e| e.to_string())?;
+                        Saved::Published(Publication::Exchange(contract, payload))
                     }
-                    None if work == "inboundReply" => Saved::Reply(action),
+                    None if work == "sendSignal" => Saved::Published(Publication::Signal(
+                        serde_json::from_value(action).map_err(|e| e.to_string())?,
+                    )),
+                    None if work == "inboundReply" => Saved::Published(Publication::Reply(action)),
                     None if work.get("awaitMatch").is_some() => Saved::Match(
                         serde_json::from_value(work["awaitMatch"].take())
                             .map_err(|e| e.to_string())?,
@@ -550,20 +555,13 @@ impl PostgresApplication {
                 Box::pin(self.drive_children(instance, replay, &round)).await?;
                 Ok(None)
             }
-            Ok(cut @ (Activation::Repeat(_) | Activation::Reply(_) | Activation::Send(_))) => {
-                use super::selection::Publication;
+            Ok(Activation::Publish(publication)) => {
                 if position() < replay.saved.len() {
                     return Err(TaskError::Deferred(
                         "workflow observation past internal cut".into(),
                     ));
                 }
-                let publication = match &cut {
-                    Activation::Repeat(value) => Publication::Repeat(value),
-                    Activation::Reply(envelope) => Publication::Reply(envelope),
-                    Activation::Send(signal) => Publication::Signal(signal),
-                    _ => unreachable!(),
-                };
-                self.publish_step(instance, effects.len(), position(), publication)
+                self.publish_step(instance, effects.len(), position(), &publication)
                     .await?;
                 Ok(None)
             }

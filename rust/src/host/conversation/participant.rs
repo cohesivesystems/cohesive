@@ -14,16 +14,14 @@ struct Participant {
     operation: Local,
 }
 
-impl Decision for Participant {
-    type State = Mailbox;
-    fn restore(&self, p: &Program, id: &str, snapshot: Option<Json>) -> Result<Mailbox> {
+impl Participant {
+    fn replay(&self, p: &Program, id: &str, saved: Option<Mailbox>) -> Result<Mailbox> {
         let mut mailbox = Mailbox {
             latest: None,
             pending: None,
             settlements: p.owners.contains_key(&self.role).then(Vec::new),
         };
-        if let Some(raw) = snapshot {
-            let saved: Mailbox = conversation::exact(&raw)?;
+        if let Some(saved) = saved {
             if let Some(reply) = saved.latest {
                 p.validate_reply(id, &self.role, &reply)?;
                 mailbox.pending = reply.request.pending.clone();
@@ -43,6 +41,17 @@ impl Decision for Participant {
             }
         }
         Ok(mailbox)
+    }
+}
+
+impl Decision for Participant {
+    type State = Mailbox;
+    fn restore(&self, p: &Program, id: &str, snapshot: Option<Json>) -> Result<Mailbox> {
+        self.replay(
+            p,
+            id,
+            snapshot.as_ref().map(conversation::exact).transpose()?,
+        )
     }
 
     fn record(_: &Program, state: &Mailbox) -> Result<Json> {
@@ -88,6 +97,34 @@ impl ProtocolRuntime {
         ))
     }
 
+    // The original admission stores only the mailbox key. Recover the
+    // conversation from the pinned receipt and check the reverse mapping.
+    #[cfg(unix)]
+    pub(in crate::host) fn admitting_mailbox(
+        &self,
+        role: &str,
+        key: &str,
+        current: PublicationRecord,
+    ) -> Result<(String, Mailbox)> {
+        let saved: Mailbox = conversation::exact(&verified(&self.program.pin, current)?)?;
+        let id = saved
+            .latest
+            .as_ref()
+            .ok_or("participant.missingReply")?
+            .request
+            .instance_id
+            .clone();
+        if self.mailbox_key(&id, role)? != key {
+            return Err("participant.invalidOrigin".into());
+        }
+        let mailbox = Participant {
+            role: role.into(),
+            operation: Local::Open,
+        }
+        .replay(&self.program, &id, Some(saved))?;
+        Ok((id, mailbox))
+    }
+
     pub(in crate::host) fn restored_poll(
         &self,
         role: &str,
@@ -97,11 +134,11 @@ impl ProtocolRuntime {
         let snapshot = current
             .map(|r| verified(&self.program.pin, r))
             .transpose()?;
-        let operation = Participant {
+        let mailbox = Participant {
             role: role.into(),
             operation: Local::Open,
-        };
-        let mailbox = operation.restore(&self.program, id, snapshot)?;
+        }
+        .restore(&self.program, id, snapshot)?;
         self.program.request(id, role, mailbox.pending)
     }
 

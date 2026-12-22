@@ -72,7 +72,9 @@ inductive Use where
   | requests
   /-- Return direction to a specific caller and outcome continuation. -/
   | outcome (route : Process.Outcome)
-  /-- Signal with a runtime address expression. -/
+  /-- Stage a message through the admitting participant. -/
+  | stages (port : Process.ExchangePort)
+  /-- Signal a registered wait via an explicit address. -/
   | sends (address payload : Process.ValuePath)
   /-- An incoming contract that may resume the waiting process. -/
   | receivesMessage (binding : String) (fields : Wire.Layout) (request : Option (String × List Process.Response)) (resumeAt : Process.Continuation)
@@ -226,6 +228,7 @@ private def flow (caller : Node) (site : Site) : Process.Flow result → Build U
     flow caller (site.atStep .next) next
   | .invokeProcess target .. => site.add caller .calls (.definition .workflow target)
   | .advance | .done _ | .fail _ => pure ()
+  | .sendExchange port .. => site.add caller (.stages port) (.signal port.target)
   | .performInto action .. => task caller site action
   | .perform action yes no => do
     task caller site action
@@ -472,6 +475,8 @@ private def interfaces (app : IR.Application.Definition) (edges : Array Edge)
       output a { boundary := .occurrence b, payload := published app a b, producer := some a }
     | .requests => output a { boundary := .argument b, payload := none }
     | .outcome route => input b { boundary := .outcome a route.caseId, payload := none }
+    | .stages port =>
+      output a { boundary := .message b, payload := (messageShape Process.replyDepth port.fields).map .object }
     | .sends .. | .replies .. => output a { boundary := .message b, payload := messageOutput edges a b e.use }
     | .receivesMessage _ fields .. =>
       input b { boundary := .message a, payload := (messageShape Process.replyDepth fields).map .object }

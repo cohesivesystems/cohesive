@@ -2,7 +2,7 @@
 //! Taking its lock closes the activation snapshot to concurrent arrivals.
 use super::*;
 use crate::host::execution::{self, Computation};
-use crate::plan::application::{MatchPlan, Signal, Snapshot};
+use crate::plan::application::{MatchPlan, Publication, Signal, Snapshot};
 use sqlx::types::Json as Payload;
 
 /// One declared message port on a currently open registration. Guards
@@ -134,7 +134,7 @@ impl PostgresApplication {
         instance: &str,
         step: usize,
         prefix: usize,
-        publication: Publication<'_>,
+        publication: &Publication,
     ) -> TaskResult<()> {
         let turn = Publish {
             app: self,
@@ -146,7 +146,15 @@ impl PostgresApplication {
         execution::execute(&self.pool, &turn)
             .await?
             .1
-            .ok_or_else(|| TaskError::Terminal("signal destination rejected delivery".into()))
+            .ok_or_else(|| {
+                TaskError::Terminal(
+                    match turn.publication {
+                        Publication::Exchange(..) => "participant.staleTurn",
+                        _ => "signal destination rejected delivery",
+                    }
+                    .into(),
+                )
+            })
     }
 
     /// Read a durable response by the exact registration and request emission.
@@ -289,17 +297,12 @@ impl Computation<PgPool> for Delivery<'_> {
     }
 }
 
-pub(super) enum Publication<'a> {
-    Repeat(&'a Json),
-    Reply(&'a Json),
-    Signal(&'a Signal),
-}
 struct Publish<'a> {
     app: &'a PostgresApplication,
     instance: &'a str,
     step: usize,
     prefix: usize,
-    publication: Publication<'a>,
+    publication: &'a Publication,
 }
 impl Computation<PgPool> for Publish<'_> {
     type Output = ();
@@ -311,6 +314,10 @@ impl Computation<PgPool> for Publish<'_> {
         let (event, value) = match self.publication {
             Publication::Repeat(value) => ("repeatAcrossActivation", value.clone()),
             Publication::Reply(value) => ("inboundReply", value.clone()),
+            Publication::Exchange(contract, payload) => {
+                self.app.lock_participant(tx).await?;
+                ("sendExchange", json!([contract, payload]))
+            }
             Publication::Signal(signal) => (
                 "sendSignal",
                 serde_json::to_value(signal).map_err(|e| e.to_string())?,
@@ -335,6 +342,12 @@ impl Computation<PgPool> for Publish<'_> {
             .await
             .map_err(database)?
             .ok_or("concurrent workflow publication")?;
+        if let Publication::Exchange(contract, payload) = self.publication {
+            return self
+                .app
+                .stage_exchange(tx, self.instance, contract, payload, &emission)
+                .await;
+        }
         if let Publication::Signal(s) = self.publication {
             let delivery = Delivery::signal(self.app, None, s, &emission);
             if delivery.compute(state, tx).await?.is_none() {

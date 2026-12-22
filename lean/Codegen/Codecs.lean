@@ -54,7 +54,7 @@ private def processNames : List Name :=
    ``Process.Response, ``Process.AwaitSource, ``Process.Clause, ``Process.AwaitPolicy, ``Process.Purpose,
    ``Process.Ownership, ``Process.Child, ``Process.PartitionFailure, ``Process.Partitions,
    ``Process.RowOp, ``Process.RowSelection, ``Process.BoundOperand, ``Process.PolicyValue, ``Process.LoopState, ``Process.Recurrence, ``Process.ScheduledBranch, ``Process.Effect,
-   ``Process.Recovery, ``Workflow.Iteration, ``Wire.Program.Arg, ``Wire.Program.Task,
+   ``Process.Recovery, ``Workflow.Iteration, ``Process.ExchangePort, ``Wire.Program.Arg, ``Wire.Program.Task,
    ``Wire.Program.Branch, ``Wire.Program.Join, ``Wire.Program.Flow, ``Wire.Program.Process,
    ``Schedule.Observation, ``Schedule.Table, ``Schedule.EffectPolicy, ``Schedule.Idempotency,
    ``Schedule.EffectPolicies, ``Schedule.Spec,

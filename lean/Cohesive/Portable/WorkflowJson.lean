@@ -50,6 +50,7 @@ private def flow : Flow result → Json
   | .advance => node .advance
   | .done outcome => node (.«return» outcome.wire)
   | .fail outcome => node (.fail outcome.wire)
+  | .sendExchange port args next => node (.sendExchange port (arguments args) next)
   | .performInto action field next missing => node (.performInto (task action) field next missing.wire)
   | .perform action yes no => node (.perform (task action) (flow yes) (flow no))
   | .boundChoice p yes no =>

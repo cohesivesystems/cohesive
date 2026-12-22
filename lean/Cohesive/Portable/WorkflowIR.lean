@@ -42,6 +42,19 @@ def Workflow.Iteration.lower : Iteration (Path row text) → Except String (Iter
 
 namespace IR.Process
 
+/-- A workflow requires an exact outgoing direction. The protocol owns
+its delivery requirements and determines when the port is enabled. -/
+structure ExchangePort where
+  /-- Versioned message contract. -/
+  target : Ref
+  /-- Local role. -/
+  sender : Ref
+  /-- Intended peer. -/
+  receiver : Ref
+  /-- Ordered scalar payload. -/
+  fields : Wire.Layout
+  deriving Lean.ToJson, BEq
+
 /-- A field in the immutable invocation or in the current query row.
 The reserved row prefix belongs to the transport. -/
 inductive Field where
@@ -136,6 +149,8 @@ inductive Flow (result : EnumSchema) where
   | done (outcome : Case result)
   /-- Authored failure, distinct from a runtime fault. -/
   | fail (outcome : Case result)
+  /-- Stage a reply for the conversation that admitted this workflow. -/
+  | sendExchange (port : ExchangePort) (args : Arguments) (next : Continuation)
   /-- Project a present result onto the success edge or exit on absence. -/
   | performInto (action : Task) (field : Option String) (next : Continuation) (missing : Case result)
   /-- Branch on the operation decision. -/

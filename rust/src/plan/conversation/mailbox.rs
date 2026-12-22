@@ -221,6 +221,55 @@ impl Program {
 }
 
 impl Mailbox {
+    // An application-owned workflow can spend only the next ticket after
+    // its own start. Never borrow a later occurrence of the same phase.
+    #[cfg(unix)]
+    pub(crate) fn workflow_reply(
+        &self,
+        position: u64,
+        instance: &str,
+        contract: &Target,
+        payload: &Json,
+        emission: &str,
+    ) -> Check<Option<Intent>> {
+        let view = &self.latest.as_ref().ok_or("participant.missingReply")?.view;
+        let Some(ticket) = view
+            .ticket
+            .as_ref()
+            .filter(|t| position.checked_add(1) == Some(t.position))
+        else {
+            return Ok(None);
+        };
+        let prior = view
+            .messages
+            .last()
+            .filter(|o| o.ticket.position == position)
+            .ok_or("participant.invalidOrigin")?;
+        let Input::Message(request) = &prior.input else {
+            return Err("participant.invalidOrigin".into());
+        };
+        if request.sender == view.role
+            || !self
+                .settlements
+                .as_ref()
+                .and_then(|s| s.last())
+                .is_some_and(|group| group.iter().any(|r| r["workflow"] == instance))
+        {
+            return Err("participant.invalidOrigin".into());
+        }
+        Ok(Some(Intent {
+            ticket: ticket.clone(),
+            input: Input::Message(Message {
+                id: emission.into(),
+                sender: view.role.clone(),
+                flow: contract.clone(),
+                payload: payload.clone(),
+                reply_to: None,
+                in_reply_to: request.reply_to.clone().filter(|r| r.message == *contract),
+            }),
+        }))
+    }
+
     pub(crate) fn confirm(&mut self, reply: SyncReply) -> Check<bool> {
         if self.pending.is_none() && self.latest.as_ref() == Some(&reply) {
             return Ok(false);
