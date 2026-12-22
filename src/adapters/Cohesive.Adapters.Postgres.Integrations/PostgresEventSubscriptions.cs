@@ -65,16 +65,19 @@ public static class PostgresEventSubscriptions
     /// <param name="webhook">Typed consumer, transport and acknowledgement policy.</param>
     /// <param name="source">Resolve the store used for committing the producer commands.</param>
     /// <param name="parallelism">Maximum number of concurrent subjects.</param>
+    /// <param name="historyRecipient">Opt into durable history under this recipient. Register a singleton
+    /// PostgresWebhookHistory and initialize it before starting the host.</param>
     /// <returns>The same collection.</returns>
     /// <exception cref="ArgumentException">A required argument is missing, parallelism is invalid or the name is reused.</exception>
     public static IServiceCollection AddPostgresWebhook<TEntity, TFact>(this IServiceCollection services,
         WebhookDelivery<TEntity, TFact> webhook, Func<IServiceProvider, PostgresCommandStore> source,
-        int parallelism = 4) where TEntity : notnull where TFact : notnull
+        int parallelism = 4, string? historyRecipient = null) where TEntity : notnull where TFact : notnull
     {
         ArgumentNullException.ThrowIfNull(services);
         ArgumentNullException.ThrowIfNull(webhook);
         ArgumentNullException.ThrowIfNull(source);
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(parallelism);
+        if (historyRecipient is not null) ArgumentException.ThrowIfNullOrWhiteSpace(historyRecipient);
         var name = webhook.Subscription.Name;
         if (services.Any(d => d.ServiceType == typeof(Registration) && Equals(d.ServiceKey, name)))
             throw new ArgumentException($"Webhook subscriber '{name}' is already registered.", nameof(webhook));
@@ -85,7 +88,11 @@ public static class PostgresEventSubscriptions
             Validate(store, webhook.Subscription);
             var binding = new PostgresCommandStore.Subscriber(name, webhook.Subscription.Contract,
                 FormattableString.Invariant($"webhook/v1:{(int)webhook.Acknowledgement}:{webhook.Destination.AbsoluteUri}"));
-            var handler = Handler(webhook.Subscription, webhook.DeliverAsync);
+            Func<EmissionId, TFact, CancellationToken, Task<bool>> deliver = webhook.DeliverAsync;
+            if (historyRecipient is not null)
+                deliver = provider.GetRequiredService<PostgresWebhookHistory>().Bind(
+                    historyRecipient, store.BindingFingerprint(binding), webhook);
+            var handler = Handler(webhook.Subscription, deliver);
             return new Worker(name, provider.GetService<ILogger<Worker>>() ?? NullLogger<Worker>.Instance,
                 (bound, ct) => store.RunSubscriptionAsync(binding, handler, ct, parallelism, bound));
         });

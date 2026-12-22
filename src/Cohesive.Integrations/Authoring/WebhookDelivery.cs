@@ -63,9 +63,16 @@ public sealed class WebhookDelivery<TEntity, TFact> where TEntity : notnull wher
         cancellationToken.ThrowIfCancellationRequested();
         ArgumentNullException.ThrowIfNull(fact);
         IdempotentJsonRequestKey.Validate(id.Value);
+        return await SendAsync(id, Encode(id, fact), cancellationToken).ConfigureAwait(false);
+    }
+
+    internal byte[] Encode(EmissionId id, TFact fact) => encode(id.Value, fact);
+
+    internal async Task<bool> SendAsync(EmissionId id, byte[] body, CancellationToken cancellationToken)
+    {
+        IdempotentJsonRequestKey.Validate(id.Value);
         using var request = new HttpRequestMessage(HttpMethod.Post, Destination);
         request.Headers.Add("Idempotency-Key", id.Value);
-        var body = encode(id.Value, fact);
         signingKey?.Sign(request, body);
         request.Content = new ByteArrayContent(body);
         request.Content.Headers.ContentType = new("application/json");

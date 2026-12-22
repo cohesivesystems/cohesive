@@ -374,3 +374,17 @@ services.AddPostgresWebhook(signed, sp => sp.GetRequiredService<PostgresCommandS
 The sender sets `X-Webhook-Key-Id` and `X-Webhook-Signature` (v1= followed by lowercase hexadecimal HMAC-SHA256 over the exact body). Use a distinct random 32-byte key per destination. The receiver should verify the original bytes with its own active key, compare the signed event ID with Idempotency-Key and deduplicate before acknowledging. Headers and delivery time are outside the signed body.
 
 The credential belongs to the host. Keep secrets out of projections and consumer names. Drain old readers before changing keys and require the configured credential on every replica. Unsigned bindings remain available for existing deployments. Cursor ownership does not enforce a signing policy or synchronize rolling updates.
+
+### Retained attempts and targeted redelivery
+
+For an operator who needs to resend a previously acknowledged notification, bind one history per deployment and give each recipient a stable ID. Use the same recipient across distinct event subscriptions. One event can have only one route to a given recipient.
+
+```csharp
+services.AddSingleton(sp => new PostgresWebhookHistory(sp.GetRequiredService<NpgsqlDataSource>()));
+services.AddPostgresWebhook(signed, sp => sp.GetRequiredService<PostgresCommandStore>(),
+    historyRecipient: "dispatch");
+```
+
+Resolve the singleton and call `await history.InitializeAsync(ct)` before starting the host. After startup, authorize the operator and the recipient before calling `ReadAsync(recipient, emissionId, ct)` or `RedeliverAsync(recipient, emissionId, ct)`. Only a currently registered route with the original binding and an automatic acknowledgement can resend. A manual operation makes one attempt with the original bytes, original identity and current credential, independently of the automatic cursor. A failed manual attempt requires a new operator request.
+
+The journal commits intent before HTTP and outcome after HTTP. Unknown means either step of dispatch or reply recording could have been interrupted. The receiver must still deduplicate by emission ID. Retention begins when enabled. This facility keeps exact payloads and all attempts indefinitely, so restrict access to the schema and plan retention before deployment. It stores no signing keys. Use a separate journal schema for each deployment and remove access when retiring a subscription.

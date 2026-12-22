@@ -312,6 +312,72 @@ public sealed class PostgresWebhookTests
         });
 
     [PostgresRelationQueryCompilerTests.NativePostgresFact]
+    public Task HistoryRetainsBytesAndDoesNotMoveTheAutomaticCursor() =>
+        WithStore(async (db, schema, store) =>
+        {
+            using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+            var ct = deadline.Token;
+            await using var receiver = WebApplication.Create();
+            receiver.Urls.Add("http://127.0.0.1:0");
+            var calls = new ConcurrentQueue<(string Id, string Body)>();
+            receiver.MapPost("/", async (HttpContext ctx) =>
+            {
+                using var reader = new StreamReader(ctx.Request.Body);
+                calls.Enqueue((ctx.Request.Headers["Idempotency-Key"].ToString(), await reader.ReadToEndAsync()));
+                return calls.Count == 2 ? Results.StatusCode(503) : Results.NoContent();
+            });
+            await receiver.StartAsync(ct);
+            var changed = false;
+            var hook = change.Subscribe("consumer", recorded).ToWebhook(new Uri(receiver.Urls.Single()),
+                (id, fact) => new { id, fact.Start, changed });
+            var command = new PreparedEntityCommand<Meter, Change, Code>(change, store.Repository, new("lab", "one"),
+                (_, _) => ValueTask.FromResult(true));
+            await using var sender = WebApplication.Create();
+            sender.Urls.Add("http://127.0.0.1:0");
+            sender.MapCommand(command, c => c.Key, (meter, _) => Results.Ok(meter), "lab",
+                errors => errors.InvalidInput(Code.Invalid, "Invalid", "Positive only")
+                    .Conflict(Code.Limit, "Limit", "Too much").NotRejected(Code.Applied));
+            await sender.StartAsync(ct);
+            using var client = new HttpClient { BaseAddress = new Uri(sender.Urls.Single()) };
+            using var receipt = await client.PostAsJsonAsync("/a/change", new Change("one", 2), ct);
+            receipt.EnsureSuccessStatusCode();
+            async Task<long> Position()
+            {
+                await using var progress = db.CreateCommand($"SELECT through FROM {schema}.meters_delivery WHERE subscriber='consumer'");
+                return (long?)await progress.ExecuteScalarAsync(ct) ?? 0;
+            }
+            for (var pass = 0; pass < 2; pass++)
+            {
+                var history = new PostgresWebhookHistory(db, schema);
+                await history.InitializeAsync(ct);
+                await using var provider = new ServiceCollection().AddSingleton(history)
+                    .AddPostgresWebhook(hook, _ => store, historyRecipient: "alice").BuildServiceProvider();
+                var worker = provider.GetRequiredService<IHostedService>();
+                await worker.StartAsync(ct);
+                while (await Position() == 0) await Task.Delay(25, ct);
+                var position = await Position();
+                var id = new Cohesive.Execution.EmissionId(calls.First().Id);
+                Assert.Null(await history.RedeliverAsync("bob", id, ct));
+                Assert.Empty(await history.ReadAsync("bob", id, ct));
+                Assert.Null(await history.RedeliverAsync("alice", new("missing"), ct));
+                changed = true;
+                Assert.Equal(pass == 1, await history.RedeliverAsync("alice", id, ct));
+                var entries = await history.ReadAsync("alice", id, ct);
+                Assert.Equal(pass + 2, entries.Count);
+                Assert.Equal(entries.Count, entries.Select(x => x.Id).Distinct().Count());
+                Assert.False(entries[0].Manual);
+                Assert.Equal(WebhookAttemptOutcome.Acknowledged, entries[0].Outcome);
+                Assert.All(entries.Skip(1), entry => Assert.True(entry.Manual));
+                Assert.Equal(WebhookAttemptOutcome.Failed, entries[1].Outcome);
+                if (pass == 1) Assert.Equal(WebhookAttemptOutcome.Acknowledged, entries[2].Outcome);
+                Assert.Equal(position, await Position());
+                await worker.StopAsync(ct);
+            }
+            Assert.Equal(3, calls.Count);
+            Assert.Single(calls.Distinct());
+        });
+
+    [PostgresRelationQueryCompilerTests.NativePostgresFact]
     public Task OneReaderOwnsTheNameAndReplacementMustMatchTheRetainedBinding() =>
         WithStore(async (db, schema, store) =>
         {
