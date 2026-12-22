@@ -414,18 +414,20 @@ def picking(args, tmp):
 def owner_lookup(sql):
     """Inspect the actual nested trigger plans and reject collation-only matches."""
     trigger = (ROOT / "rust/src/host/postgres/transition.sql").read_text()
-    # Two keys in a table of three select the dense branch. The first insert
-    # uses the scalar-array branch. Disable sequential scans to test eligibility.
+    # A point edit takes the scalar-array branch. Keep reltuples unknown
+    # so the second edit takes the join branch, with enough rows to make a
+    # parameterized index lookup cheaper than scanning the entire index.
     script = """
         BEGIN;
         CREATE SCHEMA cohesive;
         CREATE TABLE cohesive.page_keys(key text COLLATE "C" PRIMARY KEY, dirty bigint DEFAULT 0);
         CREATE FUNCTION cohesive.page_change() RETURNS bigint LANGUAGE sql AS 'SELECT 1::bigint';
         CREATE COLLATION insensitive (provider=icu, locale='und-u-ks-level2', deterministic=false);
-        CREATE TABLE parent (id text COLLATE insensitive PRIMARY KEY, page text);
+        CREATE TABLE parent (id text COLLATE insensitive PRIMARY KEY, page text)
+            WITH (autovacuum_enabled=false);
         INSERT INTO parent VALUES ('A','upper'),('b','second'),('c','third');
+        INSERT INTO parent SELECT i::text,i::text FROM generate_series(1,4096) i;
         INSERT INTO cohesive.page_keys(key) SELECT page FROM parent;
-        ANALYZE parent;
         CREATE TABLE child (owner text);
     """ + trigger + """
         CREATE TRIGGER invalidate AFTER INSERT ON child REFERENCING NEW TABLE AS new_rows
@@ -449,8 +451,9 @@ def owner_lookup(sql):
     assert result.splitlines() == ["0", "second"], result
     owners = [s for s in plans.split("Query Text:") if "SELECT p.page FROM public.parent p" in s]
     assert len(owners) == 2, plans
+    assert "ANY(" in owners[0] and "unnest(" in owners[1], owners
     for plan in owners:
-        assert "parent_pkey" in plan and "Index Cond:" in plan, plan
+        assert "parent_pkey" in plan and "Index Cond: (id =" in plan, plan
 
 
 def advice(args, tmp):

@@ -70,7 +70,7 @@ The SQLite and MongoDB warehouse pilots consume identical standalone bytes. The 
 
 | Required observation | Qualified PostgreSQL implementation | Other implementations must demonstrate |
 | --- | --- | --- |
-| One complete committed page | One statement in a fenced transaction over the ledger and external tables | A consistent read version across all contributing keys, or versioned materialized inputs with a common barrier |
+| One complete committed page | One committed statement per page over the ledger and external tables, with epoch revalidation before checkpoint | A consistent read version across all contributing keys, or versioned materialized inputs with a common barrier |
 | Durable changes, including deletes | AFTER triggers and the source write commit or roll back together | Replayable source history or an atomic outbox with gap detection and recovery. A best-effort notification cannot establish completeness |
 | Safe progress after lost acknowledgement | Locked epoch, durable dirty markers, retry before clearing progress | Conditional progress advance at the exact observed source version and fencing of stale writers |
 | First enrollment and retirement | Durable key registry, including empty pages | Retain old membership or tombstones until all obsolete documents are replaced |
