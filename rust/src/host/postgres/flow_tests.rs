@@ -250,6 +250,33 @@ async fn live_relational_flows() {
             .contains("conflicting flow replay")
     );
     assert!(db.deliver(1).await.unwrap());
+
+    // No partial GET response at either boundary. Exercise the actual SQL
+    // against multiple receipts, including the closing bracket in the budget.
+    let subscriber: String = sqlx::query_scalar(
+        "SELECT subscriber FROM cohesive.stream_receipts GROUP BY subscriber HAVING count(*) > 1 LIMIT 1",
+    ).fetch_one(&db.pool).await.unwrap();
+    let read = |rows, bytes| changes::read_receipts(&db.pool, &subscriber, rows, bytes);
+    let body = read(100, 65536).await.unwrap();
+    let events: Vec<Json> = serde_json::from_slice(&body).unwrap();
+    let ids: Vec<i64> = events
+        .iter()
+        .map(|e| e["id"].as_str().unwrap().parse().unwrap())
+        .collect();
+    assert!(ids.windows(2).all(|p| p[0] < p[1]));
+    assert_eq!(read(ids.len(), body.len()).await.unwrap(), body);
+    assert!(
+        read(ids.len() - 1, body.len())
+            .await
+            .unwrap_err()
+            .contains("rows")
+    );
+    assert!(
+        read(ids.len(), body.len() - 1)
+            .await
+            .unwrap_err()
+            .contains("bytes")
+    );
 }
 
 #[tokio::test]

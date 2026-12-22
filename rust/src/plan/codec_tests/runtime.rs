@@ -19,10 +19,13 @@ fn pending_requests_use_optional_reply_layouts() {
         requests[1],
         Pending::Request { reply: Some(_), .. }
     ));
-    for key in ["reply", "reply?"] {
-        let mut invalid = data["pending"][0].clone();
-        invalid[key] = Value::Null;
-        assert!(serde_json::from_value::<Pending>(invalid).is_err());
+    let invalid = data["invalidPending"].as_array().unwrap();
+    assert_eq!(invalid.len(), 6);
+    for effect in invalid {
+        assert!(
+            serde_json::from_value::<Pending>(effect.clone()).is_err(),
+            "{effect}"
+        );
     }
 }
 

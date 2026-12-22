@@ -271,15 +271,18 @@ async fn request(
                 (Status::METHOD_NOT_ALLOWED, Json::Null)
             }
             Ok(_) if let Some(op) = control => match host.consumer_control(op).await {
-                Ok(body) => (
-                    if matches!(op, Control::Replay(_)) {
+                Ok(body) => {
+                    let status = if matches!(op, Control::Replay(_)) {
                         Status::ACCEPTED
                     } else {
                         Status::OK
-                    },
-                    body,
-                ),
-                Err(_) => problem(ProblemCode::RepositoryUnavailable),
+                    };
+                    return http::reply_bytes(status, body, rev);
+                }
+                Err(reason) => {
+                    eprintln!("stream control {} failed: {reason}", uri.path());
+                    problem(ProblemCode::RepositoryUnavailable)
+                }
             },
             Ok(_) if let Some(target) = &host.cutover => match method {
                 Method::GET => (
@@ -288,7 +291,10 @@ async fn request(
                 ),
                 Method::POST => match target.begin(&host).await {
                     Ok(()) => (Status::ACCEPTED, Json::Null),
-                    Err(_) => problem(ProblemCode::RepositoryUnavailable),
+                    Err(reason) => {
+                        eprintln!("page publication control failed: {reason}");
+                        problem(ProblemCode::RepositoryUnavailable)
+                    }
                 },
                 _ => (Status::METHOD_NOT_ALLOWED, Json::Null),
             },

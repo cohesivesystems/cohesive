@@ -5,6 +5,10 @@ use std::{
     sync::{Arc, RwLock},
 };
 
+// Shared ceiling for complete, in-memory relational snapshots.
+#[cfg(feature = "databases")]
+pub(crate) const SNAPSHOT_ROWS: usize = 20_000;
+
 pub(crate) mod connection;
 #[cfg(feature = "databases")]
 pub(crate) mod conversation;

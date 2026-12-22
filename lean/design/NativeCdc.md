@@ -263,7 +263,10 @@ retry. A new worker needs no previous session.
   images, truncation and unsupported protocol records block progress.
 - **MongoDB.** The [adapter](../../rust/src/host/subscription/native/mongo.rs)
   opens a [collection change stream](https://www.mongodb.com/docs/manual/changeStreams/)
-  before the baseline scan. It checks the collection UUID, maps the
+  before the baseline scan. A long-lived reader reuses its driver pool for the
+  same resource and Tokio runtime. A new process, runtime or resource requires
+  a new pool. Every poll reopens the stream at durable progress, checks the
+  collection UUID, maps the
   logical key to `_id` and requires exact images. A current-state lookup
   could observe a later update or delete. The worker resumes after the
   event token or an idle post-batch token. Multi-document transactions,

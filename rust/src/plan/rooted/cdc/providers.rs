@@ -13,7 +13,9 @@ impl ChangeFeedCatalog {
         let mut catalog = Self::empty()?;
         catalog.register(PGOUTPUT_PROFILE, Pgoutput::prepare)?;
         #[cfg(feature = "mongodb")]
-        catalog.register(crate::plan::runtime::MONGO_PROFILE, Mongo::prepare)?;
+        catalog.register(crate::plan::runtime::MONGO_PROFILE, |mapping, settings| {
+            Mongo::prepare(mapping, settings).map(Mongo::reader)
+        })?;
         Ok(catalog)
     }
 }

@@ -7,7 +7,7 @@ use futures_util::TryStreamExt;
 use sqlx::{AssertSqlSafe, SqlSafeStr, SqlStr};
 use std::sync::Arc;
 
-const SNAPSHOT_ROWS: usize = 20_000;
+use crate::host::SNAPSHOT_ROWS;
 const FULL: &str = "SELECT root,key,route,body FROM cohesive.entities WHERE root=ANY($1) ORDER BY ordinal LIMIT $2";
 
 pub(super) struct Catalog {
