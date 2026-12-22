@@ -11,6 +11,14 @@ pub(crate) struct TextLookup {
 }
 
 impl TextLookup {
+    pub(crate) fn page_key(args: &Row) -> Option<&str> {
+        Self {
+            field: None,
+            parameter: 0,
+        }
+        .argument(args)
+    }
+
     pub fn argument<'a>(&self, args: &'a Row) -> Option<&'a str> {
         match args.get(self.parameter)? {
             Value::Text(text) => Some(text),

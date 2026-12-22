@@ -41,8 +41,7 @@ struct Analysis<'a> {
     query: &'a QueryPlan,
     page: &'a PagePublication,
     parent: &'a ReadTable,
-    // A repeated scan can contribute through a second path. Require a
-    // single occurrence even if the two constraints look interchangeable.
+    // Each occurrence must prove the same restriction. All is absorbing.
     scans: Vec<Option<Impact>>,
 }
 
@@ -63,8 +62,18 @@ impl Analysis<'_> {
         let column = &entity.fields.0[field].0;
         row[field] = args[param];
         if entity.id == self.page.subject.id {
-            // The page owner itself always invalidates broadly. This also
-            // covers mutable parents, missing parents and retired page keys.
+            // The enrollment trigger runs before invalidation. Both images
+            // of an owner edit cover newly populated and retired locations.
+            if column == &self.page.column
+                && args[param] == Origin::Page
+                && previous
+                    .as_ref()
+                    .is_none_or(|r| matches!(r, Impact::Direct { column: c } if c == column))
+            {
+                self.scans[slot] = Some(Impact::Direct {
+                    column: column.clone(),
+                });
+            }
             if column == &self.page.column
                 && args[param] == Origin::Page
                 && let [key] = self.parent.keys.as_slice()
@@ -73,7 +82,7 @@ impl Analysis<'_> {
             {
                 row[index] = Origin::Parent;
             }
-        } else if previous.is_none() && column != &entity.identity && column != &entity.partition {
+        } else if previous.is_none() && column != &entity.partition {
             self.scans[slot] = Some(match args[param] {
                 Origin::Page => Impact::Direct {
                     column: column.clone(),
@@ -126,6 +135,23 @@ impl Analysis<'_> {
 }
 
 impl QueryPlan {
+    pub(super) fn page_scans(
+        &self,
+        p: &PagePublication,
+        parent: &ReadTable,
+    ) -> Vec<Option<Impact>> {
+        let mut analysis = Analysis {
+            query: self,
+            page: p,
+            parent,
+            scans: vec![None; self.sources.len()],
+        };
+        if self.params.0.len() == 1 {
+            analysis.visit(&self.plan, &[Origin::Page]);
+        }
+        analysis.scans
+    }
+
     /// Bind the sole HTTP key to parameter zero. A table mapped to several
     /// logical sources has no unique trigger route and stays conservative.
     pub(crate) fn page_impact(
@@ -137,21 +163,25 @@ impl QueryPlan {
         let Some(parent) = tables.iter().find(|t| t.subject == p.subject) else {
             return results;
         };
-        let mut analysis = Analysis {
-            query: self,
-            page: p,
-            parent,
-            scans: vec![None; self.sources.len()],
-        };
-        if self.params.0.len() == 1 {
-            analysis.visit(&self.plan, &[Origin::Page]);
-        }
+        let mut scans = self.page_scans(p, parent);
         for table in tables {
             let impact = self
                 .sources
                 .iter()
                 .position(|s| s.entity.id == table.subject.id)
-                .and_then(|slot| analysis.scans[slot].take())
+                .and_then(|slot| {
+                    let entity = &self.sources[slot].entity;
+                    let route = scans[slot].take()?;
+                    // Synthetic row identity isn't a physical trigger column.
+                    match &route {
+                        Impact::Direct { column } | Impact::Through { column, .. }
+                            if column == &entity.identity =>
+                        {
+                            None
+                        }
+                        _ => Some(route),
+                    }
+                })
                 .unwrap_or(Impact::All);
             results
                 .entry(table.table.clone())
@@ -170,7 +200,10 @@ mod tests {
 
     // Exercise the same field under two different argument bindings.
     // Both slots have text type. Only one is the parent's primary key.
-    fn plan(argument: Expr<Path>, repeated: bool) -> Impact {
+    fn fixture(
+        argument: Expr<Path>,
+        repeated: bool,
+    ) -> (QueryPlan, PagePublication, Vec<ReadTable>) {
         let fixture: serde_json::Value =
             serde_json::from_str(include_str!("../query_vectors.json")).unwrap();
         let mut model = fixture["queries"]["stats"]["model"].clone();
@@ -219,7 +252,70 @@ mod tests {
             {"subject":{"id":"example/reservation","revision":4},"keys":["sku"],"table":"items"}
         ]))
         .unwrap();
+        (query, page, tables)
+    }
+
+    fn plan(argument: Expr<Path>, repeated: bool) -> Impact {
+        let (query, page, tables) = fixture(argument, repeated);
         query.page_impact(&page, &tables)["items"].clone()
+    }
+
+    #[test]
+    fn all_owner_occurrences_must_prove_the_same_page() {
+        let (mut q, page, tables) = fixture(Expr::Entity(vec![2]), false);
+        let owner = q.sources.len() - 1;
+        let lookup = |field| {
+            Box::new(Node::Filter(
+                Box::new(Node::Scan(owner)),
+                Expr::Eq(
+                    Box::new(Expr::Command(vec![0])),
+                    Box::new(Expr::Entity(vec![field])),
+                ),
+            ))
+        };
+        for (first, second, direct) in [(3, 3, true), (2, 3, false), (3, 2, false)] {
+            q.plan = Node::Bind(
+                "again".into(),
+                lookup(first),
+                lookup(second),
+                q.params.clone(),
+                vec![("site".into(), Expr::Command(vec![0]))],
+                Mode::Exists,
+            );
+            assert_eq!(
+                matches!(
+                    q.page_impact(&page, &tables)["owners"],
+                    Impact::Direct { .. }
+                ),
+                direct
+            );
+        }
+    }
+
+    #[test]
+    fn bounded_snapshot_requires_a_proof_for_every_source() {
+        let (mut q, page, tables) = fixture(Expr::Entity(vec![2]), false);
+        let compile = |q: &QueryPlan| {
+            super::super::tables::page_statement(q, &tables, &page, &[], "local").unwrap()
+        };
+        // Two unused inputs have no proof. Do not drop them from the snapshot.
+        assert!(compile(&q).is_none());
+        q.sources
+            .retain(|s| tables.iter().any(|t| t.subject.id == s.entity.id));
+        let Node::Bind(_, outer, _, _, _, _) = &mut q.plan else {
+            panic!()
+        };
+        let Node::Filter(owner, _) = outer.as_mut() else {
+            panic!()
+        };
+        **owner = Node::Scan(1);
+        let sql = compile(&q).unwrap();
+        assert!(sql.contains("JOIN") && sql.contains("ORDER BY") && sql.contains("LIMIT"));
+        let Node::Bind(_, _, _, _, bindings, _) = &mut q.plan else {
+            panic!()
+        };
+        bindings[0].1 = Expr::Entity(vec![0]);
+        assert!(compile(&q).is_none());
     }
 
     #[test]

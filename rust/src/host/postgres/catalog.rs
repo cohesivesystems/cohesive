@@ -13,6 +13,7 @@ const FULL: &str = "SELECT root,key,route,body FROM cohesive.entities WHERE root
 pub(super) struct Catalog {
     roots: Vec<usize>,
     external: Option<SqlStr>,
+    page: Option<SqlStr>,
     selective: Option<(SqlStr, Vec<TextLookup>)>,
 }
 
@@ -38,6 +39,7 @@ impl Catalog {
             return Ok(Self {
                 roots,
                 external,
+                page: None,
                 selective: None,
             });
         }
@@ -45,6 +47,7 @@ impl Catalog {
             return Ok(Self {
                 roots,
                 external,
+                page: None,
                 selective: None,
             });
         }
@@ -66,8 +69,13 @@ impl Catalog {
         Ok(Self {
             roots,
             external,
+            page: None,
             selective,
         })
+    }
+
+    pub(super) fn bind_page(&mut self, sql: String) {
+        self.page = Some(AssertSqlSafe(Arc::<str>::from(sql)).into_sql_str());
     }
 
     /// Only predicates in the prepared SQL can benefit from a secondary index.
@@ -132,18 +140,29 @@ impl PostgresApplication {
             keys.iter()
                 .all(|k| k.argument(&args).is_some_and(|v| !v.contains('\0')))
         });
-        let sql = selected.map_or_else(
-            || {
-                catalog
-                    .external
-                    .clone()
-                    .unwrap_or_else(|| FULL.into_sql_str())
-            },
-            |(sql, _)| sql.clone(),
-        );
+        let page = catalog
+            .page
+            .as_ref()
+            .zip(TextLookup::page_key(&args))
+            .filter(|(_, key)| !key.contains('\0'));
+        let sql = if let Some((sql, _)) = page {
+            sql.clone()
+        } else {
+            selected.map_or_else(
+                || {
+                    catalog
+                        .external
+                        .clone()
+                        .unwrap_or_else(|| FULL.into_sql_str())
+                },
+                |(sql, _)| sql.clone(),
+            )
+        };
         let mut query = sqlx::query_as::<_, (String, String, Vec<String>, Json)>(sql);
         let limit = SNAPSHOT_ROWS as i64 + 1;
-        if let Some((_, keys)) = selected {
+        if let Some((_, key)) = page {
+            query = query.bind(key).bind(limit);
+        } else if let Some((_, keys)) = selected {
             query = query.bind(limit);
             for (&root, lookup) in names.iter().zip(keys) {
                 let arg = lookup.argument(&args).ok_or("expected text argument")?;

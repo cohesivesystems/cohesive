@@ -310,11 +310,29 @@ impl PostgresDeployment {
         if expected != binding.witnesses {
             return Err("deployment storage witness mismatch".into());
         }
-        let sources = PostgresApplication::sources(
+        let mut sources = PostgresApplication::sources(
             &app,
             &remotes,
             binding.infrastructure.read_tables.as_deref(),
         )?;
+        let infra = &binding.infrastructure;
+        if binding.page_impact.is_some()
+            && let Some(page) = &infra.page_publication
+            && let Some(route) = app.routes.iter().find(|r| r.name == page.endpoint)
+            && let crate::plan::application::Action::Catalog(q) = &app.ops[route.operation].action
+            && let Some(sql) = crate::plan::query::tables::page_statement(
+                q,
+                infra.read_tables.as_deref().unwrap_or_default(),
+                page,
+                &infra.placements,
+                &app.partition,
+            )?
+        {
+            sources
+                .get_mut(&route.operation)
+                .ok_or("missing page source")?
+                .bind_page(sql);
+        }
         Ok(Self {
             binding,
             app,

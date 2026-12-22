@@ -581,21 +581,41 @@ pin. Each external table has one route.
 | --- | --- |
 | direct | A mandatory leading equality binds a stored column to the page argument. Dirty both image values. |
 | through | A page-filtered owner supplies its single stored key through mandatory equalities. Look up both child images through that owner. |
-| all | A repeated scan, unknown origin, mutable page owner or unsupported dependency retains the bounded full refresh. |
+| all | An unproven or inconsistent owner scan, repeated non-owner scan, unknown origin or unsupported dependency retains the bounded full refresh. |
 
-For picking, stock has direct location impact. The line order flows through
-the order filter to the assignment key, so changing a line refreshes both
-locations. No stream predicate participates in this analysis. Even a
-same-order quantity edit can change eligibility. Truncation, entity ledger
-changes and assignment writes retain a broad watermark across subsequent
-selective changes. This covers retired locations and previously missing
-parents. As with the original publisher a quiet interval is required.
+For picking, stock and assignment edits invalidate both image locations.
+Each occurrence of the assignment source must prove the same page binding.
+PostgreSQL runs the AFTER trigger `cohesive_enroll` before
+`cohesive_invalidate` by name. Keep that ordering so a first assignment
+can dirty its newly enrolled key. Retain old keys to publish empty pages.
+The line order flows through the order filter to the assignment key.
+A quantity edit can change eligibility without moving the line. Truncation
+and entity ledger changes retain the broad watermark. The worker still
+needs a quiet interval to commit.
 
-The C# PerInputMaterialization compiler uses direct filters and inner
-equality joins. Its PostgreSQL WatchThrough requires immutable parents.
-This implementation handles the correlated argument chain and keeps
-mutable parent writes broad. Like MaterializationImpactPlanCompiler, it
-uses a bounded conservative fallback when exact lineage is unavailable.
+### Page-local PostgreSQL reads
+
+The [snapshot compiler](src/plan/query/tables.rs) uses the same proven
+bindings to restrict inputs before evaluating the existing query. This
+requires a proof for **every** source, including the ledger. A ledger
+lookup must constrain its identity and includes the configured partition
+components. A through lookup joins on the owner's single stored key.
+Source keys must be unique as declared. All branches share one statement
+snapshot, retain key or ordinal ordering and use the same 20,000-row
+guard. The limit applies across the candidate rows for one page, before
+ranking. Without a complete proof the original snapshot limit still
+applies to the entire query input.
+
+Index the owner by page, child references under binary collation and
+the ledger by root, route and key. A bounded result alone does not
+guarantee a bounded physical scan. The provider still chooses its plan.
+
+C# PostgreSQL WatchThrough requires immutable parents. Here the correlated
+argument chain proves the child lookup, while a separate proof on every
+owner occurrence permits direct invalidation on mutable owner writes.
+Existing installations must compare `pageImpact` and migrate the pin and
+triggers offline before starting the new runtime.
+
 A latest-image feed cannot supply both sides of a move. A Cosmos full
 fidelity reader or logical replication would need independent delivery
 and checkpoint qualification before use.
