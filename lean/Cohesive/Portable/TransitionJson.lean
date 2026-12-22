@@ -28,6 +28,7 @@ def expression (field : F → Expr G) : {k : Scalar} → IR.Expression F k → E
   | _, .le a b => .le (expression field a) (expression field b)
   | _, .both a b => .both (expression field a) (expression field b)
   | _, .choose p a b => .choose (expression field p) (expression field a) (expression field b)
+  | _, .scaleBy a n => .scaleBy (expression field a) n
   | _, .add a b => .add (expression field a) (expression field b)
   | _, .sub a b => .sub (expression field a) (expression field b)
 

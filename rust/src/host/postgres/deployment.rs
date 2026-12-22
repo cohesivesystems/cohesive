@@ -202,6 +202,43 @@ pub struct PostgresDeployment {
 }
 
 impl PostgresDeployment {
+    /// Admit the online conversion extension supplied by the trusted migration host.
+    /// # Errors
+    /// Reject missing conversion guarantees before serving any requests.
+    pub fn connect_online(
+        self,
+        primary: (&str, &str),
+        gateways: &[(&str, u16)],
+        migration: &[crate::PageSourceGuarantee],
+    ) -> Result<PostgresApplication> {
+        let mut observed = crate::host::pages::POSTGRES.to_vec();
+        observed.extend_from_slice(migration);
+        crate::host::pages::admit(&self.binding.infrastructure, &observed, true)?;
+        self.connect_resources(primary, gateways)
+    }
+
+    /// Extract only the logical page for a trusted external snapshot provider.
+    /// # Errors
+    /// Fails before evaluation if this adapter cannot support the requested plan.
+    pub fn bind_page(
+        self,
+        observed: &[crate::PageSourceGuarantee],
+        online: bool,
+    ) -> Result<crate::PageEvaluator> {
+        let spec = &self.binding.infrastructure;
+        crate::host::pages::admit(spec, observed, online)?;
+        let endpoint = spec
+            .page_publication
+            .as_ref()
+            .ok_or("no page publication")?
+            .endpoint
+            .clone();
+        Ok(crate::PageEvaluator {
+            app: self.app,
+            endpoint,
+        })
+    }
+
     /// Check the envelope, policies, linked catalog and supported execution profile.
     /// # Errors
     /// Invalid declarations or unsupported workflows cannot be published or run.
@@ -422,6 +459,11 @@ impl PostgresDeployment {
         gateways: &[(&str, u16)],
         databases: &[(&str, &str)],
     ) -> Result<PostgresApplication> {
+        crate::host::pages::admit(
+            &self.binding.infrastructure,
+            crate::host::pages::POSTGRES,
+            false,
+        )?;
         let mut projections = std::collections::BTreeMap::new();
         for &(name, url) in databases {
             if !self.projection_names().any(|n| n == name) || projections.contains_key(name) {

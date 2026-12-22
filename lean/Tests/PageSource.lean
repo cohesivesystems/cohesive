@@ -13,3 +13,5 @@ private def incremental := { whole with infrastructure :=
   [.exactScale, .writerIntent, .atomicCorrection, .resumableBatches]
 #guard incremental.missingPageSourceGuarantees
   ((incremental.pageSourceNeeds true).erase .writerIntent) true == [.writerIntent]
+#guard (incremental.bindPageSource (incremental.pageSourceNeeds true) true).isOk
+#guard !(incremental.bindPageSource whole.pageSourceNeeds).isOk

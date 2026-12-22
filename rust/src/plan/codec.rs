@@ -299,6 +299,8 @@ pub(crate) enum Expr<F> {
     Le(Box<Self>, Box<Self>),
     #[serde(rename = "lit")]
     Lit(crate::plan::model::Value),
+    #[serde(rename = "scaleBy")]
+    ScaleBy(Box<Self>, u64),
     #[serde(rename = "sub")]
     Sub(Box<Self>, Box<Self>),
 }
@@ -2375,6 +2377,8 @@ pub(in crate::plan) mod placement {
         Any,
         #[serde(rename = "checkedAdd")]
         CheckedAdd,
+        #[serde(rename = "checkedScale")]
+        CheckedScale,
         #[serde(rename = "checkedSubtract")]
         CheckedSubtract,
         #[serde(rename = "count")]
@@ -2417,6 +2421,7 @@ pub(in crate::plan) mod placement {
                 "all" => Ok(Self::All),
                 "any" => Ok(Self::Any),
                 "checkedAdd" => Ok(Self::CheckedAdd),
+                "checkedScale" => Ok(Self::CheckedScale),
                 "checkedSubtract" => Ok(Self::CheckedSubtract),
                 "count" => Ok(Self::Count),
                 "countDistinct" => Ok(Self::CountDistinct),
@@ -3966,6 +3971,111 @@ pub(crate) mod infra {
         realization::{Feature, Offer},
     };
     use serde::{Deserialize, Serialize};
+    pub(crate) fn page_needs(shape: (bool, bool, bool, bool)) -> &'static [PageSourceGuarantee] {
+        use PageSourceGuarantee::*;
+        match shape {
+            (false, false, false, false) => &[],
+            (false, false, false, true) => {
+                &[ExactScale, WriterIntent, AtomicCorrection, ResumableBatches]
+            }
+            (false, false, true, false) => &[ExactScale],
+            (false, false, true, true) => {
+                &[ExactScale, WriterIntent, AtomicCorrection, ResumableBatches]
+            }
+            (false, true, false, false) => &[PreviousAndCurrentKeys, BoundedLookup],
+            (false, true, false, true) => &[
+                PreviousAndCurrentKeys,
+                BoundedLookup,
+                ExactScale,
+                WriterIntent,
+                AtomicCorrection,
+                ResumableBatches,
+            ],
+            (false, true, true, false) => &[PreviousAndCurrentKeys, BoundedLookup, ExactScale],
+            (false, true, true, true) => &[
+                PreviousAndCurrentKeys,
+                BoundedLookup,
+                ExactScale,
+                WriterIntent,
+                AtomicCorrection,
+                ResumableBatches,
+            ],
+            (true, false, false, false) => &[
+                ConsistentPage,
+                CommittedCapture,
+                FencedProgress,
+                PersistentKeys,
+            ],
+            (true, false, false, true) => &[
+                ConsistentPage,
+                CommittedCapture,
+                FencedProgress,
+                PersistentKeys,
+                ExactScale,
+                WriterIntent,
+                AtomicCorrection,
+                ResumableBatches,
+            ],
+            (true, false, true, false) => &[
+                ConsistentPage,
+                CommittedCapture,
+                FencedProgress,
+                PersistentKeys,
+                ExactScale,
+            ],
+            (true, false, true, true) => &[
+                ConsistentPage,
+                CommittedCapture,
+                FencedProgress,
+                PersistentKeys,
+                ExactScale,
+                WriterIntent,
+                AtomicCorrection,
+                ResumableBatches,
+            ],
+            (true, true, false, false) => &[
+                ConsistentPage,
+                CommittedCapture,
+                FencedProgress,
+                PersistentKeys,
+                PreviousAndCurrentKeys,
+                BoundedLookup,
+            ],
+            (true, true, false, true) => &[
+                ConsistentPage,
+                CommittedCapture,
+                FencedProgress,
+                PersistentKeys,
+                PreviousAndCurrentKeys,
+                BoundedLookup,
+                ExactScale,
+                WriterIntent,
+                AtomicCorrection,
+                ResumableBatches,
+            ],
+            (true, true, true, false) => &[
+                ConsistentPage,
+                CommittedCapture,
+                FencedProgress,
+                PersistentKeys,
+                PreviousAndCurrentKeys,
+                BoundedLookup,
+                ExactScale,
+            ],
+            (true, true, true, true) => &[
+                ConsistentPage,
+                CommittedCapture,
+                FencedProgress,
+                PersistentKeys,
+                PreviousAndCurrentKeys,
+                BoundedLookup,
+                ExactScale,
+                WriterIntent,
+                AtomicCorrection,
+                ResumableBatches,
+            ],
+        }
+    }
     pub(crate) const ITEM_RULES: &str = "[{\"assumptions\":[\"Each partition has one conditional item with its receipts retained throughout the retry horizon. Seed membership is immutable and point reads observe current versions.\"],\"features\":[\"conditionalReceipt\",\"boundedRead\"],\"requirement\":\"atomic-receipts\"},{\"assumptions\":[\"Each partition has one conditional item with its receipts retained throughout the retry horizon. Seed membership is immutable and point reads observe current versions.\",\"The account preserves acknowledged state and receipts across restart.\"],\"features\":[\"conditionalReceipt\",\"boundedRead\",\"retainedReceipts\"],\"requirement\":\"durable-receipts\"}]";
     pub(crate) const RETAINED_COMMANDS: &str = "{\"evidence\":{\"id\":\"postgres/transaction\",\"revision\":2},\"facilities\":[\"reliableRetry\",\"durablePending\",\"occurrenceIdentity\",\"independentFlows\",\"exactReplay\",\"atomicCommandReceipt\"],\"historyMs\":null,\"ordering\":\"unordered\",\"target\":{\"id\":\"postgres/commands\",\"revision\":1}}";
     pub(crate) const RETAINED_VARIANT: &str = "{\"evidence\":{\"id\":\"postgres/transaction\",\"revision\":2},\"facilities\":[\"reliableRetry\",\"durablePending\",\"occurrenceIdentity\",\"independentFlows\",\"exactReplay\",\"atomicCommandReceipt\",\"atomicAdmissionReceipt\"],\"historyMs\":null,\"ordering\":\"unordered\",\"target\":{\"id\":\"postgres/retained\",\"revision\":2}}";
@@ -4163,6 +4273,30 @@ pub(crate) mod infra {
             deserialize_with = "crate::plan::model::present"
         )]
         pub(crate) scaled: Option<ScaledRead>,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+    pub enum PageSourceGuarantee {
+        #[serde(rename = "atomicCorrection")]
+        AtomicCorrection,
+        #[serde(rename = "boundedLookup")]
+        BoundedLookup,
+        #[serde(rename = "committedCapture")]
+        CommittedCapture,
+        #[serde(rename = "consistentPage")]
+        ConsistentPage,
+        #[serde(rename = "exactScale")]
+        ExactScale,
+        #[serde(rename = "fencedProgress")]
+        FencedProgress,
+        #[serde(rename = "persistentKeys")]
+        PersistentKeys,
+        #[serde(rename = "previousAndCurrentKeys")]
+        PreviousAndCurrentKeys,
+        #[serde(rename = "resumableBatches")]
+        ResumableBatches,
+        #[serde(rename = "writerIntent")]
+        WriterIntent,
     }
 
     #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]

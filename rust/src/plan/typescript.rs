@@ -62,7 +62,7 @@ fn check_events(body: &Body<usize>) -> Check<()> {
                             "event.{name}: literal exceeds safe JavaScript integers"
                         ));
                     }
-                    Expr::Add(..) | Expr::Sub(..) => {
+                    Expr::ScaleBy(..) | Expr::Add(..) | Expr::Sub(..) => {
                         return Err(format!(
                             "event.{name}: derived integer requires safe JavaScript range evidence"
                         ));

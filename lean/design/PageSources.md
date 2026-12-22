@@ -1,6 +1,14 @@
 # External page publication and online corrections
 
-[PageSource.lean](../Cohesive/Relations/PageSource.lean) reports source requirements for a deployment. Call `deployment.pageSourceNeeds true` during a mixed-writer rollout. A scaled read by itself does not say that old scanners still run. Compare evidence from **one configured authority** with `deployment.missingPageSourceGuarantees evidence true`. This is a design-time diagnostic. The type does not certify a running database or automatically select an adapter.
+[PageSource.lean](../Cohesive/Relations/PageSource.lean) reports source requirements for a deployment. Call `deployment.pageSourceNeeds true` during a mixed-writer rollout. A scaled read by itself does not say that old scanners still run. Compare evidence from **one configured authority** with `deployment.missingPageSourceGuarantees evidence true`. Use `deployment.bindPageSource evidence true` for admission. The Lean generator emits the same requirement matrix into Rust. Each adapter supplies observations from trusted host code, never from the model. Capability admission checks coverage. It cannot prove the correctness of an implementation.
+
+The normal PostgreSQL connection checks the reader profile. `connect_online` adds mandatory migration evidence from the host before a connection can serve legacy and precise writers together. The migration operator must explicitly choose this mode. Live qualification still checks source columns and capture. The host owns verification of writer hooks and backfill. A scaled reader alone cannot make those guarantees.
+
+For application-owned snapshot sources, `bind_page` consumes the checked deployment and returns a `PageEvaluator` only on successful admission. The adapter supplies named, typed rows from one consistent partition and owns progress, retries and serving. The evaluator executes the declared relation and ordered view. The current extraction entry point still uses the PostgreSQL deployment envelope, so this does not deploy the command ledger on a second backend.
+
+## Exact integer scaling
+
+`Expr.scaleBy value factor` multiplies by a positive constant that fits a signed 64-bit integer. Lean evaluates over mathematical integers and lowers a checked operation. SMT uses constant multiplication in linear integer arithmetic. Rust checks intermediate results, preserving lazy branches. A failed scale aborts the page before progress can advance. The placement vocabulary distinguishes checked scaling from addition. Providers without a proven checked implementation must evaluate this operation in the interpreter or refuse placement. Older readers cannot execute the new expression tag. No general decimal division or rounding is implied.
 
 ## Correctness contract
 
@@ -29,4 +37,4 @@ The search destination must support complete keyed replacement including empty p
 
 The [subscription publication](../Cohesive/Relations/Publication.lean) profile addresses checkpoint and extent ownership. It does not witness an external sink's visibility or a source's write-intent guarantees. [Feed guarantees](../Cohesive/Relations/Feed.lean) can witness image and replay properties for an individual input. They do not establish a common snapshot across inputs.
 
-Only PostgreSQL with Elasticsearch was exercised here. Another adapter needs independent recovery and concurrency tests, including retention expiry, partition movement and interrupted backfill. The PostgreSQL scan-entry allowance has no direct conversion into request units, billed reads or bytes. Report those separately alongside timing and observable correctness.
+The warehouse qualification exercises PostgreSQL with Elasticsearch and an application-specific SQLite source with colocated pages. Another adapter needs independent recovery and concurrency tests, including retention expiry, partition movement and interrupted backfill. The PostgreSQL scan-entry allowance has no direct conversion into request units, billed reads or bytes. Report those separately alongside timing and observable correctness.

@@ -46,6 +46,8 @@ mod host;
 #[cfg(feature = "databases")]
 pub use SubscriptionWorker as PostgresSubscription;
 #[cfg(feature = "databases")]
+pub use host::pages::{PageEvaluator, PageSourceGuarantee};
+#[cfg(feature = "databases")]
 pub use host::postgres::{
     Admission, BackfillSession, PostgresApplication, PostgresDeployment, StorageQualification,
     WorkflowStatus,

@@ -42,6 +42,8 @@ inductive Expr (F : Type) where
   | both : Expr F → Expr F → Expr F
   /-- Evaluate the predicate and only the selected alternative. -/
   | choose : Expr F → Expr F → Expr F → Expr F
+  /-- Exact positive unit conversion. -/
+  | scaleBy : Expr F → Nat → Expr F
   /-- Checked addition under the arithmetic profile. -/
   | add : Expr F → Expr F → Expr F
   /-- Checked subtraction under the arithmetic profile. -/

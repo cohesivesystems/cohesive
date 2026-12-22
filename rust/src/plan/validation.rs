@@ -333,6 +333,7 @@ impl Expr<usize> {
             Lit(_) | Case(..) => true,
             Entity(_) => unreachable!("input predicates bind against empty state"),
             Command(i) => !matches!(y[*i], Value::Invalid),
+            ScaleBy(a, _) => a.ready(y),
             Eq(a, b) | Le(a, b) | Add(a, b) | Sub(a, b) | Both(a, b) => a.ready(y) && b.ready(y),
             Choose(p, a, b) => p.ready(y) && a.ready(y) && b.ready(y),
         }

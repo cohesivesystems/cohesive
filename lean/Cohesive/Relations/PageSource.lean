@@ -29,22 +29,29 @@ inductive PageSourceGuarantee where
   | resumableBatches
   deriving BEq, Lean.ToJson
 
-/-- Infer minimum guarantees for the page publisher and optional online conversion.
-A scaled reader alone cannot establish that legacy writers are still active. -/
+/-- Independent capability groups shared with the generated host. -/
+def pageRequirements (pages incremental scaled online : Bool) : List PageSourceGuarantee :=
+  (if pages then [.consistentPage, .committedCapture, .fencedProgress, .persistentKeys] else []) ++
+  (if incremental then [.previousAndCurrentKeys, .boundedLookup] else []) ++
+  (if scaled || online then [.exactScale] else []) ++
+  (if online then [.writerIntent, .atomicCorrection, .resumableBatches] else [])
+
+/-- A scaled reader alone cannot establish that legacy writers are still active. -/
 def Deployment.pageSourceNeeds (d : Deployment) (onlineConversion := false) :
     List PageSourceGuarantee :=
   let infra := d.infrastructure
-  let base : List PageSourceGuarantee := if infra.pagePublication?.isSome then
-    [.consistentPage, .committedCapture, .fencedProgress, .persistentKeys] else []
-  let incremental := if infra.incrementalPages?.isSome then
-    [PageSourceGuarantee.previousAndCurrentKeys, .boundedLookup] else []
-  let scaled := (infra.readTables?.getD []).any (·.scaled?.isSome)
-  base ++ incremental ++ (if scaled || onlineConversion then [.exactScale] else []) ++
-    (if onlineConversion then [.writerIntent, .atomicCorrection, .resumableBatches] else [])
+  pageRequirements infra.pagePublication?.isSome infra.incrementalPages?.isSome
+    ((infra.readTables?.getD []).any (·.scaled?.isSome)) onlineConversion
 
 /-- Diagnostic only. A declaration cannot attest to its own live database. -/
 def Deployment.missingPageSourceGuarantees (d : Deployment)
     (observed : List PageSourceGuarantee) (onlineConversion := false) : List PageSourceGuarantee :=
   (d.pageSourceNeeds onlineConversion).filter (!observed.contains ·)
 
+/-- Admit a page source against one trusted host profile. -/
+def Deployment.bindPageSource (d : Deployment) (observed : List PageSourceGuarantee)
+    (onlineConversion := false) : Except (List PageSourceGuarantee) Unit :=
+  match d.missingPageSourceGuarantees observed onlineConversion with
+  | [] => .ok ()
+  | missing => .error missing
 end Cohesive.Infra
