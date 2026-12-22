@@ -20,6 +20,7 @@ impl Decision for Participant {
         let mut mailbox = Mailbox {
             latest: None,
             pending: None,
+            settlements: p.owners.contains_key(&self.role).then(Vec::new),
         };
         if let Some(raw) = snapshot {
             let saved: Mailbox = conversation::exact(&raw)?;
@@ -28,6 +29,13 @@ impl Decision for Participant {
                 mailbox.pending = reply.request.pending.clone();
                 mailbox.confirm(reply)?;
             }
+            let visible = mailbox.latest.as_ref().map_or(0, |r| r.view.messages.len());
+            if saved.settlements.as_ref().map(Vec::len)
+                != mailbox.settlements.as_ref().map(|_| visible)
+            {
+                return Err("participant.incompatibleReceipts".into());
+            }
+            mailbox.settlements = saved.settlements;
             if let Some(intent) = saved.pending
                 && !p.stage(id, &self.role, &mut mailbox, intent)?
             {
@@ -72,6 +80,52 @@ impl ProtocolRuntime {
         Ok(&self.publisher(role)?.resource)
     }
 
+    pub(in crate::host) fn mailbox_key(&self, id: &str, role: &str) -> Result<String> {
+        Ok(format!(
+            "{}:{}",
+            self.program.key(id)?,
+            crate::plan::fingerprint(&json!(role).to_string())
+        ))
+    }
+
+    // The application borrows its own transaction. Reuse exactly the local
+    // admission and replay checks before allowing any destination to run.
+    pub(in crate::host) fn prepare_confirmation(
+        &self,
+        role: &str,
+        id: &str,
+        current: Option<PublicationRecord>,
+        reply: SyncReply,
+    ) -> Result<(Mailbox, bool)> {
+        let operation = Participant {
+            role: role.into(),
+            operation: Local::Confirm(Box::new(reply)),
+        };
+        let pin = &self.program.pin;
+        let raw = current.map(|r| verified(pin, r)).transpose()?;
+        let mut mailbox = operation.restore(&self.program, id, raw)?;
+        let change = operation.advance(&self.program, id, &mut mailbox)?;
+        Ok((mailbox, change))
+    }
+
+    pub(in crate::host) fn confirmed_record(&self, mailbox: &Mailbox) -> Result<PublicationRecord> {
+        let pin = &self.program.pin;
+        let state = Participant::record(&self.program, mailbox)?;
+        Ok(PublicationRecord {
+            binding: pin.clone(),
+            digest: digest(pin, &state),
+            state,
+        })
+    }
+
+    pub(in crate::host) fn postgres_role(&self, role: &str, connection: &str) -> Result<()> {
+        let publisher = self.publisher(role)?;
+        if publisher.resource != connection || publisher.kind != "postgres" {
+            return Err("participant.wrongAuthority".into());
+        }
+        Ok(())
+    }
+
     async fn local(
         &self,
         resource: &str,
@@ -80,11 +134,10 @@ impl ProtocolRuntime {
         operation: Local,
     ) -> Result<Mailbox> {
         let publisher = self.publisher(role)?;
-        let key = format!(
-            "{}:{}",
-            self.program.key(id)?,
-            crate::plan::fingerprint(&json!(role).to_string())
-        );
+        if matches!(operation, Local::Confirm(_)) && self.program.owners.contains_key(role) {
+            return Err("participant.applicationRequired".into());
+        }
+        let key = self.mailbox_key(id, role)?;
         let turn = Turn {
             program: self.program.clone(),
             publisher: publisher.clone(),

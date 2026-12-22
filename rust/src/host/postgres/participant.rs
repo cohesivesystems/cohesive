@@ -1,0 +1,170 @@
+//! The application owns this participant's local commit. Transport finishes
+//! before the transaction begins. Workflow execution resumes after commit.
+use super::{Application, Binding, Json, PostgresApplication, Result, database, infra, json};
+use crate::{
+    ProtocolRuntime,
+    host::{
+        execution::{self, Computation},
+        publication::postgres as journal,
+    },
+    plan::{
+        Target,
+        conversation::{self, Reaction, SyncReply},
+        package_raw,
+    },
+};
+use serde_json::value::RawValue;
+use sqlx::{Postgres, Transaction};
+use std::sync::Arc;
+
+pub(super) struct Receiver {
+    runtime: ProtocolRuntime,
+    role: String,
+    reactions: Vec<Reaction>,
+    pub(super) pin: Json,
+}
+
+impl Receiver {
+    pub(super) fn link(
+        app: &Application,
+        owner: &Json,
+        binding: &Binding,
+        plan: infra::ParticipantPlan<&RawValue>,
+    ) -> Result<Arc<Self>> {
+        if binding.primary.durability != infra::Durability::Synchronous
+            || !app.receipts.as_ref().is_some_and(|r| r.durable)
+        {
+            return Err("participant.requiresReceipts".into());
+        }
+        let runtime = ProtocolRuntime::load(package_raw(plan.protocol)?.as_bytes())?;
+        let owner: Target = conversation::exact(owner)?;
+        let role = runtime.program.receiver(&plan.role, &owner)?;
+        runtime.postgres_role(&role, &binding.primary.connection)?;
+        let reactions = runtime
+            .program
+            .reactions(app, &plan.role, &plan.reactions)?;
+        if reactions.iter().any(|r| r.starts)
+            && (!binding.uses_journal() || binding.uses_receipt_journal())
+        {
+            return Err("participant.requiresJournal".into());
+        }
+        let pin =
+            json!({"protocol":runtime.program.pin,"role":plan.role,"reactions":plan.reactions});
+        Ok(Arc::new(Self {
+            runtime,
+            role,
+            reactions,
+            pin,
+        }))
+    }
+
+    pub(super) fn workflow(&self, method: &str) -> Option<usize> {
+        self.reactions
+            .iter()
+            .find(|r| r.starts && r.method == method)
+            .map(|r| r.sink.operation)
+    }
+}
+
+struct Confirmation<'a> {
+    app: &'a PostgresApplication,
+    receiver: &'a Receiver,
+    id: &'a str,
+    reply: SyncReply,
+}
+
+impl Computation<sqlx::PgPool> for Confirmation<'_> {
+    type Output = Json;
+    async fn compute(
+        &self,
+        _: &mut (),
+        tx: &mut Transaction<'static, Postgres>,
+    ) -> Result<Option<Json>> {
+        let app = self.app;
+        let receiver = self.receiver;
+        let runtime = &receiver.runtime;
+        let role = &receiver.role;
+        let key = runtime.mailbox_key(self.id, role)?;
+        // Serialize admission before mailbox and subject locks. This also
+        // fences an absent first mailbox and protects the installed binding.
+        sqlx::query_scalar::<_, Json>("SELECT pin FROM cohesive.deployment FOR UPDATE")
+            .fetch_one(&mut **tx)
+            .await
+            .map_err(database)?;
+        app.inspect_transaction(tx).await?.verify()?;
+        let current = journal::read(tx, &key, true).await?;
+        let prior = current.as_ref().map(|r| r.digest.clone());
+        let (mut mailbox, changed) =
+            runtime.prepare_confirmation(role, self.id, current, self.reply.clone())?;
+        if changed {
+            let receipts = mailbox
+                .settlements
+                .as_mut()
+                .ok_or("participant.wrongOwner")?;
+            let messages = &mailbox
+                .latest
+                .as_ref()
+                .ok_or("participant.missingReply")?
+                .view
+                .messages;
+            // Order by accepted occurrence, then declaration. Never deliver
+            // an outgoing echo. Empty result groups still advance the prefix.
+            for observation in &messages[receipts.len()..] {
+                let mut outcomes = Vec::new();
+                for handler in &receiver.reactions {
+                    let Some(work) = handler.prepare(&app.app, role, observation)? else {
+                        continue;
+                    };
+                    // The pin fixes protocol, role and the exact operation at
+                    // this slot. The retained view preserves the full input.
+                    let intent = json!([
+                        "participant",
+                        key,
+                        observation.ticket.position,
+                        handler.method
+                    ])
+                    .to_string();
+                    outcomes.push(
+                        app.settle(tx, handler.sink.operation, &handler.method, &intent, work)
+                            .await?,
+                    );
+                }
+                receipts.push(outcomes);
+            }
+            journal::save(tx, &key, prior, runtime.confirmed_record(&mailbox)?).await?;
+        }
+        Ok(Some(json!(mailbox)))
+    }
+}
+
+impl PostgresApplication {
+    /// Confirm one authenticated reply for the deployed role. All new inbox
+    /// messages, command decisions, workflow admissions and settlement evidence
+    /// become visible together. Retrying an exact reply reuses local outcomes.
+    /// The caller must authorize the instance and authenticate the coordinator.
+    /// # Errors
+    /// Reject incompatible deployments or evidence, missing subjects, full
+    /// admission queues and storage failures. Retry ambiguous commits unchanged.
+    pub async fn confirm_participant(&self, id: &str, bytes: &[u8]) -> Result<Json> {
+        let receiver = self
+            .deployment
+            .as_ref()
+            .and_then(|d| d.participant.as_deref())
+            .ok_or("participant.unbound")?;
+        let reply: SyncReply = conversation::decode(bytes)?;
+        receiver
+            .runtime
+            .program
+            .validate_reply(id, &receiver.role, &reply)?;
+        let turn = Confirmation {
+            app: self,
+            receiver,
+            id,
+            reply,
+        };
+        execution::execute(&self.pool, &turn)
+            .await?
+            .1
+            .ok_or_else(|| "participant.missingReply".into())
+    }
+}

@@ -4588,6 +4588,30 @@ pub(crate) mod infra {
 
     #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
     #[serde(deny_unknown_fields)]
+    pub(crate) struct ReactionPlan {
+        pub(crate) message: Target,
+        pub(crate) operation: Target,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::plan::model::present"
+        )]
+        pub(crate) key: Option<String>,
+        pub(crate) arguments: Vec<(String, Expr<String>)>,
+        pub(crate) location: String,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(bound(deserialize = "F: Deserialize<'de>"))]
+    #[serde(deny_unknown_fields)]
+    pub(crate) struct ParticipantPlan<F> {
+        pub(crate) protocol: F,
+        pub(crate) role: Target,
+        pub(crate) reactions: Vec<ReactionPlan>,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
     pub(crate) struct FlowRealization {
         pub(crate) connection: String,
         pub(crate) variant: Variant,
@@ -4710,6 +4734,12 @@ pub(crate) mod infra {
             deserialize_with = "crate::plan::model::present"
         )]
         pub(crate) flows: Option<Vec<FlowPlan>>,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::plan::model::present"
+        )]
+        pub(crate) participant: Option<ParticipantPlan<F>>,
         pub(crate) program: F,
     }
 
@@ -4811,6 +4841,12 @@ pub(crate) mod conversation {
     pub(crate) struct MailboxBinding {
         pub(crate) role: Target,
         pub(crate) publication: PublicationBinding,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::plan::model::present"
+        )]
+        pub(crate) owner: Option<Target>,
     }
 
     #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -4991,5 +5027,11 @@ pub(crate) mod conversation {
             deserialize_with = "crate::plan::model::present"
         )]
         pub(crate) pending: Option<Intent>,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::plan::model::present"
+        )]
+        pub(crate) settlements: Option<Vec<Vec<serde_json::Value>>>,
     }
 }

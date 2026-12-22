@@ -11,10 +11,6 @@ use database::read_file;
 use std::io::BufRead;
 use std::{env, time::Instant};
 
-fn delivery() -> Result<Vec<u8>, String> {
-    read_delivery(2 * 1024 * 1024)
-}
-
 fn read_delivery(limit: usize) -> Result<Vec<u8>, String> {
     use std::io::Read;
     let mut input = Vec::new();
@@ -26,6 +22,10 @@ fn read_delivery(limit: usize) -> Result<Vec<u8>, String> {
         return Err("oversize delivery".into());
     }
     Ok(input)
+}
+
+fn delivery() -> Result<Vec<u8>, String> {
+    read_delivery(2 * 1024 * 1024)
 }
 
 #[cfg(feature = "databases")]
@@ -77,6 +77,24 @@ async fn subscription(
 async fn main() -> Result<(), String> {
     let start = Instant::now();
     let args: Vec<_> = env::args().skip(1).collect();
+    #[cfg(feature = "databases")]
+    match args.as_slice() {
+        [cmd, path, id] if cmd == "receive" => {
+            let pg =
+                database::connect(cohesive_host::PostgresDeployment::load(&read_file(path)?)?)?;
+            let input = read_delivery(cohesive_host::ProtocolRuntime::REPLY_LIMIT)?;
+            println!("{}", pg.confirm_participant(id, &input).await?);
+            return Ok(());
+        }
+        [cmd, path] if cmd == "dispatch-pending" => {
+            let pg =
+                database::connect(cohesive_host::PostgresDeployment::load(&read_file(path)?)?)?;
+            pg.verify().await?;
+            println!("{}", pg.dispatch_pending().await?);
+            return Ok(());
+        }
+        _ => {}
+    }
     #[cfg(feature = "databases")]
     if let [cmd, path, rest @ ..] = args.as_slice()
         && cmd == "protocol"

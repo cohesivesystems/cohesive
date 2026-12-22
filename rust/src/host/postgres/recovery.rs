@@ -232,7 +232,7 @@ impl PostgresApplication {
         let request = if self
             .deployment
             .as_ref()
-            .is_some_and(|b| !b.flows.is_empty())
+            .is_some_and(|b| !b.flows.is_empty() || b.participant.is_some())
         {
             external = format!("public:{request}");
             &external
@@ -361,7 +361,14 @@ impl PostgresApplication {
             .as_ref()
             .and_then(|b| b.workflow_flow(&method))
         {
-            flow.operation
+            flow.sink.operation
+        } else if let Some(slot) = self
+            .deployment
+            .as_ref()
+            .and_then(|b| b.participant.as_ref())
+            .and_then(|p| p.workflow(&method))
+        {
+            slot
         } else {
             self.app
                 .routes

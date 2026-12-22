@@ -137,7 +137,7 @@ private def infraNames : List Name :=
    ``Cohesive.Infra.PageInbox, ``Cohesive.Infra.Outbox, ``Cohesive.Infra.SourceBinding,
    ``Flow.Delivery, ``Flow.Ordering, ``Flow.Recovery, ``Flow.Settlement, ``Flow.Requirements,
    ``Cohesive.Channel.Facility, ``Cohesive.Channel.Variant, ``Cohesive.Infra.FlowExecution,
-   ``Cohesive.Infra.FlowRealization, ``Cohesive.Infra.FlowPlan, ``Cohesive.Infra.IncrementalPages, ``Cohesive.Infra.Infrastructure, ``Cohesive.Infra.DeploymentSpec, ``Cohesive.Infra.Gap]
+   ``Cohesive.Protocol.ReactionPlan, ``Cohesive.Protocol.ParticipantPlan, ``Cohesive.Infra.FlowRealization, ``Cohesive.Infra.FlowPlan, ``Cohesive.Infra.IncrementalPages, ``Cohesive.Infra.Infrastructure, ``Cohesive.Infra.DeploymentSpec, ``Cohesive.Infra.Gap]
 
 open Cohesive.Protocol Cohesive.Protocol.Conversation in
 private def conversationNames : List Name :=

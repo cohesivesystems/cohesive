@@ -114,7 +114,7 @@ pub(super) async fn deployment(args: &[String]) -> Result<bool, String> {
 /// Match names exactly, preserving case and punctuation. The coordinator takes
 /// a PostgreSQL URL, as does each projection database. Gateways take ports.
 #[cfg(feature = "databases")]
-fn connect(
+pub(super) fn connect(
     deployment: cohesive_host::PostgresDeployment,
 ) -> Result<cohesive_host::PostgresApplication, String> {
     const PREFIX: &str = "COHESIVE_RESOURCE_";

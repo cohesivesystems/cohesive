@@ -645,5 +645,55 @@ authority verifies each configured role's projected view fits below
 reply. Oversized progress fails closed. A conversation that reaches the
 projection limit can require operator intervention. Use this profile for
 short histories. Polling, retries and timeouts need an external driver.
-Confirmation settles delivery to the role mailbox. Invoking a business
-transition exactly once requires separate receipt and transaction support.
+Standalone confirmation settles delivery to the role mailbox. An
+application-owned role must use the local transaction described below.
+
+## Commit an offer and schedule review
+
+[TenderCarrier](../lean/Examples/TenderCarrier.lean) uses two separate
+PostgreSQL 17 databases. Set `TENDERS_URL` and `CARRIER_URL` to fresh
+writable databases with synchronous commits. From `lean/`, with the
+release binaries on PATH, build both deployments from the same source.
+Only the application process needs the carrier database.
+
+```sh
+cohesive protocol Examples/TenderCarrier.lean /tmp/carrier-protocol.cohesive protocol
+cohesive deployment Examples/TenderCarrier.lean /tmp/carrier.cohesive
+printf '%s\n' '{"bids":[{"id":"t1"}]}' > /tmp/bids.json
+COHESIVE_RESOURCE_carrier="$CARRIER_URL" COHESIVE_SETUP=1 \
+  cohesive-runtime seed /tmp/carrier.cohesive /tmp/bids.json
+
+coordinator() {
+  COHESIVE_RESOURCE_tenders="$TENDERS_URL" \
+    cohesive-runtime protocol /tmp/carrier-protocol.cohesive "$@"
+}
+carrier() {
+  COHESIVE_RESOURCE_carrier="$CARRIER_URL" cohesive-runtime "$@"
+}
+coordinator start t1 10
+coordinator send t1 freight/broker <<'JSON'
+{"input":{"message":{"flow":{"id":"tender/offer","revision":1},"id":"quote","payload":{"cents":20000},"sender":{"id":"freight/broker","revision":1}}},"ticket":{"instanceId":"t1","position":0,"protocol":{"id":"freight/tender","revision":1}},"timeMs":20}
+JSON
+
+carrier protocol /tmp/carrier-protocol.cohesive request t1 freight/carrier |
+  coordinator exchange t1 freight/carrier 30 |
+  carrier receive /tmp/carrier.cohesive t1
+carrier dispatch-pending /tmp/carrier.cohesive
+carrier protocol /tmp/carrier-protocol.cohesive inbox t1 freight/carrier
+```
+
+The pipe stands in for authenticated transport. A host must authorize
+the instance and authenticate the coordinator before calling
+`PostgresApplication::confirm_participant`. The receiver commits the new
+inbox prefix, the bid's price and command receipt, and a review invocation.
+Its first `settlements` group contains the decision and workflow ID.
+A single active worker can call `dispatch-pending` repeatedly to execute
+admitted work. It prints `false` when there is no pending work. Review
+sets `reviewing` later and does not alter the original settlement.
+
+If a local write fails, retry the same reply. After an ambiguous commit,
+inspect the mailbox or resubmit the reply before staging a new intent.
+Failed admission leaves the whole new prefix unconfirmed. Admission
+capacity limits the lifetime number of retained requests. Finishing a
+workflow does not free a slot. See [the reaction contract](../lean/design/Protocols.md#transactional-participant-reactions)
+and [the live rollback tests](examples/participant_application.py).

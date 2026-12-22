@@ -57,6 +57,8 @@ structure MailboxBinding where
   role : IR.Ref
   /-- Independent atomic publisher for this role. -/
   publication : PublicationBinding
+  /-- When present only this application can commit the local inbox. -/
+  owner? : Option IR.Ref := none
   deriving Lean.ToJson
 
 /-- Executable projection of one checked program. -/

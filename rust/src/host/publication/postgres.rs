@@ -19,7 +19,11 @@ CREATE TABLE IF NOT EXISTS public.cohesive_sync_publications(
     digest text NOT NULL
 );"#;
 
-async fn read(db: &mut PgConnection, name: &str, lock: bool) -> Result<Option<PublicationRecord>> {
+pub(in crate::host) async fn read(
+    db: &mut PgConnection,
+    name: &str,
+    lock: bool,
+) -> Result<Option<PublicationRecord>> {
     let query = if lock {
         "SELECT binding,state,digest FROM public.cohesive_sync_publications WHERE name=$1 FOR UPDATE"
     } else {
@@ -63,13 +67,7 @@ impl PublicationStore for Store {
                 .await
                 .map_err(database)?;
             if access == PublicationAccess::Provision {
-                // Serialize even concurrent first installations of the table.
-                sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended('cohesive_sync_publications', 0))")
-                    .execute(&mut db).await.map_err(database)?;
-                sqlx::raw_sql(INSTALL)
-                    .execute(&mut db)
-                    .await
-                    .map_err(database)?;
+                install(&mut db).await?;
             }
             let current = read(&mut db, name, true).await?;
             let prior = current.as_ref().map(|r| r.digest.clone());
@@ -88,36 +86,7 @@ impl PublicationStore for Store {
 impl PublicationWriter for Writer {
     fn publish(mut self: Box<Self>, next: PublicationRecord) -> BoxFuture<'static, Result<()>> {
         Box::pin(async move {
-            let saved: Option<bool> = match self.prior {
-                Some(prior) => sqlx::query_scalar(
-                    "UPDATE public.cohesive_sync_publications SET state=$4,digest=$5
-                     WHERE name=$1 AND binding=$2 AND digest=$3
-                     RETURNING state=$4 AND digest=$5 AND binding=$2 AND name=$1",
-                )
-                .bind(&self.name)
-                .bind(&next.binding)
-                .bind(prior)
-                .bind(&next.state)
-                .bind(&next.digest)
-                .fetch_optional(&mut self.db)
-                .await
-                .map_err(database)?,
-                None => sqlx::query_scalar(
-                    "INSERT INTO public.cohesive_sync_publications(name,binding,state,digest)
-                     VALUES($1,$2,$3,$4) ON CONFLICT(name) DO NOTHING
-                     RETURNING state=$3 AND digest=$4 AND binding=$2 AND name=$1",
-                )
-                .bind(&self.name)
-                .bind(&next.binding)
-                .bind(&next.state)
-                .bind(&next.digest)
-                .fetch_optional(&mut self.db)
-                .await
-                .map_err(database)?,
-            };
-            if saved != Some(true) {
-                return Err("subscription checkpoint was not persisted".into());
-            }
+            save(&mut self.db, &self.name, self.prior, next).await?;
             sqlx::query("COMMIT")
                 .execute(&mut self.db)
                 .await
@@ -125,4 +94,57 @@ impl PublicationWriter for Writer {
             Ok(())
         })
     }
+}
+
+// The caller supplies either the standalone publisher or a borrowed application transaction.
+pub(in crate::host) async fn install(db: &mut PgConnection) -> Result<()> {
+    // Serialize even concurrent first installations of the table.
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended('cohesive_sync_publications', 0))")
+        .execute(&mut *db)
+        .await
+        .map_err(database)?;
+    sqlx::raw_sql(INSTALL)
+        .execute(&mut *db)
+        .await
+        .map_err(database)?;
+    Ok(())
+}
+
+pub(in crate::host) async fn save(
+    db: &mut PgConnection,
+    name: &str,
+    prior: Option<String>,
+    next: PublicationRecord,
+) -> Result<()> {
+    let saved: Option<bool> = match prior {
+        Some(prior) => sqlx::query_scalar(
+            "UPDATE public.cohesive_sync_publications SET state=$4,digest=$5
+                     WHERE name=$1 AND binding=$2 AND digest=$3
+                     RETURNING state=$4 AND digest=$5 AND binding=$2 AND name=$1",
+        )
+        .bind(name)
+        .bind(&next.binding)
+        .bind(prior)
+        .bind(&next.state)
+        .bind(&next.digest)
+        .fetch_optional(&mut *db)
+        .await
+        .map_err(database)?,
+        None => sqlx::query_scalar(
+            "INSERT INTO public.cohesive_sync_publications(name,binding,state,digest)
+                     VALUES($1,$2,$3,$4) ON CONFLICT(name) DO NOTHING
+                     RETURNING state=$3 AND digest=$4 AND binding=$2 AND name=$1",
+        )
+        .bind(name)
+        .bind(&next.binding)
+        .bind(&next.state)
+        .bind(&next.digest)
+        .fetch_optional(&mut *db)
+        .await
+        .map_err(database)?,
+    };
+    if saved != Some(true) {
+        return Err("subscription checkpoint was not persisted".into());
+    }
+    Ok(())
 }

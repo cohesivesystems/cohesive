@@ -24,11 +24,13 @@ inductive Action (fields : Shape) where
   | start {input : Schema} {result : EnumSchema} (op : Workflow input result)
       (arguments : Expr fields .nil (object input.shape))
 
-private def Action.operation : Action fields → Node
+/-- Resolve the typed sink to its exact operation. -/
+def Action.operation : Action fields → Node
   | .call op .. => .transition op
   | .start op .. => .workflow op
 
-private def Action.handler : Action fields → Handler
+/-- Register the private target with the application linker. -/
+def Action.handler : Action fields → Handler
   | .call op .. => .mutation (.command op)
   | .start op .. => .mutation (.workflow (.pack op))
 
@@ -42,7 +44,8 @@ structure Mapping where
 
 -- Reuse the checked interaction projection. The result row is its sole left
 -- binding. No command, ambient state, clock or executable callback is present.
-private def Action.mapping : Action fields → IR.Lower Mapping
+/-- Lower the key and argument projection for a selected row. -/
+def Action.mapping : Action fields → IR.Lower Mapping
   | .call _ key args => do
     return ⟨some (← IR.direct key), ← Interaction.projection args⟩
   | .start _ args => do

@@ -87,6 +87,7 @@ mod concurrency;
 #[cfg(test)]
 mod flow_tests;
 mod flows;
+mod participant;
 mod partition;
 mod publication;
 mod qualification;
@@ -248,6 +249,9 @@ impl PostgresApplication {
             // Preserve the original update trigger ordinals independently of
             // event subscriptions, which are captured by the receipt writer.
             binding.pin_streams(&mut pin);
+            if let Some(receiver) = &binding.participant {
+                pin["participant"] = receiver.pin.clone();
+            }
             if !binding.flows.is_empty() {
                 // Keep all contracts and channel evidence pinned by default.
                 // Only scheduling may change across a restart with pending work.
@@ -482,6 +486,13 @@ impl PostgresApplication {
             .any(|i| !i.valid)
         {
             return Err("secondary index installation mismatch".into());
+        }
+        if self
+            .deployment
+            .as_ref()
+            .is_some_and(|b| b.participant.is_some())
+        {
+            super::publication::postgres::install(&mut tx).await?;
         }
         if self.split_recovery() {
             recovery::install_intents(&mut tx).await?;

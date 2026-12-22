@@ -1,7 +1,7 @@
 //! One authority commits the whole bounded maintenance result. The adapter
 //! owns isolation and durable visibility. Only the worker interprets state,
 //! checks the pin and decides which provider receipt can be sent.
-mod postgres;
+pub(super) mod postgres;
 mod sqlite;
 
 use super::storage::Result;

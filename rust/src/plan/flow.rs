@@ -20,10 +20,16 @@ pub(crate) type Operators<'a> = BTreeMap<&'a str, (&'a ComputationSpec, Arc<Comp
 
 #[derive(Clone)]
 pub(crate) struct Flow {
-    pub(crate) operation: usize,
+    pub(crate) sink: Destination,
     pub(crate) execution: infra::FlowExecution,
     producer: Option<usize>,
     computation: Arc<ComputationPlan>,
+}
+
+/// Shared terminal mapping for stream flows and confirmed protocol messages.
+#[derive(Clone)]
+pub(crate) struct Destination {
+    pub(crate) operation: usize,
     key: Option<usize>,
     arguments: Vec<(String, Expr<usize>)>,
 }
@@ -60,7 +66,7 @@ impl ComputationSpec {
 
 impl Flow {
     pub(crate) fn starts_workflow(&self) -> bool {
-        self.key.is_none()
+        self.sink.key.is_none()
     }
     pub(crate) fn publisher<'a>(&self, app: &'a Application) -> Option<&'a str> {
         self.producer.map(|i| app.ops[i].id.as_str())
@@ -78,8 +84,8 @@ impl Flow {
             for f in &remaining {
                 let Some(p) = f.producer else { continue };
                 if remaining.iter().any(|other| {
-                    let action = &app.ops[other.operation].action;
-                    other.operation == p || matches!(action, Action::Workflow(w) if w.calls(p))
+                    let action = &app.ops[other.sink.operation].action;
+                    other.sink.operation == p || matches!(action, Action::Workflow(w) if w.calls(p))
                 }) {
                     next.push(*f);
                 }
@@ -98,18 +104,12 @@ impl Flow {
         operators: &mut Operators<'a>,
     ) -> Check<Self> {
         use infra::Stream;
-        let resolve = |target: &super::Target| {
-            app.ops
-                .iter()
-                .position(|op| op.id == target.id && op.revision == target.revision)
-                .ok_or_else(|| format!("unknown operation {}@{}", target.id, target.revision))
-        };
-        let (source, mut enums, producer) = match &spec.stream {
+        let (source, enums, producer) = match &spec.stream {
             Stream::Changes(_) => {
                 return Err("complete changes require a maintenance subscription".into());
             }
             Stream::Published(event, Some(producer)) => {
-                let slot = resolve(producer)?;
+                let slot = resolve(app, producer)?;
                 let Action::Command(op) = &app.ops[slot].action else {
                     return Err("expected emitting command".into());
                 };
@@ -159,43 +159,20 @@ impl Flow {
                 return Err(format!("{id}: incompatible source enum '{name}'"));
             }
         }
-        let selected = &computation.output;
-        let operation = resolve(&spec.operation)?;
-        let (key, shape, destination) = match (&app.ops[operation].action, &spec.key) {
-            (Action::Command(op), Some(name)) => {
-                let (slot, kind) = selected.resolve(name)?;
-                expect(kind, Kind::Text)?;
-                (Some(slot), &op.command, Some(&op.enums))
-            }
-            (Action::Workflow(w), None) => (None, &w.input, None),
-            _ => return Err("expected keyed command or workflow flow destination".into()),
-        };
-        // Sink expressions may refer to application enum literals that the
-        // pure operator never uses. Keep those out of its standalone pin.
-        for (id, schema) in computation
-            .enums
-            .iter()
-            .chain(destination.into_iter().flatten())
-        {
-            if enums.get(id).is_some_and(|prior| prior != schema) {
-                return Err(format!("incompatible flow enum '{id}'"));
-            }
-            enums.entry(id.clone()).or_insert_with(|| schema.clone());
-        }
-        let output = Bindings {
-            state: selected,
-            command: &Shape(Vec::new()),
-            enums: &enums,
-            arithmetic: false,
-        };
-        let arguments = output.projection("flow", spec.arguments.clone(), shape)?;
+        let sink = Destination::link(
+            app,
+            &computation.output,
+            &spec.operation,
+            &spec.key,
+            &spec.arguments,
+            enums,
+            &computation.enums,
+        )?;
         Ok(Self {
             execution: spec.execution.clone(),
             producer,
-            operation,
             computation,
-            key,
-            arguments,
+            sink,
         })
     }
 
@@ -263,10 +240,60 @@ impl Flow {
             }
             (self.computation.project(input)?, None)
         };
-        Ok((self.destination(app, selected)?, checkpoint))
+        Ok((self.sink.prepare(app, selected)?, checkpoint))
+    }
+}
+
+fn resolve(app: &Application, target: &super::Target) -> Check<usize> {
+    app.ops
+        .iter()
+        .position(|op| op.id == target.id && op.revision == target.revision)
+        .ok_or_else(|| format!("unknown operation {}@{}", target.id, target.revision))
+}
+
+impl Destination {
+    pub(crate) fn link(
+        app: &Application,
+        selected: &Shape,
+        target: &super::Target,
+        key_name: &Option<String>,
+        arguments: &[(String, Expr<String>)],
+        mut enums: Catalog,
+        source_enums: &Catalog,
+    ) -> Check<Self> {
+        let operation = resolve(app, target)?;
+        let (key, shape, destination) = match (&app.ops[operation].action, key_name) {
+            (Action::Command(op), Some(name)) => {
+                let (slot, kind) = selected.resolve(name)?;
+                expect(kind, Kind::Text)?;
+                (Some(slot), &op.command, Some(&op.enums))
+            }
+            (Action::Workflow(w), None) => (None, &w.input, None),
+            _ => return Err("expected keyed command or workflow flow destination".into()),
+        };
+        // Sink expressions may refer to application enum literals that the
+        // pure operator never uses. Keep those out of its standalone pin.
+        for (id, schema) in source_enums.iter().chain(destination.into_iter().flatten()) {
+            if enums.get(id).is_some_and(|prior| prior != schema) {
+                return Err(format!("incompatible flow enum '{id}'"));
+            }
+            enums.entry(id.clone()).or_insert_with(|| schema.clone());
+        }
+        let output = Bindings {
+            state: selected,
+            command: &Shape(Vec::new()),
+            enums: &enums,
+            arithmetic: false,
+        };
+        let arguments = output.projection("flow", arguments.to_vec(), shape)?;
+        Ok(Self {
+            operation,
+            key,
+            arguments,
+        })
     }
 
-    fn destination(&self, app: &Application, selected: Option<Row>) -> Check<Work> {
+    pub(crate) fn prepare(&self, app: &Application, selected: Option<Row>) -> Check<Work> {
         let Some(selected) = selected else {
             return Ok(Work::Filtered);
         };

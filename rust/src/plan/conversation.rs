@@ -3,6 +3,7 @@
 //! whether an unobserved choice advanced or timed out.
 mod history;
 mod mailbox;
+mod reaction;
 pub(crate) use super::codec::conversation::{
     Input, Intent, JournalRecord, Mailbox, Observation, Rejection, SyncReply, SyncRequest,
 };
@@ -16,6 +17,7 @@ use super::{
 };
 pub(crate) use history::Cursor;
 pub(crate) use mailbox::{REPLY_LIMIT, REQUEST_LIMIT};
+pub(crate) use reaction::Reaction;
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Value as Json, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -28,6 +30,7 @@ pub(crate) struct Program {
     directions: BTreeMap<Target, Direction>,
     participants: Vec<Participant>,
     remote_roles: Vec<String>,
+    pub(crate) owners: BTreeMap<String, Target>,
 }
 
 // Serde accepts positional records and missing nullable fields. Compare
@@ -91,6 +94,12 @@ impl Program {
                 .map(|d| (d.target.clone(), d))
                 .collect(),
             participants: spec.participants,
+            owners: spec
+                .mailboxes
+                .iter()
+                .flatten()
+                .filter_map(|b| b.owner.clone().map(|owner| (b.role.id.clone(), owner)))
+                .collect(),
             remote_roles: spec
                 .mailboxes
                 .iter()
@@ -105,6 +114,15 @@ impl Program {
                 return Err("protocol.invalidMailboxes".into());
             }
             for b in bindings {
+                if let Some(owner) = &b.owner {
+                    reference(owner)?;
+                    if b.publication.adapter.profile
+                        != strict::request_object(super::runtime::POSTGRES_PUBLICATION.as_bytes())
+                            .map_err(|_| "invalid PostgreSQL publication profile")?
+                    {
+                        return Err("participant.wrongAuthority".into());
+                    }
+                }
                 if plan.actor(&b.role.id)?.role != b.role
                     || !valid_resource(&b.publication.resource)
                     || !resources.insert(&b.publication.resource)

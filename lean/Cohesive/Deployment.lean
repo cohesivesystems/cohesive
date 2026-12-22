@@ -1,3 +1,4 @@
+import Cohesive.Protocol.Reaction
 import Cohesive.Publication
 import Cohesive.Backfill
 import Cohesive.Assurance
@@ -388,10 +389,12 @@ structure Deployment where
   infrastructure : Infrastructure
   /-- Operator bindings for private relational flows. -/
   flows : List FlowBinding := []
+  /-- Optional application-owned conversation inbox. -/
+  participant? : Option Protocol.ParticipantBinding := none
 
 /-- Bind an application to an independently defined infrastructure declaration. -/
 def realize (app : Application) (infra : Infrastructure) (flows : List FlowBinding := []) :
-    Deployment := ⟨app, infra, flows⟩
+    Deployment := ⟨app, infra, flows, none⟩
 
 /-- The coordinator also owns workflow identities when every entity is remote. -/
 def Infrastructure.coordinator? (i : Infrastructure P I B M) : Option Postgres :=
@@ -680,13 +683,15 @@ structure DeploymentSpec (M : Type) where
   streamGets? : Option (List MaterializedGet)
   /-- Private relational flow bindings. Omitted for existing deployments. -/
   flows? : Option (List FlowPlan)
+  /-- Optional private receivers committed with participant progress. -/
+  participant? : Option (Protocol.ParticipantPlan M)
   /-- Verified application model. -/
   program : M
   deriving Lean.ToJson
 
 /-- Project checked decisions into the existing host profile. Explicit and
 inherited coordinator placements share the same transaction and journal. -/
-private def Deployment.prepare (d : Deployment) : Except String (DeploymentSpec Unit) := do
+private def Deployment.prepare (d : Deployment) : Except String (DeploymentSpec Lean.Json) := do
   unless d.diagnostics.isEmpty do throw s!"deployment blocked {(Lean.toJson d.diagnostics).compress}"
   let backfill? ← d.infrastructure.backfill?.mapM Backfill.lower
   if let some b := backfill? then
@@ -910,9 +915,14 @@ private def Deployment.prepare (d : Deployment) : Except String (DeploymentSpec 
     throw "insert, upsert and invoke require a single PostgreSQL authority"
   let infra := { d.infrastructure with
     placements, imports, backfill?, materializations := materializations.toList }
+  let participant ← d.participant?.mapM fun b => do
+    let some primary := infra.coordinator? | throw "participant.wrongAuthority"
+    unless primary.durability == .synchronous && routes.all (fun (_,r) => r matches .postgres _) do
+      throw "participant.wrongAuthority"
+    b.lower d.application primary.connection (infra.processes == .postgres primary)
   return ⟨deploymentProfile, infra, ws, publications, gets.toList,
     if streamGets.isEmpty then none else some streamGets.reverse,
-    if flows.isEmpty then none else some flows, ()⟩
+    if flows.isEmpty then none else some flows, participant, .null⟩
 
 /-- Compile the static part of the assurance report independently of live observations. -/
 def Deployment.assurance (d : Deployment) : Except String (List Witness) :=

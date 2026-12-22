@@ -81,7 +81,8 @@ const TABLES: &str = "
     WITH required(name, keys) AS (VALUES
         ('entities', ARRAY['root','route','key']), ('receipts', ARRAY['instance','step']),
         ('invocations', ARRAY['instance']), ('direct_routes', ARRAY['instance']),
-        ('command_intents', ARRAY['instance','step']), ('deployment', ARRAY[]::text[]))
+        ('command_intents', ARRAY['instance','step']), ('deployment', ARRAY[]::text[]),
+        ('cohesive_sync_publications', ARRAY['name']))
     SELECT r.name, c.oid IS NOT NULL AND (cardinality(r.keys) = 0 OR EXISTS (
         SELECT FROM pg_catalog.pg_index i
         WHERE i.indrelid = c.oid AND i.indisprimary AND i.indisvalid AND i.indimmediate
@@ -91,7 +92,8 @@ const TABLES: &str = "
                 ORDER BY k.pos))),
         coalesce(c.relpersistence = 'p', false)
     FROM required r LEFT JOIN pg_catalog.pg_class c
-        ON c.relname = r.name AND c.relnamespace = to_regnamespace('cohesive') AND c.relkind = 'r'";
+        ON c.relname = r.name AND c.relkind = 'r' AND c.relnamespace = to_regnamespace(
+            CASE WHEN r.name = 'cohesive_sync_publications' THEN 'public' ELSE 'cohesive' END)";
 
 impl PostgresApplication {
     /// Check live storage requirements on one snapshot before accepting traffic.
@@ -154,6 +156,16 @@ impl PostgresApplication {
                 .iter()
                 .any(|(table, _, logged)| table == name && *logged)
         };
+        // The participant's confirmed prefix must survive every crash that
+        // its command receipts and workflow admissions survive.
+        if self
+            .deployment
+            .as_ref()
+            .is_some_and(|b| b.participant.is_some())
+            && !(keyed("cohesive_sync_publications") && logged("cohesive_sync_publications"))
+        {
+            return Err("participant.mailboxStorageMismatch".into());
+        }
         let pinned = if keyed("deployment") {
             let pin: Vec<Json> = sqlx::query_scalar("SELECT pin FROM cohesive.deployment LIMIT 2")
                 .fetch_all(&mut **tx)

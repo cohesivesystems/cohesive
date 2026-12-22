@@ -189,8 +189,8 @@ as a channel. All directions share a single checkpoint with coupled
 progress. The separate composed routes above remain an illustrative
 realization. The Rust profile runs only the shared-journal deployment.
 It accepts flat scalar messages, delivery settlement and recovery through
-settlement. Requests for historical seek or atomic business effects fail
-admission. Time and deadlines must fit nonnegative signed 64-bit milliseconds.
+settlement. Requests for historical seek or atomic effects across the coordinator
+and participant fail admission. Time and deadlines must fit nonnegative signed 64-bit milliseconds.
 
 The [Rust planner](../../rust/src/plan/conversation.rs) checks the generated
 contract, graph, local tables and capabilities before opening the resource.
@@ -284,6 +284,63 @@ only their own resource, interrupts a local commit, loses an HTTP reply,
 races duplicate requests and resumes pricing a year later. See the
 [host instructions](../../rust/RECOVERY.md#run-a-participant-over-http).
 
+## Transactional participant reactions
+
+[The carrier](../Examples/TenderCarrier.lean) owns a bid per tender. On
+receipt of an offer it records a price and schedules a review. Neither
+operation needs a public command route.
+
+```lean
+def reactions : List Reaction := [
+  onMessage Freight.offer as quote call recordOffer(quote.instanceId) { cents := quote.cents },
+  onMessage Freight.offer as quote start reviewBid { bid := quote.instanceId }]
+
+def deployment : Except String Deployment := do
+  return { realize app setup with participant? := some ⟨← protocol, Freight.carrier, reactions⟩ }
+```
+
+The protocol selects the mailbox owner with
+`d.withApplication Freight.carrier app (.postgres database.connection)`.
+The application deployment supplies the reactions. The typed input combines
+the incoming exchange's payload with the ticket's reserved `instanceId`.
+The compiler checks direction, role, schema and operation revision, and
+reuses the relational flow destination for projections. A given message
+and operation pair can occur only once. The installation binds the exact
+protocol pin, role and ordered reaction plans.
+
+For this profile one application deployment hosts one role. It needs
+durable receipts, one synchronous PostgreSQL authority for its state and
+mailbox, and a local process journal for workflow starts. The coordinator
+may run elsewhere. SQLite mailboxes still support independent delivery.
+The coordinator's decision and the participant's local commit happen at
+different times. A pending local reaction cannot reverse a global decision.
+
+1. Authenticate the coordinator's reply before passing it to the application.
+   The local host checks the role, ticket, protocol pin and visible prefix.
+   Standalone confirmation is disabled for an application-owned mailbox.
+2. For each newly visible message, run its incoming handlers in declaration
+   order. Outgoing echoes and messages without handlers get an empty result
+   group. Each occurrence is identified by mailbox, ticket position and
+   pinned handler slot. The same transaction retains the whole reply,
+   clears any settled outgoing intent, records command decisions and
+   enqueues workflow starts. No network exchange waits inside it.
+3. A domain refusal is a final command decision. A mapped input that fails
+   destination validation records an invalid result. Independent handlers
+   still run. Put dependent steps inside a workflow if the second step
+   requires the first to succeed. A missing subject, exhausted admission
+   capacity or failed write rolls back the entire new prefix.
+4. A retry of the latest confirmation returns retained results, even after
+   later business writes. Regressive replies cannot rewind the mailbox.
+   A worker executes the admitted workflow after commit. The sender gets
+   no implied business response. Model such a response as another exchange.
+
+The implementation locks the deployment row before the mailbox and
+business rows. This serializes local confirmations across instances and
+protects the first insert and shared admission limit. Full projections,
+receipt groups and workflow admissions are retained. This profile targets
+bounded conversations. See the [host walkthrough](../../rust/RECOVERY.md#commit-an-offer-and-schedule-review)
+and [failure tests](../../rust/examples/participant_application.py).
+
 ## Reconciliation with C#
 
 | Existing evidence | Application here |
@@ -315,6 +372,16 @@ also separates transport attempts, durable progress and settlement.
 Here the coordinator retains all accepted evidence and a role polls a full
 projection. There are no provider leases or independently advancing broker
 offsets in this profile.
+
+For local settlement, [PostgreSQL transition receipts](../../src/adapters/Cohesive.Adapters.Postgres/PostgresTransitionReceipts.cs)
+and the [SQLite repository](../../src/adapters/Cohesive.Adapters.SQLite/SqliteEntityOutboxRepository.cs)
+establish ownership before publication and retain domain refusals.
+The Rust receiver borrows the application transaction and reuses flow
+dispatch. It stores command outcomes and admission IDs alongside the local
+prefix, so a lost reply needs no re-evaluation. As in the
+[process control executor](../../src/Cohesive/Execution/ProcessControlReferenceExecutor.cs),
+a retry must not advance work twice. This first binding starts new
+workflows. Correlation to an existing workflow wait remains separate.
 
 ## Next boundaries
 

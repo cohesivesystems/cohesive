@@ -20,7 +20,7 @@ use std::{collections::BTreeMap, sync::Arc};
 /// An admitted conversation. The caller supplies the resource at execution
 /// and a trusted role separately from each untrusted message.
 pub struct ProtocolRuntime {
-    program: Arc<Program>,
+    pub(super) program: Arc<Program>,
     publication: Arc<Publisher>,
     mailboxes: BTreeMap<String, Arc<Publisher>>,
 }

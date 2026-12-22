@@ -197,35 +197,15 @@ impl PostgresApplication {
                 }
             }
             let intent = json!([subscriber, id]).to_string();
-            let outcome = match work {
-                Work::Late => json!("late"),
-                Work::Filtered => json!("filtered"),
-                Work::Invalid(reason) => json!({"invalid":reason}),
-                Work::Command(key, cmd) => {
-                    let op = self.app.operation(
-                        Occurrence::flow(&intent),
-                        flow.operation,
-                        &key,
-                        &cmd,
-                    )?;
-                    if self.app.serialized_root(self.app.ops[flow.operation].root) {
-                        concurrency::lock(tx, self.partition(), op.request.root, &key).await?;
-                    }
-                    let decision = op
-                        .execute(Step::in_scope(self, tx))
-                        .await?
-                        .ok_or("missing flow command subject")?;
-                    json!({"command":intent,"applied":decision["applied"],"outcome":decision["outcome"]})
-                }
-                Work::Start(args) => {
-                    let method = format!("flow:{subscriber}");
-                    match self.admit_in(tx, &method, &intent, args).await? {
-                        Admission::Accepted(instance) => json!({"workflow":instance}),
-                        Admission::Conflict => return Err("conflicting flow admission".into()),
-                        Admission::Full => return Err("flow admission capacity exhausted".into()),
-                    }
-                }
-            };
+            let outcome = self
+                .settle(
+                    tx,
+                    flow.sink.operation,
+                    &format!("flow:{subscriber}"),
+                    &intent,
+                    work,
+                )
+                .await?;
             // Keep the time decision after eviction. An exact replay follows
             // the receipt path above, even when its window is closed now.
             let outcome = match timing {
@@ -267,5 +247,40 @@ impl PostgresApplication {
             return Err("flow occurrence was not dequeued".into());
         }
         Ok(true)
+    }
+
+    // Both delivery paths borrow the caller's transaction. Never invoke an
+    // independent command API or start the workflow inline.
+    pub(super) async fn settle(
+        &self,
+        tx: &mut Transaction<'static, Postgres>,
+        operation: usize,
+        method: &str,
+        intent: &str,
+        work: Work,
+    ) -> Result<Json> {
+        Ok(match work {
+            Work::Late => json!("late"),
+            Work::Filtered => json!("filtered"),
+            Work::Invalid(reason) => json!({"invalid":reason}),
+            Work::Command(key, cmd) => {
+                let op = self
+                    .app
+                    .operation(Occurrence::flow(intent), operation, &key, &cmd)?;
+                if self.app.serialized_root(self.app.ops[operation].root) {
+                    concurrency::lock(tx, self.partition(), op.request.root, &key).await?;
+                }
+                let decision = op
+                    .execute(Step::in_scope(self, tx))
+                    .await?
+                    .ok_or("missing flow command subject")?;
+                json!({"command":intent,"applied":decision["applied"],"outcome":decision["outcome"]})
+            }
+            Work::Start(args) => match self.admit_in(tx, method, intent, args).await? {
+                Admission::Accepted(instance) => json!({"workflow":instance}),
+                Admission::Conflict => return Err("conflicting flow admission".into()),
+                Admission::Full => return Err("flow admission capacity exhausted".into()),
+            },
+        })
     }
 }

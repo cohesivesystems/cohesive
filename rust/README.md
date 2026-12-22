@@ -22,6 +22,9 @@ host serializes competing decisions and reconstructs each participant’s
 available actions and messages on SQLite or PostgreSQL.
 [Independent participants](RECOVERY.md#run-a-participant-over-http) can stage
 a send offline and synchronize through a role-scoped HTTP exchange.
+An [application-owned participant](RECOVERY.md#commit-an-offer-and-schedule-review)
+can commit its inbox, private command decisions and workflow admissions
+in one local PostgreSQL transaction.
 
 For an ordered collection with optional lookups, compile a
 [rooted mapping](../lean/design/Storage.md#map-one-finite-snapshot) with

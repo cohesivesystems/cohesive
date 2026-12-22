@@ -16,7 +16,7 @@ def Deployment.withMailboxes (d : Deployment)
     let b ← resolveJournal store
     if b.resource == d.publication.resource || bindings.any (·.publication.resource == b.resource) then
       throw "protocol.sharedResource"
-    bindings := ⟨role, b⟩ :: bindings
+    bindings := ⟨role, b, none⟩ :: bindings
   if bindings.isEmpty then return d
   return { d with mailboxes? := some (bindings.mergeSort (fun a b => a.role.id <= b.role.id)) }
 
@@ -58,6 +58,9 @@ structure Mailbox where
   latest? : Option SyncReply := none
   /-- At most one unresolved send at the current registration. -/
   pending? : Option Intent := none
+  /-- Application-owned local outcomes aligned with visible messages.
+  Empty groups cover sent or unsubscribed messages. Never sent to peers. -/
+  settlements? : Option (Array (List Wire.Runtime.Payload)) := none
   deriving BEq, Lean.ToJson
 
 /-- Choose a typed message using the current local ticket. Retry the
@@ -118,6 +121,6 @@ def Mailbox.confirm (m : Mailbox) (reply : SyncReply) : Except String Mailbox :=
     | some .conflict => if accepted then throw "protocol.invalidReceipt"
     | _ => throw "protocol.invalidReceipt"
   | _, _ => throw "protocol.invalidReceipt"
-  return ⟨some reply, none⟩
+  return { m with latest? := some reply, pending? := none }
 
 end Cohesive.Protocol.Conversation

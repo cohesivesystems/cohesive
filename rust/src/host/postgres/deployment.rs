@@ -11,6 +11,13 @@ use serde::Serialize;
 use serde_json::value::RawValue;
 use sqlx::{Postgres, Transaction};
 
+fn participant_pin<S: serde::Serializer>(
+    receiver: &Option<std::sync::Arc<super::participant::Receiver>>,
+    serializer: S,
+) -> std::result::Result<S::Ok, S::Error> {
+    receiver.as_ref().map(|r| &r.pin).serialize(serializer)
+}
+
 #[derive(Clone, Serialize)]
 pub(super) struct Binding {
     profile: &'static str,
@@ -25,6 +32,11 @@ pub(super) struct Binding {
     pub(super) stream_gets: Option<Vec<infra::MaterializedGet>>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub(super) flows: Vec<infra::FlowPlan>,
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "participant_pin"
+    )]
+    pub(super) participant: Option<std::sync::Arc<super::participant::Receiver>>,
     #[serde(skip)]
     pub(super) destinations: std::collections::BTreeMap<usize, crate::plan::flow::Flow>,
     #[serde(skip)]
@@ -239,11 +251,17 @@ impl PostgresDeployment {
         if value["flows"] != json!(spec.flows) {
             return Err("malformed deployment flows".into());
         }
+        if value["participant"] != json!(spec.participant)
+            || (spec.participant.is_none() && value.get("participant").is_some())
+        {
+            return Err("malformed participant binding".into());
+        }
         if spec.flows.as_ref().is_some_and(Vec::is_empty) {
             return Err("empty flow binding".into());
         }
         let mut binding = Binding {
             flows: spec.flows.unwrap_or_default(),
+            participant: None,
             destinations: Default::default(),
             stores: spec
                 .infrastructure
@@ -288,6 +306,17 @@ impl PostgresDeployment {
         let (app, rules) = qualification::bind(app)?;
         let (expected, remotes) =
             app.storage_plan(&binding.infrastructure, &binding.primary, &rules)?;
+        if let Some(plan) = spec.participant {
+            if !remotes.is_empty() {
+                return Err("participant.wrongAuthority".into());
+            }
+            binding.participant = Some(super::participant::Receiver::link(
+                &app,
+                &value["program"]["application"],
+                &binding,
+                plan,
+            )?);
+        }
         if binding.uses_journal() && app.ops.iter().any(|op| {
             matches!(&op.action, super::Action::Workflow(w) if w.atomic_isolation.is_some())
         }) {
