@@ -589,9 +589,25 @@ PostgreSQL runs the AFTER trigger `cohesive_enroll` before
 `cohesive_invalidate` by name. Keep that ordering so a first assignment
 can dirty its newly enrolled key. Retain old keys to publish empty pages.
 The line order flows through the order filter to the assignment key.
-A quantity edit can change eligibility without moving the line. Truncation
-and entity ledger changes retain the broad watermark. The worker still
+A quantity edit can change eligibility without moving the line. The separate `entityImpact` pin routes each ledger root by its declared
+identity. A root outside the query has no page effect. A contributing
+root without an identity proof uses the broad watermark, as does
+truncation. The PostgreSQL adapter maps the logical selector to each
+image's physical key after choosing the root. It serializes the lookup
+with owner changes before reading the inverse relationship. The worker still
 needs a quiet interval to commit.
+
+### Source capabilities and precision
+
+See [source requirements](../lean/design/PageSources.md) for the portable
+contract and where the PostgreSQL interpreter discharges it.
+`readScaled` binds an integral field to a precise nullable bigint with
+a widened whole-value fallback. It selects the generated
+`postgres-serial/15+scaled-read/1` profile. Unscaled declarations retain
+the original profile. The runtime checks the keys, both physical types
+and the storage pin. The source owner installs and tests writer
+synchronization and conversion separately. This is a read mapping,
+not authorization to issue writes.
 
 ### Page-local PostgreSQL reads
 

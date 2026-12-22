@@ -43,12 +43,66 @@ BEGIN
     RETURN NULL;
 END $$;
 
+-- Route each image by logical root. Only roots absent from the complete
+-- query catalog can be ignored. Serialize with owner edits before lookup.
+CREATE OR REPLACE FUNCTION cohesive.invalidate_entity_pages() RETURNS trigger
+LANGUAGE plpgsql SET search_path=pg_catalog AS $$
+DECLARE
+    routes jsonb := TG_ARGV[0]::jsonb;
+    route jsonb;
+    changed bigint;
+    image_key text;
+    image_root text;
+    prior_root text;
+    prior_key text;
+    i integer;
+BEGIN
+    FOR i IN 1..2 LOOP
+        IF i=1 THEN
+            IF TG_OP='INSERT' THEN CONTINUE; END IF;
+            image_root := OLD.root;
+            image_key := OLD.key;
+            prior_root := OLD.root;
+            prior_key := OLD.key;
+        ELSE
+            IF TG_OP='DELETE' THEN CONTINUE; END IF;
+            image_root := NEW.root;
+            image_key := NEW.key;
+            IF prior_root=image_root AND prior_key=image_key THEN CONTINUE; END IF;
+        END IF;
+        route := routes->image_root;
+        IF route IS NULL THEN CONTINUE; END IF;
+        IF changed IS NULL THEN
+            UPDATE cohesive.page_epoch SET epoch=epoch+1 RETURNING epoch INTO STRICT changed;
+        END IF;
+        CASE route->>'strategy'
+        WHEN 'direct' THEN
+            UPDATE cohesive.page_keys SET dirty=changed WHERE key=image_key;
+        WHEN 'through' THEN
+            EXECUTE format('UPDATE cohesive.page_keys SET dirty=$1 WHERE key IN
+                (SELECT %I FROM public.%I WHERE %I=$2)',
+                route->>'page',route->>'parent',route->>'key') USING changed,image_key;
+        WHEN 'all' THEN
+            UPDATE cohesive.page_epoch SET full_since=changed;
+            RETURN NULL;
+        ELSE RAISE EXCEPTION 'unknown entity impact';
+        END CASE;
+    END LOOP;
+    RETURN NULL;
+END $$;
+
 DO $install$
 DECLARE
     routes jsonb;
     source_table text;
     route jsonb;
 BEGIN
+    SELECT pin->'entityImpact' INTO STRICT routes FROM cohesive.deployment;
+    IF routes IS NOT NULL THEN
+        EXECUTE format('CREATE OR REPLACE TRIGGER cohesive_invalidate
+            AFTER INSERT OR UPDATE OR DELETE ON cohesive.entities FOR EACH ROW
+            EXECUTE FUNCTION cohesive.invalidate_entity_pages(%L)',routes::text);
+    END IF;
     SELECT pin->'pageImpact' INTO STRICT routes FROM cohesive.deployment;
     IF routes IS NULL THEN RAISE EXCEPTION 'missing impact plan'; END IF;
     FOR source_table,route IN SELECT * FROM jsonb_each(routes) LOOP

@@ -18,6 +18,9 @@ open Portable
 /-- Changes to the executable deployment contract require a new profile. -/
 def deploymentProfile := "postgres-serial/15"
 
+/-- A scaled catalog read needs a host that verifies the second column. -/
+def scaledDeploymentProfile := "postgres-serial/15+scaled-read/1"
+
 /-- Bound the number of ordered inputs expanded for one physical address. -/
 def partitionLimit : Nat := 8
 
@@ -160,6 +163,14 @@ structure Admission where
   acceptLoss? : Option AcceptAdmissionLoss := none
   deriving Lean.ToJson
 
+/-- Read a nullable precise column, scaling the original whole value until converted.
+The table owner remains responsible for synchronizing both writers. -/
+structure ScaledRead where
+  field : String
+  precise : String
+  factor : Nat
+  deriving Lean.ToJson
+
 /-- An externally owned PostgreSQL table in public, dedicated to this scope.
 The adapter derives the synthetic identity from the ordered text key. -/
 structure ReadTable where
@@ -169,12 +180,18 @@ structure ReadTable where
   table : String
   /-- Nonempty unique tuple of direct text columns, also the source order. -/
   keys : List String
+  scaled? : Option ScaledRead := none
   deriving Lean.ToJson
 
 /-- Bind a read-only catalog source on the coordinator. Neither selector
 is stored in the source table. Both are supplied by the adapter. -/
 def readTable (entity : Entity s) (table : String) (keys : List (Path s.shape text)) : ReadTable :=
-  ⟨⟨entity.id, entity.revision⟩, table, keys.map fun k => k.directName.getD ""⟩
+  ⟨⟨entity.id, entity.revision⟩, table, keys.map (fun k => k.directName.getD ""), none⟩
+
+/-- One typed integral read during an online change of scale. -/
+def readScaled (entity : Entity s) (table : String) (keys : List (Path s.shape text))
+    (field : Path s.shape integer) (precise : String) (factor : Nat) : ReadTable :=
+  { readTable entity table keys with scaled? := some ⟨field.directName.getD "", precise, factor⟩ }
 
 /-- Publish one ordered HTTP collection per distinct source value. This profile
 requires an exclusively owned alias and a bounded lifetime set of text keys.
@@ -820,6 +837,12 @@ private def Deployment.prepare (d : Deployment) : Except String (DeploymentSpec 
             if ref != t.subject || columns.length > 50 || columns.any (fun (name, _) =>
                 name.trimAscii.isEmpty || name.utf8ByteSize > 63 || name.contains '\x00') then
               throw s!"invalid read table revision or columns for {s.id}"
+            if let some scale := t.scaled? then
+              unless scale.factor > 0 && scale.factor <= 2147483647 &&
+                  !scale.precise.trimAscii.isEmpty && scale.precise.utf8ByteSize <= 63 &&
+                  !scale.precise.contains '\x00' && !fields.any (·.1 == scale.precise) &&
+                  columns.any (fun (n,k) => n == scale.field && (k matches .integer)) do
+                throw s!"invalid scaled read for {s.id}"
             if let some p := d.infrastructure.pagePublication? then
               if p.subject == ref && !columns.any (fun (n, k) => n == p.column && (k matches .text)) then
                 throw "expected direct stored text publication key"
@@ -910,7 +933,9 @@ private def Deployment.prepare (d : Deployment) : Except String (DeploymentSpec 
     throw "insert, upsert and invoke require a single PostgreSQL authority"
   let infra := { d.infrastructure with
     placements, imports, backfill?, materializations := materializations.toList }
-  return ⟨deploymentProfile, infra, ws, publications, gets.toList,
+  let profile := if (infra.readTables?.getD []).any (·.scaled?.isSome)
+    then scaledDeploymentProfile else deploymentProfile
+  return ⟨profile, infra, ws, publications, gets.toList,
     if streamGets.isEmpty then none else some streamGets.reverse,
     if flows.isEmpty then none else some flows, ()⟩
 

@@ -85,6 +85,7 @@ pub(super) fn validate(app: &Application, b: &mut Binding) -> Result<()> {
                 return Err("page inbox requires a publication query input".into());
             }
         }
+        b.entity_impact = Some(q.entity_impact(p, i.read_tables.as_deref().unwrap_or_default()));
         b.page_impact = Some(q.page_impact(p, i.read_tables.as_deref().unwrap_or_default()));
     }
     Ok(())
@@ -309,7 +310,14 @@ impl PostgresApplication {
                     .deployment
                     .as_ref()
                     .is_some_and(|b| b.retained.has_inbox(name));
-            let trigger = if route.is_some() {
+            let ledger = self
+                .deployment
+                .as_ref()
+                .and_then(|b| b.entity_impact.as_ref())
+                .filter(|_| schema == "cohesive");
+            let trigger = if ledger.is_some() {
+                "cohesive.invalidate_entity_pages()"
+            } else if route.is_some() {
                 "cohesive.invalidate_related_pages()"
             } else {
                 "cohesive.invalidate_pages()"
@@ -337,7 +345,7 @@ impl PostgresApplication {
             .bind(enroll)
             .bind(&target.plan.column)
             .bind(trigger)
-            .bind(route.map(|r| json!(r)))
+            .bind(ledger.map(|r| json!(r)).or_else(||route.map(|r| json!(r))))
             .bind(inbox)
             .fetch_one(&mut **tx)
             .await

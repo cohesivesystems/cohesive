@@ -131,6 +131,29 @@ impl PostgresApplication {
         &self,
         tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     ) -> Result<StorageQualification> {
+        // A new host must not start serving the old alias if its precise
+        // inputs are missing or too narrow for a scaled whole value.
+        if let Some(tables) = self
+            .deployment
+            .as_ref()
+            .and_then(|b| b.infrastructure.read_tables.as_ref())
+        {
+            for table in tables {
+                if let Some(scale) = &table.scaled {
+                    verify_columns(
+                        tx,
+                        "public",
+                        &table.table,
+                        table.keys.clone(),
+                        vec![
+                            (scale.field.clone(), "int4", true),
+                            (scale.precise.clone(), "int8", false),
+                        ],
+                    )
+                    .await?;
+                }
+            }
+        }
         self.verify_backfill(tx).await?;
         self.verify_streams(tx).await?;
         self.verify_capture(tx).await?;

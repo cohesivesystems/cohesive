@@ -265,6 +265,9 @@ impl PostgresApplication {
                         .collect(),
                 );
             }
+            if let Some(routes) = &binding.entity_impact {
+                pin["entityImpact"] = json!(routes);
+            }
             if let Some(routes) = &binding.page_impact {
                 pin["pageImpact"] = json!(routes);
             }

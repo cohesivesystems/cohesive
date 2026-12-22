@@ -38,6 +38,14 @@ pub(crate) fn validate<'a>(
         let mut contract = None;
         for (_, q) in app.queries() {
             if let Some(e) = q.source_slots().find(|e| e.id == *id) {
+                if let Some(scale) = &t.scaled
+                    && (!(1..=i32::MAX as u64).contains(&scale.factor)
+                        || !identifier(&scale.precise)
+                        || e.fields.resolve(&scale.precise).is_ok()
+                        || !matches!(e.fields.resolve(&scale.field), Ok((_, Kind::Integer))))
+                {
+                    return Err(format!("{id}: invalid scaled read"));
+                }
                 if t.subject.revision != e.revision
                     || t.keys.iter().any(|key| {
                         key == &e.partition
@@ -174,7 +182,18 @@ fn snapshot(
         let keys = t.keys.iter().map(|name| col("s", name)).collect();
         let fields = names
             .into_iter()
-            .map(|n| (n.clone(), col("s", n)))
+            .map(|n| {
+                let whole = col("s", n);
+                let value = match &t.scaled {
+                    Some(scale) if scale.field == *n => col("s", &scale.precise).coalesce(
+                        whole
+                            .cast(Scalar::BigInt)
+                            .binary(Op::Mul, Number(scale.factor as i64)),
+                    ),
+                    _ => whole,
+                };
+                (n.clone(), value)
+            })
             .collect();
         let order = t
             .keys

@@ -22,6 +22,15 @@ pub(crate) enum Impact {
     },
 }
 
+impl Impact {
+    fn column(&self) -> Option<&String> {
+        match self {
+            Self::Direct { column } | Self::Through { column, .. } => Some(column),
+            Self::All => None,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Origin {
     Page,
@@ -150,6 +159,33 @@ impl QueryPlan {
             analysis.visit(&self.plan, &[Origin::Page]);
         }
         analysis.scans
+    }
+
+    /// Identity is the logical selector. Adapters resolve it to their own
+    /// physical document key. Unproven source uses keep broad invalidation.
+    pub(crate) fn entity_impact(
+        &self,
+        page: &PagePublication,
+        tables: &[ReadTable],
+    ) -> BTreeMap<String, Impact> {
+        let Some(parent) = tables.iter().find(|t| t.subject == page.subject) else {
+            return BTreeMap::new();
+        };
+        self.source_slots()
+            .zip(self.page_scans(page, parent))
+            .filter(|(e, _)| !tables.iter().any(|t| t.subject.id == e.id))
+            .map(|(e, route)| {
+                let impact = match route {
+                    Some(r @ (Impact::Direct { .. } | Impact::Through { .. }))
+                        if r.column() == Some(&e.identity) =>
+                    {
+                        r
+                    }
+                    _ => Impact::All,
+                };
+                (e.id.clone(), impact)
+            })
+            .collect()
     }
 
     /// Bind the sole HTTP key to parameter zero. A table mapped to several
@@ -316,6 +352,32 @@ mod tests {
         };
         bindings[0].1 = Expr::Entity(vec![0]);
         assert!(compile(&q).is_none());
+    }
+
+    #[test]
+    fn ledger_requires_identity_and_separates_external_tables() {
+        let (mut q, page, tables) = fixture(Expr::Entity(vec![2]), false);
+        let owner_only = &tables[..1];
+        let id = &tables[1].subject.id;
+        assert_eq!(q.entity_impact(&page, owner_only)[id], Impact::All);
+        let identity = &q.sources[0].entity.identity;
+        let (index, _) = q.sources[0].entity.fields.resolve(identity).unwrap();
+        let Node::Bind(_, _, child, _, _, _) = &mut q.plan else {
+            panic!()
+        };
+        let Node::Filter(_, test) = child.as_mut() else {
+            panic!()
+        };
+        *test = Expr::Eq(
+            Box::new(Expr::Command(vec![0])),
+            Box::new(Expr::Entity(vec![index])),
+        );
+        assert!(matches!(
+            q.entity_impact(&page, owner_only)[id],
+            Impact::Through { .. }
+        ));
+        assert!(!q.entity_impact(&page, &tables).contains_key(id));
+        assert_eq!(q.page_impact(&page, &tables)["items"], Impact::All);
     }
 
     #[test]

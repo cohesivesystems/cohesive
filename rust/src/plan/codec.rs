@@ -3976,6 +3976,7 @@ pub(crate) mod infra {
     pub(crate) const FLOW_BATCH_LIMIT: u64 = 1024;
     pub(crate) const FLOW_DELAY_LIMIT: u64 = 60000;
     pub(crate) const DEPLOYMENT: &str = "postgres-serial/15";
+    pub(crate) const SCALED_DEPLOYMENT: &str = "postgres-serial/15+scaled-read/1";
     pub(crate) const PARTITION_LIMIT: usize = 8;
     pub(crate) const ADMISSION_LIMIT: u64 = 100000;
     pub(crate) const PROFILE: &str = "postgres-receipts/2";
@@ -4144,10 +4145,24 @@ pub(crate) mod infra {
 
     #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
     #[serde(deny_unknown_fields)]
+    pub(crate) struct ScaledRead {
+        pub(crate) field: String,
+        pub(crate) precise: String,
+        pub(crate) factor: u64,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
     pub(crate) struct ReadTable {
         pub(crate) subject: Target,
         pub(crate) table: String,
         pub(crate) keys: Vec<String>,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::plan::model::present"
+        )]
+        pub(crate) scaled: Option<ScaledRead>,
     }
 
     #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]

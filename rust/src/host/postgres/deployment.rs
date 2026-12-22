@@ -39,6 +39,9 @@ pub(super) struct Binding {
     #[serde(rename = "pageImpact", skip_serializing_if = "Option::is_none")]
     pub(super) page_impact:
         Option<std::collections::BTreeMap<String, crate::plan::query::impact::Impact>>,
+    #[serde(rename = "entityImpact", skip_serializing_if = "Option::is_none")]
+    pub(super) entity_impact:
+        Option<std::collections::BTreeMap<String, crate::plan::query::impact::Impact>>,
     pub(super) publications: Vec<infra::PublicationPlan>,
     #[serde(rename = "materializedGets")]
     materialized_gets: Vec<infra::MaterializedGet>,
@@ -207,7 +210,18 @@ impl PostgresDeployment {
         let Exact(value) = serde_json::from_str(raw).map_err(|e| format!("deployment: {e}"))?;
         let spec: DeploymentSpec<&RawValue> =
             serde_json::from_str(raw).map_err(|e| format!("deployment: {e}"))?;
-        if spec.profile != infra::DEPLOYMENT
+        let profile = if spec
+            .infrastructure
+            .read_tables
+            .iter()
+            .flatten()
+            .any(|t| t.scaled.is_some())
+        {
+            infra::SCALED_DEPLOYMENT
+        } else {
+            infra::DEPLOYMENT
+        };
+        if spec.profile != profile
             || value["infrastructure"] != json!(spec.infrastructure)
             || value["witnesses"] != json!(spec.witnesses)
         {
@@ -259,11 +273,12 @@ impl PostgresDeployment {
             outbox: Default::default(),
             retained: Default::default(),
             page_impact: None,
+            entity_impact: None,
             publications: spec.publications,
             materialized_gets: spec.materialized_gets,
             primary,
             witnesses: spec.witnesses,
-            profile: infra::DEPLOYMENT,
+            profile,
             fingerprint,
             backfill: spec
                 .infrastructure
