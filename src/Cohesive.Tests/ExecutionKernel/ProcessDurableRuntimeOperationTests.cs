@@ -310,6 +310,58 @@ public sealed class ProcessDurableRuntimeOperationTests
     }
 
     [Fact]
+    public async Task EscalationResumesOnceAndFencesStaleOrConflictingDecisions()
+    {
+        var fixture = ProcessDurabilityTestFixture.Create(
+            definitionId: "process/durable-runtime-operation/operator",
+            semanticVariant: "operator",
+            durableOperationRetry: RequestRetrySemantics.ReconcileBeforeRetry);
+        var checkpoint = ProcessDurabilityTestFixture.CopyCheckpoint(
+            fixture.Checkpoint,
+            durableOperations: [CreateReconciliationRequiredOperation(fixture)]);
+        // Persist the lookup and decision, then interrupt the reply admission commit.
+        var crash = ProcessStoreCrashScript.Once(ProcessStoreMutationKind.AggregateCommit,
+            ProcessStoreCrashPhase.BeforeAtomicCommit, occurrence: 3);
+        var store = new InMemoryProcessDurableStore(crash.ShouldCrash);
+        await InitializeStoreAsync(store, checkpoint, "operator");
+        var adapter = new ThrowingReconciliationAdapter(fixture.Request.Contract);
+        var context = Context(ProcessDurabilityTestFixture.CheckpointedAtUtc.AddMinutes(1));
+        var instance = checkpoint.ContinuationIdentity.ProcessInstanceId;
+        var blocked = await Runtime(store, adapter).AdvanceOperationAsync(
+            context, fixture.Plan, instance, fixture.Request.Context.EmissionId);
+        var identity = DurableOperationReferenceExecutor.GetRecoveryIntent(blocked.Operation!)!.Identity;
+        var stale = new DurableOperationRecoveryIdentity(identity.OperationId, identity.SourceAttemptId,
+            new(identity.SourceFence.Value + 1), identity.Requirement);
+        var ticket = ProcessDurabilityTestFixture.StringValue("ticket/42");
+        Task<ProcessDurableOperationResult> Decide(DurableOperationRecoveryIdentity key, string value) =>
+            Runtime(store, adapter, maxAmbiguousStoreMutationAttempts: 1).ResolveEscalationAsync(context, fixture.Plan, instance, key,
+                new RequestResultOutcome(new("result"), ProcessDurabilityTestFixture.StringValue(value)), ticket);
+
+        var rejected = await Decide(stale, "confirmed");
+        Assert.Equal(ProcessDurableRuntimeDisposition.StaleFence, rejected.Disposition);
+        Assert.Equal(blocked.Snapshot!.Revision, (await store.LoadAsync(context, instance))!.Revision);
+        var interrupted = await Decide(identity, "confirmed");
+        Assert.Equal(ProcessDurableRuntimeDisposition.CommitOutcomeUnknown, interrupted.Disposition);
+        Assert.True(crash.IsComplete);
+        var cut = (await store.LoadAsync(context, instance))!.Checkpoint;
+        Assert.Equal(DurableOperationStatus.Acknowledged, Assert.Single(cut.DurableOperations).Status);
+        var replyId = ProcessDurableRuntimeIdentities.OperationReply(identity.OperationId);
+        Assert.DoesNotContain(cut.Inbox, entry => entry.EmissionId == replyId);
+        var resolved = await Decide(identity, "confirmed");
+        Assert.Equal(ProcessDurableRuntimeDisposition.Applied, resolved.Disposition);
+        Assert.Equal(DurableOperationStatus.Dispositioned, resolved.Operation!.Status);
+        Assert.Equal(ticket, resolved.Operation.Acknowledgement!.AdapterEvidence);
+        Assert.Equal(identity, resolved.Operation.Acknowledgement.RecoveryIdentity);
+        Assert.Single(resolved.Operation.Reconciliations);
+        Assert.Equal(ProcessDurableRuntimeDisposition.Replayed, (await Decide(identity, "confirmed")).Disposition);
+        Assert.Equal(ProcessDurableRuntimeDisposition.IdentityConflict, (await Decide(identity, "other")).Disposition);
+        var stored = await store.LoadAsync(context, instance);
+        Assert.Equal(resolved.Snapshot!.Revision, stored!.Revision);
+        Assert.Single(stored.Checkpoint.Inbox, entry => entry.EmissionId == replyId);
+        Assert.Equal(1, adapter.ReconciliationCalls);
+    }
+
+    [Fact]
     public async Task Ek06_CallerCancellationStillPropagatesWithoutInventingAdapterFailure()
     {
         var fixture = ProcessDurabilityTestFixture.Create(
