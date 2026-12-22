@@ -32,12 +32,28 @@ inductive Pending where
 attribute [-instance] instToJsonPending instFromJsonPending
 instance : ToJson Pending := ⟨fun p =>
   match instToJsonPending.toJson p with
-  | .obj fields => (fields.toList.head?.map Prod.snd).getD .null
+  | .obj fields =>
+    -- Lean derives literal argument names for inductive constructors. Match
+    -- the optional structure field convention used by the generated codec.
+    match fields.get? "request" with
+    | some (.obj args) =>
+      let body := args.erase "reply?"
+      match args.get? "reply?" with
+      | none | some .null => .obj body
+      | some layout => .obj (body.insert "reply" layout)
+    | _ => (fields.toList.head?.map Prod.snd).getD .null
   | _ => .null⟩
 instance : FromJson Pending := ⟨fun j => do
   let [tag] := ["request", "event", "signal", "child"].filter (fun key => (j.getObjVal? key).isOk)
     | throw "expected one pending effect"
-  instFromJsonPending.fromJson? (Json.mkObj [(tag, j)])⟩
+  if (j.getObjVal? "reply?").isOk then throw "unexpected pending field reply?"
+  if tag != "request" && (j.getObjVal? "reply").isOk then throw "only requests have a reply layout"
+  let body ← if tag == "request" then do
+    let fields ← j.getObj?
+    if fields.get? "reply" == some .null then throw "omit absent reply layout"
+    pure (Json.obj ((fields.erase "reply").insert "reply?" (j.getObjValD "reply")))
+  else pure j
+  instFromJsonPending.fromJson? (Json.mkObj [(tag, body)])⟩
 
 /-- Current state of a local schedule, derived from its accepted deliveries. -/
 structure ScheduleStatus where
