@@ -1289,12 +1289,22 @@ pub(in crate::plan) mod process {
 
     #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
     #[serde(deny_unknown_fields)]
+    pub(crate) struct RowSelection {
+        pub(in crate::plan) source: Vec<String>,
+        pub(in crate::plan) operation: RowOp,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::plan::model::present"
+        )]
+        pub(in crate::plan) predicate: Option<Expr<Vec<String>>>,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
     pub(crate) enum BoundOperand {
         #[serde(rename = "rows")]
-        Rows {
-            source: Vec<String>,
-            operation: RowOp,
-        },
+        Rows(RowSelection),
         #[serde(untagged)]
         Value(Vec<String>),
     }

@@ -85,7 +85,11 @@ does not imply execution of its general effect form.
   follow the [C# evaluator](../../src/Cohesive/Execution/PortableExpressionReferenceEvaluator.cs)
   for array order, zero-based selection, empty quantifiers and short-circuiting.
   The native subset projects scalar fields at literal indices and fuses
-  single-row selectors with quantifiers and integer reductions. C# uses
+  single-row selectors with quantifiers and integer reductions. Lean
+  pipelines and the original function forms lower to the same operations.
+  An optional row predicate adds streaming filtering in Lean and Rust.
+  The C# Process expression profile has no corresponding Where operator.
+  C# uses
   decimal sums and averages. Rust currently requires an integer sum and
   has no average. Empty extrema fail when evaluated because workflow scalars
   cannot carry C# undefined. Standalone collection construction, general

@@ -313,12 +313,19 @@ inductive RowOp where
 
 /-- Path dependencies remain visible to the process linker. -/
 structure BoundField extends ValuePath where
-  rows : Option RowOp := none
+  rows : Option (RowOp × Option (RowTerm .flag)) := none
   deriving BEq
+
+/-- The optional predicate is absent on the wire for unfiltered reads. -/
+structure RowSelection where
+  source : List String
+  operation : RowOp
+  predicate? : Option (RowTerm .flag) := none
+  deriving Lean.ToJson
 
 /-- Preserve the original array encoding for ordinary paths. -/
 inductive BoundOperand where
-  | rows (source : List String) (operation : RowOp)
+  | rows : RowSelection → BoundOperand
   | value : List String → BoundOperand
   deriving Lean.ToJson
 
@@ -330,7 +337,7 @@ instance : Lean.ToJson BoundOperand := ⟨fun operand => match operand with
 def boundField (p : BoundField) : Wire.Expr BoundOperand :=
   let wrap := fun path => match p.rows with
     | none => BoundOperand.value path
-    | some op => .rows path op
+    | some (op, predicate) => .rows ⟨path, op, predicate⟩
   if p.binding == "input" then .command (wrap p.fields) else .entity (wrap (p.binding :: p.fields))
 
 /-- Preserve the result index until the wire projection. -/

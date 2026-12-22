@@ -1732,6 +1732,42 @@ async fn live_structured_reply() {
     db.install_effects(br#"{"maxAttempts":1,"initialDelayMs":1,"maxDelayMs":1,"retryable":[]}"#)
         .await
         .unwrap();
+    // Service revision three adds a filtered multi-line check. Replay the
+    // accepted reply from a new pool before evaluating the pipeline.
+    if original["program"]["application"]["revision"] == 3 {
+        for (key, units, quantity, expected) in [
+            ("positive", vec![2, -1, 0, 2], 4, "Complete"),
+            ("unfiltered", vec![2, -1, 0, 2], 3, "Declined"),
+            ("excluded", vec![0, -2], 2, "Declined"),
+        ] {
+            let Admission::Accepted(id) = db
+                .admit_workflow("validateQuote", key, json!({"sku":"A"}))
+                .await
+                .unwrap()
+            else {
+                panic!()
+            };
+            assert!(db.dispatch_pending().await.unwrap());
+            let lease = db.claim_effect(30000).await.unwrap().unwrap();
+            let lines: Vec<_> = units
+                .into_iter()
+                .map(|n| json!({"sku":"A","units":n}))
+                .collect();
+            db.complete_effect(
+                &lease,
+                Replied {
+                    receipt: key.into(),
+                    value: json!({"quote":{"approved":true,"quantity":quantity},"lines":lines}),
+                },
+            )
+            .await
+            .unwrap();
+            db.pool.close().await;
+            db = open();
+            assert!(db.dispatch_pending().await.unwrap());
+            result(&db, &id, expected).await;
+        }
+    }
     let line = json!({"sku":"A","units":3});
     let reply = |lines: Json| Replied {
         receipt: "ticket".into(),

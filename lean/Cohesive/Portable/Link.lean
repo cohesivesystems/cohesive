@@ -158,7 +158,8 @@ private def checkExpression (e : IR.Expression IR.Process.BoundField k) : FlowM 
     else unless Get.validPartition p.binding do throw "invalid result binding"
     let checkPath := fun (path : List String) => do
       unless !path.isEmpty && path.all Get.validPartition do throw "invalid row selector"
-    if let some op := p.rows then
+    if let some (op, predicate) := p.rows then
+      if let some test := predicate then checkTerm checkPath test.term
       match op with
       | .count => pure ()
       | .elementAt n path =>

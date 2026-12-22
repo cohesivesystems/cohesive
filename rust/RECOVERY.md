@@ -362,11 +362,11 @@ An accepted quote with zero or multiple lines follows the decline edge.
 
 ```lean
 let response ← requestRecord inspect Reply else fail .refused
-requireBound response.quote.approved && rowsOf(response.lines) == 1 &&
+requireBound response.quote.approved && (response.lines |>.length) == 1 &&
   atRow(response.lines, 0, sku) == item.sku &&
-  allOf(response.lines, line => 1 <= line.units) &&
-  sumOf(response.lines, line => line.units) == response.quote.quantity else .declined
-forward takeStock(item.sku) { quantity := sumOf(response.lines, line => line.units) } else .declined
+  (response.lines |>.all (·.units >= 1)) &&
+  (response.lines |>.map (·.units) |>.sum) == response.quote.quantity else .declined
+forward takeStock(item.sku) { quantity := response.lines |>.map (fun line => line.units) |>.sum } else .declined
 ```
 
 The request ID and revision pin the reply layout. The accepted edge binds
@@ -387,6 +387,34 @@ Revision one of the quote example checked only the count and used the quote
 quantity. Revision two also checks the SKU and quantities before reserving.
 
 #### Pure collection expressions
+
+The `validateQuote` endpoint in [DurableReply](../lean/Examples/DurableReply.lean)
+checks a multi-line quote. For quantities 2, −1, 0 and 2 the expected total
+is 4. Each positive line contributes once, including duplicates.
+
+```lean
+let total := bound% (
+  response.lines
+  |>.filter (·.units >= 1)
+  |>.map (·.units)
+  |>.sum)
+requireBound response.quote.approved && response.quote.quantity >= 1 &&
+  expr(total) == response.quote.quantity else .declined
+```
+
+Inside `requireBound` and `forward`, write the pipeline directly. Use
+`bound% (...)` for a Lean let binding and `expr(total)` to insert the
+symbolic expression. To name the source, use
+`let lines := collection% response.lines`. The two spellings
+`lines |> map (fun x => x.units) |> sum` and `lines |>.map (·.units) |>.sum`
+construct the same expression.
+
+Filters run in order on the current row. Only matching rows reach
+`.length`, `.any`, `.all`, or a `.map` followed by `.sum`, `.minimum` or
+`.maximum`. The evaluator streams the rows and stops when a quantifier is
+decided. It never builds an intermediate list or checkpoints a selector.
+A filtered collection bound with `bound%` can also feed `atRow`.
+The original function forms remain available.
 
 | Expression | Result on an empty collection | Behavior |
 |---|---|---|

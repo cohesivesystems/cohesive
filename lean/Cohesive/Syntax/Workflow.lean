@@ -70,17 +70,68 @@ scoped syntax "maxOf(" ident "," ident "=>" cohesiveExpr ")" : cohesiveExpr
 scoped syntax "anyOf(" ident "," ident "=>" cohesiveExpr ")" : cohesiveExpr
 scoped syntax "allOf(" ident "," ident "=>" cohesiveExpr ")" : cohesiveExpr
 
+/-- Pipeline stages use the shared expression grammar for the selector.
+The generated terms use Lean field notation on typed symbolic collections. -/
+scoped syntax "·" "." ident : cohesiveExpr
+scoped syntax:50 cohesiveExpr:51 " >= " cohesiveExpr:51 : cohesiveExpr
+scoped syntax:25 cohesiveExpr:25 " |>." ident
+  ("(" ("fun" ident "=>")? cohesiveExpr ")")? : cohesiveExpr
+
+scoped syntax:25 cohesiveExpr:25 " |> " ident
+  ("(" ("fun" ident "=>")? cohesiveExpr ")")? : cohesiveExpr
+
+private def collectionSource (id : Ident) : MacroM Term := do
+  if id.getId.eraseMacroScopes.isAtomic then return id
+  let (ref, path) ← ExpressionSyntax.splitField id "expected a recorded collection"
+  `(($ref).collection (path% $path))
+
+/-- Name a symbolic collection in an ordinary Lean let binding. -/
+scoped syntax "collection% " ident : term
+macro_rules
+  | `(collection% $id:ident) => collectionSource id
+
 -- Bind fields through typed result handles, preserving their individual
 -- schemas even when an expression mentions multiple previous operations.
-private partial def boundExpression (e : TSyntax `cohesiveExpr) : MacroM Term := withRef e do
-  let go := boundExpression
+private partial def boundExpression (e : TSyntax `cohesiveExpr) (current : Option Ident := none) :
+    MacroM Term := withRef e do
+  let go := fun expr => boundExpression expr current
   let reduce := fun (id binder : Ident) (body : TSyntax `cohesiveExpr) (op : Term) => do
     let (ref, path) ← ExpressionSyntax.splitField id "expected a recorded collection"
     `(($ref).reduceRows (path% $path) $op (fun $binder => $(← go body)))
   match e with
+  | `(cohesiveExpr| $lhs:cohesiveExpr |> $stage:ident $[($[fun $binder:ident =>]? $body:cohesiveExpr)]?) => do
+    go (← `(cohesiveExpr| $lhs:cohesiveExpr |>.$stage:ident $[($[fun $binder:ident =>]? $body:cohesiveExpr)]?))
+  | `(cohesiveExpr| $lhs:cohesiveExpr |>.$stage:ident $[($[fun $binder:ident =>]? $body:cohesiveExpr)]?) => do
+    let source ← match lhs with
+      | `(cohesiveExpr| $id:ident) => collectionSource id
+      | _ => go lhs
+    match body with
+    | none =>
+      match stage.getId.eraseMacroScopes with
+      | `length => `(($source) |>.length)
+      | `sum => `(($source) |>.sum)
+      | `minimum => `(($source) |>.minimum)
+      | `maximum => `(($source) |>.maximum)
+      | _ => Macro.throwErrorAt stage "expected length, sum, minimum or maximum"
+    | some expr =>
+      let x ← match binder.join with
+        | some id => pure id
+        | none => `(ident| currentRow)
+      let term ← boundExpression expr (if binder.join.isSome then none else some x)
+      let f ← `(fun $x => $term)
+      match stage.getId.eraseMacroScopes with
+      | `filter => `(($source) |>.filter $f)
+      | `map => `(($source) |>.map $f)
+      | `all => `(($source) |>.all $f)
+      | `any => `(($source) |>.any $f)
+      | _ => Macro.throwErrorAt stage "expected filter, map, any or all"
+  | `(cohesiveExpr| ·.$field:ident) => do
+    let some x := current | Macro.throwErrorAt e "expected an anonymous row selector"
+    `(($x).select (path% $field))
+  | `(cohesiveExpr| $a:cohesiveExpr >= $b:cohesiveExpr) =>
+    `(IR.Expression.le $(← go b) $(← go a))
   | `(cohesiveExpr| atRow($id:ident, $idx:num, $field:ident)) => do
-    let (ref, path) ← ExpressionSyntax.splitField id "expected a recorded collection"
-    `(($ref).elementAt (path% $path) $idx (path% $field))
+    `(($(← collectionSource id)).elementAt $idx (path% $field))
   | `(cohesiveExpr| sumOf($id:ident, $x:ident => $body:cohesiveExpr)) => do
     reduce id x body (← `(IR.Process.RowOp.sum))
   | `(cohesiveExpr| minOf($id:ident, $x:ident => $body:cohesiveExpr)) => do
@@ -93,8 +144,9 @@ private partial def boundExpression (e : TSyntax `cohesiveExpr) : MacroM Term :=
     reduce id x body (← `(IR.Process.RowOp.all))
 
   | `(cohesiveExpr| rowsOf($id:ident)) => do
-    let (ref, path) ← ExpressionSyntax.splitField id "expected a recorded collection"
-    `(($ref).rowCount (path% $path))
+    `(($(← collectionSource id)).length)
+  | `(cohesiveExpr| $name:ident($value:term)) =>
+    if name.getId.eraseMacroScopes == `expr then pure value else Macro.throwUnsupported
   | `(cohesiveExpr| true) => `(IR.Expression.lit (k := .flag) true)
   | `(cohesiveExpr| false) => `(IR.Expression.lit (k := .flag) false)
   | `(cohesiveExpr| $id:ident) => do
@@ -115,6 +167,11 @@ private partial def boundExpression (e : TSyntax `cohesiveExpr) : MacroM Term :=
   | `(cohesiveExpr| $a:cohesiveExpr <= $b:cohesiveExpr) => `(IR.Expression.le $(← go a) $(← go b))
   | `(cohesiveExpr| $a:cohesiveExpr && $b:cohesiveExpr) => `(IR.Expression.both $(← go a) $(← go b))
   | _ => Macro.throwErrorAt e "expected a scalar expression over input and recorded results"
+
+/-- Bind a symbolic pipeline or expression in an ordinary Lean let. -/
+scoped syntax "bound% " "(" cohesiveExpr ")" : term
+macro_rules
+  | `(bound% ($e:cohesiveExpr)) => boundExpression e
 
 /-- A scalar expression evaluated at a bounded recurrence decision. -/
 scoped syntax "policyExpr% " "(" cohesiveExpr ")" : term

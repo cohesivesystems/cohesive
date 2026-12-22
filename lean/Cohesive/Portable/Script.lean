@@ -76,11 +76,6 @@ structure ResultRef (row : Shape) where
 def ResultRef.select (ref : ResultRef row) (p : Path row (.scalar k)) : IR.Expression BoundField k :=
   .field {binding := ref.name, fields := p.segments}
 
-/-- Count an ordered collection without indexing it or running a callback. -/
-def ResultRef.rowCount (ref : ResultRef row) (p : Path row (.collection child)) :
-    IR.Expression BoundField .integer :=
-  .field {binding := ref.name, fields := p.segments, rows := some .count}
-
 /-- Lexical handle visible only inside a pure row projection. -/
 structure RowRef (row : Shape) where
   private mk ::
@@ -88,16 +83,78 @@ structure RowRef (row : Shape) where
 def RowRef.select (_ : RowRef row) (p : Path row (.scalar k)) : IR.Expression (List String) k :=
   .field p.segments
 
-/-- Only an integer selector can feed an integer reduction, and only
-a Boolean selector can feed a quantifier. -/
+/-- A symbolic collection over an ordered result. Filtering preserves the
+original row type and never increases the admitted cardinality bound. -/
+structure Collection (row : Shape) where
+  private mk ::
+  private source : ValuePath
+  private predicate : Option (RowTerm .flag)
+
+/-- Resolve the collection owner and its item shape once. -/
+def ResultRef.collection (ref : ResultRef row) (p : Path row (.collection child)) :
+    Collection child :=
+  ⟨⟨ref.name, p.segments⟩, none⟩
+
+private def Collection.observe (xs : Collection row) (op : RowOp) : IR.Expression BoundField k :=
+  .field {toValuePath := xs.source, rows := some (op, xs.predicate)}
+
+/-- Compose successive filters in declaration order with short-circuiting. -/
+def Collection.filter (xs : Collection row)
+    (f : RowRef row → IR.Expression (List String) .flag) : Collection row :=
+  let test := f ⟨⟩
+  let combined := match xs.predicate with
+    | none => test
+    | some prior => .both prior.term test
+  {xs with predicate := some ⟨combined⟩}
+
+/-- Count only matching rows. -/
+def Collection.length (xs : Collection row) : IR.Expression BoundField .integer :=
+  xs.observe .count
+
+/-- Select a field by zero-based position in the filtered collection. -/
+def Collection.elementAt (xs : Collection row) (index : Nat) (field : Path row (.scalar k)) :
+    IR.Expression BoundField k :=
+  xs.observe (.elementAt index field.segments)
+
+/-- A scalar projection is consumed by a reduction without materializing a list. -/
+structure Projection (row : Shape) (kind : Scalar) where
+  private mk ::
+  private source : Collection row
+  private selector : RowTerm kind
+
+def Collection.map (xs : Collection row)
+    (f : RowRef row → IR.Expression (List String) k) : Projection row k :=
+  ⟨xs, ⟨f ⟨⟩⟩⟩
+
+def Projection.sum (xs : Projection row .integer) : IR.Expression BoundField .integer :=
+  xs.source.observe (.sum xs.selector)
+
+def Projection.minimum (xs : Projection row .integer) : IR.Expression BoundField .integer :=
+  xs.source.observe (.minimum xs.selector)
+
+def Projection.maximum (xs : Projection row .integer) : IR.Expression BoundField .integer :=
+  xs.source.observe (.maximum xs.selector)
+
+def Collection.any (xs : Collection row) (f : RowRef row → IR.Expression (List String) .flag) :
+    IR.Expression BoundField .flag :=
+  xs.observe (.any ⟨f ⟨⟩⟩)
+
+def Collection.all (xs : Collection row) (f : RowRef row → IR.Expression (List String) .flag) :
+    IR.Expression BoundField .flag :=
+  xs.observe (.all ⟨f ⟨⟩⟩)
+
+-- Preserve direct authoring APIs and lower them through the same collection.
+def ResultRef.rowCount (ref : ResultRef row) (p : Path row (.collection child)) :=
+  (ref.collection p).length
+
 def ResultRef.reduceRows (ref : ResultRef row) (p : Path row (.collection child))
     (op : RowTerm k → RowOp) (selector : RowRef child → IR.Expression (List String) k) :
     IR.Expression BoundField k :=
-  .field {binding := ref.name, fields := p.segments, rows := some (op ⟨selector ⟨⟩⟩)}
+  (ref.collection p).observe (op ⟨selector ⟨⟩⟩)
 
 def ResultRef.elementAt (ref : ResultRef row) (p : Path row (.collection child))
-    (index : Nat) (field : Path child (.scalar k)) : IR.Expression BoundField k :=
-  .field {binding := ref.name, fields := p.segments, rows := some (.elementAt index field.segments)}
+    (index : Nat) (field : Path child (.scalar k)) :=
+  (ref.collection p).elementAt index field
 
 /-- Select from the immutable input in the same expression as a recorded value. -/
 def Input.select (_ : Input i) (p : Path i (.scalar k)) : IR.Expression BoundField k :=
