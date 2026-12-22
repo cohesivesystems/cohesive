@@ -4159,3 +4159,276 @@ async fn live_request_cancellation() {
         }
     }
 }
+
+#[tokio::test]
+#[ignore = "requires DurableSettlement and isolated PostgreSQL"]
+async fn live_compensation_scope() {
+    let url = std::env::var("COHESIVE_STORAGE_TEST_URL").unwrap();
+    let bytes = std::fs::read(std::env::var("COHESIVE_STORAGE_TEST_MODEL").unwrap()).unwrap();
+    let model = serde_json::from_slice::<Json>(&bytes).unwrap()["model"].take();
+    load(&model).unwrap();
+    for (path, value) in [
+        ("/2/1/entry/compensationScope/withdraw/0", json!({"lit":1})),
+        ("/2/1/entry/compensationScope/groups/1/id", json!("reserve")),
+        (
+            "/2/1/entry/compensationScope/groups/0/receipt/contract/revision",
+            json!(2),
+        ),
+        (
+            "/2/1/entry/compensationScope/groups/0/acknowledgement/outcome",
+            json!("blocked"),
+        ),
+        (
+            "/0/1/continuations/1/1/exchange/arguments",
+            json!([["authorization",{"lit":"unrelated"}],["cents",{"lit":10}]]),
+        ),
+    ] {
+        let mut bad = model.clone();
+        *bad["program"]["workflows"].pointer_mut(path).unwrap() = value;
+        assert!(load(&bad).is_err(), "accepted {path}");
+    }
+    let open = || {
+        PostgresDeployment::load(&bytes)
+            .unwrap()
+            .connect(&url)
+            .unwrap()
+    };
+    let db = open();
+    db.initialize_json(br#"{"orders":[],"inventory":[],"reservations":[]}"#)
+        .await
+        .unwrap();
+    db.install_effects(br#"{"maxAttempts":1,"initialDelayMs":1,"maxDelayMs":1,"retryable":[]}"#)
+        .await
+        .unwrap();
+    let reserve = ["reserve/deposit", "reserve/tax"];
+    let dispatch = ["dispatch/carrier", "dispatch/insurance"];
+    for case in [
+        "success",
+        "closed",
+        "withdraw",
+        "mismatch",
+        "partial",
+        "all-refused",
+        "between",
+        "during",
+        "blocked",
+        "partial-blocked",
+        "ambiguous",
+        "cancel",
+        "cancel-blocked",
+    ] {
+        let Admission::Accepted(owner) = db
+            .admit_workflow(
+                "staged",
+                case,
+                json!({"cents":500,"withdraw":case=="withdraw"}),
+            )
+            .await
+            .unwrap()
+        else {
+            panic!()
+        };
+        let mut expected = vec![reserve.to_vec(), dispatch.to_vec()];
+        if case != "between" {
+            expected.push(vec!["finish/a", "finish/b", "finish/c"])
+        }
+        match case {
+            "partial" | "during" => expected.extend([vec!["finish/c"], vec!["finish/a"]]),
+            "partial-blocked" => expected.push(vec!["finish/c"]),
+            "cancel" | "withdraw" | "mismatch" => {
+                expected.push(vec!["finish/a", "finish/b", "finish/c"])
+            }
+            _ => (),
+        }
+        if !matches!(case, "success" | "closed" | "partial-blocked" | "ambiguous") {
+            expected.push(dispatch.to_vec());
+            if !matches!(case, "blocked" | "cancel-blocked") {
+                expected.push(reserve.to_vec())
+            }
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        for (turn, names) in expected.into_iter().enumerate() {
+            let worker = open();
+            for _ in 0..6 {
+                if !worker.dispatch_pending().await.unwrap() {
+                    break;
+                }
+            }
+            let children = worker.partition_children(&owner).await.unwrap();
+            assert_eq!(
+                children.iter().map(|x| x.0.as_str()).collect::<Vec<_>>(),
+                names,
+                "{case} turn {turn}"
+            );
+            assert!(
+                !worker.dispatch_pending().await.unwrap(),
+                "{case} busy turn {turn}"
+            );
+            worker.pool.close().await;
+            let forward = turn < 2 || (turn == 2 && case != "between");
+            for (i, (key, child)) in children.iter().enumerate() {
+                let request = db.pending_request(child).await.unwrap().unwrap();
+                let emission = request["emissionId"].as_str().unwrap();
+                assert!(seen.insert(emission.to_owned()));
+                let cents = match key.as_str() {
+                    "reserve/deposit" => 500,
+                    "reserve/tax" => 10,
+                    "dispatch/carrier" => 20,
+                    "dispatch/insurance" => 30,
+                    "finish/a" => 40,
+                    "finish/b" => 50,
+                    "finish/c" => 60,
+                    _ => panic!(),
+                };
+                let returned = if case == "mismatch" && key == "finish/c" {
+                    61
+                } else {
+                    cents
+                };
+                let receipt = json!({"authorization":key,"cents":returned});
+                if (case == "during" && turn == 3)
+                    || (case == "cancel" && turn == 2 && i == 1)
+                    || (case == "cancel-blocked" && turn == 3 && i == 0)
+                {
+                    db.cancel_workflow(&owner, "stop", "customer")
+                        .await
+                        .unwrap();
+                    db.cancel_workflow(&owner, "stop", "customer")
+                        .await
+                        .unwrap();
+                    assert_eq!(db.pending_request(child).await.unwrap().unwrap(), request);
+                    assert!(!db.dispatch_pending().await.unwrap());
+                }
+                if forward {
+                    assert_eq!(request["contract"]["id"], "payment/authorize");
+                    assert_eq!(request["payload"]["cents"], cents);
+                    if case == "ambiguous" && key == "finish/a" {
+                        sqlx::query("UPDATE cohesive.effect_outbox SET event=jsonb_set(event,'{issued}','1'),due_ms=60001 WHERE effect=$1")
+                            .bind(emission).execute(&db.pool).await.unwrap();
+                    } else if turn == 2
+                        && (matches!(case, "all-refused" | "blocked" | "cancel-blocked")
+                            || (matches!(case, "partial" | "during" | "partial-blocked")
+                                && key == "finish/b"))
+                    {
+                        db.settle_request(
+                            child,
+                            emission,
+                            "denied",
+                            ("payment/denied", 1),
+                            json!({"reason":"declined"}),
+                        )
+                        .await
+                        .unwrap();
+                    } else {
+                        db.settle_request(
+                            child,
+                            emission,
+                            "approved",
+                            ("payment/approved", 1),
+                            receipt,
+                        )
+                        .await
+                        .unwrap();
+                    }
+                } else {
+                    assert_eq!(request["contract"]["id"], "payment/release");
+                    assert_eq!(request["payload"], receipt);
+                    if case.ends_with("blocked") && i == 0 {
+                        db.settle_request(
+                            child,
+                            emission,
+                            "blocked",
+                            ("payment/blocked", 1),
+                            json!({"reason":"blocked"}),
+                        )
+                        .await
+                        .unwrap();
+                        if children.len() > 1 {
+                            assert!(db.dispatch_pending().await.unwrap());
+                            assert!(!db.dispatch_pending().await.unwrap());
+                            assert_eq!(db.partition_children(&owner).await.unwrap().len(), 1);
+                        }
+                    } else {
+                        db.settle_request(
+                            child,
+                            emission,
+                            "reversed",
+                            ("payment/reversed", 1),
+                            receipt,
+                        )
+                        .await
+                        .unwrap();
+                    }
+                }
+            }
+            if case == "success" && turn == 2 {
+                assert!(db.dispatch_pending().await.unwrap());
+                assert!(db.dispatch_pending().await.unwrap());
+                let update = "UPDATE cohesive.invocations SET history=jsonb_set(history,'{0,value,decision}',to_jsonb($2::text)) WHERE instance=$1";
+                sqlx::query(update)
+                    .bind(&owner)
+                    .bind("refused")
+                    .execute(&db.pool)
+                    .await
+                    .unwrap();
+                assert!(
+                    db.dispatch_pending()
+                        .await
+                        .unwrap_err()
+                        .contains("divergent compensation decision")
+                );
+                sqlx::query(update)
+                    .bind(&owner)
+                    .bind("completed")
+                    .execute(&db.pool)
+                    .await
+                    .unwrap();
+            }
+            if case == "closed" && turn == 2 {
+                assert!(db.dispatch_pending().await.unwrap());
+                assert!(db.dispatch_pending().await.unwrap());
+                db.cancel_workflow(&owner, "stop", "customer")
+                    .await
+                    .unwrap();
+            }
+            if case == "between" && turn == 1 {
+                assert!(db.dispatch_pending().await.unwrap());
+                assert!(db.partition_children(&owner).await.unwrap().is_empty());
+                db.cancel_workflow(&owner, "stop", "customer")
+                    .await
+                    .unwrap();
+            }
+        }
+        let resumed = open();
+        for _ in 0..6 {
+            if !resumed.dispatch_pending().await.unwrap() {
+                break;
+            }
+        }
+        assert!(!resumed.dispatch_pending().await.unwrap());
+        assert!(
+            db.partition_children(&owner).await.unwrap().is_empty(),
+            "{case}"
+        );
+        let status = db.workflow_status(&owner).await.unwrap();
+        match case {
+            "between" | "during" | "cancel" | "closed" => {
+                assert!(matches!(status, Some(WorkflowStatus::Cancelled)), "{case}")
+            }
+            "cancel-blocked" => assert!(matches!(status, Some(WorkflowStatus::Failed))),
+            _ => {
+                let expected = match case {
+                    "success" => "Paid",
+                    "withdraw" => "Withdrawn",
+                    "mismatch" | "partial" | "all-refused" => "Declined",
+                    _ => "Review",
+                };
+                assert!(
+                    matches!(status,Some(WorkflowStatus::Completed(v)) if v==expected),
+                    "{case}"
+                );
+            }
+        }
+        resumed.pool.close().await;
+    }
+}

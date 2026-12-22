@@ -626,6 +626,10 @@ impl PostgresApplication {
                 "request unresolved at cancellation deadline".into(),
             )),
             Ok(Activation::Yield) => Ok(None),
+            Ok(Activation::Compensation(levels)) => {
+                Box::pin(self.drive_scope(instance, replay, &levels)).await?;
+                Ok(None)
+            }
             Ok(Activation::Children(round)) => {
                 Box::pin(self.drive_children(instance, replay, &round)).await?;
                 Ok(None)

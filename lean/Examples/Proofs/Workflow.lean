@@ -167,6 +167,10 @@ def instructions : List (IR.Process.Effect × Nat) :=
     (.reply delivered "delivery" {} next, 1),
     (.completeRecord ⟨delivered, "Done", [("units", .integer)]⟩ none
       [("units", {computed? := some (.expr (.lit (k := .integer) 4))})], 0),
+    (.compensationScope "shipping" [
+      ⟨"reserve", delivered, shipment.contract, [⟨"east", []⟩, ⟨"west", []⟩], "done",
+       ⟨delivered, "reserved", [("id", .text)]⟩, ⟨shipment.contract, "released", [("id", .text)]⟩⟩]
+      next next next none, 3),
     (.forkProjected (["east", "west"].map fun id =>
       ⟨⟨id, []⟩, delivered, shipment.contract, tracking, [("number", .text)],
         [("units", {computed? := some (.expr (.lit (k := .integer) 4))})]⟩) .any 1000

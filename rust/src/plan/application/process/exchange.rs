@@ -164,6 +164,73 @@ impl Plan {
         Ok(())
     }
 
+    fn declares(&self, response: &Response) -> bool {
+        self.responses
+            .get(&response.outcome)
+            .is_some_and(|r| r.contract == response.contract && r.shape == response.payload)
+    }
+
+    // A receipt group has one explicit commitment case. Its correction
+    // is the same bounded request used on the handler's cancellation edge.
+    pub(super) fn check_scoped(
+        &self,
+        blocks: &BTreeMap<String, Node>,
+        receipt: &Response,
+        ack: &Response,
+    ) -> Check<()> {
+        if !self.declares(receipt) {
+            return Err("invalid compensation receipt".into());
+        }
+        let label = self
+            .cancellation
+            .get(&receipt.outcome)
+            .ok_or("missing receipt correction")?;
+        let Node::External(e) = &blocks[label] else {
+            return Err("expected direct receipt correction".into());
+        };
+        let External::Exchange(undo) = e.as_ref() else {
+            return Err("expected typed correction request".into());
+        };
+        let name = &self.routes[&receipt.outcome]
+            .output
+            .as_ref()
+            .ok_or("missing receipt binding")?
+            .name;
+        if !undo.declares(ack)
+            || undo.address.is_some()
+            || !undo.args.iter().any(|a| a.forwards(name))
+        {
+            return Err(
+                "expected external correction using its receipt and declared acknowledgement"
+                    .into(),
+            );
+        }
+        for (case, target) in &self.cancellation {
+            if case != &receipt.outcome
+                && !matches!(blocks[target], Node::Exit { failed: false, .. })
+            {
+                return Err("definitive refusal must skip reversal".into());
+            }
+        }
+        for (case, target) in &undo.cancellation {
+            let mut nodes = vec![&blocks[target]];
+            while let Some(node) = nodes.pop() {
+                match node {
+                    Node::Exit { failed, .. } if *failed || case == &ack.outcome => (),
+                    Node::Decide(Test::Predicate(_) | Test::Bound(_), a, b) => {
+                        nodes.extend([a.as_ref(), b.as_ref()])
+                    }
+                    _ => {
+                        return Err(
+                            "only the declared acknowledgement can discharge a correction".into(),
+                        );
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn check_cleanup(&self, blocks: &BTreeMap<String, Node>) -> Check<()> {
         let mut nodes: Vec<_> = self
             .cancellation

@@ -459,6 +459,14 @@ inductive Workflow.Body : Shape → EnumSchema → Type where
       (block : (i : Fin n) → Fin (labels i).length → Body (params i).shape (out i))
       (mode : IR.Process.JoinMode) (ms : Nat)
       (ok : IR.Process.Outcome) (bad : IR.Process.Continuation) : Body input result
+  /-- Link each compensation level to its exact request handler. -/
+  | scopedWork {n : Nat} (group : Fin n → IR.Process.ReceiptGroup)
+      (params : Fin n → Schema) (out : Fin n → EnumSchema)
+      (entry : (i : Fin n) → Body (params i).shape (out i))
+      (labels : Fin n → List String)
+      (block : (i : Fin n) → Fin (labels i).length → Body (params i).shape (out i))
+      (name : String) (ok refused review : IR.Process.Continuation)
+      (withdraw : Option (IR.Process.Computation × IR.Process.Continuation)) : Body input result
   /-- Complete one iteration. Legal only in a row action. -/
   | advance : Body input result
   /-- Successful terminal outcome. -/
@@ -691,7 +699,7 @@ private def Workflow.checkBody {i : Shape} {result : EnumSchema} (request : Reco
   | .one _ _ empty many _ => do
     -- Only the success continuation depends on the observed row.
     return (← checkBody request inParallelRow empty) ++ (← checkBody request inParallelRow many)
-  | .sendExchange .. | .boundChoice .. | .performInto .. | .ownedWork .. | .projectedWork .. | .effect _ => throw "workflow requires a process adapter"
+  | .sendExchange .. | .boundChoice .. | .performInto .. | .ownedWork .. | .projectedWork .. | .scopedWork .. | .effect _ => throw "workflow requires a process adapter"
   | .perform task yes no => do
     let access ← checkAccess request task
     return access.toList ++ (← checkBody request inParallelRow no) ++ (← checkBody request inParallelRow yes)
@@ -869,7 +877,7 @@ where
     | .perform task yes no => do if ← perform x task then go undo x bags yes else go undo x bags no
     | .choice test yes no => if test.eval x () then go undo x bags yes else go undo x bags no
     | .matchText key pattern yes no => if key.read x == pattern then go undo x bags yes else go undo x bags no
-    | .sendExchange .. | .boundChoice .. | .performInto .. | .ownedWork .. | .projectedWork .. | .effect _ => throwThe String "workflow requires a process adapter"
+    | .sendExchange .. | .boundChoice .. | .performInto .. | .ownedWork .. | .projectedWork .. | .scopedWork .. | .effect _ => throwThe String "workflow requires a process adapter"
     | .parallel branches _ join yes no => do
       let mut count := 0
       for b in branches.mergeSort (fun a b => a.id ≤ b.id) do

@@ -8,7 +8,7 @@ proofs or a more detailed comparison. A dash means no corresponding implementati
 or evidence has been identified in that layer. A link alone establishes neither
 equivalence nor a passing run.
 
-This checkout brings together workflow `6cccaba5`, protocol `a3606a8b` and
+This checkout brings together workflow `d4ce00e6`, protocol `a3606a8b` and
 C# baseline `356fe0c8`. These are integration inputs. Follow the relative links
 for the current revision. The [process crosswalk](design/ProcessParity.md) and
 [query adapter comparison](../rust/RELATIONS-PARITY.md) describe narrower limits.
@@ -34,17 +34,19 @@ commit boundary and retries delivery. There is no distributed atomic commit.
 | --- | --- | --- | --- | --- | --- |
 | Shapes and identity | [Shapes](../src/Cohesive/Model/Shape.cs) | [IR](Cohesive/Portable/SchemaIR.lean) | [Model](../rust/src/plan/model.rs) | [Keys](Tests/References.lean) | Compare nested identity, optional values and foreign keys across adapters. |
 | Entities and transitions | [Transitions](../src/Cohesive.Transitions/IR/TransitionDefinition.cs) | [Reference](Cohesive/Transitions/Transition.lean) | [Decisions](../rust/src/plan/transitions.rs) | [Events](Examples/Proofs/Events.lean) | Compare rejected writes, snapshot reads and ordered event payloads. Structural patches need separate cases. |
+| Activation policies | [Transition IR](../src/Cohesive.Transitions/IR/TransitionDefinition.cs) | [Import](Cohesive/Bridge/Import.lean) | — | [C# bridge](Bridge/Program.cs), [Solver cases](Tests/Bridge.sh) | Compare each policy revision and replay witnesses in C#. The bridge covers a flat activation profile. |
 | Applications | [Builder](../src/Cohesive.Application/ApplicationModelBuilder.cs) | [Linker](Cohesive/Portable/Link.lean) | [Plan](../rust/src/plan/application.rs) | [Pins](Tests/DefinitionPins.lean) | Require exact operation revisions and reject missing dependencies. |
 | HTTP APIs | [Definition](../src/Cohesive.Api/ApiDefinition.cs) | [IR](Cohesive/Portable/ApplicationIR.lean) | [HTTP](../rust/src/host/http.rs) | [Routes](Tests/ApplicationQueries.py) | Exercise the declared routes. This gives no coverage for gRPC or GraphQL. |
 | Browser and clients | [Emitters](../src/Cohesive.CodeGen.Cli/CodeGenEmitKind.cs) | [Contracts](Cohesive/Portable/RuntimeWire.lean) | [Wasm](../rust/src/wasm.rs) | [Chrome](../rust/browser/test.py) | Test both resident and JSON previews. Named event families currently use JSON. |
 | Relational queries | [Nodes](../src/Cohesive.Relations/IR/LogicalQueryNodes.cs) | [Reference](Cohesive/Relations/Plan.lean) | [Memory](../rust/src/plan/query/eval.rs) | [Differential](Tests/Queries.py) | Compare cardinality, scope, correlated rows and aggregate errors on each target. |
-| Query placement | [Nodes](../src/Cohesive.Relations/IR/LogicalQueryNodes.cs) | [Requirements](Cohesive/Portable/PlacementWire.lean) | [Planner](../rust/src/plan/query/placement.rs) | [SQL](Tests/Aggregates.py) | PostgreSQL and SQLite have separate pushdown limits. Check residual work and ordering. |
+| Query placement | [Capabilities](../src/Cohesive.Relations/Realization/RelationQueryCapabilities.cs) | [Requirements](Cohesive/Portable/PlacementWire.lean) | [Planner](../rust/src/plan/query/placement.rs) | [SQL](Tests/Aggregates.py) | PostgreSQL and SQLite have separate pushdown limits. Check residual work and ordering. |
 | Temporal relations | [Joins](../src/Cohesive.Relations/IR/TemporalQueryJoins.cs) | [Reference](Cohesive/Relations/Temporal.lean) | — | [As of](Examples/Proofs/Temporal.lean) | Compare valid time and knowledge time independently before enabling general temporal joins. |
 | Datalog | [Relations](../src/Cohesive.Relations/IR/LogicalQueryNodes.cs) | [Reference](Cohesive/Relations/Datalog.lean) | — | [Rules](Examples/Proofs/Datalog.lean) | Establish the recursive fragment and termination bounds before runtime placement. |
 | Materializations | [Channels](../src/Cohesive.Storage/Materialization/MaterializationChannelSemantics.cs) | [Projection](Cohesive/Relations/Rooted.lean) | [PostgreSQL](../rust/src/host/postgres/rooted.rs) | [Load search](../rust/examples/rooted.py) | Test owner moves, fanout, replacement and restart. Requalify each enrichment source and serving target. |
 | Subscriptions and feeds | [Subscriptions](../src/adapters/Cohesive.Adapters.Postgres.Integrations/PostgresEventSubscriptions.cs) | [Admission](Cohesive/Relations/Synchronization.lean) | [Authority](../rust/src/host/subscription.rs) | [CDC](../rust/examples/native_cdc.py) | Check provider evidence, lost acknowledgements and cursor recovery for each input. |
-| Data import | [Ingestion](../src/Cohesive.Integrations/IngestionDefinition.cs) | [Mapping](Cohesive/Storage.lean) | [PostgreSQL](../rust/src/host/postgres/import.rs) | [Imports](../rust/examples/fulfillment/imports.py) | Test transition invocation and batch rollback separately from file delivery. |
-| Migration and backfill | [Binding](../src/Cohesive.Storage/IEntityStorageBinding.cs) | [Mapping](Cohesive/Relations/Migration.lean) | [Backfill](../rust/src/host/postgres/backfill.rs) | [Migration](../rust/examples/migration.py) | Compare restart, key collisions and cutover per source and destination pair. |
+| Publication and checkpoints | [Synchronization](../src/Cohesive.Storage/Materialization/MaterializationSynchronizationExecution.cs) | [Guarantees](Cohesive/Relations/Publication.lean) | [Store](../rust/src/host/publication.rs) | [Crash suite](../rust/examples/subscriptions.py) | Verify atomic visibility of outputs and progress. External serving cutover requires its own test. |
+| Data import | [Ingestion](../src/Cohesive.Integrations/IngestionDefinition.cs), [Backfill](../src/Cohesive.Examples/Integrations/HistoricalBackfillExamples.cs) | [Mapping](Cohesive/Storage.lean) | [PostgreSQL](../rust/src/host/postgres/import.rs) | [Imports](../rust/examples/fulfillment/imports.py) | Test transition invocation and batch rollback separately from file delivery. |
+| Migration and backfill | [Mapping](../src/Cohesive.Relations/Migrations/SchemaMapping.cs), [Run](../src/Cohesive.Storage/Materialization/MigrationRun.cs) | [Mapping](Cohesive/Relations/Migration.lean) | [Backfill](../rust/src/host/postgres/backfill.rs) | [Migration](../rust/examples/migration.py) | Compare restart, key collisions and cutover per source and destination pair. |
 | Workflow control | [Nodes](../src/Cohesive.Processes/IR/ProcessNodes.cs) | [Effects](Cohesive/Portable/Process.lean) | [Compiler](../rust/src/plan/application/process.rs) | [Node matrix](design/ProcessParity.md) | Check each node in its declared execution profile. A portable node alone gives no recovery guarantee. |
 | Durable activation | [Interpreter](../src/Cohesive.Processes/Execution/ProcessReferenceInterpreter.cs) | [Workflow](Cohesive/Portable/WorkflowIR.lean) | [PostgreSQL](../rust/src/host/postgres/recovery.rs) | [Recovery](../rust/src/host/postgres/recovery_tests.rs) | Check durable results, cancellation, child ownership, retry and replay after each commit. |
 | Atomic scopes and sagas | [Nodes](../src/Cohesive.Processes/IR/ProcessNodes.cs) | [Script](Cohesive/Portable/Script.lean) | [Scopes](../rust/src/host/postgres/atomic.rs) | [Scopes](../rust/examples/fulfillment/scopes.py), [Mixed](../rust/examples/mixed_saga.py) | Separate local rollback from compensation across authorities. Verify partial failure and retry. |
@@ -64,7 +66,7 @@ commit boundary and retries delivery. There is no distributed atomic commit.
 | Authoring and codecs | [Analyzer](../src/Cohesive.Analyzers/LoweringOutputConstructionAnalyzer.cs) | [Generator](Codegen/Codecs.lean) | [Wire](../rust/src/plan/codec.rs) | [Vectors](Tests/ApplicationCodecs.lean) | Compare generated wire declarations and reject drift. Roslyn-specific checks require separate Lean diagnostics. |
 | Configuration | [Options](../src/Cohesive.Configuration/ConfigurationParameterParser.cs) | — | — | — | Compare precedence, defaults and provenance of scoped overrides. |
 | CLI and SDK | [CLI](../src/Cohesive.Cli/CliApplication.cs), [SDK](../src/Cohesive.Sdk.Cli/ProjectCheck.cs) | [Export](Cohesive/Portable/Export.lean) | [CLI](../rust/src/bin/cohesive.rs) | [Packaging](../rust/package.sh) | Check the standalone build and artifact packaging. Full SDK discovery and project diagnostics remain open. |
-| Hosting and samples | [Host](../src/Cohesive.Host/README.md), [Examples](../src/Cohesive.Examples/Cohesive.Examples.csproj) | [G0](Examples/Benchmark.lean) | [Service](../rust/src/bin/cohesive-runtime.rs) | [Crash](../rust/examples/fulfillment/recovery.py) | Test host-local and durable admission separately. A public G0 pass cannot qualify the full eval graph. |
+| Hosting and samples | [Host](../src/Cohesive.Host/README.md) | [G0](Examples/Benchmark.lean) | [Service](../rust/src/bin/cohesive-runtime.rs) | [Crash](../rust/examples/fulfillment/recovery.py) | Test host-local and durable admission separately. A public G0 pass cannot qualify the full eval graph. |
 
 ## Keeping the comparison current
 
@@ -78,6 +80,13 @@ local links, top-level C# project families under `src/Cohesive*` (excluding test
 fixture and benchmark projects), canonical process nodes and listed PostgreSQL
 recovery cases. Nested adapters are compared by scenario. The check cannot
 establish runtime equivalence or exhaustively discover adapter capabilities.
+
+To compare the C# and Lean activation interpreters directly, run the following
+from the repository root with .NET 10 and Z3 installed.
+
+```sh
+(cd lean && lake build && dotnet build Bridge -m:1 && bash Tests/Bridge.sh)
+```
 
 For live evidence, build with `cd lean && lake build` and return to the repository
 root. With Docker available and the PostgreSQL image cached, run

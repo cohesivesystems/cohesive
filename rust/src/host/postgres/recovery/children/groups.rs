@@ -77,8 +77,9 @@ impl PostgresApplication {
             unreachable!()
         };
         let index = parent.next.load(Ordering::Relaxed) as i64;
-        let cancelling = members[0].reconcile.is_some();
-        if members.iter().any(|m| m.reconcile.is_some() != cancelling) {
+        let scoped = identity.get("scope").is_some();
+        let cancelling = members.first().is_some_and(|m| m.reconcile.is_some());
+        if !scoped && members.iter().any(|m| m.reconcile.is_some() != cancelling) {
             return Err("partial group cancellation".to_owned().into());
         }
         // A committed answer is never routed until all sibling requests
@@ -132,7 +133,7 @@ impl PostgresApplication {
         }
         let mut tx = self.pool.begin().await.map_err(database)?;
         let (position, active) = lock_parent(&mut tx, owner).await?;
-        if i64::from(position) != index || active == cancelling {
+        if i64::from(position) != index || (!scoped && active == cancelling) {
             return Ok(());
         }
         let (mut rank,expired):(i32,bool)=sqlx::query_as("SELECT coalesce(max(winner_rank),0),
@@ -156,6 +157,12 @@ impl PostgresApplication {
                     .map_err(database)?;
                 }
             }
+        }
+        if scoped {
+            // The scope owns the final decision. Preserve each terminal
+            // receipt here, including skipped members of a partial sweep.
+            tx.commit().await.map_err(database)?;
+            return Ok(());
         }
         let (pending, failed, accepted_all): (i64, bool, bool) = sqlx::query_as(
             "SELECT

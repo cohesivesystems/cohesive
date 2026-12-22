@@ -504,6 +504,16 @@ private def flow (symbols : Symbols) (scope : Scope) :
         throw s!"invalid fork branch '{branch.id}'"
       linked := linked.push ⟨branch.id, branch.capacity, ← branch.tasks.mapM (task symbols)⟩
     return .fork linked.toList limits policy (← flow symbols scope yes) (← flow symbols scope no)
+  | .scopedWork (n := n) group params out entry labels block name ok refused review withdraw => do
+    if let some (.expr test, _) := withdraw then checkExpression test
+    for i in List.finRange n do
+      let g := group i
+      for job in g.jobs do
+        checkArguments (params i) job.arguments
+        for (_, .expr term) in job.arguments do checkExpression term
+      linkOwned (params i) (out i) g.process .required none (flow symbols {} (entry i))
+        (labels i) (fun j => flow symbols {} (block i j))
+    linkEffect input scope (.compensationScope name (List.ofFn group) ok refused review withdraw)
   | .projectedWork (n := n) job params out entry labels block mode ms ok bad => do
     let some layout := ok.reply? | throw "missing projection layout"
     ofExcept (checkReply IR.Process.replyDepth layout)
@@ -540,7 +550,7 @@ private def flow (symbols : Symbols) (scope : Scope) :
     linkOwned params out target durability expectedResult (flow symbols {} entry)
       labels (fun i => flow symbols {} (block i))
     linkEffect input scope instruction
-  | .effect (.forkProjected ..) | .effect (.forkOwned ..) | .effect (.invokeOwned ..) => throw "child invocation requires a linked child definition"
+  | .effect (.compensationScope ..) | .effect (.forkProjected ..) | .effect (.forkOwned ..) | .effect (.invokeOwned ..) => throw "child invocation requires a linked child definition"
   | .effect spec => linkEffect input scope spec
 
 private def workflowSymbol (doc : IR.Process.Document) : Symbol :=

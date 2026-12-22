@@ -25,11 +25,14 @@ def rows(document, header, width):
     """One contiguous Markdown table, with distinct keys and explicit cells."""
     lines = document.read_text().splitlines()
     start = lines.index(header)
+    divider = [cell.strip() for cell in lines[start + 1].strip("|").split("|")]
+    require(len(divider) == width and all(re.fullmatch("-{3,}", c) for c in divider),
+            f"Malformed table divider in {document.name}")
     records = {}
     for line in lines[start + 2:]:
         if not line.startswith("|"):
             break
-        cells = [c.strip() for c in line.strip("|").split("|")]
+        cells = [c.strip() for c in line.removeprefix("|").removesuffix("|").split("|")]
         require(len(cells) == width and all(cells), f"Malformed row in {document.name} {line}")
         key = cells[0]
         require(key not in records, f"Duplicate {key} in {document.name}")
@@ -60,7 +63,7 @@ def check_matrix(document=LEAN / "PARITY.md"):
                 require(link, f"Expected a source link for {key}, got {item}")
                 path = (document.parent / link[1]).resolve()
                 require(path.is_relative_to(base) and path.is_file(), f"Invalid link for {key}: {path}")
-                if base == ROOT / "src" and path.parent != base:
+                if base == ROOT / "src":
                     project = path.relative_to(base).parts[0]
                     if project.startswith("Cohesive"):
                         references.add(project_family(project))

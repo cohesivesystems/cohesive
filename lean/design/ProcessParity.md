@@ -39,6 +39,12 @@ does not imply execution of its general effect form.
 | RepeatAcrossActivation | iterate acrossActivations, raw effect | Recurrence.decide | Native serial scalar recurrence | live_native_recurrence, separate live_bounded_iteration for expansion |
 | CancellationFinalizer | Workflow.onCancellation, Workflow.finalizer | Schedule | PostgreSQL bounded request and shipping cleanup | live_parent_cancellation, schedule cancellation and reconciliation tests |
 
+## Composed operations
+
+| Composition | Lean authoring | Lean reference | Rust execution | Recovery and evidence |
+|---|---|---|---|---|
+| Compensation scope | compensationScope, compensateWhen | Checked receipt groups and guarded exits | Flat, bounded reverse traversal over typed requests | PostgreSQL live_compensation_scope |
+
 ## Evidence and remaining gaps
 
 [Parity.py](../Tests/Parity.py) checks this table against the C# node declarations
@@ -81,8 +87,15 @@ and checks the live test inventory against the Rust recovery suite. Run with
   cancellation routes still block cancellation while open. The grouped
   form starts every request atomically and holds every cancellation edge
   until all original requests have settled or reached their deadline.
-  Shared nullable bindings at parallel joins, compensation scopes spanning
-  earlier work and a separate public CancellationFailed status remain open.
+* The same example's `staged` endpoint retains committed receipts across
+  [bounded compensation groups](../../rust/RECOVERY.md#compensation-scopes).
+  Like the [C# parallel compensation tests](../../src/Cohesive.Tests/ExecutionKernel/ParallelCompensationTests.cs),
+  it reverses complete groups together and partial groups one receipt at a
+  time, newest group first. Refusal and cancellation trigger cleanup.
+  A typed `compensateWhen` guard can request it after successful work.
+  This flat profile leaves nested scopes, individual steps interleaved with
+  groups, mixed protocols within a group, shared nullable join bindings
+  and a distinct public CancellationFailed status open.
 
 * [DurableChildRecord](../Examples/DurableChildRecord.lean) uses the
   [PostgreSQL fork profile](../../rust/RECOVERY.md#durable-workflow-branches).

@@ -126,7 +126,11 @@ waits compute absolute deadlines.
 cancellation. A confirmed authorization supplies a typed receipt for a
 bounded release request. A definitive refusal skips release. The `payBoth`
 endpoint runs a deposit and fee together and waits for both original
-requests before releasing either authorization.
+requests before releasing either authorization. The `staged` endpoint
+keeps receipts across reserve, dispatch and finish groups. With
+`{"cents":500,"withdraw":true}` and all requests approved, it releases
+finish first, then dispatch, then reserve, before returning `Withdrawn`.
+See [compensation scopes](../../rust/RECOVERY.md#compensation-scopes).
 
 [DurableExchange](DurableExchange.lean) shares one protocol between a caller,
 an external provider and a receiving workflow. See [typed requests](../../rust/RECOVERY.md#typed-outbound-requests)

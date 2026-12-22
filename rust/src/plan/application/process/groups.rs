@@ -385,3 +385,173 @@ impl Plan {
         Ok(&self.completed.next.target)
     }
 }
+
+// Each level is an ordinary all-member settlement. The enclosing scope
+// owns a single journal position until completion or a confirmed unwind.
+pub(super) struct ScopePlan {
+    levels: Vec<Plan>,
+    pub(super) targets: Vec<String>,
+    withdraw: Option<Formula>,
+}
+
+impl ScopePlan {
+    pub(super) fn compile(linker: &Linker, flow: Flow) -> Check<Self> {
+        use crate::plan::codec::process::Continuation;
+        let Flow::CompensationScope {
+            name,
+            groups,
+            completed,
+            refused,
+            intervention,
+            withdraw,
+        } = flow
+        else {
+            unreachable!()
+        };
+        if name.trim().is_empty()
+            || !(1..=8).contains(&groups.len())
+            || [&completed, &refused, &intervention]
+                .iter()
+                .any(|c| c.output.is_some())
+        {
+            return Err("expected bounded compensation scope and three plain exits".into());
+        }
+        let mut levels = Vec::new();
+        let mut ids = BTreeSet::new();
+        for group in groups {
+            if group.id.trim().is_empty() || group.id.contains('/') || !ids.insert(group.id.clone())
+            {
+                return Err("expected distinct compensation group names without slashes".into());
+            }
+            let mut jobs = group.jobs;
+            for job in &mut jobs {
+                if job.id.trim().is_empty() {
+                    return Err("missing scoped branch identity".into());
+                }
+                job.id = format!("{}/{}", group.id, job.id);
+            }
+            let mut plan = Plan::compile(
+                linker,
+                Flow::ForkOwned {
+                    process: group.process,
+                    contract: group.contract,
+                    jobs,
+                    mode: JoinMode::All,
+                    within_ms: 0,
+                    completed: Outcome {
+                        case_id: group.accepted,
+                        next: Continuation {
+                            target: completed.target.clone(),
+                            output: None,
+                        },
+                        reply: None,
+                        on_cancellation: None,
+                    },
+                    failed: Continuation {
+                        target: refused.target.clone(),
+                        output: None,
+                    },
+                },
+            )?;
+            let Action::Workflow(child) = &linker.ops[plan.members[0].operation].action else {
+                unreachable!()
+            };
+            let Node::External(e) = &child.entry else {
+                unreachable!()
+            };
+            let External::Exchange(exchange) = e.as_ref() else {
+                unreachable!()
+            };
+            exchange.check_scoped(&child.blocks, &group.receipt, &group.acknowledgement)?;
+            plan.identity["scope"] = serde_json::json!(name);
+            plan.identity["group"] = serde_json::json!(group.id);
+            plan.identity["receipt"] = serde_json::json!(group.receipt);
+            plan.identity["ack"] = serde_json::json!(group.acknowledgement);
+            levels.push(plan);
+        }
+        let mut targets = vec![completed.target, refused.target, intervention.target];
+        let withdraw = if let Some((test, next)) = withdraw {
+            if next.output.is_some() {
+                return Err("unexpected compensation guard output".into());
+            }
+            targets.push(next.target);
+            Some(Formula::new(test))
+        } else {
+            None
+        };
+        Ok(Self {
+            levels,
+            targets,
+            withdraw,
+        })
+    }
+
+    pub(super) fn link(
+        &self,
+        input: &Shape,
+        env: &Environment,
+        mut base: usize,
+        mut follow: impl FnMut(&str, Environment) -> Check<()>,
+    ) -> Check<usize> {
+        if let Some(test) = &self.withdraw {
+            test.link(env, input, Kind::Flag)?;
+        }
+        for level in &self.levels {
+            level.link(input, env, base, |_, _| Ok(()))?;
+            base += level.width();
+        }
+        for target in &self.targets {
+            follow(target, env.clone())?;
+        }
+        Ok(base)
+    }
+
+    #[cfg(all(feature = "databases", unix))]
+    pub(super) fn rounds(
+        &self,
+        app: &Application,
+        input: &Row,
+        env: &Environment<Value>,
+    ) -> Check<Vec<ChildRound>> {
+        // All projections and the pure withdrawal guard depend solely on
+        // inherited bindings. Preflight them before emitting any request.
+        let mut levels = self
+            .levels
+            .iter()
+            .map(|l| l.job(app, input, env))
+            .collect::<Check<Vec<_>>>()?;
+        if let Some(test) = &self.withdraw {
+            let Value::Flag(withdraw) = test.eval(env.row(), input)? else {
+                return Err("expected compensation flag".into());
+            };
+            let ChildMode::Group { identity, .. } =
+                &mut levels.last_mut().expect("nonempty scope").mode
+            else {
+                unreachable!()
+            };
+            identity["withdraw"] = Json::Bool(withdraw);
+        }
+        Ok(levels)
+    }
+
+    #[cfg(all(feature = "databases", unix))]
+    pub(super) fn resume<'a>(&'a self, rounds: &[ChildRound], record: &Json) -> Check<&'a str> {
+        let levels = record["compensationLevels"]
+            .as_array()
+            .ok_or("missing compensation levels")?;
+        if levels.len() != rounds.len()
+            || rounds.iter().zip(levels).any(
+                |(round, id)| !matches!(&round.mode,ChildMode::Group{identity,..} if identity==id),
+            )
+        {
+            return Err("divergent compensation scope".into());
+        }
+        match record["decision"].as_str() {
+            Some("completed") => Ok(&self.targets[0]),
+            Some("refused") => Ok(&self.targets[1]),
+            Some("intervention") => Ok(&self.targets[2]),
+            Some("withdrawn") if self.withdraw.is_some() => Ok(&self.targets[3]),
+            _ => Err("unknown compensation decision".into()),
+        }
+    }
+}

@@ -66,6 +66,7 @@ fn flow_accepts_only_child_waits_and_supported_serial_instructions() {
             Effect::RepeatAcrossActivation(_)
                 | Effect::ForEachPartition { .. }
                 | Effect::CompleteRecord { .. }
+                | Effect::CompensationScope { .. }
                 | Effect::ForkProjected { .. }
                 | Effect::ForkOwned { .. }
                 | Effect::InvokeOwned { .. }
@@ -84,7 +85,7 @@ fn flow_accepts_only_child_waits_and_supported_serial_instructions() {
             "{tag}"
         );
     }
-    assert_eq!(tags.len(), 20);
+    assert_eq!(tags.len(), 21);
 }
 
 #[test]

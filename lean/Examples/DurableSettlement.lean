@@ -78,12 +78,33 @@ def both : Workflow Charge Decision := workflow "payment/both" 1 fun order => do
     failed => do return .refused
   }
 
+def Checkout := shape { cents : integer, withdraw : flag }
+def CheckoutResult := enum "payment/scopedResult" 1 {
+  paid => "Paid", declined => "Declined", review => "Review", withdrawn => "Withdrawn" }
+
+/-- Later charges depend on the earlier authorizations. A failed release
+leaves the earlier authorizations intact for manual intervention. -/
+def staged : Workflow Checkout CheckoutResult := workflow "payment/staged" 1 fun order => do
+  compensationScope "checkout" [
+    "reserve" payment ["deposit" { cents := order.cents }, "tax" { cents := 10 }]
+      accept .paid receipt approved ack reversed,
+    "dispatch" payment ["carrier" { cents := 20 }, "insurance" { cents := 30 }]
+      accept .paid receipt approved ack reversed,
+    "finish" payment ["a" { cents := 40 }, "b" { cents := 50 }, "c" { cents := 60 }]
+      accept .paid receipt approved ack reversed] {
+    completed => do return .paid
+    refused => do return .declined
+    intervention => do return .review
+    compensateWhen order.withdraw => do return .withdrawn
+  }
+
+def scopedPayment := {staged with durability := .required}
 def grouped := {both with durability := .required}
 def api : Api where
   name := "payments"
-  endpoints := [.jsonLines "pay" durable, .jsonLines "payBoth" grouped]
+  endpoints := [.jsonLines "pay" durable, .jsonLines "payBoth" grouped, .jsonLines "staged" scopedPayment]
 def app : Application := { service with
-  id := "payment/service", revision := 1, workflows := [durable, grouped], apis := [api] }
+  id := "payment/service", revision := 1, workflows := [durable, grouped, scopedPayment], apis := [api] }
 def deployment := realize app { localInfra with
   id := "payment/deployment"
   processes := .postgres database

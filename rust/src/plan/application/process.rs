@@ -73,6 +73,10 @@ pub(in crate::plan) fn dependencies(
                 calls.insert((Kind::Query, query));
                 return visit(*next, calls);
             }
+            Flow::CompensationScope { groups, .. } => {
+                calls.extend(groups.into_iter().map(|g| (Kind::Workflow, g.process)));
+                return;
+            }
             Flow::ForkProjected { branches, .. } => {
                 calls.extend(branches.into_iter().map(|b| (Kind::Workflow, b.process)));
                 return;
@@ -828,6 +832,17 @@ impl<'a> Compiler<'a> {
                 self.outcomes.insert(response.outcome.clone());
                 let plan = completion::Completion::compile(response, source, arguments)?;
                 return Ok(Node::External(Box::new(External::Complete(Box::new(plan)))));
+            }
+            effect @ Flow::CompensationScope { .. } => {
+                if self.scope != Scope::Request || self.active.is_some() || !self.durable {
+                    return Err("compensation scope requires a durable serial workflow".into());
+                }
+                self.external = true;
+                self.owns_partitions = true;
+                let plan = groups::ScopePlan::compile(self.linker, effect)?;
+                return Ok(Node::External(Box::new(External::Compensation(Box::new(
+                    plan,
+                )))));
             }
             effect @ (Flow::ForkOwned { .. } | Flow::ForkProjected { .. }) => {
                 if self.scope != Scope::Request || self.active.is_some() || !self.durable {

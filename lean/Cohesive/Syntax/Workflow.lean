@@ -566,6 +566,37 @@ macro_rules
     `(Workflow.Script.settleGroup $spec [$[($ids, $jobs)],*] $(← terminal out)
       $(← script yes) $(← script no))
 
+/-- Dependency levels run in declaration order. Each member owns one receipt. -/
+declare_syntax_cat compensationLevel
+/-- Name a group, its requests, accepted outcome and reversal contracts. -/
+scoped syntax str ident "[" (str projectionFields),+ "]" &"accept" "." ident
+  &"receipt" ident &"ack" ident : compensationLevel
+/-- Run ordered groups with explicit refusal, intervention and optional withdrawal paths. -/
+scoped syntax:lead "compensationScope" str "[" compensationLevel,+ "]" "{"
+  &"completed" "=>" "do" doSeq &"refused" "=>" "do" doSeq
+  &"intervention" "=>" "do" doSeq
+  (&"compensateWhen" cohesiveExpr "=>" "do" doSeq)? "}" : term
+
+private def levelTerm (level : TSyntax `compensationLevel) : MacroM Term := do
+  let `(compensationLevel| $name:str $spec:ident [$[$ids:str $args:projectionFields],*]
+      accept .$out:ident receipt $receipt:ident ack $ack:ident) := level
+    | Macro.throwUnsupported
+  let jobs ← args.mapM fun arg => projectedPayload arg
+  `(Workflow.Script.scopedGroup $name $spec [$[($ids, $jobs)],*] $(← terminal out) $receipt $ack)
+
+macro_rules
+  | `(compensationScope $name:str [$levels:compensationLevel,*] {
+      completed => do $ok:doSeq
+      refused => do $no:doSeq
+      intervention => do $review:doSeq
+      $[compensateWhen $test:cohesiveExpr => do $withdraw:doSeq]? }) => do
+    let guardEdge ← match test, withdraw with
+      | some p, some body => `(some ($(← boundExpression p), $(← script body)))
+      | _, _ => `(none)
+    let groups ← levels.getElems.mapM levelTerm
+    `(Workflow.Script.compensateGroups $name [$groups,*]
+      $(← script ok) $(← script no) $(← script review) $guardEdge)
+
 private def outcomeKeyword := Parser.nonReservedSymbol "onOutcome" (includeIdent := true)
 /-- Handle the exact record declared by a terminal response. -/
 declare_syntax_cat requestArm

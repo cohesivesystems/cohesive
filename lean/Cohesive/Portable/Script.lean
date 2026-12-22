@@ -783,6 +783,44 @@ structure ReplyCase where
 private def ReplyCase.lower (c : ReplyCase) : Response :=
   ⟨c.contract, c.outcome, (((Wire.nestedFields c.row).run {}).toOption.get c.valid).1⟩
 
+/-- A versioned settlement workflow and its group of input projections. -/
+structure ScopedGroup where
+  private mk ::
+  /-- Request arguments accepted by this group’s handler. -/
+  params : Schema
+  /-- Outcome cases including the one that commits a receipt. -/
+  out : EnumSchema
+  /-- Durable settlement workflow shared by the members of this group. -/
+  child : Workflow params out
+  /-- Pinned jobs and the evidence needed to reverse them. -/
+  group : ReceiptGroup
+
+/-- Pin the precise receipt that permits a correction and its required acknowledgement. -/
+def scopedGroup (id : String) (spec : ChildProtocol params out) (jobs : Branches)
+    (accepted : Case out) (receipt acknowledgement : ReplyCase)
+    (_ : durableBranch spec = true := by decide) (_ : spec.result?.isNone = true := by rfl) :
+    ScopedGroup :=
+  ⟨params, out, spec.child, ⟨id, ⟨spec.child.id, spec.child.revision⟩, spec.contract,
+    jobs.map (fun (key, args) => ⟨key, args⟩), accepted.wire, receipt.lower, acknowledgement.lower⟩⟩
+
+/-- Successful completion discharges the scope. Refusal and cancellation
+reverse its confirmed prefix. A failed correction retains earlier dependencies. -/
+def compensateGroups (name : String) (levels : List ScopedGroup)
+    (completed refused intervention : Script i r α)
+    (withdraw : Option (IR.Expression BoundField .flag × Script i r α)) : Script i r α :=
+  ⟨fun k label => do
+    let ok ← edge (completed.lower k) (label ++ "_completed")
+    let no ← edge (refused.lower k) (label ++ "_refused")
+    let review ← edge (intervention.lower k) (label ++ "_intervention")
+    let guardEdge ← withdraw.mapM fun (test, undo) => do
+      return (Computation.expr test, ← edge (undo.lower k) (label ++ "_withdrawn"))
+    let blocks := fun (i : Fin levels.length) =>
+      levels[i].child.continuations.mergeSort (fun a b => a.1 ≤ b.1)
+    return (label, .scopedWork (n := levels.length) (fun i => levels[i].group)
+      (fun i => levels[i].params) (fun i => levels[i].out) (fun i => levels[i].child.body)
+      (fun i => (blocks i).map Prod.fst)
+      (fun i j => ((blocks i)[j.val]'(by simpa using j.isLt)).2) name ok no review guardEdge)⟩
+
 /-- A shared request declaration pins its payload and complete response family. -/
 structure Protocol where
   /-- Exact request identity. -/
