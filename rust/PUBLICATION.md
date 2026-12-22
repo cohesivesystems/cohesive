@@ -309,8 +309,10 @@ logs an error. Size the deployment before use.
 Use one synchronous PostgreSQL authority, one serving process and one
 exclusively owned Elasticsearch alias. Supply `COHESIVE_RESOURCE_search`
 as a loopback port and the coordinator as usual. The conformance adapter
-uses pooled in-process HTTP/1 with no proxy, redirect or automatic retry,
-a 1.2 second request deadline and a 4 MiB response limit per request.
+uses pooled in-process HTTP/1 with no proxy or redirects. The pool may
+reconnect if a stale socket returns an unwritten request. A lost reply
+remains unconfirmed. Each request has a 1.2 second deadline including
+reconnection and a 4 MiB response limit.
 The coordinator retains at most 32 projected pages at once and honors
 smaller destination limits. Elasticsearch sends up to 32 replacements
 per bulk request with at most 1 MiB of encoded NDJSON. A larger individual
@@ -412,12 +414,15 @@ delivery commits membership and dequeue together in batches of 64. Replay
 queues all retained IDs, including while paused. GET joins the delivery
 receipts to the captured payloads. IDs can have gaps and the ordering
 assumes a serial writer. A global sequence cannot establish concurrent
-commit order. Stored history has no retention limit. The snapshot GET has the budgets below.
+commit order. Stored history has no retention limit.
 
-Stream workers lock a control row through commit. Page controls also wait
-for the session advisory lock before changing that row. POST `/pause`
-and `/resume` return 200. Pause waits for the local attempt to settle and
-survives restart. It cannot recall an already sent Elasticsearch request.
+Stream workers lock a control row through commit. Page pause and resume
+try to take the publication gate in a short transaction. While a publisher
+owns it, the host releases its connection and retries every 25 ms. A full
+pass can exceed the 15-second SQL statement timeout. No overall wait bound
+is promised. The successful transaction holds the gate until the control
+row commits. POST `/pause` and `/resume` return 200 after commit. A pause
+survives restart and cannot recall a request already sent to Elasticsearch.
 Only occurrence stores expose POST `/replay` (202).
 
 ### Named publications and transactional outbox

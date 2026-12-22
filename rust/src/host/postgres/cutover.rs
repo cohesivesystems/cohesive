@@ -39,14 +39,26 @@ async fn claim_publisher(db: &mut PgConnection) -> Result<bool> {
         .map_err(database)
 }
 
-pub(super) async fn wait_for_publisher(db: &mut PgConnection) -> Result<()> {
-    sqlx::query("SELECT pg_advisory_xact_lock($1,$2)")
-        .bind(PAGE_GATE.0)
-        .bind(PAGE_GATE.1)
-        .execute(db)
-        .await
-        .map_err(database)?;
-    Ok(())
+// Controls must not spend a long publication pass blocked in one SQL
+// statement. Between attempts release the connection and all locks.
+// The successful transaction owns the gate through the control-row commit.
+pub(super) async fn begin_control(
+    pool: &sqlx::PgPool,
+) -> Result<sqlx::Transaction<'static, sqlx::Postgres>> {
+    loop {
+        let mut tx = pool.begin().await.map_err(database)?;
+        let claimed: bool = sqlx::query_scalar("SELECT pg_try_advisory_xact_lock($1,$2)")
+            .bind(PAGE_GATE.0)
+            .bind(PAGE_GATE.1)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(database)?;
+        if claimed {
+            return Ok(tx);
+        }
+        tx.rollback().await.map_err(database)?;
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
 }
 
 pub(super) struct Publication {
@@ -571,29 +583,35 @@ async fn live_page_gate() {
             .unwrap();
     assert!(idle);
     assert!(!claim_publisher(&mut peer).await.unwrap());
-    let mut pause = peer.begin().await.unwrap();
-    sqlx::query("SET LOCAL lock_timeout='100ms'")
-        .execute(&mut *pause)
+    // A delivery longer than the SQL timeout must not fail the control or
+    // monopolize the single connection while the publisher has the gate.
+    let options = super::postgres_options(&url)
+        .unwrap()
+        .options([("statement_timeout", "100")]);
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .connect_with(options)
         .await
         .unwrap();
+    let waiting = begin_control(&pool);
+    tokio::pin!(waiting);
     assert!(
-        wait_for_publisher(&mut pause)
+        tokio::time::timeout(Duration::from_millis(250), &mut waiting)
             .await
-            .unwrap_err()
-            .contains("55P03")
+            .is_err()
     );
-    pause.rollback().await.unwrap();
-
-    // Cancellation closes the private session. Pause can now establish
-    // its barrier, which a new publisher must honor until commit.
+    tokio::select! {
+        _ = &mut waiting => panic!("control crossed the active publisher"),
+        result = sqlx::query("SELECT 1").execute(&pool) => { result.unwrap(); }
+    }
+    // Closing the private session releases the gate. The successful
+    // control then excludes other publishers until its own commit.
     drop(publisher);
-    let mut pause = peer.begin().await.unwrap();
-    tokio::time::timeout(Duration::from_secs(5), wait_for_publisher(&mut pause))
+    let pause = tokio::time::timeout(Duration::from_secs(5), waiting)
         .await
         .unwrap()
         .unwrap();
-    let mut next = super::synchronous_connection(&url).await.unwrap();
-    assert!(!claim_publisher(&mut next).await.unwrap());
+    assert!(!claim_publisher(&mut peer).await.unwrap());
     pause.commit().await.unwrap();
-    assert!(claim_publisher(&mut next).await.unwrap());
+    assert!(claim_publisher(&mut peer).await.unwrap());
 }
