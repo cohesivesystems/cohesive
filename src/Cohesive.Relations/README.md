@@ -753,3 +753,43 @@ Use snapshot-compatible DTOs and total selectors. A caller must discard
 the execution after a callback failure. The plan round-trips without
 carrying clock state, scheduled rows or aggregates. Existing version 1
 plans keep their previous wire format and execution entry point.
+
+### Share report definitions across source policies
+
+Define a fragment over the business row. Use its plan directly for current
+rows or bind the same definition to a nested property on a timed source.
+
+```csharp
+var stores = new DifferentialQuery<Store, Product>();
+var count = new DifferentialCount("stores", CountDomain.Owners);
+var coverage = stores.Fragment(s => s.Id, s => s.Products,
+[
+    new([new(stores.Item(p => p.Category))],
+        [new("preview", [count], []), new("public", [count], [])])
+]);
+
+var offers = new DifferentialQuery<Promotion, Product>();
+var scheduled = offers.Define(coverage, o => o.Store,
+    clock => o => o.From <= clock.Value && clock.Value < o.Until);
+var latest = offers.DefineLatest(coverage, o => o.Store, o => o.Id,
+    clock => o => o.From <= clock.Value && clock.Value < o.Until,
+    eligible: new Dictionary<string, Expr> { ["public"] = offers.Row(o => o.Approved) });
+
+var current = new DifferentialExecution<int, Store, Product>(coverage.Plan);
+var timed = new DifferentialExecution<int, Promotion, Product>(scheduled);
+var ranked = new LatestDifferentialExecution<int, string, Promotion, Product>(latest);
+static IncrementalReport<(string Category, int Stores)> Public(IDifferentialReports reports)
+    => reports.Report<(string, int)>("public");
+
+sealed record Store(int Id, Product[] Products);
+sealed record Product(string Category);
+sealed record Promotion(string Id, Store Store, long From, long Until, bool Approved);
+```
+
+Binding prefixes the owner, collection and parent fields with the source
+path. Item fields stay relative to the expanded item. Eligibility applies
+to the outer row before selection. Use exact report names. Unspecified
+reports admit every candidate and unknown names are rejected. The compiler
+separates reports with different eligibility into independent groups.
+Each resulting plan is ordinary v1 or v2 IR and can be serialized on its
+own. The fragment has no clock or runtime state.

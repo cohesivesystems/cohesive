@@ -5,7 +5,7 @@ using Cohesive.Relations.IR;
 namespace Cohesive.Relations.Execution;
 
 /// <summary>Compile a timed, owner-partitioned winner plan into one clock and incremental report branches.</summary>
-public sealed class LatestDifferentialExecution<TOwner, TId, T, TItem>
+public sealed class LatestDifferentialExecution<TOwner, TId, T, TItem> : IDifferentialReports
     where TOwner : notnull where TId : notnull where T : class where TItem : class
 {
     readonly Func<T, TOwner> owner;

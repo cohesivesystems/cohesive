@@ -6,8 +6,15 @@ using Cohesive.Relations.IR;
 
 namespace Cohesive.Relations.Execution;
 
+/// <summary>Bind named aggregate projections independently of source update policy.</summary>
+public interface IDifferentialReports
+{
+    /// <summary>Bind ordered report columns to an exact positional constructor.</summary>
+    IncrementalReport<TResult> Report<TResult>(string name);
+}
+
 /// <summary>Serial execution of a persisted owner-replacement plan. All reports are bound at open.</summary>
-public sealed class DifferentialExecution<TOwner, T, TItem>
+public sealed class DifferentialExecution<TOwner, T, TItem> : IDifferentialReports
     where TOwner : notnull where T : class where TItem : class
 {
     readonly IncrementalRelation<TOwner, T> live;
