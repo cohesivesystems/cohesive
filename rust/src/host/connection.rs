@@ -85,3 +85,30 @@ pub(crate) async fn send(
     .await
     .map_err(|_| failed)?
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read, Write};
+
+    async fn probe(body: &'static str, limit: u64) -> Result<(u16, Value), String> {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let peer = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut data = [0; 1024];
+            assert!(stream.read(&mut data).unwrap() > 0);
+            write!(stream,"HTTP/1.1 302 Found\r\nLocation: /other\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n{}\r\n0\r\n\r\n",body.len(),body).unwrap();
+        });
+        let response = request(port, "GET", "/", None, 1000, limit).await;
+        peer.join().unwrap();
+        response
+    }
+
+    #[tokio::test]
+    async fn bounded_exact_json_without_redirects() {
+        assert_eq!(probe("{}", 2).await.unwrap().0, 302);
+        assert!(probe("{}", 1).await.is_err());
+        assert!(probe(r#"{"x":0,"x":1}"#, 64).await.is_err());
+    }
+}
