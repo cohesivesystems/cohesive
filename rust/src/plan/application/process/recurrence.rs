@@ -5,6 +5,8 @@ use crate::plan::application::check_target;
 use crate::plan::codec::process::{PolicyValue, Repeat};
 
 enum Source {
+    // The slot is resolved during linking and read only by the durable cursor.
+    #[cfg_attr(not(all(feature = "databases", unix)), allow(dead_code))]
     Input(usize),
     State,
     Result(String),

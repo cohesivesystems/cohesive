@@ -6,24 +6,40 @@ use serde::Serialize;
 /// The contract pair is the declared identifier and semantic revision.
 #[derive(Debug)]
 pub enum Effect<'a> {
+    /// Invoke a request handler.
     Request {
+        /// Versioned request contract.
         contract: (&'a str, u64),
+        /// Admitted request fields.
         input: &'a serde_json::Map<String, Value>,
+        /// Compensation scope.
         scope: &'a str,
+        /// Expected receipt identity and revision.
         receipt_schema: (&'a str, u64),
     },
+    /// Deliver a transition event.
     EmitEvent {
+        /// Versioned event contract.
         contract: (&'a str, u64),
+        /// Recorded event body.
         payload: &'a Value,
     },
+    /// Publish a settled receipt.
     Publish {
+        /// Versioned publication contract.
         contract: (&'a str, u64),
+        /// Opaque receipt from settlement.
         receipt: &'a str,
     },
+    /// Run a compensating child.
     Compensate {
+        /// Child process identity.
         process: (&'a str, u64),
+        /// Compensation contract.
         contract: (&'a str, u64),
+        /// Scope being corrected.
         scope: &'a str,
+        /// Original confirmed receipt.
         receipt: &'a str,
     },
 }
@@ -32,15 +48,22 @@ pub enum Effect<'a> {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum EffectResult {
+    /// Confirmed acceptance with an opaque receipt.
     Accepted(String),
     /// Accepted request with an independently typed public value.
     Replied {
+        /// Opaque settlement receipt.
         receipt: String,
+        /// Typed public response.
         value: Value,
     },
+    /// Confirmed refusal.
     Refused,
+    /// Publication acknowledged.
     Published,
+    /// Correction succeeded.
     Compensated,
+    /// Correction explicitly rejected.
     CompensationRejected,
 }
 
@@ -65,6 +88,7 @@ pub struct EffectLease {
 }
 
 impl EffectLease {
+    /// Pinned application revision.
     pub fn revision(&self) -> &str {
         &self.revision
     }
@@ -107,12 +131,15 @@ impl EffectLease {
             Payload::Emitted { .. } => Err("expected workflow effect".into()),
         }
     }
+    /// Owning invocation identity.
     pub fn instance(&self) -> &str {
         &self.instance
     }
+    /// Lease generation required for settlement.
     pub fn fence(&self) -> i64 {
         self.fence
     }
+    /// Current delivery attempt.
     pub fn attempt(&self) -> i32 {
         self.attempt
     }
@@ -129,6 +156,7 @@ impl EffectLease {
             Pending::Signal { .. } => unreachable!("waits are never leased"),
         }
     }
+    /// Inspect the requested operation.
     pub fn effect(&self) -> Effect<'_> {
         let work = match &self.work {
             Payload::Emitted { event, .. } => {
@@ -232,11 +260,17 @@ impl EffectLease {
 /// of the receiver's result before completing the parked operation.
 #[derive(Debug)]
 pub enum EffectState {
+    /// Available for acquisition.
     Ready,
+    /// Owned by a worker.
     Leased,
+    /// Waiting for retry eligibility.
     Backoff,
+    /// Parked for explicit reconciliation.
     Reconcile {
+        /// Lease identifying the parked operation.
         lease: Box<EffectLease>,
+        /// Last recorded failure code if present.
         code: Option<String>,
     },
 }

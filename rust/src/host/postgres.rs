@@ -19,13 +19,39 @@ use serde_json::{Value as Json, json};
 use sqlx::{ConnectOptions, PgPool, Postgres, Transaction, postgres::PgPoolOptions};
 use std::collections::BTreeMap;
 
+// The computation borrows the transaction. Only the common driver may
+// publish it, including when the transaction contains an admission or receipt.
+impl super::execution::Channel for PgPool {
+    type State = ();
+    type Writer = Transaction<'static, Postgres>;
+
+    async fn acquire(&self) -> Result<((), Self::Writer)> {
+        Ok(((), self.begin().await.map_err(database)?))
+    }
+
+    async fn commit(&self, writer: Self::Writer, _: &()) -> Result<()> {
+        writer.commit().await.map_err(database)
+    }
+}
+
 fn literal(name: &str) -> String {
     let mut text = String::with_capacity(name.len() + 3);
     crate::sql::Dialect::Postgres.push_literal(&mut text, name);
     text
 }
 
-fn database(error: sqlx::Error) -> String {
+// Confirmed writes must survive a server restart under PostgreSQL's normal
+// durable-storage assumptions, including when a caller defaults to async commit.
+pub(super) async fn synchronous_connection(url: &str) -> Result<sqlx::PgConnection> {
+    let mut db = postgres_options(url)?.connect().await.map_err(database)?;
+    sqlx::query("SET synchronous_commit = on")
+        .execute(&mut db)
+        .await
+        .map_err(database)?;
+    Ok(db)
+}
+
+pub(super) fn database(error: sqlx::Error) -> String {
     // Avoid including provider text, credentials or parameter values.
     let code = error.as_database_error().and_then(|e| e.code());
     format!(
@@ -49,13 +75,19 @@ mod atomic_tests;
 mod backfill;
 mod catalog;
 mod cosmos;
+mod cutover;
 mod deployment;
 mod http;
 mod import;
 mod indexes;
 pub use deployment::PostgresDeployment;
 use deployment::{Binding, Settings};
+mod changes;
 mod concurrency;
+#[cfg(test)]
+mod flow_tests;
+mod flows;
+mod participant;
 mod partition;
 mod publication;
 mod qualification;
@@ -65,10 +97,14 @@ mod selection;
 #[cfg(unix)]
 mod waits;
 #[cfg(unix)]
+pub use selection::WorkflowDestination;
+#[cfg(unix)]
 pub use waits::SignalRegistration;
 #[cfg(test)]
 mod recovery_tests;
+mod retained;
 mod rooted;
+mod windows;
 pub use rooted::BackfillSession;
 #[cfg(test)]
 mod saga_tests;
@@ -85,6 +121,8 @@ mod tests;
 /// The embedding service controls the named methods exposed to callers.
 pub struct PostgresApplication {
     app: Application,
+    cutover: Option<cutover::Publication>,
+    stream_workers: std::sync::OnceLock<Vec<Worker>>,
     backfill_worker: std::sync::OnceLock<Worker>,
     publication_worker: std::sync::OnceLock<Vec<Worker>>,
     dispatcher: tokio::sync::OnceCell<admission::Dispatcher>,
@@ -166,6 +204,8 @@ impl PostgresApplication {
         let commit = deployment.as_ref().map_or("on", Binding::commit);
         let pool = Self::postgres_pool(url, commit)?;
         Ok(Self {
+            cutover: None,
+            stream_workers: Default::default(),
             backfill_worker: Default::default(),
             publication_worker: Default::default(),
             dispatcher: tokio::sync::OnceCell::new(),
@@ -213,6 +253,35 @@ impl PostgresApplication {
                         .filter(|r| matches!(r, infra::Resource::Projection(_)))
                         .collect::<Vec<_>>()
                 );
+            }
+            if let Some(plan) = &i.page_publication {
+                pin["pagePublication"] = json!(plan);
+            }
+            // Preserve the original update trigger ordinals independently of
+            // event subscriptions, which are captured by the receipt writer.
+            binding.pin_streams(&mut pin);
+            if let Some(receiver) = &binding.participant {
+                pin["participant"] = receiver.pin.clone();
+            }
+            if !binding.flows.is_empty() {
+                // Keep all contracts and channel evidence pinned by default.
+                // Only scheduling may change across a restart with pending work.
+                pin["flows"] = Json::Array(
+                    binding
+                        .flows
+                        .iter()
+                        .map(|spec| {
+                            let mut contract = json!(spec);
+                            if let Json::Object(fields) = &mut contract {
+                                fields.remove("execution");
+                            }
+                            contract
+                        })
+                        .collect(),
+                );
+            }
+            if let Some(routes) = &binding.page_impact {
+                pin["pageImpact"] = json!(routes);
             }
             if let Some(plan) = &i.backfill {
                 pin["backfill"] = json!(plan);
@@ -374,7 +443,7 @@ impl PostgresApplication {
             }
         }
         sqlx::query("INSERT INTO cohesive.deployment VALUES ($1)")
-            .bind(pin)
+            .bind(&pin)
             .execute(&mut *tx)
             .await
             .map_err(database)?;
@@ -386,6 +455,39 @@ impl PostgresApplication {
         .execute(&mut *tx)
         .await
         .map_err(database)?;
+        if self.cutover.is_some() {
+            sqlx::raw_sql(include_str!("postgres/cutover.sql"))
+                .execute(&mut *tx)
+                .await
+                .map_err(database)?;
+        }
+        if pin.get("pageImpact").is_some() {
+            sqlx::raw_sql(include_str!("postgres/impact.sql"))
+                .execute(&mut *tx)
+                .await
+                .map_err(database)?;
+        }
+        if ["changeStreams", "eventStreams", "externalStreams"]
+            .iter()
+            .any(|k| pin.get(k).is_some())
+        {
+            sqlx::raw_sql(include_str!("postgres/changes.sql"))
+                .execute(&mut *tx)
+                .await
+                .map_err(database)?;
+        }
+        if self.deployment.as_ref().is_some_and(|b| b.uses_scan()) {
+            sqlx::raw_sql(include_str!("postgres/scan.sql"))
+                .execute(&mut *tx)
+                .await
+                .map_err(database)?;
+        }
+        if self.deployment.as_ref().is_some_and(|b| b.uses_windows()) {
+            sqlx::raw_sql(include_str!("postgres/windows.sql"))
+                .execute(&mut *tx)
+                .await
+                .map_err(database)?;
+        }
         self.initialize_deferred(&mut tx).await?;
         self.create_indexes(&mut tx).await?;
         if self
@@ -395,6 +497,13 @@ impl PostgresApplication {
             .any(|i| !i.valid)
         {
             return Err("secondary index installation mismatch".into());
+        }
+        if self
+            .deployment
+            .as_ref()
+            .is_some_and(|b| b.participant.is_some())
+        {
+            super::publication::postgres::install(&mut tx).await?;
         }
         if self.split_recovery() {
             recovery::install_intents(&mut tx).await?;

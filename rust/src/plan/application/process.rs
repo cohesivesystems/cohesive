@@ -20,7 +20,7 @@ pub(crate) use selection::{Bound as MatchPlan, Snapshot};
 mod suspension;
 use suspension::External;
 #[cfg(all(feature = "databases", unix))]
-pub(crate) use suspension::{Activation, MAX_BLOCKS, Saved, Serial};
+pub(crate) use suspension::{Activation, MAX_BLOCKS, Saved, Serial, Signal};
 mod waits;
 use super::{Action, Application, Linker, Target};
 use crate::plan::codec::Isolation;
@@ -106,6 +106,7 @@ pub(in crate::plan) fn dependencies(
                 return visit(no, calls);
             }
             Flow::Request { .. }
+            | Flow::SendSignal { .. }
             | Flow::Reply { .. }
             | Flow::EmitEvent { .. }
             | Flow::RepeatAcrossActivation(_)
@@ -713,7 +714,7 @@ impl<'a> Compiler<'a> {
                 self.active = Some(subjects);
                 return Ok(Node::Rollback(Box::new(handler)));
             }
-            effect @ (Flow::Timer { .. } | Flow::AwaitMatch { .. })
+            effect @ (Flow::Timer { .. } | Flow::AwaitMatch { .. } | Flow::SendSignal { .. })
                 if self.scope == Scope::Request && self.active.is_none() =>
             {
                 self.external = true;
@@ -753,6 +754,9 @@ impl<'a> Compiler<'a> {
                 return Ok(Node::External(Box::new(External::Repeat(Box::new(plan)))));
             }
             Flow::DurableCut { resume } => return self.wait(Wait::checkpoint(resume)),
+            Flow::SendSignal { .. } => {
+                return Err("signal requires a serial durable workflow".into());
+            }
             Flow::Timer { due_at, next } => {
                 return self.wait(Wait::timer(self.input, due_at, next));
             }
@@ -1437,6 +1441,13 @@ where
 }
 
 impl Prepared {
+    /// The serial journal profile has no nested singleton tails outside
+    /// whole-attempt atomic workflows, which journal admission excludes.
+    #[cfg(feature = "databases")]
+    pub(in crate::plan) fn calls(&self, op: usize) -> bool {
+        self.steps.iter().any(|s| s.operation == op)
+    }
+
     // Until occurrence paths include row/branch identity, a database-backed
     // receipt slot must execute at most once per activation.
     pub(crate) fn check_serial(&self) -> Check<()> {

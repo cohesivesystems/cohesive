@@ -180,7 +180,7 @@ impl Reply {
 }
 
 #[cfg(all(feature = "databases", unix))]
-fn record(shape: &Shape, row: &Row) -> Check<Json> {
+pub(super) fn record(shape: &Shape, row: &Row) -> Check<Json> {
     let mut result = serde_json::Map::new();
     for ((name, kind), v) in shape.0.iter().zip(row) {
         let field = match (kind, v) {

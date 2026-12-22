@@ -166,6 +166,16 @@ pub(in crate::plan) fn acquisition(
     input: &MappingSource,
     owner: Option<&str>,
 ) -> Check<(String, Select)> {
+    let (key, query, _) = acquisition_columns(table, input, owner)?;
+    Ok((key, query))
+}
+
+/// Preserve the resolved physical names for callers checking the live catalog.
+pub(in crate::plan) fn acquisition_columns(
+    table: &RootedTable,
+    input: &MappingSource,
+    owner: Option<&str>,
+) -> Check<(String, Select, Vec<String>)> {
     if table.ordinal.is_some() {
         return Err("PostgreSQL backfills order by the root identity".into());
     }
@@ -179,10 +189,10 @@ pub(in crate::plan) fn acquisition(
     let key = names[input.fields.resolve(owner.unwrap_or(&input.key))?.0].clone();
     let values = fields
         .into_iter()
-        .zip(names)
-        .map(|(field, name)| (field.to_owned(), col("t", &name)))
+        .zip(&names)
+        .map(|(field, name)| (field.to_owned(), col("t", name)))
         .collect();
     let query = Select::from(Table::new(&table.table).in_schema("public").alias("t"))
         .project("payload", Expr::JsonObject(values));
-    Ok((key, query))
+    Ok((key, query, names))
 }

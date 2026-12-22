@@ -205,8 +205,11 @@ def maxAwaitDeliveries := 64
 
 /-- A terminal response contract declared by a particular inbound request. -/
 structure Response where
+  /-- Versioned reply identity. -/
   contract : Ref
+  /-- Terminal case discharged by this reply. -/
   outcome : String
+  /-- Ordered wire fields of the response. -/
   payload : Wire.Layout
   deriving Lean.ToJson, BEq
 
@@ -237,7 +240,9 @@ structure Clause where
 
 /-- Eligible candidate from one activation. Timers have no emission. -/
 structure AwaitCandidate where
+  /-- Eligible alternative in the active wait. -/
   clause : Clause
+  /-- Stable delivery identity, absent for a timer. -/
   emission : Option String
 
 -- The C# reference uses ordinal UTF-16 ordering even for non-BMP identifiers.
@@ -333,6 +338,7 @@ structure Partitions where
 
 /-- A pure selector over a single collection element. -/
 structure RowTerm (k : Scalar) where
+  /-- Expression over element-relative field paths. -/
   term : Expression (List String) k
   deriving BEq
 
@@ -341,30 +347,43 @@ instance : Lean.ToJson (RowTerm k) := ⟨fun t =>
 
 /-- Scalar observations of a finite collection. Indices are zero-based. -/
 inductive RowOp where
+  /-- Count selected rows. -/
   | count
+  /-- Select a field at a zero-based position. -/
   | elementAt (index : Nat) (field : List String)
+  /-- Sum integer observations. -/
   | sum : RowTerm .integer → RowOp
+  /-- Smallest integer observation. -/
   | minimum : RowTerm .integer → RowOp
+  /-- Largest integer observation. -/
   | maximum : RowTerm .integer → RowOp
+  /-- Existential predicate over selected rows. -/
   | any : RowTerm .flag → RowOp
+  /-- Universal predicate over selected rows. -/
   | all : RowTerm .flag → RowOp
   deriving Lean.ToJson, BEq
 
 /-- Path dependencies remain visible to the process linker. -/
 structure BoundField extends ValuePath where
+  /-- Collection operation and optional row filter. -/
   rows : Option (RowOp × Option (RowTerm .flag)) := none
   deriving BEq
 
 /-- The optional predicate is absent on the wire for unfiltered reads. -/
 structure RowSelection where
+  /-- Bound collection path. -/
   source : List String
+  /-- Scalar observation to perform. -/
   operation : RowOp
+  /-- Optional filter evaluated before the observation. -/
   predicate? : Option (RowTerm .flag) := none
   deriving Lean.ToJson
 
 /-- Preserve the original array encoding for ordinary paths. -/
 inductive BoundOperand where
+  /-- Observe a collection. -/
   | rows : RowSelection → BoundOperand
+  /-- Read a scalar path. -/
   | value : List String → BoundOperand
   deriving Lean.ToJson
 
@@ -373,6 +392,7 @@ instance : Lean.ToJson BoundOperand := ⟨fun operand => match operand with
   | .value path => Lean.toJson path
   | .rows .. => instToJsonBoundOperand.toJson operand⟩
 
+/-- Project a field onto the input or bound result namespace. -/
 def boundField (p : BoundField) : Wire.Expr BoundOperand :=
   let wrap := fun path => match p.rows with
     | none => BoundOperand.value path
@@ -381,6 +401,7 @@ def boundField (p : BoundField) : Wire.Expr BoundOperand :=
 
 /-- Preserve the result index until the wire projection. -/
 inductive Computation where
+  /-- A typed expression over bound fields. -/
   | expr {k : Scalar} (term : Expression BoundField k)
 
 instance : BEq Computation where
@@ -441,9 +462,13 @@ structure Recurrence where
 /-- Decision after binding the initial state, if any. The adapter records
 only a repeat as a new activation. -/
 inductive Recurrence.Decision where
+  /-- The continuation predicate is false. -/
   | completed
+  /-- The transfer budget is spent. -/
   | exhausted
+  /-- The unchanged-progress limit was reached. -/
   | stalled
+  /-- Resume with updated repeat and unchanged counters. -/
   | again (repeats unchanged : Nat)
   deriving BEq
 

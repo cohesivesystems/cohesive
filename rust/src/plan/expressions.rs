@@ -18,12 +18,12 @@ pub(super) trait Field {
     type Slot: Evaluate;
     fn resolve(self, shape: &Shape) -> Check<(Self::Slot, Kind)>;
 }
-pub(super) trait Read {
+pub(crate) trait Read {
     fn read<'a>(&self, row: &'a [Value]) -> &'a Value;
 }
 // Ordinary slots borrow a field. A computed selector can instead return a
 // scalar or fail, and is evaluated only when its branch is selected.
-pub(super) trait Evaluate {
+pub(crate) trait Evaluate {
     fn evaluate(&self, row: &[Value]) -> Check<Value>;
 }
 impl<T: Read> Evaluate for T {

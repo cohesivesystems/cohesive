@@ -38,7 +38,7 @@ with native database clients misleading.
 
 ## Inspect the storage proof
 
-The `postgres-serial/13` deployment profile separates the list of resources
+The `postgres-serial/15` deployment profile separates the list of resources
 from entity placements. The application still owns its semantic demands.
 [Mixed.lean](../../lean/Examples/Mixed.lean) changes only the deployment.
 

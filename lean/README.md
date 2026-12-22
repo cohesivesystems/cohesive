@@ -2,7 +2,10 @@
 
 Start with the [runnable examples](Examples/README.md) and
 [Rust host guide](../rust/README.md). The [implementation roadmap](ROADMAP.md)
-tracks which semantics reach the runtime.
+tracks which semantics reach the runtime. The [interaction graph](design/Interactions.md)
+shows which computations a linked application uses and the typed inputs and
+outputs of each. Run `lake env lean --run Examples/Interactions.lean reserve`
+after building the examples to inspect the inventory command.
 
 From this directory with Lean 4.36.0, use `lake build Cohesive` for the SDK,
 `lake build Examples` for the examples and proofs, or `lake build` for both

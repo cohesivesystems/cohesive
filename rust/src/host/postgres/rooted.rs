@@ -3,6 +3,8 @@
 //! The source must stay stable across pages, including retries.
 mod acquisition;
 mod dependencies;
+#[cfg(feature = "mongodb")]
+mod migration;
 mod session;
 use super::{
     ConnectOptions, Json, Result, database, postgres_options, qualification::verify_table,

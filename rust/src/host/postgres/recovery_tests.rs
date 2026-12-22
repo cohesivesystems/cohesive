@@ -2718,3 +2718,145 @@ async fn live_inbound_requests() {
         assert!(!db.dispatch_pending().await.unwrap());
     }
 }
+
+#[cfg(unix)]
+#[tokio::test]
+#[ignore = "requires DurableSignals and disposable PostgreSQL"]
+async fn live_workflow_channel() {
+    let url = std::env::var("COHESIVE_STORAGE_TEST_URL").unwrap();
+    let bytes = std::fs::read(std::env::var("COHESIVE_STORAGE_TEST_MODEL").unwrap()).unwrap();
+    let open = || {
+        PostgresDeployment::load(&bytes)
+            .unwrap()
+            .connect(&url)
+            .unwrap()
+    };
+    let db = open();
+    db.initialize_json(br#"{"orders":[],"inventory":[],"reservations":[]}"#)
+        .await
+        .unwrap();
+    db.install_effects(br#"{"maxAttempts":1,"initialDelayMs":1,"maxDelayMs":1,"retryable":[]}"#)
+        .await
+        .unwrap();
+    let mut tx = db.pool.begin().await.unwrap();
+    let due = super::waits::now_ms(&mut tx).await.unwrap() + 120_000;
+    tx.rollback().await.unwrap();
+    let Admission::Accepted(receiver) = db
+        .admit_workflow(
+            "approve",
+            "receiver",
+            json!({"opensAt":due,"dueAt":due,"eligible":true}),
+        )
+        .await
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert!(db.dispatch_pending().await.unwrap());
+    let ports = db.workflow_destinations(&receiver).await.unwrap();
+    let port = ports.iter().find(|p| p.clause == "approve").unwrap();
+    assert!(!port.requires_reply);
+    assert_eq!(port.contract, "approval/confirmed");
+    assert_eq!(
+        port.payload,
+        json!([["valid", "flag"], ["approved", "flag"]])
+    );
+    let args = json!({"destination":port.registration,"dueAt":due});
+    let Admission::Accepted(sender) = db
+        .admit_workflow("relay", "sender", args.clone())
+        .await
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert!(db.dispatch_pending().await.unwrap());
+    let address = db.await_registration(&sender).await.unwrap().unwrap();
+    let data = json!({"valid":true,"approved":true});
+    db.deliver_interaction(
+        &sender,
+        &address,
+        ("approval/forward", 1),
+        "input",
+        data.clone(),
+    )
+    .await
+    .unwrap();
+    db.wake_due().await.unwrap();
+    // A fault during inbox publication must also discard the sender receipt.
+    sqlx::query(
+        "ALTER TABLE cohesive.effect_outbox ADD CONSTRAINT fault CHECK
+        (done OR resolution IS NULL) NOT VALID",
+    )
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        db.dispatch_pending().await.unwrap_err(),
+        "PostgreSQL operation failed (23514)"
+    );
+    let count =
+        "SELECT count(*) FROM cohesive.effect_outbox WHERE event=to_jsonb('sendSignal'::text)";
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>(count)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap(),
+        0
+    );
+    sqlx::query("ALTER TABLE cohesive.effect_outbox DROP CONSTRAINT fault")
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    assert!(db.dispatch_pending().await.unwrap());
+    db.pool.close().await;
+    let db = open();
+    let emission: String = sqlx::query_scalar(
+        "SELECT effect FROM cohesive.effect_outbox WHERE instance=$1 AND step=1 AND done",
+    )
+    .bind(&sender)
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert!(db.dispatch_pending().await.unwrap());
+    assert!(db.dispatch_pending().await.unwrap());
+    assert!(!db.dispatch_pending().await.unwrap());
+    for id in [&sender, &receiver] {
+        assert!(
+            matches!(db.workflow_status(id).await.unwrap(),Some(WorkflowStatus::Completed(v)) if v=="Approved")
+        );
+    }
+    assert_eq!(
+        db.deliver_interaction(
+            &receiver,
+            &port.registration,
+            (&port.contract, port.revision),
+            &emission,
+            data.clone()
+        )
+        .await
+        .unwrap(),
+        "consumed"
+    );
+    // A stale registration cannot silently redirect or leave a successful send receipt.
+    let Admission::Accepted(other) = db.admit_workflow("relay", "stale", args).await.unwrap()
+    else {
+        panic!()
+    };
+    assert!(db.dispatch_pending().await.unwrap());
+    let address = db.await_registration(&other).await.unwrap().unwrap();
+    db.deliver_interaction(&other, &address, ("approval/forward", 1), "retry", data)
+        .await
+        .unwrap();
+    assert!(db.dispatch_pending().await.unwrap());
+    assert!(matches!(
+        db.workflow_status(&other).await.unwrap(),
+        Some(WorkflowStatus::Failed)
+    ));
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>(count)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap(),
+        1
+    );
+}

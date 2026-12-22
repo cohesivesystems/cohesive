@@ -1,8 +1,10 @@
+import Cohesive.Protocol.Reaction
 import Cohesive.Publication
 import Cohesive.Backfill
 import Cohesive.Assurance
 import Cohesive.Syntax.DataImport
-import Cohesive.Portable.ApplicationJson
+import Cohesive.Portable.RelationalFlow
+import Cohesive.ChannelExecution
 
 /-!
 # Deploy a verified application
@@ -15,7 +17,7 @@ namespace Cohesive.Infra
 open Portable
 
 /-- Changes to the executable deployment contract require a new profile. -/
-def deploymentProfile := "postgres-serial/13"
+def deploymentProfile := "postgres-serial/15"
 
 /-- Bound the number of ordered inputs expanded for one physical address. -/
 def partitionLimit : Nat := 8
@@ -44,7 +46,7 @@ structure Postgres where
   durability : Durability := .synchronous
   /-- Expected session default for application transactions. -/
   isolation : IR.Isolation := .readCommitted
-  deriving Lean.ToJson
+  deriving BEq, Lean.ToJson
 
 /-- A versioned deployment owns its named resources. This host needs one coordinator. -/
 inductive Resource where
@@ -175,6 +177,94 @@ is stored in the source table. Both are supplied by the adapter. -/
 def readTable (entity : Entity s) (table : String) (keys : List (Path s.shape text)) : ReadTable :=
   ⟨⟨entity.id, entity.revision⟩, table, keys.map fun k => k.directName.getD ""⟩
 
+/-- Publish one ordered HTTP collection per distinct source value. This profile
+requires an exclusively owned alias and a bounded lifetime set of text keys.
+An absent key denotes the empty page. -/
+structure PagePublication where
+  /-- Name of the existing GET view whose projection defines each document. -/
+  endpoint : String
+  /-- Exact source contract enumerating the input keys. -/
+  subject : IR.Ref
+  /-- Stored direct text field of that source. Also the document key label. -/
+  column : String
+  /-- Label for the ordered collection in the published document. -/
+  items : String
+  /-- Operator-supplied Elasticsearch loopback resource name. -/
+  connection : String
+  /-- Exclusively owned read alias. -/
+  alias : String
+  /-- Static start and status route. -/
+  control : String
+  /-- Maximum number of distinct keys ever enrolled, including retired keys. -/
+  maxKeys : Nat
+  deriving Lean.ToJson
+
+/-- Tie key enumeration to a declared entity and a typed scalar selector. -/
+def publishPages (endpoint : String) (entity : Entity s) (key : Path s.shape text)
+    (connection alias control : String) (items := "items") (maxKeys := 64) : PagePublication :=
+  ⟨endpoint, ⟨entity.id, entity.revision⟩, key.directName.getD "", items,
+    connection, alias, control, maxKeys⟩
+
+/-- An existing PostgreSQL subscriber already translates source events to
+dirty page keys. Its trusted no-argument function enqueues work transactionally.
+The application drains the queue and never rewrites the subscriber's receipts. -/
+structure PageInbox where
+  /-- Trusted invoker-rights function that claims index work. -/
+  poll : String
+  /-- Dedicated public queue of affected page keys. -/
+  table : String
+  /-- Single text primary key identifying a dirty page. -/
+  key : String
+  deriving Lean.ToJson
+
+/-- Producer-owned append-only log. The positive bigint identity is stable
+across delivery. The nullable JSONB images represent inserts, updates and deletes. -/
+structure Outbox where
+  /-- Public table retaining immutable occurrences. -/
+  table : String
+  /-- Stable occurrence ID column, independent of delivery order. -/
+  identity : String
+  /-- Image before the change, absent for an insertion. -/
+  before : String
+  /-- Image after the change, absent for a deletion. -/
+  after : String
+  deriving Lean.ToJson
+
+/-- The exact catalog input whose local capture this binding replaces. -/
+structure SourceBinding (α : Type) where
+  /-- Exact entity and revision whose changes are covered. -/
+  subject : IR.Ref
+  /-- Adapter-specific contract for this binding only. -/
+  config : α
+  deriving Lean.ToJson
+
+/-- Read updates from the producer's log for each matching stream subscription. -/
+def postgres.outbox (entity : Entity s) (config : Outbox) : SourceBinding Outbox :=
+  ⟨⟨entity.id, entity.revision⟩, config⟩
+
+/-- Declare an inherited page subscriber. Apply it to a query input when
+configuring incremental publication. No access to the producer log is required. -/
+def postgres.inbox (config : PageInbox) ⦃s : Schema⦄ (entity : Entity s) : SourceBinding PageInbox :=
+  ⟨⟨entity.id, entity.revision⟩, config⟩
+
+/-- Retain one stream on the synchronous coordinator. Replay and pause
+are independent of whether the application exposes any GETs. -/
+structure StreamStore where
+  /-- Consumer identity, source and maintenance requirement. -/
+  view : Storage.StreamView
+  /-- Optional prefix for this subscriber's pause, resume and replay routes. -/
+  control? : Option String := none
+  deriving Lean.ToJson
+
+/-- Enable query-derived impact analysis, falling back to all enrolled keys
+for unproven sources. Control exposure is optional. -/
+structure IncrementalPages where
+  /-- Per-input replacements for local page invalidation, independent of stream capture. -/
+  inboxes? : Option (List (SourceBinding PageInbox)) := none
+  /-- Optional prefix for the page worker's pause and resume routes. -/
+  control? : Option String := none
+  deriving Lean.ToJson
+
 /-- One versioned composition. Source declarations retain typed storage bindings.
 Only a checked deployment projects them into host placements. -/
 structure Infrastructure (P : Type := Storage.Binding) (I : Type := Storage.Import) (B : Type := Backfill) (M : Type := ViewStore) where
@@ -192,6 +282,14 @@ structure Infrastructure (P : Type := Storage.Binding) (I : Type := Storage.Impo
   imports : List I := []
   /-- Optional controlled writer on the coordinator, independent of document imports. -/
   backfill? : Option B := none
+  /-- Optional online cutover of one bounded collection view to Elasticsearch. -/
+  pagePublication? : Option PagePublication := none
+  /-- At most one external capture authority per source. -/
+  outboxes? : Option (List (SourceBinding Outbox)) := none
+  /-- Independently replayable occurrence collections. -/
+  streamStores? : Option (List StreamStore) := none
+  /-- Optional selective refresh for the published query. -/
+  incrementalPages? : Option IncrementalPages := none
   /-- One physical placement per maintained query. Routing is owned by APIs. -/
   materializations : List M := []
   /-- How entity writes are serialized. -/
@@ -242,15 +340,61 @@ inductive Gap where
   | commitMode
   deriving BEq, Lean.ToJson
 
+/-- Operator policy for one subscriber worker. Changes affect scheduling,
+never the identity or atomic scope of an individual delivery. -/
+structure FlowExecution where
+  /-- Maximum consecutive successful polls before yielding. Also bounds
+  the inherited outbox read page. Each settlement keeps its own transaction. -/
+  batchSize : Nat := 64
+  /-- Delay after an empty poll, in milliseconds. -/
+  idleMs : Nat := 100
+  /-- First delay after an unsettled attempt, in milliseconds. -/
+  retryMs : Nat := 100
+  /-- Double consecutive retry delays up to this ceiling. Set equal to
+  retryMs for a fixed delay. A successful poll resets the delay. -/
+  maxRetryMs : Nat := 100
+  deriving BEq, Lean.ToJson
+
+/-- Upper bound on a single retained page and worker turn. -/
+def flowBatchLimit : Nat := 1024
+
+/-- Bound timer configuration to one minute per sleep. -/
+def flowDelayLimit : Nat := 60000
+
+/-- Execution policy cannot disable progress, spin or overflow the adapter. -/
+def FlowExecution.valid (p : FlowExecution) : Bool :=
+  0 < p.batchSize && p.batchSize <= flowBatchLimit &&
+  0 < p.idleMs && p.idleMs <= flowDelayLimit &&
+  0 < p.retryMs && p.retryMs <= p.maxRetryMs && p.maxRetryMs <= flowDelayLimit
+
+/-- A placement and its independent worker policy. The composition owns only
+semantic demands. The compiler derives capability evidence from the resource. -/
+structure FlowBinding where
+  /-- The original typed relational direction. -/
+  flow : RelationalFlow
+  /-- Resource selected to provide capture, dispatch and settlement. -/
+  channel : Resource
+  /-- Operator tuning for this subscriber. -/
+  execution : FlowExecution := {}
+
+/-- Assign a logical direction to a resource without modifying its graph. -/
+def bindFlow (flow : RelationalFlow) (channel : Resource) (execution : FlowExecution := {}) :
+    FlowBinding := ⟨flow, channel, execution⟩
+
 /-- A source-level binding. The application remains independently exportable. -/
 structure Deployment where
   /-- Domain definitions and demands. -/
   application : Application
   /-- Facilities and boundary acceptance for this deployment only. -/
   infrastructure : Infrastructure
+  /-- Operator bindings for private relational flows. -/
+  flows : List FlowBinding := []
+  /-- Optional application-owned conversation inbox. -/
+  participant? : Option Protocol.ParticipantBinding := none
 
 /-- Bind an application to an independently defined infrastructure declaration. -/
-def realize (app : Application) (infra : Infrastructure) : Deployment := ⟨app, infra⟩
+def realize (app : Application) (infra : Infrastructure) (flows : List FlowBinding := []) :
+    Deployment := ⟨app, infra, flows, none⟩
 
 /-- The coordinator also owns workflow identities when every entity is remote. -/
 def Infrastructure.coordinator? (i : Infrastructure P I B M) : Option Postgres :=
@@ -410,6 +554,119 @@ private def checkAuthorities (items : List IR.Ref) (position : BlockPosition) :
   | .advance | .done _ | .fail _ => pure ()
   | _ => throw "mixed atomic blocks require a finite serial workflow"
 
+/-- One selected, evidence-bearing channel configuration on an exact resource. -/
+structure FlowRealization where
+  /-- Logical connection name, resolved against the deployment. -/
+  connection : String
+  /-- Selected channel configuration, including the assumption revision. -/
+  variant : Channel.Variant
+  deriving Lean.ToJson
+
+/-- A retained subscription with a typed destination. The application pin
+supplies scope and exact operation bodies. Only the checked expressions travel. -/
+structure FlowPlan where
+  /-- Independent subscriber identity and revision. -/
+  target : IR.Ref
+  /-- One committed source. Event flows always select an exact publisher. -/
+  stream : Storage.Stream
+  /-- Demand checked against the selected PostgreSQL channel. -/
+  requires : Flow.Requirements
+  /-- Scheduling outside the semantic graph. -/
+  execution : FlowExecution
+  /-- Coherent physical evidence for this binding. -/
+  realization : FlowRealization
+  /-- Fused predicate and named columns over the source row. -/
+  computation : Wire.ComputationSpec
+  /-- Exact transition or workflow. -/
+  operation : IR.Ref
+  /-- Result field selecting a command key. Workflows have no key. -/
+  key? : Option String
+  /-- Typed argument mapping over selected fields. -/
+  arguments : List (String × Wire.Expr String)
+  deriving Lean.ToJson
+
+/-- One synchronous transaction closes the command checkpoint gap. -/
+def retainedCommands : Channel.Variant := {
+  target := ⟨"postgres/commands", 1⟩
+  evidence := ⟨"postgres/transaction", 2⟩
+  facilities := [.reliableRetry, .durablePending, .occurrenceIdentity, .independentFlows,
+                 .exactReplay, .atomicCommandReceipt] }
+
+/-- The journal adds atomic admission, independently of workflow completion. -/
+def retainedVariant : Channel.Variant := { retainedCommands with
+  target := ⟨"postgres/retained", 2⟩
+  facilities := retainedCommands.facilities ++ [.atomicAdmissionReceipt] }
+
+/-- The state table belongs to the same transactional authority. A separate
+variant preserves the exact deployment pin of existing stateless flows. -/
+def withScan (base : Channel.Variant) : Channel.Variant := { base with
+  target := ⟨base.target.id ++ "/scan", 1⟩
+  evidence := ⟨"postgres/transaction", 3⟩
+  facilities := base.facilities ++ [.atomicScanCheckpoint] }
+
+/-- Retain only live cells while keeping durable occurrence evidence. -/
+def withWindows (base : Channel.Variant) : Channel.Variant :=
+  let scan := withScan base
+  { scan with
+    target := ⟨scan.target.id ++ "/windows", 1⟩
+    evidence := ⟨"postgres/transaction", 4⟩
+    facilities := scan.facilities ++ [.atomicWindowEviction] }
+
+/-- Select the least demanding coherent configuration for the process engine.
+No global ordering, protocol duplicate suppression or timed history. -/
+def retainedChannel (engine : ProcessExecution) : Channel := {
+  target := ⟨"postgres/flows", 5⟩
+  payload := .invocation
+  variants := let base := match engine with
+      | .hostLocal => retainedCommands
+      | .postgresJournal .. | .postgresReceiptJournal .. => retainedVariant
+    [base, withScan base, withWindows base] }
+
+-- A new commit can publish another event. Until feedback has an explicit
+-- progress rule, remove directions reachable only from outside the remaining
+-- set. A nonempty fixed point contains a potential cycle, even across a
+-- workflow command or compensation arm.
+private def checkFeedback (plan : RelationalFlow.Plan) : Except String Unit := do
+  let mut remaining := plan.routes
+  for _ in [:remaining.size] do
+    let next := remaining.filter fun r => (remaining.any fun upstream =>
+      let op := upstream.flow.declaration.destination
+      let source := r.flow.declaration.origin
+      op == source || (plan.graph.outgoing op).any fun e =>
+        e.use == .calls && e.destination == source)
+    if next.isEmpty then return
+    if next.size == remaining.size then
+      throw s!"unsupported flow feedback {next.toList.map fun r => r.flow.declaration.target.id}"
+    remaining := next
+
+private def Deployment.prepareFlows (d : Deployment) : Except String (List FlowPlan) := do
+  if d.flows.isEmpty then return []
+  unless d.application.repository matches .durableReceipts do
+    throw "relational flows require durable command receipts"
+  let some primary := d.infrastructure.coordinator? | throw "missing flow coordinator"
+  for binding in d.flows do
+    let id := binding.flow.target.id
+    unless binding.execution.valid do throw s!"{id}: invalid flow execution policy"
+    let .postgres p := binding.channel | throw s!"{id}: unsupported flow channel"
+    unless p == primary do
+      throw s!"{id}: flow channel requires the exact PostgreSQL coordinator"
+  let plan ← d.application.linkFlows (d.flows.map (·.flow))
+  checkFeedback plan
+  let channel := retainedChannel d.infrastructure.processes
+  let report ← (channel.assess plan.flows).mapError (Lean.toJson · |>.compress)
+  let some selected := report.selected? |
+    throw s!"unsupported retained channel {(Lean.toJson report).compress}"
+  let mut plans := #[]
+  for route in plan.routes, binding in d.flows do
+    let decl := route.flow.declaration
+    let .definition _ operation := decl.destination | throw "missing flow destination"
+    if route.mapping.key.isNone && (d.infrastructure.processes matches .hostLocal) then
+      throw s!"{decl.target.id}: flow workflow requires durable admission"
+    plans := plans.push (⟨decl.target, route.composition.relation.source, decl.requires,
+      binding.execution, ⟨primary.connection, selected⟩, route.computation,
+      operation, route.mapping.key, route.mapping.arguments⟩ : FlowPlan)
+  return plans.toList
+
 /-- Exact nested model bytes preserve the application's independent digest.
 The driver fingerprints the entire composition separately. -/
 structure DeploymentSpec (M : Type) where
@@ -423,13 +680,19 @@ structure DeploymentSpec (M : Type) where
   publications : List PublicationPlan
   /-- GET aliases, possibly empty, in API declaration order. -/
   materializedGets : List MaterializedGet
+  /-- Deployment-only collection GETs, keyed by stream identity. -/
+  streamGets? : Option (List MaterializedGet)
+  /-- Private relational flow bindings. Omitted for existing deployments. -/
+  flows? : Option (List FlowPlan)
+  /-- Optional private receivers committed with participant progress. -/
+  participant? : Option (Protocol.ParticipantPlan M)
   /-- Verified application model. -/
   program : M
   deriving Lean.ToJson
 
 /-- Project checked decisions into the existing host profile. Explicit and
 inherited coordinator placements share the same transaction and journal. -/
-private def Deployment.prepare (d : Deployment) : Except String (DeploymentSpec Unit) := do
+private def Deployment.prepare (d : Deployment) : Except String (DeploymentSpec Lean.Json) := do
   unless d.diagnostics.isEmpty do throw s!"deployment blocked {(Lean.toJson d.diagnostics).compress}"
   let backfill? ← d.infrastructure.backfill?.mapM Backfill.lower
   if let some b := backfill? then
@@ -441,6 +704,102 @@ private def Deployment.prepare (d : Deployment) : Except String (DeploymentSpec 
       let some t := tables.find? (·.subject == target) | throw s!"unbound backfill output {target.id}"
       if destinations.contains t.table then throw "backfill requires distinct physical tables"
       destinations := t.table :: destinations
+  let feeds := d.infrastructure.outboxes?.getD []
+  let tables := d.infrastructure.readTables?.getD []
+  let flows ← d.prepareFlows
+  let views := d.infrastructure.streamStores?.getD []
+  let stores := views ++ flows.map fun f => ({ view := {
+    stream := f.stream, subscription? := some f.target, maintenance := .asynchronous .eventual
+  } } : StreamStore)
+  let validName := fun (n : String) =>
+    !n.trimAscii.isEmpty && n.utf8ByteSize <= 63 && !n.contains '\x00'
+  let queues := d.infrastructure.incrementalPages?.bind (·.inboxes?)
+  let inboxes := queues.getD []
+  let physical := tables.map (·.table) ++ feeds.map (·.config.table) ++ inboxes.map (·.config.table)
+  unless physical.eraseDups == physical do throw "expected distinct read, outbox and inbox tables"
+  unless (d.infrastructure.outboxes?.isNone || !feeds.isEmpty) &&
+      (feeds.map (·.subject)).eraseDups.length == feeds.length do
+    throw "empty or ambiguous outbox bindings"
+  for feed in feeds do
+    let f := feed.config
+    let names := [f.identity, f.before, f.after]
+    unless (f.table :: names).all validName && names.eraseDups == names &&
+        tables.any (·.subject == feed.subject) do
+      throw s!"{f.table}: invalid outbox image binding"
+    unless stores.any (fun store => match store.view.stream with
+        | .updates s => s.subject == feed.subject | _ => false) do
+      throw s!"{f.table}: unused outbox binding"
+  unless (queues.isNone || !inboxes.isEmpty) &&
+      (inboxes.map (·.subject)).eraseDups.length == inboxes.length do
+    throw "empty or ambiguous page inbox bindings"
+  for inbox in inboxes do
+    let p := inbox.config
+    unless [p.poll, p.table, p.key].all validName && tables.any (·.subject == inbox.subject) do
+      throw s!"{p.table}: invalid page inbox binding"
+  let mut streamGets := []
+  if d.infrastructure.incrementalPages?.isSome && d.infrastructure.pagePublication?.isNone then
+    throw "incremental refresh requires page publication"
+  if d.infrastructure.streamStores?.isSome && views.isEmpty then throw "empty stream store list"
+  if d.infrastructure.pagePublication?.isSome || !stores.isEmpty ||
+      d.application.apis.any (fun api => api.endpoints.any (· matches .streamGet ..)) then
+    let linked ← d.application.lower
+    unless d.infrastructure.coordinator?.any (·.durability == .synchronous) &&
+        d.infrastructure.resources.length == 1 do throw "capture requires one synchronous coordinator"
+    let mut paths := []
+    let mut ids := []
+    for store in stores do
+      let stream := store.view.stream
+      linked.checkSubscription store.view
+      let target := store.view.target
+      if ids.contains target.id then throw s!"duplicate subscription '{target.id}'"
+      let id := stream.target.id
+      unless stores.all (fun other => other.view.stream.target.id != id || other.view.stream == stream) do
+        throw s!"conflicting stream '{id}'"
+      ids := target.id :: ids
+      unless store.view.maintenance == .asynchronous .eventual do
+        throw s!"{id}: expected asynchronous eventual occurrence delivery"
+      if let .updates update := stream then
+        unless (d.infrastructure.readTables?.getD []).any (·.subject == update.subject) do
+          throw s!"{id}: missing exact change source"
+      if let some path := store.control? then
+        paths := paths ++ [path ++ "/pause", path ++ "/resume", path ++ "/replay"]
+    for endpoint in linked.endpoints do
+      if let .streamGet name path required := endpoint then
+        unless views.any (·.view == required) do throw s!"{name}: missing matching stream store"
+        streamGets := MaterializedGet.mk name path required.target :: streamGets
+    if let some p := d.infrastructure.pagePublication? then
+      unless d.infrastructure.coordinator?.all (·.connection != p.connection) &&
+          Get.validPartition p.connection && Get.validPartition p.alias && p.alias == p.alias.toLower &&
+          p.alias.utf8ByteSize <= 200 && p.alias.toList.head?.any Char.isAlphanum &&
+          !p.items.isEmpty && p.items != p.column && 0 < p.maxKeys && p.maxKeys <= 1024 do
+        throw "invalid page publication resource, document or key bound"
+      paths := p.control :: paths
+      if let some path := d.infrastructure.incrementalPages?.bind (·.control?) then
+        paths := paths ++ [path ++ "/pause", path ++ "/resume"]
+      let some (.view _ _ target policy) := linked.endpoints.find? (fun
+        | .view name .. => name == p.endpoint | _ => false) | throw "expected ordered GET view"
+      let some q := linked.queries.find? (·.target == target) | throw "missing publication query"
+      for inbox in inboxes do
+        unless q.definition.sources.any (fun source => match source.subject with
+            | .declared target .. => target == inbox.subject
+            | .external _ => false) do
+          throw s!"{inbox.config.table}: expected a publication query input"
+      unless policy.parent.isNone && policy.take?.isSome && policy.columns.all (·.2.steps.isEmpty) &&
+          (d.infrastructure.readTables?.getD []).any (·.subject == p.subject) &&
+          q.definition.sources.any (·.id == p.subject.id) do
+        throw "expected bounded array view over publication key source"
+    unless paths.eraseDups.length == paths.length do throw "duplicate consumer route"
+    for route in paths do
+      unless route.startsWith "/" && ((route.splitOn "/").drop 1).all Get.validPartition do
+        throw "invalid consumer route"
+      let parts := IR.Application.Segment.parse route
+      for endpoint in linked.endpoints do
+        for (_, _, _, other) in endpoint.routes do
+          if IR.Application.Segment.overlaps true parts other then throw "ambiguous publication control"
+      if let some b := backfill? then
+        for path in [b.path, b.path ++ "/pause", b.path ++ "/resume"] do
+          if IR.Application.Segment.overlaps true parts (IR.Application.Segment.parse path) then
+            throw "publication control overlaps backfill"
   if let some tables := d.infrastructure.readTables? then
     let linked ← d.application.lower
     if let some b := backfill? then
@@ -467,6 +826,15 @@ private def Deployment.prepare (d : Deployment) : Except String (DeploymentSpec 
             if ref != t.subject || columns.length > 50 || columns.any (fun (name, _) =>
                 name.trimAscii.isEmpty || name.utf8ByteSize > 63 || name.contains '\x00') then
               throw s!"invalid read table revision or columns for {s.id}"
+            if let some p := d.infrastructure.pagePublication? then
+              if p.subject == ref && !columns.any (fun (n, k) => n == p.column && (k matches .text)) then
+                throw "expected direct stored text publication key"
+            for store in stores do
+              let .updates stream := store.view.stream | continue
+              if stream.subject == ref then
+                for field in stream.changed :: stream.columns.map (·.field) do
+                  unless columns.any (fun (n, k) => n == field && (k matches .text)) do
+                    throw s!"{stream.target.id}: expected stored text field '{field}'"
             if let some b := backfill? then b.checkOutput ref columns
             for key in t.keys do
               unless columns.any (fun (n, k) => n == key && (k matches .text)) do
@@ -548,11 +916,50 @@ private def Deployment.prepare (d : Deployment) : Except String (DeploymentSpec 
     throw "insert, upsert and invoke require a single PostgreSQL authority"
   let infra := { d.infrastructure with
     placements, imports, backfill?, materializations := materializations.toList }
-  return ⟨deploymentProfile, infra, ws, publications, gets.toList, ()⟩
+  let participant ← d.participant?.mapM fun b => do
+    let some primary := infra.coordinator? | throw "participant.wrongAuthority"
+    unless primary.durability == .synchronous && routes.all (fun (_,r) => r matches .postgres _) do
+      throw "participant.wrongAuthority"
+    b.lower d.application primary.connection (infra.processes == .postgres primary)
+  return ⟨deploymentProfile, infra, ws, publications, gets.toList,
+    if streamGets.isEmpty then none else some streamGets.reverse,
+    if flows.isEmpty then none else some flows, participant, .null⟩
 
 /-- Compile the static part of the assurance report independently of live observations. -/
 def Deployment.assurance (d : Deployment) : Except String (List Witness) :=
   d.prepare.map (·.witnesses)
+
+/-- Inspect the same statically checked flow contracts and physical bindings
+that verified export uses. No connection is opened and no live evidence is assumed. -/
+def Deployment.flowPlans (d : Deployment) : Except String (List FlowPlan) :=
+  d.prepare.map fun spec => spec.flows?.getD []
+
+/-- Inspect the asynchronous consumers of the checked deployment. Inline
+transactional views have no independent worker. A remote projection publishes
+replacements before releasing source-owned tickets. -/
+def Deployment.executionPlans (d : Deployment) : Except String (List Channel.Execution.Plan) := do
+  let spec ← d.prepare
+  let some pg := spec.infrastructure.coordinator? | throw "missing deployment coordinator"
+  let flows := (spec.flows?.getD []).map fun f =>
+    Channel.Execution.explain f.target f.realization.connection .local
+  let views := (spec.infrastructure.streamStores?.getD []).map fun s =>
+    Channel.Execution.explain s.view.target pg.connection .local
+  let mut projections := #[]
+  for model in spec.publications, table in spec.infrastructure.materializations do
+    if model.maintenance matches .asynchronous _ then
+      let progress := if table.resource == pg.connection then
+        Channel.Execution.Progress.local else .redeliverable
+      projections := projections.push (Channel.Execution.explain table.target table.resource progress)
+  return flows ++ views ++ projections.toList
+
+/-- Include consumers with no public route after checking the composition.
+Only semantic views enter the graph. Tables, queues and poll routines stay
+in the deployment plan. No live connection or solver is needed. -/
+def Deployment.interactions (d : Deployment) : Except String InteractionGraph := do
+  let _ ← d.prepare
+  let streams := (d.infrastructure.streamStores?.getD []).map (·.view)
+  let views ← d.infrastructure.materializations.mapM fun store => IR.Materialization.lower store.model
+  InteractionGraph.derive (← d.application.lower) streams views (d.flows.map (·.flow.site))
 
 /-- Conditional storage satisfaction. The exact witnesses must cover all obligations
 in order and their runtime checks and residual premises must hold. This makes no

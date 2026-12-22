@@ -1,0 +1,247 @@
+//! Selective page invalidation is an inverse query over necessary equalities.
+//! Follow slot provenance through lexical arguments, never field spellings.
+//! The caller retains a bounded full refresh for every unproven source.
+use super::{Expr, Node, Prepared, QueryPlan, access::direct_equality, wire::Path};
+use crate::plan::infra::{PagePublication, ReadTable};
+use serde::Serialize;
+use std::collections::BTreeMap;
+
+/// A physical plan derived at admission, never deserialized from the model.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(tag = "strategy", rename_all = "camelCase")]
+pub(crate) enum Impact {
+    All,
+    Direct {
+        column: String,
+    },
+    Through {
+        column: String,
+        parent: String,
+        key: String,
+        page: String,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Origin {
+    Page,
+    Parent,
+    Unknown,
+}
+
+fn origin(expr: &Expr<Path>, row: &[Origin], args: &[Origin]) -> Origin {
+    match expr {
+        Expr::Command(p) if p.len() == 1 => args[p[0]],
+        Expr::Entity(p) if p.len() == 1 => row[p[0]],
+        _ => Origin::Unknown,
+    }
+}
+
+struct Analysis<'a> {
+    query: &'a QueryPlan,
+    page: &'a PagePublication,
+    parent: &'a ReadTable,
+    // A repeated scan can contribute through a second path. Require a
+    // single occurrence even if the two constraints look interchangeable.
+    scans: Vec<Option<Impact>>,
+}
+
+impl Analysis<'_> {
+    fn scan(&mut self, slot: usize, test: Option<&Expr<Path>>, args: &[Origin]) -> Vec<Origin> {
+        let entity = &self.query.sources[slot].entity;
+        let mut row = vec![Origin::Unknown; entity.fields.0.len()];
+        let previous = self.scans[slot].replace(Impact::All);
+        let Some(mut term) = test else { return row };
+        // Only a mandatory, leading equality may restrict the input.
+        // A branch, negation or computed value cannot provide a witness.
+        while let Expr::Both(a, _) = term {
+            term = a;
+        }
+        let Some((field, param)) = direct_equality(term) else {
+            return row;
+        };
+        let column = &entity.fields.0[field].0;
+        row[field] = args[param];
+        if entity.id == self.page.subject.id {
+            // The page owner itself always invalidates broadly. This also
+            // covers mutable parents, missing parents and retired page keys.
+            if column == &self.page.column
+                && args[param] == Origin::Page
+                && let [key] = self.parent.keys.as_slice()
+                && let Ok((index, _)) = entity.fields.resolve(key)
+                && index != field
+            {
+                row[index] = Origin::Parent;
+            }
+        } else if previous.is_none() && column != &entity.identity && column != &entity.partition {
+            self.scans[slot] = Some(match args[param] {
+                Origin::Page => Impact::Direct {
+                    column: column.clone(),
+                },
+                Origin::Parent => Impact::Through {
+                    column: column.clone(),
+                    parent: self.parent.table.clone(),
+                    key: self.parent.keys[0].clone(),
+                    page: self.page.column.clone(),
+                },
+                Origin::Unknown => Impact::All,
+            });
+        }
+        row
+    }
+
+    fn visit(&mut self, node: &Prepared, args: &[Origin]) -> Vec<Origin> {
+        match node {
+            Node::Scan(i) => self.scan(*i, None, args),
+            Node::Filter(input, predicate) => match &**input {
+                Node::Scan(i) => self.scan(*i, Some(predicate), args),
+                other => self.visit(other, args),
+            },
+            Node::Page(input, _) => self.visit(input, args),
+            Node::Project(input, columns) => {
+                let row = self.visit(input, args);
+                columns.iter().map(|(_, e)| origin(e, &row, args)).collect()
+            }
+            Node::Bind(_, outer, child, _, bindings, _) => {
+                let mut row = self.visit(outer, args);
+                let params: Vec<_> = bindings
+                    .iter()
+                    .map(|(_, e)| origin(e, &row, args))
+                    .collect();
+                self.visit(child, &params);
+                row.insert(0, Origin::Unknown);
+                row
+            }
+            Node::Group(input, _, measures) => {
+                self.visit(input, args);
+                vec![Origin::Unknown; measures.len()]
+            }
+            Node::LeftJoin(_, left, right, _, required, _) => {
+                self.visit(left, args);
+                self.visit(right, args);
+                vec![Origin::Unknown; required.len() + 1]
+            }
+        }
+    }
+}
+
+impl QueryPlan {
+    /// Bind the sole HTTP key to parameter zero. A table mapped to several
+    /// logical sources has no unique trigger route and stays conservative.
+    pub(crate) fn page_impact(
+        &self,
+        p: &PagePublication,
+        tables: &[ReadTable],
+    ) -> BTreeMap<String, Impact> {
+        let mut results = BTreeMap::new();
+        let Some(parent) = tables.iter().find(|t| t.subject == p.subject) else {
+            return results;
+        };
+        let mut analysis = Analysis {
+            query: self,
+            page: p,
+            parent,
+            scans: vec![None; self.sources.len()],
+        };
+        if self.params.0.len() == 1 {
+            analysis.visit(&self.plan, &[Origin::Page]);
+        }
+        for table in tables {
+            let impact = self
+                .sources
+                .iter()
+                .position(|s| s.entity.id == table.subject.id)
+                .and_then(|slot| analysis.scans[slot].take())
+                .unwrap_or(Impact::All);
+            results
+                .entry(table.table.clone())
+                .and_modify(|r| *r = Impact::All)
+                .or_insert(impact);
+        }
+        results
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::plan::query::{Kind, Shape, wire::Mode};
+    use serde_json::json;
+
+    // Exercise the same field under two different argument bindings.
+    // Both slots have text type. Only one is the parent's primary key.
+    fn plan(argument: Expr<Path>, repeated: bool) -> Impact {
+        let fixture: serde_json::Value =
+            serde_json::from_str(include_str!("../query_vectors.json")).unwrap();
+        let mut model = fixture["queries"]["stats"]["model"].clone();
+        let mut owner = model["entities"][0].clone();
+        owner["id"] = json!("owner");
+        model["entities"].as_array_mut().unwrap().push(owner);
+        let mut query =
+            QueryPlan::prepare(serde_json::from_value(model).unwrap(), "test".into()).unwrap();
+        let lookup = |slot, field| {
+            Box::new(Node::Filter(
+                Box::new(Node::Scan(slot)),
+                Expr::Eq(
+                    Box::new(Expr::Command(vec![0])),
+                    Box::new(Expr::Entity(vec![field])),
+                ),
+            ))
+        };
+        let args = Shape(vec![("site".into(), Kind::Text)]);
+        query.params = args.clone();
+        let mut input = lookup(query.sources.len() - 1, 3);
+        if repeated {
+            input = Box::new(Node::Bind(
+                "other".into(),
+                input,
+                Box::new(Node::Scan(0)),
+                Shape(vec![]),
+                vec![],
+                Mode::Exists,
+            ));
+        }
+        query.plan = Node::Bind(
+            "children".into(),
+            input,
+            lookup(0, 2),
+            args,
+            vec![("site".into(), argument)],
+            Mode::Collect,
+        );
+        let page = serde_json::from_value(json!({
+            "subject":{"id":"owner","revision":4},"column":"sku","endpoint":"pages",
+            "items":"items","maxKeys":4,"control":"/go","alias":"test","connection":"search"
+        }))
+        .unwrap();
+        let tables: Vec<ReadTable> = serde_json::from_value(json!([
+            {"subject":{"id":"owner","revision":4},"keys":["orderId"],"table":"owners"},
+            {"subject":{"id":"example/reservation","revision":4},"keys":["sku"],"table":"items"}
+        ]))
+        .unwrap();
+        query.page_impact(&page, &tables)["items"].clone()
+    }
+
+    #[test]
+    fn follow_correlations_only_when_all_contributions_are_constrained() {
+        assert_eq!(
+            plan(Expr::Entity(vec![2]), false),
+            Impact::Through {
+                column: "orderId".into(),
+                parent: "owners".into(),
+                key: "orderId".into(),
+                page: "sku".into()
+            }
+        );
+        assert_eq!(
+            plan(Expr::Command(vec![0]), false),
+            Impact::Direct {
+                column: "orderId".into()
+            }
+        );
+        assert_eq!(plan(Expr::Entity(vec![0]), false), Impact::All);
+        // The previous bind prepends one field. A second unconstrained
+        // occurrence invalidates the otherwise proven parent path.
+        assert_eq!(plan(Expr::Entity(vec![3]), true), Impact::All);
+    }
+}

@@ -80,12 +80,15 @@ def ResultRef.select (ref : ResultRef row) (p : Path row (.scalar k)) : IR.Expre
 structure RowRef (row : Shape) where
   private mk ::
 
+/-- Select a scalar field of the current row. -/
 def RowRef.select (_ : RowRef row) (p : Path row (.scalar k)) : IR.Expression (List String) k :=
   .field p.segments
 
 /-- Child inputs are either the complete row or a required subrecord. -/
 inductive PartitionInput (row : Shape) : Shape → Type where
+  /-- Pass the complete element. -/
   | whole : PartitionInput row row
+  /-- Pass the required child record at this path. -/
   | field (path : Path row (.object child)) : PartitionInput row child
 
 private def PartitionInput.fields : PartitionInput row child → List String
@@ -131,36 +134,45 @@ structure Projection (row : Shape) (kind : Scalar) where
   private source : Collection row
   private selector : RowTerm kind
 
+/-- Project a scalar from each selected row. -/
 def Collection.map (xs : Collection row)
     (f : RowRef row → IR.Expression (List String) k) : Projection row k :=
   ⟨xs, ⟨f ⟨⟩⟩⟩
 
+/-- Sum the projected integers. -/
 def Projection.sum (xs : Projection row .integer) : IR.Expression BoundField .integer :=
   xs.source.observe (.sum xs.selector)
 
+/-- Select the least projected integer. -/
 def Projection.minimum (xs : Projection row .integer) : IR.Expression BoundField .integer :=
   xs.source.observe (.minimum xs.selector)
 
+/-- Select the greatest projected integer. -/
 def Projection.maximum (xs : Projection row .integer) : IR.Expression BoundField .integer :=
   xs.source.observe (.maximum xs.selector)
 
+/-- Test whether any selected row satisfies the predicate. -/
 def Collection.any (xs : Collection row) (f : RowRef row → IR.Expression (List String) .flag) :
     IR.Expression BoundField .flag :=
   xs.observe (.any ⟨f ⟨⟩⟩)
 
+/-- Test every selected row against the predicate. -/
 def Collection.all (xs : Collection row) (f : RowRef row → IR.Expression (List String) .flag) :
     IR.Expression BoundField .flag :=
   xs.observe (.all ⟨f ⟨⟩⟩)
 
 -- Preserve direct authoring APIs and lower them through the same collection.
+/-- Count elements at a bound collection path. -/
 def ResultRef.rowCount (ref : ResultRef row) (p : Path row (.collection child)) :=
   (ref.collection p).length
 
+/-- Reduce the selected field across a bound collection. -/
 def ResultRef.reduceRows (ref : ResultRef row) (p : Path row (.collection child))
     (op : RowTerm k → RowOp) (selector : RowRef child → IR.Expression (List String) k) :
     IR.Expression BoundField k :=
   (ref.collection p).observe (op ⟨selector ⟨⟩⟩)
 
+/-- Read a scalar from a zero-based element. -/
 def ResultRef.elementAt (ref : ResultRef row) (p : Path row (.collection child))
     (index : Nat) (field : Path child (.scalar k)) :=
   (ref.collection p).elementAt index field
@@ -507,8 +519,11 @@ def publish (event : Ref) (value : Receipt schema) : Script i r Unit :=
 
 /-- An immutable guard evaluated separately for each delivery. -/
 inductive SignalGuard (i row : Shape) where
+  /-- Accept every well-typed delivery. -/
   | always
+  /-- Require a direct flag on the incoming record. -/
   | payload (p : Path row flag) (direct : p.directName.isSome := by rfl)
+  /-- Require a direct flag on the immutable workflow input. -/
   | input (p : Path i flag) (direct : p.directName.isSome := by rfl)
 
 /-- One branch of a bounded exclusive choice. -/
@@ -533,9 +548,13 @@ def onSignal (id : String) (priority : Int) (contract : Ref) (row : Shape)
 
 /-- One versioned reply contract and its typed terminal payload. -/
 structure ReplyCase where
+  /-- Versioned identity of this response. -/
   contract : Ref
+  /-- Terminal case of the owning request. -/
   outcome : String
+  /-- Public reply payload shape. -/
   row : Shape
+  /-- Evidence that the reply layout can be encoded. -/
   valid : ((Wire.nestedFields row).run {}).toOption.isSome := by rfl
 
 private def ReplyCase.lower (c : ReplyCase) : Response :=
@@ -562,6 +581,11 @@ def replyWith {responses : List ReplyCase} (ticket : ReplyTo responses) (choice 
     (value : ResultRef choice.row) (_ : choice ∈ responses := by simp) :
     Script i r Unit :=
   step (.reply choice.contract ticket.name {binding := value.name})
+
+/-- Send a bound record to the exact registration carried in the workflow input. -/
+def sendSignal (contract : Ref) (registration : Path i text) (value : ResultRef row)
+    (direct : registration.directName.isSome := by rfl) : Script i r Unit :=
+  step (.sendSignal contract {fields := [registration.directName.get direct]} {binding := value.name})
 
 /-- An absolute timer competes at its declared priority once due. -/
 def onTimer (id : String) (priority : Int) (due : Path i integer) (run : Script i r α)

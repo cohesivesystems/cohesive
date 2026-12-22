@@ -1,0 +1,16 @@
+{"later":false,"pending":false,"progress":"idle","steps":["acquire","compute"]}
+{"later":true,"pending":false,"progress":"idle","steps":["acquire","compute"]}
+{"later":false,"pending":false,"progress":"local","steps":["acquire","compute","commit"]}
+{"later":true,"pending":false,"progress":"local","steps":["acquire","compute","commit"]}
+{"later":false,"pending":false,"progress":"redeliverable","steps":["acquire","compute","commit","acknowledge"]}
+{"later":true,"pending":false,"progress":"redeliverable","steps":["acquire","compute","commit","acknowledge"]}
+{"later":false,"pending":false,"progress":"checkpoint","steps":["acquire","compute","commit","acquire"]}
+{"later":true,"pending":false,"progress":"checkpoint","steps":["acquire","compute","commit","acquire","acknowledge","commit"]}
+{"later":false,"pending":true,"progress":"idle","steps":["acquire","acknowledge","commit"]}
+{"later":true,"pending":true,"progress":"idle","steps":["acquire","acknowledge","commit"]}
+{"later":false,"pending":true,"progress":"local","steps":["acquire","acknowledge","commit"]}
+{"later":true,"pending":true,"progress":"local","steps":["acquire","acknowledge","commit"]}
+{"later":false,"pending":true,"progress":"redeliverable","steps":["acquire","acknowledge","commit"]}
+{"later":true,"pending":true,"progress":"redeliverable","steps":["acquire","acknowledge","commit"]}
+{"later":false,"pending":true,"progress":"checkpoint","steps":["acquire","acknowledge","commit"]}
+{"later":true,"pending":true,"progress":"checkpoint","steps":["acquire","acknowledge","commit"]}

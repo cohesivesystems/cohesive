@@ -39,7 +39,7 @@ can redeliver an activation. That journal has no automatic startup dispatcher.
 The serial profile accepts an explicit continuation policy only with required
 admission. Unsupported policies fail before dispatch.
 
-The `postgres-serial/13` deployment names the journal connection. Rust
+The `postgres-serial/15` deployment names the journal connection. Rust
 reconstructs `deployment.durableWorkflows` from the linked program for
 `inspect-infra`. Selecting a different executor changes the deployment
 digest. Changing a workflow's demand changes its definition fingerprint too.
@@ -741,6 +741,48 @@ export COHESIVE_STORAGE_TEST_MODEL="$(mktemp)"
 (cd rust && cargo test --locked --features databases --lib live_durable_joins -- --ignored)
 ```
 
+## Workflow channel delivery
+
+[DurableSignals](../lean/Examples/DurableSignals.lean) connects a relay
+to an approval workflow. Given a bound notice and a direct text field in
+the sender input, the relay uses the process instruction
+
+```lean
+sendSignal confirmed (path% destination) notice
+```
+
+The receiver first suspends in a typed wait. Inspect
+`db.workflow_destinations(&receiver).await?` and supply the selected
+port's opaque registration as `destination`. Each port lists the clause,
+contract, revision, layout and reply requirement. The address identifies
+one wait. Treat it as a capability and authorize callers before sharing it.
+A sender targets the registration and contract, leaving clause selection
+and guards to the receiver.
+
+* The interaction graph derives a message input on each typed wait and
+  derives signal outputs from the originating bound message. It resolves
+  replies against the winning request's response family. Missing producer
+  information leaves a port unresolved. Use `Port.connect` to check a pair.
+* The PostgreSQL adapter requires a single pinned deployment and database.
+  The [channel driver](src/host/execution.rs) owns the transaction. The
+  [workflow adapter](src/host/postgres/selection.rs) writes the sender's
+  journal receipt and buffers the signal under its emission ID together.
+  The sender resumes after commit. Recovery verifies the recorded handoff
+  without delivering again. A database fault rolls back both changes.
+* New sends require an open registration, matching signal role, exact
+  contract revision and identical ordered record layout. A stale address,
+  rejected guard, incompatible destination or full buffer fails the sender
+  without committing a successful send. A committed message may still lose
+  arbitration. No sender waits for the receiver's business outcome.
+* The same driver publishes replies and handles direct interaction and
+  legacy signal deliveries. The process journal owns wait arbitration and
+  replay. Replies remain available by correlation through `request_reply`.
+  This adapter does not transport signals between independent databases.
+
+The ignored `live_workflow_channel` test uses the DurableSignals deployment
+and an isolated PostgreSQL database. It injects a receiver constraint
+failure, verifies rollback, restarts after retry and checks stale addresses.
+
 ## Bounded AwaitMatch
 
 [DurableMatch](../lean/Examples/DurableMatch.lean) shows a required serial
@@ -954,6 +996,207 @@ The storage pin covers the application, authority, journal format and retained
 capacity. Inspection checks the required journal columns. There is no migration
 from the local queue, which has no durable record of the public IDs.
 
+## Relational flows
+
+Inspect the [common delivery and recovery plans](../lean/design/Interactions.md#executing-a-computation-on-an-admitted-channel)
+with `lake env lean --run Examples/Receivers.lean --execution` from `lean/`.
+The [driver](src/host/execution.rs) publishes the command decision or workflow
+admission only if the same transaction records a receipt and dequeues the
+occurrence. An exact replay verifies the retained receipt and only dequeues.
+A trigger that suppresses either required write causes rollback, even if the
+database reports no SQL error. Repeated failures leave the occurrence pending.
+
+The [Lean example](../lean/Examples/Receivers.lean) connects a stock reservation
+to a demand command and depletion to a private replenishment workflow.
+Build it with `bash rust/package.sh` or use `cohesive deployment Examples/Receivers.lean receivers.cohesive`
+from `lean/`. Supply a fresh PostgreSQL 17 database through
+`COHESIVE_RESOURCE_primary`. For the packaged build, run from the repository root.
+
+```sh
+cat > seed.json <<'JSON'
+{"orders":[{"id":"a","status":"Draft"}],"reservations":[],
+ "inventory":[{"sku":"widget","available":10}],"planning":[{"sku":"widget"}]}
+JSON
+COHESIVE_SETUP=1 rust/target/release/cohesive-runtime seed rust/target/receivers.cohesive seed.json
+COHESIVE_ADDR=127.0.0.1:8080 rust/target/release/cohesive-runtime serve rust/target/receivers.cohesive
+```
+
+Submit a request from another shell and read the planning view after delivery.
+
+```sh
+curl -H 'Content-Type: application/json' -d '{"requestId":"one","orderId":"a","sku":"widget","quantity":10}' http://127.0.0.1:8080/fulfillment
+curl http://127.0.0.1:8080/planning/widget
+```
+
+The 202 response acknowledges fulfillment admission. The original workflow
+can finish before either subscriber. Eventually `requested` becomes true.
+If replenishment wins the race, `recordDemand` refuses the sample and the
+receipt records that outcome. Each event follows its own originating command
+commit. Later workflow compensation does not retract an earlier publication.
+
+### Keyed computation checkpoints
+
+The [keyed scan](../lean/design/Interactions.md#accumulate-state-by-key)
+uses the existing subscriber lock. Each subscription has its own state even
+when multiple subscribers share the same operator. Processing follows actual
+serialized delivery order. The retained channel promises neither producer
+commit order nor event-time order. Use an order-insensitive computation if
+the application requires an invariant across possible delivery orders.
+
+For a fresh occurrence the worker reads one row of `cohesive.flow_cells`,
+using the subscriber and a fixed-size hash of the input key. The checkpoint
+also carries the original key, which must match exactly on restore. A missing
+row selects the seed. The table retains one latest checkpoint per distinct
+subscriber and key. Protect it as authoritative data and restore it with
+the corresponding receipts. A foreign key prevents deleting a cell while
+its receipts remain, even for filtered outcomes. Startup checks the
+constraint. Receipt replay alone cannot reconstruct state. Unwindowed cells have no automatic
+eviction. Repair and state migration require operator intervention.
+
+The candidate state, command decision or workflow admission, receipt and
+dequeue commit together. Filtering, invalid destination input and domain
+refusal are conclusive outcomes and advance the cell. A malformed source or
+checkpoint, overflow, missing target, exhausted admission capacity or storage
+failure leaves the delivery pending. A persistent error blocks that subscriber
+until repaired. An exact retry with a receipt skips evaluation entirely.
+
+The deployment pin includes the initial state, layout, update, selection
+and channel evidence. A changed definition requires a new store or an explicit
+migration. Existing stateless `postgres-serial/15` deployments retain their
+original profile and pins. The live [recovery test](src/host/postgres/flow_tests.rs)
+exercises two subscribers, concurrent workers, a fault after the target write,
+reconnection, replay, bad state and unlogged storage.
+
+### Advance an event-time watermark
+
+[Windowed scans](../lean/design/Interactions.md#window-a-scan-by-event-time)
+add the interval start to each cell identity. Progress begins at zero and
+survives restart even when every cell has expired. A trusted source owner
+may advance one subscriber with `PostgresApplication::advance_watermark`
+or the database-enabled host. For the [test deployment](../lean/Tests/WindowFlow.lean)
+the first minute closes at the following advance.
+
+```sh
+cohesive-runtime watermark DEPLOYMENT restock/minutes 65000
+```
+
+Use the same resource configuration as the serving deployment. Establish
+a safe lower bound across **all** contributing partitions and in-flight
+producers first. The host rejects a new advance while paused or while
+deliveries are queued. An empty queue alone cannot establish completeness.
+A premature advance is irreversible and can classify valid data as late.
+With no progress assertions, open state can grow without bound.
+
+The worker and the advance share a subscriber lock. One transaction
+detaches receipt references for closed cells, deletes those cells and
+persists progress. The cutoff is inclusive at start + width + grace.
+If the receipt and checkpoint disagree on the interval start, the
+reference stays attached and blocks deletion. Any failure rolls back all
+three changes. Retry the same value after a
+lost acknowledgement. An equal request returns zero evictions. A smaller
+value fails. Large advances hold the lock for the entire retirement, so
+prefer regular increments to infrequent sweeps.
+
+The receipt retains the input, window start, observed watermark and
+original outcome. Exact retries skip classification and evaluation.
+A distinct late occurrence records a terminal `late` outcome and dequeues
+without touching state or the destination. Eviction bounds the lifetime
+of accumulator cells only. Receipts have no pruning policy here.
+
+### Execution policy and channel evidence
+
+Re-export deployments for `postgres-serial/15`. Flow pins now include the
+[portable computation](../lean/design/Interactions.md#run-a-computation-without-a-channel)
+with its exact input and output layouts. Earlier stores are incompatible.
+Preserve existing receipts and checkpoints for an explicit migration or
+start a fresh store with a deliberate replay boundary. There is no automatic
+migration. Each flow still needs its own binding and settlement evidence.
+
+The [planning worker](../lean/Examples/Receivers.lean) yields after 16 busy
+polls, sleeps 50 ms on an empty poll and retries after 25, 50, 100, 200, 400,
+800 and then 1000 ms while failures continue. A successful poll resets retry
+state. The replenishment worker uses the defaults below.
+
+| Field | Default | Constraint |
+|---|---:|---|
+| `batchSize` | 64 | 1–1024 busy polls before yielding, also the maximum inherited outbox page |
+| `idleMs` | 100 | 1–60000 ms after an empty poll |
+| `retryMs` | 100 | Positive initial retry delay at most `maxRetryMs` |
+| `maxRetryMs` | 100 | At most 60000 ms, equal to `retryMs` for fixed delay |
+
+Each occurrence still has its own transaction. Delays apply per worker
+after releasing the subscriber lock. Another host can retry sooner. These
+settings provide no distributed rate limit or elapsed-time guarantee.
+Rebuild and restart to retune them. A changed deployment digest can reopen
+the same pending deliveries when only the worker settings changed.
+
+The [binding check](src/host/postgres/flows.rs) reconstructs the expected
+channel variant from the compiled Lean catalog and the admitted process
+engine. Only a journal-backed variant supplies the workflow admission
+receipt. See the [composition rules](../lean/design/Interactions.md#what-exactly-happens-once)
+for the proof assumptions and exact scope of each guarantee.
+
+### Settlement and recovery
+
+* Deployment admission requires durable receipts, one synchronous coordinator
+  with Read Committed isolation, unordered at-least-once delivery and no timed
+  replay demand. A workflow requires the PostgreSQL journal. Acyclic chains
+  are allowed. The compiler rejects feedback until explicit progress rules exist.
+* The existing [capture path](src/host/postgres/changes.rs) writes publications
+  and pending deliveries with the originating receipt. For row changes a
+  trigger captures the committed update. For an inherited log the reader
+  commits its seen positions with pending work, then drains that page before
+  reading more. The externally owned log must preserve immutable IDs and
+  images for the deployment partition.
+* One subscriber lock protects the next delivery. Each receipt uses the
+  pinned subscriber and stream occurrence ID. Emissions additionally check
+  the originating instance, step, ordinal, producer and payload against
+  the command receipt. A retry compares the original row and capture time,
+  including fields omitted from the result. Distinct equal payloads retain
+  distinct IDs. The local profile uses the same PostgreSQL statement capture
+  tick in microseconds for both temporal coordinates. It provides no business
+  time or commit ordering. Historical lookups remain in Lean. Event-time scans use an
+  explicit payload field independent of these capture ticks.
+* A filtered row or invalid destination input records a terminal observation
+  without executing the target. A command reuses the ordinary mutation,
+  concurrency control, receipt and outbox in the subscriber transaction.
+  Domain refusal is conclusive. A workflow commits its durable admission in
+  that transaction. The private `flow:<subscriber>` dispatch binding and request
+  identity are disjoint from public admission. The normal serial dispatcher
+  runs even if no workflow HTTP endpoints exist.
+* Inspect `cohesive.stream_pending` for unsettled deliveries. Inspect
+  `cohesive.stream_receipts.flow_result` for the decision or workflow instance,
+  then read `cohesive.invocations` for completion. Invalid source evidence,
+  a missing target, database failure or exhausted admission capacity leaves
+  the delivery pending. A persistent failure blocks this subscriber until
+  repaired. There is no dead-letter policy, automatic pruning or migration
+  of a changed flow pin. Public and private workflows share the retained
+  capacity. Size it for the installation lifetime.
+
+The [C# delivery contract](../src/Cohesive.Tests/ExecutionKernel/ChannelDeliveryGuaranteeTests.cs)
+separates protocol delivery from application atomicity. The
+[capability suite](../src/Cohesive.Tests/ExecutionKernel/ChannelCapabilityConformanceTests.cs)
+requires evidence from one coherent configuration. The
+[atomic cut tests](../src/Cohesive.Tests/ExecutionKernel/ChannelAtomicAndRequestReplyCutConformanceTests.cs)
+motivate the rollback checks here. The C# PostgreSQL runner can schedule
+multiple subjects concurrently. This worker serializes each subscriber.
+
+The [C# subscription](../src/adapters/Cohesive.Adapters.Postgres/PostgresCommandSubscriptions.cs)
+allows a crash between delivery and checkpoint. The [reaction target](../src/Cohesive.Storage/Processes/MachineReactionTarget.cs)
+resolves uncertain writes by exact receipt under fresh authorization.
+The [Cosmos tests](../src/Cohesive.Tests/Cosmos/CosmosDomainEventInboxTests.cs)
+check that a reused identity cannot change its content. This Rust profile
+closes the local settlement gap with one transaction. It assumes a trusted
+single-partition host and its database role. Cross-authority receipt resolution,
+per-subject ordering, per-call authorization and bounded recovery budgets
+require additional capabilities.
+
+The [live tests](src/host/postgres/flow_tests.rs) exercise rollback, two
+workers, replay after lost acknowledgement, altered evidence and both change
+feed modes. The [service harness](examples/fulfillment/check.py) also kills
+the generic host while a receipt constraint blocks settlement, repairs the
+constraint and restarts from the same pinned store.
+
 ## What a restart does
 
 1. [Admission](src/host/postgres/recovery.rs) locks the singleton deployment row.
@@ -1140,3 +1383,189 @@ entity concurrency obligation independently. Match
 [completion, journal and idempotency retention](https://docs.rs/restate-sdk/latest/restate_sdk/configuration/index.html)
 to the campaign before enabling this target. Run the same crash matrix
 against both targets and measure admission, recovery time and retry work.
+
+## Run a durable conversation
+
+Build with `cargo build --manifest-path rust/Cargo.toml --release --locked --features databases`
+at the repository root. Each command below opens the same SQLite journal in a
+fresh process. The file must already exist. Run from the repository root.
+
+```sh
+cd lean
+export PATH="$PWD/../rust/target/release:$PATH"
+export COHESIVE_RESOURCE_tenders="$(mktemp)"
+artifact="$(mktemp -d)/tender.cohesive"
+cohesive protocol Examples/TenderService.lean "$artifact"
+cohesive-runtime protocol "$artifact" explain
+cohesive-runtime protocol "$artifact" start t1 10
+cohesive-runtime protocol "$artifact" view t1 freight/broker
+cohesive-runtime protocol "$artifact" send t1 freight/broker <<'JSON'
+{"ticket":{"protocol":{"id":"freight/tender","revision":1},"instanceId":"t1","position":0},"input":{"message":{"id":"quote","sender":{"id":"freight/broker","revision":1},"flow":{"id":"tender/offer","revision":1},"payload":{"cents":20000}}},"timeMs":20}
+JSON
+cohesive-runtime protocol "$artifact" view t1 freight/carrier
+cohesive-runtime protocol "$artifact" status t1
+```
+
+For PostgreSQL, add `postgres` after the artifact path on the compile
+command and set `COHESIVE_RESOURCE_tenders` to the connection URL. Use
+one store for the life of the instance. Changing the resource mapping
+can point clients to an empty database. The protocol ID and instance ID
+address a journal within that database. The exact deployment hash pins
+the revision, projections and binding. A different deployment cannot
+silently adopt that journal. Retain the original artifact for recovery.
+
+Use the ticket from the current participant view. Here the carrier can
+counter or decline at position 1 through time 86400020 inclusive. Only
+the scheduler should issue the following command, once the deadline has
+arrived. The runtime never advances time on its own.
+
+```sh
+cohesive-runtime protocol "$artifact" timeout t1 <<'JSON'
+{"ticket":{"protocol":{"id":"freight/tender","revision":1},"instanceId":"t1","position":1},"input":"timeout","timeMs":86400020}
+JSON
+cohesive-runtime protocol "$artifact" status t1
+```
+
+At the deadline the first valid commit wins. An incompatible input for
+the same ticket then fails as stale. After an uncertain commit, repeat
+the original start time or the exact ticket and input, including message
+ID. A retry returns the current view without republishing, even after
+later decisions. A changed message under a reused ID conflicts. The
+sender must retry failed deliveries and the receiver must poll its view.
+
+`ProtocolRuntime` is a trusted host interface. Authenticate and authorize
+the role and instance outside this interface. Supply trusted observation
+times in milliseconds, scope IDs uniquely per instance and restrict
+`start`, `explain`, `status` and `timeout` to operators. The CLI lets the
+operator play all roles. A view omits uninvolved messages and global
+outcomes, though timestamps, ticket positions and enabled actions can
+reveal progress. Explicit exchanges must convey any business result a
+participant needs to learn.
+
+Each accepted input publishes the whole journal under an exclusive writer.
+Readers replay the full history to derive mailboxes and deadlines. Use this
+profile for short histories with potentially long waits. There is no
+compaction or background scheduler. A committed offer delivers to the
+journal mailbox. External effects, notification, authentication and
+business settlement require separate integrations. See the
+[projection contract](../lean/design/Protocols.md#participant-projection)
+and [cross-process test](examples/protocol.py).
+
+## Run a participant over HTTP
+
+The [tender service](../lean/Examples/TenderService.lean) has a
+`participants` profile. One PostgreSQL database decides the conversation.
+The broker and pricing manager use local SQLite files and the carrier uses
+another PostgreSQL database. Give each process only its own resource.
+All hosts load the same artifact. Changing a role binding changes its pin.
+Keep the original deployment and resource mapping for existing instances.
+
+For a local demonstration, use the release tools above from `lean/`.
+Set `COHESIVE_RESOURCE_tenders` to a development PostgreSQL URL on the
+authority. Give the listener and its authorized broker client the same
+fresh `COHESIVE_PROTOCOL_TOKEN`. Use a different token per role and
+instance. In the authority shell run the following commands.
+
+```sh
+cohesive protocol Examples/TenderService.lean /tmp/roles.cohesive participants
+cohesive-runtime protocol /tmp/roles.cohesive start demo 10
+cohesive-runtime protocol /tmp/roles.cohesive listen demo freight/broker 8791
+```
+
+The listener exposes one loopback endpoint for this instance and role.
+It stamps requests with Unix milliseconds at arrival. Use the same clock
+domain for timeouts. This development adapter assumes a trusted machine.
+For deployment, authenticate both sides, bind the principal to an authorized
+instance and role, and route authenticated replies to `ProtocolRuntime::confirm`.
+The artifact pin and receipt checks alone do not establish sender identity.
+
+In a separate broker shell, poll once to obtain the offer ticket. Stage
+the offer locally, then poll again to send it and install the receipt.
+The broker shell needs only the artifact, client token and SQLite file.
+
+```sh
+set -o pipefail
+export COHESIVE_RESOURCE_broker="$(mktemp)"
+sync_broker() {
+  cohesive-runtime protocol /tmp/roles.cohesive request demo freight/broker |
+    curl --silent --show-error --fail http://127.0.0.1:8791/exchange \
+      -H "Authorization: Bearer $COHESIVE_PROTOCOL_TOKEN" \
+      -H 'Content-Type: application/json' --data-binary @- |
+    cohesive-runtime protocol /tmp/roles.cohesive confirm demo freight/broker
+}
+sync_broker
+cohesive-runtime protocol /tmp/roles.cohesive stage demo freight/broker <<'JSON'
+{"ticket":{"protocol":{"id":"freight/tender","revision":1},"instanceId":"demo","position":0},"input":{"message":{"id":"quote","sender":{"id":"freight/broker","revision":1},"flow":{"id":"tender/offer","revision":1},"payload":{"cents":20000}}}}
+JSON
+sync_broker
+cohesive-runtime protocol /tmp/roles.cohesive inbox demo freight/broker
+```
+
+Keep the SQLite path on restart. To recover after an interrupted exchange,
+repeat `sync_broker` with that same file. The top-level `pending` field holds
+unresolved work. `latest.request.pending` is evidence of a past submission.
+Inspect `latest.rejection` for a stale choice or occurrence conflict before
+assuming success. A locally queued input may still lose to an explicit
+timeout. Only the coordinator records that decision. An adapter with its
+own clock and transport can pipe the same request through
+`cohesive-runtime protocol FILE exchange ID ROLE MS` on the authority.
+
+The exchange uses compact JSON. The local host bounds a poll including
+its pending send to less than 2 MiB. Before committing a decision the
+authority verifies each configured role's projected view fits below
+4 MiB, leaving room for the echoed request and metadata in an 8 MiB
+reply. Oversized progress fails closed. A conversation that reaches the
+projection limit can require operator intervention. Use this profile for
+short histories. Polling, retries and timeouts need an external driver.
+Standalone confirmation settles delivery to the role mailbox. An
+application-owned role must use the local transaction described below.
+
+## Commit an offer and schedule review
+
+[TenderCarrier](../lean/Examples/TenderCarrier.lean) uses two separate
+PostgreSQL 17 databases. Set `TENDERS_URL` and `CARRIER_URL` to fresh
+writable databases with synchronous commits. From `lean/`, with the
+release binaries on PATH, build both deployments from the same source.
+Only the application process needs the carrier database.
+
+```sh
+cohesive protocol Examples/TenderCarrier.lean /tmp/carrier-protocol.cohesive protocol
+cohesive deployment Examples/TenderCarrier.lean /tmp/carrier.cohesive
+printf '%s\n' '{"bids":[{"id":"t1"}]}' > /tmp/bids.json
+COHESIVE_RESOURCE_carrier="$CARRIER_URL" COHESIVE_SETUP=1 \
+  cohesive-runtime seed /tmp/carrier.cohesive /tmp/bids.json
+
+coordinator() {
+  COHESIVE_RESOURCE_tenders="$TENDERS_URL" \
+    cohesive-runtime protocol /tmp/carrier-protocol.cohesive "$@"
+}
+carrier() {
+  COHESIVE_RESOURCE_carrier="$CARRIER_URL" cohesive-runtime "$@"
+}
+coordinator start t1 10
+coordinator send t1 freight/broker <<'JSON'
+{"input":{"message":{"flow":{"id":"tender/offer","revision":1},"id":"quote","payload":{"cents":20000},"sender":{"id":"freight/broker","revision":1}}},"ticket":{"instanceId":"t1","position":0,"protocol":{"id":"freight/tender","revision":1}},"timeMs":20}
+JSON
+
+carrier protocol /tmp/carrier-protocol.cohesive request t1 freight/carrier |
+  coordinator exchange t1 freight/carrier 30 |
+  carrier receive /tmp/carrier.cohesive t1
+carrier dispatch-pending /tmp/carrier.cohesive
+carrier protocol /tmp/carrier-protocol.cohesive inbox t1 freight/carrier
+```
+
+The pipe stands in for authenticated transport. A host must authorize
+the instance and authenticate the coordinator before calling
+`PostgresApplication::confirm_participant`. The receiver commits the new
+inbox prefix, the bid's price and command receipt, and a review invocation.
+Its first `settlements` group contains the decision and workflow ID.
+A single active worker can call `dispatch-pending` repeatedly to execute
+admitted work. It prints `false` when there is no pending work. Review
+sets `reviewing` later and does not alter the original settlement.
+
+If a local write fails, retry the same reply. After an ambiguous commit,
+inspect the mailbox or resubmit the reply before staging a new intent.
+Failed admission leaves the whole new prefix unconfirmed. Admission
+capacity limits the lifetime number of retained requests. Finishing a
+workflow does not free a slot. See [the reaction contract](../lean/design/Protocols.md#transactional-participant-reactions)
+and [the live rollback tests](examples/participant_application.py).

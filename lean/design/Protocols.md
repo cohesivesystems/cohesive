@@ -1,0 +1,402 @@
+# Protocols from packet delivery to business transactions
+
+[Issue #1269](https://github.com/cohesivesystems/cohesive/issues/1269)
+extends [interaction graphs](Interactions.md) with multiparty histories.
+An application can treat a channel as a contract between ports. A planner
+can expand its realization into computations, flows, state and further
+channels. The same distinction applies to a business agreement. A caller
+can observe a tender outcome while the broker, carrier and pricing manager
+each see only their own interactions.
+
+## Two kinds of composition
+
+**Compose behavior by outcome.** A protocol describes what participants can
+observe and in what order. A process describes one participant's behavior
+over time. Orchestration can put sequencing in one coordinator. Choreography
+can distribute it across local processes. Either implementation owes evidence
+that the visible histories are legal, including histories after interruption.
+
+**Realize a direction through other channels.** A flow states what has to
+cross a boundary. A channel offers behavior under a particular configuration.
+The protocol that realizes the channel may have private roles and internal
+routes. Retain those details for assurance and inspection. Only expose a
+guarantee at the higher boundary when a rule or explicit assumption justifies it.
+
+For example, expand an asynchronous log-backed flow as follows.
+
+```mermaid
+flowchart LR
+    A[Orders] --> P[Producer]
+    subgraph Channel realization
+      P -->|Append| L[(Partition log)]
+      L -->|Append response| P
+      C[Consumer] -->|Fetch| L
+      L -->|Records| C
+      C -->|Membership and checkpoint| G[(Group coordinator)]
+      G -->|Assignment and recovery| C
+    end
+    C --> F[Fulfillment]
+    F -->|Settlement evidence| C
+```
+
+Here the consumer initiates the fetch even though records flow toward it.
+A request and its reply can themselves use an ordered session over a lossy
+carrier. Retention depends on the log. Recovery depends on who records which
+position after which effect. If fulfillment commits and the consumer crashes
+before recording progress, the record can return. An atomic destination
+inbox or a transaction covering effect and position can discharge different
+parts of that recovery obligation. An append acknowledgement alone establishes
+neither fulfillment nor a safe checkpoint.
+
+This diagram is a design case. Kafka, AMQP systems, Service Bus, HTTP and
+gRPC are candidate realizations with distinct assumptions. The executable
+Lean examples today are the [ordered session](../Examples/Multiplex.lean),
+[durable inbox handoff](../Examples/Protocols.lean) and tender below.
+
+## Run the tender
+
+From `lean/`, run `lake build` and `lake env lean Tests/Tender.lean`.
+The output shows the program, six routes, transitive channel dependencies
+and a separate journal premise. Start with [the source](../Examples/Tender.lean).
+
+```lean
+def counter := exchange "tender/counter" 1 from carrier to broker
+  carrying price requires retained
+
+def tender := negotiation.followedBy "proposed" approval ⟨"freight/tender", 1⟩ (forward := some counter)
+```
+
+One declaration determines both ports, their nominal message identity,
+the shape of a simulation input, source location and the direction checked by
+`Flow.link`. Here `price` carries integer cents. The current profile accepts
+flat text, integer and Boolean records, including the empty record.
+
+| Active phase | Permitted observation | Next phase or outcome |
+| --- | --- | --- |
+| Offer | Broker sends offer to carrier | Decision |
+| Decision | Carrier declines | Declined |
+| Decision | One day elapses and a timer wins | Expired |
+| Decision | Carrier counters | Request review |
+| Request review | Broker sends the proposed rate to the manager | Review |
+| Review | Manager approves or refuses | Approved or refused |
+
+The negotiation alone ends in `proposed`, `declined` or `expired`.
+`followedBy` redirects only `proposed` to the approval protocol under a
+fresh revisioned identity. The optional forward requires the prior receiver
+to send the same payload. Every entry path into review must carry a counteroffer.
+A different amount fails admission. The compiler inlines the component phases,
+preserves their origins and shares a single history. Roles shared by both components must
+agree on revision. Use distinct phase names. Inlining does not create a
+remote child, a second journal or a distributed commit.
+
+[Compilation](../Cohesive/Protocol/Conversation.lean) rejects empty,
+ambiguous, missing and unreachable states and cycles with no exit. A cycle
+with an exit can revisit a phase with a fresh registration. Sorting phases,
+choices, roles and flows by identity removes declaration-order dependence.
+An exit path proves structural possibility only. No compiler check here
+forces a carrier or manager to answer.
+
+## What drives progress
+
+The [reference interpreter](../Cohesive/Protocol/History.lean) accepts one
+external observation for one open registration. It checks protocol revision,
+instance, visit, message identity, sending role, enabled direction and exact
+payload layout. The receiving role follows from that direction. Authentication
+and delivery to the right physical recipient remain adapter obligations.
+
+- The instance owner supplies a monotone millisecond clock. The decision
+  deadline starts on admission of the offer. A response at the deadline and
+  a timer at that same instant are both eligible. The first committed one
+  wins. A later response cannot choose another edge. A rejected late message
+  does not synthesize a timeout. The scheduler must supply a timer.
+- Review has no deadline. A transport timeout can prompt a retry or
+  reconciliation. It cannot establish what the human decided. A human task
+  realization must retain the task and return address while pending, preserve
+  evidence across retries and enforce authorization when a person acts.
+- The ticket names a specific wait visit. The message ID is unique within
+  an instance. A duplicate with the same ticket and input reuses the outcome
+  even after time has advanced. Another payload under that ID is a conflict.
+  A different observation for a completed registration is stale.
+- Saving retains the entire normalized program including provenance,
+  instance ID, start and accepted prefix. Restoring replays every observation.
+  Changing the program, even under the same revision, fails this comparison.
+  Moving source locations also changes this conservative pin. An authentic,
+  latest prefix is a storage obligation. A valid shorter prefix alone cannot
+  reveal truncation. The reference keeps all evidence and scans for duplicate
+  IDs. A durable runtime will need indexed receipts and a retention policy.
+
+Lean proves `Instance.terminal_stable` for arbitrary observations. After a
+terminal decision, any further accepted observation leaves the instance
+unchanged. The [executable checks](../Examples/Proofs/Tender.lean) also
+cover both deadline winners, an approval a year after suspension, replay,
+wrong attempts, loops, malformed evidence and changed contracts.
+
+## What the channel compiler establishes
+
+The offer uses a composed ordered session over datagrams. The other five
+directions use a shared mailbox profile that assumes retry, durable pending
+work and independent progress. The journal separately assumes atomic
+admission and recovery for outstanding waits and retry evidence. A bounded
+message retention setting cannot justify indefinite task custody.
+
+The [common route compiler](../Cohesive/Protocol/Composition.lean) resolves
+each exact variant, checks the existing channel capability rules and retains
+all lower pins. It rejects recursive supply, conflicting revisions or
+evidence, insufficient facilities and incompatible payloads. The data and
+feedback directions of a single session belong to one progress group.
+Independent interactions need multiplexing evidence when they share a
+carrier, including through distinct lower plans. A previously checked
+construction can be passed as `.composed`. A native assumption is explicit.
+
+The existing ordered and outbox rules project specific facilities to a
+channel. A conversation produces an inspectable realization and legal
+history. Satisfying its internal route checks alone grants no new public
+channel facility. An invocation-only outbox cannot transport an arbitrary
+direct message without a typed adapter.
+
+## Participant projection
+
+[Issue #1271](https://github.com/cohesivesystems/cohesive/issues/1271)
+introduces a coordinated implementation. The [projection](../Cohesive/Protocol/Execution.lean)
+derives a local action table from linked ports, so authors write each
+exchange once. For example, given the [tender](../Examples/Tender.lean),
+inspect the manager and choose the SQLite authority as follows.
+
+```lean
+import Examples.Tender
+open Cohesive.Protocol.Conversation
+
+def pricing : Except String Participant := do
+  let program ← (Freight.tender.bind (·.compile)).mapError (Lean.toJson · |>.compress)
+  program.project Freight.manager
+
+def localTender : Except String Deployment := do
+  let program ← (Freight.tender.bind (·.compile)).mapError (Lean.toJson · |>.compress)
+  program.deploy (.sqlite "tenders")
+```
+
+The manager can receive a review request, then send approval or refusal.
+A private carrier decision can end the tender without the manager ever
+observing a message. Silence alone cannot tell the manager which action
+is legal. The authority supplies current permissions and issues a ticket
+only for an enabled send. The manager sees the forwarded price and their
+own response. The carrier sees the offer and its own response. An explicit
+notification exchange would be needed to inform the carrier of approval.
+The broker sees the counteroffer and must forward the exact proposed price.
+
+[Deployment](../Examples/TenderService.lean) chooses the journal itself
+as a channel. All directions share a single checkpoint with coupled
+progress. The separate composed routes above remain an illustrative
+realization. The Rust profile runs only the shared-journal deployment.
+It accepts flat scalar messages, delivery settlement and recovery through
+settlement. Requests for historical seek or atomic effects across the coordinator
+and participant fail admission. Time and deadlines must fit nonnegative signed 64-bit milliseconds.
+
+The [Rust planner](../../rust/src/plan/conversation.rs) checks the generated
+contract, graph, local tables and capabilities before opening the resource.
+The [driver](../../rust/src/host/conversation.rs) uses the publication
+catalog and common computation driver. On each turn the writer reads the
+pinned prefix, replays it, and atomically publishes a new prefix only if
+the decision changed. The receipt, mailbox entry and next registration
+derive from that same history. SQLite switches the generation head under
+a write transaction. PostgreSQL replaces the locked publication row.
+The database is trusted. A digest detects corruption and binding drift,
+and replay checks legality. Neither establishes provenance against an
+attacker who can rewrite a valid history and its digest.
+
+The [CLI walkthrough](../../rust/RECOVERY.md#run-a-durable-conversation)
+covers host responsibilities. [Lean vectors](../Tests/ProtocolExecution.lean)
+exercise the views and decisions on all four outcomes. The
+[live harness](../../rust/examples/protocol.py) races a timer with a reply,
+restarts between observations and interrupts publication on both providers.
+
+## Independently hosted participants
+
+[Issue #1277](https://github.com/cohesivesystems/cohesive/issues/1277)
+moves the participant side of the conversation behind a request/reply
+channel. The [Lean mailbox](../Cohesive/Protocol/Mailbox.lean) adds three
+operations. A role can choose an enabled message while offline, the
+authority can decide a poll or send, and the role can confirm the reply.
+The [tender deployment](../Examples/TenderService.lean) binds each
+participant to a separate resource. These bindings are optional, sorted
+by role and part of the deployment pin. Existing deployments without
+mailboxes keep their original encoding.
+
+```lean
+import Examples.Tender
+open Cohesive Cohesive.Portable Cohesive.Protocol Cohesive.Protocol.Conversation
+open scoped Cohesive.ExpressionSyntax
+
+def participants (d : Deployment) := d.withMailboxes [
+  (Freight.broker, .sqlite "broker"),
+  (Freight.carrier, .postgres "carrier"),
+  (Freight.manager, .sqlite "pricing")]
+
+def propose (localState : Mailbox) :=
+  localState.choose Freight.counter "reply" row{ cents := 21000 }
+```
+
+The carrier can save its choice when disconnected. The coordinator
+timestamps arrival and resolves the race with the timer. Staging a
+counteroffer before its deadline gives the carrier no reservation.
+Only a committed decision chooses the next phase.
+
+```mermaid
+sequenceDiagram
+    participant C as Carrier store
+    participant A as Decision journal
+    participant B as Broker store
+    C->>C: Commit pending counteroffer
+    C->>A: Poll with exact ticket and message
+    A->>A: Commit one winner
+    A--xC: Reply lost
+    B->>A: Poll
+    A-->>B: Price and exact forwarding obligation
+    B->>B: Commit broker inbox
+    C->>A: Retry same input
+    A-->>C: Current carrier view with original receipt
+    C->>C: Commit inbox and clear pending send
+```
+
+Three local commits can occur at different times. The receiver can see a
+message while the sender is still waiting for confirmation. No role can
+publish a successor. On the sender, a successful receipt must include the
+exact input at its ticket. A stale ticket needs an advanced position. A
+conflicting occurrence ID is final because the authority retains the
+original history. A late arrival remains unresolved until an explicit
+timer or another choice closes the registration. Replay precedes deadline
+checks. Unchanged polls retain the most recent receipt.
+
+The [Rust participant](../../rust/src/host/conversation/participant.rs)
+stores one projected inbox and at most one pending intent per instance and
+role. Each local turn uses the same fenced publication driver as the
+decision journal. No lock spans an RPC. The [local validator](../../rust/src/plan/conversation/mailbox.rs)
+checks scope, sender, layout, visible history prefix, active choices and
+exact forwarding. The participant must trust the authority about invisible
+events, including why a competing choice won. Authenticate replies before
+confirmation. Even an authenticated participant learns that hidden progress
+occurred from the position. The common deployment also exposes the static
+protocol to all hosts.
+
+[Lean cases](../Tests/Mailboxes.lean) exercise the settlement rules against
+Rust. The [live test](../../rust/examples/participants.py) gives processes
+only their own resource, interrupts a local commit, loses an HTTP reply,
+races duplicate requests and resumes pricing a year later. See the
+[host instructions](../../rust/RECOVERY.md#run-a-participant-over-http).
+
+## Transactional participant reactions
+
+[The carrier](../Examples/TenderCarrier.lean) owns a bid per tender. On
+receipt of an offer it records a price and schedules a review. Neither
+operation needs a public command route.
+
+```lean
+def reactions : List Reaction := [
+  onMessage Freight.offer as quote call recordOffer(quote.instanceId) { cents := quote.cents },
+  onMessage Freight.offer as quote start reviewBid { bid := quote.instanceId }]
+
+def deployment : Except String Deployment := do
+  return { realize app setup with participant? := some ⟨← protocol, Freight.carrier, reactions⟩ }
+```
+
+The protocol selects the mailbox owner with
+`d.withApplication Freight.carrier app (.postgres database.connection)`.
+The application deployment supplies the reactions. The typed input combines
+the incoming exchange's payload with the ticket's reserved `instanceId`.
+The compiler checks direction, role, schema and operation revision, and
+reuses the relational flow destination for projections. A given message
+and operation pair can occur only once. The installation binds the exact
+protocol pin, role and ordered reaction plans.
+
+For this profile one application deployment hosts one role. It needs
+durable receipts, one synchronous PostgreSQL authority for its state and
+mailbox, and a local process journal for workflow starts. The coordinator
+may run elsewhere. SQLite mailboxes still support independent delivery.
+The coordinator's decision and the participant's local commit happen at
+different times. A pending local reaction cannot reverse a global decision.
+
+1. Authenticate the coordinator's reply before passing it to the application.
+   The local host checks the role, ticket, protocol pin and visible prefix.
+   Standalone confirmation is disabled for an application-owned mailbox.
+2. For each newly visible message, run its incoming handlers in declaration
+   order. Outgoing echoes and messages without handlers get an empty result
+   group. Each occurrence is identified by mailbox, ticket position and
+   pinned handler slot. The same transaction retains the whole reply,
+   clears any settled outgoing intent, records command decisions and
+   enqueues workflow starts. No network exchange waits inside it.
+3. A domain refusal is a final command decision. A mapped input that fails
+   destination validation records an invalid result. Independent handlers
+   still run. Put dependent steps inside a workflow if the second step
+   requires the first to succeed. A missing subject, exhausted admission
+   capacity or failed write rolls back the entire new prefix.
+4. A retry of the latest confirmation returns retained results, even after
+   later business writes. Regressive replies cannot rewind the mailbox.
+   A worker executes the admitted workflow after commit. The sender gets
+   no implied business response. Model such a response as another exchange.
+
+The implementation locks the deployment row before the mailbox and
+business rows. This serializes local confirmations across instances and
+protects the first insert and shared admission limit. Full projections,
+receipt groups and workflow admissions are retained. This profile targets
+bounded conversations. See the [host walkthrough](../../rust/RECOVERY.md#commit-an-offer-and-schedule-review)
+and [failure tests](../../rust/examples/participant_application.py).
+
+## Reconciliation with C#
+
+| Existing evidence | Application here |
+| --- | --- |
+| [Request obligations](../../src/Cohesive/Execution/InteractionContracts.cs) and [wait registration](../../src/Cohesive.Processes/Execution/ProcessContinuationState.cs) | Exact attempt, stable occurrence and authored terminal branches. An absent deadline in this profile requires open-ended custody. C# also models cancellation, ambiguous outcomes and finite retention policies. |
+| [Request/reply crash cuts](../../src/Cohesive.Tests/ExecutionKernel/ChannelAtomicAndRequestReplyCutConformanceTests.cs) and [provider conformance](../../src/Cohesive.Tests/ExecutionKernel/ChannelProviderProtocolConformanceTests.cs) | Separate transport acknowledgement, participant admission and application settlement. Preserve duplicates and reject conflicting replay. |
+| [Channel compiler](../../src/Cohesive/Execution/ChannelRealization.cs) | Keep requirements independent of a coherent variant and its evidence. Lean currently checks explicit selections. |
+| [PostgreSQL outbox](../../src/adapters/Cohesive.Adapters.Postgres/PostgresEntityOutbox.cs) and [Cosmos inbox](../../src/adapters/Cohesive.Adapters.Cosmos/CosmosDomainEventInbox.cs) | Atomic source publication and retained target identity are distinct premises. Expiring target evidence too early breaks deduplication. |
+| [Trace monitor tests](../../src/Cohesive.Assurance.Tests/TraceMonitorTests.cs) | Check replay before lateness. A timer is an explicit control input. Inferring absence from event history would additionally require completeness evidence across every contributing partition. |
+
+The [C# durable executor](../../src/Cohesive/Execution/DurableOperationReferenceExecutor.cs)
+checks the response target before consulting an existing receipt.
+[Admission tests](../../src/Cohesive.Tests/ExecutionKernel/DurableOperationResultAdmissionTests.cs)
+motivate checking the exact ticket and comparing the full input before
+classifying a retry. [Continuation validation](../../src/Cohesive.Processes/Execution/ProcessContinuationValidator.cs)
+keeps the winner attached to its registration. Rust re-derives that winner
+from the serial prefix. The [PostgreSQL recovery profile](../../src/adapters/Cohesive.Adapters.Postgres/PostgresProcessRecoveryProfile.cs)
+ties ownership to the store. The [Durable Task interpreter](../../src/adapters/Cohesive.Adapters.DurableTask/DurableTaskDurableOperationInterpreter.cs)
+illustrates a different execution authority. One authority still decides each conversation.
+Participant stores can now be deployed and recovered independently.
+
+The [SQLite outbox](../../src/adapters/Cohesive.Adapters.SQLite/OUTBOX.md)
+separates direct and process publication ownership. Similarly only the
+authority admits a message. The participant outbox preserves intent across
+attempts. The [Cosmos inbox](../../src/adapters/Cohesive.Adapters.Cosmos/CosmosDomainEventInbox.cs)
+compares full canonical evidence before reusing a receipt. This motivates
+the exact ticket and input comparison. The [channel delivery model](../../src/Cohesive/Execution/ChannelDeliverySemantics.cs)
+also separates transport attempts, durable progress and settlement.
+Here the coordinator retains all accepted evidence and a role polls a full
+projection. There are no provider leases or independently advancing broker
+offsets in this profile.
+
+For local settlement, [PostgreSQL transition receipts](../../src/adapters/Cohesive.Adapters.Postgres/PostgresTransitionReceipts.cs)
+and the [SQLite repository](../../src/adapters/Cohesive.Adapters.SQLite/SqliteEntityOutboxRepository.cs)
+establish ownership before publication and retain domain refusals.
+The Rust receiver borrows the application transaction and reuses flow
+dispatch. It stores command outcomes and admission IDs alongside the local
+prefix, so a lost reply needs no re-evaluation. As in the
+[process control executor](../../src/Cohesive/Execution/ProcessControlReferenceExecutor.cs),
+a retry must not advance work twice. This first binding starts new
+workflows. Correlation to an existing workflow wait remains separate.
+
+## Next boundaries
+
+1. Check whether each local role can decide from its own observations
+   before removing the shared decision authority. A single serial history currently mediates
+   all choices. Parallel obligations, compensation and independent journals
+   require additional semantics.
+2. Generalize exact forwarding to typed projections and predicates where
+   the next message needs a different shape. Approval alone cannot assign
+   a load. A business transaction must also declare its
+   acceptable intermediate states, success conditions and failure remedies.
+3. Connect role actions to existing workflow waits and external inboxes.
+   Test interruption before and after publishing each effect, including external and human actions.
+4. Qualify reusable request/reply and retained-log constructions. Prove
+   safety by projecting implementation histories onto the visible contract.
+   State progress separately under assumptions about delivery, scheduling,
+   recovery and human response. Keep trusted assumptions visible alongside
+   proofs, conformance tests and operational observations.

@@ -27,7 +27,7 @@ does not imply execution of its general effect form.
 | Fail | abort, fail | Failure | Failure exit | Serial failure, saga_tests |
 | Request | request, requestRecord | Schedule for receipt-only calls | Scoped two-case serial request with optional public reply | live_serial_effects, live_structured_reply |
 | EmitEvent | emit, emitEvent | Schedule | Bound receipt publication | Outbox and shipping journal, live_serial_effects |
-| SendSignal | sendSignal | Edges | Inbound delivery API only | No general sender, live_serial_waits covers receiver |
+| SendSignal | Script.sendSignal | Typed message ports | Serial handoff to an open local signal registration | PostgreSQL live_workflow_channel |
 | AwaitMatch | await, awaitMatch | awaitWinner, resumeWait, schedule | Bounded typed signals, requests and timers in serial workflows, simple child waits | PostgreSQL live_await_match, live_serial_waits and ChildWait |
 | Timer | sleepUntil, timer | resumeWait | Direct input deadline | PostgreSQL timer and child waits, live_serial_waits |
 | Reply | onRequest, replyWith, reply | Path validation | One typed terminal reply per winning request in a serial workflow | PostgreSQL live_inbound_requests |
@@ -40,6 +40,13 @@ does not imply execution of its general effect form.
 | CancellationFinalizer | Workflow.onCancellation, Workflow.finalizer | Schedule | PostgreSQL bounded request and shipping cleanup | live_parent_cancellation, schedule cancellation and reconciliation tests |
 
 ## Evidence and remaining gaps
+
+* [DurableSignals](../Examples/DurableSignals.lean) checks the sender and
+  receiver with `Port.connect`. [DurableInbound](../Examples/DurableInbound.lean)
+  checks request and reply ports. The shared channel driver commits local
+  handoffs. A successful send means the destination buffered the message.
+  The receiving process arbitrates the winner separately. Cross-store
+  transport and automatic reply forwarding are outside this adapter.
 
 * [DurableMatch](../Examples/DurableMatch.lean) checks priority and both
   identifier tie-breakers. The [PostgreSQL profile](../../rust/RECOVERY.md#bounded-awaitmatch)

@@ -212,10 +212,10 @@ database dependency.
    Reject unmaintainable shapes or require explicit rebuild-only operation.
    Test moves, deletions, fan-out, interrupted replay and replacement against
    a fresh evaluation. Verify both SQL pushdown and bounded local plans.
-3. **Add temporal relations.** Distinguish when a fact is valid from when
-   it entered the authoritative record. Start with explicit half-open
-   intervals and an exact transaction coordinate. Replay an old decision
-   with the original snapshot, then recompute it with corrected information.
+3. **Extend temporal relations.** [Temporal flows](Interactions.md#temporal-relations-and-flow-destinations)
+   already separate effective and recorded coordinates, select half-open
+   windows and query complete snapshots as of the original occurrence in
+   Lean. Next, qualify retained history and corrections across authorities.
    Define precision, open ends, overlap, revocation and conflict policies.
    A point observation cannot attest to a whole interval. Continuous
    obligations need evidence for every segment, including gaps and handoffs.

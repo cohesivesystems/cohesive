@@ -597,3 +597,216 @@ async fn live_mixed_replay() {
             .contains("different authority")
     );
 }
+
+#[test]
+fn change_bindings_are_exact_and_separate_from_page_refresh() {
+    let mut spec = storage_fixture();
+    spec["infrastructure"]["incrementalPages"] = json!({});
+    assert!(
+        load(&spec)
+            .err()
+            .unwrap()
+            .contains("requires page publication")
+    );
+    spec["infrastructure"]
+        .as_object_mut()
+        .unwrap()
+        .remove("incrementalPages");
+    spec["streamGets"] =
+        json!([{"name":"list","path":"/changes","target":{"id":"events","revision":1}}]);
+    assert!(
+        load(&spec)
+            .err()
+            .unwrap()
+            .contains("missing exact stream store")
+    );
+    spec["infrastructure"]["resources"][0]["postgres"]["durability"] = json!("synchronous");
+    spec["infrastructure"]["streamStores"] = json!([{"view":{
+        "maintenance":{"asynchronous":"eventual"},
+        "stream":{"updates":{"target":{"id":"events","revision":1},"subject":{"id":"absent","revision":1},
+            "changed":"site","columns":[{"label":"oldSite","image":"before","field":"site"}]}}
+    }}]);
+    assert!(load(&spec).err().unwrap().contains("invalid change source"));
+    spec["infrastructure"]["streamStores"][0]["view"]["stream"]["unchecked"] = json!(true);
+    assert!(load(&spec).is_err());
+}
+
+fn event_fixture() -> Json {
+    let mut spec = storage_fixture();
+    spec["infrastructure"]["resources"][0]["postgres"]["durability"] = json!("synchronous");
+    let store = |id: &str, producer: Json| {
+        json!({"view":{
+            "maintenance":{"asynchronous":"eventual"},
+            "stream":{"published":[{"id":id,"revision":1}, producer]}
+        }})
+    };
+    spec["infrastructure"]["streamStores"] = json!([
+        store("fulfillment/stock-reserved", Json::Null),
+        store(
+            "fulfillment/stock-depleted",
+            json!({"id":"fulfillment/reserve","revision":2})
+        )
+    ]);
+    spec
+}
+
+#[test]
+fn publication_requires_an_exact_named_output() {
+    let spec = event_fixture();
+    load(&spec).unwrap();
+    for (field, value) in [
+        ("/0/id", json!("missing")),
+        ("/0/revision", json!(2)),
+        ("/1/revision", json!(1)),
+        ("/1", json!({"id":"orders/submit","revision":1})),
+    ] {
+        let mut bad = spec.clone();
+        *bad["infrastructure"]["streamStores"][1]["view"]["stream"]["published"]
+            .pointer_mut(field)
+            .unwrap() = value;
+        assert!(
+            load(&bad)
+                .err()
+                .unwrap()
+                .contains("no matching named event"),
+            "{field}"
+        );
+    }
+}
+
+fn with_archive() -> Json {
+    let mut spec = event_fixture();
+    let stores = spec["infrastructure"]["streamStores"]
+        .as_array_mut()
+        .unwrap();
+    let mut archive = stores[0].clone();
+    archive["view"]["subscription"] = json!({"id":"archive","revision":1});
+    stores.push(archive);
+    spec
+}
+
+#[test]
+fn separate_subscriptions_require_consistent_sources_and_unique_targets() {
+    let spec = with_archive();
+    load(&spec).unwrap();
+    for (path, bad) in [
+        ("/subscription/id", json!("fulfillment/stock-reserved")),
+        ("/subscription/revision", json!(0)),
+        (
+            "/stream/published/1",
+            json!({"id":"fulfillment/reserve","revision":2}),
+        ),
+    ] {
+        let mut bad_spec = spec.clone();
+        *bad_spec["infrastructure"]["streamStores"][2]["view"]
+            .pointer_mut(path)
+            .unwrap() = bad;
+        assert!(load(&bad_spec).is_err(), "{path}");
+    }
+    let mut bad = spec;
+    bad["infrastructure"]["outboxes"] = json!([]);
+    assert!(load(&bad).is_err());
+}
+
+#[test]
+fn page_inboxes_and_producer_logs_have_separate_wire_contracts() {
+    let subject = json!({"id":"line","revision":1});
+    let inbox = json!({"poll":"poll_index","table":"dirty","key":"location"});
+    let outbox = json!({"table":"events","identity":"id","before":"old","after":"new"});
+    let feed = json!({"subject":subject,"config":outbox});
+    let queue = json!({"subject":subject,"config":inbox});
+    type Feed = infra::SourceBinding<infra::Outbox>;
+    type Queue = infra::SourceBinding<infra::PageInbox>;
+    assert!(serde_json::from_value::<Feed>(feed.clone()).is_ok());
+    assert!(serde_json::from_value::<Queue>(queue.clone()).is_ok());
+    assert!(serde_json::from_value::<Queue>(feed.clone()).is_err());
+    assert!(serde_json::from_value::<Feed>(queue).is_err());
+    let mut coupled = feed;
+    coupled["config"]["pages"] = inbox;
+    assert!(serde_json::from_value::<Feed>(coupled).is_err());
+}
+
+#[tokio::test]
+#[ignore = "requires the isolated PostgreSQL fixture in examples/fulfillment/check.py"]
+async fn live_transition_outbox() {
+    let url = std::env::var("COHESIVE_STORAGE_TEST_URL").unwrap();
+    // Publish the same reservation twice within one decision. Payload hashes
+    // or (receipt, type) would conflate these distinct emission positions.
+    let mut fixture = with_archive();
+    let emit = &mut fixture["program"]["entities"][1]["transitions"][0]["body"]["set"][2];
+    *emit = json!({"emit":[emit["emit"][0],emit]});
+    let connect = || load(&fixture).unwrap().connect(&url).unwrap();
+    let db = connect();
+    db.initialize(stock()).await.unwrap();
+    db.verify().await.unwrap();
+    let count = |pool: PgPool| async move {
+        sqlx::query_as::<_, (i64, i64, i64)>(
+            "SELECT (SELECT count(*) FROM cohesive.receipts),
+                    (SELECT count(*) FROM cohesive.stream_events),
+                    (SELECT count(*) FROM cohesive.stream_pending)",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap()
+    };
+
+    // Fail the second publication after the entity and receipt writes.
+    sqlx::query("ALTER TABLE cohesive.stream_events ADD CONSTRAINT fault CHECK (ordinal <> 2)")
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    async fn drain(db: &PostgresApplication) -> Result<Option<Json>> {
+        db.command_once("last", "take", "sku", json!({"quantity":5}))
+            .await
+    }
+    assert!(drain(&db).await.unwrap_err().contains("23514"));
+    assert_eq!(count(db.pool.clone()).await, (0, 0, 0));
+    assert_eq!(
+        db.get("stock", "sku").await.unwrap().unwrap()["available"],
+        5
+    );
+    sqlx::query("ALTER TABLE cohesive.stream_events DROP CONSTRAINT fault")
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    let first = drain(&db).await.unwrap().unwrap();
+    db.pool.close().await;
+    let db = connect();
+    db.verify().await.unwrap();
+    assert_eq!(drain(&db).await.unwrap().unwrap(), first);
+    assert!(
+        db.command_once("last", "take", "sku", json!({"quantity":1}))
+            .await
+            .unwrap_err()
+            .contains("different intent")
+    );
+    assert_eq!(
+        db.command_once("reject", "take", "sku", json!({"quantity":1}))
+            .await
+            .unwrap()
+            .unwrap()["applied"],
+        false
+    );
+    // Three emissions are retained once. Both reservations also belong
+    // to the archive subscriber. A retry must leave five delivery intents.
+    assert_eq!(count(db.pool.clone()).await, (2, 3, 5));
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM cohesive.stream_pending WHERE subscriber='archive'"
+        )
+        .fetch_one(&db.pool)
+        .await
+        .unwrap(),
+        2
+    );
+    assert_eq!(first["emissions"][0], first["emissions"][1]);
+    let facts: Vec<Json> = sqlx::query_scalar(
+        "SELECT payload FROM cohesive.stream_events WHERE instance='last' AND step=-1 ORDER BY ordinal"
+    ).fetch_all(&db.pool).await.unwrap();
+    assert_eq!(Json::Array(facts), first["emissions"]);
+    sqlx::query("ALTER TABLE cohesive.stream_pending SET UNLOGGED")
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    assert!(db.verify().await.unwrap_err().contains("unlogged"));
+}

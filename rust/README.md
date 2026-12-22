@@ -5,6 +5,27 @@ on the Lean semantics from #687. Start with the [examples](../lean/Examples/READ
 or [model roadmap](../lean/ROADMAP.md). The generic Rust host runs without .NET,
 Azure or application-specific Rust code. The [standalone G0 example](examples/fulfillment/)
 uses Lean-defined imports, HTTP routes and PostgreSQL process-step receipts.
+To inspect or run a [pure row computation](../lean/design/Interactions.md#run-a-computation-without-a-channel)
+without a database, export it with `cohesive computation ENTRY FILE` and
+use `cohesive-runtime computation FILE explain` or pipe one row to
+`cohesive-runtime computation FILE eval`. For a [keyed scan](../lean/design/Interactions.md#accumulate-state-by-key)
+use `cohesive-runtime computation FILE step` with an input and the previous
+checkpoint for its key. Durable flows keep that checkpoint in PostgreSQL.
+For [event-time windows](../lean/design/Interactions.md#window-a-scan-by-event-time)
+use `cohesive-runtime computation FILE timeline` with an array of distinct
+inputs and explicit watermark advances. The [PostgreSQL host](RECOVERY.md#advance-an-event-time-watermark)
+commits progress and state eviction atomically for each subscriber.
+
+For a [multiparty conversation](RECOVERY.md#run-a-durable-conversation),
+compile a Lean deployment with `cohesive protocol ENTRY FILE`. The Rust
+host serializes competing decisions and reconstructs each participant’s
+available actions and messages on SQLite or PostgreSQL.
+[Independent participants](RECOVERY.md#run-a-participant-over-http) can stage
+a send offline and synchronize through a role-scoped HTTP exchange.
+An [application-owned participant](RECOVERY.md#commit-an-offer-and-schedule-review)
+can commit its inbox, private command decisions and workflow admissions
+in one local PostgreSQL transaction.
+
 For an ordered collection with optional lookups, compile a
 [rooted mapping](../lean/design/Storage.md#map-one-finite-snapshot) with
 `cohesive mapping ENTRY FILE`. The command `cohesive-runtime mapping FILE`

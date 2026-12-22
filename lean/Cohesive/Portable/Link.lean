@@ -658,6 +658,12 @@ def Application.explainViewLimits (app : Application) (name : String) :
   return limits
 
 private def binding (table : Symbols) (limits : ViewLimits EffectiveLimit) : Endpoint → Except String IR.Application.Endpoint
+  | .streamGet name path view => do
+    unless Get.validPartition name && path.startsWith "/" &&
+        ((path.splitOn "/").drop 1).all Get.validPartition do
+      throw s!"{name}: expected static stream collection path"
+    if table.contains view.target.id then throw s!"{name}: ambiguous stream identity"
+    return .streamGet name path view
   | .materialized name path stored => do
     unless Get.validPartition name && Get.validPath path && !path.contains "//" && !path.endsWith "/" do
       throw s!"{name}: expected one materialized ID in '{path}'"
@@ -742,7 +748,7 @@ private def binding (table : Symbols) (limits : ViewLimits EffectiveLimit) : End
 def IR.Application.Endpoint.routes (endpoint : IR.Application.Endpoint) : List (String × IR.Application.Method × String × List IR.Application.Segment) := match endpoint with
       | .http route => [(route.name, route.method, route.path, route.segments)]
       | .transaction name method path .. => [(name, method, path, IR.Application.Segment.parse path)]
-      | .materialized name path .. | .view name path .. => [(name, .get, path, IR.Application.Segment.parse path)]
+      | .streamGet name path .. | .materialized name path .. | .view name path .. => [(name, .get, path, IR.Application.Segment.parse path)]
       | .admission name path _ policy =>
         [(name, .post, path, IR.Application.Segment.parse path),
          (policy.pollName, .get, policy.pollPath, IR.Application.Segment.parse policy.pollPath)]
@@ -762,7 +768,7 @@ private def bindings (opaqueKeys : Bool) (table : Symbols)
         throw s!"duplicate name or ambiguous route '{name}' at '{path}'"
       routes := (name, verb, parts) :: routes
     match endpoint with
-    | .http .. | .materialized .. | .view .. | .transaction .. | .admission .. => pure ()
+    | .http .. | .streamGet .. | .materialized .. | .view .. | .transaction .. | .admission .. => pure ()
     | .jsonLines method _ =>
       if methods.contains method then throw s!"duplicate JSON Lines method '{method}'"
       methods := methods.insert method
@@ -782,9 +788,10 @@ private def mergeEnums (catalog localEnums : Std.TreeMap String EnumSchema) :
   let (_, merged) ← (localEnums.toList.forM fun (_, e) => IR.useEnum e).run catalog
   return merged
 
-/-- Resolve and validate the complete application without invoking a solver,
-encoding the result or starting a host. Only explicitly bound targets are public. -/
-def Application.lower (app : Application) : Except String IR.Application.Definition := do
+/-- Also check private references against the exact same symbol table as
+public handlers. Checking a dependency does not expose a new endpoint. -/
+def Application.lowerChecking (app : Application) (privateRefs : List Handler) :
+    Except String IR.Application.Definition := do
   let entries ← app.scopedEndpoints
   if app.id.isEmpty || app.revision == 0 || app.revision >= 2^53 ||
       (app.entities.isEmpty && app.queries.isEmpty) || entries.isEmpty then
@@ -853,11 +860,12 @@ def Application.lower (app : Application) : Except String IR.Application.Definit
     result ← register result (workflowSymbol doc)
     workflows := workflows.push doc
   checkChildren result dependencies
+  for ref in privateRefs do discard (handlerOperation result ref ())
   if !app.repository.receipts && entries.any (·.1 matches .transaction ..) then
     throw "HTTP transactions require a receipt repository"
   if !app.repository.receipts && entries.any (·.1 matches .asyncWorkflow ..) then
     throw "workflow HTTP admission requires a receipt repository"
-  if !app.repository.receipts && entries.any (·.1 matches .materialized ..) then
+  if !app.repository.receipts && entries.any (fun e => (e.1 matches .materialized ..) || (e.1 matches .streamGet ..)) then
     throw "materialized reads require a receipt repository"
   if !app.repository.receipts && entries.any (·.1 matches .view ..) then
     throw "HTTP views require a receipt repository"
@@ -865,6 +873,11 @@ def Application.lower (app : Application) : Except String IR.Application.Definit
     throw "HTTP actions require a receipt repository"
   return ⟨⟨app.id, app.revision⟩, app.partition, app.repository, entities, queries, workflows,
     ← bindings app.repository.receipts result entries⟩
+
+/-- Resolve and validate the complete application without invoking a solver,
+encoding the result or starting a host. Only explicitly bound targets are public. -/
+def Application.lower (app : Application) : Except String IR.Application.Definition :=
+  app.lowerChecking []
 
 /-- Check exact declarations, seeds, initializers, workflow contracts and
 route conflicts without a solver. Export additionally verifies transitions.

@@ -134,6 +134,8 @@ structure ViewPolicy where
 inductive Endpoint where
   /-- A point GET with an exact stored-result requirement. -/
   | materialized (name path : String) (view : Materialization)
+  /-- An ordered occurrence collection linked at deployment. -/
+  | streamGet (name path : String) (view : Storage.StreamView)
   /-- Named route, including command response policy when applicable. -/
   | http (route : Http)
   /-- A read-only projection of an exact catalog query. -/
@@ -149,6 +151,7 @@ inductive Endpoint where
 
 /-- Exact operation exposed by this endpoint. -/
 def Endpoint.target : Endpoint → Ref
+  | .streamGet _ _ m => m.target
   | .materialized _ _ m => m.projection.target
   | .http route => route.operation.target
   | .transaction _ _ _ target _ _ => target
@@ -202,5 +205,35 @@ structure Definition where
   workflows : Array Process.Document
   /-- Public protocol bindings in authoring order. -/
   endpoints : Array Endpoint
+
+private def validStreamRef (ref : Ref) : Bool :=
+  !ref.id.isEmpty && !ref.id.contains '\x00' && 0 < ref.revision && ref.revision < 2^53
+
+/-- Check a stream against the exact published contract, including its
+payload schema and optional producer. An update can come from an external
+table, so only deployment can establish availability of that source. -/
+def Definition.checkStream (app : Definition) (source : Storage.Stream) : Except String Unit := do
+  unless validStreamRef source.target do throw s!"invalid stream '{source.target.id}'"
+  match source with
+  | .changes c => throw s!"{c.target.id}: complete changes require a maintenance subscription"
+  | .published event producer =>
+    unless app.entities.any (fun group => group.transitions.any fun t =>
+        let doc := t.document
+        producer.all (· == doc.target) && match doc.definition.outputs with
+          | .closed (.named specs) _ => specs.contains event
+          | _ => false) do
+      throw s!"{event.id}: no matching named event contract and producer"
+  | .updates stream =>
+    let labels := "id" :: stream.columns.map (·.label)
+    unless validStreamRef stream.subject && !stream.columns.isEmpty && labels.all Get.validPartition &&
+        labels.eraseDups == labels do
+      throw s!"{stream.target.id}: expected a versioned source and distinct projection labels excluding id"
+
+/-- Check the independent consumer identity in addition to its source. -/
+def Definition.checkSubscription (app : Definition) (view : Storage.StreamView) : Except String Unit := do
+  let ref := view.target
+  unless validStreamRef ref do
+    throw s!"invalid subscription '{ref.id}'"
+  app.checkStream view.stream
 
 end Cohesive.Portable.IR.Application

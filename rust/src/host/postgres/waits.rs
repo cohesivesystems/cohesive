@@ -7,10 +7,15 @@ use sqlx::types::Json as Payload;
 /// Address one signal wait, including its exact semantic contract revision.
 #[derive(Debug, PartialEq, Eq, serde::Serialize)]
 pub struct SignalRegistration {
+    /// Exact open wait address.
     pub registration: String,
+    /// Nominal signal contract.
     pub contract: String,
+    /// Exact contract revision.
     pub revision: u64,
+    /// Absolute deadline in Unix milliseconds.
     pub due_ms: i64,
+    /// Result of the immutable input guard.
     pub enabled: bool,
 }
 
@@ -117,10 +122,59 @@ impl PostgresApplication {
         contract: (&str, u64),
         delivery: &str,
     ) -> Result<()> {
+        let turn = Notice {
+            app: self,
+            instance,
+            registration,
+            contract,
+            delivery,
+        };
+        crate::host::execution::execute(&self.pool, &turn).await?;
+        Ok(())
+    }
+}
+
+struct Notice<'a> {
+    app: &'a PostgresApplication,
+    instance: &'a str,
+    registration: &'a str,
+    contract: (&'a str, u64),
+    delivery: &'a str,
+}
+
+impl crate::host::execution::Computation<PgPool> for Notice<'_> {
+    type Output = ();
+    async fn compute(
+        &self,
+        _: &mut (),
+        tx: &mut Transaction<'static, Postgres>,
+    ) -> Result<Option<()>> {
+        let Self {
+            app,
+            instance,
+            registration,
+            contract,
+            delivery,
+        } = *self;
+        app.deliver_signal_in(tx, instance, registration, contract, delivery)
+            .await?;
+        Ok(Some(()))
+    }
+}
+
+impl PostgresApplication {
+    // A participant may also supply its own channel transaction.
+    pub(super) async fn deliver_signal_in(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        instance: &str,
+        registration: &str,
+        contract: (&str, u64),
+        delivery: &str,
+    ) -> Result<()> {
         if !opaque(delivery) || delivery.len() > 256 {
             return Err("invalid delivery identity".into());
         }
-        let mut tx = self.pool.begin().await.map_err(database)?;
         let select = "SELECT event,enabled,delivery_id,resolution FROM cohesive.effect_outbox q
             CROSS JOIN cohesive.effect_binding WHERE model=$1 AND instance=$2 AND effect=$3
             AND ordinal=0 AND due_ms IS NOT NULL AND enabled IS NOT NULL FOR UPDATE OF q";
@@ -134,7 +188,7 @@ impl PostgresApplication {
             .bind(&self.app.revision)
             .bind(instance)
             .bind(registration)
-            .fetch_optional(&mut *tx)
+            .fetch_optional(&mut **tx)
             .await
             .map_err(database)?;
         let Some((Payload(wait), true, prior, resolution)) = row else {
@@ -151,7 +205,7 @@ impl PostgresApplication {
         if expected.effect_contract() != contract {
             return Err("wrong signal contract".into());
         }
-        let now = now_ms(&mut tx).await?;
+        let now = now_ms(tx).await?;
         if let Some(Payload(saved)) = resolution {
             if let WaitObservation::Delivered { at, .. } = &saved
                 && prior.as_deref() == Some(delivery)
@@ -177,12 +231,12 @@ impl PostgresApplication {
         .bind(registration)
         .bind(Payload(observation))
         .bind(delivery)
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await
         .map_err(database)?;
         if updated.rows_affected() != 1 {
             return Err("stale registration".into());
         }
-        tx.commit().await.map_err(database)
+        Ok(())
     }
 }

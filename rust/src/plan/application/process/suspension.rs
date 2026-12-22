@@ -32,6 +32,7 @@ impl Prepared {
                     } => calls.push((contract, Some((schema, &self.input, yes.reply.as_ref())))),
                     External::Publish { contract, .. } => calls.push((contract, None)),
                     External::Transfer(_)
+                    | External::Send { .. }
                     | External::Reply(_)
                     | External::Match(_)
                     | External::Wait { .. }
@@ -51,6 +52,12 @@ pub(super) enum External {
     Transfer(String),
     Match(selection::Plan),
     Reply(inbound::Reply),
+    Send {
+        contract: Target,
+        address: usize,
+        payload: String,
+        next: String,
+    },
     Partitions(Box<partitions::Plan>),
     Repeat(Box<recurrence::Plan>),
     Wait {
@@ -77,6 +84,29 @@ impl External {
     // Reuse child wait validation for deadlines, priority and duplicate policy.
     pub(super) fn wait(input: &Shape, flow: Flow) -> Check<Self> {
         match flow {
+            Flow::SendSignal {
+                contract,
+                target,
+                payload,
+                next,
+            } => {
+                check_target(&contract)?;
+                let [field] = target.fields.as_slice() else {
+                    return Err("expected direct registration field".into());
+                };
+                if target.binding != "input" || !payload.fields.is_empty() || next.output.is_some()
+                {
+                    return Err("expected registration and whole bound signal record".into());
+                }
+                let (address, kind) = input.resolve(field)?;
+                expect(kind, Kind::Text)?;
+                Ok(Self::Send {
+                    contract,
+                    address,
+                    payload: payload.binding,
+                    next: next.target,
+                })
+            }
             Flow::Timer { due_at, next } => Ok(Self::Wait {
                 plan: Wait::timer(input, due_at, next)?,
                 guard: None,
@@ -279,6 +309,13 @@ pub(super) fn validate(
                         return Err("recurrence must own the serial entry".into());
                     }
                     External::Match(plan) => plan.link(&available, &mut catalog, follow)?,
+                    External::Send { payload, next, .. } => {
+                        let (Kind::Object(shape), _, _) = available.resolve(payload)? else {
+                            return Err("expected bound signal record".into());
+                        };
+                        shape.validate_reply(1)?;
+                        follow(next, available)?;
+                    }
                     External::Reply(reply) => {
                         reply.discharge(&mut available)?;
                         follow(&reply.next, available)?;
@@ -356,6 +393,7 @@ impl<'a> Request<'a> {
                 }
                 Node::External(effect) => match effect.as_ref() {
                     External::Transfer(target) => follow(target, earliest),
+                    External::Send { next, .. } => follow(next, earliest),
                     External::Reply(reply) => follow(&reply.next, earliest),
                     External::Partitions(plan) => {
                         follow(&plan.completed, earliest);
@@ -480,6 +518,41 @@ impl<'a> Request<'a> {
                         .enter(plan, &self.program.steps, &mut frame)
                         .map_err(invalid)?;
                     node = &self.program.blocks[target];
+                    continue;
+                }
+                External::Send {
+                    contract,
+                    address,
+                    payload,
+                    next,
+                } => {
+                    let Value::Text(registration) = &self.input[*address] else {
+                        unreachable!()
+                    };
+                    let (Kind::Object(shape), _, Value::Object(row)) =
+                        frame.results.resolve(payload).map_err(invalid)?
+                    else {
+                        return Err(invalid("missing signal record".into()));
+                    };
+                    let payload = inbound::record(shape, row).map_err(invalid)?;
+                    let signal = Signal {
+                        registration: registration.clone(),
+                        contract: contract.clone(),
+                        shape: *shape.clone(),
+                        payload,
+                    };
+                    let Some(((prefix, Saved::Send(prior)), rest)) = journal.saved.split_first()
+                    else {
+                        if !journal.saved.is_empty() {
+                            return Err(invalid("expected signal handoff".into()));
+                        }
+                        return Ok(Activation::Send(Box::new(signal)));
+                    };
+                    if *prefix != (journal.position)() || **prior != signal {
+                        return Err(invalid("divergent signal history".into()));
+                    }
+                    journal.saved = rest;
+                    node = &self.program.blocks[next];
                     continue;
                 }
                 External::Reply(reply) => {
@@ -645,7 +718,18 @@ impl<'a> Request<'a> {
 }
 
 #[cfg(all(feature = "databases", unix))]
+#[derive(Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Signal {
+    pub(crate) registration: String,
+    pub(crate) contract: Target,
+    pub(crate) shape: Shape,
+    pub(crate) payload: Json,
+}
+
+#[cfg(all(feature = "databases", unix))]
 pub(crate) enum Activation<'a> {
+    Send(Box<Signal>),
     Children(Box<ChildRound>),
     Yield,
     Repeat(Json),
@@ -658,6 +742,7 @@ pub(crate) enum Activation<'a> {
 
 #[cfg(all(feature = "databases", unix))]
 pub(crate) enum Saved {
+    Send(Box<Signal>),
     Repeat(Json),
     Call(Box<Pending>, Observation),
     Match(MatchPlan, String, Snapshot),

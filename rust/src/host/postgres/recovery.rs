@@ -324,6 +324,37 @@ impl PostgresApplication {
         if !self.automatic_recovery() || !opaque(request) {
             return Err("expected durable deployment and nonempty request identity".into());
         }
+        let mut tx = self.pool.begin().await.map_err(database)?;
+        // Scope public keys separately when this store also admits private
+        // flows. Adding/removing flows changes the installation pin.
+        let external;
+        let request = if self
+            .deployment
+            .as_ref()
+            .is_some_and(|b| !b.flows.is_empty() || b.participant.is_some())
+        {
+            external = format!("public:{request}");
+            &external
+        } else {
+            request
+        };
+        let admission = self
+            .admit_in(&mut tx, operation, method, request, input)
+            .await?;
+        tx.commit().await.map_err(database)?;
+        Ok(admission)
+    }
+
+    /// Join an existing delivery transaction. Both callers validate the
+    /// exact workflow input first and share the same retained capacity.
+    pub(super) async fn admit_in(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        operation: usize,
+        method: &str,
+        request: &str,
+        input: Json,
+    ) -> Result<Admission> {
         let Action::Workflow(w) = &self.app.ops[operation].action else {
             return Err("expected workflow".into());
         };
@@ -334,7 +365,7 @@ impl PostgresApplication {
                 "SELECT EXISTS(SELECT FROM cohesive.effect_binding WHERE model=$1)",
             )
             .bind(&self.app.revision)
-            .fetch_one(&self.pool)
+            .fetch_one(&mut **tx)
             .await
             .map_err(database)?;
             if !bound {
@@ -348,19 +379,18 @@ impl PostgresApplication {
             .infrastructure
             .admission
             .capacity;
-        let mut tx = self.pool.begin().await.map_err(database)?;
         // Serialize admission alone on the singleton deployment row. At Read
         // Committed the next statement sees a preceding admitter's commit.
         // A bounded scan avoids imposing a B-tree key size on HTTP IDs.
         sqlx::query_scalar::<_, Json>("SELECT pin FROM cohesive.deployment FOR UPDATE")
-            .fetch_one(&mut *tx)
+            .fetch_one(&mut **tx)
             .await
             .map_err(database)?;
         let prior: Option<(String, String, Json)> = sqlx::query_as(
             "SELECT instance,workflow,input FROM cohesive.invocations WHERE request_id=$1",
         )
         .bind(request)
-        .fetch_optional(&mut *tx)
+        .fetch_optional(&mut **tx)
         .await
         .map_err(database)?;
         let admission = if let Some((id, workflow, args)) = prior {
@@ -372,7 +402,7 @@ impl PostgresApplication {
         } else {
             #[cfg(unix)]
             if let Some(hi) = _bound.last_deadline()? {
-                let now = super::waits::now_ms(&mut tx).await?;
+                let now = super::waits::now_ms(tx).await?;
                 if hi > now + 86_400_000 {
                     return Err("deadline must be positive and within 24 hours".into());
                 }
@@ -380,7 +410,7 @@ impl PostgresApplication {
             let used: i64 = sqlx::query_scalar(
                 "SELECT count(*) FROM cohesive.invocations WHERE request_id<>''",
             )
-            .fetch_one(&mut *tx)
+            .fetch_one(&mut **tx)
             .await
             .map_err(database)?;
             if used as u64 >= capacity {
@@ -394,13 +424,12 @@ impl PostgresApplication {
                 .bind(method)
                 .bind(input)
                 .bind(request)
-                .fetch_one(&mut *tx)
+                .fetch_one(&mut **tx)
                 .await
                 .map_err(database)?;
                 Admission::Accepted(id)
             }
         };
-        tx.commit().await.map_err(database)?;
         Ok(admission)
     }
 
@@ -480,6 +509,9 @@ impl PostgresApplication {
                         }
                         Saved::Repeat(action)
                     }
+                    None if work == "sendSignal" => {
+                        Saved::Send(serde_json::from_value(action).map_err(|e| e.to_string())?)
+                    }
                     None if work == "inboundReply" => Saved::Reply(action),
                     None if work.get("awaitMatch").is_some() => Saved::Match(
                         serde_json::from_value(work["awaitMatch"].take())
@@ -518,36 +550,21 @@ impl PostgresApplication {
                 Box::pin(self.drive_children(instance, replay, &round)).await?;
                 Ok(None)
             }
-            Ok(cut @ (Activation::Repeat(_) | Activation::Reply(_))) => {
-                let (event, checkpoint) = match cut {
-                    Activation::Repeat(value) => ("repeatAcrossActivation", value),
-                    Activation::Reply(envelope) => ("inboundReply", envelope),
-                    _ => unreachable!(),
-                };
+            Ok(cut @ (Activation::Repeat(_) | Activation::Reply(_) | Activation::Send(_))) => {
+                use super::selection::Publication;
                 if position() < replay.saved.len() {
                     return Err(TaskError::Deferred(
                         "workflow observation past internal cut".into(),
                     ));
                 }
-                // A completed internal cut is immediately runnable on the next
-                // dispatch. It can never be claimed by an external worker.
-                let insert = "INSERT INTO cohesive.effect_outbox
-                    (instance,step,ordinal,event,history_index,resolution,done,ready_at)
-                    SELECT instance,$2,0,to_jsonb($5::text),$3,$4,true,NULL
-                    FROM cohesive.invocations WHERE instance=$1 AND outcome IS NULL AND NOT failed
-                    AND jsonb_array_length(history)=$3::bigint ON CONFLICT DO NOTHING";
-                let written = sqlx::query(insert)
-                    .bind(instance)
-                    .bind(effects.len() as i64)
-                    .bind(position() as i64)
-                    .bind(Payload(checkpoint))
-                    .bind(event)
-                    .execute(&self.pool)
-                    .await
-                    .map_err(database)?;
-                if written.rows_affected() != 1 {
-                    return Err(TaskError::Deferred("concurrent internal cut".into()));
-                }
+                let publication = match &cut {
+                    Activation::Repeat(value) => Publication::Repeat(value),
+                    Activation::Reply(envelope) => Publication::Reply(envelope),
+                    Activation::Send(signal) => Publication::Signal(signal),
+                    _ => unreachable!(),
+                };
+                self.publish_step(instance, effects.len(), position(), publication)
+                    .await?;
                 Ok(None)
             }
             Ok(Activation::Match(plan)) => {
@@ -669,12 +686,26 @@ impl PostgresApplication {
         };
         // Resolve only the exact recorded binding. HTTP does not require
         // a JSON Lines alias. The linker rejects dispatch-key collisions.
-        let slot = self
-            .app
-            .routes
-            .iter()
-            .find(|r| !r.get && r.admission().is_some_and(|p| p.key == method))
-            .map_or_else(|| self.app.method(&method), |r| Ok(r.operation))?;
+        let slot = if let Some(flow) = self
+            .deployment
+            .as_ref()
+            .and_then(|b| b.workflow_flow(&method))
+        {
+            flow.sink.operation
+        } else if let Some(slot) = self
+            .deployment
+            .as_ref()
+            .and_then(|b| b.participant.as_ref())
+            .and_then(|p| p.workflow(&method))
+        {
+            slot
+        } else {
+            self.app
+                .routes
+                .iter()
+                .find(|r| !r.get && r.admission().is_some_and(|p| p.key == method))
+                .map_or_else(|| self.app.method(&method), |r| Ok(r.operation))?
+        };
         let Action::Workflow(w) = &self.app.ops[slot].action else {
             return Err("missing durable workflow".into());
         };

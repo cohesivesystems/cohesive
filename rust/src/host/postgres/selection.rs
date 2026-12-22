@@ -1,10 +1,62 @@
 //! The ordinal-zero row is both a bounded inbox and a durable decision.
 //! Taking its lock closes the activation snapshot to concurrent arrivals.
 use super::*;
-use crate::plan::application::{MatchPlan, Snapshot};
+use crate::host::execution::{self, Computation};
+use crate::plan::application::{MatchPlan, Signal, Snapshot};
 use sqlx::types::Json as Payload;
 
+/// One declared message port on a currently open registration. Guards
+/// and arbitration are evaluated at the receiver under its publication lock.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct WorkflowDestination {
+    /// Exact open wait address.
+    pub registration: String,
+    /// Stable clause identity.
+    pub clause: String,
+    /// Nominal input contract.
+    pub contract: String,
+    /// Exact contract revision.
+    pub revision: u64,
+    /// Ordered record layout accepted by this port.
+    pub payload: Json,
+    /// Whether winning creates a reply obligation.
+    pub requires_reply: bool,
+}
+
 impl PostgresApplication {
+    /// Inspect the typed channel destinations of a waiting workflow.
+    /// # Errors
+    /// Returns a storage error for invalid or unreadable registrations.
+    pub async fn workflow_destinations(&self, instance: &str) -> Result<Vec<WorkflowDestination>> {
+        let row = sqlx::query_as::<_, (String, Payload<MatchPlan>)>(
+            "SELECT effect,event->'awaitMatch' FROM cohesive.effect_outbox q
+             JOIN cohesive.invocations i ON i.instance=q.instance CROSS JOIN cohesive.effect_binding
+             WHERE model=$1 AND q.instance=$2 AND ordinal=0 AND NOT done AND event ? 'awaitMatch'
+             AND i.cancel_state='none' AND i.outcome IS NULL AND NOT i.failed",
+        )
+        .bind(&self.app.revision)
+        .bind(instance)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(database)?;
+        let Some((registration, Payload(plan))) = row else {
+            return Ok(vec![]);
+        };
+        Ok(plan
+            .destinations()
+            .map(
+                |(clause, (contract, revision), shape, requires_reply)| WorkflowDestination {
+                    registration: registration.clone(),
+                    clause: clause.into(),
+                    contract: contract.into(),
+                    revision,
+                    payload: json!(shape),
+                    requires_reply,
+                },
+            )
+            .collect())
+    }
+
     pub(super) async fn register_match(
         &self,
         instance: &str,
@@ -61,37 +113,39 @@ impl PostgresApplication {
         if !opaque(emission) || emission.len() > 256 {
             return Err("invalid emission ID".into());
         }
-        let mut tx = self.pool.begin().await.map_err(database)?;
-        let select = "SELECT event->'awaitMatch',resolution,done FROM cohesive.effect_outbox q
-            CROSS JOIN cohesive.effect_binding WHERE model=$1 AND instance=$2 AND effect=$3
-            AND ordinal=0 AND event ? 'awaitMatch' FOR UPDATE OF q";
-        let row: Option<(Payload<MatchPlan>, Option<Payload<Snapshot>>, bool)> =
-            sqlx::query_as(select)
-                .bind(&self.app.revision)
-                .bind(instance)
-                .bind(registration)
-                .fetch_optional(&mut *tx)
-                .await
-                .map_err(database)?;
-        let Some((Payload(plan), prior, done)) = row else {
-            return Err("missing await registration".into());
+        let delivery = Delivery {
+            app: self,
+            instance: Some(instance),
+            registration,
+            contract,
+            emission,
+            payload: &payload,
+            signal: None,
         };
-        let mut snapshot = prior.map(|v| v.0).unwrap_or_default();
-        if done != snapshot.settled() {
-            return Err("inactive registration".into());
-        }
-        let now = waits::now_ms(&mut tx).await?;
-        let status = plan.deliver(&mut snapshot, now, contract, emission, payload)?;
-        if !done {
-            sqlx::query("UPDATE cohesive.effect_outbox SET resolution=$2 WHERE effect=$1")
-                .bind(registration)
-                .bind(Payload(snapshot))
-                .execute(&mut *tx)
-                .await
-                .map_err(database)?;
-        }
-        tx.commit().await.map_err(database)?;
-        Ok(status)
+        execution::execute(&self.pool, &delivery)
+            .await?
+            .1
+            .ok_or_else(|| "interaction rejected by registration".into())
+    }
+
+    pub(super) async fn publish_step(
+        &self,
+        instance: &str,
+        step: usize,
+        prefix: usize,
+        publication: Publication<'_>,
+    ) -> TaskResult<()> {
+        let turn = Publish {
+            app: self,
+            instance,
+            step,
+            prefix,
+            publication,
+        };
+        execution::execute(&self.pool, &turn)
+            .await?
+            .1
+            .ok_or_else(|| TaskError::Terminal("signal destination rejected delivery".into()))
     }
 
     /// Read a durable response by the exact registration and request emission.
@@ -148,5 +202,144 @@ impl PostgresApplication {
             .map_err(database)?;
         }
         Ok(())
+    }
+}
+
+// The registration is the address. External delivery additionally pins the
+// instance. Internal senders carry the exact admitted layout and signal role.
+pub(super) struct Delivery<'a> {
+    app: &'a PostgresApplication,
+    instance: Option<&'a str>,
+    registration: &'a str,
+    contract: (&'a str, u64),
+    emission: &'a str,
+    payload: &'a Json,
+    signal: Option<&'a Signal>,
+}
+impl<'a> Delivery<'a> {
+    pub(super) fn signal(
+        app: &'a PostgresApplication,
+        instance: Option<&'a str>,
+        s: &'a Signal,
+        emission: &'a str,
+    ) -> Self {
+        Self {
+            app,
+            instance,
+            registration: &s.registration,
+            contract: s.contract.effect_contract(),
+            emission,
+            payload: &s.payload,
+            signal: Some(s),
+        }
+    }
+}
+
+impl Computation<PgPool> for Delivery<'_> {
+    type Output = &'static str;
+    async fn compute(
+        &self,
+        _: &mut (),
+        tx: &mut Transaction<'static, Postgres>,
+    ) -> Result<Option<Self::Output>> {
+        let select = "SELECT event->'awaitMatch',resolution,done FROM cohesive.effect_outbox q
+            JOIN cohesive.invocations i ON i.instance=q.instance CROSS JOIN cohesive.effect_binding
+            WHERE model=$1 AND ($2::text IS NULL OR q.instance=$2) AND effect=$3
+            AND ordinal=0 AND event ? 'awaitMatch'
+            AND (done OR (i.cancel_state='none' AND NOT i.failed AND i.outcome IS NULL))
+            FOR UPDATE OF q,i";
+        let row: Option<(Payload<MatchPlan>, Option<Payload<Snapshot>>, bool)> =
+            sqlx::query_as(select)
+                .bind(&self.app.app.revision)
+                .bind(self.instance)
+                .bind(self.registration)
+                .fetch_optional(&mut **tx)
+                .await
+                .map_err(database)?;
+        let Some((Payload(plan), prior, done)) = row else {
+            return Ok(None);
+        };
+        if self.signal.is_some_and(|s| done || !plan.accepts_signal(s)) {
+            return Ok(None);
+        }
+        let mut snapshot = prior.map(|v| v.0).unwrap_or_default();
+        if done != snapshot.settled() {
+            return Ok(None);
+        }
+        let now = waits::now_ms(tx).await?;
+        let Ok(status) = plan.deliver(
+            &mut snapshot,
+            now,
+            self.contract,
+            self.emission,
+            self.payload.clone(),
+        ) else {
+            return Ok(None);
+        };
+        if !done {
+            sqlx::query("UPDATE cohesive.effect_outbox SET resolution=$2 WHERE effect=$1")
+                .bind(self.registration)
+                .bind(Payload(snapshot))
+                .execute(&mut **tx)
+                .await
+                .map_err(database)?;
+        }
+        Ok(Some(status))
+    }
+}
+
+pub(super) enum Publication<'a> {
+    Repeat(&'a Json),
+    Reply(&'a Json),
+    Signal(&'a Signal),
+}
+struct Publish<'a> {
+    app: &'a PostgresApplication,
+    instance: &'a str,
+    step: usize,
+    prefix: usize,
+    publication: Publication<'a>,
+}
+impl Computation<PgPool> for Publish<'_> {
+    type Output = ();
+    async fn compute(
+        &self,
+        state: &mut (),
+        tx: &mut Transaction<'static, Postgres>,
+    ) -> Result<Option<()>> {
+        let (event, value) = match self.publication {
+            Publication::Repeat(value) => ("repeatAcrossActivation", value.clone()),
+            Publication::Reply(value) => ("inboundReply", value.clone()),
+            Publication::Signal(signal) => (
+                "sendSignal",
+                serde_json::to_value(signal).map_err(|e| e.to_string())?,
+            ),
+        };
+        // Insert the sender receipt under its unique journal position before
+        // delivery. A rejected destination returns None and the driver drops
+        // the transaction. No nested transaction or external acknowledgement.
+        let insert = "INSERT INTO cohesive.effect_outbox
+            (instance,step,ordinal,event,history_index,resolution,done,ready_at)
+            SELECT instance,$2,0,to_jsonb($5::text),$3,$4,true,NULL
+            FROM cohesive.invocations WHERE instance=$1 AND outcome IS NULL AND NOT failed
+            AND cancel_state='none' AND jsonb_array_length(history)=$3::bigint FOR UPDATE
+            ON CONFLICT DO NOTHING RETURNING effect";
+        let emission: String = sqlx::query_scalar(insert)
+            .bind(self.instance)
+            .bind(self.step as i64)
+            .bind(self.prefix as i64)
+            .bind(value)
+            .bind(event)
+            .fetch_optional(&mut **tx)
+            .await
+            .map_err(database)?
+            .ok_or("concurrent workflow publication")?;
+        if let Publication::Signal(s) = self.publication {
+            let delivery = Delivery::signal(self.app, None, s, &emission);
+            if delivery.compute(state, tx).await?.is_none() {
+                return Ok(None);
+            }
+        }
+        Ok(Some(()))
     }
 }

@@ -262,6 +262,28 @@ mod runtime {
     }
 
     impl Bound {
+        pub(crate) fn destinations(
+            &self,
+        ) -> impl Iterator<Item = (&str, (&str, u64), &Shape, bool)> {
+            self.branches.iter().filter_map(|b| match &b.source {
+                Source::Timer(_) => None,
+                Source::Signal {
+                    contract, shape, ..
+                } => Some((
+                    b.id.as_str(),
+                    contract.effect_contract(),
+                    shape,
+                    b.family.is_some(),
+                )),
+            })
+        }
+
+        // A one-way sender cannot accidentally accept a request obligation.
+        pub(crate) fn accepts_signal(&self, signal: &Signal) -> bool {
+            self.branches.iter().any(|b| b.family.is_none() && matches!(&b.source,
+                Source::Signal{contract,shape,..} if contract==&signal.contract && shape==&signal.shape))
+        }
+
         pub(crate) fn due(&self) -> i64 {
             self.branches
                 .iter()

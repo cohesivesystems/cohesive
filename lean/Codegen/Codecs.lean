@@ -1,7 +1,8 @@
+import Cohesive.Protocol.Mailbox
 import Lean
 import Cohesive.Deployment
 import Cohesive.IndexAdvice
-import Cohesive.Relations.Rooted
+import Cohesive.Adapters.ChangeFeed
 import Cohesive.Portable.FrameWire
 import Cohesive.Portable.RuntimeWire
 import Cohesive.Portable.RuntimeStatus
@@ -30,11 +31,15 @@ private def names : List Name :=
    ``Wire.Kind, ``Wire.Layout, ``Cohesive.EnumSchema, ``Cohesive.Bounds,
    ``Cohesive.Refinement, ``Wire.Refinements, ``Wire.Entity, ``Wire.Reference,
    ``Wire.Domain, ``Wire.Read, ``Wire.Expr, ``Wire.Outputs, ``Wire.Emission,
+   ``Wire.Selection, ``Wire.Tumbling, ``Wire.KeyedScan, ``Wire.ComputationSpec, ``Wire.ScanCheckpoint, ``Wire.ScanRequest, ``Wire.ScanResult,
+   ``Wire.WindowUpdate, ``Wire.WindowResult,
    ``Wire.Body, ``Transition.Trigger, ``Wire.Substitution, ``Wire.Test, ``Wire.Rule,
    ``Wire.Validation, ``Cohesive.Catalog.Direction, ``Cohesive.Catalog.PageColumn, ``Cohesive.Catalog.Page,
    ``Wire.Relational.Mode, ``Wire.Relational.Measure, ``Wire.Relational.Node,
    ``Wire.MappingSource, ``Wire.MappingLookup, ``Wire.MappingChildren,
-   ``Wire.PageError, ``Wire.PagePosition, ``Wire.HttpPage, ``Wire.RootedSpec, ``Wire.RootedBackfill, ``Wire.UpdateSpec,
+   ``Wire.PageError, ``Wire.PagePosition, ``Wire.HttpPage, ``Wire.RootedSpec,
+   ``Wire.MigrationIdentity, ``Wire.SchemaMapping, ``Wire.MigrationSpec, ``Wire.MigrationPin, ``Wire.MigrationStatus,
+   ``Wire.RootedBackfill, ``Wire.UpdateSpec,
    ``Wire.Relational.QuerySpec, ``Isolation, ``Concurrency, ``Process.WorkflowDurability, ``Repository, ``Application.SubjectCondition, ``Wire.SharedState, ``Wire.OperationSpec,
    ``Application.Method, ``Application.Status, ``Application.RequestBody, ``ErrorBody, ``Application.AdmissionPolicy,
    ``Traversal, ``Selector, ``Application.ViewPolicy, ``Wire.Endpoint, ``Wire.ModuleSpec, ``Wire.ApplicationSpec, ``Wire.ApplicationPayload]
@@ -86,16 +91,26 @@ private def placementNames : List Name :=
 -- Native dispatch, portable evaluation and the browser ABI share payload
 -- schemas. Generate only the envelopes each profile can consume.
 private def dispatchNames : List Name :=
-  [``Wire.Runtime.Message, ``Wire.Runtime.LineReply, ``Wire.Runtime.ProblemCode, ``Wire.Runtime.Problem,
+  [``Wire.Runtime.AdapterProfile, ``Wire.Runtime.AdapterSelection,
+   ``Wire.Runtime.Message, ``Wire.Runtime.LineReply, ``Wire.Runtime.ProblemCode, ``Wire.Runtime.Problem,
    ``Wire.Runtime.Created, ``Wire.Runtime.CommandResult, ``Wire.Runtime.Rejection,
    ``Wire.Runtime.WorkflowResult, ``Wire.Runtime.QueryRequest, ``Wire.Runtime.RootedChange,
-   ``Wire.Runtime.RootedImpact]
+   ``Wire.Runtime.RootedImpact, ``Wire.Runtime.SyncPage, ``Wire.Runtime.SyncReplay,
+   ``Wire.Runtime.SyncStep, ``Wire.Runtime.SyncResult]
 
 private def browserNames : List Name := [``Wire.Runtime.Preview, ``Wire.Runtime.Validated]
 
 private def pageNames : List Name :=
   [``Wire.Runtime.PageInfo, ``Wire.Runtime.CursorPage, ``Wire.Runtime.RootedCheckpoint,
-   ``Wire.Runtime.RootedStatus]
+   ``Wire.Runtime.RootedStatus, ``Wire.Runtime.SourceSettlement, ``Wire.Runtime.MaintenanceGraph,
+   ``Wire.Runtime.Subscription, ``Wire.Runtime.PublicationGuarantee,
+   ``Wire.Runtime.PublicationCapabilities, ``Wire.Runtime.PublicationBinding, ``Wire.Runtime.SubscriptionStore,
+   ``Wire.Runtime.FeedGuarantee, ``Wire.Runtime.FeedRequirements, ``Wire.Runtime.FeedDelivery,
+   ``Wire.Runtime.FeedCapabilities,
+   ``Cohesive.Postgres.LogicalReplication, ``Wire.Runtime.FeedPlacement, ``Wire.Runtime.ChangeFeedBinding,
+   ``Wire.Runtime.SubscriptionSource, ``Wire.Runtime.ChangeFeedCursor,
+   ``Wire.Runtime.SubscriptionPlacement, ``Wire.Runtime.SubscriptionDeployment,
+   ``Wire.Runtime.SubscriptionState]
 
 private def runtimeNames : List Name := dispatchNames ++ browserNames ++ pageNames ++
   [``Wire.Runtime.InputCode, ``Wire.Runtime.IssueCode, ``Wire.Runtime.Issue, ``Wire.Runtime.Issues, ``Wire.Runtime.NamedEvent, ``Wire.Runtime.Address, ``Wire.Runtime.Decision,
@@ -118,9 +133,20 @@ private def infraNames : List Name :=
    ``Cohesive.Infra.AcceptAdmissionLoss, ``Cohesive.Infra.Admission,
    ``Cohesive.Storage.Freshness, ``Cohesive.Storage.Maintenance, ``Cohesive.Infra.PublicationPlan, ``Cohesive.Infra.MaterializedTable,
    ``Cohesive.Infra.MaterializedGet, ``Cohesive.Infra.BackfillPlan, ``Cohesive.Infra.BatchRate, ``Cohesive.Infra.BatchState, ``Cohesive.Infra.BatchStatus,
-   ``Cohesive.Infra.Infrastructure, ``Cohesive.Infra.DeploymentSpec, ``Cohesive.Infra.Gap]
+   ``Cohesive.Infra.PagePublication, ``Cohesive.Storage.ChangeImage, ``Cohesive.Storage.ChangeColumn,
+   ``Cohesive.Storage.UpdateProjection, ``Cohesive.Storage.Stream, ``Cohesive.Storage.StreamView, ``Cohesive.Infra.StreamStore,
+   ``Cohesive.Infra.PageInbox, ``Cohesive.Infra.Outbox, ``Cohesive.Infra.SourceBinding,
+   ``Flow.Delivery, ``Flow.Ordering, ``Flow.Recovery, ``Flow.Settlement, ``Flow.Requirements,
+   ``Cohesive.Channel.Facility, ``Cohesive.Channel.Variant, ``Cohesive.Infra.FlowExecution,
+   ``Cohesive.Protocol.ReactionPlan, ``Cohesive.Protocol.ParticipantPlan, ``Cohesive.Infra.FlowRealization, ``Cohesive.Infra.FlowPlan, ``Cohesive.Infra.IncrementalPages, ``Cohesive.Infra.Infrastructure, ``Cohesive.Infra.DeploymentSpec, ``Cohesive.Infra.Gap]
 
-private def nativeName (n : Name) := processNames.contains n || journalNames.contains n
+open Cohesive.Protocol Cohesive.Protocol.Conversation in
+private def conversationNames : List Name :=
+  [``Next, ``Phase, ``LocalStep, ``Participant, ``Direction, ``MailboxBinding, ``Deployment,
+   ``Ticket, ``Input, ``Observation, ``Rejection, ``JournalRecord, ``Status, ``View,
+   ``Intent, ``SyncRequest, ``SyncReply, ``Mailbox]
+
+private def nativeName (n : Name) := processNames.contains n || journalNames.contains n || conversationNames.contains n
 
 private def rustName (n : Name) : String :=
   if n == ``Ref then "Target"
@@ -173,14 +199,16 @@ private def derives (n : Name) : String :=
   let extra :=
     if [``Capability, ``DefinitionKind, ``Schedule.Observation,
         ``Cohesive.Catalog.Direction, ``Wire.Placement.Guarantee, ``Wire.Placement.Feature].contains n then "Clone, Copy, PartialOrd, Ord, "
-    else if [``Ref, ``DefinitionRef, ``DefinitionPin, ``Cohesive.Storage.IndexUse].contains n then "Clone, PartialOrd, Ord, "
+    else if [``Wire.Runtime.PublicationGuarantee, ``Wire.Runtime.FeedGuarantee, ``Ref, ``DefinitionRef, ``DefinitionPin, ``Cohesive.Storage.IndexUse].contains n then "Clone, PartialOrd, Ord, "
     else if [``Wire.Refinements, ``Wire.Validation, ``Wire.Runtime.Issues,
         ``Wire.Runtime.Observed, ``Wire.Journal.ParentStatus].contains n then "Default, "
     else if [``Cohesive.Infra.Check, ``Isolation, ``Repository, ``Wire.Runtime.ProblemCode, ``Wire.Runtime.InputCode,
         ``Wire.Placement.Limits, ``Wire.Placement.Decision].contains n then "Clone, Copy, "
-    else if [``Process.RowOp, ``Process.RowSelection, ``Process.BoundOperand, ``Wire.Journal.Wait, ``Process.WaitObservation, ``Wire.Journal.Start, ``Wire.Journal.Ticket,
+    else if [``Wire.Runtime.FeedRequirements, ``Process.RowOp, ``Process.RowSelection, ``Process.BoundOperand, ``Wire.Journal.Wait, ``Process.WaitObservation, ``Wire.Journal.Start, ``Wire.Journal.Ticket,
         ``Wire.Journal.ChildRequest, ``Wire.Journal.ChildStep, ``Wire.Journal.Delivery].contains n then "Clone, "
-    else if realizationNames.contains n || infraNames.contains n || [``Wire.Kind, ``Wire.Layout, ``Wire.SharedState, ``Wire.Domain,
+    else if (conversationNames.contains n && n != ``Cohesive.Protocol.Conversation.Deployment &&
+        n != ``Cohesive.Protocol.Conversation.MailboxBinding) ||
+        realizationNames.contains n || infraNames.contains n || [``Wire.Selection, ``Wire.Tumbling, ``Wire.KeyedScan, ``Wire.ComputationSpec, ``Wire.Kind, ``Wire.Layout, ``Wire.SharedState, ``Wire.Domain,
         ``Wire.Entity, ``Wire.Reference, ``Wire.Read, ``Wire.Expr, ``Cohesive.EnumSchema].contains n then "Clone, "
     else ""
   "#[derive(" ++ extra ++ "Debug, PartialEq, Eq, Deserialize, Serialize)]\n"
@@ -223,6 +251,13 @@ private def member (owner : Name) (name : Name) (ty : String) (vis : String) : S
       "deserialize_with = \"crate::plan::model::present\")]\n"
   let label := if positional owner then "" else ident ++ ": "
   return attrs ++ vis ++ label ++ ty ++ ","
+
+-- Downstream feed readers exchange these two generated types directly.
+private def exposed (n : Name) := [``Wire.Runtime.ChangeFeedCursor, ``Wire.Runtime.RootedChange].contains n
+
+private def rustDoc (env : Environment) (n : Name) : MetaM String := do
+  let some doc ← findDocString? env n | throwError "missing public adapter documentation for {n}"
+  return "#[doc = " ++ reprStr doc.trimAscii.toString ++ "]\n"
 
 private def recordFields (env : Environment) (info : InductiveVal) : MetaM (Array String) := do
   let mut lines := #[]
@@ -271,7 +306,9 @@ private def recordFields (env : Environment) (info : InductiveVal) : MetaM (Arra
       return some (← rustType type (xs.extract 0 info.numParams))) | continue
     -- The host retains import metadata for inspection. Only the planner
     -- needs access to its unbound expressions and source layout.
-    let vis := if journalNames.contains info.name || runtimeNames.contains info.name ||
+    if exposed info.name then
+      lines := lines.push (← rustDoc env (owner ++ field))
+    let vis := if exposed info.name then "pub " else if conversationNames.contains info.name || journalNames.contains info.name || runtimeNames.contains info.name ||
         (infraNames.contains info.name && info.name != ``Cohesive.Storage.ImportPlan &&
           !(info.name == ``Cohesive.Infra.PublicationPlan && field == `query)) ||
         info.name == ``Wire.HttpPage || info.name == ``Wire.PageError ||
@@ -288,13 +325,18 @@ private def operand (parent ctor : Name) (ty result : Expr) (params : Array Expr
     if some ty == param then return "Box<Self>"
     if ty.isAppOfArity ``Wire.Program.Join 1 && some ty.appArg! == param then
       return "Box<Join<Self>>"
-  if (parent == ``Wire.Program.Arg || parent == ``Application.RequestBody) && ty.isConstOf ``Json then return "serde_json::Value"
+  if (parent == ``Cohesive.Protocol.Conversation.Input || parent == ``Wire.Program.Arg || parent == ``Application.RequestBody) && ty.isConstOf ``Json then return "serde_json::Value"
   if (parent == ``Cohesive.Catalog.QueryError || parent == ``Wire.Runtime.QueryFailure) &&
       ty.isConstOf ``Nat then return "usize"
   if parent == ``Workflow.Iteration && ty.isConstOf ``Nat then return "std::num::NonZeroU32"
   if [``Cohesive.Bounds.length, ``Wire.Test.length, ``Wire.Test.count].contains ctor &&
       ty.isConstOf ``Nat then return "u32"
+  if ty.isConstOf ``Wire.Runtime.PublicationBinding then return "Box<PublicationBinding>"
+  if parent == ``Wire.Runtime.MaintenanceGraph && ty.isConstOf ``Wire.RootedSpec then return "Box<RootedSpec>"
   if parent == ``Wire.Kind && (← isDefEq ty (mkConst ``Wire.Layout)) then return "Box<Shape>"
+  -- A stream references the contract already linked from a command or rooted mapping.
+  if parent == ``Cohesive.Storage.Stream &&
+      (ty.isConstOf ``Cohesive.EventContract || ty.isConstOf ``Cohesive.Storage.ChangeInput) then return "Target"
   return ← rustType ty params
 
 -- Retain exact persisted tags while avoiding repeated policy names in Rust.
@@ -355,7 +397,8 @@ private def tokenReader (parent : Name) (ctors : List Name) : MetaM String := do
     let tag := ctor.getString!
     cases := cases.push (reprStr tag ++ " => Ok(Self::" ++ variantName parent tag ++ "),")
   let label := if parent == ``Capability then "capability profile" else rustName parent
-  let guard := if dispatchNames.contains parent then "#[cfg(feature = \"host\")]\n" else ""
+  let guard := if pageNames.contains parent then "#[cfg(feature = \"databases\")]\n"
+    else if dispatchNames.contains parent then "#[cfg(feature = \"host\")]\n" else ""
   return guard ++ "impl TryFrom<String> for " ++ rustName parent ++ " {\n" ++
     "type Error = String;\nfn try_from(token: String) -> Result<Self, String> {\n" ++
     "match token.as_str() {\n" ++ String.intercalate "\n" cases.toList ++
@@ -389,12 +432,15 @@ private def declaration (n : Name) : MetaM String := do
     -- Serde delegates remaining keys to the internally tagged enum.
     let strict := if [``Wire.Placement.Stage, ``Wire.Placement.Requirement].contains n then ""
       else "#[serde(deny_unknown_fields)]\n"
-    return derives n ++ attr ++ strict ++ "pub(crate) struct " ++ name ++ " {\n" ++
+    let doc ← if exposed n then rustDoc env n else pure ""
+    let vis := if exposed n then "pub " else "pub(crate) "
+    return doc ++ derives n ++ attr ++ strict ++ vis ++ "struct " ++ name ++ " {\n" ++
       fields ++ "\n}\n"
   -- Preserve untagged precedence and the v4 guarantee ordering. Feature
   -- sets and definition kinds use lexical wire order.
   let mut ctors := if [``Wire.Emission, ``Wire.Runtime.QueryFailure, ``Wire.Runtime.IssueCode,
-      ``Wire.Placement.Guarantee].contains n then info.ctors else
+      ``Wire.Placement.Guarantee, ``Wire.Runtime.FeedGuarantee,
+      ``Wire.Runtime.PublicationGuarantee].contains n then info.ctors else
     info.ctors.mergeSort (fun a b => a.getString! ≤ b.getString!)
   -- Prepared rules also carry catalog ranges. Reuse that constructor and
   -- exclude it from both directions of the command codec.
@@ -403,7 +449,7 @@ private def declaration (n : Name) : MetaM String := do
   -- checks its own subset before admission.
   if n == ``Wire.Program.Flow then
     ctors := ctors ++ [``Process.Effect.forEachPartition, ``Process.Effect.repeatAcrossActivation, ``Process.Effect.durableCut, ``Process.Effect.timer, ``Process.Effect.awaitMatch,
-      ``Process.Effect.request, ``Process.Effect.emitEvent, ``Process.Effect.reply]
+      ``Process.Effect.request, ``Process.Effect.emitEvent, ``Process.Effect.reply, ``Process.Effect.sendSignal]
   if n == ``Capability && ctors != info.ctors then
     throwError "declare capabilities in wire token order"
   -- Pure placement enums are always string tokens. Discover them from the
@@ -411,7 +457,7 @@ private def declaration (n : Name) : MetaM String := do
   let token ← if placementNames.contains n then
       ctors.allM fun ctor => do return (← getConstInfoCtor ctor).numFields == 0
     else pure ([``Capability, ``Traversal, ``Concurrency, ``Isolation, ``Process.WorkflowDurability, ``Process.Recovery,
-      ``Wire.Runtime.ProblemCode, ``Wire.Runtime.InputCode].contains n)
+      ``Wire.Runtime.ProblemCode, ``Wire.Runtime.InputCode, ``Wire.Runtime.PublicationGuarantee].contains n)
   let tagged := fun key => "#[serde(deny_unknown_fields, tag = " ++ reprStr key ++ ")]\n"
   let attr := if token then "#[serde(try_from = \"String\")]\n"
     else if n == ``Wire.Placement.Adapter then tagged Wire.Placement.profileTag
@@ -427,6 +473,9 @@ private def declaration (n : Name) : MetaM String := do
 
 -- Frame syntax and bounds cross the same generation boundary as JSON fields.
 private def frameConstants : String :=
+  "pub(super) const WINDOW_PROFILE: &str = " ++ reprStr Wire.windowProfile ++ ";\n" ++
+  "pub(super) const KEYED_PROFILE: &str = " ++ reprStr Wire.keyedProfile ++ ";\n" ++
+  "pub(super) const COMPUTATION_PROFILE: &str = " ++ reprStr Wire.computationProfile ++ ";\n" ++
   "/// Interpreter profile requested from Lean for framed publication.\n" ++
   "pub const APPLICATION_PROFILE: &str = " ++ reprStr Wire.Frame.language ++ ";\n" ++
   "pub(super) const FRAME_MAGIC: &str = " ++ reprStr Wire.Frame.magic ++ ";\n" ++
@@ -473,13 +522,32 @@ private def diagnosticMappings : MetaM String := do
     method "status" "u16" (fun status _ => toString status) ++
     method "message" "&'static str" (fun _ text => reprStr text) ++ "}\n"
 
--- Keep the shared browser runtime self-contained for direct SDK consumers.
+/-- Generate the browser problem catalog for the standalone client runtime. -/
 elab "browserProblems%" : term => do
   let cases ← liftMetaM problemCodes
   let entries := cases.map fun (tag, status, _) => "  " ++ tag ++ ": " ++ toString status ++ ","
   return toExpr ("// Generated by lean/Codegen/Codecs.lean --typescript\n" ++
     "export const problemStatus = Object.freeze({\n" ++ String.intercalate "\n" entries ++
     "\n} as const);\nexport type ProblemCode = keyof typeof problemStatus;\n// End generated diagnostics\n")
+
+-- Project the four graph shapes from the Lean demand function. Rust selects
+-- the shape from the checked graph, never from a claim in the deployment.
+private def publicationModule : MetaM String := do
+  let guard := "#[cfg(feature = \"databases\")]\n"
+  let constant := fun (name : String) (value : Json) =>
+    guard ++ "pub(crate) const " ++ name ++ ": &str = " ++ reprStr value.compress ++ ";\n"
+  let mut arms := ""
+  for multiple in [false, true] do
+    for feedback in [false, true] do
+      let facts ← (Wire.Runtime.publicationNeeds multiple feedback).mapM fun fact => do
+        let .str tag := toJson fact | throwError "expected a publication guarantee token"
+        return "PublicationGuarantee::" ++ variantName ``Wire.Runtime.PublicationGuarantee tag
+      arms := arms ++ s!"({multiple}, {feedback}) => &[" ++ String.intercalate ", " facts ++ "],\n"
+  return constant "PUBLICATION_FAMILY" (toJson Cohesive.publicationFamily) ++
+    constant "POSTGRES_PUBLICATION" (toJson Cohesive.Postgres.publication.profile) ++
+    constant "SQLITE_PUBLICATION" (toJson Cohesive.SQLite.publication.profile) ++
+    guard ++ "pub(crate) fn publication_needs(multiple:bool, feedback:bool) -> &'static [PublicationGuarantee] {\n" ++
+    "match (multiple, feedback) {\n" ++ arms ++ "}\n}\n"
 
 private def runtimeModule : MetaM String := do
   let decls ← runtimeNames.mapM fun n => do
@@ -490,8 +558,22 @@ private def runtimeModule : MetaM String := do
     return guard ++ (← declaration n)
   return "pub(crate) mod runtime {\nuse serde::{Deserialize, Serialize};\n" ++
     "use crate::plan::Object;\n" ++
+    "#[cfg(feature = \"databases\")]\nuse super::{RootedSpec, SchemaMapping};\n" ++
+    "#[cfg(feature = \"host\")]\nuse super::Target;\n" ++
+    (← publicationModule) ++
+    "#[cfg(feature = \"databases\")]\npub(crate) const CHANGE_FEED_FAMILY: &str = " ++
+      reprStr (toJson Cohesive.changeFeedFamily).compress ++ ";\n" ++
+    "#[cfg(feature = \"databases\")]\npub(crate) const ROOTED_FEED_MINIMUM: &str = " ++
+      reprStr (toJson Wire.Runtime.rootedFeedMinimum).compress ++ ";\n" ++
+    "#[cfg(feature = \"databases\")]\npub(crate) const RETAINED_DELIVERY: &str = " ++
+      reprStr (toJson Wire.Runtime.retainedDelivery).compress ++ ";\n" ++
+    "#[cfg(feature = \"databases\")]\npub(crate) const PGOUTPUT_PROFILE: &str = " ++
+      reprStr (toJson Cohesive.Postgres.pgoutput.profile).compress ++ ";\n" ++
+    "#[cfg(any(feature = \"mongodb\", all(test, feature = \"databases\")))]\npub(crate) const MONGO_PROFILE: &str = " ++
+      reprStr (toJson Cohesive.Mongo.stream.profile).compress ++ ";\n" ++
     "#[cfg(feature = \"host\")]\npub(crate) const REVISION_HEADER: &str = " ++
       reprStr Wire.Runtime.revisionHeader ++ ";\n" ++
+    "#[cfg(feature = \"host\")]\npub(crate) const SYNC_LIMIT: usize = " ++ toString Wire.Runtime.syncLimit ++ ";\n" ++
     "pub(crate) const ISSUE_LIMIT: usize = " ++ toString Wire.Runtime.issueLimit ++ ";\n" ++
     -- Move complete result bags into the public JSON API without cloning every cell.
     "pub(crate) const ROWS: &str = " ++ reprStr (``Wire.Runtime.QueryResult.rows).getString! ++ ";\n\n" ++
@@ -508,8 +590,16 @@ private def infraModule : MetaM String := do
     "pub(crate) const REPEATABLE: &str = " ++ reprStr (toJson Cohesive.Realization.repeatable).compress ++ ";\n" ++
     String.intercalate "\n" common ++ "}\n" ++
     "#[cfg(feature = \"databases\")]\npub(crate) mod infra {\n" ++
-    "pub(crate) use super::Isolation;\nuse super::{Capability,Target,Shape,EnumSchema,Expr,Read,realization::{Offer,Feature}};\nuse serde::{Deserialize, Serialize};\n" ++
+    "pub(crate) use super::Isolation;\nuse super::{Capability,Target,Shape,EnumSchema,Expr,Read,ComputationSpec,realization::{Offer,Feature}};\nuse serde::{Deserialize, Serialize};\n" ++
     "pub(crate) const ITEM_RULES: &str = " ++ reprStr (toJson Cohesive.Infra.itemRules).compress ++ ";\n" ++
+    "pub(crate) const RETAINED_COMMANDS: &str = " ++ reprStr (toJson Cohesive.Infra.retainedCommands).compress ++ ";\n" ++
+    "pub(crate) const RETAINED_VARIANT: &str = " ++ reprStr (toJson Cohesive.Infra.retainedVariant).compress ++ ";\n" ++
+    "pub(crate) const SCAN_COMMANDS: &str = " ++ reprStr (toJson (Cohesive.Infra.withScan Cohesive.Infra.retainedCommands)).compress ++ ";\n" ++
+    "pub(crate) const SCAN_VARIANT: &str = " ++ reprStr (toJson (Cohesive.Infra.withScan Cohesive.Infra.retainedVariant)).compress ++ ";\n" ++
+    "pub(crate) const WINDOW_COMMANDS: &str = " ++ reprStr (toJson (Cohesive.Infra.withWindows Cohesive.Infra.retainedCommands)).compress ++ ";\n" ++
+    "pub(crate) const WINDOW_VARIANT: &str = " ++ reprStr (toJson (Cohesive.Infra.withWindows Cohesive.Infra.retainedVariant)).compress ++ ";\n" ++
+    "pub(crate) const FLOW_BATCH_LIMIT: u64 = " ++ toString Cohesive.Infra.flowBatchLimit ++ ";\n" ++
+    "pub(crate) const FLOW_DELAY_LIMIT: u64 = " ++ toString Cohesive.Infra.flowDelayLimit ++ ";\n" ++
     "pub(crate) const DEPLOYMENT: &str = " ++ reprStr Cohesive.Infra.deploymentProfile ++ ";\n" ++
     "pub(crate) const PARTITION_LIMIT: usize = " ++ toString Cohesive.Infra.partitionLimit ++ ";\n" ++
     "pub(crate) const ADMISSION_LIMIT: u64 = " ++ toString Cohesive.Infra.admissionLimit ++ ";\n" ++
@@ -517,13 +607,22 @@ private def infraModule : MetaM String := do
     "pub(crate) const RULES: &str = " ++ reprStr (toJson Cohesive.Infra.postgres).compress ++ ";\n" ++
     String.intercalate "\n" decls ++ "}\n"
 
+/-- Generate the complete Rust contract module from reflected Lean types. -/
 elab "rustCodecs%" : term => do
-  let declarations ← liftMetaM (names.mapM declaration)
+  let declarations ← liftMetaM <| names.mapM fun n => do
+    let guard := if n == ``Wire.MigrationStatus then "#[cfg(feature = \"mongodb\")]\n" else ""
+    return guard ++ (← declaration n)
   let process ← liftMetaM (processNames.mapM declaration)
   let pins ← liftMetaM do
     let .defnInfo d ← getConstInfo ``Wire.Placement.QueryPins | throwError "expected query pin map"
     return "#[cfg(feature = \"host\")]\n/// Approved physical fingerprints by query identity.\n" ++
       "pub type QueryPins = " ++ (← rustType d.value) ++ ";\n"
+  let protocol ← liftMetaM (conversationNames.mapM declaration)
+  let conversations := "#[cfg(feature = \"databases\")]\npub(crate) mod conversation {\n" ++
+    "use super::{Shape, Target, infra::Requirements, runtime::PublicationBinding};\n" ++
+    "use serde::{Deserialize, Serialize};\n" ++
+    "pub(crate) const PROFILE: &str = " ++ reprStr Cohesive.Protocol.Conversation.profile ++ ";\n" ++
+    String.intercalate "\n" protocol ++ "}\n"
   let journal ← liftMetaM journalModule
   let runtime ← liftMetaM runtimeModule
   let infra ← liftMetaM infraModule
@@ -548,8 +647,9 @@ elab "rustCodecs%" : term => do
     "];\n\n" ++ String.intercalate "\n" (repeatRecord :: process) ++ "}\n"
   return toExpr ("// Generated by lean/Codegen/Codecs.lean. Do not edit.\n" ++
     "use serde::{Deserialize, Serialize};\n\n" ++ frameConstants ++ "\n" ++
-    String.intercalate "\n" declarations ++ "\n" ++ native ++ "\n" ++ pins ++ "\n" ++ journal ++ "\n" ++ planner ++ "\n" ++ runtime ++ "\n" ++ infra)
+    String.intercalate "\n" declarations ++ "\n" ++ native ++ "\n" ++ pins ++ "\n" ++ journal ++ "\n" ++ planner ++ "\n" ++ runtime ++ "\n" ++ infra ++ "\n" ++ conversations)
 
+/-- Write Rust codecs by default or browser diagnostics with `--typescript`. -/
 def main (args : List String) : IO Unit :=
   match args with
   | [] => IO.print rustCodecs%

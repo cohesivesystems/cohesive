@@ -1,5 +1,7 @@
 # Lean examples
 
+[TenderCarrier](TenderCarrier.lean) binds an incoming protocol message to a private entity transition and a durable workflow start. [Run the example](../../rust/RECOVERY.md#commit-an-offer-and-schedule-review).
+
 Put the SDK binaries and Z3 on PATH and run one example from the Lean
 project directory. [Fleet](Fleet.lean) is the smallest externally keyed
 `Application`. [Fulfillment](Fulfillment.lean) shows a declared entity with
@@ -7,6 +9,41 @@ references. [Store](Store.lean) composes multiple modules and workflows.
 [Benchmark](Benchmark.lean) adds dynamic quantities, compensation and live
 reservation views for the [standalone G0 service](../../rust/examples/fulfillment/).
 [Its proofs](Proofs/Benchmark.lean) use ordinary Lean theorems over those decisions.
+[Interactions](Interactions.lean) inspects its [logical graph](../design/Interactions.md).
+Run `lake env lean --run Examples/Interactions.lean fulfill` to see the workflow's
+calls and reads, or omit `fulfill` for the full graph.
+[Flows](Flows.lean) links two private warehouse subscribers and checks which
+channel configuration can serve both. Run `lake build Examples.Flows` and
+`lake env lean Tests/Flows.lean` to inspect the typed flows and rejection reasons.
+[OrderSplit](OrderSplit.lean) reuses the same customer and order projections
+for an offline migration and a [durable subscription](../design/Subscriptions.md).
+Run `cohesive subscription Examples/OrderSplit.lean orders.cohesive` with the
+database-enabled SDK to compile the graph and its placement. Append
+`--placement local` for a separate consumer with a SQLite warehouse.
+[Multiplex](Multiplex.lean) compares a shared ordered connection with separate sessions.
+Run `lake build Examples.Proofs.ReliableChannel Examples.Proofs.Multiplex` and
+`lake env lean Tests/Multiplex.lean` to inspect loss, retransmission and channel
+[assessment](../design/Interactions.md#composing-a-reliable-channel-over-datagrams).
+[Protocols](Protocols.lean) builds an inbox delivery channel over the ordered
+carrier. Run `lake build` and `lake env lean Tests/Protocols.lean` to inspect
+[the stack](../design/Interactions.md#protocol-composition), a lost receipt,
+restart and the remaining settlement obligation.
+[Tender](Tender.lean) composes negotiation with human rate approval.
+Run `lake env lean Tests/Tender.lean` to inspect [the three roles, six directions
+and separate journal assumption](../design/Protocols.md).
+[TenderService](TenderService.lean) deploys the same agreement to a
+[shared journal on SQLite or PostgreSQL](../../rust/RECOVERY.md#run-a-durable-conversation).
+Its `participants` profile runs [three independently hosted mailboxes](../../rust/RECOVERY.md#run-a-participant-over-http).
+[Receivers](Receivers.lean) maps published stock facts to a keyed transition
+and a workflow start. Run `lake env lean --run Examples/Receivers.lean --inspect` to
+inspect source and sink ports, worker policy, required facilities and channel evidence.
+[Composition checks](Proofs/Composition.lean) reuse the same named transformation
+over a snapshot and a stream, then bind it to a private workflow.
+[Settlement proofs](Proofs/Settlement.lean) separate retry safety from progress. Use `cohesive deployment Examples/Receivers.lean receivers.cohesive`
+to build the [durable PostgreSQL example](../../rust/RECOVERY.md#relational-flows). [Receiver checks](Proofs/Receivers.lean) exercise dispatch.
+[Temporal checks](Proofs/Temporal.lean) compare snapshot queries, late facts
+and replay after a correction. [Change flows](Proofs/TemporalChanges.lean)
+use the same language for warehouse reassignments.
 [BenchmarkApplication](BenchmarkApplication.lean) exports the application alone.
 [BenchmarkDeployment](BenchmarkDeployment.lean) composes it with PostgreSQL,
 serial replay and a bounded local queue. Run `cohesive deployment Examples/BenchmarkDeployment.lean benchmark.cohesive`
@@ -250,6 +287,11 @@ Use `lake build Examples` and `import Examples` to explore [dispatch](Proofs/Dis
 [nested objects](Proofs/Nested.lean), [mappings](Proofs/Mapping.lean) and
 [Datalog](Proofs/Datalog.lean). These proofs cover a wider language than
 the Rust interpreter currently accepts.
+
+[LoadSearch](LoadSearch.lean) maintains ordered stops and optional
+Facility enrichment from PostgreSQL and MongoDB. See the
+[native CDC walkthrough](../design/NativeCdc.md) for provisioning,
+polling and recovery using [LoadSearchCdc](LoadSearchCdc.lean).
 
 ## Adding an application
 

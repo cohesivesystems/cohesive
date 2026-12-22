@@ -16,7 +16,7 @@ namespace Cohesive.Portable
 open Lean (Json toJson)
 
 private def endpoint : IR.Application.Endpoint → Except String Wire.Endpoint
-  | .materialized name .. => throw s!"{name}: materialized reads require a deployment"
+  | .streamGet name .. | .materialized name .. => throw s!"{name}: materialized reads require a deployment"
   | .jsonLines method op => pure (.jsonLines method op.target)
   | .view name path target policy => pure (.view name path target policy)
   | .transaction name method path target statuses query => pure (.transaction name method path target statuses query)
@@ -82,7 +82,7 @@ The deployment serializes them separately, so adding a store or route does
 not change the digest identifying the underlying execution program. -/
 def Application.verifiedDeployment (app : Application) : IO (IR.Application.Definition × Json) := do
   let d ← verifyApplication app
-  let endpoints := d.endpoints.filter fun e => !(e matches .materialized ..)
+  let endpoints := d.endpoints.filter fun e => !(e matches .materialized ..) && !(e matches .streamGet ..)
   return (d, toJson (← IO.ofExcept (encodeApplication { d with endpoints })))
 
 /-- Publish the original JSON profile with the same verification gate as framed builds. -/

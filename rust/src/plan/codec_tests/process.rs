@@ -70,6 +70,7 @@ fn flow_accepts_only_child_waits_and_supported_serial_instructions() {
                 | Effect::AwaitMatch { .. }
                 | Effect::Request { .. }
                 | Effect::EmitEvent { .. }
+                | Effect::SendSignal { .. }
                 | Effect::Reply { .. }
         );
         assert_eq!(

@@ -36,6 +36,22 @@ checks in [export](Cohesive/Portable/Export.lean). Resolve IDs and capabilities
 once during [plan preparation](../rust/src/plan/mod.rs). Model-specific Rust,
 TypeScript or HTTP handlers would create an additional source of behavior.
 
+## Interactions and channels
+
+The [interaction plan](design/Interactions.md) covers typed computation ports,
+named flows and channel capability matching. Use `application.interactions`,
+`graph.linkFlows` and `channel.assess` to inspect a proposed binding.
+[Warehouse flows](Examples/Flows.lean) exercise independent subscriptions,
+settlement and ordered replay. [Relational flows](Examples/Receivers.lean)
+compose source and sink ports through [reusable transformations](Examples/Proofs/Composition.lean).
+The same filter and projection can run on a snapshot or feed a keyed command
+or workflow start from a committed publication or row change. [Temporal checks](Examples/Proofs/Temporal.lean) exercise
+late arrivals, replay and historical catalog queries in Lean. [PostgreSQL flow delivery](../rust/RECOVERY.md#relational-flows)
+commits a destination command or a workflow admission with each receipt.
+[Flow bindings](design/Interactions.md#flow-requirements-execution-and-realization)
+separate execution policy from settlement and channel evidence. Next,
+qualify separate target authorities and bounded retention.
+
 ## Standalone fulfillment
 
 Build one Lean domain model and run its compiled artifact in a standalone Rust

@@ -71,6 +71,16 @@ private def invalid (fault : Fault) : String :=
 #guard invalid .skipSuccess == "exit with undischarged reply obligation"
 #guard invalid .skipFailure == "exit with undischarged reply obligation"
 #guard invalid .duplicate == "unavailable or discharged reply obligation"
+private def replyPorts : Except String Unit := do
+  let graph ← app.interactions
+  let some receiver := graph.computation? (.workflow durable) | throw "missing workflow"
+  unless receiver.inputs.any (fun p => p.boundary == .message (.request confirmed) &&
+      p.payload == some (.object Notice)) do throw "missing typed request"
+  for response in [accepted, refused] do
+    unless receiver.outputs.any (fun p => p.boundary == .message (.reply response.contract) &&
+        p.payload == some (.object Notice)) do throw "missing typed reply"
+
+#guard replyPorts.isOk
 end Inbound
 
 def main : IO Unit := Inbound.deployment.exportVerified

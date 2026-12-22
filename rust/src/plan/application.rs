@@ -14,7 +14,9 @@ pub(crate) use process::Work;
 #[cfg(feature = "host")]
 pub(super) use process::dependencies as workflow_dependencies;
 #[cfg(all(feature = "databases", unix))]
-pub(crate) use process::{Activation, ChildRound, MAX_BLOCKS, MatchPlan, Saved, Serial, Snapshot};
+pub(crate) use process::{
+    Activation, ChildRound, MAX_BLOCKS, MatchPlan, Saved, Serial, Signal, Snapshot,
+};
 #[cfg(feature = "databases")]
 pub(crate) use process::{StepExecutor, TransactionEnd};
 #[cfg(feature = "host")]
@@ -884,5 +886,68 @@ impl Application {
             unreachable!("root command")
         };
         plan
+    }
+}
+
+#[cfg(feature = "databases")]
+impl super::infra::Stream {
+    pub(crate) fn target(&self) -> &Target {
+        match self {
+            Self::Updates(s) => &s.target,
+            Self::Published(target, _) | Self::Changes(target) => target,
+        }
+    }
+
+    pub(crate) fn id(&self) -> &str {
+        &self.target().id
+    }
+
+    pub(crate) fn valid_target(&self) -> bool {
+        super::model::check_target(self.target()).is_ok()
+    }
+}
+
+#[cfg(feature = "databases")]
+impl Application {
+    /// Match the checked output catalog, never a payload that merely resembles
+    /// a named emission. Application admission already unified event schemas.
+    pub(crate) fn publishers<'a>(
+        &'a self,
+        event: &'a Target,
+        producer: Option<&'a Target>,
+    ) -> impl Iterator<Item = (&'a str, u64)> {
+        self.ops.iter().filter_map(move |op| {
+            let Action::Command(command) = &op.action else {
+                return None;
+            };
+            if producer.is_some_and(|p| p.id != op.id || p.revision != op.revision) {
+                return None;
+            }
+            command
+                .outputs
+                .as_ref()?
+                .events
+                .as_ref()?
+                .iter()
+                .any(|(declared, _)| declared == event)
+                .then_some((op.id.as_str(), event.revision))
+        })
+    }
+}
+
+#[cfg(feature = "databases")]
+impl super::infra::StreamView {
+    pub(crate) fn target(&self) -> &Target {
+        self.subscription
+            .as_ref()
+            .unwrap_or_else(|| self.stream.target())
+    }
+
+    pub(crate) fn subscriber(&self) -> &str {
+        &self.target().id
+    }
+
+    pub(crate) fn valid_subscription(&self) -> bool {
+        super::model::check_target(self.target()).is_ok() && !self.subscriber().contains('\0')
     }
 }

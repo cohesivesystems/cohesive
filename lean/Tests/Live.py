@@ -13,7 +13,7 @@ from Placement import joined_binding, literal, page_binding
 
 
 @contextmanager
-def temporary_postgres(image):
+def temporary_postgres(image, *server_args):
     """A temporary, password-protected server published only to loopback."""
     def docker(*args, **kwargs):
         return subprocess.run(["docker", *args], check=True, timeout=60, text=True,
@@ -21,7 +21,7 @@ def temporary_postgres(image):
 
     password = secrets.token_hex(24)
     cid = docker("run", "--pull=never", "--rm", "-d", "-e", "POSTGRES_PASSWORD",
-                 "-p", "127.0.0.1::5432", image,
+                 "-p", "127.0.0.1::5432", image, *server_args,
                  env=os.environ | {"POSTGRES_PASSWORD": password})
     try:
         for _ in range(100):
