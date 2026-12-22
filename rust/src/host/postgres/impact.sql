@@ -170,6 +170,9 @@ DECLARE
     scale jsonb;
     route jsonb;
 BEGIN
+    -- Reinstalling the standalone row policy must also remove statement observers.
+    DROP TRIGGER IF EXISTS cohesive_invalidate_insert ON cohesive.entities;
+    DROP TRIGGER IF EXISTS cohesive_invalidate_delete ON cohesive.entities;
     SELECT pin->'entityImpact' INTO STRICT routes FROM cohesive.deployment;
     IF routes IS NOT NULL THEN
         EXECUTE format('CREATE OR REPLACE TRIGGER cohesive_invalidate
@@ -179,6 +182,8 @@ BEGIN
     SELECT pin->'pageImpact' INTO STRICT routes FROM cohesive.deployment;
     IF routes IS NULL THEN RAISE EXCEPTION 'missing impact plan'; END IF;
     FOR source_table,route IN SELECT * FROM jsonb_each(routes) LOOP
+        EXECUTE format('DROP TRIGGER IF EXISTS cohesive_invalidate_insert ON public.%I',source_table);
+        EXECUTE format('DROP TRIGGER IF EXISTS cohesive_invalidate_delete ON public.%I',source_table);
         -- A pre-existing subscriber supplies dirty keys for this source.
         -- Keep the TRUNCATE fence. Do not install a second row observer.
         IF (SELECT pin->'pageInboxes'->source_table IS NOT NULL FROM cohesive.deployment) THEN

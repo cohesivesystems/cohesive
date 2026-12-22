@@ -127,18 +127,31 @@ pub(super) fn capture_sql(app: &Application, binding: &Binding) -> Result<String
         .page_impact
         .as_ref()
         .ok_or("missing page impact plan")?;
+    sql.push_str(include_str!("transition.sql"));
+    let mut install = |table: &str, argument: &str| {
+        let literal = super::literal(argument);
+        for (suffix, event, images) in [
+            ("_insert", "INSERT", "NEW TABLE AS new_rows"),
+            ("", "UPDATE", "OLD TABLE AS old_rows NEW TABLE AS new_rows"),
+            ("_delete", "DELETE", "OLD TABLE AS old_rows"),
+        ] {
+            sql.push_str(&format!(
+                "
+                CREATE OR REPLACE TRIGGER cohesive_invalidate{suffix}
+                AFTER {event} ON {table} REFERENCING {images} FOR EACH STATEMENT
+                EXECUTE FUNCTION cohesive.invalidate_page_set({literal});"
+            ));
+        }
+    };
+    if let Some(ledger) = &binding.entity_impact {
+        install("cohesive.entities", &json!(ledger).to_string());
+    }
     for name in routes.keys() {
         if let Some(argument) = observed_route(app, binding, name)? {
             let table = crate::sql::Dialect::Postgres
                 .ddl_name(name)
                 .map_err(|e| e.to_string())?;
-            let literal = super::literal(&argument);
-            sql.push_str(&format!(
-                "
-                CREATE OR REPLACE TRIGGER cohesive_invalidate
-                AFTER INSERT OR UPDATE OR DELETE ON public.{table} FOR EACH ROW
-                EXECUTE FUNCTION cohesive.invalidate_related_pages({literal});"
-            ));
+            install(&format!("public.{table}"), &argument);
         }
     }
     Ok(sql)
@@ -396,16 +409,33 @@ impl PostgresApplication {
             } else {
                 None
             };
+            let statement = ledger
+                .map(|r| json!(r).to_string())
+                .or_else(|| observed.clone());
             let valid: bool = sqlx::query_scalar(
-                "SELECT count(*)=CASE WHEN $3 THEN 3 ELSE 2 END - ($7::boolean)::int
+                "WITH capture AS (
+                  SELECT t.*, t.tgenabled IN ('O','A') AND t.tgqual IS NULL AS enabled
                  FROM pg_trigger t JOIN pg_class c ON c.oid=t.tgrelid
                  JOIN pg_namespace n ON n.oid=c.relnamespace
                  WHERE n.nspname=$1 AND c.relname=$2 AND c.relkind='r' AND c.relpersistence='p'
-                   AND t.tgenabled IN ('O','A') AND t.tgqual IS NULL
-                   AND (NOT $7 OR NOT EXISTS (
-                       SELECT FROM pg_trigger duplicate WHERE duplicate.tgrelid=c.oid
-                       AND duplicate.tgname='cohesive_invalidate'))
-                   AND ((NOT $7 AND t.tgname='cohesive_invalidate' AND t.tgtype=29
+                   AND t.tgname IN ('cohesive_invalidate','cohesive_invalidate_insert',
+                       'cohesive_invalidate_delete','cohesive_truncated','cohesive_enroll')
+                 ), checked AS (
+                    SELECT *,
+                        tgname IN ('cohesive_invalidate_insert','cohesive_invalidate_delete')
+                            OR (tgname='cohesive_invalidate' AND tgtype=16) AS uses_set
+                    FROM capture
+                 )
+                 SELECT COALESCE(bool_and(enabled AND COALESCE(
+                   ((NOT $7 AND uses_set AND tgfoid=to_regprocedure('cohesive.invalidate_page_set()')
+                       AND tgargs=convert_to($10::text,'UTF8')||decode('00','hex')
+                       AND ((tgname='cohesive_invalidate_insert' AND tgtype=4
+                             AND tgnewtable='new_rows' AND tgoldtable IS NULL)
+                         OR (tgname='cohesive_invalidate_delete' AND tgtype=8
+                             AND tgoldtable='old_rows' AND tgnewtable IS NULL)
+                         OR (tgname='cohesive_invalidate' AND tgtype=16
+                             AND tgoldtable='old_rows' AND tgnewtable='new_rows')))
+                    OR (NOT $7 AND t.tgname='cohesive_invalidate' AND t.tgtype=29
                         AND t.tgfoid=to_regprocedure($5) AND (
                           t.tgargs=CASE WHEN $6::jsonb IS NULL THEN ''::bytea
                               ELSE convert_to($6::jsonb::text,'UTF8')||decode('00','hex') END
@@ -417,7 +447,13 @@ impl PostgresApplication {
                         AND t.tgfoid='cohesive.invalidate_pages()'::regprocedure)
                     OR ($3 AND t.tgname='cohesive_enroll' AND t.tgtype=21 AND
                         t.tgfoid='cohesive.enroll_page()'::regprocedure AND
-                        t.tgargs=convert_to($4,'UTF8')||decode('00','hex')))",
+                        t.tgargs=convert_to($4,'UTF8')||decode('00','hex'))),false)),false)
+                   AND count(*) FILTER (WHERE tgname='cohesive_truncated')=1
+                   AND count(*) FILTER (WHERE tgname='cohesive_enroll')=$3::boolean::int
+                   AND (count(*) FILTER (WHERE uses_set)=3
+                     OR (count(*) FILTER (WHERE uses_set)=0
+                         AND count(*) FILTER (WHERE tgname='cohesive_invalidate')=1-$7::boolean::int))
+                 FROM checked t",
             )
             .bind(schema)
             .bind(name)
@@ -428,6 +464,7 @@ impl PostgresApplication {
             .bind(inbox)
             .bind(scale.map(|s| json!(s)))
             .bind(observed)
+            .bind(statement)
             .fetch_one(&mut **tx)
             .await
             .map_err(database)?;

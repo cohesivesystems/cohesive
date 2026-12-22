@@ -22,7 +22,17 @@ The first relevant row takes the epoch lock before resolving owners. Its transac
 
 The deferred constraint trigger clears the marker before commit so no live transaction identity is exported in a normal checkpoint. This costs an additional epoch tuple update even for a single change. Savepoint rollback undoes both the marker and pending dirty keys. Immediate constraints can close the batch early and consume extra epochs without dropping changes. Retained inbox delivery has its own checkpoint protocol.
 
-This optimization combines dirty writes. Row triggers still inspect each relevant change and resolve owners. It assumes the PostgreSQL transactional row lock, rollback and deferred trigger behavior. Other adapters can combine work only inside an equivalent atomic visibility boundary.
+## PostgreSQL statement capture
+
+The compiled installation uses separate AFTER INSERT, UPDATE and DELETE statement triggers with transition tables on selective physical sources and the routed entity ledger. Enrollment still runs per owner row. The existing TRUNCATE fence, broad physical capture and delegated inboxes remain separate.
+
+For an update the trigger groups the old and new projected images by routing key and logical row. Each old row contributes minus one and each new row plus one. Groups with zero net weight cancel, including unchanged siblings in a mixed update. This retains multiplicity and both sides of a move without pairing rows by physical order. Insert and delete need only their respective image. Empty transitions leave the epoch alone.
+
+The first query probes just the transition tables. After acquiring the epoch fence, a separate statement resolves all affected owners for each route against the current mapping. Re-evaluating a nonempty delta allows PostgreSQL to manage large intermediate sets without an unbounded trigger array. A single owner query can still use many index probes or a sequential scan. The trigger shape does not guarantee a particular physical access plan.
+
+Startup accepts the legacy row binding or a complete matching statement trio. Missing events, stale arguments, incorrect image aliases and mixed observers fail admission. To return to row capture while stopped, apply the current standalone `impact.sql` first in the same upgrade transaction. It removes the extra insert and delete observers. An archived row script alone cannot clean up newer observers.
+
+Other adapters need equivalent atomic visibility, complete before and after images, rollback and serialization with owner edits before combining dependency resolution. No PostgreSQL trigger vocabulary is required in the application model.
 
 ## Standalone incremental pages
 
