@@ -28,17 +28,20 @@ public sealed partial class PostgresCommandStore
         RunSubscriptionAsync(new(subscriber), deliver, cancellationToken, parallelism);
 
     // A raw commit handler, typed event handler and hosted destination must never share progress.
-    internal sealed record Subscriber(string Name, DomainEventContractReference? Contract = null, string? Delivery = null);
+    internal sealed record Subscriber(string Name, DomainEventContractReference? Contract = null, string? Delivery = null, string? Filter = null);
 
     internal string BindingFingerprint(Subscriber consumer)
     {
         var definition = consumer.Contract?.Definition;
-        return Convert.ToHexStringLower(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(new[]
+        var fields = new List<string?>
         {
             "subscription/v1", scope.Authority, scope.Tenant, Repository.EntityDefinition.Shape.Id.Value,
             definition?.DefinitionId.Value, definition?.RevisionId.Value, definition?.Fingerprint.ToCanonicalString(),
             consumer.Delivery
-        })));
+        };
+        // An unfiltered subscription must keep its pre-filter cursor identity byte for byte.
+        if (consumer.Filter is not null) fields.Add("filter/v1:" + consumer.Filter);
+        return Convert.ToHexStringLower(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(fields)));
     }
 
     async Task<PostgresSessionLease> BindAsync(Subscriber consumer, CancellationToken ct)

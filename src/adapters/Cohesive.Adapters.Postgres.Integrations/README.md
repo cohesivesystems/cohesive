@@ -337,6 +337,23 @@ A failed attempt leaves the entire commit pending for retry, including earlier a
 events in that commit. Keep projections deterministic across deployments and deduplicate
 at the receiver. A persistently unacknowledged event blocks later commits for that subject.
 
+### Filter on the committed fact
+
+```csharp
+var increases = change.Subscribe("meter-increases", recorded)
+    .Where(reading => reading.Delta > 0);
+```
+
+Each `Where` adds a portable predicate to a new subscription. Multiple predicates
+must all match. The reader checks the recorded payload before projecting a webhook
+or invoking a typed handler. It never fetches current entity state. Excluded events
+advance the cursor without a delivery. A decoding or evaluation error leaves the
+commit pending. Unsupported expressions fail during declaration.
+
+The consumer binding includes the filter fingerprint. Changing or removing a filter
+requires a new consumer name and replays retained history. Unfiltered subscriptions
+keep their existing binding identity.
+
 ### Consumer identity and failure handling
 
 The first reader reserves the consumer name in `<prefix>_subscribers`. A binding

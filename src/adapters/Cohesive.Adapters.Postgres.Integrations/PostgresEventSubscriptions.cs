@@ -30,7 +30,7 @@ public static class PostgresEventSubscriptions
     {
         Validate(store, subscription);
         ArgumentNullException.ThrowIfNull(deliver);
-        return store.RunSubscriptionAsync(new(subscription.Name, subscription.Contract),
+        return store.RunSubscriptionAsync(new(subscription.Name, subscription.Contract, Filter: subscription.FilterFingerprint),
             Handler(subscription, deliver), cancellationToken, parallelism);
     }
 
@@ -87,7 +87,8 @@ public static class PostgresEventSubscriptions
             var store = source(provider);
             Validate(store, webhook.Subscription);
             var binding = new PostgresCommandStore.Subscriber(name, webhook.Subscription.Contract,
-                FormattableString.Invariant($"webhook/v1:{(int)webhook.Acknowledgement}:{webhook.Destination.AbsoluteUri}"));
+                FormattableString.Invariant($"webhook/v1:{(int)webhook.Acknowledgement}:{webhook.Destination.AbsoluteUri}"),
+                webhook.Subscription.FilterFingerprint);
             Func<EmissionId, TFact, CancellationToken, Task<bool>> deliver = webhook.DeliverAsync;
             if (historyRecipient is not null)
                 deliver = provider.GetRequiredService<PostgresWebhookHistory>().Bind(
