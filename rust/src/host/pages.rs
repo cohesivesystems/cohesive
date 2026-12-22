@@ -1,4 +1,5 @@
 //! Page evaluation accepts a single trusted adapter profile, never artifact-supplied evidence.
+pub(crate) mod coordinator;
 use crate::{
     Application,
     plan::{

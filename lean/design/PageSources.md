@@ -46,3 +46,17 @@ The search destination must support complete keyed replacement including empty p
 The [subscription publication](../Cohesive/Relations/Publication.lean) profile addresses checkpoint and extent ownership. It does not witness an external sink's visibility or a source's write-intent guarantees. [Feed guarantees](../Cohesive/Relations/Feed.lean) can witness image and replay properties for an individual input. They do not establish a common snapshot across inputs.
 
 The warehouse qualification exercises PostgreSQL with Elasticsearch and an application-specific SQLite source with colocated pages. Another adapter needs independent recovery and concurrency tests, including retention expiry, partition movement and interrupted backfill. The PostgreSQL scan-entry allowance has no direct conversion into request units, billed reads or bytes. Report those separately alongside timing and observable correctness.
+
+## Bounded coordination for colocated pages
+
+The Rust host can run one bounded slice with the standalone evaluator.
+
+```rust
+let progress = PageSchedule::default().publish(&evaluator, &mut adapter).await?;
+```
+
+The host schedules the next invocation. A slice defaults to 512 acknowledged commits and three retries shared across all keys. Reaching the commit limit returns with `idle == false`. Only an empty acquisition reports idle. An arrival after that observation still requires another invocation. The same scheduling loop accepts one conditional maintenance batch at a time through `PageSchedule::run`.
+
+The adapter implements `PageSource` and `PageWriter`. Acquisition supplies a consistent snapshot and a single-use writer. A dropped writer leaves work pending. Committing replaces the entire page and acknowledges the observed work together. SQLite can retain a transaction while the evaluator runs. A document store can compare and swap a revision. Only a confirmed conflict permits automatic retry, which reacquires the next pending snapshot and evaluates it from scratch. There is no fairness guarantee across keys. Projection failures and ambiguous commits stop the slice. After a failure, inspect durable state before resuming. Previously acknowledged pages remain committed.
+
+The bounds are Rust host policy. They limit work count, not elapsed time. Storage timeouts, capture, key ordering and durable progress belong to the provider. This contract assumes the page and its acknowledgement share an atomic boundary. The external Elasticsearch publisher and the subscription authority retain their own delivery protocols.
