@@ -20,7 +20,24 @@ public sealed record RequestProviderCandidate(RequestDestination Destination, Im
 /// <summary>Offline decision for a new admission.</summary>
 /// <param name="Destination">Selected account or null when no permitted destination qualifies.</param>
 /// <param name="Candidates">All permitted accounts in declared order, including rejected accounts.</param>
-public sealed record RequestProviderDecision(RequestDestination? Destination, ImmutableArray<RequestProviderCandidate> Candidates);
+public sealed record RequestProviderDecision(RequestDestination? Destination, ImmutableArray<RequestProviderCandidate> Candidates)
+{
+    /// <summary>Freeze the selected account first, followed by the remaining eligible accounts in offer order.</summary>
+    /// <param name="key">Stable key passed to each account. May contain colons.</param>
+    /// <returns>One local identity for durable admission. Single-account decisions keep the original format.</returns>
+    /// <exception cref="InvalidOperationException">No eligible destination or inconsistent candidates.</exception>
+    /// <exception cref="ArgumentException">Invalid key.</exception>
+    public string PinFallback(string key)
+    {
+        IdempotentJsonRequestKey.Validate(key);
+        var eligible = Candidates.Where(c => c.Eligible).Select(c => c.Destination).ToArray();
+        if (Destination is null || !eligible.Contains(Destination) || eligible.Distinct().Count() != eligible.Length)
+            throw new InvalidOperationException("Expected a selected account and distinct eligible candidates.");
+        if (eligible.Length == 1) return Destination.Pin(key);
+        var names = eligible.OrderByDescending(d => d == Destination).Select(d => $"{d.Provider}/{d.Connection}");
+        return $"route2:{string.Join(",", names)}:{key}";
+    }
+}
 
 /// <summary>Frozen priority and capability rules for new admissions. Recovery uses the retained identity.</summary>
 public sealed class RequestProviderSelection

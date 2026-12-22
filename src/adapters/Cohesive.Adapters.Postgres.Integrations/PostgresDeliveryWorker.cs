@@ -21,6 +21,7 @@ public sealed class PostgresDeliveryWorker : BackgroundService, IStartupReadines
     readonly int routeIndex;
     readonly PostgresCatalogSchema schema;
     readonly string park;
+    readonly string advance;
     readonly string inspect;
     readonly PostgresStartupCheck startup;
 
@@ -29,7 +30,7 @@ public sealed class PostgresDeliveryWorker : BackgroundService, IStartupReadines
     bool IStartupReadiness.IsStartupReady => IsSchemaValidated;
 
     sealed record Attempt(string Id, uint Version, int Count, DeliveryRoute Route, string Key,
-        EntitySnapshot? Snapshot, Exception? Invalid);
+        string? Checkpoint, EntitySnapshot? Snapshot, Exception? Invalid);
 
     internal PostgresDeliveryWorker(NpgsqlDataSource database, PostgresEntityRepository repository,
         PostgresEntityRepositoryMapping mapping, EntityDefinition entity, string partition, ILogger logger, PostgresDeliveryOptions options,
@@ -47,12 +48,19 @@ public sealed class PostgresDeliveryWorker : BackgroundService, IStartupReadines
         var due = PostgresSqlDialect.Identifier(options.DueColumn).ToSql(dialect);
         var id = mapping.FieldByName[mapping.IdentityField].Column.ToSql(dialect);
         var scope = mapping.FieldByName[mapping.PartitionField].Column.ToSql(dialect);
+        var fallback = routes.Any(r => r.Fallback);
+        if (fallback && (options.DueColumn == "delivery_fallback" || mapping.VersionColumn.Value == "delivery_fallback"
+            || mapping.Fields.Any(f => f.Column.Value == "delivery_fallback")))
+            throw new ArgumentException("Reserve delivery_fallback for delivery metadata.", nameof(mapping));
+        var progress = fallback ? "e.delivery_fallback" : "NULL::text";
         schema = new([new(table, [
             .. mapping.Fields.Select(f => PostgresEntitySchema.MappedColumn(entity, mapping, f.FieldName)),
             new(mapping.VersionColumn.Value, "bigint", true),
             new(options.DueColumn, "timestamp with time zone", true),
             new("delivery_key", "text", false),
             new("delivery_attempts", "integer", true, DefaultValue: 0),
+            .. fallback ? new[] { new PostgresCatalogSchema.Column("delivery_fallback", "text", false) }
+                : Array.Empty<PostgresCatalogSchema.Column>(),
             .. options.PersistParkReason
                 ? new[] { new PostgresCatalogSchema.Column("delivery_park_reason", "text", false) }
                 : Array.Empty<PostgresCatalogSchema.Column>()
@@ -64,6 +72,12 @@ public sealed class PostgresDeliveryWorker : BackgroundService, IStartupReadines
         var clearReason = options.PersistParkReason ? "delivery_park_reason = NULL," : "";
         var reasonColumn = options.PersistParkReason ? "e.delivery_park_reason" : "NULL::text";
         park = $"UPDATE {table} SET {due} = 'infinity'{saveReason} WHERE {scope} = $1 AND {id} = $2 AND xmin = $3";
+        // A refusal grants permission to contact exactly one additional account. Commit
+        // that grant before making it claimable. A superseded worker cannot grant it.
+        advance = $"""
+            UPDATE {table} SET delivery_fallback = $5, delivery_attempts = 0, {due} = statement_timestamp()
+            WHERE {scope} = $1 AND {id} = $2 AND xmin = $3 AND delivery_key COLLATE "C" = $4
+            """;
         var pending = string.Join(" OR ", routes.Select(r => $"({r.Predicate})"));
         var choose = string.Join(" ", routes.Select((r, i) => $"WHEN {r.Predicate} THEN {i}"));
         // Use one ordered choice for eligibility, the claim, the historical migration and inspection.
@@ -90,7 +104,7 @@ public sealed class PostgresDeliveryWorker : BackgroundService, IStartupReadines
             """;
         inspect = $"""
             SELECT e.delivery_attempts, e.{due} = 'infinity'::timestamptz, e.delivery_key,
-                {route}, {selectedKey}, {reasonColumn}
+                {route}, {selectedKey}, {reasonColumn}, {progress}
             FROM {table} AS e WHERE e.{scope} = $1 AND e.{id} = $2
             """;
         // Preserve the repository's read layout, including the post-claim concurrency token.
@@ -109,7 +123,7 @@ public sealed class PostgresDeliveryWorker : BackgroundService, IStartupReadines
                 {due} = clock_timestamp() + LEAST($4::interval,
                     $3::interval * (1 << LEAST(5, GREATEST(0, e.delivery_attempts - 1))))
             FROM due WHERE e.{scope} = $1 AND e.{id} = due.subject
-            RETURNING {columns}, e.{mapping.VersionColumn.ToSql(dialect)}, e.xmin, due.route, e.{id}, e.delivery_key, e.delivery_attempts
+            RETURNING {columns}, e.{mapping.VersionColumn.ToSql(dialect)}, e.xmin, due.route, e.{id}, e.delivery_key, e.delivery_attempts, {progress}
             """;
     }
 
@@ -151,7 +165,7 @@ public sealed class PostgresDeliveryWorker : BackgroundService, IStartupReadines
             reason = Enum.TryParse<DeliveryParkReason>(code, out var parsed) && Enum.IsDefined(parsed) && parsed.ToString() == code
                 ? parsed : DeliveryParkReason.Unknown;
         }
-        return new(reader.GetInt32(0), parked, eligible, pinned, matches) { ParkReason = reason };
+        return new(reader.GetInt32(0), parked, eligible, pinned, matches) { ParkReason = reason, HasFallbackCheckpoint = !reader.IsDBNull(6) };
     }
 
     /// <summary>Recheck worker columns without starting delivery, claiming rows or calling the provider.</summary>
@@ -207,17 +221,19 @@ public sealed class PostgresDeliveryWorker : BackgroundService, IStartupReadines
                 }
                 batch.Add(new(reader.GetString(routeIndex + 1), reader.GetFieldValue<uint>(routeIndex - 1),
                     reader.GetInt32(routeIndex + 3), routes[reader.GetInt32(routeIndex)],
-                    reader.IsDBNull(routeIndex + 2) ? "" : reader.GetString(routeIndex + 2), snapshot, invalid));
+                    reader.IsDBNull(routeIndex + 2) ? "" : reader.GetString(routeIndex + 2),
+                    reader.IsDBNull(routeIndex + 4) ? null : reader.GetString(routeIndex + 4), snapshot, invalid));
             }
         }
 
         // The SQL limit bounds fan-out. A fault in one task cannot cancel its peers.
         var results = await Task.WhenAll(batch.Select(item => DeliverAsync(item, cancellationToken))).ConfigureAwait(false);
         return new(results.Count(r => r == Outcome.Recorded), results.Count(r => r == Outcome.Deferred),
-            results.Count(r => r == Outcome.Parked), results.Count(r => r == Outcome.Superseded));
+            results.Count(r => r == Outcome.Parked), results.Count(r => r == Outcome.Superseded))
+            { Advanced = results.Count(r => r == Outcome.Advanced) };
     }
 
-    enum Outcome { Recorded, Deferred, Parked, Superseded }
+    enum Outcome { Recorded, Deferred, Parked, Superseded, Advanced }
 
     async Task<Outcome> DeliverAsync(Attempt item, CancellationToken ct)
     {
@@ -225,7 +241,18 @@ public sealed class PostgresDeliveryWorker : BackgroundService, IStartupReadines
         {
             ct.ThrowIfCancellationRequested();
             if (item.Invalid != null) throw new InvalidOperationException("Invalid entity snapshot.", item.Invalid);
-            if (await item.Route.Deliver(item.Snapshot!, item.Key, ct).ConfigureAwait(false)) return Outcome.Recorded;
+            var result = await item.Route.Deliver(item.Snapshot!, item.Key, item.Checkpoint, ct).ConfigureAwait(false);
+            if (result.Recorded) return Outcome.Recorded;
+            if (result.Checkpoint is { } checkpoint)
+            {
+                await using var command = database.CreateCommand(advance);
+                command.Parameters.AddWithValue(partition);
+                command.Parameters.AddWithValue(item.Id);
+                command.Parameters.AddWithValue(NpgsqlTypes.NpgsqlDbType.Xid, item.Version);
+                command.Parameters.AddWithValue(item.Key);
+                command.Parameters.AddWithValue(checkpoint);
+                if (await command.ExecuteNonQueryAsync(ct).ConfigureAwait(false) == 1) return Outcome.Advanced;
+            }
         }
         catch (Exception error) when (DeliveryLoop.CanIsolate(error, ct) && DeliveryLoop.Retryable(error))
         {
@@ -281,18 +308,24 @@ public sealed class PostgresDeliveryWorker : BackgroundService, IStartupReadines
 /// <param name="Superseded">Claims lost before recording or parking.</param>
 public sealed record DeliveryBatch(int Recorded, int Deferred, int Parked, int Superseded)
 {
+    /// <summary>Confirmed intermediate refusals committed for the next account.</summary>
+    public int Advanced { get; init; }
+
     /// <summary>Total attempts, including those without a new receipt.</summary>
-    public int Claimed => Recorded + Deferred + Parked + Superseded;
+    public int Claimed => Recorded + Deferred + Parked + Superseded + Advanced;
 }
 
 /// <summary>Operator view of a single row. Key values and provider inputs stay private.</summary>
-/// <param name="Attempts">Claims made since the last receipt.</param>
+/// <param name="Attempts">Claims made since the last receipt or refusal checkpoint.</param>
 /// <param name="Parked">Automatic retries are suspended until an operator intervenes.</param>
 /// <param name="Eligible">A route matches the current entity, independently of scheduling.</param>
 /// <param name="HasPinnedKey">An outstanding provider key is retained.</param>
 /// <param name="KeyMatches">Ordinal agreement with the selected key, or null without a pin or eligible route.</param>
 public sealed record PostgresDeliveryState(int Attempts, bool Parked, bool Eligible, bool HasPinnedKey, bool? KeyMatches)
 {
+    /// <summary>Whether this row carries an intermediate refusal checkpoint.</summary>
+    public bool HasFallbackCheckpoint { get; init; }
+
     /// <summary>Last durable reason for a parked row, or null if absent or persistence was disabled.</summary>
     public DeliveryParkReason? ParkReason { get; init; }
 }
