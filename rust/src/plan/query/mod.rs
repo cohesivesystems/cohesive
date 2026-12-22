@@ -8,7 +8,7 @@ mod lookup;
 #[cfg(feature = "databases")]
 pub(crate) mod tables;
 #[cfg(feature = "databases")]
-pub(crate) use lookup::TextLookup;
+pub(crate) use lookup::{LedgerRead, TextLookup};
 mod adapter;
 mod aggregate;
 mod batch;
