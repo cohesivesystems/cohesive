@@ -511,3 +511,70 @@ entity concurrency obligation independently. Match
 [completion, journal and idempotency retention](https://docs.rs/restate-sdk/latest/restate_sdk/configuration/index.html)
 to the campaign before enabling this target. Run the same crash matrix
 against both targets and measure admission, recovery time and retry work.
+
+## Run a durable conversation
+
+Build with `cargo build --manifest-path rust/Cargo.toml --release --locked --features databases`
+at the repository root. Each command below opens the same SQLite journal in a
+fresh process. The file must already exist. Run from the repository root.
+
+```sh
+cd lean
+export PATH="$PWD/../rust/target/release:$PATH"
+export COHESIVE_RESOURCE_tenders="$(mktemp)"
+artifact="$(mktemp -d)/tender.cohesive"
+cohesive protocol Examples/TenderService.lean "$artifact"
+cohesive-runtime protocol "$artifact" explain
+cohesive-runtime protocol "$artifact" start t1 10
+cohesive-runtime protocol "$artifact" view t1 freight/broker
+cohesive-runtime protocol "$artifact" send t1 freight/broker <<'JSON'
+{"ticket":{"protocol":{"id":"freight/tender","revision":1},"instanceId":"t1","position":0},"input":{"message":{"id":"quote","sender":{"id":"freight/broker","revision":1},"flow":{"id":"tender/offer","revision":1},"payload":{"cents":20000}}},"timeMs":20}
+JSON
+cohesive-runtime protocol "$artifact" view t1 freight/carrier
+cohesive-runtime protocol "$artifact" status t1
+```
+
+For PostgreSQL, add `postgres` after the artifact path on the compile
+command and set `COHESIVE_RESOURCE_tenders` to the connection URL. Use
+one store for the life of the instance. Changing the resource mapping
+can point clients to an empty database. The protocol ID and instance ID
+address a journal within that database. The exact deployment hash pins
+the revision, projections and binding. A different deployment cannot
+silently adopt that journal. Retain the original artifact for recovery.
+
+Use the ticket from the current participant view. Here the carrier can
+counter or decline at position 1 through time 86400020 inclusive. Only
+the scheduler should issue the following command, once the deadline has
+arrived. The runtime never advances time on its own.
+
+```sh
+cohesive-runtime protocol "$artifact" timeout t1 <<'JSON'
+{"ticket":{"protocol":{"id":"freight/tender","revision":1},"instanceId":"t1","position":1},"input":"timeout","timeMs":86400020}
+JSON
+cohesive-runtime protocol "$artifact" status t1
+```
+
+At the deadline the first valid commit wins. An incompatible input for
+the same ticket then fails as stale. After an uncertain commit, repeat
+the original start time or the exact ticket and input, including message
+ID. A retry returns the current view without republishing, even after
+later decisions. A changed message under a reused ID conflicts. The
+sender must retry failed deliveries and the receiver must poll its view.
+
+`ProtocolRuntime` is a trusted host interface. Authenticate and authorize
+the role and instance outside this interface. Supply trusted observation
+times in milliseconds, scope IDs uniquely per instance and restrict
+`start`, `explain`, `status` and `timeout` to operators. The CLI lets the
+operator play all roles. A view omits uninvolved messages and global
+outcomes, though timestamps, ticket positions and enabled actions can
+reveal progress. Explicit exchanges must convey any business result a
+participant needs to learn.
+
+Each accepted input publishes the whole journal under an exclusive writer.
+Readers replay the full history to derive mailboxes and deadlines. Use this
+profile for short histories with potentially long waits. There is no
+compaction or background scheduler. A committed offer delivers to the
+journal mailbox. External effects, notification, authentication and
+business settlement require separate integrations. See the
+[projection contract](../lean/design/Protocols.md#participant-projection)
+and [cross-process test](examples/protocol.py).

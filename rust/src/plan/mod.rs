@@ -21,6 +21,8 @@ pub(crate) use codec::{ErrorBody, Target, infra};
 mod codec_tests;
 mod collection;
 pub(crate) mod computation;
+#[cfg(feature = "databases")]
+pub(crate) mod conversation;
 mod entities;
 mod expressions;
 #[cfg(feature = "databases")]

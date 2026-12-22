@@ -154,6 +154,62 @@ history. Satisfying its internal route checks alone grants no new public
 channel facility. An invocation-only outbox cannot transport an arbitrary
 direct message without a typed adapter.
 
+## Participant projection
+
+[Issue #1271](https://github.com/cohesivesystems/cohesive/issues/1271)
+introduces a coordinated implementation. The [projection](../Cohesive/Protocol/Execution.lean)
+derives a local action table from linked ports, so authors write each
+exchange once. For example, given the [tender](../Examples/Tender.lean),
+inspect the manager and choose the SQLite authority as follows.
+
+```lean
+import Examples.Tender
+open Cohesive.Protocol.Conversation
+
+def pricing : Except String Participant := do
+  let program ← (Freight.tender.bind (·.compile)).mapError (Lean.toJson · |>.compress)
+  program.project Freight.manager
+
+def localTender : Except String Deployment := do
+  let program ← (Freight.tender.bind (·.compile)).mapError (Lean.toJson · |>.compress)
+  program.deploy (.sqlite "tenders")
+```
+
+The manager can receive a review request, then send approval or refusal.
+A private carrier decision can end the tender without the manager ever
+observing a message. Silence alone cannot tell the manager which action
+is legal. The authority supplies current permissions and issues a ticket
+only for an enabled send. The manager sees the forwarded price and their
+own response. The carrier sees the offer and its own response. An explicit
+notification exchange would be needed to inform the carrier of approval.
+The broker sees the counteroffer and must forward the exact proposed price.
+
+[Deployment](../Examples/TenderService.lean) chooses the journal itself
+as a channel. All directions share a single checkpoint with coupled
+progress. The separate composed routes above remain an illustrative
+realization. The Rust profile runs only the shared-journal deployment.
+It accepts flat scalar messages, delivery settlement and recovery through
+settlement. Requests for historical seek or atomic business effects fail
+admission. Time and deadlines must fit nonnegative signed 64-bit milliseconds.
+
+The [Rust planner](../../rust/src/plan/conversation.rs) checks the generated
+contract, graph, local tables and capabilities before opening the resource.
+The [driver](../../rust/src/host/conversation.rs) uses the publication
+catalog and common computation driver. On each turn the writer reads the
+pinned prefix, replays it, and atomically publishes a new prefix only if
+the decision changed. The receipt, mailbox entry and next registration
+derive from that same history. SQLite switches the generation head under
+a write transaction. PostgreSQL replaces the locked publication row.
+The database is trusted. A digest detects corruption and binding drift,
+and replay checks legality. Neither establishes provenance against an
+attacker who can rewrite a valid history and its digest.
+
+The [CLI walkthrough](../../rust/RECOVERY.md#run-a-durable-conversation)
+covers host responsibilities. [Lean vectors](../Tests/ProtocolExecution.lean)
+exercise the views and decisions on all four outcomes. The
+[live harness](../../rust/examples/protocol.py) races a timer with a reply,
+restarts between observations and interrupts publication on both providers.
+
 ## Reconciliation with C#
 
 | Existing evidence | Application here |
@@ -164,19 +220,30 @@ direct message without a typed adapter.
 | [PostgreSQL outbox](../../src/adapters/Cohesive.Adapters.Postgres/PostgresEntityOutbox.cs) and [Cosmos inbox](../../src/adapters/Cohesive.Adapters.Cosmos/CosmosDomainEventInbox.cs) | Atomic source publication and retained target identity are distinct premises. Expiring target evidence too early breaks deduplication. |
 | [Trace monitor tests](../../src/Cohesive.Assurance.Tests/TraceMonitorTests.cs) | Check replay before lateness. A timer is an explicit control input. Inferring absence from event history would additionally require completeness evidence across every contributing partition. |
 
+The [C# durable executor](../../src/Cohesive/Execution/DurableOperationReferenceExecutor.cs)
+checks the response target before consulting an existing receipt.
+[Admission tests](../../src/Cohesive.Tests/ExecutionKernel/DurableOperationResultAdmissionTests.cs)
+motivate checking the exact ticket and comparing the full input before
+classifying a retry. [Continuation validation](../../src/Cohesive.Processes/Execution/ProcessContinuationValidator.cs)
+keeps the winner attached to its registration. Rust re-derives that winner
+from the serial prefix. The [PostgreSQL recovery profile](../../src/adapters/Cohesive.Adapters.Postgres/PostgresProcessRecoveryProfile.cs)
+ties ownership to the store. The [Durable Task interpreter](../../src/adapters/Cohesive.Adapters.DurableTask/DurableTaskDurableOperationInterpreter.cs)
+illustrates a different execution authority. This implementation requires
+one database authority per conversation and has no independently deployed
+participant workers.
+
 ## Next boundaries
 
-1. Project local role obligations and check information availability before
-   distributing a choreography. A single serial history currently mediates
+1. Check whether each local role can decide from its own observations
+   before distributing a choreography. A single serial history currently mediates
    all choices. Parallel obligations, compensation and independent journals
    require additional semantics.
 2. Generalize exact forwarding to typed projections and predicates where
    the next message needs a different shape. Approval alone cannot assign
    a load. A business transaction must also declare its
    acceptable intermediate states, success conditions and failure remedies.
-3. Generate the Rust interpreter contract and connect it to existing
-   workflow waits, inboxes and storage authorities. Test interruption before
-   and after publishing each effect, including external and human actions.
+3. Connect role actions to existing workflow waits and external inboxes.
+   Test interruption before and after publishing each effect, including external and human actions.
 4. Qualify reusable request/reply and retained-log constructions. Prove
    safety by projecting implementation histories onto the visible contract.
    State progress separately under assumptions about delivery, scheduling,

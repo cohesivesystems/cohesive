@@ -16,6 +16,11 @@ use `cohesive-runtime computation FILE timeline` with an array of distinct
 inputs and explicit watermark advances. The [PostgreSQL host](RECOVERY.md#advance-an-event-time-watermark)
 commits progress and state eviction atomically for each subscriber.
 
+For a [multiparty conversation](RECOVERY.md#run-a-durable-conversation),
+compile a Lean deployment with `cohesive protocol ENTRY FILE`. The Rust
+host serializes competing decisions and reconstructs each participant’s
+available actions and messages on SQLite or PostgreSQL.
+
 For an ordered collection with optional lookups, compile a
 [rooted mapping](../lean/design/Storage.md#map-one-finite-snapshot) with
 `cohesive mapping ENTRY FILE`. The command `cohesive-runtime mapping FILE`

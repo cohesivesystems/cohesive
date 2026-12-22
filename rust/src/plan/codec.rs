@@ -4753,3 +4753,177 @@ pub(crate) mod infra {
         WorkflowDurabilityUnavailable(Target),
     }
 }
+
+#[cfg(feature = "databases")]
+pub(crate) mod conversation {
+    use super::{Shape, Target, infra::Requirements, runtime::PublicationBinding};
+    use serde::{Deserialize, Serialize};
+    pub(crate) const PROFILE: &str = "journal-conversation/1";
+    #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
+    pub(crate) enum Next {
+        #[serde(rename = "enter")]
+        Enter { phase: String },
+        #[serde(rename = "finish")]
+        Finish { outcome: String },
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(bound(deserialize = "F: Deserialize<'de>"))]
+    #[serde(deny_unknown_fields)]
+    pub(crate) struct Phase<F> {
+        pub(crate) name: String,
+        pub(crate) choices: Vec<(F, Next)>,
+        pub(crate) timeout: Option<(u64, Next)>,
+        pub(crate) origin: Option<Target>,
+        #[serde(rename = "forwardFrom")]
+        pub(crate) forward_from: Option<Target>,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
+    pub(crate) struct LocalStep {
+        pub(crate) phase: String,
+        pub(crate) send: Vec<Target>,
+        pub(crate) receive: Vec<Target>,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
+    pub(crate) struct Participant {
+        pub(crate) role: Target,
+        pub(crate) steps: Vec<LocalStep>,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
+    pub(crate) struct Direction {
+        pub(crate) target: Target,
+        pub(crate) sender: Target,
+        pub(crate) receiver: Target,
+        pub(crate) fields: Shape,
+        pub(crate) requires: Requirements,
+        pub(crate) location: String,
+    }
+
+    #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
+    pub(crate) struct Deployment {
+        pub(crate) profile: String,
+        pub(crate) target: Target,
+        pub(crate) initial: String,
+        pub(crate) phases: Vec<Phase<Target>>,
+        pub(crate) directions: Vec<Direction>,
+        pub(crate) participants: Vec<Participant>,
+        pub(crate) publication: PublicationBinding,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
+    pub(crate) struct Ticket {
+        pub(crate) protocol: Target,
+        #[serde(rename = "instanceId")]
+        pub(crate) instance_id: String,
+        pub(crate) position: u64,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
+    pub(crate) enum Input {
+        #[serde(rename = "message")]
+        Message {
+            id: String,
+            sender: Target,
+            flow: Target,
+            payload: serde_json::Value,
+        },
+        #[serde(rename = "timeout")]
+        Timeout,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
+    pub(crate) struct Observation {
+        pub(crate) ticket: Ticket,
+        #[serde(rename = "timeMs")]
+        pub(crate) time_ms: u64,
+        pub(crate) input: Input,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
+    pub(crate) enum Rejection {
+        #[serde(rename = "changedPayload")]
+        ChangedPayload,
+        #[serde(rename = "clock")]
+        Clock,
+        #[serde(rename = "closed")]
+        Closed,
+        #[serde(rename = "conflict")]
+        Conflict,
+        #[serde(rename = "history")]
+        History,
+        #[serde(rename = "late")]
+        Late,
+        #[serde(rename = "malformed")]
+        Malformed,
+        #[serde(rename = "premature")]
+        Premature,
+        #[serde(rename = "stale")]
+        Stale,
+        #[serde(rename = "unexpected")]
+        Unexpected,
+        #[serde(rename = "wrongSender")]
+        WrongSender,
+        #[serde(rename = "wrongTarget")]
+        WrongTarget,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
+    pub(crate) struct JournalRecord {
+        #[serde(rename = "instanceId")]
+        pub(crate) instance_id: String,
+        #[serde(rename = "startedMs")]
+        pub(crate) started_ms: u64,
+        pub(crate) history: Vec<Observation>,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
+    pub(crate) struct Status {
+        pub(crate) state: Next,
+        pub(crate) ticket: Option<Ticket>,
+        #[serde(rename = "deadlineMs")]
+        pub(crate) deadline_ms: Option<u64>,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(bound(deserialize = "F: Deserialize<'de>"))]
+    #[serde(deny_unknown_fields)]
+    pub(crate) struct View<F> {
+        pub(crate) role: Target,
+        pub(crate) messages: Vec<F>,
+        pub(crate) send: Vec<Target>,
+        pub(crate) receive: Vec<Target>,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::plan::model::present"
+        )]
+        pub(crate) ticket: Option<Ticket>,
+        #[serde(rename = "deadlineMs")]
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::plan::model::present"
+        )]
+        pub(crate) deadline_ms: Option<u64>,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::plan::model::present"
+        )]
+        pub(crate) forward: Option<serde_json::Value>,
+    }
+}

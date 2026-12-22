@@ -7,6 +7,8 @@ use std::{
 
 pub(crate) mod connection;
 #[cfg(feature = "databases")]
+pub(crate) mod conversation;
+#[cfg(feature = "databases")]
 mod execution;
 mod http;
 #[cfg(unix)]

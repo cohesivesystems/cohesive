@@ -12,6 +12,7 @@ export PATH="$out/release:$PATH"
   for entry in Examples/*.lean; do
     name="$(basename "$entry" .lean | tr '[:upper:]' '[:lower:]')"
     case "$name" in
+      tenderservice) cohesive protocol "$entry" "$out/$name.cohesive" ;;
       demandclassifier|runningdemand|windoweddemand) cohesive computation "$entry" "$out/$name.cohesive" ;;
       freighthttp) lake env lean --run "$entry" > "$out/freight-http.json" ;;
       atomic|batched|byscopesku|bysku|durablefulfillment|durablemixed|import|invoke|mixed|mixedsaga|receivers|remainder|saga|scoped|serialized)

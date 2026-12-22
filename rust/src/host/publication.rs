@@ -31,6 +31,11 @@ pub struct PublicationRecord {
     pub digest: String,
 }
 
+/// Bind a snapshot to the complete deployed model, in canonical JSON order.
+pub(super) fn digest(pin: &str, value: &Value) -> String {
+    crate::plan::fingerprint(&serde_json::to_string(&(pin, value)).expect("JSON values serialize"))
+}
+
 /// A single-use writer for the exact prior generation observed under exclusion.
 /// Dropping it must leave no visible changes and release exclusion.
 pub trait PublicationWriter: Send {
@@ -147,7 +152,7 @@ impl PublicationCatalog {
         graph: &MaintenanceGraph,
         settlement: &SourceSettlement,
     ) -> Result<Publisher> {
-        let PublicationBinding { resource, adapter } = match store {
+        let binding = match store {
             SubscriptionStore::Binding(b) => *b,
             // Keep deployed PostgreSQL checkpoints pinned to their original bytes.
             SubscriptionStore::Postgres(resource) => PublicationBinding {
@@ -159,10 +164,22 @@ impl PublicationCatalog {
                 },
             },
         };
+        let multiple = matches!(graph, MaintenanceGraph::Migration(ms) if ms.len() > 1);
+        self.prepare_binding(
+            binding,
+            publication_needs(multiple, !matches!(settlement, SourceSettlement::Cursor)),
+        )
+    }
+
+    pub(crate) fn prepare_binding(
+        &self,
+        binding: PublicationBinding,
+        needs: &[crate::plan::runtime::PublicationGuarantee],
+    ) -> Result<Publisher> {
+        let PublicationBinding { resource, adapter } = binding;
         let factory = self.0.resolve(&adapter.profile)?;
         let caps = adapter.profile.capabilities;
-        let multiple = matches!(graph, MaintenanceGraph::Migration(ms) if ms.len() > 1);
-        for fact in publication_needs(multiple, !matches!(settlement, SourceSettlement::Cursor)) {
+        for fact in needs {
             if !caps.guarantees.contains(fact) {
                 return Err(format!(
                     "publication.guaranteeUnavailable {resource} {}",

@@ -71,6 +71,38 @@ async fn subscription(
 async fn main() -> Result<(), String> {
     let start = Instant::now();
     let args: Vec<_> = env::args().skip(1).collect();
+    #[cfg(feature = "databases")]
+    if let [cmd, path, rest @ ..] = args.as_slice()
+        && cmd == "protocol"
+    {
+        let runtime = cohesive_host::ProtocolRuntime::load(&read_file(path)?)?;
+        let resource = || {
+            env::var(format!("COHESIVE_RESOURCE_{}", runtime.resource()))
+                .map_err(|_| format!("missing protocol resource {}", runtime.resource()))
+        };
+        const USAGE: &str = "expected protocol FILE explain|start ID MS|status ID|view ID ROLE|send ID ROLE|timeout ID";
+        let value = match rest {
+            [op] if op == "explain" => runtime.explain(),
+            [op, id, ms] if op == "start" => {
+                runtime
+                    .start(
+                        &resource()?,
+                        id,
+                        ms.parse().map_err(|_| "expected milliseconds")?,
+                    )
+                    .await?
+            }
+            [op, id] if op == "status" => runtime.status(&resource()?, id).await?,
+            [op, id, role] if op == "view" => runtime.view(&resource()?, id, role).await?,
+            [op, id, role] if op == "send" => {
+                runtime.send(&resource()?, id, role, &delivery()?).await?
+            }
+            [op, id] if op == "timeout" => runtime.timeout(&resource()?, id, &delivery()?).await?,
+            _ => return Err(USAGE.into()),
+        };
+        println!("{value}");
+        return Ok(());
+    }
     if let [cmd, path, rest @ ..] = args.as_slice()
         && cmd == "computation"
     {

@@ -270,7 +270,7 @@ impl SubscriptionWorker {
     fn digest(&self, value: &Json) -> String {
         // The tuple uses the same JSON array representation without copying
         // every row into another Value before hashing.
-        fingerprint(&serde_json::to_string(&(&self.pin, value)).expect("JSON values serialize"))
+        super::publication::digest(&self.pin, value)
     }
 
     // Compare both binding and contents. A successful read is the only basis
