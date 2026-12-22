@@ -4432,3 +4432,197 @@ async fn live_compensation_scope() {
         resumed.pool.close().await;
     }
 }
+
+#[tokio::test]
+#[ignore = "requires DurableSettlement and isolated PostgreSQL"]
+async fn live_nested_compensation() {
+    let url = std::env::var("COHESIVE_STORAGE_TEST_URL").unwrap();
+    let bytes = std::fs::read(std::env::var("COHESIVE_STORAGE_TEST_MODEL").unwrap()).unwrap();
+    let model = serde_json::from_slice::<Json>(&bytes).unwrap()["model"].take();
+    load(&model).unwrap();
+    for invalid in [
+        json!([["provisional", false]]),
+        json!([["empty", false], ["detached", true]]),
+        json!([["closed", true], ["detached", true]]),
+        json!([["checkout", true]]),
+        json!([["replacement", false], ["replacement", true]]),
+        json!([
+            ["a", false],
+            ["b", false],
+            ["c", false],
+            ["d", false],
+            ["e", true]
+        ]),
+        json!([]),
+    ] {
+        let mut bad = model.clone();
+        bad["program"]["workflows"][3][1]["entry"]["compensationScope"]["groups"][3]["owners"] =
+            invalid;
+        assert!(load(&bad).is_err());
+    }
+    let open = || {
+        PostgresDeployment::load(&bytes)
+            .unwrap()
+            .connect(&url)
+            .unwrap()
+    };
+    let db = open();
+    db.initialize_json(br#"{"orders":[],"inventory":[],"reservations":[]}"#)
+        .await
+        .unwrap();
+    db.install_effects(br#"{"maxAttempts":1,"initialDelayMs":1,"maxDelayMs":1,"retryable":[]}"#)
+        .await
+        .unwrap();
+
+    let stock = "reserve";
+    let a = "provisional/bundle/a";
+    let b = "provisional/bundle/b";
+    let extra = "provisional/extra/addon";
+    let charge = "replacement/charge";
+    let book = "book";
+    for case in [
+        "success",
+        "withdraw",
+        "book-denied",
+        "child-denied",
+        "partial",
+        "blocked",
+        "cancel",
+        "cancel-transfer",
+    ] {
+        let Admission::Accepted(owner) = db
+            .admit_workflow(
+                "nested",
+                case,
+                json!({"cents":500,"withdraw":case=="withdraw"}),
+            )
+            .await
+            .unwrap()
+        else {
+            panic!()
+        };
+        // Each wave is observable only after the previous one has settled.
+        let mut waves = vec![(false, vec![stock]), (false, vec![a, b])];
+        if case == "partial" {
+            waves.push((true, vec![a]));
+        } else {
+            waves.push((false, vec![extra]));
+            if case != "child-denied" {
+                waves.push((true, vec![extra]));
+            }
+            waves.push((true, vec![a, b]));
+        }
+        if matches!(
+            case,
+            "success" | "withdraw" | "book-denied" | "cancel-transfer"
+        ) {
+            waves.push((false, vec![charge]));
+            if case != "cancel-transfer" {
+                waves.push((false, vec![book]));
+            }
+            if case == "withdraw" {
+                waves.push((true, vec![book]));
+            }
+            if case != "success" {
+                waves.push((true, vec![charge]));
+            }
+        }
+        if !matches!(case, "success" | "blocked") {
+            waves.push((true, vec![stock]));
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        for (undo, keys) in waves {
+            let worker = open();
+            for _ in 0..8 {
+                if !worker.dispatch_pending().await.unwrap() {
+                    break;
+                }
+            }
+            let children = worker.partition_children(&owner).await.unwrap();
+            assert_eq!(
+                children.iter().map(|c| c.0.as_str()).collect::<Vec<_>>(),
+                keys,
+                "{case}"
+            );
+            assert!(!worker.dispatch_pending().await.unwrap());
+            worker.pool.close().await;
+            for (key, child) in children {
+                let request = db.pending_request(&child).await.unwrap().unwrap();
+                let id = request["emissionId"].as_str().unwrap();
+                assert!(seen.insert(id.to_owned()));
+                let cents = match key.as_str() {
+                    "reserve" => 500,
+                    "provisional/bundle/a" => 10,
+                    "provisional/bundle/b" => 20,
+                    "provisional/extra/addon" => 30,
+                    "replacement/charge" => 40,
+                    "book" => 50,
+                    _ => panic!(),
+                };
+                let receipt = json!({"authorization":key,"cents":cents});
+                if case == "cancel" && undo && key == extra {
+                    db.cancel_workflow(&owner, "stop", "customer")
+                        .await
+                        .unwrap();
+                    assert_eq!(db.pending_request(&child).await.unwrap().unwrap(), request);
+                }
+                let (answer, payload) = if undo {
+                    assert_eq!(request["contract"]["id"], "payment/release");
+                    assert_eq!(request["payload"], receipt);
+                    if case == "blocked" && key == a {
+                        ("blocked", json!({"reason":"blocked"}))
+                    } else {
+                        ("reversed", receipt)
+                    }
+                } else {
+                    assert_eq!(request["contract"]["id"], "payment/authorize");
+                    assert_eq!(request["payload"]["cents"], cents);
+                    if (case == "book-denied" && key == book)
+                        || (case == "child-denied" && key == extra)
+                        || (case == "partial" && key == b)
+                    {
+                        ("denied", json!({"reason":"declined"}))
+                    } else {
+                        ("approved", receipt)
+                    }
+                };
+                db.settle_request(
+                    &child,
+                    id,
+                    answer,
+                    (&format!("payment/{answer}"), 1),
+                    payload,
+                )
+                .await
+                .unwrap();
+                if case == "cancel-transfer" && !undo && key == charge {
+                    assert!(db.dispatch_pending().await.unwrap());
+                    db.cancel_workflow(&owner, "stop", "customer")
+                        .await
+                        .unwrap();
+                }
+            }
+        }
+        for _ in 0..8 {
+            if !db.dispatch_pending().await.unwrap() {
+                break;
+            }
+        }
+        assert!(db.partition_children(&owner).await.unwrap().is_empty());
+        let status = db.workflow_status(&owner).await.unwrap();
+        if case.starts_with("cancel") {
+            assert!(matches!(status, Some(WorkflowStatus::Cancelled)), "{case}");
+        } else {
+            let expected = match case {
+                "success" => "Paid",
+                "withdraw" => "Withdrawn",
+                "blocked" => "Review",
+                _ => "Declined",
+            };
+            assert!(
+                matches!(status,Some(WorkflowStatus::Completed(v)) if v==expected),
+                "{case}"
+            );
+        }
+    }
+}

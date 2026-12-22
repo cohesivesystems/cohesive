@@ -43,6 +43,10 @@ fn threshold(mode: &JoinMode) -> Option<u64> {
 
 impl Plan {
     pub(super) fn compile(linker: &Linker, flow: Flow) -> Check<Self> {
+        Self::compile_members(linker, flow, false)
+    }
+
+    fn compile_members(linker: &Linker, flow: Flow, scoped: bool) -> Check<Self> {
         let (mut branches, mode, within_ms, completed, failed, identity) = match flow {
             Flow::ForkOwned {
                 process,
@@ -96,7 +100,7 @@ impl Plan {
             _ => unreachable!(),
         };
         branches.sort_by(|a, b| a.0.id.encode_utf16().cmp(b.0.id.encode_utf16()));
-        if !(2..=8).contains(&branches.len())
+        if !(if scoped { 1..=8 } else { 2..=8 }).contains(&branches.len())
             || branches.windows(2).any(|p| p[0].0.id == p[1].0.id)
             || completed.on_cancellation.is_some()
             || failed.output.is_some()
@@ -418,19 +422,71 @@ impl ScopePlan {
         }
         let mut levels = Vec::new();
         let mut ids = BTreeSet::new();
-        for group in groups {
+        // A child owns one contiguous interval. Completing it transfers its
+        // obligations to the parent without a journal entry. For every level
+        // pin the first explicit reversal boundary that can consume it.
+        let paths: Vec<_> = groups
+            .iter()
+            .map(|g| g.owners.clone().unwrap_or_default())
+            .collect();
+        let mut seen = BTreeSet::from([name.as_str()]);
+        let mut owns = seen.clone();
+        let mut keys = BTreeSet::new();
+        for (i, group) in groups.into_iter().enumerate() {
+            let path = &paths[i];
+            if path.len() > 4 || (group.owners.is_some() && path.is_empty()) {
+                return Err("invalid compensation depth".into());
+            }
+            let mut prefix = String::new();
+            let mut detach = None;
+            for (j, (owner, reverse)) in path.iter().enumerate() {
+                let lineage = &path[..=j];
+                if owner.trim().is_empty()
+                    || owner.contains('/')
+                    || ((i == 0 || !paths[i - 1].starts_with(lineage)) && !seen.insert(owner))
+                {
+                    return Err("expected unique contiguous compensation scopes".into());
+                }
+                prefix.push_str(owner);
+                prefix.push('/');
+                if *reverse {
+                    detach = Some(
+                        i + paths[i..]
+                            .iter()
+                            .take_while(|p| p.starts_with(lineage))
+                            .count(),
+                    );
+                }
+            }
+            for (owner, reverse) in path.iter().rev() {
+                owns.insert(owner.as_str());
+                if *reverse {
+                    break;
+                }
+            }
             if group.id.trim().is_empty() || group.id.contains('/') || !ids.insert(group.id.clone())
             {
                 return Err("expected distinct compensation group names without slashes".into());
             }
             let mut jobs = group.jobs;
+            let single = jobs.len() == 1;
             for job in &mut jobs {
                 if job.id.trim().is_empty() {
                     return Err("missing scoped branch identity".into());
                 }
-                job.id = format!("{}/{}", group.id, job.id);
+                job.id = if single {
+                    if job.id != group.id {
+                        return Err("expected scoped step identity".into());
+                    }
+                    format!("{prefix}{}", group.id)
+                } else {
+                    format!("{prefix}{}/{}", group.id, job.id)
+                };
+                if !keys.insert(job.id.clone()) {
+                    return Err("duplicate scoped member identity".into());
+                }
             }
-            let mut plan = Plan::compile(
+            let mut plan = Plan::compile_members(
                 linker,
                 Flow::ForkOwned {
                     process: group.process,
@@ -452,7 +508,14 @@ impl ScopePlan {
                         output: None,
                     },
                 },
+                true,
             )?;
+            if !path.is_empty() {
+                plan.identity["owners"] = serde_json::json!(path);
+            }
+            if let Some(end) = detach {
+                plan.identity["detachAt"] = serde_json::json!(end);
+            }
             let Action::Workflow(child) = &linker.ops[plan.members[0].operation].action else {
                 unreachable!()
             };
@@ -468,6 +531,9 @@ impl ScopePlan {
             plan.identity["receipt"] = serde_json::json!(group.receipt);
             plan.identity["ack"] = serde_json::json!(group.acknowledgement);
             levels.push(plan);
+        }
+        if !seen.is_subset(&owns) {
+            return Err("nested scope owns no receipts".into());
         }
         let mut targets = vec![completed.target, refused.target, intervention.target];
         let withdraw = if let Some((test, next)) = withdraw {

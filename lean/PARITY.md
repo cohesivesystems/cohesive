@@ -8,7 +8,7 @@ proofs or a more detailed comparison. A dash means no corresponding implementati
 or evidence has been identified in that layer. A link alone establishes neither
 equivalence nor a passing run.
 
-This checkout brings together workflow `d4ce00e6`, protocol `a3606a8b` and
+This checkout brings together workflow `52896a58`, protocol `a3606a8b` and
 C# baseline `356fe0c8`. These are integration inputs. Follow the relative links
 for the current revision. The [process crosswalk](design/ProcessParity.md) and
 [query adapter comparison](../rust/RELATIONS-PARITY.md) describe narrower limits.

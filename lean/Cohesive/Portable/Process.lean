@@ -546,6 +546,8 @@ structure ReceiptGroup where
   receipt : Response
   /-- Provider evidence completing reversal. -/
   acknowledgement : Response
+  /-- Outer to inner ownership. True marks explicit child compensation on close. -/
+  owners? : Option (List (String × Bool)) := none
   deriving Lean.ToJson, BEq
 
 /-- Adapter instructions with named continuation targets. They are visible
@@ -750,7 +752,28 @@ private def transfers : Effect → Except String (List Continuation)
     unless !name.trimAscii.isEmpty && !groups.isEmpty && groups.length ≤ 8 &&
         ids.eraseDups == ids && [ok, refused, review].all (·.output.isNone) do
       throw "expected one to eight distinct compensation groups and unbound exits"
+    let mut seen := [name]
+    let mut owns := [name]
+    let mut keys : List String := []
+    let mut previous : List (String × Bool) := []
     for g in groups do
+      let path := g.owners?.getD []
+      if path.length > 4 || g.owners? == some [] then throw "invalid compensation depth"
+      for (owner, _) in path, j in [:path.length] do
+        if previous.take (j+1) != path.take (j+1) then
+          if owner.trimAscii.isEmpty || owner.contains "/" || seen.contains owner then
+            throw "expected unique contiguous compensation scopes"
+          seen := owner :: seen
+      -- A compensated child removes its receipts before the parent closes.
+      for (owner, reverse) in path.reverse do
+        owns := owner :: owns
+        if reverse then break
+      let stem := String.intercalate "/" (path.map Prod.fst ++ [g.id])
+      for job in g.jobs do
+        let key := if g.jobs.length == 1 then stem else stem ++ "/" ++ job.id
+        if keys.contains key then throw "duplicate scoped member identity"
+        keys := key :: keys
+      previous := path
       g.process.check
       g.contract.check
       g.receipt.contract.check
@@ -758,7 +781,11 @@ private def transfers : Effect → Except String (List Continuation)
       unless !g.id.trimAscii.isEmpty && !g.id.contains "/" && !g.accepted.isEmpty && !g.receipt.outcome.isEmpty &&
           !g.acknowledgement.outcome.isEmpty && g.jobs.all (fun j => !j.id.trimAscii.isEmpty) do
         throw "invalid scoped request or correction"
-      JoinPolicy.check {mode := .all} (g.jobs.map (·.id)) ⟨8, 8, 8, 1, []⟩
+      if let [job] := g.jobs then
+        unless job.id == g.id do throw "expected scoped step identity"
+      else
+        JoinPolicy.check {mode := .all} (g.jobs.map (·.id)) ⟨8, 8, 8, 1, []⟩
+    unless seen.all owns.contains do throw "nested scope owns no receipts"
     if let some (.expr (k := kind) _, edge) := withdraw then
       unless (kind matches .flag) && edge.output.isNone do throw "invalid compensation guard"
     return [ok, refused, review] ++ withdraw.toList.map Prod.snd

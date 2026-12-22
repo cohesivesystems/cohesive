@@ -43,7 +43,7 @@ does not imply execution of its general effect form.
 
 | Composition | Lean authoring | Lean reference | Rust execution | Recovery and evidence |
 |---|---|---|---|---|
-| Compensation scope | compensationScope, compensateWhen | Checked receipt groups and guarded exits | Flat, bounded reverse traversal over typed requests | PostgreSQL live_compensation_scope |
+| Compensation scope | compensationScope, compensateWhen | Checked receipt groups and guarded exits | Nested ownership, individual steps and bounded group reversal | PostgreSQL live_compensation_scope, live_nested_compensation |
 
 ## Evidence and remaining gaps
 
@@ -98,9 +98,12 @@ and checks the live test inventory against the Rust recovery suite. Run with
   it reverses complete groups together and partial groups one receipt at a
   time, newest group first. Refusal and cancellation trigger cleanup.
   A typed `compensateWhen` guard can request it after successful work.
-  This flat profile leaves nested scopes, individual steps interleaved with
-  groups, mixed protocols within a group, shared nullable join bindings
-  and a distinct public CancellationFailed status open.
+  The `nested` endpoint follows the [C# scope builder](../../src/Cohesive.Processes/Authoring/CompensationGraph.cs).
+  Individual steps and parallel groups share the same ordered receipts.
+  Child completion transfers ownership. Explicit child compensation consumes
+  only that suffix before the parent continues. Both require owned receipts.
+  Mixed protocols within a group, shared nullable join bindings and a
+  distinct public CancellationFailed status remain open.
 
 * [DurableChildRecord](../Examples/DurableChildRecord.lean) uses the
   [PostgreSQL fork profile](../../rust/RECOVERY.md#durable-workflow-branches).

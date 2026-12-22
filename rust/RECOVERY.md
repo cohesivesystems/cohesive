@@ -820,14 +820,34 @@ Existing child rows keep null group and rank columns. The live tests
 
 Use `compensationScope` when later work depends on earlier authorizations.
 The [staged payment example](../lean/Examples/DurableSettlement.lean)
-declares one to eight sequential groups of two to eight named requests.
-Each group pins one child protocol, its accepted exit, the reply case
+uses a sequence of up to eight individual steps or parallel groups in total.
+A `step` issues one request. A group issues two to eight named requests.
+Each step or group pins one child protocol, its accepted exit, the reply case
 carrying a committed receipt and the acknowledgement of its correction.
 The correction must forward data from that member's own typed receipt.
 Inputs and the optional Boolean `compensateWhen` expression use inherited
 bindings and are checked before the first group starts.
 
-The dispatcher admits one group at a time. It waits for all replies,
+Use `nested "name" [ … ] complete` to transfer a child's receipts to
+its immediate parent. Use `nested "name" [ … ] compensate` to reverse
+the child's remaining receipts before continuing. In the example's
+`nested` endpoint the provisional bundle absorbs a completed add-on,
+reverses the add-on first and releases both bundle members together.
+Only a confirmed release allows the replacement charge to start.
+A refusal inside a child unwinds the active chain. Cancellation during
+explicit reversal finishes pending corrections and unwinds the parent.
+Already released receipts stay discharged.
+
+The compiler retains each member's ownership path and derives the end
+of the innermost compensating child. This lets recovery use the existing
+receipt rows without extra checkpoints for opening and closing scopes.
+Child names must be unique and stable. A child must own at least one
+receipt at close, including receipts inherited from completed children.
+Up to four child scopes may nest beneath the root. All requests require
+a correction. The plan excludes arbitrary waits and control flow between
+steps. See `live_nested_compensation` for restart and ownership cases.
+
+The dispatcher admits one step or group at a time. It waits for all replies,
 retaining each original emission and decision until the parent commits
 the scope observation. A definitive refusal prevents the next group
 from starting. An approved receipt still needs cleanup if the child's
