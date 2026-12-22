@@ -16,6 +16,7 @@ DECLARE
     missing boolean;
     changed bigint;
     owner_keys text[];
+    key_source text;
     key_count bigint;
     owner_rows real;
 BEGIN
@@ -93,18 +94,19 @@ BEGIN
                         (SELECT p.%1$I FROM public.%2$I p WHERE p.%3$I = ANY($2::text[])
                          AND p.%3$I = ANY($2::text[] COLLATE "C"))',
                         route->>'page',route->>'parent',route->>'key') USING changed,owner_keys;
-                ELSE
-                    EXECUTE format('UPDATE cohesive.page_keys SET dirty=$1 WHERE dirty<>$1 AND key IN
-                        (SELECT p.%1$I FROM public.%2$I p JOIN unnest($2::text[]) d(k)
-                         ON p.%3$I = d.k AND p.%3$I = d.k COLLATE "C")',
-                        route->>'page',route->>'parent',route->>'key') USING changed,owner_keys;
+                    CONTINUE;
                 END IF;
+                key_source := 'unnest($2::text[])';
             ELSE
-                -- Never use a truncated key list. Re-evaluate the complete delta.
-                EXECUTE format('UPDATE cohesive.page_keys SET dirty=$1 WHERE dirty<>$1 AND key IN
-                    (SELECT p.%I FROM public.%I p WHERE p.%I IN (%s))',
-                    route->>'page',route->>'parent',route->>'key',delta) USING changed;
+                -- Deduplicate the complete delta by byte identity. The derived
+                -- column then has the database default, like an unnest parameter,
+                -- so native equality adopts the parent index collation.
+                key_source := format('(SELECT k COLLATE "default" FROM (%s) keys GROUP BY keys.k)',delta);
             END IF;
+            EXECUTE format('UPDATE cohesive.page_keys SET dirty=$1 WHERE dirty<>$1 AND key IN
+                (SELECT p.%1$I FROM public.%2$I p JOIN %4$s d(k)
+                 ON p.%3$I = d.k AND p.%3$I = d.k COLLATE "C")',
+                route->>'page',route->>'parent',route->>'key',key_source) USING changed,owner_keys;
         WHEN 'all' THEN
             UPDATE cohesive.page_epoch SET full_since=changed WHERE full_since<>changed;
             RETURN NULL;

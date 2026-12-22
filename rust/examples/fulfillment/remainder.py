@@ -422,10 +422,12 @@ def owner_lookup(sql):
         CREATE SCHEMA cohesive;
         CREATE TABLE cohesive.page_keys(key text COLLATE "C" PRIMARY KEY, dirty bigint DEFAULT 0);
         CREATE FUNCTION cohesive.page_change() RETURNS bigint LANGUAGE sql AS 'SELECT 1::bigint';
+        CREATE COLLATION english (provider=icu, locale='en-US');
         CREATE COLLATION insensitive (provider=icu, locale='und-u-ks-level2', deterministic=false);
-        CREATE TABLE parent (id text COLLATE insensitive PRIMARY KEY, page text)
+        CREATE TABLE parent (id text COLLATE {parent_collation} PRIMARY KEY, page text)
             WITH (autovacuum_enabled=false);
-        INSERT INTO parent VALUES ('A','upper'),('b','second'),('c','third');
+        INSERT INTO parent VALUES ('A','upper'),('b','second'),('c','third'),
+            (repeat('X',80),'long-upper'),(repeat('y',80),'long-exact');
         INSERT INTO parent SELECT i::text,i::text FROM generate_series(1,4096) i;
         INSERT INTO cohesive.page_keys(key) SELECT page FROM parent;
         CREATE TABLE child (owner text);
@@ -445,15 +447,30 @@ def owner_lookup(sql):
         SELECT count(*) FROM cohesive.page_keys WHERE dirty<>0;
         INSERT INTO child VALUES ('a'), ('b');
         SELECT key FROM cohesive.page_keys WHERE dirty<>0;
+        UPDATE cohesive.page_keys SET dirty=0;
+        INSERT INTO child VALUES (repeat('x',80)),(repeat('y',80));
+        SELECT key FROM cohesive.page_keys WHERE dirty<>0;
+        -- Exercise hashing separately from the index-eligibility check.
+        SET LOCAL auto_explain.log_min_duration = -1;
+        SET LOCAL enable_seqscan = on;
+        SET LOCAL enable_hashjoin = on;
+        SET LOCAL enable_nestloop = off;
+        UPDATE cohesive.page_keys SET dirty=0;
+        INSERT INTO child VALUES (repeat('x',80)),(repeat('y',80));
+        SELECT key FROM cohesive.page_keys WHERE dirty<>0;
+        -- Exceed the distinct-key budget using only short keys.
+        INSERT INTO child SELECT i::text FROM generate_series(1,131073) i;
+        SELECT count(*) FROM cohesive.page_keys WHERE dirty<>0;
         ROLLBACK;
     """
-    result, plans = sql(script, notices=True)
-    assert result.splitlines() == ["0", "second"], result
-    owners = [s for s in plans.split("Query Text:") if "SELECT p.page FROM public.parent p" in s]
-    assert len(owners) == 2, plans
-    assert "ANY(" in owners[0] and "unnest(" in owners[1], owners
-    for plan in owners:
-        assert "parent_pkey" in plan and "Index Cond: (id =" in plan, plan
+    for collation in ('"default"', "english", "insensitive"):
+        result, plans = sql(script.replace("{parent_collation}", collation), notices=True)
+        assert result.splitlines() == ["0", "second", "long-exact", "long-exact", "4097"], result
+        owners = [s for s in plans.split("Query Text:") if "SELECT p.page FROM public.parent p" in s]
+        assert len(owners) == 3, plans
+        assert "ANY(" in owners[0] and "unnest(" in owners[1] and "GROUP BY keys.k" in owners[2], owners
+        for plan in owners:
+            assert "parent_pkey" in plan and "Index Cond: (id =" in plan, plan
 
 
 def advice(args, tmp):

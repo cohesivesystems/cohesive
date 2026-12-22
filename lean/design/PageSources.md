@@ -41,10 +41,13 @@ For an update the trigger groups the old and new projected images by routing key
 
 The first query probes only immutable transition rows. For indirect routes it retains up to 131,072 distinct keys of at most 64 bytes each (8 MiB of payload plus array and executor overhead). If any key is too long or the count exceeds the cap, it discards the partial result for lookup purposes and runs the full delta again. The owner query always runs in a separate statement after the epoch fence so it sees current mappings.
 
-Both buffered lookup strategies pair equality in the parent column's native
-collation with a byte-exact predicate. The former can use an ordinary parent
-index. The latter prevents a case-insensitive or accent-insensitive comparison
-from invalidating the wrong owner.
+All owner lookups pair equality in the parent column's native collation
+with a byte-exact predicate. The former can use an ordinary parent index.
+The latter prevents a case-insensitive or accent-insensitive comparison
+from invalidating the wrong owner. The fallback groups the full delta by
+binary key, then gives its output column the database default collation.
+This lets the join adopt the parent's collation just as it does for
+buffered keys. Hashing and index lookup then agree on the native comparison.
 
 This PostgreSQL experiment offers a scalar-array predicate for one key or fewer than 5% of the estimated parent rows, and a join against the key list for denser batches or missing statistics. PostgreSQL chooses the physical access plan. The estimate affects performance only. It cannot tell clustered from scattered changes, and the threshold is a warehouse heuristic, not a storage contract. Direct and broad routes do not use the buffer.
 
