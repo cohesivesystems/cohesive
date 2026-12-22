@@ -42,6 +42,8 @@ inductive Expr (F : Type) where
   | both : Expr F → Expr F → Expr F
   /-- Evaluate the predicate and only the selected alternative. -/
   | choose : Expr F → Expr F → Expr F → Expr F
+  /-- Exact positive unit conversion. -/
+  | scaleBy : Expr F → Nat → Expr F
   /-- Checked addition under the arithmetic profile. -/
   | add : Expr F → Expr F → Expr F
   /-- Checked subtraction under the arithmetic profile. -/
@@ -58,6 +60,7 @@ def expression (field : F → Expr G) : {k : Scalar} → IR.Expression F k → E
   | _, .le a b => .le (expression field a) (expression field b)
   | _, .both a b => .both (expression field a) (expression field b)
   | _, .choose p a b => .choose (expression field p) (expression field a) (expression field b)
+  | _, .scaleBy a n => .scaleBy (expression field a) n
   | _, .add a b => .add (expression field a) (expression field b)
   | _, .sub a b => .sub (expression field a) (expression field b)
 

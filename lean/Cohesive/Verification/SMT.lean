@@ -69,6 +69,7 @@ private def compile (x : Fields s) (y : Fields c) : Expr s c k → Build (Term k
   | .eq a b => do return s!"(= {← compile x y a} {← compile x y b})"
   | .both a b => do return s!"(and {← compile x y a} {← compile x y b})"
   | .le a b => do return s!"(<= {← compile x y a} {← compile x y b})"
+  | .scaleBy a n => do return s!"(* {← compile x y a} {n})"
   | .add a b => do return s!"(+ {← compile x y a} {← compile x y b})"
   | .sub a b => do return s!"(- {← compile x y a} {← compile x y b})"
   | .choose p a b => do return s!"(ite {← compile x y p} {← compile x y a} {← compile x y b})"

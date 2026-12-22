@@ -64,6 +64,7 @@ pub(super) fn freeze(
                 capture(field, &env.layout, env.row())?
             }
         }
+        ScaleBy(a, n) => ScaleBy(sub(a)?, *n),
         Add(a, b) => Add(sub(a)?, sub(b)?),
         Sub(a, b) => Sub(sub(a)?, sub(b)?),
         Eq(a, b) => Eq(sub(a)?, sub(b)?),
@@ -91,6 +92,34 @@ pub(super) fn test(expr: &Expr<FrozenField>, shape: &Shape, payload: Value) -> C
 mod tests {
     use super::*;
     use crate::plan::codec::process::{RowOp, RowSelection};
+
+    #[test]
+    fn registered_guard_preserves_unit_conversion_and_checks_overflow() {
+        let field = Expr::Entity(BoundOperand::Value(vec![
+            "candidate".into(),
+            "units".into(),
+        ]));
+        let expr = Expr::Le(
+            Box::new(Expr::ScaleBy(Box::new(field), 1000)),
+            Box::new(Expr::Command(BoundOperand::Value(vec!["limit".into()]))),
+        );
+        let input = Shape(vec![("limit".into(), Kind::Integer)]);
+        let frozen = freeze(
+            &expr,
+            "candidate",
+            &input,
+            &vec![Value::Integer(2000)],
+            &Environment::default(),
+        )
+        .unwrap();
+        let stored = serde_json::to_vec(&frozen).unwrap();
+        let restored = serde_json::from_slice(&stored).unwrap();
+        let shape = Shape(vec![("units".into(), Kind::Integer)]);
+        let run = |n| test(&restored, &shape, Value::Object(vec![Value::Integer(n)]));
+        assert!(run(2).unwrap());
+        assert!(!run(3).unwrap());
+        assert!(run(i64::MAX).is_err());
+    }
 
     #[test]
     fn prior_collection_fault_stays_lazy_across_registration_round_trip() {

@@ -16,6 +16,8 @@ mod journal;
 #[cfg(feature = "mongodb")]
 mod mongo;
 #[cfg(feature = "databases")]
+pub(crate) mod pages;
+#[cfg(feature = "databases")]
 pub(crate) mod postgres;
 #[cfg(feature = "databases")]
 pub(crate) mod publication;

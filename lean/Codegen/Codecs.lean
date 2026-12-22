@@ -1,4 +1,5 @@
 import Cohesive.Protocol.External
+import Cohesive.Relations.PageSource
 import Lean
 import Cohesive.Deployment
 import Cohesive.IndexAdvice
@@ -126,7 +127,7 @@ private def infraNames : List Name :=
   [``Cohesive.Storage.IndexSample, ``Cohesive.Storage.IndexObservation, ``Cohesive.Storage.IndexEstimate,
    ``Cohesive.Storage.IndexUse, ``Cohesive.Storage.IndexRecommendation, ``Cohesive.Storage.IndexAdvice,
    ``Cohesive.Storage.ImportUnit, ``Cohesive.Storage.ImportScope, ``Cohesive.Storage.ImportCall, ``Cohesive.Storage.ImportMode, ``Cohesive.Storage.ImportField, ``Cohesive.Storage.ImportPlan,
-   ``Cohesive.Storage.Component, ``Cohesive.Realization.Cosmos, ``Cohesive.Infra.Resource, ``Cohesive.Infra.ReadTable, ``Cohesive.Infra.Placement,
+   ``Cohesive.Storage.Component, ``Cohesive.Realization.Cosmos, ``Cohesive.Infra.Resource, ``Cohesive.Infra.ScaledRead, ``Cohesive.Infra.ReadTable, ``Cohesive.Infra.PageSourceGuarantee, ``Cohesive.Infra.Placement,
    ``Cohesive.Infra.Obligation, ``Cohesive.Infra.Strategy, ``Cohesive.Infra.Witness,
    ``Cohesive.Infra.ItemRule, ``Cohesive.Infra.Check, ``Cohesive.Infra.Rule, ``Cohesive.Infra.Decision,
    ``Cohesive.Infra.Durability, ``Cohesive.Infra.Postgres,
@@ -139,7 +140,7 @@ private def infraNames : List Name :=
    ``Cohesive.Infra.PageInbox, ``Cohesive.Infra.Outbox, ``Cohesive.Infra.SourceBinding,
    ``Flow.Delivery, ``Flow.Ordering, ``Flow.Recovery, ``Flow.Settlement, ``Flow.Requirements,
    ``Cohesive.Channel.Facility, ``Cohesive.Channel.Variant, ``Cohesive.Infra.FlowExecution,
-   ``Cohesive.Protocol.WaitRoute, ``Cohesive.Protocol.ReactionPlan, ``Cohesive.Protocol.ParticipantPlan, ``Cohesive.Infra.FlowRealization, ``Cohesive.Infra.FlowPlan, ``Cohesive.Infra.IncrementalPages, ``Cohesive.Infra.Infrastructure, ``Cohesive.Infra.DeploymentSpec, ``Cohesive.Infra.Gap]
+   ``Cohesive.Protocol.WaitRoute, ``Cohesive.Protocol.ReactionPlan, ``Cohesive.Protocol.ParticipantPlan, ``Cohesive.Infra.FlowRealization, ``Cohesive.Infra.FlowPlan, ``Cohesive.Infra.IncrementalPages, ``Cohesive.Infra.Infrastructure, ``Cohesive.Infra.PageSpec, ``Cohesive.Infra.DeploymentSpec, ``Cohesive.Infra.Gap]
 
 open Cohesive.Protocol Cohesive.Protocol.Conversation in
 private def conversationNames : List Name :=
@@ -254,7 +255,7 @@ private def member (owner : Name) (name : Name) (ty : String) (vis : String) : S
   return attrs ++ vis ++ label ++ ty ++ ","
 
 -- Downstream feed readers exchange these two generated types directly.
-private def exposed (n : Name) := [``Wire.Runtime.ChangeFeedCursor, ``Wire.Runtime.RootedChange].contains n
+private def exposed (n : Name) := [``Cohesive.Infra.PageSourceGuarantee, ``Wire.Runtime.ChangeFeedCursor, ``Wire.Runtime.RootedChange].contains n
 
 private def rustDoc (env : Environment) (n : Name) : MetaM String := do
   let some doc ← findDocString? env n | throwError "missing public adapter documentation for {n}"
@@ -473,7 +474,7 @@ private def declaration (n : Name) : MetaM String := do
     else if n == ``Wire.Journal.Pending then "#[serde(untagged, deny_unknown_fields)]\n"
     else if nativeName n then "#[serde(deny_unknown_fields)]\n" else ""
   let reader ← if token then tokenReader n ctors else pure ""
-  let vis := if n == ``Cohesive.Storage.ImportField then "pub(in crate::plan)" else "pub(crate)"
+  let vis := if exposed n then "pub" else if n == ``Cohesive.Storage.ImportField then "pub(in crate::plan)" else "pub(crate)"
   return derives n ++ attr ++ vis ++ " enum " ++ name ++ " {\n" ++
     String.intercalate "\n" (← ctors.mapM (variant n)) ++ "\n}\n" ++ reader
 
@@ -618,7 +619,24 @@ private def runtimeModule : MetaM String := do
 
 -- The rule data travels with its reader. No external profile or evidence
 -- supplied by a client can change which observations the host requires.
+-- Generate the complete admission matrix from Lean. A provider contributes
+-- observations only, never a second definition of the required guarantees.
+private def pageRequirementsModule : MetaM String := do
+  let mut arms := ""
+  for pages in [false, true] do
+    for incremental in [false, true] do
+      for scaled in [false, true] do
+        for online in [false, true] do
+          let facts ← (Cohesive.Infra.pageRequirements pages incremental scaled online).mapM fun fact => do
+            let .str tag := toJson fact | throwError "expected a page guarantee token"
+            return variantName ``Cohesive.Infra.PageSourceGuarantee tag
+          arms := arms ++ s!"({pages},{incremental},{scaled},{online}) => &[" ++
+            String.intercalate ", " facts ++ "],\n"
+  return "pub(crate) fn page_needs(shape:(bool,bool,bool,bool)) -> &'static [PageSourceGuarantee] {\n" ++
+    "use PageSourceGuarantee::*; match shape {\n" ++ arms ++ "}\n}\n"
+
 private def infraModule : MetaM String := do
+  let needs ← pageRequirementsModule
   let decls ← infraNames.mapM declaration
   let common ← realizationNames.mapM declaration
   return "#[cfg(feature = \"host\")]\npub(crate) mod realization {\n" ++
@@ -628,7 +646,7 @@ private def infraModule : MetaM String := do
     String.intercalate "\n" common ++ "}\n" ++
     "#[cfg(feature = \"databases\")]\npub(crate) mod infra {\n" ++
     "pub(crate) use super::Isolation;\nuse super::{Capability,Target,Shape,EnumSchema,Expr,Read,ComputationSpec,realization::{Offer,Feature}};\nuse serde::{Deserialize, Serialize};\n" ++
-    "pub(crate) const ITEM_RULES: &str = " ++ reprStr (toJson Cohesive.Infra.itemRules).compress ++ ";\n" ++
+    needs ++ "pub(crate) const ITEM_RULES: &str = " ++ reprStr (toJson Cohesive.Infra.itemRules).compress ++ ";\n" ++
     "pub(crate) const RETAINED_COMMANDS: &str = " ++ reprStr (toJson Cohesive.Infra.retainedCommands).compress ++ ";\n" ++
     "pub(crate) const RETAINED_VARIANT: &str = " ++ reprStr (toJson Cohesive.Infra.retainedVariant).compress ++ ";\n" ++
     "pub(crate) const SCAN_COMMANDS: &str = " ++ reprStr (toJson (Cohesive.Infra.withScan Cohesive.Infra.retainedCommands)).compress ++ ";\n" ++
@@ -638,6 +656,8 @@ private def infraModule : MetaM String := do
     "pub(crate) const FLOW_BATCH_LIMIT: u64 = " ++ toString Cohesive.Infra.flowBatchLimit ++ ";\n" ++
     "pub(crate) const FLOW_DELAY_LIMIT: u64 = " ++ toString Cohesive.Infra.flowDelayLimit ++ ";\n" ++
     "pub(crate) const DEPLOYMENT: &str = " ++ reprStr Cohesive.Infra.deploymentProfile ++ ";\n" ++
+    "pub(crate) const PAGE_PROFILE: &str = " ++ reprStr Cohesive.Infra.pageProfile ++ ";\n" ++
+    "pub(crate) const SCALED_DEPLOYMENT: &str = " ++ reprStr Cohesive.Infra.scaledDeploymentProfile ++ ";\n" ++
     "pub(crate) const PARTITION_LIMIT: usize = " ++ toString Cohesive.Infra.partitionLimit ++ ";\n" ++
     "pub(crate) const ADMISSION_LIMIT: u64 = " ++ toString Cohesive.Infra.admissionLimit ++ ";\n" ++
     "pub(crate) const PROFILE: &str = " ++ reprStr Cohesive.Infra.postgresProfile ++ ";\n" ++

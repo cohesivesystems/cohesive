@@ -8,7 +8,7 @@ mod lookup;
 #[cfg(feature = "databases")]
 pub(crate) mod tables;
 #[cfg(feature = "databases")]
-pub(crate) use lookup::TextLookup;
+pub(crate) use lookup::{LedgerRead, TextLookup};
 mod adapter;
 mod aggregate;
 mod batch;
@@ -179,14 +179,21 @@ impl QueryPlan {
     }
 
     fn snapshot(&self, partition: &str, request: &[u8]) -> Check<(Row, Vec<Vec<Row>>)> {
-        let mut input: Snapshot<Object, BTreeMap<String, Vec<Object>>> =
+        let input: Snapshot<Object, BTreeMap<String, Vec<Object>>> =
             strict::request_object(request).map_err(|e| format!("query input: {e}"))?;
         let args = self.arguments(partition, input.args)?;
+        Ok((args, self.snapshot_tables(partition, input.rows)?))
+    }
+
+    pub(crate) fn snapshot_tables(
+        &self,
+        partition: &str,
+        mut rows_by_source: BTreeMap<String, Vec<Object>>,
+    ) -> Check<Vec<Vec<Row>>> {
         let mut tables = Vec::with_capacity(self.sources.len());
         for source in &self.sources {
             let entity = &source.entity;
-            let rows = input
-                .rows
+            let rows = rows_by_source
                 .remove(&entity.id)
                 .ok_or_else(|| format!("missing source '{}'", entity.id))?;
             let mut table = Vec::new();
@@ -201,10 +208,10 @@ impl QueryPlan {
             }
             tables.push(table);
         }
-        if let Some(id) = input.rows.keys().next() {
+        if let Some(id) = rows_by_source.keys().next() {
             return Err(format!("unknown source '{id}'"));
         }
-        Ok((args, tables))
+        Ok(tables)
     }
 
     // A repository snapshot uses the same typed evaluator as a JSON fixture.

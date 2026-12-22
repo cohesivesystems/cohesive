@@ -11,6 +11,8 @@ tracks implementation boundaries and links to test evidence.
 
 The [relational programming plan](design/Relational.md) tracks shared typed
 projections, materialization, temporal evidence and infrastructure qualification.
+[Page sources](design/PageSources.md) cover incremental publication, source
+guarantees and online changes of units.
 
 The [encoding plan](design/Encoding.md) separates semantic identity, artifact bytes
 and prepared plans. JSON remains the default. Use `cohesive build --framed`

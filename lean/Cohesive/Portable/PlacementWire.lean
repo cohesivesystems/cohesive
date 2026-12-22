@@ -262,6 +262,8 @@ inductive Feature where
   | integerOrder
   /-- Left-to-right conjunction. -/
   | shortCircuitAnd
+  /-- Checked integer scaling. -/
+  | checkedScale
   /-- Checked integer addition. -/
   | checkedAdd
   /-- Checked integer subtraction. -/
