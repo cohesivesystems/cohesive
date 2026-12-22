@@ -3472,6 +3472,8 @@ pub(crate) mod runtime {
     pub(crate) const REVISION_HEADER: &str = "x-cohesive-revision";
     #[cfg(feature = "host")]
     pub(crate) const SYNC_LIMIT: usize = 100;
+    #[cfg(any(test, not(feature = "host")))]
+    pub(crate) const PREVIEW_VERSION: u64 = 1;
     pub(crate) const ISSUE_LIMIT: usize = 32;
     pub(crate) const ROWS: &str = "rows";
 
@@ -3733,6 +3735,50 @@ pub(crate) mod runtime {
     #[serde(deny_unknown_fields)]
     pub(crate) struct Validated<F> {
         pub(crate) value: F,
+    }
+
+    #[cfg(any(test, not(feature = "host")))]
+    #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(bound(
+        deserialize = "F: Deserialize<'de>, S: Deserialize<'de>, L: Deserialize<'de>, T: Deserialize<'de>"
+    ))]
+    #[serde(deny_unknown_fields)]
+    pub(crate) struct Delta<F, S, L, T> {
+        pub(crate) applied: bool,
+        pub(crate) changes: F,
+        pub(crate) emissions: S,
+        pub(crate) outcome: T,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::plan::model::present"
+        )]
+        pub(crate) references: Option<L>,
+    }
+
+    #[cfg(any(test, not(feature = "host")))]
+    #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+    pub(crate) enum SlotKind {
+        #[serde(rename = "cases")]
+        Cases(Vec<String>),
+        #[serde(rename = "flag")]
+        Flag,
+        #[serde(rename = "integer")]
+        Integer,
+        #[serde(rename = "text")]
+        Text,
+    }
+
+    #[cfg(any(test, not(feature = "host")))]
+    #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
+    pub(crate) struct PreviewLayout {
+        pub(crate) version: u64,
+        pub(crate) command: Vec<(String, SlotKind)>,
+        pub(crate) state: Vec<(String, SlotKind)>,
+        pub(crate) event: Option<Vec<(String, SlotKind)>>,
+        pub(crate) outcomes: Vec<String>,
+        pub(crate) references: Option<bool>,
     }
 
     #[cfg(feature = "databases")]

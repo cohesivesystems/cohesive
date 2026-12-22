@@ -59,7 +59,7 @@ jobs:
           rustfmt --edition 2024 "$generated"
           diff -u ../rust/src/plan/codec.rs "$generated"
           lake env lean --run Codegen/Codecs.lean --typescript > "$generated"
-          sed '/^\/\/ End generated diagnostics$/q' ../rust/browser/runtime.ts | diff -u "$generated" -
+          sed '/^\/\/ End generated contracts$/q' ../rust/browser/runtime.ts | diff -u "$generated" -
           lake env lean --run Tests/SchemaCodecs.lean > "$generated"
           diff -u ../rust/src/plan/codec_vectors.json "$generated"
           lake env lean Tests/TransitionCodecs.lean > "$generated"
