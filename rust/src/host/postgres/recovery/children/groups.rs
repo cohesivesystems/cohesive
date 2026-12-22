@@ -30,7 +30,7 @@ impl PostgresApplication {
                 ORDER BY p.winner_rank) FILTER(WHERE p.winner_rank IS NOT NULL),'[]'::jsonb),
              coalesce(bool_and(NOT c.failed AND c.outcome=$3),false),
              coalesce(bool_and((c.failed OR c.outcome IS NOT NULL)
-                AND c.workflow=$4 AND p.group_kind=$5 AND c.request_id=''),false)
+                AND c.workflow IS NOT DISTINCT FROM coalesce($6::jsonb->>p.progress,$4) AND p.group_kind=$5 AND c.request_id=''),false)
              FROM cohesive.partition_children p JOIN cohesive.invocations c ON p.child=c.instance
              WHERE p.owner=$1 AND p.history_index=$2",
         )
@@ -38,7 +38,7 @@ impl PostgresApplication {
         .bind(index as i64)
         .bind(identity["completed"]["caseId"].as_str())
         .bind(identity["process"]["id"].as_str())
-        .bind(kind)
+        .bind(kind).bind(&identity["targets"])
         .fetch_one(&self.pool)
         .await
         .map_err(database)?;
@@ -76,9 +76,6 @@ impl PostgresApplication {
         else {
             unreachable!()
         };
-        let Action::Workflow(program) = &self.app.ops[round.operation].action else {
-            unreachable!()
-        };
         let index = parent.next.load(Ordering::Relaxed) as i64;
         let cancelling = members[0].reconcile.is_some();
         if members.iter().any(|m| m.reconcile.is_some() != cancelling) {
@@ -90,7 +87,11 @@ impl PostgresApplication {
             return Ok(());
         }
         let mut proposals = Vec::new();
-        for (member, (_, _, args)) in members.into_iter().zip(&round.jobs) {
+        for (member, job) in members.into_iter().zip(&round.jobs) {
+            let Action::Workflow(program) = &self.app.ops[job.operation].action else {
+                unreachable!()
+            };
+            let args = &job.input;
             if member.outcome.is_some() || member.fault || member.waiting.is_some() {
                 continue;
             }
@@ -220,7 +221,7 @@ impl PostgresApplication {
                 &mut *tx,
                 owner,
                 SerialObservation {
-                    slot: round.jobs[0].0,
+                    slot: round.jobs[0].slot,
                     passed: true,
                     value: Some(record),
                     scope: None,

@@ -12,6 +12,8 @@ mod invocation;
 mod joins;
 mod partitions;
 #[cfg(all(feature = "databases", unix))]
+use partitions::ChildJob;
+#[cfg(all(feature = "databases", unix))]
 pub(crate) use partitions::{ChildMode, ChildRound};
 mod exchange;
 mod inbound;
@@ -68,6 +70,10 @@ pub(in crate::plan) fn dependencies(
             Flow::Fetch(_, query, _, next) => {
                 calls.insert((Kind::Query, query));
                 return visit(*next, calls);
+            }
+            Flow::ForkProjected { branches, .. } => {
+                calls.extend(branches.into_iter().map(|b| (Kind::Workflow, b.process)));
+                return;
             }
             Flow::ForkOwned { process, .. } | Flow::InvokeOwned { process, .. } => {
                 calls.insert((Kind::Workflow, process));
@@ -761,7 +767,7 @@ impl<'a> Compiler<'a> {
                 let plan = completion::Completion::compile(response, source, arguments)?;
                 return Ok(Node::External(Box::new(External::Complete(Box::new(plan)))));
             }
-            effect @ Flow::ForkOwned { .. } => {
+            effect @ (Flow::ForkOwned { .. } | Flow::ForkProjected { .. }) => {
                 if self.scope != Scope::Request || self.active.is_some() || !self.durable {
                     return Err("fork requires a durable serial workflow".into());
                 }

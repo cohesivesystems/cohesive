@@ -105,6 +105,9 @@ projecting nested fields and a computed count or forwarding an existing
 record. The parent sums the line items and invokes a pricing child with
 the total. In the same deployment, `firstQuote` selects one review and
 `compareQuotes` compares two winners from three independent reviewers.
+`crossCheck` runs a pricing calculation and an independent review. Each
+projects a different result into the same summary before comparison.
+`firstEstimate` races these two workflows for a single summary.
 
 [DurableChild](DurableChild.lean) invokes a private review workflow with a
 computed quantity and a mandatory lifetime. Approval and rejection are

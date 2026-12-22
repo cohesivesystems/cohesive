@@ -267,6 +267,18 @@ where
         | .scalar .text => pure ⟨"scalar/text", 1⟩
         | _ => throw "unsupported task result type"
 
+private def checkResultProjection (layout : Wire.Layout) (args : List (String × IR.Process.PolicyValue)) : FlowM Unit := do
+  for ((_, kind), (_, field)) in layout.zip args do
+    let some (.expr (k := k) term) := field.computed? | do
+      unless field.binding != "input" && !field.fields.isEmpty &&
+          (kind matches .object _ | .collection _) do throw "expected a structured binding"
+      continue
+    unless field.binding == "input" && field.fields.isEmpty do throw "ambiguous result expression"
+    checkExpression term
+    unless (match k, kind with
+      | .integer, .integer | .flag, .flag | .text, .text => true
+      | _, _ => false) do throw "child result type mismatch"
+
 private def linkEffect (input : Shape) (scope : Scope) (spec : IR.Process.Effect) :
     FlowM (IR.Process.Flow result) := do
   if scope.context != .request then throw "row actions cannot suspend"
@@ -293,16 +305,7 @@ private def linkEffect (input : Shape) (scope : Scope) (spec : IR.Process.Effect
     let outcome ← ofExcept (EnumSchema.decode result response.outcome)
     ofExcept (checkReply IR.Process.replyDepth response.payload)
     if source.isNone then
-      for ((_, kind), (_, field)) in response.payload.zip args do
-        let some (.expr (k := k) term) := field.computed? | do
-          unless field.binding != "input" && !field.fields.isEmpty &&
-              (kind matches .object _ | .collection _) do throw "expected a structured binding"
-          continue
-        unless field.binding == "input" && field.fields.isEmpty do throw "ambiguous result expression"
-        checkExpression term
-        unless (match k, kind with
-          | .integer, .integer | .flag, .flag | .text, .text => true
-          | _, _ => false) do throw "child result type mismatch"
+      checkResultProjection response.payload args
     modify fun s => {s with
       outcomes := outcome.id :: s.outcomes,
       completions := some (response.contract, response.payload) :: s.completions}
@@ -345,6 +348,35 @@ private def linkEffect (input : Shape) (scope : Scope) (spec : IR.Process.Effect
   | .join .. => modify fun s => {s with joins := s.joins + 1}
   | _ => pure ()
   return .effect spec.canonical
+
+private def checkArguments (params : Schema) (args : List (String × IR.Process.Computation)) : FlowM Unit := do
+  let fields ← ofExcept (Wire.nestedFields params.shape |>.run {} |>.map Prod.fst)
+  unless fields.map Prod.fst == args.map Prod.fst do throw "child input fields mismatch"
+  for ((_, kind), (_, .expr (k := k) _)) in fields.zip args do
+    unless (match k, kind with
+      | .integer, .integer | .flag, .flag | .text, .text => true
+      | _, _ => false) do throw "child argument type mismatch"
+
+-- Use the same definition and terminal-contract check for invocations,
+-- homogeneous forks and each individual member of a projected fork.
+private def linkOwned (params : Schema) (out : EnumSchema) (target : IR.Ref)
+    (durability : IR.Process.WorkflowDurability) (expectedResult : Option (IR.Ref × Wire.Layout))
+    (entry : FlowM (IR.Process.Flow out)) (labels : List String)
+    (block : Fin labels.length → FlowM (IR.Process.Flow out)) : FlowM Unit := do
+    let (child, uses) ← ofExcept (entry.run {})
+    unless uses.children.isEmpty do throw "nested owned child"
+    let mut completions := uses.completions
+    let mut blocks := #[]
+    for i in List.finRange labels.length do
+      let (body, usage) ← ofExcept ((block i).run {})
+      unless usage.children.isEmpty do throw "nested owned child"
+      completions := usage.completions ++ completions
+      blocks := blocks.push (labels[i], body)
+    unless completions.all (· == expectedResult) && (expectedResult.isNone || !completions.isEmpty) do
+      throw "child completion disagrees with invocation result"
+    let model ← ofExcept (definition params out child blocks.toList durability .ephemeral none)
+    let expected : Symbol := ⟨target, .workflow model⟩
+    modify fun s => {s with children := expected :: s.children}
 
 private def flow (symbols : Symbols) (scope : Scope) :
     Workflow.Body input result → FlowM (IR.Process.Flow result)
@@ -449,33 +481,29 @@ private def flow (symbols : Symbols) (scope : Scope) :
         throw s!"invalid fork branch '{branch.id}'"
       linked := linked.push ⟨branch.id, branch.capacity, ← branch.tasks.mapM (task symbols)⟩
     return .fork linked.toList limits policy (← flow symbols scope yes) (← flow symbols scope no)
+  | .projectedWork (n := n) job params out entry labels block mode ms ok bad => do
+    let some layout := ok.reply? | throw "missing projection layout"
+    ofExcept (checkReply IR.Process.replyDepth layout)
+    for i in List.finRange n do
+      let branch := job i
+      checkArguments (params i) branch.job.arguments
+      for (_, .expr term) in branch.job.arguments do checkExpression term
+      checkResultProjection layout branch.projection
+      linkOwned (params i) (out i) branch.process .required
+        (some (branch.source.schema, branch.payload)) (flow symbols {} (entry i))
+        (labels i) (fun j => flow symbols {} (block i j))
+    linkEffect input scope (.forkProjected (List.ofFn job) mode ms ok bad)
   | .ownedWork (params := params) (out := out) entry labels block instruction => do
-    let checkArguments := fun (args : List (String × IR.Process.Computation)) => do
-      let fields ← ofExcept (Wire.nestedFields params.shape |>.run {} |>.map Prod.fst)
-      unless fields.map Prod.fst == args.map Prod.fst do throw "child input fields mismatch"
-      for ((_, kind), (_, .expr (k := k) _)) in fields.zip args do
-        unless (match k, kind with
-          | .integer, .integer | .flag, .flag | .text, .text => true
-          | _, _ => false) do throw "child argument type mismatch"
     let (target, durability) ← match instruction with
       | .forEachPartition work .. => pure (work.child.process,
           if labels.isEmpty then IR.Process.WorkflowDurability.optional else .required)
       | .forkOwned process _ jobs .. => do
-        for job in jobs do checkArguments job.arguments
+        for job in jobs do checkArguments params job.arguments
         pure (process, .required)
       | .invokeOwned process _ _ _ args .. => do
-        checkArguments args
+        checkArguments params args
         pure (process, .required)
       | _ => throw "expected owned child instruction"
-    let (child, uses) ← ofExcept ((flow symbols {} entry).run {})
-    unless uses.children.isEmpty do throw "nested owned child"
-    let mut completions := uses.completions
-    let mut blocks := #[]
-    for i in List.finRange labels.length do
-      let (body, usage) ← ofExcept ((flow symbols {} (block i)).run {})
-      unless usage.children.isEmpty do throw "nested owned child"
-      completions := usage.completions ++ completions
-      blocks := blocks.push (labels[i], body)
     let mut expectedResult := none
     if let .forkOwned _ _ _ _ _ done _ := instruction then
       if let some layout := done.reply? then
@@ -486,13 +514,10 @@ private def flow (symbols : Symbols) (scope : Scope) :
       if let some layout := done.reply? then
         let some binding := done.next.output | throw "missing result binding"
         expectedResult := some (binding.schema, layout)
-    unless completions.all (· == expectedResult) && (expectedResult.isNone || !completions.isEmpty) do
-      throw "child completion disagrees with invocation result"
-    let model ← ofExcept (definition params out child blocks.toList durability .ephemeral none)
-    let expected : Symbol := ⟨target, .workflow model⟩
-    modify fun s => {s with children := expected :: s.children}
+    linkOwned params out target durability expectedResult (flow symbols {} entry)
+      labels (fun i => flow symbols {} (block i))
     linkEffect input scope instruction
-  | .effect (.forkOwned ..) | .effect (.invokeOwned ..) => throw "child invocation requires a linked child definition"
+  | .effect (.forkProjected ..) | .effect (.forkOwned ..) | .effect (.invokeOwned ..) => throw "child invocation requires a linked child definition"
   | .effect spec => linkEffect input scope spec
 
 private def workflowSymbol (doc : IR.Process.Document) : Symbol :=

@@ -207,6 +207,9 @@ private def effect (caller : Node) (site : Site) : Process.Effect → Build Unit
       | .interaction ref _ obligation _ =>
         (site.atStep (.clause clause.id)).add (.incoming ref) (.awaits obligation clause.next) caller
   | .reply contract obligation .. => site.add caller (.replies obligation) (.reply contract)
+  | .forkProjected branches _ _ done _ => do
+    for b in branches do
+      child caller site ⟨b.process, b.contract, done.caseId, "failed", .propagate⟩ .work
   | .forkOwned process contract _ _ _ done _ => do
     child caller site ⟨process, contract, done.caseId, "failed", .propagate⟩ .work
   | .invokeOwned process contract mapping cancellation _ _ routes => do

@@ -3473,6 +3473,36 @@ async fn live_child_records() {
             "/3/1/entry/forkOwned/completed/next/output/schema/revision",
             json!(1),
         ),
+        ("/5/1/entry/forkProjected/mode", json!("all")),
+        (
+            "/5/1/entry/forkProjected/branches/0/source/schema/revision",
+            json!(1),
+        ),
+        (
+            "/5/1/entry/forkProjected/branches/1/process/id",
+            json!("quote/review"),
+        ),
+        (
+            "/5/1/entry/forkProjected/branches/1/job/id",
+            json!("review"),
+        ),
+        (
+            "/5/1/entry/forkProjected/branches/1/job/arguments/0/1",
+            json!({"command":["orderId"]}),
+        ),
+        ("/5/1/entry/forkProjected/branches/1/projection", json!([])),
+        (
+            "/5/1/entry/forkProjected/branches/1/projection/0/1/computed",
+            json!({"entity":["branchResult","count"]}),
+        ),
+        (
+            "/5/1/entry/forkProjected/branches/1/projection/0/1/computed",
+            json!({"entity":["branchResult","billable"]}),
+        ),
+        (
+            "/5/1/entry/forkProjected/branches/1/projection/0/1/computed",
+            json!({"entity":["entry_join","total"]}),
+        ),
         (
             "/4/1/entry/forkOwned/mode",
             json!({"requiredCount":{"count":1}}),
@@ -3619,6 +3649,85 @@ async fn live_child_records() {
         assert_eq!(
             saved[1]["value"]["payload"],
             json!({"total":units.iter().sum::<i64>()+2,"billable":!units.is_empty()})
+        );
+    }
+    // The local calculation completes before the review. Reopen after
+    // registration, then reopen again between winner selection and projection.
+    for (case, method, units, observed, expected) in [
+        ("agree", "crossCheck", 3, 3, "Accepted"),
+        ("disagree", "crossCheck", 3, 4, "Declined"),
+        ("projection-overflow", "crossCheck", 3, i64::MAX, "Failed"),
+        ("instant", "firstEstimate", 3, 0, "Accepted"),
+        ("fallback", "firstEstimate", i64::MAX, 3, "Accepted"),
+    ] {
+        let Admission::Accepted(owner) = db
+            .admit_workflow(
+                method,
+                case,
+                json!({"orderId":case,"dueAt":now+120_000,"units":units}),
+            )
+            .await
+            .unwrap()
+        else {
+            panic!()
+        };
+        assert!(db.dispatch_pending().await.unwrap());
+        let fresh = open();
+        if case != "instant" {
+            let children = fresh.partition_children(&owner).await.unwrap();
+            assert_eq!(children.len(), 1);
+            let (key, child) = &children[0];
+            assert_eq!(key, "review");
+            assert!(!fresh.dispatch_pending().await.unwrap());
+            let registration = fresh.await_registration(child).await.unwrap().unwrap();
+            fresh.deliver_interaction(child,&registration,("quote/revised",1),"reviewed",
+                json!({"header":{"orderId":case,"approved":true},"lines":[{"sku":"S","units":observed}],"count":1}))
+                .await.unwrap();
+            assert!(fresh.dispatch_pending().await.unwrap());
+        }
+        fresh.pool.close().await;
+        assert!(db.partition_children(&owner).await.unwrap().is_empty());
+        if case == "agree" {
+            let raw: Json = sqlx::query_scalar(
+                "SELECT history->0->'value'->'winners' FROM cohesive.invocations WHERE instance=$1",
+            )
+            .bind(&owner)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+            assert_eq!(
+                raw[0],
+                json!({"Branch":"price","Result":{"total":5,"billable":true}})
+            );
+            assert_eq!(raw[1]["Branch"], "review");
+            assert_eq!(raw[1]["Result"]["lines"][0]["units"], 3);
+            // A different workflow with the same parent and slot cannot stand in.
+            let change = "UPDATE cohesive.invocations SET workflow=$2 WHERE instance=(SELECT child FROM cohesive.partition_children WHERE owner=$1 AND progress='review')";
+            sqlx::query(change)
+                .bind(&owner)
+                .bind("quote/price")
+                .execute(&db.pool)
+                .await
+                .unwrap();
+            assert!(
+                db.dispatch_pending()
+                    .await
+                    .unwrap_err()
+                    .contains("divergent durable join")
+            );
+            sqlx::query(change)
+                .bind(&owner)
+                .bind("quote/review")
+                .execute(&db.pool)
+                .await
+                .unwrap();
+        }
+        let resumed = open();
+        assert!(resumed.dispatch_pending().await.unwrap());
+        resumed.pool.close().await;
+        assert!(
+            matches!(db.workflow_status(&owner).await.unwrap(),Some(WorkflowStatus::Completed(v)) if v==expected),
+            "{case}"
         );
     }
     for case in ["tie", "ordered", "deadline", "any"] {

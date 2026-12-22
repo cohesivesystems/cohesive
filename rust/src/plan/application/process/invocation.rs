@@ -179,15 +179,19 @@ impl Plan {
             identity["result"] = serde_json::json!({"contract":schema,"payload":shape});
         }
         Ok(ChildRound {
-            operation: self.operation,
-            target: self.process.id.clone(),
             deadline,
             mode: ChildMode::Invoke {
                 within_ms: self.within_ms,
                 identity,
                 labels: self.labels.clone(),
             },
-            jobs: vec![(slot, format!("invoke_{slot}"), args)],
+            jobs: vec![ChildJob {
+                slot,
+                progress: format!("invoke_{slot}"),
+                input: args,
+                operation: self.operation,
+                target: self.process.id.clone(),
+            }],
         })
     }
 

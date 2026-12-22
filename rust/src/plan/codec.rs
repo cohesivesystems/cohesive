@@ -1570,6 +1570,17 @@ pub(in crate::plan) mod process {
 
     #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
     #[serde(deny_unknown_fields)]
+    pub(crate) struct ProjectedJob {
+        pub(in crate::plan) job: ForkJob,
+        pub(in crate::plan) process: Target,
+        pub(in crate::plan) contract: Target,
+        pub(in crate::plan) source: Binding,
+        pub(in crate::plan) payload: Shape,
+        pub(in crate::plan) projection: Vec<(String, PolicyValue)>,
+    }
+
+    #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
     pub(crate) enum Effect {
         #[serde(rename = "awaitMatch")]
         AwaitMatch {
@@ -1627,6 +1638,15 @@ pub(in crate::plan) mod process {
             process: Target,
             contract: Target,
             jobs: Vec<ForkJob>,
+            mode: JoinMode,
+            #[serde(rename = "withinMs")]
+            within_ms: u64,
+            completed: Outcome,
+            failed: Continuation,
+        },
+        #[serde(rename = "forkProjected")]
+        ForkProjected {
+            branches: Vec<ProjectedJob>,
             mode: JoinMode,
             #[serde(rename = "withinMs")]
             within_ms: u64,
@@ -1847,6 +1867,15 @@ pub(in crate::plan) mod process {
             process: Target,
             contract: Target,
             jobs: Vec<ForkJob>,
+            mode: JoinMode,
+            #[serde(rename = "withinMs")]
+            within_ms: u64,
+            completed: Outcome,
+            failed: Continuation,
+        },
+        #[serde(rename = "forkProjected")]
+        ForkProjected {
+            branches: Vec<ProjectedJob>,
             mode: JoinMode,
             #[serde(rename = "withinMs")]
             within_ms: u64,

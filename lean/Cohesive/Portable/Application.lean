@@ -451,6 +451,14 @@ inductive Workflow.Body : Shape → EnumSchema → Type where
   | ownedWork {params : Schema} {out : EnumSchema} (entry : Body params.shape out)
       (labels : List String) (block : Fin labels.length → Body params.shape out)
       (instruction : IR.Process.Effect) : Body input result
+  /-- Keep each branch body at its own input and exit types until link time. -/
+  | projectedWork {n : Nat} (job : Fin n → IR.Process.ProjectedJob)
+      (params : Fin n → Schema) (out : Fin n → EnumSchema)
+      (entry : (i : Fin n) → Body (params i).shape (out i))
+      (labels : Fin n → List String)
+      (block : (i : Fin n) → Fin (labels i).length → Body (params i).shape (out i))
+      (mode : IR.Process.JoinMode) (ms : Nat)
+      (ok : IR.Process.Outcome) (bad : IR.Process.Continuation) : Body input result
   /-- Complete one iteration. Legal only in a row action. -/
   | advance : Body input result
   /-- Successful terminal outcome. -/
@@ -678,7 +686,7 @@ private def Workflow.checkBody {i : Shape} {result : EnumSchema} (request : Reco
   | .one _ _ empty many _ => do
     -- Only the success continuation depends on the observed row.
     return (← checkBody request inParallelRow empty) ++ (← checkBody request inParallelRow many)
-  | .boundChoice .. | .performInto .. | .ownedWork .. | .effect _ => throw "workflow requires a process adapter"
+  | .boundChoice .. | .performInto .. | .ownedWork .. | .projectedWork .. | .effect _ => throw "workflow requires a process adapter"
   | .perform task yes no => do
     let access ← checkAccess request task
     return access.toList ++ (← checkBody request inParallelRow no) ++ (← checkBody request inParallelRow yes)
@@ -856,7 +864,7 @@ where
     | .perform task yes no => do if ← perform x task then go undo x bags yes else go undo x bags no
     | .choice test yes no => if test.eval x () then go undo x bags yes else go undo x bags no
     | .matchText key pattern yes no => if key.read x == pattern then go undo x bags yes else go undo x bags no
-    | .boundChoice .. | .performInto .. | .ownedWork .. | .effect _ => throwThe String "workflow requires a process adapter"
+    | .boundChoice .. | .performInto .. | .ownedWork .. | .projectedWork .. | .effect _ => throwThe String "workflow requires a process adapter"
     | .parallel branches _ join yes no => do
       let mut count := 0
       for b in branches.mergeSort (fun a b => a.id ≤ b.id) do

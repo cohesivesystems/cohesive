@@ -436,6 +436,49 @@ private def durableBranch (spec : ChildProtocol params out) : Bool :=
 /-- Identity and structured result of a successful branch. -/
 def Winner (result : RecordResult) := Shape.field "Branch" text (.field "Result" (.object result.row) .nil)
 
+/-- An existential workflow package. Only the member's own typed result
+enters its projection, before the branch-local binding goes out of scope. -/
+structure ProjectedBranch where
+  private mk ::
+  params : Schema
+  out : EnumSchema
+  child : Workflow params out
+  job : ProjectedJob
+
+/-- Build a branch expression using the result declared by this protocol. -/
+def projectBranch (id : String) (spec : ChildProtocol params out)
+    (args : List (String × Computation))
+    (project : Completion out spec.result? → List (String × PolicyValue))
+    (h : spec.result?.isSome = true := by rfl)
+    (_ : durableBranch spec = true := by decide) : ProjectedBranch :=
+  let src := spec.result?.get h
+  let name := "branchResult"
+  ⟨params, out, spec.child, {
+    job := ⟨id, args⟩, process := ⟨spec.child.id, spec.child.revision⟩, contract := spec.contract,
+    source := ⟨name, src.contract⟩, payload := src.layout,
+    projection := project (completionRef out name spec.result?) }⟩
+
+/-- Keep distinct child definitions through linking and expose only the common result. -/
+def projectedFork (result : RecordResult) (branches : List ProjectedBranch)
+    (count : Option Nat) (ms : Nat)
+    (joined : ResultRef (match count with
+      | none => Winner result
+      | some _ => .field "winners" (.collection (Winner result)) .nil) → Script i r α)
+    (failed : Script i r α) : Script i r α :=
+  ⟨fun k label => do
+    let name := label ++ "_join"
+    let ok ← edge ((joined ⟨name⟩).lower k) (label ++ "_joined")
+    let bad ← edge (failed.lower k) (label ++ "_failed")
+    let mode := (count.map JoinMode.requiredCount).getD .any
+    let blocks := fun (i : Fin branches.length) =>
+      branches[i].child.continuations.mergeSort (fun a b => a.1 ≤ b.1)
+    return (label, .projectedWork (n := branches.length) (fun i => branches[i].job)
+      (fun i => branches[i].params) (fun i => branches[i].out) (fun i => branches[i].child.body)
+      (fun i => (blocks i).map Prod.fst)
+      (fun i j => ((blocks i)[j.val]'(by simpa using j.isLt)).2) mode ms
+      {caseId := "completed", next := {ok with output := some ⟨name, result.contract⟩},
+       reply? := some result.layout} bad)⟩
+
 /-- Select one winner as a record. -/
 def raceRecord (spec : ChildProtocol params out) (result : RecordResult)
     (jobs : Branches) (ms : Nat) (joined : ResultRef (Winner result) → Script i r α)

@@ -97,18 +97,17 @@ impl PostgresApplication {
             // generated instance rather than assuming INSERT return order.
             sqlx::query(
                 "WITH jobs AS MATERIALIZED (
-                    SELECT gen_random_uuid()::text AS id,(job->>0)::bigint AS slot,
-                           job->>1 AS progress,job->2 AS args
+                    SELECT gen_random_uuid()::text AS id,(job->>'slot')::bigint AS slot,
+                           job->>'progress' AS progress,job->'input' AS args,job->>'target' AS target
                     FROM jsonb_array_elements($1) AS job
                 ), children AS (
                     INSERT INTO cohesive.invocations(instance,workflow,input,request_id)
-                    SELECT id,$2,args,'' FROM jobs RETURNING instance
+                    SELECT id,target,args,'' FROM jobs RETURNING instance
                 )
                 INSERT INTO cohesive.partition_children(owner,slot,child,progress,history_index,stop_on,deadline_ms,group_kind)
-                SELECT $3,slot,id,progress,$4,$5,floor(extract(epoch FROM statement_timestamp())*1000)::bigint+$6::bigint,$7 FROM jobs JOIN children ON instance=id",
+                SELECT $2,slot,id,progress,$3,$4,floor(extract(epoch FROM statement_timestamp())*1000)::bigint+$5::bigint,$6 FROM jobs JOIN children ON instance=id",
             )
             .bind(Payload(&round.jobs))
-            .bind(&round.target)
             .bind(owner)
             .bind(index)
             .bind(stop).bind(budget).bind(kind)
@@ -130,16 +129,16 @@ impl PostgresApplication {
             bool,
             Option<i64>,
             Option<String>,
+            String,
         );
         let rows=sqlx::query_as::<_,SavedMember>(
             "SELECT p.slot,p.progress,c.input,c.instance,c.history,c.outcome,c.failed,(
-                SELECT step FROM cohesive.effect_outbox q WHERE q.instance=c.instance AND ordinal=0 AND NOT done),c.cancellation->>'reconcile'
+                SELECT step FROM cohesive.effect_outbox q WHERE q.instance=c.instance AND ordinal=0 AND NOT done),c.cancellation->>'reconcile',c.workflow
             FROM cohesive.partition_children p JOIN cohesive.invocations c ON c.instance=p.child
-            WHERE p.owner=$1 AND p.history_index=$2 AND c.workflow=$3 AND c.request_id=''
-            AND p.stop_on IS NOT DISTINCT FROM $4 AND (p.deadline_ms IS NOT NULL)=$5 AND p.group_kind IS NOT DISTINCT FROM $6 ORDER BY p.slot")
+            WHERE p.owner=$1 AND p.history_index=$2 AND c.request_id=''
+            AND p.stop_on IS NOT DISTINCT FROM $3 AND (p.deadline_ms IS NOT NULL)=$4 AND p.group_kind IS NOT DISTINCT FROM $5 ORDER BY p.slot")
             .bind(owner)
             .bind(index)
-            .bind(&round.target)
             .bind(stop).bind(budget.is_some()).bind(kind)
             .fetch_all(&mut *tx)
             .await.map_err(database)?;
@@ -147,10 +146,24 @@ impl PostgresApplication {
             return Err("incorrect child target or failure policy".to_owned().into());
         }
         let mut members = Vec::with_capacity(rows.len());
-        for (saved, (slot, progress, args)) in rows.into_iter().zip(&round.jobs) {
-            let (rank, key, input, id, Payload(history), outcome, fault, waiting, reconcile) =
-                saved;
-            if rank != *slot as i64 || &key != progress || input.as_object() != Some(args) {
+        for (saved, job) in rows.into_iter().zip(&round.jobs) {
+            let (
+                rank,
+                key,
+                input,
+                id,
+                Payload(history),
+                outcome,
+                fault,
+                waiting,
+                reconcile,
+                target,
+            ) = saved;
+            if rank != job.slot as i64
+                || key != job.progress
+                || input.as_object() != Some(&job.input)
+                || target != job.target
+            {
                 return Err("divergent child identity or input".to_owned().into());
             }
             if let ChildMode::Partition {
@@ -199,7 +212,7 @@ impl PostgresApplication {
         if matches!(round.mode, ChildMode::Group { .. }) {
             return self.drive_group(owner, parent, round, members).await;
         }
-        let Action::Workflow(program) = &self.app.ops[round.operation].action else {
+        let Action::Workflow(program) = &self.app.ops[round.jobs[0].operation].action else {
             unreachable!()
         };
         let ChildMode::Partition {
@@ -215,7 +228,8 @@ impl PostgresApplication {
         let mut fault = members.iter().any(|c| c.fault);
         let mut rejected = members.iter().any(|c| c.outcome.as_ref() == Some(failed));
         // Recheck all retained exits before polling any sibling after restart.
-        for (member, (_, _, args)) in members.iter_mut().zip(&round.jobs) {
+        for (member, job) in members.iter_mut().zip(&round.jobs) {
+            let args = &job.input;
             if fault || (rejected && *fail_fast) {
                 break;
             }
@@ -269,8 +283,8 @@ impl PostgresApplication {
             .jobs
             .iter()
             .zip(members)
-            .map(|((slot, _, _), m)| SerialObservation {
-                slot: *slot,
+            .map(|(job, m)| SerialObservation {
+                slot: job.slot,
                 passed: m.outcome.as_ref() == Some(returned),
                 value: None,
                 scope: None,
@@ -428,10 +442,11 @@ impl PostgresApplication {
         else {
             unreachable!()
         };
-        let Action::Workflow(program) = &self.app.ops[round.operation].action else {
+        let Action::Workflow(program) = &self.app.ops[round.jobs[0].operation].action else {
             unreachable!()
         };
-        let (slot, _, args) = &round.jobs[0];
+        let slot = &round.jobs[0].slot;
+        let args = &round.jobs[0].input;
         let index = parent.next.load(Ordering::Relaxed) as i64;
         if member.outcome.is_some() || member.fault {
             return Err("child closed without parent observation".to_owned().into());

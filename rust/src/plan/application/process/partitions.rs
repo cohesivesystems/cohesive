@@ -33,7 +33,8 @@ impl Process {
     pub(in crate::plan::application) fn owns_partitions(&self) -> bool {
         fn owns(flow: &Flow) -> bool {
             match flow {
-                Flow::ForkOwned { .. }
+                Flow::ForkProjected { .. }
+                | Flow::ForkOwned { .. }
                 | Flow::InvokeOwned { .. }
                 | Flow::ForEachPartition { .. } => true,
                 Flow::Perform(_, a, b)
@@ -70,11 +71,21 @@ pub(crate) enum ChildMode {
 }
 
 #[cfg(all(feature = "databases", unix))]
-pub(crate) struct ChildRound {
-    pub operation: usize,
+#[derive(serde::Serialize)]
+pub(crate) struct ChildJob {
+    pub slot: usize,
+    pub progress: String,
+    pub input: Object,
     pub target: String,
+    // Catalog positions are local to a linked application.
+    #[serde(skip)]
+    pub operation: usize,
+}
+
+#[cfg(all(feature = "databases", unix))]
+pub(crate) struct ChildRound {
     pub mode: ChildMode,
-    pub jobs: Vec<(usize, String, Object)>,
+    pub jobs: Vec<ChildJob>,
     pub deadline: Option<i64>,
 }
 
@@ -335,8 +346,6 @@ impl Plan {
             if fresh && self.resumable {
                 let protocol = &self.work.child;
                 return Ok(Next::Children(Box::new(ChildRound {
-                    operation: self.operation,
-                    target: protocol.process.id.clone(),
                     mode: ChildMode::Partition {
                         returned: protocol.returned.clone(),
                         failed: protocol.failed.clone(),
@@ -347,11 +356,13 @@ impl Plan {
                         .into_iter()
                         .map(|slot| {
                             let (id, _, request, _) = &jobs[slot - paths.base];
-                            (
+                            ChildJob {
                                 slot,
-                                (*id).clone(),
-                                child.input.normalized(request.input.clone()),
-                            )
+                                progress: (*id).clone(),
+                                input: child.input.normalized(request.input.clone()),
+                                operation: self.operation,
+                                target: protocol.process.id.clone(),
+                            }
                         })
                         .collect(),
                 })));

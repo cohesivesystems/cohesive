@@ -750,8 +750,33 @@ export COHESIVE_STORAGE_TEST_MODEL="$(mktemp -d)/retries.cohesive"
 
 [DurableChildRecord](../lean/Examples/DurableChildRecord.lean) uses
 `raceRecord` for Any and `forkRecords` for RequiredCount. Give two to eight
-distinct names, an input projection per name and a common durable child
-definition. Each member gets a separate attempt and journal. Use
+distinct names and an input projection per name. Supply one child protocol
+before the result contract to reuse a definition, or name each protocol
+inside the list and project its record into the common result contract.
+
+```lean
+forkRecords summary [
+  "review" inspectQuote { orderId := order.orderId, dueAt := order.dueAt } as quote =>
+    { total := sumOf(quote.lines, line => line.units) + 2, billable := quote.header.approved },
+  "price" compute { units := order.units } as invoice =>
+    { total := invoice.total, billable := invoice.billable }]
+  required 2 withinMs 60000 {
+    joined as selected => do
+      requireBound atRow(selected.winners, 0, Result.total) ==
+        atRow(selected.winners, 1, Result.total) else .declined
+      return .accepted
+    failed => do return .failed
+  }
+```
+
+A branch projection can read the parent input, prior bindings and that
+branch’s successful record. The linker checks every projection, including
+potential losers. The journal retains the original winner records.
+Only selected expressions run, after arbitration. A selected expression
+that overflows or exceeds the record budget takes the failure edge.
+Selection stays final. A different branch cannot replace that winner.
+
+Each member gets a separate attempt and journal. Use
 `partition_children` to address live members. They may wait for signals,
 checkpoint, take timers and complete with a computed or forwarded record.
 The parent supplies a mandatory lifetime from 1 ms through 24 hours.

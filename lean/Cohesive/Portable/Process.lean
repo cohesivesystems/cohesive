@@ -513,6 +513,23 @@ structure ForkJob where
   arguments : List (String × Computation)
   deriving Lean.ToJson, BEq
 
+/-- One private workflow and the expression mapping its successful record
+into the common join result. The local binding is visible only to this projection. -/
+structure ProjectedJob where
+  /-- Stable identity and parent-side arguments. -/
+  job : ForkJob
+  /-- Pinned workflow. -/
+  process : Ref
+  /-- Nominal invocation contract. -/
+  contract : Ref
+  /-- Private record name and nominal result contract. -/
+  source : Binding
+  /-- Exact successful child layout. -/
+  payload : Wire.Layout
+  /-- Ordered expressions for the common result fields. -/
+  projection : List (String × PolicyValue)
+  deriving Lean.ToJson, BEq
+
 /-- Adapter instructions with named continuation targets. They are visible
 to analyzers even on hosts without the corresponding execution capabilities. -/
 inductive Effect where
@@ -554,6 +571,9 @@ inductive Effect where
   /-- Named durable branches. A quorum collects records, while settlement awaits every receipt. -/
   | forkOwned (process contract : Ref) (jobs : List ForkJob)
       (mode : JoinMode) (withinMs : Nat) (completed : Outcome) (failed : Continuation)
+  /-- Select heterogeneous branch results under a single output contract. -/
+  | forkProjected (branches : List ProjectedJob) (mode : JoinMode) (withinMs : Nat)
+      (completed : Outcome) (failed : Continuation)
   /-- Complete with a declared record, either forwarded intact or projected from scalar expressions. -/
   | completeRecord (response : Response) (source : Option String) (arguments : List (String × PolicyValue))
   /-- Execute bounded child work with explicit success and failure continuations. -/
@@ -704,6 +724,19 @@ private def transfers : Effect → Except String (List Continuation)
         (source.isNone && args.map Prod.fst != response.payload.map Prod.fst) then
       throw "invalid structured completion"
     return []
+  | .forkProjected branches mode ms ok bad => do
+    JoinPolicy.check { mode } (branches.map (·.job.id)) ⟨8, 8, 8, 1, []⟩
+    let some layout := ok.reply? | throw "missing projection layout"
+    unless mode != .all && ms > 0 && ms ≤ 86400000 && ok.next.output.isSome &&
+        ok.caseId == "completed" && ok.onCancellation.isNone && bad.output.isNone do
+      throw "expected bounded any or required-count projection"
+    for b in branches do
+      b.process.check
+      b.contract.check
+      b.source.check
+      unless !b.job.id.trimAscii.isEmpty && b.projection.map Prod.fst == layout.map Prod.fst do
+        throw "invalid branch name or result projection"
+    return [ok.next, bad]
   | .forkOwned process contract jobs mode ms ok bad => do
     process.check
     contract.check
@@ -819,6 +852,9 @@ adapter data flow. Availability of adapter outputs is scheduler-specific. -/
 def Effect.inputs : Effect → List ValuePath
   | .completeRecord _ source args => source.toList.map (fun name => {binding := name}) ++
       args.flatMap fun (_, term) => term.inputs
+  | .forkProjected branches .. => branches.flatMap fun b =>
+      (b.job.arguments.flatMap fun (_, term) => PolicyValue.inputs {computed? := some term}) ++
+      ((b.projection.flatMap fun (_, term) => term.inputs).filter (·.binding != b.source.name))
   | .forkOwned _ _ jobs .. => jobs.flatMap fun job => job.arguments.flatMap fun (_, term) =>
       PolicyValue.inputs {computed? := some term}
   | .invokeOwned _ _ _ _ args .. => args.flatMap fun (_, term) =>

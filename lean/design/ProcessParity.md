@@ -71,10 +71,13 @@ does not imply execution of its general effect form.
 * [DurableChildRecord](../Examples/DurableChildRecord.lean) uses the
   [PostgreSQL fork profile](../../rust/RECOVERY.md#durable-workflow-branches).
   Any yields a single Branch and Result record. RequiredCount yields an
-  ordered collection of those records. The branch workflow computes the
-  projection at completion. The profile pins one shared definition and
-  completion contract. Heterogeneous bodies, nullable projections and
-  selectable arbitration policies remain open.
+  ordered collection of those records. A projected fork pins each member’s
+  workflow, arguments and successful record type. The parent evaluates
+  one expression per selected branch against its own result and the
+  inherited bindings. [C# join validation](../../src/Cohesive.Processes/IR/ProcessDefinitionValidator.cs)
+  also permits contracts outside the concrete record profile. Nullable
+  projections, arbitrary inline branch graphs and selectable arbitration
+  policies remain open.
 
 * [DurableMatch](../Examples/DurableMatch.lean) checks priority and both
   identifier tie-breakers. The [PostgreSQL profile](../../rust/RECOVERY.md#bounded-awaitmatch)

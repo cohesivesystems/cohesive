@@ -87,15 +87,52 @@ def firstQuote : Workflow Input Decision := workflow "quote/first" 1 fun order =
       failed => do return .failed
     }
 
+def Estimate := shape { orderId : text, dueAt : integer, units : integer }
+
+/-- A remote review supplies lines. The local pricing workflow supplies a
+summary. Compare both totals after applying the fixed two-unit fee. -/
+def crossCheck : Workflow Estimate Decision := workflow "quote/check" 1 fun order => do
+  forkRecords summary [
+    "review" inspectQuote { orderId := order.orderId, dueAt := order.dueAt } as quote =>
+      { total := sumOf(quote.lines, line => line.units) + 2, billable := quote.header.approved },
+    "price" compute { units := order.units } as invoice =>
+      { total := invoice.total, billable := invoice.billable }]
+    required 2 withinMs 60000 {
+      joined as selected => do
+        requireBound atRow(selected.winners, 0, Result.billable) &&
+          atRow(selected.winners, 1, Result.billable) &&
+          atRow(selected.winners, 0, Result.total) == atRow(selected.winners, 1, Result.total) else .declined
+        return .accepted
+      failed => do return .failed
+    }
+
+/-- Use the earliest successful estimate. A late review cannot change it. -/
+def firstEstimate : Workflow Estimate Decision := workflow "quote/estimate" 1 fun order => do
+  raceRecord summary [
+    "review" inspectQuote { orderId := order.orderId, dueAt := order.dueAt } as quote =>
+      { total := quote.count + 2, billable := quote.header.approved },
+    "price" compute { units := order.units } as invoice =>
+      { total := invoice.total, billable := invoice.billable }]
+    withinMs 60000 {
+      joined as selected => do
+        requireBound selected.Result.billable && selected.Result.total <= 10 else .declined
+        return .accepted
+      failed => do return .failed
+    }
+
+def checkDurable := {crossCheck with durability := .required}
+def estimateDurable := {firstEstimate with durability := .required}
 def firstDurable := {firstQuote with durability := .required}
 def compareDurable := {compareQuotes with durability := .required}
 def durable := { submit with durability := .required }
 def api : Api where
   name := "quotes"
   endpoints := [.jsonLines "submitQuote" durable, .jsonLines "compareQuotes" compareDurable,
-    .jsonLines "firstQuote" firstDurable]
+    .jsonLines "firstQuote" firstDurable, .jsonLines "crossCheck" checkDurable,
+    .jsonLines "firstEstimate" estimateDurable]
 def app : Application := { service with
-  id := "quote/service", revision := 1, workflows := [durable, inspectQuote.child, compute.child, compareDurable, firstDurable], apis := [api] }
+  id := "quote/service", revision := 1, workflows := [durable, inspectQuote.child, compute.child, compareDurable, firstDurable,
+    checkDurable, estimateDurable], apis := [api] }
 def deployment := realize app { localInfra with
   id := "quote/deployment"
   processes := .postgres database

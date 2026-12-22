@@ -552,9 +552,11 @@ impl<'a> Request<'a> {
                         }
                         return Ok(Activation::Children(Box::new(round)));
                     }
-                    let record = (journal.child)(round.jobs[0].0).map_err(invalid)?;
+                    let record = (journal.child)(round.jobs[0].slot).map_err(invalid)?;
                     let target = match effect {
-                        External::Group(plan) => plan.resume(&round, &record, &mut frame.results),
+                        External::Group(plan) => {
+                            plan.resume(&round, &record, &self.input, &mut frame.results)
+                        }
                         External::Invoke(plan) => plan.resume(&round, &record, &mut frame.results),
                         _ => unreachable!(),
                     }

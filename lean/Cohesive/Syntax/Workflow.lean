@@ -499,6 +499,36 @@ macro_rules
       (fun $result => $(← script yes)) (fun $err => $(← script no))
       $(← script cancel) $(← script stop))
 
+/-- Each branch projects its own result into the common join contract. -/
+declare_syntax_cat projectedMember
+scoped syntax str ident projectionFields "as" ident "=>" projectionFields : projectedMember
+scoped syntax:lead "raceRecord" ident "[" projectedMember,+ "]"
+  &"withinMs" num "{" &"joined" "as" ident "=>" "do" doSeq
+  &"failed" "=>" "do" doSeq "}" : term
+scoped syntax:lead "forkRecords" ident "[" projectedMember,+ "]"
+  &"required" num &"withinMs" num "{" &"joined" "as" ident "=>" "do" doSeq
+  &"failed" "=>" "do" doSeq "}" : term
+
+private def projectedMemberTerm (member : TSyntax `projectedMember) : MacroM Term := do
+  let `(projectedMember| $id:str $spec:ident $args:projectionFields as $value:ident => $fields:projectionFields) := member
+    | Macro.throwUnsupported
+  `(Workflow.Script.projectBranch $id $spec $(← projectedPayload args)
+    (fun $value => $(← projectedPayload fields true)))
+
+macro_rules
+  | `(raceRecord $result:ident [$members:projectedMember,*] withinMs $ms:num {
+      joined as $value:ident => do $yes:doSeq
+      failed => do $no:doSeq }) => do
+    let jobs ← members.getElems.mapM projectedMemberTerm
+    `(Workflow.Script.projectedFork $result [$jobs,*] none $ms
+      (fun $value => $(← script yes)) $(← script no))
+  | `(forkRecords $result:ident [$members:projectedMember,*] required $count:num withinMs $ms:num {
+      joined as $value:ident => do $yes:doSeq
+      failed => do $no:doSeq }) => do
+    let jobs ← members.getElems.mapM projectedMemberTerm
+    `(Workflow.Script.projectedFork $result [$jobs,*] (some $count) $ms
+      (fun $value => $(← script yes)) $(← script no))
+
 /-- Select the first successful record with its branch identity. -/
 scoped syntax:lead "raceRecord" ident ident "[" (str projectionFields),+ "]"
   &"withinMs" num "{" &"joined" "as" ident "=>" "do" doSeq
