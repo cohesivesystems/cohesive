@@ -16,6 +16,11 @@ public sealed class CompiledWindow<TRow> where TRow : class
 
     internal (long From, long Until) Bounds(TRow row) => (from(row), until(row));
 
+    /// <summary>Open independent serial state with automatic shape-based row capture.</summary>
+    public WindowedRelation<TOwner, TRow> Open<TOwner>(Action<TOwner, TRow?> replace,
+        long initialTick = 0) where TOwner : notnull =>
+        new(new(replace, initialTick), from, until);
+
     /// <summary>Open independent serial state. Capture must snapshot the row without changing its bounds.</summary>
     public WindowedRelation<TOwner, TRow> Open<TOwner>(Action<TOwner, TRow?> replace,
         Func<TRow, TRow> capture, long initialTick = 0) where TOwner : notnull =>

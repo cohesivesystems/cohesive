@@ -3,7 +3,7 @@ namespace Cohesive.Relations.Execution;
 /// <summary>
 /// Feeds the active value per owner into a serial incremental consumer.
 /// A null value retracts the owner's contribution. Use an initially empty consumer.
-/// The capture function must return a stable snapshot, copying any mutable payload.
+/// The default capture copies inferred DTO fields. A custom capture must return a stable snapshot.
 /// </summary>
 public sealed class IncrementalWindow<TOwner, TValue> where TOwner : notnull where TValue : class
 {
@@ -18,6 +18,11 @@ public sealed class IncrementalWindow<TOwner, TValue> where TOwner : notnull whe
     bool failed;
 
     sealed record Entry(TOwner Owner, long At, long Until, long Ticket, TValue? Pending);
+
+    /// <summary>Snapshot supported CLR result shapes and their nested lists at replacement time.</summary>
+    /// <remarks>Pass a capture callback for custom mappings, recursive types or polymorphic values.</remarks>
+    public IncrementalWindow(Action<TOwner, TValue?> replace, long initialTick = 0)
+        : this(replace ?? throw new ArgumentNullException(nameof(replace)), WindowSnapshot<TValue>.Capture.Value, initialTick) { }
 
     /// <summary>Begin at the supplied logical time. Callbacks must not reenter this window.</summary>
     public IncrementalWindow(Action<TOwner, TValue?> replace, Func<TValue, TValue> capture, long initialTick = 0)
