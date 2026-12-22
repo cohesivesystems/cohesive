@@ -30,6 +30,21 @@ public sealed class DifferentialQuery<T, TItem> where T : class where TItem : cl
         Expr.Ge(new AggregateExpr(AggregateOperator.Count, Row(collection), new ScalarTypeRef(ScalarTypeKind.Int64)),
             Expr.Const(minimum));
 
+    /// <summary>Rank active candidates independently per group before applying its expansion filters.</summary>
+    public DifferentialPlan DefineLatest<TOwner, TId>(Expression<Func<T, TOwner>> owner,
+        Expression<Func<T, TId>> candidate, Expression<Func<T, IReadOnlyList<TItem>>> items,
+        DifferentialGroup[] groups, Func<RelationClock, Expression<Func<T, bool>>> membership,
+        QuerySortDirection tieBreak = QuerySortDirection.Ascending)
+        where TOwner : notnull where TId : notnull
+    {
+        ArgumentNullException.ThrowIfNull(membership);
+        return Define(owner, items, groups, membership) with
+        {
+            Version = 2,
+            LatestBy = new QueryOrdering(Row(candidate), tieBreak)
+        };
+    }
+
     /// <summary>Close an owner-keyed plan with optional logical time and independently filtered outputs.</summary>
     public DifferentialPlan Define<TOwner>(Expression<Func<T, TOwner>> owner,
         Expression<Func<T, IReadOnlyList<TItem>>> items, DifferentialGroup[] groups,
