@@ -1,13 +1,17 @@
 //! Pooled HTTP/1 on operator-bound loopback only. No proxies, redirects or retries.
 use crate::plan::strict::Exact;
-use axum::http::Request;
-use http_body_util::{BodyExt, Full, Limited};
+use axum::{
+    body::{Body, to_bytes},
+    http::{Request, request::Builder},
+    response::Response,
+};
+use http_body_util::Full;
 use hyper_util::{
     client::legacy::{Client, connect::HttpConnector},
     rt::{TokioExecutor, TokioTimer},
 };
 use serde_json::Value;
-use std::{sync::LazyLock, time::Duration};
+use std::{net::SocketAddr, sync::LazyLock, time::Duration};
 
 static CLIENT: LazyLock<Client<HttpConnector, Full<axum::body::Bytes>>> = LazyLock::new(|| {
     Client::builder(TokioExecutor::new())
@@ -17,6 +21,34 @@ static CLIENT: LazyLock<Client<HttpConnector, Full<axum::body::Bytes>>> = LazyLo
         .retry_canceled_requests(false)
         .build_http()
 });
+
+// The protocol participant and storage adapters own different status, header
+// and timeout rules. Only the loopback authority and connection pool are shared.
+pub(super) async fn exchange(
+    addr: SocketAddr,
+    path: &str,
+    builder: Builder,
+    body: Vec<u8>,
+) -> Result<Response, &'static str> {
+    if !addr.ip().is_loopback() || addr.port() == 0 || !path.starts_with('/') {
+        return Err("expectedLoopback");
+    }
+    let request = builder
+        .uri(format!("http://{addr}{path}"))
+        .body(Full::new(body.into()))
+        .map_err(|_| "invalidRequest")?;
+    CLIENT
+        .request(request)
+        .await
+        .map(|reply| reply.map(Body::new))
+        .map_err(|e| {
+            if e.is_connect() {
+                "unavailable"
+            } else {
+                "exchangeInterrupted"
+            }
+        })
+}
 
 pub(crate) async fn post(
     port: u16,
@@ -58,27 +90,22 @@ pub(crate) async fn send(
     timeout_ms: u64,
     limit: u64,
 ) -> Result<(u16, Value), String> {
-    if !path.starts_with('/') {
-        return Err("expected absolute HTTP path".into());
-    }
     let failed = "unconfirmed HTTP outcome";
-    let req = Request::builder()
+    let request = Request::builder()
         .method(method)
-        .uri(format!("http://127.0.0.1:{port}{path}"))
-        .header("Content-Type", content)
-        .body(Full::new(body.into()))
-        .map_err(|_| failed)?;
+        .header("Content-Type", content);
+    let addr = SocketAddr::from(([127, 0, 0, 1], port));
     tokio::time::timeout(Duration::from_millis(timeout_ms), async {
-        let reply = CLIENT.request(req).await.map_err(|_| failed)?;
+        let reply = exchange(addr, path, request, body)
+            .await
+            .map_err(|_| failed)?;
         let code = reply.status().as_u16();
-        let data = Limited::new(
+        let data = to_bytes(
             reply.into_body(),
             usize::try_from(limit).map_err(|_| failed)?,
         )
-        .collect()
         .await
-        .map_err(|_| failed)?
-        .to_bytes();
+        .map_err(|_| failed)?;
         let Exact(reply) = serde_json::from_slice(&data).map_err(|_| "invalid HTTP response")?;
         Ok((code, reply))
     })

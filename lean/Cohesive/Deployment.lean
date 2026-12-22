@@ -767,7 +767,8 @@ private def Deployment.prepare (d : Deployment) : Except String (DeploymentSpec 
       d.application.apis.any (fun api => api.endpoints.any (· matches .streamGet ..)) then
     let linked ← d.application.lower
     unless d.infrastructure.coordinator?.any (·.durability == .synchronous) &&
-        d.infrastructure.resources.length == 1 do throw "capture requires one synchronous coordinator"
+        !d.infrastructure.resources.any (· matches .cosmos _) do
+      throw "capture requires one synchronous coordinator"
     let mut paths := []
     let mut ids := []
     for store in stores do
@@ -791,7 +792,7 @@ private def Deployment.prepare (d : Deployment) : Except String (DeploymentSpec 
         unless views.any (·.view == required) do throw s!"{name}: missing matching stream store"
         streamGets := MaterializedGet.mk name path required.target :: streamGets
     if let some p := d.infrastructure.pagePublication? then
-      unless d.infrastructure.coordinator?.all (·.connection != p.connection) &&
+      unless d.infrastructure.resources.all (·.name != p.connection) &&
           Get.validPartition p.connection && Get.validPartition p.alias && p.alias == p.alias.toLower &&
           p.alias.utf8ByteSize <= 200 && p.alias.toList.head?.any Char.isAlphanum &&
           !p.items.isEmpty && p.items != p.column && 0 < p.maxKeys && p.maxKeys <= 1024 do

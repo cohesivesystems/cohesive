@@ -342,10 +342,20 @@ transactional change counter for all participating tables. This also covers
 indirect changes such as a line moving between orders. Zero-row polls leave
 the counter alone. Truncation explicitly invalidates the set.
 
-By default the worker serializes on the publication row and reevaluates every enrolled
-key once per observed change epoch. Each page sees one committed catalog
-snapshot. Writers can continue during replacement. A final counter lock
-fences promotion. A changed counter causes another pass. An acknowledged
+A worker uses one dedicated PostgreSQL session per running page publisher.
+Use a direct connection or a session-preserving proxy. Transaction pooling
+cannot carry the session advisory lock across requests. Stop publishers
+using the previous row-lock protocol before starting the new workers.
+
+Admission checks the pause and publication rows, takes the database-wide
+page advisory lock and commits before sending any document. This keeps
+bulk HTTP calls outside a SQL transaction. Each page reads one committed
+catalog snapshot. A second publisher skips the pass while the first owns
+the lock. A failed or cancelled attempt drops the session, releasing the lock.
+A final transaction checks the epoch under a row lock. A changed counter
+causes another pass. The initial alias promotion still holds this final lock
+until the checkpoint commits so writers cannot invalidate the staged
+generation between validation and activation. An acknowledged
 alias swap can be rediscovered after a lost local commit. A separate
 PostgreSQL sequence supplies increasing external versions to fence late
 requests. Only the committed checkpoint enables the new reader. There is
@@ -402,9 +412,10 @@ delivery commits membership and dequeue together in batches of 64. Replay
 queues all retained IDs, including while paused. GET joins the delivery
 receipts to the captured payloads. IDs can have gaps and the ordering
 assumes a serial writer. A global sequence cannot establish concurrent
-commit order. History and collection reads grow without a retention limit.
+commit order. Stored history has no retention limit. The snapshot GET has the budgets below.
 
-Each worker holds a separate control row through commit. POST `/pause`
+Stream workers lock a control row through commit. Page controls also wait
+for the session advisory lock before changing that row. POST `/pause`
 and `/resume` return 200. Pause waits for the local attempt to settle and
 survives restart. It cannot recall an already sent Elasticsearch request.
 Only occurrence stores expose POST `/replay` (202).

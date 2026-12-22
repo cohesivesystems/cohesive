@@ -53,21 +53,22 @@ pub struct PageBatch {
 impl PageBatch {
     /// Deliver bounded batches, then fence the source before promotion and
     /// checkpoint. The fence must remain held until the checkpoint commits.
-    /// Dropping the supplied transaction must leave progress unchanged.
+    /// The projection context can be a session. Only the fence must supply
+    /// a commit handle whose drop leaves durable progress unchanged.
     /// # Errors
     /// A failed or uncertain acknowledgement stops this pass. The next pass
     /// must reload durable progress and allocate a new external version.
-    pub async fn deliver<T, P, F, C>(
+    pub async fn deliver<T, S, P, F, C>(
         self,
         destination: &impl PageDestination,
-        mut transaction: T,
+        mut context: T,
         mut project: impl FnMut(T, String) -> P,
         fence: impl FnOnce(T) -> F,
-        checkpoint: impl FnOnce(T) -> C,
+        checkpoint: impl FnOnce(S) -> C,
     ) -> Result<PageCommit, String>
     where
         P: Future<Output = Result<(T, Value), String>> + Send,
-        F: Future<Output = Result<Option<T>, String>> + Send,
+        F: Future<Output = Result<Option<S>, String>> + Send,
         C: Future<Output = Result<(), String>> + Send,
     {
         if self.keys.len() as u64 > self.limit {
@@ -83,8 +84,8 @@ impl PageBatch {
         let mut pending = Vec::with_capacity(width);
         for (key, dirty) in self.keys {
             if self.initial || dirty {
-                let (next, body) = project(transaction, key.clone()).await?;
-                transaction = next;
+                let (next, body) = project(context, key.clone()).await?;
+                context = next;
                 pending.push((key, body));
                 if pending.len() == width {
                     destination
@@ -96,7 +97,7 @@ impl PageBatch {
         if !pending.is_empty() {
             destination.replace_batch(pending, self.version).await?;
         }
-        let Some(transaction) = fence(transaction).await? else {
+        let Some(transaction) = fence(context).await? else {
             return Ok(PageCommit::Conflict);
         };
         if self.initial {

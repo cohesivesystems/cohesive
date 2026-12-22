@@ -85,14 +85,18 @@ BEGIN
                 END IF;
                 -- Below 5% offer a scalar-array predicate (including bitmap
                 -- access). For dense or unknown inputs let PostgreSQL cost a join.
+                -- Keep native equality eligible for the owner's ordinary index.
+                -- The second predicate enforces byte identity even if the native
+                -- collation equates different keys. Both use the same fenced set.
                 IF key_count=1 OR key_count*20 < owner_rows THEN
                     EXECUTE format('UPDATE cohesive.page_keys SET dirty=$1 WHERE dirty<>$1 AND key IN
-                        (SELECT p.%I FROM public.%I p WHERE p.%I = ANY($2::text[] COLLATE "C"))',
+                        (SELECT p.%1$I FROM public.%2$I p WHERE p.%3$I = ANY($2::text[])
+                         AND p.%3$I = ANY($2::text[] COLLATE "C"))',
                         route->>'page',route->>'parent',route->>'key') USING changed,owner_keys;
                 ELSE
                     EXECUTE format('UPDATE cohesive.page_keys SET dirty=$1 WHERE dirty<>$1 AND key IN
-                        (SELECT p.%I FROM public.%I p JOIN unnest($2::text[]) d(k)
-                         ON p.%I = d.k COLLATE "C")',
+                        (SELECT p.%1$I FROM public.%2$I p JOIN unnest($2::text[]) d(k)
+                         ON p.%3$I = d.k AND p.%3$I = d.k COLLATE "C")',
                         route->>'page',route->>'parent',route->>'key') USING changed,owner_keys;
                 END IF;
             ELSE

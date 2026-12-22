@@ -12,7 +12,7 @@ import tempfile
 import threading
 import time
 
-from check import ROOT, send, serve, temporary_postgres
+from check import ROOT, qualify, send, serve, temporary_postgres
 
 
 def fixture():
@@ -41,9 +41,12 @@ def package(tmp, raw):
 
 def publication(args, tmp, url, sql):
     """Exercise installed publication, writer failures, moves and operator recovery."""
-    raw, bounded, eventual, remote = subprocess.check_output(
+    raw, bounded, eventual, search, remote = subprocess.check_output(
         ["lake", "env", "lean", "-DwarningAsError=true", "Tests/Publication.lean"],
         cwd=ROOT / "lean", text=True).splitlines()
+    # Projection resources are asynchronous sinks. Capture still has one source authority.
+    subprocess.run([args.host, "recommend-indexes", package(tmp, search)],
+                   env={}, check=True, stdout=subprocess.DEVNULL)
     artifact = package(tmp, raw)
     env = dict(os.environ, COHESIVE_RESOURCE_primary=url, COHESIVE_SETUP="1")
 
@@ -408,6 +411,48 @@ def picking(args, tmp):
         assert result.returncode and reason in result.stderr, result.stderr
 
 
+def owner_lookup(sql):
+    """Inspect the actual nested trigger plans and reject collation-only matches."""
+    trigger = (ROOT / "rust/src/host/postgres/transition.sql").read_text()
+    # Two keys in a table of three select the dense branch. The first insert
+    # uses the scalar-array branch. Disable sequential scans to test eligibility.
+    script = """
+        BEGIN;
+        CREATE SCHEMA cohesive;
+        CREATE TABLE cohesive.page_keys(key text COLLATE "C" PRIMARY KEY, dirty bigint DEFAULT 0);
+        CREATE FUNCTION cohesive.page_change() RETURNS bigint LANGUAGE sql AS 'SELECT 1::bigint';
+        CREATE COLLATION insensitive (provider=icu, locale='und-u-ks-level2', deterministic=false);
+        CREATE TABLE parent (id text COLLATE insensitive PRIMARY KEY, page text);
+        INSERT INTO parent VALUES ('A','upper'),('b','second'),('c','third');
+        INSERT INTO cohesive.page_keys(key) SELECT page FROM parent;
+        ANALYZE parent;
+        CREATE TABLE child (owner text);
+    """ + trigger + """
+        CREATE TRIGGER invalidate AFTER INSERT ON child REFERENCING NEW TABLE AS new_rows
+        FOR EACH STATEMENT EXECUTE FUNCTION cohesive.invalidate_page_set(
+            '{"strategy":"through","parent":"parent","page":"page","key":"id","column":"owner"}');
+        LOAD 'auto_explain';
+        SET LOCAL enable_seqscan = off;
+        SET LOCAL enable_hashjoin = off;
+        SET LOCAL enable_mergejoin = off;
+        SET LOCAL jit = off;
+        SET LOCAL auto_explain.log_level = notice;
+        SET LOCAL auto_explain.log_nested_statements = on;
+        SET LOCAL auto_explain.log_min_duration = 0;
+        INSERT INTO child VALUES ('a');
+        SELECT count(*) FROM cohesive.page_keys WHERE dirty<>0;
+        INSERT INTO child VALUES ('a'), ('b');
+        SELECT key FROM cohesive.page_keys WHERE dirty<>0;
+        ROLLBACK;
+    """
+    result, plans = sql(script, notices=True)
+    assert result.splitlines() == ["0", "second"], result
+    owners = [s for s in plans.split("Query Text:") if "SELECT p.page FROM public.parent p" in s]
+    assert len(owners) == 2, plans
+    for plan in owners:
+        assert "parent_pkey" in plan and "Index Cond:" in plan, plan
+
+
 def advice(args, tmp):
     """Exercise real Lean declarations before a database or resource URL exists."""
     raw, local, split, expected = subprocess.check_output(
@@ -636,6 +681,8 @@ if __name__ == "__main__":
         advice(args, tmp)
         picking(args, tmp)
         with temporary_postgres("postgres:17-alpine") as (url, sql):
+            owner_lookup(sql)
+            qualify("live_page_gate", url, args.artifact)
             exercise(args, tmp, url, sql)
         with temporary_postgres("postgres:17-alpine") as (url, sql):
             cardinality(args, tmp, url, sql)

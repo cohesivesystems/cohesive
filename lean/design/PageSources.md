@@ -2,7 +2,18 @@
 
 [PageSource.lean](../Cohesive/Relations/PageSource.lean) reports source requirements for a deployment. Call `deployment.pageSourceNeeds true` during a mixed-writer rollout. A scaled read by itself does not say that old scanners still run. Compare evidence from **one configured authority** with `deployment.missingPageSourceGuarantees evidence true`. Use `deployment.bindPageSource evidence true` for admission. The Lean generator emits the same requirement matrix into Rust. Each adapter supplies observations from trusted host code, never from the model. Capability admission checks coverage. It cannot prove the correctness of an implementation.
 
-The normal PostgreSQL connection checks the reader profile. `connect_online` adds mandatory migration evidence from the host before a connection can serve legacy and precise writers together. The migration operator must explicitly choose this mode. Live qualification still checks source columns and capture. The host owns verification of writer hooks and backfill. A scaled reader alone cannot make those guarantees.
+The normal PostgreSQL connection checks the reader profile. Use
+`connect_online_databases(primary, gateways, databases, migration)` when a
+mixed-writer upgrade also publishes to named PostgreSQL projections.
+Projection databases are asynchronous destinations. Only the coordinator
+can own captured entities, and the Elasticsearch gateway must have a distinct
+name. Missing evidence fails before any connection is created.
+
+`connect_online` adds mandatory migration evidence from the host before a connection can serve legacy and precise writers together. The migration operator must explicitly choose this mode. Live qualification still checks source columns and capture. The host owns verification of writer hooks and backfill. A scaled reader alone cannot make those guarantees.
+
+Snapshot admission counts the arrays across all sources before converting
+row objects. The same 20,000-row limit applies in the external evaluator
+and the PostgreSQL reader.
 
 ## Equivalent input changes
 
@@ -29,6 +40,11 @@ The compiled installation uses separate AFTER INSERT, UPDATE and DELETE statemen
 For an update the trigger groups the old and new projected images by routing key and logical row. Each old row contributes minus one and each new row plus one. Groups with zero net weight cancel, including unchanged siblings in a mixed update. This retains multiplicity and both sides of a move without pairing rows by physical order. Insert and delete need only their respective image. Empty transitions leave the epoch alone.
 
 The first query probes only immutable transition rows. For indirect routes it retains up to 131,072 distinct keys of at most 64 bytes each (8 MiB of payload plus array and executor overhead). If any key is too long or the count exceeds the cap, it discards the partial result for lookup purposes and runs the full delta again. The owner query always runs in a separate statement after the epoch fence so it sees current mappings.
+
+Both buffered lookup strategies pair equality in the parent column's native
+collation with a byte-exact predicate. The former can use an ordinary parent
+index. The latter prevents a case-insensitive or accent-insensitive comparison
+from invalidating the wrong owner.
 
 This PostgreSQL experiment offers a scalar-array predicate for one key or fewer than 5% of the estimated parent rows, and a join against the key list for denser batches or missing statistics. PostgreSQL chooses the physical access plan. The estimate affects performance only. It cannot tell clustered from scattered changes, and the threshold is a warehouse heuristic, not a storage contract. Direct and broad routes do not use the buffer.
 

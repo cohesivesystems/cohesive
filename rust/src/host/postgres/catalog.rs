@@ -2,12 +2,12 @@
 //! adapter has different bindings. Here a row is a validated JSONB document
 //! and the physical key includes the deployment's partition route.
 use super::{Json, PostgresApplication, Result, Row, database, indexes};
+use crate::host::SNAPSHOT_ROWS;
 use crate::plan::query::{LedgerRead, QueryPlan, TextLookup};
 use futures_util::TryStreamExt;
 use sqlx::{AssertSqlSafe, SqlSafeStr, SqlStr};
 use std::sync::Arc;
 
-use crate::host::SNAPSHOT_ROWS;
 const FULL: &str = "SELECT root,key,route,body FROM cohesive.entities WHERE root=ANY($1) ORDER BY ordinal LIMIT $2";
 
 pub(super) struct Catalog {

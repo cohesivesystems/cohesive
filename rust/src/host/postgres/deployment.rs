@@ -78,6 +78,17 @@ pub(super) struct Binding {
 }
 
 impl Binding {
+    // Offline admission already requires exactly one coordinator. Independent
+    // projections are sinks and do not introduce a second capture authority.
+    pub(super) fn local_capture(&self) -> bool {
+        self.primary.durability == infra::Durability::Synchronous
+            && !self
+                .infrastructure
+                .resources
+                .iter()
+                .any(|r| matches!(r, infra::Resource::Cosmos(_)))
+    }
+
     pub(super) fn uses_journal(&self) -> bool {
         !matches!(self.infrastructure.processes, ProcessExecution::HostLocal)
     }
@@ -235,10 +246,25 @@ impl PostgresDeployment {
         gateways: &[(&str, u16)],
         migration: &[crate::PageSourceGuarantee],
     ) -> Result<PostgresApplication> {
+        self.connect_online_databases(primary, gateways, &[], migration)
+    }
+
+    /// Bind online conversion evidence and all named projection databases together.
+    /// Evidence belongs to the coordinator's migration host. Projection databases
+    /// keep their independent bindings and durability checks.
+    /// # Errors
+    /// Rejects incomplete conversion evidence before validating connection settings.
+    pub fn connect_online_databases(
+        self,
+        primary: (&str, &str),
+        gateways: &[(&str, u16)],
+        databases: &[(&str, &str)],
+        migration: &[crate::PageSourceGuarantee],
+    ) -> Result<PostgresApplication> {
         let mut observed = crate::host::pages::POSTGRES.to_vec();
         observed.extend_from_slice(migration);
         crate::host::pages::admit(&self.binding.infrastructure, &observed, true)?;
-        self.connect_resources(primary, gateways)
+        self.bind_databases(primary, gateways, databases)
     }
 
     /// Extract only the logical page for a trusted external snapshot provider.
@@ -521,6 +547,15 @@ impl PostgresDeployment {
             crate::host::pages::POSTGRES,
             false,
         )?;
+        self.bind_databases(primary, gateways, databases)
+    }
+
+    fn bind_databases(
+        self,
+        primary: (&str, &str),
+        gateways: &[(&str, u16)],
+        databases: &[(&str, &str)],
+    ) -> Result<PostgresApplication> {
         let mut projections = std::collections::BTreeMap::new();
         for &(name, url) in databases {
             if !self.projection_names().any(|n| n == name) || projections.contains_key(name) {

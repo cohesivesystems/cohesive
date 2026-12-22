@@ -107,8 +107,7 @@ pub(super) fn link(app: &Application, b: &mut Binding) -> Result<()> {
         }
     }
     if i.stream_stores.as_ref().is_some_and(Vec::is_empty)
-        || !b.streams().is_empty()
-            && (i.resources.len() != 1 || b.primary.durability != infra::Durability::Synchronous)
+        || !b.streams().is_empty() && !b.local_capture()
     {
         return Err("expected nonempty streams on one synchronous coordinator".into());
     }
@@ -257,7 +256,7 @@ impl PostgresApplication {
         }
     }
 
-    /// Hold until commit, including any remote acknowledgements.
+    /// Hold through commit. The page publisher acquires the session gate before releasing this row.
     pub(super) async fn acquire_consumer(
         &self,
         tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
@@ -453,9 +452,14 @@ impl PostgresApplication {
                 tx.commit().await.map_err(database)?;
             }
             Control::Pause(c) | Control::Resume(c) => {
+                let mut tx = self.pool.begin().await.map_err(database)?;
+                if matches!(c, Consumer::Pages) {
+                    super::cutover::wait_for_publisher(&mut tx).await?;
+                }
                 sqlx::query("UPDATE cohesive.consumer_control SET paused=$2 WHERE consumer=$1 RETURNING consumer")
                     .bind(self.consumer_name(c)).bind(matches!(op, Control::Pause(_)))
-                    .fetch_one(&self.pool).await.map_err(database)?;
+                    .fetch_one(&mut *tx).await.map_err(database)?;
+                tx.commit().await.map_err(database)?;
             }
         }
         Ok(b"null".to_vec())

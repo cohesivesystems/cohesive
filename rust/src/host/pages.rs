@@ -131,13 +131,11 @@ impl PageEvaluator {
         if partition.is_empty() || key.is_empty() {
             return Err("missing page identity".into());
         }
+        check_snapshot_size(&rows)?;
         let tables = q.snapshot_tables(
             partition,
             serde_json::from_value(rows).map_err(|e| e.to_string())?,
         )?;
-        if tables.iter().map(Vec::len).sum::<usize>() > 20000 {
-            return Err("page snapshot exceeds row limit".into());
-        }
         let Projected::Body(body) =
             view.project(q.evaluate_rows(&view.arguments(key), &tables)?)?
         else {
@@ -148,6 +146,34 @@ impl PageEvaluator {
         }
         Ok(body)
     }
+}
+
+// Inspect only array lengths before allocating or decoding row objects.
+// The budget belongs to the complete snapshot, including unused sources.
+fn check_snapshot_size(rows: &serde_json::Value) -> Result<(), String> {
+    let mut remaining = crate::host::SNAPSHOT_ROWS;
+    for source in rows.as_object().ok_or("expected page source map")?.values() {
+        let count = source.as_array().ok_or("expected page source array")?.len();
+        remaining = remaining
+            .checked_sub(count)
+            .ok_or("page snapshot exceeds row limit")?;
+    }
+    Ok(())
+}
+
+#[test]
+fn page_size_precedes_row_conversion_and_spans_sources() {
+    use serde_json::{Value, json};
+    let mut rows = json!({"one":[null],"two":[]});
+    rows["two"] = Value::Array(vec![Value::Null; crate::host::SNAPSHOT_ROWS - 1]);
+    check_snapshot_size(&rows).unwrap();
+    rows["one"] = json!([null, null]);
+    assert_eq!(
+        check_snapshot_size(&rows).unwrap_err(),
+        "page snapshot exceeds row limit"
+    );
+    assert!(check_snapshot_size(&json!({"one":{}})).is_err());
+    assert!(check_snapshot_size(&json!([])).is_err());
 }
 
 #[test]
