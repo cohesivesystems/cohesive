@@ -52,6 +52,7 @@ jobs:
           z3 --version
       - name: Check Lean proofs and SMT replay
         run: |
+          python3 -B Tests/Parity.py
           lake build
           lake env lean design/Inference.lean
           lake env lean -DwarningAsError=true -Dlinter.missingDocs=true design/Realization.lean
@@ -81,6 +82,7 @@ jobs:
           diff -u ../rust/src/plan/conversation_vectors.json "$generated"
           lake env lean -DwarningAsError=true Tests/ParticipantApplication.lean
           lake env lean -DwarningAsError=true Tests/ParticipantTurns.lean
+          lake env lean -DwarningAsError=true Tests/ParticipantReplies.lean
           lake env lean -DwarningAsError=true Tests/ParticipantWait.lean
           lake env lean -DwarningAsError=true --run Tests/Mailboxes.lean > "$generated"
           diff -u ../rust/src/plan/mailbox_vectors.json "$generated"
@@ -108,7 +110,7 @@ jobs:
       - name: Check Lean SDK and Rust library documentation
         run: |
           export LEAN_PATH="$(lake env printenv LEAN_PATH)"
-          for module in Cohesive/Adapters/*.lean Cohesive/ChannelExecution.lean Cohesive/Protocol/{Execution,Mailbox,Reaction}.lean Examples/TenderCarrier.lean Examples/StockReview.lean Cohesive/Backfill.lean Cohesive/Relations/{Changes,Feed,Migration,Rooted,Synchronization,Temporal}.lean Cohesive/Storage/Streams.lean Cohesive/Assurance.lean Cohesive/Realization.lean Cohesive/Deployment.lean Cohesive/Storage.lean Cohesive/Infra.lean Cohesive/Portable.lean Cohesive/{Portable,Model}/*.lean \
+          for module in Cohesive/Adapters/*.lean Cohesive/ChannelExecution.lean Cohesive/Protocol/{Execution,Mailbox,Reaction}.lean Examples/TenderCarrier.lean Examples/Shared/Carrier.lean Examples/TenderRounds.lean Examples/StockReview.lean Cohesive/Backfill.lean Cohesive/Relations/{Changes,Feed,Migration,Rooted,Synchronization,Temporal}.lean Cohesive/Storage/Streams.lean Cohesive/Assurance.lean Cohesive/Realization.lean Cohesive/Deployment.lean Cohesive/Storage.lean Cohesive/Infra.lean Cohesive/Portable.lean Cohesive/{Portable,Model}/*.lean \
             Cohesive/Transitions/{Events,Transition,Wp}.lean Cohesive/Processes/Process.lean Cohesive/Syntax/{Entity,Query,Relation,Flow,RelationalFlow,Shape,Transition,Workflow,Expression,View}.lean; do
             lean -Dlinter.missingDocs=true -DwarningAsError=true "$module"
           done
@@ -125,6 +127,7 @@ jobs:
           bash ../rust/package.sh
           python3 -B ../rust/examples/realization.py
           docker pull postgres:17-alpine
+          python3 -B Tests/Parity.py --postgres
           python3 -B ../rust/examples/protocol.py --postgres
           python3 -B ../rust/examples/participant_application.py
           python3 -B ../rust/examples/external_channels.py

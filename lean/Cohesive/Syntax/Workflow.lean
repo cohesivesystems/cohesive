@@ -501,10 +501,13 @@ macro_rules
 
 /-- Each branch projects its own result into the common join contract. -/
 declare_syntax_cat projectedMember
+/-- Bind a child completion and project fields for the join. -/
 scoped syntax str ident projectionFields "as" ident "=>" projectionFields : projectedMember
+/-- Join the first successful projected record within the deadline. -/
 scoped syntax:lead "raceRecord" ident "[" projectedMember,+ "]"
   &"withinMs" num "{" &"joined" "as" ident "=>" "do" doSeq
   &"failed" "=>" "do" doSeq "}" : term
+/-- Join the required number of projected child results within the deadline. -/
 scoped syntax:lead "forkRecords" ident "[" projectedMember,+ "]"
   &"required" num &"withinMs" num "{" &"joined" "as" ident "=>" "do" doSeq
   &"failed" "=>" "do" doSeq "}" : term

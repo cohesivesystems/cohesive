@@ -1,6 +1,6 @@
 # Process semantic parity
 
-Baseline at `cc216154` on the workflow recovery branch, updated through serial request cancellation. This compares the
+This companion to the [platform matrix](../PARITY.md) compares the
 [C# canonical nodes](../../src/Cohesive.Processes/IR/ProcessNodes.cs) and
 [reference interpreter](../../src/Cohesive.Processes/Execution/ProcessReferenceInterpreter.cs)
 with [Lean workflow bodies](../Cohesive/Portable/Application.lean),
@@ -40,6 +40,22 @@ does not imply execution of its general effect form.
 | CancellationFinalizer | Workflow.onCancellation, Workflow.finalizer | Schedule | PostgreSQL bounded request and shipping cleanup | live_parent_cancellation, schedule cancellation and reconciliation tests |
 
 ## Evidence and remaining gaps
+
+[Parity.py](../Tests/Parity.py) checks this table against the C# node declarations
+and checks the live test inventory against the Rust recovery suite. Run with
+`--postgres` after packaging to replay the dedicated fixtures. The separate
+[fulfillment harness](../../rust/examples/fulfillment/check.py) owns
+`live_durable_admission`. The dispatcher also exercises bounded retries
+(`live_bounded_retries`) and captured rows (`live_captured_partitions`).
+
+* [TenderRounds](../Examples/TenderRounds.lean) spends a protocol ticket and
+  waits for an addressed observation. [DurableExchange](../Examples/DurableExchange.lean)
+  targets a registered workflow or provider with an explicit reply family.
+  Both use the serial effect journal. A participant observation cannot take
+  over a request obligation. The [external channel test](../../rust/examples/external_channels.py)
+  covers restart, delayed and duplicate replies, expiry and local rollback.
+  [ParticipantReplies](../Tests/ParticipantReplies.lean) checks that a protocol
+  send requires a discharged reply ticket. These interactions compose existing nodes.
 
 * [DurableSignals](../Examples/DurableSignals.lean) checks the sender and
   receiver with `Port.connect`. [DurableInbound](../Examples/DurableInbound.lean)

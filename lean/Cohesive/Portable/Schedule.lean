@@ -117,23 +117,32 @@ structure Table where
 
 /-- Delivery budget for one external operation, including its initial lease. -/
 structure EffectPolicy where
+  /-- Total leases including the first attempt, from 1 to 64. -/
   maxAttempts : Nat
+  /-- Positive delay in milliseconds after the first failed attempt. -/
   initialDelayMs : Nat
+  /-- Cap on exponential backoff, at most one day in milliseconds. -/
   maxDelayMs : Nat
+  /-- Distinct adapter failure codes that qualify for retry. -/
   retryable : List String
   deriving Lean.ToJson
 
 /-- The only supported receiver protocol recovers the prior result on redelivery. -/
 inductive Idempotency where
+  /-- Return the original result for a repeated work key. -/
   | reuseResultByKey
   deriving Lean.ToJson
 
 /-- The receiver must deduplicate the stable work key across all attempts.
 Cleanup has a separate budget and always carries the accepted receipt. -/
 structure EffectPolicies where
+  /-- Receiver obligation across delivery attempts. -/
   idempotency : Idempotency
+  /-- Retry budget for obtaining the initial decision. -/
   request : EffectPolicy
+  /-- Retry budget for publishing the event. -/
   publication : EffectPolicy
+  /-- Independent retry budget for undoing accepted work. -/
   compensation : EffectPolicy
   deriving Lean.ToJson
 
@@ -141,6 +150,7 @@ structure EffectPolicies where
 def EffectPolicy.delay (p : EffectPolicy) (attempt : Nat) : Nat :=
   min p.maxDelayMs (p.initialDelayMs * 2 ^ (attempt - 1))
 
+/-- Validate lease limits, delay bounds and adapter failure codes. -/
 def EffectPolicy.check (p : EffectPolicy) : Except String Unit := do
   unless 1 ≤ p.maxAttempts && p.maxAttempts ≤ 64 && 0 < p.initialDelayMs &&
       p.initialDelayMs ≤ p.maxDelayMs && p.maxDelayMs ≤ 86400000 &&
@@ -180,6 +190,7 @@ structure Spec where
   cleanup : Child
   /-- Reachable activation graph. -/
   machine : Table
+  /-- Explicit delivery policies when provided by the realization. -/
   effects? : Option EffectPolicies := none
   deriving Lean.ToJson
 

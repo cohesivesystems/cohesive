@@ -440,9 +440,13 @@ def Winner (result : RecordResult) := Shape.field "Branch" text (.field "Result"
 enters its projection, before the branch-local binding goes out of scope. -/
 structure ProjectedBranch where
   private mk ::
+  /-- Input schema specific to this branch. -/
   params : Schema
+  /-- Closed outcomes of the child workflow. -/
   out : EnumSchema
+  /-- Workflow whose completion supplies the local projection. -/
   child : Workflow params out
+  /-- Bound arguments and projection onto the common branch result. -/
   job : ProjectedJob
 
 /-- Build a branch expression using the result declared by this protocol. -/
