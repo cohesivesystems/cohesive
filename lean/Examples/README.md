@@ -26,6 +26,9 @@ Run `lake build Examples.Proofs.ReliableChannel Examples.Proofs.Multiplex` and
 carrier. Run `lake build` and `lake env lean Tests/Protocols.lean` to inspect
 [the stack](../design/Interactions.md#protocol-composition), a lost receipt,
 restart and the remaining settlement obligation.
+[Tender](Tender.lean) composes negotiation with human rate approval.
+Run `lake env lean Tests/Tender.lean` to inspect [the three roles, six directions
+and separate journal assumption](../design/Protocols.md).
 [Receivers](Receivers.lean) maps published stock facts to a keyed transition
 and a workflow start. Run `lake env lean --run Examples/Receivers.lean --inspect` to
 inspect source and sink ports, worker policy, required facilities and channel evidence.

@@ -338,6 +338,10 @@ PostgreSQL profiles.
 
 ## Protocol composition
 
+[Multiparty protocols](Protocols.md) extend this construction to domain
+transactions, timed choices and human decisions. The tender example uses
+a composed session alongside an independently realized mailbox.
+
 [Protocol](../Cohesive/Protocol.lean) is a versioned construction of a
 channel. A flow declares what its recipient needs. A protocol names the
 data and feedback routes, defines when the recipient replies and explains
