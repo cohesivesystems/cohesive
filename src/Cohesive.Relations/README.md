@@ -488,7 +488,7 @@ booked vehicles by depot as reservations start and expire.
 ```csharp
 var groups = new IncrementalGroups<string, string, string>(depot => depot);
 var vehicles = groups.CountOwners();
-var bookings = new IncrementalWindow<string, string[]>(groups.Replace, rows => [.. rows]);
+var bookings = new IncrementalWindow<string, string[]>(groups.Replace);
 bookings.Replace("truck-7", ["north"], from: 10, until: 20);
 bookings.AdvanceTo(10);
 var counts = groups.Snapshot((depot, g) => (depot, g[vehicles]));
@@ -499,8 +499,22 @@ Each owner has one interval, inclusive at the start and exclusive at the
 end. Replace supersedes it immediately. Null cancels regardless of bounds.
 The clock starts at zero unless initialTick is supplied. It cannot rewind.
 Only membership at the requested tick matters, so jumping over an entire
-interval emits nothing. Snapshot the mutable parts of the value in capture.
-Immutable values can use the identity function. Owner equality must be stable.
+interval emits nothing. Owner equality must be stable.
+
+Omit the capture callback to detach input when replacing an owner. For
+example, a caller can reuse the depot array before tick 10 without
+changing which depot receives the vehicle. The SDK compiles a copier
+once per value type from inferred CLR result shape metadata. It copies
+stored properties recursively, skips computed root getters and preserves
+nulls. The consumer receives its own mutable snapshot.
+
+Supported inputs include scalar leaves, one-dimensional arrays, List,
+IList and IReadOnlyList, and ordinary DTOs with automatic properties
+and a matching public constructor or public setters. The copier handles
+trees of values. It does not preserve reference identity or private
+state. Unsupported shapes, cycles in the declared types and polymorphic
+rows require an explicit capture callback. Use `capture: row => row` only
+for immutable values. A failed copy leaves the previous interval intact.
 
 Use a single serial consumer. The window holds one sorted boundary per
 owner and retains captured values only until activation. Edits and due
@@ -525,8 +539,7 @@ var plan = active.CompileWindow(now);
 var depots = new IncrementalGroups<string, Booking, string>(b => b.Depot);
 var vehicles = depots.CountOwners();
 var live = plan.Open<string>(
-    (id, booking) => depots.Replace(id, booking is null ? null : [booking]),
-    booking => booking);
+    (id, booking) => depots.Replace(id, booking is null ? null : [booking]));
 live.Replace("truck-7", new Booking(10, 20, "north"));
 live.AdvanceTo(10);
 var report = depots.Snapshot((depot, counts) => (depot, counts[vehicles]));
