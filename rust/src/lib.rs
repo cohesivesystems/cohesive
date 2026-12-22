@@ -50,6 +50,8 @@ pub use host::pages::coordinator::{
     PageCommit, PageProgress, PageSchedule, PageSnapshot, PageSource, PageWriter,
 };
 #[cfg(feature = "databases")]
+pub use host::pages::external::{PageBatch, PageDestination};
+#[cfg(feature = "databases")]
 pub use host::pages::{PageEvaluator, PageSourceGuarantee};
 #[cfg(feature = "databases")]
 pub use host::postgres::{

@@ -57,6 +57,26 @@ let progress = PageSchedule::default().publish(&evaluator, &mut adapter).await?;
 
 The host schedules the next invocation. A slice defaults to 512 acknowledged commits and three retries shared across all keys. Reaching the commit limit returns with `idle == false`. Only an empty acquisition reports idle. An arrival after that observation still requires another invocation. The same scheduling loop accepts one conditional maintenance batch at a time through `PageSchedule::run`.
 
-The adapter implements `PageSource` and `PageWriter`. Acquisition supplies a consistent snapshot and a single-use writer. A dropped writer leaves work pending. Committing replaces the entire page and acknowledges the observed work together. SQLite can retain a transaction while the evaluator runs. A document store can compare and swap a revision. Only a confirmed conflict permits automatic retry, which reacquires the next pending snapshot and evaluates it from scratch. There is no fairness guarantee across keys. Projection failures and ambiguous commits stop the slice. After a failure, inspect durable state before resuming. Previously acknowledged pages remain committed.
+A host that keeps its transaction local can write one async operation. A fresh attempt acquires a new snapshot, runs the admitted projection and returns the outcome of conditional persistence.
 
-The bounds are Rust host policy. They limit work count, not elapsed time. Storage timeouts, capture, key ordering and durable progress belong to the provider. This contract assumes the page and its acknowledgement share an atomic boundary. The external Elasticsearch publisher and the subscription authority retain their own delivery protocols.
+```rust
+let report = PageSchedule::one().run(async || {
+    let Some(mut site) = source.next_dirty().await? else { return Ok(None) };
+    let revision = site.revision;
+    site.page = evaluator.project("local", site.id.clone(), site.snapshot()?)?;
+    site.dirty = false;
+    source.replace_if_current(revision, site).await.map(Some)
+}).await?;
+```
+
+Here `source` and `site` are adapter-owned types. For split acquisition and persistence the adapter can instead implement `PageSource` and `PageWriter`. Acquisition supplies a consistent snapshot and a single-use writer. A dropped writer leaves work pending. Committing replaces the entire page and acknowledges the observed work together. SQLite can retain a transaction while the evaluator runs. A document store can compare and swap a revision. Only a confirmed conflict permits automatic retry, which reacquires the next pending snapshot and evaluates it from scratch. There is no fairness guarantee across keys. Projection failures and ambiguous commits stop the slice. After a failure, inspect durable state before resuming. Previously acknowledged pages remain committed.
+
+The bounds are Rust host policy. They limit work count, not elapsed time. Storage timeouts, capture, key ordering and durable progress belong to the provider. This contract assumes the page and its acknowledgement share an atomic boundary. The subscription authority retains its own checkpoint contract.
+
+## External page delivery
+
+A pass uses `PageSchedule::one()` with `PageBatch::deliver`. Its unit of progress is one source checkpoint across all selected keys. A pass carries the bounded key list, initial activation flag and a new monotonic attempt number. The provider supplies an owned transaction, projection, closing fence and durable checkpoint. The transaction passes through each projection and stays live through the closing fence, promotion and progress commit. Failure drops the transaction.
+
+A `PageDestination` prepares a stable staging generation, acknowledges each complete replacement including empty pages, and promotes that generation idempotently. Elasticsearch verifies the generation, document identity, external version and shard result. Initial publication visits all keys. Incremental delivery skips clean keys after budgeting the complete list. A changed source epoch returns a conflict before promotion. An ambiguous acknowledgement ends that slice. The next worker poll rechecks durable progress and allocates a higher attempt number. Neither a conflict nor rollback undoes a document already visible at the destination. This permits replay and does not guarantee atomic visibility across documents.
+
+The warehouse pilot uses PostgreSQL for the source and Elasticsearch for the destination. The destination interface does not grant a new source authority to an existing standalone SQLite or MongoDB deployment.

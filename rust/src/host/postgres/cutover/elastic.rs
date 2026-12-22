@@ -46,36 +46,6 @@ impl Publication {
         Err(format!("Elasticsearch index creation failed ({status})"))
     }
 
-    pub(super) async fn promote(&self) -> Result<()> {
-        if self.bound().await? {
-            return Ok(());
-        }
-        let action = json!({"actions":[{"add":{"index":self.index(),"alias":self.plan.alias}}]});
-        let (status, body) = self.send("POST", "/_aliases", Some(action)).await?;
-        if status == 200 && body["acknowledged"] == true && body["errors"] != true {
-            return Ok(());
-        }
-        Err(format!("Elasticsearch promotion failed ({status})"))
-    }
-
-    pub(super) async fn replace(&self, key: &str, items: Json, version: i64) -> Result<()> {
-        let body = json!({(&self.plan.column):key,(&self.plan.items):items});
-        let path = format!(
-            "/{}/_doc/{key}?version_type=external&version={version}",
-            self.index()
-        );
-        let (status, reply) = self.send("PUT", &path, Some(body)).await?;
-        if matches!(status, 200 | 201)
-            && reply["_index"] == self.index()
-            && reply["_id"] == key
-            && reply["_version"] == version
-            && reply["_shards"]["failed"] == 0
-        {
-            return Ok(());
-        }
-        Err(format!("Elasticsearch page replacement failed ({status})"))
-    }
-
     pub(in crate::host::postgres) async fn read(&self, key: &str) -> Result<Json> {
         check_key(key)?;
         let path = format!("/{}/_doc/{key}", self.plan.alias);
@@ -105,4 +75,43 @@ pub(super) fn check_key(key: &str) -> Result<()> {
         return Err("invalid publication key".into());
     }
     Ok(())
+}
+
+impl crate::PageDestination for Publication {
+    async fn prepare(&self) -> Result<()> {
+        if !self.bound().await? {
+            self.ensure().await?;
+        }
+        Ok(())
+    }
+    async fn promote(&self) -> Result<()> {
+        if self.bound().await? {
+            return Ok(());
+        }
+        let action = json!({"actions":[{"add":{"index":self.index(),"alias":self.plan.alias}}]});
+        let (status, body) = self.send("POST", "/_aliases", Some(action)).await?;
+        if status == 200 && body["acknowledged"] == true && body["errors"] != true {
+            return Ok(());
+        }
+        Err(format!("Elasticsearch promotion failed ({status})"))
+    }
+
+    async fn replace(&self, key: &str, items: Json, version: i64) -> Result<()> {
+        check_key(key)?;
+        let body = json!({(&self.plan.column):key,(&self.plan.items):items});
+        let path = format!(
+            "/{}/_doc/{key}?version_type=external&version={version}",
+            self.index()
+        );
+        let (status, reply) = self.send("PUT", &path, Some(body)).await?;
+        if matches!(status, 200 | 201)
+            && reply["_index"] == self.index()
+            && reply["_id"] == key
+            && reply["_version"] == version
+            && reply["_shards"]["failed"] == 0
+        {
+            return Ok(());
+        }
+        Err(format!("Elasticsearch page replacement failed ({status})"))
+    }
 }

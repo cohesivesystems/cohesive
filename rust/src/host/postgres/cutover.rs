@@ -13,6 +13,7 @@ use crate::plan::{
     valid_id,
     view::Projected,
 };
+use crate::{PageBatch, PageCommit, PageSchedule};
 use infra::PagePublication;
 use std::{
     sync::{
@@ -151,11 +152,9 @@ impl Publication {
             let weak = Arc::downgrade(host);
             Worker(tokio::spawn(async move {
                 while let Some(host) = weak.upgrade() {
-                    let Some(worker) = &host.cutover else { break };
-                    if let Err(reason) = worker.tick(&host).await {
+                    if let Err(reason) = Self::tick(host).await {
                         eprintln!("page publication retry: {reason}");
                     }
-                    drop(host);
                     tokio::time::sleep(Duration::from_millis(100)).await;
                 }
             }))
@@ -163,15 +162,28 @@ impl Publication {
         Ok(())
     }
 
-    async fn tick(&self, host: &PostgresApplication) -> Result<()> {
+    async fn tick(host: Arc<PostgresApplication>) -> Result<()> {
         host.poll_inboxes().await?;
+        PageSchedule::one()
+            .run(move || {
+                let host = Arc::clone(&host);
+                async move {
+                    let publication = host.cutover.as_ref().ok_or("missing page publication")?;
+                    publication.attempt(&host).await
+                }
+            })
+            .await?;
+        Ok(())
+    }
+
+    async fn attempt(&self, host: &PostgresApplication) -> Result<Option<PageCommit>> {
         let mut tx = host.pool.begin().await.map_err(database)?;
         let selective = host
             .deployment
             .as_ref()
             .is_some_and(|b| b.page_impact.is_some());
         if selective && !host.acquire_consumer(&mut tx, Consumer::Pages).await? {
-            return Ok(());
+            return Ok(None);
         }
         // Serialize publishers separately from writers. Each complete page
         // uses one catalog snapshot. A concurrent commit invalidates this pass.
@@ -183,13 +195,13 @@ impl Publication {
         .await
         .map_err(database)?
         else {
-            return Ok(());
+            return Ok(None);
         };
         if published > 0 {
             self.active.store(true, Ordering::Release);
         }
         if published == epoch {
-            return Ok(());
+            return Ok(None);
         }
         // Count even clean and retired keys against the deployment budget.
         // The initial publication and broad invalidations still visit all keys.
@@ -208,9 +220,6 @@ impl Publication {
         .fetch_all(&mut *tx)
         .await
         .map_err(database)?;
-        if keys.len() as u64 > self.plan.max_keys {
-            return Err("page key budget exceeded".into());
-        }
         let route = host
             .app
             .routes
@@ -223,54 +232,54 @@ impl Publication {
         let Action::Catalog(query) = &host.app.ops[route.operation].action else {
             return Err("expected page query".into());
         };
-        if published == 0 && !self.bound().await? {
-            self.ensure().await?;
-        }
         let attempt: i64 = sqlx::query_scalar("SELECT nextval('cohesive.page_attempt')")
             .fetch_one(&mut *tx)
             .await
             .map_err(database)?;
-        for (key, dirty) in keys {
-            if !dirty {
-                continue;
-            }
-            elastic::check_key(&key)?;
-            let rows = host
-                .acquire_rows_in(
-                    route.operation,
-                    query,
-                    view.arguments(key.clone()),
-                    Some(&mut tx),
-                )
-                .await?;
-            let Projected::Body(body) = view.project(rows)? else {
-                return Err("missing or oversized page".into());
-            };
-            if super::http::encoding::web(&body).len() as u64 > view.max_bytes {
-                return Err("page byte budget exceeded".into());
-            }
-            self.replace(&key, body, attempt).await?;
-        }
-        // Fence writers only for the closing check and initial alias promotion.
-        // An ambiguous remote acknowledgement leaves the PG checkpoint behind.
-        let now: i64 = sqlx::query_scalar("SELECT epoch FROM cohesive.page_epoch FOR UPDATE")
-            .fetch_one(&mut *tx)
+        let batch = PageBatch {
+            keys,
+            limit: self.plan.max_keys,
+            initial: published == 0,
+            version: attempt,
+        };
+        batch
+            .deliver(
+                self,
+                tx,
+                |mut tx, key| async move {
+                    let rows = host
+                        .acquire_rows_in(route.operation, query, view.arguments(key), Some(&mut tx))
+                        .await?;
+                    let Projected::Body(body) = view.project(rows)? else {
+                        return Err("missing or oversized page".into());
+                    };
+                    if super::http::encoding::web(&body).len() as u64 > view.max_bytes {
+                        return Err("page byte budget exceeded".into());
+                    }
+                    Ok((tx, body))
+                },
+                |mut tx| async move {
+                    // Hold the closing fence through initial alias promotion and checkpoint.
+                    let now: i64 =
+                        sqlx::query_scalar("SELECT epoch FROM cohesive.page_epoch FOR UPDATE")
+                            .fetch_one(&mut *tx)
+                            .await
+                            .map_err(database)?;
+                    Ok((now == epoch).then_some(tx))
+                },
+                |mut tx| async move {
+                    sqlx::query("UPDATE cohesive.page_publication SET published=$1")
+                        .bind(epoch)
+                        .execute(&mut *tx)
+                        .await
+                        .map_err(database)?;
+                    tx.commit().await.map_err(database)?;
+                    self.active.store(true, Ordering::Release);
+                    Ok(())
+                },
+            )
             .await
-            .map_err(database)?;
-        if now != epoch {
-            return Ok(());
-        }
-        if published == 0 {
-            self.promote().await?;
-        }
-        sqlx::query("UPDATE cohesive.page_publication SET published=$1")
-            .bind(epoch)
-            .execute(&mut *tx)
-            .await
-            .map_err(database)?;
-        tx.commit().await.map_err(database)?;
-        self.active.store(true, Ordering::Release);
-        Ok(())
+            .map(Some)
     }
 }
 

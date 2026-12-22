@@ -1,4 +1,4 @@
-//! Finite work on colocated pages. The authoritative checkpoint is the
+//! Finite work on page checkpoints. The authoritative checkpoint is the
 //! provider's atomic commit, never the process-local counters below.
 use super::PageEvaluator;
 use serde_json::Value;
@@ -12,7 +12,7 @@ pub struct PageSnapshot<W> {
     pub writer: W,
 }
 
-/// Only a proved non-commit caused by a changed revision is retryable.
+/// Only a proven source checkpoint conflict is retryable. External writes may already be visible.
 #[derive(Debug, PartialEq, Eq)]
 pub enum PageCommit {
     Applied,
@@ -62,7 +62,7 @@ impl Default for PageSchedule {
 
 /// A bounded slice may finish without observing an empty queue. Only an
 /// explicit empty read sets idle. Concurrent arrivals can make it stale.
-#[derive(Default, Debug, PartialEq, Eq)]
+#[derive(Default, Debug, PartialEq, Eq, serde::Serialize)]
 pub struct PageProgress {
     pub completed: usize,
     pub conflicts: usize,
@@ -70,6 +70,14 @@ pub struct PageProgress {
 }
 
 impl PageSchedule {
+    /// Stop after one acknowledged source commit, retaining the conflict allowance.
+    pub fn one() -> Self {
+        Self {
+            max_commits: std::num::NonZeroUsize::MIN,
+            ..Self::default()
+        }
+    }
+
     /// Evaluate every fresh snapshot with the admitted application. A failed
     /// evaluation drops the writer without acknowledging even an empty page.
     /// # Errors
