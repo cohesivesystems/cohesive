@@ -1174,6 +1174,32 @@ checks with `TryRead`. No message identity, envelope or transport is
 needed. Check grants separately. A matching proposal says nothing about
 commit, subscriber position, retries or receipt of a delivery.
 
+### Preview an event from a state-only assignment
+
+If a live transition only writes state, derive a possible event from the
+same offline execution. The selector names the field that matters. The
+payload expression reads the original and final values, including any
+normalization performed by the transition.
+
+```csharp
+var preview = OfflineTransition.Prepare(assign).WhenChanged(
+    order => order.Site, orders.Event<SiteChanged>(),
+    (before, after) => new SiteChanged(before.Site, after.Site));
+var local = preview.Subscribe("regional").WhereEquals(e => e.To, configuredSite);
+var (result, change) = preview.Execute(order, edit, new("review"));
+var wouldMatch = local.MatchesPreview(change);
+```
+
+Here `SiteChanged` is a record with `From` and `To` fields. An owner-only
+edit can succeed while `change` is null. Rejections and edits that normalize
+to the original site also produce no proposal. The application still checks
+authorization and the business outcome before returning a forecast.
+
+This projection adds no emission to the decision and changes no stored
+transition identity. It supplies no outbox or delivery obligation. Use
+`Emit` and a compatible commit binding when actual publication is required.
+For an existing emitting command, inspect its staged emissions directly.
+
 ### Fall back only after an irrevocable refusal
 
 Some partners retain a negative decision as well as a receipt. Use this

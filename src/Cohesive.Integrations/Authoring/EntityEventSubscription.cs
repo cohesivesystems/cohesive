@@ -145,6 +145,14 @@ public sealed class EntityEventSubscription<TEntity, TFact> where TEntity : notn
         return TryDecode(emission.Contract, emission.Payload, out _);
     }
 
+    /// <summary>Apply the same contract and filter checks to a proposed net change.</summary>
+    /// <param name="proposal">A possible event from a change preview, or null for no change.</param>
+    /// <returns>True only for a matching owner, event contract and payload. No delivery state is read.</returns>
+    /// <exception cref="InvalidDataException">A matching revision has a different fingerprint or invalid payload.</exception>
+    public bool MatchesPreview(ProposedEntityEvent<TEntity, TFact>? proposal) =>
+        proposal is not null && proposal.Event.EntityId == EntityId &&
+        TryDecode(proposal.Event.Contract.Reference.Definition, proposal.Payload, out _);
+
     /// <summary>Decode only the declared event. A corrupt matching payload must stop checkpoint advancement.</summary>
     /// <param name="envelope">A committed interaction from the bound entity.</param>
     /// <param name="fact">The decoded fact on a match, otherwise the default value.</param>
@@ -178,6 +186,23 @@ public sealed class EntityEventSubscription<TEntity, TFact> where TEntity : notn
 /// <summary>Declare a portable event subscription using a known producer as a setup check.</summary>
 public static class EntityEventSubscriptions
 {
+    /// <summary>Prepare a subscription for offline matching. This does not establish a live producer.</summary>
+    /// <typeparam name="TEntity">Entity type.</typeparam>
+    /// <typeparam name="TInput">Transition input.</typeparam>
+    /// <typeparam name="TOutcome">Transition outcome.</typeparam>
+    /// <typeparam name="TFact">Proposed event payload.</typeparam>
+    /// <param name="preview">Change projection on the prepared transition.</param>
+    /// <param name="name">Consumer identity.</param>
+    /// <returns>An unfiltered subscription to the projection's event.</returns>
+    /// <exception cref="ArgumentException">The preview is missing or the name is blank.</exception>
+    public static EntityEventSubscription<TEntity, TFact> Subscribe<TEntity, TInput, TOutcome, TFact>(
+        this OfflineChangePreview<TEntity, TInput, TOutcome, TFact> preview, string name)
+        where TEntity : notnull where TFact : notnull
+    {
+        ArgumentNullException.ThrowIfNull(preview);
+        return new(name, preview.Event);
+    }
+
     /// <summary>Subscribe to the exact event across commands and future producer revisions on this entity.</summary>
     /// <typeparam name="TEntity">Entity type.</typeparam>
     /// <typeparam name="TInput">Command input.</typeparam>

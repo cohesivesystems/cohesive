@@ -97,12 +97,15 @@ public sealed class Transition<TEntity, TInput, TOutcome> : IExecutionDefinition
     internal Transition(
         ExecutionDefinitionDocument document,
         DocumentValidationResult validation,
-        DerivedEntityEvent? derivedEvent = null)
+        ShapeId entityId, DerivedEntityEvent? derivedEvent = null)
     {
+        EntityId = entityId;
         DerivedEvent = derivedEvent;
         Document = Guard.RequireNotNull(document);
         Validation = Guard.RequireNotNull(validation);
     }
+
+    internal ShapeId EntityId { get; }
 
     /// <summary>Generated payload contract and reducer when this transition declares a business fact.</summary>
     public DerivedEntityEvent? DerivedEvent { get; }
@@ -296,6 +299,6 @@ public static class TransitionAuthoring
             sourceMap: sourceMap);
         var validation = TransitionDefinitionDocuments.ValidateAuthored(initial, definition);
         var document = initial.WithRetainedDiagnostics(validation.Diagnostics);
-        return new(document, validation, derived);
+        return new(document, validation, entityShape.Id, derived);
     }
 }
