@@ -337,6 +337,35 @@ A failed attempt leaves the entire commit pending for retry, including earlier a
 events in that commit. Keep projections deterministic across deployments and deduplicate
 at the receiver. A persistently unacknowledged event blocks later commits for that subject.
 
+### Rebuild from retained facts
+
+Use the typed event handle for an internal projection. The store reads the original
+emission IDs and facts in commit order. A read does not register a subscriber, send
+webhooks, or read or advance delivery checkpoints.
+
+```csharp
+var snapshot = await store.ReadHistoryAsync(recorded)
+    .Select(e => new { EventId = e.Id.Value, e.Fact.Start, e.Fact.Delta })
+    .ToListAsync(cancellationToken);
+```
+
+Pass an existing subscription to reuse its exact contract, exclusive `After` position
+and `Where` filters. Its name can belong to a running worker.
+
+```csharp
+await foreach (var (id, fact) in store.ReadHistoryAsync(readings, cancellationToken))
+    await staging.AddAsync(id, fact, cancellationToken);
+```
+
+Authorize the read in the application. Each enumeration captures a finite upper
+bound before reading its first page. Later commits become visible on the next
+enumeration. The reader releases the database connection between pages and checks
+the same authority, partition, integrity and payload constraints as live delivery.
+This relies on the command store's ordered, append-only log. Keep the required
+history available throughout the read. It covers retained direct-command emissions
+only. Use a bounded list or stage larger builds privately and replace the visible
+snapshot only after successful enumeration.
+
 ### Start after an authorized event
 
 ```csharp
