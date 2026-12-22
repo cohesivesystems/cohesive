@@ -143,7 +143,7 @@ impl Plan {
                     Node::External(effect)
                         if !matches!(
                             effect.as_ref(),
-                            External::Partitions(_) | External::Invoke(_)
+                            External::Partitions(_) | External::Invoke(_) | External::Complete(_)
                         ) => {}
                     Node::Exit {
                         outcome,

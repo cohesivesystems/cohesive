@@ -543,6 +543,8 @@ inductive Effect where
   /-- Invoke a pinned local process under one bounded, parent-owned attempt. -/
   | invokeOwned (process contract : Ref) (mapping : ChildMapping) (cancellation : Ownership)
       (arguments : List (String × Computation)) (withinMs : Nat) (branches : List Outcome)
+  /-- Complete with a declared record, either forwarded intact or projected from scalar expressions. -/
+  | completeRecord (response : Response) (source : Option String) (arguments : List (String × PolicyValue))
   /-- Execute bounded child work with explicit success and failure continuations. -/
   | forEachPartition (work : Partitions) (completed failed : Continuation)
   /-- Only a recorded activation may traverse the repeat edge. -/
@@ -681,6 +683,12 @@ private def transfers : Effect → Except String (List Continuation)
         input.check
     return clauses.map (·.next)
   | .timer _ next | .durableCut next => pure [next]
+  | .completeRecord response source args => do
+    response.contract.check
+    if response.outcome.isEmpty || (source.isSome && (!args.isEmpty || (source.getD "").trimAscii.isEmpty)) ||
+        (source.isNone && args.map Prod.fst != response.payload.map Prod.fst) then
+      throw "invalid structured completion"
+    return []
   | .invokeOwned process contract mapping cancellation _ ms branches => do
     process.check
     contract.check
@@ -689,6 +697,11 @@ private def transfers : Effect → Except String (List Continuation)
         ids.all (fun id => !id.trimAscii.isEmpty) && ids.mergeSort == (branches.map (·.caseId)).mergeSort do
       throw "expected four mapped child outcomes and bounded propagation"
     for b in branches do
+      if b.caseId == mapping.completed && b.reply?.isSome then
+        let some output := b.next.output | throw "missing structured child result"
+        output.schema.check
+        unless b.onCancellation.isNone do throw "unexpected cancellation edge"
+        continue
       let schema := if b.caseId == mapping.completed then some process
         else if b.caseId == mapping.failed then some (⟨"process/childFailure", 1⟩ : Ref)
         else none
@@ -773,6 +786,8 @@ def Effect.resumeWait (effect : Effect) (deadline : ValuePath → Except String 
 /-- Explicit value dependencies for checking the workflow input and inspecting
 adapter data flow. Availability of adapter outputs is scheduler-specific. -/
 def Effect.inputs : Effect → List ValuePath
+  | .completeRecord _ source args => source.toList.map (fun name => {binding := name}) ++
+      args.flatMap fun (_, term) => term.inputs
   | .invokeOwned _ _ _ _ args .. => args.flatMap fun (_, term) =>
       PolicyValue.inputs {computed? := some term}
   | .exchange _ target _ args .. => target.toList ++ args.flatMap fun (_, term) =>

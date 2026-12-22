@@ -1,5 +1,5 @@
 //! One owned child at a stable serial slot. The child workflow pins the
-//! completed enum. Failures have a separate record and stops carry no value.
+//! completed enum or record. Failures have a separate record and stops carry no value.
 use super::*;
 use crate::plan::codec::process::{Continuation, Ownership};
 use std::sync::OnceLock;
@@ -14,6 +14,7 @@ pub(super) struct Plan {
     input: Shape,
     args: Vec<Formula>,
     outcomes: Vec<String>,
+    result: Option<(Target, Shape)>,
     within_ms: u64,
     slot: OnceLock<usize>,
 }
@@ -63,7 +64,7 @@ impl Plan {
                 Node::Decide(_, a, b) => nodes.extend([a.as_ref(), b.as_ref()]),
                 Node::Exit { .. } => (),
                 Node::External(e) => match e.as_ref() {
-                    External::Transfer(_) | External::Wait { .. } => (),
+                    External::Complete(_) | External::Transfer(_) | External::Wait { .. } => (),
                     External::Match(plan) if !plan.accepts_requests() => (),
                     _ => return Err("unsupported child suspension".into()),
                 },
@@ -91,10 +92,18 @@ impl Plan {
         {
             return Err("expected four distinct child outcomes".into());
         }
+        let result = child
+            .record_result()?
+            .map(|(schema, shape)| (schema.clone(), shape.clone()));
         let mut routes = BTreeMap::new();
         for b in branches {
             let valid = match (labels.iter().position(|s| s == &b.case_id), &b.next.output) {
-                (Some(0), Some(out)) => out.schema == process,
+                (Some(0), Some(out)) => match &result {
+                    Some((schema, shape)) => {
+                        &out.schema == schema && b.reply.as_ref() == Some(shape)
+                    }
+                    None => out.schema == process && b.reply.is_none(),
+                },
                 (Some(1), Some(out)) => {
                     out.schema.id == "process/childFailure" && out.schema.revision == 1
                 }
@@ -103,7 +112,7 @@ impl Plan {
             };
             if !valid
                 || b.on_cancellation.is_some()
-                || b.reply.is_some()
+                || (b.case_id != labels[0] && b.reply.is_some())
                 || routes.insert(b.case_id, b.next).is_some()
             {
                 return Err("invalid child outcome mapping or binding".into());
@@ -121,6 +130,7 @@ impl Plan {
                 .map(|(_, e)| Formula::new(e))
                 .collect(),
             outcomes: child.outcomes.clone(),
+            result,
             within_ms,
             slot: OnceLock::new(),
         })
@@ -141,7 +151,9 @@ impl Plan {
             let mut branch = env.clone();
             if let Some(output) = &route.output {
                 let kind = if label == &self.labels[0] {
-                    Kind::Text
+                    self.result.as_ref().map_or(Kind::Text, |(_, shape)| {
+                        Kind::Object(Box::new(shape.clone()))
+                    })
                 } else {
                     Kind::Object(Box::new(failure()))
                 };
@@ -177,7 +189,10 @@ impl Plan {
         let request = child.bind_row(app, row)?;
         let deadline = request.last_deadline()?;
         let args = child.input.normalized(request.input.clone());
-        let identity = serde_json::json!({"process":self.process,"contract":self.contract,"input":args,"withinMs":self.within_ms,"mapping":self.labels});
+        let mut identity = serde_json::json!({"process":self.process,"contract":self.contract,"input":args,"withinMs":self.within_ms,"mapping":self.labels});
+        if let Some((schema, shape)) = &self.result {
+            identity["result"] = serde_json::json!({"contract":schema,"payload":shape});
+        }
         Ok(ChildRound {
             operation: self.operation,
             target: self.process.id.clone(),
@@ -212,7 +227,16 @@ impl Plan {
         }
         let payload = &record["payload"];
         if let Some(binding) = &route.output {
-            if label == self.labels[0] {
+            if label == self.labels[0]
+                && let Some((_, shape)) = &self.result
+            {
+                env.bind(
+                    &binding.name,
+                    &Kind::Object(Box::new(shape.clone())),
+                    None,
+                    shape.decode_reply(payload)?,
+                )?;
+            } else if label == self.labels[0] {
                 let token = payload.as_str().ok_or("missing child result")?;
                 if !self.outcomes.iter().any(|s| s == token) {
                     return Err("unknown child result".into());

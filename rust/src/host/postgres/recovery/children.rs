@@ -200,7 +200,10 @@ impl PostgresApplication {
                 .await;
             match decision {
                 Ok(None) => continue,
-                Ok(Some((token, failed, _))) => {
+                Ok(Some(SerialExit::Record(..))) => {
+                    return Err("unexpected partition record".to_owned().into());
+                }
+                Ok(Some(SerialExit::Token(token, failed, _))) => {
                     rejected |= failed;
                     member.outcome = Some(token.to_owned());
                 }
@@ -323,10 +326,19 @@ impl PostgresApplication {
         owner: &str,
         history: &[SerialObservation],
     ) -> Result<()> {
-        type Exit = (i64, i64, String, Option<String>, bool, bool, bool);
+        type Exit = (
+            i64,
+            i64,
+            String,
+            Option<String>,
+            bool,
+            bool,
+            bool,
+            Option<Json>,
+        );
         let exits = sqlx::query_as::<_, Exit>(
             "SELECT p.history_index,p.slot,p.child,c.outcome,c.failed,
-            p.cancelled,p.cancel_command IS NOT NULL FROM cohesive.partition_children p
+            p.cancelled,p.cancel_command IS NOT NULL,c.result_payload FROM cohesive.partition_children p
             JOIN cohesive.invocations c ON p.child=c.instance
             WHERE p.owner=$1 AND p.deadline_ms IS NOT NULL AND p.history_index<$2",
         )
@@ -335,13 +347,18 @@ impl PostgresApplication {
         .fetch_all(&self.pool)
         .await
         .map_err(database)?;
-        for (index, slot, id, outcome, failed, closed, cancel) in exits {
+        for (index, slot, id, outcome, failed, closed, cancel, result) in exits {
             let item = history
                 .get(index as usize)
                 .ok_or("invalid child history index")?;
             let record = item.value.as_ref().ok_or("missing child observation")?;
             let status = match (outcome, failed, closed, cancel) {
-                (Some(token), false, false, false) if record["payload"] == token => {
+                (Some(token), false, false, false)
+                    if result.as_ref().map_or_else(
+                        || record["payload"] == token,
+                        |value| &record["payload"] == value,
+                    ) =>
+                {
                     Terminal::Completed
                 }
                 (None, true, false, false) => Terminal::Failed,
@@ -383,6 +400,7 @@ impl PostgresApplication {
         let mut tx = self.pool.begin().await.map_err(database)?;
         let mut stop = child_stop(&mut tx, owner, &member.id, index).await?;
         let mut proposal = None;
+        let mut completed = None;
         if stop.is_none() {
             tx.rollback().await.map_err(database)?;
             if member.waiting {
@@ -399,10 +417,19 @@ impl PostgresApplication {
                     .await
                 {
                     Ok(None) => return Ok(()),
-                    Ok(Some((token, false, _))) => {
+                    Ok(Some(SerialExit::Token(token, false, _))) => {
+                        completed = Some(token);
                         (Terminal::Completed, Json::String(token.to_owned()))
                     }
-                    Ok(Some((token, true, label))) => (
+                    Ok(Some(SerialExit::Record(_, Err(reason)))) => (
+                        Terminal::Failed,
+                        serde_json::json!({"terminalNode":"completion","diagnostic":reason}),
+                    ),
+                    Ok(Some(SerialExit::Record(token, Ok(payload)))) => {
+                        completed = Some(token);
+                        (Terminal::Completed, payload)
+                    }
+                    Ok(Some(SerialExit::Token(token, true, label))) => (
                         Terminal::Failed,
                         serde_json::json!({"terminalNode":label,"diagnostic":token}),
                     ),
@@ -427,12 +454,13 @@ impl PostgresApplication {
         } else {
             let (status, value) = proposal.expect("activated child");
             sqlx::query(
-                "UPDATE cohesive.invocations SET outcome=$2,failed=$3 WHERE instance=$1
+                "UPDATE cohesive.invocations SET outcome=$2,failed=$3,result_payload=$4 WHERE instance=$1
                 AND NOT failed AND outcome IS NULL RETURNING instance",
             )
             .bind(&member.id)
-            .bind(value.as_str())
+            .bind(completed)
             .bind(status == Terminal::Failed)
+            .bind((status==Terminal::Completed && value.is_object()).then_some(&value))
             .fetch_one(&mut *tx)
             .await
             .map_err(database)?;

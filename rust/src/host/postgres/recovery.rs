@@ -11,6 +11,8 @@ use super::{
     Action, Execution, Json, PgPool, Postgres, PostgresApplication, Result, TaskError, TaskResult,
     Transaction, database, object,
 };
+#[cfg(unix)]
+use crate::plan::application::SerialExit;
 use sqlx::types::Json as Payload;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -475,7 +477,7 @@ impl PostgresApplication {
         args: &crate::plan::Object,
         request: &crate::plan::application::Request<'a>,
         replay: &Replay,
-    ) -> TaskResult<Option<(&'a str, bool, &'a str)>> {
+    ) -> TaskResult<Option<SerialExit<'a>>> {
         use crate::plan::{
             application::{Activation, MAX_BLOCKS, Saved, Serial},
             journal::Pending,
@@ -760,7 +762,11 @@ impl PostgresApplication {
                 .await
             {
                 Ok(None) => return Ok(true),
-                result => Some(result.map(|exit| exit.map(|(token, failed, _)| (token, failed)))),
+                Ok(Some(SerialExit::Record(..))) => {
+                    return Err("record completion requires a child owner".into());
+                }
+                Ok(Some(SerialExit::Token(token, failed, _))) => Some(Ok(Some((token, failed)))),
+                Err(err) => Some(Err(err)),
             }
         } else {
             None

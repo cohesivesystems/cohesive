@@ -1571,6 +1571,12 @@ pub(in crate::plan) mod process {
         },
         #[serde(rename = "cancellationFinalizer")]
         CancellationFinalizer { child: Child },
+        #[serde(rename = "completeRecord")]
+        CompleteRecord {
+            response: Response,
+            source: Option<String>,
+            arguments: Vec<(String, PolicyValue)>,
+        },
         #[serde(rename = "durableCut")]
         DurableCut { resume: Continuation },
         #[serde(rename = "emitEvent")]
@@ -1801,6 +1807,12 @@ pub(in crate::plan) mod process {
         Rollback(String, Box<Self>),
         #[serde(rename = "saga")]
         Saga(Isolation, Box<Self>, Isolation, Box<Self>, Box<Self>),
+        #[serde(rename = "completeRecord")]
+        CompleteRecord {
+            response: Response,
+            source: Option<String>,
+            arguments: Vec<(String, PolicyValue)>,
+        },
         #[serde(rename = "invokeOwned")]
         InvokeOwned {
             process: Target,

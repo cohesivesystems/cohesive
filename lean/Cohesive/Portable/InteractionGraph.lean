@@ -214,7 +214,7 @@ private def effect (caller : Node) (site : Site) : Process.Effect → Build Unit
   | .invokeProcess c _ purpose _ => child caller site c purpose
   | .forEachPartition work .. => child caller (site.atStep .body) work.child .work
   | .cancellationFinalizer c => (site.atStep .finalizer).add caller (.cleanup c) (.definition .workflow c.process)
-  | .fork .. | .join .. | .timer .. | .durableCut .. | .repeatAcrossActivation .. => pure ()
+  | .completeRecord .. | .fork .. | .join .. | .timer .. | .durableCut .. | .repeatAcrossActivation .. => pure ()
 
 -- Visit each labeled continuation separately, never by following a transfer.
 -- Cycles and repeated activations therefore cannot duplicate a static site.

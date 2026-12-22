@@ -455,10 +455,36 @@ exact child definition. The existing keyed child path remains available.
 
 | Handler | Available value |
 | --- | --- |
-| completed | The child's declared enum, including normal business rejection |
+| completed | The child's declared enum or versioned record, including normal business rejection |
 | failed | `terminalNode` and `diagnostic` text for the failing block and exit or execution error |
 | cancelled | None |
 | terminated | None |
+
+[DurableChildRecord](../lean/Examples/DurableChildRecord.lean) declares
+a `RecordResult` and selects it with `result? := some quotation` on the
+child protocol. Every successful path must supply that exact contract ID,
+revision and ordered layout. A child can forward an existing typed binding
+or construct a result in declaration order.
+
+```lean
+completeWith quotation .ready {
+  header := notice.header, lines := notice.lines, count := rowsOf(notice.lines) }
+```
+
+The exit token `.ready` stays in the private child journal. The parent
+handler receives a symbolic record and can use dot notation, collection
+operations and typed argument projections. Omitting `result?` preserves
+the original enum protocol. A structured result is private to an owned
+invocation. Public endpoints and partition joins still use enum outcomes.
+
+Required text, integer and flag fields can be computed. Subrecords and
+collections of records can be copied from typed bindings. The structured
+reply codec limits nesting to eight levels, total collection rows to 64
+and encoded payloads to 65,536 bytes. A projection error or oversized result
+takes the failure branch. The child payload and parent observation are
+stored together in one transaction. This duplicates the bounded result
+so replay can compare the two copies before executing the continuation.
+`live_child_records` exercises this check across two successive joins.
 
 Use `propagate withinMs` with a budget of 1 through 86,400,000 ms. Registration
 assigns one private ContinueAttempt instance to the parent slot and fixes

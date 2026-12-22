@@ -85,6 +85,7 @@ private structure ContractUse where
   children : List Symbol := []
   keys : List String := []
   outcomes : List String := []
+  completions : List (Option (IR.Ref × Wire.Layout)) := []
   targets : List String := []
   forks : List (String × List String × IR.Process.WorkLimits) := []
   joins : Nat := 0
@@ -286,6 +287,23 @@ private def linkEffect (input : Shape) (scope : Scope) (spec : IR.Process.Effect
         for response in responses do ofExcept (checkReply IR.Process.replyDepth response.payload)
       if let .signal _ fields _ := clause.source then
         ofExcept (checkReply IR.Process.replyDepth fields)
+  if let .completeRecord response source args := spec then
+    let outcome ← ofExcept (EnumSchema.decode result response.outcome)
+    ofExcept (checkReply IR.Process.replyDepth response.payload)
+    if source.isNone then
+      for ((_, kind), (_, field)) in response.payload.zip args do
+        let some (.expr (k := k) term) := field.computed? | do
+          unless field.binding != "input" && !field.fields.isEmpty &&
+              (kind matches .object _ | .collection _) do throw "expected a structured binding"
+          continue
+        unless field.binding == "input" && field.fields.isEmpty do throw "ambiguous result expression"
+        checkExpression term
+        unless (match k, kind with
+          | .integer, .integer | .flag, .flag | .text, .text => true
+          | _, _ => false) do throw "child result type mismatch"
+    modify fun s => {s with
+      outcomes := outcome.id :: s.outcomes,
+      completions := some (response.contract, response.payload) :: s.completions}
   if let .invokeOwned _ _ _ _ args .. := spec then
     for (_, .expr term) in args do checkExpression term
   if let .exchange _ _ fields args _ _ branches := spec then
@@ -383,7 +401,7 @@ private def flow (symbols : Symbols) (scope : Scope) :
       throw "advance outside iteration or transaction"
     return .advance
   | .done outcome => do
-    modify fun use => { use with outcomes := outcome.id :: use.outcomes }
+    modify fun use => { use with outcomes := outcome.id :: use.outcomes, completions := none :: use.completions }
     return .done outcome
   | .fail outcome => do
     modify fun use => { use with outcomes := outcome.id :: use.outcomes }
@@ -399,7 +417,7 @@ private def flow (symbols : Symbols) (scope : Scope) :
         pure producer
       | none, .invokeTransition producer .. => pure producer
       | _, _ => throw "expected point read or transition"
-    modify fun s => {s with targets := target :: s.targets, outcomes := missing.id :: s.outcomes}
+    modify fun s => {s with targets := target :: s.targets, outcomes := missing.id :: s.outcomes, completions := none :: s.completions}
     return .performInto linked field ⟨target, some ⟨name, schema⟩⟩ missing
   | .perform action yes no => do
     return .perform (← task symbols action) (← flow symbols scope yes) (← flow symbols scope no)
@@ -438,11 +456,22 @@ private def flow (symbols : Symbols) (scope : Scope) :
       | _ => throw "expected owned child instruction"
     let (child, uses) ← ofExcept ((flow symbols {} entry).run {})
     unless uses.children.isEmpty do throw "nested owned child"
-    let blocks ← (List.finRange labels.length).mapM fun i => do
+    let mut completions := uses.completions
+    let mut blocks := #[]
+    for i in List.finRange labels.length do
       let (body, usage) ← ofExcept ((flow symbols {} (block i)).run {})
       unless usage.children.isEmpty do throw "nested owned child"
-      pure (labels[i], body)
-    let model ← ofExcept (definition params out child blocks durability .ephemeral none)
+      completions := usage.completions ++ completions
+      blocks := blocks.push (labels[i], body)
+    let mut expectedResult := none
+    if let .invokeOwned _ _ mapping _ _ _ routes := instruction then
+      let some done := routes.find? (·.caseId == mapping.completed) | throw "missing completion"
+      if let some layout := done.reply? then
+        let some binding := done.next.output | throw "missing result binding"
+        expectedResult := some (binding.schema, layout)
+    unless completions.all (· == expectedResult) && (expectedResult.isNone || !completions.isEmpty) do
+      throw "child completion disagrees with invocation result"
+    let model ← ofExcept (definition params out child blocks.toList durability .ephemeral none)
     let expected : Symbol := ⟨target, .workflow model⟩
     modify fun s => {s with children := expected :: s.children}
     linkEffect input scope instruction
@@ -544,6 +573,10 @@ private def lowerWorkflow (symbols : Symbols) :
       throw s!"{w.id}: invalid workflow inputs"
     unless (result.cases.map Prod.fst).mergeSort == use.outcomes.eraseDups.mergeSort do
       throw s!"{w.id}: every workflow result case must occur in the body"
+    if let first :: rest := use.completions then
+      unless rest.all (· == first) do throw "inconsistent workflow completion contracts"
+      if first.isSome && (w.durability != .required || w.recovery == .restartAttempt) then
+        throw "record results require a durable continue-attempt child"
     if use.replies || !use.tickets.isEmpty then checkReplies entry blocks.toList
     let body ← definition input result entry blocks.toList w.durability w.recovery w.finalizer w.atomicIsolation?
     if let some timeout := w.finalizerTimeoutMs? then

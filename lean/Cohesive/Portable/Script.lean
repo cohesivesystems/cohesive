@@ -186,6 +186,16 @@ def ResultRef.elementAt (ref : ResultRef row) (p : Path row (.collection child))
 def Input.select (_ : Input i) (p : Path i (.scalar k)) : IR.Expression BoundField k :=
   .field {fields := p.segments}
 
+/-- Preserve an entire subrecord or collection without introducing scalar coercions. -/
+def ResultRef.resultField (ref : ResultRef row) (p : Path row k) : PolicyValue :=
+  match k with
+  | .scalar s => {computed? := some (.expr (k := s) (.field {binding := ref.name, fields := p.segments}))}
+  | _ => {binding := ref.name, fields := p.segments}
+
+/-- An input scalar may supply a projected field directly. -/
+def Input.resultField (ref : Input i) (p : Path i (.scalar k)) : PolicyValue :=
+  {computed? := some (.expr (ref.select p))}
+
 /-- Only the decision is public. The transition's attestation stays separate. -/
 def Decision := Shape.field "applied" flag (.field "outcome" text .nil)
 
@@ -320,6 +330,27 @@ def requireChild (child : Workflow params out) (args : Expr i .nil (object param
     return (label, .invokeProcess (params := params) ⟨child.id, child.revision⟩ child.body
       (blocks.map Prod.fst) (fun i => (blocks[i.val]'(by simpa using i.isLt)).2) args accepted rejected next)⟩
 
+/-- The same nominal record contract belongs to every successful exit of a child. -/
+structure RecordResult where
+  /-- Versioned result identity. -/
+  contract : Ref
+  /-- Ordered fields, including nested records and collections. -/
+  row : Shape
+  /-- The record must have a portable layout. -/
+  valid : ((Wire.nestedFields row).run {}).toOption.isSome := by rfl
+
+private def RecordResult.layout (s : RecordResult) : Wire.Layout :=
+  (((Wire.nestedFields s.row).run {}).toOption.get s.valid).1
+
+/-- Finish with an existing immutable result. No flattening or field selection is required. -/
+def returnRecord (s : RecordResult) (outcome : Case r) (value : ResultRef s.row) : Script i r α :=
+  ⟨fun _ label => pure (label, .effect (.completeRecord ⟨s.contract, outcome.wire, s.layout⟩
+    (some value.name) []))⟩
+
+/-- Construct a result from typed symbolic expressions in declaration order. -/
+def projectResult (s : RecordResult) (outcome : Case r) (args : List (String × PolicyValue)) : Script i r α :=
+  ⟨fun _ label => pure (label, .effect (.completeRecord ⟨s.contract, outcome.wire, s.layout⟩ none args))⟩
+
 /-- A pinned local workflow and its four exact terminal outcome identities. -/
 structure ChildProtocol (params : Schema) (out : EnumSchema) where
   /-- The exact workflow definition checked at link time. -/
@@ -328,6 +359,8 @@ structure ChildProtocol (params : Schema) (out : EnumSchema) where
   contract : IR.Ref
   /-- Total stable outcome mapping. -/
   mapping : ChildMapping
+  /-- Omit for an enum-valued child. -/
+  result? : Option RecordResult := none
 
 /-- Only successful completion supplies the child's own enum result. -/
 structure ChildResult (out : EnumSchema) where
@@ -341,9 +374,18 @@ def ChildResult.isCase (value : ChildResult out) (expected : Case out) : IR.Expr
 /-- Stable failure evidence kept separate from ordinary business outcomes. -/
 def ChildFailure := Shape.field "terminalNode" text (.field "diagnostic" text .nil)
 
+/-- The completion handler sees exactly the result type selected by its protocol. -/
+abbrev Completion (out : EnumSchema) : Option RecordResult → Type
+  | none => ChildResult out
+  | some s => ResultRef s.row
+
+private def completionRef (out : EnumSchema) (name : String) : (s : Option RecordResult) → Completion out s
+  | none => ChildResult.mk name
+  | some _ => ResultRef.mk name
+
 /-- Join one private attempt. Cancellation and termination carry no result. -/
 def invokeOwned (spec : ChildProtocol params out) (args : List (String × Computation)) (ms : Nat)
-    (completed : ChildResult out → Script i r α) (failed : ResultRef ChildFailure → Script i r α)
+    (completed : Completion out spec.result? → Script i r α) (failed : ResultRef ChildFailure → Script i r α)
     (cancelled terminated : Script i r α)
     (_ : (spec.child.durability == .required && spec.child.recovery != .restartAttempt &&
       spec.child.atomicIsolation?.isNone && spec.child.finalizer.isNone) = true := by decide) :
@@ -353,13 +395,15 @@ def invokeOwned (spec : ChildProtocol params out) (args : List (String × Comput
     let process : IR.Ref := ⟨child.id, child.revision⟩
     let value := label ++ "_childResult"
     let fault := label ++ "_childFailure"
-    let ok ← edge ((completed ⟨value⟩).lower k) (label ++ "_completed")
+    let ok ← edge ((completed (completionRef out value spec.result?)).lower k) (label ++ "_completed")
     let bad ← edge ((failed ⟨fault⟩).lower k) (label ++ "_failed")
     let cancel ← edge (cancelled.lower k) (label ++ "_cancelled")
     let stop ← edge (terminated.lower k) (label ++ "_terminated")
     let mapping := spec.mapping
+    let schema := spec.result?.map (·.contract) |>.getD process
     let instruction := Effect.invokeOwned process spec.contract mapping .propagate args ms [
-      {caseId := mapping.completed, next := {ok with output := some ⟨value, process⟩}},
+      {caseId := mapping.completed, next := {ok with output := some ⟨value, schema⟩},
+        reply? := spec.result?.map RecordResult.layout},
       {caseId := mapping.failed, next := {bad with output := some ⟨fault, ⟨"process/childFailure", 1⟩⟩}},
       {caseId := mapping.cancelled, next := cancel},
       {caseId := mapping.terminated, next := stop}]

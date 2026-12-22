@@ -34,7 +34,7 @@ does not imply execution of its general effect form.
 | DurableCut | checkpoint, durableCut | Child wait | Child checkpoint | Child journal, ChildWait |
 | Fork | parallel task groups or scheduled fork | Body and schedule | Structured tasks and shipping | PostgreSQL rounds, live_durable_joins |
 | Join | all, any, required or scheduled join | Body and schedule | Structured quorum and shipping | Round replay, live_durable_joins |
-| InvokeProcess | require child, invokeProcess | Typed child inputs and four exhaustive handlers | Keyed child workflow and PostgreSQL owned serial invocation | DurablePacking, DurableChild, live_owned_invocation |
+| InvokeProcess | require child, invokeProcess | Typed child inputs and four exhaustive handlers | Keyed child workflow and PostgreSQL owned serial invocation | DurablePacking, DurableChild, DurableChildRecord, live_owned_invocation, live_child_records |
 | ForEachPartition | Keyed loops and typed reply collections | Captured rows | Unix keyed batches and PostgreSQL child rounds | DurablePacking, DurablePartitions |
 | RepeatAcrossActivation | iterate acrossActivations, raw effect | Recurrence.decide | Native serial scalar recurrence | live_native_recurrence, separate live_bounded_iteration for expansion |
 | CancellationFinalizer | Workflow.onCancellation, Workflow.finalizer | Schedule | PostgreSQL bounded request and shipping cleanup | live_parent_cancellation, schedule cancellation and reconciliation tests |
@@ -156,9 +156,12 @@ does not imply execution of its general effect form.
 * [Owned invocation](../../rust/RECOVERY.md#owned-invocation) follows the
   [C# invocation protocol](../../src/Cohesive.Processes/INTERNALS.md) for
   exact ContinueAttempt identity, explicit terminal mapping and result
-  availability. A child result is a closed workflow enum. The native failure
-  projection retains a terminal block and one diagnostic. General record
-  results, a diagnostic collection, remote reconciliation, child finalizers
-  and detachment remain open.
+  availability. A private child can return a closed enum or an exact
+  versioned record. The record profile supports required scalar fields,
+  nested records and collections of records within the reply budgets.
+  The child retains an internal exit case. Only the record crosses the
+  successful join. The failure projection retains a terminal block and
+  one diagnostic. Optional fields, a diagnostic collection, remote
+  reconciliation, child finalizers and detachment remain open.
   Compare identical traces before claiming parity. Migration of in-flight
   instances across definition changes needs a separate compatibility policy.

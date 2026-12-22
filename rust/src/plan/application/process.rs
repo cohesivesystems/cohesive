@@ -1,6 +1,7 @@
 //! Prepare structured workflows once. All branches, including compensation,
 //! are admitted before execution. A task references one immutable catalog slot.
 mod collections;
+mod completion;
 mod environment;
 use crate::plan::codec::process::BoundOperand;
 use environment::{Environment, Formula, Operand, Projection};
@@ -22,7 +23,7 @@ pub(crate) use selection::{Bound as MatchPlan, Snapshot};
 mod suspension;
 use suspension::External;
 #[cfg(all(feature = "databases", unix))]
-pub(crate) use suspension::{Activation, MAX_BLOCKS, OutboundMessage, Saved, Serial};
+pub(crate) use suspension::{Activation, MAX_BLOCKS, OutboundMessage, Saved, Serial, SerialExit};
 mod waits;
 use super::{Action, Application, Linker, Target};
 use crate::plan::codec::Isolation;
@@ -111,7 +112,8 @@ pub(in crate::plan) fn dependencies(
                 visit(yes, calls);
                 return visit(no, calls);
             }
-            Flow::Request { .. }
+            Flow::CompleteRecord { .. }
+            | Flow::Request { .. }
             | Flow::Exchange { .. }
             | Flow::SendSignal { .. }
             | Flow::Reply { .. }
@@ -744,6 +746,19 @@ impl<'a> Compiler<'a> {
                 }
                 self.external = true;
                 return Ok(Node::External(Box::new(External::compile(effect)?)));
+            }
+            Flow::CompleteRecord {
+                response,
+                source,
+                arguments,
+            } => {
+                if self.scope != Scope::Request || self.active.is_some() || !self.durable {
+                    return Err("expected durable child result".into());
+                }
+                self.external = true;
+                self.outcomes.insert(response.outcome.clone());
+                let plan = completion::Completion::compile(response, source, arguments)?;
+                return Ok(Node::External(Box::new(External::Complete(Box::new(plan)))));
             }
             effect @ Flow::InvokeOwned { .. } => {
                 if self.scope != Scope::Request || self.active.is_some() || !self.durable {

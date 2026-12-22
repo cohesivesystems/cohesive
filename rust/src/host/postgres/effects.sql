@@ -66,3 +66,6 @@ CREATE TABLE IF NOT EXISTS cohesive.partition_children (
 ALTER TABLE cohesive.partition_children
     ADD COLUMN IF NOT EXISTS deadline_ms bigint,
     ADD COLUMN IF NOT EXISTS cancel_command text;
+
+-- Structured completions retain the child's own record alongside its exit token.
+ALTER TABLE cohesive.invocations ADD COLUMN IF NOT EXISTS result_payload jsonb;

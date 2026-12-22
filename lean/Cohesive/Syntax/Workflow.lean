@@ -457,13 +457,28 @@ private partial def script (seq : TSyntax ``doSeq) : MacroM Term := do
   let body := items.toArray
   `(do $body:doSeqItem*)
 
-private def projectedPayload (args : TSyntax `projectionFields) : MacroM Term := do
+private def projectedPayload (args : TSyntax `projectionFields) (result := false) : MacroM Term := do
     let `(projectionFields| { $[$names:ident := $values:cohesiveExpr],* }) := args
       | Macro.throwUnsupported
     Schema.checkFieldNames names
     let fields := names.map fun name => quote (Schema.label name)
-    let terms ← values.mapM fun e => do `(IR.Process.Computation.expr $(← boundExpression e))
+    let terms ← values.mapM fun (e : TSyntax `cohesiveExpr) => do
+      if result then
+        if let `(cohesiveExpr| $id:ident) := e then
+          unless id.getId.eraseMacroScopes.isAtomic do
+            let (ref, path) ← ExpressionSyntax.splitField id "expected a result or input field"
+            return ← `(($ref).resultField (path% $path))
+        return ← `(({computed? := some (.expr $(← boundExpression e))} : IR.Process.PolicyValue))
+      `(IR.Process.Computation.expr $(← boundExpression e))
     `([$[($fields, $terms)],*])
+
+/-- Complete a child with a bound record or a computed projection. -/
+scoped syntax:lead "completeWith" ident "." ident (ident <|> projectionFields) : term
+macro_rules
+  | `(completeWith $s:ident .$out:ident $value:ident) => do
+    `(Workflow.Script.returnRecord $s $(← terminal out) $value)
+  | `(completeWith $s:ident .$out:ident $args:projectionFields) => do
+    `(Workflow.Script.projectResult $s $(← terminal out) $(← projectedPayload args true))
 
 /-- Join a child with explicit propagation, a deadline and exhaustive typed continuations. -/
 scoped syntax:lead "invokeProcess" ident projectionFields &"propagate" &"withinMs" num "{"

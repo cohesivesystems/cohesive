@@ -100,6 +100,11 @@ adds a checkpoint, a timer and a scan deadline to each child.
 Follow the [SQLite and PostgreSQL guide](../../rust/DATABASES.md#serve-a-linked-application)
 for a runnable example.
 
+[DurableChildRecord](DurableChildRecord.lean) returns a typed quote by
+projecting nested fields and a computed count or forwarding an existing
+record. The parent sums the line items and invokes a pricing child with
+the total.
+
 [DurableChild](DurableChild.lean) invokes a private review workflow with a
 computed quantity and a mandatory lifetime. Approval and rejection are
 typed decisions. Failure, cancellation and forced termination have their

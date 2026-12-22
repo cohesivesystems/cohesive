@@ -38,6 +38,7 @@ impl Prepared {
                     | External::Match(_)
                     | External::Wait { .. }
                     | External::Repeat(_)
+                    | External::Complete(_)
                     | External::Invoke(_)
                     | External::Partitions(_) => (),
                 },
@@ -61,6 +62,7 @@ pub(super) enum External {
         payload: String,
         next: String,
     },
+    Complete(Box<completion::Completion>),
     Invoke(Box<invocation::Plan>),
     Partitions(Box<partitions::Plan>),
     Repeat(Box<recurrence::Plan>),
@@ -304,6 +306,7 @@ pub(super) fn validate(
                 };
                 match effect.as_ref() {
                     External::Transfer(target) => follow(target, available)?,
+                    External::Complete(plan) => plan.link(input, &available)?,
                     External::Invoke(plan) => {
                         plan.link(input, &available, base, follow)?;
                         base += 1;
@@ -403,6 +406,7 @@ impl<'a> Request<'a> {
                     nodes.extend([(yes.as_ref(), earliest), (no.as_ref(), earliest)])
                 }
                 Node::External(effect) => match effect.as_ref() {
+                    External::Complete(_) => (),
                     External::Transfer(target) => follow(target, earliest),
                     External::Invoke(plan) => {
                         for label in plan.targets() {
@@ -486,7 +490,9 @@ impl<'a> Request<'a> {
                         .iter()
                         .find(|(_, block)| std::ptr::eq(*block, node))
                         .map_or("entry", |(label, _)| label.as_str());
-                    return Ok(Activation::Finished((exit.0, exit.1, label)));
+                    return Ok(Activation::Finished(SerialExit::Token(
+                        exit.0, exit.1, label,
+                    )));
                 }
                 Stop::External(effect) => effect,
                 _ => return Err(invalid("unexpected serial exit or trailing effect".into())),
@@ -494,6 +500,20 @@ impl<'a> Request<'a> {
             let key = format!("{}:{}:serial:{index}", app.revision, journal.instance);
             let work = match effect {
                 External::Transfer(_) => unreachable!("local transfer handled by walk"),
+                External::Complete(plan) => {
+                    if !journal.saved.is_empty() || !frame.results.obligations.is_empty() {
+                        return Err(invalid(
+                            "unexpected history or obligation at child completion".into(),
+                        ));
+                    }
+                    // A deterministic evaluation or size failure is terminal.
+                    // Divergent history above remains a recovery error.
+                    let payload = plan.evaluate(&self.input, &frame.results);
+                    return Ok(Activation::Finished(SerialExit::Record(
+                        &plan.response.outcome,
+                        payload,
+                    )));
+                }
                 External::Invoke(plan) => {
                     let round = plan
                         .job(app, &self.input, &frame.results)
@@ -538,7 +558,9 @@ impl<'a> Request<'a> {
                             let Node::Exit { outcome, failed } = &self.program.blocks[label] else {
                                 return Err(invalid("missing recurrence exit".into()));
                             };
-                            return Ok(Activation::Finished((outcome, *failed, label)));
+                            return Ok(Activation::Finished(SerialExit::Token(
+                                outcome, *failed, label,
+                            )));
                         }
                         Decision::Cut(label, checkpoint) => {
                             let Some(((prefix, Saved::Repeat(saved)), rest)) =
@@ -801,13 +823,19 @@ pub(crate) struct OutboundMessage {
 }
 
 #[cfg(all(feature = "databases", unix))]
+pub(crate) enum SerialExit<'a> {
+    Token(&'a str, bool, &'a str),
+    Record(&'a str, Check<Json>),
+}
+
+#[cfg(all(feature = "databases", unix))]
 pub(crate) enum Activation<'a> {
     Exchange(Box<OutboundMessage>, u64),
     Send(Box<OutboundMessage>),
     Children(Box<ChildRound>),
     Yield,
     Repeat(Json),
-    Finished((&'a str, bool, &'a str)),
+    Finished(SerialExit<'a>),
     Suspend(Box<Pending>),
     Match(MatchPlan),
     Reply(Json),

@@ -3419,3 +3419,187 @@ async fn live_owned_invocation() {
         );
     }
 }
+
+#[tokio::test]
+#[ignore = "requires DurableChildRecord and isolated PostgreSQL"]
+async fn live_child_records() {
+    let url = std::env::var("COHESIVE_STORAGE_TEST_URL").unwrap();
+    let bytes = std::fs::read(std::env::var("COHESIVE_STORAGE_TEST_MODEL").unwrap()).unwrap();
+    let model = serde_json::from_slice::<Json>(&bytes).unwrap()["model"].take();
+    load(&model).unwrap();
+    for (path, value) in [
+        (
+            "/0/1/entry/invokeOwned/branches/0/next/output/schema/revision",
+            json!(1),
+        ),
+        (
+            "/0/1/entry/invokeOwned/branches/0/reply/1/1/collection/1/1",
+            json!("text"),
+        ),
+        (
+            "/0/1/entry/invokeOwned/branches/1/reply",
+            json!([["reason", "text"]]),
+        ),
+        (
+            "/1/1/continuations/0/1/completeRecord/source",
+            json!("foreign"),
+        ),
+        ("/1/1/continuations/2/1", json!({"return":"Expired"})),
+        (
+            "/1/1/continuations/1/1/completeRecord/response/contract/revision",
+            json!(3),
+        ),
+        (
+            "/1/1/continuations/0/1/completeRecord/arguments/1/1/fields/0",
+            json!("header"),
+        ),
+        (
+            "/2/1/entry/completeRecord/arguments/1/1/computed",
+            json!({"lit":1}),
+        ),
+        ("/2/1/entry/completeRecord/source", json!("input")),
+    ] {
+        let mut bad = model.clone();
+        let workflows = &mut bad["program"]["workflows"];
+        if path.ends_with("/reply") {
+            workflows[0][1]["entry"]["invokeOwned"]["branches"][1]["reply"] = value;
+        } else {
+            *workflows
+                .pointer_mut(path)
+                .unwrap_or_else(|| panic!("missing {path}")) = value;
+        }
+        assert!(load(&bad).is_err(), "accepted {path}");
+    }
+    let open = || {
+        PostgresDeployment::load(&bytes)
+            .unwrap()
+            .connect(&url)
+            .unwrap()
+    };
+    let db = open();
+    db.initialize_json(br#"{"orders":[],"inventory":[],"reservations":[]}"#)
+        .await
+        .unwrap();
+    db.install_effects(br#"{"maxAttempts":1,"initialDelayMs":1,"maxDelayMs":1,"retryable":[]}"#)
+        .await
+        .unwrap();
+    let mut tx = db.pool.begin().await.unwrap();
+    let now = super::waits::now_ms(&mut tx).await.unwrap();
+    tx.rollback().await.unwrap();
+    for (id, units, expected) in [
+        ("yes", vec![3, 5], "Accepted"),
+        ("forwarded", vec![1, 2], "Accepted"),
+        ("large", vec![4, 5], "Declined"),
+        ("empty", vec![], "Declined"),
+        ("rejected", vec![1], "Declined"),
+        ("expired", vec![], "Failed"),
+        ("overflow", vec![i64::MAX], "Failed"),
+    ] {
+        let due = if id == "expired" {
+            now - 1
+        } else {
+            now + 120_000
+        };
+        let Admission::Accepted(owner) = db
+            .admit_workflow("submitQuote", id, json!({"orderId":id,"dueAt":due}))
+            .await
+            .unwrap()
+        else {
+            panic!()
+        };
+        assert!(db.dispatch_pending().await.unwrap());
+        let children = db.partition_children(&owner).await.unwrap();
+        let child = &children[0].1;
+        let lines: Vec<_> = units.iter().map(|u| json!({"sku":"A","units":u})).collect();
+        let quote = json!({"header":{"orderId":id,"approved":id!="rejected"},"lines":lines});
+        if id != "expired" {
+            let addr = db.await_registration(child).await.unwrap().unwrap();
+            let target = if id == "forwarded" {
+                ("quote/revised", 1)
+            } else {
+                ("quote/offer", 1)
+            };
+            let mut bad = quote.clone();
+            bad["lines"] = json!([{"sku":"A","units":"wrong"}]);
+            assert!(
+                db.deliver_interaction(child, &addr, target, "bad", bad)
+                    .await
+                    .is_err()
+            );
+            let mut payload = quote.clone();
+            if id == "forwarded" {
+                payload["count"] = json!(units.len());
+            }
+            db.deliver_interaction(child, &addr, target, "offer", payload)
+                .await
+                .unwrap();
+        }
+        let history = "SELECT history FROM cohesive.invocations WHERE instance=$1";
+        // Reopen on every turn, including between the first observation
+        // and the computed result and between that result and the exit.
+        for _ in 0..5 {
+            let fresh = open();
+            let advanced = fresh.dispatch_pending().await.unwrap();
+            fresh.pool.close().await;
+            if !advanced {
+                break;
+            }
+            let saved: Json = sqlx::query_scalar(history)
+                .bind(&owner)
+                .fetch_one(&db.pool)
+                .await
+                .unwrap();
+            if id == "yes" && saved.as_array().unwrap().len() == 1 {
+                let mut corrupt = saved.clone();
+                corrupt[0]["value"]["payload"]["lines"][0]["units"] = json!(100);
+                let update = "UPDATE cohesive.invocations SET history=$2 WHERE instance=$1";
+                sqlx::query(update)
+                    .bind(&owner)
+                    .bind(corrupt)
+                    .execute(&db.pool)
+                    .await
+                    .unwrap();
+                assert!(db.dispatch_pending().await.is_err());
+                sqlx::query(update)
+                    .bind(&owner)
+                    .bind(saved)
+                    .execute(&db.pool)
+                    .await
+                    .unwrap();
+            }
+        }
+        assert!(
+            matches!(db.workflow_status(&owner).await.unwrap(),Some(WorkflowStatus::Completed(v)) if v==expected),
+            "{id}"
+        );
+        let saved: Json = sqlx::query_scalar(history)
+            .bind(&owner)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+        if id == "expired" {
+            assert_eq!(saved[0]["value"]["payload"]["diagnostic"], "Expired");
+            continue;
+        }
+        let mut expected_quote = quote;
+        expected_quote["count"] = json!(units.len());
+        assert_eq!(saved[0]["value"]["payload"], expected_quote);
+        if id == "overflow" {
+            assert_eq!(saved[1]["value"]["outcome"], "fault");
+            assert_eq!(
+                saved[1]["value"]["payload"]["diagnostic"],
+                "signed 64-bit addition overflow"
+            );
+            continue;
+        }
+        if id == "rejected" {
+            assert_eq!(saved.as_array().unwrap().len(), 1);
+            continue;
+        }
+        assert_eq!(saved.as_array().unwrap().len(), 2);
+        assert_eq!(
+            saved[1]["value"]["payload"],
+            json!({"total":units.iter().sum::<i64>()+2,"billable":!units.is_empty()})
+        );
+    }
+}
