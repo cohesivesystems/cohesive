@@ -17,14 +17,14 @@ structure Progress where
   declined : Bool := false
 
 /-- Only a successful command advances the count. A rejection stops the loop. -/
-def more (p : Progress) : Expr Input .nil flag :=
+def more (item : Workflow.Input Input) (p : Progress) : Expr Input .nil flag :=
   if p.declined then .lit false
-  else .le (.lit (Int.ofNat (p.units + 1))) (.left (path% quantity))
+  else inputExpr% (lit(Int.ofNat (p.units + 1)) <= item.quantity)
 
 def reserve : Workflow Input Result :=
   workflow "units/reserve" 1 fun item => do
     require 0 <= item.quantity else .invalid
-    let finalState ← iterate p := ({} : Progress) while (more p) atMost 3 else .exhausted do
+    let finalState ← iterate p := ({} : Progress) while (more item p) atMost 3 else .exhausted do
       require exists stockSummary(item.sku) else .unknown
       if p.units == 1 then
         sleepUntil item.resumeAt
@@ -35,24 +35,24 @@ def reserve : Workflow Input Result :=
 /-- error: expected 1 to 16 iterations -/
 #guard_msgs in
 example : Workflow Input Result :=
-  workflow "units/zero" 1 fun _ => do
-    let _ ← iterate p := ({} : Progress) while (more p) atMost 0 else .exhausted do
+  workflow "units/zero" 1 fun item => do
+    let _ ← iterate p := ({} : Progress) while (more item p) atMost 0 else .exhausted do
       return p
     return .reserved
 
 /-- error: expected 1 to 16 iterations -/
 #guard_msgs in
 example : Workflow Input Result :=
-  workflow "units/large" 1 fun _ => do
-    let _ ← iterate p := ({} : Progress) while (more p) atMost 17 else .exhausted do
+  workflow "units/large" 1 fun item => do
+    let _ ← iterate p := ({} : Progress) while (more item p) atMost 17 else .exhausted do
       return p
     return .reserved
 
 -- Both the state carried by the body and the runtime predicate are checked.
 example : True := by
   fail_if_success
-    let _ : Workflow Input Result := workflow "units/bad-state" 1 fun _ => do
-      let _ ← iterate p := ({} : Progress) while (more p) atMost 2 else .exhausted do
+    let _ : Workflow Input Result := workflow "units/bad-state" 1 fun item => do
+      let _ ← iterate p := ({} : Progress) while (more item p) atMost 2 else .exhausted do
         return p.units
       return .reserved
   fail_if_success

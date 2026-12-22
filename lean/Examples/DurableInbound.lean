@@ -16,17 +16,19 @@ def accepted : ReplyCase := {contract := ⟨"approval/accepted", 1⟩, outcome :
 def refused : ReplyCase := {contract := ⟨"approval/refused", 1⟩, outcome := "refused", row := Notice}
 
 def process : Workflow Input Result :=
-  workflowOf "approval/window" 3 location% do
-    awaitMatch {retentionMs := 60000} [
-      onRequest "check" 5 confirmed Notice [accepted, refused] (fun notice ticket => do
-        let yes ← decideBound (notice.select (path% approved))
-        if yes then
-          replyWith ticket accepted notice
-          return Result.member "approved"
-        else
-          replyWith ticket refused notice
-          Workflow.Script.abort (Result.member "expired")) (.input (path% eligible)),
-      onTimer "close" 6 (path% dueAt) (pure (Result.member "expired"))]
+  workflow "approval/window" 3 fun input => do
+    awaitMatch retainMs 60000 {
+      onRequest "check" confirmed as notice : Notice reply ticket [accepted, refused]
+          priority 5 when input.eligible => do
+        ifBound notice.approved then do
+          ticket.reply accepted notice
+          return .approved
+        else do
+          ticket.reply refused notice
+          abort .expired
+      onTimer "close" input.dueAt priority 6 => do
+        return .expired
+    }
 
 def durable := { process with durability := .required }
 def api : Api where
@@ -49,19 +51,22 @@ private inductive Fault where
   deriving BEq
 
 private def invalid (fault : Fault) : String :=
-  let bad : Workflow Input Result := workflowOf "approval/window" 3 location% do
-    awaitMatch {retentionMs := 60000} [
-      onRequest "check" 5 confirmed Notice [accepted, refused] (fun notice ticket => do
-        let yes ← decideBound (notice.select (path% approved))
-        if yes then
-          unless fault == .skipSuccess do
-            replyWith ticket accepted notice
-            if fault == .duplicate then replyWith ticket accepted notice
-          return Result.member "approved"
-        else
-          unless fault == .skipFailure do replyWith ticket refused notice
-          Workflow.Script.abort (Result.member "expired")) (.input (path% eligible)),
-      onTimer "close" 6 (path% dueAt) (pure (Result.member "expired"))]
+  let bad : Workflow Input Result :=
+    workflow "approval/window" 3 fun input => do
+      awaitMatch retainMs 60000 {
+        onRequest "check" confirmed as notice : Notice reply ticket [accepted, refused]
+            priority 5 when input.eligible => do
+          ifBound notice.approved then do
+            unless fault == .skipSuccess do
+              ticket.reply accepted notice
+              if fault == .duplicate then ticket.reply accepted notice
+            return .approved
+          else do
+            unless fault == .skipFailure do ticket.reply refused notice
+            abort .expired
+        onTimer "close" input.dueAt priority 6 => do
+          return .expired
+      }
   let candidate : Workflow Input Result := {bad with durability := .required}
   match ({app with workflows := [candidate], apis := [{api with endpoints := [.jsonLines "approve" candidate]}]} :
     Application).checkLinks with
@@ -81,6 +86,26 @@ private def replyPorts : Except String Unit := do
         p.payload == some (.object Notice)) do throw "missing typed reply"
 
 #guard replyPorts.isOk
+-- The right record shape alone cannot authorize an undeclared response.
+/--
+error: could not synthesize default value for parameter 'member' using tactics
+---
+error: unsolved goals
+input : Workflow.Input { «shape» := Input }.shape
+notice : Workflow.ResultRef Notice
+ticket : ReplyTo [accepted]
+⊢ refused = accepted
+-/
+#guard_msgs in
+example : Workflow Input Result :=
+  workflow "approval/invalid" 1 fun input => do
+    awaitMatch retainMs 60000 {
+      onRequest "check" confirmed as notice : Notice reply ticket [accepted] priority 5 => do
+        ticket.reply refused notice
+        return .approved
+      onTimer "close" input.dueAt priority 6 => do
+        return .expired
+    }
 end Inbound
 
 def main : IO Unit := Inbound.deployment.exportVerified

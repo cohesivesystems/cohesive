@@ -100,6 +100,11 @@ adds a checkpoint, a timer and a scan deadline to each child.
 Follow the [SQLite and PostgreSQL guide](../../rust/DATABASES.md#serve-a-linked-application)
 for a runnable example.
 
+[DurableSignals](DurableSignals.lean) routes a bound notice to `input.destination`.
+[DurableInbound](DurableInbound.lean) uses `when input.eligible` to guard a request,
+then branches on `notice.approved` and replies through `ticket.reply`.
+See [bounded waits](../../rust/RECOVERY.md#bounded-awaitmatch) for arbitration and deadlines.
+
 | Example | Run | What to inspect |
 | --- | --- | --- |
 | [Fleet](Fleet.lean) | `cohesive dev` | Guards, ordered emissions and compatible live reload |

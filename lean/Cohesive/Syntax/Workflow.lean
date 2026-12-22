@@ -45,9 +45,11 @@ scoped syntax workflowTask "else" workflowElse workflowBody : workflowBody
 scoped syntax "if" cohesiveExpr "then" "{" workflowBody "}" "else" "{" workflowBody "}" : workflowBody
 /-- Exact pattern with a fallback. -/
 scoped syntax "match" ident "with" str "=>" "{" workflowBody "}" "else" "{" workflowBody "}" : workflowBody
+/-- A finite set of named workflow branches. -/
 declare_syntax_cat workflowGroup
 /-- Bounded work in named branches. Each branch is sequential and stops at its first rejection. -/
 scoped syntax "parallel" ident (num)? "limit" num (ident)? "{" (ident ":=" "{" workflowTask+ "}")+ "}" : workflowGroup
+/-- Follow the group with its failure and success programs. -/
 scoped syntax workflowGroup "else" workflowElse workflowBody : workflowBody
 /-- A typed scheduler instruction, referencing labeled continuations. -/
 scoped syntax "effect" term:max : workflowBody
@@ -61,22 +63,42 @@ private def key (id : Ident) : MacroM Term := withRef id do
 private def expression (e : TSyntax `cohesiveExpr) : MacroM Term :=
   ExpressionSyntax.lowerWith (fun id => do `(Expr.left $(← key id))) e
 
+/-- Quote a workflow input expression inside a helper or bounded loop predicate. -/
+scoped syntax "inputExpr% " "(" cohesiveExpr ")" : term
+/-- Select a direct recurrence input while preserving its field identity. -/
+scoped syntax "policyField% " ident : term
+macro_rules
+  | `(inputExpr% ($e:cohesiveExpr)) => expression e
+  | `(policyField% $id:ident) => do
+    let (owner, path) ← ExpressionSyntax.splitField id "expected a workflow input field"
+    `(($owner).policyField (path% $path))
+
+/-- Count rows in a recorded collection. -/
 scoped syntax "rowsOf(" ident ")" : cohesiveExpr
 
+/-- Read one scalar from a selected row. -/
 scoped syntax "atRow(" ident "," num "," ident ")" : cohesiveExpr
+/-- Sum an integer selector. -/
 scoped syntax "sumOf(" ident "," ident "=>" cohesiveExpr ")" : cohesiveExpr
+/-- Least projected integer. -/
 scoped syntax "minOf(" ident "," ident "=>" cohesiveExpr ")" : cohesiveExpr
+/-- Greatest projected integer. -/
 scoped syntax "maxOf(" ident "," ident "=>" cohesiveExpr ")" : cohesiveExpr
+/-- Test whether some row matches. -/
 scoped syntax "anyOf(" ident "," ident "=>" cohesiveExpr ")" : cohesiveExpr
+/-- Test whether every row matches. -/
 scoped syntax "allOf(" ident "," ident "=>" cohesiveExpr ")" : cohesiveExpr
 
 /-- Pipeline stages use the shared expression grammar for the selector.
 The generated terms use Lean field notation on typed symbolic collections. -/
 scoped syntax "·" "." ident : cohesiveExpr
+/-- Compare integer expressions. -/
 scoped syntax:50 cohesiveExpr:51 " >= " cohesiveExpr:51 : cohesiveExpr
+/-- Apply a symbolic collection stage with dot syntax. -/
 scoped syntax:25 cohesiveExpr:25 " |>." ident
   ("(" ("fun" ident "=>")? cohesiveExpr ")")? : cohesiveExpr
 
+/-- Apply a symbolic collection stage with the forward pipe. -/
 scoped syntax:25 cohesiveExpr:25 " |> " ident
   ("(" ("fun" ident "=>")? cohesiveExpr ")")? : cohesiveExpr
 
@@ -361,6 +383,7 @@ scoped syntax:lead atomic(requestKeyword term:max "else" "fail") "." ident : ter
 scoped syntax:lead "emit" term:max term:max : term
 /-- Wait for a typed signal or fail at a deadline read from the request. -/
 scoped syntax:lead "await" term:max &"when" ident &"until" ident &"retainMs" num "else" "fail" "." ident : term
+/-- Wait without an input guard until the deadline. -/
 scoped syntax:lead "await" term:max &"until" ident &"retainMs" num "else" "fail" "." ident : term
 /-- Admit bounded batches of independent rows. An optional direct text field
 serializes equal keys in result order. Each body runs sequentially. -/
@@ -428,6 +451,88 @@ private partial def script (seq : TSyntax ``doSeq) : MacroM Term := do
     items := (← `(doSeqItem| $item:doElem)) :: items
   let body := items.toArray
   `(do $body:doSeqItem*)
+
+private def onSignalKeyword := Parser.nonReservedSymbol "onSignal" (includeIdent := true)
+private def onTimerKeyword := Parser.nonReservedSymbol "onTimer" (includeIdent := true)
+private def onRequestKeyword := Parser.nonReservedSymbol "onRequest" (includeIdent := true)
+/-- A named alternative in a bounded wait. -/
+declare_syntax_cat workflowArm
+/-- Bind an incoming signal record for the duration of this arm. -/
+scoped syntax onSignalKeyword str term:max "as" ident ":" term:max &"priority" term:max
+  (&"when" ident)? "=>" "do" doSeq : workflowArm
+/-- Bind a request and the handle for its declared response family. -/
+scoped syntax onRequestKeyword str term:max "as" ident ":" term:max &"reply" ident term:max
+  &"priority" term:max (&"when" ident)? "=>" "do" doSeq : workflowArm
+/-- An absolute deadline from the immutable input. -/
+scoped syntax onTimerKeyword str ident &"priority" term:max "=>" "do" doSeq : workflowArm
+
+private def partitionKeyword := Parser.nonReservedSymbol "forEachPartition" (includeIdent := true)
+/-- Start one bounded child per item, optionally limiting starts by a row field. -/
+scoped syntax:lead atomic(partitionKeyword ident "in") ident "by" ident
+  (&"capacity" ident)? &"call" ident "(" ident ")" &"returns" "." ident &"fails" "." ident
+  &"limits" term:max &"failure" term:max "else" "." ident : term
+
+private def matchKeyword := Parser.nonReservedSymbol "awaitMatch" (includeIdent := true)
+private def sendKeyword := Parser.nonReservedSymbol "sendSignal" (includeIdent := true)
+/-- The braces delimit an exclusive choice with a required deadline. -/
+scoped syntax:lead atomic(matchKeyword &"retainMs") num "{" workflowArm+ "}" : term
+/-- Forward a typed result to the registration in the selected input field. -/
+scoped syntax:lead atomic(sendKeyword term:max ident ident) : term
+/-- Branch on an expression over input and bound records. -/
+scoped syntax:lead "ifBound" cohesiveExpr "then" "do" doSeq "else" "do" doSeq : term
+
+-- A payload guard lives outside the handler lambda. Resolve that binder here,
+-- while input guards continue to use the lexical Lean input (including aliases).
+private def armGuard (binder : Ident) (field : Option Ident) : MacroM Term := do
+  let some id := field | `(.always)
+  let (owner, path) ← ExpressionSyntax.splitField id "expected a message or input flag"
+  if owner.getId == binder.getId then `(.payload (path% $path))
+  else `(.input $(← key id))
+
+private def arm (a : TSyntax `workflowArm) : MacroM Term := withRef a do
+  match a with
+  | `(workflowArm| onSignal $id:str $contract:term as $x:ident : $row:term priority $p:term
+      $[when $flag:ident]? => do $body:doSeq) =>
+    `(Workflow.Script.onSignal $id $p $contract $row (fun $x => $(← script body))
+      $(← armGuard x flag))
+  | `(workflowArm| onRequest $id:str $contract:term as $x:ident : $row:term reply $ticket:ident
+      $cases:term priority $p:term $[when $flag:ident]? => do $body:doSeq) => do
+    if ticket.getId == x.getId then Macro.throwErrorAt ticket "use a distinct reply handle"
+    `(Workflow.Script.onRequest $id $p $contract $row $cases
+      (fun $x $ticket => $(← script body)) $(← armGuard x flag))
+  | `(workflowArm| onTimer $id:str $due:ident priority $p:term => do $body:doSeq) =>
+    `(Workflow.Script.onTimer $id $p $(← key due) $(← script body))
+  | _ => Macro.throwUnsupported
+
+macro_rules
+  | `(forEachPartition $row:ident in $items:ident by $progress:ident $[capacity $cap:ident]?
+      call $child:ident ($arg:ident) returns .$yes:ident fails .$no:ident
+      limits $limits:term failure $failure:term else .$fallback:ident) => do
+    let field (id : Ident) : MacroM Term := do
+      let path ← ExpressionSyntax.scopedPath row id
+      withRef id `(path% $path)
+    let payload ← if row.getId == arg.getId then `(Workflow.PartitionInput.whole)
+      else do `(Workflow.PartitionInput.field $(← field arg))
+    let capacity ← match cap with
+      | some id => do `(some $(← field id))
+      | none => `(none)
+    `(Workflow.Script.forEachPartition $(← collectionSource items) $(← field progress) $child
+      $payload $(← terminal yes) $(← terminal no) $limits $failure $(← terminal fallback) $capacity)
+  | `(awaitMatch retainMs $ms:num { $arms:workflowArm* }) => do
+    if ms.getNat == 0 || ms.getNat > 86400000 then
+      Macro.throwErrorAt ms "expected retention of 1 to 86400000 milliseconds"
+    let choices ← arms.mapM arm
+    `(Workflow.Script.awaitMatch {retentionMs := $ms} [$choices,*])
+  | `(sendSignal $contract:term $address:ident $value:ident) => do
+    let dest ← if address.getId.eraseMacroScopes.isAtomic then pure (address : Term) else key address
+    `(Workflow.Script.sendSignal $contract $dest $value)
+  | `(ifBound $test:cohesiveExpr then do $yes:doSeq else do $no:doSeq) => do
+    let expr ← boundExpression test
+    let left ← script yes
+    let right ← script no
+    `(do
+      let decision ← Workflow.Script.decideBound $expr
+      if decision then ($left) else ($right))
 
 -- Read backward so each compensation is consumed by its immediate owner.
 -- The final unpaired transaction can complete or reject the saga.
@@ -575,9 +680,9 @@ macro_rules
 
 /-- The surrounding `Workflow` type supplies both schemas. The binder names
 a symbolic input in an ordinary Lean script returning a declared case. -/
-scoped syntax "workflow" str num "fun" funBinder "=>" "do" doSeq : term
+scoped syntax "workflow" term:max num "fun" funBinder "=>" "do" doSeq : term
 macro_rules
-  | `(workflow $id:str $revision:num fun $arg:funBinder => do $seq:doSeq) => do
+  | `(workflow $id:term $revision:num fun $arg:funBinder => do $seq:doSeq) => do
     `(Workflow.bindInput fun $arg:funBinder =>
       Workflow.Script.workflowOf $id $revision location% $(← script seq))
 

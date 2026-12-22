@@ -13,24 +13,23 @@ def Result := enum "recurrence/result" 1 {
   exhausted => "Exhausted", stalled => "Stalled" }
 
 /-- The first decision sees enabled. Later decisions see afterFirst. -/
-def policy (maximum unchanged : Nat) : IR.Process.Recurrence where
+def policy (item : Workflow.Input Input) (maximum unchanged : Nat) : IR.Process.Recurrence where
   continueWhen := { binding := "active" }
   progress := { binding := "active" }
   progressContract := ⟨"replenishment/active", 1⟩
   maxOccurrences := maximum
   maxUnchanged := unchanged
   state := some {
-    initial := { fields := ["enabled"] }
-    next := { fields := ["afterFirst"] }
+    initial := policyField% item.enabled
+    next := policyField% item.afterFirst
     output := ⟨"active", ⟨"replenishment/active", 1⟩⟩ }
 
 def reserve (name : String) (maximum unchanged : Nat) : Workflow Input Result :=
-  Workflow.bindInput fun item =>
-    Workflow.Script.workflowOf name 1 location% do
-      iterate acrossActivations (policy maximum unchanged) exhausted .exhausted stalled .stalled do
-        require exists stockSummary(item.sku) else .declined
-        require call takeStock(item.sku) { quantity := 1 } else .declined
-      return Result.member "complete"
+  workflow name 1 fun item => do
+    iterate acrossActivations (policy item maximum unchanged) exhausted .exhausted stalled .stalled do
+      require exists stockSummary(item.sku) else .declined
+      require call takeStock(item.sku) { quantity := 1 } else .declined
+    return .complete
 
 def bounded := { reserve "recurrence/bounded" 2 1 with durability := .required }
 def guarded := { reserve "recurrence/guarded" 4 1 with durability := .required }
@@ -39,8 +38,8 @@ def guarded := { reserve "recurrence/guarded" 4 1 with durability := .required }
 def watch : Workflow Input Result :=
   workflow "recurrence/watch" 1 fun item => do
     Workflow.Script.repeatAcrossActivation {
-        continueWhen := {fields := ["enabled"]}
-        progress := {fields := ["afterFirst"]}
+        continueWhen := policyField% item.enabled
+        progress := policyField% item.afterFirst
         progressContract := ⟨"replenishment/active", 1⟩
         maxOccurrences := 3, maxUnchanged := 0 }
         (Result.member "exhausted") (Result.member "stalled") do
@@ -49,11 +48,11 @@ def watch : Workflow Input Result :=
 
 def monitor := { watch with durability := .required }
 
-#guard (policy 2 1).decide false 2 1 true == .completed
-#guard (policy 2 1).decide true 2 1 true == .exhausted
-#guard (policy 4 1).decide true 1 0 true == .again 2 1
-#guard (policy 4 1).decide true 2 1 true == .stalled
-#guard (policy 4 1).decide true 2 1 false == .again 3 0
+example (item : Workflow.Input Input) : (policy item 2 1).decide false 2 1 true = .completed := by rfl
+example (item : Workflow.Input Input) : (policy item 2 1).decide true 2 1 true = .exhausted := by rfl
+example (item : Workflow.Input Input) : (policy item 4 1).decide true 1 0 true = .again 2 1 := by rfl
+example (item : Workflow.Input Input) : (policy item 4 1).decide true 2 1 true = .stalled := by rfl
+example (item : Workflow.Input Input) : (policy item 4 1).decide true 2 1 false = .again 3 0 := by rfl
 
 def api : Api where
   name := "replenishment"

@@ -450,7 +450,7 @@ export COHESIVE_STORAGE_TEST_MODEL="$(mktemp -d)/reply.cohesive"
 `Workflow.Script.forEachPartition` to reserve each line in a recorded
 reply. The line ID identifies progress. The warehouse limits concurrency.
 Two lines at the same warehouse are distinct work even when they reserve
-the same SKU. Use `.whole` to pass an entire row or `.field (path% line)`
+the same SKU. Use `reserveLine(entry)` to pass an entire matching row or `reserveLine(entry.line)`
 to pass a required nested record matching the child input.
 
 The serial PostgreSQL profile accepts an unfiltered recorded collection,
@@ -748,7 +748,7 @@ to an approval workflow. Given a bound notice and a direct text field in
 the sender input, the relay uses the process instruction
 
 ```lean
-sendSignal confirmed (path% destination) notice
+sendSignal confirmed input.destination notice
 ```
 
 The receiver first suspends in a typed wait. Inspect
@@ -786,7 +786,7 @@ failure, verifies rollback, restarts after retry and checks stale addresses.
 ## Bounded AwaitMatch
 
 [DurableMatch](../lean/Examples/DurableMatch.lean) shows a required serial
-workflow using `Workflow.Script.awaitMatch`. Give every alternative a unique
+workflow using `awaitMatch retainMs 60000 { ... }`. Give every alternative a unique
 nonblank ID, a signed priority and a continuation. A signal or request names a versioned
 contract and a record layout. The continuation receives a typed record.
 An optional direct flag in the input or the payload guards each delivery.
@@ -832,14 +832,20 @@ request creates none. An eligible delivery is still only buffered until
 arbitration commits.
 
 ```lean
-onRequest "check" 5 confirmed Notice [accepted, refused] (fun notice ticket => do
-  let yes ← decideBound (notice.select (path% approved))
-  if yes then
-    replyWith ticket accepted notice
-    return Result.member "approved"
-  else
-    replyWith ticket refused notice
-    Workflow.Script.abort (Result.member "expired")) (.input (path% eligible))
+def process : Workflow Input Result :=
+  workflow "approval/window" 3 fun input => do
+    awaitMatch retainMs 60000 {
+      onRequest "check" confirmed as notice : Notice reply ticket [accepted, refused]
+          priority 5 when input.eligible => do
+        ifBound notice.approved then do
+          ticket.reply accepted notice
+          return .approved
+        else do
+          ticket.reply refused notice
+          abort .expired
+      onTimer "close" input.dueAt priority 6 => do
+        return .expired
+    }
 ```
 
 Declare 1 to 16 response cases per request. A reply uses one complete
