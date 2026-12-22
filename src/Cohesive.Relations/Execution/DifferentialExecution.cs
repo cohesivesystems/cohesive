@@ -18,9 +18,27 @@ public sealed class DifferentialExecution<TOwner, T, TItem>
     {
         ArgumentNullException.ThrowIfNull(plan);
         var schema = new DifferentialQuery<T, TItem>();
+        if (plan.Version != 1 || plan.LatestBy != null || (!plan.Groups.IsDefault && plan.Groups.Any(g => g?.Eligible != null)))
+            throw Invalid("expected unranked version 1");
+        var window = Validate(plan, schema, out var identity);
+        live = new(identity, window, initialTick);
+        Bind(plan, schema, plan.Groups);
+    }
+
+    internal DifferentialExecution(DifferentialPlan plan, DifferentialQuery<T, TItem> schema,
+        Func<T, TOwner> identity, DifferentialGroup group)
+    {
+        // The shared winner index has already applied time and eligibility.
+        live = new(identity, null, 0);
+        Bind(plan, schema, [group]);
+    }
+
+    internal static CompiledWindow<T>? Validate(DifferentialPlan plan, DifferentialQuery<T, TItem> schema,
+        out Func<T, TOwner> identity)
+    {
         var source = schema.Root.Binding;
         var child = schema.Child;
-        if (plan.Version != 1 || plan.Source is not { } root || plan.Expand is not { } expand
+        if (plan.Source is not { } root || plan.Expand is not { } expand
             || root.Shape != source.Shape || root.Binding != source.Id || root.Id != schema.Root.Node.Id
             || expand.ItemBinding != child.Id || expand.ItemShape != child.Shape || expand.ItemType != child.Type
             || string.IsNullOrWhiteSpace(expand.Id.Value) || expand.Input != (plan.Clock?.Filter?.Id ?? root.Id) || expand.Id == root.Id || expand.Id == expand.Input
@@ -36,16 +54,25 @@ public sealed class DifferentialExecution<TOwner, T, TItem>
         }
 
         var row = Expression.Parameter(typeof(T));
-        var item = Expression.Parameter(typeof(TItem));
         var owner = Field(plan.Owner, row, source);
         if (owner.Type != typeof(TOwner) || !Scalar(owner.Type))
             throw Invalid("owner");
-        live = new(Expression.Lambda<Func<T, TOwner>>(owner, row).Compile(), window, initialTick);
+        identity = Expression.Lambda<Func<T, TOwner>>(owner, row).Compile();
+        return window;
+    }
+
+    void Bind(DifferentialPlan plan, DifferentialQuery<T, TItem> schema, ImmutableArray<DifferentialGroup> branches)
+    {
+        var source = schema.Root.Binding;
+        var child = schema.Child;
+        var expand = plan.Expand;
+        var row = Expression.Parameter(typeof(T));
+        var item = Expression.Parameter(typeof(TItem));
         var collection = Field(expand.Collection, row, source);
         if (!typeof(IReadOnlyList<TItem>).IsAssignableFrom(collection.Type))
             throw Invalid("item collection");
         var select = Expression.Lambda<Func<T, IReadOnlyList<TItem>>>(collection, row);
-        foreach (var group in plan.Groups)
+        foreach (var group in branches)
         {
             if (group == null || group.Keys.IsDefaultOrEmpty || group.Reports.IsDefaultOrEmpty)
                 throw Invalid("empty group");
@@ -149,7 +176,7 @@ public sealed class DifferentialExecution<TOwner, T, TItem>
         return Expression.Call(group, method, null, Expression.Lambda<Func<TItem, object?>>(value, item));
     }
 
-    static Expression Test(Expr expr, ParameterExpression row, RelationQueryExpressionValueBinding binding)
+    internal static Expression Test(Expr expr, ParameterExpression row, RelationQueryExpressionValueBinding binding)
     {
         if (expr is FieldExpr flag && Field(flag, row, binding) is { Type: var type } boolean && type == typeof(bool))
             return boolean;
@@ -180,7 +207,7 @@ public sealed class DifferentialExecution<TOwner, T, TItem>
         throw new NotSupportedException("Unsupported differential predicate " + expr.GetType().Name);
     }
 
-    static Expression Field(Expr expr, ParameterExpression row, RelationQueryExpressionValueBinding binding)
+    internal static Expression Field(Expr expr, ParameterExpression row, RelationQueryExpressionValueBinding binding)
     {
         if (expr is not FieldExpr field || field.Binding != binding.Id || field.Path.Segments.IsDefaultOrEmpty)
             throw Invalid("unbound field");
@@ -200,7 +227,7 @@ public sealed class DifferentialExecution<TOwner, T, TItem>
         return value;
     }
 
-    static bool Scalar(Type t) => t == typeof(string) || t == typeof(int) || t == typeof(long)
+    internal static bool Scalar(Type t) => t == typeof(string) || t == typeof(int) || t == typeof(long)
         || t == typeof(bool) || t == typeof(Guid);
 
     static Expression Box(Expression value) => Expression.Convert(value, typeof(object));

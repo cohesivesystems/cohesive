@@ -706,3 +706,50 @@ read because their behavior can change independently of the data.
 For up to eight input children, owner-aware measures check earlier
 captured values in the same group and column. Larger inputs use a
 temporary hash set to bound the work on high fan-out owners.
+
+### Differentiate overlapping candidates
+
+Suppose each store has several offers. The public report counts products
+from the latest approved offer for each store. A hidden winner contributes
+nothing, even if an older offer is visible.
+
+```csharp
+var q = new DifferentialQuery<Offer, Product>();
+var plan = q.DefineLatest(o => o.Store, o => o.Id, o => o.Products,
+[
+    new([new(q.Item(p => p.Category))],
+        [new("public", [new("stores", CountDomain.Owners)], [])],
+        ParentFilter: q.Row(o => o.Visible))
+        { Eligible = q.Row(o => o.Approved) }
+], clock => o => o.From <= clock.Value && clock.Value < o.Until);
+
+var live = new LatestDifferentialExecution<int, string, Offer, Product>(
+    DifferentialPlan.Deserialize(plan.Serialize()));
+var report = live.Report<(string Category, int Stores)>("public");
+live.Replace(new Offer(7, "A", 0, 12, true, true, [new("fruit")]));
+live.Replace(new Offer(7, "B", 5, 10, true, false, [new("tea")]));
+live.AdvanceTo(5);
+var hidden = report.Snapshot(); // empty
+live.Remove(7, "B");
+var restored = report.Snapshot(); // ("fruit", 1)
+
+sealed record Product(string Category);
+sealed record Offer(int Store, string Id, long From, long Until,
+    bool Approved, bool Visible, Product[] Products);
+```
+
+The version 2 plan records the candidate id and tie direction in LatestBy.
+A replacement addresses the pair (owner, candidate id). Use non-null scalar
+keys. Moving an identity requires removing the old pair. The clock filter
+defines active rows. Each group applies Eligible, takes the greatest start
+per owner and breaks ties by candidate id (ascending by default, ordinal
+for strings). ParentFilter, expansion, ItemFilter and counts follow selection.
+Omitting Eligible admits every active row. Share a group across reports
+that use the same ranking and filters.
+
+One LatestWindow captures rows and maintains the ordered indexes. The
+existing differential grouping compiler receives winner changes only.
+Use snapshot-compatible DTOs and total selectors. A caller must discard
+the execution after a callback failure. The plan round-trips without
+carrying clock state, scheduled rows or aggregates. Existing version 1
+plans keep their previous wire format and execution entry point.
