@@ -305,3 +305,57 @@ one commit. Prepare both tables before serving reports.
 A custom reader registration takes precedence. With separate data sources
 or custom stores the default uses their point reads. A caller requiring a
 consistent snapshot across such stores must provide an appropriate reader.
+
+## Deliver committed entity events to a webhook
+
+Declare an event once and use the same handle for emission and subscription.
+The command below emits with `.Emit(recorded.Contract, ...)`. The subscription checks that the command declares the event,
+then consumes that contract across all commands on the bound entity.
+
+```csharp
+using Cohesive.Integrations.Authoring;
+using Cohesive.Adapters.Postgres.Integrations;
+
+var webhook = change.Subscribe("meter-readings", recorded)
+    .ToWebhook(destination, (eventId, reading) => new { eventId, reading.Delta });
+
+services.AddPostgresWebhook(webhook, sp => sp.GetRequiredService<PostgresCommandStore>());
+```
+
+Supply the same prepared direct-command store that commits the state and outbox.
+The equivalent non-HTTP binding is `store.SubscribeAsync(subscription, deliver, cancellationToken)`.
+Each consumer starts at the first retained commit and resumes by name and subject.
+Each active consumer uses one dedicated PostgreSQL session for an advisory lock and
+cursor writes. Use session-affine PostgreSQL connections. A competing reader fails
+at startup even in a different process. Different subjects can deliver concurrently.
+Other revisions are skipped. A matching revision with incompatible contract evidence stops the reader.
+
+Use a trusted, configured destination. Delivery sends JSON with the emission ID as
+`Idempotency-Key`. It follows no redirects. The default deadline is two seconds and
+only HTTP 204 acknowledges a delivery. Both are configurable in `ToWebhook`.
+A failed attempt leaves the entire commit pending for retry, including earlier acknowledged
+events in that commit. Keep projections deterministic across deployments and deduplicate
+at the receiver. A persistently unacknowledged event blocks later commits for that subject.
+
+### Consumer identity and failure handling
+
+The first reader reserves the consumer name in `<prefix>_subscribers`. A binding
+digest covers the authority, partition, entity, exact event contract and, for
+webhooks, the absolute URL and acknowledgement status. The destination itself is
+not stored there. Raw handlers, typed handlers and webhooks cannot exchange a
+cursor. Projection code and manual callbacks have no portable fingerprint. Keep
+their semantics stable. A new name starts from retained history and can replay effects.
+
+Drain earlier readers before upgrading. Older versions do not participate in
+the lease. With `CreateIfMissing`, opening the store adds the binding table without
+resetting existing positions. With `ValidateOnly`, provision it first with
+`subscriber text PRIMARY KEY, binding text NOT NULL`. Legacy positions have no
+contract evidence. Verify the original destination and event before the first upgraded
+reader binds the name.
+
+The hosted reader waits for ownership before reporting startup. Transient database
+errors log a warning and retry after one second from durable progress. A permanent
+fault after binding logs the subscriber and failure code and stops that reader.
+Fix the fault and restart the reader with the same binding. Manual subscriptions
+propagate errors to their callers. The lock protects checkpoint writes but cannot
+recall an HTTP request already sent during a disconnect.
