@@ -2,8 +2,8 @@ import Cohesive.IndexAdvice
 import Examples.Remainder
 import Examples.Shared.MixedInfra
 
-/-! The same application with an undeclared path, and one otherwise
-selective query whose execution changes when stock moves to Cosmos. -/
+/-! The same application with an undeclared path and two otherwise
+selective queries whose execution changes when stock moves to Cosmos. -/
 open Cohesive Cohesive.Portable Cohesive.Infra
 open scoped Cohesive.RelationSyntax
 
@@ -52,10 +52,20 @@ private def split := { Benchmark.mixedInfra with
 #eval (realize service Benchmark.localInfra).exportVerified
 #eval (realize service split).exportVerified
 
--- Compare Rust's full static candidate with the Lean report contract.
-#eval IO.println (Lean.toJson ({
-  subject := ⟨Reservation.id, Reservation.revision⟩
-  field := "orderId"
-  textEqualityQueries := [
-    ⟨Realization.independent Remainder.balance, Remainder.balance.source⟩,
-    ⟨Realization.independent Remainder.reservations, Remainder.reservations.source⟩] } : Storage.IndexRecommendation)).compress
+-- Pin the exact advisory paths and their source locations for each placement.
+#guard stockQuery.source.startsWith "IndexAdvice.lean:"
+#guard Benchmark.details.source.startsWith "Benchmark.lean:"
+
+private def usage (q : CatalogQuery db params result) : Storage.IndexUse :=
+  ⟨Realization.independent q, q.source⟩
+
+private def recommend (field : String) (queries : List Storage.IndexUse) : Storage.IndexRecommendation :=
+  { subject := ⟨Reservation.id, Reservation.revision⟩, field, textEqualityQueries := queries }
+
+#eval IO.println (Lean.toJson [
+  [recommend "orderId" [usage Remainder.balance, usage Remainder.reservations]],
+  -- The reservation filter survives the local left join. No join key is inferred.
+  [recommend "orderId" [usage Benchmark.details, usage orderQuery],
+   recommend "sku" [usage stockQuery]],
+  -- Both queries involving remote stock need snapshots. The local query remains selective.
+  [recommend "orderId" [usage orderQuery]]]).compress

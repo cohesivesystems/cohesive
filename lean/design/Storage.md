@@ -228,8 +228,12 @@ contracts. The [PostgreSQL compiler](../../rust/src/host/postgres/deployment/adv
 groups the [prepared acquisition predicates](../../rust/src/host/postgres/catalog.rs)
 by exact owner and field. Each must pass storage admission for a direct
 secondary text field. The same correlated equality proof drives execution.
-Scope fields, declared paths, full snapshots and mixed-authority reads
-are excluded. A local query can still qualify in a mixed deployment.
+Each input of a local left join can retain its own leading equality filter.
+For example, `fulfillment/details` looks up reservations by order ID even
+when it scans all inventory. The join condition alone supplies no index
+candidate. Moving inventory to Cosmos makes this a mixed-authority snapshot,
+so only independent local queries can still justify the reservation index.
+Scope fields and declared paths are excluded.
 An argument containing NUL falls back to a snapshot at execution time.
 The report covers linked queries regardless of invocation frequency.
 PostgreSQL may still choose a sequential scan.

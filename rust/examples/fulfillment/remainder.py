@@ -429,19 +429,12 @@ def advice(args, tmp):
         return json.loads(result.stdout)
 
     actual = report(baseline)
-    candidate = json.loads(expected)
+    [candidate], local_paths, split_paths = json.loads(expected)
     assert actual == dict(deployment=baseline.name, resource="primary", recommendations=[candidate])
     assert report(baseline, host=args.host.with_name("cohesive")) == actual
     assert report(args.artifact)["recommendations"] == []
-    # Only the correlated lookup moves off PostgreSQL. The identity, scope,
-    # unsupported join and mixed-source snapshot all stay out of the report.
-    order, stock = report(package(tmp, local))["recommendations"]
-    assert order["field"] == "orderId"
-    assert stock["field"] == "sku" and stock["subject"] == candidate["subject"]
-    [usage] = stock["textEqualityQueries"]
-    assert usage["query"] == dict(id="test/stock", revision=3)
-    assert usage["source"].startswith("IndexAdvice.lean:")
-    assert report(package(tmp, split))["recommendations"] == [order]
+    assert report(package(tmp, local))["recommendations"] == local_paths
+    assert report(package(tmp, split))["recommendations"] == split_paths
 
     sample = dict(deployment=baseline.name, resource="primary", evidence="synthetic/write-heavy",
                   field=candidate["field"], subject=candidate["subject"],
