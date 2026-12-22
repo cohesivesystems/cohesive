@@ -55,3 +55,27 @@ def Deployment.bindPageSource (d : Deployment) (observed : List PageSourceGuaran
   | [] => .ok ()
   | missing => .error missing
 end Cohesive.Infra
+
+namespace Cohesive.Infra
+
+def pageProfile := "cohesive/incremental-page@1"
+
+/-- Physical tables, DSNs and serving bindings are local adapter concerns. -/
+structure PageSpec (M : Type) where
+  profile : String
+  endpoint : String
+  unitFactor : Nat
+  online : Bool
+  program : M
+  deriving Lean.ToJson
+
+/-- Export a checked application for a bounded ordered page over adapter snapshots. -/
+def exportPage (app : Cohesive.Portable.Application) (endpoint : String)
+    (unitFactor := 1) (online := false) : IO Unit := do
+  if endpoint.isEmpty || unitFactor == 0 || unitFactor > 9223372036854775807 ||
+      (online && unitFactor == 1) then
+    throw (IO.userError "invalid page binding")
+  let program ← app.verifiedModel
+  IO.println (Lean.toJson (PageSpec.mk pageProfile endpoint unitFactor online program)).compress
+
+end Cohesive.Infra

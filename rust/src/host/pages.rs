@@ -60,6 +60,51 @@ pub struct PageEvaluator {
     pub(crate) endpoint: String,
 }
 impl PageEvaluator {
+    /// Bind a verified incremental page to a single trusted source.
+    /// The adapter supplies the configured physical unit factor and live observations.
+    /// # Errors
+    /// Rejects profile, factor, capability or route mismatches before accepting rows.
+    pub fn bind(
+        bytes: &[u8],
+        factor: u64,
+        observed: &[PageSourceGuarantee],
+    ) -> Result<Self, String> {
+        use crate::plan::{Artifact, package_raw, strict::Exact};
+        let (_, raw) = Artifact::verified_parts(bytes)?;
+        let Exact(value) = serde_json::from_str(raw).map_err(|e| e.to_string())?;
+        let spec: infra::PageSpec<&serde_json::value::RawValue> =
+            serde_json::from_str(raw).map_err(|e| e.to_string())?;
+        if spec.profile != infra::PAGE_PROFILE || value != serde_json::json!(spec) {
+            return Err("invalid page profile".into());
+        }
+        if factor != spec.unit_factor
+            || factor == 0
+            || i64::try_from(factor).is_err()
+            || (spec.online && factor == 1)
+        {
+            return Err("incompatible page unit factor".into());
+        }
+        check(
+            infra::page_needs((true, true, factor != 1, spec.online)).to_vec(),
+            observed,
+        )?;
+        let app = Application::load(package_raw(spec.program)?.as_bytes())?;
+        let route = app
+            .routes
+            .iter()
+            .find(|r| r.name == spec.endpoint)
+            .ok_or("missing page endpoint")?;
+        if !matches!(&route.binding,HttpBinding::View(v) if v.publishable())
+            || !matches!(&app.ops[route.operation].action, Action::Catalog(_))
+        {
+            return Err("expected a bounded ordered catalog view".into());
+        }
+        Ok(Self {
+            app,
+            endpoint: spec.endpoint,
+        })
+    }
+
     /// Resolve fields and apply the original query, projection, ordering and limit.
     /// # Errors
     /// Rejects malformed snapshots, oversized input and failed projection.
@@ -113,4 +158,23 @@ fn a_reader_cannot_attest_to_an_online_conversion() {
         partial.retain(|g| g != missing);
         assert!(check(needs.clone(), &partial).is_err());
     }
+}
+
+#[test]
+fn page_binding_fails_before_loading_an_incompatible_program() {
+    let model = serde_json::json!({
+        "profile":infra::PAGE_PROFILE,"endpoint":"picks","unitFactor":1000,
+        "online":true,"program":{}
+    });
+    let raw = serde_json::value::to_raw_value(&model).unwrap();
+    let envelope = crate::plan::package_raw(&raw).unwrap();
+    let reason = |factor| {
+        PageEvaluator::bind(envelope.as_bytes(), factor, POSTGRES)
+            .err()
+            .unwrap()
+    };
+    assert!(reason(1).contains("unit factor"));
+    assert!(reason(1000).contains("WriterIntent"));
+    let altered = envelope.replace("picks", "other");
+    assert!(PageEvaluator::bind(altered.as_bytes(), 1000, POSTGRES).is_err());
 }

@@ -4086,6 +4086,7 @@ pub(crate) mod infra {
     pub(crate) const FLOW_BATCH_LIMIT: u64 = 1024;
     pub(crate) const FLOW_DELAY_LIMIT: u64 = 60000;
     pub(crate) const DEPLOYMENT: &str = "postgres-serial/15";
+    pub(crate) const PAGE_PROFILE: &str = "cohesive/incremental-page@1";
     pub(crate) const SCALED_DEPLOYMENT: &str = "postgres-serial/15+scaled-read/1";
     pub(crate) const PARTITION_LIMIT: usize = 8;
     pub(crate) const ADMISSION_LIMIT: u64 = 100000;
@@ -4833,6 +4834,18 @@ pub(crate) mod infra {
         pub(crate) entities: EntityExecution,
         pub(crate) processes: ProcessExecution,
         pub(crate) admission: Admission,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(bound(deserialize = "F: Deserialize<'de>"))]
+    #[serde(deny_unknown_fields)]
+    pub(crate) struct PageSpec<F> {
+        pub(crate) profile: String,
+        pub(crate) endpoint: String,
+        #[serde(rename = "unitFactor")]
+        pub(crate) unit_factor: u64,
+        pub(crate) online: bool,
+        pub(crate) program: F,
     }
 
     #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]

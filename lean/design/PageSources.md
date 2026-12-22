@@ -4,7 +4,15 @@
 
 The normal PostgreSQL connection checks the reader profile. `connect_online` adds mandatory migration evidence from the host before a connection can serve legacy and precise writers together. The migration operator must explicitly choose this mode. Live qualification still checks source columns and capture. The host owns verification of writer hooks and backfill. A scaled reader alone cannot make those guarantees.
 
-For application-owned snapshot sources, `bind_page` consumes the checked deployment and returns a `PageEvaluator` only on successful admission. The adapter supplies named, typed rows from one consistent partition and owns progress, retries and serving. The evaluator executes the declared relation and ordered view. The current extraction entry point still uses the PostgreSQL deployment envelope, so this does not deploy the command ledger on a second backend.
+## Standalone incremental pages
+
+```lean
+#eval Cohesive.Infra.exportPage app "picks" 1000 true
+```
+
+The `cohesive/incremental-page@1` envelope contains a verified application, a bounded ordered endpoint, a positive unit factor and the online conversion flag. It grants no database capabilities. A trusted host frames the export as an artifact and calls `PageEvaluator::bind(bytes, factor, observed)`. The binding checks the envelope, provider factor, mandatory guarantees, application and route before evaluating a snapshot. The adapter owns logical row mapping, admission against its live source, progress and serving. The endpoint must be a publishable ordered catalog view. This profile does not install command storage or start workers.
+
+The SQLite and MongoDB warehouse pilots consume identical standalone bytes. The first uses keyed joins within a writer transaction. The second embeds one location per document, requires an indexed pending set and replaces a document only at its observed revision. A move must update both documents atomically. Neither adapter depends on a PostgreSQL connection. Existing PostgreSQL deployments may still use `bind_page` after their normal admission checks.
 
 ## Exact integer scaling
 
