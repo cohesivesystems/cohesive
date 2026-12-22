@@ -1577,6 +1577,17 @@ pub(in crate::plan) mod process {
             next: Continuation,
             policy: Option<ReadPolicy>,
         },
+        #[serde(rename = "exchange")]
+        Exchange {
+            contract: Target,
+            target: Option<ValuePath>,
+            payload: Shape,
+            arguments: Vec<(String, Expr<BoundOperand>)>,
+            #[serde(rename = "withinMs")]
+            within_ms: u64,
+            expired: Continuation,
+            branches: Vec<Outcome>,
+        },
         #[serde(rename = "forEachPartition")]
         ForEachPartition {
             work: Box<Partitions>,
@@ -1798,6 +1809,17 @@ pub(in crate::plan) mod process {
             settled: Option<Binding>,
             compensation: Option<Compensation>,
             outcomes: Vec<Outcome>,
+        },
+        #[serde(rename = "exchange")]
+        Exchange {
+            contract: Target,
+            target: Option<ValuePath>,
+            payload: Shape,
+            arguments: Vec<(String, Expr<BoundOperand>)>,
+            #[serde(rename = "withinMs")]
+            within_ms: u64,
+            expired: Continuation,
+            branches: Vec<Outcome>,
         },
         #[serde(rename = "emitEvent")]
         EmitEvent {

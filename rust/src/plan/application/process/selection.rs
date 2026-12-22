@@ -278,10 +278,14 @@ mod runtime {
             })
         }
 
-        // A one-way sender cannot accidentally accept a request obligation.
-        pub(crate) fn accepts_signal(&self, signal: &Signal) -> bool {
-            self.branches.iter().any(|b| b.family.is_none() && matches!(&b.source,
-                Source::Signal{contract,shape,..} if contract==&signal.contract && shape==&signal.shape))
+        // A request must match both directions of the protocol. A one-way
+        // sender must never create a reply obligation.
+        pub(crate) fn accepts_message(&self, message: &OutboundMessage) -> bool {
+            self.branches.iter().any(|b| {
+                b.family.as_ref().map(|f| &f.outcomes) == message.responses.as_ref()
+                    && matches!(&b.source, Source::Signal { contract, shape, .. }
+                        if contract == &message.contract && shape == &message.shape)
+            })
         }
 
         pub(crate) fn due(&self) -> i64 {

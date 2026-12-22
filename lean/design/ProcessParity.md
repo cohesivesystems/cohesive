@@ -1,6 +1,6 @@
 # Process semantic parity
 
-Baseline at `cc216154` on the workflow recovery branch, updated for native recurrence and scalar results. This compares the
+Baseline at `cc216154` on the workflow recovery branch, updated through typed local request/reply. This compares the
 [C# canonical nodes](../../src/Cohesive.Processes/IR/ProcessNodes.cs) and
 [reference interpreter](../../src/Cohesive.Processes/Execution/ProcessReferenceInterpreter.cs)
 with [Lean workflow bodies](../Cohesive/Portable/Application.lean),
@@ -25,7 +25,7 @@ does not imply execution of its general effect form.
 | Match | matchText | Text cases | Text equality | Replay from input, Store |
 | Return | return, done | Result | Exit | Persisted outcome, recovery_tests |
 | Fail | abort, fail | Failure | Failure exit | Serial failure, saga_tests |
-| Request | request, requestRecord | Schedule for receipt-only calls | Scoped two-case serial request with optional public reply | live_serial_effects, live_structured_reply |
+| Request | request, requestRecord | Schedule for receipt-only calls | Scoped two-case calls and projected requests with typed terminal branches | live_serial_effects, live_structured_reply, live_typed_exchange |
 | EmitEvent | emit, emitEvent | Schedule | Bound receipt publication | Outbox and shipping journal, live_serial_effects |
 | SendSignal | sendSignal | Typed message ports | Serial handoff to an open local signal registration | PostgreSQL live_workflow_channel |
 | AwaitMatch | await, awaitMatch | awaitWinner, resumeWait, schedule | Bounded typed signals, requests and timers in serial workflows, simple child waits | PostgreSQL live_await_match, live_serial_waits and ChildWait |
@@ -45,8 +45,19 @@ does not imply execution of its general effect form.
   receiver with `Port.connect`. [DurableInbound](../Examples/DurableInbound.lean)
   checks request and reply ports. The shared channel driver commits local
   handoffs. A successful send means the destination buffered the message.
-  The receiving process arbitrates the winner separately. Cross-store
-  transport and automatic reply forwarding are outside this adapter.
+  The receiving process arbitrates the winner separately. Local requests
+  also match the complete response family. Cross-store transport remains open.
+
+* [DurableExchange](../Examples/DurableExchange.lean) follows the C# request
+  model for evaluated payloads, exact terminal identities and branch-local
+  outputs. The bounded profile uses a distinct wire variant for the explicit
+  timeout and optional registration, preserving installed receipt calls.
+  Payloads project scalar expressions. Replies can be nested records.
+  A local response and caller settlement commit together. External providers
+  use the same settlement checks with a stable emission ID. The profile
+  rejects cancellation during an open request. General compensation,
+  shared nullable settlement values and outcome-specific cancellation
+  continuations remain open.
 
 * [DurableMatch](../Examples/DurableMatch.lean) checks priority and both
   identifier tie-breakers. The [PostgreSQL profile](../../rust/RECOVERY.md#bounded-awaitmatch)
@@ -100,8 +111,8 @@ does not imply execution of its general effect form.
   The request contract pins required nested records and bounded collections.
   Guards and command arguments can inspect the recorded rows.
   The settlement receipt remains opaque. `live_structured_reply` exercises
-  refusal, corrupt replay and recovery after commit. General reply obligations
-  and propagation through joins remain open.
+  refusal, corrupt replay and recovery after commit. Propagation of outstanding obligations
+  through joins remains open.
 * [Partition work](../../rust/RECOVERY.md#partition-work) follows the
   [C# process interpreter](../../src/Cohesive.Processes/Execution/ProcessReferenceInterpreter.cs)
   for unique ordinal progress identities, per-domain capacity, bounded starts
@@ -136,6 +147,6 @@ does not imply execution of its general effect form.
   Completion and exhaustion skip progress evaluation. The native test
   `live_policy_expressions` checks typed admission, overflow, checkpoint
   values and restart after a committed command.
-* Prioritize reply obligations and multi-source selection.
+* Prioritize expression guards and child process outcome mapping.
   Compare identical traces before claiming parity. Migration of in-flight
   instances across definition changes needs a separate compatibility policy.

@@ -10,6 +10,7 @@ mod joins;
 mod partitions;
 #[cfg(all(feature = "databases", unix))]
 pub(crate) use partitions::ChildRound;
+mod exchange;
 mod inbound;
 mod recurrence;
 mod reply;
@@ -20,7 +21,7 @@ pub(crate) use selection::{Bound as MatchPlan, Snapshot};
 mod suspension;
 use suspension::External;
 #[cfg(all(feature = "databases", unix))]
-pub(crate) use suspension::{Activation, MAX_BLOCKS, Saved, Serial, Signal};
+pub(crate) use suspension::{Activation, MAX_BLOCKS, OutboundMessage, Saved, Serial};
 mod waits;
 use super::{Action, Application, Linker, Target};
 use crate::plan::codec::Isolation;
@@ -106,6 +107,7 @@ pub(in crate::plan) fn dependencies(
                 return visit(no, calls);
             }
             Flow::Request { .. }
+            | Flow::Exchange { .. }
             | Flow::SendSignal { .. }
             | Flow::Reply { .. }
             | Flow::EmitEvent { .. }
@@ -721,6 +723,15 @@ impl<'a> Compiler<'a> {
                 return Ok(Node::External(Box::new(External::wait(
                     self.input, effect,
                 )?)));
+            }
+            effect @ Flow::Exchange { .. } => {
+                if self.scope != Scope::Request || self.active.is_some() || !self.durable {
+                    return Err("typed request requires a serial durable workflow".into());
+                }
+                self.external = true;
+                return Ok(Node::External(Box::new(External::Exchange(Box::new(
+                    exchange::Plan::compile(self.input, effect)?,
+                )))));
             }
             effect @ (Flow::Reply { .. } | Flow::Request { .. } | Flow::EmitEvent { .. }) => {
                 if self.scope != Scope::Request || self.active.is_some() {

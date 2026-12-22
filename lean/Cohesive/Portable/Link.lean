@@ -277,6 +277,11 @@ private def linkEffect (input : Shape) (scope : Scope) (spec : IR.Process.Effect
         for response in responses do ofExcept (checkReply IR.Process.replyDepth response.payload)
       if let .signal _ fields _ := clause.source then
         ofExcept (checkReply IR.Process.replyDepth fields)
+  if let .exchange _ _ fields args _ _ branches := spec then
+    ofExcept (checkReply IR.Process.replyDepth fields)
+    for (_, .expr term) in args do checkExpression term
+    for branch in branches do
+      if let some layout := branch.reply? then ofExcept (checkReply IR.Process.replyDepth layout)
   if let .request _ _ _ _ branches := spec then
     for branch in branches do
       if let some fields := branch.reply? then

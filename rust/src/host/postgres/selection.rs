@@ -2,7 +2,7 @@
 //! Taking its lock closes the activation snapshot to concurrent arrivals.
 use super::*;
 use crate::host::execution::{self, Computation};
-use crate::plan::application::{MatchPlan, Signal, Snapshot};
+use crate::plan::application::{MatchPlan, OutboundMessage, Snapshot};
 use sqlx::types::Json as Payload;
 
 /// One declared message port on a currently open registration. Guards
@@ -120,7 +120,7 @@ impl PostgresApplication {
             contract,
             emission,
             payload: &payload,
-            signal: None,
+            message: None,
         };
         execution::execute(&self.pool, &delivery)
             .await?
@@ -145,7 +145,7 @@ impl PostgresApplication {
         execution::execute(&self.pool, &turn)
             .await?
             .1
-            .ok_or_else(|| TaskError::Terminal("signal destination rejected delivery".into()))
+            .ok_or_else(|| TaskError::Terminal("message destination rejected delivery".into()))
     }
 
     /// Read a durable response by the exact registration and request emission.
@@ -206,7 +206,7 @@ impl PostgresApplication {
 }
 
 // The registration is the address. External delivery additionally pins the
-// instance. Internal senders carry the exact admitted layout and signal role.
+// instance. Internal senders carry the exact admitted layout and response family.
 pub(super) struct Delivery<'a> {
     app: &'a PostgresApplication,
     instance: Option<&'a str>,
@@ -214,13 +214,13 @@ pub(super) struct Delivery<'a> {
     contract: (&'a str, u64),
     emission: &'a str,
     payload: &'a Json,
-    signal: Option<&'a Signal>,
+    message: Option<&'a OutboundMessage>,
 }
 impl<'a> Delivery<'a> {
-    pub(super) fn signal(
+    pub(super) fn local(
         app: &'a PostgresApplication,
         instance: Option<&'a str>,
-        s: &'a Signal,
+        s: &'a OutboundMessage,
         emission: &'a str,
     ) -> Self {
         Self {
@@ -230,7 +230,7 @@ impl<'a> Delivery<'a> {
             contract: s.contract.effect_contract(),
             emission,
             payload: &s.payload,
-            signal: Some(s),
+            message: Some(s),
         }
     }
 }
@@ -259,7 +259,10 @@ impl Computation<PgPool> for Delivery<'_> {
         let Some((Payload(plan), prior, done)) = row else {
             return Ok(None);
         };
-        if self.signal.is_some_and(|s| done || !plan.accepts_signal(s)) {
+        if self
+            .message
+            .is_some_and(|s| done || !plan.accepts_message(s))
+        {
             return Ok(None);
         }
         let mut snapshot = prior.map(|v| v.0).unwrap_or_default();
@@ -289,9 +292,10 @@ impl Computation<PgPool> for Delivery<'_> {
 }
 
 pub(super) enum Publication<'a> {
+    Exchange(&'a OutboundMessage, u64),
     Repeat(&'a Json),
     Reply(&'a Json),
-    Signal(&'a Signal),
+    Signal(&'a OutboundMessage),
 }
 struct Publish<'a> {
     app: &'a PostgresApplication,
@@ -307,20 +311,27 @@ impl Computation<PgPool> for Publish<'_> {
         state: &mut (),
         tx: &mut Transaction<'static, Postgres>,
     ) -> Result<Option<()>> {
-        let (event, value) = match self.publication {
-            Publication::Repeat(value) => ("repeatAcrossActivation", value.clone()),
-            Publication::Reply(value) => ("inboundReply", value.clone()),
-            Publication::Signal(signal) => (
-                "sendSignal",
-                serde_json::to_value(signal).map_err(|e| e.to_string())?,
-            ),
+        let (event, value, due) = match self.publication {
+            Publication::Exchange(request, ms) => {
+                let issued = waits::now_ms(tx).await?;
+                (
+                    json!({"exchange":request,"issued":issued,"withinMs":ms}),
+                    None,
+                    Some(issued + ms as i64),
+                )
+            }
+            Publication::Repeat(value) => {
+                (json!("repeatAcrossActivation"), Some(value.clone()), None)
+            }
+            Publication::Reply(value) => (json!("inboundReply"), Some(value.clone()), None),
+            Publication::Signal(signal) => (json!("sendSignal"), Some(json!(signal)), None),
         };
         // Insert the sender receipt under its unique journal position before
         // delivery. A rejected destination returns None and the driver drops
         // the transaction. No nested transaction or external acknowledgement.
         let insert = "INSERT INTO cohesive.effect_outbox
-            (instance,step,ordinal,event,history_index,resolution,done,ready_at)
-            SELECT instance,$2,0,to_jsonb($5::text),$3,$4,true,NULL
+            (instance,step,ordinal,event,history_index,resolution,done,ready_at,due_ms)
+            SELECT instance,$2,0,$5,$3,$4,$6::bigint IS NULL,NULL,$6
             FROM cohesive.invocations WHERE instance=$1 AND outcome IS NULL AND NOT failed
             AND cancel_state='none' AND jsonb_array_length(history)=$3::bigint FOR UPDATE
             ON CONFLICT DO NOTHING RETURNING effect";
@@ -330,12 +341,32 @@ impl Computation<PgPool> for Publish<'_> {
             .bind(self.prefix as i64)
             .bind(value)
             .bind(event)
+            .bind(due)
             .fetch_optional(&mut **tx)
             .await
             .map_err(database)?
             .ok_or("concurrent workflow publication")?;
-        if let Publication::Signal(s) = self.publication {
-            let delivery = Delivery::signal(self.app, None, s, &emission);
+        if let Publication::Reply(value) = self.publication {
+            let id = value["requestEmission"]
+                .as_str()
+                .ok_or("missing request identity")?;
+            let registration = value["registration"]
+                .as_str()
+                .ok_or("missing reply address")?;
+            let answer = json!({
+                "contract": value["contract"],
+                "outcome": value["outcome"],
+                "payload": value["payload"]
+            });
+            self.app
+                .resolve_request(tx, None, id, registration, answer)
+                .await?;
+        }
+        if let Publication::Signal(s) | Publication::Exchange(s, _) = self.publication {
+            if matches!(self.publication, Publication::Exchange(..)) && s.registration.is_empty() {
+                return Ok(Some(()));
+            }
+            let delivery = Delivery::local(self.app, None, s, &emission);
             if delivery.compute(state, tx).await?.is_none() {
                 return Ok(None);
             }

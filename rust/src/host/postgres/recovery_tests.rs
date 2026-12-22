@@ -2860,3 +2860,265 @@ async fn live_workflow_channel() {
         1
     );
 }
+
+#[tokio::test]
+#[ignore = "requires DurableExchange and isolated PostgreSQL"]
+async fn live_typed_exchange() {
+    let url = std::env::var("COHESIVE_STORAGE_TEST_URL").unwrap();
+    let bytes = std::fs::read(std::env::var("COHESIVE_STORAGE_TEST_MODEL").unwrap()).unwrap();
+    let open = || {
+        PostgresDeployment::load(&bytes)
+            .unwrap()
+            .connect(&url)
+            .unwrap()
+    };
+    let db = open();
+    db.initialize_json(br#"{"orders":[],"inventory":[],"reservations":[]}"#)
+        .await
+        .unwrap();
+    db.install_effects(br#"{"maxAttempts":1,"initialDelayMs":1,"maxDelayMs":1,"retryable":[]}"#)
+        .await
+        .unwrap();
+    let mut tx = db.pool.begin().await.unwrap();
+    let due = super::waits::now_ms(&mut tx).await.unwrap() + 120_000;
+    tx.rollback().await.unwrap();
+    for (units, case, expected) in [
+        (4, "accepted", "Reserved"),
+        (10, "short", "Short"),
+        (-1, "denied", "Refused"),
+    ] {
+        let Admission::Accepted(remote) = db
+            .admit_workflow(
+                "external",
+                &format!("external-{case}"),
+                json!({"units":units}),
+            )
+            .await
+            .unwrap()
+        else {
+            panic!()
+        };
+        assert!(db.dispatch_pending().await.unwrap());
+        let pending = db.pending_request(&remote).await.unwrap().unwrap();
+        assert_eq!(
+            pending["contract"],
+            json!({"id":"stock/reserve","revision":1})
+        );
+        let payload = json!({"quantity":units+1});
+        assert_eq!(pending["payload"], payload);
+        let emission = pending["emissionId"].as_str().unwrap();
+        let name = format!("stock/{case}");
+        let contract = (name.as_str(), 1);
+        assert!(
+            db.settle_request(&remote, emission, case, (&name, 2), payload.clone())
+                .await
+                .is_err()
+        );
+        assert!(
+            db.settle_request(&remote, emission, case, contract, json!({"quantity":true}))
+                .await
+                .is_err()
+        );
+        assert!(
+            db.settle_request(&remote, emission, "unknown", contract, payload.clone())
+                .await
+                .is_err()
+        );
+        let restarted = open();
+        assert_eq!(
+            restarted.pending_request(&remote).await.unwrap(),
+            Some(pending.clone())
+        );
+        restarted
+            .settle_request(&remote, emission, case, contract, payload.clone())
+            .await
+            .unwrap();
+        restarted.pool.close().await;
+        assert!(db.dispatch_pending().await.unwrap());
+        db.settle_request(&remote, emission, case, contract, payload.clone())
+            .await
+            .unwrap();
+        assert!(
+            db.settle_request(&remote, emission, case, contract, json!({"quantity":99}))
+                .await
+                .is_err()
+        );
+        assert!(
+            matches!(db.workflow_status(&remote).await.unwrap(),Some(WorkflowStatus::Completed(v)) if v==expected)
+        );
+
+        let Admission::Accepted(receiver) = db
+            .admit_workflow("receiver", &format!("service-{case}"), json!({"dueAt":due}))
+            .await
+            .unwrap()
+        else {
+            panic!()
+        };
+        assert!(db.dispatch_pending().await.unwrap());
+        let registration = db.await_registration(&receiver).await.unwrap().unwrap();
+        let Admission::Accepted(caller) = db
+            .admit_workflow(
+                "caller",
+                case,
+                json!({"destination":registration,"units":units}),
+            )
+            .await
+            .unwrap()
+        else {
+            panic!()
+        };
+        assert!(db.dispatch_pending().await.unwrap());
+        assert!(db.pending_request(&caller).await.unwrap().is_none());
+        let id: String = sqlx::query_scalar(
+            "SELECT effect FROM cohesive.effect_outbox WHERE instance=$1 AND NOT done",
+        )
+        .bind(&caller)
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+        assert!(
+            db.settle_request(&caller, &id, case, contract, payload.clone())
+                .await
+                .is_err()
+        );
+        assert!(
+            db.cancel_workflow(&caller, "cancel", "operator")
+                .await
+                .is_err()
+        );
+        let next = open();
+        if units == 4 {
+            // Failure at caller settlement also rolls back the receiver's reply.
+            sqlx::query(
+                "ALTER TABLE cohesive.effect_outbox ADD CONSTRAINT fault CHECK
+                (NOT done OR NOT (event ? 'exchange')) NOT VALID",
+            )
+            .execute(&next.pool)
+            .await
+            .unwrap();
+            assert!(next.dispatch_pending().await.is_err());
+            assert!(
+                db.request_reply(&receiver, &registration, &id)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+            sqlx::query("ALTER TABLE cohesive.effect_outbox DROP CONSTRAINT fault")
+                .execute(&db.pool)
+                .await
+                .unwrap();
+        }
+        assert!(next.dispatch_pending().await.unwrap());
+        next.pool.close().await;
+        let response = db
+            .request_reply(&receiver, &registration, &id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(response["payload"], payload);
+        assert_eq!(response["outcome"], case);
+        let resumed = open();
+        assert!(resumed.dispatch_pending().await.unwrap());
+        assert!(resumed.dispatch_pending().await.unwrap());
+        assert!(!resumed.dispatch_pending().await.unwrap());
+        for instance in [&caller, &receiver] {
+            assert!(
+                matches!(resumed.workflow_status(instance).await.unwrap(),Some(WorkflowStatus::Completed(v)) if v==expected)
+            );
+        }
+        resumed.pool.close().await;
+    }
+    // The receiver still owes its response when the caller's deadline wins.
+    let Admission::Accepted(receiver) = db
+        .admit_workflow("receiver", "late-service", json!({"dueAt":due}))
+        .await
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert!(db.dispatch_pending().await.unwrap());
+    let registration = db.await_registration(&receiver).await.unwrap().unwrap();
+    let Admission::Accepted(caller) = db
+        .admit_workflow(
+            "caller",
+            "late",
+            json!({"destination":registration,"units":4}),
+        )
+        .await
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert!(db.dispatch_pending().await.unwrap());
+    let emission:String=sqlx::query_scalar("UPDATE cohesive.effect_outbox SET due_ms=due_ms-120000,
+        event=jsonb_set(event,'{issued}',to_jsonb((event->>'issued')::bigint-120000)) WHERE instance=$1 RETURNING effect")
+        .bind(&caller).fetch_one(&db.pool).await.unwrap();
+    for _ in 0..3 {
+        assert!(db.dispatch_pending().await.unwrap());
+    }
+    assert!(
+        matches!(db.workflow_status(&caller).await.unwrap(),Some(WorkflowStatus::Completed(v)) if v=="Expired")
+    );
+    assert_eq!(
+        db.request_reply(&receiver, &registration, &emission)
+            .await
+            .unwrap()
+            .unwrap()["outcome"],
+        "accepted"
+    );
+    let Admission::Accepted(stale) = db
+        .admit_workflow(
+            "caller",
+            "stale",
+            json!({"destination":registration,"units":4}),
+        )
+        .await
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert!(db.dispatch_pending().await.unwrap());
+    assert!(matches!(
+        db.workflow_status(&stale).await.unwrap(),
+        Some(WorkflowStatus::Failed)
+    ));
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM cohesive.effect_outbox WHERE instance=$1"
+        )
+        .bind(&stale)
+        .fetch_one(&db.pool)
+        .await
+        .unwrap(),
+        0
+    );
+
+    let Admission::Accepted(id) = db
+        .admit_workflow("external", "expiry", json!({"units":3}))
+        .await
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert!(db.dispatch_pending().await.unwrap());
+    let pending = db.pending_request(&id).await.unwrap().unwrap();
+    // Move the whole registered window into the past without sleeping.
+    sqlx::query("UPDATE cohesive.effect_outbox SET due_ms=due_ms-120000,
+        event=jsonb_set(event,'{issued}',to_jsonb((event->>'issued')::bigint-120000)) WHERE instance=$1")
+        .bind(&id).execute(&db.pool).await.unwrap();
+    assert!(
+        db.settle_request(
+            &id,
+            pending["emissionId"].as_str().unwrap(),
+            "accepted",
+            ("stock/accepted", 1),
+            json!({"quantity":4})
+        )
+        .await
+        .is_err()
+    );
+    assert!(db.dispatch_pending().await.unwrap());
+    assert!(
+        matches!(db.workflow_status(&id).await.unwrap(),Some(WorkflowStatus::Completed(v)) if v=="Expired")
+    );
+}

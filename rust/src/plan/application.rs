@@ -15,7 +15,7 @@ pub(crate) use process::Work;
 pub(super) use process::dependencies as workflow_dependencies;
 #[cfg(all(feature = "databases", unix))]
 pub(crate) use process::{
-    Activation, ChildRound, MAX_BLOCKS, MatchPlan, Saved, Serial, Signal, Snapshot,
+    Activation, ChildRound, MAX_BLOCKS, MatchPlan, OutboundMessage, Saved, Serial, Snapshot,
 };
 #[cfg(feature = "databases")]
 pub(crate) use process::{StepExecutor, TransactionEnd};

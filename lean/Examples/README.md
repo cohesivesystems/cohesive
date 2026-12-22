@@ -100,6 +100,10 @@ adds a checkpoint, a timer and a scan deadline to each child.
 Follow the [SQLite and PostgreSQL guide](../../rust/DATABASES.md#serve-a-linked-application)
 for a runnable example.
 
+[DurableExchange](DurableExchange.lean) shares one protocol between a caller,
+an external provider and a receiving workflow. See [typed requests](../../rust/RECOVERY.md#typed-outbound-requests)
+for deadline, replay and delivery behavior.
+
 [DurableSignals](DurableSignals.lean) routes a bound notice to `input.destination`.
 [DurableInbound](DurableInbound.lean) uses `when input.eligible` to guard a request,
 then branches on `notice.approved` and replies through `ticket.reply`.

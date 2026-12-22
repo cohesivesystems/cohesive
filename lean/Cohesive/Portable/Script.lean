@@ -565,6 +565,55 @@ structure ReplyCase where
 private def ReplyCase.lower (c : ReplyCase) : Response :=
   ⟨c.contract, c.outcome, (((Wire.nestedFields c.row).run {}).toOption.get c.valid).1⟩
 
+/-- A shared request declaration pins its payload and complete response family. -/
+structure Protocol where
+  /-- Exact request identity. -/
+  contract : Ref
+  /-- Required input record. -/
+  row : Shape
+  /-- All possible business outcomes. -/
+  responses : List ReplyCase
+  /-- The input must have a portable record encoding. -/
+  valid : ((Wire.nestedFields row).run {}).toOption.isSome := by rfl
+
+/-- A continuation can only read the record for its own outcome. -/
+structure Handler (i : Shape) (r : EnumSchema) (α : Type) where
+  /-- Declared terminal case. -/
+  choice : ReplyCase
+  /-- Branch-local symbolic response. -/
+  run : ResultRef choice.row → Script i r α
+
+-- Check both directions definitionally, including named protocol declarations.
+-- The linker separately rejects duplicate contracts and outcome identities.
+private def covers (available : List ReplyCase) : List ReplyCase → Prop
+  | [] => True
+  | c :: cs => c ∈ available ∧ covers available cs
+
+/-- Issue once and resume exactly one typed branch or the explicit timeout.
+Both directions use the same nominal response contracts. -/
+def exchange (spec : Protocol) (destination : Option (Path i text))
+    (args : List (String × Computation)) (ms : Nat)
+    (handlers : List (Handler i r α)) (timeout : Script i r α)
+    (_complete : covers (handlers.map (·.choice)) spec.responses ∧
+        covers spec.responses (handlers.map (·.choice)) ∧ handlers.length = spec.responses.length := by
+      first
+      | solve
+        | repeat' first | rfl | exact True.intro | apply And.intro | exact List.Mem.head _ | apply List.Mem.tail
+      | fail "expected exactly one handler for every declared response") :
+    Script i r α :=
+  ⟨fun k label => do
+    let expired ← edge (timeout.lower k) (label ++ "_timeout")
+    let outcomes ← handlers.zipIdx.mapM fun (h, index) => do
+      let branch := label ++ "_outcome" ++ toString index
+      let name := branch ++ "_result"
+      let next ← edge ((h.run ⟨name⟩).lower k) branch
+      let response := h.choice.lower
+      pure ({caseId := response.outcome, reply? := some response.payload,
+             next := {next with output := some ⟨name, response.contract⟩}} : Outcome)
+    let fields := (((Wire.nestedFields spec.row).run {}).toOption.get spec.valid).1
+    let target := destination.map fun p => ({fields := p.segments} : ValuePath)
+    return (label, .effect (.exchange spec.contract target fields args ms expired outcomes))⟩
+
 /-- Only the winning branch receives this handle. The linker checks linear use. -/
 structure ReplyTo (responses : List ReplyCase) where
   private mk ::
@@ -589,7 +638,8 @@ def replyWith {responses : List ReplyCase} (ticket : ReplyTo responses) (choice 
 
 /-- Discharge this particular request using a declared case and its typed record. -/
 def ReplyTo.reply {responses : List ReplyCase} (ticket : ReplyTo responses) (choice : ReplyCase)
-    (value : ResultRef choice.row) (member : choice ∈ responses := by simp) : Script i r Unit :=
+    (value : ResultRef choice.row) (member : choice ∈ responses := by
+      first | simp | repeat' first | exact List.Mem.head _ | apply List.Mem.tail) : Script i r Unit :=
   replyWith ticket choice value member
 
 /-- Send a bound record to the exact registration carried in the workflow input. -/

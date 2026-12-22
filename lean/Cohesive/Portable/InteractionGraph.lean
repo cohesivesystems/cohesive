@@ -70,6 +70,8 @@ inductive Use where
   | publishes
   /-- Outbound process request. -/
   | requests
+  /-- Projected request payload delivered over a typed channel. -/
+  | exchange (fields : Wire.Layout)
   /-- Return direction to a specific caller and outcome continuation. -/
   | outcome (route : Process.Outcome)
   /-- Signal with a runtime address expression. -/
@@ -183,6 +185,11 @@ private def child (caller : Node) (site : Site) (c : Process.Child) (purpose : P
 private def effect (caller : Node) (site : Site) : Process.Effect → Build Unit
   | .invokeTransition op .. => site.add caller .calls (.definition .transition op)
   | .evaluateRelation query .. => site.add caller .reads (.definition .query query)
+  | .exchange contract _ fields _ _ _ outcomes => do
+    site.add caller (.exchange fields) (.request contract)
+    for outcome in outcomes do
+      if let some binding := outcome.next.output then
+        site.add (.reply binding.schema) (.outcome outcome) caller
   | .request contract _ _ _ outcomes => do
     site.add caller .requests (.request contract)
     for outcome in outcomes do
@@ -470,8 +477,13 @@ private def interfaces (app : IR.Application.Definition) (edges : Array Edge)
     | .receives stream => occurrencePorts a b stream
     | .publishes =>
       output a { boundary := .occurrence b, payload := published app a b, producer := some a }
+    | .exchange fields =>
+      output a { boundary := .message b, payload := (messageShape Process.replyDepth fields).map .object }
     | .requests => output a { boundary := .argument b, payload := none }
-    | .outcome route => input b { boundary := .outcome a route.caseId, payload := none }
+    | .outcome route =>
+      if let .reply _ := a then
+        input b { boundary := .message a, payload := (route.reply?.bind (messageShape Process.replyDepth)).map .object }
+      else input b { boundary := .outcome a route.caseId, payload := none }
     | .sends .. | .replies .. => output a { boundary := .message b, payload := messageOutput edges a b e.use }
     | .receivesMessage _ fields .. =>
       input b { boundary := .message a, payload := (messageShape Process.replyDepth fields).map .object }

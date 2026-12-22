@@ -69,6 +69,7 @@ fn flow_accepts_only_child_waits_and_supported_serial_instructions() {
                 | Effect::Timer { .. }
                 | Effect::AwaitMatch { .. }
                 | Effect::Request { .. }
+                | Effect::Exchange { .. }
                 | Effect::EmitEvent { .. }
                 | Effect::SendSignal { .. }
                 | Effect::Reply { .. }
@@ -79,7 +80,7 @@ fn flow_accepts_only_child_waits_and_supported_serial_instructions() {
             "{tag}"
         );
     }
-    assert_eq!(tags.len(), 15);
+    assert_eq!(tags.len(), 16);
 }
 
 #[test]

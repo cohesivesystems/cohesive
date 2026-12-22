@@ -509,6 +509,17 @@ impl PostgresApplication {
                         }
                         Saved::Repeat(action)
                     }
+                    None if work.get("exchange").is_some() => Saved::Exchange(
+                        serde_json::from_value(work["exchange"].take())
+                            .map_err(|e| e.to_string())?,
+                        work["issued"]
+                            .as_i64()
+                            .ok_or("missing request start".to_owned())?,
+                        work["withinMs"]
+                            .as_u64()
+                            .ok_or("missing request budget".to_owned())?,
+                        action,
+                    ),
                     None if work == "sendSignal" => {
                         Saved::Send(serde_json::from_value(action).map_err(|e| e.to_string())?)
                     }
@@ -550,7 +561,12 @@ impl PostgresApplication {
                 Box::pin(self.drive_children(instance, replay, &round)).await?;
                 Ok(None)
             }
-            Ok(cut @ (Activation::Repeat(_) | Activation::Reply(_) | Activation::Send(_))) => {
+            Ok(
+                cut @ (Activation::Exchange(..)
+                | Activation::Repeat(_)
+                | Activation::Reply(_)
+                | Activation::Send(_)),
+            ) => {
                 use super::selection::Publication;
                 if position() < replay.saved.len() {
                     return Err(TaskError::Deferred(
@@ -558,6 +574,7 @@ impl PostgresApplication {
                     ));
                 }
                 let publication = match &cut {
+                    Activation::Exchange(s, ms) => Publication::Exchange(s, *ms),
                     Activation::Repeat(value) => Publication::Repeat(value),
                     Activation::Reply(envelope) => Publication::Reply(envelope),
                     Activation::Send(signal) => Publication::Signal(signal),

@@ -509,6 +509,11 @@ inductive Effect where
   /-- Request a typed effect and branch on its settled outcome. -/
   | request (contract : Ref) (payload : ValuePath) (settled : Option Binding)
       (compensation : Option Compensation) (outcomes : List Outcome)
+  /-- A projected request with typed terminal branches and a bounded settlement window.
+  A target addresses an open local registration. Its absence selects an external adapter. -/
+  | exchange (contract : Ref) (target : Option ValuePath) (payload : Wire.Layout)
+      (arguments : List (String × Computation)) (withinMs : Nat) (expired : Continuation)
+      (branches : List Outcome)
   /-- Publish an event under its exact contract. -/
   | emitEvent (contract : Ref) (payload : ValuePath) (next : Continuation)
   /-- Deliver a signal to a selected target. -/
@@ -598,6 +603,24 @@ private def transfers : Effect → Except String (List Continuation)
         throw "invalid scheduled branch"
     return branches.map (·.entry)
   | .join policy next => pure (next :: policy.onCancellation.toList)
+  | .exchange ref target fields args ms expired branches => do
+    ref.check
+    unless ms > 0 && ms ≤ 86400000 && expired.output.isNone && branches.length ≤ maxAwaitClauses do
+      throw "invalid request deadline or outcome count"
+    if let some p := target then
+      unless p.binding == "input" && p.fields.length == 1 do throw "expected direct request destination"
+    unless fields.map Prod.fst == args.map Prod.fst do throw "request payload fields mismatch"
+    for ((_, kind), (_, .expr (k := k) _)) in fields.zip args do
+      unless (match k, kind with
+        | .integer, .integer | .flag, .flag | .text, .text => true
+        | _, _ => false) do throw "request argument type mismatch"
+    let mut contracts := [ref]
+    for b in branches do
+      let some output := b.next.output | throw "missing response binding"
+      if b.caseId.trimAscii.isEmpty || b.reply?.isNone || b.onCancellation.isSome ||
+          contracts.contains output.schema then throw "invalid typed response"
+      contracts := output.schema :: contracts
+    return expired :: (← outcomes branches)
   | .request ref _ settled site branches => do
     ref.check
     if let some b := settled then b.check
@@ -718,6 +741,8 @@ def Effect.resumeWait (effect : Effect) (deadline : ValuePath → Except String 
 /-- Explicit value dependencies for checking the workflow input and inspecting
 adapter data flow. Availability of adapter outputs is scheduler-specific. -/
 def Effect.inputs : Effect → List ValuePath
+  | .exchange _ target _ args .. => target.toList ++ args.flatMap fun (_, term) =>
+      PolicyValue.inputs {computed? := some term}
   | .invokeTransition _ subject payload .. | .sendSignal _ subject payload _ => [subject, payload]
   | .request _ payload .. | .emitEvent _ payload _ | .evaluateRelation _ payload ..
   | .reply _ _ payload _ | .invokeProcess _ payload .. | .timer payload _ => [payload]

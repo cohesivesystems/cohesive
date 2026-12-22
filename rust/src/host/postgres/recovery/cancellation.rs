@@ -49,7 +49,8 @@ impl PostgresApplication {
         }
         if self.has_suspensions()
             && sqlx::query_scalar::<_, bool>(
-                "SELECT EXISTS(SELECT FROM cohesive.effect_outbox q
+                "SELECT EXISTS(SELECT FROM cohesive.effect_outbox WHERE instance=$1 AND ordinal=0
+             AND NOT done AND event ? 'exchange') OR EXISTS(SELECT FROM cohesive.effect_outbox q
              WHERE q.instance=$1 AND q.ordinal=0 AND q.done AND q.event ? 'awaitMatch'
              AND q.resolution->'winner' ? 'ticket' AND NOT EXISTS (
                 SELECT FROM cohesive.effect_outbox r WHERE r.instance=q.instance AND r.ordinal=0

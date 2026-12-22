@@ -783,6 +783,69 @@ The ignored `live_workflow_channel` test uses the DurableSignals deployment
 and an isolated PostgreSQL database. It injects a receiver constraint
 failure, verifies rollback, restarts after retry and checks stale addresses.
 
+## Typed outbound requests
+
+[DurableExchange](../lean/Examples/DurableExchange.lean) shares a
+`Workflow.Script.Protocol` between the caller and receiver. It declares
+the versioned request, ordered payload shape and 1–16 named `ReplyCase`
+values. Each response has its own contract and record shape. Supply every
+handler once in any order. Use `as` to read the result in that branch.
+
+```lean
+def caller : Workflow Order Result :=
+  workflow "stock/caller" 1 fun order => do
+    request reserve to order.destination { quantity := order.units + 1 } withinMs 60000 {
+      onOutcome accepted as confirmation => do
+        requireBound confirmation.quantity == order.units + 1 else .refused
+        return .reserved
+      onOutcome shortage => do
+        return .short
+      onOutcome denied => do
+        return .refused
+      onTimeout => do
+        return .expired
+    }
+```
+
+Use `onRequest "reserve" reserve as req reply ticket priority 1 => do`
+inside a bounded wait to receive this protocol. A winning handler can
+issue `ticket.reply accepted req` if the request and reply shapes agree.
+The linker checks every terminating path for exactly one discharge.
+
+On Unix, install effects on the local PostgreSQL deployment and run
+`dispatch_pending`. Supply an open registration from `workflow_destinations`
+as the destination. The runtime checks the contract revision, payload layout
+and entire response family before buffering. A stale or incompatible address
+fails the send and leaves no caller receipt. A single transaction registers
+the caller and buffers the request. Arbitration runs separately. A winning
+receiver's reply and the caller's settlement share a second transaction.
+The caller resumes on its next dispatch, including after restart.
+
+Omit `to order.destination` for an external provider. Read the envelope with
+`db.pending_request(&instance).await?`. It contains `emissionId`, `contract`,
+`payload` and `dueMs`. Use the emission ID as the provider idempotency key.
+This is a pull API. Reading the envelope leaves it available for recovery.
+Return the response with the exact outcome and response revision.
+
+```rust
+db.settle_request(&instance, &emission, "accepted", ("stock/accepted", 1),
+    serde_json::json!({"quantity": 5})).await?;
+```
+
+An exact retry succeeds. A conflicting answer or a provider attempt to
+settle a local call fails. The database clock under the request lock
+selects one outcome. At or after the deadline only the timeout path may
+resume. A losing delivery or a missing response eventually times out.
+A late local reply still discharges the receiver's obligation. Timeout
+provides no evidence that the receiver stopped or rolled back work.
+
+Payload fields use the declared order and scalar expressions over workflow
+input and captured values. Response records use the existing structured
+reply limits. The timeout must be 1–86,400,000 ms. An open call blocks
+caller cancellation. Use the earlier scoped receipt API for provider
+leases, retry policies and receipt publication. The new calling form has
+no automatic external worker, compensation or cancellation continuation.
+
 ## Bounded AwaitMatch
 
 [DurableMatch](../lean/Examples/DurableMatch.lean) shows a required serial

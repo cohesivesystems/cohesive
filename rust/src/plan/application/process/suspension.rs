@@ -32,6 +32,7 @@ impl Prepared {
                     } => calls.push((contract, Some((schema, &self.input, yes.reply.as_ref())))),
                     External::Publish { contract, .. } => calls.push((contract, None)),
                     External::Transfer(_)
+                    | External::Exchange(_)
                     | External::Send { .. }
                     | External::Reply(_)
                     | External::Match(_)
@@ -50,6 +51,7 @@ impl Prepared {
 pub(super) enum External {
     // A local continuation consumes no suspension or journal slot.
     Transfer(String),
+    Exchange(Box<exchange::Plan>),
     Match(selection::Plan),
     Reply(inbound::Reply),
     Send {
@@ -308,6 +310,9 @@ pub(super) fn validate(
                     External::Repeat(_) => {
                         return Err("recurrence must own the serial entry".into());
                     }
+                    External::Exchange(plan) => {
+                        plan.link(&available, input, &mut catalog, follow)?
+                    }
                     External::Match(plan) => plan.link(&available, &mut catalog, follow)?,
                     External::Send { payload, next, .. } => {
                         let (Kind::Object(shape), _, _) = available.resolve(payload)? else {
@@ -393,6 +398,11 @@ impl<'a> Request<'a> {
                 }
                 Node::External(effect) => match effect.as_ref() {
                     External::Transfer(target) => follow(target, earliest),
+                    External::Exchange(plan) => {
+                        for label in plan.targets() {
+                            follow(label, earliest);
+                        }
+                    }
                     External::Send { next, .. } => follow(next, earliest),
                     External::Reply(reply) => follow(&reply.next, earliest),
                     External::Partitions(plan) => {
@@ -535,10 +545,11 @@ impl<'a> Request<'a> {
                         return Err(invalid("missing signal record".into()));
                     };
                     let payload = inbound::record(shape, row).map_err(invalid)?;
-                    let signal = Signal {
+                    let signal = OutboundMessage {
                         registration: registration.clone(),
                         contract: contract.clone(),
                         shape: *shape.clone(),
+                        responses: None,
                         payload,
                     };
                     let Some(((prefix, Saved::Send(prior)), rest)) = journal.saved.split_first()
@@ -553,6 +564,30 @@ impl<'a> Request<'a> {
                     }
                     journal.saved = rest;
                     node = &self.program.blocks[next];
+                    continue;
+                }
+                External::Exchange(plan) => {
+                    let request = plan.issue(&self.input, &frame.results).map_err(invalid)?;
+                    let Some(((prefix, Saved::Exchange(prior, issued, ms, resolution)), rest)) =
+                        journal.saved.split_first()
+                    else {
+                        if !journal.saved.is_empty() {
+                            return Err(invalid("expected typed request".into()));
+                        }
+                        return Ok(Activation::Exchange(Box::new(request), plan.within_ms));
+                    };
+                    if *prefix != (journal.position)()
+                        || **prior != request
+                        || *ms != plan.within_ms
+                    {
+                        return Err(invalid("divergent request history".into()));
+                    }
+                    let (label, at) = plan
+                        .resume(&request, resolution, *issued, previous, &mut frame.results)
+                        .map_err(invalid)?;
+                    previous = Some(at);
+                    journal.saved = rest;
+                    node = &self.program.blocks[label];
                     continue;
                 }
                 External::Reply(reply) => {
@@ -720,16 +755,19 @@ impl<'a> Request<'a> {
 #[cfg(all(feature = "databases", unix))]
 #[derive(Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct Signal {
+pub(crate) struct OutboundMessage {
     pub(crate) registration: String,
     pub(crate) contract: Target,
     pub(crate) shape: Shape,
     pub(crate) payload: Json,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) responses: Option<inbound::Responses>,
 }
 
 #[cfg(all(feature = "databases", unix))]
 pub(crate) enum Activation<'a> {
-    Send(Box<Signal>),
+    Exchange(Box<OutboundMessage>, u64),
+    Send(Box<OutboundMessage>),
     Children(Box<ChildRound>),
     Yield,
     Repeat(Json),
@@ -742,7 +780,8 @@ pub(crate) enum Activation<'a> {
 
 #[cfg(all(feature = "databases", unix))]
 pub(crate) enum Saved {
-    Send(Box<Signal>),
+    Exchange(Box<OutboundMessage>, i64, u64, Json),
+    Send(Box<OutboundMessage>),
     Repeat(Json),
     Call(Box<Pending>, Observation),
     Match(MatchPlan, String, Snapshot),

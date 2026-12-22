@@ -452,6 +452,35 @@ private partial def script (seq : TSyntax ``doSeq) : MacroM Term := do
   let body := items.toArray
   `(do $body:doSeqItem*)
 
+private def outcomeKeyword := Parser.nonReservedSymbol "onOutcome" (includeIdent := true)
+/-- Handle the exact record declared by a terminal response. -/
+declare_syntax_cat requestArm
+/-- Name the response case and its branch-local result. -/
+scoped syntax outcomeKeyword term:max ("as" ident)? "=>" "do" doSeq : requestArm
+/-- A projected external or addressed local request always includes a timeout path. -/
+scoped syntax:lead atomic(requestKeyword ident (&"to" ident)? projectionFields &"withinMs")
+  num "{" requestArm+ &"onTimeout" "=>" "do" doSeq "}" : term
+
+macro_rules
+  | `(request $spec:ident $[to $dest:ident]? $args:projectionFields withinMs $ms:num {
+        $arms:requestArm* onTimeout => do $timeout:doSeq }) => do
+    if ms.getNat == 0 || ms.getNat > 86400000 then
+      Macro.throwErrorAt ms "expected request timeout of 1 to 86400000 milliseconds"
+    let `(projectionFields| { $[$names:ident := $values:cohesiveExpr],* }) := args
+      | Macro.throwUnsupported
+    Schema.checkFieldNames names
+    let fields := names.map fun name => quote (Schema.label name)
+    let terms ← values.mapM fun e => do `(IR.Process.Computation.expr $(← boundExpression e))
+    let target ← match dest with
+      | some id => do `(some $(← key id))
+      | none => `(none)
+    let cases ← arms.mapM fun a => do
+      let `(requestArm| onOutcome $choice:term $[as $binder:ident]? => do $body:doSeq) := a
+        | Macro.throwUnsupported
+      let x := binder.getD (mkIdent (← MonadQuotation.addMacroScope `_ignored))
+      `(Workflow.Script.Handler.mk $choice (fun $x => $(← script body)))
+    `(Workflow.Script.exchange $spec $target [$[($fields, $terms)],*] $ms [$cases,*] $(← script timeout))
+
 private def onSignalKeyword := Parser.nonReservedSymbol "onSignal" (includeIdent := true)
 private def onTimerKeyword := Parser.nonReservedSymbol "onTimer" (includeIdent := true)
 private def onRequestKeyword := Parser.nonReservedSymbol "onRequest" (includeIdent := true)
@@ -462,6 +491,9 @@ scoped syntax onSignalKeyword str term:max "as" ident ":" term:max &"priority" t
   (&"when" ident)? "=>" "do" doSeq : workflowArm
 /-- Bind a request and the handle for its declared response family. -/
 scoped syntax onRequestKeyword str term:max "as" ident ":" term:max &"reply" ident term:max
+  &"priority" term:max (&"when" ident)? "=>" "do" doSeq : workflowArm
+/-- Receive the same protocol used by the outbound caller. -/
+scoped syntax onRequestKeyword str ident "as" ident &"reply" ident
   &"priority" term:max (&"when" ident)? "=>" "do" doSeq : workflowArm
 /-- An absolute deadline from the immutable input. -/
 scoped syntax onTimerKeyword str ident &"priority" term:max "=>" "do" doSeq : workflowArm
@@ -500,6 +532,11 @@ private def arm (a : TSyntax `workflowArm) : MacroM Term := withRef a do
     if ticket.getId == x.getId then Macro.throwErrorAt ticket "use a distinct reply handle"
     `(Workflow.Script.onRequest $id $p $contract $row $cases
       (fun $x $ticket => $(← script body)) $(← armGuard x flag))
+  | `(workflowArm| onRequest $id:str $spec:ident as $x:ident reply $ticket:ident
+      priority $p:term $[when $flag:ident]? => do $body:doSeq) => do
+    if ticket.getId == x.getId then Macro.throwErrorAt ticket "use a distinct reply handle"
+    `(Workflow.Script.onRequest $id $p ($spec).contract ($spec).row ($spec).responses
+      (fun $x $ticket => $(← script body)) $(← armGuard x flag) ($spec).valid)
   | `(workflowArm| onTimer $id:str $due:ident priority $p:term => do $body:doSeq) =>
     `(Workflow.Script.onTimer $id $p $(← key due) $(← script body))
   | _ => Macro.throwUnsupported
