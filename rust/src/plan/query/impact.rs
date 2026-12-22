@@ -297,6 +297,17 @@ mod tests {
     }
 
     #[test]
+    fn shared_physical_table_cannot_use_one_subjects_observed_fields() {
+        let (query, page, mut tables) = fixture(Expr::Entity(vec![2]), false);
+        assert!(matches!(
+            query.page_impact(&page, &tables)["items"],
+            Impact::Through { .. }
+        ));
+        tables[0].table = tables[1].table.clone();
+        assert_eq!(query.page_impact(&page, &tables)["items"], Impact::All);
+    }
+
+    #[test]
     fn all_owner_occurrences_must_prove_the_same_page() {
         let (mut q, page, tables) = fixture(Expr::Entity(vec![2]), false);
         let owner = q.sources.len() - 1;

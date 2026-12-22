@@ -202,6 +202,14 @@ pub struct PostgresDeployment {
 }
 
 impl PostgresDeployment {
+    /// Render the incremental capture upgrade for the admitted deployment.
+    /// Apply in a transaction against the matching pin while publication is stopped.
+    /// # Errors
+    /// Returns an error for deployments without incremental page capture.
+    pub fn page_capture_sql(&self) -> Result<String> {
+        super::cutover::capture_sql(&self.app, &self.binding)
+    }
+
     /// Admit the online conversion extension supplied by the trusted migration host.
     /// # Errors
     /// Reject missing conversion guarantees before serving any requests.

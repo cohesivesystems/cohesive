@@ -116,6 +116,29 @@ fn restrict(input: Select, route: &Impact, key: Expr) -> Select {
     }
 }
 
+// Snapshot reads and publication comparisons must agree on synthetic fields.
+fn stored_fields(e: &super::Entity) -> impl Iterator<Item = &String> {
+    e.fields
+        .0
+        .iter()
+        .map(|(n, _)| n)
+        .filter(|n| **n != e.identity && **n != e.partition)
+}
+
+/// Include every decoded field, even those used only for validation or ordering.
+/// Admission has already checked identical contracts across all occurrences.
+pub(crate) fn observed_fields<'a>(
+    app: &'a Application,
+    table: &'a ReadTable,
+) -> Check<BTreeSet<&'a String>> {
+    let entity = app
+        .queries()
+        .flat_map(|(_, q)| q.source_slots())
+        .find(|e| e.id == table.subject.id)
+        .ok_or("missing page input contract")?;
+    Ok(stored_fields(entity).chain(&table.keys).collect())
+}
+
 fn snapshot(
     q: &QueryPlan,
     tables: &[ReadTable],
@@ -169,13 +192,7 @@ fn snapshot(
             input = restrict(input, route, col("s", column));
         }
         let Some(t) = table else { continue };
-        let names: Vec<_> = e
-            .fields
-            .0
-            .iter()
-            .map(|(n, _)| n)
-            .filter(|n| **n != e.identity && **n != e.partition)
-            .collect();
+        let names: Vec<_> = stored_fields(e).collect();
         if names.iter().any(|name| !identifier(name)) || names.len() > 50 {
             return Err(format!("{}: invalid read table columns", e.id));
         }
@@ -508,4 +525,25 @@ pub(crate) fn stored_text(q: &QueryPlan, subject: &crate::plan::Target, column: 
             && s.partition != column
             && matches!(s.fields.resolve(column), Ok((_, Kind::Text)))
     })
+}
+
+#[cfg(test)]
+mod input_tests {
+    use super::*;
+    #[test]
+    fn stored_inputs_omit_only_synthetic_identity_and_partition() {
+        let fixture: serde_json::Value =
+            serde_json::from_str(include_str!("../query_vectors.json")).unwrap();
+        let model = fixture["queries"]["stats"]["model"].clone();
+        let query =
+            QueryPlan::prepare(serde_json::from_value(model).unwrap(), "test".into()).unwrap();
+        let source = query
+            .source_slots()
+            .find(|e| e.id == "example/reservation")
+            .unwrap();
+        assert_eq!(
+            stored_fields(source).collect::<Vec<_>>(),
+            ["orderId", "sku", "quantity", "released"]
+        );
+    }
 }

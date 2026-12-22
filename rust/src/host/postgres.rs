@@ -450,7 +450,12 @@ impl PostgresApplication {
                 .map_err(database)?;
         }
         if pin.get("pageImpact").is_some() {
-            sqlx::raw_sql(include_str!("postgres/impact.sql"))
+            let sql = cutover::capture_sql(
+                &self.app,
+                self.deployment.as_ref().ok_or("missing deployment")?,
+            )?;
+            // capture_sql quotes each table identifier and trigger literal via the SQL dialect.
+            sqlx::raw_sql(sqlx::AssertSqlSafe(sql.as_str()))
                 .execute(&mut *tx)
                 .await
                 .map_err(database)?;

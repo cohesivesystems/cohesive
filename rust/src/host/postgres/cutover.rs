@@ -92,6 +92,58 @@ pub(super) fn validate(app: &Application, b: &mut Binding) -> Result<()> {
     Ok(())
 }
 
+// The exact trigger argument is derived again at startup. Never accept an
+// operator-supplied subset of the columns the reader will observe.
+fn observed_route(app: &Application, binding: &Binding, name: &str) -> Result<Option<String>> {
+    use crate::plan::query::{impact::Impact, tables::observed_fields};
+    let Some(route) = binding
+        .page_impact
+        .as_ref()
+        .and_then(|routes| routes.get(name))
+    else {
+        return Ok(None);
+    };
+    if matches!(route, Impact::All) || binding.retained.has_inbox(name) {
+        return Ok(None);
+    }
+    let table = binding
+        .infrastructure
+        .read_tables
+        .iter()
+        .flatten()
+        .find(|t| t.table == name)
+        .ok_or("missing page source")?;
+    let mut input = json!(route);
+    input["fields"] = json!(observed_fields(app, table)?);
+    if let Some(scale) = &table.scaled {
+        input["scaled"] = json!(scale);
+    }
+    Ok(Some(input.to_string()))
+}
+
+pub(super) fn capture_sql(app: &Application, binding: &Binding) -> Result<String> {
+    let mut sql = include_str!("impact.sql").to_owned();
+    let routes = binding
+        .page_impact
+        .as_ref()
+        .ok_or("missing page impact plan")?;
+    for name in routes.keys() {
+        if let Some(argument) = observed_route(app, binding, name)? {
+            let table = crate::sql::Dialect::Postgres
+                .ddl_name(name)
+                .map_err(|e| e.to_string())?;
+            let literal = super::literal(&argument);
+            sql.push_str(&format!(
+                "
+                CREATE OR REPLACE TRIGGER cohesive_invalidate
+                AFTER INSERT OR UPDATE OR DELETE ON public.{table} FOR EACH ROW
+                EXECUTE FUNCTION cohesive.invalidate_related_pages({literal});"
+            ));
+        }
+    }
+    Ok(sql)
+}
+
 impl Publication {
     pub(super) fn new(port: u16, plan: PagePublication) -> Self {
         Self {
@@ -335,6 +387,15 @@ impl PostgresApplication {
             // An optimized trigger must use exactly the admitted scaled read.
             let scale =
                 route.and_then(|_| tables.iter().find(|t| t.table == name)?.scaled.as_ref());
+            let observed = if route.is_some() {
+                observed_route(
+                    &self.app,
+                    self.deployment.as_ref().ok_or("missing deployment")?,
+                    name,
+                )?
+            } else {
+                None
+            };
             let valid: bool = sqlx::query_scalar(
                 "SELECT count(*)=CASE WHEN $3 THEN 3 ELSE 2 END - ($7::boolean)::int
                  FROM pg_trigger t JOIN pg_class c ON c.oid=t.tgrelid
@@ -348,6 +409,7 @@ impl PostgresApplication {
                         AND t.tgfoid=to_regprocedure($5) AND (
                           t.tgargs=CASE WHEN $6::jsonb IS NULL THEN ''::bytea
                               ELSE convert_to($6::jsonb::text,'UTF8')||decode('00','hex') END
+                          OR t.tgargs=convert_to($9::text,'UTF8')||decode('00','hex')
                           OR ($8::jsonb IS NOT NULL AND t.tgargs=convert_to(
                               ($6::jsonb || jsonb_build_object('scaled',$8::jsonb))::text,'UTF8')
                               ||decode('00','hex'))))
@@ -365,6 +427,7 @@ impl PostgresApplication {
             .bind(ledger.map(|r| json!(r)).or_else(|| route.map(|r| json!(r))))
             .bind(inbox)
             .bind(scale.map(|s| json!(s)))
+            .bind(observed)
             .fetch_one(&mut **tx)
             .await
             .map_err(database)?;

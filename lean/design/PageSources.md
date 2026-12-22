@@ -4,9 +4,15 @@
 
 The normal PostgreSQL connection checks the reader profile. `connect_online` adds mandatory migration evidence from the host before a connection can serve legacy and precise writers together. The migration operator must explicitly choose this mode. Live qualification still checks source columns and capture. The host owns verification of writer hooks and backfill. A scaled reader alone cannot make those guarantees.
 
-For a selective PostgreSQL route, the trigger may skip the first fill of a missing precise column only when its value exactly equals the old scaled fallback and every other column is unchanged. It compares both row images after writer hooks run. Moves, actual quantity changes and subsequent overwrites still invalidate pages. Broad capture stays conservative. This optimization relies on the admitted scaled read being the only binding for this table.
+## Equivalent input changes
 
-After upgrading a physical read mapping, reapply `rust/src/host/postgres/impact.sql` in a transaction against the updated deployment while the publication host is stopped, then verify the binding before resuming. Existing conservative triggers remain valid. A trigger carrying a different scale from the admitted binding fails startup. This changes publication work only. Continue to enforce writer intent and validate migration progress independently.
+For a selective PostgreSQL page route, the query compiler supplies the fields decoded by the snapshot reader and the physical key columns. This includes inputs used for validation, ordering, filters and owner lookup. The adapter compares those inputs on both UPDATE images after writer hooks, before taking the epoch lock. A scaled field compares the effective value on each side using the precise column when present and the widened whole value times its factor otherwise.
+
+For example, a page reading quantity 1 as 1000 milli-units stays current if the first fill stores 1000, a scanner repeats 1, or an extra audit column changes. A scanner writing 1 over 375 milli-units must invalidate even when the prior scanner display was already 1. Changing a parent reference still dirties both owners. Inserts, deletes and truncation retain their existing capture. Multiple bindings, broad routes, inboxes and ledger capture retain their own policies.
+
+The guarantee concerns equal input rows. A projected change can leave a particular ranked page unchanged and still require evaluation. No analysis of final result equality is assumed. Other adapters need equivalent source images and comparison semantics before they can elide work.
+
+Initialization installs the derived plan. For an offline upgrade, load the target deployment, render `PostgresDeployment::page_capture_sql()` and apply the returned SQL in a transaction against the matching upgraded pin with publication stopped. Verify before resuming. The host accepts existing conservative and scale-only bindings. It rejects field lists or scaling rules that disagree with the deployment. Running `impact.sql` alone retains the standalone policy comparing all other columns. Keep writer intent and migration progress checks independent from publication.
 
 ## Standalone incremental pages
 

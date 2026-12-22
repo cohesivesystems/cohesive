@@ -27,18 +27,37 @@ DECLARE
     scale jsonb := route->'scaled';
     previous jsonb;
     current_row jsonb;
+    field_name text;
+    equivalent boolean;
 BEGIN
-    -- A first fill can materialize the exact fallback already visible to
-    -- every reader. Check both AFTER images before taking the epoch lock.
-    -- Never suppress moves, scanner overwrites or an actual fraction.
-    IF TG_OP='UPDATE' AND scale IS NOT NULL THEN
+    -- Compare the admitted snapshot, after writer hooks and before the epoch
+    -- lock. Old standalone bindings lack a field list and compare every column.
+    IF TG_OP='UPDATE' AND (route ? 'fields' OR scale IS NOT NULL) THEN
         previous := to_jsonb(OLD);
         current_row := to_jsonb(NEW);
-        IF previous->(scale->>'precise') = 'null'::jsonb
-           AND (current_row->>(scale->>'precise'))::bigint =
-               (previous->>(scale->>'field'))::bigint * (scale->>'factor')::bigint
-           AND previous - (scale->>'precise') = current_row - (scale->>'precise') THEN
-            RETURN NULL;
+        IF scale IS NOT NULL THEN
+            field_name := scale->>'field';
+            equivalent := COALESCE((previous->>(scale->>'precise'))::bigint,
+                (previous->>field_name)::bigint * (scale->>'factor')::bigint)
+                = COALESCE((current_row->>(scale->>'precise'))::bigint,
+                (current_row->>field_name)::bigint * (scale->>'factor')::bigint);
+        ELSE
+            equivalent := true;
+        END IF;
+        IF equivalent THEN
+            IF route ? 'fields' THEN
+                FOR field_name IN SELECT jsonb_array_elements_text(route->'fields') LOOP
+                    CONTINUE WHEN field_name = scale->>'field';
+                    IF previous->field_name IS DISTINCT FROM current_row->field_name THEN
+                        equivalent := false;
+                        EXIT;
+                    END IF;
+                END LOOP;
+            ELSE
+                equivalent := previous - (scale->>'precise') - (scale->>'field')
+                    = current_row - (scale->>'precise') - (scale->>'field');
+            END IF;
+            IF equivalent THEN RETURN NULL; END IF;
         END IF;
     END IF;
     UPDATE cohesive.page_epoch SET epoch=epoch+1 RETURNING epoch INTO STRICT changed;
