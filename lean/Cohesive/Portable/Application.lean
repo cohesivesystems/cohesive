@@ -449,6 +449,7 @@ inductive Workflow.Body : Shape → EnumSchema → Type where
   /-- Keep the local child definition for exact link checking. Only the
   partition instruction survives lowering. -/
   | partitionWork {params : Schema} {out : EnumSchema} (entry : Body params.shape out)
+      (labels : List String) (block : Fin labels.length → Body params.shape out)
       (work : IR.Process.Partitions) (completed failed : IR.Process.Continuation) : Body input result
   /-- Complete one iteration. Legal only in a row action. -/
   | advance : Body input result

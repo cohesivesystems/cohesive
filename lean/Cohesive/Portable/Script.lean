@@ -311,8 +311,10 @@ def forEachPartition (items : Collection row)
     (limits : WorkLimits) (failure : PartitionFailure) (otherwise : Case r)
     (capacity : Option (Path row text) := none)
     (_ : items.predicate.isNone = true := by rfl)
-    (_ : (child.continuations.isEmpty && child.atomicIsolation?.isNone &&
-      child.durability == .optional && child.recovery == .ephemeral && child.finalizer.isNone) = true :=
+    (_ : (child.atomicIsolation?.isNone && child.finalizer.isNone &&
+      (if child.continuations.isEmpty then
+        child.durability == .optional && child.recovery == .ephemeral
+       else child.durability == .required && child.recovery != .restartAttempt)) = true :=
         by decide) : Script i r Unit :=
   ⟨fun k label => do
     let yes ← edge (k ()) (label ++ "_completed")
@@ -327,7 +329,9 @@ def forEachPartition (items : Collection row)
       payload := ⟨name, payload.fields⟩
       limits, failure
       capacity := capacity.map fun p => ⟨name, p.segments⟩ }
-    return (label, .partitionWork (params := params) child.body work yes no)⟩
+    let blocks := child.continuations.mergeSort (fun a b => a.1 ≤ b.1)
+    return (label, .partitionWork (params := params) child.body
+      (blocks.map Prod.fst) (fun i => (blocks[i.val]'(by simpa using i.isLt)).2) work yes no)⟩
 
 /-- Issue a request. Only acceptance supplies a receipt to the next statement. -/
 def issue (spec : Request) (refusal : Case r) (binding : Option String := none) : Script i r (Receipt spec.receipt) :=

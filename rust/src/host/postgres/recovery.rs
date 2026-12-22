@@ -3,6 +3,8 @@
 //! deployment pin determine every task address. The journal retains task decisions and
 //! confirmed external outcomes. Progress is durable before the interpreter moves
 //! beyond an unscoped task or an entire transaction block.
+#[cfg(unix)]
+mod children;
 use super::{
     Action, Execution, Json, PgPool, Postgres, PostgresApplication, Result, TaskError, TaskResult,
     Transaction, database, object,
@@ -363,10 +365,12 @@ impl PostgresApplication {
                     return Err("deadline must be positive and within 24 hours".into());
                 }
             }
-            let used: i64 = sqlx::query_scalar("SELECT count(*) FROM cohesive.invocations")
-                .fetch_one(&mut *tx)
-                .await
-                .map_err(database)?;
+            let used: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM cohesive.invocations WHERE request_id<>''",
+            )
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(database)?;
             if used as u64 >= capacity {
                 Admission::Full
             } else {
@@ -404,7 +408,7 @@ impl PostgresApplication {
             return Err("expected durable admission".into());
         }
         let row: Option<(Option<String>, bool)> =
-            sqlx::query_as("SELECT outcome, failed FROM cohesive.invocations WHERE instance=$1 AND ($2::text IS NULL OR workflow=$2)")
+            sqlx::query_as("SELECT outcome, failed FROM cohesive.invocations WHERE instance=$1 AND request_id<>'' AND ($2::text IS NULL OR workflow=$2)")
                 .bind(instance)
                 .bind(binding)
                 .fetch_optional(&self.pool)
@@ -487,6 +491,10 @@ impl PostgresApplication {
         match activation {
             // The committed round itself is the checkpoint. No external wait.
             Ok(Activation::Yield) => Ok(None),
+            Ok(Activation::Children(round)) => {
+                Box::pin(self.drive_children(instance, replay, &round)).await?;
+                Ok(None)
+            }
             Ok(Activation::Repeat(checkpoint)) => {
                 if position() < replay.saved.len() {
                     return Err(TaskError::Deferred(
@@ -585,10 +593,19 @@ impl PostgresApplication {
             {
                 return Ok(true);
             }
-            "SELECT instance,workflow,input,history FROM cohesive.invocations i
-             WHERE outcome IS NULL AND NOT failed AND NOT EXISTS
-             (SELECT FROM cohesive.effect_outbox q WHERE q.instance=i.instance AND ordinal=0 AND NOT done)
-             ORDER BY arrival LIMIT 1"
+            if self
+                .app
+                .ops
+                .iter()
+                .any(|op| matches!(&op.action,Action::Workflow(w) if w.owns_partitions))
+            {
+                include_str!("recovery/runnable.sql")
+            } else {
+                "SELECT instance,workflow,input,history FROM cohesive.invocations i
+                 WHERE outcome IS NULL AND NOT failed AND NOT EXISTS
+                 (SELECT FROM cohesive.effect_outbox q WHERE q.instance=i.instance AND ordinal=0 AND NOT done)
+                 ORDER BY arrival LIMIT 1"
+            }
         } else {
             select
         };

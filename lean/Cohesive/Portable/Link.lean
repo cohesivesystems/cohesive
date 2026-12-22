@@ -395,10 +395,15 @@ private def flow (symbols : Symbols) (scope : Scope) :
         throw s!"invalid fork branch '{branch.id}'"
       linked := linked.push ⟨branch.id, branch.capacity, ← branch.tasks.mapM (task symbols)⟩
     return .fork linked.toList limits policy (← flow symbols scope yes) (← flow symbols scope no)
-  | .partitionWork (params := params) (out := out) entry work completed failed => do
+  | .partitionWork (params := params) (out := out) entry labels block work completed failed => do
     let (child, uses) ← ofExcept ((flow symbols {} entry).run {})
     unless uses.children.isEmpty do throw "nested partition child"
-    let model ← ofExcept (definition params out child [] .optional .ephemeral none)
+    let blocks ← (List.finRange labels.length).mapM fun i => do
+      let (body, usage) ← ofExcept ((flow symbols {} (block i)).run {})
+      unless usage.children.isEmpty do throw "nested partition child"
+      pure (labels[i], body)
+    let durability := if labels.isEmpty then IR.Process.WorkflowDurability.optional else .required
+    let model ← ofExcept (definition params out child blocks durability .ephemeral none)
     let expected : Symbol := ⟨work.child.process, .workflow model⟩
     modify fun s => {s with children := expected :: s.children}
     linkEffect input scope (.forEachPartition work completed failed)

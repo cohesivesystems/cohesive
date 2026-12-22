@@ -48,3 +48,16 @@ CREATE TRIGGER enqueue_effects AFTER INSERT ON cohesive.receipts
 FOR EACH ROW WHEN (NEW.decision->'applied'='true'::jsonb
     AND jsonb_typeof(NEW.decision->'emissions')='array')
 EXECUTE FUNCTION cohesive.enqueue_effects();
+
+-- A partition child is a private invocation. Its parent owns admission,
+-- the stable receipt slot and the decision to cancel an outstanding wait.
+CREATE TABLE IF NOT EXISTS cohesive.partition_children (
+    owner text COLLATE "C" NOT NULL REFERENCES cohesive.invocations(instance),
+    slot bigint NOT NULL,
+    child text COLLATE "C" UNIQUE NOT NULL REFERENCES cohesive.invocations(instance),
+    progress text COLLATE "C" NOT NULL,
+    history_index bigint NOT NULL,
+    stop_on text,
+    cancelled boolean NOT NULL DEFAULT false,
+    PRIMARY KEY(owner,slot)
+);

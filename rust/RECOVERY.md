@@ -462,21 +462,48 @@ invocation before any child starts. A business rejection takes the authored
 failure continuation.
 
 * Declare 1–64 items, positive starts and parallelism bounded by the item
-  limit, at most eight concurrent commands and minimum parallelism one.
+  limit, at most eight active children and minimum parallelism one.
   Capacity limits apply within this group. Every selected domain must have
   a positive declared limit.
 * Sort by ordinal UTF-16 progress key as in C#. Each activation starts at
   most one fresh round per group, bounded by both starts and parallelism.
   Skip saturated domains and conflicting entity keys when filling the round.
-* Each child is one local transition with a return and a failure exit.
-  The process reference pins the local contract. Each sorted position owns
-  a distinct command receipt slot. The parent records the round decisions
-  together. Replay validates the slots and skips recorded rounds. After an
-  interruption before recording a round, committed commands reuse receipts.
-* `awaitAll` continues after a rejection. `failFast` stops after the first
-  round containing a rejection. Started commands drain and earlier commits
-  stand. Detached children, child waits and mid-command cancellation are
-  unsupported.
+* The parent records all decisions for a round together. Replay validates
+  the slots and skips recorded rounds. The single-transition profile runs
+  local commands concurrently, drains the round and reuses each command's
+  receipt after an interruption.
+
+### Parent-owned children
+
+The `reviewAll` and `reviewFast` examples use a durable child with its own
+continuations. Each child waits for approval before reserving stock. The
+child must declare one return case and one authored failure case. Lean
+checks the complete definition including continuation bodies. The native
+adapter rejects nested partition work, transaction scopes, detached
+ownership, replacement attempts and cancellation finalizers.
+
+Install the effect policy before admission. This creates
+`cohesive.partition_children`. Registration commits the entire round
+before executing its first child. Each private invocation has a stable ID,
+input, journal, receipt namespace and outbox. Public admission counts only
+parents. Child count is bounded by the declared item limits. A deadline
+more than 24 hours ahead fails registration before any child starts.
+
+The dispatcher advances runnable children in progress order. Multiple
+children can be suspended at once. The parent sleeps when every unfinished
+child is waiting. A waiting child holds its slot until the round settles.
+Use `partition_children(parent)` to look up live progress keys and child
+IDs, then use the child's ID with `signal_registration` and `deliver_signal`.
+A registration cannot deliver a signal to another child.
+
+With `awaitAll`, an authored failure leaves siblings running. With
+`failFast`, the first recorded rejection stops further starts. Closing
+pending sibling registrations and recording the parent decisions share a
+transaction. Engine faults fail the parent and close outstanding siblings
+under either policy. Cancellation is cooperative. It prevents future
+continuations and rejects late completions. It cannot revoke an external
+action already taken by a worker. Committed writes and their emissions
+remain durable. There is no public parent cancellation endpoint.
 
 Run on a fresh PostgreSQL 17 database with `COHESIVE_STORAGE_TEST_URL` set.
 
@@ -484,6 +511,8 @@ Run on a fresh PostgreSQL 17 database with `COHESIVE_STORAGE_TEST_URL` set.
 export COHESIVE_STORAGE_TEST_MODEL="$(mktemp -d)/partitions.cohesive"
 (cd lean && lake build Examples.DurablePartitions && ../rust/target/debug/cohesive deployment Examples/DurablePartitions.lean "$COHESIVE_STORAGE_TEST_MODEL")
 (cd rust && cargo test --locked --features databases --lib live_captured_partitions -- --ignored)
+# Point COHESIVE_STORAGE_TEST_URL at another fresh database before the next test.
+(cd rust && cargo test --locked --features databases --lib live_owned_partitions -- --ignored)
 ```
 
 ## Bounded iteration

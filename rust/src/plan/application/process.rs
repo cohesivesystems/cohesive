@@ -7,6 +7,8 @@ use environment::{Environment, Formula, Operand, Projection};
 mod correction;
 mod joins;
 mod partitions;
+#[cfg(all(feature = "databases", unix))]
+pub(crate) use partitions::ChildRound;
 mod recurrence;
 mod reply;
 use joins::RoundPolicy;
@@ -240,6 +242,8 @@ enum Node {
 pub(crate) struct Prepared {
     // Parent-owned partition jobs cannot bypass independent admission.
     requires_admission: bool,
+    #[cfg_attr(not(all(feature = "databases", unix)), allow(dead_code))]
+    pub(crate) owns_partitions: bool,
     correction: Option<Correction>,
     pub(crate) durable_forks: bool,
     // A singleton tail has its own argument layout and local step indices.
@@ -279,6 +283,7 @@ struct Compiler<'a> {
     saga: bool,
     external: bool,
     durable: bool,
+    owns_partitions: bool,
     durable_forks: bool,
     steps: Vec<Step>,
     outcomes: BTreeSet<String>,
@@ -296,6 +301,7 @@ impl<'a> Compiler<'a> {
             saga: false,
             external: false,
             durable: false,
+            owns_partitions: false,
             durable_forks: false,
             bindings: BTreeMap::new(),
             steps: vec![],
@@ -522,6 +528,7 @@ impl<'a> Compiler<'a> {
         self.can_fail |= child.can_fail;
         Ok(Box::new(Prepared {
             requires_admission: false,
+            owns_partitions: false,
             correction: None,
             durable_forks: false,
             receipt_base: if scope == Scope::Singleton {
@@ -720,6 +727,7 @@ impl<'a> Compiler<'a> {
                 self.external = true;
                 self.durable_forks = true;
                 let plan = partitions::Plan::compile(self.linker, *work, completed, failed)?;
+                self.owns_partitions |= plan.resumable;
                 return Ok(Node::External(Box::new(External::Partitions(Box::new(
                     plan,
                 )))));
@@ -1009,6 +1017,7 @@ impl Process {
             return Err("saga requires durable admission".into());
         }
         let Compiler {
+            owns_partitions,
             durable_forks,
             steps,
             can_fail,
@@ -1020,6 +1029,7 @@ impl Process {
         }
         let mut program = Prepared {
             requires_admission: self.durability.is_some(),
+            owns_partitions,
             durable_forks,
             correction: None,
             receipt_base: 0,

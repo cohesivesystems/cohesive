@@ -368,13 +368,16 @@ impl<'a> Request<'a> {
             let work = match effect {
                 External::Transfer(_) => unreachable!("local transfer handled by walk"),
                 External::Partitions(plan) => {
-                    let Some(target) = plan
+                    match plan
                         .run(app, frame.results.row(), apply, invalid, &journal)
                         .await?
-                    else {
-                        return Ok(Activation::Yield);
-                    };
-                    node = &self.program.blocks[target];
+                    {
+                        partitions::Next::Yield => return Ok(Activation::Yield),
+                        partitions::Next::Children(round) => {
+                            return Ok(Activation::Children(round));
+                        }
+                        partitions::Next::Continue(target) => node = &self.program.blocks[target],
+                    }
                     continue;
                 }
                 External::Repeat(plan) => {
@@ -544,6 +547,7 @@ impl<'a> Request<'a> {
 
 #[cfg(all(feature = "databases", unix))]
 pub(crate) enum Activation<'a> {
+    Children(Box<ChildRound>),
     Yield,
     Repeat(Json),
     Finished((&'a str, bool)),

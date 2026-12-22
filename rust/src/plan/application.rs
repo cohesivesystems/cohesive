@@ -14,7 +14,7 @@ pub(crate) use process::Work;
 #[cfg(feature = "host")]
 pub(super) use process::dependencies as workflow_dependencies;
 #[cfg(all(feature = "databases", unix))]
-pub(crate) use process::{Activation, MAX_BLOCKS, Saved, Serial};
+pub(crate) use process::{Activation, ChildRound, MAX_BLOCKS, Saved, Serial};
 #[cfg(feature = "databases")]
 pub(crate) use process::{StepExecutor, TransactionEnd};
 #[cfg(feature = "host")]
@@ -521,6 +521,7 @@ impl Application {
                 (
                     scope(target) == Scope::Coordinator,
                     body.durability.is_some(),
+                    body.owns_partitions(),
                 )
             });
             for (target, body) in workflows {

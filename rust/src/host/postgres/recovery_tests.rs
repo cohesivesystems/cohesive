@@ -2035,3 +2035,169 @@ async fn live_captured_partitions() {
             .unwrap();
     assert_eq!(stock, vec![json!(2), json!(3), json!(2)]);
 }
+
+#[tokio::test]
+#[ignore = "requires DurablePartitions and isolated PostgreSQL"]
+async fn live_owned_partitions() {
+    use super::saga_tests::{history, result};
+    let url = std::env::var("COHESIVE_STORAGE_TEST_URL").unwrap();
+    let bytes = std::fs::read(std::env::var("COHESIVE_STORAGE_TEST_MODEL").unwrap()).unwrap();
+    let open = || {
+        PostgresDeployment::load(&bytes)
+            .unwrap()
+            .connect(&url)
+            .unwrap()
+    };
+    let mut db = open();
+    db.initialize_json(br#"{"orders":[],"inventory":[{"sku":"A","available":5},{"sku":"B","available":5},{"sku":"C","available":5}],"reservations":[]}"#).await.unwrap();
+    db.install_effects(br#"{"maxAttempts":1,"initialDelayMs":1,"maxDelayMs":1,"retryable":[]}"#)
+        .await
+        .unwrap();
+    let mut tx = db.pool.begin().await.unwrap();
+    let now = super::waits::now_ms(&mut tx).await.unwrap();
+    tx.rollback().await.unwrap();
+    let contract = ("partitions/confirmed", 1);
+    for key in ["invalid", "timeout", "fast", "all", "ok"] {
+        while let Some(event) = db.claim_effect(30000).await.unwrap() {
+            db.complete_effect(&event, crate::EffectResult::Published)
+                .await
+                .unwrap();
+        }
+        let endpoint = if matches!(key, "fast" | "timeout") {
+            "reviewFast"
+        } else {
+            "reviewAll"
+        };
+        let Admission::Accepted(id) = db
+            .admit_workflow(endpoint, key, json!({"sku":"A"}))
+            .await
+            .unwrap()
+        else {
+            panic!()
+        };
+        assert!(db.dispatch_pending().await.unwrap());
+        let lease = db.claim_effect(30000).await.unwrap().unwrap();
+        let lines = ["C", "A", "B"].map(|sku| {
+            let due = if key == "timeout" && sku == "A" {
+                now - 1
+            } else if key == "invalid" && sku == "C" {
+                now + 90_000_000
+            } else {
+                now + 120_000
+            };
+            let units = if sku == "A" && key != "ok" { 100 } else { 1 };
+            json!({"id":sku,"line":{"sku":sku,"units":units,"dueAt":due}})
+        });
+        db.complete_effect(
+            &lease,
+            crate::EffectResult::Replied {
+                receipt: key.into(),
+                value: json!({"lines":lines}),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(db.dispatch_pending().await.unwrap());
+        let jobs = db.partition_children(&id).await.unwrap();
+        if key == "invalid" {
+            assert!(jobs.is_empty());
+            assert!(matches!(
+                db.workflow_status(&id).await.unwrap(),
+                Some(WorkflowStatus::Failed)
+            ));
+            continue;
+        }
+        assert_eq!(
+            jobs.iter().map(|j| j.0.as_str()).collect::<Vec<_>>(),
+            ["A", "B"]
+        );
+        if key == "timeout" {
+            assert!(db.dispatch_pending().await.unwrap());
+            assert!(db.partition_children(&id).await.unwrap().is_empty());
+            assert!(db.dispatch_pending().await.unwrap());
+            result(&db, &id, "Declined").await;
+            continue;
+        }
+        assert!(!db.dispatch_pending().await.unwrap());
+        let a = &jobs[0].1;
+        let b = &jobs[1].1;
+        let first = db.signal_registration(a).await.unwrap().unwrap();
+        let second = db.signal_registration(b).await.unwrap().unwrap();
+        assert!(
+            db.deliver_signal(a, &second.registration, contract, "wrong")
+                .await
+                .is_err()
+        );
+        db.pool.close().await;
+        db = open();
+        assert_eq!(db.partition_children(&id).await.unwrap(), jobs);
+        db.deliver_signal(a, &first.registration, contract, "first")
+            .await
+            .unwrap();
+        // Interrupt after the child command, first before its exit and then
+        // before the parent's fail-fast closure. Neither can rerun the write.
+        if key == "ok" || key == "fast" {
+            let guard = if key == "ok" {
+                "ALTER TABLE cohesive.invocations ADD CONSTRAINT interrupted CHECK (request_id<>'' OR outcome IS NULL) NOT VALID"
+            } else {
+                "ALTER TABLE cohesive.invocations ADD CONSTRAINT interrupted CHECK (request_id='' OR jsonb_array_length(history)=0) NOT VALID"
+            };
+            sqlx::query(guard).execute(&db.pool).await.unwrap();
+            assert!(db.dispatch_pending().await.unwrap_err().contains("23514"));
+            assert_eq!(history(&db, a).await.as_array().unwrap().len(), 1);
+            assert_eq!(history(&db, &id).await, json!([]));
+            sqlx::query("ALTER TABLE cohesive.invocations DROP CONSTRAINT interrupted")
+                .execute(&db.pool)
+                .await
+                .unwrap();
+            db.pool.close().await;
+            db = open();
+        }
+        assert!(db.dispatch_pending().await.unwrap());
+        if key == "fast" {
+            assert!(db.partition_children(&id).await.unwrap().is_empty());
+            assert!(
+                db.deliver_signal(b, &second.registration, contract, "late")
+                    .await
+                    .is_err()
+            );
+            let cancelled: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM cohesive.partition_children WHERE owner=$1 AND cancelled",
+            )
+            .bind(&id)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+            assert_eq!(cancelled, 1);
+        } else {
+            assert_eq!(history(&db, &id).await, json!([]));
+            assert!(!db.dispatch_pending().await.unwrap());
+            db.pool.close().await;
+            db = open();
+            db.deliver_signal(b, &second.registration, contract, "second")
+                .await
+                .unwrap();
+            assert!(db.dispatch_pending().await.unwrap());
+            assert_eq!(history(&db, &id).await.as_array().unwrap().len(), 2);
+            assert!(db.dispatch_pending().await.unwrap());
+            let rest = db.partition_children(&id).await.unwrap();
+            assert_eq!(rest.len(), 1);
+            assert_eq!(rest[0].0, "C");
+            let c = &rest[0].1;
+            let last = db.signal_registration(c).await.unwrap().unwrap();
+            db.deliver_signal(c, &last.registration, contract, "third")
+                .await
+                .unwrap();
+            assert!(db.dispatch_pending().await.unwrap());
+        }
+        assert!(db.dispatch_pending().await.unwrap());
+        result(&db, &id, if key == "ok" { "Complete" } else { "Declined" }).await;
+        assert!(!db.dispatch_pending().await.unwrap());
+    }
+    let stock: Vec<Json> =
+        sqlx::query_scalar("SELECT body->'available' FROM cohesive.entities ORDER BY key")
+            .fetch_all(&db.pool)
+            .await
+            .unwrap();
+    assert_eq!(stock, vec![json!(4), json!(3), json!(3)]);
+}

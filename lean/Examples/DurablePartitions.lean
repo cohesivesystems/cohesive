@@ -35,17 +35,46 @@ def reserve (name : String) (failure : IR.Process.PartitionFailure) : Workflow I
       failure (Result.member "declined") (some (path% warehouse))
     return Result.member "complete"
 
+/-- Each reservation waits for its own approval. Only the confirmed
+continuation may issue the command. -/
+def Approval := shape { sku : text, units : integer, dueAt : integer }
+def ApprovalLine := shape { id : text, line : object Approval }
+def ApprovalReply := shape { lines : collection ApprovalLine }
+def confirmed : IR.Process.Ref := ⟨"partitions/confirmed", 1⟩
+
+def approve : Workflow Approval ChildResult :=
+  workflow "partitions/approve" 1 fun item => do
+    await confirmed until item.dueAt retainMs 60000 else fail .unavailable
+    require call takeStock(item.sku) { quantity := item.units } else abort .unavailable
+    return .reserved
+
+def owned := { approve with durability := .required }
+def reviewRequest := { inspect with contract := ⟨"partitions/review", 1⟩ }
+def review (name : String) (failure : IR.Process.PartitionFailure) : Workflow Input Result :=
+  Workflow.Script.workflowOf name 1 location% do
+    let response ← requestRecord reviewRequest
+      ApprovalReply else fail .refused
+    Workflow.Script.forEachPartition (collection% response.lines) (path% id) owned
+      (.field (path% line)) (ChildResult.member "reserved") (ChildResult.member "unavailable")
+      { maximumItems := 8, maximumStartsPerActivation := 2, maximumParallelism := 2 }
+      failure (Result.member "declined")
+    return Result.member "complete"
+
+def reviewAll := { review "partitions/review-all" .awaitAll with durability := .required }
+def reviewFast := { review "partitions/review-fast" .failFast with durability := .required }
+
 def durable := { reserve "partitions/reserve" .awaitAll with durability := .required }
 def fast := { reserve "partitions/fast" .failFast with durability := .required }
 def api : Api where
   name := "partitions"
-  endpoints := [.jsonLines "reserveQuote" durable, .jsonLines "reserveFast" fast]
+  endpoints := [.jsonLines "reserveQuote" durable, .jsonLines "reserveFast" fast,
+    .jsonLines "reviewAll" reviewAll, .jsonLines "reviewFast" reviewFast]
 def app : Application := { service with
-  id := "partitions/service", revision := 4, workflows := [reserveLine, durable, fast], apis := [api] }
+  id := "partitions/service", revision := 5, workflows := [reserveLine, durable, fast, reviewAll, reviewFast, owned], apis := [api] }
 
 def deployment := realize app { localInfra with
   id := "partitions/deployment"
-  revision := 3
+  revision := 4
   processes := .postgres database
   admission := { capacity := 100 } }
 
@@ -57,8 +86,8 @@ private def changed : Workflow OrderLine ChildResult :=
     require call putBack(item.sku) { quantity := item.units } else abort .unavailable
     return .reserved
 
-#guard !({ app with workflows := [durable, fast, changed] } : Application).checkLinks.isOk
-#guard ({ app with workflows := [durable, fast, reserveLine] } : Application).checkLinks.isOk
+#guard !({ app with workflows := [durable, fast, changed, owned, reviewAll, reviewFast] } : Application).checkLinks.isOk
+#guard ({ app with workflows := [durable, fast, reserveLine, owned, reviewAll, reviewFast] } : Application).checkLinks.isOk
 end PartitionedStock
 
 def main : IO Unit := PartitionedStock.deployment.exportVerified

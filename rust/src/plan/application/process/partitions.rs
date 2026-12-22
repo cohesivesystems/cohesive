@@ -22,8 +22,46 @@ pub(super) struct Plan {
     operation: usize,
     input: Shape,
     paths: OnceLock<Paths>,
+    pub(super) resumable: bool,
     pub completed: String,
     pub failed: String,
+}
+
+impl Process {
+    // Durable children can themselves own serial continuations. Link leaf
+    // workflows before callers even when both require persistent storage.
+    pub(in crate::plan::application) fn owns_partitions(&self) -> bool {
+        fn owns(flow: &Flow) -> bool {
+            match flow {
+                Flow::ForEachPartition { .. } => true,
+                Flow::Perform(_, a, b)
+                | Flow::Choice(_, a, b)
+                | Flow::BoundChoice(_, a, b)
+                | Flow::Match(_, _, a, b) => owns(a) || owns(b),
+                Flow::Fork { join, .. } => owns(&join.yes) || owns(&join.no),
+                _ => false,
+            }
+        }
+        owns(&self.entry) || self.continuations.iter().any(|(_, body)| owns(body))
+    }
+}
+
+#[cfg(all(feature = "databases", unix))]
+pub(crate) struct ChildRound {
+    pub operation: usize,
+    pub target: String,
+    pub returned: String,
+    pub failed: String,
+    pub fail_fast: bool,
+    pub jobs: Vec<(usize, String, Object)>,
+    pub deadline: Option<i64>,
+}
+
+#[cfg(all(feature = "databases", unix))]
+pub(super) enum Next<'a> {
+    Continue(&'a str),
+    Yield,
+    Children(Box<ChildRound>),
 }
 
 impl Plan {
@@ -70,29 +108,58 @@ impl Plan {
         let Action::Workflow(program) = &linker.ops[operation].action else {
             return Err("expected partition workflow".into());
         };
-        let Node::Decide(Test::Task(0), yes, no) = &program.entry else {
-            return Err("expected single-command partition child".into());
-        };
-        if program.requires_admission
-            || program.steps.len() != 1
-            || program.validation.is_some()
+        if program.validation.is_some()
             || program.atomic_isolation.is_some()
-            || !program.blocks.is_empty()
-            || !matches!(
-                linker.ops[program.steps[0].operation].action,
-                Action::Command(_)
-            )
-            || !matches!(yes.as_ref(), Node::Exit { failed: false, outcome } if outcome == &child.returned)
-            || !matches!(no.as_ref(), Node::Exit { failed: true, outcome } if outcome == &child.failed)
+            || !program.scopes.is_empty()
         {
-            return Err(
-                "partition child requires one local command and matching return/failure exits"
-                    .into(),
-            );
+            return Err("unsupported partition child input or transaction".into());
+        }
+        if program.requires_admission {
+            if program.blocks.is_empty()
+                || program.outcomes.len() != 2
+                || !program.outcomes.contains(&child.returned)
+                || !program.outcomes.contains(&child.failed)
+            {
+                return Err("expected resumable child with two declared exits".into());
+            }
+            let mut nodes = vec![&program.entry];
+            nodes.extend(program.blocks.values());
+            while let Some(node) = nodes.pop() {
+                match node {
+                    Node::Decide(_, yes, no) => nodes.extend([yes.as_ref(), no.as_ref()]),
+                    Node::External(effect)
+                        if !matches!(effect.as_ref(), External::Partitions(_)) => {}
+                    Node::Exit {
+                        outcome,
+                        failed: true,
+                    } if outcome == &child.failed => {}
+                    Node::Exit {
+                        outcome,
+                        failed: false,
+                    } if outcome == &child.returned => {}
+                    _ => return Err("nested partition or incompatible child exit".into()),
+                }
+            }
+        } else {
+            let Node::Decide(Test::Task(0), yes, no) = &program.entry else {
+                return Err("expected single-command partition child".into());
+            };
+            if program.steps.len() != 1
+                || !program.blocks.is_empty()
+                || !matches!(
+                    linker.ops[program.steps[0].operation].action,
+                    Action::Command(_)
+                )
+                || !matches!(yes.as_ref(), Node::Exit { failed: false, outcome } if outcome == &child.returned)
+                || !matches!(no.as_ref(), Node::Exit { failed: true, outcome } if outcome == &child.failed)
+            {
+                return Err("invalid local partition child".into());
+            }
         }
         Ok(Self {
             work,
             operation,
+            resumable: program.requires_admission,
             input: program.input.clone(),
             paths: OnceLock::new(),
             completed: completed.target,
@@ -152,14 +219,12 @@ impl Plan {
         apply: &impl StepExecutor<E>,
         invalid: &(impl Fn(String) -> E + Sync),
         journal: &Serial<'_>,
-    ) -> Result<Option<&str>, E> {
+    ) -> Result<Next<'_>, E> {
         use crate::plan::{codec::process::PartitionFailure, expressions::Read};
         let paths = self.paths.get().expect("linked partitions");
         let Action::Workflow(child) = &app.ops[self.operation].action else {
             unreachable!()
         };
-        let step = &child.steps[0];
-        let key = step.key.expect("command subject");
         let limits = &self.work.limits;
         // Bind and validate every command before scheduling even the first.
         let register = || -> Check<_> {
@@ -200,7 +265,9 @@ impl Plan {
                     };
                     fields
                 };
-                jobs.push((id, domain, child.bind_row(app, payload.clone())?));
+                let request = child.bind_row(app, payload.clone())?;
+                let deadline = request.last_deadline()?;
+                jobs.push((id, domain, request, deadline));
             }
             jobs.sort_by(|a, b| a.0.encode_utf16().cmp(b.0.encode_utf16()));
             Ok(jobs)
@@ -217,16 +284,19 @@ impl Plan {
             let mut slots = Vec::new();
             // Even across domains, never race writes to the same subject.
             pending.retain(|&i| {
-                let (_, domain, request) = &jobs[i];
+                let (_, domain, request, _) = &jobs[i];
                 if slots.len() == width
                     || domain.is_some_and(|d| remaining[d] == 0)
-                    || !subjects.insert(request.key(key))
+                    || request
+                        .subjects(app)
+                        .any(|subject| subjects.contains(&subject))
                 {
                     return true;
                 }
                 if let Some(d) = domain {
                     remaining[*d] -= 1;
                 }
+                subjects.extend(request.subjects(app));
                 slots.push(paths.base + i);
                 false
             });
@@ -234,8 +304,37 @@ impl Plan {
             if fresh && !journal.saved.is_empty() {
                 return Err(invalid("effect past missing partition round".into()));
             }
+            if fresh && self.resumable {
+                let protocol = &self.work.child;
+                return Ok(Next::Children(Box::new(ChildRound {
+                    operation: self.operation,
+                    target: protocol.process.id.clone(),
+                    returned: protocol.returned.clone(),
+                    failed: protocol.failed.clone(),
+                    fail_fast: self.work.failure == PartitionFailure::FailFast,
+                    deadline: jobs.iter().filter_map(|job| job.3).max(),
+                    jobs: slots
+                        .into_iter()
+                        .map(|slot| {
+                            let (id, _, request, _) = &jobs[slot - paths.base];
+                            (
+                                slot,
+                                (*id).clone(),
+                                child.input.normalized(request.input.clone()),
+                            )
+                        })
+                        .collect(),
+                })));
+            }
             let decisions = apply
                 .round(&slots, async {
+                    // Only a fresh local round polls this future. Owned
+                    // children reach this point solely on journal replay.
+                    if self.resumable {
+                        return Err(invalid("missing owned child round".into()));
+                    }
+                    let step = &child.steps[0];
+                    let key = step.key.expect("command subject");
                     futures_util::future::join_all(slots.iter().map(|&slot| {
                         let request = &jobs[slot - paths.base].2;
                         apply.invoke(slot, step.operation, request.key(key), request.payload(0))
@@ -250,10 +349,10 @@ impl Plan {
                 break;
             }
             if fresh && !pending.is_empty() {
-                return Ok(None);
+                return Ok(Next::Yield);
             }
         }
-        Ok(Some(if failed {
+        Ok(Next::Continue(if failed {
             &self.failed
         } else {
             &self.completed
