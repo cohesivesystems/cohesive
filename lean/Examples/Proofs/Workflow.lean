@@ -165,6 +165,10 @@ def instructions : List (IR.Process.Effect × Nat) :=
         { caseId := "refused", next := { target := "no", output := some ⟨"reason", delivered⟩ },
           reply? := some [("retry", .flag)] } ], 3),
     (.reply delivered "delivery" {} next, 1),
+    (.invokeOwned delivered shipment.contract ⟨"done", "bad", "stop", "late"⟩ .propagate [] 1000 [
+      { caseId := "done", next := {next with output := some ⟨"result", delivered⟩} },
+      { caseId := "bad", next := {next with output := some ⟨"error", ⟨"process/childFailure", 1⟩⟩} },
+      { caseId := "stop", next }, { caseId := "late", next } ], 4),
     (.invokeProcess cleanup {} .compensation [
       { caseId := cleanup.returned, next }, { caseId := cleanup.failed, next } ], 2),
     (.forEachPartition {

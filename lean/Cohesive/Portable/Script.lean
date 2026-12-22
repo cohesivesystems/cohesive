@@ -320,6 +320,53 @@ def requireChild (child : Workflow params out) (args : Expr i .nil (object param
     return (label, .invokeProcess (params := params) ⟨child.id, child.revision⟩ child.body
       (blocks.map Prod.fst) (fun i => (blocks[i.val]'(by simpa using i.isLt)).2) args accepted rejected next)⟩
 
+/-- A pinned local workflow and its four exact terminal outcome identities. -/
+structure ChildProtocol (params : Schema) (out : EnumSchema) where
+  /-- The exact workflow definition checked at link time. -/
+  child : Workflow params out
+  /-- Nominal request protocol identity. -/
+  contract : IR.Ref
+  /-- Total stable outcome mapping. -/
+  mapping : ChildMapping
+
+/-- Only successful completion supplies the child's own enum result. -/
+structure ChildResult (out : EnumSchema) where
+  private mk ::
+  private name : String
+
+/-- Compare with a declared case of this exact child result enum. -/
+def ChildResult.isCase (value : ChildResult out) (expected : Case out) : IR.Expression BoundField .flag :=
+  .eq (.field {binding := value.name}) (.lit (k := .text) expected.wire)
+
+/-- Stable failure evidence kept separate from ordinary business outcomes. -/
+def ChildFailure := Shape.field "terminalNode" text (.field "diagnostic" text .nil)
+
+/-- Join one private attempt. Cancellation and termination carry no result. -/
+def invokeOwned (spec : ChildProtocol params out) (args : List (String × Computation)) (ms : Nat)
+    (completed : ChildResult out → Script i r α) (failed : ResultRef ChildFailure → Script i r α)
+    (cancelled terminated : Script i r α)
+    (_ : (spec.child.durability == .required && spec.child.recovery != .restartAttempt &&
+      spec.child.atomicIsolation?.isNone && spec.child.finalizer.isNone) = true := by decide) :
+    Script i r α :=
+  ⟨fun k label => do
+    let child := spec.child
+    let process : IR.Ref := ⟨child.id, child.revision⟩
+    let value := label ++ "_childResult"
+    let fault := label ++ "_childFailure"
+    let ok ← edge ((completed ⟨value⟩).lower k) (label ++ "_completed")
+    let bad ← edge ((failed ⟨fault⟩).lower k) (label ++ "_failed")
+    let cancel ← edge (cancelled.lower k) (label ++ "_cancelled")
+    let stop ← edge (terminated.lower k) (label ++ "_terminated")
+    let mapping := spec.mapping
+    let instruction := Effect.invokeOwned process spec.contract mapping .propagate args ms [
+      {caseId := mapping.completed, next := {ok with output := some ⟨value, process⟩}},
+      {caseId := mapping.failed, next := {bad with output := some ⟨fault, ⟨"process/childFailure", 1⟩⟩}},
+      {caseId := mapping.cancelled, next := cancel},
+      {caseId := mapping.terminated, next := stop}]
+    let blocks := child.continuations.mergeSort (fun a b => a.1 ≤ b.1)
+    return (label, .ownedWork (params := params) child.body
+      (blocks.map Prod.fst) (fun i => (blocks[i.val]'(by simpa using i.isLt)).2) instruction)⟩
+
 /-- Schedule one child per recorded row. The progress key identifies work
 across restarts. A separate domain can limit concurrent starts across keys. -/
 def forEachPartition (items : Collection row)
@@ -347,8 +394,8 @@ def forEachPartition (items : Collection row)
       limits, failure
       capacity := capacity.map fun p => ⟨name, p.segments⟩ }
     let blocks := child.continuations.mergeSort (fun a b => a.1 ≤ b.1)
-    return (label, .partitionWork (params := params) child.body
-      (blocks.map Prod.fst) (fun i => (blocks[i.val]'(by simpa using i.isLt)).2) work yes no)⟩
+    return (label, .ownedWork (params := params) child.body
+      (blocks.map Prod.fst) (fun i => (blocks[i.val]'(by simpa using i.isLt)).2) (.forEachPartition work yes no))⟩
 
 /-- Issue a request. Only acceptance supplies a receipt to the next statement. -/
 def issue (spec : Request) (refusal : Case r) (binding : Option String := none) : Script i r (Receipt spec.receipt) :=

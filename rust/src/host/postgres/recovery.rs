@@ -475,7 +475,7 @@ impl PostgresApplication {
         args: &crate::plan::Object,
         request: &crate::plan::application::Request<'a>,
         replay: &Replay,
-    ) -> TaskResult<Option<(&'a str, bool)>> {
+    ) -> TaskResult<Option<(&'a str, bool, &'a str)>> {
         use crate::plan::{
             application::{Activation, MAX_BLOCKS, Saved, Serial},
             journal::Pending,
@@ -543,6 +543,15 @@ impl PostgresApplication {
             input: args,
             saved: &effects,
             recorded: replay.saved.len(),
+            child: &|slot| {
+                let item = replay.current().ok_or("missing child observation")?;
+                if item.slot != slot || !item.passed || item.scope.is_some() {
+                    return Err("unexpected child observation".into());
+                }
+                let value = item.value.clone().ok_or("missing child resolution")?;
+                replay.advance();
+                Ok(value)
+            },
             position: &position,
         };
         let activation = request
@@ -734,6 +743,10 @@ impl PostgresApplication {
         }
         let input = object(input)?;
         #[cfg(unix)]
+        if w.owns_partitions && !saved.is_empty() {
+            self.verify_children(&instance, &saved).await?;
+        }
+        #[cfg(unix)]
         let external = w.suspends().then(|| input.clone());
         let request = w.bind(&self.app, input)?;
         let replay = Replay {
@@ -747,7 +760,7 @@ impl PostgresApplication {
                 .await
             {
                 Ok(None) => return Ok(true),
-                result => Some(result),
+                result => Some(result.map(|exit| exit.map(|(token, failed, _)| (token, failed)))),
             }
         } else {
             None

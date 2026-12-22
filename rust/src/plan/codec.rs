@@ -1437,6 +1437,15 @@ pub(in crate::plan) mod process {
 
     #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
     #[serde(deny_unknown_fields)]
+    pub(crate) struct ChildMapping {
+        pub(in crate::plan) completed: String,
+        pub(in crate::plan) failed: String,
+        pub(in crate::plan) cancelled: String,
+        pub(in crate::plan) terminated: String,
+    }
+
+    #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
     pub(crate) struct Child {
         pub(in crate::plan) process: Target,
         pub(in crate::plan) contract: Target,
@@ -1599,6 +1608,17 @@ pub(in crate::plan) mod process {
             branches: Vec<ScheduledBranch>,
             limits: WorkLimits,
             join: String,
+        },
+        #[serde(rename = "invokeOwned")]
+        InvokeOwned {
+            process: Target,
+            contract: Target,
+            mapping: ChildMapping,
+            cancellation: Ownership,
+            arguments: Vec<(String, Expr<BoundOperand>)>,
+            #[serde(rename = "withinMs")]
+            within_ms: u64,
+            branches: Vec<Outcome>,
         },
         #[serde(rename = "invokeProcess")]
         InvokeProcess {
@@ -1781,6 +1801,17 @@ pub(in crate::plan) mod process {
         Rollback(String, Box<Self>),
         #[serde(rename = "saga")]
         Saga(Isolation, Box<Self>, Isolation, Box<Self>, Box<Self>),
+        #[serde(rename = "invokeOwned")]
+        InvokeOwned {
+            process: Target,
+            contract: Target,
+            mapping: ChildMapping,
+            cancellation: Ownership,
+            arguments: Vec<(String, Expr<BoundOperand>)>,
+            #[serde(rename = "withinMs")]
+            within_ms: u64,
+            branches: Vec<Outcome>,
+        },
         #[serde(rename = "forEachPartition")]
         ForEachPartition {
             work: Box<Partitions>,

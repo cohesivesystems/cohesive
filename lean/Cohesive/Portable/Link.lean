@@ -286,6 +286,8 @@ private def linkEffect (input : Shape) (scope : Scope) (spec : IR.Process.Effect
         for response in responses do ofExcept (checkReply IR.Process.replyDepth response.payload)
       if let .signal _ fields _ := clause.source then
         ofExcept (checkReply IR.Process.replyDepth fields)
+  if let .invokeOwned _ _ _ _ args .. := spec then
+    for (_, .expr term) in args do checkExpression term
   if let .exchange _ _ fields args _ _ branches := spec then
     ofExcept (checkReply IR.Process.replyDepth fields)
     for (_, .expr term) in args do checkExpression term
@@ -421,18 +423,30 @@ private def flow (symbols : Symbols) (scope : Scope) :
         throw s!"invalid fork branch '{branch.id}'"
       linked := linked.push ⟨branch.id, branch.capacity, ← branch.tasks.mapM (task symbols)⟩
     return .fork linked.toList limits policy (← flow symbols scope yes) (← flow symbols scope no)
-  | .partitionWork (params := params) (out := out) entry labels block work completed failed => do
+  | .ownedWork (params := params) (out := out) entry labels block instruction => do
+    let (target, durability) ← match instruction with
+      | .forEachPartition work .. => pure (work.child.process,
+          if labels.isEmpty then IR.Process.WorkflowDurability.optional else .required)
+      | .invokeOwned process _ _ _ args .. => do
+        let fields ← ofExcept (Wire.nestedFields params.shape |>.run {} |>.map Prod.fst)
+        unless fields.map Prod.fst == args.map Prod.fst do throw "child input fields mismatch"
+        for ((_, kind), (_, .expr (k := k) _)) in fields.zip args do
+          unless (match k, kind with
+            | .integer, .integer | .flag, .flag | .text, .text => true
+            | _, _ => false) do throw "child argument type mismatch"
+        pure (process, .required)
+      | _ => throw "expected owned child instruction"
     let (child, uses) ← ofExcept ((flow symbols {} entry).run {})
-    unless uses.children.isEmpty do throw "nested partition child"
+    unless uses.children.isEmpty do throw "nested owned child"
     let blocks ← (List.finRange labels.length).mapM fun i => do
       let (body, usage) ← ofExcept ((flow symbols {} (block i)).run {})
-      unless usage.children.isEmpty do throw "nested partition child"
+      unless usage.children.isEmpty do throw "nested owned child"
       pure (labels[i], body)
-    let durability := if labels.isEmpty then IR.Process.WorkflowDurability.optional else .required
     let model ← ofExcept (definition params out child blocks durability .ephemeral none)
-    let expected : Symbol := ⟨work.child.process, .workflow model⟩
+    let expected : Symbol := ⟨target, .workflow model⟩
     modify fun s => {s with children := expected :: s.children}
-    linkEffect input scope (.forEachPartition work completed failed)
+    linkEffect input scope instruction
+  | .effect (.invokeOwned ..) => throw "child invocation requires a linked child definition"
   | .effect spec => linkEffect input scope spec
 
 private def workflowSymbol (doc : IR.Process.Document) : Symbol :=

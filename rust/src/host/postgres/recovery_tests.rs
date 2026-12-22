@@ -3252,3 +3252,170 @@ async fn live_guarded_await() {
         }
     }
 }
+
+#[tokio::test]
+#[ignore = "requires DurableChild and isolated PostgreSQL"]
+async fn live_owned_invocation() {
+    let url = std::env::var("COHESIVE_STORAGE_TEST_URL").unwrap();
+    let bytes = std::fs::read(std::env::var("COHESIVE_STORAGE_TEST_MODEL").unwrap()).unwrap();
+    let model = serde_json::from_slice::<Json>(&bytes).unwrap()["model"].take();
+    load(&model).unwrap();
+    for (field, value) in [
+        ("/withinMs", json!(0)),
+        ("/withinMs", json!(86400001)),
+        ("/process/revision", json!(2)),
+        ("/mapping/completed", json!("fault")),
+        ("/mapping/failed", json!("missing")),
+        ("/arguments/0/1", json!({"lit":true})),
+        ("/branches/0/next/output/schema/id", json!("reviews/other")),
+        ("/branches/1/next/output/schema/revision", json!(2)),
+        ("/cancellation", json!("detach")),
+    ] {
+        let mut bad = model.clone();
+        let caller = bad["program"]["workflows"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|w| w[0]["id"] == "reviews/submit")
+            .unwrap();
+        *caller[1]["entry"]["invokeOwned"]
+            .pointer_mut(field)
+            .unwrap() = value;
+        assert!(load(&bad).is_err(), "accepted {field}");
+    }
+    let open = || {
+        PostgresDeployment::load(&bytes)
+            .unwrap()
+            .connect(&url)
+            .unwrap()
+    };
+    let db = open();
+    db.initialize_json(br#"{"orders":[],"inventory":[],"reservations":[]}"#)
+        .await
+        .unwrap();
+    db.install_effects(br#"{"maxAttempts":1,"initialDelayMs":1,"maxDelayMs":1,"retryable":[]}"#)
+        .await
+        .unwrap();
+    let mut tx = db.pool.begin().await.unwrap();
+    let due = super::waits::now_ms(&mut tx).await.unwrap() + 120_000;
+    tx.rollback().await.unwrap();
+    for (case, expected, label) in [
+        ("yes", "Confirmed", "decision"),
+        ("no", "Declined", "decision"),
+        ("error", "Failed", "fault"),
+        ("stop", "Cancelled", "withdrawn"),
+        ("late", "Terminated", "cutoff"),
+        ("parent", "", ""),
+    ] {
+        let Admission::Accepted(id) = db
+            .admit_workflow("start", case, json!({"quantity":3,"dueAt":due}))
+            .await
+            .unwrap()
+        else {
+            panic!()
+        };
+        assert!(db.dispatch_pending().await.unwrap());
+        let children = db.partition_children(&id).await.unwrap();
+        assert_eq!(children.len(), 1);
+        let child = &children[0].1;
+        let addr = db.await_registration(child).await.unwrap().unwrap();
+        assert!(!db.dispatch_pending().await.unwrap());
+        let payload = |n| json!({"units":n,"approved":case=="yes","broken":case=="error"});
+        let target = ("reviews/decide", 1);
+        assert!(
+            db.deliver_interaction(child, &addr, target, "wrong", payload(3))
+                .await
+                .is_err()
+        );
+        match case {
+            "parent" => db.cancel_workflow(&id, "cancel", "user").await.unwrap(),
+            "stop" => {
+                db.cancel_invoked_child(&id, child, "cancel").await.unwrap();
+                assert!(
+                    db.cancel_invoked_child(&id, child, "conflict")
+                        .await
+                        .is_err()
+                );
+            }
+            "late" => {
+                sqlx::query("UPDATE cohesive.partition_children SET deadline_ms=1 WHERE child=$1")
+                    .bind(child)
+                    .execute(&db.pool)
+                    .await
+                    .unwrap();
+                assert!(db.cancel_invoked_child(&id, child, "cancel").await.is_err());
+            }
+            _ => {
+                db.deliver_interaction(child, &addr, target, "decision", payload(4))
+                    .await
+                    .unwrap();
+            }
+        }
+        let restarted = open();
+        assert!(restarted.dispatch_pending().await.unwrap());
+        restarted.pool.close().await;
+        assert!(db.partition_children(&id).await.unwrap().is_empty());
+        assert!(
+            db.deliver_interaction(child, &addr, target, "late", payload(4))
+                .await
+                .is_err()
+        );
+        let history: Json =
+            sqlx::query_scalar("SELECT history FROM cohesive.invocations WHERE instance=$1")
+                .bind(&id)
+                .fetch_one(&db.pool)
+                .await
+                .unwrap();
+        if case == "parent" {
+            assert_eq!(history, json!([]));
+            assert!(matches!(
+                db.workflow_status(&id).await.unwrap(),
+                Some(WorkflowStatus::Cancelled)
+            ));
+            continue;
+        }
+        if case == "yes" {
+            let update = "UPDATE cohesive.invocations SET history=$2 WHERE instance=$1";
+            for (field, value) in [
+                ("child", json!("different-attempt")),
+                ("payload", json!("Denied")),
+            ] {
+                let mut bad = history.clone();
+                bad[0]["value"][field] = value;
+                sqlx::query(update)
+                    .bind(&id)
+                    .bind(bad)
+                    .execute(&db.pool)
+                    .await
+                    .unwrap();
+                assert!(db.dispatch_pending().await.is_err());
+            }
+            sqlx::query(update)
+                .bind(&id)
+                .bind(&history)
+                .execute(&db.pool)
+                .await
+                .unwrap();
+        }
+        let record = &history[0]["value"];
+        assert_eq!(record["child"], child.as_str());
+        assert_eq!(record["outcome"], label);
+        if case == "error" {
+            assert_eq!(record["payload"]["diagnostic"], "Invalid");
+        }
+        if matches!(case, "late" | "stop") {
+            assert!(record["payload"].is_null());
+        }
+        let resumed = open();
+        assert!(resumed.dispatch_pending().await.unwrap());
+        resumed.pool.close().await;
+        assert!(
+            matches!(db.workflow_status(&id).await.unwrap(),Some(WorkflowStatus::Completed(v)) if v==expected),
+            "{case}"
+        );
+        assert_eq!(
+            db.cancel_invoked_child(&id, child, "cancel").await.is_ok(),
+            case == "stop"
+        );
+    }
+}

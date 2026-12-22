@@ -207,6 +207,10 @@ private def effect (caller : Node) (site : Site) : Process.Effect → Build Unit
       | .interaction ref _ obligation _ =>
         (site.atStep (.clause clause.id)).add (.incoming ref) (.awaits obligation clause.next) caller
   | .reply contract obligation .. => site.add caller (.replies obligation) (.reply contract)
+  | .invokeOwned process contract mapping cancellation _ _ routes => do
+    child caller site ⟨process, contract, mapping.completed, mapping.failed, cancellation⟩ .work
+    site.add caller .requests (.request contract)
+    for route in routes do site.add (.request contract) (.outcome route) caller
   | .invokeProcess c _ purpose _ => child caller site c purpose
   | .forEachPartition work .. => child caller (site.atStep .body) work.child .work
   | .cancellationFinalizer c => (site.atStep .finalizer).add caller (.cleanup c) (.definition .workflow c.process)

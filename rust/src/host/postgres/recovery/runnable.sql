@@ -16,7 +16,9 @@ AND (cancel_state='requested' OR (
         GROUP BY p.owner
         HAVING bool_or(c.outcome IS NULL)
            AND bool_and(c.outcome IS NOT NULL OR q.instance IS NOT NULL)
-           AND NOT bool_or(c.failed OR coalesce(c.outcome=p.stop_on,false))
+           AND NOT bool_or(c.failed OR coalesce(c.outcome=p.stop_on,false)
+               OR p.cancel_command IS NOT NULL
+               OR coalesce(p.deadline_ms <= floor(extract(epoch FROM statement_timestamp())*1000)::bigint,false))
     )
 ))
 ORDER BY (cancel_state='requested') DESC,arrival LIMIT 1

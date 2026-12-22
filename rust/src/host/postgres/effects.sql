@@ -61,3 +61,8 @@ CREATE TABLE IF NOT EXISTS cohesive.partition_children (
     cancelled boolean NOT NULL DEFAULT false,
     PRIMARY KEY(owner,slot)
 );
+
+-- An owned invocation has one immutable lifetime across all dispatches.
+ALTER TABLE cohesive.partition_children
+    ADD COLUMN IF NOT EXISTS deadline_ms bigint,
+    ADD COLUMN IF NOT EXISTS cancel_command text;

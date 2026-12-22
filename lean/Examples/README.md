@@ -100,6 +100,11 @@ adds a checkpoint, a timer and a scan deadline to each child.
 Follow the [SQLite and PostgreSQL guide](../../rust/DATABASES.md#serve-a-linked-application)
 for a runnable example.
 
+[DurableChild](DurableChild.lean) invokes a private review workflow with a
+computed quantity and a mandatory lifetime. Approval and rejection are
+typed decisions. Failure, cancellation and forced termination have their
+own continuations.
+
 [DurableGuarded](DurableGuarded.lean) accepts a quote for the requested order,
 then checks a payment against the recorded amount and the order fee. Both
 waits compute absolute deadlines.

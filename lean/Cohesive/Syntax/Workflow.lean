@@ -114,6 +114,9 @@ macro_rules
 
 -- Bind fields through typed result handles, preserving their individual
 -- schemas even when an expression mentions multiple previous operations.
+/-- Test an exact child result case using its declared enum. -/
+scoped syntax "isCase(" ident "," "." ident ")" : cohesiveExpr
+
 private partial def boundExpression (e : TSyntax `cohesiveExpr) (current : Option Ident := none) :
     MacroM Term := withRef e do
   let go := fun expr => boundExpression expr current
@@ -152,6 +155,8 @@ private partial def boundExpression (e : TSyntax `cohesiveExpr) (current : Optio
     `(($x).select (path% $field))
   | `(cohesiveExpr| $a:cohesiveExpr >= $b:cohesiveExpr) =>
     `(IR.Expression.le $(← go b) $(← go a))
+  | `(cohesiveExpr| isCase($result:ident, .$key:ident)) =>
+    `(Workflow.Script.ChildResult.isCase $result (EnumSchema.member _ $(quote (Schema.label key))))
   | `(cohesiveExpr| atRow($id:ident, $idx:num, $field:ident)) => do
     `(($(← collectionSource id)).elementAt $idx (path% $field))
   | `(cohesiveExpr| sumOf($id:ident, $x:ident => $body:cohesiveExpr)) => do
@@ -452,6 +457,33 @@ private partial def script (seq : TSyntax ``doSeq) : MacroM Term := do
   let body := items.toArray
   `(do $body:doSeqItem*)
 
+private def projectedPayload (args : TSyntax `projectionFields) : MacroM Term := do
+    let `(projectionFields| { $[$names:ident := $values:cohesiveExpr],* }) := args
+      | Macro.throwUnsupported
+    Schema.checkFieldNames names
+    let fields := names.map fun name => quote (Schema.label name)
+    let terms ← values.mapM fun e => do `(IR.Process.Computation.expr $(← boundExpression e))
+    `([$[($fields, $terms)],*])
+
+/-- Join a child with explicit propagation, a deadline and exhaustive typed continuations. -/
+scoped syntax:lead "invokeProcess" ident projectionFields &"propagate" &"withinMs" num "{"
+  &"completed" "as" ident "=>" "do" doSeq
+  &"failed" "as" ident "=>" "do" doSeq
+  &"cancelled" "=>" "do" doSeq
+  &"terminated" "=>" "do" doSeq "}" : term
+
+macro_rules
+  | `(invokeProcess $spec:ident $args:projectionFields propagate withinMs $ms:num {
+      completed as $result:ident => do $yes:doSeq
+      failed as $err:ident => do $no:doSeq
+      cancelled => do $cancel:doSeq
+      terminated => do $stop:doSeq }) => do
+    if ms.getNat == 0 || ms.getNat > 86400000 then
+      Macro.throwErrorAt ms "expected child deadline of 1 to 86400000 milliseconds"
+    `(Workflow.Script.invokeOwned $spec $(← projectedPayload args) $ms
+      (fun $result => $(← script yes)) (fun $err => $(← script no))
+      $(← script cancel) $(← script stop))
+
 private def outcomeKeyword := Parser.nonReservedSymbol "onOutcome" (includeIdent := true)
 /-- Handle the exact record declared by a terminal response. -/
 declare_syntax_cat requestArm
@@ -466,11 +498,7 @@ macro_rules
         $arms:requestArm* onTimeout => do $timeout:doSeq }) => do
     if ms.getNat == 0 || ms.getNat > 86400000 then
       Macro.throwErrorAt ms "expected request timeout of 1 to 86400000 milliseconds"
-    let `(projectionFields| { $[$names:ident := $values:cohesiveExpr],* }) := args
-      | Macro.throwUnsupported
-    Schema.checkFieldNames names
-    let fields := names.map fun name => quote (Schema.label name)
-    let terms ← values.mapM fun e => do `(IR.Process.Computation.expr $(← boundExpression e))
+    let payload ← projectedPayload args
     let target ← match dest with
       | some id => do `(some $(← key id))
       | none => `(none)
@@ -479,7 +507,7 @@ macro_rules
         | Macro.throwUnsupported
       let x := binder.getD (mkIdent (← MonadQuotation.addMacroScope `_ignored))
       `(Workflow.Script.Handler.mk $choice (fun $x => $(← script body)))
-    `(Workflow.Script.exchange $spec $target [$[($fields, $terms)],*] $ms [$cases,*] $(← script timeout))
+    `(Workflow.Script.exchange $spec $target $payload $ms [$cases,*] $(← script timeout))
 
 private def onSignalKeyword := Parser.nonReservedSymbol "onSignal" (includeIdent := true)
 private def onTimerKeyword := Parser.nonReservedSymbol "onTimer" (includeIdent := true)

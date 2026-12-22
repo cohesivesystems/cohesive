@@ -444,6 +444,46 @@ export COHESIVE_STORAGE_TEST_MODEL="$(mktemp -d)/reply.cohesive"
 (cd rust && cargo test --locked --features databases --lib live_structured_reply -- --ignored)
 ```
 
+## Owned invocation
+
+[DurableChild](../lean/Examples/DurableChild.lean) shows a parent invoking one
+local Work child on Unix PostgreSQL. The protocol pins the definition and
+revision, the request contract and four distinct outcome names. Supply the
+child's scalar fields in declaration order using expressions over inputs
+and prior bindings. The linker checks both the argument types and the
+exact child definition. The existing keyed child path remains available.
+
+| Handler | Available value |
+| --- | --- |
+| completed | The child's declared enum, including normal business rejection |
+| failed | `terminalNode` and `diagnostic` text for the failing block and exit or execution error |
+| cancelled | None |
+| terminated | None |
+
+Use `propagate withinMs` with a budget of 1 through 86,400,000 ms. Registration
+assigns one private ContinueAttempt instance to the parent slot and fixes
+the absolute cutoff on the database clock. On restart the dispatcher reuses
+the private input, history and cutoff. Use `partition_children(owner)` to
+find the private instance for signal routing. Its wait may extend beyond
+the invocation budget. The parent becomes runnable at the cutoff even if
+the child is still asleep.
+
+A child cancellation command names the owner, exact child and stable command
+ID in `cancel_invoked_child`. A command accepted before cutoff wins over
+expiry. Retrying the same command is safe. Otherwise a result must settle
+before cutoff or the dispatcher takes the terminated branch. Settlement
+and parent observation commit together under the parent lock. Parent
+cancellation closes the child before parent cleanup and bypasses all four
+handlers. Closure happens between activations and preserves committed
+commands. The budget governs settlement, not preemption of running SQL.
+
+The supported child is a local durable leaf with ordinary steps,
+timers and signal waits. Nested ownership, remote requests, inbound reply
+obligations, child finalizers, detachment and restart attempts are excluded.
+The live PostgreSQL test `live_owned_invocation` covers restart on both
+sides of settlement, all four branches, cancellation propagation, invalid
+protocols and divergent replay.
+
 ## Partition work
 
 [DurablePartitions](../lean/Examples/DurablePartitions.lean) uses

@@ -6,10 +6,11 @@ use crate::plan::codec::process::BoundOperand;
 use environment::{Environment, Formula, Operand, Projection};
 mod correction;
 mod finalizer;
+mod invocation;
 mod joins;
 mod partitions;
 #[cfg(all(feature = "databases", unix))]
-pub(crate) use partitions::ChildRound;
+pub(crate) use partitions::{ChildMode, ChildRound};
 mod exchange;
 mod inbound;
 mod recurrence;
@@ -65,6 +66,10 @@ pub(in crate::plan) fn dependencies(
             Flow::Fetch(_, query, _, next) => {
                 calls.insert((Kind::Query, query));
                 return visit(*next, calls);
+            }
+            Flow::InvokeOwned { process, .. } => {
+                calls.insert((Kind::Workflow, process));
+                return;
             }
             Flow::ForEachPartition { work, .. } => {
                 calls.insert((Kind::Workflow, work.child.process));
@@ -739,6 +744,15 @@ impl<'a> Compiler<'a> {
                 }
                 self.external = true;
                 return Ok(Node::External(Box::new(External::compile(effect)?)));
+            }
+            effect @ Flow::InvokeOwned { .. } => {
+                if self.scope != Scope::Request || self.active.is_some() || !self.durable {
+                    return Err("child invocation requires a durable serial workflow".into());
+                }
+                self.external = true;
+                self.owns_partitions = true;
+                let plan = invocation::Plan::compile(self.linker, effect)?;
+                return Ok(Node::External(Box::new(External::Invoke(Box::new(plan)))));
             }
             Flow::ForEachPartition {
                 work,

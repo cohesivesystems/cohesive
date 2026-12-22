@@ -447,10 +447,10 @@ inductive Workflow.Body : Shape → EnumSchema → Type where
       (args : Expr input .nil (object params.shape))
       (accepted : Case out) (rejected : Case result) (next : Body input result) : Body input result
   /-- Keep the local child definition for exact link checking. Only the
-  partition instruction survives lowering. -/
-  | partitionWork {params : Schema} {out : EnumSchema} (entry : Body params.shape out)
+  owned instruction survives lowering. -/
+  | ownedWork {params : Schema} {out : EnumSchema} (entry : Body params.shape out)
       (labels : List String) (block : Fin labels.length → Body params.shape out)
-      (work : IR.Process.Partitions) (completed failed : IR.Process.Continuation) : Body input result
+      (instruction : IR.Process.Effect) : Body input result
   /-- Complete one iteration. Legal only in a row action. -/
   | advance : Body input result
   /-- Successful terminal outcome. -/
@@ -678,7 +678,7 @@ private def Workflow.checkBody {i : Shape} {result : EnumSchema} (request : Reco
   | .one _ _ empty many _ => do
     -- Only the success continuation depends on the observed row.
     return (← checkBody request inParallelRow empty) ++ (← checkBody request inParallelRow many)
-  | .boundChoice .. | .performInto .. | .partitionWork .. | .effect _ => throw "workflow requires a process adapter"
+  | .boundChoice .. | .performInto .. | .ownedWork .. | .effect _ => throw "workflow requires a process adapter"
   | .perform task yes no => do
     let access ← checkAccess request task
     return access.toList ++ (← checkBody request inParallelRow no) ++ (← checkBody request inParallelRow yes)
@@ -856,7 +856,7 @@ where
     | .perform task yes no => do if ← perform x task then go undo x bags yes else go undo x bags no
     | .choice test yes no => if test.eval x () then go undo x bags yes else go undo x bags no
     | .matchText key pattern yes no => if key.read x == pattern then go undo x bags yes else go undo x bags no
-    | .boundChoice .. | .performInto .. | .partitionWork .. | .effect _ => throwThe String "workflow requires a process adapter"
+    | .boundChoice .. | .performInto .. | .ownedWork .. | .effect _ => throwThe String "workflow requires a process adapter"
     | .parallel branches _ join yes no => do
       let mut count := 0
       for b in branches.mergeSort (fun a b => a.id ≤ b.id) do

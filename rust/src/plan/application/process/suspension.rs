@@ -38,6 +38,7 @@ impl Prepared {
                     | External::Match(_)
                     | External::Wait { .. }
                     | External::Repeat(_)
+                    | External::Invoke(_)
                     | External::Partitions(_) => (),
                 },
                 _ => (),
@@ -60,6 +61,7 @@ pub(super) enum External {
         payload: String,
         next: String,
     },
+    Invoke(Box<invocation::Plan>),
     Partitions(Box<partitions::Plan>),
     Repeat(Box<recurrence::Plan>),
     Wait {
@@ -302,6 +304,10 @@ pub(super) fn validate(
                 };
                 match effect.as_ref() {
                     External::Transfer(target) => follow(target, available)?,
+                    External::Invoke(plan) => {
+                        plan.link(input, &available, base, follow)?;
+                        base += 1;
+                    }
                     External::Partitions(plan) => {
                         base = plan.link(&available, base)?;
                         follow(&plan.completed, available.clone())?;
@@ -398,6 +404,11 @@ impl<'a> Request<'a> {
                 }
                 Node::External(effect) => match effect.as_ref() {
                     External::Transfer(target) => follow(target, earliest),
+                    External::Invoke(plan) => {
+                        for label in plan.targets() {
+                            follow(label, earliest);
+                        }
+                    }
                     External::Exchange(plan) => {
                         for label in plan.targets() {
                             follow(label, earliest);
@@ -469,7 +480,13 @@ impl<'a> Request<'a> {
                 Stop::Finished(Some(exit))
                     if journal.saved.is_empty() && frame.results.obligations.is_empty() =>
                 {
-                    return Ok(Activation::Finished(exit));
+                    let label = self
+                        .program
+                        .blocks
+                        .iter()
+                        .find(|(_, block)| std::ptr::eq(*block, node))
+                        .map_or("entry", |(label, _)| label.as_str());
+                    return Ok(Activation::Finished((exit.0, exit.1, label)));
                 }
                 Stop::External(effect) => effect,
                 _ => return Err(invalid("unexpected serial exit or trailing effect".into())),
@@ -477,6 +494,23 @@ impl<'a> Request<'a> {
             let key = format!("{}:{}:serial:{index}", app.revision, journal.instance);
             let work = match effect {
                 External::Transfer(_) => unreachable!("local transfer handled by walk"),
+                External::Invoke(plan) => {
+                    let round = plan
+                        .job(app, &self.input, &frame.results)
+                        .map_err(invalid)?;
+                    if (journal.position)() >= journal.recorded {
+                        if !journal.saved.is_empty() {
+                            return Err(invalid("trailing invocation history".into()));
+                        }
+                        return Ok(Activation::Children(Box::new(round)));
+                    }
+                    let record = (journal.child)(round.jobs[0].0).map_err(invalid)?;
+                    let target = plan
+                        .resume(&round, &record, &mut frame.results)
+                        .map_err(invalid)?;
+                    node = &self.program.blocks[target];
+                    continue;
+                }
                 External::Partitions(plan) => {
                     match plan
                         .run(app, frame.results.row(), apply, invalid, &journal)
@@ -504,7 +538,7 @@ impl<'a> Request<'a> {
                             let Node::Exit { outcome, failed } = &self.program.blocks[label] else {
                                 return Err(invalid("missing recurrence exit".into()));
                             };
-                            return Ok(Activation::Finished((outcome, *failed)));
+                            return Ok(Activation::Finished((outcome, *failed, label)));
                         }
                         Decision::Cut(label, checkpoint) => {
                             let Some(((prefix, Saved::Repeat(saved)), rest)) =
@@ -773,7 +807,7 @@ pub(crate) enum Activation<'a> {
     Children(Box<ChildRound>),
     Yield,
     Repeat(Json),
-    Finished((&'a str, bool)),
+    Finished((&'a str, bool, &'a str)),
     Suspend(Box<Pending>),
     Match(MatchPlan),
     Reply(Json),
@@ -797,5 +831,6 @@ pub(crate) struct Serial<'a> {
     pub(crate) input: &'a Object,
     pub(crate) saved: &'a [(usize, Saved)],
     pub(crate) recorded: usize,
+    pub(crate) child: &'a (dyn Fn(usize) -> Check<Json> + Sync),
     pub(crate) position: &'a (dyn Fn() -> usize + Sync),
 }

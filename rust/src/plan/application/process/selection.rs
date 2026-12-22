@@ -43,6 +43,12 @@ pub(super) struct Deadline {
     formula: Formula,
     input_only: bool,
 }
+impl<T, G> Selection<T, G> {
+    pub(super) fn accepts_requests(&self) -> bool {
+        self.branches.iter().any(|b| b.family.is_some())
+    }
+}
+
 pub(super) type Plan = Selection<Deadline, Expr<BoundOperand>>;
 
 fn expression(value: crate::plan::codec::process::PolicyValue) -> Check<Expr<BoundOperand>> {

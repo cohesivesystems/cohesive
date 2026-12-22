@@ -248,6 +248,18 @@ structure Child where
   cancellation : Ownership := .propagate
   deriving Lean.ToJson, BEq
 
+/-- Exact request outcome for each terminal state of a child attempt. -/
+structure ChildMapping where
+  /-- Normal completion, including ordinary business decisions. -/
+  completed : String
+  /-- Unhandled child failure. -/
+  failed : String
+  /-- Cooperative cancellation. -/
+  cancelled : String
+  /-- Forced termination after the invocation deadline. -/
+  terminated : String
+  deriving Lean.ToJson, BEq
+
 /-- Handling of failed partition children. -/
 inductive PartitionFailure where
   /-- Stop starting more work. -/
@@ -528,6 +540,9 @@ inductive Effect where
   | durableCut (resume : Continuation)
   /-- Start an owned process and branch on its terminal outcome. -/
   | invokeProcess (child : Child) (payload : ValuePath) (purpose : Purpose) (outcomes : List Outcome)
+  /-- Invoke a pinned local process under one bounded, parent-owned attempt. -/
+  | invokeOwned (process contract : Ref) (mapping : ChildMapping) (cancellation : Ownership)
+      (arguments : List (String × Computation)) (withinMs : Nat) (branches : List Outcome)
   /-- Execute bounded child work with explicit success and failure continuations. -/
   | forEachPartition (work : Partitions) (completed failed : Continuation)
   /-- Only a recorded activation may traverse the repeat edge. -/
@@ -666,6 +681,20 @@ private def transfers : Effect → Except String (List Continuation)
         input.check
     return clauses.map (·.next)
   | .timer _ next | .durableCut next => pure [next]
+  | .invokeOwned process contract mapping cancellation _ ms branches => do
+    process.check
+    contract.check
+    let ids := [mapping.completed, mapping.failed, mapping.cancelled, mapping.terminated]
+    unless cancellation == .propagate && ms > 0 && ms ≤ 86400000 &&
+        ids.all (fun id => !id.trimAscii.isEmpty) && ids.mergeSort == (branches.map (·.caseId)).mergeSort do
+      throw "expected four mapped child outcomes and bounded propagation"
+    for b in branches do
+      let schema := if b.caseId == mapping.completed then some process
+        else if b.caseId == mapping.failed then some (⟨"process/childFailure", 1⟩ : Ref)
+        else none
+      unless b.next.output.map (·.schema) == schema && b.reply?.isNone && b.onCancellation.isNone do
+        throw "invalid child result binding"
+    outcomes branches
   | .invokeProcess child _ _ branches => do child.check; outcomes branches
   | .forEachPartition work ok bad => do
     work.limits.check
@@ -744,6 +773,8 @@ def Effect.resumeWait (effect : Effect) (deadline : ValuePath → Except String 
 /-- Explicit value dependencies for checking the workflow input and inspecting
 adapter data flow. Availability of adapter outputs is scheduler-specific. -/
 def Effect.inputs : Effect → List ValuePath
+  | .invokeOwned _ _ _ _ args .. => args.flatMap fun (_, term) =>
+      PolicyValue.inputs {computed? := some term}
   | .exchange _ target _ args .. => target.toList ++ args.flatMap fun (_, term) =>
       PolicyValue.inputs {computed? := some term}
   | .invokeTransition _ subject payload .. | .sendSignal _ subject payload _ => [subject, payload]
