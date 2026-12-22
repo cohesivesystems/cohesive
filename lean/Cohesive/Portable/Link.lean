@@ -265,6 +265,10 @@ where
 private def linkEffect (input : Shape) (scope : Scope) (spec : IR.Process.Effect) :
     FlowM (IR.Process.Flow result) := do
   if scope.context != .request then throw "row actions cannot suspend"
+  if let .awaitMatch clauses _ := spec then
+    for clause in clauses do
+      if let .signal _ fields _ := clause.source then
+        ofExcept (checkReply IR.Process.replyDepth fields)
   if let .request _ _ _ _ branches := spec then
     for branch in branches do
       if let some fields := branch.reply? then

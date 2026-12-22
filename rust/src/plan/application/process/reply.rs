@@ -7,7 +7,7 @@ use crate::plan::codec::process::{REPLY_BYTES, REPLY_ROWS};
 
 impl Shape {
     // Keep the original layout and order so selectors and replay agree.
-    fn validate_reply(&self, depth: usize) -> Check<()> {
+    pub(super) fn validate_reply(&self, depth: usize) -> Check<()> {
         if depth > REPLY_DEPTH || self.0.is_empty() {
             return Err("empty or excessively nested reply shape".into());
         }

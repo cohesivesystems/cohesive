@@ -61,6 +61,8 @@ mod publication;
 mod qualification;
 mod recovery;
 #[cfg(unix)]
+mod selection;
+#[cfg(unix)]
 mod waits;
 #[cfg(unix)]
 pub use waits::SignalRegistration;

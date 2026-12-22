@@ -19,7 +19,7 @@ fn target(edge: Continuation) -> Check<String> {
     Ok(edge.target)
 }
 
-fn deadline(input: &Shape, path: ValuePath) -> Check<usize> {
+pub(super) fn deadline(input: &Shape, path: ValuePath) -> Check<usize> {
     let [field] = path.fields.as_slice() else {
         return Err("expected a direct child deadline field".into());
     };

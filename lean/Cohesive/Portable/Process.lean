@@ -198,10 +198,17 @@ inductive MissingTarget where
   | deadLetter
   deriving Lean.ToJson, BEq
 
+/-- Maximum alternatives in one activation. -/
+def maxAwaitClauses := 16
+/-- Maximum distinct deliveries retained per registration. -/
+def maxAwaitDeliveries := 64
+
 /-- An eligible interaction or timer, resolved exclusively by priority then ID. -/
 inductive AwaitSource where
   /-- Typed interaction with optional reply obligation and guard. -/
   | interaction (contract : Ref) (input : Binding) (obligation : Option String) (guard : Option ValuePath)
+  /-- A one-way interaction carrying a checked record local to its branch. -/
+  | signal (input : Binding) (payload : Wire.Layout) (guard : Option ValuePath)
   /-- Absolute deadline from the recorded environment. -/
   | timer (dueAt : ValuePath)
   deriving Lean.ToJson, BEq
@@ -217,6 +224,25 @@ structure Clause where
   /-- Only the winning clause advances. -/
   next : Continuation
   deriving Lean.ToJson, BEq
+
+/-- Eligible candidate from one activation. Timers have no emission. -/
+structure AwaitCandidate where
+  clause : Clause
+  emission : Option String
+
+-- The C# reference uses ordinal UTF-16 ordering even for non-BMP identifiers.
+private def ordinalUnits (s : String) : List Nat := s.toList.flatMap fun c =>
+  let n := c.toNat
+  if n < 65536 then [n] else
+    let offset := n - 65536
+    [55296 + offset / 1024, 56320 + offset % 1024]
+
+/-- Arbitrate all eligible clauses together, independent of delivery order. -/
+def awaitWinner (eligible : List AwaitCandidate) : Option AwaitCandidate :=
+  (eligible.mergeSort fun a b =>
+    if a.clause.priority != b.clause.priority then decide (a.clause.priority > b.clause.priority)
+    else if a.clause.id != b.clause.id then decide (ordinalUnits a.clause.id < ordinalUnits b.clause.id)
+    else decide (ordinalUnits (a.emission.getD "") ≤ ordinalUnits (b.emission.getD ""))).head?
 
 /-- Retention and handling of unmatched deliveries. -/
 structure AwaitPolicy where
@@ -555,7 +581,17 @@ private def transfers : Effect → Except String (List Continuation)
     let ids := clauses.map (·.id)
     if ids.isEmpty || ids.contains "" || ids.eraseDups.length != ids.length || policy.retentionMs == 0 then
       throw "invalid await clauses or retention"
+    let legacy := clauses.any (fun c => c.source matches .interaction ..)
+    if legacy && clauses.any (fun c => c.source matches .signal ..) then
+      throw "cannot mix typed signals and legacy interactions"
+    unless legacy do
+      unless clauses.length ≤ maxAwaitClauses && policy.retentionMs ≤ 86400000 &&
+          clauses.any (fun c => c.source matches .timer ..) do
+        throw "expected bounded alternatives with a mandatory timer"
     for clause in clauses do
+      if clause.id.trimAscii.isEmpty then throw "blank clause id"
+      if let .signal input _ _ := clause.source then
+        input.check
       if let .interaction ref input _ _ := clause.source then
         ref.check
         input.check
@@ -645,7 +681,7 @@ def Effect.inputs : Effect → List ValuePath
   | .awaitMatch clauses _ => clauses.flatMap fun c =>
     match c.source with
     | .timer path => [path]
-    | .interaction _ _ _ guard => guard.toList
+    | .signal _ _ guard | .interaction _ _ _ guard => guard.toList
   | .forEachPartition p .. => [p.items, p.progress, p.payload] ++ p.capacity.toList
   | .repeatAcrossActivation p .. =>
     p.continueWhen.inputs ++ p.progress.inputs ++ p.state.toList.flatMap (fun s => s.initial.inputs ++ s.next.inputs)

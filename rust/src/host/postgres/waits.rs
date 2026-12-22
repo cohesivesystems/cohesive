@@ -62,7 +62,7 @@ impl PostgresApplication {
         let now = now_ms(&mut tx).await?;
         let wake = "WITH due AS (
             SELECT effect FROM cohesive.effect_outbox WHERE NOT done AND due_ms<=$1
-            AND (due_ms<$1 OR event ? 'timer') ORDER BY due_ms,effect LIMIT 64
+            AND enabled IS NOT NULL AND (due_ms<$1 OR event ? 'timer') ORDER BY due_ms,effect LIMIT 64
             FOR UPDATE SKIP LOCKED)
             UPDATE cohesive.effect_outbox q SET done=true,resolution=$2
             FROM due WHERE q.effect=due.effect";
@@ -72,6 +72,8 @@ impl PostgresApplication {
             .execute(&mut *tx)
             .await
             .map_err(database)?;
+        #[cfg(unix)]
+        self.wake_matches(&mut tx, now).await?;
         tx.commit().await.map_err(database)
     }
 
@@ -81,7 +83,7 @@ impl PostgresApplication {
     pub async fn signal_registration(&self, instance: &str) -> Result<Option<SignalRegistration>> {
         let row:Option<(String,Payload<Wait<i64>>,bool)>=sqlx::query_as(
             "SELECT effect,event,enabled FROM cohesive.effect_outbox CROSS JOIN cohesive.effect_binding
-             WHERE model=$1 AND instance=$2 AND ordinal=0 AND NOT done AND due_ms IS NOT NULL")
+             WHERE model=$1 AND instance=$2 AND ordinal=0 AND NOT done AND due_ms IS NOT NULL AND enabled IS NOT NULL")
             .bind(&self.app.revision).bind(instance).fetch_optional(&self.pool).await.map_err(database)?;
         let Some((
             registration,
@@ -121,7 +123,7 @@ impl PostgresApplication {
         let mut tx = self.pool.begin().await.map_err(database)?;
         let select = "SELECT event,enabled,delivery_id,resolution FROM cohesive.effect_outbox q
             CROSS JOIN cohesive.effect_binding WHERE model=$1 AND instance=$2 AND effect=$3
-            AND ordinal=0 AND due_ms IS NOT NULL FOR UPDATE OF q";
+            AND ordinal=0 AND due_ms IS NOT NULL AND enabled IS NOT NULL FOR UPDATE OF q";
         type DeliveryRow = (
             Payload<Wait<i64>>,
             bool,

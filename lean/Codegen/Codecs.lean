@@ -536,6 +536,8 @@ elab "rustCodecs%" : term => do
   let repeatRecord := "#[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]\n#[serde(deny_unknown_fields)]\npub(crate) struct Repeat" ++ repeatFields ++ "\n"
   let native := "#[cfg(feature = \"host\")]\npub(in crate::plan) mod process {\n" ++
     "use super::{EnumSchema, Expr, Refinements, Shape, Target, Isolation, WorkflowDurability};\nuse serde::{Deserialize, Serialize};\n\n" ++
+    "pub(in crate::plan) const MAX_AWAIT_CLAUSES: usize = " ++ toString Process.maxAwaitClauses ++ ";\n" ++
+    "#[cfg(feature = \"databases\")]\npub(in crate::plan) const MAX_AWAIT_DELIVERIES: usize = " ++ toString Process.maxAwaitDeliveries ++ ";\n" ++
     "pub(in crate::plan) const MAX_FINALIZER_MS: u64 = " ++ toString Process.maxFinalizerMs ++ ";\n" ++
     "pub(in crate::plan) const REPLY_DEPTH: usize = " ++ toString Process.replyDepth ++ ";\n" ++
     "pub(in crate::plan) const REPLY_ROWS: usize = " ++ toString Process.replyRows ++ ";\n" ++

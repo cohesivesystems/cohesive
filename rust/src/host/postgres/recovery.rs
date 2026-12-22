@@ -461,7 +461,7 @@ impl PostgresApplication {
         .await
         .map_err(database)?;
         let mut effects = Vec::new();
-        for (step, prefix, work, action, enabled) in rows {
+        for (step, prefix, mut work, action, enabled) in rows {
             if step != effects.len() as i64 {
                 return Err(TaskError::Deferred("missing serial effect".into()));
             }
@@ -480,6 +480,11 @@ impl PostgresApplication {
                         }
                         Saved::Repeat(action)
                     }
+                    None if work.get("awaitMatch").is_some() => Saved::Match(
+                        serde_json::from_value(work["awaitMatch"].take())
+                            .map_err(|e| e.to_string())?,
+                        serde_json::from_value(action).map_err(|e| e.to_string())?,
+                    ),
                     None => Saved::Call(
                         serde_json::from_value(work).map_err(|e| e.to_string())?,
                         serde_json::from_value(action).map_err(|e| e.to_string())?,
@@ -535,6 +540,16 @@ impl PostgresApplication {
                 if written.rows_affected() != 1 {
                     return Err(TaskError::Deferred("concurrent recurrence".into()));
                 }
+                Ok(None)
+            }
+            Ok(Activation::Match(plan)) => {
+                if position() < replay.saved.len() {
+                    return Err(TaskError::Deferred(
+                        "workflow observation past match".into(),
+                    ));
+                }
+                self.register_match(instance, effects.len(), position(), plan)
+                    .await?;
                 Ok(None)
             }
             Ok(Activation::Wait(wait, enabled)) => {

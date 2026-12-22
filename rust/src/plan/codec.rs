@@ -985,6 +985,9 @@ pub(in crate::plan) mod process {
     use super::{EnumSchema, Expr, Isolation, Refinements, Shape, Target, WorkflowDurability};
     use serde::{Deserialize, Serialize};
 
+    pub(in crate::plan) const MAX_AWAIT_CLAUSES: usize = 16;
+    #[cfg(feature = "databases")]
+    pub(in crate::plan) const MAX_AWAIT_DELIVERIES: usize = 64;
     pub(in crate::plan) const MAX_FINALIZER_MS: u64 = 86400000;
     pub(in crate::plan) const REPLY_DEPTH: usize = 8;
     pub(in crate::plan) const REPLY_ROWS: usize = 64;
@@ -1187,6 +1190,13 @@ pub(in crate::plan) mod process {
             input: Binding,
             #[serde(deserialize_with = "Option::deserialize")]
             obligation: Option<String>,
+            #[serde(deserialize_with = "Option::deserialize")]
+            guard: Option<ValuePath>,
+        },
+        #[serde(rename = "signal")]
+        Signal {
+            input: Binding,
+            payload: Shape,
             #[serde(deserialize_with = "Option::deserialize")]
             guard: Option<ValuePath>,
         },

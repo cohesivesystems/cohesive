@@ -13,6 +13,9 @@ pub(crate) use partitions::ChildRound;
 mod recurrence;
 mod reply;
 use joins::RoundPolicy;
+mod selection;
+#[cfg(all(feature = "databases", unix))]
+pub(crate) use selection::{Bound as MatchPlan, Snapshot};
 mod suspension;
 use suspension::External;
 #[cfg(all(feature = "databases", unix))]

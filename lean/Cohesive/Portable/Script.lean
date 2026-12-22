@@ -498,6 +498,46 @@ def retryTask (task : Task i) (maximum : Nat)
 def publish (event : Ref) (value : Receipt schema) : Script i r Unit :=
   step (.emitEvent event {binding := value.name})
 
+/-- An immutable guard evaluated separately for each delivery. -/
+inductive SignalGuard (i row : Shape) where
+  | always
+  | payload (p : Path row flag) (direct : p.directName.isSome := by rfl)
+  | input (p : Path i flag) (direct : p.directName.isSome := by rfl)
+
+/-- One branch of a bounded exclusive choice. -/
+structure Alternative (i : Shape) (r : EnumSchema) (α : Type) where
+  private mk ::
+  private id : String
+  private priority : Int
+  private build : String → AwaitSource × Script i r α
+
+/-- Bind the selected signal record only within its continuation. -/
+def onSignal (id : String) (priority : Int) (contract : Ref) (row : Shape)
+    (run : ResultRef row → Script i r α) (guard : SignalGuard i row := .always)
+    (valid : ((Wire.nestedFields row).run {}).toOption.isSome := by rfl) : Alternative i r α :=
+  ⟨id, priority, fun name =>
+    let fields := (((Wire.nestedFields row).run {}).toOption.get valid).1
+    let condition : Option ValuePath := match guard with
+      | .always => none
+      | .payload p h => some {binding := name, fields := [p.directName.get h]}
+      | .input p h => some {fields := [p.directName.get h]}
+    (.signal ⟨name, contract⟩ fields condition, run ⟨name⟩)⟩
+
+/-- An absolute timer competes at its declared priority once due. -/
+def onTimer (id : String) (priority : Int) (due : Path i integer) (run : Script i r α)
+    (direct : due.directName.isSome := by rfl) : Alternative i r α :=
+  ⟨id, priority, fun _ => (.timer {fields := [due.directName.get direct]}, run)⟩
+
+/-- Highest priority wins, breaking ties by ordinal clause and emission IDs. -/
+def awaitMatch (policy : AwaitPolicy) (choices : List (Alternative i r α)) : Script i r α :=
+  ⟨fun k label => do
+    let clauses ← choices.zipIdx.mapM fun (choice, index) => do
+      let branch := label ++ "_case" ++ toString index
+      let (source, run) := choice.build (branch ++ "_signal")
+      let next ← edge (run.lower k) branch
+      pure ({id := choice.id, priority := choice.priority, source, next} : Clause)
+    return (label, .effect (.awaitMatch clauses policy))⟩
+
 /-- Select a notice or an absolute deadline. Notice wins an equal-time tie.
 The retention period is in milliseconds. Time comes from the adapter. -/
 private def waitWithGuard (signal : Ref) (due : Path i integer) (retentionMs : Nat)

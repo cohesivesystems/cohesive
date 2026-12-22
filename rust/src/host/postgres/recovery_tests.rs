@@ -2423,3 +2423,156 @@ async fn live_parent_cancellation() {
         assert!(db.claim_effect(1000).await.unwrap().is_none());
     }
 }
+
+#[cfg(unix)]
+#[tokio::test]
+#[ignore = "requires DurableMatch and disposable PostgreSQL"]
+async fn live_await_match() {
+    let url = std::env::var("COHESIVE_STORAGE_TEST_URL").unwrap();
+    let bytes = std::fs::read(std::env::var("COHESIVE_STORAGE_TEST_MODEL").unwrap()).unwrap();
+    let original = serde_json::from_slice::<Json>(&bytes).unwrap()["model"].take();
+    for fault in ["timer", "identity", "guard", "shape", "policy", "limit"] {
+        let mut spec = original.clone();
+        let wait = &mut spec["program"]["workflows"][0][1]["entry"]["awaitMatch"];
+        let c = &mut wait["clauses"];
+        match fault {
+            "timer" => c.as_array_mut().unwrap().truncate(2),
+            "identity" => c[1]["id"] = json!("approve"),
+            "guard" => c[0]["source"]["signal"]["guard"]["binding"] = json!("unbound"),
+            "shape" => c[0]["source"]["signal"]["payload"][0][1] = json!("integer"),
+            "limit" => *c = json!(vec![c[0].clone(); 17]),
+            _ => wait["policy"]["retentionMs"] = json!(0),
+        }
+        assert!(load(&spec).is_err(), "accepted {fault}");
+    }
+    let open = || {
+        PostgresDeployment::load(&bytes)
+            .unwrap()
+            .connect(&url)
+            .unwrap()
+    };
+    let db = open();
+    db.initialize_json(br#"{"orders":[],"inventory":[],"reservations":[]}"#)
+        .await
+        .unwrap();
+    db.install_effects(br#"{"maxAttempts":1,"initialDelayMs":1,"maxDelayMs":1,"retryable":[]}"#)
+        .await
+        .unwrap();
+    let mut tx = db.pool.begin().await.unwrap();
+    let now = super::waits::now_ms(&mut tx).await.unwrap();
+    tx.rollback().await.unwrap();
+    let args = |due: i64, eligible: bool| json!({"opensAt":now-10,"dueAt":due,"eligible":eligible});
+    for bad in [0, now + 90_000_000] {
+        assert!(
+            db.admit_workflow("approve", "invalid", args(bad, true))
+                .await
+                .is_err()
+        );
+    }
+    let Admission::Accepted(id) = db
+        .admit_workflow("approve", "race", args(now + 120_000, true))
+        .await
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert!(db.dispatch_pending().await.unwrap());
+    let reg = db.await_registration(&id).await.unwrap().unwrap();
+    assert!(db.signal_registration(&id).await.unwrap().is_none());
+    let yes = ("approval/confirmed", 1);
+    let no = ("approval/denied", 1);
+    let payload = |approved: bool| json!({"valid":true,"approved":approved});
+    for bad in [
+        json!({"valid":false,"approved":true}),
+        json!({"valid":true}),
+        json!({"valid":true,"approved":0}),
+    ] {
+        assert!(
+            db.deliver_interaction(&id, &reg, yes, "bad", bad)
+                .await
+                .is_err()
+        );
+    }
+    assert!(
+        db.deliver_interaction(&id, "wrong", yes, "a", payload(true))
+            .await
+            .is_err()
+    );
+    assert!(
+        db.deliver_interaction(&id, &reg, (yes.0, 2), "a", payload(true))
+            .await
+            .is_err()
+    );
+    let (a, b) = tokio::join!(
+        db.deliver_interaction(&id, &reg, no, "a", payload(false)),
+        db.deliver_interaction(&id, &reg, yes, "z", payload(false))
+    );
+    assert_eq!(a.unwrap(), "buffered");
+    assert_eq!(b.unwrap(), "buffered");
+    for _ in 0..2 {
+        assert_eq!(
+            db.deliver_interaction(&id, &reg, yes, "b", payload(true))
+                .await
+                .unwrap(),
+            "buffered"
+        );
+    }
+    assert!(
+        db.deliver_interaction(&id, &reg, yes, "b", payload(false))
+            .await
+            .is_err()
+    );
+    db.pool.close().await;
+    let db = open();
+    db.wake_due().await.unwrap();
+    db.pool.close().await;
+    let db = open();
+    assert!(db.dispatch_pending().await.unwrap());
+    assert!(
+        matches!(db.workflow_status(&id).await.unwrap(),Some(WorkflowStatus::Completed(v)) if v=="Approved")
+    );
+    assert_eq!(
+        db.deliver_interaction(&id, &reg, yes, "b", payload(true))
+            .await
+            .unwrap(),
+        "consumed"
+    );
+    assert_eq!(
+        db.deliver_interaction(&id, &reg, no, "a", payload(false))
+            .await
+            .unwrap(),
+        "superseded"
+    );
+    assert!(
+        db.deliver_interaction(&id, &reg, yes, "late", payload(true))
+            .await
+            .is_err()
+    );
+    let Admission::Accepted(id) = db
+        .admit_workflow("approve", "timeout", args(now, false))
+        .await
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert!(db.dispatch_pending().await.unwrap());
+    let reg = db.await_registration(&id).await.unwrap().unwrap();
+    assert!(
+        db.deliver_interaction(&id, &reg, no, "disabled", payload(true))
+            .await
+            .is_err()
+    );
+    db.deliver_interaction(&id, &reg, yes, "signal", payload(true))
+        .await
+        .unwrap();
+    assert!(db.dispatch_pending().await.unwrap());
+    assert!(
+        matches!(db.workflow_status(&id).await.unwrap(),Some(WorkflowStatus::Completed(v)) if v=="Expired")
+    );
+    assert_eq!(
+        db.deliver_interaction(&id, &reg, yes, "signal", payload(true))
+            .await
+            .unwrap(),
+        "superseded"
+    );
+}

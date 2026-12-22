@@ -32,6 +32,7 @@ impl Prepared {
                     } => calls.push((contract, Some((schema, &self.input, yes.reply.as_ref())))),
                     External::Publish { contract, .. } => calls.push((contract, None)),
                     External::Transfer(_)
+                    | External::Match(_)
                     | External::Wait { .. }
                     | External::Repeat(_)
                     | External::Partitions(_) => (),
@@ -47,6 +48,7 @@ impl Prepared {
 pub(super) enum External {
     // A local continuation consumes no suspension or journal slot.
     Transfer(String),
+    Match(selection::Plan),
     Partitions(Box<partitions::Plan>),
     Repeat(Box<recurrence::Plan>),
     Wait {
@@ -81,6 +83,14 @@ impl External {
                 mut clauses,
                 policy,
             } => {
+                if !clauses
+                    .iter()
+                    .any(|c| matches!(c.source, AwaitSource::Interaction { .. }))
+                {
+                    return Ok(Self::Match(selection::Plan::prepare(
+                        input, clauses, policy,
+                    )?));
+                }
                 if policy.retention_ms > 86_400_000 {
                     return Err("signal retention exceeds one day".into());
                 }
@@ -231,6 +241,7 @@ pub(super) fn validate(
                     External::Repeat(_) => {
                         return Err("recurrence must own the serial entry".into());
                     }
+                    External::Match(plan) => plan.link(&available, follow)?,
                     External::Wait { plan, .. } => match plan {
                         Wait::Timer { next, .. } => follow(next, available)?,
                         Wait::Signal {
@@ -311,6 +322,10 @@ impl<'a> Request<'a> {
                     External::Repeat(_) => (),
                     External::Request { yes, .. } => follow(&yes.next.target, earliest),
                     External::Publish { next, .. } => follow(&next.target, earliest),
+                    External::Match(plan) => {
+                        let due = plan.freeze(&self.input).deadlines(earliest, follow)?;
+                        latest = Some(due.max(latest.unwrap_or(due)));
+                    }
                     External::Wait { plan, .. } => {
                         // A timer establishes a lower bound on later waits. A
                         // signal may arrive early, so its deadline does not.
@@ -421,6 +436,27 @@ impl<'a> Request<'a> {
                         .enter(plan, &self.program.steps, &mut frame)
                         .map_err(invalid)?;
                     node = &self.program.blocks[target];
+                    continue;
+                }
+                External::Match(plan) => {
+                    let bound = plan.freeze(&self.input);
+                    let Some(((prefix, Saved::Match(prior, snapshot)), rest)) =
+                        journal.saved.split_first()
+                    else {
+                        if !journal.saved.is_empty() {
+                            return Err(invalid("expected match history".into()));
+                        }
+                        return Ok(Activation::Match(bound));
+                    };
+                    if *prefix != (journal.position)() || bound != *prior {
+                        return Err(invalid("divergent await registration".into()));
+                    }
+                    let (label, at) = bound
+                        .resume(snapshot, previous, &mut frame.results)
+                        .map_err(invalid)?;
+                    previous = Some(at);
+                    journal.saved = rest;
+                    node = &self.program.blocks[label];
                     continue;
                 }
                 External::Wait { plan, guard } => {
@@ -555,6 +591,7 @@ pub(crate) enum Activation<'a> {
     Repeat(Json),
     Finished((&'a str, bool)),
     Suspend(Box<Pending>),
+    Match(MatchPlan),
     Wait(Wait<i64>, bool),
 }
 
@@ -562,6 +599,7 @@ pub(crate) enum Activation<'a> {
 pub(crate) enum Saved {
     Repeat(Json),
     Call(Box<Pending>, Observation),
+    Match(MatchPlan, Snapshot),
     Wait(Wait<i64>, bool, WaitObservation),
 }
 

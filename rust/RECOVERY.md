@@ -741,6 +741,46 @@ export COHESIVE_STORAGE_TEST_MODEL="$(mktemp)"
 (cd rust && cargo test --locked --features databases --lib live_durable_joins -- --ignored)
 ```
 
+## Bounded AwaitMatch
+
+[DurableMatch](../lean/Examples/DurableMatch.lean) shows a required serial
+workflow using `Workflow.Script.awaitMatch`. Give every alternative a unique
+nonblank ID, a signed priority and a continuation. A signal names a versioned
+contract and a record layout. The continuation receives a typed record.
+An optional direct flag in the input or the payload guards each delivery.
+Clauses using the same contract must agree on the record layout.
+
+* Declare up to 16 alternatives including at least one absolute timer.
+  Use the same positive Unix milliseconds and 24-hour admission horizon
+  as simple waits. The duplicate retention interval is 1 to 86,400,000 ms.
+* After dispatch registers a wait, obtain its address with
+  `db.await_registration(&instance).await?`. Deliver up to 64 distinct
+  eligible emissions per registration. Each record has the same 64 KiB,
+  64 collection row and eight-level limits as a structured request reply.
+
+```rust
+let status = db.deliver_interaction(
+    &instance, &registration, ("approval/confirmed", 1), "msg-42",
+    serde_json::json!({"valid": true, "approved": true}),
+).await?;
+```
+
+A successful first delivery returns `buffered`. Keep polling `dispatch_pending`.
+The dispatcher locks the registration, reads the database clock and considers
+all buffered deliveries and every timer due at that instant. Highest priority
+wins, then smallest clause ID, then smallest emission ID in ordinal UTF-16
+order. A due timer competes even if the signal arrived earlier. Give a hard
+cutoff higher priority than all signals. Once settled, the registration closes.
+
+The journal stores the frozen registration, eligible inputs, decision time,
+clause ID and optional winning emission ID. Replay checks the decision before
+binding the payload. An exact retry during retention returns `buffered`,
+`consumed` or `superseded`. Missing registrations, false guards on every
+matching clause, conflicting duplicates, full buffers and new arrivals after
+closure are rejected. Retention limits retries and does not delete history.
+This profile handles one-way signals. The simple signal API below keeps
+its own registration and deadline rules.
+
 ## Timers and guarded signals
 
 [DurableWaits](../lean/Examples/DurableWaits.lean) opens an approval window
