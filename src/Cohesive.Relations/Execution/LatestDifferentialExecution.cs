@@ -55,6 +55,24 @@ public sealed class LatestDifferentialExecution<TOwner, TId, T, TItem> : IDiffer
         }
     }
 
+    /// <summary>Register effective corrections before writing. The pure merge must preserve
+    /// owner, candidate id and base bounds. Each layer is ranked independently.</summary>
+    public EffectiveCorrections<TOwner, TId, TRevision, TEdit> Corrections<TRevision, TEdit>(
+        IComparer<TRevision> tieBreak, Func<T, TEdit, T> merge, Func<TEdit, TEdit>? capture = null)
+        where TRevision : notnull where TEdit : class
+    {
+        ArgumentNullException.ThrowIfNull(merge);
+        return winners.Corrections<TRevision, TEdit>(tieBreak, (basis, edit) =>
+        {
+            var result = merge(basis, edit);
+            if (result is null || !EqualityComparer<TOwner>.Default.Equals(owner(basis), owner(result))
+                || !EqualityComparer<TId>.Default.Equals(candidate(basis), candidate(result))
+                || interval.Bounds(basis) != interval.Bounds(result))
+                throw new InvalidOperationException("Corrections must preserve owner, candidate id and base interval.");
+            return result;
+        }, capture);
+    }
+
     /// <summary>Capture a replacement for the row's owner and candidate id.</summary>
     public void Replace(T row)
     {

@@ -186,4 +186,71 @@ public sealed class DifferentialFragmentTests
         Reject(group, null!);
         Reject(group with { Reports = [null!] });
     }
+
+    [Fact]
+    public void AfterSelectionSplitsReportsAndRetainsTheNestedParentFilter()
+    {
+        var q = new DifferentialQuery<Offer, Item>();
+        var plan = q.DefineLatest(Fragment(), o => o.Store, o => o.Id,
+            c => o => o.From <= c.Value && c.Value < o.Until,
+            afterSelection: new Dictionary<string, Expression<Func<Offer, bool>>> { ["public"] = o => o.Published });
+        Assert.Equal(2, plan.Groups.Length);
+        var run = new LatestDifferentialExecution<int, string, Offer, Item>(DifferentialPlan.Deserialize(plan.Serialize()));
+        var preview = run.Report<Total>("preview");
+        var published = run.Report<Total>("public");
+        var edits = run.Corrections<string, Offer>(StringComparer.Ordinal, (basis, edit) =>
+            basis with { Published = edit.Published, Store = edit.Store });
+        var store = new Store(1, "west", [new("a", false)]);
+        run.Replace(new(store, "A", 0, 9, true));
+        var next = new Offer(store with { Region = "east" }, "B", 1, 6, false);
+        run.Replace(next);
+        run.AdvanceTo(2);
+        Assert.Empty(published.Snapshot());
+        Assert.Equal("east", Assert.Single(preview.Snapshot()).Region);
+        edits.Replace(1, "B", "r", next with { Published = true }, 2, 5);
+        Assert.Equal("east", Assert.Single(published.Snapshot()).Region);
+        edits.Replace(1, "B", "r", next with { Published = true, Store = store with { Items = [] } }, 2, 5);
+        Assert.Empty(published.Snapshot());
+        run.AdvanceTo(6);
+        Assert.Equal("west", Assert.Single(published.Snapshot()).Region);
+    }
+
+    [Fact]
+    public void UnknownAndUnsupportedAfterSelectionPredicatesFailWhenBound()
+    {
+        var q = new DifferentialQuery<Offer, Item>();
+        void Reject(string name, Expression<Func<Offer, bool>> test)
+        {
+            var error = Assert.Throws<ArgumentException>("afterSelection", () =>
+                q.DefineLatest(Fragment(), o => o.Store, o => o.Id,
+                    c => o => o.From <= c.Value && c.Value < o.Until,
+                    afterSelection: new Dictionary<string, Expression<Func<Offer, bool>>> { [name] = test }));
+            Assert.Contains(name, error.Message);
+        }
+        Reject("unknown", o => o.Published);
+        Reject("public", null!);
+        Reject("public", o => o.Published || o.Store.Published);
+    }
+
+    [Theory]
+    [InlineData("id")]
+    [InlineData("owner")]
+    [InlineData("from")]
+    [InlineData("until")]
+    public void CorrectionsCannotRewriteRankingIdentityOrInterval(string change)
+    {
+        var q = new DifferentialQuery<Offer, Item>();
+        var plan = q.DefineLatest(Fragment(), o => o.Store, o => o.Id, c => o => o.From <= c.Value && c.Value < o.Until);
+        var run = new LatestDifferentialExecution<int, string, Offer, Item>(plan);
+        var edits = run.Corrections<string, string>(StringComparer.Ordinal, (basis, field) => field switch
+        {
+            "owner" => basis with { Store = basis.Store with { Id = 2 } },
+            "id" => basis with { Id = "B" },
+            "from" => basis with { From = 1 },
+            _ => basis with { Until = 7 }
+        });
+        run.Replace(new(new(1, "west", [new("x", false)]), "A", 0, 5, true));
+        Assert.Throws<InvalidOperationException>(() => edits.Replace(1, "A", "e", change, 0, 3));
+        Assert.Throws<InvalidOperationException>(() => run.AdvanceTo(4));
+    }
 }

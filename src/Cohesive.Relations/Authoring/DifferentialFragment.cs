@@ -43,18 +43,28 @@ public sealed partial class DifferentialQuery<T, TItem>
     /// <summary>Apply a report fragment to a nested row with optional clock membership.</summary>
     public DifferentialPlan Define<TRow>(DifferentialFragment<TRow, TItem> fragment,
         Expression<Func<T, TRow>> row, Func<RelationClock, Expression<Func<T, bool>>>? membership = null)
-        where TRow : class => Embed(fragment, row, membership, null);
+        where TRow : class => Embed(fragment, row, membership, null, null);
 
     /// <summary>Choose the latest eligible source row independently for each named report.
     /// Reports omitted from eligible accept every active candidate.</summary>
     public DifferentialPlan DefineLatest<TRow, TId>(DifferentialFragment<TRow, TItem> fragment,
         Expression<Func<T, TRow>> row, Expression<Func<T, TId>> candidate,
         Func<RelationClock, Expression<Func<T, bool>>> membership,
+        IReadOnlyDictionary<string, Expression<Func<T, bool>>>? eligible,
+        QuerySortDirection tieBreak) where TRow : class where TId : notnull
+        => DefineLatest(fragment, row, candidate, membership, eligible, tieBreak, null);
+
+    /// <summary>Apply eligible before ranking, then afterSelection to the winning outer row.
+    /// A rejected winner contributes nothing and never reveals a runner-up.</summary>
+    public DifferentialPlan DefineLatest<TRow, TId>(DifferentialFragment<TRow, TItem> fragment,
+        Expression<Func<T, TRow>> row, Expression<Func<T, TId>> candidate,
+        Func<RelationClock, Expression<Func<T, bool>>> membership,
         IReadOnlyDictionary<string, Expression<Func<T, bool>>>? eligible = null,
-        QuerySortDirection tieBreak = QuerySortDirection.Ascending) where TRow : class where TId : notnull
+        QuerySortDirection tieBreak = QuerySortDirection.Ascending,
+        IReadOnlyDictionary<string, Expression<Func<T, bool>>>? afterSelection = null) where TRow : class where TId : notnull
     {
         ArgumentNullException.ThrowIfNull(membership);
-        return Embed(fragment, row, membership, eligible) with
+        return Embed(fragment, row, membership, eligible, afterSelection) with
         {
             Version = 2,
             LatestBy = new QueryOrdering(Row(candidate), tieBreak)
@@ -62,34 +72,39 @@ public sealed partial class DifferentialQuery<T, TItem>
     }
 
     DifferentialPlan Embed<TRow>(DifferentialFragment<TRow, TItem> fragment, Expression<Func<T, TRow>> row,
-        Func<RelationClock, Expression<Func<T, bool>>>? membership, IReadOnlyDictionary<string, Expression<Func<T, bool>>>? eligible)
+        Func<RelationClock, Expression<Func<T, bool>>>? membership, IReadOnlyDictionary<string, Expression<Func<T, bool>>>? eligible,
+        IReadOnlyDictionary<string, Expression<Func<T, bool>>>? afterSelection)
         where TRow : class
     {
         ArgumentNullException.ThrowIfNull(fragment);
         var plan = fragment.Plan;
         var prefix = Row(row);
-        var policies = new Dictionary<string, Expr>(StringComparer.Ordinal);
-        if (eligible != null)
+        var policies = Lower(eligible, nameof(eligible));
+        var visibility = Lower(afterSelection, nameof(afterSelection));
+
+        Dictionary<string, Expr> Lower(IReadOnlyDictionary<string, Expression<Func<T, bool>>>? selectors, string parameter)
         {
+            var predicates = new Dictionary<string, Expr>(StringComparer.Ordinal);
+            if (selectors is null) return predicates;
             var source = Expression.Parameter(typeof(T));
-            foreach (var (name, predicate) in eligible)
+            foreach (var (name, predicate) in selectors)
             {
                 if (predicate is null)
-                    throw new ArgumentException("Null eligibility for " + name, nameof(eligible));
+                    throw new ArgumentException("Null predicate for " + name, parameter);
                 try
                 {
                     // Binding ids are local to each query. Lower only selectors rooted in this source.
                     var test = query.ExpressionLowerer.LowerValue(predicate, [Root.Binding],
-                        "differential/eligibility").RequireValue().Value;
+                        "differential/" + parameter).RequireValue().Value;
                     _ = DifferentialExpressions.Test(test, source, Root.Binding);
-                    policies.Add(name, test);
+                    predicates.Add(name, test);
                 }
                 catch (Exception error) when (error is ArgumentException or InvalidOperationException or NotSupportedException)
                 {
-                    throw new ArgumentException($"Invalid eligibility for report '{name}': {error.Message}",
-                        nameof(eligible), error);
+                    throw new ArgumentException($"Invalid predicate for report '{name}': {error.Message}", parameter, error);
                 }
             }
+            return predicates;
         }
 
         FieldExpr Bind(FieldExpr field)
@@ -128,12 +143,27 @@ public sealed partial class DifferentialQuery<T, TItem>
                 ItemFilter = Filter(group.ItemFilter),
                 Reports = [.. group.Reports.Select(r => r with { Counts = [.. r.Counts.Select(Count)] })]
             };
-            // A shared grouping must split when reports choose different winning rows.
-            // Eligibility belongs to the outer source and must never receive the inner prefix.
-            foreach (var partition in bound.Reports.GroupBy(r => policies.GetValueOrDefault(r.Name)))
-                branches.Add(bound with { Eligible = partition.Key, Reports = [.. partition] });
-            foreach (var report in bound.Reports) policies.Remove(report.Name);
+            // Both predicates refer to the outer row. Only the fragment fields receive the prefix.
+            foreach (var partition in bound.Reports.GroupBy(r =>
+                (Before: policies.GetValueOrDefault(r.Name), After: visibility.GetValueOrDefault(r.Name))))
+            {
+                var after = partition.Key.After;
+                branches.Add(bound with
+                {
+                    Eligible = partition.Key.Before,
+                    ParentFilter = after == null ? bound.ParentFilter :
+                        bound.ParentFilter == null ? after : Expr.And(after, bound.ParentFilter),
+                    Reports = [.. partition]
+                });
+            }
+            foreach (var report in bound.Reports)
+            {
+                policies.Remove(report.Name);
+                visibility.Remove(report.Name);
+            }
         }
+        if (visibility.Count != 0)
+            throw new ArgumentException("Unknown report " + visibility.Keys.First(), nameof(afterSelection));
         if (policies.Count != 0)
             throw new ArgumentException("Unknown report " + policies.Keys.First(), nameof(eligible));
         return Build(Bind(plan.Owner), Bind((FieldExpr)plan.Expand.Collection), [.. branches], membership);
