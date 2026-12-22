@@ -126,6 +126,10 @@ requests before releasing either authorization. The `staged` endpoint
 keeps receipts across reserve, dispatch and finish groups. With
 `{"cents":500,"withdraw":true}` and all requests approved, it releases
 finish first, then dispatch, then reserve, before returning `Withdrawn`.
+The `nested` endpoint keeps the original reservation while it releases an
+add-on and a provisional pair of charges. It then transfers a replacement
+charge to the root. A booking refusal releases that charge and the original
+reservation, visiting each receipt once.
 See [compensation scopes](../../rust/RECOVERY.md#compensation-scopes).
 
 [DurableExchange](DurableExchange.lean) shares one protocol between a caller,

@@ -775,7 +775,13 @@ def scopedGroup (id : String) (spec : ChildProtocol params out) (jobs : Branches
     (_ : durableBranch spec = true := by decide) (_ : spec.result?.isNone = true := by rfl) :
     ScopedGroup :=
   ⟨params, out, spec.child, ⟨id, ⟨spec.child.id, spec.child.revision⟩, spec.contract,
-    jobs.map (fun (key, args) => ⟨key, args⟩), accepted.wire, receipt.lower, acknowledgement.lower⟩⟩
+    jobs.map (fun (key, args) => ⟨key, args⟩), accepted.wire, receipt.lower, acknowledgement.lower, none⟩⟩
+
+/-- Annotate the lexical child without adding an execution or journal step. -/
+def nestedGroups (name : String) (reverse : Bool) (levels : List ScopedGroup) : List ScopedGroup :=
+  levels.map fun level =>
+    { level with group := { level.group with
+        owners? := some ((name, reverse) :: level.group.owners?.getD []) } }
 
 /-- Successful completion discharges the scope. Refusal and cancellation
 reverse its confirmed prefix. A failed correction retains earlier dependencies. -/

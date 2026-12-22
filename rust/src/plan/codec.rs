@@ -1589,6 +1589,12 @@ pub(in crate::plan) mod process {
         pub(in crate::plan) accepted: String,
         pub(in crate::plan) receipt: Response,
         pub(in crate::plan) acknowledgement: Response,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::plan::model::present"
+        )]
+        pub(in crate::plan) owners: Option<Vec<(String, bool)>>,
     }
 
     #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]

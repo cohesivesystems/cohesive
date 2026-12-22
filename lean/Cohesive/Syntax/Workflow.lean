@@ -567,17 +567,35 @@ macro_rules
 declare_syntax_cat compensationLevel
 scoped syntax str ident "[" (str projectionFields),+ "]" &"accept" "." ident
   &"receipt" ident &"ack" ident : compensationLevel
+private def stepKeyword := Parser.nonReservedSymbol "step" (includeIdent := true)
+private def nestedKeyword := Parser.nonReservedSymbol "nested" (includeIdent := true)
+scoped syntax stepKeyword str ident projectionFields &"accept" "." ident
+  &"receipt" ident &"ack" ident : compensationLevel
+scoped syntax nestedKeyword str "[" compensationLevel,+ "]" &"complete" : compensationLevel
+scoped syntax nestedKeyword str "[" compensationLevel,+ "]" &"compensate" : compensationLevel
 scoped syntax:lead "compensationScope" str "[" compensationLevel,+ "]" "{"
   &"completed" "=>" "do" doSeq &"refused" "=>" "do" doSeq
   &"intervention" "=>" "do" doSeq
   (&"compensateWhen" cohesiveExpr "=>" "do" doSeq)? "}" : term
 
-private def levelTerm (level : TSyntax `compensationLevel) : MacroM Term := do
-  let `(compensationLevel| $name:str $spec:ident [$[$ids:str $args:projectionFields],*]
-      accept .$out:ident receipt $receipt:ident ack $ack:ident) := level
-    | Macro.throwUnsupported
-  let jobs ← args.mapM fun arg => projectedPayload arg
-  `(Workflow.Script.scopedGroup $name $spec [$[($ids, $jobs)],*] $(← terminal out) $receipt $ack)
+private partial def levelTerm (level : TSyntax `compensationLevel) : MacroM Term := do
+  match level with
+  | `(compensationLevel| nested $name:str [$children:compensationLevel,*] complete) =>
+    let body ← children.getElems.mapM levelTerm
+    `(Workflow.Script.nestedGroups $name false (List.flatten [$body,*]))
+  | `(compensationLevel| nested $name:str [$children:compensationLevel,*] compensate) =>
+    let body ← children.getElems.mapM levelTerm
+    `(Workflow.Script.nestedGroups $name true (List.flatten [$body,*]))
+  | `(compensationLevel| step $name:str $spec:ident $args:projectionFields
+      accept .$out:ident receipt $receipt:ident ack $ack:ident) =>
+    `([Workflow.Script.scopedGroup $name $spec [($name, $(← projectedPayload args))]
+        $(← terminal out) $receipt $ack])
+  | `(compensationLevel| $name:str $spec:ident [$[$ids:str $args:projectionFields],*]
+      accept .$out:ident receipt $receipt:ident ack $ack:ident) =>
+    if ids.size < 2 then Macro.throwErrorAt level "use step for an individual request"
+    let jobs ← args.mapM fun arg => projectedPayload arg
+    `([Workflow.Script.scopedGroup $name $spec [$[($ids, $jobs)],*] $(← terminal out) $receipt $ack])
+  | _ => Macro.throwUnsupported
 
 macro_rules
   | `(compensationScope $name:str [$levels:compensationLevel,*] {
@@ -589,7 +607,7 @@ macro_rules
       | some p, some body => `(some ($(← boundExpression p), $(← script body)))
       | _, _ => `(none)
     let groups ← levels.getElems.mapM levelTerm
-    `(Workflow.Script.compensateGroups $name [$groups,*]
+    `(Workflow.Script.compensateGroups $name (List.flatten [$groups,*])
       $(← script ok) $(← script no) $(← script review) $guardEdge)
 
 private def outcomeKeyword := Parser.nonReservedSymbol "onOutcome" (includeIdent := true)

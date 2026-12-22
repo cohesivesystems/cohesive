@@ -98,13 +98,37 @@ def staged : Workflow Checkout CheckoutResult := workflow "payment/staged" 1 fun
     compensateWhen order.withdraw => do return .withdrawn
   }
 
+/-- Keep stock while reversing a provisional bundle. The replacement
+transfers to checkout and remains reversible until booking succeeds. -/
+def nestedCheckout : Workflow Checkout CheckoutResult := workflow "payment/nested" 1 fun order => do
+  compensationScope "checkout" [
+    step "reserve" payment { cents := order.cents } accept .paid receipt approved ack reversed,
+    nested "provisional" [
+      "bundle" payment ["a" { cents := 10 }, "b" { cents := 20 }]
+        accept .paid receipt approved ack reversed,
+      nested "extra" [
+        step "addon" payment { cents := 30 } accept .paid receipt approved ack reversed
+      ] complete
+    ] compensate,
+    nested "replacement" [
+      step "charge" payment { cents := 40 } accept .paid receipt approved ack reversed
+    ] complete,
+    step "book" payment { cents := 50 } accept .paid receipt approved ack reversed] {
+    completed => do return .paid
+    refused => do return .declined
+    intervention => do return .review
+    compensateWhen order.withdraw => do return .withdrawn
+  }
+
+def nestedPayment := {nestedCheckout with durability := .required}
 def scopedPayment := {staged with durability := .required}
 def grouped := {both with durability := .required}
 def api : Api where
   name := "payments"
-  endpoints := [.jsonLines "pay" durable, .jsonLines "payBoth" grouped, .jsonLines "staged" scopedPayment]
+  endpoints := [.jsonLines "pay" durable, .jsonLines "payBoth" grouped, .jsonLines "staged" scopedPayment,
+    .jsonLines "nested" nestedPayment]
 def app : Application := { service with
-  id := "payment/service", revision := 1, workflows := [durable, grouped, scopedPayment], apis := [api] }
+  id := "payment/service", revision := 1, workflows := [durable, grouped, scopedPayment, nestedPayment], apis := [api] }
 def deployment := realize app { localInfra with
   id := "payment/deployment"
   processes := .postgres database

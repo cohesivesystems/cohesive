@@ -92,7 +92,11 @@ fn decide(levels: &[Json], rows: &[Receipt], cancel: bool) -> Result<Turn> {
                 }
             }
         }
-        registered.push((full, due));
+        let boundary = level["detachAt"].as_u64().map(|v| v as usize);
+        if boundary.is_some_and(|end| end <= i || end > levels.len()) {
+            return Err("invalid compensation boundary".into());
+        }
+        registered.push((full, due, boundary, group.iter().any(|r| r.state != "none")));
         start = end;
     }
     if rows.len() != start {
@@ -101,17 +105,20 @@ fn decide(levels: &[Json], rows: &[Receipt], cancel: bool) -> Result<Turn> {
     let withdrawn = !refused
         && registered.len() == levels.len()
         && levels.last().is_some_and(|l| l["withdraw"] == true);
-    if !cancel && !refused && !withdrawn {
-        if rows.iter().any(|r| r.state != "none") {
-            return Err("unexpected scope reversal".into());
+    let unwind = cancel || refused || withdrawn;
+    let count = registered.len();
+    for (full, mut due, boundary, reversed) in registered.into_iter().rev() {
+        // A local close only owns its suffix. The parent may cross this
+        // boundary once all those receipts have confirmed corrections.
+        if boundary.is_some_and(|end| end < count) && !due.is_empty() {
+            return Err("unfinished nested compensation".into());
         }
-        return Ok(if registered.len() == levels.len() {
-            Turn::Close("completed")
-        } else {
-            Turn::Admit(registered.len())
-        });
-    }
-    for (full, mut due) in registered.into_iter().rev() {
+        if !unwind && boundary != Some(count) {
+            if reversed && boundary.is_none_or(|end| end > count) {
+                return Err("unexpected scope reversal".into());
+            }
+            continue;
+        }
         if let Some(last) = due.pop() {
             // Partial groups sweep in reverse ordinal order. A full group
             // exposes every sibling in one turn, even after interruption.
@@ -122,6 +129,13 @@ fn decide(levels: &[Json], rows: &[Receipt], cancel: bool) -> Result<Turn> {
                 vec![last]
             }));
         }
+    }
+    if !unwind {
+        return Ok(if count == levels.len() {
+            Turn::Close("completed")
+        } else {
+            Turn::Admit(count)
+        });
     }
     Ok(Turn::Close(if withdrawn { "withdrawn" } else { "refused" }))
 }
