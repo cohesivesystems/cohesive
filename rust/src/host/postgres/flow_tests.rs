@@ -251,32 +251,45 @@ async fn live_relational_flows() {
     );
     assert!(db.deliver(1).await.unwrap());
 
-    // No partial GET response at either boundary. Exercise the actual SQL
-    // against multiple receipts, including the closing bracket in the budget.
-    let subscriber: String = sqlx::query_scalar(
-        "SELECT subscriber FROM cohesive.stream_receipts GROUP BY subscriber HAVING count(*) > 1 LIMIT 1",
-    ).fetch_one(&db.pool).await.unwrap();
-    let read = |rows, bytes| changes::read_receipts(&db.pool, &subscriber, rows, bytes);
-    let body = read(100, 65536).await.unwrap();
-    let events: Vec<Json> = serde_json::from_slice(&body).unwrap();
-    let ids: Vec<i64> = events
-        .iter()
-        .map(|e| e["id"].as_str().unwrap().parse().unwrap())
-        .collect();
-    assert!(ids.windows(2).all(|p| p[0] < p[1]));
-    assert_eq!(read(ids.len(), body.len()).await.unwrap(), body);
-    assert!(
-        read(ids.len() - 1, body.len())
-            .await
-            .unwrap_err()
-            .contains("rows")
-    );
-    assert!(
-        read(ids.len(), body.len() - 1)
-            .await
-            .unwrap_err()
-            .contains("bytes")
-    );
+    // Exceed both former lifetime limits in one subscriber. An occurrence
+    // arriving after headers must only be visible in the next snapshot.
+    use futures_util::StreamExt;
+    let read = || changes::read_receipts(&db.pool, "history");
+    let collect = |body| axum::body::to_bytes(body, 32 * 1024 * 1024);
+    assert_eq!(collect(read().await.unwrap()).await.unwrap(), "[]");
+    let append = |count: i32| {
+        sqlx::query(
+            "WITH added AS (
+            INSERT INTO cohesive.stream_events(stream,payload)
+            SELECT 'source',jsonb_build_object('n',n,'data',repeat('x',850))
+            FROM generate_series(1,$1) n ORDER BY n RETURNING stream,id
+        ) INSERT INTO cohesive.stream_receipts(subscriber,stream,id)
+          SELECT 'history',stream,id FROM added",
+        )
+        .bind(count)
+        .execute(&db.pool)
+    };
+    append(20_001).await.unwrap();
+    let mut chunks = read().await.unwrap().into_data_stream();
+    append(1).await.unwrap();
+    let mut bytes = Vec::new();
+    while let Some(chunk) = chunks.next().await {
+        let chunk = chunk.unwrap();
+        assert!(chunk.len() < 67_000);
+        bytes.extend_from_slice(&chunk);
+    }
+    assert!(bytes.len() > 16 * 1024 * 1024);
+    let events: Vec<Json> = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(events.len(), 20_001);
+    let mut last = 0;
+    for (i, event) in events.iter().enumerate() {
+        let id: i64 = event["id"].as_str().unwrap().parse().unwrap();
+        assert!(id > last);
+        assert_eq!(event["n"], i + 1);
+        last = id;
+    }
+    let next = collect(read().await.unwrap()).await.unwrap();
+    assert!(next.starts_with(&bytes[..bytes.len() - 1]) && next.len() > bytes.len());
 }
 
 #[tokio::test]

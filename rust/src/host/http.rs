@@ -41,7 +41,11 @@ pub(super) fn reply(code: StatusCode, body: impl Serialize, revision: &str) -> R
     )
 }
 
-pub(super) fn reply_bytes(code: StatusCode, bytes: Vec<u8>, revision: &str) -> Response {
+pub(super) fn reply_bytes(
+    code: StatusCode,
+    bytes: impl Into<axum::body::Body>,
+    revision: &str,
+) -> Response {
     (
         code,
         [
@@ -49,7 +53,7 @@ pub(super) fn reply_bytes(code: StatusCode, bytes: Vec<u8>, revision: &str) -> R
             (REVISION_HEADER, revision),
             ("cache-control", "no-store"),
         ],
-        bytes,
+        bytes.into(),
     )
         .into_response()
 }

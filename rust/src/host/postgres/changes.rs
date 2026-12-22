@@ -371,59 +371,74 @@ impl Computation<sqlx::PgPool> for StreamDelivery<'_> {
     }
 }
 
-const STREAM_BYTES: usize = 16 * 1024 * 1024;
-
-// A stream GET promises the entire visible membership. Never return a
-// truncated prefix as success. Bound both the query and the encoded body.
+// One statement keeps a consistent snapshot even if an earlier occurrence
+// commits while the caller reads. A sequence number cannot be a commit cursor.
+// Pull only on HTTP demand, buffering one chunk plus the largest event.
 pub(super) async fn read_receipts(
     pool: &sqlx::PgPool,
     subscriber: &str,
-    limit: usize,
-    bytes: usize,
-) -> Result<Vec<u8>> {
-    use futures_util::TryStreamExt;
-    let mut rows = sqlx::query_scalar::<_, Option<String>>(
-        "SELECT CASE WHEN octet_length(body) <= $3 THEN body END FROM (
-            SELECT id, (payload || jsonb_build_object('id',id::text))::text AS body
-            FROM cohesive.stream_receipts JOIN cohesive.stream_events USING(stream,id)
-            WHERE subscriber=$1 ORDER BY id LIMIT $2
-         ) events ORDER BY id",
-    )
-    .bind(subscriber)
-    .bind(limit as i64 + 1)
-    .bind(bytes as i64)
-    .fetch(pool);
-    let mut body = vec![b'['];
-    let mut count = 0;
-    while let Some(row) = rows.try_next().await.map_err(database)? {
-        if count == limit {
-            return Err(format!("stream snapshot exceeds {limit} rows"));
+) -> Result<axum::body::Body> {
+    use axum::body::Body;
+    use futures_util::{StreamExt, TryStreamExt, stream};
+    use sqlx::{Executor, Row};
+
+    const CHUNK: usize = 64 * 1024;
+    let rows = pool.fetch(
+        sqlx::query(
+            "SELECT (payload || jsonb_build_object('id',id::text))::text
+             FROM cohesive.stream_receipts JOIN cohesive.stream_events USING(stream,id)
+             WHERE subscriber=$1 ORDER BY id",
+        )
+        .bind(subscriber.to_owned()),
+    );
+
+    // The first chunk covers most snapshots. Read it before returning headers
+    // so a query failure still maps to the usual repository error.
+    let chunks = stream::try_unfold(Some((rows, true)), |state| async move {
+        let Some((mut rows, first)) = state else {
+            return Ok(None);
+        };
+        let mut bytes = Vec::new();
+        if first {
+            bytes.push(b'[');
         }
-        if count != 0 {
-            body.push(b',');
+        while bytes.len() < CHUNK {
+            let Some(row) = rows.try_next().await? else {
+                bytes.push(b']');
+                return Ok::<_, sqlx::Error>(Some((bytes, None)));
+            };
+            if !first || bytes.len() > 1 {
+                bytes.push(b',');
+            }
+            bytes.extend_from_slice(row.try_get::<&str, _>(0)?.as_bytes());
         }
-        let row = row.ok_or("stream event exceeds byte limit")?;
-        if body.len() + row.len() >= bytes {
-            return Err(format!("stream snapshot exceeds {bytes} bytes"));
-        }
-        body.extend_from_slice(row.as_bytes());
-        count += 1;
+        Ok(Some((bytes, Some((rows, false)))))
+    });
+    let mut chunks = Box::pin(chunks);
+    let first = chunks
+        .try_next()
+        .await
+        .map_err(database)?
+        .expect("at least []");
+    if first.len() < CHUNK {
+        return Ok(Body::from(first));
     }
-    body.push(b']');
-    Ok(body)
+    // A late failure aborts the body without a closing bracket. Clients
+    // must not interpret a partial array as complete membership.
+    let tail = chunks.map_err(|error| {
+        eprintln!("stream snapshot interrupted: {}", database(error));
+        std::io::Error::other("stream snapshot interrupted")
+    });
+    Ok(Body::from_stream(
+        stream::once(async { Ok(first) }).chain(tail),
+    ))
 }
 
 impl PostgresApplication {
-    pub(super) async fn consumer_control(&self, op: Control) -> Result<Vec<u8>> {
+    pub(super) async fn consumer_control(&self, op: Control) -> Result<axum::body::Body> {
         match op {
             Control::Read(slot) => {
-                return read_receipts(
-                    &self.pool,
-                    self.subscriber_id(slot),
-                    crate::host::SNAPSHOT_ROWS,
-                    STREAM_BYTES,
-                )
-                .await;
+                return read_receipts(&self.pool, self.subscriber_id(slot)).await;
             }
             Control::Replay(slot) => {
                 let mut tx = self.pool.begin().await.map_err(database)?;
@@ -462,7 +477,7 @@ impl PostgresApplication {
                 tx.commit().await.map_err(database)?;
             }
         }
-        Ok(b"null".to_vec())
+        Ok(axum::body::Body::from("null"))
     }
 
     /// Check logged storage and consumer controls before opening the listener.

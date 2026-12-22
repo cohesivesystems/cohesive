@@ -91,9 +91,10 @@ pub(crate) async fn send(
     limit: u64,
 ) -> Result<(u16, Value), String> {
     let failed = "unconfirmed HTTP outcome";
-    let request = Request::builder()
-        .method(method)
-        .header("Content-Type", content);
+    let mut request = Request::builder().method(method);
+    if !body.is_empty() {
+        request = request.header(axum::http::header::CONTENT_TYPE, content);
+    }
     let addr = SocketAddr::from(([127, 0, 0, 1], port));
     tokio::time::timeout(Duration::from_millis(timeout_ms), async {
         let reply = exchange(addr, path, request, body)
@@ -116,15 +117,22 @@ pub(crate) async fn send(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::{Read, Write};
+    use std::io::{BufRead, BufReader, Write};
 
     async fn probe(body: &'static str, limit: u64) -> Result<(u16, Value), String> {
         let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let port = listener.local_addr().unwrap().port();
         let peer = std::thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
-            let mut data = [0; 1024];
-            assert!(stream.read(&mut data).unwrap() > 0);
+            let mut headers = BufReader::new(&stream).lines();
+            assert_eq!(headers.next().unwrap().unwrap(), "GET / HTTP/1.1");
+            for header in headers {
+                let header = header.unwrap();
+                if header.is_empty() {
+                    break;
+                }
+                assert!(!header.to_ascii_lowercase().starts_with("content-type:"));
+            }
             write!(stream,"HTTP/1.1 302 Found\r\nLocation: /other\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n{}\r\n0\r\n\r\n",body.len(),body).unwrap();
         });
         let response = request(port, "GET", "/", None, 1000, limit).await;

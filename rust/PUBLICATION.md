@@ -462,12 +462,18 @@ nothing. A later abort in the same workflow transaction also discards the
 reservation fact. Compensation in a subsequent transaction leaves previously
 committed facts intact. Unsubscribed commands incur no additional SQL.
 
-A stream GET reads one complete, ordered snapshot. This host accepts at most
-20,000 receipts and 16 MiB of encoded JSON including array delimiters. It
-fetches at most one extra row to detect overflow and rejects the entire
-request with `repositoryUnavailable` if either budget is exceeded. The
-host records the reason. An occurrence ID orders the observed set but
-cannot serve as a commit watermark because older IDs can commit later.
+A stream GET returns one ordered JSON array from a single PostgreSQL
+statement. The host buffers about 64 KiB plus one event at a time and
+streams larger histories on demand. The read holds a pool connection and
+a statement snapshot while streaming. Slow readers can occupy connections,
+and the work per full read grows with retained history. Replay preserves
+receipts. An occurrence ID orders the observed set but cannot serve as a
+commit watermark because older IDs can commit later.
+
+A failure before headers returns `repositoryUnavailable`. A later failure
+aborts the body. Consumers must discard incomplete arrays and retry the
+whole read. The 20,000-row limit for in-memory projection inputs does
+not apply to stream receipts.
 
 The same worker, pending set, replay, GET and controls apply to both sources.
 The pending set tolerates late commits without advancing a global sequence
