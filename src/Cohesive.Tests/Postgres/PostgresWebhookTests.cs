@@ -3,11 +3,15 @@ using System.Net;
 using System.Net.Http.Json;
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using Cohesive.Adapters.AspNet;
 using Cohesive.Adapters.AspNet.Entities;
 using Cohesive.Adapters.Postgres;
 using Cohesive.Adapters.Postgres.Integrations;
 using Cohesive.Integrations.Authoring;
 using Cohesive.Storage;
+using Cohesive.Prelude;
+using Microsoft.AspNetCore.Http.Metadata;
+using Microsoft.AspNetCore.Routing;
 using Cohesive.Transitions.Authoring;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Http;
@@ -42,6 +46,84 @@ public sealed class PostgresWebhookTests
             .Emit(recorded.Contract, (m, c) => new Recorded(m.Reading, c.Delta))
             .Return(Code.Applied));
     }
+
+    [Fact]
+    public void BodylessCommandUsesTheParameterlessTransitionContract()
+    {
+        void Reset(TransitionBuilder<Meter, Unit, Code> steps) =>
+            steps.Set(m => m.Reading, 0).Return(Code.Applied);
+        var command = meters.Command<Code>(Reset, id: "meters/reset", revision: "2");
+        var transition = meters.Transition<Code>(new("meters/reset"), new("2"), Reset);
+        var explicitUnit = meters.Command<Unit, Code>(Reset, id: "meters/reset", revision: "2");
+        Assert.Equal(transition.Reference, command.Transition.Reference);
+        Assert.Equal(transition.Reference, explicitUnit.Transition.Reference);
+        Assert.Throws<ArgumentNullException>(() => meters.Command<Unit, Code>(Reset));
+        Assert.True(command.Transition.Compile().IsSuccessful);
+        Assert.Throws<ArgumentException>(() => meters.Command<Code>(Reset, id: " "));
+    }
+
+    [PostgresRelationQueryCompilerTests.NativePostgresFact]
+    public Task BodylessPostSharesReceiptsWithDirectExecutionAndNeverReemitsOnReplay() =>
+        WithStore(async (db, schema, store) =>
+        {
+            var reset = meters.Command<Code>(t => t
+                .Requires((m, _) => m.Reading > 0, (_, _) => Code.Limit)
+                .Set(m => m.Reading, 0)
+                .Emit(recorded.Contract, (m, _) => new Recorded(m.Reading, 0))
+                .Return(Code.Applied), id: "meters/reset");
+            Assert.True(reset.Emits(recorded));
+            var allowed = true;
+            OperationContext? authorized = null;
+            OperationContext? request = null;
+            var command = new PreparedEntityCommand<Meter, Unit, Code>(reset, store.Repository, new("lab", "one"),
+                (context, _) =>
+                {
+                    authorized = context;
+                    return ValueTask.FromResult(allowed);
+                });
+            var builder = WebApplication.CreateBuilder();
+            builder.Services.AddRequestOperationContext();
+            await using var app = builder.Build();
+            app.UseRequestOperationContext();
+            app.Use((http, next) =>
+            {
+                request = http.RequestServices.GetRequiredService<OperationContext>();
+                return next(http);
+            });
+            app.Urls.Add("http://127.0.0.1:0");
+            app.MapCommand("/{id}/reset", command, http => http.Request.Headers["Idempotency-Key"].ToString(),
+                (meter, _) => Results.Ok(meter), (id, code) => Results.Conflict($"{id}/{code}"), retryConflicts: 2);
+            app.MapCommand(command, _ => "third", (m, _) => Results.Ok(m), "lab",
+                r => r.NotRejected(Code.Applied).NotRejected(Code.Invalid).Conflict(Code.Limit, "Empty", "Already reset"),
+                pattern: "/{id}/clear");
+            await app.StartAsync();
+            var endpoints = ((IEndpointRouteBuilder)app).DataSources.SelectMany(d => d.Endpoints).ToArray();
+            Assert.Equal(2, endpoints.Length);
+            Assert.All(endpoints, endpoint => Assert.Null(endpoint.Metadata.GetMetadata<IAcceptsMetadata>()));
+            using var client = new HttpClient { BaseAddress = new Uri(app.Urls.Single()) };
+            Assert.Equal(HttpStatusCode.BadRequest, (await client.PostAsync("/a/reset", null)).StatusCode);
+            client.DefaultRequestHeaders.Add("Idempotency-Key", "first");
+            Assert.Equal(HttpStatusCode.NotFound, (await client.PostAsync("/missing/reset", null)).StatusCode);
+            var first = await client.PostAsync("/a/reset", null);
+            Assert.Equal(HttpStatusCode.OK, first.StatusCode);
+            Assert.Equal(0, (await first.Content.ReadFromJsonAsync<Meter>())!.Reading);
+            Assert.NotNull(request);
+            Assert.Same(request, authorized);
+            var replay = await command.ExecuteAsync("a", "first", OperationContext.Create());
+            Assert.Equal(EntityTransitionOperationDisposition.Replayed, replay.Operation!.Disposition);
+            allowed = false;
+            Assert.Equal(HttpStatusCode.Forbidden, (await client.PostAsync("/a/reset", null)).StatusCode);
+            allowed = true;
+            Assert.Equal(HttpStatusCode.OK, (await client.PostAsync("/a/reset", null)).StatusCode);
+            client.DefaultRequestHeaders.Clear();
+            client.DefaultRequestHeaders.Add("Idempotency-Key", "second");
+            var rejected = await client.PostAsync("/a/reset", null);
+            Assert.Equal(HttpStatusCode.Conflict, rejected.StatusCode);
+            Assert.Equal("a/Limit", await rejected.Content.ReadFromJsonAsync<string>());
+            Assert.Equal(HttpStatusCode.Conflict, (await client.PostAsync("/a/clear", null)).StatusCode);
+            await using var count = db.CreateCommand($"SELECT count(*) FROM {schema}.meters_events_emissions");
+            Assert.Equal(1L, await count.ExecuteScalarAsync());
+        });
 
     [Fact]
     public void ContractAndDuplicateChecksRunBeforeHosting()

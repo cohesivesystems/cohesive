@@ -1,4 +1,5 @@
 using Cohesive.Execution;
+using Cohesive.Prelude;
 using Cohesive.Transitions.Authoring;
 
 namespace Cohesive.Storage;
@@ -38,5 +39,26 @@ public sealed class PreparedEntityCommand<TEntity, TInput, TOutcome> where TEnti
         var id = command.Transition.Reference.DefinitionId.Value;
         var activation = FormattableString.Invariant($"command/{id.Length}:{id}/{subjectId.Length}:{subjectId}/{operationId}");
         return client.ExecuteCoreAsync(command.Transition, subjectId, input, new(activation), context, null, replayFrom);
+    }
+}
+
+/// <summary>Direct execution of prepared commands that carry no application input.</summary>
+public static class ParameterlessEntityCommands
+{
+    /// <summary>Supply the same singleton input on every attempt, including receipt replay.</summary>
+    /// <typeparam name="TEntity">Stored entity.</typeparam>
+    /// <typeparam name="TOutcome">Decision outcome.</typeparam>
+    /// <param name="command">Prepared command.</param>
+    /// <param name="subjectId">Existing subject identity.</param>
+    /// <param name="operationId">Stable invocation key for this subject and command.</param>
+    /// <param name="context">Current authorization and cancellation context.</param>
+    /// <returns>The committed or replayed receipt, or a classified failure.</returns>
+    /// <exception cref="ArgumentException">A required argument is missing or a key is blank.</exception>
+    public static ValueTask<EntityTransitionExecutionResult> ExecuteAsync<TEntity, TOutcome>(
+        this PreparedEntityCommand<TEntity, Unit, TOutcome> command, string subjectId,
+        string operationId, OperationContext context) where TEntity : notnull
+    {
+        ArgumentNullException.ThrowIfNull(command);
+        return command.ExecuteAsync(subjectId, Unit.Value, operationId, context);
     }
 }
