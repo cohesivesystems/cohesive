@@ -79,6 +79,7 @@ impl PostgresApplication {
             .map_err(database)?;
         #[cfg(unix)]
         self.wake_matches(&mut tx, now).await?;
+        self.expire_requests(&mut tx, now).await?;
         tx.commit().await.map_err(database)
     }
 

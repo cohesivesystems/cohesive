@@ -86,6 +86,7 @@ private structure ContractUse where
   children : List Symbol := []
   keys : List String := []
   outcomes : List String := []
+  completions : List (Option (IR.Ref × Wire.Layout)) := []
   targets : List String := []
   forks : List (String × List String × IR.Process.WorkLimits) := []
   joins : Nat := 0
@@ -94,6 +95,8 @@ private structure ContractUse where
   awaitsTurn : Bool := false
   replies : Bool := false
   receives : Bool := false
+  cancellationRoots : List String := []
+  parallelWork : Bool := false
 
 private abbrev FlowM := StateT ContractUse (Except String)
 
@@ -268,12 +271,33 @@ where
         | .scalar .text => pure ⟨"scalar/text", 1⟩
         | _ => throw "unsupported task result type"
 
+private def checkResultProjection (layout : Wire.Layout) (args : List (String × IR.Process.PolicyValue)) : FlowM Unit := do
+  for ((_, kind), (_, field)) in layout.zip args do
+    let some (.expr (k := k) term) := field.computed? | do
+      unless field.binding != "input" && !field.fields.isEmpty &&
+          (kind matches .object _ | .collection _) do throw "expected a structured binding"
+      continue
+    unless field.binding == "input" && field.fields.isEmpty do throw "ambiguous result expression"
+    checkExpression term
+    unless (match k, kind with
+      | .integer, .integer | .flag, .flag | .text, .text => true
+      | _, _ => false) do throw "child result type mismatch"
+
 private def linkEffect (input : Shape) (scope : Scope) (spec : IR.Process.Effect) :
     FlowM (IR.Process.Flow result) := do
   if scope.context != .request then throw "row actions cannot suspend"
   if let .reply .. := spec then modify fun s => {s with replies := true}
   if let .awaitMatch clauses _ := spec then
     for clause in clauses do
+      let checkOperand (p : IR.Process.PolicyValue) (expected : Scalar) : FlowM Unit := do
+        if let some (.expr (k := k) e) := p.computed? then
+          unless p.binding == "input" && p.fields.isEmpty && k == expected do
+            throw "invalid await expression or result type"
+          checkExpression e
+      match clause.source with
+      | .timer due => checkOperand due .integer
+      | .signal _ _ (some g) | .inbound _ _ (some g) .. => checkOperand g .flag
+      | _ => pure ()
       if let .inbound _ fields _ ticket responses := clause.source then
         if (← get).tickets.contains ticket then throw "duplicate obligation producer"
         modify fun s => {s with tickets := ticket :: s.tickets}
@@ -283,6 +307,26 @@ private def linkEffect (input : Shape) (scope : Scope) (spec : IR.Process.Effect
         modify fun s => {s with receives := true}
       if let .signal _ fields _ := clause.source then
         ofExcept (checkReply IR.Process.replyDepth fields)
+  if let .completeRecord response source args := spec then
+    let outcome ← ofExcept (EnumSchema.decode result response.outcome)
+    ofExcept (checkReply IR.Process.replyDepth response.payload)
+    if source.isNone then
+      checkResultProjection response.payload args
+    modify fun s => {s with
+      outcomes := outcome.id :: s.outcomes,
+      completions := some (response.contract, response.payload) :: s.completions}
+  if let .forkOwned _ _ jobs .. := spec then
+    for ⟨_, args⟩ in jobs do
+      for (_, .expr term) in args do checkExpression term
+  if let .invokeOwned _ _ _ _ args .. := spec then
+    for (_, .expr term) in args do checkExpression term
+  if let .exchange _ _ fields args _ _ branches := spec then
+    let roots := branches.filterMap (fun b => b.onCancellation.map (·.target))
+    modify fun s => {s with cancellationRoots := roots ++ s.cancellationRoots}
+    ofExcept (checkReply IR.Process.replyDepth fields)
+    for (_, .expr term) in args do checkExpression term
+    for branch in branches do
+      if let some layout := branch.reply? then ofExcept (checkReply IR.Process.replyDepth layout)
   if let .request _ _ _ _ branches := spec then
     for branch in branches do
       if let some fields := branch.reply? then
@@ -310,6 +354,35 @@ private def linkEffect (input : Shape) (scope : Scope) (spec : IR.Process.Effect
   | .join .. => modify fun s => {s with joins := s.joins + 1}
   | _ => pure ()
   return .effect spec.canonical
+
+private def checkArguments (params : Schema) (args : List (String × IR.Process.Computation)) : FlowM Unit := do
+  let fields ← ofExcept (Wire.nestedFields params.shape |>.run {} |>.map Prod.fst)
+  unless fields.map Prod.fst == args.map Prod.fst do throw "child input fields mismatch"
+  for ((_, kind), (_, .expr (k := k) _)) in fields.zip args do
+    unless (match k, kind with
+      | .integer, .integer | .flag, .flag | .text, .text => true
+      | _, _ => false) do throw "child argument type mismatch"
+
+-- Use the same definition and terminal-contract check for invocations,
+-- homogeneous forks and each individual member of a projected fork.
+private def linkOwned (params : Schema) (out : EnumSchema) (target : IR.Ref)
+    (durability : IR.Process.WorkflowDurability) (expectedResult : Option (IR.Ref × Wire.Layout))
+    (entry : FlowM (IR.Process.Flow out)) (labels : List String)
+    (block : Fin labels.length → FlowM (IR.Process.Flow out)) : FlowM Unit := do
+    let (child, uses) ← ofExcept (entry.run {})
+    unless uses.children.isEmpty do throw "nested owned child"
+    let mut completions := uses.completions
+    let mut blocks := #[]
+    for i in List.finRange labels.length do
+      let (body, usage) ← ofExcept ((block i).run {})
+      unless usage.children.isEmpty do throw "nested owned child"
+      completions := usage.completions ++ completions
+      blocks := blocks.push (labels[i], body)
+    unless completions.all (· == expectedResult) && (expectedResult.isNone || !completions.isEmpty) do
+      throw "child completion disagrees with invocation result"
+    let model ← ofExcept (definition params out child blocks.toList durability .ephemeral none)
+    let expected : Symbol := ⟨target, .workflow model⟩
+    modify fun s => {s with children := expected :: s.children}
 
 private def flow (symbols : Symbols) (scope : Scope) :
     Workflow.Body input result → FlowM (IR.Process.Flow result)
@@ -373,7 +446,7 @@ private def flow (symbols : Symbols) (scope : Scope) :
       throw "advance outside iteration or transaction"
     return .advance
   | .done outcome => do
-    modify fun use => { use with outcomes := outcome.id :: use.outcomes }
+    modify fun use => { use with outcomes := outcome.id :: use.outcomes, completions := none :: use.completions }
     return .done outcome
   | .fail outcome => do
     modify fun use => { use with outcomes := outcome.id :: use.outcomes }
@@ -406,7 +479,7 @@ private def flow (symbols : Symbols) (scope : Scope) :
         pure producer
       | none, .invokeTransition producer .. => pure producer
       | _, _ => throw "expected point read or transition"
-    modify fun s => {s with targets := target :: s.targets, outcomes := missing.id :: s.outcomes}
+    modify fun s => {s with targets := target :: s.targets, outcomes := missing.id :: s.outcomes, completions := none :: s.completions}
     return .performInto linked field ⟨target, some ⟨name, schema⟩⟩ missing
   | .perform action yes no => do
     return .perform (← task symbols action) (← flow symbols scope yes) (← flow symbols scope no)
@@ -419,6 +492,7 @@ private def flow (symbols : Symbols) (scope : Scope) :
   | .matchText key pattern yes no => do
     return .matchText (← inputField key) pattern (← flow symbols scope yes) (← flow symbols scope no)
   | .parallel branches limits policy yes no => do
+    modify fun s => {s with parallelWork := true}
     if scope.context == .parallelRow then throw "nested parallel work is unsupported"
     ofExcept (policy.check (branches.map (·.id)) limits)
     if let some edge := policy.onCancellation then
@@ -430,18 +504,43 @@ private def flow (symbols : Symbols) (scope : Scope) :
         throw s!"invalid fork branch '{branch.id}'"
       linked := linked.push ⟨branch.id, branch.capacity, ← branch.tasks.mapM (task symbols)⟩
     return .fork linked.toList limits policy (← flow symbols scope yes) (← flow symbols scope no)
-  | .partitionWork (params := params) (out := out) entry labels block work completed failed => do
-    let (child, uses) ← ofExcept ((flow symbols {} entry).run {})
-    unless uses.children.isEmpty do throw "nested partition child"
-    let blocks ← (List.finRange labels.length).mapM fun i => do
-      let (body, usage) ← ofExcept ((flow symbols {} (block i)).run {})
-      unless usage.children.isEmpty do throw "nested partition child"
-      pure (labels[i], body)
-    let durability := if labels.isEmpty then IR.Process.WorkflowDurability.optional else .required
-    let model ← ofExcept (definition params out child blocks durability .ephemeral none)
-    let expected : Symbol := ⟨work.child.process, .workflow model⟩
-    modify fun s => {s with children := expected :: s.children}
-    linkEffect input scope (.forEachPartition work completed failed)
+  | .projectedWork (n := n) job params out entry labels block mode ms ok bad => do
+    let some layout := ok.reply? | throw "missing projection layout"
+    ofExcept (checkReply IR.Process.replyDepth layout)
+    for i in List.finRange n do
+      let branch := job i
+      checkArguments (params i) branch.job.arguments
+      for (_, .expr term) in branch.job.arguments do checkExpression term
+      checkResultProjection layout branch.projection
+      linkOwned (params i) (out i) branch.process .required
+        (some (branch.source.schema, branch.payload)) (flow symbols {} (entry i))
+        (labels i) (fun j => flow symbols {} (block i j))
+    linkEffect input scope (.forkProjected (List.ofFn job) mode ms ok bad)
+  | .ownedWork (params := params) (out := out) entry labels block instruction => do
+    let (target, durability) ← match instruction with
+      | .forEachPartition work .. => pure (work.child.process,
+          if labels.isEmpty then IR.Process.WorkflowDurability.optional else .required)
+      | .forkOwned process _ jobs .. => do
+        for job in jobs do checkArguments params job.arguments
+        pure (process, .required)
+      | .invokeOwned process _ _ _ args .. => do
+        checkArguments params args
+        pure (process, .required)
+      | _ => throw "expected owned child instruction"
+    let mut expectedResult := none
+    if let .forkOwned _ _ _ _ _ done _ := instruction then
+      if let some layout := done.reply? then
+        let some binding := done.next.output | throw "missing winner binding"
+        expectedResult := some (binding.schema, layout)
+    if let .invokeOwned _ _ mapping _ _ _ routes := instruction then
+      let some done := routes.find? (·.caseId == mapping.completed) | throw "missing completion"
+      if let some layout := done.reply? then
+        let some binding := done.next.output | throw "missing result binding"
+        expectedResult := some (binding.schema, layout)
+    linkOwned params out target durability expectedResult (flow symbols {} entry)
+      labels (fun i => flow symbols {} (block i))
+    linkEffect input scope instruction
+  | .effect (.forkProjected ..) | .effect (.forkOwned ..) | .effect (.invokeOwned ..) => throw "child invocation requires a linked child definition"
   | .effect spec => linkEffect input scope spec
 
 private def workflowSymbol (doc : IR.Process.Document) : Symbol :=
@@ -502,6 +601,19 @@ private def correlationKeys : Shape → List String
   | .field name (.scalar .text) tail => name :: correlationKeys tail
   | .field _ _ tail => correlationKeys tail
 
+-- The normal edge of a corrective request cannot be reached while cancelling.
+-- Its recovery edges are separate roots and must satisfy the same restrictions.
+private def checkRecovery (blocks : List (String × IR.Process.Flow r)) :
+    IR.Process.Flow r → Except String Unit
+  | .done _ | .fail _ => pure ()
+  | .choice _ yes no | .boundChoice _ yes no | .matchText _ _ yes no => do
+    checkRecovery blocks yes
+    checkRecovery blocks no
+  | .effect (.exchange _ _ _ _ _ expired branches) => do
+    unless branches.all (·.onCancellation.isSome) do throw "correction needs cancellation coverage"
+    let some (.fail _) := blocks.lookup expired.target | throw "corrective timeout must abort"
+  | _ => throw "expected a cancellation decision, correction or exit"
+
 private def lowerWorkflow (symbols : Symbols) :
     Workflow.Packed → Except String (IR.Process.Document × List Symbol)
   | .pack (input := input) (result := result) w => do
@@ -555,7 +667,19 @@ private def lowerWorkflow (symbols : Symbols) :
         throw "participant.expectedReturn"
     if (use.awaitsTurn || !use.sends.isEmpty) && (w.durability != .required || w.recovery == .restartAttempt ||
         w.atomicIsolation?.isSome) then throw "participant.requiresJournal"
-    if use.replies || !use.tickets.isEmpty then checkReplies entry blocks.toList
+    if let first :: rest := use.completions then
+      unless rest.all (· == first) do throw "inconsistent workflow completion contracts"
+      if first.isSome && (w.durability != .required || w.recovery == .restartAttempt) then
+        throw "record results require a durable continue-attempt child"
+    if !use.cancellationRoots.isEmpty && (w.finalizer.isSome || w.durability != .required ||
+        w.recovery == .restartAttempt || w.atomicIsolation?.isSome || !use.children.isEmpty ||
+        use.parallelWork || !use.forks.isEmpty) then
+      throw "receipt cancellation requires a serial durable process without children or a finalizer"
+    for root in use.cancellationRoots do
+      let some recovery := blocks.toList.lookup root | throw "missing cancellation route"
+      checkRecovery blocks.toList recovery
+    if use.replies || !use.tickets.isEmpty || !use.cancellationRoots.isEmpty then
+      checkReplies entry blocks.toList
     let body ← definition input result entry blocks.toList w.durability w.recovery w.finalizer w.atomicIsolation?
     if let some timeout := w.finalizerTimeoutMs? then
       let some child := w.finalizer | throw "missing cancellation finalizer"

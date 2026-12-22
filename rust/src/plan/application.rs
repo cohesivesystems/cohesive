@@ -15,7 +15,8 @@ pub(crate) use process::Work;
 pub(super) use process::dependencies as workflow_dependencies;
 #[cfg(all(feature = "databases", unix))]
 pub(crate) use process::{
-    Activation, ChildRound, MAX_BLOCKS, MatchPlan, Publication, Saved, Serial, Signal, Snapshot,
+    Activation, ChildMode, ChildRound, MAX_BLOCKS, MatchPlan, OutboundMessage, ProtocolSend, Saved,
+    Serial, SerialExit, Snapshot,
 };
 #[cfg(feature = "databases")]
 pub(crate) use process::{StepExecutor, TransactionEnd};
@@ -533,6 +534,16 @@ impl Application {
                 let prepared = body
                     .prepare(&linker, scope(&target))
                     .map_err(|e| format!("{}: {e}", target.id))?;
+                if prepared.record_result()?.is_some()
+                    && spec.endpoints.iter().any(|ep| match ep {
+                        Endpoint::JsonLines(_, id)
+                        | Endpoint::Admission(_, _, id, _)
+                        | Endpoint::Transaction(_, _, _, id, ..) => id == &target,
+                        _ => false,
+                    })
+                {
+                    return Err("structured results require a private child".into());
+                }
                 for isolation in prepared
                     .atomic_isolation
                     .into_iter()

@@ -186,6 +186,16 @@ def ResultRef.elementAt (ref : ResultRef row) (p : Path row (.collection child))
 def Input.select (_ : Input i) (p : Path i (.scalar k)) : IR.Expression BoundField k :=
   .field {fields := p.segments}
 
+/-- Preserve an entire subrecord or collection without introducing scalar coercions. -/
+def ResultRef.resultField (ref : ResultRef row) (p : Path row k) : PolicyValue :=
+  match k with
+  | .scalar s => {computed? := some (.expr (k := s) (.field {binding := ref.name, fields := p.segments}))}
+  | _ => {binding := ref.name, fields := p.segments}
+
+/-- An input scalar may supply a projected field directly. -/
+def Input.resultField (ref : Input i) (p : Path i (.scalar k)) : PolicyValue :=
+  {computed? := some (.expr (ref.select p))}
+
 /-- Only the decision is public. The transition's attestation stays separate. -/
 def Decision := Shape.field "applied" flag (.field "outcome" text .nil)
 
@@ -320,6 +330,179 @@ def requireChild (child : Workflow params out) (args : Expr i .nil (object param
     return (label, .invokeProcess (params := params) ⟨child.id, child.revision⟩ child.body
       (blocks.map Prod.fst) (fun i => (blocks[i.val]'(by simpa using i.isLt)).2) args accepted rejected next)⟩
 
+/-- The same nominal record contract belongs to every successful exit of a child. -/
+structure RecordResult where
+  /-- Versioned result identity. -/
+  contract : Ref
+  /-- Ordered fields, including nested records and collections. -/
+  row : Shape
+  /-- The record must have a portable layout. -/
+  valid : ((Wire.nestedFields row).run {}).toOption.isSome := by rfl
+
+private def RecordResult.layout (s : RecordResult) : Wire.Layout :=
+  (((Wire.nestedFields s.row).run {}).toOption.get s.valid).1
+
+/-- Finish with an existing immutable result. No flattening or field selection is required. -/
+def returnRecord (s : RecordResult) (outcome : Case r) (value : ResultRef s.row) : Script i r α :=
+  ⟨fun _ label => pure (label, .effect (.completeRecord ⟨s.contract, outcome.wire, s.layout⟩
+    (some value.name) []))⟩
+
+/-- Construct a result from typed symbolic expressions in declaration order. -/
+def projectResult (s : RecordResult) (outcome : Case r) (args : List (String × PolicyValue)) : Script i r α :=
+  ⟨fun _ label => pure (label, .effect (.completeRecord ⟨s.contract, outcome.wire, s.layout⟩ none args))⟩
+
+/-- A pinned local workflow and its four exact terminal outcome identities. -/
+structure ChildProtocol (params : Schema) (out : EnumSchema) where
+  /-- The exact workflow definition checked at link time. -/
+  child : Workflow params out
+  /-- Nominal request protocol identity. -/
+  contract : IR.Ref
+  /-- Total stable outcome mapping. -/
+  mapping : ChildMapping
+  /-- Omit for an enum-valued child. -/
+  result? : Option RecordResult := none
+
+/-- Only successful completion supplies the child's own enum result. -/
+structure ChildResult (out : EnumSchema) where
+  private mk ::
+  private name : String
+
+/-- Compare with a declared case of this exact child result enum. -/
+def ChildResult.isCase (value : ChildResult out) (expected : Case out) : IR.Expression BoundField .flag :=
+  .eq (.field {binding := value.name}) (.lit (k := .text) expected.wire)
+
+/-- Stable failure evidence kept separate from ordinary business outcomes. -/
+def ChildFailure := Shape.field "terminalNode" text (.field "diagnostic" text .nil)
+
+/-- The completion handler sees exactly the result type selected by its protocol. -/
+abbrev Completion (out : EnumSchema) : Option RecordResult → Type
+  | none => ChildResult out
+  | some s => ResultRef s.row
+
+private def completionRef (out : EnumSchema) (name : String) : (s : Option RecordResult) → Completion out s
+  | none => ChildResult.mk name
+  | some _ => ResultRef.mk name
+
+/-- Join one private attempt. Cancellation and termination carry no result. -/
+def invokeOwned (spec : ChildProtocol params out) (args : List (String × Computation)) (ms : Nat)
+    (completed : Completion out spec.result? → Script i r α) (failed : ResultRef ChildFailure → Script i r α)
+    (cancelled terminated : Script i r α)
+    (_ : (spec.child.durability == .required && spec.child.recovery != .restartAttempt &&
+      spec.child.atomicIsolation?.isNone && spec.child.finalizer.isNone) = true := by decide) :
+    Script i r α :=
+  ⟨fun k label => do
+    let child := spec.child
+    let process : IR.Ref := ⟨child.id, child.revision⟩
+    let value := label ++ "_childResult"
+    let fault := label ++ "_childFailure"
+    let ok ← edge ((completed (completionRef out value spec.result?)).lower k) (label ++ "_completed")
+    let bad ← edge ((failed ⟨fault⟩).lower k) (label ++ "_failed")
+    let cancel ← edge (cancelled.lower k) (label ++ "_cancelled")
+    let stop ← edge (terminated.lower k) (label ++ "_terminated")
+    let mapping := spec.mapping
+    let schema := spec.result?.map (·.contract) |>.getD process
+    let instruction := Effect.invokeOwned process spec.contract mapping .propagate args ms [
+      {caseId := mapping.completed, next := {ok with output := some ⟨value, schema⟩},
+        reply? := spec.result?.map RecordResult.layout},
+      {caseId := mapping.failed, next := {bad with output := some ⟨fault, ⟨"process/childFailure", 1⟩⟩}},
+      {caseId := mapping.cancelled, next := cancel},
+      {caseId := mapping.terminated, next := stop}]
+    let blocks := child.continuations.mergeSort (fun a b => a.1 ≤ b.1)
+    return (label, .ownedWork (params := params) child.body
+      (blocks.map Prod.fst) (fun i => (blocks[i.val]'(by simpa using i.isLt)).2) instruction)⟩
+
+/-- A named set of arguments for a common, versioned branch definition. -/
+abbrev Branches := List (String × List (String × Computation))
+
+private def forkWork (child : Workflow params out) (contract : IR.Ref) (jobs : Branches)
+    (mode : JoinMode) (ms : Nat) (caseId : String) (result : Option RecordResult)
+    (success : String → Script i r α) (failure : Script i r α) : Script i r α :=
+  ⟨fun k label => do
+    let name := label ++ "_join"
+    let ok ← edge ((success name).lower k) (label ++ "_joined")
+    let bad ← edge (failure.lower k) (label ++ "_failed")
+    let instruction := Effect.forkOwned ⟨child.id, child.revision⟩ contract
+      (jobs.map fun (id, args) => ⟨id, args⟩) mode ms {
+      caseId, next := {ok with output := result.map fun s => ⟨name, s.contract⟩},
+      reply? := result.map RecordResult.layout } bad
+    let blocks := child.continuations.mergeSort (fun a b => a.1 ≤ b.1)
+    return (label, .ownedWork (params := params) child.body
+      (blocks.map Prod.fst) (fun i => (blocks[i.val]'(by simpa using i.isLt)).2) instruction)⟩
+
+private def durableBranch (spec : ChildProtocol params out) : Bool :=
+  spec.child.durability == .required && spec.child.recovery != .restartAttempt &&
+    spec.child.atomicIsolation?.isNone && spec.child.finalizer.isNone
+
+/-- Identity and structured result of a successful branch. -/
+def Winner (result : RecordResult) := Shape.field "Branch" text (.field "Result" (.object result.row) .nil)
+
+/-- An existential workflow package. Only the member's own typed result
+enters its projection, before the branch-local binding goes out of scope. -/
+structure ProjectedBranch where
+  private mk ::
+  params : Schema
+  out : EnumSchema
+  child : Workflow params out
+  job : ProjectedJob
+
+/-- Build a branch expression using the result declared by this protocol. -/
+def projectBranch (id : String) (spec : ChildProtocol params out)
+    (args : List (String × Computation))
+    (project : Completion out spec.result? → List (String × PolicyValue))
+    (h : spec.result?.isSome = true := by rfl)
+    (_ : durableBranch spec = true := by decide) : ProjectedBranch :=
+  let src := spec.result?.get h
+  let name := "branchResult"
+  ⟨params, out, spec.child, {
+    job := ⟨id, args⟩, process := ⟨spec.child.id, spec.child.revision⟩, contract := spec.contract,
+    source := ⟨name, src.contract⟩, payload := src.layout,
+    projection := project (completionRef out name spec.result?) }⟩
+
+/-- Keep distinct child definitions through linking and expose only the common result. -/
+def projectedFork (result : RecordResult) (branches : List ProjectedBranch)
+    (count : Option Nat) (ms : Nat)
+    (joined : ResultRef (match count with
+      | none => Winner result
+      | some _ => .field "winners" (.collection (Winner result)) .nil) → Script i r α)
+    (failed : Script i r α) : Script i r α :=
+  ⟨fun k label => do
+    let name := label ++ "_join"
+    let ok ← edge ((joined ⟨name⟩).lower k) (label ++ "_joined")
+    let bad ← edge (failed.lower k) (label ++ "_failed")
+    let mode := (count.map JoinMode.requiredCount).getD .any
+    let blocks := fun (i : Fin branches.length) =>
+      branches[i].child.continuations.mergeSort (fun a b => a.1 ≤ b.1)
+    return (label, .projectedWork (n := branches.length) (fun i => branches[i].job)
+      (fun i => branches[i].params) (fun i => branches[i].out) (fun i => branches[i].child.body)
+      (fun i => (blocks i).map Prod.fst)
+      (fun i j => ((blocks i)[j.val]'(by simpa using j.isLt)).2) mode ms
+      {caseId := "completed", next := {ok with output := some ⟨name, result.contract⟩},
+       reply? := some result.layout} bad)⟩
+
+/-- Select one winner as a record. -/
+def raceRecord (spec : ChildProtocol params out) (result : RecordResult)
+    (jobs : Branches) (ms : Nat) (joined : ResultRef (Winner result) → Script i r α)
+    (failed : Script i r α) (_ : spec.result? = some result := by rfl)
+    (_ : durableBranch spec = true := by decide) : Script i r α :=
+  forkWork spec.child spec.contract jobs .any ms "completed" (some result)
+    (fun name => joined ⟨name⟩) failed
+
+/-- Select a bounded collection of successful branch records in settlement order. -/
+def forkRecords (spec : ChildProtocol params out) (result : RecordResult)
+    (jobs : Branches) (count ms : Nat)
+    (joined : ResultRef (.field "winners" (.collection (Winner result)) .nil) → Script i r α)
+    (failed : Script i r α)
+    (_ : spec.result? = some result := by rfl)
+    (_ : durableBranch spec = true := by decide) : Script i r α :=
+  forkWork spec.child spec.contract jobs (.requiredCount count) ms "completed" (some result)
+    (fun name => joined ⟨name⟩) failed
+
+/-- Await every forward receipt before normal continuation or cancellation cleanup. -/
+def settleGroup (spec : ChildProtocol params out) (jobs : Branches) (accepted : Case out)
+    (joined failed : Script i r α)
+    (_ : durableBranch spec = true := by decide) : Script i r α :=
+  forkWork spec.child spec.contract jobs .all 0 accepted.wire none (fun _ => joined) failed
+
 /-- Schedule one child per recorded row. The progress key identifies work
 across restarts. A separate domain can limit concurrent starts across keys. -/
 def forEachPartition (items : Collection row)
@@ -347,8 +530,8 @@ def forEachPartition (items : Collection row)
       limits, failure
       capacity := capacity.map fun p => ⟨name, p.segments⟩ }
     let blocks := child.continuations.mergeSort (fun a b => a.1 ≤ b.1)
-    return (label, .partitionWork (params := params) child.body
-      (blocks.map Prod.fst) (fun i => (blocks[i.val]'(by simpa using i.isLt)).2) work yes no)⟩
+    return (label, .ownedWork (params := params) child.body
+      (blocks.map Prod.fst) (fun i => (blocks[i.val]'(by simpa using i.isLt)).2) (.forEachPartition work yes no))⟩
 
 /-- Issue a request. Only acceptance supplies a receipt to the next statement. -/
 def issue (spec : Request) (refusal : Case r) (binding : Option String := none) : Script i r (Receipt spec.receipt) :=
@@ -544,6 +727,8 @@ def publish (event : Ref) (value : Receipt schema) : Script i r Unit :=
 inductive SignalGuard (i row : Shape) where
   /-- Accept every well-typed delivery. -/
   | always
+  /-- Evaluate against one candidate and the enclosing continuation bindings. -/
+  | predicate (test : ResultRef row → IR.Expression BoundField .flag)
   /-- Require a direct flag on the incoming record. -/
   | payload (p : Path row flag) (direct : p.directName.isSome := by rfl)
   /-- Require a direct flag on the immutable workflow input. -/
@@ -556,8 +741,19 @@ structure Alternative (i : Shape) (r : EnumSchema) (α : Type) where
   private priority : Int
   private build : String → AwaitSource × Script i r α
 
-private def SignalGuard.path (name : String) : SignalGuard i row → Option ValuePath
+-- Preserve the compact path form of existing direct guards and deadlines.
+private def waitOperand (expr : IR.Expression BoundField k) (candidate : Option String := none) : PolicyValue :=
+  match expr with
+  | .field p =>
+    if p.rows.isNone && p.fields.length == 1 &&
+        (p.binding == "input" || candidate == some p.binding) then
+      {toValuePath := p.toValuePath}
+    else {computed? := some (.expr expr)}
+  | _ => {computed? := some (.expr expr)}
+
+private def SignalGuard.path (name : String) : SignalGuard i row → Option PolicyValue
   | .always => none
+  | .predicate test => some (waitOperand (test ⟨name⟩) (some name))
   | .payload p h => some {binding := name, fields := [p.directName.get h]}
   | .input p h => some {fields := [p.directName.get h]}
 
@@ -583,6 +779,70 @@ structure ReplyCase where
 private def ReplyCase.lower (c : ReplyCase) : Response :=
   ⟨c.contract, c.outcome, (((Wire.nestedFields c.row).run {}).toOption.get c.valid).1⟩
 
+/-- A shared request declaration pins its payload and complete response family. -/
+structure Protocol where
+  /-- Exact request identity. -/
+  contract : Ref
+  /-- Required input record. -/
+  row : Shape
+  /-- All possible business outcomes. -/
+  responses : List ReplyCase
+  /-- The input must have a portable record encoding. -/
+  valid : ((Wire.nestedFields row).run {}).toOption.isSome := by rfl
+
+/-- A continuation can only read the record for its own outcome. -/
+structure Handler (i : Shape) (r : EnumSchema) (α : Type) where
+  /-- Declared terminal case. -/
+  choice : ReplyCase
+  /-- Branch-local symbolic response. -/
+  run : ResultRef choice.row → Script i r α
+  /-- After cancellation, settle this exact response and finish outside the normal continuation. -/
+  cancel? : Option (ResultRef choice.row → Script i r (Case r)) := none
+
+/-- Specialize an optional receipt on each edge. Only the single declared
+result supplies a value. The timeout has no settlement at all. -/
+def settledHandlers (result : ReplyCase) (refusals : List ReplyCase)
+    (normal : Option (ResultRef result.row) → Script i r α)
+    (cancel : Option (ResultRef result.row) → Script i r (Case r)) : List (Handler i r α) :=
+  {choice := result, run := fun v => normal (some v), cancel? := some fun v => cancel (some v)} ::
+    refusals.map fun refusal =>
+      {choice := refusal, run := fun _ => normal none, cancel? := some fun _ => cancel none}
+
+-- Check both directions definitionally, including named protocol declarations.
+-- The linker separately rejects duplicate contracts and outcome identities.
+private def covers (available : List ReplyCase) : List ReplyCase → Prop
+  | [] => True
+  | c :: cs => c ∈ available ∧ covers available cs
+
+/-- Issue once and resume exactly one typed branch or the explicit timeout.
+Both directions use the same nominal response contracts. -/
+def exchange (spec : Protocol) (destination : Option (Path i text))
+    (args : List (String × Computation)) (ms : Nat)
+    (handlers : List (Handler i r α)) (timeout : Script i r α)
+    (_complete : covers (handlers.map (·.choice)) spec.responses ∧
+        covers spec.responses (handlers.map (·.choice)) ∧ handlers.length = spec.responses.length := by
+      first
+      | solve
+        | repeat' first | rfl | exact True.intro | apply And.intro | exact List.Mem.head _ | apply List.Mem.tail
+      | fail "expected exactly one handler for every declared response") :
+    Script i r α :=
+  ⟨fun k label => do
+    let expired ← edge (timeout.lower k) (label ++ "_timeout")
+    let outcomes ← handlers.zipIdx.mapM fun (h, index) => do
+      let branch := label ++ "_outcome" ++ toString index
+      let name := branch ++ "_result"
+      let next ← edge ((h.run ⟨name⟩).lower k) branch
+      let response := h.choice.lower
+      let output := some (⟨name, response.contract⟩ : IR.Process.Binding)
+      let onCancellation ← h.cancel?.mapM fun cancel => do
+        let route ← edge ((cancel ⟨name⟩).lower finish) (branch ++ "_cancel")
+        pure {route with output}
+      pure ({caseId := response.outcome, reply? := some response.payload, onCancellation,
+             next := {next with output}} : Outcome)
+    let fields := (((Wire.nestedFields spec.row).run {}).toOption.get spec.valid).1
+    let target := destination.map fun p => ({fields := p.segments} : ValuePath)
+    return (label, .effect (.exchange spec.contract target fields args ms expired outcomes))⟩
+
 /-- Only the winning branch receives this handle. The linker checks linear use. -/
 structure ReplyTo (responses : List ReplyCase) where
   private mk ::
@@ -607,7 +867,8 @@ def replyWith {responses : List ReplyCase} (ticket : ReplyTo responses) (choice 
 
 /-- Discharge this particular request using a declared case and its typed record. -/
 def ReplyTo.reply {responses : List ReplyCase} (ticket : ReplyTo responses) (choice : ReplyCase)
-    (value : ResultRef choice.row) (member : choice ∈ responses := by simp) : Script i r Unit :=
+    (value : ResultRef choice.row) (member : choice ∈ responses := by
+      first | simp | repeat' first | exact List.Mem.head _ | apply List.Mem.tail) : Script i r Unit :=
   replyWith ticket choice value member
 
 /-- Send a bound record to the exact registration carried in the workflow input. -/
@@ -619,6 +880,11 @@ def sendSignal (contract : Ref) (registration : Path i text) (value : ResultRef 
 def onTimer (id : String) (priority : Int) (due : Path i integer) (run : Script i r α)
     (direct : due.directName.isSome := by rfl) : Alternative i r α :=
   ⟨id, priority, fun _ => (.timer {fields := [due.directName.get direct]}, run)⟩
+
+/-- Compute an absolute Unix millisecond deadline from the entering token. -/
+def onDeadline (id : String) (priority : Int) (due : IR.Expression BoundField .integer)
+    (run : Script i r α) : Alternative i r α :=
+  ⟨id, priority, fun _ => (.timer (waitOperand due), run)⟩
 
 /-- Highest priority wins, breaking ties by ordinal clause and emission IDs. -/
 def awaitMatch (policy : AwaitPolicy) (choices : List (Alternative i r α)) : Script i r α :=

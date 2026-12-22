@@ -150,12 +150,12 @@ impl Computation<sqlx::PgPool> for Confirmation<'_> {
                             let (instance, registration, notice) = app
                                 .resolve_wait(tx, operation, lookup, &message.flow)
                                 .await?;
-                            let signal = crate::plan::application::Signal {
+                            let signal = crate::plan::application::OutboundMessage::signal(
                                 registration,
-                                contract: message.flow.clone(),
-                                shape: fields.clone(),
-                                payload: message.payload.clone(),
-                            };
+                                message.flow.clone(),
+                                fields.clone(),
+                                message.payload.clone(),
+                            );
                             app.resume_participant(tx, notice, &instance, &signal, &intent)
                                 .await?
                         }
@@ -188,16 +188,15 @@ impl PostgresApplication {
         &self,
         tx: &mut Transaction<'static, Postgres>,
         instance: &str,
-        publication: &crate::plan::application::Publication,
+        send: &crate::plan::application::ProtocolSend,
         emission: &str,
         last_response: Option<u64>,
     ) -> Result<Option<()>> {
-        use crate::plan::application::Publication;
-        let (contract, payload, expected) = match publication {
-            Publication::Turn(sent, payload, expected) => (sent, payload, Some(expected)),
-            Publication::Exchange(sent, payload) => (sent, payload, None),
-            _ => return Err("participant.invalidTurn".into()),
-        };
+        let crate::plan::application::ProtocolSend {
+            contract,
+            payload,
+            expected,
+        } = send;
         let receiver = self.receiver()?;
         let runtime = &receiver.runtime;
         let role = &receiver.role;
@@ -312,7 +311,7 @@ impl PostgresApplication {
         tx: &mut Transaction<'static, Postgres>,
         notice: bool,
         instance: &str,
-        signal: &crate::plan::application::Signal,
+        signal: &crate::plan::application::OutboundMessage,
         intent: &str,
     ) -> Result<Json> {
         let emission = format!("protocol:{}", crate::plan::fingerprint(intent));
@@ -327,7 +326,7 @@ impl PostgresApplication {
             .await?;
             "received"
         } else {
-            super::selection::Delivery::signal(self, Some(instance), signal, &emission)
+            super::selection::Delivery::local(self, Some(instance), signal, &emission)
                 .compute(&mut (), tx)
                 .await?
                 .ok_or("participant.signalRejected")?

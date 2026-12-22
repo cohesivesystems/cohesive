@@ -11,6 +11,8 @@ use super::{
     Action, Execution, Json, PgPool, Postgres, PostgresApplication, Result, TaskError, TaskResult,
     Transaction, database, object,
 };
+#[cfg(unix)]
+use crate::plan::application::SerialExit;
 use sqlx::types::Json as Payload;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -475,9 +477,11 @@ impl PostgresApplication {
         args: &crate::plan::Object,
         request: &crate::plan::application::Request<'a>,
         replay: &Replay,
-    ) -> TaskResult<Option<(&'a str, bool)>> {
+        reconcile: Option<&str>,
+        barrier: bool,
+    ) -> TaskResult<Option<SerialExit<'a>>> {
         use crate::plan::{
-            application::{Activation, MAX_BLOCKS, Publication, Saved, Serial},
+            application::{Activation, MAX_BLOCKS, Saved, Serial},
             journal::Pending,
         };
         let rows = sqlx::query_as::<_, (i64, i64, Json, Json, Option<bool>, String)>(
@@ -489,8 +493,9 @@ impl PostgresApplication {
         .fetch_all(&self.pool)
         .await
         .map_err(database)?;
-        let mut last_response: Option<u64> = None;
         let mut effects = Vec::new();
+        let mut last_response: Option<u64> = None;
+        let mut switched = false;
         for (step, prefix, mut work, action, enabled, registration) in rows {
             if step != effects.len() as i64 {
                 return Err(TaskError::Deferred("missing serial effect".into()));
@@ -508,7 +513,7 @@ impl PostgresApplication {
                         if prefix > replay.saved.len() {
                             return Err(TaskError::Deferred("divergent recurrence history".into()));
                         }
-                        Saved::Published(Publication::Repeat(action))
+                        Saved::Repeat(action)
                     }
                     None if work.get("protocolTurn").is_some() => {
                         use crate::plan::conversation::{self, Intent, Observation};
@@ -527,12 +532,50 @@ impl PostgresApplication {
                     None if work == "sendExchange" => {
                         let (contract, payload) =
                             serde_json::from_value(action).map_err(|e| e.to_string())?;
-                        Saved::Published(Publication::Exchange(contract, payload))
+                        Saved::Protocol(contract, payload)
                     }
-                    None if work == "sendSignal" => Saved::Published(Publication::Signal(
-                        serde_json::from_value(action).map_err(|e| e.to_string())?,
-                    )),
-                    None if work == "inboundReply" => Saved::Published(Publication::Reply(action)),
+                    None if work.get("exchange").is_some() => {
+                        if barrier && action["timeout"] == true {
+                            return Err(TaskError::Terminal("unresolved group receipt".into()));
+                        }
+                        let switch = switched || reconcile == Some(registration.as_str());
+                        let request: crate::plan::application::OutboundMessage =
+                            serde_json::from_value(work["exchange"].take())
+                                .map_err(|e| e.to_string())?;
+                        if switch {
+                            if !request.reconcilable || work.get("normalRoute").is_some() {
+                                return Err(TaskError::Deferred(
+                                    "invalid cancellation emission".into(),
+                                ));
+                            }
+                            switched = true;
+                        } else if !barrier
+                            && request.reconcilable
+                            && work.get("normalRoute").is_none()
+                        {
+                            if reconcile.is_some() {
+                                return Err(TaskError::Deferred("unrouted prior exchange".into()));
+                            }
+                            if !self.claim_normal_route(instance, &registration).await? {
+                                return Ok(None);
+                            }
+                        }
+                        Saved::Exchange(
+                            Box::new(request),
+                            work["issued"]
+                                .as_i64()
+                                .ok_or("missing request start".to_owned())?,
+                            work["withinMs"]
+                                .as_u64()
+                                .ok_or("missing request budget".to_owned())?,
+                            action,
+                            switch,
+                        )
+                    }
+                    None if work == "sendSignal" => {
+                        Saved::Send(serde_json::from_value(action).map_err(|e| e.to_string())?)
+                    }
+                    None if work == "inboundReply" => Saved::Reply(action),
                     None if work.get("awaitMatch").is_some() => Saved::Match(
                         serde_json::from_value(work["awaitMatch"].take())
                             .map_err(|e| e.to_string())?,
@@ -546,12 +589,26 @@ impl PostgresApplication {
                 },
             ));
         }
+        if reconcile.is_some() && !switched {
+            return Err(TaskError::Deferred(
+                "missing cancellation settlement".into(),
+            ));
+        }
         let position = || replay.next.load(Ordering::Relaxed);
         let journal = Serial {
             instance,
             input: args,
             saved: &effects,
             recorded: replay.saved.len(),
+            child: &|slot| {
+                let item = replay.current().ok_or("missing child observation")?;
+                if item.slot != slot || !item.passed || item.scope.is_some() {
+                    return Err("unexpected child observation".into());
+                }
+                let value = item.value.clone().ok_or("missing child resolution")?;
+                replay.advance();
+                Ok(value)
+            },
             position: &position,
         };
         let activation = request
@@ -565,25 +622,37 @@ impl PostgresApplication {
             .await;
         match activation {
             // The committed round itself is the checkpoint. No external wait.
+            Ok(Activation::Unresolved) => Err(TaskError::Terminal(
+                "request unresolved at cancellation deadline".into(),
+            )),
             Ok(Activation::Yield) => Ok(None),
             Ok(Activation::Children(round)) => {
                 Box::pin(self.drive_children(instance, replay, &round)).await?;
                 Ok(None)
             }
-            Ok(Activation::Publish(publication)) => {
+            Ok(
+                cut @ (Activation::Protocol(_)
+                | Activation::Exchange(..)
+                | Activation::Repeat(_)
+                | Activation::Reply(_)
+                | Activation::Send(_)),
+            ) => {
+                use super::selection::Publication;
                 if position() < replay.saved.len() {
                     return Err(TaskError::Deferred(
                         "workflow observation past internal cut".into(),
                     ));
                 }
-                self.publish_step(
-                    instance,
-                    effects.len(),
-                    position(),
-                    &publication,
-                    last_response,
-                )
-                .await?;
+                let publication = match &cut {
+                    Activation::Protocol(send) => Publication::Protocol(send, last_response),
+                    Activation::Exchange(s, ms) => Publication::Exchange(s, *ms, reconcile),
+                    Activation::Repeat(value) => Publication::Repeat(value),
+                    Activation::Reply(envelope) => Publication::Reply(envelope),
+                    Activation::Send(signal) => Publication::Signal(signal),
+                    _ => unreachable!(),
+                };
+                self.publish_step(instance, effects.len(), position(), publication)
+                    .await?;
                 Ok(None)
             }
             Ok(Activation::Match(plan)) => {
@@ -670,7 +739,7 @@ impl PostgresApplication {
         if !self.automatic_recovery() {
             return Err("expected durable admission".into());
         }
-        let select = "SELECT instance,workflow,input,history,cancel_state FROM cohesive.invocations
+        let select = "SELECT instance,workflow,input,history,cancel_state,cancellation->>'reconcile' FROM cohesive.invocations
              WHERE outcome IS NULL AND NOT failed AND cancel_state IN ('none','requested')
              ORDER BY (cancel_state='requested') DESC,arrival LIMIT 1";
         #[cfg(unix)]
@@ -699,9 +768,9 @@ impl PostgresApplication {
             {
                 include_str!("recovery/runnable.sql")
             } else {
-                "SELECT instance,workflow,input,history,cancel_state FROM cohesive.invocations i
+                "SELECT instance,workflow,input,history,cancel_state,cancellation->>'reconcile' FROM cohesive.invocations i
                  WHERE outcome IS NULL AND NOT failed AND cancel_state<>'cancelled'
-                 AND (cancel_state='requested' OR NOT EXISTS
+                 AND ((cancel_state='requested' AND NOT (cancellation ? 'reconcile')) OR NOT EXISTS
                  (SELECT FROM cohesive.effect_outbox q WHERE q.instance=i.instance AND ordinal=0
                   AND NOT done AND (i.cancel_state<>'active' OR expires_at>statement_timestamp())))
                  ORDER BY (cancel_state='requested') DESC,arrival LIMIT 1"
@@ -717,25 +786,30 @@ impl PostgresApplication {
                 Json,
                 Payload<Vec<SerialObservation>>,
                 String,
+                Option<String>,
             ),
         >(select)
         .fetch_optional(&self.pool)
         .await
         .map_err(database)?;
-        let Some((instance, method, input, Payload(saved), state)) = next else {
+        let Some((instance, method, input, Payload(saved), state, reconcile)) = next else {
             return Ok(false);
         };
         let slot = self.workflow_slot(&method)?;
         let Action::Workflow(w) = &self.app.ops[slot].action else {
             return Err("missing durable workflow".into());
         };
-        if state != "none" {
+        if state != "none" && state != "settling" && reconcile.is_none() {
             #[cfg(unix)]
             return self.advance_cancellation(&instance, slot).await;
             #[cfg(not(unix))]
             return Err("cancellation requires Unix".into());
         }
         let input = object(input)?;
+        #[cfg(unix)]
+        if w.owns_partitions && !saved.is_empty() {
+            self.verify_children(&instance, &saved).await?;
+        }
         #[cfg(unix)]
         let external = w.suspends().then(|| input.clone());
         let request = w.bind(&self.app, input)?;
@@ -746,11 +820,22 @@ impl PostgresApplication {
         #[cfg(unix)]
         let resumed = if let Some(args) = external {
             match self
-                .activate_serial(&instance, &args, &request, &replay)
+                .activate_serial(
+                    &instance,
+                    &args,
+                    &request,
+                    &replay,
+                    reconcile.as_deref(),
+                    false,
+                )
                 .await
             {
                 Ok(None) => return Ok(true),
-                result => Some(result),
+                Ok(Some(SerialExit::Record(..))) => {
+                    return Err("record completion requires a child owner".into());
+                }
+                Ok(Some(SerialExit::Token(token, failed, _))) => Some(Ok(Some((token, failed)))),
+                Err(err) => Some(Err(err)),
             }
         } else {
             None
@@ -785,6 +870,24 @@ impl PostgresApplication {
         let count = replay.next.into_inner();
         if count < replay.saved.len() {
             return Err("workflow observation past exit".into());
+        }
+        if let Some(emission) = reconcile {
+            // Failure or an unresolved request cannot acknowledge cancellation.
+            let failed = outcome.is_none();
+            sqlx::query(
+                "UPDATE cohesive.invocations SET failed=$3,
+                cancel_state=CASE WHEN $3 THEN 'failed' ELSE 'cancelled' END
+                WHERE instance=$1 AND cancel_state='requested' AND cancellation->>'reconcile'=$2
+                AND jsonb_array_length(history)=$4 RETURNING instance",
+            )
+            .bind(&instance)
+            .bind(emission)
+            .bind(failed)
+            .bind(count as i64)
+            .fetch_one(&self.pool)
+            .await
+            .map_err(database)?;
+            return Ok(true);
         }
         let written = sqlx::query("UPDATE cohesive.invocations SET outcome=$2,failed=$3
             WHERE instance=$1 AND outcome IS NULL AND NOT failed AND cancel_state='none' AND jsonb_array_length(history)=$4")

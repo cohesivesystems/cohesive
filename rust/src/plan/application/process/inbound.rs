@@ -9,15 +9,17 @@ use serde::Serialize;
 pub(super) struct Family {
     pub(super) ticket: String,
     pub(super) request: Target,
-    outcomes: BTreeMap<String, Answer>,
+    pub(super) outcomes: Responses,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Answer {
-    contract: Target,
-    shape: Shape,
+pub(super) struct Answer {
+    pub(super) contract: Target,
+    pub(super) shape: Shape,
 }
+
+pub(super) type Responses = BTreeMap<String, Answer>;
 
 impl Family {
     pub(super) fn prepare(
@@ -25,11 +27,19 @@ impl Family {
         request: Target,
         responses: Vec<Response>,
     ) -> Check<Self> {
-        if !valid_id(&ticket)
-            || ticket == "input"
-            || !(1..=MAX_AWAIT_CLAUSES).contains(&responses.len())
-        {
-            return Err("invalid request ticket or response count".into());
+        if !valid_id(&ticket) || ticket == "input" {
+            return Err("invalid request ticket".into());
+        }
+        Ok(Self {
+            ticket,
+            request,
+            outcomes: Self::responses(responses)?,
+        })
+    }
+
+    pub(super) fn responses(responses: Vec<Response>) -> Check<Responses> {
+        if !(1..=MAX_AWAIT_CLAUSES).contains(&responses.len()) {
+            return Err("invalid request response count".into());
         }
         let mut contracts = BTreeSet::new();
         let mut outcomes = BTreeMap::new();
@@ -56,11 +66,7 @@ impl Family {
                 return Err("duplicate or invalid response contract or outcome".into());
             }
         }
-        Ok(Self {
-            ticket,
-            request,
-            outcomes,
-        })
+        Ok(outcomes)
     }
 }
 
@@ -91,7 +97,7 @@ impl Obligation {
 pub(super) struct Catalog {
     tickets: BTreeSet<String>,
     inputs: BTreeMap<Target, (Shape, bool)>,
-    requests: BTreeMap<Target, BTreeMap<String, Answer>>,
+    requests: BTreeMap<Target, Responses>,
     owners: BTreeMap<Target, Target>,
 }
 impl Catalog {
@@ -102,33 +108,44 @@ impl Catalog {
         shape: &Shape,
         family: Option<&Family>,
     ) -> Check<()> {
+        if let Some(f) = family
+            && !self.tickets.insert(f.ticket.clone())
+        {
+            return Err("duplicate request obligation producer".into());
+        }
+        self.protocol(contract, shape, family.map(|f| &f.outcomes))
+    }
+
+    pub(super) fn protocol(
+        &mut self,
+        contract: &Target,
+        shape: &Shape,
+        responses: Option<&Responses>,
+    ) -> Check<()> {
         if self.owners.contains_key(contract)
             || self
                 .inputs
-                .insert(contract.clone(), (shape.clone(), family.is_some()))
-                .is_some_and(|(prior, is_request)| {
-                    &prior != shape || is_request != family.is_some()
-                })
+                .insert(contract.clone(), (shape.clone(), responses.is_some()))
+                .is_some_and(|(prior, role)| prior != *shape || role != responses.is_some())
         {
-            return Err("conflicting inbound contract".into());
+            return Err("inconsistent request payload or role".into());
         }
-        let Some(f) = family else { return Ok(()) };
-        if !self.tickets.insert(f.ticket.clone()) {
-            return Err("duplicate request obligation producer".into());
-        }
+        let Some(outcomes) = responses else {
+            return Ok(());
+        };
         if self
             .requests
-            .insert(f.request.clone(), f.outcomes.clone())
-            .is_some_and(|prior| prior != f.outcomes)
+            .insert(contract.clone(), outcomes.clone())
+            .is_some_and(|prior| prior != *outcomes)
         {
             return Err("inconsistent response family".into());
         }
-        for answer in f.outcomes.values() {
+        for answer in outcomes.values() {
             if self.inputs.contains_key(&answer.contract)
                 || self
                     .owners
-                    .insert(answer.contract.clone(), f.request.clone())
-                    .is_some_and(|prior| prior != f.request)
+                    .insert(answer.contract.clone(), contract.clone())
+                    .is_some_and(|prior| prior != *contract)
             {
                 return Err("reply contract belongs to another request".into());
             }

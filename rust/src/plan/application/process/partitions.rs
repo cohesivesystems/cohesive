@@ -33,7 +33,10 @@ impl Process {
     pub(in crate::plan::application) fn owns_partitions(&self) -> bool {
         fn owns(flow: &Flow) -> bool {
             match flow {
-                Flow::ForEachPartition { .. } => true,
+                Flow::ForkProjected { .. }
+                | Flow::ForkOwned { .. }
+                | Flow::InvokeOwned { .. }
+                | Flow::ForEachPartition { .. } => true,
                 Flow::Perform(_, a, b)
                 | Flow::Choice(_, a, b)
                 | Flow::BoundChoice(_, a, b)
@@ -47,13 +50,42 @@ impl Process {
 }
 
 #[cfg(all(feature = "databases", unix))]
-pub(crate) struct ChildRound {
-    pub operation: usize,
+pub(crate) enum ChildMode {
+    Partition {
+        returned: String,
+        failed: String,
+        fail_fast: bool,
+    },
+    Group {
+        quorum: Option<usize>,
+        within_ms: u64,
+        identity: Json,
+        accepted: String,
+        requests: Vec<(OutboundMessage, u64)>,
+    },
+    Invoke {
+        within_ms: u64,
+        identity: Json,
+        labels: [String; 4],
+    },
+}
+
+#[cfg(all(feature = "databases", unix))]
+#[derive(serde::Serialize)]
+pub(crate) struct ChildJob {
+    pub slot: usize,
+    pub progress: String,
+    pub input: Object,
     pub target: String,
-    pub returned: String,
-    pub failed: String,
-    pub fail_fast: bool,
-    pub jobs: Vec<(usize, String, Object)>,
+    // Catalog positions are local to a linked application.
+    #[serde(skip)]
+    pub operation: usize,
+}
+
+#[cfg(all(feature = "databases", unix))]
+pub(crate) struct ChildRound {
+    pub mode: ChildMode,
+    pub jobs: Vec<ChildJob>,
     pub deadline: Option<i64>,
 }
 
@@ -129,7 +161,13 @@ impl Plan {
                 match node {
                     Node::Decide(_, yes, no) => nodes.extend([yes.as_ref(), no.as_ref()]),
                     Node::External(effect)
-                        if !matches!(effect.as_ref(), External::Partitions(_)) => {}
+                        if !matches!(
+                            effect.as_ref(),
+                            External::Group(_)
+                                | External::Partitions(_)
+                                | External::Invoke(_)
+                                | External::Complete(_)
+                        ) => {}
                     Node::Exit {
                         outcome,
                         failed: true,
@@ -308,21 +346,23 @@ impl Plan {
             if fresh && self.resumable {
                 let protocol = &self.work.child;
                 return Ok(Next::Children(Box::new(ChildRound {
-                    operation: self.operation,
-                    target: protocol.process.id.clone(),
-                    returned: protocol.returned.clone(),
-                    failed: protocol.failed.clone(),
-                    fail_fast: self.work.failure == PartitionFailure::FailFast,
+                    mode: ChildMode::Partition {
+                        returned: protocol.returned.clone(),
+                        failed: protocol.failed.clone(),
+                        fail_fast: self.work.failure == PartitionFailure::FailFast,
+                    },
                     deadline: jobs.iter().filter_map(|job| job.3).max(),
                     jobs: slots
                         .into_iter()
                         .map(|slot| {
                             let (id, _, request, _) = &jobs[slot - paths.base];
-                            (
+                            ChildJob {
                                 slot,
-                                (*id).clone(),
-                                child.input.normalized(request.input.clone()),
-                            )
+                                progress: (*id).clone(),
+                                input: child.input.normalized(request.input.clone()),
+                                operation: self.operation,
+                                target: protocol.process.id.clone(),
+                            }
                         })
                         .collect(),
                 })));

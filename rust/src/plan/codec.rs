@@ -1368,7 +1368,7 @@ pub(in crate::plan) mod process {
             input: Binding,
             payload: Shape,
             #[serde(deserialize_with = "Option::deserialize")]
-            guard: Option<ValuePath>,
+            guard: Option<PolicyValue>,
             ticket: String,
             responses: Vec<Response>,
         },
@@ -1386,12 +1386,12 @@ pub(in crate::plan) mod process {
             input: Binding,
             payload: Shape,
             #[serde(deserialize_with = "Option::deserialize")]
-            guard: Option<ValuePath>,
+            guard: Option<PolicyValue>,
         },
         #[serde(rename = "timer")]
         Timer {
             #[serde(rename = "dueAt")]
-            due_at: ValuePath,
+            due_at: PolicyValue,
         },
     }
 
@@ -1433,6 +1433,15 @@ pub(in crate::plan) mod process {
         Detach,
         #[serde(rename = "propagate")]
         Propagate,
+    }
+
+    #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
+    pub(crate) struct ChildMapping {
+        pub(in crate::plan) completed: String,
+        pub(in crate::plan) failed: String,
+        pub(in crate::plan) cancelled: String,
+        pub(in crate::plan) terminated: String,
     }
 
     #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -1554,6 +1563,24 @@ pub(in crate::plan) mod process {
 
     #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
     #[serde(deny_unknown_fields)]
+    pub(crate) struct ForkJob {
+        pub(in crate::plan) id: String,
+        pub(in crate::plan) arguments: Vec<(String, Expr<BoundOperand>)>,
+    }
+
+    #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
+    pub(crate) struct ProjectedJob {
+        pub(in crate::plan) job: ForkJob,
+        pub(in crate::plan) process: Target,
+        pub(in crate::plan) contract: Target,
+        pub(in crate::plan) source: Binding,
+        pub(in crate::plan) payload: Shape,
+        pub(in crate::plan) projection: Vec<(String, PolicyValue)>,
+    }
+
+    #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
     pub(crate) enum Effect {
         #[serde(rename = "awaitMatch")]
         AwaitMatch {
@@ -1562,6 +1589,12 @@ pub(in crate::plan) mod process {
         },
         #[serde(rename = "cancellationFinalizer")]
         CancellationFinalizer { child: Child },
+        #[serde(rename = "completeRecord")]
+        CompleteRecord {
+            response: Response,
+            source: Option<String>,
+            arguments: Vec<(String, PolicyValue)>,
+        },
         #[serde(rename = "durableCut")]
         DurableCut { resume: Continuation },
         #[serde(rename = "emitEvent")]
@@ -1577,6 +1610,17 @@ pub(in crate::plan) mod process {
             next: Continuation,
             policy: Option<ReadPolicy>,
         },
+        #[serde(rename = "exchange")]
+        Exchange {
+            contract: Target,
+            target: Option<ValuePath>,
+            payload: Shape,
+            arguments: Vec<(String, Expr<BoundOperand>)>,
+            #[serde(rename = "withinMs")]
+            within_ms: u64,
+            expired: Continuation,
+            branches: Vec<Outcome>,
+        },
         #[serde(rename = "forEachPartition")]
         ForEachPartition {
             work: Box<Partitions>,
@@ -1588,6 +1632,37 @@ pub(in crate::plan) mod process {
             branches: Vec<ScheduledBranch>,
             limits: WorkLimits,
             join: String,
+        },
+        #[serde(rename = "forkOwned")]
+        ForkOwned {
+            process: Target,
+            contract: Target,
+            jobs: Vec<ForkJob>,
+            mode: JoinMode,
+            #[serde(rename = "withinMs")]
+            within_ms: u64,
+            completed: Outcome,
+            failed: Continuation,
+        },
+        #[serde(rename = "forkProjected")]
+        ForkProjected {
+            branches: Vec<ProjectedJob>,
+            mode: JoinMode,
+            #[serde(rename = "withinMs")]
+            within_ms: u64,
+            completed: Outcome,
+            failed: Continuation,
+        },
+        #[serde(rename = "invokeOwned")]
+        InvokeOwned {
+            process: Target,
+            contract: Target,
+            mapping: ChildMapping,
+            cancellation: Ownership,
+            arguments: Vec<(String, Expr<BoundOperand>)>,
+            #[serde(rename = "withinMs")]
+            within_ms: u64,
+            branches: Vec<Outcome>,
         },
         #[serde(rename = "invokeProcess")]
         InvokeProcess {
@@ -1793,6 +1868,43 @@ pub(in crate::plan) mod process {
             std::collections::BTreeMap<String, Arg>,
             Continuation,
         ),
+        #[serde(rename = "completeRecord")]
+        CompleteRecord {
+            response: Response,
+            source: Option<String>,
+            arguments: Vec<(String, PolicyValue)>,
+        },
+        #[serde(rename = "invokeOwned")]
+        InvokeOwned {
+            process: Target,
+            contract: Target,
+            mapping: ChildMapping,
+            cancellation: Ownership,
+            arguments: Vec<(String, Expr<BoundOperand>)>,
+            #[serde(rename = "withinMs")]
+            within_ms: u64,
+            branches: Vec<Outcome>,
+        },
+        #[serde(rename = "forkOwned")]
+        ForkOwned {
+            process: Target,
+            contract: Target,
+            jobs: Vec<ForkJob>,
+            mode: JoinMode,
+            #[serde(rename = "withinMs")]
+            within_ms: u64,
+            completed: Outcome,
+            failed: Continuation,
+        },
+        #[serde(rename = "forkProjected")]
+        ForkProjected {
+            branches: Vec<ProjectedJob>,
+            mode: JoinMode,
+            #[serde(rename = "withinMs")]
+            within_ms: u64,
+            completed: Outcome,
+            failed: Continuation,
+        },
         #[serde(rename = "forEachPartition")]
         ForEachPartition {
             work: Box<Partitions>,
@@ -1821,6 +1933,17 @@ pub(in crate::plan) mod process {
             settled: Option<Binding>,
             compensation: Option<Compensation>,
             outcomes: Vec<Outcome>,
+        },
+        #[serde(rename = "exchange")]
+        Exchange {
+            contract: Target,
+            target: Option<ValuePath>,
+            payload: Shape,
+            arguments: Vec<(String, Expr<BoundOperand>)>,
+            #[serde(rename = "withinMs")]
+            within_ms: u64,
+            expired: Continuation,
+            branches: Vec<Outcome>,
         },
         #[serde(rename = "emitEvent")]
         EmitEvent {

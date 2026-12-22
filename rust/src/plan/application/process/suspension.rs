@@ -39,7 +39,7 @@ impl Prepared {
     ) -> impl Iterator<Item = (Option<&str>, &ExchangePort, Option<(&ExchangePort, &str)>)> {
         self.external_sites()
             .filter_map(|(label, node)| match node {
-                External::Exchange {
+                External::Protocol {
                     port, reply, next, ..
                 } => Some((
                     label,
@@ -93,7 +93,11 @@ impl Prepared {
                 } => calls.push((contract, Some((schema, &self.input, yes.reply.as_ref())))),
                 External::Publish { contract, .. } => calls.push((contract, None)),
                 External::Transfer(_)
-                | External::Exchange { .. }
+                | External::Exchange(_)
+                | External::Group(_)
+                | External::Invoke(_)
+                | External::Complete(_)
+                | External::Protocol { .. }
                 | External::Send { .. }
                 | External::Reply(_)
                 | External::Match(_)
@@ -117,9 +121,10 @@ pub(super) struct Turn {
 pub(super) enum External {
     // A local continuation consumes no suspension or journal slot.
     Transfer(String),
+    Exchange(Box<exchange::Plan>),
     Match(selection::Plan),
     Reply(inbound::Reply),
-    Exchange {
+    Protocol {
         port: ExchangePort,
         fields: Vec<Operand>,
         reply: Option<Box<Turn>>,
@@ -131,6 +136,9 @@ pub(super) enum External {
         payload: String,
         next: String,
     },
+    Complete(Box<completion::Completion>),
+    Invoke(Box<invocation::Plan>),
+    Group(Box<groups::Plan>),
     Partitions(Box<partitions::Plan>),
     Repeat(Box<recurrence::Plan>),
     Wait {
@@ -303,6 +311,7 @@ pub(super) fn validate(
     entry: &Node,
     blocks: &BTreeMap<String, Node>,
     durable: bool,
+    mut independent_work: bool,
     steps: &[Step],
     input: &Shape,
 ) -> Check<()> {
@@ -317,9 +326,12 @@ pub(super) fn validate(
     }
     let mut catalog = inbound::Catalog::default();
     let mut seen = BTreeSet::new();
+    let mut exchanges = Vec::new();
     let mut base = steps.len();
     let mut stack = vec![(entry, Environment::default())];
     while let Some((node, mut available)) = stack.pop() {
+        independent_work |= matches!(node, Node::Decide(Test::Fork { .. }, ..))
+            || matches!(node,Node::External(e) if matches!(e.as_ref(), External::Partitions(_) | External::Group(_) | External::Invoke(_)));
         if !available.obligations.is_empty() {
             match node {
                 Node::Exit { .. } => return Err("exit with undischarged reply obligation".into()),
@@ -373,6 +385,15 @@ pub(super) fn validate(
                 };
                 match effect.as_ref() {
                     External::Transfer(target) => follow(target, available)?,
+                    External::Complete(plan) => plan.link(input, &available)?,
+                    External::Group(plan) => {
+                        plan.link(input, &available, base, follow)?;
+                        base += plan.width();
+                    }
+                    External::Invoke(plan) => {
+                        plan.link(input, &available, base, follow)?;
+                        base += 1;
+                    }
                     External::Partitions(plan) => {
                         base = plan.link(&available, base)?;
                         follow(&plan.completed, available.clone())?;
@@ -381,8 +402,12 @@ pub(super) fn validate(
                     External::Repeat(_) => {
                         return Err("recurrence must own the serial entry".into());
                     }
-                    External::Match(plan) => plan.link(&available, &mut catalog, follow)?,
-                    External::Exchange {
+                    External::Exchange(plan) => {
+                        exchanges.push(plan);
+                        plan.link(&available, input, &mut catalog, follow)?
+                    }
+                    External::Match(plan) => plan.link(input, &available, &mut catalog, follow)?,
+                    External::Protocol {
                         port,
                         fields,
                         next,
@@ -464,6 +489,15 @@ pub(super) fn validate(
     if seen.len() != blocks.len() {
         return Err("unreachable effect continuation".into());
     }
+    if independent_work && exchanges.iter().any(|p| p.reconcilable()) {
+        return Err(
+            "receipt cancellation requires a serial process without children, forks or finalizers"
+                .into(),
+        );
+    }
+    for plan in exchanges {
+        plan.check_cleanup(blocks)?;
+    }
     Ok(())
 }
 
@@ -491,8 +525,24 @@ impl<'a> Request<'a> {
                     nodes.extend([(yes.as_ref(), earliest), (no.as_ref(), earliest)])
                 }
                 Node::External(effect) => match effect.as_ref() {
+                    External::Complete(_) => (),
                     External::Transfer(target) => follow(target, earliest),
-                    External::Exchange { next, .. } | External::Send { next, .. } => {
+                    External::Group(plan) => {
+                        for label in plan.targets() {
+                            follow(label, earliest);
+                        }
+                    }
+                    External::Invoke(plan) => {
+                        for label in plan.targets() {
+                            follow(label, earliest);
+                        }
+                    }
+                    External::Exchange(plan) => {
+                        for label in plan.targets() {
+                            follow(label, earliest);
+                        }
+                    }
+                    External::Protocol { next, .. } | External::Send { next, .. } => {
                         follow(next, earliest)
                     }
                     External::Reply(reply) => follow(&reply.next, earliest),
@@ -504,7 +554,7 @@ impl<'a> Request<'a> {
                     External::Request { yes, .. } => follow(&yes.next.target, earliest),
                     External::Publish { next, .. } => follow(&next.target, earliest),
                     External::Match(plan) => {
-                        let due = plan.freeze(&self.input).deadlines(earliest, follow)?;
+                        let due = plan.deadlines(&self.input, earliest, follow)?;
                         latest = Some(due.max(latest.unwrap_or(due)));
                     }
                     External::Wait { plan, .. } => {
@@ -547,6 +597,13 @@ impl<'a> Request<'a> {
         invalid: &(impl Fn(String) -> E + Sync),
         mut journal: Serial<'_>,
     ) -> Result<Activation<'a>, E> {
+        let block_name = |node: &Node| {
+            self.program
+                .blocks
+                .iter()
+                .find(|(_, block)| std::ptr::eq(*block, node))
+                .map_or("entry", |(label, _)| label.as_str())
+        };
         let mut node = &self.program.entry;
         let mut previous = None;
         let mut cursor = recurrence::Cursor::default();
@@ -560,7 +617,10 @@ impl<'a> Request<'a> {
                 Stop::Finished(Some(exit))
                     if journal.saved.is_empty() && frame.results.obligations.is_empty() =>
                 {
-                    return Ok(Activation::Finished(exit));
+                    let label = block_name(node);
+                    return Ok(Activation::Finished(SerialExit::Token(
+                        exit.0, exit.1, label,
+                    )));
                 }
                 Stop::External(effect) => effect,
                 _ => return Err(invalid("unexpected serial exit or trailing effect".into())),
@@ -568,6 +628,45 @@ impl<'a> Request<'a> {
             let key = format!("{}:{}:serial:{index}", app.revision, journal.instance);
             let work = match effect {
                 External::Transfer(_) => unreachable!("local transfer handled by walk"),
+                External::Complete(plan) => {
+                    if !journal.saved.is_empty() || !frame.results.obligations.is_empty() {
+                        return Err(invalid(
+                            "unexpected history or obligation at child completion".into(),
+                        ));
+                    }
+                    // A deterministic evaluation or size failure is terminal.
+                    // Divergent history above remains a recovery error.
+                    let payload = plan.evaluate(&self.input, &frame.results);
+                    return Ok(Activation::Finished(SerialExit::Record(
+                        &plan.response.outcome,
+                        payload,
+                    )));
+                }
+                External::Group(_) | External::Invoke(_) => {
+                    let round = match effect {
+                        External::Group(plan) => plan.job(app, &self.input, &frame.results),
+                        External::Invoke(plan) => plan.job(app, &self.input, &frame.results),
+                        _ => unreachable!(),
+                    }
+                    .map_err(invalid)?;
+                    if (journal.position)() >= journal.recorded {
+                        if !journal.saved.is_empty() {
+                            return Err(invalid("trailing invocation history".into()));
+                        }
+                        return Ok(Activation::Children(Box::new(round)));
+                    }
+                    let record = (journal.child)(round.jobs[0].slot).map_err(invalid)?;
+                    let target = match effect {
+                        External::Group(plan) => {
+                            plan.resume(&round, &record, &self.input, &mut frame.results)
+                        }
+                        External::Invoke(plan) => plan.resume(&round, &record, &mut frame.results),
+                        _ => unreachable!(),
+                    }
+                    .map_err(invalid)?;
+                    node = &self.program.blocks[target];
+                    continue;
+                }
                 External::Partitions(plan) => {
                     match plan
                         .run(app, frame.results.row(), apply, invalid, &journal)
@@ -595,13 +694,23 @@ impl<'a> Request<'a> {
                             let Node::Exit { outcome, failed } = &self.program.blocks[label] else {
                                 return Err(invalid("missing recurrence exit".into()));
                             };
-                            return Ok(Activation::Finished((outcome, *failed)));
+                            return Ok(Activation::Finished(SerialExit::Token(
+                                outcome, *failed, label,
+                            )));
                         }
                         Decision::Cut(label, checkpoint) => {
-                            let publication = Publication::Repeat(checkpoint);
-                            if !journal.replayed(&publication).map_err(invalid)? {
-                                return Ok(Activation::Publish(publication));
+                            let Some(((prefix, Saved::Repeat(saved)), rest)) =
+                                journal.saved.split_first()
+                            else {
+                                if !journal.saved.is_empty() {
+                                    return Err(invalid("expected recurrence history".into()));
+                                }
+                                return Ok(Activation::Repeat(checkpoint));
+                            };
+                            if *prefix != (journal.position)() || *saved != checkpoint {
+                                return Err(invalid("divergent recurrence history".into()));
                             }
+                            journal.saved = rest;
                             // The next body execution owns a disjoint receipt range.
                             frame.base += self.program.steps.len();
                             label
@@ -613,7 +722,7 @@ impl<'a> Request<'a> {
                     node = &self.program.blocks[target];
                     continue;
                 }
-                External::Exchange {
+                External::Protocol {
                     port,
                     fields,
                     next,
@@ -632,11 +741,11 @@ impl<'a> Request<'a> {
                             if !journal.saved.is_empty() {
                                 return Err(invalid("expected protocol turn".into()));
                             }
-                            return Ok(Activation::Publish(Publication::Turn(
-                                port.target.clone(),
+                            return Ok(Activation::Protocol(ProtocolSend {
+                                contract: port.target.clone(),
                                 payload,
-                                turn.port.target.clone(),
-                            )));
+                                expected: Some(turn.port.target.clone()),
+                            }));
                         };
                         if *prefix != (journal.position)()
                             || !sent.is_turn(port, &payload, &turn.port.target)
@@ -648,7 +757,11 @@ impl<'a> Request<'a> {
                             if !journal.saved.is_empty() {
                                 return Err(invalid("trailing protocol history".into()));
                             }
-                            return Ok(Activation::Finished((&turn.missed, false)));
+                            return Ok(Activation::Finished(SerialExit::Token(
+                                &turn.missed,
+                                false,
+                                block_name(node),
+                            )));
                         };
                         let message = sent.answer(answer).map_err(invalid)?;
                         if message.sender != turn.port.sender {
@@ -659,10 +772,25 @@ impl<'a> Request<'a> {
                             .project(&turn.projection, message.payload.clone())
                             .map_err(invalid)?;
                     } else {
-                        let publication = Publication::Exchange(port.target.clone(), payload);
-                        if !journal.replayed(&publication).map_err(invalid)? {
-                            return Ok(Activation::Publish(publication));
+                        let Some(((prefix, Saved::Protocol(contract, prior)), rest)) =
+                            journal.saved.split_first()
+                        else {
+                            if !journal.saved.is_empty() {
+                                return Err(invalid("expected protocol send".into()));
+                            }
+                            return Ok(Activation::Protocol(ProtocolSend {
+                                contract: port.target.clone(),
+                                payload,
+                                expected: None,
+                            }));
+                        };
+                        if *prefix != (journal.position)()
+                            || contract != &port.target
+                            || prior != &payload
+                        {
+                            return Err(invalid("divergent protocol history".into()));
                         }
+                        journal.saved = rest;
                     }
                     node = &self.program.blocks[next];
                     continue;
@@ -682,30 +810,87 @@ impl<'a> Request<'a> {
                         return Err(invalid("missing signal record".into()));
                     };
                     let payload = inbound::record(shape, row).map_err(invalid)?;
-                    let signal = Signal {
-                        registration: registration.clone(),
-                        contract: contract.clone(),
-                        shape: *shape.clone(),
+                    let signal = OutboundMessage::signal(
+                        registration.clone(),
+                        contract.clone(),
+                        *shape.clone(),
                         payload,
+                    );
+                    let Some(((prefix, Saved::Send(prior)), rest)) = journal.saved.split_first()
+                    else {
+                        if !journal.saved.is_empty() {
+                            return Err(invalid("expected signal handoff".into()));
+                        }
+                        return Ok(Activation::Send(Box::new(signal)));
                     };
-                    let publication = Publication::Signal(Box::new(signal));
-                    if !journal.replayed(&publication).map_err(invalid)? {
-                        return Ok(Activation::Publish(publication));
+                    if *prefix != (journal.position)() || **prior != signal {
+                        return Err(invalid("divergent signal history".into()));
                     }
+                    journal.saved = rest;
                     node = &self.program.blocks[next];
+                    continue;
+                }
+                External::Exchange(plan) => {
+                    let request = plan
+                        .issue(&self.input, &frame.results)
+                        .map_err(|reason| apply.invalid_binding(reason, invalid))?;
+                    let Some((
+                        (prefix, Saved::Exchange(prior, issued, ms, resolution, switch)),
+                        rest,
+                    )) = journal.saved.split_first()
+                    else {
+                        if !journal.saved.is_empty() {
+                            return Err(invalid("expected typed request".into()));
+                        }
+                        return Ok(Activation::Exchange(Box::new(request), plan.within_ms));
+                    };
+                    if *prefix != (journal.position)()
+                        || **prior != request
+                        || *ms != plan.within_ms
+                    {
+                        return Err(invalid("divergent request history".into()));
+                    }
+                    let (label, at) = plan
+                        .resume(
+                            &request,
+                            resolution,
+                            *issued,
+                            previous,
+                            *switch,
+                            &mut frame.results,
+                        )
+                        .map_err(invalid)?;
+                    if *switch && resolution["timeout"] == true {
+                        if !rest.is_empty() {
+                            return Err(invalid("history beyond unresolved cancellation".into()));
+                        }
+                        return Ok(Activation::Unresolved);
+                    }
+                    previous = Some(at);
+                    journal.saved = rest;
+                    node = &self.program.blocks[label];
                     continue;
                 }
                 External::Reply(reply) => {
                     let envelope = reply.emit(&mut frame.results).map_err(invalid)?;
-                    let publication = Publication::Reply(envelope);
-                    if !journal.replayed(&publication).map_err(invalid)? {
-                        return Ok(Activation::Publish(publication));
+                    let Some(((prefix, Saved::Reply(prior)), rest)) = journal.saved.split_first()
+                    else {
+                        if !journal.saved.is_empty() {
+                            return Err(invalid("expected issued reply".into()));
+                        }
+                        return Ok(Activation::Reply(envelope));
+                    };
+                    if *prefix != (journal.position)() || *prior != envelope {
+                        return Err(invalid("divergent reply history".into()));
                     }
+                    journal.saved = rest;
                     node = &self.program.blocks[&reply.next];
                     continue;
                 }
                 External::Match(plan) => {
-                    let bound = plan.freeze(&self.input);
+                    let bound = plan
+                        .freeze(&self.program.input, &self.input, &frame.results)
+                        .map_err(|reason| apply.invalid_binding(reason, invalid))?;
                     let Some(((prefix, Saved::Match(prior, registration, snapshot)), rest)) =
                         journal.saved.split_first()
                     else {
@@ -853,32 +1038,51 @@ impl<'a> Request<'a> {
 #[cfg(all(feature = "databases", unix))]
 #[derive(Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct Signal {
+pub(crate) struct OutboundMessage {
     pub(crate) registration: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) reconcilable: bool,
     pub(crate) contract: Target,
     pub(crate) shape: Shape,
     pub(crate) payload: Json,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) responses: Option<inbound::Responses>,
+}
+
+#[cfg(all(feature = "databases", unix))]
+pub(crate) enum SerialExit<'a> {
+    Token(&'a str, bool, &'a str),
+    Record(&'a str, Check<Json>),
 }
 
 #[cfg(all(feature = "databases", unix))]
 pub(crate) enum Activation<'a> {
-    Publish(Publication),
+    Protocol(ProtocolSend),
+    Unresolved,
+    Exchange(Box<OutboundMessage>, u64),
+    Send(Box<OutboundMessage>),
     Children(Box<ChildRound>),
     Yield,
-    Finished((&'a str, bool)),
+    Repeat(Json),
+    Finished(SerialExit<'a>),
     Suspend(Box<Pending>),
+    Reply(Json),
     Match(MatchPlan),
     Wait(Wait<i64>, bool),
 }
 
 #[cfg(all(feature = "databases", unix))]
 pub(crate) enum Saved {
-    Published(Publication),
+    Protocol(Target, Json),
     Turn {
         sent: Box<crate::plan::conversation::Intent>,
         response: Option<Box<crate::plan::conversation::Observation>>,
     },
+    Exchange(Box<OutboundMessage>, i64, u64, Json, bool),
+    Send(Box<OutboundMessage>),
+    Repeat(Json),
     Call(Box<Pending>, Observation),
+    Reply(Json),
     Match(MatchPlan, String, Snapshot),
     Wait(Wait<i64>, bool, WaitObservation),
 }
@@ -889,41 +1093,35 @@ pub(crate) struct Serial<'a> {
     pub(crate) input: &'a Object,
     pub(crate) saved: &'a [(usize, Saved)],
     pub(crate) recorded: usize,
+    pub(crate) child: &'a (dyn Fn(usize) -> Check<Json> + Sync),
     pub(crate) position: &'a (dyn Fn() -> usize + Sync),
 }
 
-// A local publication and its replay evidence have the same semantics.
-// The database adapter owns encoding and the transaction that makes the
-// specific handoff visible. No transport call is part of this step.
+// An admitted participant owns a conversation ticket, whereas an
+// OutboundMessage addresses a registered workflow directly.
 #[cfg(all(feature = "databases", unix))]
-#[derive(PartialEq, Eq)]
-pub(crate) enum Publication {
-    Repeat(Json),
-    Reply(Json),
-    Signal(Box<Signal>),
-    Exchange(Target, Json),
-    Turn(Target, Json, Target),
+pub(crate) struct ProtocolSend {
+    pub(crate) contract: Target,
+    pub(crate) payload: Json,
+    pub(crate) expected: Option<Target>,
 }
 
 #[cfg(all(feature = "databases", unix))]
-impl Serial<'_> {
-    // Only an exhausted history permits publishing a fresh effect.
-    fn replayed(&mut self, expected: &Publication) -> Check<bool> {
-        let Some(((prefix, prior), rest)) = self.saved.split_first() else {
-            return Ok(false);
-        };
-        if *prefix != (self.position)()
-            || !matches!(prior,Saved::Published(saved) if saved==expected)
-        {
-            return Err(match expected {
-                Publication::Turn(..) | Publication::Exchange(..) => "divergent protocol history",
-                Publication::Signal(_) => "divergent signal history",
-                Publication::Reply(_) => "divergent reply history",
-                Publication::Repeat(_) => "divergent recurrence history",
-            }
-            .into());
+impl OutboundMessage {
+    // One-way delivery can never satisfy a request requiring a typed reply.
+    pub(crate) fn signal(
+        registration: String,
+        contract: Target,
+        shape: Shape,
+        payload: Json,
+    ) -> Self {
+        Self {
+            registration,
+            contract,
+            shape,
+            payload,
+            reconcilable: false,
+            responses: None,
         }
-        self.saved = rest;
-        Ok(true)
     }
 }

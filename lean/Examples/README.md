@@ -104,6 +104,34 @@ adds a checkpoint, a timer and a scan deadline to each child.
 Follow the [SQLite and PostgreSQL guide](../../rust/DATABASES.md#serve-a-linked-application)
 for a runnable example.
 
+[DurableChildRecord](DurableChildRecord.lean) returns a typed quote by
+projecting nested fields and a computed count or forwarding an existing
+record. The parent sums the line items and invokes a pricing child with
+the total. In the same deployment, `firstQuote` selects one review and
+`compareQuotes` compares two winners from three independent reviewers.
+`crossCheck` runs a pricing calculation and an independent review. Each
+projects a different result into the same summary before comparison.
+`firstEstimate` races these two workflows for a single summary.
+
+[DurableChild](DurableChild.lean) invokes a private review workflow with a
+computed quantity and a mandatory lifetime. Approval and rejection are
+typed decisions. Failure, cancellation and forced termination have their
+own continuations.
+
+[DurableGuarded](DurableGuarded.lean) accepts a quote for the requested order,
+then checks a payment against the recorded amount and the order fee. Both
+waits compute absolute deadlines.
+
+[DurableSettlement](DurableSettlement.lean) reconciles a payment during
+cancellation. A confirmed authorization supplies a typed receipt for a
+bounded release request. A definitive refusal skips release. The `payBoth`
+endpoint runs a deposit and fee together and waits for both original
+requests before releasing either authorization.
+
+[DurableExchange](DurableExchange.lean) shares one protocol between a caller,
+an external provider and a receiving workflow. See [typed requests](../../rust/RECOVERY.md#typed-outbound-requests)
+for deadline, replay and delivery behavior.
+
 [DurableSignals](DurableSignals.lean) routes a bound notice to `input.destination`.
 [DurableInbound](DurableInbound.lean) uses `when input.eligible` to guard a request,
 then branches on `notice.approved` and replies through `ticket.reply`.

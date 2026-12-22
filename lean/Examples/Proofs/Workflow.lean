@@ -151,7 +151,33 @@ def instructions : List (IR.Process.Effect × Nat) :=
     (.timer { fields := ["dueAt"] } next, 1),
     (.durableCut next, 1),
     (.sendSignal delivered key {} next, 1),
+    (.awaitMatch [
+      { id := "notice", priority := 1, next,
+        source := .signal ⟨"notice", delivered⟩ [("units", .integer)]
+          (some {computed? := some (.expr (.le (.lit 1) (.field {binding := "notice", fields := ["units"]})))}) },
+      { id := "expiry", priority := 2, next := { target := "expired" },
+        source := .timer {computed? := some (.expr (.add (.field {fields := ["dueAt"]}) (.lit 10)))} }]
+      {retentionMs := 1000}, 2),
+    (.exchange shipment.contract (some key) [("units", .integer)]
+      [("units", .expr (.lit (k := .integer) 3))] 1000 { target := "expired" } [
+        { caseId := "sent", next := {next with output := some tracking},
+          reply? := some [("number", .text)] },
+        { caseId := "refused", next := { target := "no", output := some ⟨"reason", delivered⟩ },
+          reply? := some [("retry", .flag)] } ], 3),
     (.reply delivered "delivery" {} next, 1),
+    (.completeRecord ⟨delivered, "Done", [("units", .integer)]⟩ none
+      [("units", {computed? := some (.expr (.lit (k := .integer) 4))})], 0),
+    (.forkProjected (["east", "west"].map fun id =>
+      ⟨⟨id, []⟩, delivered, shipment.contract, tracking, [("number", .text)],
+        [("units", {computed? := some (.expr (.lit (k := .integer) 4))})]⟩) .any 1000
+      {caseId := "completed", next := {next with output := some tracking},
+       reply? := some [("units", .integer)]} next, 2),
+    (.forkOwned delivered shipment.contract [⟨"east", []⟩, ⟨"west", []⟩] .all 0
+      {caseId := "done", next} next, 2),
+    (.invokeOwned delivered shipment.contract ⟨"done", "bad", "stop", "late"⟩ .propagate [] 1000 [
+      { caseId := "done", next := {next with output := some ⟨"result", delivered⟩} },
+      { caseId := "bad", next := {next with output := some ⟨"error", ⟨"process/childFailure", 1⟩⟩} },
+      { caseId := "stop", next }, { caseId := "late", next } ], 4),
     (.invokeProcess cleanup {} .compensation [
       { caseId := cleanup.returned, next }, { caseId := cleanup.failed, next } ], 2),
     (.forEachPartition {

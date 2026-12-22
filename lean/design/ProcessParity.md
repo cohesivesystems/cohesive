@@ -1,6 +1,6 @@
 # Process semantic parity
 
-Baseline at `cc216154` on the workflow recovery branch, updated for native recurrence and scalar results. This compares the
+Baseline at `cc216154` on the workflow recovery branch, updated through serial request cancellation. This compares the
 [C# canonical nodes](../../src/Cohesive.Processes/IR/ProcessNodes.cs) and
 [reference interpreter](../../src/Cohesive.Processes/Execution/ProcessReferenceInterpreter.cs)
 with [Lean workflow bodies](../Cohesive/Portable/Application.lean),
@@ -25,16 +25,16 @@ does not imply execution of its general effect form.
 | Match | matchText | Text cases | Text equality | Replay from input, Store |
 | Return | return, done | Result | Exit | Persisted outcome, recovery_tests |
 | Fail | abort, fail | Failure | Failure exit | Serial failure, saga_tests |
-| Request | request, requestRecord | Schedule for receipt-only calls | Scoped two-case serial request with optional public reply | live_serial_effects, live_structured_reply |
+| Request | request, requestRecord, settleRequest | Schedule for receipt-only calls | Scoped two-case calls and projected requests with typed terminal branches | live_serial_effects, live_structured_reply, live_typed_exchange, live_request_cancellation |
 | EmitEvent | emit, emitEvent | Schedule | Bound receipt publication | Outbox and shipping journal, live_serial_effects |
 | SendSignal | sendSignal | Typed message ports | Serial handoff to an open local signal registration | PostgreSQL live_workflow_channel |
-| AwaitMatch | await, awaitMatch | awaitWinner, resumeWait, schedule | Bounded typed signals, requests and timers in serial workflows, simple child waits | PostgreSQL live_await_match, live_serial_waits and ChildWait |
+| AwaitMatch | await, awaitMatch | awaitWinner, resumeWait, schedule | Bounded typed signals, requests and expression timers in serial workflows, simple child waits | PostgreSQL live_guarded_await, live_await_match, live_serial_waits and ChildWait |
 | Timer | sleepUntil, timer | resumeWait | Direct input deadline | PostgreSQL timer and child waits, live_serial_waits |
 | Reply | onRequest, ticket.reply, replyWith | Path validation | One typed terminal reply per winning request in a serial workflow | PostgreSQL live_inbound_requests |
 | DurableCut | checkpoint, durableCut | Child wait | Child checkpoint | Child journal, ChildWait |
-| Fork | parallel task groups or scheduled fork | Body and schedule | Structured tasks and shipping | PostgreSQL rounds, live_durable_joins |
-| Join | all, any, required or scheduled join | Body and schedule | Structured quorum and shipping | Round replay, live_durable_joins |
-| InvokeProcess | require child or raw effect | Structured child by profile | Keyed child workflow | Unix child journal, DurablePacking |
+| Fork | parallel, raceRecord, forkRecords, settleGroup | Scheduled or named owned branches | Structured tasks, shipping and bounded private workflows | PostgreSQL rounds, live_durable_joins, live_child_records |
+| Join | all, any, required or scheduled join | JoinMode and typed winner projections | PostgreSQL record races, quorums and receipt barriers | live_durable_joins, live_child_records, live_request_cancellation |
+| InvokeProcess | require child, invokeProcess | Typed child inputs and four exhaustive handlers | Keyed child workflow and PostgreSQL owned serial invocation | DurablePacking, DurableChild, DurableChildRecord, live_owned_invocation, live_child_records |
 | ForEachPartition | Keyed loops and typed reply collections | Captured rows | Unix keyed batches and PostgreSQL child rounds | DurablePacking, DurablePartitions |
 | RepeatAcrossActivation | iterate acrossActivations, raw effect | Recurrence.decide | Native serial scalar recurrence | live_native_recurrence, separate live_bounded_iteration for expansion |
 | CancellationFinalizer | Workflow.onCancellation, Workflow.finalizer | Schedule | PostgreSQL bounded request and shipping cleanup | live_parent_cancellation, schedule cancellation and reconciliation tests |
@@ -45,15 +45,52 @@ does not imply execution of its general effect form.
   receiver with `Port.connect`. [DurableInbound](../Examples/DurableInbound.lean)
   checks request and reply ports. The shared channel driver commits local
   handoffs. A successful send means the destination buffered the message.
-  The receiving process arbitrates the winner separately. Cross-store
-  transport and automatic reply forwarding are outside this adapter.
+  The receiving process arbitrates the winner separately. Local requests
+  also match the complete response family. Cross-store transport remains open.
+
+* [DurableExchange](../Examples/DurableExchange.lean) follows the C# request
+  model for evaluated payloads, exact terminal identities and branch-local
+  outputs. The bounded profile uses a distinct wire variant for the explicit
+  timeout and optional registration, preserving installed receipt calls.
+  Payloads project scalar expressions. Replies can be nested records.
+  A local response and caller settlement commit together. External providers
+  use the same settlement checks with a stable emission ID.
+* [DurableSettlement](../Examples/DurableSettlement.lean) follows the
+  [C# cancellation rules](../../src/Cohesive.Processes/INTERNALS.md) for
+  exhaustive cancellation edges and exact-attempt settlement. Lean specializes
+  the optional typed receipt to presence or absence on each serial edge.
+  Only an admitted result can supply the receipt. A timeout cannot supply
+  absence. The [PostgreSQL profile](../../rust/RECOVERY.md#request-cancellation)
+  fails cancellation on an unresolved deadline. Ordinary calls without
+  cancellation routes still block cancellation while open. The grouped
+  form starts every request atomically and holds every cancellation edge
+  until all original requests have settled or reached their deadline.
+  Shared nullable bindings at parallel joins, compensation scopes spanning
+  earlier work and a separate public CancellationFailed status remain open.
+
+* [DurableChildRecord](../Examples/DurableChildRecord.lean) uses the
+  [PostgreSQL fork profile](../../rust/RECOVERY.md#durable-workflow-branches).
+  Any yields a single Branch and Result record. RequiredCount yields an
+  ordered collection of those records. A projected fork pins each member’s
+  workflow, arguments and successful record type. The parent evaluates
+  one expression per selected branch against its own result and the
+  inherited bindings. [C# join validation](../../src/Cohesive.Processes/IR/ProcessDefinitionValidator.cs)
+  also permits contracts outside the concrete record profile. Nullable
+  projections, arbitrary inline branch graphs and selectable arbitration
+  policies remain open.
 
 * [DurableMatch](../Examples/DurableMatch.lean) checks priority and both
   identifier tie-breakers. The [PostgreSQL profile](../../rust/RECOVERY.md#bounded-awaitmatch)
-  supports registered signals and requests with direct flag guards and absolute
-  timers. It rejects stale and late deliveries, reuses exact duplicates
-  and retains the winning clause and emission. Arbitrary guard expressions, pre-registration buffering and alternative
-  disposition policies remain outside this profile.
+  rejects stale and late deliveries, reuses exact duplicates and retains
+  the winning clause and emission.
+* [DurableGuarded](../Examples/DurableGuarded.lean) follows the
+  [C# interpreter](../../src/Cohesive.Processes/Execution/ProcessReferenceInterpreter.cs)
+  for evaluating timers on the entering token and guards on the candidate
+  token. The serial PostgreSQL adapter uses positive absolute Unix
+  milliseconds in place of C# instants. It checks eligibility before buffering
+  and again at arbitration and replay. Only a winning request creates a debt.
+  Pre-registration buffering, alternative disposition policies and the full
+  C# expression type system remain outside this profile.
 
 * [DurableInbound](../Examples/DurableInbound.lean) checks the winning
   request branch, typed responses and missing or repeated discharge.
@@ -100,8 +137,8 @@ does not imply execution of its general effect form.
   The request contract pins required nested records and bounded collections.
   Guards and command arguments can inspect the recorded rows.
   The settlement receipt remains opaque. `live_structured_reply` exercises
-  refusal, corrupt replay and recovery after commit. General reply obligations
-  and propagation through joins remain open.
+  refusal, corrupt replay and recovery after commit. Propagation of outstanding obligations
+  through joins remains open.
 * [Partition work](../../rust/RECOVERY.md#partition-work) follows the
   [C# process interpreter](../../src/Cohesive.Processes/Execution/ProcessReferenceInterpreter.cs)
   for unique ordinal progress identities, per-domain capacity, bounded starts
@@ -136,6 +173,15 @@ does not imply execution of its general effect form.
   Completion and exhaustion skip progress evaluation. The native test
   `live_policy_expressions` checks typed admission, overflow, checkpoint
   values and restart after a committed command.
-* Prioritize reply obligations and multi-source selection.
+* [Owned invocation](../../rust/RECOVERY.md#owned-invocation) follows the
+  [C# invocation protocol](../../src/Cohesive.Processes/INTERNALS.md) for
+  exact ContinueAttempt identity, explicit terminal mapping and result
+  availability. A private child can return a closed enum or an exact
+  versioned record. The record profile supports required scalar fields,
+  nested records and collections of records within the reply budgets.
+  The child retains an internal exit case. Only the record crosses the
+  successful join. The failure projection retains a terminal block and
+  one diagnostic. Optional fields, a diagnostic collection, remote
+  reconciliation, child finalizers and detachment remain open.
   Compare identical traces before claiming parity. Migration of in-flight
   instances across definition changes needs a separate compatibility policy.

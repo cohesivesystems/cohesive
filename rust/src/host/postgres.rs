@@ -84,6 +84,8 @@ pub use deployment::PostgresDeployment;
 use deployment::{Binding, Settings};
 mod changes;
 mod concurrency;
+#[cfg(unix)]
+mod exchange;
 #[cfg(test)]
 mod flow_tests;
 mod flows;

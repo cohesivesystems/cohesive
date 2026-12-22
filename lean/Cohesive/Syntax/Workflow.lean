@@ -114,6 +114,9 @@ macro_rules
 
 -- Bind fields through typed result handles, preserving their individual
 -- schemas even when an expression mentions multiple previous operations.
+/-- Test an exact child result case using its declared enum. -/
+scoped syntax "isCase(" ident "," "." ident ")" : cohesiveExpr
+
 private partial def boundExpression (e : TSyntax `cohesiveExpr) (current : Option Ident := none) :
     MacroM Term := withRef e do
   let go := fun expr => boundExpression expr current
@@ -152,6 +155,8 @@ private partial def boundExpression (e : TSyntax `cohesiveExpr) (current : Optio
     `(($x).select (path% $field))
   | `(cohesiveExpr| $a:cohesiveExpr >= $b:cohesiveExpr) =>
     `(IR.Expression.le $(← go b) $(← go a))
+  | `(cohesiveExpr| isCase($result:ident, .$key:ident)) =>
+    `(Workflow.Script.ChildResult.isCase $result (EnumSchema.member _ $(quote (Schema.label key))))
   | `(cohesiveExpr| atRow($id:ident, $idx:num, $field:ident)) => do
     `(($(← collectionSource id)).elementAt $idx (path% $field))
   | `(cohesiveExpr| sumOf($id:ident, $x:ident => $body:cohesiveExpr)) => do
@@ -452,6 +457,175 @@ private partial def script (seq : TSyntax ``doSeq) : MacroM Term := do
   let body := items.toArray
   `(do $body:doSeqItem*)
 
+private def projectedPayload (args : TSyntax `projectionFields) (result := false) : MacroM Term := do
+    let `(projectionFields| { $[$names:ident := $values:cohesiveExpr],* }) := args
+      | Macro.throwUnsupported
+    Schema.checkFieldNames names
+    let fields := names.map fun name => quote (Schema.label name)
+    let terms ← values.mapM fun (e : TSyntax `cohesiveExpr) => do
+      if result then
+        if let `(cohesiveExpr| $id:ident) := e then
+          unless id.getId.eraseMacroScopes.isAtomic do
+            let (ref, path) ← ExpressionSyntax.splitField id "expected a result or input field"
+            return ← `(($ref).resultField (path% $path))
+        return ← `(({computed? := some (.expr $(← boundExpression e))} : IR.Process.PolicyValue))
+      `(IR.Process.Computation.expr $(← boundExpression e))
+    `([$[($fields, $terms)],*])
+
+/-- Complete a child with a bound record or a computed projection. -/
+scoped syntax:lead "completeWith" ident "." ident (ident <|> projectionFields) : term
+macro_rules
+  | `(completeWith $s:ident .$out:ident $value:ident) => do
+    `(Workflow.Script.returnRecord $s $(← terminal out) $value)
+  | `(completeWith $s:ident .$out:ident $args:projectionFields) => do
+    `(Workflow.Script.projectResult $s $(← terminal out) $(← projectedPayload args true))
+
+/-- Join a child with explicit propagation, a deadline and exhaustive typed continuations. -/
+scoped syntax:lead "invokeProcess" ident projectionFields &"propagate" &"withinMs" num "{"
+  &"completed" "as" ident "=>" "do" doSeq
+  &"failed" "as" ident "=>" "do" doSeq
+  &"cancelled" "=>" "do" doSeq
+  &"terminated" "=>" "do" doSeq "}" : term
+
+macro_rules
+  | `(invokeProcess $spec:ident $args:projectionFields propagate withinMs $ms:num {
+      completed as $result:ident => do $yes:doSeq
+      failed as $err:ident => do $no:doSeq
+      cancelled => do $cancel:doSeq
+      terminated => do $stop:doSeq }) => do
+    if ms.getNat == 0 || ms.getNat > 86400000 then
+      Macro.throwErrorAt ms "expected child deadline of 1 to 86400000 milliseconds"
+    `(Workflow.Script.invokeOwned $spec $(← projectedPayload args) $ms
+      (fun $result => $(← script yes)) (fun $err => $(← script no))
+      $(← script cancel) $(← script stop))
+
+/-- Each branch projects its own result into the common join contract. -/
+declare_syntax_cat projectedMember
+scoped syntax str ident projectionFields "as" ident "=>" projectionFields : projectedMember
+scoped syntax:lead "raceRecord" ident "[" projectedMember,+ "]"
+  &"withinMs" num "{" &"joined" "as" ident "=>" "do" doSeq
+  &"failed" "=>" "do" doSeq "}" : term
+scoped syntax:lead "forkRecords" ident "[" projectedMember,+ "]"
+  &"required" num &"withinMs" num "{" &"joined" "as" ident "=>" "do" doSeq
+  &"failed" "=>" "do" doSeq "}" : term
+
+private def projectedMemberTerm (member : TSyntax `projectedMember) : MacroM Term := do
+  let `(projectedMember| $id:str $spec:ident $args:projectionFields as $value:ident => $fields:projectionFields) := member
+    | Macro.throwUnsupported
+  `(Workflow.Script.projectBranch $id $spec $(← projectedPayload args)
+    (fun $value => $(← projectedPayload fields true)))
+
+macro_rules
+  | `(raceRecord $result:ident [$members:projectedMember,*] withinMs $ms:num {
+      joined as $value:ident => do $yes:doSeq
+      failed => do $no:doSeq }) => do
+    let jobs ← members.getElems.mapM projectedMemberTerm
+    `(Workflow.Script.projectedFork $result [$jobs,*] none $ms
+      (fun $value => $(← script yes)) $(← script no))
+  | `(forkRecords $result:ident [$members:projectedMember,*] required $count:num withinMs $ms:num {
+      joined as $value:ident => do $yes:doSeq
+      failed => do $no:doSeq }) => do
+    let jobs ← members.getElems.mapM projectedMemberTerm
+    `(Workflow.Script.projectedFork $result [$jobs,*] (some $count) $ms
+      (fun $value => $(← script yes)) $(← script no))
+
+/-- Select the first successful record with its branch identity. -/
+scoped syntax:lead "raceRecord" ident ident "[" (str projectionFields),+ "]"
+  &"withinMs" num "{" &"joined" "as" ident "=>" "do" doSeq
+  &"failed" "=>" "do" doSeq "}" : term
+/-- All named branches are admitted together under a single parent. -/
+scoped syntax:lead "forkRecords" ident ident "[" (str projectionFields),+ "]"
+  &"required" num &"withinMs" num "{" &"joined" "as" ident "=>" "do" doSeq
+  &"failed" "=>" "do" doSeq "}" : term
+/-- Join all request branches with cancellation-aware settlement. -/
+scoped syntax:lead "settleGroup" ident "[" (str projectionFields),+ "]"
+  &"accept" "." ident "{" &"joined" "=>" "do" doSeq &"failed" "=>" "do" doSeq "}" : term
+
+macro_rules
+  | `(raceRecord $spec:ident $result:ident [$[$ids:str $args:projectionFields],*]
+      withinMs $ms:num {
+      joined as $value:ident => do $yes:doSeq
+      failed => do $no:doSeq }) => do
+    let jobs ← args.mapM fun arg => projectedPayload arg
+    `(Workflow.Script.raceRecord $spec $result [$[($ids, $jobs)],*] $ms
+      (fun $value => $(← script yes)) $(← script no))
+  | `(forkRecords $spec:ident $result:ident [$[$ids:str $args:projectionFields],*]
+      required $count:num withinMs $ms:num {
+      joined as $value:ident => do $yes:doSeq
+      failed => do $no:doSeq }) => do
+    let jobs ← args.mapM fun arg => projectedPayload arg
+    `(Workflow.Script.forkRecords $spec $result [$[($ids, $jobs)],*] $count $ms
+      (fun $value => $(← script yes)) $(← script no))
+  | `(settleGroup $spec:ident [$[$ids:str $args:projectionFields],*] accept .$out:ident {
+      joined => do $yes:doSeq
+      failed => do $no:doSeq }) => do
+    let jobs ← args.mapM fun arg => projectedPayload arg
+    `(Workflow.Script.settleGroup $spec [$[($ids, $jobs)],*] $(← terminal out)
+      $(← script yes) $(← script no))
+
+private def outcomeKeyword := Parser.nonReservedSymbol "onOutcome" (includeIdent := true)
+/-- Handle the exact record declared by a terminal response. -/
+declare_syntax_cat requestArm
+/-- Name the response case and its branch-local result. -/
+scoped syntax outcomeKeyword term:max ("as" ident)? "=>" "do" doSeq
+  (&"onCancel" "=>" "do" doSeq)? : requestArm
+/-- A projected external or addressed local request always includes a timeout path. -/
+scoped syntax:lead atomic(requestKeyword ident (&"to" ident)? projectionFields &"withinMs")
+  num "{" requestArm+ &"onTimeout" "=>" "do" doSeq "}" : term
+
+macro_rules
+  | `(request $spec:ident $[to $dest:ident]? $args:projectionFields withinMs $ms:num {
+        $arms:requestArm* onTimeout => do $timeout:doSeq }) => do
+    if ms.getNat == 0 || ms.getNat > 86400000 then
+      Macro.throwErrorAt ms "expected request timeout of 1 to 86400000 milliseconds"
+    let payload ← projectedPayload args
+    let target ← match dest with
+      | some id => do `(some $(← key id))
+      | none => `(none)
+    let mut count := 0
+    let mut cases := #[]
+    for a in arms do
+      let `(requestArm| onOutcome $choice:term $[as $binder:ident]? => do $body:doSeq
+          $[onCancel => do $cleanup:doSeq]?) := a | Macro.throwUnsupported
+      let x := binder.getD (mkIdent (← MonadQuotation.addMacroScope `_ignored))
+      let cancel ← match cleanup with
+        | some c => do `(some (fun $x => $(← script c)))
+        | none => `(none)
+      if cleanup.isSome then count := count + 1
+      cases := cases.push (← `(Workflow.Script.Handler.mk $choice (fun $x => $(← script body)) $cancel))
+    if count != 0 && count != arms.size then
+      Macro.throwErrorAt spec "supply onCancel for every outcome or omit it on all outcomes"
+    `(Workflow.Script.exchange $spec $target $payload $ms [$cases,*] $(← script timeout))
+
+/-- A settled request has exactly one concrete result and explicitly named
+definitive refusals. An unresolved request cannot enter either handler. -/
+scoped syntax:lead "settleRequest" ident (&"to" ident)? projectionFields &"withinMs" num
+  &"result" ident &"refusals" "[" ident,+ "]" "{"
+  &"onSettled" "as" ident "=>" "do" doSeq
+  &"onCancel" "as" ident "=>" "do" doSeq
+  &"onTimeout" "=>" "do" doSeq "}" : term
+
+/-- Inspect the typed receipt only where the settled result is present. -/
+scoped syntax:lead "ifSettled" ident "as" ident "then" "do" doSeq "else" "do" doSeq : term
+
+macro_rules
+  | `(ifSettled $value:ident as $receipt:ident then do $yes:doSeq else do $no:doSeq) => do
+    `(Option.elim $value $(← script no) (fun $receipt => $(← script yes)))
+  | `(settleRequest $spec:ident $[to $dest:ident]? $args:projectionFields withinMs $ms:num
+        result $success:ident refusals [$refusals:ident,*] {
+          onSettled as $normal:ident => do $yes:doSeq
+          onCancel as $recovery:ident => do $cancel:doSeq
+          onTimeout => do $timeout:doSeq }) => do
+    if ms.getNat == 0 || ms.getNat > 86400000 then
+      Macro.throwErrorAt ms "expected request timeout of 1 to 86400000 milliseconds"
+    let target ← match dest with
+      | some id => do `(some $(← key id))
+      | none => `(none)
+    `(Workflow.Script.exchange $spec $target $(← projectedPayload args) $ms
+       (Workflow.Script.settledHandlers $success [$refusals,*]
+         (fun $normal => $(← script yes)) (fun $recovery => $(← script cancel)))
+       $(← script timeout))
+
 private def onSignalKeyword := Parser.nonReservedSymbol "onSignal" (includeIdent := true)
 private def onTimerKeyword := Parser.nonReservedSymbol "onTimer" (includeIdent := true)
 private def onRequestKeyword := Parser.nonReservedSymbol "onRequest" (includeIdent := true)
@@ -459,12 +633,15 @@ private def onRequestKeyword := Parser.nonReservedSymbol "onRequest" (includeIde
 declare_syntax_cat workflowArm
 /-- Bind an incoming signal record for the duration of this arm. -/
 scoped syntax onSignalKeyword str term:max "as" ident ":" term:max &"priority" term:max
-  (&"when" ident)? "=>" "do" doSeq : workflowArm
+  (&"when" cohesiveExpr)? "=>" "do" doSeq : workflowArm
 /-- Bind a request and the handle for its declared response family. -/
 scoped syntax onRequestKeyword str term:max "as" ident ":" term:max &"reply" ident term:max
-  &"priority" term:max (&"when" ident)? "=>" "do" doSeq : workflowArm
-/-- An absolute deadline from the immutable input. -/
-scoped syntax onTimerKeyword str ident &"priority" term:max "=>" "do" doSeq : workflowArm
+  &"priority" term:max (&"when" cohesiveExpr)? "=>" "do" doSeq : workflowArm
+/-- Receive the same protocol used by the outbound caller. -/
+scoped syntax onRequestKeyword str ident "as" ident &"reply" ident
+  &"priority" term:max (&"when" cohesiveExpr)? "=>" "do" doSeq : workflowArm
+/-- An absolute deadline from the entering token. -/
+scoped syntax onTimerKeyword str cohesiveExpr &"priority" term:max "=>" "do" doSeq : workflowArm
 
 private def partitionKeyword := Parser.nonReservedSymbol "forEachPartition" (includeIdent := true)
 /-- Start one bounded child per item, optionally limiting starts by a row field. -/
@@ -485,27 +662,29 @@ scoped syntax:lead atomic(sendKeyword term:max ident ident) : term
 /-- Branch on an expression over input and bound records. -/
 scoped syntax:lead "ifBound" cohesiveExpr "then" "do" doSeq "else" "do" doSeq : term
 
--- A payload guard lives outside the handler lambda. Resolve that binder here,
--- while input guards continue to use the lexical Lean input (including aliases).
-private def armGuard (binder : Ident) (field : Option Ident) : MacroM Term := do
-  let some id := field | `(.always)
-  let (owner, path) ← ExpressionSyntax.splitField id "expected a message or input flag"
-  if owner.getId == binder.getId then `(.payload (path% $path))
-  else `(.input $(← key id))
+-- Only the candidate payload is visible here. A request ticket exists after arbitration.
+private def armGuard (binder : Ident) (test : Option (TSyntax `cohesiveExpr)) : MacroM Term := do
+  let some e := test | `(.always)
+  `(.predicate (fun $binder => $(← boundExpression e)))
 
 private def arm (a : TSyntax `workflowArm) : MacroM Term := withRef a do
   match a with
   | `(workflowArm| onSignal $id:str $contract:term as $x:ident : $row:term priority $p:term
-      $[when $flag:ident]? => do $body:doSeq) =>
+      $[when $flag:cohesiveExpr]? => do $body:doSeq) =>
     `(Workflow.Script.onSignal $id $p $contract $row (fun $x => $(← script body))
       $(← armGuard x flag))
   | `(workflowArm| onRequest $id:str $contract:term as $x:ident : $row:term reply $ticket:ident
-      $cases:term priority $p:term $[when $flag:ident]? => do $body:doSeq) => do
+      $cases:term priority $p:term $[when $flag:cohesiveExpr]? => do $body:doSeq) => do
     if ticket.getId == x.getId then Macro.throwErrorAt ticket "use a distinct reply handle"
     `(Workflow.Script.onRequest $id $p $contract $row $cases
       (fun $x $ticket => $(← script body)) $(← armGuard x flag))
-  | `(workflowArm| onTimer $id:str $due:ident priority $p:term => do $body:doSeq) =>
-    `(Workflow.Script.onTimer $id $p $(← key due) $(← script body))
+  | `(workflowArm| onRequest $id:str $spec:ident as $x:ident reply $ticket:ident
+      priority $p:term $[when $flag:cohesiveExpr]? => do $body:doSeq) => do
+    if ticket.getId == x.getId then Macro.throwErrorAt ticket "use a distinct reply handle"
+    `(Workflow.Script.onRequest $id $p ($spec).contract ($spec).row ($spec).responses
+      (fun $x $ticket => $(← script body)) $(← armGuard x flag) ($spec).valid)
+  | `(workflowArm| onTimer $id:str $due:cohesiveExpr priority $p:term => do $body:doSeq) =>
+    `(Workflow.Script.onDeadline $id $p $(← boundExpression due) $(← script body))
   | _ => Macro.throwUnsupported
 
 macro_rules

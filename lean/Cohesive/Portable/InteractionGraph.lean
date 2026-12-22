@@ -70,6 +70,8 @@ inductive Use where
   | publishes
   /-- Outbound process request. -/
   | requests
+  /-- Projected request payload delivered over a typed channel. -/
+  | exchange (fields : Wire.Layout)
   /-- Return direction to a specific caller and outcome continuation. -/
   | outcome (route : Process.Outcome)
   /-- Stage a message through the admitting participant. -/
@@ -187,6 +189,11 @@ private def child (caller : Node) (site : Site) (c : Process.Child) (purpose : P
 private def effect (caller : Node) (site : Site) : Process.Effect → Build Unit
   | .invokeTransition op .. => site.add caller .calls (.definition .transition op)
   | .evaluateRelation query .. => site.add caller .reads (.definition .query query)
+  | .exchange contract _ fields _ _ _ outcomes => do
+    site.add caller (.exchange fields) (.request contract)
+    for outcome in outcomes do
+      if let some binding := outcome.next.output then
+        site.add (.reply binding.schema) (.outcome outcome) caller
   | .request contract _ _ _ outcomes => do
     site.add caller .requests (.request contract)
     for outcome in outcomes do
@@ -204,10 +211,19 @@ private def effect (caller : Node) (site : Site) : Process.Effect → Build Unit
       | .interaction ref _ obligation _ =>
         (site.atStep (.clause clause.id)).add (.incoming ref) (.awaits obligation clause.next) caller
   | .reply contract obligation .. => site.add caller (.replies obligation) (.reply contract)
+  | .forkProjected branches _ _ done _ => do
+    for b in branches do
+      child caller site ⟨b.process, b.contract, done.caseId, "failed", .propagate⟩ .work
+  | .forkOwned process contract _ _ _ done _ => do
+    child caller site ⟨process, contract, done.caseId, "failed", .propagate⟩ .work
+  | .invokeOwned process contract mapping cancellation _ _ routes => do
+    child caller site ⟨process, contract, mapping.completed, mapping.failed, cancellation⟩ .work
+    site.add caller .requests (.request contract)
+    for route in routes do site.add (.request contract) (.outcome route) caller
   | .invokeProcess c _ purpose _ => child caller site c purpose
   | .forEachPartition work .. => child caller (site.atStep .body) work.child .work
   | .cancellationFinalizer c => (site.atStep .finalizer).add caller (.cleanup c) (.definition .workflow c.process)
-  | .fork .. | .join .. | .timer .. | .durableCut .. | .repeatAcrossActivation .. => pure ()
+  | .completeRecord .. | .fork .. | .join .. | .timer .. | .durableCut .. | .repeatAcrossActivation .. => pure ()
 
 -- Visit each labeled continuation separately, never by following a transfer.
 -- Cycles and repeated activations therefore cannot duplicate a static site.
@@ -478,8 +494,13 @@ private def interfaces (app : IR.Application.Definition) (edges : Array Edge)
     | .receives stream => occurrencePorts a b stream
     | .publishes =>
       output a { boundary := .occurrence b, payload := published app a b, producer := some a }
+    | .exchange fields =>
+      output a { boundary := .message b, payload := (messageShape Process.replyDepth fields).map .object }
     | .requests => output a { boundary := .argument b, payload := none }
-    | .outcome route => input b { boundary := .outcome a route.caseId, payload := none }
+    | .outcome route =>
+      if let .reply _ := a then
+        input b { boundary := .message a, payload := (route.reply?.bind (messageShape Process.replyDepth)).map .object }
+      else input b { boundary := .outcome a route.caseId, payload := none }
     | .stages port =>
       output a { boundary := .message b, payload := (messageShape Process.replyDepth port.fields).map .object }
     | .sends .. | .replies .. => output a { boundary := .message b, payload := messageOutput edges a b e.use }

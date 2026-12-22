@@ -2,7 +2,7 @@
 //! Taking its lock closes the activation snapshot to concurrent arrivals.
 use super::*;
 use crate::host::execution::{self, Computation};
-use crate::plan::application::{MatchPlan, Publication, Signal, Snapshot};
+use crate::plan::application::{MatchPlan, OutboundMessage, Snapshot};
 use sqlx::types::Json as Payload;
 
 /// One declared message port on a currently open registration. Guards
@@ -64,23 +64,35 @@ impl PostgresApplication {
         step: usize,
         prefix: usize,
         plan: MatchPlan,
-    ) -> Result<()> {
-        let insert = "INSERT INTO cohesive.effect_outbox
+    ) -> TaskResult<()> {
+        // A captured result can supply a deadline unknown at admission. Check
+        // the latest timer once on registration, never against a replay clock.
+        let insert = "WITH window_check AS (
+            SELECT $6::bigint <= floor(extract(epoch FROM clock_timestamp())*1000)::bigint + 86400000 AS valid
+            ), registered AS (INSERT INTO cohesive.effect_outbox
             (instance,step,ordinal,event,history_index,due_ms,ready_at)
             SELECT instance,$2,0,$3,$4,$5,NULL FROM cohesive.invocations
             WHERE instance=$1 AND outcome IS NULL AND NOT failed AND cancel_state='none'
-            AND jsonb_array_length(history)=$4::bigint ON CONFLICT DO NOTHING";
-        let result = sqlx::query(insert)
+            AND (SELECT valid FROM window_check)
+            AND jsonb_array_length(history)=$4::bigint ON CONFLICT DO NOTHING RETURNING effect)
+            SELECT valid, EXISTS(SELECT FROM registered) FROM window_check";
+        let (valid, inserted) = sqlx::query_as::<_, (bool, bool)>(insert)
             .bind(instance)
             .bind(step as i64)
             .bind(json!({"awaitMatch":plan}))
             .bind(prefix as i64)
             .bind(plan.due())
-            .execute(&self.pool)
+            .bind(plan.latest_due())
+            .fetch_one(&self.pool)
             .await
             .map_err(database)?;
-        if result.rows_affected() != 1 {
-            return Err("concurrent match registration".into());
+        if !valid {
+            return Err(TaskError::Terminal(
+                "await deadline exceeds 24 hours".into(),
+            ));
+        }
+        if !inserted {
+            return Err(TaskError::Deferred("concurrent match registration".into()));
         }
         Ok(())
     }
@@ -121,7 +133,7 @@ impl PostgresApplication {
             contract,
             emission,
             payload: &payload,
-            signal: None,
+            message: None,
         };
         execution::execute(&self.pool, &delivery)
             .await?
@@ -129,13 +141,32 @@ impl PostgresApplication {
             .ok_or_else(|| "interaction rejected by registration".into())
     }
 
+    // Register every member of a settlement group in the owner's transaction.
+    pub(super) async fn publish_member(
+        &self,
+        tx: &mut Transaction<'static, Postgres>,
+        instance: &str,
+        request: &OutboundMessage,
+        ms: u64,
+    ) -> Result<()> {
+        Publish {
+            app: self,
+            instance,
+            step: 0,
+            prefix: 0,
+            publication: Publication::Exchange(request, ms, None),
+        }
+        .compute(&mut (), tx)
+        .await?
+        .ok_or("group request rejected".into())
+    }
+
     pub(super) async fn publish_step(
         &self,
         instance: &str,
         step: usize,
         prefix: usize,
-        publication: &Publication,
-        last_response: Option<u64>,
+        publication: Publication<'_>,
     ) -> TaskResult<()> {
         let turn = Publish {
             app: self,
@@ -143,7 +174,6 @@ impl PostgresApplication {
             step,
             prefix,
             publication,
-            last_response,
         };
         execution::execute(&self.pool, &turn)
             .await?
@@ -151,10 +181,8 @@ impl PostgresApplication {
             .ok_or_else(|| {
                 TaskError::Terminal(
                     match turn.publication {
-                        Publication::Turn(..) | Publication::Exchange(..) => {
-                            "participant.staleTurn"
-                        }
-                        _ => "signal destination rejected delivery",
+                        Publication::Protocol(..) => "participant.staleTurn",
+                        _ => "message destination rejected delivery",
                     }
                     .into(),
                 )
@@ -219,7 +247,7 @@ impl PostgresApplication {
 }
 
 // The registration is the address. External delivery additionally pins the
-// instance. Internal senders carry the exact admitted layout and signal role.
+// instance. Internal senders carry the exact admitted layout and response family.
 pub(super) struct Delivery<'a> {
     app: &'a PostgresApplication,
     instance: Option<&'a str>,
@@ -227,13 +255,13 @@ pub(super) struct Delivery<'a> {
     contract: (&'a str, u64),
     emission: &'a str,
     payload: &'a Json,
-    signal: Option<&'a Signal>,
+    message: Option<&'a OutboundMessage>,
 }
 impl<'a> Delivery<'a> {
-    pub(super) fn signal(
+    pub(super) fn local(
         app: &'a PostgresApplication,
         instance: Option<&'a str>,
-        s: &'a Signal,
+        s: &'a OutboundMessage,
         emission: &'a str,
     ) -> Self {
         Self {
@@ -243,7 +271,7 @@ impl<'a> Delivery<'a> {
             contract: s.contract.effect_contract(),
             emission,
             payload: &s.payload,
-            signal: Some(s),
+            message: Some(s),
         }
     }
 }
@@ -272,7 +300,10 @@ impl Computation<PgPool> for Delivery<'_> {
         let Some((Payload(plan), prior, done)) = row else {
             return Ok(None);
         };
-        if self.signal.is_some_and(|s| done || !plan.accepts_signal(s)) {
+        if self
+            .message
+            .is_some_and(|s| done || !plan.accepts_message(s))
+        {
             return Ok(None);
         }
         let mut snapshot = prior.map(|v| v.0).unwrap_or_default();
@@ -301,13 +332,19 @@ impl Computation<PgPool> for Delivery<'_> {
     }
 }
 
+pub(super) enum Publication<'a> {
+    Protocol(&'a crate::plan::application::ProtocolSend, Option<u64>),
+    Exchange(&'a OutboundMessage, u64, Option<&'a str>),
+    Repeat(&'a Json),
+    Reply(&'a Json),
+    Signal(&'a OutboundMessage),
+}
 struct Publish<'a> {
     app: &'a PostgresApplication,
     instance: &'a str,
     step: usize,
     prefix: usize,
-    publication: &'a Publication,
-    last_response: Option<u64>,
+    publication: Publication<'a>,
 }
 impl Computation<PgPool> for Publish<'_> {
     type Output = ();
@@ -316,26 +353,41 @@ impl Computation<PgPool> for Publish<'_> {
         state: &mut (),
         tx: &mut Transaction<'static, Postgres>,
     ) -> Result<Option<()>> {
-        let (event, value) = match self.publication {
-            Publication::Repeat(value) => ("repeatAcrossActivation", value.clone()),
-            Publication::Reply(value) => ("inboundReply", value.clone()),
-            Publication::Turn(contract, payload, _) | Publication::Exchange(contract, payload) => {
+        let (event, value, due) = match self.publication {
+            Publication::Protocol(send, _) => {
                 self.app.lock_participant(tx).await?;
-                ("sendExchange", json!([contract, payload]))
+                (
+                    json!("sendExchange"),
+                    Some(json!([send.contract, send.payload])),
+                    None,
+                )
             }
-            Publication::Signal(signal) => (
-                "sendSignal",
-                serde_json::to_value(signal).map_err(|e| e.to_string())?,
-            ),
+            Publication::Exchange(request, ms, _) => {
+                let issued = waits::now_ms(tx).await?;
+                (
+                    json!({"exchange":request,"issued":issued,"withinMs":ms}),
+                    None,
+                    Some(issued + ms as i64),
+                )
+            }
+            Publication::Repeat(value) => {
+                (json!("repeatAcrossActivation"), Some(value.clone()), None)
+            }
+            Publication::Reply(value) => (json!("inboundReply"), Some(value.clone()), None),
+            Publication::Signal(signal) => (json!("sendSignal"), Some(json!(signal)), None),
         };
         // Insert the sender receipt under its unique journal position before
         // delivery. A rejected destination returns None and the driver drops
         // the transaction. No nested transaction or external acknowledgement.
+        let reconcile = match self.publication {
+            Publication::Exchange(_, _, target) => target,
+            _ => None,
+        };
         let insert = "INSERT INTO cohesive.effect_outbox
-            (instance,step,ordinal,event,history_index,resolution,done,ready_at)
-            SELECT instance,$2,0,to_jsonb($5::text),$3,$4,true,NULL
+            (instance,step,ordinal,event,history_index,resolution,done,ready_at,due_ms)
+            SELECT instance,$2,0,$5,$3,$4,$6::bigint IS NULL,NULL,$6
             FROM cohesive.invocations WHERE instance=$1 AND outcome IS NULL AND NOT failed
-            AND cancel_state='none' AND jsonb_array_length(history)=$3::bigint FOR UPDATE
+            AND ((cancel_state='none' AND $7::text IS NULL) OR (cancel_state='requested' AND cancellation->>'reconcile'=$7)) AND jsonb_array_length(history)=$3::bigint FOR UPDATE
             ON CONFLICT DO NOTHING RETURNING effect";
         let emission: String = sqlx::query_scalar(insert)
             .bind(self.instance)
@@ -343,27 +395,39 @@ impl Computation<PgPool> for Publish<'_> {
             .bind(self.prefix as i64)
             .bind(value)
             .bind(event)
+            .bind(due)
+            .bind(reconcile)
             .fetch_optional(&mut **tx)
             .await
             .map_err(database)?
             .ok_or("concurrent workflow publication")?;
-        if matches!(
-            self.publication,
-            Publication::Turn(..) | Publication::Exchange(..)
-        ) {
+        if let Publication::Protocol(send, last_response) = self.publication {
             return self
                 .app
-                .stage_exchange(
-                    tx,
-                    self.instance,
-                    self.publication,
-                    &emission,
-                    self.last_response,
-                )
+                .stage_exchange(tx, self.instance, send, &emission, last_response)
                 .await;
         }
-        if let Publication::Signal(s) = self.publication {
-            let delivery = Delivery::signal(self.app, None, s, &emission);
+        if let Publication::Reply(value) = self.publication {
+            let id = value["requestEmission"]
+                .as_str()
+                .ok_or("missing request identity")?;
+            let registration = value["registration"]
+                .as_str()
+                .ok_or("missing reply address")?;
+            let answer = json!({
+                "contract": value["contract"],
+                "outcome": value["outcome"],
+                "payload": value["payload"]
+            });
+            self.app
+                .resolve_request(tx, None, id, registration, answer)
+                .await?;
+        }
+        if let Publication::Signal(s) | Publication::Exchange(s, _, _) = self.publication {
+            if matches!(self.publication, Publication::Exchange(..)) && s.registration.is_empty() {
+                return Ok(Some(()));
+            }
+            let delivery = Delivery::local(self.app, None, s, &emission);
             if delivery.compute(state, tx).await?.is_none() {
                 return Ok(None);
             }

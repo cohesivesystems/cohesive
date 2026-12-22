@@ -444,6 +444,72 @@ export COHESIVE_STORAGE_TEST_MODEL="$(mktemp -d)/reply.cohesive"
 (cd rust && cargo test --locked --features databases --lib live_structured_reply -- --ignored)
 ```
 
+## Owned invocation
+
+[DurableChild](../lean/Examples/DurableChild.lean) shows a parent invoking one
+local Work child on Unix PostgreSQL. The protocol pins the definition and
+revision, the request contract and four distinct outcome names. Supply the
+child's scalar fields in declaration order using expressions over inputs
+and prior bindings. The linker checks both the argument types and the
+exact child definition. The existing keyed child path remains available.
+
+| Handler | Available value |
+| --- | --- |
+| completed | The child's declared enum or versioned record, including normal business rejection |
+| failed | `terminalNode` and `diagnostic` text for the failing block and exit or execution error |
+| cancelled | None |
+| terminated | None |
+
+[DurableChildRecord](../lean/Examples/DurableChildRecord.lean) declares
+a `RecordResult` and selects it with `result? := some quotation` on the
+child protocol. Every successful path must supply that exact contract ID,
+revision and ordered layout. A child can forward an existing typed binding
+or construct a result in declaration order.
+
+```lean
+completeWith quotation .ready {
+  header := notice.header, lines := notice.lines, count := rowsOf(notice.lines) }
+```
+
+The exit token `.ready` stays in the private child journal. The parent
+handler receives a symbolic record and can use dot notation, collection
+operations and typed argument projections. Omitting `result?` preserves
+the original enum protocol. A structured result is private to an owned
+invocation. Public endpoints and partition joins still use enum outcomes.
+
+Required text, integer and flag fields can be computed. Subrecords and
+collections of records can be copied from typed bindings. The structured
+reply codec limits nesting to eight levels, total collection rows to 64
+and encoded payloads to 65,536 bytes. A projection error or oversized result
+takes the failure branch. The child payload and parent observation are
+stored together in one transaction. This duplicates the bounded result
+so replay can compare the two copies before executing the continuation.
+`live_child_records` exercises this check across two successive joins.
+
+Use `propagate withinMs` with a budget of 1 through 86,400,000 ms. Registration
+assigns one private ContinueAttempt instance to the parent slot and fixes
+the absolute cutoff on the database clock. On restart the dispatcher reuses
+the private input, history and cutoff. Use `partition_children(owner)` to
+find the private instance for signal routing. Its wait may extend beyond
+the invocation budget. The parent becomes runnable at the cutoff even if
+the child is still asleep.
+
+A child cancellation command names the owner, exact child and stable command
+ID in `cancel_invoked_child`. A command accepted before cutoff wins over
+expiry. Retrying the same command is safe. Otherwise a result must settle
+before cutoff or the dispatcher takes the terminated branch. Settlement
+and parent observation commit together under the parent lock. Parent
+cancellation closes the child before parent cleanup and bypasses all four
+handlers. Closure happens between activations and preserves committed
+commands. The budget governs settlement, not preemption of running SQL.
+
+The supported child is a local durable leaf with ordinary steps,
+timers and signal waits. Nested ownership, remote requests, inbound reply
+obligations, child finalizers, detachment and restart attempts are excluded.
+The live PostgreSQL test `live_owned_invocation` covers restart on both
+sides of settlement, all four branches, cancellation propagation, invalid
+protocols and divergent replay.
+
 ## Partition work
 
 [DurablePartitions](../lean/Examples/DurablePartitions.lean) uses
@@ -534,7 +600,9 @@ command, unknown or private instance, or previously completed workflow
 rejects cancellation. The API is for the trusted host. HTTP polling exposes
 the status, and applications own authorization for submitting commands.
 
-At the next safe point the dispatcher closes outstanding child waits,
+For an opted-in request the dispatcher first follows the
+[request cancellation](#request-cancellation) protocol below. Otherwise,
+at the next safe point the dispatcher closes outstanding child waits,
 parent waits and serial leases. Already committed writes and their
 emissions stand. With no finalizer the parent becomes `Cancelled` in that
 transaction. With a finalizer the same transaction publishes one request
@@ -566,7 +634,7 @@ only the matching string `attemptId`. This produces `Cancelled`. A refusal,
 wrong attempt or expiry produces `Failed`. The database clock determines
 whether a reply arrived in time, even if dispatch resumes after expiry.
 A malformed response fails validation and leaves the deadline in force.
-The original workflow never resumes after cancellation.
+The original forward continuation never resumes after cancellation.
 
 ### Upgrading an existing automatic journal
 
@@ -678,6 +746,76 @@ export COHESIVE_STORAGE_TEST_MODEL="$(mktemp -d)/retries.cohesive"
 (cd rust && cargo test --locked --features databases --lib live_bounded_retries -- --ignored)
 ```
 
+## Durable workflow branches
+
+[DurableChildRecord](../lean/Examples/DurableChildRecord.lean) uses
+`raceRecord` for Any and `forkRecords` for RequiredCount. Give two to eight
+distinct names and an input projection per name. Supply one child protocol
+before the result contract to reuse a definition, or name each protocol
+inside the list and project its record into the common result contract.
+
+```lean
+forkRecords summary [
+  "review" inspectQuote { orderId := order.orderId, dueAt := order.dueAt } as quote =>
+    { total := sumOf(quote.lines, line => line.units) + 2, billable := quote.header.approved },
+  "price" compute { units := order.units } as invoice =>
+    { total := invoice.total, billable := invoice.billable }]
+  required 2 withinMs 60000 {
+    joined as selected => do
+      requireBound atRow(selected.winners, 0, Result.total) ==
+        atRow(selected.winners, 1, Result.total) else .declined
+      return .accepted
+    failed => do return .failed
+  }
+```
+
+A branch projection can read the parent input, prior bindings and that
+branch’s successful record. The linker checks every projection, including
+potential losers. The journal retains the original winner records.
+Only selected expressions run, after arbitration. A selected expression
+that overflows or exceeds the record budget takes the failure edge.
+Selection stays final. A different branch cannot replace that winner.
+
+Each member gets a separate attempt and journal. Use
+`partition_children` to address live members. They may wait for signals,
+checkpoint, take timers and complete with a computed or forwarded record.
+The parent supplies a mandatory lifetime from 1 ms through 24 hours.
+A race excludes external requests, inbound obligations, nested children,
+finalizers and writes so pending local registrations can close safely.
+
+The local PostgreSQL dispatcher polls each runnable member once per turn.
+Completions commit together in ordinal UTF-16 branch order within a turn.
+Earlier committed turns rank first. The threshold closes outstanding waits
+and records the selected results in the same transaction. Expiry or an
+impossible threshold takes the failure edge. Any binds one object with
+`Branch` and `Result`. RequiredCount binds `winners`, an ordered collection
+of those objects, even for a count of one. Replay checks the registration,
+result and order against retained children. The limit on record size and
+row count applies to each result. This provides overlapping waits with
+a single dispatcher. The host makes no CPU parallelism guarantee.
+
+[DurableSettlement](../lean/Examples/DurableSettlement.lean) uses
+`settleGroup` for All. Each branch starts with a cancellation-aware external
+request. Its normal routes must lead directly through pure decisions to
+exits. Registration and publication commit together for the complete
+group. The parent succeeds if all outcomes match the declared accepted
+case. A different definitive outcome selects the failure route. An
+unresolved deadline fails the attempt without a business decision.
+
+Cancellation before registration issues nothing. Until the join commits,
+cancellation pins every original emission, including answered members.
+Only after every forward request has resolved or expired can the dispatcher
+run the members' cancellation continuations. Each uses its own typed
+receipt. A restart between corrective publications resumes the remaining
+members even while the first correction waits for a response. The
+dispatcher drains corrective requests even if a sibling fails. Unresolved or failed cleanup fails cancellation. A later cancellation
+does not revisit a committed join. Ordinary refusal does not automatically
+reverse successful siblings. Model that business policy separately.
+
+Install the updated effects schema before dispatching these plans.
+Existing child rows keep null group and rank columns. The live tests
+`live_child_records` and `live_request_cancellation` cover these deployments.
+
 ## Bounded task groups
 
 [DurableJoins](../lean/Examples/DurableJoins.lean) checks stock in three
@@ -783,18 +921,148 @@ The ignored `live_workflow_channel` test uses the DurableSignals deployment
 and an isolated PostgreSQL database. It injects a receiver constraint
 failure, verifies rollback, restarts after retry and checks stale addresses.
 
+## Typed outbound requests
+
+[DurableExchange](../lean/Examples/DurableExchange.lean) shares a
+`Workflow.Script.Protocol` between the caller and receiver. It declares
+the versioned request, ordered payload shape and 1–16 named `ReplyCase`
+values. Each response has its own contract and record shape. Supply every
+handler once in any order. Use `as` to read the result in that branch.
+
+```lean
+def caller : Workflow Order Result :=
+  workflow "stock/caller" 1 fun order => do
+    request reserve to order.destination { quantity := order.units + 1 } withinMs 60000 {
+      onOutcome accepted as confirmation => do
+        requireBound confirmation.quantity == order.units + 1 else .refused
+        return .reserved
+      onOutcome shortage => do
+        return .short
+      onOutcome denied => do
+        return .refused
+      onTimeout => do
+        return .expired
+    }
+```
+
+Use `onRequest "reserve" reserve as req reply ticket priority 1 => do`
+inside a bounded wait to receive this protocol. A winning handler can
+issue `ticket.reply accepted req` if the request and reply shapes agree.
+The linker checks every terminating path for exactly one discharge.
+
+On Unix, install effects on the local PostgreSQL deployment and run
+`dispatch_pending`. Supply an open registration from `workflow_destinations`
+as the destination. The runtime checks the contract revision, payload layout
+and entire response family before buffering. A stale or incompatible address
+fails the send and leaves no caller receipt. A single transaction registers
+the caller and buffers the request. Arbitration runs separately. A winning
+receiver's reply and the caller's settlement share a second transaction.
+The caller resumes on its next dispatch, including after restart.
+
+Omit `to order.destination` for an external provider. Read the envelope with
+`db.pending_request(&instance).await?`. It contains `emissionId`, `contract`,
+`payload` and `dueMs`. Use the emission ID as the provider idempotency key.
+This is a pull API. Reading the envelope leaves it available for recovery.
+Return the response with the exact outcome and response revision.
+
+```rust
+db.settle_request(&instance, &emission, "accepted", ("stock/accepted", 1),
+    serde_json::json!({"quantity": 5})).await?;
+```
+
+An exact retry succeeds. A conflicting answer or a provider attempt to
+settle a local call fails. The database clock under the request lock
+selects one outcome. At or after the deadline only the timeout path may
+resume. A losing delivery or a missing response eventually times out.
+A late local reply still discharges the receiver's obligation. Timeout
+provides no evidence that the receiver stopped or rolled back work.
+
+Payload fields use the declared order and scalar expressions over workflow
+input and captured values. Response records use the existing structured
+reply limits. The timeout must be 1–86,400,000 ms. Use the earlier scoped
+receipt API for provider leases, retry policies and receipt publication.
+
+## Request cancellation
+
+[DurableSettlement](../lean/Examples/DurableSettlement.lean) models a
+payment with one successful receipt and a definitive refusal. In Lean,
+`settleRequest` names the result and all refusals. Both `onSettled` and
+`onCancel` receive an optional symbolic receipt. `ifSettled` specializes
+the continuation to the known outcome. Only the present arm can use
+receipt fields. For heterogeneous outcomes use `request` with an
+`onCancel` block after every `onOutcome` block. Both paths bind the same
+declared response. Partial coverage is rejected.
+
+The ordinary request API still blocks cancellation while an unprotected
+request is open. Cancellation also requires all inbound reply obligations
+to be discharged. Each receipt handler requires a serial ContinueAttempt
+process without forks, child invocations, partitions, atomic scopes or
+a cancellation finalizer. Recovery can branch, finish, abort or issue a
+further bounded cancellation-aware request. Each correction follows its
+own cancellation edges and must abort on timeout.
+
+The dispatcher and cancellation command serialize on the parent row.
+A normal dispatch records its routing decision before executing the
+continuation. If cancellation wins first, the intent pins the outstanding
+emission even if the reply has already committed. The original request
+and deadline survive restart. Provider retries keep using the same
+idempotency key. A successful receipt can authorize a corrective request
+with its own stable emission. Refusal can skip correction. An outstanding
+request sleeps until its answer or deadline and cannot block other callers.
+
+A recovery return closes as `Cancelled`. An abort, rejected corrective
+delivery or unresolved deadline closes as `Failed` with a retained
+cancellation intent. A timeout never supplies a refusal or authorizes
+compensation. After normal routing, a later cancellation does not revisit
+earlier receipts. This profile provides serial recovery on the active
+request, without an automatic stack of prior reversals. The live test
+`live_request_cancellation` exercises both reply orderings, retries,
+restart, bad acknowledgements and unresolved calls.
+
 ## Bounded AwaitMatch
 
 [DurableMatch](../lean/Examples/DurableMatch.lean) shows a required serial
 workflow using `awaitMatch retainMs 60000 { ... }`. Give every alternative a unique
 nonblank ID, a signed priority and a continuation. A signal or request names a versioned
 contract and a record layout. The continuation receives a typed record.
-An optional direct flag in the input or the payload guards each delivery.
 Clauses using the same contract must agree on the record layout.
 
+[DurableGuarded](../lean/Examples/DurableGuarded.lean) first records a matching
+quote. The next wait uses the quote, original input and candidate payment.
+
+```lean
+awaitMatch retainMs 60000 {
+  onRequest "pay" pay as payment reply ticket priority 1
+      when payment.orderId == quote.orderId && payment.amount >= quote.amount + order.fee => do
+    ticket.reply accepted payment
+    return .paid
+  onTimer "expiry" quote.expiresAt - 1000 priority 2 => do
+    return .expired
+}
+```
+
+Both `onSignal` and `onRequest` accept a Boolean `when` expression.
+Use the same checked arithmetic, comparisons, conditional expressions
+and bounded collection selectors as in `requireBound`. A guard sees
+only its own candidate, the workflow input and prior visible results.
+A reply handle becomes available inside the winning request handler.
+A timer uses only the input and prior results.
+
+At registration the interpreter computes each absolute deadline and
+records just the prior scalar reads needed by each guard. Candidate reads
+remain symbolic. Delivery checks every compatible guard before buffering.
+A guard evaluation error rejects that emission. Short-circuiting skips
+unused branches, including invalid collection projections. Replay verifies
+the frozen expressions and deadlines against the original observations
+and checks the winner at the recorded decision time.
+
 * Declare up to 16 alternatives including at least one absolute timer.
-  Use the same positive Unix milliseconds and 24-hour admission horizon
-  as simple waits. The duplicate retention interval is 1 to 86,400,000 ms.
+  Deadlines are positive Unix milliseconds. Input-only expressions are
+  checked at admission, including the 24-hour horizon. A deadline that
+  depends on an earlier result must be within 24 hours of registration.
+  Overflow, nonpositive results or a deadline beyond that horizon fail
+  the activation before the wait opens. Already due timers compete on
+  the next activation. Duplicate retention is 1 to 86,400,000 ms.
 * After dispatch registers a wait, obtain its address with
   `db.await_registration(&instance).await?`. Deliver up to 64 distinct
   eligible emissions per registration. Each record has the same 64 KiB,

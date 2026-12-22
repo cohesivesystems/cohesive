@@ -1,15 +1,21 @@
 //! Prepare structured workflows once. All branches, including compensation,
 //! are admitted before execution. A task references one immutable catalog slot.
 mod collections;
+mod completion;
 mod environment;
 use crate::plan::codec::process::BoundOperand;
 use environment::{Environment, Formula, Operand, Projection};
 mod correction;
 mod finalizer;
+mod groups;
+mod invocation;
 mod joins;
 mod partitions;
 #[cfg(all(feature = "databases", unix))]
-pub(crate) use partitions::ChildRound;
+use partitions::ChildJob;
+#[cfg(all(feature = "databases", unix))]
+pub(crate) use partitions::{ChildMode, ChildRound};
+mod exchange;
 mod inbound;
 mod recurrence;
 mod reply;
@@ -20,7 +26,9 @@ pub(crate) use selection::{Bound as MatchPlan, Snapshot};
 mod suspension;
 use suspension::External;
 #[cfg(all(feature = "databases", unix))]
-pub(crate) use suspension::{Activation, MAX_BLOCKS, Publication, Saved, Serial, Signal};
+pub(crate) use suspension::{
+    Activation, MAX_BLOCKS, OutboundMessage, ProtocolSend, Saved, Serial, SerialExit,
+};
 mod waits;
 use super::{Action, Application, Linker, Target};
 use crate::plan::codec::Isolation;
@@ -65,6 +73,14 @@ pub(in crate::plan) fn dependencies(
                 calls.insert((Kind::Query, query));
                 return visit(*next, calls);
             }
+            Flow::ForkProjected { branches, .. } => {
+                calls.extend(branches.into_iter().map(|b| (Kind::Workflow, b.process)));
+                return;
+            }
+            Flow::ForkOwned { process, .. } | Flow::InvokeOwned { process, .. } => {
+                calls.insert((Kind::Workflow, process));
+                return;
+            }
             Flow::ForEachPartition { work, .. } => {
                 calls.insert((Kind::Workflow, work.child.process));
                 return;
@@ -107,7 +123,9 @@ pub(in crate::plan) fn dependencies(
             }
             Flow::ProtocolTurn(..)
             | Flow::SendExchange(..)
+            | Flow::CompleteRecord { .. }
             | Flow::Request { .. }
+            | Flow::Exchange { .. }
             | Flow::SendSignal { .. }
             | Flow::Reply { .. }
             | Flow::EmitEvent { .. }
@@ -719,7 +737,7 @@ impl<'a> Compiler<'a> {
             Some(&mut fields),
         )?;
         self.external = true;
-        Ok(Node::External(Box::new(External::Exchange {
+        Ok(Node::External(Box::new(External::Protocol {
             port,
             fields,
             next: next.target,
@@ -782,12 +800,52 @@ impl<'a> Compiler<'a> {
                     self.input, effect,
                 )?)));
             }
+            effect @ Flow::Exchange { .. } => {
+                if self.scope != Scope::Request || self.active.is_some() || !self.durable {
+                    return Err("typed request requires a serial durable workflow".into());
+                }
+                self.external = true;
+                return Ok(Node::External(Box::new(External::Exchange(Box::new(
+                    exchange::Plan::compile(self.input, effect)?,
+                )))));
+            }
             effect @ (Flow::Reply { .. } | Flow::Request { .. } | Flow::EmitEvent { .. }) => {
                 if self.scope != Scope::Request || self.active.is_some() {
                     return Err("external effect requires a serial durable workflow".into());
                 }
                 self.external = true;
                 return Ok(Node::External(Box::new(External::compile(effect)?)));
+            }
+            Flow::CompleteRecord {
+                response,
+                source,
+                arguments,
+            } => {
+                if self.scope != Scope::Request || self.active.is_some() || !self.durable {
+                    return Err("expected durable child result".into());
+                }
+                self.external = true;
+                self.outcomes.insert(response.outcome.clone());
+                let plan = completion::Completion::compile(response, source, arguments)?;
+                return Ok(Node::External(Box::new(External::Complete(Box::new(plan)))));
+            }
+            effect @ (Flow::ForkOwned { .. } | Flow::ForkProjected { .. }) => {
+                if self.scope != Scope::Request || self.active.is_some() || !self.durable {
+                    return Err("fork requires a durable serial workflow".into());
+                }
+                self.external = true;
+                self.owns_partitions = true;
+                let plan = groups::Plan::compile(self.linker, effect)?;
+                return Ok(Node::External(Box::new(External::Group(Box::new(plan)))));
+            }
+            effect @ Flow::InvokeOwned { .. } => {
+                if self.scope != Scope::Request || self.active.is_some() || !self.durable {
+                    return Err("child invocation requires a durable serial workflow".into());
+                }
+                self.external = true;
+                self.owns_partitions = true;
+                let plan = invocation::Plan::compile(self.linker, effect)?;
+                return Ok(Node::External(Box::new(External::Invoke(Box::new(plan)))));
             }
             Flow::ForEachPartition {
                 work,
@@ -1082,7 +1140,16 @@ impl Process {
         if !child
             && (compiler.external || !blocks.is_empty() || (durable && self.finalizer.is_some()))
         {
-            suspension::validate(&entry, &blocks, durable, &compiler.steps, &self.input)?;
+            suspension::validate(
+                &entry,
+                &blocks,
+                durable,
+                self.finalizer.is_some()
+                    || self.atomic_isolation.is_some()
+                    || !compiler.scopes.is_empty(),
+                &compiler.steps,
+                &self.input,
+            )?;
         }
         if self.outcomes.len() != compiler.outcomes.len()
             || self

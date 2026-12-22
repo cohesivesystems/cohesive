@@ -65,3 +65,13 @@ CREATE TABLE IF NOT EXISTS cohesive.partition_children (
     cancelled boolean NOT NULL DEFAULT false,
     PRIMARY KEY(owner,slot)
 );
+
+-- An owned invocation has one immutable lifetime across all dispatches.
+ALTER TABLE cohesive.partition_children
+    ADD COLUMN IF NOT EXISTS deadline_ms bigint,
+    ADD COLUMN IF NOT EXISTS cancel_command text,
+    ADD COLUMN IF NOT EXISTS group_kind text,
+    ADD COLUMN IF NOT EXISTS winner_rank integer;
+
+-- Structured completions retain the child's own record alongside its exit token.
+ALTER TABLE cohesive.invocations ADD COLUMN IF NOT EXISTS result_payload jsonb;
