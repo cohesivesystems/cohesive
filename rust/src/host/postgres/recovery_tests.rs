@@ -3603,3 +3603,191 @@ async fn live_child_records() {
         );
     }
 }
+
+#[tokio::test]
+#[ignore = "requires DurableSettlement and isolated PostgreSQL"]
+async fn live_request_cancellation() {
+    let url = std::env::var("COHESIVE_STORAGE_TEST_URL").unwrap();
+    let bytes = std::fs::read(std::env::var("COHESIVE_STORAGE_TEST_MODEL").unwrap()).unwrap();
+    let model = serde_json::from_slice::<Json>(&bytes).unwrap()["model"].take();
+    load(&model).unwrap();
+    for (path, value) in [
+        ("/entry/exchange/branches/1/onCancellation", Json::Null),
+        (
+            "/entry/exchange/branches/0/onCancellation/output/schema/revision",
+            json!(2),
+        ),
+        (
+            "/entry/exchange/branches/0/onCancellation/target",
+            json!("entry_outcome0"),
+        ),
+        ("/continuations/6/1", json!({"return":"Released"})),
+        (
+            "/continuations/1/1/exchange/branches/1/onCancellation",
+            Json::Null,
+        ),
+        (
+            "/continuations/1/1/exchange/arguments/0/1",
+            json!({"entity":["entry_outcome1_result","reason"]}),
+        ),
+    ] {
+        let mut bad = model.clone();
+        *bad["program"]["workflows"][0][1].pointer_mut(path).unwrap() = value;
+        assert!(load(&bad).is_err(), "accepted {path}");
+    }
+    let open = || {
+        PostgresDeployment::load(&bytes)
+            .unwrap()
+            .connect(&url)
+            .unwrap()
+    };
+    let db = open();
+    db.initialize_json(br#"{"orders":[],"inventory":[],"reservations":[]}"#)
+        .await
+        .unwrap();
+    db.install_effects(br#"{"maxAttempts":1,"initialDelayMs":1,"maxDelayMs":1,"retryable":[]}"#)
+        .await
+        .unwrap();
+    let receipt = json!({"authorization":"A-17","cents":500});
+    let denied = json!({"reason":"refused"});
+    for case in [
+        "paid", "refused", "expired", "cancel", "answered", "denied", "unknown", "blocked",
+        "mismatch", "late",
+    ] {
+        let Admission::Accepted(id) = db
+            .admit_workflow("pay", case, json!({"cents":500}))
+            .await
+            .unwrap()
+        else {
+            panic!()
+        };
+        assert!(db.dispatch_pending().await.unwrap());
+        let original = db.pending_request(&id).await.unwrap().unwrap();
+        let emission = original["emissionId"].as_str().unwrap();
+        let cancelling = !matches!(case, "paid" | "refused" | "expired");
+        if cancelling && case != "answered" {
+            db.cancel_workflow(&id, "cancel", "user").await.unwrap();
+            assert!(matches!(
+                db.workflow_status(&id).await.unwrap(),
+                Some(WorkflowStatus::Cancelling)
+            ));
+            assert!(!db.dispatch_pending().await.unwrap());
+            assert_eq!(db.pending_request(&id).await.unwrap().unwrap(), original);
+            assert!(db.cancel_workflow(&id, "different", "user").await.is_err());
+        }
+        if matches!(case, "unknown" | "expired") {
+            // Advance the original clock and due time together, then let wake_due arbitrate.
+            sqlx::query("UPDATE cohesive.effect_outbox SET event=jsonb_set(event,'{issued}','1'),due_ms=60001 WHERE effect=$1")
+                .bind(emission).execute(&db.pool).await.unwrap();
+        } else if matches!(case, "denied" | "refused") {
+            db.settle_request(
+                &id,
+                emission,
+                "denied",
+                ("payment/denied", 1),
+                denied.clone(),
+            )
+            .await
+            .unwrap();
+        } else {
+            assert!(
+                db.settle_request(
+                    &id,
+                    emission,
+                    "approved",
+                    ("payment/approved", 1),
+                    json!({"cents":500})
+                )
+                .await
+                .is_err()
+            );
+            db.settle_request(
+                &id,
+                emission,
+                "approved",
+                ("payment/approved", 1),
+                receipt.clone(),
+            )
+            .await
+            .unwrap();
+            if case == "answered" {
+                db.cancel_workflow(&id, "cancel", "user").await.unwrap();
+            }
+        }
+        let restarted = open();
+        assert!(restarted.dispatch_pending().await.unwrap(), "{case}");
+        restarted.pool.close().await;
+        if !cancelling {
+            let expected = match case {
+                "paid" => "Paid",
+                "expired" => "Expired",
+                _ => "Refused",
+            };
+            assert!(
+                matches!(db.workflow_status(&id).await.unwrap(),Some(WorkflowStatus::Completed(token)) if token==expected)
+            );
+            continue;
+        }
+        if !matches!(case, "denied" | "unknown") {
+            let reverse = db.pending_request(&id).await.unwrap().unwrap();
+            assert_eq!(reverse["contract"]["id"], "payment/release");
+            assert_eq!(reverse["payload"], receipt);
+            let undo = reverse["emissionId"].as_str().unwrap();
+            assert_ne!(emission, undo);
+            db.cancel_workflow(&id, "cancel", "user").await.unwrap();
+            assert!(!db.dispatch_pending().await.unwrap());
+            assert_eq!(db.pending_request(&id).await.unwrap().unwrap(), reverse);
+            db.settle_request(
+                &id,
+                emission,
+                "approved",
+                ("payment/approved", 1),
+                receipt.clone(),
+            )
+            .await
+            .unwrap();
+            match case {
+                "blocked" => db
+                    .settle_request(&id, undo, "blocked", ("payment/blocked", 1), denied.clone())
+                    .await
+                    .unwrap(),
+                "late" => {
+                    sqlx::query("UPDATE cohesive.effect_outbox SET done=true,resolution=jsonb_build_object('at',due_ms,'timeout',true) WHERE effect=$1")
+                        .bind(undo).execute(&db.pool).await.unwrap();
+                }
+                _ => {
+                    let mut ack = receipt.clone();
+                    if case == "mismatch" {
+                        ack["authorization"] = json!("other");
+                    }
+                    db.settle_request(&id, undo, "reversed", ("payment/reversed", 1), ack)
+                        .await
+                        .unwrap();
+                }
+            }
+            let resumed = open();
+            assert!(resumed.dispatch_pending().await.unwrap());
+            resumed.pool.close().await;
+        }
+        if matches!(case, "unknown" | "blocked" | "mismatch" | "late") {
+            assert!(
+                matches!(
+                    db.workflow_status(&id).await.unwrap(),
+                    Some(WorkflowStatus::Failed)
+                ),
+                "{case}"
+            );
+        } else {
+            assert!(
+                matches!(
+                    db.workflow_status(&id).await.unwrap(),
+                    Some(WorkflowStatus::Cancelled)
+                ),
+                "{case}"
+            );
+        }
+        db.cancel_workflow(&id, "cancel", "user").await.unwrap();
+        assert!(db.pending_request(&id).await.unwrap().is_none());
+        assert!(!db.dispatch_pending().await.unwrap());
+    }
+}

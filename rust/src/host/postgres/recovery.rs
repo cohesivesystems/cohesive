@@ -477,6 +477,7 @@ impl PostgresApplication {
         args: &crate::plan::Object,
         request: &crate::plan::application::Request<'a>,
         replay: &Replay,
+        reconcile: Option<&str>,
     ) -> TaskResult<Option<SerialExit<'a>>> {
         use crate::plan::{
             application::{Activation, MAX_BLOCKS, Saved, Serial},
@@ -492,6 +493,7 @@ impl PostgresApplication {
         .await
         .map_err(database)?;
         let mut effects = Vec::new();
+        let mut switched = false;
         for (step, prefix, mut work, action, enabled, registration) in rows {
             if step != effects.len() as i64 {
                 return Err(TaskError::Deferred("missing serial effect".into()));
@@ -511,17 +513,38 @@ impl PostgresApplication {
                         }
                         Saved::Repeat(action)
                     }
-                    None if work.get("exchange").is_some() => Saved::Exchange(
-                        serde_json::from_value(work["exchange"].take())
-                            .map_err(|e| e.to_string())?,
-                        work["issued"]
-                            .as_i64()
-                            .ok_or("missing request start".to_owned())?,
-                        work["withinMs"]
-                            .as_u64()
-                            .ok_or("missing request budget".to_owned())?,
-                        action,
-                    ),
+                    None if work.get("exchange").is_some() => {
+                        let switch = switched || reconcile == Some(registration.as_str());
+                        let request: crate::plan::application::OutboundMessage =
+                            serde_json::from_value(work["exchange"].take())
+                                .map_err(|e| e.to_string())?;
+                        if switch {
+                            if !request.reconcilable || work.get("normalRoute").is_some() {
+                                return Err(TaskError::Deferred(
+                                    "invalid cancellation emission".into(),
+                                ));
+                            }
+                            switched = true;
+                        } else if request.reconcilable && work.get("normalRoute").is_none() {
+                            if reconcile.is_some() {
+                                return Err(TaskError::Deferred("unrouted prior exchange".into()));
+                            }
+                            if !self.claim_normal_route(instance, &registration).await? {
+                                return Ok(None);
+                            }
+                        }
+                        Saved::Exchange(
+                            Box::new(request),
+                            work["issued"]
+                                .as_i64()
+                                .ok_or("missing request start".to_owned())?,
+                            work["withinMs"]
+                                .as_u64()
+                                .ok_or("missing request budget".to_owned())?,
+                            action,
+                            switch,
+                        )
+                    }
                     None if work == "sendSignal" => {
                         Saved::Send(serde_json::from_value(action).map_err(|e| e.to_string())?)
                     }
@@ -537,6 +560,11 @@ impl PostgresApplication {
                         serde_json::from_value(action).map_err(|e| e.to_string())?,
                     ),
                 },
+            ));
+        }
+        if reconcile.is_some() && !switched {
+            return Err(TaskError::Deferred(
+                "missing cancellation settlement".into(),
             ));
         }
         let position = || replay.next.load(Ordering::Relaxed);
@@ -567,6 +595,9 @@ impl PostgresApplication {
             .await;
         match activation {
             // The committed round itself is the checkpoint. No external wait.
+            Ok(Activation::Unresolved) => Err(TaskError::Terminal(
+                "request unresolved at cancellation deadline".into(),
+            )),
             Ok(Activation::Yield) => Ok(None),
             Ok(Activation::Children(round)) => {
                 Box::pin(self.drive_children(instance, replay, &round)).await?;
@@ -585,7 +616,7 @@ impl PostgresApplication {
                     ));
                 }
                 let publication = match &cut {
-                    Activation::Exchange(s, ms) => Publication::Exchange(s, *ms),
+                    Activation::Exchange(s, ms) => Publication::Exchange(s, *ms, reconcile),
                     Activation::Repeat(value) => Publication::Repeat(value),
                     Activation::Reply(envelope) => Publication::Reply(envelope),
                     Activation::Send(signal) => Publication::Signal(signal),
@@ -657,7 +688,7 @@ impl PostgresApplication {
         if !self.automatic_recovery() {
             return Err("expected durable admission".into());
         }
-        let select = "SELECT instance,workflow,input,history,cancel_state FROM cohesive.invocations
+        let select = "SELECT instance,workflow,input,history,cancel_state,cancellation->>'reconcile' FROM cohesive.invocations
              WHERE outcome IS NULL AND NOT failed AND cancel_state IN ('none','requested')
              ORDER BY (cancel_state='requested') DESC,arrival LIMIT 1";
         #[cfg(unix)]
@@ -686,9 +717,9 @@ impl PostgresApplication {
             {
                 include_str!("recovery/runnable.sql")
             } else {
-                "SELECT instance,workflow,input,history,cancel_state FROM cohesive.invocations i
+                "SELECT instance,workflow,input,history,cancel_state,cancellation->>'reconcile' FROM cohesive.invocations i
                  WHERE outcome IS NULL AND NOT failed AND cancel_state<>'cancelled'
-                 AND (cancel_state='requested' OR NOT EXISTS
+                 AND ((cancel_state='requested' AND NOT (cancellation ? 'reconcile')) OR NOT EXISTS
                  (SELECT FROM cohesive.effect_outbox q WHERE q.instance=i.instance AND ordinal=0
                   AND NOT done AND (i.cancel_state<>'active' OR expires_at>statement_timestamp())))
                  ORDER BY (cancel_state='requested') DESC,arrival LIMIT 1"
@@ -704,12 +735,13 @@ impl PostgresApplication {
                 Json,
                 Payload<Vec<SerialObservation>>,
                 String,
+                Option<String>,
             ),
         >(select)
         .fetch_optional(&self.pool)
         .await
         .map_err(database)?;
-        let Some((instance, method, input, Payload(saved), state)) = next else {
+        let Some((instance, method, input, Payload(saved), state, reconcile)) = next else {
             return Ok(false);
         };
         // Resolve only the exact recorded binding. HTTP does not require
@@ -737,7 +769,7 @@ impl PostgresApplication {
         let Action::Workflow(w) = &self.app.ops[slot].action else {
             return Err("missing durable workflow".into());
         };
-        if state != "none" {
+        if state != "none" && reconcile.is_none() {
             #[cfg(unix)]
             return self.advance_cancellation(&instance, slot).await;
             #[cfg(not(unix))]
@@ -758,7 +790,7 @@ impl PostgresApplication {
         #[cfg(unix)]
         let resumed = if let Some(args) = external {
             match self
-                .activate_serial(&instance, &args, &request, &replay)
+                .activate_serial(&instance, &args, &request, &replay, reconcile.as_deref())
                 .await
             {
                 Ok(None) => return Ok(true),
@@ -801,6 +833,24 @@ impl PostgresApplication {
         let count = replay.next.into_inner();
         if count < replay.saved.len() {
             return Err("workflow observation past exit".into());
+        }
+        if let Some(emission) = reconcile {
+            // Failure or an unresolved request cannot acknowledge cancellation.
+            let failed = outcome.is_none();
+            sqlx::query(
+                "UPDATE cohesive.invocations SET failed=$3,
+                cancel_state=CASE WHEN $3 THEN 'failed' ELSE 'cancelled' END
+                WHERE instance=$1 AND cancel_state='requested' AND cancellation->>'reconcile'=$2
+                AND jsonb_array_length(history)=$4 RETURNING instance",
+            )
+            .bind(&instance)
+            .bind(emission)
+            .bind(failed)
+            .bind(count as i64)
+            .fetch_one(&self.pool)
+            .await
+            .map_err(database)?;
+            return Ok(true);
         }
         let written = sqlx::query("UPDATE cohesive.invocations SET outcome=$2,failed=$3
             WHERE instance=$1 AND outcome IS NULL AND NOT failed AND cancel_state='none' AND jsonb_array_length(history)=$4")

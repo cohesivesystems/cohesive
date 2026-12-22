@@ -236,6 +236,7 @@ pub(super) fn validate(
     entry: &Node,
     blocks: &BTreeMap<String, Node>,
     durable: bool,
+    mut independent_work: bool,
     steps: &[Step],
     input: &Shape,
 ) -> Check<()> {
@@ -250,9 +251,12 @@ pub(super) fn validate(
     }
     let mut catalog = inbound::Catalog::default();
     let mut seen = BTreeSet::new();
+    let mut exchanges = Vec::new();
     let mut base = steps.len();
     let mut stack = vec![(entry, Environment::default())];
     while let Some((node, mut available)) = stack.pop() {
+        independent_work |= matches!(node, Node::Decide(Test::Fork { .. }, ..))
+            || matches!(node,Node::External(e) if matches!(e.as_ref(), External::Partitions(_) | External::Invoke(_)));
         if !available.obligations.is_empty() {
             match node {
                 Node::Exit { .. } => return Err("exit with undischarged reply obligation".into()),
@@ -320,6 +324,7 @@ pub(super) fn validate(
                         return Err("recurrence must own the serial entry".into());
                     }
                     External::Exchange(plan) => {
+                        exchanges.push(plan);
                         plan.link(&available, input, &mut catalog, follow)?
                     }
                     External::Match(plan) => plan.link(input, &available, &mut catalog, follow)?,
@@ -378,6 +383,15 @@ pub(super) fn validate(
     }
     if seen.len() != blocks.len() {
         return Err("unreachable effect continuation".into());
+    }
+    if independent_work && exchanges.iter().any(|p| p.reconcilable()) {
+        return Err(
+            "receipt cancellation requires a serial process without children, forks or finalizers"
+                .into(),
+        );
+    }
+    for plan in exchanges {
+        plan.check_cleanup(blocks)?;
     }
     Ok(())
 }
@@ -603,6 +617,7 @@ impl<'a> Request<'a> {
                     let payload = inbound::record(shape, row).map_err(invalid)?;
                     let signal = OutboundMessage {
                         registration: registration.clone(),
+                        reconcilable: false,
                         contract: contract.clone(),
                         shape: *shape.clone(),
                         responses: None,
@@ -623,9 +638,13 @@ impl<'a> Request<'a> {
                     continue;
                 }
                 External::Exchange(plan) => {
-                    let request = plan.issue(&self.input, &frame.results).map_err(invalid)?;
-                    let Some(((prefix, Saved::Exchange(prior, issued, ms, resolution)), rest)) =
-                        journal.saved.split_first()
+                    let request = plan
+                        .issue(&self.input, &frame.results)
+                        .map_err(|reason| apply.invalid_binding(reason, invalid))?;
+                    let Some((
+                        (prefix, Saved::Exchange(prior, issued, ms, resolution, switch)),
+                        rest,
+                    )) = journal.saved.split_first()
                     else {
                         if !journal.saved.is_empty() {
                             return Err(invalid("expected typed request".into()));
@@ -639,8 +658,21 @@ impl<'a> Request<'a> {
                         return Err(invalid("divergent request history".into()));
                     }
                     let (label, at) = plan
-                        .resume(&request, resolution, *issued, previous, &mut frame.results)
+                        .resume(
+                            &request,
+                            resolution,
+                            *issued,
+                            previous,
+                            *switch,
+                            &mut frame.results,
+                        )
                         .map_err(invalid)?;
+                    if *switch && resolution["timeout"] == true {
+                        if !rest.is_empty() {
+                            return Err(invalid("history beyond unresolved cancellation".into()));
+                        }
+                        return Ok(Activation::Unresolved);
+                    }
                     previous = Some(at);
                     journal.saved = rest;
                     node = &self.program.blocks[label];
@@ -815,6 +847,8 @@ impl<'a> Request<'a> {
 #[serde(deny_unknown_fields)]
 pub(crate) struct OutboundMessage {
     pub(crate) registration: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) reconcilable: bool,
     pub(crate) contract: Target,
     pub(crate) shape: Shape,
     pub(crate) payload: Json,
@@ -830,6 +864,7 @@ pub(crate) enum SerialExit<'a> {
 
 #[cfg(all(feature = "databases", unix))]
 pub(crate) enum Activation<'a> {
+    Unresolved,
     Exchange(Box<OutboundMessage>, u64),
     Send(Box<OutboundMessage>),
     Children(Box<ChildRound>),
@@ -844,7 +879,7 @@ pub(crate) enum Activation<'a> {
 
 #[cfg(all(feature = "databases", unix))]
 pub(crate) enum Saved {
-    Exchange(Box<OutboundMessage>, i64, u64, Json),
+    Exchange(Box<OutboundMessage>, i64, u64, Json, bool),
     Send(Box<OutboundMessage>),
     Repeat(Json),
     Call(Box<Pending>, Observation),

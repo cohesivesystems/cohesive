@@ -91,6 +91,8 @@ private structure ContractUse where
   joins : Nat := 0
   tickets : List String := []
   replies : Bool := false
+  cancellationRoots : List String := []
+  parallelWork : Bool := false
 
 private abbrev FlowM := StateT ContractUse (Except String)
 
@@ -307,6 +309,8 @@ private def linkEffect (input : Shape) (scope : Scope) (spec : IR.Process.Effect
   if let .invokeOwned _ _ _ _ args .. := spec then
     for (_, .expr term) in args do checkExpression term
   if let .exchange _ _ fields args _ _ branches := spec then
+    let roots := branches.filterMap (fun b => b.onCancellation.map (·.target))
+    modify fun s => {s with cancellationRoots := roots ++ s.cancellationRoots}
     ofExcept (checkReply IR.Process.replyDepth fields)
     for (_, .expr term) in args do checkExpression term
     for branch in branches do
@@ -430,6 +434,7 @@ private def flow (symbols : Symbols) (scope : Scope) :
   | .matchText key pattern yes no => do
     return .matchText (← inputField key) pattern (← flow symbols scope yes) (← flow symbols scope no)
   | .parallel branches limits policy yes no => do
+    modify fun s => {s with parallelWork := true}
     if scope.context == .parallelRow then throw "nested parallel work is unsupported"
     ofExcept (policy.check (branches.map (·.id)) limits)
     if let some edge := policy.onCancellation then
@@ -526,6 +531,19 @@ private def checkReplies (entry : IR.Process.Flow r) (blocks : List (String × I
     pending := (← replyEdges live block) ++ rest
   unless pending.isEmpty && seen.size == blocks.length do throw "invalid reply flow"
 
+-- The normal edge of a corrective request cannot be reached while cancelling.
+-- Its recovery edges are separate roots and must satisfy the same restrictions.
+private def checkRecovery (blocks : List (String × IR.Process.Flow r)) :
+    IR.Process.Flow r → Except String Unit
+  | .done _ | .fail _ => pure ()
+  | .choice _ yes no | .boundChoice _ yes no | .matchText _ _ yes no => do
+    checkRecovery blocks yes
+    checkRecovery blocks no
+  | .effect (.exchange _ _ _ _ _ expired branches) => do
+    unless branches.all (·.onCancellation.isSome) do throw "correction needs cancellation coverage"
+    let some (.fail _) := blocks.lookup expired.target | throw "corrective timeout must abort"
+  | _ => throw "expected a cancellation decision, correction or exit"
+
 private def lowerWorkflow (symbols : Symbols) :
     Workflow.Packed → Except String (IR.Process.Document × List Symbol)
   | .pack (input := input) (result := result) w => do
@@ -577,7 +595,15 @@ private def lowerWorkflow (symbols : Symbols) :
       unless rest.all (· == first) do throw "inconsistent workflow completion contracts"
       if first.isSome && (w.durability != .required || w.recovery == .restartAttempt) then
         throw "record results require a durable continue-attempt child"
-    if use.replies || !use.tickets.isEmpty then checkReplies entry blocks.toList
+    if !use.cancellationRoots.isEmpty && (w.finalizer.isSome || w.durability != .required ||
+        w.recovery == .restartAttempt || w.atomicIsolation?.isSome || !use.children.isEmpty ||
+        use.parallelWork || !use.forks.isEmpty) then
+      throw "receipt cancellation requires a serial durable process without children or a finalizer"
+    for root in use.cancellationRoots do
+      let some recovery := blocks.toList.lookup root | throw "missing cancellation route"
+      checkRecovery blocks.toList recovery
+    if use.replies || !use.tickets.isEmpty || !use.cancellationRoots.isEmpty then
+      checkReplies entry blocks.toList
     let body ← definition input result entry blocks.toList w.durability w.recovery w.finalizer w.atomicIsolation?
     if let some timeout := w.finalizerTimeoutMs? then
       let some child := w.finalizer | throw "missing cancellation finalizer"

@@ -600,7 +600,9 @@ command, unknown or private instance, or previously completed workflow
 rejects cancellation. The API is for the trusted host. HTTP polling exposes
 the status, and applications own authorization for submitting commands.
 
-At the next safe point the dispatcher closes outstanding child waits,
+For an opted-in request the dispatcher first follows the
+[request cancellation](#request-cancellation) protocol below. Otherwise,
+at the next safe point the dispatcher closes outstanding child waits,
 parent waits and serial leases. Already committed writes and their
 emissions stand. With no finalizer the parent becomes `Cancelled` in that
 transaction. With a finalizer the same transaction publishes one request
@@ -632,7 +634,7 @@ only the matching string `attemptId`. This produces `Cancelled`. A refusal,
 wrong attempt or expiry produces `Failed`. The database clock determines
 whether a reply arrived in time, even if dispatch resumes after expiry.
 A malformed response fails validation and leaves the deadline in force.
-The original workflow never resumes after cancellation.
+The original forward continuation never resumes after cancellation.
 
 ### Upgrading an existing automatic journal
 
@@ -907,10 +909,45 @@ provides no evidence that the receiver stopped or rolled back work.
 
 Payload fields use the declared order and scalar expressions over workflow
 input and captured values. Response records use the existing structured
-reply limits. The timeout must be 1–86,400,000 ms. An open call blocks
-caller cancellation. Use the earlier scoped receipt API for provider
-leases, retry policies and receipt publication. The new calling form has
-no automatic external worker, compensation or cancellation continuation.
+reply limits. The timeout must be 1–86,400,000 ms. Use the earlier scoped
+receipt API for provider leases, retry policies and receipt publication.
+
+## Request cancellation
+
+[DurableSettlement](../lean/Examples/DurableSettlement.lean) models a
+payment with one successful receipt and a definitive refusal. In Lean,
+`settleRequest` names the result and all refusals. Both `onSettled` and
+`onCancel` receive an optional symbolic receipt. `ifSettled` specializes
+the continuation to the known outcome. Only the present arm can use
+receipt fields. For heterogeneous outcomes use `request` with an
+`onCancel` block after every `onOutcome` block. Both paths bind the same
+declared response. Partial coverage is rejected.
+
+The ordinary request API still blocks cancellation while an unprotected
+request is open. Cancellation also requires all inbound reply obligations
+to be discharged. Receipt cancellation requires a serial ContinueAttempt
+process without forks, child invocations, partitions, atomic scopes or
+a cancellation finalizer. Recovery can branch, finish, abort or issue a
+further bounded cancellation-aware request. Each correction follows its
+own cancellation edges and must abort on timeout.
+
+The dispatcher and cancellation command serialize on the parent row.
+A normal dispatch records its routing decision before executing the
+continuation. If cancellation wins first, the intent pins the outstanding
+emission even if the reply has already committed. The original request
+and deadline survive restart. Provider retries keep using the same
+idempotency key. A successful receipt can authorize a corrective request
+with its own stable emission. Refusal can skip correction. An outstanding
+request sleeps until its answer or deadline and cannot block other callers.
+
+A recovery return closes as `Cancelled`. An abort, rejected corrective
+delivery or unresolved deadline closes as `Failed` with a retained
+cancellation intent. A timeout never supplies a refusal or authorizes
+compensation. After normal routing, a later cancellation does not revisit
+earlier receipts. This profile provides serial recovery on the active
+request, without an automatic stack of prior reversals. The live test
+`live_request_cancellation` exercises both reply orderings, retries,
+restart, bad acknowledgements and unresolved calls.
 
 ## Bounded AwaitMatch
 

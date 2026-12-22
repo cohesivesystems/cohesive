@@ -1,6 +1,6 @@
 # Process semantic parity
 
-Baseline at `cc216154` on the workflow recovery branch, updated through typed guard and deadline expressions. This compares the
+Baseline at `cc216154` on the workflow recovery branch, updated through serial request cancellation. This compares the
 [C# canonical nodes](../../src/Cohesive.Processes/IR/ProcessNodes.cs) and
 [reference interpreter](../../src/Cohesive.Processes/Execution/ProcessReferenceInterpreter.cs)
 with [Lean workflow bodies](../Cohesive/Portable/Application.lean),
@@ -25,7 +25,7 @@ does not imply execution of its general effect form.
 | Match | matchText | Text cases | Text equality | Replay from input, Store |
 | Return | return, done | Result | Exit | Persisted outcome, recovery_tests |
 | Fail | abort, fail | Failure | Failure exit | Serial failure, saga_tests |
-| Request | request, requestRecord | Schedule for receipt-only calls | Scoped two-case calls and projected requests with typed terminal branches | live_serial_effects, live_structured_reply, live_typed_exchange |
+| Request | request, requestRecord, settleRequest | Schedule for receipt-only calls | Scoped two-case calls and projected requests with typed terminal branches | live_serial_effects, live_structured_reply, live_typed_exchange, live_request_cancellation |
 | EmitEvent | emit, emitEvent | Schedule | Bound receipt publication | Outbox and shipping journal, live_serial_effects |
 | SendSignal | sendSignal | Typed message ports | Serial handoff to an open local signal registration | PostgreSQL live_workflow_channel |
 | AwaitMatch | await, awaitMatch | awaitWinner, resumeWait, schedule | Bounded typed signals, requests and expression timers in serial workflows, simple child waits | PostgreSQL live_guarded_await, live_await_match, live_serial_waits and ChildWait |
@@ -54,10 +54,17 @@ does not imply execution of its general effect form.
   timeout and optional registration, preserving installed receipt calls.
   Payloads project scalar expressions. Replies can be nested records.
   A local response and caller settlement commit together. External providers
-  use the same settlement checks with a stable emission ID. The profile
-  rejects cancellation during an open request. General compensation,
-  shared nullable settlement values and outcome-specific cancellation
-  continuations remain open.
+  use the same settlement checks with a stable emission ID.
+* [DurableSettlement](../Examples/DurableSettlement.lean) follows the
+  [C# cancellation rules](../../src/Cohesive.Processes/INTERNALS.md) for
+  exhaustive cancellation edges and exact-attempt settlement. Lean specializes
+  the optional typed receipt to presence or absence on each serial edge.
+  Only an admitted result can supply the receipt. A timeout cannot supply
+  absence. The [PostgreSQL profile](../../rust/RECOVERY.md#request-cancellation)
+  fails cancellation on an unresolved deadline. Ordinary calls without
+  cancellation routes still block cancellation while open. Shared nullable
+  bindings at parallel joins, compensation scopes spanning earlier work and
+  a separate public CancellationFailed status remain open.
 
 * [DurableMatch](../Examples/DurableMatch.lean) checks priority and both
   identifier tie-breakers. The [PostgreSQL profile](../../rust/RECOVERY.md#bounded-awaitmatch)

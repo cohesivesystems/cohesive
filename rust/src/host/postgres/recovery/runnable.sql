@@ -1,8 +1,8 @@
 -- Only parents are dispatched. Sleep while every unfinished member of the
 -- current round is waiting, unless a fault or fail-fast exit needs closure.
-SELECT instance,workflow,input,history,cancel_state FROM cohesive.invocations i
+SELECT instance,workflow,input,history,cancel_state,cancellation->>'reconcile' FROM cohesive.invocations i
 WHERE i.request_id<>'' AND i.outcome IS NULL AND NOT i.failed AND cancel_state<>'cancelled'
-AND (cancel_state='requested' OR (
+AND ((cancel_state='requested' AND NOT (cancellation ? 'reconcile')) OR (
     NOT EXISTS (
         SELECT FROM cohesive.effect_outbox q
         WHERE q.instance=i.instance AND ordinal=0 AND NOT done

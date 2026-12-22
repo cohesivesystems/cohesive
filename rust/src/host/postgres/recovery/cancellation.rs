@@ -33,24 +33,47 @@ impl PostgresApplication {
         // Arbitration locks the same invocation row. Check obligations in a
         // fresh statement after taking that lock, including winners that just committed.
         let mut tx = self.pool.begin().await.map_err(database)?;
-        let accepted = sqlx::query(
-            "UPDATE cohesive.invocations SET cancellation=$2,
-            cancel_state=CASE WHEN cancel_state='none' THEN 'requested' ELSE cancel_state END
-            WHERE instance=$1 AND request_id<>'' AND
-            ((cancel_state='none' AND outcome IS NULL AND NOT failed) OR cancellation=$2)",
+        // A retry must preserve the original emission even if a correction
+        // has since been published or the attempt has already closed.
+        let state: Option<(String, Json)> = sqlx::query_as(
+            "SELECT cancel_state,cancellation-'reconcile'
+            FROM cohesive.invocations WHERE instance=$1 AND request_id<>'' AND
+            (cancel_state<>'none' OR (outcome IS NULL AND NOT failed)) FOR UPDATE",
         )
         .bind(instance)
-        .bind(intent)
-        .execute(&mut *tx)
+        .fetch_optional(&mut *tx)
         .await
         .map_err(database)?;
-        if accepted.rows_affected() != 1 {
-            return Err("unknown, terminal or conflicting cancellation target".into());
+        let Some((state, prior)) = state else {
+            return Err("unknown or terminal cancellation target".into());
+        };
+        if state != "none" {
+            if prior != intent {
+                return Err("conflicting cancellation target".into());
+            }
+            return Ok(());
+        }
+        let mut intent = intent;
+        if self.has_suspensions() {
+            // A reply may have committed before the dispatcher selects its
+            // continuation. The parent lock arbitrates that race too.
+            let pending: Option<String> = sqlx::query_scalar(
+                "SELECT effect FROM cohesive.effect_outbox
+                WHERE instance=$1 AND ordinal=0 AND event->'exchange'->'reconcilable'='true'::jsonb
+                AND NOT (event ? 'normalRoute') ORDER BY step DESC LIMIT 1 FOR UPDATE",
+            )
+            .bind(instance)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(database)?;
+            if let Some(emission) = pending {
+                intent["reconcile"] = Json::String(emission);
+            }
         }
         if self.has_suspensions()
             && sqlx::query_scalar::<_, bool>(
                 "SELECT EXISTS(SELECT FROM cohesive.effect_outbox WHERE instance=$1 AND ordinal=0
-             AND NOT done AND event ? 'exchange') OR EXISTS(SELECT FROM cohesive.effect_outbox q
+             AND NOT done AND event ? 'exchange' AND effect IS DISTINCT FROM $2) OR EXISTS(SELECT FROM cohesive.effect_outbox q
              WHERE q.instance=$1 AND q.ordinal=0 AND q.done AND q.event ? 'awaitMatch'
              AND q.resolution->'winner' ? 'ticket' AND NOT EXISTS (
                 SELECT FROM cohesive.effect_outbox r WHERE r.instance=q.instance AND r.ordinal=0
@@ -58,14 +81,44 @@ impl PostgresApplication {
                 AND r.resolution->>'registration'=q.effect
                 AND r.resolution->>'requestEmission'=q.resolution->'winner'->>'emission'))",
             )
-            .bind(instance)
+            .bind(instance).bind(intent["reconcile"].as_str())
             .fetch_one(&mut *tx)
             .await
             .map_err(database)?
         {
             return Err("cannot cancel with an outstanding reply obligation".into());
         }
+        sqlx::query("UPDATE cohesive.invocations SET cancellation=$2,cancel_state='requested' WHERE instance=$1")
+            .bind(instance).bind(intent).execute(&mut *tx).await.map_err(database)?;
         tx.commit().await.map_err(database)
+    }
+
+    // Select the normal edge exactly once, under the same parent lock
+    // used by cancel_workflow. A racing cancellation resumes on the next turn.
+    pub(super) async fn claim_normal_route(&self, id: &str, emission: &str) -> TaskResult<bool> {
+        let mut tx = self.pool.begin().await.map_err(database)?;
+        let active: bool = sqlx::query_scalar(
+            "SELECT cancel_state='none' FROM cohesive.invocations
+            WHERE instance=$1 FOR UPDATE",
+        )
+        .bind(id)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(database)?;
+        if !active {
+            return Ok(false);
+        }
+        sqlx::query(
+            "UPDATE cohesive.effect_outbox SET event=jsonb_set(event,'{normalRoute}','true')
+            WHERE instance=$1 AND effect=$2 AND done RETURNING effect",
+        )
+        .bind(id)
+        .bind(emission)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(database)?;
+        tx.commit().await.map_err(database)?;
+        Ok(true)
     }
 
     pub(super) async fn advance_cancellation(&self, id: &str, slot: usize) -> Result<bool> {
@@ -81,7 +134,10 @@ impl PostgresApplication {
         .fetch_one(&mut *tx)
         .await
         .map_err(database)?;
-        if context["attemptId"] != id || context["processInstanceId"] != id {
+        if context.get("reconcile").is_some()
+            || context["attemptId"] != id
+            || context["processInstanceId"] != id
+        {
             return Err("divergent cancellation target".into());
         }
         let key = format!("{}:{id}:cancellation", self.app.revision);

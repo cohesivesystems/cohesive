@@ -503,7 +503,8 @@ private def outcomeKeyword := Parser.nonReservedSymbol "onOutcome" (includeIdent
 /-- Handle the exact record declared by a terminal response. -/
 declare_syntax_cat requestArm
 /-- Name the response case and its branch-local result. -/
-scoped syntax outcomeKeyword term:max ("as" ident)? "=>" "do" doSeq : requestArm
+scoped syntax outcomeKeyword term:max ("as" ident)? "=>" "do" doSeq
+  (&"onCancel" "=>" "do" doSeq)? : requestArm
 /-- A projected external or addressed local request always includes a timeout path. -/
 scoped syntax:lead atomic(requestKeyword ident (&"to" ident)? projectionFields &"withinMs")
   num "{" requestArm+ &"onTimeout" "=>" "do" doSeq "}" : term
@@ -517,12 +518,49 @@ macro_rules
     let target ← match dest with
       | some id => do `(some $(← key id))
       | none => `(none)
-    let cases ← arms.mapM fun a => do
-      let `(requestArm| onOutcome $choice:term $[as $binder:ident]? => do $body:doSeq) := a
-        | Macro.throwUnsupported
+    let mut count := 0
+    let mut cases := #[]
+    for a in arms do
+      let `(requestArm| onOutcome $choice:term $[as $binder:ident]? => do $body:doSeq
+          $[onCancel => do $cleanup:doSeq]?) := a | Macro.throwUnsupported
       let x := binder.getD (mkIdent (← MonadQuotation.addMacroScope `_ignored))
-      `(Workflow.Script.Handler.mk $choice (fun $x => $(← script body)))
+      let cancel ← match cleanup with
+        | some c => do `(some (fun $x => $(← script c)))
+        | none => `(none)
+      if cleanup.isSome then count := count + 1
+      cases := cases.push (← `(Workflow.Script.Handler.mk $choice (fun $x => $(← script body)) $cancel))
+    if count != 0 && count != arms.size then
+      Macro.throwErrorAt spec "supply onCancel for every outcome or omit it on all outcomes"
     `(Workflow.Script.exchange $spec $target $payload $ms [$cases,*] $(← script timeout))
+
+/-- A settled request has exactly one concrete result and explicitly named
+definitive refusals. An unresolved request cannot enter either handler. -/
+scoped syntax:lead "settleRequest" ident (&"to" ident)? projectionFields &"withinMs" num
+  &"result" ident &"refusals" "[" ident,+ "]" "{"
+  &"onSettled" "as" ident "=>" "do" doSeq
+  &"onCancel" "as" ident "=>" "do" doSeq
+  &"onTimeout" "=>" "do" doSeq "}" : term
+
+/-- Inspect the typed receipt only where the settled result is present. -/
+scoped syntax:lead "ifSettled" ident "as" ident "then" "do" doSeq "else" "do" doSeq : term
+
+macro_rules
+  | `(ifSettled $value:ident as $receipt:ident then do $yes:doSeq else do $no:doSeq) => do
+    `(Option.elim $value $(← script no) (fun $receipt => $(← script yes)))
+  | `(settleRequest $spec:ident $[to $dest:ident]? $args:projectionFields withinMs $ms:num
+        result $success:ident refusals [$refusals:ident,*] {
+          onSettled as $normal:ident => do $yes:doSeq
+          onCancel as $recovery:ident => do $cancel:doSeq
+          onTimeout => do $timeout:doSeq }) => do
+    if ms.getNat == 0 || ms.getNat > 86400000 then
+      Macro.throwErrorAt ms "expected request timeout of 1 to 86400000 milliseconds"
+    let target ← match dest with
+      | some id => do `(some $(← key id))
+      | none => `(none)
+    `(Workflow.Script.exchange $spec $target $(← projectedPayload args) $ms
+       (Workflow.Script.settledHandlers $success [$refusals,*]
+         (fun $normal => $(← script yes)) (fun $recovery => $(← script cancel)))
+       $(← script timeout))
 
 private def onSignalKeyword := Parser.nonReservedSymbol "onSignal" (includeIdent := true)
 private def onTimerKeyword := Parser.nonReservedSymbol "onTimer" (includeIdent := true)

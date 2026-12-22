@@ -304,7 +304,7 @@ impl Computation<PgPool> for Delivery<'_> {
 }
 
 pub(super) enum Publication<'a> {
-    Exchange(&'a OutboundMessage, u64),
+    Exchange(&'a OutboundMessage, u64, Option<&'a str>),
     Repeat(&'a Json),
     Reply(&'a Json),
     Signal(&'a OutboundMessage),
@@ -324,7 +324,7 @@ impl Computation<PgPool> for Publish<'_> {
         tx: &mut Transaction<'static, Postgres>,
     ) -> Result<Option<()>> {
         let (event, value, due) = match self.publication {
-            Publication::Exchange(request, ms) => {
+            Publication::Exchange(request, ms, _) => {
                 let issued = waits::now_ms(tx).await?;
                 (
                     json!({"exchange":request,"issued":issued,"withinMs":ms}),
@@ -341,11 +341,15 @@ impl Computation<PgPool> for Publish<'_> {
         // Insert the sender receipt under its unique journal position before
         // delivery. A rejected destination returns None and the driver drops
         // the transaction. No nested transaction or external acknowledgement.
+        let reconcile = match self.publication {
+            Publication::Exchange(_, _, target) => target,
+            _ => None,
+        };
         let insert = "INSERT INTO cohesive.effect_outbox
             (instance,step,ordinal,event,history_index,resolution,done,ready_at,due_ms)
             SELECT instance,$2,0,$5,$3,$4,$6::bigint IS NULL,NULL,$6
             FROM cohesive.invocations WHERE instance=$1 AND outcome IS NULL AND NOT failed
-            AND cancel_state='none' AND jsonb_array_length(history)=$3::bigint FOR UPDATE
+            AND ((cancel_state='none' AND $7::text IS NULL) OR (cancel_state='requested' AND cancellation->>'reconcile'=$7)) AND jsonb_array_length(history)=$3::bigint FOR UPDATE
             ON CONFLICT DO NOTHING RETURNING effect";
         let emission: String = sqlx::query_scalar(insert)
             .bind(self.instance)
@@ -354,6 +358,7 @@ impl Computation<PgPool> for Publish<'_> {
             .bind(value)
             .bind(event)
             .bind(due)
+            .bind(reconcile)
             .fetch_optional(&mut **tx)
             .await
             .map_err(database)?
@@ -374,7 +379,7 @@ impl Computation<PgPool> for Publish<'_> {
                 .resolve_request(tx, None, id, registration, answer)
                 .await?;
         }
-        if let Publication::Signal(s) | Publication::Exchange(s, _) = self.publication {
+        if let Publication::Signal(s) | Publication::Exchange(s, _, _) = self.publication {
             if matches!(self.publication, Publication::Exchange(..)) && s.registration.is_empty() {
                 return Ok(Some(()));
             }

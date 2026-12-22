@@ -114,6 +114,10 @@ own continuations.
 then checks a payment against the recorded amount and the order fee. Both
 waits compute absolute deadlines.
 
+[DurableSettlement](DurableSettlement.lean) reconciles a payment during
+cancellation. A confirmed authorization supplies a typed receipt for a
+bounded release request. A definitive refusal skips release.
+
 [DurableExchange](DurableExchange.lean) shares one protocol between a caller,
 an external provider and a receiving workflow. See [typed requests](../../rust/RECOVERY.md#typed-outbound-requests)
 for deadline, replay and delivery behavior.

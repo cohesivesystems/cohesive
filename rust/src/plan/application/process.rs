@@ -1062,7 +1062,16 @@ impl Process {
         if !child
             && (compiler.external || !blocks.is_empty() || (durable && self.finalizer.is_some()))
         {
-            suspension::validate(&entry, &blocks, durable, &compiler.steps, &self.input)?;
+            suspension::validate(
+                &entry,
+                &blocks,
+                durable,
+                self.finalizer.is_some()
+                    || self.atomic_isolation.is_some()
+                    || !compiler.scopes.is_empty(),
+                &compiler.steps,
+                &self.input,
+            )?;
         }
         if self.outcomes.len() != compiler.outcomes.len()
             || self

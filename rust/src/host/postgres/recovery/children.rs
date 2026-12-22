@@ -196,7 +196,7 @@ impl PostgresApplication {
                 next: AtomicUsize::new(0),
             };
             let decision = self
-                .activate_serial(&member.id, args, &request, &replay)
+                .activate_serial(&member.id, args, &request, &replay, None)
                 .await;
             match decision {
                 Ok(None) => continue,
@@ -413,7 +413,7 @@ impl PostgresApplication {
             };
             proposal = Some(
                 match self
-                    .activate_serial(&member.id, args, &request, &replay)
+                    .activate_serial(&member.id, args, &request, &replay, None)
                     .await
                 {
                     Ok(None) => return Ok(()),

@@ -11,6 +11,7 @@ pub(super) struct Plan {
     contract: Target,
     responses: inbound::Responses,
     routes: BTreeMap<String, Continuation>,
+    cancellation: BTreeMap<String, String>,
     pub(super) within_ms: u64,
     expired: String,
 }
@@ -61,6 +62,7 @@ impl Plan {
             .collect();
         let mut responses = Vec::new();
         let mut routes = BTreeMap::new();
+        let mut cancellation = BTreeMap::new();
         for Outcome {
             case_id,
             next,
@@ -69,8 +71,16 @@ impl Plan {
         } in branches
         {
             let binding = next.output.as_ref().ok_or("missing response binding")?;
-            if on_cancellation.is_some() || binding.schema == contract {
-                return Err("unsupported response contract or cancellation edge".into());
+            if binding.schema == contract {
+                return Err("unsupported response contract".into());
+            }
+            if let Some(route) = on_cancellation {
+                if route.output != next.output || route.target == next.target {
+                    return Err(
+                        "cancellation must bind the same typed response on a distinct edge".into(),
+                    );
+                }
+                cancellation.insert(case_id.clone(), route.target);
             }
             responses.push(Response {
                 contract: binding.schema.clone(),
@@ -80,7 +90,11 @@ impl Plan {
             routes.insert(case_id, next);
         }
         let responses = inbound::Family::responses(responses)?;
+        if !cancellation.is_empty() && cancellation.len() != routes.len() {
+            return Err("incomplete request cancellation coverage".into());
+        }
         Ok(Self {
+            cancellation,
             address,
             shape: payload,
             args,
@@ -113,7 +127,45 @@ impl Plan {
                 None,
                 (),
             )?;
+            if let Some(target) = self.cancellation.get(name) {
+                follow(target, branch.clone())?;
+            }
             follow(&route.target, branch)?;
+        }
+        Ok(())
+    }
+}
+
+impl Plan {
+    // Called after checking uniqueness, reachability and acyclicity. A cleanup
+    // may branch and issue other cancellation-aware requests. Every request
+    // contributes its own recovery roots, so no normal edge is traversed here.
+    pub(super) fn reconcilable(&self) -> bool {
+        !self.cancellation.is_empty()
+    }
+
+    pub(super) fn check_cleanup(&self, blocks: &BTreeMap<String, Node>) -> Check<()> {
+        let mut nodes: Vec<_> = self
+            .cancellation
+            .values()
+            .map(|label| &blocks[label])
+            .collect();
+        while let Some(node) = nodes.pop() {
+            match node {
+                Node::Exit { .. } => (),
+                Node::Decide(Test::Predicate(_) | Test::Bound(_), yes, no) => {
+                    nodes.extend([yes.as_ref(), no.as_ref()])
+                }
+                Node::External(e)
+                    if let External::Exchange(plan) = e.as_ref()
+                        && plan.reconcilable() =>
+                {
+                    if !matches!(blocks[&plan.expired], Node::Exit { failed: true, .. }) {
+                        return Err("corrective timeout must abort cancellation".into());
+                    }
+                }
+                _ => return Err("unsupported cancellation continuation".into()),
+            }
         }
         Ok(())
     }
@@ -124,6 +176,7 @@ impl Plan {
     pub(super) fn targets(&self) -> impl Iterator<Item = &str> {
         std::iter::once(self.expired.as_str())
             .chain(self.routes.values().map(|r| r.target.as_str()))
+            .chain(self.cancellation.values().map(String::as_str))
     }
 
     pub(super) fn issue(&self, input: &Row, env: &Environment<Value>) -> Check<OutboundMessage> {
@@ -143,6 +196,7 @@ impl Plan {
         self.shape.decode_reply(&payload)?;
         Ok(OutboundMessage {
             registration,
+            reconcilable: self.reconcilable(),
             contract: self.contract.clone(),
             shape: self.shape.clone(),
             payload,
@@ -156,6 +210,7 @@ impl Plan {
         resolution: &Json,
         issued: i64,
         previous: Option<i64>,
+        cancelling: bool,
         env: &mut Environment<Value>,
     ) -> Check<(&'a str, i64)> {
         let at = resolution["at"].as_i64().ok_or("missing settlement time")?;
@@ -188,7 +243,14 @@ impl Plan {
             None,
             value,
         )?;
-        Ok((&route.target, at))
+        let target = if cancelling {
+            self.cancellation
+                .get(outcome)
+                .ok_or("missing cancellation route")?
+        } else {
+            &route.target
+        };
+        Ok((target, at))
     }
 }
 
@@ -294,7 +356,7 @@ mod tests {
             let mut env = Environment::default();
             let mut response = json!({"at":1099,"answer":{"outcome":case,"contract":{"id":contract,"revision":1},"payload":payload}});
             assert_eq!(
-                plan.resume(&request, &response, 100, None, &mut env)
+                plan.resume(&request, &response, 100, None, false, &mut env)
                     .unwrap(),
                 (label, 1099)
             );
@@ -302,8 +364,15 @@ mod tests {
             assert!(env.resolve(other).is_err());
             response["at"] = json!(1100);
             assert!(
-                plan.resume(&request, &response, 100, None, &mut Environment::default())
-                    .is_err()
+                plan.resume(
+                    &request,
+                    &response,
+                    100,
+                    None,
+                    false,
+                    &mut Environment::default()
+                )
+                .is_err()
             );
         }
         assert_eq!(
@@ -312,6 +381,7 @@ mod tests {
                 &json!({"at":1100,"timeout":true}),
                 100,
                 None,
+                false,
                 &mut Environment::default()
             )
             .unwrap(),

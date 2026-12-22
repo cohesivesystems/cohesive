@@ -634,8 +634,12 @@ private def transfers : Effect → Except String (List Continuation)
     let mut contracts := [ref]
     for b in branches do
       let some output := b.next.output | throw "missing response binding"
-      if b.caseId.trimAscii.isEmpty || b.reply?.isNone || b.onCancellation.isSome ||
-          contracts.contains output.schema then throw "invalid typed response"
+      if b.caseId.trimAscii.isEmpty || b.reply?.isNone || contracts.contains output.schema then
+        throw "invalid typed response"
+      if branches.any (·.onCancellation.isSome) then
+        let some cancel := b.onCancellation | throw "missing request cancellation route"
+        unless cancel.output == b.next.output && cancel.target != b.next.target do
+          throw "expected distinct cancellation route with identical result binding"
       contracts := output.schema :: contracts
     return expired :: (← outcomes branches)
   | .request ref _ settled site branches => do

@@ -686,6 +686,17 @@ structure Handler (i : Shape) (r : EnumSchema) (α : Type) where
   choice : ReplyCase
   /-- Branch-local symbolic response. -/
   run : ResultRef choice.row → Script i r α
+  /-- After cancellation, settle this exact response and finish outside the normal continuation. -/
+  cancel? : Option (ResultRef choice.row → Script i r (Case r)) := none
+
+/-- Specialize an optional receipt on each edge. Only the single declared
+result supplies a value. The timeout has no settlement at all. -/
+def settledHandlers (result : ReplyCase) (refusals : List ReplyCase)
+    (normal : Option (ResultRef result.row) → Script i r α)
+    (cancel : Option (ResultRef result.row) → Script i r (Case r)) : List (Handler i r α) :=
+  {choice := result, run := fun v => normal (some v), cancel? := some fun v => cancel (some v)} ::
+    refusals.map fun refusal =>
+      {choice := refusal, run := fun _ => normal none, cancel? := some fun _ => cancel none}
 
 -- Check both directions definitionally, including named protocol declarations.
 -- The linker separately rejects duplicate contracts and outcome identities.
@@ -712,8 +723,12 @@ def exchange (spec : Protocol) (destination : Option (Path i text))
       let name := branch ++ "_result"
       let next ← edge ((h.run ⟨name⟩).lower k) branch
       let response := h.choice.lower
-      pure ({caseId := response.outcome, reply? := some response.payload,
-             next := {next with output := some ⟨name, response.contract⟩}} : Outcome)
+      let output := some (⟨name, response.contract⟩ : IR.Process.Binding)
+      let onCancellation ← h.cancel?.mapM fun cancel => do
+        let route ← edge ((cancel ⟨name⟩).lower finish) (branch ++ "_cancel")
+        pure {route with output}
+      pure ({caseId := response.outcome, reply? := some response.payload, onCancellation,
+             next := {next with output}} : Outcome)
     let fields := (((Wire.nestedFields spec.row).run {}).toOption.get spec.valid).1
     let target := destination.map fun p => ({fields := p.segments} : ValuePath)
     return (label, .effect (.exchange spec.contract target fields args ms expired outcomes))⟩
