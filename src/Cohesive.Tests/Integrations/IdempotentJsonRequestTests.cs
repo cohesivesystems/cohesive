@@ -70,6 +70,93 @@ public sealed class IdempotentJsonRequestTests
         }
     }
 
+    sealed class Charges : IProviderSpendLedger
+    {
+        public bool Full;
+        public readonly List<(string Resource, long Price)> Holds = [];
+        public readonly List<string> Credits = [];
+
+        public ValueTask<bool> TryHoldAsync(string resource, string key, long price, long period,
+            ProviderAllowance allowance, CancellationToken ct)
+        {
+            Holds.Add((resource, price));
+            return ValueTask.FromResult(!Full);
+        }
+
+        public ValueTask RefuseAsync(string resource, string key, CancellationToken ct)
+        {
+            Credits.Add(resource);
+            return ValueTask.CompletedTask;
+        }
+    }
+
+    [Fact]
+    public async Task SharedSlotsAreLocalToTheResourceAndReleasedOnCancellation()
+    {
+        using var f = new Accounts();
+        var a = f.Providers.Select("a");
+        var b = f.Providers.Select("b");
+        var c = f.Providers.Select("c");
+        var policy = new ProviderAllowance(2, 1, 20);
+        var ledger = new Charges();
+        var gates = new ProviderAdmission(ledger, () => 1, (a, "shared", policy), (b, "shared", policy), (c, "other", policy));
+        Assert.Throws<ArgumentException>(() => new ProviderAdmission(ledger, () => 1,
+            (a, "shared", policy), (b, "shared", new(2, 2, 20))));
+        using (var first = await gates.EnterAsync(a, "first", 1, default))
+        {
+            Assert.NotNull(first);
+            Assert.Null(await gates.EnterAsync(b, "another", 1, default));
+            using var other = await gates.EnterAsync(c, "independent", 1, default);
+            Assert.NotNull(other);
+            Assert.Equal(2, ledger.Holds.Count);
+        }
+        using var stop = new CancellationTokenSource();
+        stop.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(async () =>
+            await gates.EnterAsync(b, "cancelled", 1, stop.Token));
+        using var retry = await gates.EnterAsync(b, "another", 1, default);
+        Assert.NotNull(retry);
+    }
+
+    [Fact]
+    public async Task DeferralAndAmbiguityKeepTheWinnerAndOnlyProvenRefusalCreditsSpend()
+    {
+        using var f = new Accounts();
+        var a = f.Providers.Select("a");
+        var b = f.Providers.Select("b");
+        var ledger = new Charges();
+        var period = 0;
+        var quote = new Partner(false).Reserve.SingleAttempt(TimeSpan.FromSeconds(2));
+        var round = new ProviderQuoteRound<Intent,Receipt>(TimeSpan.FromSeconds(1), (_, reply) => int.Parse(reply.Reference),
+            (a, quote.BindSingleAttempt((_, _) => Task.FromResult(new Receipt("10")))),
+            (b, quote.BindSingleAttempt((_, _) => Task.FromResult(new Receipt("15")))));
+        Assert.Throws<ArgumentException>(() => round.WithLimits(new(ledger, () => period, (a, "first", new(1, 1, 20)))));
+        var limited = round.WithLimits(new(ledger, () => period, (a, "first", new(1, 1, 20)), (b, "second", new(1, 1, 20))));
+        Task<ProviderFallbackStep<string>> Step(string? progress) =>
+            limited.AdvanceAsync(f.Fallback, "quote1:" + f.Plan, new("x"), progress, ok => ok.Identity, _ => "no", () => "none");
+        var choice = Assert.IsType<ProviderFallbackStep<string>.Continue>(await Step(null));
+        Assert.IsType<ProviderFallbackStep<string>.Deferred>(await Step(choice.Checkpoint));
+        Assert.Empty(ledger.Holds);
+        period++;
+        ledger.Full = true;
+        Assert.IsType<ProviderFallbackStep<string>.Deferred>(await Step(choice.Checkpoint));
+        Assert.Empty(f.Calls);
+        ledger.Full = false;
+        f.Replies.Enqueue(() => throw new HttpRequestException());
+        await Assert.ThrowsAsync<HttpRequestException>(() => Step(choice.Checkpoint));
+        f.Refuse("wrong");
+        await Assert.ThrowsAsync<System.Text.Json.JsonException>(() => Step(choice.Checkpoint));
+        Assert.Empty(ledger.Credits);
+        f.Refuse();
+        var next = Assert.IsType<ProviderFallbackStep<string>.Continue>(await Step(choice.Checkpoint));
+        Assert.Equal(["first"], ledger.Credits);
+        f.Replies.Enqueue(() => new(HttpStatusCode.OK) { Content = JsonContent.Create(new Receipt("ok")) });
+        Assert.IsType<ProviderFallbackStep<string>.Complete>(await Step(next.Checkpoint));
+        Assert.Equal(["a/GET", "a/GET", "a/GET", "b/GET"], f.Calls);
+        Assert.All(ledger.Holds.Take(4), charge => Assert.Equal(("first", 10L), charge));
+        Assert.Equal(("second", 15L), ledger.Holds.Last());
+    }
+
     [Fact]
     public async Task CompareAllEligibleAccountsAndResumeAfterARefusalWithoutRequoting()
     {

@@ -222,6 +222,25 @@ The same fenced progress column stores the chosen offers and any subsequent
 refusals. No extra table or worker is needed. Keep retained provider bindings
 available across upgrades. Protect stored prices like other business data.
 
+### Durable provider limits
+
+Create a `PostgresProviderSpendLedger` with the primary data source and await
+`ledger.MigrateAsync(ct)` before starting delivery. Pass it to
+[ProviderAdmission](../../Cohesive.Integrations/README.md#bound-priced-delivery-by-account).
+The ledger serializes new charges against one current balance per resource.
+It retains one debit per resource and wire key across periods and restarts.
+No connection is held during provider I/O. A refusal credits only its own
+period and can be replayed. Keep the debit table private and retain rows for
+the entire retry horizon. There is no automatic pruning.
+
+Quota and spend are shared through PostgreSQL. Concurrency is per admission
+instance. If running several hosts, divide the concurrency budget among them
+or use a single active host. This does not bound server work after a disconnect.
+Deferred claims use the existing retry schedule. Set MaximumRetryDelay to a
+bounded value at least as large as RetryAfter when prompt refill matters.
+A stale clock cannot reopen an old period. An incompatible policy or changed
+price raises an error and can park the affected delivery.
+
 ### Delivery preflight
 
 Use `RequireAll` inside `DeliverFrom` when one worker owns every request in an integration.

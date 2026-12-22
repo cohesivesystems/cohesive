@@ -133,7 +133,7 @@ internal sealed class DeliveryFault(DeliveryParkReason reason) : InvalidOperatio
 internal sealed record DeliveryRoute(string Predicate, string Key, bool Fallback,
     Func<EntitySnapshot, string, string?, CancellationToken, Task<DeliveryResult>> Deliver);
 
-internal readonly record struct DeliveryResult(bool Recorded, string? Checkpoint = null);
+internal readonly record struct DeliveryResult(bool Recorded, string? Checkpoint = null, bool Deferred = false);
 
 /// <summary>Physical bindings between declared keyed requests and existing receipt transitions.</summary>
 public sealed class PostgresDeliveryRoutes<TEntity> where TEntity : class
@@ -367,6 +367,8 @@ public sealed class PostgresDeliveryRoutes<TEntity> where TEntity : class
             if (!fallback && checkpoint != null)
                 throw new DeliveryFault(DeliveryParkReason.OutstandingKeyChanged);
             var step = await execute(providerKey, payload, checkpoint, timeout.Token).ConfigureAwait(false);
+            if (step is ProviderFallbackStep<TResponse>.Deferred)
+                return new(false, Deferred: true);
             if (step is ProviderFallbackStep<TResponse>.Continue progress)
                 return new(false, progress.Checkpoint);
             var response = ((ProviderFallbackStep<TResponse>.Complete)step).Decision;
