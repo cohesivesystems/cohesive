@@ -47,13 +47,13 @@ commit boundary and retries delivery. There is no distributed atomic commit.
 | Publication and checkpoints | [Synchronization](../src/Cohesive.Storage/Materialization/MaterializationSynchronizationExecution.cs) | [Guarantees](Cohesive/Relations/Publication.lean) | [Store](../rust/src/host/publication.rs) | [Crash suite](../rust/examples/subscriptions.py) | Verify atomic visibility of outputs and progress. External serving cutover requires its own test. |
 | Data import | [Ingestion](../src/Cohesive.Integrations/IngestionDefinition.cs), [Backfill](../src/Cohesive.Examples/Integrations/HistoricalBackfillExamples.cs) | [Mapping](Cohesive/Storage.lean) | [PostgreSQL](../rust/src/host/postgres/import.rs) | [Imports](../rust/examples/fulfillment/imports.py) | Test transition invocation and batch rollback separately from file delivery. |
 | Migration and backfill | [Mapping](../src/Cohesive.Relations/Migrations/SchemaMapping.cs), [Run](../src/Cohesive.Storage/Materialization/MigrationRun.cs) | [Mapping](Cohesive/Relations/Migration.lean) | [Backfill](../rust/src/host/postgres/backfill.rs) | [Migration](../rust/examples/migration.py) | Compare restart, key collisions and cutover per source and destination pair. |
-| Workflow control | [Nodes](../src/Cohesive.Processes/IR/ProcessNodes.cs) | [Effects](Cohesive/Portable/Process.lean) | [Compiler](../rust/src/plan/application/process.rs) | [Node matrix](design/ProcessParity.md) | Check each node in its declared execution profile. A portable node alone gives no recovery guarantee. |
+| Workflow control | [Nodes](../src/Cohesive.Processes/IR/ProcessNodes.cs) | [Effects](Cohesive/Portable/Process.lean) | [Compiler](../rust/src/plan/application/process.rs) | [Node matrix](design/ProcessParity.md), [C# reference](../src/Cohesive.Tests/ExecutionKernel/ProcessReferenceInterpreterTests.cs) | Check each node in its declared execution profile. A portable node alone gives no recovery guarantee. |
 | Durable activation | [Interpreter](../src/Cohesive.Processes/Execution/ProcessReferenceInterpreter.cs) | [Workflow](Cohesive/Portable/WorkflowIR.lean) | [PostgreSQL](../rust/src/host/postgres/recovery.rs) | [Recovery](../rust/src/host/postgres/recovery_tests.rs) | Check durable results, cancellation, child ownership, retry and replay after each commit. |
-| Atomic scopes and sagas | [Nodes](../src/Cohesive.Processes/IR/ProcessNodes.cs) | [Script](Cohesive/Portable/Script.lean) | [Scopes](../rust/src/host/postgres/atomic.rs) | [Scopes](../rust/examples/fulfillment/scopes.py), [Mixed](../rust/examples/mixed_saga.py) | Separate local rollback from compensation across authorities. Verify partial failure and retry. |
-| Channels and flows | [Realization](../src/Cohesive/Execution/ChannelRealization.cs) | [Flows](Cohesive/Portable/RelationalFlow.lean) | [PostgreSQL](../rust/src/host/postgres/flows.rs) | [Delivery](Tests/ChannelExecution.lean) | Check duplicate delivery, ordering and settlement independently for each transport. |
+| Atomic scopes and sagas | [Nodes](../src/Cohesive.Processes/IR/ProcessNodes.cs) | [Script](Cohesive/Portable/Script.lean) | [Scopes](../rust/src/host/postgres/atomic.rs) | [C# compensation](../src/Cohesive.Tests/ExecutionKernel/ParallelCompensationTests.cs), [Scopes](../rust/examples/fulfillment/scopes.py), [Mixed](../rust/examples/mixed_saga.py) | Separate local rollback from compensation across authorities. Verify partial failure and retry. |
+| Channels and flows | [Realization](../src/Cohesive/Execution/ChannelRealization.cs) | [Flows](Cohesive/Portable/RelationalFlow.lean) | [PostgreSQL](../rust/src/host/postgres/flows.rs) | [Delivery](Tests/ChannelExecution.lean), [C# signals](../src/Cohesive.Tests/ExecutionKernel/ProcessControlSignalTests.cs) | Check duplicate delivery, ordering and settlement independently for each transport. |
 | State and windows | [Interaction](../src/Cohesive/Execution/InteractionContracts.cs) | [Computation](Cohesive/Portable/RowComputation.lean) | [Windows](../rust/src/host/postgres/windows.rs) | [Time](Tests/EventWindows.lean) | Lean extension. Check late data, watermark advancement and eviction across restart. |
 | Protocol participants | [Channels](../src/Cohesive/Execution/ChannelDefinitions.cs) | [Projection](Cohesive/Protocol/Execution.lean) | [Participants](../rust/src/host/postgres/participant.rs) | [Roles](../rust/examples/protocol.py) | Lean extension. Verify deadlines, stale messages and participant recovery on SQLite and PostgreSQL. |
-| Workflow conversations | [Interpreter](../src/Cohesive.Processes/Execution/ProcessReferenceInterpreter.cs) | [Bindings](Cohesive/Protocol/Reaction.lean) | [Publication](../rust/src/host/postgres/selection.rs) | [Turns](Tests/ParticipantTurns.lean), [HTTP](../rust/examples/external_channels.py) | Match the exact reply port and registration. Roll back the workflow and participant together on publication failure. |
+| Workflow conversations | [Interpreter](../src/Cohesive.Processes/Execution/ProcessReferenceInterpreter.cs) | [Bindings](Cohesive/Protocol/Reaction.lean) | [Publication](../rust/src/host/postgres/selection.rs) | [C# crash cases](../src/Cohesive.Tests/ExecutionKernel/ChannelAtomicAndRequestReplyCutConformanceTests.cs), [Turns](Tests/ParticipantTurns.lean), [HTTP](../rust/examples/external_channels.py) | Match the exact reply port and registration. Roll back the workflow and participant together on publication failure. |
 | Storage and partitioning | [Binding](../src/Cohesive.Storage/IEntityStorageBinding.cs) | [Storage](Cohesive/Storage.lean) | [Keys](../rust/src/host/postgres/partition.rs) | [Storage](Examples/Proofs/Storage.lean) | Check key layout, identity and concurrency against the selected physical store. |
 | Infrastructure | [Infra](../src/Cohesive.Infra/README.md) | [Evidence](Cohesive/Realization.lean) | [Check](../rust/src/host/postgres/qualification.rs) | [Drift](../rust/examples/fulfillment/check.py) | Separate compiled assumptions from live schema and durability checks. Provisioning remains target specific. |
 | Assurance | [Claims](../src/Cohesive.Assurance/Claim.cs) | [SMT](Cohesive/Verification/SMT.lean) | [Admission](../rust/src/plan/frame.rs) | [Replay](Tests/SMT.lean) | Rust trusts the artifact producer. It checks the frame and admitted plan without rechecking Lean proofs. |
@@ -86,6 +86,19 @@ from the repository root with .NET 10 and Z3 installed.
 
 ```sh
 (cd lean && lake build && dotnet build Bridge -m:1 && bash Tests/Bridge.sh)
+```
+
+Run the focused C# process checks separately. They exercise related behavior
+on the C# side. Only the activation bridge above compares the two interpreters
+on shared inputs.
+
+```sh
+cases='FullyQualifiedName~ExecutionKernel.ProcessReference'
+cases="$cases|FullyQualifiedName~ExecutionKernel.ProcessControlSignalTests"
+cases="$cases|FullyQualifiedName~ExecutionKernel.ChannelAtomicAndRequestReplyCutConformanceTests"
+cases="$cases|FullyQualifiedName~ExecutionKernel.ParallelCompensationTests.ReceiptOrderDoesNotChangeDependencies"
+cases="$cases|FullyQualifiedName~ExecutionKernel.ParallelCompensationTests.ResumeAfterEachNativeCycle"
+dotnet test src/Cohesive.Tests/Cohesive.Tests.csproj --filter "$cases"
 ```
 
 For live evidence, build with `cd lean && lake build` and return to the repository

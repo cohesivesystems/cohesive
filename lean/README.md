@@ -719,13 +719,16 @@ comparisons. The registered declaration supplies the source location.
 | Lean authoring and inspection | Receipt and result bindings, request outcomes and compensation scopes, events, signals, scheduled forks and joins, interaction waits, timers, replies and durable cuts |
 | Unix journal for partitioned loops | Local child workflows, durable cuts, timers, payload-free signals with deadlines and exact registration retries |
 | Lean authoring and inspection | General child processes, partition work, cross-activation recurrence, recovery and cancellation finalizers |
+| Durable PostgreSQL workflows | Typed requests, signals, replies, bounded children and recurrence, receipt groups and cancellation within the [recovery profiles](../rust/RECOVERY.md) |
+| Protocol participants | [Repeated exchanges](Examples/TenderRounds.lean) through addressed workflow waits, local atomic publication and retry across independently deployed roles |
 
 To inspect generated continuations, run `lake build Examples.Proofs.Workflow`,
 import that module
 and evaluate `Shipping.scheduled.processModels`. The
 [adapter instructions](Cohesive/Portable/Process.lean) carry explicit
-contract references and binding paths. The HTTP and JSON Lines host
-rejects an application that requires a scheduler.
+contract references and binding paths. The in-memory HTTP and JSON Lines host
+rejects an application that requires a scheduler. See the [process comparison](design/ProcessParity.md)
+for the supported combinations of effects, child workflows and recovery.
 
 The [schedule compiler](Cohesive/Portable/Schedule.lean) consumes the same
 typed definition via `Workflow.lowerStandalone` and admits one bounded

@@ -68,7 +68,12 @@ and checks the live test inventory against the Rust recovery suite. Run with
   checks request and reply ports. The shared channel driver commits local
   handoffs. A successful send means the destination buffered the message.
   The receiving process arbitrates the winner separately. Local requests
-  also match the complete response family. Cross-store transport remains open.
+  also match the complete response family. Compare `live_workflow_channel`
+  against C# signal identity and stale-attempt cases, and `live_typed_exchange`
+  against C# request admission and settlement crash cases. The
+  [platform matrix](../PARITY.md) links the suites. General workflow handoffs
+  across independent stores remain open. Protocol participants have a separate
+  HTTP path with explicit peer routing.
 
 * [DurableExchange](../Examples/DurableExchange.lean) follows the C# request
   model for evaluated payloads, exact terminal identities and branch-local
