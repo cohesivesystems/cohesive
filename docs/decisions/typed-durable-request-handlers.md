@@ -119,3 +119,30 @@ explicit equivalent admission boundary. The option does not cache requests, auth
 The implementation reuses the existing typed adapter and exact capability catalog. A second metadata catalog or
 application-local capability mirror was rejected because it could drift from the executable registration. This
 change is a prerequisite for Ari host separation, not evidence that Ari's ML settings can already be removed.
+
+## Reconciliation after restoring an older checkpoint
+
+A pending Request can have an external effect if replication lost its entire attempt history.
+The recovery host must fence the former writer, suspend normal processing and retain the affected
+instance and emission IDs outside the database being restored. For each affected pending Request
+with a declared reconciliation target, call the following before releasing workers.
+
+```csharp
+var result = await runtime.RequireInitialReconciliationAsync(context, plan, instanceId, emissionId);
+if (result.Disposition is not (ProcessDurableRuntimeDisposition.Applied or ProcessDurableRuntimeDisposition.Replayed)
+    || result.Operation?.Status != DurableOperationStatus.ReconciliationRequired)
+    throw new InvalidOperationException("Keep this instance quarantined.");
+```
+
+The store commits a fenced recovery attempt and requirement together. A host crash before confirmation
+requires repeating the instruction. A worker crash after confirmation leaves ordinary replacement
+workers on the reconciliation path. A second database rollback can lose the marker too, so repeat the
+failover procedure on every restore. Upgrade all readers before opting in. Older readers cannot decode
+the new `HistoryLoss` failure phase. No operation is selected automatically.
+
+The recovery attempt has no dispatch timestamp and consumes no physical dispatch budget. Its identity
+does not prove anything about a lost invocation. A handler seeing `HistoryLoss` must verify the effect
+by stable business identity. Return the original receipt on a match or unresolved evidence on uncertainty.
+Only authoritative proof of absence with protection against concurrent submission justifies
+`ConfirmedNotExecuted`. The authored retry and unresolved-outcome policies still apply. Missing adapter
+support blocks reconciliation. This cannot recover a lost Request identity or guarantee exactly-once delivery.

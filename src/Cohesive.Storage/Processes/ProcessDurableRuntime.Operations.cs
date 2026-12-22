@@ -15,6 +15,55 @@ public sealed partial class ProcessDurableRuntime
 
     internal int RegisteredOperationGateLeaseCount => operationGates.RegisteredLeaseCount;
 
+    /// <summary>Require reconciliation before the first dispatch of a restored pending Request.</summary>
+    /// <remarks>
+    /// Fence the previous writer and hold ordinary workers until this checkpoint is confirmed.
+    /// Retain the affected identities outside the restored store until then. No adapter is invoked.
+    /// Subsequent workers use the normal reconciliation path, even without the original host instruction.
+    /// </remarks>
+    public async Task<ProcessDurableOperationResult> RequireInitialReconciliationAsync(
+        OperationContext context,
+        CompiledProcessPlan plan,
+        ProcessInstanceId instanceId,
+        EmissionId operationId)
+    {
+        ArgumentNullException.ThrowIfNull(context);
+        ArgumentNullException.ThrowIfNull(plan);
+        RequireInstance(instanceId);
+        ArgumentException.ThrowIfNullOrWhiteSpace(operationId.Value, nameof(operationId));
+        context.ThrowIfCancellationRequested();
+        var diagnostics = ValidateCapabilities(plan);
+        if (!diagnostics.IsEmpty)
+            return new(ProcessDurableRuntimeDisposition.Incompatible, diagnostics: diagnostics);
+
+        using var operationGate = await operationGates.AcquireAsync(
+            (instanceId, operationId), context.CancellationToken).ConfigureAwait(false);
+        using var gate = await instanceGates.AcquireAsync(instanceId, context.CancellationToken).ConfigureAwait(false);
+        var acquired = await AcquireOperationWorkerAsync(context, plan, instanceId, operationId).ConfigureAwait(false);
+        if (acquired.Failure is not null)
+            return acquired.Failure;
+        var snapshot = acquired.Snapshot ?? throw new InvalidOperationException("Missing owned operation snapshot.");
+        var operation = FindOperation(snapshot.Checkpoint, operationId)
+            ?? throw new InvalidOperationException("Missing owned operation.");
+        if (operation.Status == DurableOperationStatus.ReconciliationRequired
+            && operation.CurrentAttempt?.Failure?.Phase == DurableOperationFailurePhase.HistoryLoss)
+            return CurrentOperationResult(ProcessDurableRuntimeDisposition.Replayed, snapshot, operation, null);
+        if (operation.Status != DurableOperationStatus.Pending || !HasOpenOriginAttempt(snapshot.Checkpoint, operation))
+            return new(ProcessDurableRuntimeDisposition.Rejected, snapshot, operation,
+                diagnostics: [OperationBlocked("Initial reconciliation requires an open pending Request.")]);
+        if (operation.Binding.ReconciliationTarget is null)
+            return AdapterIncompatible(snapshot, operation, "The Request has no declared reconciliation target.");
+        var now = context.UtcNow;
+        if (HasElapsedDeadline(operation, now))
+            return DeadlineBlockedResult(snapshot, operation, null);
+
+        var executor = new DurableOperationReferenceExecutor(plan.ValidationContext.InteractionContracts
+            ?? throw new InvalidOperationException("A durable Request requires the compiled interaction catalog."));
+        var guarded = executor.RequireInitialReconciliation(operation,
+            ProcessDurableRuntimeIdentities.OperationAttempt(operationId, 1), options.WorkerId, now);
+        return await CommitOperationCutAsync(context, plan, snapshot, guarded).ConfigureAwait(false);
+    }
+
     /// <summary>Advances one retained durable Request through all currently safe physical stages.</summary>
     /// <param name="context">Explicit cancellation, clock, identity, and tracing context.</param>
     /// <param name="plan">Exact compiled Process definition selected for restore validation.</param>
