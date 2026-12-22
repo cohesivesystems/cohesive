@@ -19,20 +19,20 @@ def inspect : Workflow.Request where
   accepted := "accepted"
   refused := "refused"
 
-def policy : IR.Process.Recurrence where
+def policy (item : Workflow.Input Input) : IR.Process.Recurrence where
   continueWhen := {binding := "reserved"}
   progress := {binding := "remaining"}
   progressContract := ⟨"inspection/units", 1⟩
   maxOccurrences := 4
   maxUnchanged := 0
   state := some {
-    initial := {fields := ["priorTicket"]}
+    initial := policyField% item.priorTicket
     next := {binding := "ticket"}
     output := ⟨"lastTicket", inspect.receipt⟩ }
 
 def reserve : Workflow Input Result :=
   workflow "inspection/reserve" 1 fun item => do
-    iterate acrossActivations policy exhausted .exhausted stalled .stalled do
+    iterate acrossActivations (policy item) exhausted .exhausted stalled .stalled do
       capture remaining := available from exists stockSummary(item.sku) else .missing
       capture ticket := request inspect else fail .declined
       capture reserved := applied from call takeStock(item.sku) { quantity := 1 } else .missing

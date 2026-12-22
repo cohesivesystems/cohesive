@@ -25,15 +25,15 @@ def inspect : Workflow.Request where
   accepted := "accepted"
   refused := "refused"
 
-def reserve (name : String) (failure : IR.Process.PartitionFailure) : Workflow Input Result :=
-  Workflow.Script.workflowOf name 1 location% do
+def reserve (name : String) (policy : IR.Process.PartitionFailure) : Workflow Input Result :=
+  workflow name 1 fun _ => do
     let response ← requestRecord inspect Reply else fail .refused
-    Workflow.Script.forEachPartition (collection% response.lines) (path% id) reserveLine
-      (.field (path% line)) (ChildResult.member "reserved") (ChildResult.member "unavailable")
-      { maximumItems := 8, maximumStartsPerActivation := 2, maximumParallelism := 2,
-        capacityDomains := [("east", 1), ("west", 1)] }
-      failure (Result.member "declined") (some (path% warehouse))
-    return Result.member "complete"
+    forEachPartition entry in response.lines by entry.id capacity entry.warehouse
+      call reserveLine(entry.line) returns .reserved fails .unavailable
+      limits { maximumItems := 8, maximumStartsPerActivation := 2, maximumParallelism := 2,
+               capacityDomains := [("east", 1), ("west", 1)] }
+      failure policy else .declined
+    return .complete
 
 /-- Each reservation waits for its own approval. Only the confirmed
 continuation may issue the command. -/
@@ -50,15 +50,15 @@ def approve : Workflow Approval ChildResult :=
 
 def owned := { approve with durability := .required }
 def reviewRequest := { inspect with contract := ⟨"partitions/review", 1⟩ }
-def review (name : String) (failure : IR.Process.PartitionFailure) : Workflow Input Result :=
-  Workflow.Script.workflowOf name 1 location% do
+def review (name : String) (policy : IR.Process.PartitionFailure) : Workflow Input Result :=
+  workflow name 1 fun _ => do
     let response ← requestRecord reviewRequest
       ApprovalReply else fail .refused
-    Workflow.Script.forEachPartition (collection% response.lines) (path% id) owned
-      (.field (path% line)) (ChildResult.member "reserved") (ChildResult.member "unavailable")
-      { maximumItems := 8, maximumStartsPerActivation := 2, maximumParallelism := 2 }
-      failure (Result.member "declined")
-    return Result.member "complete"
+    forEachPartition entry in response.lines by entry.id
+      call owned(entry.line) returns .reserved fails .unavailable
+      limits { maximumItems := 8, maximumStartsPerActivation := 2, maximumParallelism := 2 }
+      failure policy else .declined
+    return .complete
 
 def cleanup : IR.Process.Child where
   process := ⟨"partitions/cleanup", 1⟩

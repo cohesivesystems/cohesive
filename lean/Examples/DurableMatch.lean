@@ -10,19 +10,22 @@ def Result := enum "approval/result" 1 { approved => "Approved", expired => "Exp
 def confirmed : IR.Process.Ref := ⟨"approval/confirmed", 1⟩
 
 def Notice := shape { valid : flag, approved : flag }
-open Workflow.Script
+
+def denied : IR.Process.Ref := ⟨"approval/denied", 1⟩
 
 def process : Workflow Input Result :=
-  workflowOf "approval/window" 2 location% do
-    awaitMatch {retentionMs := 60000} [
-      onSignal "approve" 5 confirmed Notice (fun notice => do
-        Workflow.Script.requireBound (notice.select (path% approved)) (Result.member "expired")
-        return Result.member "approved")
-        (.payload (path% valid)),
-      onSignal "deny" 5 ⟨"approval/denied", 1⟩ Notice (fun _ => pure (Result.member "expired"))
-        (.input (path% eligible)),
-      onTimer "close" 6 (path% dueAt) (pure (Result.member "expired")),
-      onTimer "review" 2 (path% opensAt) (pure (Result.member "expired"))]
+  workflow "approval/window" 2 fun input => do
+    awaitMatch retainMs 60000 {
+      onSignal "approve" confirmed as notice : Notice priority 5 when notice.valid => do
+        requireBound notice.approved else .expired
+        return .approved
+      onSignal "deny" denied as _notice : Notice priority 5 when input.eligible => do
+        return .expired
+      onTimer "close" input.dueAt priority 6 => do
+        return .expired
+      onTimer "review" input.opensAt priority 2 => do
+        return .expired
+    }
 
 def durable := { process with durability := .required }
 def api : Api where

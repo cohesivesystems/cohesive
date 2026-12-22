@@ -27,10 +27,10 @@ does not imply execution of its general effect form.
 | Fail | abort, fail | Failure | Failure exit | Serial failure, saga_tests |
 | Request | request, requestRecord | Schedule for receipt-only calls | Scoped two-case serial request with optional public reply | live_serial_effects, live_structured_reply |
 | EmitEvent | emit, emitEvent | Schedule | Bound receipt publication | Outbox and shipping journal, live_serial_effects |
-| SendSignal | Script.sendSignal | Typed message ports | Serial handoff to an open local signal registration | PostgreSQL live_workflow_channel |
+| SendSignal | sendSignal | Typed message ports | Serial handoff to an open local signal registration | PostgreSQL live_workflow_channel |
 | AwaitMatch | await, awaitMatch | awaitWinner, resumeWait, schedule | Bounded typed signals, requests and timers in serial workflows, simple child waits | PostgreSQL live_await_match, live_serial_waits and ChildWait |
 | Timer | sleepUntil, timer | resumeWait | Direct input deadline | PostgreSQL timer and child waits, live_serial_waits |
-| Reply | onRequest, replyWith, reply | Path validation | One typed terminal reply per winning request in a serial workflow | PostgreSQL live_inbound_requests |
+| Reply | onRequest, ticket.reply, replyWith | Path validation | One typed terminal reply per winning request in a serial workflow | PostgreSQL live_inbound_requests |
 | DurableCut | checkpoint, durableCut | Child wait | Child checkpoint | Child journal, ChildWait |
 | Fork | parallel task groups or scheduled fork | Body and schedule | Structured tasks and shipping | PostgreSQL rounds, live_durable_joins |
 | Join | all, any, required or scheduled join | Body and schedule | Structured quorum and shipping | Round replay, live_durable_joins |

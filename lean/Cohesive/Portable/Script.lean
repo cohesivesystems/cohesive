@@ -29,6 +29,11 @@ instance : InScope i (Focus i row) := ⟨Path.next⟩
 def Input.field (_ : Input i) (path : Path i k) [InScope i scope] : Path scope k :=
   InScope.lift path
 
+/-- Retain a direct scalar input as a recurrence operand without computing a new value. -/
+def Input.policyField (_ : Input i) (p : Path i (.scalar k))
+    (direct : p.directName.isSome := by rfl) : PolicyValue :=
+  {fields := [p.directName.get direct]}
+
 /-- A symbolic occurrence, distinct from the workflow request even for equal shapes. -/
 structure Item (i row : Shape) where
   private mk ::
@@ -581,6 +586,11 @@ def replyWith {responses : List ReplyCase} (ticket : ReplyTo responses) (choice 
     (value : ResultRef choice.row) (_ : choice ∈ responses := by simp) :
     Script i r Unit :=
   step (.reply choice.contract ticket.name {binding := value.name})
+
+/-- Discharge this particular request using a declared case and its typed record. -/
+def ReplyTo.reply {responses : List ReplyCase} (ticket : ReplyTo responses) (choice : ReplyCase)
+    (value : ResultRef choice.row) (member : choice ∈ responses := by simp) : Script i r Unit :=
+  replyWith ticket choice value member
 
 /-- Send a bound record to the exact registration carried in the workflow input. -/
 def sendSignal (contract : Ref) (registration : Path i text) (value : ResultRef row)
