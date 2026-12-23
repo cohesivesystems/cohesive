@@ -12,11 +12,28 @@ private def accepts (change : PagePublication → PagePublication) : Bool :=
   d.assurance.toOption.isSome
 
 #guard accepts id
-#guard !accepts fun p => { p with endpoint := "absent" }
+#guard !accepts fun p => { p with endpoint? := some "absent" }
 #guard !accepts fun p => { p with alias := "all,*" }
 #guard !accepts fun p => { p with column := "priority" }
 #guard !accepts fun p => { p with items := p.column }
 #guard !accepts fun p => { p with maxKeys := 0 }
-#guard !accepts fun p => { p with control := "/locations/A/pick-list" }
-#guard !accepts fun p => { p with control := "/picking-imports/archive-01" }
+#guard !accepts fun p => { p with control? := some "/locations/A/pick-list" }
+#guard !accepts fun p => { p with control? := some "/picking-imports/archive-01" }
+#guard (worker Remainder.deployment).assurance.isOk
+#guard (served (extend Remainder.deployment)).assurance.isOk
+#guard !(worker Remainder.deployment).application.checkLinks.isOk
+#guard !accepts fun p => { p with endpoint? := none }
+#guard !accepts fun p => { p with computation? := some allEligible }
+#guard !accepts fun p => { p with computation? := some (.ordered "invalid" 0 page) }
+#guard !accepts fun p => { p with computation? := some (.ordered "changed" 1 ({ page with take? := some 49 } : Cohesive.Portable.OrderedView pickList)) }
+#guard !accepts fun p => { p with computation? := some (.ordered "changed" 1 page { maxBytes := 100 }) }
+#guard !accepts fun p => { p with computation? := some (.ordered "changed" 1 page { maxRows := 1 }) }
+
+-- The worker must link the authored definition, even without an HTTP reader.
+open Cohesive.Portable
+open scoped Cohesive.RelationSyntax
+private def unrelated := CatalogQuery.mk "warehouse/eligible" 1 location% site
+#guard !(let d := worker Remainder.deployment
+         { d with application := { d.application with queries := [unrelated] } } : Deployment).assurance.isOk
+
 end Picking

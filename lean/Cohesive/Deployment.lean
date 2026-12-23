@@ -1,3 +1,4 @@
+import Cohesive.Relations.Keyed
 import Cohesive.Protocol.Reaction
 import Cohesive.Publication
 import Cohesive.Backfill
@@ -198,12 +199,13 @@ def readScaled (entity : Entity s) (table : String) (keys : List (Path s.shape t
     (field : Path s.shape integer) (precise : String) (factor : Nat) : ReadTable :=
   { readTable entity table keys with scaled? := some ⟨field.directName.getD "", precise, factor⟩ }
 
-/-- Publish one ordered HTTP collection per distinct source value. This profile
-requires an exclusively owned alias and a bounded lifetime set of text keys.
-An absent key denotes the empty page. -/
-structure PagePublication where
-  /-- Name of the existing GET view whose projection defines each document. -/
-  endpoint : String
+/-- Physical whole-result publication. The source enumerates keys. Serving the
+stored result through a compatible HTTP view is an independent opt-in. -/
+structure PagePublication (K : Type := KeyedMaterialization) where
+  /-- Optional reader. Legacy publications use this route as the definition too. -/
+  endpoint? : Option String
+  /-- One logical computation. Omitted only in legacy route-defined deployments. -/
+  computation? : Option K
   /-- Exact source contract enumerating the input keys. -/
   subject : IR.Ref
   /-- Stored direct text field of that source. Also the document key label. -/
@@ -214,8 +216,8 @@ structure PagePublication where
   connection : String
   /-- Exclusively owned read alias. -/
   alias : String
-  /-- Static start and status route. -/
-  control : String
+  /-- Optional operator start and status route. A headless worker starts explicitly. -/
+  control? : Option String
   /-- Maximum number of distinct keys ever enrolled, including retired keys. -/
   maxKeys : Nat
   deriving Lean.ToJson
@@ -223,7 +225,15 @@ structure PagePublication where
 /-- Tie key enumeration to a declared entity and a typed scalar selector. -/
 def publishPages (endpoint : String) (entity : Entity s) (key : Path s.shape text)
     (connection alias control : String) (items := "items") (maxKeys := 64) : PagePublication :=
-  ⟨endpoint, ⟨entity.id, entity.revision⟩, key.directName.getD "", items,
+  ⟨some endpoint, none, ⟨entity.id, entity.revision⟩, key.directName.getD "", items,
+    connection, alias, some control, maxKeys⟩
+
+/-- Store a complete result per source key. The optional endpoint must project
+the exact registered query with the same fields, ordering, prefix and budgets. -/
+def publishKeyed (computation : KeyedMaterialization) (entity : Entity s) (key : Path s.shape text)
+    (connection alias : String) (items := "items") (maxKeys := 64)
+    (serve : Option String := none) (control : Option String := none) : PagePublication :=
+  ⟨serve, some computation, ⟨entity.id, entity.revision⟩, key.directName.getD "", items,
     connection, alias, control, maxKeys⟩
 
 /-- An existing PostgreSQL subscriber already translates source events to
@@ -288,7 +298,8 @@ structure IncrementalPages where
 
 /-- One versioned composition. Source declarations retain typed storage bindings.
 Only a checked deployment projects them into host placements. -/
-structure Infrastructure (P : Type := Storage.Binding) (I : Type := Storage.Import) (B : Type := Backfill) (M : Type := ViewStore) where
+structure Infrastructure (P : Type := Storage.Binding) (I : Type := Storage.Import) (B : Type := Backfill) (M : Type := ViewStore)
+    (K : Type := KeyedMaterialization) where
   /-- Stable identity scoped by the operator. -/
   id : String
   /-- Positive exact revision of this composition. -/
@@ -304,7 +315,7 @@ structure Infrastructure (P : Type := Storage.Binding) (I : Type := Storage.Impo
   /-- Optional controlled writer on the coordinator, independent of document imports. -/
   backfill? : Option B := none
   /-- Optional online cutover of one bounded collection view to Elasticsearch. -/
-  pagePublication? : Option PagePublication := none
+  pagePublication? : Option (PagePublication K) := none
   /-- At most one external capture authority per source. -/
   outboxes? : Option (List (SourceBinding Outbox)) := none
   /-- Independently replayable occurrence collections. -/
@@ -418,7 +429,7 @@ def realize (app : Application) (infra : Infrastructure) (flows : List FlowBindi
     Deployment := ⟨app, infra, flows, none⟩
 
 /-- The coordinator also owns workflow identities when every entity is remote. -/
-def Infrastructure.coordinator? (i : Infrastructure P I B M) : Option Postgres :=
+def Infrastructure.coordinator? (i : Infrastructure P I B M K) : Option Postgres :=
   match i.resources.filterMap (fun | .postgres p => some p | _ => none) with
   | [p] => some p
   | _ => none
@@ -696,7 +707,7 @@ structure DeploymentSpec (M : Type) where
   /-- Versioned deployment protocol. -/
   profile : String
   /-- Binding and scoped acceptance. -/
-  infrastructure : Infrastructure Placement Storage.ImportPlan BackfillPlan MaterializedTable
+  infrastructure : Infrastructure Placement Storage.ImportPlan BackfillPlan MaterializedTable IR.KeyedPlan
   /-- Checked resource and rule for every entity obligation, in application order. -/
   witnesses : List Witness
   /-- Query contracts independent of placement. -/
@@ -712,6 +723,39 @@ structure DeploymentSpec (M : Type) where
   /-- Verified application model. -/
   program : M
   deriving Lean.ToJson
+
+-- Private consumers let the normal linker check the exact query contract
+-- without inventing a public endpoint for a worker-only deployment.
+private def Deployment.privateQueries (d : Deployment) : List Handler :=
+  match d.infrastructure.pagePublication?.bind (·.computation?) with
+  | some (.rows _ _ q _) => [.catalog q]
+  | some (.ordered _ _ view _) => [.catalog view.query]
+  | none => []
+
+-- A supplied route is only a reader. Resolve its contract separately from
+-- the computation and reject even same-shaped queries with different bodies.
+private def PagePublication.lower (p : PagePublication) (linked : IR.Application.Definition) :
+    Except String (PagePublication IR.KeyedPlan × IR.Query.Document) := do
+  if p.computation?.isNone && p.control?.isNone then throw "legacy publication requires control"
+  let reader ← p.endpoint?.mapM fun endpoint => do
+    let some (.view _ _ target policy) := linked.endpoints.find? (fun
+      | .view name .. => name == endpoint | _ => false) | throw "expected ordered GET view"
+    return (target, policy)
+  let plan ← p.computation?.mapM KeyedMaterialization.lower
+  let some target := (plan.map (·.1.query)).orElse (fun _ => reader.map Prod.fst)
+    | throw "missing keyed computation"
+  let some query := linked.queries.find? (·.target == target) | throw "missing publication query"
+  if let some (keyed, _) := plan then
+    if let some (t, policy) := reader then
+      let .ordered projected := keyed.result | throw "expected ordered publication reader"
+      unless t == target && policy == projected do throw "publication reader mismatch"
+  let projection := match plan with
+    | some (k, _) => match k.result with | .ordered v => some v | .rows .. => none
+    | none => reader.map Prod.snd
+  if let some policy := projection then
+    unless policy.parent.isNone && policy.take?.isSome && policy.columns.all (·.2.steps.isEmpty) do
+      throw "expected bounded flat array view"
+  return ({ p with computation? := plan.map Prod.fst }, query)
 
 /-- Project checked decisions into the existing host profile. Explicit and
 inherited coordinator placements share the same transaction and journal. -/
@@ -759,13 +803,14 @@ private def Deployment.prepare (d : Deployment) : Except String (DeploymentSpec 
     let p := inbox.config
     unless [p.poll, p.table, p.key].all validName && tables.any (·.subject == inbox.subject) do
       throw s!"{p.table}: invalid page inbox binding"
+  let mut pagePublication? := none
   let mut streamGets := []
   if d.infrastructure.incrementalPages?.isSome && d.infrastructure.pagePublication?.isNone then
     throw "incremental refresh requires page publication"
   if d.infrastructure.streamStores?.isSome && views.isEmpty then throw "empty stream store list"
   if d.infrastructure.pagePublication?.isSome || !stores.isEmpty ||
       d.application.apis.any (fun api => api.endpoints.any (· matches .streamGet ..)) then
-    let linked ← d.application.lower
+    let linked ← d.application.lowerChecking d.privateQueries
     unless d.infrastructure.coordinator?.any (·.durability == .synchronous) &&
         !d.infrastructure.resources.any (· matches .cosmos _) do
       throw "capture requires one synchronous coordinator"
@@ -797,19 +842,17 @@ private def Deployment.prepare (d : Deployment) : Except String (DeploymentSpec 
           p.alias.utf8ByteSize <= 200 && p.alias.toList.head?.any Char.isAlphanum &&
           !p.items.isEmpty && p.items != p.column && 0 < p.maxKeys && p.maxKeys <= 1024 do
         throw "invalid page publication resource, document or key bound"
-      paths := p.control :: paths
+      paths := p.control?.toList ++ paths
       if let some path := d.infrastructure.incrementalPages?.bind (·.control?) then
         paths := paths ++ [path ++ "/pause", path ++ "/resume"]
-      let some (.view _ _ target policy) := linked.endpoints.find? (fun
-        | .view name .. => name == p.endpoint | _ => false) | throw "expected ordered GET view"
-      let some q := linked.queries.find? (·.target == target) | throw "missing publication query"
+      let (publication, q) ← p.lower linked
+      pagePublication? := some publication
       for inbox in inboxes do
         unless q.definition.sources.any (fun source => match source.subject with
             | .declared target .. => target == inbox.subject
             | .external _ => false) do
           throw s!"{inbox.config.table}: expected a publication query input"
-      unless policy.parent.isNone && policy.take?.isSome && policy.columns.all (·.2.steps.isEmpty) &&
-          (d.infrastructure.readTables?.getD []).any (·.subject == p.subject) &&
+      unless (d.infrastructure.readTables?.getD []).any (·.subject == p.subject) &&
           q.definition.sources.any (·.id == p.subject.id) do
         throw "expected bounded array view over publication key source"
     unless paths.eraseDups.length == paths.length do throw "duplicate consumer route"
@@ -825,7 +868,7 @@ private def Deployment.prepare (d : Deployment) : Except String (DeploymentSpec 
           if IR.Application.Segment.overlaps true parts (IR.Application.Segment.parse path) then
             throw "publication control overlaps backfill"
   if let some tables := d.infrastructure.readTables? then
-    let linked ← d.application.lower
+    let linked ← d.application.lowerChecking d.privateQueries
     if let some b := backfill? then
       for endpoint in linked.endpoints do
         for (_, _, _, parts) in endpoint.routes do
@@ -883,7 +926,7 @@ private def Deployment.prepare (d : Deployment) : Except String (DeploymentSpec 
   -- Keep entity-only assurance independent of endpoint and workflow lowering.
   if !d.infrastructure.materializations.isEmpty ||
       d.application.apis.any (fun api => api.endpoints.any (· matches .materialized ..)) then
-    let linked ← d.application.lower
+    let linked ← d.application.lowerChecking d.privateQueries
     for binding in d.infrastructure.materializations do
       let (m, table) ← (binding.lower linked).mapError fun e => s!"{binding.source}: {e}"
       let .declared subject .. := m.projection.owner.subject | throw "expected local source"
@@ -945,7 +988,7 @@ private def Deployment.prepare (d : Deployment) : Except String (DeploymentSpec 
   if imports.any (·.mode != .seed) && routes.any (fun (_, r) => r matches .cosmos _) then
     throw "insert, upsert and invoke require a single PostgreSQL authority"
   let infra := { d.infrastructure with
-    placements, imports, backfill?, materializations := materializations.toList }
+    placements, imports, backfill?, pagePublication?, materializations := materializations.toList }
   let participant ← d.participant?.mapM fun b => do
     let some primary := infra.coordinator? | throw "participant.wrongAuthority"
     unless primary.durability == .synchronous && routes.all (fun (_,r) => r matches .postgres _) do
@@ -991,7 +1034,7 @@ def Deployment.interactions (d : Deployment) : Except String InteractionGraph :=
   let _ ← d.prepare
   let streams := (d.infrastructure.streamStores?.getD []).map (·.view)
   let views ← d.infrastructure.materializations.mapM fun store => IR.Materialization.lower store.model
-  InteractionGraph.derive (← d.application.lower) streams views (d.flows.map (·.flow.site))
+  InteractionGraph.derive (← d.application.lowerChecking d.privateQueries) streams views (d.flows.map (·.flow.site))
 
 /-- Conditional storage satisfaction. The exact witnesses must cover all obligations
 in order and their runtime checks and residual premises must hold. This makes no
@@ -1004,7 +1047,7 @@ def Satisfies (d : Deployment) (e : Evidence) : Prop :=
 def Deployment.exportVerified (d : Deployment) : IO Unit := do
   let spec ← IO.ofExcept d.prepare
   let infra := spec.infrastructure
-  let (linked, program) ← d.application.verifiedDeployment
+  let (linked, program) ← d.application.verifiedDeployment d.privateQueries
   if spec.participant?.isNone && linked.workflows.any (fun w => !w.definition.continuations.isEmpty) then
     let graph ← IO.ofExcept (InteractionGraph.derive linked)
     if graph.edges.any (·.use matches .stages _) then throw (IO.userError "participant.unbound")

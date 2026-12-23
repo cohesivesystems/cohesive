@@ -55,7 +55,36 @@ def Deployment.bindPageSource (d : Deployment) (observed : List PageSourceGuaran
   | [] => .ok ()
   | missing => .error missing
 
-/-- Wire identity of an independently deployed snapshot evaluator. -/
+/-- A complete keyed result over a trusted snapshot, without an application or router. -/
+def keyedProfile := "cohesive/keyed-materialization@1"
+
+/-- Portable snapshot adapter contract. The plan references exactly this query document. -/
+structure KeyedSpec (M : Type) where
+  /-- Version of the independent computation profile. -/
+  profile : String
+  /-- Logical contract independent of placement. -/
+  computation : Portable.IR.KeyedPlan
+  /-- Positive number of precise units per legacy unit. -/
+  unitFactor : Nat
+  /-- Whether the adapter must support coexistence of both writer generations. -/
+  online : Bool
+  /-- Complete query document including shaped sources. -/
+  query : M
+  deriving Lean.ToJson
+
+private def checkFactor (unitFactor : Nat) (online : Bool) : IO Unit := do
+  if unitFactor == 0 || unitFactor > 9223372036854775807 || (online && unitFactor == 1) then
+    throw (IO.userError "invalid page binding")
+
+/-- Emit one computation for a snapshot adapter without a route, repository or application. -/
+def exportKeyed (definition : Portable.KeyedMaterialization) (unitFactor := 1)
+    (online := false) : IO Unit := do
+  checkFactor unitFactor online
+  let (plan, doc) ← IO.ofExcept definition.lower
+  let query ← IO.ofExcept doc.toWire
+  IO.println (Lean.toJson (KeyedSpec.mk keyedProfile plan unitFactor online query)).compress
+
+/-- Wire identity of the original route-based snapshot evaluator. -/
 def pageProfile := "cohesive/incremental-page@1"
 
 /-- Physical tables, DSNs and serving bindings are local adapter concerns. -/
@@ -75,8 +104,8 @@ structure PageSpec (M : Type) where
 /-- Export a checked application for a bounded ordered page over adapter snapshots. -/
 def exportPage (app : Cohesive.Portable.Application) (endpoint : String)
     (unitFactor := 1) (online := false) : IO Unit := do
-  if endpoint.isEmpty || unitFactor == 0 || unitFactor > 9223372036854775807 ||
-      (online && unitFactor == 1) then
+  checkFactor unitFactor online
+  if endpoint.isEmpty then
     throw (IO.userError "invalid page binding")
   let program ← app.verifiedModel
   IO.println (Lean.toJson (PageSpec.mk pageProfile endpoint unitFactor online program)).compress

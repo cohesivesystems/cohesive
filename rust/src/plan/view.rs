@@ -9,6 +9,7 @@ use super::{
 use serde_json::{Map, Value as Json};
 use std::collections::BTreeSet;
 
+#[derive(PartialEq)]
 pub(crate) struct View {
     collection: Path,
     order: Path,
@@ -155,10 +156,6 @@ impl View {
             return Err("published document does not match ordered view".into());
         }
         Ok(())
-    }
-
-    pub(crate) fn arguments(&self, key: String) -> Row {
-        vec![Value::Text(key)]
     }
 
     pub(crate) fn project(&self, rows: Vec<Row>) -> Check<Projected> {

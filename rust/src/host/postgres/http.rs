@@ -1,8 +1,8 @@
 //! HTTP over the same receipt authority used by direct calls and workflow
 //! steps. Direct commands get fresh occurrences. Workflow bindings retain
 //! admission identities and expose only the declared result projection.
-pub(super) mod encoding;
 use super::{Action, Application, Json, Occurrence, PostgresApplication, Result, TaskError, json};
+use crate::host::encoding;
 use crate::{
     host::{
         http,
@@ -68,7 +68,11 @@ impl PostgresApplication {
                 .await?;
         }
         if let Some(publication) = &self.cutover {
-            publication.start(self).await?;
+            if publication.plan.control.is_some() {
+                publication.start(self).await?;
+            } else {
+                self.start_keyed().await?;
+            }
         }
         self.start_publication()?;
         self.start_backfill();
@@ -82,7 +86,7 @@ impl PostgresApplication {
             return Err("expected catalog view".into());
         };
         let projected = if let Some(target) = &self.cutover
-            && target.plan.endpoint == route.name
+            && target.plan.endpoint.as_deref() == Some(route.name.as_str())
             && target.active()
         {
             let body = target.read(&key).await?;
@@ -90,7 +94,7 @@ impl PostgresApplication {
             Projected::Body(body)
         } else {
             let rows = self
-                .acquire_rows(operation, query, view.arguments(key))
+                .acquire_rows(operation, query, crate::KeyedEvaluator::arguments(key))
                 .await?;
             view.project(rows)?
         };
@@ -251,7 +255,7 @@ async fn request(
             || host
                 .cutover
                 .as_ref()
-                .is_some_and(|p| p.plan.control == uri.path()))
+                .is_some_and(|p| p.plan.control.as_deref() == Some(uri.path())))
     {
         let rev = &binding.fingerprint;
         if let Err(response) = http::check_revision(rev, &headers) {

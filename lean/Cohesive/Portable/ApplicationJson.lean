@@ -65,8 +65,9 @@ def Application.processModels (app : Application) : Except String Json := do
 SMT needs the original typed expressions for witness replay. Only the
 linked IR supplies the published contracts. The verification markers cover
 individual transitions and make no workflow atomicity claim. -/
-private def verifyApplication (app : Application) : IO IR.Application.Definition := do
-  let linked ← IO.ofExcept app.lower
+private def verifyApplication (app : Application) (privateRefs : List Handler := []) :
+    IO IR.Application.Definition := do
+  let linked ← IO.ofExcept (app.lowerChecking privateRefs)
   for group in app.entities do
     for .pack op in group.transitions do
       (group.model op app.repository).verifyObligations
@@ -80,8 +81,9 @@ def Application.verifiedDefinition (app : Application) : IO (IR.Application.Defi
 /-- Deployment-only bindings are linked and checked alongside other endpoints.
 The deployment serializes them separately, so adding a store or route does
 not change the digest identifying the underlying execution program. -/
-def Application.verifiedDeployment (app : Application) : IO (IR.Application.Definition × Json) := do
-  let d ← verifyApplication app
+def Application.verifiedDeployment (app : Application) (privateRefs : List Handler := []) :
+    IO (IR.Application.Definition × Json) := do
+  let d ← verifyApplication app privateRefs
   let endpoints := d.endpoints.filter fun e => !(e matches .materialized ..) && !(e matches .streamGet ..)
   return (d, toJson (← IO.ofExcept (encodeApplication { d with endpoints })))
 

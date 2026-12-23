@@ -1,4 +1,4 @@
-//! Online first publication for a bounded set of ordered pages. PostgreSQL
+//! Online first publication for a bounded set of keyed relational results. PostgreSQL
 //! owns admission, dirty epochs and the active reader. Only the latter is
 //! cached, monotonically, so a serving host can lose its source connection.
 mod elastic;
@@ -7,14 +7,9 @@ use super::changes::Consumer;
 use super::{
     Application, Binding, Json, PostgresApplication, Result, Worker, database, infra, json,
 };
-use crate::plan::{
-    application::{Action, HttpBinding, overlaps},
-    query::tables::stored_text,
-    valid_id,
-    view::Projected,
-};
+use crate::plan::publication::PagePublication;
+use crate::plan::{application::overlaps, query::tables::stored_text, valid_id};
 use crate::{PageBatch, PageCommit, PageSchedule};
-use infra::PagePublication;
 use sqlx::{Connection, PgConnection};
 
 use std::{
@@ -91,35 +86,32 @@ pub(super) fn validate(app: &Application, b: &mut Binding) -> Result<()> {
     {
         return Err("invalid page publication resource, labels or bound".into());
     }
-    let path = &p.control;
-    if !path
-        .strip_prefix('/')
-        .is_some_and(|s| s.split('/').all(valid_id))
-        || app.routes.iter().any(|r| overlaps(&r.path, path, true))
-        || b.backfill
-            .as_ref()
-            .is_some_and(|job| job.paths.iter().any(|r| overlaps(r, path, true)))
+    if p.control.is_none() && p.computation.is_none() {
+        return Err("legacy publication requires control".into());
+    }
+    if let Some(path) = &p.control
+        && (!path
+            .strip_prefix('/')
+            .is_some_and(|s| s.split('/').all(valid_id))
+            || app.routes.iter().any(|r| overlaps(&r.path, path, true))
+            || b.backfill
+                .as_ref()
+                .is_some_and(|job| job.paths.iter().any(|r| overlaps(r, path, true))))
     {
         return Err("invalid or overlapping publication route".into());
     }
-    let route = app
-        .routes
-        .iter()
-        .find(|r| r.name == p.endpoint)
-        .ok_or("missing publication endpoint")?;
-    if !matches!(&route.binding,HttpBinding::View(view) if view.publishable())
-        || !matches!(&app.ops[route.operation].action,Action::Catalog(q) if stored_text(q,&p.subject,&p.column))
+    let (operation, keyed) = crate::KeyedEvaluator::link(app, p)?;
+    let q = &keyed.query;
+    if !stored_text(q, &p.subject, &p.column)
         || !i
             .read_tables
             .iter()
             .flatten()
             .any(|t| t.subject == p.subject)
     {
-        return Err("expected bounded flat ordered view over publication key source".into());
+        return Err("expected a stored text key on a publication query input".into());
     }
-    if let Some(pages) = &i.incremental_pages
-        && let Action::Catalog(q) = &app.ops[route.operation].action
-    {
+    if let Some(pages) = &i.incremental_pages {
         // The fallback impact map also covers unrelated read tables. Only a
         // real input of this query may delegate its invalidation to an inbox.
         for inbox in pages.inboxes.iter().flatten() {
@@ -130,6 +122,7 @@ pub(super) fn validate(app: &Application, b: &mut Binding) -> Result<()> {
         b.entity_impact = Some(q.entity_impact(p, i.read_tables.as_deref().unwrap_or_default()));
         b.page_impact = Some(q.page_impact(p, i.read_tables.as_deref().unwrap_or_default()));
     }
+    b.keyed = Some((operation, keyed));
     Ok(())
 }
 
@@ -351,18 +344,11 @@ impl Publication {
         .fetch_all(&mut *tx)
         .await
         .map_err(database)?;
-        let route = host
-            .app
-            .routes
-            .iter()
-            .find(|r| r.name == self.plan.endpoint)
-            .ok_or("missing page route")?;
-        let HttpBinding::View(view) = &route.binding else {
-            return Err("expected page view".into());
-        };
-        let Action::Catalog(query) = &host.app.ops[route.operation].action else {
-            return Err("expected page query".into());
-        };
+        let (operation, keyed) = host
+            .deployment
+            .as_ref()
+            .and_then(|b| b.keyed.as_ref())
+            .ok_or("missing keyed computation")?;
         let attempt: i64 = sqlx::query_scalar("SELECT nextval('cohesive.page_attempt')")
             .fetch_one(&mut *tx)
             .await
@@ -383,16 +369,14 @@ impl Publication {
                 |session, key| async move {
                     let rows = host
                         .acquire_rows_in(
-                            route.operation,
-                            query,
-                            view.arguments(key),
+                            *operation,
+                            &keyed.query,
+                            crate::KeyedEvaluator::arguments(key),
                             Some(&mut *session),
                         )
                         .await?;
-                    let Projected::Body(body) = view.project(rows)? else {
-                        return Err("missing or oversized page".into());
-                    };
-                    if super::http::encoding::web(&body).len() as u64 > view.max_bytes {
+                    let (body, max_bytes) = keyed.result(rows)?;
+                    if crate::host::encoding::web(&body).len() as u64 > max_bytes {
                         return Err("page byte budget exceeded".into());
                     }
                     Ok((session, body))
@@ -433,6 +417,17 @@ impl Publication {
 }
 
 impl PostgresApplication {
+    /// Start or resume keyed publication without mounting a router. Repeated
+    /// calls reuse this host's worker. Drop the host to release the worker.
+    /// # Errors
+    /// Fails on absent publication, incompatible installation or storage failure.
+    pub async fn start_keyed(self: &Arc<Self>) -> Result<()> {
+        let publication = self.cutover.as_ref().ok_or("missing keyed publication")?;
+        self.verify().await?;
+        publication.start(self).await?;
+        publication.begin(self).await
+    }
+
     /// Refuse startup after a source table has been replaced without
     /// reinstalling capture, or if an operator disabled a required trigger.
     pub(super) async fn verify_capture(
@@ -614,4 +609,55 @@ async fn live_page_gate() {
     assert!(!claim_publisher(&mut peer).await.unwrap());
     pause.commit().await.unwrap();
     assert!(claim_publisher(&mut peer).await.unwrap());
+}
+
+#[tokio::test]
+#[ignore = "requires fresh PostgreSQL 17, Elasticsearch and a Lean worker export"]
+async fn live_keyed_worker() -> Result<()> {
+    use std::env::var;
+    let model = std::fs::read_to_string(var("KEYED_WORKER").unwrap()).unwrap();
+    let artifact = crate::package(model.trim())?;
+    let url = var("KEYED_POSTGRES").unwrap();
+    let port = var("KEYED_ELASTIC_PORT").unwrap().parse().unwrap();
+    let connect = || {
+        crate::PostgresDeployment::load(artifact.as_bytes())?
+            .connect_resources(("primary", &url), &[("search", port)])
+            .map(Arc::new)
+    };
+    let host = connect()?;
+    assert!(host.app.routes.is_empty());
+    sqlx::raw_sql(
+        "CREATE TABLE public.picking_assignment(order_id text PRIMARY KEY, location text NOT NULL, priority integer NOT NULL);
+         CREATE TABLE public.picking_line(id text PRIMARY KEY, order_id text NOT NULL, sku text NOT NULL, quantity integer NOT NULL);
+         CREATE TABLE public.picking_stock(location text NOT NULL, sku text NOT NULL, units integer NOT NULL, PRIMARY KEY(location,sku));
+         INSERT INTO public.picking_assignment VALUES ('a','X',7);
+         INSERT INTO public.picking_line VALUES ('line','a','sku',1);
+         INSERT INTO public.picking_stock VALUES ('X','sku',1),('Y','sku',1);"
+    ).execute(&host.pool).await.map_err(database)?;
+    host.initialize_json(br#"{"orders":[{"id":"a","status":"Packed","held":false,"remaining":1,"released":0,"cancelledQuantity":0}],"inventory":[],"reservations":[]}"#).await?;
+    async fn expect(host: &PostgresApplication, key: &str, expected: Json) -> Result<()> {
+        let sink = host.cutover.as_ref().unwrap();
+        tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                if sink.active() && sink.read(key).await.as_ref() == Ok(&expected) {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await
+        .map_err(|_| format!("missing published value for {key}"))
+    }
+    let rows = json!([{"orderId":"a","priority":7}]);
+    host.start_keyed().await?;
+    expect(&host, "X", rows.clone()).await?;
+    drop(host);
+    let restarted = connect()?;
+    sqlx::query("UPDATE public.picking_assignment SET location='Y'")
+        .execute(&restarted.pool)
+        .await
+        .map_err(database)?;
+    restarted.start_keyed().await?;
+    expect(&restarted, "Y", rows).await?;
+    expect(&restarted, "X", json!([])).await
 }

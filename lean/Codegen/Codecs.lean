@@ -135,7 +135,7 @@ private def infraNames : List Name :=
    ``Cohesive.Infra.AcceptAdmissionLoss, ``Cohesive.Infra.Admission,
    ``Cohesive.Storage.Freshness, ``Cohesive.Storage.Maintenance, ``Cohesive.Infra.PublicationPlan, ``Cohesive.Infra.MaterializedTable,
    ``Cohesive.Infra.MaterializedGet, ``Cohesive.Infra.BackfillPlan, ``Cohesive.Infra.BatchRate, ``Cohesive.Infra.BatchState, ``Cohesive.Infra.BatchStatus,
-   ``Cohesive.Infra.PagePublication, ``Cohesive.Storage.ChangeImage, ``Cohesive.Storage.ChangeColumn,
+   ``KeyedResult, ``KeyedPlan, ``Cohesive.Infra.KeyedSpec, ``Cohesive.Infra.PagePublication, ``Cohesive.Storage.ChangeImage, ``Cohesive.Storage.ChangeColumn,
    ``Cohesive.Storage.UpdateProjection, ``Cohesive.Storage.Stream, ``Cohesive.Storage.StreamView, ``Cohesive.Infra.StreamStore,
    ``Cohesive.Infra.PageInbox, ``Cohesive.Infra.Outbox, ``Cohesive.Infra.SourceBinding,
    ``Flow.Delivery, ``Flow.Ordering, ``Flow.Recovery, ``Flow.Settlement, ``Flow.Requirements,
@@ -157,7 +157,7 @@ private def rustName (n : Name) : String :=
 
 -- The decision projection borrows the row, emissions, links and outcome
 -- independently. Other declarations use at most the first two parameters.
-private def parameters := #["F", "S", "L", "T"]
+private def parameters := #["F", "S", "L", "T", "K"]
 
 private partial def rustType (e : Expr) (params : Array Expr := #[]) : MetaM String := do
   for param in params, label in parameters do
@@ -210,7 +210,7 @@ private def derives (n : Name) : String :=
         ``Wire.Journal.ChildRequest, ``Wire.Journal.ChildStep, ``Wire.Journal.Delivery].contains n then "Clone, "
     else if (conversationNames.contains n && n != ``Cohesive.Protocol.Conversation.Deployment &&
         n != ``Cohesive.Protocol.Conversation.MailboxBinding && n != ``Cohesive.Protocol.Conversation.ExternalParticipant) ||
-        realizationNames.contains n || infraNames.contains n || [``Wire.Selection, ``Wire.Tumbling, ``Wire.KeyedScan, ``Wire.ComputationSpec, ``Wire.Kind, ``Wire.Layout, ``Wire.SharedState, ``Wire.Domain,
+        realizationNames.contains n || infraNames.contains n || [``Traversal, ``Selector, ``Application.ViewPolicy, ``Wire.Selection, ``Wire.Tumbling, ``Wire.KeyedScan, ``Wire.ComputationSpec, ``Wire.Kind, ``Wire.Layout, ``Wire.SharedState, ``Wire.Domain,
         ``Wire.Entity, ``Wire.Reference, ``Wire.Read, ``Wire.Expr, ``Cohesive.EnumSchema].contains n then "Clone, "
     else ""
   "#[derive(" ++ extra ++ "Debug, PartialEq, Eq, Deserialize, Serialize)]\n"
@@ -649,7 +649,7 @@ private def infraModule : MetaM String := do
     "pub(crate) const REPEATABLE: &str = " ++ reprStr (toJson Cohesive.Realization.repeatable).compress ++ ";\n" ++
     String.intercalate "\n" common ++ "}\n" ++
     "#[cfg(feature = \"databases\")]\npub(crate) mod infra {\n" ++
-    "pub(crate) use super::Isolation;\nuse super::{Capability,Target,Shape,EnumSchema,Expr,Read,ComputationSpec,realization::{Offer,Feature}};\nuse serde::{Deserialize, Serialize};\n" ++
+    "pub(crate) use super::Isolation;\nuse super::{Capability,Target,Shape,EnumSchema,Expr,Read,ComputationSpec,ViewPolicy,realization::{Offer,Feature}};\nuse serde::{Deserialize, Serialize};\n" ++
     needs ++ "pub(crate) const ITEM_RULES: &str = " ++ reprStr (toJson Cohesive.Infra.itemRules).compress ++ ";\n" ++
     "pub(crate) const RETAINED_COMMANDS: &str = " ++ reprStr (toJson Cohesive.Infra.retainedCommands).compress ++ ";\n" ++
     "pub(crate) const RETAINED_VARIANT: &str = " ++ reprStr (toJson Cohesive.Infra.retainedVariant).compress ++ ";\n" ++
@@ -660,6 +660,7 @@ private def infraModule : MetaM String := do
     "pub(crate) const FLOW_BATCH_LIMIT: u64 = " ++ toString Cohesive.Infra.flowBatchLimit ++ ";\n" ++
     "pub(crate) const FLOW_DELAY_LIMIT: u64 = " ++ toString Cohesive.Infra.flowDelayLimit ++ ";\n" ++
     "pub(crate) const DEPLOYMENT: &str = " ++ reprStr Cohesive.Infra.deploymentProfile ++ ";\n" ++
+    "pub(crate) const KEYED_PROFILE: &str = " ++ reprStr Cohesive.Infra.keyedProfile ++ ";\n" ++
     "pub(crate) const PAGE_PROFILE: &str = " ++ reprStr Cohesive.Infra.pageProfile ++ ";\n" ++
     "pub(crate) const SCALED_DEPLOYMENT: &str = " ++ reprStr Cohesive.Infra.scaledDeploymentProfile ++ ";\n" ++
     "pub(crate) const PARTITION_LIMIT: usize = " ++ toString Cohesive.Infra.partitionLimit ++ ";\n" ++

@@ -576,6 +576,78 @@ single immutable snapshot. Every matching row still runs the complete predicate.
 The existing work limit charges scans, index construction, probes and matching
 rows. Large repeated buckets can still exhaust it.
 
+## Materialize a relation per key
+
+A [keyed materialization](../Cohesive/Relations/Keyed.lean) gives a query result
+its own identity and revision. For each text argument in the current partition,
+replace the complete previous value. An empty array clears a retired key.
+The [picking example](../Examples/Cutover.lean) defines two different results
+over the same eligibility rule.
+
+```lean
+def eligibleByLocation := CatalogQuery.mk "warehouse/eligible" 1 location% eligible
+def allEligible := KeyedMaterialization.rows "warehouse/all-eligible" 1 eligibleByLocation
+def ranked := KeyedMaterialization.ordered "warehouse/ranked" 1 page
+```
+
+- `rows` keeps every result row, including duplicates. It makes no new
+  ordering promise. Exceeding a row or byte budget fails the replacement.
+- `ordered` uses the query captured by an `OrderedView`. In
+  [Picking.page](../Examples/Picking.lean), descending priority and ascending
+  order ID decide which 50 entries survive. The prefix is part of this result.
+  An ordered projection requires one root, so the query creates a root even
+  for an unknown location. Missing roots and oversized results fail.
+- Both use the shared limit defaults and count compact web JSON bytes before
+  publication. Only successful results can advance the checkpoint.
+
+For an independent snapshot adapter, `Cohesive.Infra.exportKeyed ranked`
+emits `cohesive/keyed-materialization@1` with the exact query document, result
+policy and scale settings. There is no application, endpoint or storage address
+in this artifact. The [CLI example](../Examples/Keyed.lean) builds with
+`cohesive keyed Examples/Keyed.lean /tmp/open-lines.cohesive` from `lean/`
+using the databases feature. The adapter supplies its own capability evidence
+to [KeyedEvaluator::bind](../../rust/src/host/pages.rs). It must provide a
+complete scoped snapshot within 20,000 rows, including unused sources.
+
+For PostgreSQL publication, register the catalog query in the application and
+choose how to enumerate keys and where to publish in infrastructure.
+
+```lean
+pagePublication? := some (publishKeyed allEligible Assignment (path% location)
+  "search" "warehouse-eligible")
+incrementalPages? := some {}
+```
+
+[Picking.worker](../Examples/Cutover.lean) has no API routes. Initialize a fresh
+installation with the writer tables present, then call
+`Arc<PostgresApplication>::start_keyed` on the connected host. It verifies
+storage and starts or resumes the worker without opening an HTTP listener.
+Keep the host alive. For a served projection, `Picking.served` supplies
+`(serve := some "picks")` and `(control := some "/warehouse-publications")`.
+An optional GET must match the query, ordered projection, prefix and budgets.
+The control route defers initial activation until an operator requests it.
+The operator route and the GET are independent. Existing `publishPages` and
+`exportPage` artifacts resolve their route once at admission.
+
+### Relation to C# per-input materializations
+
+The [C# definition](../../src/Cohesive.Storage/Materialization/Authoring/PerInputMaterialization.cs)
+and [index binding](../../src/Cohesive.Storage/Materialization/Authoring/PerInputIndexBinding.cs)
+separate the query, baseline enumeration and destination. As in the
+[PostgreSQL index](../../src/adapters/Cohesive.Adapters.Postgres/PostgresPerInputIndex.cs)
+and [Elasticsearch pages](../../src/adapters/Cohesive.Adapters.Elastic/ElasticPerInputPages.cs),
+changes can invalidate both old and new owners. Retained keys permit an
+empty replacement after the last member moves. A versioned write may be
+retried after a lost acknowledgement. The checkpoint fence still applies.
+
+C# allows generic input and result types. This profile supports one text
+parameter and one publication per coordinator. The current Elasticsearch
+adapter stores an array per key and restricts ordered views to bounded, flat
+arrays. The key enrollment limit includes retired keys. The deployment pin
+still covers the program and physical binding, including optional routes.
+Changing the serving configuration can therefore require a new installation
+even when the standalone computation is unchanged.
+
 ## Read a ranked page from live tables
 
 [Picking](../Examples/Picking.lean) extends a deployment with one query, a GET

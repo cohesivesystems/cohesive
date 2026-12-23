@@ -37,6 +37,8 @@ pub(crate) mod frame;
 pub(crate) mod import;
 #[cfg(feature = "host")]
 pub(crate) mod interaction;
+#[cfg(feature = "databases")]
+pub(crate) mod keyed;
 mod model;
 mod navigation;
 #[cfg(feature = "databases")]

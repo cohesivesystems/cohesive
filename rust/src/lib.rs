@@ -43,17 +43,20 @@ pub use plan::{
 };
 #[cfg(feature = "host")]
 mod host;
+/// Compatibility name for the original route-based snapshot evaluator.
+#[cfg(feature = "databases")]
+pub use KeyedEvaluator as PageEvaluator;
 /// Compatibility name for applications using the original PostgreSQL worker.
 #[cfg(feature = "databases")]
 pub use SubscriptionWorker as PostgresSubscription;
+#[cfg(feature = "databases")]
+pub use host::pages::PageSourceGuarantee;
 #[cfg(feature = "databases")]
 pub use host::pages::coordinator::{
     PageCommit, PageProgress, PageSchedule, PageSnapshot, PageSource, PageWriter,
 };
 #[cfg(feature = "databases")]
 pub use host::pages::external::{PageBatch, PageDestination};
-#[cfg(feature = "databases")]
-pub use host::pages::{PageEvaluator, PageSourceGuarantee};
 #[cfg(feature = "databases")]
 pub use host::postgres::{
     Admission, BackfillSession, PostgresApplication, PostgresDeployment, StorageQualification,
@@ -76,6 +79,8 @@ pub use plan::adapters::AdapterCatalog;
 pub use plan::interaction::{
     InteractionPlan, InteractionRuntime, Receiver, RequestPin, RequestTicket, Resolution, Turn,
 };
+#[cfg(feature = "databases")]
+pub use plan::keyed::KeyedEvaluator;
 #[cfg(feature = "databases")]
 pub use plan::query::live::SqlxDriver;
 #[cfg(feature = "host")]
