@@ -857,3 +857,51 @@ interval. Use pure total functions over immutable snapshots. Default
 capture copies supported DTOs, or pass a custom capture. Discard the
 execution after merge or consumer failure. Corrections and merge delegates
 are runtime state. Register them again when opening a serialized plan.
+
+## Rank distinct child keys across selected owners
+
+Suppose a catalog selects the latest published listing per shop. Each
+visible product belongs to the shop with the earliest selected listing
+start, then the lowest shop ID. A shop can lose some products and keep
+others. Continue a named DefineLatest branch before the first write.
+
+```csharp
+// run is LatestDifferentialExecution<string, string, Listing, Product>.
+// Listing.From is the original start. Product.Code is a string.
+IRankedKeys<string, string> placement = run.SelectedItems("catalog")
+    .RankByKey(product => product.Code, listing => listing.From);
+
+// After replacements, correction edits or a clock advance:
+var owners = placement.Winners();       // (Key, Owner), ordered by key
+var displaced = placement.LossCounts(); // (Owner, Count), positive counts only
+```
+
+SelectedItems reuses the named report's eligibility, selected parent,
+post-selection and parent filters, collection expansion and item filter.
+It runs before grouping, measure filters and thresholds. SelectedRows
+returns the same filtered parents for a different SelectMany projection.
+These downstream operators are registered at execution time. Reattach
+them after opening a serialized plan. Neither path needs another clock.
+
+For a LatestWindow use SelectWithStart to receive the selected value and
+original start after corrections, including null on loss. Attach it to
+the existing window before writes, alongside other selections.
+
+```csharp
+var placement = new RankedKeys<string, string>();
+window.SelectWithStart((shop, listing, start) =>
+{
+    if (listing == null) placement.Remove(shop);
+    else placement.Replace(shop, start,
+        listing.Products.Where(p => p.Visible).Select(p => p.Code));
+}, where: listing => listing.Published);
+```
+
+RankedKeys.Replace takes the owner's complete current key set. Empty
+input retracts all claims. Repetitions count once per owner. Lowest long
+rank wins, then lowest owner. Optional rankOrder, ownerOrder and keyOrder
+comparers control priority and output ordering. Strings default to ordinal.
+Use immutable non-null keys, pure selectors and total orders consistent
+with equality. Each update visits the old and new keys, updating ordered
+competitors and transferring credits to promoted owners. Reads sort only
+output rows. Serialize access and rebuild after a publication failure.

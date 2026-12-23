@@ -26,6 +26,39 @@ public sealed class DifferentialFragmentTests
     }
 
     [Fact]
+    public void RankedChildrenReuseTheNamedBranchAndOriginalClock()
+    {
+        var q = new DifferentialQuery<Offer, Item>();
+        var plan = q.DefineLatest(Fragment(), o => o.Store, o => o.Id,
+            c => o => o.From <= c.Value && c.Value < o.Until,
+            eligible: new Dictionary<string, Expression<Func<Offer, bool>>> { ["public"] = o => o.Published },
+            afterSelection: new Dictionary<string, Expression<Func<Offer, bool>>> { ["public"] = o => o.Store.Published });
+        var run = new LatestDifferentialExecution<int, string, Offer, Item>(DifferentialPlan.Deserialize(plan.Serialize()));
+        var items = run.SelectedItems("public");
+        var ranked = items.RankByKey(i => i.Code, o => o.From);
+        var unfiltered = run.SelectedRows("public").SelectMany(o => o.Store.Items).RankByKey(i => i.Code, o => o.From);
+        var edits = run.Corrections<int, Store>(Comparer<int>.Default, (o, store) => o with { Store = store });
+        Store store = new(1, "west", [new("a", false), new("hidden", true)], true);
+        run.Replace(new(store, "base", 0, 90, true));
+        Assert.Throws<InvalidOperationException>(() => items.RankByKey(i => i.Code, o => o.From));
+        Assert.Throws<KeyNotFoundException>(() => run.SelectedItems("missing"));
+        Assert.Single(ranked.Winners());
+        Assert.Equal(2, unfiltered.Winners().Count);
+        run.Replace(new(store with { Id = 2 }, "other", 1, 80, true));
+        run.Replace(new(store with { Published = false }, "new", 2, 10, true));
+        run.AdvanceTo(2);
+        Assert.Equal(("a", 2), Assert.Single(ranked.Winners()));
+        Assert.Empty(ranked.LossCounts());
+        edits.Replace(1, "base", 1, store, 8, 40);
+        run.AdvanceTo(10);
+        Assert.Equal(("a", 1), Assert.Single(ranked.Winners()));
+        Assert.Equal((2, 1), Assert.Single(ranked.LossCounts()));
+        run.Remove(1, "base");
+        Assert.Empty(ranked.LossCounts());
+        Assert.Equal(("a", 2), Assert.Single(ranked.Winners()));
+    }
+
+    [Fact]
     public void ReuseAcrossThreePoliciesPreservesAliasesAndIsolatesState()
     {
         var fragment = Fragment();
