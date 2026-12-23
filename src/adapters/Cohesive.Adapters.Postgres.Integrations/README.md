@@ -496,3 +496,43 @@ services.AddPostgresWebhook(signed, sp => sp.GetRequiredService<PostgresCommandS
 Resolve the singleton and call `await history.InitializeAsync(ct)` before starting the host. After startup, authorize the operator and the recipient before calling `ReadAsync(recipient, emissionId, ct)` or `RedeliverAsync(recipient, emissionId, ct)`. Only a currently registered route with the original binding and an automatic acknowledgement can resend. A manual operation makes one attempt with the original bytes, original identity and current credential, independently of the automatic cursor. A failed manual attempt requires a new operator request.
 
 The journal commits intent before HTTP and outcome after HTTP. Unknown means either step of dispatch or reply recording could have been interrupted. The receiver must still deduplicate by emission ID. Retention begins when enabled. This facility keeps exact payloads and all attempts indefinitely, so restrict access to the schema and plan retention before deployment. It stores no signing keys. Use a separate journal schema for each deployment and remove access when retiring a subscription.
+
+## Activate an atomic Process from an event
+
+A live subscription can admit a durable work item after the source transaction
+commits. Use an atomic Process returning true for an admitted item or an exact
+replay, and false when admission should retry.
+
+```csharp
+var reaction = change.Subscribe("start-export")
+    .Where(f => f.IsReady)
+    .Start(exports.Open, routing, static (id, fact, rules) =>
+        new ExportRequest(id.Value, fact.Id, rules[fact.Region]));
+
+services.AddPostgresProcessSubscription(reaction,
+    sp => sp.GetRequiredService<PostgresCommandStore>(),
+    sp => sp.GetRequiredService<PreparedAtomicProcess<ExportRequest, bool>>());
+```
+
+The simpler overload accepts just the Process model and a projection of
+`(id, fact)`. Prepare the exact model for the source authority and partition
+with its own resource grant. Each call receives a new worker context. The
+producer's identity confers no permission. Use the original emission ID as
+the target's deduplication key and compare retained intent before accepting
+a replay. Multiple subscriptions to the same target need distinct key scopes.
+
+The first activation begins at the live head. Historical `After` boundaries
+are rejected. The consumer name pins the source filter and target definition.
+Routing settings are versioned under the outbox append lock, just like live
+webhook destinations. Supply immutable JSON-round-trippable, non-secret data
+and keep the projector deterministic across releases. Changing captured
+variables in a lambda is outside that guarantee. Old settings are retained
+until all earlier admissions clear. Inspect via `ReadPolicyVersionsAsync`.
+
+Delivery is at least once, in source order per subject. The target commits
+separately from the producer and cursor. A crash can repeat the invocation.
+A false return still commits an atomic Process, so decide to defer before
+writing. Unhandled rejections or permanent errors stop the reader and leave
+progress pending for operator recovery. Keep external effects outside the
+atomic transaction, for example by binding request effects to the admitted
+entity. This binding does not drive long-running Process continuations.

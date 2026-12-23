@@ -12,7 +12,7 @@ using Npgsql;
 namespace Cohesive.Adapters.Postgres.Integrations;
 
 /// <summary>Bind typed subscriptions to the durable direct-command outbox and its per-subject progress.</summary>
-public static class PostgresEventSubscriptions
+public static partial class PostgresEventSubscriptions
 {
     /// <summary>Read a finite history of one event across all its direct-command producers.</summary>
     /// <typeparam name="TEntity">Entity owning the declared event.</typeparam>
@@ -170,7 +170,7 @@ public static class PostgresEventSubscriptions
     static void Register(IServiceCollection services, string name)
     {
         if (services.Any(d => d.ServiceType == typeof(Registration) && Equals(d.ServiceKey, name)))
-            throw new ArgumentException($"Webhook subscriber '{name}' is already registered.", nameof(name));
+            throw new ArgumentException($"Event subscriber '{name}' is already registered.", nameof(name));
         services.AddKeyedSingleton(name, new Registration());
     }
 
@@ -214,7 +214,7 @@ public static class PostgresEventSubscriptions
 
     sealed class Registration;
 
-    sealed class Worker(string name, ILogger logger, Func<Action, CancellationToken, Task> run) : BackgroundService
+    sealed class Worker(string name, ILogger logger, Func<Action, CancellationToken, Task> run, string kind = "Webhook") : BackgroundService
     {
         readonly TaskCompletionSource ready = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
@@ -244,12 +244,12 @@ public static class PostgresEventSubscriptions
                     if (error is not (NpgsqlException { IsTransient: true } or TimeoutException))
                     {
                         if (!ready.TrySetException(error))
-                            logger.LogError("Webhook reader {Subscriber} stopped after {Failure}. Progress remains pending.",
-                                name, DeliveryLoop.FailureCode(error));
+                            logger.LogError("{Kind} reader {Subscriber} stopped after {Failure}. Progress remains pending.",
+                                kind, name, DeliveryLoop.FailureCode(error));
                         return;
                     }
-                    logger.LogWarning("Webhook reader {Subscriber} reconnecting after {Failure}.",
-                        name, DeliveryLoop.FailureCode(error));
+                    logger.LogWarning("{Kind} reader {Subscriber} reconnecting after {Failure}.",
+                        kind, name, DeliveryLoop.FailureCode(error));
                     await Task.Delay(TimeSpan.FromSeconds(1), stoppingToken).ConfigureAwait(false);
                 }
             }

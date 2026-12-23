@@ -1,3 +1,6 @@
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Hosting;
+using Cohesive.Processes.Authoring;
 using Cohesive.Adapters.Postgres;
 using Cohesive.Adapters.Postgres.Integrations;
 using Cohesive.Adapters.Postgres.Services;
@@ -9,6 +12,21 @@ using Npgsql;
 using static Cohesive.Tests.Postgres.AtomicOrder;
 
 namespace Cohesive.Tests.Postgres;
+
+internal sealed partial class ReactionCommands
+{
+    void Declare()
+    {
+        Process.Atomic<string, bool>("Receive", async (process, id) =>
+        {
+            var row = await process.PointRead(Orders, id);
+            if (row.Entity == null) return false;
+            if (row.Entity.Reserved) return true;
+            var confirmed = await process.Transition(Confirm, id);
+            return confirmed;
+        }, id: "shop/receive");
+    }
+}
 
 public sealed class AtomicPublicationTests
 {
@@ -30,6 +48,91 @@ public sealed class AtomicPublicationTests
     static PreparedAtomicProcess<string, bool> Prepare(PostgresPersistenceRegistration storage, string partition = "local") =>
         storage.PrepareAtomic(new ReservationCommands().ReserveAndConfirm, new("shop", partition),
             (_, _) => ValueTask.FromResult(true), TimeSpan.FromSeconds(5));
+
+    [PostgresRelationQueryCompilerTests.NativePostgresFact]
+    public async Task EventStartsAtomicProcessWithOriginalRoutingAfterReplacement()
+    {
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var ct = timeout.Token;
+        var context = OperationContext.Create(cancellationToken: ct);
+        await using var db = NpgsqlDataSource.Create(Environment.GetEnvironmentVariable("COHESIVE_POSTGRES_TEST_CONNECTION_STRING")!);
+        var schema = "reaction_" + Guid.NewGuid().ToString("N");
+        async Task Sql(string sql)
+        {
+            await using var cmd = db.CreateCommand(sql);
+            await cmd.ExecuteNonQueryAsync(ct);
+        }
+        await Sql($"""
+            CREATE SCHEMA {schema};
+            CREATE TABLE {schema}.stock(id text, tenant text, units integer, observation_version bigint NOT NULL, PRIMARY KEY(tenant,id));
+            CREATE TABLE {schema}.orders(id text, tenant text, reserved boolean, observation_version bigint NOT NULL, PRIMARY KEY(tenant,id));
+            INSERT INTO {schema}.stock VALUES ('sku','local',4,0);
+            INSERT INTO {schema}.orders VALUES ('one','local',false,0), ('two','local',false,0),
+                ('new','local',false,0), ('past','local',false,0);
+            """);
+        try
+        {
+            var storage = await Bindings(schema, PostgresSchemaInitialization.CreateIfMissing).BindAsync(db, "shop");
+            var store = storage.Publications(Change);
+            var producer = Prepare(storage);
+            var commands = new ReactionCommands();
+            var source = Change.Subscribe("reaction").Where(x => x.After > 0);
+            var target = storage.PrepareAtomic(commands.Receive, new("shop", "local"),
+                (_, _) => ValueTask.FromResult(true), TimeSpan.FromSeconds(5));
+            Assert.Throws<ArgumentException>(() => source.After(new("past")).Start(commands.Receive, (e, _) => e.Value));
+            var simple = source.Start(commands.Receive, (e, _) => e.Value);
+            await using var bad = new ServiceCollection().AddPostgresProcessSubscription(simple, _ => store, _ => producer)
+                .BuildServiceProvider();
+            Assert.Throws<ArgumentException>(() => bad.GetRequiredService<IHostedService>());
+            async Task Run(string route, TaskCompletionSource<EmissionId> called, Func<Task> work)
+            {
+                var reaction = source.Start(commands.Receive, route, (id, _, configured) =>
+                {
+                    called.TrySetResult(id);
+                    return configured;
+                });
+                await using var host = new ServiceCollection()
+                    .AddPostgresProcessSubscription(reaction, _ => store, _ => target).BuildServiceProvider();
+                var worker = host.GetRequiredService<IHostedService>();
+                await worker.StartAsync(ct);
+                try { await work(); }
+                finally { await worker.StopAsync(ct); }
+            }
+            async Task Wait(string id)
+            {
+                await using var check = db.CreateCommand($"SELECT reserved FROM {schema}.orders WHERE id=$1");
+                check.Parameters.AddWithValue(id);
+                while (!Equals(await check.ExecuteScalarAsync(ct), true)) await Task.Delay(20, ct);
+            }
+            Assert.True((await producer.ExecuteAsync(context, "past")).RequireResult());
+            var first = new TaskCompletionSource<EmissionId>(TaskCreationOptions.RunContinuationsAsynchronously);
+            await Run("old", first, async () =>
+            {
+                Assert.True((await producer.ExecuteAsync(context, "one")).RequireResult());
+                await first.Task.WaitAsync(ct);
+                // Missing target returns false. It must remain eligible on a different host.
+                await Task.Delay(200, ct);
+            });
+            await Sql($"INSERT INTO {schema}.orders VALUES ('old','local',false,0)");
+            var second = new TaskCompletionSource<EmissionId>(TaskCreationOptions.RunContinuationsAsynchronously);
+            await Run("new", second, async () =>
+            {
+                Assert.Equal(await first.Task, await second.Task.WaitAsync(ct));
+                await Wait("old");
+                Assert.True((await producer.ExecuteAsync(context, "two")).RequireResult());
+                await Wait("new");
+                while ((await store.ReadPolicyVersionsAsync("reaction", ct)).Length != 1) await Task.Delay(20, ct);
+            });
+            var retained = Assert.Single(await store.ReadPolicyVersionsAsync("reaction", ct));
+            Assert.Equal(2, retained.Revision);
+            Assert.Equal(2, retained.After);
+        }
+        finally
+        {
+            await using var drop = db.CreateCommand($"DROP SCHEMA {schema} CASCADE");
+            await drop.ExecuteNonQueryAsync();
+        }
+    }
 
     [PostgresRelationQueryCompilerTests.NativePostgresFact]
     public async Task PreviewRollbackRetryAndRestartShareTheSameFact()

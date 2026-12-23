@@ -17,6 +17,7 @@ public sealed partial class PostgresCommandStore
     readonly string policies;
     readonly PostgresSchemaInitialization initialization;
     readonly Cohesive.Execution.InteractionAuthorityScope scope;
+    internal Cohesive.Execution.InteractionAuthorityScope AuthorityScope => scope;
     /// <summary>Committed entity snapshots and their ordered, atomic event log.</summary>
     public PostgresEntityOutboxRepository Repository { get; }
 
