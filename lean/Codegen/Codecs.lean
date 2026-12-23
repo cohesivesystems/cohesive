@@ -134,7 +134,7 @@ private def infraNames : List Name :=
    ``Cohesive.Infra.EntityExecution, ``Cohesive.Infra.ProcessExecution,
    ``Cohesive.Infra.AcceptAdmissionLoss, ``Cohesive.Infra.Admission,
    ``Cohesive.Storage.Freshness, ``Cohesive.Storage.Maintenance, ``Cohesive.Infra.PublicationPlan, ``Cohesive.Infra.MaterializedTable,
-   ``Cohesive.Infra.MaterializedGet, ``Cohesive.Infra.BackfillPlan, ``Cohesive.Infra.BatchRate, ``Cohesive.Infra.BatchState, ``Cohesive.Infra.BatchStatus,
+   ``Cohesive.Portable.IR.Application.Correction, ``Cohesive.Infra.MaterializedGet, ``Cohesive.Infra.BackfillPlan, ``Cohesive.Infra.BatchRate, ``Cohesive.Infra.BatchState, ``Cohesive.Infra.BatchStatus,
    ``KeyedResult, ``KeyedPlan, ``Cohesive.Infra.KeyedSpec, ``Cohesive.Infra.PagePublication, ``Cohesive.Storage.ChangeImage, ``Cohesive.Storage.ChangeColumn,
    ``Cohesive.Storage.UpdateProjection, ``Cohesive.Storage.Stream, ``Cohesive.Storage.StreamView, ``Cohesive.Infra.StreamStore,
    ``Cohesive.Infra.PageInbox, ``Cohesive.Infra.Outbox, ``Cohesive.Infra.SourceBinding,

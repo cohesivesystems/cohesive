@@ -16,6 +16,7 @@ namespace Cohesive.Portable
 open Lean (Json toJson)
 
 private def endpoint : IR.Application.Endpoint → Except String Wire.Endpoint
+  | .correction c => throw s!"{c.name}: correction requires a deployment"
   | .streamGet name .. | .materialized name .. => throw s!"{name}: materialized reads require a deployment"
   | .jsonLines method op => pure (.jsonLines method op.target)
   | .view name path target policy => pure (.view name path target policy)
@@ -84,7 +85,7 @@ not change the digest identifying the underlying execution program. -/
 def Application.verifiedDeployment (app : Application) (privateRefs : List Handler := []) :
     IO (IR.Application.Definition × Json) := do
   let d ← verifyApplication app privateRefs
-  let endpoints := d.endpoints.filter fun e => !(e matches .materialized ..) && !(e matches .streamGet ..)
+  let endpoints := d.endpoints.filter fun e => !(e matches .materialized ..) && !(e matches .streamGet ..) && !(e matches .correction ..)
   return (d, toJson (← IO.ofExcept (encodeApplication { d with endpoints })))
 
 /-- Publish the original JSON profile with the same verification gate as framed builds. -/

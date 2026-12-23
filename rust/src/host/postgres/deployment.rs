@@ -24,6 +24,8 @@ pub(super) struct Binding {
     #[serde(rename = "streamGets", skip_serializing_if = "Option::is_none")]
     pub(super) stream_gets: Option<Vec<infra::MaterializedGet>>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(super) corrections: Vec<super::correction::Route>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub(super) flows: Vec<infra::FlowPlan>,
     #[serde(
         skip_serializing_if = "Option::is_none",
@@ -390,6 +392,7 @@ impl PostgresDeployment {
             durable_workflows: app.durable_workflows.clone(),
             atomic_workflows: app.atomic_workflows.clone(),
             readers,
+            corrections: Vec::new(),
             stream_gets: spec.stream_gets,
             controls: Default::default(),
             outbox: Default::default(),
@@ -480,6 +483,7 @@ impl PostgresDeployment {
             &remotes,
             binding.infrastructure.read_tables.as_deref(),
         )?;
+        binding.corrections = super::correction::link(&app, &binding, spec.corrections)?;
         let infra = &binding.infrastructure;
         if binding.page_impact.is_some()
             && let Some(page) = &infra.page_publication

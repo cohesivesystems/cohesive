@@ -262,6 +262,7 @@ fn unsupported_features_never_disappear() {
 #[test]
 fn reject_ambiguous_or_incomplete_mutations() {
     let update = |set| Mutation::Update {
+        returning: vec![],
         table: Table::new("notes"),
         set,
         from: vec![],
@@ -335,6 +336,7 @@ mod live {
             let filter = col("t", "id").binary_text().eq(param("key"));
             let table = Table::new("notes").alias("t");
             let update = Mutation::Update {
+                returning: vec![],
                 table: table.clone(),
                 set: vec![("body".into(), param("edit"))],
                 from: vec![],

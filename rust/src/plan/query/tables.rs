@@ -1,6 +1,6 @@
 //! Bind coordinator tables from the admitted schema. A read observes the
 //! ledger and every external source at one PostgreSQL snapshot. Only a
-//! separate backfill grant can authorize writes to these tables.
+//! separate backfill or correction grant can authorize writes to these tables.
 use super::{Check, Kind, QueryPlan, impact::Impact};
 use crate::plan::infra::BackfillPlan;
 use crate::plan::infra::{Component, Placement};
@@ -47,6 +47,13 @@ pub(crate) fn validate<'a>(
                 {
                     return Err(format!("{id}: invalid scaled read"));
                 }
+                if let Some(name) = &t.writable
+                    && (name == &e.partition
+                        || name == &e.identity
+                        || !matches!(e.fields.resolve(name), Ok((_, Kind::Integer))))
+                {
+                    return Err(format!("{id}: invalid correction field"));
+                }
                 if t.subject.revision != e.revision
                     || t.keys.iter().any(|key| {
                         key == &e.partition
@@ -66,6 +73,57 @@ pub(crate) fn validate<'a>(
         }
     }
     Ok(tables)
+}
+
+// Both keyed and snapshot reads observe the same logical value during backfill.
+fn read_column(t: &ReadTable, name: &str) -> Expr {
+    let whole = col("s", name);
+    match &t.scaled {
+        Some(scale) if scale.field == name => col("s", &scale.precise).coalesce(
+            whole
+                .cast(Scalar::BigInt)
+                .binary(Op::Mul, Number(scale.factor as i64)),
+        ),
+        _ => whole,
+    }
+}
+
+/// Compile once after checking the logical column and ordered primary key.
+/// Fixed parameter slots prevent a column name from aliasing the value slot.
+pub(crate) fn correction(t: &ReadTable, name: &str) -> Check<(String, String)> {
+    let table = Table::new(&t.table).in_schema("public").alias("s");
+    let filter = t
+        .keys
+        .iter()
+        .enumerate()
+        .map(|(slot, key)| {
+            let p = param(&slot.to_string());
+            col("s", key)
+                .eq(p.clone())
+                .and(col("s", key).binary_text().eq(p))
+        })
+        .reduce(Expr::and)
+        .ok_or("empty correction key")?;
+    let read = Select::from(table.clone())
+        .column(read_column(t, name).cast(Scalar::BigInt))
+        .filter(filter.clone())
+        .compile(Dialect::Postgres)
+        .map_err(|e| e.to_string())?;
+    let target = t
+        .scaled
+        .as_ref()
+        .filter(|s| s.field == name)
+        .map_or(name, |s| s.precise.as_str());
+    let write = Mutation::Update {
+        table,
+        set: vec![(target.to_owned(), param("value"))],
+        from: vec![],
+        filter,
+        returning: vec![field(target).cast(Scalar::BigInt)],
+    }
+    .compile(Dialect::Postgres, &[])
+    .map_err(|e| e.to_string())?;
+    Ok((read.into_parts().0, write.into_parts().0))
 }
 
 /// Project only declared fields. The host supplies the one deployment scope.
@@ -201,15 +259,7 @@ fn snapshot(
         let fields = names
             .into_iter()
             .map(|n| {
-                let whole = col("s", n);
-                let value = match &t.scaled {
-                    Some(scale) if scale.field == *n => col("s", &scale.precise).coalesce(
-                        whole
-                            .cast(Scalar::BigInt)
-                            .binary(Op::Mul, Number(scale.factor as i64)),
-                    ),
-                    _ => whole,
-                };
+                let value = read_column(t, n);
                 (n.clone(), value)
             })
             .collect();
@@ -503,6 +553,7 @@ fn advance(complete: Expr) -> Mutation {
         .binary(Op::Mul, col("p", "n"))
         .binary(Op::Div, col("j", "rate"));
     Mutation::Update {
+        returning: vec![],
         table: jobs().alias("j"),
         set: vec![
             (

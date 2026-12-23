@@ -109,6 +109,7 @@ pub(in crate::plan) fn update(
         .map(|(name, (_, field))| (name.clone(), param(field)))
         .collect();
     let sql = Mutation::Update {
+        returning: vec![],
         table: Table::new(&table.table).in_schema("main").alias("t"),
         set,
         from: vec![],

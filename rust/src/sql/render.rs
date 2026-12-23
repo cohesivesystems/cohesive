@@ -112,10 +112,9 @@ pub(super) fn compile(dialect: Dialect, inputs: &[Cte], body: Body<'_>) -> Resul
                 }
                 Cte::Write(_, m) => {
                     dialect.postgres("data-modifying CTE")?;
-                    if !matches!(m, Mutation::Insert{returning,..} if !returning.is_empty()) {
-                        return Err(
-                            dialect.error(Code::Shape, "write CTE requires INSERT with RETURNING")
-                        );
+                    if !matches!(m, Mutation::Insert{returning,..} | Mutation::Update{returning,..} if !returning.is_empty())
+                    {
+                        return Err(dialect.error(Code::Shape, "write CTE requires RETURNING"));
                     }
                     w.text.push_str(" AS (");
                     w.mutation(m)?;
@@ -643,6 +642,7 @@ impl<'a> Writer<'a> {
                 }
             }
             Mutation::Update {
+                returning,
                 table,
                 set,
                 from,
@@ -674,6 +674,10 @@ impl<'a> Writer<'a> {
                 }
                 self.text.push_str(" WHERE ");
                 self.expr(filter)?;
+                if !returning.is_empty() {
+                    self.text.push_str(" RETURNING ");
+                    self.list(returning)?;
+                }
             }
             Mutation::Delete { table, filter } => {
                 self.text.push_str("DELETE FROM ");

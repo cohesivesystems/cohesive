@@ -847,6 +847,15 @@ def Application.explainViewLimits (app : Application) (name : String) :
   return limits
 
 private def binding (table : Symbols) (limits : ViewLimits EffectiveLimit) : Endpoint → Except String IR.Application.Endpoint
+  | .correction name base source keys field label minimum maximum => do
+    let names := keys.map fun k => k.directName.getD ""
+    unless Get.validPartition name && base.startsWith "/" &&
+        ((base.splitOn "/").drop 1).all Get.validPartition && Get.validPartition label &&
+        !names.isEmpty && !names.contains "" && names.eraseDups == names &&
+        minimum >= -9007199254740991 && minimum <= maximum && maximum <= 9007199254740991 do
+      throw s!"{name}: invalid correction route, keys or integer range"
+    let some column := field.directName | throw s!"{name}: expected direct integer field"
+    return .correction ⟨name, base, ⟨source.id, source.revision⟩, names, column, label, minimum, maximum⟩
   | .streamGet name path view => do
     unless Get.validPartition name && path.startsWith "/" &&
         ((path.splitOn "/").drop 1).all Get.validPartition do
@@ -925,8 +934,12 @@ private def binding (table : Symbols) (limits : ViewLimits EffectiveLimit) : End
     let op ← handlerOperation table handler options
     http name path op
 
-/-- All concrete route templates, including generated poll endpoints. -/
+/-- Route footprints for collision detection, including generated poll endpoints.
+A correction reserves its GET path for both GET and PUT. -/
 def IR.Application.Endpoint.routes (endpoint : IR.Application.Endpoint) : List (String × IR.Application.Method × String × List IR.Application.Segment) := match endpoint with
+      | .correction c =>
+        let path := c.base ++ String.join (c.keys.map fun _ => "/{id}")
+        [(c.name, .get, path, IR.Application.Segment.parse path)]
       | .http route => [(route.name, route.method, route.path, route.segments)]
       | .transaction name method path .. => [(name, method, path, IR.Application.Segment.parse path)]
       | .streamGet name path .. | .materialized name path .. | .view name path .. => [(name, .get, path, IR.Application.Segment.parse path)]
@@ -938,18 +951,19 @@ def IR.Application.Endpoint.routes (endpoint : IR.Application.Endpoint) : List (
 private def bindings (opaqueKeys : Bool) (table : Symbols)
     (entries : Array (Endpoint × ViewLimits EffectiveLimit)) :
     Except String (Array IR.Application.Endpoint) := do
-  let mut routes : List (String × IR.Application.Method × List IR.Application.Segment) := []
+  let mut routes : List (String × IR.Application.Method × List IR.Application.Segment × Bool) := []
   let mut methods : Std.TreeSet String := {}
   let mut result := #[]
   for (entry, limits) in entries do
     let endpoint ← binding table limits entry
+    let reserved := endpoint matches .correction ..
     for (name, verb, path, parts) in endpoint.routes do
-      if routes.any (fun (other, method, segments) => other == name ||
-          (method == verb && IR.Application.Segment.overlaps opaqueKeys segments parts)) then
+      if routes.any (fun (other, method, segments, paired) => other == name ||
+          ((reserved || paired || method == verb) && IR.Application.Segment.overlaps opaqueKeys segments parts)) then
         throw s!"duplicate name or ambiguous route '{name}' at '{path}'"
-      routes := (name, verb, parts) :: routes
+      routes := (name, verb, parts, reserved) :: routes
     match endpoint with
-    | .http .. | .streamGet .. | .materialized .. | .view .. | .transaction .. | .admission .. => pure ()
+    | .correction .. | .http .. | .streamGet .. | .materialized .. | .view .. | .transaction .. | .admission .. => pure ()
     | .jsonLines method _ =>
       if methods.contains method then throw s!"duplicate JSON Lines method '{method}'"
       methods := methods.insert method

@@ -60,7 +60,7 @@ pub(super) fn reply_bytes(
 
 // Split before decoding. An escaped separator belongs to the opaque key,
 // never to route syntax. The development profile uses ASCII keys throughout.
-fn opaque_segment(raw: &str) -> Option<String> {
+pub(super) fn opaque_segment(raw: &str) -> Option<String> {
     let value = decode(raw)?;
     (super::storage::opaque(&value) && !matches!(value.as_str(), "." | "..")).then_some(value)
 }

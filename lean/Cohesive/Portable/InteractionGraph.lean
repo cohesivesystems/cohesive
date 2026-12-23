@@ -562,6 +562,7 @@ def derive (app : IR.Application.Definition) (streams : List Storage.StreamView 
   let mut stored := []
   for endpoint in app.endpoints do
     match endpoint with
+    | .correction .. => pure ()
     | .streamGet _ _ view => feeds := view :: feeds
     | .materialized _ _ view => stored := view :: stored
     | .http .. | .view .. | .transaction .. | .admission .. | .jsonLines .. => pure ()

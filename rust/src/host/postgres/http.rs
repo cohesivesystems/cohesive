@@ -194,7 +194,7 @@ impl PostgresApplication {
     }
 }
 
-fn json_media(headers: &HeaderMap) -> std::result::Result<(), Reply> {
+pub(super) fn json_media(headers: &HeaderMap) -> std::result::Result<(), Reply> {
     let mut values = headers.get_all(CONTENT_TYPE).iter();
     let media = values
         .next()
@@ -246,6 +246,22 @@ async fn request(
     headers: HeaderMap,
     bytes: std::result::Result<Bytes, BytesRejection>,
 ) -> Response {
+    if let Some(binding) = &host.deployment {
+        for route in &binding.corrections {
+            if let Some(keys) = route.keys(uri.path()) {
+                return route
+                    .respond(
+                        &host,
+                        &binding.fingerprint,
+                        method,
+                        headers,
+                        bytes.ok(),
+                        keys,
+                    )
+                    .await;
+            }
+        }
+    }
     let publication = host
         .cutover
         .iter()

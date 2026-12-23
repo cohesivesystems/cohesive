@@ -1114,8 +1114,34 @@ def Workflow.checkTransaction (w : Workflow input result) (method : IR.Applicati
   unless w.atomicIsolation?.isSome && w.body.compatible method success false do
     throw "expected a whole atomic workflow, read-only GET and explicit aborts for command failures"
 
+/-- A keyed integer resource. Each key occupies one trailing URL segment.
+The deployment must grant replacement of this exact logical field. -/
+structure IR.Application.Correction where
+  /-- Unique public endpoint name. -/
+  name : String
+  /-- Static URL before the ordered text keys. -/
+  base : String
+  /-- Exact catalog source. -/
+  subject : IR.Ref
+  /-- Direct text fields in key order. -/
+  keys : List String
+  /-- Stored logical integer to read or replace. -/
+  field : String
+  /-- Single JSON member of both request and response. -/
+  label : String
+  /-- Inclusive lower bound. -/
+  minimum : Int
+  /-- Inclusive upper bound. -/
+  maximum : Int
+  deriving BEq, Lean.ToJson
+
 /-- Explicitly expose a typed definition through one protocol. -/
 inductive Endpoint where
+  /-- GET and PUT one integer on an existing row. Append one path segment per key.
+  The binding is available only on a deployment with explicit replacement authority. -/
+  | correction {s : Schema} (name base : String) (source : Entity s)
+      (keys : List (Path s.shape text)) (field : Path s.shape integer)
+      (label : String) (minimum maximum : Int)
   /-- Read a maintained query result by identity. Deployment must supply its store. -/
   | materialized (name path : String) (view : Storage.Materialization)
   /-- Read the delivered occurrence collection of this exact stream. -/

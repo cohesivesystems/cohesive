@@ -142,18 +142,19 @@ impl PostgresApplication {
             .and_then(|b| b.infrastructure.read_tables.as_ref())
         {
             for table in tables {
+                let mut columns = Vec::new();
                 if let Some(scale) = &table.scaled {
-                    verify_columns(
-                        tx,
-                        "public",
-                        &table.table,
-                        table.keys.clone(),
-                        vec![
-                            (scale.field.clone(), "int4", true),
-                            (scale.precise.clone(), "int8", false),
-                        ],
-                    )
-                    .await?;
+                    columns.push((scale.field.clone(), "int4", true));
+                    columns.push((scale.precise.clone(), "int8", false));
+                }
+                if let Some(field) = &table.writable {
+                    columns.extend(table.keys.iter().map(|k| (k.clone(), "text", true)));
+                    if table.scaled.as_ref().is_none_or(|s| &s.field != field) {
+                        columns.push((field.clone(), "int8", true));
+                    }
+                }
+                if !columns.is_empty() {
+                    verify_columns(tx, "public", &table.table, table.keys.clone(), columns).await?;
                 }
             }
         }
