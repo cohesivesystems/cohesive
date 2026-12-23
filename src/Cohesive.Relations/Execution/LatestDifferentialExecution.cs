@@ -8,6 +8,7 @@ namespace Cohesive.Relations.Execution;
 public sealed class LatestDifferentialExecution<TOwner, TId, T, TItem> : IDifferentialReports
     where TOwner : notnull where TId : notnull where T : class where TItem : class
 {
+    readonly RankingOutputs<TOwner, T, TItem> rankings;
     readonly Func<T, TOwner> owner;
     readonly Func<T, TId> candidate;
     readonly CompiledWindow<T> interval;
@@ -18,10 +19,10 @@ public sealed class LatestDifferentialExecution<TOwner, TId, T, TItem> : IDiffer
     public LatestDifferentialExecution(DifferentialPlan plan, long initialTick = 0)
     {
         ArgumentNullException.ThrowIfNull(plan);
-        if (plan.Version != 2 || plan.LatestBy is not { Key: FieldExpr id } order ||
+        if (!plan.ConsistentVersion() || plan.LatestBy is not { Key: FieldExpr id } order ||
             !Enum.IsDefined(order.Direction) || !Enum.IsDefined(order.NullPlacement) ||
             !DifferentialExpressions.Scalar(typeof(TId)))
-            throw new ArgumentException("Expected a version 2 plan with a scalar candidate id.", nameof(plan));
+            throw new ArgumentException("Expected a latest selection plan with a scalar candidate id.", nameof(plan));
 
         var schema = new DifferentialQuery<T, TItem>();
         interval = DifferentialExecution<TOwner, T, TItem>.Validate(plan, schema, out owner)
@@ -37,10 +38,11 @@ public sealed class LatestDifferentialExecution<TOwner, TId, T, TItem> : IDiffer
         winners = new(order.Direction == QuerySortDirection.Ascending ? ascending :
             Comparer<TId>.Create((a, b) => ascending.Compare(b, a)), initialTick);
 
+        rankings = new(plan);
         foreach (var group in plan.Groups)
         {
             ArgumentNullException.ThrowIfNull(group);
-            var branch = new DifferentialExecution<TOwner, T, TItem>(plan, schema, owner, group);
+            var branch = new DifferentialExecution<TOwner, T, TItem>(plan, schema, owner, group, rankings);
             branch.Lifetime.CheckParent = winners.CheckRegistration;
             foreach (var report in group.Reports)
                 if (!reports.TryAdd(report.Name, branch))
@@ -55,6 +57,9 @@ public sealed class LatestDifferentialExecution<TOwner, TId, T, TItem> : IDiffer
             }, eligible);
         }
     }
+
+    /// <summary>Read a declared cross-owner ranking by name and exact key type.</summary>
+    public IRankedKeys<TOwner, TKey> Ranked<TKey>(string name) where TKey : notnull => rankings.Get<TKey>(name);
 
     /// <summary>Continue from a named report after winner selection and parent filtering.
     /// Register downstream operators before the first write. No second clock is created.</summary>

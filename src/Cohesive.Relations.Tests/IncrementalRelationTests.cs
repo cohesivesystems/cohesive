@@ -34,6 +34,26 @@ public sealed class IncrementalRelationTests
     sealed record ByUnit(string Carrier, string? Pool, int Id, bool Held, int Rows);
 
     [Fact]
+    public void PortableRankingOnClockedRowsUsesFilteredItemsBeforeThresholds()
+    {
+        var q = new DifferentialQuery<Reservation, Unit>();
+        var plan = Reports().WithRanking(q.RankByKey("allocation", "shares", u => u.Id, r => r.From));
+        var run = new DifferentialExecution<int, Reservation, Unit>(DifferentialPlan.Deserialize(plan.Serialize()));
+        var allocation = run.Ranked<int>("allocation");
+        var load = new Load(1, "a", true, [new("p", 4, false), new("q", 5, true)]);
+        run.Replace(new(0, 20, load));
+        run.Replace(new(1, 25, load with { Id = 2 }));
+        Assert.Equal((4, 1), Assert.Single(allocation.Winners()));
+        run.AdvanceTo(1);
+        Assert.Equal((2, 1), Assert.Single(allocation.LossCounts()));
+        run.AdvanceTo(20);
+        Assert.Equal((4, 2), Assert.Single(allocation.Winners()));
+        Assert.Empty(allocation.LossCounts());
+        run.Remove(2);
+        Assert.Empty(allocation.Winners());
+    }
+
+    [Fact]
     public void CachedOrderTracksLiveCountsAndSameKeyRecreationAcrossReports()
     {
         var run = new DifferentialExecution<int, Reservation, Unit>(Reports());
