@@ -1,7 +1,7 @@
 //! Selective page invalidation is an inverse query over necessary equalities.
 //! Follow slot provenance through lexical arguments, never field spellings.
 //! The caller retains a bounded full refresh for every unproven source.
-use super::{Expr, Node, Prepared, QueryPlan, access::direct_equality, wire::Path};
+use super::{Expr, Node, Prepared, QueryPlan, access::leading_equalities, wire::Path};
 use crate::plan::infra::ReadTable;
 use crate::plan::publication::PagePublication;
 use serde::Serialize;
@@ -60,13 +60,7 @@ impl Analysis<'_> {
         let entity = &self.query.sources[slot].entity;
         let mut row = vec![Origin::Unknown; entity.fields.0.len()];
         let previous = self.scans[slot].replace(Impact::All);
-        let Some(mut term) = test else { return row };
-        // Only a mandatory, leading equality may restrict the input.
-        // A branch, negation or computed value cannot provide a witness.
-        while let Expr::Both(a, _) = term {
-            term = a;
-        }
-        let Some((field, param)) = direct_equality(term) else {
+        let Some((field, param)) = test.and_then(|p| leading_equalities(p).next()) else {
             return row;
         };
         let column = &entity.fields.0[field].0;

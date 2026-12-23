@@ -141,22 +141,28 @@ pub(super) fn charge(left: &mut usize, n: usize) -> Result<()> {
     Ok(())
 }
 
-// Each invocation borrows its own immutable snapshot. A first visit scans
-// normally. Build an ordered multimap only if that source/field recurs.
-type Buckets<'a> = HashMap<&'a Value, Vec<&'a Row>>;
-type Indexes<'a> = HashMap<(usize, usize), Option<Buckets<'a>>>;
+// A snapshot owns its index cache. The first visit scans normally. Later
+// visits share buckets by source and ordered column slots, even when the
+// corresponding arguments occupy different slots. Keys borrow row values.
+type Key<T> = (T, Option<T>);
+type Buckets<'a> = HashMap<Key<&'a Value>, Vec<&'a Row>>;
+type Indexes<'a> = HashMap<(usize, Key<usize>), Option<Buckets<'a>>>;
+
+fn probe_key(row: &Row, (first, second): Key<usize>) -> Key<&Value> {
+    (&row[first], second.map(|i| &row[i]))
+}
 
 // None means run the ordinary scan. Some(empty) is a completed lookup.
 fn probe<'a, 'b>(
     indexes: &'b mut Indexes<'a>,
     tables: &'a [Vec<Row>],
     source: usize,
-    column: usize,
-    key: &Value,
+    columns: Key<usize>,
+    key: Key<&'b Value>,
     budget: &mut usize,
 ) -> Result<Option<&'b [&'a Row]>> {
     use std::collections::hash_map::Entry;
-    let slot = match indexes.entry((source, column)) {
+    let slot = match indexes.entry((source, columns)) {
         Entry::Vacant(first) => {
             first.insert(None);
             return Ok(None);
@@ -167,25 +173,23 @@ fn probe<'a, 'b>(
         charge(budget, tables[source].len())?;
         let mut index = Buckets::new();
         for row in &tables[source] {
-            index.entry(&row[column]).or_default().push(row);
+            index.entry(probe_key(row, columns)).or_default().push(row);
         }
         *slot = Some(index);
     }
     let rows = slot
         .as_ref()
-        .and_then(|i| i.get(key))
+        .and_then(|i| i.get(&key))
         .map_or(&[][..], Vec::as_slice);
     charge(budget, 1 + rows.len())?;
     Ok(Some(rows))
 }
 
-fn leading_key(mut predicate: &Expr<Path>) -> Option<(usize, usize)> {
-    // Both short-circuits left to right. Looking past an earlier arithmetic
-    // operation could suppress an overflow, even for a nonmatching row.
-    while let Expr::Both(left, _) = predicate {
-        predicate = left;
-    }
-    super::access::direct_equality(predicate)
+fn leading_key(predicate: &Expr<Path>) -> Option<(Key<usize>, Key<usize>)> {
+    let mut terms = super::access::leading_equalities(predicate);
+    let (column, argument) = terms.next()?;
+    let (second_column, second_argument) = terms.next().unzip();
+    Some(((column, second_column), (argument, second_argument)))
 }
 
 impl Prepared {
@@ -250,9 +254,15 @@ impl Prepared {
                 let mut out = Vec::new();
                 if let Scan(source) = **input
                     && tables[source].len() > 1
-                    && let Some((column, parameter)) = leading_key(p)
-                    && let Some(rows) =
-                        probe(indexes, tables, source, column, &args[parameter], budget)?
+                    && let Some((columns, parameters)) = leading_key(p)
+                    && let Some(rows) = probe(
+                        indexes,
+                        tables,
+                        source,
+                        columns,
+                        probe_key(args, parameters),
+                        budget,
+                    )?
                 {
                     for &row in rows {
                         if p.test(row, args)? {
@@ -352,18 +362,168 @@ mod tests {
         );
     }
 
+    fn eq(field: usize, param: usize) -> Expr<Path> {
+        Expr::Eq(
+            Box::new(Expr::Entity(vec![field])),
+            Box::new(Expr::Command(vec![param])),
+        )
+    }
+
+    fn both(left: Expr<Path>, right: Expr<Path>) -> Expr<Path> {
+        Expr::Both(Box::new(left), Box::new(right))
+    }
+
     #[test]
-    fn only_a_leading_equality_can_skip_rows() {
-        let equality = Expr::Eq(
-            Box::new(Expr::Entity(vec![0])),
-            Box::new(Expr::Command(vec![0])),
-        );
-        let other = Expr::Lit(Value::Flag(false));
-        let both = |a, b| Expr::Both(Box::new(a), Box::new(b));
+    fn either_association_uses_only_the_leading_equalities() {
+        let a = eq(0, 1);
+        let b = eq(1, 0);
+        let c = Expr::Lit(Value::Flag(false));
+        let expected = Some(((0, Some(1)), (1, Some(0))));
         assert_eq!(
-            leading_key(&both(equality.clone(), other.clone())),
-            Some((0, 0))
+            leading_key(&both(a.clone(), both(b.clone(), c.clone()))),
+            expected
         );
-        assert_eq!(leading_key(&both(other, equality)), None);
+        assert_eq!(
+            leading_key(&both(both(a.clone(), b.clone()), c.clone())),
+            expected
+        );
+        assert_eq!(
+            leading_key(&both(both(a.clone(), c.clone()), b)),
+            Some(((0, None), (1, None)))
+        );
+        assert_eq!(leading_key(&both(c, a)), None);
+    }
+
+    #[test]
+    fn composite_probes_preserve_order_and_charge_only_matching_pairs() {
+        let tables = [vec![
+            vec![Integer(1), Integer(3), Integer(4)],
+            vec![Integer(1), Integer(2), Integer(5)],
+            vec![Integer(1), Integer(3), Integer(6)],
+            vec![Integer(2), Integer(3), Integer(7)],
+        ]];
+        let mut indexes = Indexes::new();
+        let filter = Node::Filter(Box::new(Node::Scan(0)), both(eq(0, 1), eq(1, 0)));
+        let mut budget = 12; // scan four, index four, two hits plus one probe, one miss
+        for key in [3, 3, 9] {
+            let rows = filter
+                .indexed(
+                    &tables,
+                    &vec![Integer(key), Integer(1)],
+                    &mut budget,
+                    &mut indexes,
+                )
+                .ok()
+                .unwrap();
+            if key == 3 {
+                assert_eq!(rows, vec![tables[0][0].clone(), tables[0][2].clone()]);
+            } else {
+                assert!(rows.is_empty());
+            }
+        }
+        assert_eq!(budget, 0);
+        assert!(matches!(
+            filter.indexed(&tables, &vec![Integer(3), Integer(1)], &mut budget, &mut indexes),
+            Err(Failure::Runtime(message)) if message == "query work limit exceeded"
+        ));
+    }
+
+    #[test]
+    fn indexed_rows_match_a_scan_with_reversed_operands_and_a_residual() {
+        let tables = [vec![
+            vec![Integer(3), Integer(1), Integer(2)],
+            vec![Integer(3), Integer(1), Integer(1)],
+            vec![Integer(3), Integer(1), Integer(2)],
+            vec![Integer(4), Integer(1), Integer(2)],
+        ]];
+        let reversed = Expr::Eq(
+            Box::new(Expr::Command(vec![0])),
+            Box::new(Expr::Entity(vec![1])),
+        );
+        let residual = Expr::Le(
+            Box::new(Expr::Lit(Integer(2))),
+            Box::new(Expr::Entity(vec![2])),
+        );
+        let p = both(eq(0, 1), both(reversed, residual));
+        let filter = Node::Filter(Box::new(Node::Scan(0)), p.clone());
+        let mut indexes = Indexes::new();
+        let mut budget = 100;
+        for site in [4, 3, 5, 4] {
+            let args = vec![Integer(1), Integer(site)];
+            let expected: Vec<_> = tables[0]
+                .iter()
+                .filter(|row| p.test(row, &args).unwrap())
+                .cloned()
+                .collect();
+            let observed = filter
+                .indexed(&tables, &args, &mut budget, &mut indexes)
+                .ok()
+                .unwrap();
+            assert_eq!(observed, expected);
+        }
+    }
+
+    #[test]
+    fn a_later_miss_cannot_hide_an_earlier_overflow() {
+        let tables = [vec![
+            vec![Integer(1), Integer(2)],
+            vec![Integer(3), Integer(4)],
+        ]];
+        let one = Expr::Lit(Integer(1));
+        let add = Expr::Add(
+            Box::new(Expr::Lit(Integer(i64::MAX))),
+            Box::new(one.clone()),
+        );
+        let overflow = Expr::Le(Box::new(add), Box::new(one));
+        let mut budget = 100;
+        for (predicate, fails) in [
+            (both(eq(0, 0), both(overflow.clone(), eq(1, 1))), true),
+            (both(both(eq(0, 0), eq(1, 1)), overflow), false),
+        ] {
+            let filter = Node::Filter(Box::new(Node::Scan(0)), predicate);
+            let mut indexes = Indexes::new();
+            let args = vec![Integer(1), Integer(9)];
+            for _ in 0..2 {
+                let result = filter.indexed(&tables, &args, &mut budget, &mut indexes);
+                if fails {
+                    assert!(
+                        matches!(result, Err(Failure::Runtime(reason)) if reason == "signed 64-bit addition overflow")
+                    );
+                } else {
+                    assert!(result.is_ok_and(|rows| rows.is_empty()));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn correlated_stockout_stays_inside_the_normal_work_limit() {
+        use crate::plan::{Kind, Shape};
+        // All requests share one location. A location-only bucket would
+        // revisit 16,384 unrelated SKUs for each of the 256 outer rows.
+        let requests: Vec<Row> = (0..256).map(|_| vec![Integer(37), Integer(0)]).collect();
+        let stock = (1..=16_384)
+            .map(|sku| vec![Integer(37), Integer(sku)])
+            .collect();
+        let query = Node::Bind(
+            "available".into(),
+            Box::new(Node::Scan(0)),
+            Box::new(Node::Filter(
+                Box::new(Node::Scan(1)),
+                both(eq(0, 0), eq(1, 1)),
+            )),
+            Shape(vec![
+                ("site".into(), Kind::Integer),
+                ("sku".into(), Kind::Integer),
+            ]),
+            vec![
+                ("site".into(), Expr::Entity(vec![0])),
+                ("sku".into(), Expr::Entity(vec![1])),
+            ],
+            Mode::Exists,
+        );
+        let rows = query.run(&[requests, stock], &vec![]).ok().unwrap();
+        assert_eq!(rows.len(), 256);
+        assert!(rows.iter().all(|r| r[0] == Value::Flag(false)));
     }
 }

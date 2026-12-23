@@ -1,7 +1,7 @@
 //! Necessary equalities for acquiring an ordered subset of each source.
 //! Keep every logical operator in the evaluator. In particular, do not move
 //! a predicate across arithmetic that could fail on a discarded row.
-use super::{Expr, Kind, Node, Prepared, QueryPlan, Row, Value, access::equality};
+use super::{Expr, Kind, Node, Prepared, QueryPlan, Row, Value, access::leading_equalities};
 
 /// Retain positional slots even when a catalog declares unused roots.
 pub(crate) enum LedgerRead {
@@ -112,11 +112,7 @@ fn scan(
     let Node::Scan(source) = **input else {
         return None;
     };
-    let mut leading = predicate;
-    while let Expr::Both(first, _) = leading {
-        leading = first;
-    }
-    let (column, parameter) = equality(leading, "scan").ok()?;
+    let (column, parameter) = leading_equalities(predicate).next()?;
     let constraint = (column, parameters[parameter]);
     if slots[source]
         .replace(Scan::By(constraint.0, constraint.1))
