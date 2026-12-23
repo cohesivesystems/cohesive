@@ -67,6 +67,28 @@ require a signing key. See [relational pagination](../lean/design/Storage.md#rel
 for ordered windows and placement limits. For live PostgreSQL data, see
 [ranked picking](../lean/design/Storage.md#read-a-ranked-page-from-live-tables).
 
+To compute a complete relation or ordered prefix per text key without an HTTP
+route, use [keyed materializations](../lean/design/Storage.md#materialize-a-relation-per-key).
+With the databases feature, run `cohesive keyed Examples/Keyed.lean /tmp/open-lines.cohesive`
+from `lean/`. Use `KeyedEvaluator::bind` for a standalone artifact or
+`PostgresDeployment::bind_keyed` for a deployment. Both accept evidence from
+the snapshot provider. The existing `PageSchedule` can drive either evaluator.
+Run the adapter conformance test after `lake build` in `lean/` with
+`cargo test --locked --features databases --test keyed -- --ignored` in `rust/`.
+
+To repeat the [worker restart test](src/host/postgres/cutover.rs), use a
+fresh **disposable** PostgreSQL 17 database and Elasticsearch 9.0.3 instance.
+It creates tables and an index, writes a document, restarts without a router
+and moves the last order between keys. Set `KEYED_POSTGRES` to the database
+URL and `KEYED_ELASTIC_PORT` to the loopback port. From `rust/` run
+
+```sh
+export KEYED_WORKER="$(mktemp)"
+(cd ../lean && lake env lean Tests/Keyed.lean) |
+  jq -c 'select(.infrastructure.pagePublication.computation.target.id == "warehouse/all-eligible")' > "$KEYED_WORKER"
+cargo test --locked --features databases --lib live_keyed_worker -- --ignored
+```
+
 With `--features databases`, both `cohesive` and `cohesive-runtime` accept
 `seed DEPLOYMENT FILE`, [`import DEPLOYMENT FILE`](examples/fulfillment/README.md#write-to-an-installed-store),
 [`recommend-indexes DEPLOYMENT [OBSERVATIONS]`](../lean/design/Storage.md#review-missing-indexes-before-deployment),

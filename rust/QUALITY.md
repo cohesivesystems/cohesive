@@ -57,12 +57,12 @@ a limit before projection. As in the [C# interpreter](../src/Cohesive.Relations/
 the limit applies to the ordered result. Any other projection of the same
 collection must still see the source order.
 
-[PageEvaluator](src/host/pages.rs) resolves the HTTP binding once and retains
-the query and projection. PostgreSQL and standalone adapter bindings now share
-that validation. Scheduling, retries and publication stay outside evaluation.
-The artifact still names an endpoint. Supporting a materialization with no
-API requires a portable query and projection reference in Lean, plus admission
-tests covering both API and headless uses.
+[KeyedEvaluator](src/plan/keyed.rs) resolves the exact query and optional
+projection at admission. [Lean](../lean/Cohesive/Relations/Keyed.lean) owns
+the result contract. A reader is optional and must agree with it.
+[Cross-language tests](tests/keyed.rs) exercise complete results, ordered
+prefixes, endpoint-free deployment and compatibility with route-based pages.
+Scheduling, retries and publication stay outside evaluation.
 
 [View](src/plan/view.rs) sorts the full result stably when all rows are needed.
 For a bounded prefix it first checks for sorted input, otherwise selects
