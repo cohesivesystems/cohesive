@@ -195,6 +195,46 @@ def Endpoint.target : Endpoint → Ref
   | .view _ _ target _ | .admission _ _ target _ => target
   | .jsonLines _ op => op.target
 
+/-- One service invocation. The application catalog owns the target's
+kind, input and native result. Extra result authorities are explicit. -/
+inductive ServiceCall where
+  /-- Return the target's native contract. -/
+  | invoke : Ref → ServiceCall
+  /-- Disclose a transition decision. -/
+  | decision : Ref → ServiceCall
+  /-- Observe an exact projection of the transition commit. -/
+  | action : Ref → Ref → ServiceCall
+  /-- Run the result query inside the workflow attempt. -/
+  | transaction : Ref → Ref → ServiceCall
+  /-- Project a relational result through a presentation. -/
+  | view : Ref → ServiceCall
+  /-- Start a workflow with independent observation of its status. -/
+  | admit : Ref → ServiceCall
+  deriving BEq, Ord, Lean.ToJson
+
+/-- Canonically ordered, exact operation dependencies, independent of routes. -/
+structure ServiceDefinition where
+  /-- Stable service identity and revision. -/
+  target : Ref
+  /-- Unique local names and unambiguous invocation contracts. -/
+  operations : List (String × ServiceCall)
+  deriving BEq, Lean.ToJson
+
+/-- Recover the service contract from a checked binding. Paths, response
+codes, input encodings and client method names do not contribute. -/
+def Endpoint.serviceCall : Endpoint → Option ServiceCall
+  | .jsonLines _ op => some (.invoke op.target)
+  | .http h => some <| match h.operation with
+    | .command t opts => match opts.reply with
+      | .standard => .invoke t
+      | .decision => .decision t
+      | .projected q | .action q .. => .action t q
+    | op => .invoke op.target
+  | .transaction _ _ _ t _ q => some (.transaction t q)
+  | .view _ _ t _ => some (.view t)
+  | .admission _ _ t _ => some (.admit t)
+  | .materialized .. | .streamGet .. | .grouped .. | .correction .. => none
+
 /-- A receipt-backed operation must fence publication against this condition.
 An absent subject is evaluated from the exact linked initializer. -/
 inductive SubjectCondition where
@@ -242,6 +282,8 @@ structure Definition where
   workflows : Array Process.Document
   /-- Public protocol bindings in authoring order. -/
   endpoints : Array Endpoint
+  /-- Optional explicit interface for application operations. -/
+  service? : Option ServiceDefinition := none
 
 private def validStreamRef (ref : Ref) : Bool :=
   !ref.id.isEmpty && !ref.id.contains '\x00' && 0 < ref.revision && ref.revision < 2^53

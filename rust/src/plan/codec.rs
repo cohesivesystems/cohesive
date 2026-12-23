@@ -116,6 +116,8 @@ pub(crate) enum Capability {
     SagaCompensation,
     #[serde(rename = "serialized-commands")]
     SerializedCommands,
+    #[serde(rename = "service-operations")]
+    ServiceOperations,
     #[serde(rename = "transitions")]
     Transitions,
     #[serde(rename = "workflows")]
@@ -154,6 +156,7 @@ impl TryFrom<String> for Capability {
             "relational-windows" => Ok(Self::RelationalWindows),
             "saga-compensation" => Ok(Self::SagaCompensation),
             "serialized-commands" => Ok(Self::SerializedCommands),
+            "service-operations" => Ok(Self::ServiceOperations),
             "transitions" => Ok(Self::Transitions),
             "workflows" => Ok(Self::Workflows),
             _ => Err(format!("unsupported capability profile token '{token}'")),
@@ -1102,6 +1105,29 @@ pub(crate) struct ViewPolicy {
     pub(in crate::plan) take: Option<u64>,
 }
 
+#[derive(Clone, PartialOrd, Ord, Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub(crate) enum ServiceCall {
+    #[serde(rename = "action")]
+    Action(Target, Target),
+    #[serde(rename = "admit")]
+    Admit(Target),
+    #[serde(rename = "decision")]
+    Decision(Target),
+    #[serde(rename = "invoke")]
+    Invoke(Target),
+    #[serde(rename = "transaction")]
+    Transaction(Target, Target),
+    #[serde(rename = "view")]
+    View(Target),
+}
+
+#[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ServiceDefinition {
+    pub(in crate::plan) target: Target,
+    pub(in crate::plan) operations: Vec<(String, ServiceCall)>,
+}
+
 #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
 pub(crate) enum Endpoint {
     #[serde(rename = "action")]
@@ -1158,6 +1184,12 @@ pub(crate) struct ApplicationSpec<F, S> {
     pub(in crate::plan) queries: Option<Vec<F>>,
     pub(in crate::plan) workflows: Vec<(Target, S)>,
     pub(in crate::plan) endpoints: Vec<Endpoint>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::plan::model::present"
+    )]
+    pub(in crate::plan) service: Option<ServiceDefinition>,
 }
 
 #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]

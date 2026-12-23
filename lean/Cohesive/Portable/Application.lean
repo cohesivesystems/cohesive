@@ -941,6 +941,68 @@ instance : CoeOut (IR.PointRead root) Handler := ⟨.query⟩
 instance : CoeOut (CatalogQuery db params result) Handler := ⟨.catalog⟩
 instance : Coe Mutation Handler := ⟨.mutation⟩
 
+/-- A transition returning an observation of its own committed row.
+The command input and error encoding belong to the transport. -/
+structure Service.Action (root : Entity s) (cmd : Schema) (result : EnumSchema) (event : Events) where
+  /-- Stable identity within the service. -/
+  id : String
+  /-- Behavior responsible for the commit. -/
+  command : Transition root cmd result event
+  /-- Exact point projection on that root. -/
+  query : IR.PointRead root
+
+/-- Pair a command and its success result without choosing a transport. -/
+def Service.action (id : String) (command : Transition root cmd result event)
+    (query : IR.PointRead root) : Service.Action root cmd result event :=
+  ⟨id, command, query⟩
+
+/-- A keyed workflow and its singleton result in one atomic attempt. -/
+structure Service.Transaction (param : String) (result : EnumSchema) (db : Catalog) (row : Shape) where
+  /-- Stable identity within the service. -/
+  id : String
+  /-- Atomic process owning the commit or abort decision. -/
+  process : Workflow (Shape.field param text .nil) result
+  /-- Result read in the same attempt with the same key. -/
+  query : CatalogQuery db (.field param text .nil) row
+
+/-- Require the same logical key on the process and result query. -/
+def Service.transaction (id : String) (process : Workflow (Shape.field param text .nil) result)
+    (query : CatalogQuery db (.field param text .nil) row) : Service.Transaction param result db row :=
+  ⟨id, process, query⟩
+
+/-- Transport-independent contracts. Direct calls retain their native result.
+A projection, a full decision and a workflow admission are separate disclosures. -/
+inductive Service.Operation where
+  /-- Native result of a creation, point read, command, relation or workflow. -/
+  | invoke (id : String) (handler : Handler)
+  /-- Expose the whole transition decision. -/
+  | decision {s : Schema} {root : Binding s} {cmd : Schema} {event : Events} {outcome : Contract}
+      (id : String) (command : Command root cmd event outcome)
+  /-- Return a projected commit. -/
+  | action {s : Schema} {root : Entity s} {cmd : Schema} {result : EnumSchema} {event : Events}
+      (op : Service.Action root cmd result event)
+  /-- Return a singleton observation in the same transaction. -/
+  | transaction {param : String} {result : EnumSchema} {db : Catalog} {row : Shape}
+      (op : Service.Transaction param result db row)
+  /-- Project a relation. This does not expose its raw rows. -/
+  | view {db : Catalog} {param : String} {row : Shape}
+      (id : String) (query : CatalogQuery db (.field param text .nil) row)
+  /-- Start and observe a workflow without exposing direct execution. -/
+  | admit {input : Schema} {result : EnumSchema} (id : String) (process : Workflow input result)
+
+instance : CoeOut (Service.Action root cmd result event) Service.Operation := ⟨.action⟩
+instance : CoeOut (Service.Transaction param result db row) Service.Operation := ⟨.transaction⟩
+
+/-- Explicit boundary of the portable application. Multiple protocols can
+bind one member. Declaring a member does not register a route. -/
+structure Service where
+  /-- Stable service identity independent of API names. -/
+  id : String
+  /-- Version of the offered operation set. -/
+  revision : Nat
+  /-- Nonempty, canonicalized by unique operation ID during linking. -/
+  operations : List Service.Operation
+
 /-- Only HTTP command routes map cases. Queries, creates and workflows use
 the adapter's fixed response conventions. -/
 abbrev Handler.Responses : Handler → Type
@@ -1183,12 +1245,13 @@ inductive Endpoint where
   | action {s : Schema} {root : Entity s} {cmd : Schema} {result : EnumSchema} {event : Events}
       (name path : String) (op : Transition root cmd result event) (input : HttpInput cmd)
       (responses : ClosedResponses result) (query : IR.PointRead root) (errors : ErrorBody)
+      (member? : Option String := none)
   /-- Bind the path key to both the workflow and the final singleton query.
   Only a successful terminal with one projected row can commit. -/
   | transaction {db : Catalog} {param : String} {row : Shape} {result : EnumSchema}
       (name : String) (method : IR.Application.Method) (path : String)
       (process : Workflow (Shape.field param text .nil) result) (responses : ClosedResponses result)
-      (query : CatalogQuery db (.field param text .nil) row)
+      (query : CatalogQuery db (.field param text .nil) row) (member? : Option String := none)
   /-- Admit a flat JSON request under a separate text identity and expose one
   read-only polling route. The HTTP profile accepts nonblank text and signed
   32-bit integers. Lowering evaluates the projection once per result case.
@@ -1244,6 +1307,17 @@ def HttpHandler.transaction (process : Workflow (Shape.field param text .nil) re
     (query : CatalogQuery db (.field param text .nil) row) : HttpHandler method :=
   ⟨ClosedResponses result, fun name path codes => .transaction name method path process codes query⟩
 
+/-- Present a service action with the command body and rejection format chosen here. -/
+def HttpHandler.invoke (op : Service.Action root cmd result event) (input : HttpInput cmd)
+    (errors : ErrorBody := .code) : HttpHandler .post :=
+  ⟨ClosedResponses result, fun name path codes =>
+    .action name path op.command input codes op.query errors (some op.id)⟩
+
+/-- Present an atomic operation. The GET binding additionally requires a read-only process. -/
+def HttpHandler.atomic (op : Service.Transaction param result db row) : HttpHandler method :=
+  ⟨ClosedResponses result, fun name path codes =>
+    .transaction name method path op.process codes op.query (some op.id)⟩
+
 /-- Bind an ordered view with optional endpoint-specific limits. -/
 def HttpHandler.view {query : CatalogQuery db (.field param text .nil) result}
     (projection : OrderedView query) (limits : ViewLimits := {}) : HttpHandler .get :=
@@ -1296,6 +1370,9 @@ structure Application where
   queries : List CatalogQuery.Packed := []
   /-- Named control-flow trees over the operation catalog. -/
   workflows : List Workflow.Packed := []
+  /-- Optional explicit operation boundary shared by all program transports.
+  Without it existing direct bindings continue to select their definitions. -/
+  service? : Option Service := none
   /-- Defaults inherited independently by every API in this application. -/
   defaults : ApiDefaults := {}
   /-- Ordered API declarations sharing one dispatch namespace. -/

@@ -337,6 +337,23 @@ def independent(args, tmp, raw):
         print("Independent materialization passed capture, replay, concurrent catch-up, repair and origin checks")
 
 
+def service_operations(args, tmp, url, sql):
+    """Check the declared shipping interface against a real entity commit and two atomic reads."""
+    raw = subprocess.check_output(["lake", "env", "lean", "-DwarningAsError=true", "Tests/Services.lean"],
+                                  cwd=ROOT / "lean", text=True).strip()
+    artifact = package(tmp, raw)
+    with serve(args, tmp, url, fixture(), artifact) as base:
+        # Registered application dependencies remain unreachable through this service.
+        send(base, "GET", "/inventory/widget", 404)
+        send(base, "GET", "/orders/legacy", 404)
+        order = "/orders/legacy"
+        assert send(base, "POST", order + "/ship", 200, dict(quantity=1))["remaining"] == 1
+        expected = dict(id="legacy", status="Cancelled", shipped=2, cancelled=1, outstanding=0)
+        assert send(base, "POST", order + "/cancel-remainder", 200) == expected
+        assert send(base, "GET", order + "/reservation-balance", 200) == expected
+        assert sql("SELECT body->>'available' FROM cohesive.entities WHERE key='widget'") == "8"
+
+
 def corrections(args, tmp, url, sql):
     """Run a Lean correction through HTTP and verify the committed row independently."""
     models = subprocess.check_output(
@@ -814,6 +831,8 @@ if __name__ == "__main__":
             exercise(args, tmp, url, sql)
         with temporary_postgres("postgres:17-alpine") as (url, sql):
             cardinality(args, tmp, url, sql)
+        with temporary_postgres("postgres:17-alpine") as (url, sql):
+            service_operations(args, tmp, url, sql)
         with temporary_postgres("postgres:17-alpine") as (url, sql):
             corrections(args, tmp, url, sql)
         with temporary_postgres("postgres:17-alpine") as (url, sql):

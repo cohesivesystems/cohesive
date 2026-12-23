@@ -738,6 +738,55 @@ private def handlerOperation (table : Symbols) (handler : Handler) (options : α
     | .create _ => .create target
     | .workflow _ => .workflow target
 
+-- Compare the full typed declarations through the same linker used for
+-- private workflow calls. Service membership never expands the symbol table.
+private def serviceOperation (table : Symbols) : Service.Operation →
+    Except String (String × IR.Application.ServiceCall)
+  | .invoke id handler => do
+    return (id, .invoke (← handlerOperation table handler ()).target)
+  | .decision id op => do
+    return (id, .decision (← resolve table (← commandSymbol op)))
+  | .action op => do
+    if op.command.createIfAbsent.isSome then throw s!"{op.id}: expected a present subject"
+    return (op.id, .action (← resolve table (← commandSymbol op.command))
+      (← resolve table (← querySymbol op.query)))
+  | .transaction op => do
+    unless op.process.atomicIsolation?.isSome do throw s!"{op.id}: expected a whole atomic workflow"
+    let w ← handlerOperation table (.mutation (.workflow (.pack op.process))) ()
+    return (op.id, .transaction w.target (← resolve table (← catalogSymbol op.query)))
+  | .view id q => do
+    return (id, .view (← resolve table (← catalogSymbol q)))
+  | .admit id w => do
+    return (id, .admit (← handlerOperation table (.mutation (.workflow (.pack w))) ()).target)
+
+private def linkService (table : Symbols) (service : Service) :
+    Except String IR.Application.ServiceDefinition := do
+  unless !service.id.trimAscii.isEmpty && 0 < service.revision && service.revision < 2^53 &&
+      !service.operations.isEmpty do throw "expected a named versioned service with operations"
+  let mut members := ({} : Std.TreeMap String IR.Application.ServiceCall)
+  for op in service.operations do
+    let (id, call) ← serviceOperation table op
+    if !Get.validPartition id || members.contains id then
+      throw s!"{service.id}: invalid or duplicate service member '{id}'"
+    members := members.insert id call
+  return ⟨⟨service.id, service.revision⟩, members.toList⟩
+
+-- A bound operation must have exactly the declared invocation and result.
+-- The original HTTP helpers can still be used when the match is unique.
+private def checkMember (service? : Option IR.Application.ServiceDefinition)
+    (index : Std.TreeMap IR.Application.ServiceCall String)
+    (entry : Endpoint) (endpoint : IR.Application.Endpoint) : Except String Unit := do
+  let expected := match entry with
+    | .action _ _ _ _ _ _ _ id | .transaction _ _ _ _ _ _ id => id
+    | _ => none
+  let some service := service? | do
+    if let some id := expected then throw s!"{id}: missing service declaration"
+    return
+  let some call := endpoint.serviceCall
+    | throw "deployment-only bindings require a separate application in the service profile"
+  unless index[call]?.any (fun id => expected.all (· == id)) do
+    throw s!"{service.target.id}: undeclared service operation for '{endpoint.target.id}'"
+
 /-- Check ambiguity before solver calls. An ID segment can overlap a
 literal only if that literal is a valid entity key. -/
 def IR.Application.Segment.overlaps (opaqueKeys : Bool) : List IR.Application.Segment → List IR.Application.Segment → Bool
@@ -888,7 +937,7 @@ private def binding (table : Symbols) (limits : ViewLimits EffectiveLimit) : End
     unless Get.validPartition name && Get.validPath path && !path.contains "//" do
       throw s!"{name}: expected one view ID in '{path}'"
     return .view name path op.target (← projection.lowerPolicy name limits)
-  | .transaction name method path process responses query => do
+  | .transaction name method path process responses query _ => do
     process.checkTransaction method responses
     unless Get.validPartition name && Get.validPath path && !path.contains "//" do
       throw s!"{name}: expected one transaction ID in '{path}'"
@@ -927,7 +976,7 @@ private def binding (table : Symbols) (limits : ViewLimits EffectiveLimit) : End
     let codes ← closedStatuses op.id responses
     checkProjection sym codes
     http name path (.command target ⟨.projected projection, codes⟩)
-  | .action (cmd := cmd) name path op input responses query errors => do
+  | .action (cmd := cmd) name path op input responses query errors _ => do
     let sym ← commandSymbol op
     let target ← resolve table sym
     if op.createIfAbsent.isSome then throw s!"{name}: an HTTP action requires a present subject"
@@ -967,13 +1016,21 @@ def IR.Application.Endpoint.routes (endpoint : IR.Application.Endpoint) : List (
       | .jsonLines .. => []
 
 private def bindings (opaqueKeys : Bool) (table : Symbols)
+    (service? : Option IR.Application.ServiceDefinition)
     (entries : Array (Endpoint × ViewLimits EffectiveLimit)) :
     Except String (Array IR.Application.Endpoint) := do
+  let mut index := ({} : Std.TreeMap IR.Application.ServiceCall String)
+  if let some service := service? then
+    for (id, call) in service.operations do
+      if let some other := index[call]? then
+        throw s!"{service.target.id}: ambiguous service operations '{other}' and '{id}'"
+      index := index.insert call id
   let mut routes : List (String × IR.Application.Method × List IR.Application.Segment × Bool) := []
   let mut methods : Std.TreeSet String := {}
   let mut result := #[]
   for (entry, limits) in entries do
     let endpoint ← binding table limits entry
+    checkMember service? index entry endpoint
     let reserved := endpoint matches .correction ..
     for (name, verb, path, parts) in endpoint.routes do
       if routes.any (fun (other, method, segments, paired) => other == name ||
@@ -1007,8 +1064,8 @@ def Application.lowerChecking (app : Application) (privateRefs : List Handler) :
     Except String IR.Application.Definition := do
   let entries ← app.scopedEndpoints
   if app.id.isEmpty || app.revision == 0 || app.revision >= 2^53 ||
-      (app.entities.isEmpty && app.queries.isEmpty) || (entries.isEmpty && privateRefs.isEmpty) then
-    throw "expected a named, versioned application with entities or queries and endpoints"
+      (app.entities.isEmpty && app.queries.isEmpty) || (entries.isEmpty && privateRefs.isEmpty && app.service?.isNone) then
+    throw "expected a named, versioned application with entities or queries and a service or endpoints"
   if app.entities.isEmpty && app.repository.receipts then
     throw "state and receipt publication requires an entity"
   let mut result := ({} : Symbols)
@@ -1084,8 +1141,9 @@ def Application.lowerChecking (app : Application) (privateRefs : List Handler) :
     throw "HTTP views require a receipt repository"
   if !app.repository.receipts && entries.any (·.1 matches .action ..) then
     throw "HTTP actions require a receipt repository"
+  let service? ← app.service?.mapM (linkService result)
   return ⟨⟨app.id, app.revision⟩, app.partition, app.repository, entities, queries, workflows,
-    ← bindings app.repository.receipts result entries⟩
+    ← bindings app.repository.receipts result service? entries, service?⟩
 
 /-- Resolve and validate the complete application without invoking a solver,
 encoding the result or starting a host. Only explicitly bound targets are public. -/

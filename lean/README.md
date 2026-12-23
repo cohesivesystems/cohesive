@@ -131,6 +131,75 @@ query. The linker checks every branch of a GET for writes.
 [Asynchronous workflows](Examples/Benchmark.lean) still use one
 `.asyncWorkflow` declaration for the paired admission and polling routes.
 
+### Declare the service before choosing routes
+
+A service names the operations that an application offers. Each API can bind
+a subset, choose its own aliases and map outcomes to its own status codes.
+Declaring a member creates no listener. See the [fulfillment and shipping
+examples](Examples/Shared/Services.lean).
+
+```lean
+def submitOrder := Service.action "submit" submit orderSummary
+
+def orders : Service where
+  id := "fulfillment/orders"
+  revision := 1
+  operations := [
+    .invoke "getOrder" orderSummary,
+    .invoke "createOrder" draft,
+    submitOrder,
+    .view "details" Benchmark.details,
+    .admit "fulfill" Benchmark.fulfill
+  ]
+
+def application : Application :=
+  { Benchmark.service with
+    service? := some orders
+    apis := [
+      { name := "public", endpoints := [
+        .get "order" "/orders/{id}" orderSummary,
+        .post "submit" "/orders/{id}/submit" (.invoke submitOrder (.fixed ()))
+          (respond { submitted => 200, notDraft => 409 }) ] },
+      { name := "local", endpoints := [.jsonLines "find" orderSummary] }
+    ] }
+```
+
+Both `order` and `find` select `getOrder` through its exact definition.
+The HTTP submit route supplies an empty command and chooses the response
+codes. The service specifies which projection observes the committed order.
+Exposing the full decision would require a separate `.decision` member.
+
+| Operation | Meaning |
+| --- | --- |
+| `.invoke` | Use the target's native input and result. |
+| `.decision` | Expose a transition decision. |
+| `Service.action` | Return a point projection on the transition's own entity after success. |
+| `Service.transaction` | Run an atomic workflow and require a singleton result on the same key before commit. Bind with `.atomic`. GET additionally requires a read-only workflow. |
+| `.view` | Permit views of a keyed query. Each binding chooses its projection. This does not grant direct query execution or enforce field-level access control. |
+| `.admit` | Start and poll a workflow via `.asyncWorkflow`. Direct workflow execution is a separate operation. |
+
+Lean checks every member against the application catalog, including members
+without routes. Existing helpers match by invocation kind and exact targets,
+including the result query. Two member names for that same contract would be
+ambiguous and are rejected. Named action and transaction bindings also check
+the supplied member ID. Use multiple route names for aliases.
+
+The `service-operations` capability marks this contract in the artifact.
+Rust checks the ordered membership and bindings again at admission.
+`Application::inspect` shows the service independent of its routes. Its revision
+is explicit and the application artifact fingerprint covers its contents.
+See [Lean admission cases](Tests/Services.lean) and [Rust tampering
+tests](../rust/src/plan/codec_tests/application.rs).
+
+This follows the C# separation of [service definitions](../src/Cohesive.Api/Services/ServiceDefinition.cs)
+and [API projections](../src/Cohesive.Api.Execution/Services/ServiceApiProjection.cs).
+The initial profile supports one optional service per application. Existing
+applications can keep direct bindings by omitting `service?`. Grouped reads,
+corrections, materialized reads and stream reads depend on deployment resources
+and are rejected with an explicit service until those resources have service
+contracts. Per-caller authorization, lifecycle operations and a gRPC adapter
+remain separate work.
+
 ### Inspect a command before serialization
 
 Import `Examples.Store` and evaluate the following expression. This runs
