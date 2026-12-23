@@ -81,7 +81,8 @@ const TABLES: &str = "
     WITH required(name, keys) AS (VALUES
         ('entities', ARRAY['root','route','key']), ('receipts', ARRAY['instance','step']),
         ('invocations', ARRAY['instance']), ('direct_routes', ARRAY['instance']),
-        ('command_intents', ARRAY['instance','step']), ('deployment', ARRAY[]::text[]))
+        ('command_intents', ARRAY['instance','step']), ('deployment', ARRAY[]::text[]),
+        ('cohesive_sync_publications', ARRAY['name']))
     SELECT r.name, c.oid IS NOT NULL AND (cardinality(r.keys) = 0 OR EXISTS (
         SELECT FROM pg_catalog.pg_index i
         WHERE i.indrelid = c.oid AND i.indisprimary AND i.indisvalid AND i.indimmediate
@@ -91,7 +92,8 @@ const TABLES: &str = "
                 ORDER BY k.pos))),
         coalesce(c.relpersistence = 'p', false)
     FROM required r LEFT JOIN pg_catalog.pg_class c
-        ON c.relname = r.name AND c.relnamespace = to_regnamespace('cohesive') AND c.relkind = 'r'";
+        ON c.relname = r.name AND c.relkind = 'r' AND c.relnamespace = to_regnamespace(
+            CASE WHEN r.name = 'cohesive_sync_publications' THEN 'public' ELSE 'cohesive' END)";
 
 impl PostgresApplication {
     /// Check live storage requirements on one snapshot before accepting traffic.
@@ -132,6 +134,8 @@ impl PostgresApplication {
         tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     ) -> Result<StorageQualification> {
         self.verify_backfill(tx).await?;
+        self.verify_streams(tx).await?;
+        self.verify_capture(tx).await?;
         self.verify_publication(tx).await?;
         let settings = Settings::read(tx).await?;
         let mut drift = self
@@ -152,6 +156,16 @@ impl PostgresApplication {
                 .iter()
                 .any(|(table, _, logged)| table == name && *logged)
         };
+        // The participant's confirmed prefix must survive every crash that
+        // its command receipts and workflow admissions survive.
+        if self
+            .deployment
+            .as_ref()
+            .is_some_and(|b| b.participant.is_some())
+            && !(keyed("cohesive_sync_publications") && logged("cohesive_sync_publications"))
+        {
+            return Err("participant.mailboxStorageMismatch".into());
+        }
         let pinned = if keyed("deployment") {
             let pin: Vec<Json> = sqlx::query_scalar("SELECT pin FROM cohesive.deployment LIMIT 2")
                 .fetch_all(&mut **tx)
@@ -238,6 +252,25 @@ pub(super) async fn verify_table(
     keys: Vec<String>,
     columns: Vec<(String, &str)>,
 ) -> Result<()> {
+    let columns = columns
+        .into_iter()
+        .map(|(n, k)| {
+            let required = !(schema == "cohesive" && n == "cursor");
+            (n, k, required)
+        })
+        .collect();
+    verify_columns(tx, schema, name, keys, columns).await
+}
+
+/// Verify an immediate primary key and the required nullability of each
+/// column. Nullable image columns allow insert and delete observations.
+pub(super) async fn verify_columns(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    schema: &str,
+    name: &str,
+    keys: Vec<String>,
+    columns: Vec<(String, &str, bool)>,
+) -> Result<()> {
     let actual: Vec<(String, String, bool)> = sqlx::query_as(
         "SELECT a.attname::text, t.typname::text, a.attnotnull
                  FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
@@ -255,10 +288,11 @@ pub(super) async fn verify_table(
     .fetch_all(&mut **tx)
     .await
     .map_err(database)?;
-    for (column, kind) in columns {
-        if !actual.iter().any(|(n, k, required)| {
-            n == &column && k == kind && (*required || (schema == "cohesive" && n == "cursor"))
-        }) {
+    for (column, kind, nonnull) in columns {
+        if !actual
+            .iter()
+            .any(|(n, k, required)| n == &column && k == kind && (*required || !nonnull))
+        {
             return Err(format!(
                 "writer requires logged {schema}.{name} with declared primary key and {column} ({kind})"
             ));

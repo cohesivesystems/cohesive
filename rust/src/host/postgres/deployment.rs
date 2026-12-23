@@ -11,6 +11,13 @@ use serde::Serialize;
 use serde_json::value::RawValue;
 use sqlx::{Postgres, Transaction};
 
+fn participant_pin<S: serde::Serializer>(
+    receiver: &Option<std::sync::Arc<super::participant::Receiver>>,
+    serializer: S,
+) -> std::result::Result<S::Ok, S::Error> {
+    receiver.as_ref().map(|r| &r.pin).serialize(serializer)
+}
+
 #[derive(Clone, Serialize)]
 pub(super) struct Binding {
     profile: &'static str,
@@ -21,6 +28,29 @@ pub(super) struct Binding {
         infra::BackfillPlan,
         infra::MaterializedTable,
     >,
+    #[serde(rename = "streamGets", skip_serializing_if = "Option::is_none")]
+    pub(super) stream_gets: Option<Vec<infra::MaterializedGet>>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(super) flows: Vec<infra::FlowPlan>,
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "participant_pin"
+    )]
+    pub(super) participant: Option<std::sync::Arc<super::participant::Receiver>>,
+    #[serde(skip)]
+    pub(super) destinations: std::collections::BTreeMap<usize, crate::plan::flow::Flow>,
+    #[serde(skip)]
+    pub(super) stores: Vec<infra::StreamStore>,
+    #[serde(skip)]
+    pub(super) controls: std::collections::BTreeMap<String, super::changes::Control>,
+    #[serde(skip)]
+    pub(super) retained: super::retained::Plan,
+    /// Admitted producer → event IDs and revisions. Never supplied by the operator.
+    #[serde(skip)]
+    pub(super) outbox: super::changes::Subscriptions,
+    #[serde(rename = "pageImpact", skip_serializing_if = "Option::is_none")]
+    pub(super) page_impact:
+        Option<std::collections::BTreeMap<String, crate::plan::query::impact::Impact>>,
     pub(super) publications: Vec<infra::PublicationPlan>,
     #[serde(rename = "materializedGets")]
     materialized_gets: Vec<infra::MaterializedGet>,
@@ -181,6 +211,10 @@ pub struct PostgresDeployment {
 }
 
 impl PostgresDeployment {
+    pub(crate) fn into_application(self) -> Application {
+        self.app
+    }
+
     /// Check the envelope, policies, linked catalog and supported execution profile.
     /// # Errors
     /// Invalid declarations or unsupported workflows cannot be published or run.
@@ -218,11 +252,35 @@ impl PostgresDeployment {
             &spec.materialized_gets,
             &fingerprint,
         )?;
+        if value["flows"] != json!(spec.flows) {
+            return Err("malformed deployment flows".into());
+        }
+        if value["participant"] != json!(spec.participant)
+            || (spec.participant.is_none() && value.get("participant").is_some())
+        {
+            return Err("malformed participant binding".into());
+        }
+        if spec.flows.as_ref().is_some_and(Vec::is_empty) {
+            return Err("empty flow binding".into());
+        }
         let mut binding = Binding {
+            flows: spec.flows.unwrap_or_default(),
+            participant: None,
+            destinations: Default::default(),
+            stores: spec
+                .infrastructure
+                .stream_stores
+                .clone()
+                .unwrap_or_default(),
             atomic_resources: Vec::new(),
             durable_workflows: app.durable_workflows.clone(),
             atomic_workflows: app.atomic_workflows.clone(),
             readers,
+            stream_gets: spec.stream_gets,
+            controls: Default::default(),
+            outbox: Default::default(),
+            retained: Default::default(),
+            page_impact: None,
             publications: spec.publications,
             materialized_gets: spec.materialized_gets,
             primary,
@@ -245,9 +303,40 @@ impl PostgresDeployment {
             infrastructure: spec.infrastructure,
         };
         binding.validate(&app)?;
+        super::flows::link(&app, &mut binding)?;
+        super::changes::link(&app, &mut binding)?;
+        super::cutover::validate(&app, &mut binding)?;
+        binding.retained = super::retained::Plan::link(&binding)?;
         let (app, rules) = qualification::bind(app)?;
         let (expected, remotes) =
             app.storage_plan(&binding.infrastructure, &binding.primary, &rules)?;
+        if let Some(plan) = spec.participant {
+            if !remotes.is_empty() {
+                return Err("participant.wrongAuthority".into());
+            }
+            binding.participant = Some(super::participant::Receiver::link(
+                &app,
+                &value["program"]["application"],
+                &binding,
+                plan,
+            )?);
+        }
+        for (slot, op) in app.ops.iter().enumerate() {
+            if matches!(&op.action,super::Action::Workflow(w) if w.exchanges().next().is_some()) {
+                if binding.participant.is_none() {
+                    return Err("participant.unbound".into());
+                }
+                if app.lines.values().any(|s| *s == slot)
+                    || app.routes.iter().any(|r| r.operation == slot)
+                    || binding
+                        .destinations
+                        .values()
+                        .any(|f| f.sink.operation == slot)
+                {
+                    return Err("participant.exclusiveStart".into());
+                }
+            }
+        }
         if binding.uses_journal() && app.ops.iter().any(|op| {
             matches!(&op.action, super::Action::Workflow(w) if w.atomic_isolation.is_some())
         }) {
@@ -368,7 +457,7 @@ impl PostgresDeployment {
         let mut ports = std::collections::BTreeMap::new();
         for &(name, port) in gateways {
             if port == 0 || ports.insert(name, port).is_some() {
-                return Err("invalid or duplicate Cosmos connection".into());
+                return Err("invalid or duplicate gateway connection".into());
             }
         }
         let mut targets = Vec::new();
@@ -378,8 +467,20 @@ impl PostgresDeployment {
                 .ok_or("missing Cosmos connection")?;
             targets.push((plan, port));
         }
+        let publication = self
+            .binding
+            .infrastructure
+            .page_publication
+            .as_ref()
+            .map(|plan| {
+                let port = ports
+                    .remove(plan.connection.as_str())
+                    .ok_or("missing Elasticsearch connection")?;
+                Ok::<_, String>(super::cutover::Publication::new(port, plan.clone()))
+            })
+            .transpose()?;
         if !ports.is_empty() {
-            return Err("undeclared Cosmos connection".into());
+            return Err("undeclared gateway connection".into());
         }
         let mut app = PostgresApplication::connect(
             primary.1,
@@ -388,6 +489,7 @@ impl PostgresDeployment {
             self.sources,
             Some(self.binding),
         )?;
+        app.cutover = publication;
         app.projections = projections;
         for (plan, port) in targets {
             let remote = super::cosmos::Remote::new(plan, app.partition(), port);
@@ -458,7 +560,11 @@ impl Settings {
             gaps.push(Gap::TransactionIsolation);
         }
         if self.synchronous_commit != binding.commit()
-            || ((binding.backfill.is_some() || !binding.publications.is_empty()) && !self.fsync)
+            || ((binding.backfill.is_some()
+                || !binding.streams().is_empty()
+                || binding.infrastructure.page_publication.is_some()
+                || !binding.publications.is_empty())
+                && !self.fsync)
         {
             gaps.push(Gap::CommitMode);
         }

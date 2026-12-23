@@ -13,6 +13,11 @@ pub(crate) use process::Request;
 pub(crate) use process::Work;
 #[cfg(feature = "host")]
 pub(super) use process::dependencies as workflow_dependencies;
+#[cfg(all(feature = "databases", unix))]
+pub(crate) use process::{
+    Activation, ChildMode, ChildRound, MAX_BLOCKS, MatchPlan, OutboundMessage, ProtocolSend, Saved,
+    Serial, SerialExit, Snapshot,
+};
 #[cfg(feature = "databases")]
 pub(crate) use process::{StepExecutor, TransactionEnd};
 #[cfg(feature = "host")]
@@ -505,21 +510,40 @@ impl Application {
                     Scope::DurableChild
                 }
             };
-            // Private children have no child dependencies and must link first.
-            let mut workflows = spec.workflows;
-            workflows.sort_by_key(|(target, _)| scope(target) == Scope::Coordinator);
-            for (target, raw) in workflows {
-                // Decode the complete tree once the target is known, so even
-                // malformed nested blocks carry the workflow identity.
+            // Link local child definitions before durable callers regardless
+            // of declaration order. Transport-owned coordinators still follow
+            // their private journal children.
+            let mut workflows = Vec::with_capacity(spec.workflows.len());
+            for (target, raw) in spec.workflows {
                 let body: process::Process = serde_json::from_str(raw.get()).map_err(|e| {
                     format!("{}: unsupported or invalid process node: {e}", target.id)
                 })?;
+                workflows.push((target, body));
+            }
+            workflows.sort_by_key(|(target, body)| {
+                (
+                    scope(target) == Scope::Coordinator,
+                    body.durability.is_some(),
+                    body.owns_partitions(),
+                )
+            });
+            for (target, body) in workflows {
                 if body.durability.is_some() {
                     durable_workflows.push(target.clone());
                 }
                 let prepared = body
                     .prepare(&linker, scope(&target))
                     .map_err(|e| format!("{}: {e}", target.id))?;
+                if prepared.record_result()?.is_some()
+                    && spec.endpoints.iter().any(|ep| match ep {
+                        Endpoint::JsonLines(_, id)
+                        | Endpoint::Admission(_, _, id, _)
+                        | Endpoint::Transaction(_, _, _, id, ..) => id == &target,
+                        _ => false,
+                    })
+                {
+                    return Err("structured results require a private child".into());
+                }
                 for isolation in prepared
                     .atomic_isolation
                     .into_iter()
@@ -826,7 +850,7 @@ impl Application {
         {
             return Err("journal requires workflow and optional point-read methods only".into());
         }
-        Ok(Self {
+        let app = Self {
             durable,
             #[cfg(feature = "host")]
             durable_workflows,
@@ -847,7 +871,10 @@ impl Application {
             ops: linker.ops,
             routes,
             lines,
-        })
+        };
+        #[cfg(feature = "host")]
+        app.effect_calls()?;
+        Ok(app)
     }
 
     #[cfg(feature = "host")]
@@ -870,5 +897,68 @@ impl Application {
             unreachable!("root command")
         };
         plan
+    }
+}
+
+#[cfg(feature = "databases")]
+impl super::infra::Stream {
+    pub(crate) fn target(&self) -> &Target {
+        match self {
+            Self::Updates(s) => &s.target,
+            Self::Published(target, _) | Self::Changes(target) => target,
+        }
+    }
+
+    pub(crate) fn id(&self) -> &str {
+        &self.target().id
+    }
+
+    pub(crate) fn valid_target(&self) -> bool {
+        super::model::check_target(self.target()).is_ok()
+    }
+}
+
+#[cfg(feature = "databases")]
+impl Application {
+    /// Match the checked output catalog, never a payload that merely resembles
+    /// a named emission. Application admission already unified event schemas.
+    pub(crate) fn publishers<'a>(
+        &'a self,
+        event: &'a Target,
+        producer: Option<&'a Target>,
+    ) -> impl Iterator<Item = (&'a str, u64)> {
+        self.ops.iter().filter_map(move |op| {
+            let Action::Command(command) = &op.action else {
+                return None;
+            };
+            if producer.is_some_and(|p| p.id != op.id || p.revision != op.revision) {
+                return None;
+            }
+            command
+                .outputs
+                .as_ref()?
+                .events
+                .as_ref()?
+                .iter()
+                .any(|(declared, _)| declared == event)
+                .then_some((op.id.as_str(), event.revision))
+        })
+    }
+}
+
+#[cfg(feature = "databases")]
+impl super::infra::StreamView {
+    pub(crate) fn target(&self) -> &Target {
+        self.subscription
+            .as_ref()
+            .unwrap_or_else(|| self.stream.target())
+    }
+
+    pub(crate) fn subscriber(&self) -> &str {
+        &self.target().id
+    }
+
+    pub(crate) fn valid_subscription(&self) -> bool {
+        super::model::check_target(self.target()).is_ok() && !self.subscriber().contains('\0')
     }
 }

@@ -1,7 +1,7 @@
 //! HTTP over the same receipt authority used by direct calls and workflow
 //! steps. Direct commands get fresh occurrences. Workflow bindings retain
 //! admission identities and expose only the declared result projection.
-mod encoding;
+pub(super) mod encoding;
 use super::{Action, Application, Json, Occurrence, PostgresApplication, Result, TaskError, json};
 use crate::{
     host::{
@@ -57,23 +57,43 @@ impl PostgresApplication {
     pub async fn http_router<S: Clone + Send + Sync + 'static>(
         self: &Arc<Self>,
     ) -> Result<Router<S>> {
-        if self.app.routes.iter().any(|r| r.admission().is_some()) {
+        if self.app.routes.iter().any(|r| r.admission().is_some())
+            || self
+                .deployment
+                .as_ref()
+                .is_some_and(|b| b.flows.iter().any(|f| f.key.is_none()))
+        {
             self.dispatcher
                 .get_or_try_init(|| super::admission::Dispatcher::start(self))
                 .await?;
         }
+        if let Some(publication) = &self.cutover {
+            publication.start(self).await?;
+        }
         self.start_publication()?;
         self.start_backfill();
+        self.start_streams();
         Ok(Router::new().fallback(request).with_state(self.clone()))
     }
 
-    async fn view_response(&self, operation: usize, view: &View, key: String) -> Result<Response> {
+    async fn view_response(&self, route: &Route, view: &View, key: String) -> Result<Response> {
+        let operation = route.operation;
         let Action::Catalog(query) = &self.app.ops[operation].action else {
             return Err("expected catalog view".into());
         };
-        let rows = self
-            .acquire_rows(operation, query, view.arguments(key))
-            .await?;
+        let projected = if let Some(target) = &self.cutover
+            && target.plan.endpoint == route.name
+            && target.active()
+        {
+            let body = target.read(&key).await?;
+            view.validate_page(&body)?;
+            Projected::Body(body)
+        } else {
+            let rows = self
+                .acquire_rows(operation, query, view.arguments(key))
+                .await?;
+            view.project(rows)?
+        };
         let rev = &self.app.revision;
         let too_large = || {
             http::reply(
@@ -82,7 +102,7 @@ impl PostgresApplication {
                 rev,
             )
         };
-        Ok(match view.project(rows)? {
+        Ok(match projected {
             Projected::Missing => http::not_found(rev),
             Projected::TooLarge => too_large(),
             Projected::Body(body) => {
@@ -226,6 +246,69 @@ async fn request(
     headers: HeaderMap,
     bytes: std::result::Result<Bytes, BytesRejection>,
 ) -> Response {
+    if let Some(binding) = &host.deployment
+        && (binding.controls.contains_key(uri.path())
+            || host
+                .cutover
+                .as_ref()
+                .is_some_and(|p| p.plan.control == uri.path()))
+    {
+        let rev = &binding.fingerprint;
+        if let Err(response) = http::check_revision(rev, &headers) {
+            return response;
+        }
+        use super::changes::Control;
+        let control = binding.controls.get(uri.path()).copied();
+        let allow = match control {
+            None => "GET, POST",
+            Some(Control::Read(_)) => "GET",
+            Some(_) => "POST",
+        };
+        let (status, body) = match bytes {
+            Err(e) => (e.status(), Json::Null),
+            Ok(b) if !b.is_empty() => problem(ProblemCode::UnexpectedBody),
+            Ok(_) if control.is_some() && method.as_str() != allow => {
+                (Status::METHOD_NOT_ALLOWED, Json::Null)
+            }
+            Ok(_) if let Some(op) = control => match host.consumer_control(op).await {
+                Ok(body) => {
+                    let status = if matches!(op, Control::Replay(_)) {
+                        Status::ACCEPTED
+                    } else {
+                        Status::OK
+                    };
+                    return http::reply_bytes(status, body, rev);
+                }
+                Err(reason) => {
+                    eprintln!("stream control {} failed: {reason}", uri.path());
+                    problem(ProblemCode::RepositoryUnavailable)
+                }
+            },
+            Ok(_) if let Some(target) = &host.cutover => match method {
+                Method::GET => (
+                    Status::OK,
+                    json!({"state": if target.active() {"Active"} else {"Building"}}),
+                ),
+                Method::POST => match target.begin(&host).await {
+                    Ok(()) => (Status::ACCEPTED, Json::Null),
+                    Err(reason) => {
+                        eprintln!("page publication control failed: {reason}");
+                        problem(ProblemCode::RepositoryUnavailable)
+                    }
+                },
+                _ => (Status::METHOD_NOT_ALLOWED, Json::Null),
+            },
+            Ok(_) => problem(ProblemCode::RepositoryUnavailable),
+        };
+        let mut reply = http::reply(status, body, rev);
+        if status == Status::METHOD_NOT_ALLOWED {
+            reply.headers_mut().insert(
+                axum::http::header::ALLOW,
+                axum::http::HeaderValue::from_static(allow),
+            );
+        }
+        return reply;
+    }
     if let Some(plan) = host.backfill()
         && let Some((index, (_, batch))) = plan
             .paths
@@ -296,7 +379,7 @@ async fn request(
         Err(_) => problem(ProblemCode::UnreadableBody),
         Ok(bytes) if route.get && !bytes.is_empty() => problem(ProblemCode::UnexpectedBody),
         Ok(_) if let HttpBinding::View(view) = &route.binding => {
-            match host.view_response(route.operation, view, key).await {
+            match host.view_response(route, view, key).await {
                 Ok(response) => return response,
                 Err(reason) => {
                     eprintln!("HTTP view {} failed: {reason}", route.name);

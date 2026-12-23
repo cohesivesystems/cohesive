@@ -29,18 +29,23 @@ use plan::Plan;
 pub use plan::rooted::MappingWriter;
 pub use plan::{
     application::Application,
+    computation::ComputationPlan,
     package,
     query::{PhysicalPlan, QueryPlan},
-    rooted::{BackfillPlan, RootedPlan, UpdatePlan},
+    rooted::{BackfillPlan, MigrationPlan, RootedPlan, UpdatePlan},
 };
 
 #[cfg(feature = "host")]
 pub use plan::{
     QueryPins,
+    effects::effect_types,
     frame::{APPLICATION_PROFILE, package_application},
 };
 #[cfg(feature = "host")]
 mod host;
+/// Compatibility name for applications using the original PostgreSQL worker.
+#[cfg(feature = "databases")]
+pub use SubscriptionWorker as PostgresSubscription;
 #[cfg(feature = "databases")]
 pub use host::postgres::{
     Admission, BackfillSession, PostgresApplication, PostgresDeployment, StorageQualification,
@@ -48,6 +53,17 @@ pub use host::postgres::{
 };
 #[cfg(feature = "host")]
 pub use host::{Runtime, storage::MemoryCommands};
+#[cfg(feature = "databases")]
+pub use host::{
+    conversation::{ProtocolChannel, ProtocolChannels, ProtocolParticipant, ProtocolRuntime},
+    publication::{
+        PublicationAccess, PublicationCatalog, PublicationRecord, PublicationStore,
+        PublicationTurn, PublicationWriter,
+    },
+    subscription::SubscriptionWorker,
+};
+#[cfg(feature = "host")]
+pub use plan::adapters::AdapterCatalog;
 #[cfg(feature = "host")]
 pub use plan::interaction::{
     InteractionPlan, InteractionRuntime, Receiver, RequestPin, RequestTicket, Resolution, Turn,
@@ -65,3 +81,13 @@ pub use plan::schedule::Schedule;
 
 #[cfg(any(test, not(feature = "host")))]
 mod wasm;
+
+#[cfg(all(unix, feature = "databases"))]
+pub use host::postgres::{SignalRegistration, WorkflowDestination, WorkflowReplyAddress};
+#[cfg(all(feature = "databases", unix))]
+pub use host::scheduled::{Effect, EffectLease, EffectResult, EffectState, PostgresSchedule};
+#[cfg(feature = "databases")]
+pub use plan::{
+    rooted::cdc::{ChangeFeedCatalog, ChangeFeedReader, FeedMapping, FeedSource},
+    runtime::{ChangeFeedCursor, RootedChange},
+};

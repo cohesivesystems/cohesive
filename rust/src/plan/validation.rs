@@ -234,6 +234,15 @@ impl Shape {
     ) -> Result<Row, Issues> {
         let mut issues = Issues::default();
         let row = self.fields(obj, enums, input, &mut issues, None);
+        self.validate_row(row, input, issues)
+    }
+
+    pub(super) fn validate_row(
+        &self,
+        row: Row,
+        input: Option<&Prepared>,
+        mut issues: Issues,
+    ) -> Result<Row, Issues> {
         let partial = !issues.errors.is_empty();
         if let Some(input) = input {
             for rule in &input.rules {

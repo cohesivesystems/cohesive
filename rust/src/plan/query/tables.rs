@@ -371,3 +371,14 @@ fn advance(complete: Expr) -> Mutation {
         filter: col("j", "batch").eq(col("job", "batch")),
     }
 }
+
+/// Resolve a stored selector against this query's inputs, excluding synthetic fields.
+pub(crate) fn stored_text(q: &QueryPlan, subject: &crate::plan::Target, column: &str) -> bool {
+    q.source_slots().any(|s| {
+        s.id == subject.id
+            && s.revision == subject.revision
+            && s.identity != column
+            && s.partition != column
+            && matches!(s.fields.resolve(column), Ok((_, Kind::Text)))
+    })
+}

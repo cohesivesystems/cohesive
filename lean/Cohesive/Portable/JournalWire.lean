@@ -25,6 +25,8 @@ abbrev Index := Nat
 decisions remain in the atomic receipt store. The deployment pin and input
 identify the meaning of every task slot. -/
 structure SerialObservation where
+  /-- Optional selected scalar or projected record, validated against the pinned slot. -/
+  value? : Option Runtime.Payload := none
   /-- Compiled once per occurrence in the admitted serial workflow. -/
   slot : Index
   /-- Task decision, or whether the enclosing block committed. -/
@@ -46,6 +48,8 @@ inductive Action where
   | start : Object → Action
   /-- A successful settlement requires a receipt. A refusal carries none. -/
   | settle («case» : String) (receipt : Option String)
+  /-- The opaque receipt remains separate from the contract-checked reply. -/
+  | replied («case» receipt : String) (value : Runtime.Payload)
   /-- Notification acknowledged. -/
   | published
   /-- A signal under the declared contract, with absolute millisecond time. -/

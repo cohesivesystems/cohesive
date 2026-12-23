@@ -1,0 +1,66 @@
+-- Offline upgrade of cutover.sql. Preserve any outstanding broad invalidation.
+CREATE TABLE IF NOT EXISTS cohesive.consumer_control (
+    consumer text PRIMARY KEY, paused boolean NOT NULL DEFAULT false
+);
+INSERT INTO cohesive.consumer_control(consumer) VALUES ('pages') ON CONFLICT DO NOTHING;
+ALTER TABLE cohesive.page_epoch ADD COLUMN IF NOT EXISTS full_since bigint;
+UPDATE cohesive.page_epoch SET full_since=epoch WHERE full_since IS NULL;
+ALTER TABLE cohesive.page_epoch ALTER COLUMN full_since SET NOT NULL;
+ALTER TABLE cohesive.page_keys ADD COLUMN IF NOT EXISTS dirty bigint NOT NULL DEFAULT 0;
+
+-- The publisher must remember a broad invalidation across later selective
+-- changes, including when a mutable parent changes in the same transaction.
+CREATE OR REPLACE FUNCTION cohesive.invalidate_pages() RETURNS trigger
+LANGUAGE plpgsql SET search_path=pg_catalog AS $$
+BEGIN
+    UPDATE cohesive.page_epoch SET epoch=epoch+1, full_since=epoch+1;
+    RETURN NULL;
+END $$;
+
+CREATE OR REPLACE FUNCTION cohesive.invalidate_related_pages() RETURNS trigger
+LANGUAGE plpgsql SET search_path=pg_catalog AS $$
+DECLARE
+    route jsonb := TG_ARGV[0]::jsonb;
+    before_key text;
+    after_key text;
+    changed bigint;
+BEGIN
+    UPDATE cohesive.page_epoch SET epoch=epoch+1 RETURNING epoch INTO STRICT changed;
+    IF TG_OP <> 'INSERT' THEN before_key := to_jsonb(OLD)->>(route->>'column'); END IF;
+    IF TG_OP <> 'DELETE' THEN after_key := to_jsonb(NEW)->>(route->>'column'); END IF;
+    IF (TG_OP <> 'INSERT' AND before_key IS NULL) OR (TG_OP <> 'DELETE' AND after_key IS NULL) THEN
+        RAISE EXCEPTION 'missing impact key';
+    END IF;
+    CASE route->>'strategy'
+    WHEN 'direct' THEN
+        UPDATE cohesive.page_keys SET dirty=changed WHERE key IN (before_key,after_key);
+    WHEN 'through' THEN
+        EXECUTE format('UPDATE cohesive.page_keys SET dirty=$1 WHERE key IN
+            (SELECT %I FROM public.%I WHERE %I IN ($2,$3))',
+            route->>'page',route->>'parent',route->>'key') USING changed,before_key,after_key;
+    ELSE RAISE EXCEPTION 'unknown page impact';
+    END CASE;
+    RETURN NULL;
+END $$;
+
+DO $install$
+DECLARE
+    routes jsonb;
+    source_table text;
+    route jsonb;
+BEGIN
+    SELECT pin->'pageImpact' INTO STRICT routes FROM cohesive.deployment;
+    IF routes IS NULL THEN RAISE EXCEPTION 'missing impact plan'; END IF;
+    FOR source_table,route IN SELECT * FROM jsonb_each(routes) LOOP
+        -- A pre-existing subscriber supplies dirty keys for this source.
+        -- Keep the TRUNCATE fence. Do not install a second row observer.
+        IF (SELECT pin->'pageInboxes'->source_table IS NOT NULL FROM cohesive.deployment) THEN
+            EXECUTE format('DROP TRIGGER IF EXISTS cohesive_invalidate ON public.%I',source_table);
+            CONTINUE;
+        END IF;
+        IF route->>'strategy' = 'all'  THEN CONTINUE; END IF;
+        EXECUTE format('CREATE OR REPLACE TRIGGER cohesive_invalidate
+            AFTER INSERT OR UPDATE OR DELETE ON public.%I FOR EACH ROW
+            EXECUTE FUNCTION cohesive.invalidate_related_pages(%L)', source_table,route::text);
+    END LOOP;
+END $install$;

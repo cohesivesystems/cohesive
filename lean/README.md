@@ -2,7 +2,14 @@
 
 Start with the [runnable examples](Examples/README.md) and
 [Rust host guide](../rust/README.md). The [implementation roadmap](ROADMAP.md)
-tracks which semantics reach the runtime.
+tracks which semantics reach the runtime. The [C# parity matrix](PARITY.md)
+links each capability to its implementation, evidence and remaining gaps.
+The [interaction graph](design/Interactions.md)
+shows which computations a linked application uses and the typed inputs and
+outputs of each. Run `lake env lean --run Examples/Interactions.lean reserve`
+after building the examples to inspect the inventory command.
+The [relational programming study](design/relational-programming.md) records
+the original acceptance criteria for queries, Datalog and placement.
 
 From this directory with Lean 4.36.0, use `lake build Cohesive` for the SDK,
 `lake build Examples` for the examples and proofs, or `lake build` for both
@@ -712,13 +719,16 @@ comparisons. The registered declaration supplies the source location.
 | Lean authoring and inspection | Receipt and result bindings, request outcomes and compensation scopes, events, signals, scheduled forks and joins, interaction waits, timers, replies and durable cuts |
 | Unix journal for partitioned loops | Local child workflows, durable cuts, timers, payload-free signals with deadlines and exact registration retries |
 | Lean authoring and inspection | General child processes, partition work, cross-activation recurrence, recovery and cancellation finalizers |
+| Durable PostgreSQL workflows | Typed requests, signals, replies, bounded children and recurrence, receipt groups and cancellation within the [recovery profiles](../rust/RECOVERY.md) |
+| Protocol participants | [Repeated exchanges](Examples/TenderRounds.lean) through addressed workflow waits, local atomic publication and retry across independently deployed roles |
 
 To inspect generated continuations, run `lake build Examples.Proofs.Workflow`,
 import that module
 and evaluate `Shipping.scheduled.processModels`. The
 [adapter instructions](Cohesive/Portable/Process.lean) carry explicit
-contract references and binding paths. The HTTP and JSON Lines host
-rejects an application that requires a scheduler.
+contract references and binding paths. The in-memory HTTP and JSON Lines host
+rejects an application that requires a scheduler. See the [process comparison](design/ProcessParity.md)
+for the supported combinations of effects, child workflows and recovery.
 
 The [schedule compiler](Cohesive/Portable/Schedule.lean) consumes the same
 typed definition via `Workflow.lowerStandalone` and admits one bounded
@@ -1862,7 +1872,7 @@ shows how a sibling can finish and survive a restart before the batch joins.
 Inside the child, use `checkpoint` to commit an activation, `sleepUntil`
 with an integer input field, or `await scanned until item.dueAt retainMs
 86400000 else fail .expired`. The script derives the continuation labels.
-See [confirmReservation](Examples/DurablePacking.lean) and the
+See [confirmReservation](Examples/Shared/DurablePacking.lean) and the
 [restart driver](../rust/DURABLE.md#suspend-a-child-until-a-scan).
 `IR.Process.Effect.resumeWait` selects a continuation from an explicit
 observation in Lean. The same observation type drives the

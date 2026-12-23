@@ -18,19 +18,6 @@ def selection : IR.Selection F → Expr F
   | .left p => .entity p
   | .right p => .command p
 
-/-- Erase result indices after checking the expression. The caller supplies
-the lexical binding projection for its evaluation context. -/
-def expression (field : F → Expr G) : {k : Scalar} → IR.Expression F k → Expr G
-  | .enumeration e, .lit v => .«case» e.id v.id
-  | k, .lit v => .lit ⟨k, v⟩
-  | _, .field p => field p
-  | _, .eq a b => .eq (expression field a) (expression field b)
-  | _, .le a b => .le (expression field a) (expression field b)
-  | _, .both a b => .both (expression field a) (expression field b)
-  | _, .choose p a b => .choose (expression field p) (expression field a) (expression field b)
-  | _, .add a b => .add (expression field a) (expression field b)
-  | _, .sub a b => .sub (expression field a) (expression field b)
-
 private def term (e : IR.Transition.Term k) : Expr String := expression selection e
 
 /-- Erase checked row indices with the caller's lexical binding projection. -/

@@ -9,8 +9,8 @@ select loopback ports and supply the PostgreSQL URL. The model contains no secre
 
 ## Run the checks
 
-From the repository root, use the pinned Lean toolchain, Z3, Cargo, Python 3.10+
-and curl on PATH. The first check starts a local routing service and exercises
+From the repository root, use the pinned Lean toolchain, Z3, Cargo and Python 3.10+
+on PATH. The first check starts a local routing service and exercises
 Freight. It runs in the Lean CI job.
 
 ```sh
@@ -33,12 +33,12 @@ The [runner](realization.py) provisions disposable loopback services, runs the
 unchanged public workload and checks physical ownership, stale writes, a
 lost acknowledgment, replay after reconnect and durability drift. The last
 command verifies the original PostgreSQL-only baseline. These are correctness
-checks. A curl process per exchange and a test gateway make timing comparisons
+checks. The loopback HTTP adapter and test gateway make timing comparisons
 with native database clients misleading.
 
 ## Inspect the storage proof
 
-The `postgres-serial/13` deployment profile separates the list of resources
+The `postgres-serial/15` deployment profile separates the list of resources
 from entity placements. The application still owns its semantic demands.
 [Mixed.lean](../../lean/Examples/Mixed.lean) changes only the deployment.
 

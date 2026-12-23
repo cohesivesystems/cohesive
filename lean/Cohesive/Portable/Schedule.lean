@@ -115,6 +115,49 @@ structure Table where
   exits : List (Phase × String)
   deriving Lean.ToJson
 
+/-- Delivery budget for one external operation, including its initial lease. -/
+structure EffectPolicy where
+  /-- Total leases including the first attempt, from 1 to 64. -/
+  maxAttempts : Nat
+  /-- Positive delay in milliseconds after the first failed attempt. -/
+  initialDelayMs : Nat
+  /-- Cap on exponential backoff, at most one day in milliseconds. -/
+  maxDelayMs : Nat
+  /-- Distinct adapter failure codes that qualify for retry. -/
+  retryable : List String
+  deriving Lean.ToJson
+
+/-- The only supported receiver protocol recovers the prior result on redelivery. -/
+inductive Idempotency where
+  /-- Return the original result for a repeated work key. -/
+  | reuseResultByKey
+  deriving Lean.ToJson
+
+/-- The receiver must deduplicate the stable work key across all attempts.
+Cleanup has a separate budget and always carries the accepted receipt. -/
+structure EffectPolicies where
+  /-- Receiver obligation across delivery attempts. -/
+  idempotency : Idempotency
+  /-- Retry budget for obtaining the initial decision. -/
+  request : EffectPolicy
+  /-- Retry budget for publishing the event. -/
+  publication : EffectPolicy
+  /-- Independent retry budget for undoing accepted work. -/
+  compensation : EffectPolicy
+  deriving Lean.ToJson
+
+/-- Delay after a transient failure or an expired lease. -/
+def EffectPolicy.delay (p : EffectPolicy) (attempt : Nat) : Nat :=
+  min p.maxDelayMs (p.initialDelayMs * 2 ^ (attempt - 1))
+
+/-- Validate lease limits, delay bounds and adapter failure codes. -/
+def EffectPolicy.check (p : EffectPolicy) : Except String Unit := do
+  unless 1 ≤ p.maxAttempts && p.maxAttempts ≤ 64 && 0 < p.initialDelayMs &&
+      p.initialDelayMs ≤ p.maxDelayMs && p.maxDelayMs ≤ 86400000 &&
+      p.retryable.eraseDups == p.retryable &&
+      p.retryable.all (fun code => !code.isEmpty && code.utf8ByteSize ≤ 128 && !code.contains (Char.ofNat 0)) do
+    throw "invalid external effect policy"
+
 /-- Adapter-specific schedule derived from a linked process. -/
 structure Spec where
   /-- Exact process identity. -/
@@ -147,6 +190,8 @@ structure Spec where
   cleanup : Child
   /-- Reachable activation graph. -/
   machine : Table
+  /-- Explicit delivery policies when provided by the realization. -/
+  effects? : Option EffectPolicies := none
   deriving Lean.ToJson
 
 private def table (confirmed refused timedOut : String) (child : Child) : Table :=
@@ -160,7 +205,7 @@ private def table (confirmed refused timedOut : String) (child : Child) : Table 
 publication and a timed interaction. Reject any policy or data dependency
 that the journal adapter cannot implement. The accepted outcome must lead to
 the fork and the refused outcome directly to a failure exit. -/
-private def project (doc : Document) : Except String Json := do
+private def project (effects : Option EffectPolicies) (doc : Document) : Except String Json := do
   let w := doc.definition
   let input := w.input
   unless input.fields.isEmpty do throw "schedule adapter does not support refined inputs"
@@ -173,7 +218,7 @@ private def project (doc : Document) : Except String Json := do
     | throw "expected a scoped request with a receipt and two outcomes"
   plain entry
   unless payload.binding == "input" && payload.fields.isEmpty && site.corrects.isNone &&
-      site.nestedScope.isNone && x.onCancellation.isNone && y.onCancellation.isNone do
+      site.nestedScope.isNone && x.reply?.isNone && y.reply?.isNone && x.onCancellation.isNone && y.onCancellation.isNone do
     throw "unsupported request bindings or compensation"
   let (yes, no) := match ← node w x.next.target with
     | .fail _ => (y, x)
@@ -217,11 +262,16 @@ private def project (doc : Document) : Except String Json := do
     workflow := doc.target, source := doc.source, input := ← lowerWorkflowInput input.shape
     request, scope := site.scope, accept := yes.caseId, refuse := no.caseId, receipt := receipt.schema
     event, signal, deadline := field, deliveryFirst, retentionMs := retention.retentionMs
-    cleanup := child, machine := table resultValue.wire refused timedOut child }
+    effects? := effects, cleanup := child, machine := table resultValue.wire refused timedOut child }
   return toJson spec
 
 /-- Link once and project the admitted process IR into a schedule. -/
 def compile (w : Workflow input result) : Except String Json :=
-  w.lowerStandalone >>= project
+  w.lowerStandalone >>= project none
+
+/-- Pin retry rules with the exact request, event and cleanup contracts. -/
+def compileEffects (w : Workflow input result) (p : EffectPolicies) : Except String Json := do
+  for policy in [p.request, p.publication, p.compensation] do policy.check
+  project (some p) (← w.lowerStandalone)
 
 end Cohesive.Portable.Schedule

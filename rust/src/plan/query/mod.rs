@@ -2,6 +2,8 @@
 //! the artifact envelope, source selectors, enum catalog and expression engine.
 mod access;
 #[cfg(feature = "databases")]
+pub(crate) mod impact;
+#[cfg(feature = "databases")]
 mod lookup;
 #[cfg(feature = "databases")]
 pub(crate) mod tables;
@@ -210,6 +212,13 @@ impl QueryPlan {
     #[cfg(feature = "databases")]
     pub(crate) fn source_ids(&self) -> impl ExactSizeIterator<Item = &str> {
         self.sources.iter().map(|s| s.entity.id.as_str())
+    }
+
+    /// Test the exact input contract independently of the fallback impact map.
+    #[cfg(feature = "databases")]
+    pub(crate) fn has_source(&self, subject: &crate::plan::Target) -> bool {
+        self.source_slots()
+            .any(|s| s.id == subject.id && s.revision == subject.revision)
     }
 
     #[cfg(feature = "databases")]

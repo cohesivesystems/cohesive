@@ -6,6 +6,8 @@
 use serde_json::value::RawValue;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
+#[cfg(feature = "host")]
+pub(crate) mod adapters;
 pub(crate) mod application;
 mod codec;
 #[cfg(feature = "host")]
@@ -18,8 +20,13 @@ pub(crate) use codec::{ErrorBody, Target, infra};
 #[cfg(test)]
 mod codec_tests;
 mod collection;
+pub(crate) mod computation;
+#[cfg(feature = "databases")]
+pub(crate) mod conversation;
 mod entities;
 mod expressions;
+#[cfg(feature = "databases")]
+pub(crate) mod flow;
 pub(crate) mod frame;
 #[cfg(feature = "databases")]
 pub(crate) mod import;
@@ -424,3 +431,8 @@ impl Plan {
             && !self.state_rules.iter().any(|rule| rule.failed(row, false))
     }
 }
+
+#[cfg(feature = "host")]
+pub(crate) mod effects;
+#[cfg(all(feature = "databases", unix))]
+pub(crate) use codec::process::EffectPolicy;

@@ -3,33 +3,194 @@
 //! starts from the artifact's seeds or replays a revision-pinned local journal.
 #[path = "shared/database.rs"]
 mod database;
+#[cfg(feature = "databases")]
+#[path = "shared/protocol.rs"]
+mod protocol;
 use cohesive_host::{QueryPlan, Runtime};
 use database::read_file;
 use std::io::BufRead;
 use std::{env, time::Instant};
 
-fn delivery() -> Result<Vec<u8>, String> {
+fn read_delivery(limit: usize) -> Result<Vec<u8>, String> {
     use std::io::Read;
     let mut input = Vec::new();
-    const LIMIT: u64 = 2 * 1024 * 1024;
     std::io::stdin()
-        .take(LIMIT + 1)
+        .take(limit as u64 + 1)
         .read_to_end(&mut input)
         .map_err(|e| e.to_string())?;
-    if input.len() as u64 > LIMIT {
+    if input.len() > limit {
         return Err("oversize delivery".into());
     }
     Ok(input)
+}
+
+fn delivery() -> Result<Vec<u8>, String> {
+    read_delivery(2 * 1024 * 1024)
+}
+
+#[cfg(feature = "databases")]
+async fn subscription(
+    worker: cohesive_host::SubscriptionWorker,
+    args: &[String],
+) -> Result<(), String> {
+    let resource = |name: &str| {
+        env::var(format!("COHESIVE_RESOURCE_{name}"))
+            .map_err(|_| format!("missing subscription resource {name}"))
+    };
+    let (names, publication) = worker.resources();
+    let retained = || {
+        resource(
+            worker
+                .retained_source()
+                .ok_or("independent feeds own capture")?,
+        )
+    };
+    let sources = || {
+        names
+            .iter()
+            .map(|name| Ok(((*name).to_owned(), resource(name)?)))
+            .collect::<Result<std::collections::BTreeMap<_, _>, String>>()
+    };
+    let value = match args {
+        [op] if op == "streams" => worker.streams(),
+        [op] if op == "retain" => worker.retain(&retained()?, &delivery()?).await?,
+        [op, epoch] if op == "append" => worker.append(&retained()?, epoch, &delivery()?).await?,
+        [op] if op == "provision" => {
+            worker
+                .provision(&sources()?, &resource(publication)?)
+                .await?
+        }
+        [op] if op == "poll" => worker.poll(&sources()?, &resource(publication)?).await?,
+        [op] if op == "status" => worker.status(&resource(publication)?).await?,
+        _ => {
+            return Err(
+                "expected subscription FILE streams|retain|append EPOCH|provision|poll|status"
+                    .into(),
+            );
+        }
+    };
+    println!("{value}");
+    Ok(())
 }
 
 #[tokio::main]
 async fn main() -> Result<(), String> {
     let start = Instant::now();
     let args: Vec<_> = env::args().skip(1).collect();
+    #[cfg(feature = "databases")]
+    match args.as_slice() {
+        [cmd, path, rest @ ..] if cmd == "participant" => {
+            let participant = cohesive_host::ProtocolParticipant::load(&read_file(path)?)?;
+            println!("{}", protocol::participant(participant, rest).await?);
+            return Ok(());
+        }
+        [cmd, path, id] if cmd == "receive" => {
+            let pg =
+                database::connect(cohesive_host::PostgresDeployment::load(&read_file(path)?)?)?;
+            let input = read_delivery(cohesive_host::ProtocolRuntime::REPLY_LIMIT)?;
+            println!("{}", pg.confirm_participant(id, &input).await?);
+            return Ok(());
+        }
+        #[cfg(unix)]
+        [cmd, path] if cmd == "install-effects" => {
+            let pg =
+                database::connect(cohesive_host::PostgresDeployment::load(&read_file(path)?)?)?;
+            pg.install_effects(&read_delivery(
+                cohesive_host::ProtocolRuntime::REQUEST_LIMIT,
+            )?)
+            .await?;
+            return Ok(());
+        }
+        [cmd, path] if cmd == "dispatch-pending" => {
+            let pg =
+                database::connect(cohesive_host::PostgresDeployment::load(&read_file(path)?)?)?;
+            pg.verify().await?;
+            println!("{}", pg.dispatch_pending().await?);
+            return Ok(());
+        }
+        _ => {}
+    }
+    #[cfg(feature = "databases")]
+    if let [cmd, path, rest @ ..] = args.as_slice()
+        && cmd == "protocol"
+    {
+        let runtime = cohesive_host::ProtocolRuntime::load(&read_file(path)?)?;
+        let Some(value) = protocol::run(runtime, rest).await? else {
+            return Ok(());
+        };
+        println!("{value}");
+        return Ok(());
+    }
+    if let [cmd, path, rest @ ..] = args.as_slice()
+        && cmd == "computation"
+    {
+        let plan = cohesive_host::ComputationPlan::load(&read_file(path)?)?;
+        let value = match rest {
+            [op] if op == "explain" => plan.explain(),
+            [op] if op == "timeline" => plan.timeline(&delivery()?)?,
+            [op] if op == "step" => plan.step(&delivery()?)?,
+            [op] if op == "eval" => plan
+                .evaluate(&delivery()?)?
+                .unwrap_or(serde_json::Value::Null),
+            _ => return Err("expected computation FILE explain|eval|step|timeline".into()),
+        };
+        println!("{value}");
+        return Ok(());
+    }
+    #[cfg(feature = "databases")]
+    if let [cmd, path, rest @ ..] = args.as_slice()
+        && cmd == "subscription"
+    {
+        return subscription(
+            cohesive_host::SubscriptionWorker::load(&read_file(path)?)?,
+            rest,
+        )
+        .await;
+    }
+    if let [cmd, path, rest @ ..] = args.as_slice()
+        && cmd == "migration"
+    {
+        let plan = cohesive_host::MigrationPlan::load(&read_file(path)?)?;
+        match rest {
+            [op] if op == "explain" => println!("{}", plan.explain()),
+            [op] if op == "preview" => println!("{}", plan.preview(&delivery()?)?),
+            [op] if op == "replay" => println!("{}", plan.replay(&delivery()?)?),
+            #[cfg(not(feature = "mongodb"))]
+            _ => return Err("live migrations require the mongodb feature".into()),
+            #[cfg(feature = "mongodb")]
+            _ => {
+                let resource = |name: &str| {
+                    env::var(format!("COHESIVE_RESOURCE_{name}"))
+                        .map_err(|_| format!("missing migration resource {name}"))
+                };
+                let (from, to) = plan.resources();
+                let (pg, mongo) = (resource(from)?, resource(to)?);
+                let result = match rest {
+                    [op] if op == "start" => plan.transfer(&pg, &mongo, None, Some(1)).await?,
+                    [op, id] if op == "resume" => {
+                        plan.transfer(&pg, &mongo, Some(id), None).await?
+                    }
+                    [op, id] if op == "verify" => plan.verify(&pg, &mongo, id).await?,
+                    _ => {
+                        return Err(
+                            "expected migration FILE explain|preview|replay|start|resume ID|verify ID"
+                                .into(),
+                        );
+                    }
+                };
+                println!("{result}");
+            }
+        }
+        return Ok(());
+    }
     if let [cmd, path, rest @ ..] = args.as_slice()
         && cmd == "mapping-backfill"
     {
         let plan = cohesive_host::BackfillPlan::load(&read_file(path)?)?;
+        if rest == ["replay"] {
+            println!("{}", plan.replay(&delivery()?)?);
+            return Ok(());
+        }
         if rest == ["impact"] {
             println!("{}", plan.explain_change(&delivery()?)?);
             return Ok(());
@@ -190,6 +351,30 @@ async fn main() -> Result<(), String> {
         }
         return Ok(());
     }
+    #[cfg(all(unix, feature = "databases"))]
+    if let [cmd, path, repo, instance, files @ ..] = args.as_slice()
+        && cmd == "resume-pg"
+        && files.len() == 2
+    {
+        let runtime = database::bind(Runtime::load(&read_file(path)?)?, files)?;
+        let url = env::var("COHESIVE_JOURNAL_URL").map_err(|_| "missing COHESIVE_JOURNAL_URL")?;
+        let pool = sqlx::PgPool::connect(&url)
+            .await
+            .map_err(|e| e.to_string())?;
+        let input = delivery()?;
+        if input.trim_ascii() == br#""install""# {
+            Runtime::install_keyed(&pool).await?;
+            println!("null");
+        } else {
+            println!(
+                "{}",
+                runtime
+                    .resume_postgres(&pool, repo, instance, &input)
+                    .await?
+            );
+        }
+        return Ok(());
+    }
     #[cfg(unix)]
     if let [cmd, path, dir, instance, files @ ..] = args.as_slice()
         && cmd == "resume"
@@ -225,7 +410,7 @@ async fn main() -> Result<(), String> {
         return Ok(());
     }
     let [command, path, rest @ ..] = args.as_slice() else {
-        return Err("usage: cohesive-runtime run|stdio FILE [DEPLOYMENT PINS], explain-queries FILE DEPLOYMENT, query FILE PARTITION, explain FILE [DEPLOYMENT], simulate|live FILE DEPLOYMENT PIN PARTITION or resume FILE DIR INSTANCE [DEPLOYMENT PINS]".into());
+        return Err("usage: cohesive-runtime run|stdio FILE [DEPLOYMENT PINS], explain-queries FILE DEPLOYMENT, query FILE PARTITION, explain FILE [DEPLOYMENT], simulate|live FILE DEPLOYMENT PIN PARTITION resume FILE DIR INSTANCE [DEPLOYMENT PINS] or resume-pg FILE REPO INSTANCE DEPLOYMENT PINS".into());
     };
     if command != "run" && command != "stdio" {
         return Err(format!("unknown command '{command}'"));

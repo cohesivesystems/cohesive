@@ -26,7 +26,19 @@ def atomicFulfill : Workflow Request Outcome :=
 /-- Expose the usual HTTP and JSON Lines bindings over this process. -/
 def atomicService := serviceFor 18 atomicFulfill
 
+open Cohesive.Storage
+
+/-- Capture the exact published fact even when the outer workflow can still
+abort. Delivery runs independently after the transaction commits. -/
+def reservationHistory := materialize (events StockReserved from takeStock) {
+  identity := .occurrence
+  maintenance := .asynchronous .eventual
+}
+
+def atomicDeployment := realize atomicService { localInfra with
+  streamStores? := some [{ view := reservationHistory }] }
+
 end Benchmark
 
 def main : IO Unit :=
-  (Cohesive.Infra.realize Benchmark.atomicService Benchmark.localInfra).exportVerified
+  Benchmark.atomicDeployment.exportVerified

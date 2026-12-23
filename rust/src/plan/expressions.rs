@@ -15,12 +15,23 @@ pub(super) struct Bindings<'a> {
 // Transition operands resolve directly. Queries can also follow required
 // record fields. Optional records and collections may only be copied whole.
 pub(super) trait Field {
-    type Slot: Read;
+    type Slot: Evaluate;
     fn resolve(self, shape: &Shape) -> Check<(Self::Slot, Kind)>;
 }
-pub(super) trait Read {
+pub(crate) trait Read {
     fn read<'a>(&self, row: &'a [Value]) -> &'a Value;
 }
+// Ordinary slots borrow a field. A computed selector can instead return a
+// scalar or fail, and is evaluated only when its branch is selected.
+pub(crate) trait Evaluate {
+    fn evaluate(&self, row: &[Value]) -> Check<Value>;
+}
+impl<T: Read> Evaluate for T {
+    fn evaluate(&self, row: &[Value]) -> Check<Value> {
+        Ok(self.read(row).clone())
+    }
+}
+
 impl Field for String {
     type Slot = usize;
     fn resolve(self, shape: &Shape) -> Check<(usize, Kind)> {
@@ -125,7 +136,7 @@ impl Bindings<'_> {
     }
 }
 
-impl<S: Read> Expr<S> {
+impl<S: Evaluate> Expr<S> {
     pub(super) fn test(&self, x: &[Value], y: &[Value]) -> Check<bool> {
         Ok(self.eval(x, y)? == Value::Flag(true))
     }
@@ -144,8 +155,8 @@ impl<S: Read> Expr<S> {
         Ok(match self {
             Lit(v) => v.clone(),
             Case(..) => unreachable!("enum literals resolved by bind"),
-            Entity(i) => i.read(x).clone(),
-            Command(i) => i.read(y).clone(),
+            Entity(i) => i.evaluate(x)?,
+            Command(i) => i.evaluate(y)?,
             Eq(a, b) => Value::Flag(a.eval(x, y)? == b.eval(x, y)?),
             Le(a, b) => Value::Flag(a.integer(x, y)? <= b.integer(x, y)?),
             Add(a, b) => Value::Integer(
