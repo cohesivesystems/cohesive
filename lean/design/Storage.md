@@ -572,13 +572,28 @@ is a ceiling with a small burst, not a throughput guarantee. Persistent errors
 retry after 500 ms and can delay other batches. Pause the offending job before
 repair. There is no cancellation or dead-letter policy in this profile.
 
-The first full history page exposed repeated correlated scans in the local
-interpreter. Like the [C# equality join](../../src/Cohesive.Relations/Execution/RelationQueryInMemoryInterpreter.cs),
-the [Rust evaluator](../../rust/src/plan/query/eval.rs) uses only a leading direct
-equality to skip candidates. Repeated probes share ordered buckets within a
-single immutable snapshot. Every matching row still runs the complete predicate.
-The existing work limit charges scans, index construction, probes and matching
-rows. Large repeated buckets can still exhaust it.
+### Repeated correlated reads
+
+The [C# interpreter](../../src/Cohesive.Relations/Execution/RelationQueryInMemoryInterpreter.cs)
+indexes an eligible leading join equality and tests the full predicate on
+the resulting candidates. Its [scan comparison](../../src/Cohesive.Relations.Tests/RelationQueryInMemoryInterpreterTests.cs)
+checks reversed operands, duplicate matches and row order.
+
+The [Rust evaluator](../../rust/src/plan/query/eval.rs) applies the same
+rule to correlated filters on a direct scan. It scans on the first visit.
+On a repeat within the same snapshot it indexes up to two consecutive
+leading equalities between scalar columns and argument slots. For example,
+`stock.location == location && stock.sku == sku` lets the evaluator visit
+only that SKU's rows at the location. The index borrows values from the
+snapshot and preserves source order and duplicates. Every candidate still
+runs the complete predicate.
+
+An intervening computation ends the usable prefix. Looking past a checked
+addition to a more selective equality could hide an overflow. Source
+acquisition and change routing still use just the first equality. This
+optimization leaves the database read set and publication triggers intact.
+The work budget charges the original scan, index construction, each probe
+and every candidate. Large matching buckets can still exhaust it.
 
 ## Materialize a relation per key
 
