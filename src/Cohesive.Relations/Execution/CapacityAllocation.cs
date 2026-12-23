@@ -7,6 +7,8 @@ public interface ICapacityAllocation<TOwner, TKey> where TOwner : notnull where 
     void SetCapacity(TKey key, int slots);
     /// <summary>Replace signed priority and nonnegative demand ceiling. Defaults to zero and unlimited.</summary>
     void SetDemand(TOwner owner, int priority, int maximumUnits);
+    /// <summary>Replace both choice and acceptance rules for an owner. The policy survives removal.</summary>
+    void SetPolicy(TOwner owner, AllocationPolicy<TKey> policy);
     /// <summary>One row per award in key then owner order.</summary>
     IReadOnlyList<(TKey Key, TOwner Owner)> Awards();
     /// <summary>Positive unmet demand in owner order.</summary>
@@ -14,7 +16,7 @@ public interface ICapacityAllocation<TOwner, TKey> where TOwner : notnull where 
 }
 
 /// <summary>Greedy allocation of distinct keys by descending priority, ascending rank and owner.
-/// Each owner takes available keys in ascending order, at most once per key. Settings survive removal.
+/// By default owners take available keys in ascending order, at most once per key. Settings survive removal.
 /// Use immutable, comparable IDs with ordering consistent with equality. Strings use ordinal order.
 /// Serialize access and rebuild after publication failure.</summary>
 public sealed class CapacityAllocation<TOwner, TKey> : ICapacityAllocation<TOwner, TKey>
@@ -24,6 +26,7 @@ public sealed class CapacityAllocation<TOwner, TKey> : ICapacityAllocation<TOwne
     readonly Dictionary<TOwner, (long Rank, TKey[] Keys)> claims = [];
     readonly Dictionary<TKey, HashSet<TOwner>> competitors = [];
     readonly Dictionary<TOwner, (int Priority, int Limit)> demand = [];
+    readonly Dictionary<TOwner, AllocationPolicy<TKey>> policies = [];
     readonly Dictionary<TKey, int> capacity = [];
     readonly Dictionary<TOwner, List<TKey>> awarded = [];
     readonly Dictionary<TOwner, int> missing = [];
@@ -70,9 +73,26 @@ public sealed class CapacityAllocation<TOwner, TKey> : ICapacityAllocation<TOwne
         if (claims.ContainsKey(owner)) Rebalance([owner]);
     }
 
+    /// <inheritdoc/>
+    public void SetPolicy(TOwner owner, AllocationPolicy<TKey> policy)
+    {
+        ArgumentNullException.ThrowIfNull(owner);
+        ArgumentNullException.ThrowIfNull(policy);
+        using var edit = lifetime.Read();
+        // Preferences change the traversal order, never membership or the reverse index.
+        bool active = claims.TryGetValue(owner, out var claim);
+        if (active) claims[owner] = (claim.Rank, policy.Order(claim.Keys, Keys));
+        if (policy == AllocationPolicy<TKey>.Default) policies.Remove(owner);
+        else policies[owner] = policy;
+        if (active) Rebalance([owner]);
+    }
+
+    AllocationPolicy<TKey> Policy(TOwner owner) =>
+        policies.GetValueOrDefault(owner, AllocationPolicy<TKey>.Default);
+
     internal void Commit(TOwner owner, RankedKeys<TOwner, TKey>.Contribution? next)
     {
-        var keys = next?.Keys.Order(Keys).ToArray();
+        var keys = next == null ? null : Policy(owner).Order(next.Keys, Keys);
         HashSet<TOwner> seeds = [owner];
         // Removing a bridge can split the graph. Seed every former neighbor as well.
         if (claims.Remove(owner, out var old))
@@ -128,8 +148,10 @@ public sealed class CapacityAllocation<TOwner, TKey> : ICapacityAllocation<TOwne
                     int count = used.GetValueOrDefault(key);
                     if (count >= capacity.GetValueOrDefault(key, 1)) continue;
                     taken.Add(key);
-                    used[key] = count + 1;
                 }
+                // Tentative choices do not consume capacity until the owner accepts the set.
+                if (taken.Count < Policy(owner).Minimum) taken.Clear();
+                foreach (var key in taken) used[key] = used.GetValueOrDefault(key) + 1;
                 if (taken.Count != 0) awarded.Add(owner, taken);
                 if (taken.Count < need) missing.Add(owner, need - taken.Count);
             }

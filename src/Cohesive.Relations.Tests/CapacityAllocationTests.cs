@@ -30,6 +30,35 @@ public sealed class CapacityAllocationTests
     }
 
     [Fact]
+    public void PolicyCapturesPreferencesAndReleasesAnUnviableSet()
+    {
+        var run = new CapacityAllocation<string, string>();
+        string[] choices = ["unknown", "z", "z", "b"];
+        var preferred = AllocationPolicy<string>.Default.Prefer(choices);
+        choices[1] = "a";
+        run.SetPolicy("A", preferred.RequireAtLeast(2));
+        run.SetDemand("A", 1, 2);
+        run.Replace("A", 0, ["a", "z", "b"]);
+        run.Replace("B", 0, ["z"]);
+        var saved = run.Awards();
+        run.SetCapacity("a", 0);
+        run.SetCapacity("b", 0);
+        Assert.Equal(("z", "B"), Assert.Single(run.Awards()));
+        Assert.Equal(("A", 2), Assert.Single(run.Shortages()));
+        Assert.Equal([("b", "A"), ("z", "A")], saved);
+        run.SetPolicy("A", preferred);
+        Assert.Equal(("z", "A"), Assert.Single(run.Awards()));
+        run.Remove("A");
+        run.SetDemand("A", 1, 1);
+        run.Replace("A", 0, ["z", "unknown", "U"]);
+        Assert.Equal([("unknown", "A"), ("z", "B")], run.Awards());
+        Assert.Throws<ArgumentOutOfRangeException>(() => preferred.RequireAtLeast(-1));
+        Assert.Throws<ArgumentNullException>(() => preferred.Prefer(["z", null!]));
+        run.SetPolicy("A", AllocationPolicy<string>.Default);
+        Assert.Equal([("U", "A"), ("z", "B")], run.Awards());
+    }
+
+    [Fact]
     public void MixedEditsMatchIndependentGreedyScan()
     {
         var run = new CapacityAllocation<int, int>();
@@ -38,10 +67,12 @@ public sealed class CapacityAllocationTests
         int[] slots = Enumerable.Repeat(1, 12).ToArray();
         int[] limits = Enumerable.Repeat(int.MaxValue, 16).ToArray();
         int[] priority = new int[16];
-        for (int i = 0; i < 600; i++)
+        int[] minimum = new int[16];
+        int[][] preferred = Enumerable.Range(0, 16).Select(_ => Array.Empty<int>()).ToArray();
+        for (int i = 0; i < 1000; i++)
         {
             int id = rng.Next(16), unit = rng.Next(12);
-            switch (rng.Next(5))
+            switch (rng.Next(6))
             {
                 case 0:
                     slots[unit] = rng.Next(4);
@@ -56,6 +87,11 @@ public sealed class CapacityAllocationTests
                     rows.Remove(id);
                     run.Remove(id);
                     break;
+                case 3:
+                    minimum[id] = rng.Next(4);
+                    preferred[id] = [unit, rng.Next(12), unit];
+                    run.SetPolicy(id, AllocationPolicy<int>.Default.RequireAtLeast(minimum[id]).Prefer(preferred[id]));
+                    break;
                 default:
                     int[] input = Enumerable.Range(0, rng.Next(7)).Select(_ => rng.Next(12)).ToArray();
                     rows[id] = (rng.Next(4), input.Distinct().Order().ToArray());
@@ -68,7 +104,8 @@ public sealed class CapacityAllocationTests
             foreach (var owner in rows.Keys.OrderByDescending(o => priority[o]).ThenBy(o => rows[o].Rank).ThenBy(o => o))
             {
                 var keys = rows[owner].Keys;
-                var wins = keys.Where(k => free[k] > 0).Take(limits[owner]).ToArray();
+                var wins = preferred[owner].Intersect(keys).Union(keys).Where(k => free[k] > 0).Take(limits[owner]).ToArray();
+                if (wins.Length < minimum[owner]) wins = [];
                 foreach (var key in wins)
                 {
                     free[key]--;
