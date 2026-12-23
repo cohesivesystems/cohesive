@@ -72,7 +72,16 @@ Read `(await worker.InspectAsync(id))?.ParkReason`. An `OutstandingKeyChanged` r
 
 ### Preparing storage
 
-For a new table, include these columns alongside the mapped fields.
+When the SDK owns the table schema, declare the scheduling columns alongside the entity mapping.
+Use the same options for the worker and schema if you customize the due column or persist park reasons.
+
+```csharp
+bindings.Schema(PostgresSchemaInitialization.CreateIfMissing,
+    schema => schema.Delivery(jobs, options));
+```
+
+This creates missing tables and validates the columns on reopen. Existing tables need a reviewed
+migration. For example, the default settings require these columns alongside the mapped fields.
 
 ```sql
 next_attempt timestamptz NOT NULL DEFAULT now(),

@@ -82,6 +82,34 @@ public sealed record PostgresDeliveryOptions
 /// <summary>Bind keyed delivery to an existing application outbox represented by entity state.</summary>
 public static class PostgresEntityDelivery
 {
+    /// <summary>Declare the delivery metadata alongside a mapped entity for schema creation and validation.</summary>
+    /// <typeparam name="TEntity">Entity owning the request effects.</typeparam>
+    /// <param name="schema">The schema being built.</param>
+    /// <param name="entity">Mapped entity to schedule.</param>
+    /// <param name="options">Use the same due column and parking settings as the worker.</param>
+    /// <returns>The same schema builder.</returns>
+    /// <exception cref="ArgumentNullException">A required argument is null.</exception>
+    /// <exception cref="ArgumentException">Duplicate declaration or incompatible mapping.</exception>
+    /// <exception cref="InvalidOperationException">The schema has already been built.</exception>
+    public static PostgresEntitySchemaBuilder Delivery<TEntity>(this PostgresEntitySchemaBuilder schema,
+        DomainEntity<TEntity> entity, PostgresDeliveryOptions? options = null) where TEntity : class
+    {
+        ArgumentNullException.ThrowIfNull(schema);
+        ArgumentNullException.ThrowIfNull(entity);
+        options ??= new();
+        schema.Attach(entity.Definition.StateShape.QualifiedId, mapping =>
+        {
+            options.Validate(mapping);
+            System.Collections.Immutable.ImmutableArray<PostgresCatalogSchema.Column> columns = [
+                new(options.DueColumn, "timestamp with time zone", true, DefaultNow: true),
+                new("delivery_key", "text", false),
+                new("delivery_attempts", "integer", true, DefaultValue: 0)
+            ];
+            return options.PersistParkReason ? columns.Add(new("delivery_park_reason", "text", false)) : columns;
+        });
+        return schema;
+    }
+
     /// <summary>Prepare one hosted worker. Requests are considered in declaration order, at most one per row per pass.</summary>
     /// <remarks>The host authorizes this partition and owns immutable provider keys, inputs and retention.
     /// The provider must deduplicate concurrent attempts. No request is made inside a database transaction.</remarks>

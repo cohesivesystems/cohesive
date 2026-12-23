@@ -9,7 +9,7 @@ internal sealed class PostgresCatalogSchema(ImmutableArray<PostgresCatalogSchema
     internal const string PrimaryKey = "p";
     internal const string UniqueConstraint = "u";
 
-    internal sealed record Column(string Name, string Type, bool Required, string? Collation = null, string? Identity = null, int? DefaultValue = null);
+    internal sealed record Column(string Name, string Type, bool Required, string? Collation = null, string? Identity = null, int? DefaultValue = null, bool DefaultNow = false);
     internal sealed record Key(ImmutableArray<string> Columns, string Kind = "", bool NullsDistinct = false);
     internal sealed record Reference(ImmutableArray<string> Columns, string Target, ImmutableArray<string> TargetColumns, string DiagnosticColumn);
     internal sealed record Check(string Field, string Operator, string Literal);
@@ -167,6 +167,8 @@ internal sealed class PostgresCatalogSchema(ImmutableArray<PostgresCatalogSchema
                         $"Review the column and its indexes before migrating from {actual.Schema}.{actual.Collation}.", column.Name);
                 if (column.Collation is { } collation && (actual.Collation != collation || actual.Schema != "pg_catalog"))
                     throw Failure(Diagnostic.ColumnMismatch, table.Sql, column.Name);
+                if (column.DefaultNow && actual.Default != "now()")
+                    throw Failure(Diagnostic.DefaultMismatch, table.Sql, column.Name);
                 if (column.DefaultValue is int value)
                 {
                     var literal = value.ToString(System.Globalization.CultureInfo.InvariantCulture);
@@ -238,7 +240,7 @@ internal sealed class PostgresCatalogSchema(ImmutableArray<PostgresCatalogSchema
         internal string Remedy { get; }
         internal static readonly Diagnostic TableMissing = new(PostgresSchemaDiagnosticCodes.TableMissing, "Create the table with a reviewed migration or explicitly select CreateIfMissing for initial bootstrap.");
         internal static readonly Diagnostic ColumnMismatch = new(PostgresSchemaDiagnosticCodes.ColumnMismatch, "Migrate the column to its declared type, nullability and collation; creation does not repair existing columns.");
-        internal static readonly Diagnostic DefaultMismatch = new(PostgresSchemaDiagnosticCodes.DefaultMismatch, "Restore the declared constant default using a reviewed migration.");
+        internal static readonly Diagnostic DefaultMismatch = new(PostgresSchemaDiagnosticCodes.DefaultMismatch, "Restore the declared default using a reviewed migration.");
         internal static readonly Diagnostic UndeclaredColumns = new(PostgresSchemaDiagnosticCodes.UndeclaredColumns, "Reconcile extra columns with the declared mapping using a reviewed migration.");
         internal static readonly Diagnostic CreationKeyMismatch = new(PostgresSchemaDiagnosticCodes.KeyMismatch,
             "Primary-key batching requires an ordinary table with only the mapped immediate primary key, no user triggers or rules. Use LockedUpdateAndCreations for other schemas.");
