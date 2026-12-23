@@ -116,8 +116,8 @@ fn stored_readers_link_by_exact_target_independently_of_route_and_table_order() 
     }
 }
 
-#[test]
-fn independent_publication_requires_declared_synchronous_target_and_async_policy() {
+#[tokio::test]
+async fn independent_publication_requires_declared_synchronous_target_and_async_policy() {
     let mut spec = storage_fixture();
     let query = spec["program"]["entities"][0]["queries"][0].clone();
     let reference = json!({"id":query["id"],"revision":query["revision"]});
@@ -140,6 +140,39 @@ fn independent_publication_requires_declared_synchronous_target_and_async_policy
             .err()
             .unwrap()
             .contains("missing projection")
+    );
+    use crate::PageSourceGuarantee::{AtomicCorrection, ResumableBatches, WriterIntent};
+    let primary = ("primary", "postgres://localhost/unused");
+    let reports = [("reports", "postgres://localhost/reports")];
+    let migration = [WriterIntent, AtomicCorrection, ResumableBatches];
+    let online = |dbs: &[(&str, &str)], evidence: &[crate::PageSourceGuarantee]| {
+        load(&spec)
+            .unwrap()
+            .connect_online_databases(primary, &[], dbs, evidence)
+    };
+    assert!(
+        online(&reports, &migration[..2])
+            .err()
+            .unwrap()
+            .contains("ResumableBatches")
+    );
+    assert!(
+        online(&[], &migration)
+            .err()
+            .unwrap()
+            .contains("missing projection")
+    );
+    assert!(
+        online(&[reports[0], reports[0]], &migration)
+            .err()
+            .unwrap()
+            .contains("duplicate")
+    );
+    assert!(
+        online(&reports, &migration)
+            .unwrap()
+            .projections
+            .contains_key("reports")
     );
     for (path, value) in [
         ("/publications/0/maintenance", json!("transactional")),

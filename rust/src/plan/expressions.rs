@@ -121,9 +121,17 @@ impl Bindings<'_> {
                 (Eq(Box::new(v), Box::new(self.checked(*b, k)?)), Flag)
             }
             Le(a, b) => (Le(integer(a)?, integer(b)?), Flag),
+            ScaleBy(a, n) if self.arithmetic => {
+                if n == 0 || i64::try_from(n).is_err() {
+                    return Err("invalid scale factor".into());
+                }
+                (ScaleBy(integer(a)?, n), Integer)
+            }
             Add(a, b) if self.arithmetic => (Add(integer(a)?, integer(b)?), Integer),
             Sub(a, b) if self.arithmetic => (Sub(integer(a)?, integer(b)?), Integer),
-            Add(..) | Sub(..) => return Err("arithmetic requires a v7 transition".into()),
+            ScaleBy(..) | Add(..) | Sub(..) => {
+                return Err("arithmetic requires a v7 transition".into());
+            }
             Both(a, b) => (Both(predicate(a)?, predicate(b)?), Flag),
             Choose(p, a, b) => {
                 let p = predicate(p)?;
@@ -159,6 +167,11 @@ impl<S: Evaluate> Expr<S> {
             Command(i) => i.evaluate(y)?,
             Eq(a, b) => Value::Flag(a.eval(x, y)? == b.eval(x, y)?),
             Le(a, b) => Value::Flag(a.integer(x, y)? <= b.integer(x, y)?),
+            ScaleBy(a, n) => Value::Integer(
+                a.integer(x, y)?
+                    .checked_mul(i64::try_from(*n).map_err(|_| "invalid scale factor")?)
+                    .ok_or("signed 64-bit scaling overflow")?,
+            ),
             Add(a, b) => Value::Integer(
                 a.integer(x, y)?
                     .checked_add(b.integer(x, y)?)
@@ -179,4 +192,22 @@ impl<S: Evaluate> Expr<S> {
             }
         })
     }
+}
+
+#[test]
+fn scaling_checks_the_intermediate_and_respects_choice() {
+    let scale = |n| Expr::<usize>::ScaleBy(Box::new(Expr::Lit(Value::Integer(n))), 1000);
+    assert_eq!(scale(-123).integer(&[], &[]), Ok(-123000));
+    assert!(
+        scale(i64::MIN)
+            .integer(&[], &[])
+            .unwrap_err()
+            .contains("overflow")
+    );
+    let choice = Expr::Choose(
+        Box::new(Expr::Lit(Value::Flag(false))),
+        Box::new(scale(i64::MAX)),
+        Box::new(scale(0)),
+    );
+    assert_eq!(choice.integer(&[], &[]), Ok(0));
 }

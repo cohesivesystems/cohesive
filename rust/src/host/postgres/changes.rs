@@ -107,8 +107,7 @@ pub(super) fn link(app: &Application, b: &mut Binding) -> Result<()> {
         }
     }
     if i.stream_stores.as_ref().is_some_and(Vec::is_empty)
-        || !b.streams().is_empty()
-            && (i.resources.len() != 1 || b.primary.durability != infra::Durability::Synchronous)
+        || !b.streams().is_empty() && !b.local_capture()
     {
         return Err("expected nonempty streams on one synchronous coordinator".into());
     }

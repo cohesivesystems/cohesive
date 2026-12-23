@@ -152,6 +152,9 @@ private def checkTerm (field : F → FlowM Unit) : {k : Scalar} → IR.Expressio
   | _, .eq a b | _, .le a b | _, .both a b | _, .add a b | _, .sub a b => do
     checkTerm field a
     checkTerm field b
+  | _, .scaleBy a factor => do
+    ofExcept (IR.checkScaleFactor factor)
+    checkTerm field a
   | _, .choose test a b => do
     checkTerm field test
     checkTerm field a

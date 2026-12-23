@@ -51,6 +51,9 @@ pub(super) struct Binding {
     #[serde(rename = "pageImpact", skip_serializing_if = "Option::is_none")]
     pub(super) page_impact:
         Option<std::collections::BTreeMap<String, crate::plan::query::impact::Impact>>,
+    #[serde(rename = "entityImpact", skip_serializing_if = "Option::is_none")]
+    pub(super) entity_impact:
+        Option<std::collections::BTreeMap<String, crate::plan::query::impact::Impact>>,
     pub(super) publications: Vec<infra::PublicationPlan>,
     #[serde(rename = "materializedGets")]
     materialized_gets: Vec<infra::MaterializedGet>,
@@ -75,6 +78,17 @@ pub(super) struct Binding {
 }
 
 impl Binding {
+    // Offline admission already requires exactly one coordinator. Independent
+    // projections are sinks and do not introduce a second capture authority.
+    pub(super) fn local_capture(&self) -> bool {
+        self.primary.durability == infra::Durability::Synchronous
+            && !self
+                .infrastructure
+                .resources
+                .iter()
+                .any(|r| matches!(r, infra::Resource::Cosmos(_)))
+    }
+
     pub(super) fn uses_journal(&self) -> bool {
         !matches!(self.infrastructure.processes, ProcessExecution::HostLocal)
     }
@@ -215,6 +229,66 @@ impl PostgresDeployment {
         self.app
     }
 
+    /// Render the incremental capture upgrade for the admitted deployment.
+    /// Apply in a transaction against the matching pin while publication is stopped.
+    /// # Errors
+    /// Returns an error for deployments without incremental page capture.
+    pub fn page_capture_sql(&self) -> Result<String> {
+        super::cutover::capture_sql(&self.app, &self.binding)
+    }
+
+    /// Admit the online conversion extension supplied by the trusted migration host.
+    /// # Errors
+    /// Reject missing conversion guarantees before serving any requests.
+    pub fn connect_online(
+        self,
+        primary: (&str, &str),
+        gateways: &[(&str, u16)],
+        migration: &[crate::PageSourceGuarantee],
+    ) -> Result<PostgresApplication> {
+        self.connect_online_databases(primary, gateways, &[], migration)
+    }
+
+    /// Bind online conversion evidence and all named projection databases together.
+    /// Evidence belongs to the coordinator's migration host. Projection databases
+    /// keep their independent bindings and durability checks.
+    /// # Errors
+    /// Rejects incomplete conversion evidence before validating connection settings.
+    pub fn connect_online_databases(
+        self,
+        primary: (&str, &str),
+        gateways: &[(&str, u16)],
+        databases: &[(&str, &str)],
+        migration: &[crate::PageSourceGuarantee],
+    ) -> Result<PostgresApplication> {
+        let mut observed = crate::host::pages::POSTGRES.to_vec();
+        observed.extend_from_slice(migration);
+        crate::host::pages::admit(&self.binding.infrastructure, &observed, true)?;
+        self.bind_databases(primary, gateways, databases)
+    }
+
+    /// Extract only the logical page for a trusted external snapshot provider.
+    /// # Errors
+    /// Fails before evaluation if this adapter cannot support the requested plan.
+    pub fn bind_page(
+        self,
+        observed: &[crate::PageSourceGuarantee],
+        online: bool,
+    ) -> Result<crate::PageEvaluator> {
+        let spec = &self.binding.infrastructure;
+        crate::host::pages::admit(spec, observed, online)?;
+        let endpoint = spec
+            .page_publication
+            .as_ref()
+            .ok_or("no page publication")?
+            .endpoint
+            .clone();
+        Ok(crate::PageEvaluator {
+            app: self.app,
+            endpoint,
+        })
+    }
+
     /// Check the envelope, policies, linked catalog and supported execution profile.
     /// # Errors
     /// Invalid declarations or unsupported workflows cannot be published or run.
@@ -223,7 +297,18 @@ impl PostgresDeployment {
         let Exact(value) = serde_json::from_str(raw).map_err(|e| format!("deployment: {e}"))?;
         let spec: DeploymentSpec<&RawValue> =
             serde_json::from_str(raw).map_err(|e| format!("deployment: {e}"))?;
-        if spec.profile != infra::DEPLOYMENT
+        let profile = if spec
+            .infrastructure
+            .read_tables
+            .iter()
+            .flatten()
+            .any(|t| t.scaled.is_some())
+        {
+            infra::SCALED_DEPLOYMENT
+        } else {
+            infra::DEPLOYMENT
+        };
+        if spec.profile != profile
             || value["infrastructure"] != json!(spec.infrastructure)
             || value["witnesses"] != json!(spec.witnesses)
         {
@@ -281,11 +366,12 @@ impl PostgresDeployment {
             outbox: Default::default(),
             retained: Default::default(),
             page_impact: None,
+            entity_impact: None,
             publications: spec.publications,
             materialized_gets: spec.materialized_gets,
             primary,
             witnesses: spec.witnesses,
-            profile: infra::DEPLOYMENT,
+            profile,
             fingerprint,
             backfill: spec
                 .infrastructure
@@ -359,11 +445,29 @@ impl PostgresDeployment {
         if expected != binding.witnesses {
             return Err("deployment storage witness mismatch".into());
         }
-        let sources = PostgresApplication::sources(
+        let mut sources = PostgresApplication::sources(
             &app,
             &remotes,
             binding.infrastructure.read_tables.as_deref(),
         )?;
+        let infra = &binding.infrastructure;
+        if binding.page_impact.is_some()
+            && let Some(page) = &infra.page_publication
+            && let Some(route) = app.routes.iter().find(|r| r.name == page.endpoint)
+            && let crate::plan::application::Action::Catalog(q) = &app.ops[route.operation].action
+            && let Some(sql) = crate::plan::query::tables::page_statement(
+                q,
+                infra.read_tables.as_deref().unwrap_or_default(),
+                page,
+                &infra.placements,
+                &app.partition,
+            )?
+        {
+            sources
+                .get_mut(&route.operation)
+                .ok_or("missing page source")?
+                .bind_page(sql);
+        }
         Ok(Self {
             binding,
             app,
@@ -433,6 +537,20 @@ impl PostgresDeployment {
     /// # Errors
     /// Reject missing, extra or duplicate bindings and unsupported URL settings.
     pub fn connect_databases(
+        self,
+        primary: (&str, &str),
+        gateways: &[(&str, u16)],
+        databases: &[(&str, &str)],
+    ) -> Result<PostgresApplication> {
+        crate::host::pages::admit(
+            &self.binding.infrastructure,
+            crate::host::pages::POSTGRES,
+            false,
+        )?;
+        self.bind_databases(primary, gateways, databases)
+    }
+
+    fn bind_databases(
         self,
         primary: (&str, &str),
         gateways: &[(&str, u16)],

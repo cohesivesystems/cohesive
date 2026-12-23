@@ -1,8 +1,9 @@
 //! Bind coordinator tables from the admitted schema. A read observes the
 //! ledger and every external source at one PostgreSQL snapshot. Only a
 //! separate backfill grant can authorize writes to these tables.
-use super::{Check, Kind, QueryPlan};
+use super::{Check, Kind, QueryPlan, impact::Impact};
 use crate::plan::infra::BackfillPlan;
+use crate::plan::infra::{Component, PagePublication, Placement};
 use crate::plan::{application::Application, infra::ReadTable};
 use crate::sql::Expr::{ClockTimestamp, Count, Number};
 use crate::sql::{
@@ -37,6 +38,14 @@ pub(crate) fn validate<'a>(
         let mut contract = None;
         for (_, q) in app.queries() {
             if let Some(e) = q.source_slots().find(|e| e.id == *id) {
+                if let Some(scale) = &t.scaled
+                    && (!(1..=i32::MAX as u64).contains(&scale.factor)
+                        || !identifier(&scale.precise)
+                        || e.fields.resolve(&scale.precise).is_ok()
+                        || !matches!(e.fields.resolve(&scale.field), Ok((_, Kind::Integer))))
+                {
+                    return Err(format!("{id}: invalid scaled read"));
+                }
                 if t.subject.revision != e.revision
                     || t.keys.iter().any(|key| {
                         key == &e.partition
@@ -62,30 +71,154 @@ pub(crate) fn validate<'a>(
 /// The external table is exclusively for that scope. Key tuples remain JSON
 /// arrays, so delimiters in user data cannot introduce collisions.
 pub(crate) fn statement(q: &QueryPlan, tables: &[ReadTable]) -> Check<Option<String>> {
+    snapshot(q, tables, None)
+}
+
+/// Restrict the four-column snapshot only when every occurrence is covered.
+/// Preserve source order, validation and all logical operators in the evaluator.
+pub(crate) fn page_statement(
+    q: &QueryPlan,
+    tables: &[ReadTable],
+    page: &PagePublication,
+    placements: &[Placement],
+    scope: &str,
+) -> Check<Option<String>> {
+    let Some(parent) = tables.iter().find(|t| t.subject == page.subject) else {
+        return Ok(None);
+    };
+    let scans = q.page_scans(page, parent);
+    snapshot(q, tables, Some((&scans, placements, scope)))
+}
+
+type Restrictions<'a> = (&'a [Option<Impact>], &'a [Placement], &'a str);
+
+fn restrict(input: Select, route: &Impact, key: Expr) -> Select {
+    let location = |column: Expr| {
+        column
+            .clone()
+            .eq(param("page"))
+            .and(column.binary_text().eq(param("page")))
+    };
+    match route {
+        Impact::Direct { .. } => input.filter(location(key)),
+        Impact::Through {
+            parent,
+            key: owner,
+            page,
+            ..
+        } => input
+            .join(
+                Table::new(parent).in_schema("public").alias("o"),
+                key.binary_text().eq(col("o", owner).binary_text()),
+            )
+            .filter(location(col("o", page))),
+        Impact::All => unreachable!("unrestricted source"),
+    }
+}
+
+// Snapshot reads and publication comparisons must agree on synthetic fields.
+fn stored_fields(e: &super::Entity) -> impl Iterator<Item = &String> {
+    e.fields
+        .0
+        .iter()
+        .map(|(n, _)| n)
+        .filter(|n| **n != e.identity && **n != e.partition)
+}
+
+/// Include every decoded field, even those used only for validation or ordering.
+/// Admission has already checked identical contracts across all occurrences.
+pub(crate) fn observed_fields<'a>(
+    app: &'a Application,
+    table: &'a ReadTable,
+) -> Check<BTreeSet<&'a String>> {
+    let entity = app
+        .queries()
+        .flat_map(|(_, q)| q.source_slots())
+        .find(|e| e.id == table.subject.id)
+        .ok_or("missing page input contract")?;
+    Ok(stored_fields(entity).chain(&table.keys).collect())
+}
+
+fn snapshot(
+    q: &QueryPlan,
+    tables: &[ReadTable],
+    restrictions: Option<Restrictions<'_>>,
+) -> Check<Option<String>> {
     let mut branches = Vec::new();
-    for e in q.source_slots() {
-        let Some(t) = tables.iter().find(|t| t.subject.id == e.id) else {
-            continue;
-        };
-        let names: Vec<_> = e
-            .fields
-            .0
-            .iter()
-            .map(|(n, _)| n)
-            .filter(|n| **n != e.identity && **n != e.partition)
-            .collect();
+    for (slot, e) in q.source_slots().enumerate() {
+        let table = tables.iter().find(|t| t.subject.id == e.id);
+        let source = Table::new(table.map_or("entities", |t| t.table.as_str()))
+            .in_schema(if table.is_some() {
+                "public"
+            } else {
+                "cohesive"
+            })
+            .alias("s");
+        let mut input = Select::from(source);
+        if let Some((routes, placements, scope)) = restrictions {
+            let Some(route @ (Impact::Direct { column } | Impact::Through { column, .. })) =
+                &routes[slot]
+            else {
+                return Ok(None);
+            };
+            if table.is_none() {
+                if column != &e.identity {
+                    return Ok(None);
+                }
+                let components = placements
+                    .iter()
+                    .find(|p| p.root_id() == e.id)
+                    .map_or(&[Component::Scope][..], |p| p.components.as_slice());
+                let route_expr = components
+                    .iter()
+                    .map(|part| match part {
+                        Component::Identity => col("s", "key"),
+                        Component::Fixed(x) => Expr::Text(x.clone()),
+                        Component::Scope => Expr::Text(scope.to_owned()),
+                    })
+                    .collect();
+                input = restrict(input, route, col("s", "key"))
+                    .filter(col("s", "root").eq(Expr::Text(e.id.clone())))
+                    .filter(col("s", "route").eq(Expr::TextArray(route_expr)));
+                for name in ["root", "key", "route", "body", "ordinal"] {
+                    input = input.column(col("s", name));
+                }
+                branches.push(input);
+                continue;
+            }
+            if column == &e.identity {
+                return Ok(None);
+            }
+            input = restrict(input, route, col("s", column));
+        }
+        let Some(t) = table else { continue };
+        let names: Vec<_> = stored_fields(e).collect();
         if names.iter().any(|name| !identifier(name)) || names.len() > 50 {
             return Err(format!("{}: invalid read table columns", e.id));
         }
-        let keys = t.keys.iter().map(|name| field(name)).collect();
-        let fields = names.into_iter().map(|n| (n.clone(), field(n))).collect();
+        let keys = t.keys.iter().map(|name| col("s", name)).collect();
+        let fields = names
+            .into_iter()
+            .map(|n| {
+                let whole = col("s", n);
+                let value = match &t.scaled {
+                    Some(scale) if scale.field == *n => col("s", &scale.precise).coalesce(
+                        whole
+                            .cast(Scalar::BigInt)
+                            .binary(Op::Mul, Number(scale.factor as i64)),
+                    ),
+                    _ => whole,
+                };
+                (n.clone(), value)
+            })
+            .collect();
         let order = t
             .keys
             .iter()
-            .map(|name| Order::Natural(field(name).binary_text()))
+            .map(|name| Order::Natural(col("s", name).binary_text()))
             .collect();
         branches.push(
-            Select::from(Table::new(&t.table).in_schema("public"))
+            input
                 .project("root", Expr::Text(e.id.clone()).cast(Scalar::Text))
                 .project("key", Expr::JsonArray(keys).cast(Scalar::Text))
                 .project("route", Expr::TextArray(vec![]))
@@ -96,18 +229,20 @@ pub(crate) fn statement(q: &QueryPlan, tables: &[ReadTable]) -> Check<Option<Str
     if branches.is_empty() {
         return Ok(None);
     }
-    branches.push(
-        Select::from(Table::new("entities").in_schema("cohesive"))
-            .column(field("root"))
-            .column(field("key"))
-            .column(field("route"))
-            .column(field("body"))
-            .column(field("ordinal"))
-            .filter(Expr::EqualAny(
-                Box::new(field("root")),
-                Box::new(param("roots")),
-            )),
-    );
+    if restrictions.is_none() {
+        branches.push(
+            Select::from(Table::new("entities").in_schema("cohesive"))
+                .column(field("root"))
+                .column(field("key"))
+                .column(field("route"))
+                .column(field("body"))
+                .column(field("ordinal"))
+                .filter(Expr::EqualAny(
+                    Box::new(field("root")),
+                    Box::new(param("roots")),
+                )),
+        );
+    }
     let template = Select::derived(branches, "sources")
         .column(field("root"))
         .column(field("key"))
@@ -118,7 +253,16 @@ pub(crate) fn statement(q: &QueryPlan, tables: &[ReadTable]) -> Check<Option<Str
         .limit(param("limit"))
         .compile(Dialect::Postgres)
         .map_err(|e| e.to_string())?;
-    if template.parameters() != ["roots", "limit"] {
+    if template.parameters()
+        != [
+            if restrictions.is_some() {
+                "page"
+            } else {
+                "roots"
+            },
+            "limit",
+        ]
+    {
         return Err("snapshot binding mismatch".into());
     }
     Ok(Some(template.into_parts().0))
@@ -381,4 +525,25 @@ pub(crate) fn stored_text(q: &QueryPlan, subject: &crate::plan::Target, column: 
             && s.partition != column
             && matches!(s.fields.resolve(column), Ok((_, Kind::Text)))
     })
+}
+
+#[cfg(test)]
+mod input_tests {
+    use super::*;
+    #[test]
+    fn stored_inputs_omit_only_synthetic_identity_and_partition() {
+        let fixture: serde_json::Value =
+            serde_json::from_str(include_str!("../query_vectors.json")).unwrap();
+        let model = fixture["queries"]["stats"]["model"].clone();
+        let query =
+            QueryPlan::prepare(serde_json::from_value(model).unwrap(), "test".into()).unwrap();
+        let source = query
+            .source_slots()
+            .find(|e| e.id == "example/reservation")
+            .unwrap();
+        assert_eq!(
+            stored_fields(source).collect::<Vec<_>>(),
+            ["orderId", "sku", "quantity", "released"]
+        );
+    }
 }

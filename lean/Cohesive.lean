@@ -2,6 +2,7 @@
 import Cohesive.Portable
 import Cohesive.Deployment
 import Cohesive.IndexAdvice
+import Cohesive.Relations.PageSource
 import Cohesive.Relations.Synchronization
 import Cohesive.Syntax.Process
 import Cohesive.Syntax.Relation

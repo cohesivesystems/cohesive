@@ -41,9 +41,12 @@ def package(tmp, raw):
 
 def publication(args, tmp, url, sql):
     """Exercise installed publication, writer failures, moves and operator recovery."""
-    raw, bounded, eventual, remote = subprocess.check_output(
+    raw, bounded, eventual, search, remote = subprocess.check_output(
         ["lake", "env", "lean", "-DwarningAsError=true", "Tests/Publication.lean"],
         cwd=ROOT / "lean", text=True).splitlines()
+    # Projection resources are asynchronous sinks. Capture still has one source authority.
+    subprocess.run([args.host, "recommend-indexes", package(tmp, search)],
+                   env={}, check=True, stdout=subprocess.DEVNULL)
     artifact = package(tmp, raw)
     env = dict(os.environ, COHESIVE_RESOURCE_primary=url, COHESIVE_SETUP="1")
 
@@ -408,6 +411,68 @@ def picking(args, tmp):
         assert result.returncode and reason in result.stderr, result.stderr
 
 
+def owner_lookup(sql):
+    """Inspect the actual nested trigger plans and reject collation-only matches."""
+    trigger = (ROOT / "rust/src/host/postgres/transition.sql").read_text()
+    # A point edit takes the scalar-array branch. Keep reltuples unknown
+    # so the second edit takes the join branch, with enough rows to make a
+    # parameterized index lookup cheaper than scanning the entire index.
+    script = """
+        BEGIN;
+        CREATE SCHEMA cohesive;
+        CREATE TABLE cohesive.page_keys(key text COLLATE "C" PRIMARY KEY, dirty bigint DEFAULT 0);
+        CREATE FUNCTION cohesive.page_change() RETURNS bigint LANGUAGE sql AS 'SELECT 1::bigint';
+        CREATE COLLATION english (provider=icu, locale='en-US');
+        CREATE COLLATION insensitive (provider=icu, locale='und-u-ks-level2', deterministic=false);
+        CREATE TABLE parent (id text COLLATE {parent_collation} PRIMARY KEY, page text)
+            WITH (autovacuum_enabled=false);
+        INSERT INTO parent VALUES ('A','upper'),('b','second'),('c','third'),
+            (repeat('X',80),'long-upper'),(repeat('y',80),'long-exact');
+        INSERT INTO parent SELECT i::text,i::text FROM generate_series(1,4096) i;
+        INSERT INTO cohesive.page_keys(key) SELECT page FROM parent;
+        CREATE TABLE child (owner text);
+    """ + trigger + """
+        CREATE TRIGGER invalidate AFTER INSERT ON child REFERENCING NEW TABLE AS new_rows
+        FOR EACH STATEMENT EXECUTE FUNCTION cohesive.invalidate_page_set(
+            '{"strategy":"through","parent":"parent","page":"page","key":"id","column":"owner"}');
+        LOAD 'auto_explain';
+        SET LOCAL enable_seqscan = off;
+        SET LOCAL enable_hashjoin = off;
+        SET LOCAL enable_mergejoin = off;
+        SET LOCAL jit = off;
+        SET LOCAL auto_explain.log_level = notice;
+        SET LOCAL auto_explain.log_nested_statements = on;
+        SET LOCAL auto_explain.log_min_duration = 0;
+        INSERT INTO child VALUES ('a');
+        SELECT count(*) FROM cohesive.page_keys WHERE dirty<>0;
+        INSERT INTO child VALUES ('a'), ('b');
+        SELECT key FROM cohesive.page_keys WHERE dirty<>0;
+        UPDATE cohesive.page_keys SET dirty=0;
+        INSERT INTO child VALUES (repeat('x',80)),(repeat('y',80));
+        SELECT key FROM cohesive.page_keys WHERE dirty<>0;
+        -- Exercise hashing separately from the index-eligibility check.
+        SET LOCAL auto_explain.log_min_duration = -1;
+        SET LOCAL enable_seqscan = on;
+        SET LOCAL enable_hashjoin = on;
+        SET LOCAL enable_nestloop = off;
+        UPDATE cohesive.page_keys SET dirty=0;
+        INSERT INTO child VALUES (repeat('x',80)),(repeat('y',80));
+        SELECT key FROM cohesive.page_keys WHERE dirty<>0;
+        -- Exceed the distinct-key budget using only short keys.
+        INSERT INTO child SELECT i::text FROM generate_series(1,131073) i;
+        SELECT count(*) FROM cohesive.page_keys WHERE dirty<>0;
+        ROLLBACK;
+    """
+    for collation in ('"default"', "english", "insensitive"):
+        result, plans = sql(script.replace("{parent_collation}", collation), notices=True)
+        assert result.splitlines() == ["0", "second", "long-exact", "long-exact", "4097"], result
+        owners = [s for s in plans.split("Query Text:") if "SELECT p.page FROM public.parent p" in s]
+        assert len(owners) == 3, plans
+        assert "ANY(" in owners[0] and "unnest(" in owners[1] and "GROUP BY keys.k" in owners[2], owners
+        for plan in owners:
+            assert "parent_pkey" in plan and "Index Cond: (id =" in plan, plan
+
+
 def advice(args, tmp):
     """Exercise real Lean declarations before a database or resource URL exists."""
     raw, local, split, expected = subprocess.check_output(
@@ -429,19 +494,12 @@ def advice(args, tmp):
         return json.loads(result.stdout)
 
     actual = report(baseline)
-    candidate = json.loads(expected)
+    [candidate], local_paths, split_paths = json.loads(expected)
     assert actual == dict(deployment=baseline.name, resource="primary", recommendations=[candidate])
     assert report(baseline, host=args.host.with_name("cohesive")) == actual
     assert report(args.artifact)["recommendations"] == []
-    # Only the correlated lookup moves off PostgreSQL. The identity, scope,
-    # unsupported join and mixed-source snapshot all stay out of the report.
-    order, stock = report(package(tmp, local))["recommendations"]
-    assert order["field"] == "orderId"
-    assert stock["field"] == "sku" and stock["subject"] == candidate["subject"]
-    [usage] = stock["textEqualityQueries"]
-    assert usage["query"] == dict(id="test/stock", revision=3)
-    assert usage["source"].startswith("IndexAdvice.lean:")
-    assert report(package(tmp, split))["recommendations"] == [order]
+    assert report(package(tmp, local))["recommendations"] == local_paths
+    assert report(package(tmp, split))["recommendations"] == split_paths
 
     sample = dict(deployment=baseline.name, resource="primary", evidence="synthetic/write-heavy",
                   field=candidate["field"], subject=candidate["subject"],
@@ -643,6 +701,7 @@ if __name__ == "__main__":
         advice(args, tmp)
         picking(args, tmp)
         with temporary_postgres("postgres:17-alpine") as (url, sql):
+            owner_lookup(sql)
             qualify("live_page_gate", url, args.artifact)
             exercise(args, tmp, url, sql)
         with temporary_postgres("postgres:17-alpine") as (url, sql):

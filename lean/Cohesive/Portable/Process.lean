@@ -384,6 +384,7 @@ where
     | _, .field p => [p.toValuePath]
     | _, .eq a b | _, .le a b | _, .both a b | _, .add a b | _, .sub a b => paths a ++ paths b
     | _, .choose p a b => paths p ++ paths a ++ paths b
+    | _, .scaleBy a _ => paths a
 
 /-- An eligible interaction or timer, resolved exclusively by priority then ID. -/
 inductive AwaitSource where

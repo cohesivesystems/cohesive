@@ -13,8 +13,10 @@ use crate::plan::{
     valid_id,
     view::Projected,
 };
+use crate::{PageBatch, PageCommit, PageSchedule};
 use infra::PagePublication;
 use sqlx::{Connection, PgConnection};
+
 use std::{
     sync::{
         Arc, OnceLock,
@@ -73,8 +75,10 @@ pub(super) fn validate(app: &Application, b: &mut Binding) -> Result<()> {
     let Some(p) = &i.page_publication else {
         return Ok(());
     };
-    if i.resources.len() != 1
-        || b.primary.durability != infra::Durability::Synchronous
+    if !b.local_capture()
+        || i.resources
+            .iter()
+            .any(|r| matches!(r, infra::Resource::Projection(db) if db.connection == p.connection))
         || !valid_id(&p.connection)
         || b.primary.connection == p.connection
         || !valid_id(&p.alias)
@@ -123,9 +127,75 @@ pub(super) fn validate(app: &Application, b: &mut Binding) -> Result<()> {
                 return Err("page inbox requires a publication query input".into());
             }
         }
+        b.entity_impact = Some(q.entity_impact(p, i.read_tables.as_deref().unwrap_or_default()));
         b.page_impact = Some(q.page_impact(p, i.read_tables.as_deref().unwrap_or_default()));
     }
     Ok(())
+}
+
+// The exact trigger argument is derived again at startup. Never accept an
+// operator-supplied subset of the columns the reader will observe.
+fn observed_route(app: &Application, binding: &Binding, name: &str) -> Result<Option<String>> {
+    use crate::plan::query::{impact::Impact, tables::observed_fields};
+    let Some(route) = binding
+        .page_impact
+        .as_ref()
+        .and_then(|routes| routes.get(name))
+    else {
+        return Ok(None);
+    };
+    if matches!(route, Impact::All) || binding.retained.has_inbox(name) {
+        return Ok(None);
+    }
+    let table = binding
+        .infrastructure
+        .read_tables
+        .iter()
+        .flatten()
+        .find(|t| t.table == name)
+        .ok_or("missing page source")?;
+    let mut input = json!(route);
+    input["fields"] = json!(observed_fields(app, table)?);
+    if let Some(scale) = &table.scaled {
+        input["scaled"] = json!(scale);
+    }
+    Ok(Some(input.to_string()))
+}
+
+pub(super) fn capture_sql(app: &Application, binding: &Binding) -> Result<String> {
+    let mut sql = include_str!("impact.sql").to_owned();
+    let routes = binding
+        .page_impact
+        .as_ref()
+        .ok_or("missing page impact plan")?;
+    sql.push_str(include_str!("transition.sql"));
+    let mut install = |table: &str, argument: &str| {
+        let literal = super::literal(argument);
+        for (suffix, event, images) in [
+            ("_insert", "INSERT", "NEW TABLE AS new_rows"),
+            ("", "UPDATE", "OLD TABLE AS old_rows NEW TABLE AS new_rows"),
+            ("_delete", "DELETE", "OLD TABLE AS old_rows"),
+        ] {
+            sql.push_str(&format!(
+                "
+                CREATE OR REPLACE TRIGGER cohesive_invalidate{suffix}
+                AFTER {event} ON {table} REFERENCING {images} FOR EACH STATEMENT
+                EXECUTE FUNCTION cohesive.invalidate_page_set({literal});"
+            ));
+        }
+    };
+    if let Some(ledger) = &binding.entity_impact {
+        install("cohesive.entities", &json!(ledger).to_string());
+    }
+    for name in routes.keys() {
+        if let Some(argument) = observed_route(app, binding, name)? {
+            let table = crate::sql::Dialect::Postgres
+                .ddl_name(name)
+                .map_err(|e| e.to_string())?;
+            install(&format!("public.{table}"), &argument);
+        }
+    }
+    Ok(sql)
 }
 
 impl Publication {
@@ -189,11 +259,9 @@ impl Publication {
             let weak = Arc::downgrade(host);
             Worker(tokio::spawn(async move {
                 while let Some(host) = weak.upgrade() {
-                    let Some(worker) = &host.cutover else { break };
-                    if let Err(reason) = worker.tick(&host).await {
+                    if let Err(reason) = Self::tick(host).await {
                         eprintln!("page publication retry: {reason}");
                     }
-                    drop(host);
                     tokio::time::sleep(Duration::from_millis(100)).await;
                 }
             }))
@@ -201,23 +269,36 @@ impl Publication {
         Ok(())
     }
 
-    async fn tick(&self, host: &PostgresApplication) -> Result<()> {
+    async fn tick(host: Arc<PostgresApplication>) -> Result<()> {
         host.poll_inboxes().await?;
-        // A session lock must never escape to an unrelated pool borrower.
-        // Failure or cancellation drops the private socket with its lock.
-        let mut slot = self.session.lock().await;
-        let mut db = match slot.take() {
-            Some(db) => db,
-            None => PgConnection::connect_with(&host.pool.connect_options())
-                .await
-                .map_err(database)?,
-        };
-        self.attempt(host, &mut db).await?;
-        *slot = Some(db);
+        PageSchedule::one()
+            .run(move || {
+                let host = Arc::clone(&host);
+                async move {
+                    let publication = host.cutover.as_ref().ok_or("missing page publication")?;
+                    // Keep this session out of the general pool. On cancellation or any
+                    // failed attempt, drop the socket and its session lock together.
+                    let mut slot = publication.session.lock().await;
+                    let mut db = match slot.take() {
+                        Some(db) => db,
+                        None => PgConnection::connect_with(&host.pool.connect_options())
+                            .await
+                            .map_err(database)?,
+                    };
+                    let result = publication.attempt(&host, &mut db).await?;
+                    *slot = Some(db);
+                    Ok::<_, String>(result)
+                }
+            })
+            .await?;
         Ok(())
     }
 
-    async fn attempt(&self, host: &PostgresApplication, db: &mut PgConnection) -> Result<()> {
+    async fn attempt(
+        &self,
+        host: &PostgresApplication,
+        db: &mut PgConnection,
+    ) -> Result<Option<PageCommit>> {
         let mut tx = db.begin().await.map_err(database)?;
         let selective = host
             .deployment
@@ -225,7 +306,7 @@ impl Publication {
             .is_some_and(|b| b.page_impact.is_some());
         if selective && !host.acquire_consumer(&mut tx, Consumer::Pages).await? {
             tx.commit().await.map_err(database)?;
-            return Ok(());
+            return Ok(None);
         }
         // Serialize publishers separately from writers. Each complete page
         // uses one catalog snapshot. A concurrent commit invalidates this pass.
@@ -238,20 +319,20 @@ impl Publication {
         .map_err(database)?
         else {
             tx.commit().await.map_err(database)?;
-            return Ok(());
+            return Ok(None);
         };
         if published > 0 {
             self.active.store(true, Ordering::Release);
         }
         if published == epoch {
             tx.commit().await.map_err(database)?;
-            return Ok(());
+            return Ok(None);
         }
         // Hand off from the admission row to the session gate before
         // releasing either row lock. Never wait here against a pause.
         if !claim_publisher(&mut tx).await? {
             tx.commit().await.map_err(database)?;
-            return Ok(());
+            return Ok(None);
         }
         // Count even clean and retired keys against the deployment budget.
         // The initial publication and broad invalidations still visit all keys.
@@ -270,9 +351,6 @@ impl Publication {
         .fetch_all(&mut *tx)
         .await
         .map_err(database)?;
-        if keys.len() as u64 > self.plan.max_keys {
-            return Err("page key budget exceeded".into());
-        }
         let route = host
             .app
             .routes
@@ -289,32 +367,58 @@ impl Publication {
             .fetch_one(&mut *tx)
             .await
             .map_err(database)?;
+        let batch = PageBatch {
+            keys,
+            limit: self.plan.max_keys,
+            initial: published == 0,
+            version: attempt,
+        };
         tx.commit().await.map_err(database)?;
-        if published == 0 && !self.bound().await? {
-            self.ensure().await?;
-        }
-        for (key, dirty) in keys {
-            if !dirty {
-                continue;
-            }
-            elastic::check_key(&key)?;
-            let rows = host
-                .acquire_rows_in(
-                    route.operation,
-                    query,
-                    view.arguments(key.clone()),
-                    Some(&mut *db),
-                )
-                .await?;
-            let Projected::Body(body) = view.project(rows)? else {
-                return Err("missing or oversized page".into());
-            };
-            if super::http::encoding::web(&body).len() as u64 > view.max_bytes {
-                return Err("page byte budget exceeded".into());
-            }
-            self.replace(&key, body, attempt).await?;
-        }
-        self.checkpoint(db, published, epoch).await?;
+        // Each page is one committed catalog statement. A changed epoch
+        // invalidates the pass. No transaction spans bulk HTTP delivery.
+        let result = batch
+            .deliver(
+                self,
+                &mut *db,
+                |session, key| async move {
+                    let rows = host
+                        .acquire_rows_in(
+                            route.operation,
+                            query,
+                            view.arguments(key),
+                            Some(&mut *session),
+                        )
+                        .await?;
+                    let Projected::Body(body) = view.project(rows)? else {
+                        return Err("missing or oversized page".into());
+                    };
+                    if super::http::encoding::web(&body).len() as u64 > view.max_bytes {
+                        return Err("page byte budget exceeded".into());
+                    }
+                    Ok((session, body))
+                },
+                |session| async move {
+                    let mut tx = session.begin().await.map_err(database)?;
+                    // Hold the closing fence through initial alias promotion and checkpoint.
+                    let now: i64 =
+                        sqlx::query_scalar("SELECT epoch FROM cohesive.page_epoch FOR UPDATE")
+                            .fetch_one(&mut *tx)
+                            .await
+                            .map_err(database)?;
+                    Ok((now == epoch).then_some(tx))
+                },
+                |mut tx| async move {
+                    sqlx::query("UPDATE cohesive.page_publication SET published=$1")
+                        .bind(epoch)
+                        .execute(&mut *tx)
+                        .await
+                        .map_err(database)?;
+                    tx.commit().await.map_err(database)?;
+                    self.active.store(true, Ordering::Release);
+                    Ok(())
+                },
+            )
+            .await?;
         let released: bool = sqlx::query_scalar("SELECT pg_advisory_unlock($1,$2)")
             .bind(PAGE_GATE.0)
             .bind(PAGE_GATE.1)
@@ -324,31 +428,7 @@ impl Publication {
         if !released {
             return Err("page publisher lost its PostgreSQL session".into());
         }
-        Ok(())
-    }
-
-    async fn checkpoint(&self, db: &mut PgConnection, published: i64, epoch: i64) -> Result<()> {
-        let mut tx = db.begin().await.map_err(database)?;
-        // Fence writers only for the closing check and initial alias promotion.
-        // An ambiguous remote acknowledgement leaves the PG checkpoint behind.
-        let now: i64 = sqlx::query_scalar("SELECT epoch FROM cohesive.page_epoch FOR UPDATE")
-            .fetch_one(&mut *tx)
-            .await
-            .map_err(database)?;
-        if now != epoch {
-            return tx.rollback().await.map_err(database);
-        }
-        if published == 0 {
-            self.promote().await?;
-        }
-        sqlx::query("UPDATE cohesive.page_publication SET published=$1")
-            .bind(epoch)
-            .execute(&mut *tx)
-            .await
-            .map_err(database)?;
-        tx.commit().await.map_err(database)?;
-        self.active.store(true, Ordering::Release);
-        Ok(())
+        Ok(Some(result))
     }
 }
 
@@ -388,36 +468,87 @@ impl PostgresApplication {
                     .deployment
                     .as_ref()
                     .is_some_and(|b| b.retained.has_inbox(name));
-            let trigger = if route.is_some() {
+            let ledger = self
+                .deployment
+                .as_ref()
+                .and_then(|b| b.entity_impact.as_ref())
+                .filter(|_| schema == "cohesive");
+            let trigger = if ledger.is_some() {
+                "cohesive.invalidate_entity_pages()"
+            } else if route.is_some() {
                 "cohesive.invalidate_related_pages()"
             } else {
                 "cohesive.invalidate_pages()"
             };
+            // Older installs invalidate every physical change and remain safe.
+            // An optimized trigger must use exactly the admitted scaled read.
+            let scale =
+                route.and_then(|_| tables.iter().find(|t| t.table == name)?.scaled.as_ref());
+            let observed = if route.is_some() {
+                observed_route(
+                    &self.app,
+                    self.deployment.as_ref().ok_or("missing deployment")?,
+                    name,
+                )?
+            } else {
+                None
+            };
+            let statement = ledger
+                .map(|r| json!(r).to_string())
+                .or_else(|| observed.clone());
             let valid: bool = sqlx::query_scalar(
-                "SELECT count(*)=CASE WHEN $3 THEN 3 ELSE 2 END - ($7::boolean)::int
+                "WITH capture AS (
+                  SELECT t.*, t.tgenabled IN ('O','A') AND t.tgqual IS NULL AS enabled
                  FROM pg_trigger t JOIN pg_class c ON c.oid=t.tgrelid
                  JOIN pg_namespace n ON n.oid=c.relnamespace
                  WHERE n.nspname=$1 AND c.relname=$2 AND c.relkind='r' AND c.relpersistence='p'
-                   AND t.tgenabled IN ('O','A') AND t.tgqual IS NULL
-                   AND (NOT $7 OR NOT EXISTS (
-                       SELECT FROM pg_trigger duplicate WHERE duplicate.tgrelid=c.oid
-                       AND duplicate.tgname='cohesive_invalidate'))
-                   AND ((NOT $7 AND t.tgname='cohesive_invalidate' AND t.tgtype=29
-                        AND t.tgfoid=to_regprocedure($5) AND t.tgargs=CASE WHEN $6::jsonb IS NULL
-                        THEN ''::bytea ELSE convert_to($6::jsonb::text,'UTF8')||decode('00','hex') END)
+                   AND t.tgname IN ('cohesive_invalidate','cohesive_invalidate_insert',
+                       'cohesive_invalidate_delete','cohesive_truncated','cohesive_enroll')
+                 ), checked AS (
+                    SELECT *,
+                        tgname IN ('cohesive_invalidate_insert','cohesive_invalidate_delete')
+                            OR (tgname='cohesive_invalidate' AND tgtype=16) AS uses_set
+                    FROM capture
+                 )
+                 SELECT COALESCE(bool_and(enabled AND COALESCE(
+                   ((NOT $7 AND uses_set AND tgfoid=to_regprocedure('cohesive.invalidate_page_set()')
+                       AND tgargs=convert_to($10::text,'UTF8')||decode('00','hex')
+                       AND ((tgname='cohesive_invalidate_insert' AND tgtype=4
+                             AND tgnewtable='new_rows' AND tgoldtable IS NULL)
+                         OR (tgname='cohesive_invalidate_delete' AND tgtype=8
+                             AND tgoldtable='old_rows' AND tgnewtable IS NULL)
+                         OR (tgname='cohesive_invalidate' AND tgtype=16
+                             AND tgoldtable='old_rows' AND tgnewtable='new_rows')))
+                    OR (NOT $7 AND t.tgname='cohesive_invalidate' AND t.tgtype=29
+                        AND t.tgfoid=to_regprocedure($5) AND (
+                          t.tgargs=CASE WHEN $6::jsonb IS NULL THEN ''::bytea
+                              ELSE convert_to($6::jsonb::text,'UTF8')||decode('00','hex') END
+                          OR t.tgargs=convert_to($9::text,'UTF8')||decode('00','hex')
+                          OR ($8::jsonb IS NOT NULL AND t.tgargs=convert_to(
+                              ($6::jsonb || jsonb_build_object('scaled',$8::jsonb))::text,'UTF8')
+                              ||decode('00','hex'))))
                     OR (t.tgname='cohesive_truncated' AND t.tgtype=32
                         AND t.tgfoid='cohesive.invalidate_pages()'::regprocedure)
                     OR ($3 AND t.tgname='cohesive_enroll' AND t.tgtype=21 AND
                         t.tgfoid='cohesive.enroll_page()'::regprocedure AND
-                        t.tgargs=convert_to($4,'UTF8')||decode('00','hex')))",
+                        t.tgargs=convert_to($4,'UTF8')||decode('00','hex'))),false)),false)
+                   AND count(*) FILTER (WHERE tgname='cohesive_truncated')=1
+                   AND count(*) FILTER (WHERE tgname='cohesive_enroll')=$3::boolean::int
+                   AND (count(*) FILTER (WHERE uses_set)=3
+                     OR (count(*) FILTER (WHERE uses_set)=0
+                         AND count(*) FILTER (WHERE tgname='cohesive_invalidate')=1-$7::boolean::int))
+                 FROM checked t",
             )
             .bind(schema)
             .bind(name)
             .bind(enroll)
             .bind(&target.plan.column)
             .bind(trigger)
-            .bind(route.map(|r| json!(r)))
+            .bind(ledger.map(|r| json!(r)).or_else(|| route.map(|r| json!(r))))
             .bind(inbox)
+            .bind(scale.map(|s| json!(s)))
+            .bind(observed)
+            .bind(statement)
             .fetch_one(&mut **tx)
             .await
             .map_err(database)?;

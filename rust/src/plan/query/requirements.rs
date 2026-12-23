@@ -18,6 +18,10 @@ impl Expr<Path> {
             Entity(p) | Command(p) if p.len() > 1 => Feature::NestedField,
             Entity(_) => Feature::FirstBinding,
             Command(_) => Feature::SecondBinding,
+            ScaleBy(a, _) => {
+                a.features(out);
+                Feature::CheckedScale
+            }
             Eq(a, b) | Le(a, b) | Both(a, b) | Add(a, b) | Sub(a, b) => {
                 a.features(out);
                 b.features(out);

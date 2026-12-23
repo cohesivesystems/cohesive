@@ -3,6 +3,28 @@
 //! a predicate across arithmetic that could fail on a discarded row.
 use super::{Expr, Kind, Node, Prepared, QueryPlan, Row, Value, access::equality};
 
+/// Retain positional slots even when a catalog declares unused roots.
+pub(crate) enum LedgerRead {
+    Unused,
+    Whole,
+    By(TextLookup),
+}
+
+impl LedgerRead {
+    pub fn lookup(&self) -> Option<&TextLookup> {
+        match self {
+            Self::By(key) => Some(key),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Scan {
+    Whole,
+    By(usize, usize),
+}
+
 /// A source can only contribute rows matching this top-level text argument.
 pub(crate) struct TextLookup {
     /// None denotes the source's identity, available as a physical key.
@@ -11,6 +33,14 @@ pub(crate) struct TextLookup {
 }
 
 impl TextLookup {
+    pub(crate) fn page_key(args: &Row) -> Option<&str> {
+        Self {
+            field: None,
+            parameter: 0,
+        }
+        .argument(args)
+    }
+
     pub fn argument<'a>(&self, args: &'a Row) -> Option<&'a str> {
         match args.get(self.parameter)? {
             Value::Text(text) => Some(text),
@@ -41,9 +71,9 @@ impl QueryPlan {
         })
     }
 
-    /// Require exactly one independently constrained scan per source. A shared
+    /// Require at most one occurrence per source. A shared
     /// source could otherwise be narrowed for one use and lose rows for another.
-    pub(crate) fn text_lookups(&self) -> Option<Vec<TextLookup>> {
+    pub(crate) fn text_lookups(&self) -> Option<Vec<LedgerRead>> {
         let mut slots = (0..self.sources.len()).map(|_| None).collect::<Vec<_>>();
         let parameters = (0..self.params.0.len()).collect::<Vec<_>>();
         collect(&self.plan, &parameters, &mut slots)?;
@@ -51,12 +81,18 @@ impl QueryPlan {
             .iter()
             .zip(slots)
             .map(|(source, slot)| {
-                let (column, parameter) = slot?;
+                let (column, parameter) = match slot {
+                    None => return Some(LedgerRead::Unused),
+                    Some(Scan::Whole) => return Some(LedgerRead::Whole),
+                    Some(Scan::By(col, param)) => (col, param),
+                };
                 let entity = &source.entity;
                 let (name, kind) = &entity.fields.0[column];
-                (*kind == Kind::Text).then(|| TextLookup {
-                    field: (*name != entity.identity).then(|| name.clone()),
-                    parameter,
+                (*kind == Kind::Text).then(|| {
+                    LedgerRead::By(TextLookup {
+                        field: (*name != entity.identity).then(|| name.clone()),
+                        parameter,
+                    })
                 })
             })
             .collect()
@@ -68,7 +104,7 @@ impl QueryPlan {
 fn scan(
     node: &Prepared,
     parameters: &[usize],
-    slots: &mut [Option<(usize, usize)>],
+    slots: &mut [Option<Scan>],
 ) -> Option<(usize, usize)> {
     let Node::Filter(input, predicate) = node else {
         return None;
@@ -76,19 +112,22 @@ fn scan(
     let Node::Scan(source) = **input else {
         return None;
     };
-    let (column, parameter) = equality(predicate, "scan").ok()?;
+    let mut leading = predicate;
+    while let Expr::Both(first, _) = leading {
+        leading = first;
+    }
+    let (column, parameter) = equality(leading, "scan").ok()?;
     let constraint = (column, parameters[parameter]);
-    if slots[source].replace(constraint).is_some() {
+    if slots[source]
+        .replace(Scan::By(constraint.0, constraint.1))
+        .is_some()
+    {
         return None;
     }
     Some(constraint)
 }
 
-fn collect(
-    node: &Prepared,
-    parameters: &[usize],
-    slots: &mut [Option<(usize, usize)>],
-) -> Option<()> {
+fn collect(node: &Prepared, parameters: &[usize], slots: &mut [Option<Scan>]) -> Option<()> {
     match node {
         Node::Bind(_, outer, inner, _, bindings, _) => {
             let (column, parameter) = scan(outer, parameters, slots)?;
@@ -111,7 +150,13 @@ fn collect(
         | Node::Project(input, _)
         | Node::Group(input, ..)
         | Node::Filter(input, _) => collect(input, parameters, slots),
-        Node::Scan(_) | Node::LeftJoin(..) => None,
+        // Do not push the join condition across the null-preserving edge.
+        // Only the independent filters of the two inputs are eligible.
+        Node::LeftJoin(_, left, right, ..) => {
+            collect(left, parameters, slots)?;
+            collect(right, parameters, slots)
+        }
+        Node::Scan(slot) => slots[*slot].replace(Scan::Whole).is_none().then_some(()),
     }
 }
 
@@ -138,7 +183,7 @@ mod tests {
             "test".into(),
         )
         .unwrap();
-        let [lookup] = &query.text_lookups().unwrap()[..] else {
+        let [LedgerRead::By(lookup)] = &query.text_lookups().unwrap()[..] else {
             panic!("expected one lookup")
         };
         assert_eq!(lookup.field.as_deref(), Some("orderId"));
@@ -183,10 +228,19 @@ mod tests {
         };
         let mut slots = [None; 2];
         collect(&bind(0, 2), &[0, 1], &mut slots).unwrap();
-        assert_eq!(slots, [Some((2, 1)), Some((2, 1))]);
+        assert_eq!(slots, [Some(Scan::By(2, 1)), Some(Scan::By(2, 1))]);
         // Same field type but a different value, or reuse of a table.
         assert!(collect(&bind(0, 1), &[0, 1], &mut [None; 2]).is_none());
         assert!(collect(&bind(1, 2), &[0, 1], &mut [None; 2]).is_none());
+    }
+
+    #[test]
+    fn a_whole_scan_cannot_replace_an_existing_restriction() {
+        let mut slots = [None; 2];
+        collect(&filtered(0, 0), &[0], &mut slots).unwrap();
+        collect(&Node::Scan(1), &[0], &mut slots).unwrap();
+        assert_eq!(slots, [Some(Scan::By(2, 0)), Some(Scan::Whole)]);
+        assert!(collect(&Node::Scan(0), &[0], &mut slots).is_none());
     }
 
     #[test]
@@ -196,6 +250,40 @@ mod tests {
             unreachable!()
         };
         **input = Node::Project(Box::new(Node::Scan(0)), vec![]);
-        assert!(collect(&plan, &[0], &mut [None]).is_none());
+        // Recording a full source explicitly must never extract the later filter.
+        let mut slots = [None];
+        collect(&plan, &[0], &mut slots).unwrap();
+        assert_eq!(slots, [Some(Scan::Whole)]);
+    }
+
+    #[test]
+    fn coverage_keeps_the_join_and_bounds_order_and_reservations() {
+        let fixture: serde_json::Value =
+            serde_json::from_str(include_str!("../query_vectors.json")).unwrap();
+        let case = &fixture["queries"]["coverage"];
+        let query = QueryPlan::prepare(
+            serde_json::from_value(case["model"].clone()).unwrap(),
+            "coverage".into(),
+        )
+        .unwrap();
+        let [
+            LedgerRead::By(lines),
+            LedgerRead::Whole,
+            LedgerRead::By(order),
+        ] = &query.text_lookups().unwrap()[..]
+        else {
+            panic!("expected two bounded roots and complete inventory")
+        };
+        assert_eq!(lines.field.as_deref(), Some("orderId"));
+        assert!(order.field.is_none());
+        let (args, mut rows) = query
+            .snapshot("west", &serde_json::to_vec(&fixture["request"]).unwrap())
+            .unwrap();
+        for (slot, field, lookup) in [(0, 2, lines), (2, 0, order)] {
+            let key = Value::Text(lookup.argument(&args).unwrap().into());
+            rows[slot].retain(|row| row[field] == key);
+        }
+        let actual = query.normalized_rows(query.evaluate_rows(&args, &rows).unwrap());
+        assert_eq!(json!(actual), case["rows"]);
     }
 }
