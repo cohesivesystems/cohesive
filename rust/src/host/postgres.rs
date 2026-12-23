@@ -78,6 +78,7 @@ mod correction;
 mod cosmos;
 mod cutover;
 mod deployment;
+mod grouped;
 mod http;
 mod import;
 mod indexes;

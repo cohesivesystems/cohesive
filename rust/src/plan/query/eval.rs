@@ -241,6 +241,38 @@ impl Prepared {
                 charge(budget, tables[*index].len())?;
                 tables[*index].clone()
             }
+            Join(left, right, test, fields, fallback) => {
+                let xs = left.indexed(tables, args, budget, indexes)?;
+                let ys = right.indexed(tables, args, budget, indexes)?;
+                charge(budget, xs.len().saturating_mul(ys.len()))?;
+                let mut out = Vec::new();
+                for x in xs {
+                    let start = out.len();
+                    for y in &ys {
+                        if test.test(&x, y)? {
+                            out.push(project(fields, &x, y)?);
+                        }
+                    }
+                    if out.len() == start
+                        && let Some(cols) = fallback
+                    {
+                        out.push(project(cols, &x, &[])?);
+                    }
+                }
+                out
+            }
+            SumOver(name, input, value, parts, order) => {
+                let mut rows = input.indexed(tables, args, budget, indexes)?;
+                let keys = 1 + parts.len() + order.len();
+                charge(
+                    budget,
+                    rows.len()
+                        .saturating_mul(keys)
+                        .saturating_mul(1 + rows.len().max(1).ilog2() as usize),
+                )?;
+                super::page::sum_over(&mut rows, name, value, parts, order)?;
+                rows
+            }
             Page(input, page) => {
                 let rows = input.indexed(tables, args, budget, indexes)?;
                 let work = rows

@@ -9,6 +9,35 @@ use serde::Serialize;
 use serde_json::value::RawValue;
 use sqlx::{Postgres, Transaction};
 
+impl Binding {
+    // Include generated detail routes and deployment controls in the same namespace.
+    pub(super) fn route_taken(
+        &self,
+        app: &Application,
+        paths: &[(String, String)],
+        name: &str,
+        path: &str,
+    ) -> bool {
+        let conflicts = |other: &str| crate::plan::application::overlaps(other, path, true);
+        app.routes
+            .iter()
+            .any(|r| r.name == name || conflicts(&r.path))
+            || self.stream_gets.iter().flatten().any(|r| r.name == name)
+            || self.controls.keys().any(|p| conflicts(p))
+            || self
+                .infrastructure
+                .pages()
+                .any(|p| p.control.as_deref().is_some_and(conflicts))
+            || self
+                .backfill
+                .iter()
+                .any(|b| b.paths.iter().any(|p| conflicts(p)))
+            || paths
+                .iter()
+                .any(|(n, p): &(String, String)| n == name || conflicts(p))
+    }
+}
+
 fn participant_pin<S: serde::Serializer>(
     receiver: &Option<std::sync::Arc<super::participant::Receiver>>,
     serializer: S,
@@ -25,6 +54,8 @@ pub(super) struct Binding {
     pub(super) stream_gets: Option<Vec<infra::MaterializedGet>>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub(super) corrections: Vec<super::correction::Route>,
+    #[serde(rename = "groupedReads", skip_serializing_if = "Vec::is_empty")]
+    pub(super) grouped_reads: Vec<super::grouped::Route>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub(super) flows: Vec<infra::FlowPlan>,
     #[serde(
@@ -393,6 +424,7 @@ impl PostgresDeployment {
             atomic_workflows: app.atomic_workflows.clone(),
             readers,
             corrections: Vec::new(),
+            grouped_reads: Vec::new(),
             stream_gets: spec.stream_gets,
             controls: Default::default(),
             outbox: Default::default(),
@@ -483,7 +515,14 @@ impl PostgresDeployment {
             &remotes,
             binding.infrastructure.read_tables.as_deref(),
         )?;
-        binding.corrections = super::correction::link(&app, &binding, spec.corrections)?;
+        let mut paths = Vec::new();
+        binding.corrections =
+            super::correction::link(&app, &binding, &mut paths, spec.corrections)?;
+        if spec.grouped_reads.is_some() && !remotes.is_empty() {
+            return Err("grouped reads require one PostgreSQL authority".into());
+        }
+        binding.grouped_reads =
+            super::grouped::link(&app, &binding, &mut paths, spec.grouped_reads)?;
         let infra = &binding.infrastructure;
         if binding.page_impact.is_some()
             && let Some(page) = &infra.page_publication

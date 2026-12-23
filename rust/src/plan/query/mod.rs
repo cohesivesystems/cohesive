@@ -44,10 +44,16 @@ pub(super) const REQUIREMENTS: [Capability; 3] = [
     Capability::CheckedI64,
 ];
 
-pub(super) fn profile(paged: bool) -> Vec<Capability> {
+pub(super) fn profile<F, S>(plan: &Node<F, S>) -> Vec<Capability> {
     let mut capabilities = REQUIREMENTS.to_vec();
-    if paged {
+    if plan.any_operator(|n| matches!(n, Node::Page(..))) {
         capabilities.push(Capability::Pagination);
+    }
+    if plan.any_operator(|n| matches!(n, Node::Join(..))) {
+        capabilities.push(Capability::ProjectedJoins);
+    }
+    if plan.any_operator(|n| matches!(n, Node::SumOver(..))) {
+        capabilities.push(Capability::RelationalWindows);
     }
     capabilities
 }
@@ -111,7 +117,7 @@ impl QueryPlan {
 
     fn prepare(spec: QuerySpec, revision: String) -> Check<Self> {
         check_target(&spec.query)?;
-        if spec.source.is_empty() || spec.requires != profile(spec.plan.paged()) {
+        if spec.source.is_empty() || spec.requires != profile(&spec.plan) {
             return Err("missing query source or unsupported capability profile".into());
         }
         let enums = enum_catalog(spec.enums)?;

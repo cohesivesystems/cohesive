@@ -827,7 +827,7 @@ private def Application.scopedEndpoints (app : Application) :
     let inherited ← base.overlay api.defaults.viewLimits (.api api.name)
     for endpoint in api.endpoints do
       let effective ← match endpoint with
-        | .view name _ _ limits => inherited.overlay limits (.endpoint name)
+        | .grouped name _ _ limits | .view name _ _ limits => inherited.overlay limits (.endpoint name)
         | _ => pure inherited
       entries := entries.push (endpoint, effective)
   return entries
@@ -839,7 +839,9 @@ def Application.explainViewLimits (app : Application) (name : String) :
     Except String (ViewLimits EffectiveLimit) := do
   let mut found := none
   for (endpoint, limits) in ← app.scopedEndpoints do
-    if let .view key .. := endpoint then
+    if let some key := (match endpoint with
+      | .grouped key .. | .view key .. => some key
+      | _ => none) then
       if key == name then
         if found.isSome then throw s!"ambiguous view '{name}'"
         found := some limits
@@ -847,6 +849,18 @@ def Application.explainViewLimits (app : Application) (name : String) :
   return limits
 
 private def binding (table : Symbols) (limits : ViewLimits EffectiveLimit) : Endpoint → Except String IR.Application.Endpoint
+  | .grouped (query := query) name path view _ => do
+    unless Get.validPartition name && Get.validPath path && !path.contains "//" &&
+        !path.endsWith "/" && !view.collection.isEmpty && !view.columns.fields.isEmpty &&
+        !view.header.fields.isEmpty && view.take > 0 && view.take <= limits.maxRows.value do
+      throw s!"{name}: invalid grouped view or bounds"
+    let doc ← query.lower
+    unless doc.definition.params matches .field _ (.scalar .text) .nil do
+      throw s!"{name}: expected one text parameter"
+    if table.contains doc.target.id then throw s!"{name}: ambiguous query identity"
+    return .grouped ⟨name, path, view.key.segments, view.descending.segments, view.visible.segments,
+      ← viewFields name view.header [view.collection], view.collection, view.orderBy.segments,
+      ← viewFields name view.columns, view.take, limits.maxRows.value, limits.maxBytes.value⟩ doc
   | .correction name base source keys field label minimum maximum => do
     let names := keys.map fun k => k.directName.getD ""
     unless Get.validPartition name && base.startsWith "/" &&
@@ -937,6 +951,10 @@ private def binding (table : Symbols) (limits : ViewLimits EffectiveLimit) : End
 /-- Route footprints for collision detection, including generated poll endpoints.
 A correction reserves its GET path for both GET and PUT. -/
 def IR.Application.Endpoint.routes (endpoint : IR.Application.Endpoint) : List (String × IR.Application.Method × String × List IR.Application.Segment) := match endpoint with
+      | .grouped p _ =>
+        let detail := p.path ++ "/{id}"
+        [(p.name, .get, p.path, IR.Application.Segment.parse p.path),
+         (p.name ++ "-detail", .get, detail, IR.Application.Segment.parse detail)]
       | .correction c =>
         let path := c.base ++ String.join (c.keys.map fun _ => "/{id}")
         [(c.name, .get, path, IR.Application.Segment.parse path)]
@@ -963,7 +981,7 @@ private def bindings (opaqueKeys : Bool) (table : Symbols)
         throw s!"duplicate name or ambiguous route '{name}' at '{path}'"
       routes := (name, verb, parts, reserved) :: routes
     match endpoint with
-    | .correction .. | .http .. | .streamGet .. | .materialized .. | .view .. | .transaction .. | .admission .. => pure ()
+    | .grouped .. | .correction .. | .http .. | .streamGet .. | .materialized .. | .view .. | .transaction .. | .admission .. => pure ()
     | .jsonLines method _ =>
       if methods.contains method then throw s!"duplicate JSON Lines method '{method}'"
       methods := methods.insert method

@@ -48,6 +48,29 @@ pub(super) fn check(app: &Application) -> Result<()> {
     Ok(())
 }
 
+// All catalog views enforce the response budget on the bytes actually sent.
+pub(super) fn view_reply(projected: Projected, max_bytes: u64, rev: &str) -> Response {
+    let too_large = || {
+        http::reply(
+            Status::UNPROCESSABLE_ENTITY,
+            json!({"code":"ReadResultTooLarge"}),
+            rev,
+        )
+    };
+    match projected {
+        Projected::Missing => http::not_found(rev),
+        Projected::TooLarge => too_large(),
+        Projected::Body(body) => {
+            let bytes = encoding::web(&body);
+            if bytes.len() as u64 > max_bytes {
+                too_large()
+            } else {
+                http::reply_bytes(Status::OK, bytes, rev)
+            }
+        }
+    }
+}
+
 impl PostgresApplication {
     /// Mount the application's declared HTTP routes as the fallback of an
     /// Axum service. Explicit host routes have priority. Verify the deployment
@@ -94,26 +117,7 @@ impl PostgresApplication {
                 .await?;
             view.project(rows)?
         };
-        let rev = &self.app.revision;
-        let too_large = || {
-            http::reply(
-                Status::UNPROCESSABLE_ENTITY,
-                json!({"code":"ReadResultTooLarge"}),
-                rev,
-            )
-        };
-        Ok(match projected {
-            Projected::Missing => http::not_found(rev),
-            Projected::TooLarge => too_large(),
-            Projected::Body(body) => {
-                let bytes = encoding::web(&body);
-                if bytes.len() as u64 > view.max_bytes {
-                    too_large()
-                } else {
-                    http::reply_bytes(Status::OK, bytes, rev)
-                }
-            }
-        })
+        Ok(view_reply(projected, view.max_bytes, &self.app.revision))
     }
 
     async fn dispatch_http(
@@ -247,6 +251,23 @@ async fn request(
     bytes: std::result::Result<Bytes, BytesRejection>,
 ) -> Response {
     if let Some(binding) = &host.deployment {
+        for route in &binding.grouped_reads {
+            if let Some(keys) = route.keys(uri.path()) {
+                if let Err(r) = http::check_revision(&binding.fingerprint, &headers) {
+                    return r;
+                }
+                if method != Method::GET {
+                    return http::method_not_allowed("GET", &binding.fingerprint);
+                }
+                match bytes {
+                    Err(e) => return http::failure(http::body_problem(e), &binding.fingerprint),
+                    Ok(body) if !body.is_empty() => {
+                        return http::failure(ProblemCode::UnexpectedBody, &binding.fingerprint);
+                    }
+                    _ => return route.respond(&host, &binding.fingerprint, keys).await,
+                }
+            }
+        }
         for route in &binding.corrections {
             if let Some(keys) = route.keys(uri.path()) {
                 return route

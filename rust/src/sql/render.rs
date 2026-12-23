@@ -424,6 +424,36 @@ impl<'a> Writer<'a> {
                 }
                 self.text.push_str(" END");
             }
+            Utf16(x) => {
+                self.dialect.postgres("UTF-16 ordinal ordering")?;
+                // Escape the last scalar before the surrogate block and prefix
+                // every supplementary scalar with it. UTF-8 byte order now
+                // compares D7FF, supplementary characters, E000 in that order.
+                self.text.push_str("regexp_replace(");
+                self.expr(x)?;
+                self.text.push_str(
+                    r#" COLLATE "C", U&'[\D7FF\+010000-\+10FFFF]', U&'\D7FF\\&', 'g') COLLATE "C""#,
+                );
+            }
+            WindowSum(value, parts, order) => {
+                self.text.push_str("SUM(");
+                self.expr(value)?;
+                self.text.push_str(") OVER (");
+                if !parts.is_empty() {
+                    self.text.push_str("PARTITION BY ");
+                    self.list(parts)?;
+                }
+                if !order.is_empty() {
+                    if !parts.is_empty() {
+                        self.text.push(' ');
+                    }
+                    self.text.push_str("ORDER BY ");
+                    self.order(order)?;
+                    self.text
+                        .push_str(" ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING");
+                }
+                self.text.push(')');
+            }
             PartitionCount(key) => {
                 self.text.push_str("COUNT(*) OVER (PARTITION BY ");
                 self.expr(key)?;
@@ -704,7 +734,9 @@ impl Expr {
         use Expr::*;
         match self {
             Count | Max(_) | Sum(_) | Min(_) | CountDistinct(_) | Filtered(..) | BoolOr(_)
-            | BoolAnd(_) | JsonGroup(..) | PartitionCount(_) | RowNumber(..) => true,
+            | BoolAnd(_) | JsonGroup(..) | PartitionCount(_) | RowNumber(..) | WindowSum(..) => {
+                true
+            }
             JsonObject(fields) => fields.iter().any(|(_, e)| e.aggregate()),
             Case(arms, fallback) => {
                 arms.iter().any(|(t, v)| t.aggregate() || v.aggregate())
@@ -717,6 +749,7 @@ impl Expr {
             | JsonMember(x, ..)
             | IsNotNull(x)
             | IsNull(x)
+            | Utf16(x)
             | BinaryText(x) => x.aggregate(),
             EqualAny(a, b)
             | NullIf(a, b)

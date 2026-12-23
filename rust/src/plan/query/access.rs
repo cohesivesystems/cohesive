@@ -168,7 +168,7 @@ pub(super) fn leading_equalities(p: &Expr<Path>) -> impl Iterator<Item = (usize,
         .fuse()
 }
 
-fn direct_equality(p: &Expr<Path>) -> Option<(usize, usize)> {
+pub(super) fn direct_equality(p: &Expr<Path>) -> Option<(usize, usize)> {
     if let Expr::Eq(a, b) = p
         && let (Expr::Entity(a), Expr::Command(b)) | (Expr::Command(b), Expr::Entity(a)) =
             (&**a, &**b)
@@ -250,7 +250,7 @@ impl<'a> Lookup<'a> {
                 (
                     driver,
                     cols,
-                    Some(Join {
+                    Some(self::Join {
                         right,
                         left_key,
                         label,

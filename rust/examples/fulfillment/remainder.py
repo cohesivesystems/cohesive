@@ -376,8 +376,43 @@ def corrections(args, tmp, url, sql):
             response = conn.getresponse()
             assert response.status == 400 and json.loads(response.read())["code"] == "unreadableBody"
         assert send(base, "PUT", path, 413, "x" * (2 * 1024 * 1024))["code"] == "bodyTooLarge"
+        # PostgreSQL UTF-8 byte order places the private-use key first. Lean,
+        # C# and the database window use UTF-16 ordinal tie-breaking instead.
+        sql("""INSERT INTO picking_stock VALUES
+            ('X','😀',1,4000000000), ('X','',1,4000000000), ('X','zero',0,0)""")
+        total = 8000000375
+        assert send(base, "GET", "/report/X", 200) == [
+            dict(sku="😀", total=total, items=[dict(prior=0, units=4000000000)])]
+        for key, sku, prior, units in (("%EE%80%80", "", 4000000000, 4000000000),
+                                      ("a%2Fb", "a/b", 8000000000, 375),
+                                      ("zero", "zero", total, 0)):
+            assert send(base, "GET", "/report/X/" + key, 200) == dict(
+                sku=sku, total=total, items=[dict(prior=prior, units=units)])
+        send(base, "GET", "/report/X/absent", 404)
+        assert send(base, "GET", "/report/missing", 200) == []
+        for target in ("/report/X", "/report/X/zero"):
+            with contextlib.closing(http.client.HTTPConnection(base.removeprefix("http://"), timeout=10)) as conn:
+                conn.request("POST", target)
+                response = conn.getresponse()
+                assert response.status == 405 and response.getheader("Allow") == "GET"
+                assert json.loads(response.read())["code"] == "methodNotAllowed"
+
+        # Four rows fit exactly. A fifth UNION ALL row marks a tie in the
+        # level-only ordering, even for a detail outside the tied pair.
+        assert send(base, "GET", "/levels/X/zero", 500)["code"] == "executionFailed"
+        sql("""INSERT INTO picking_stock VALUES
+              ('X','more',1,NULL), ('overflow','a',1,9223372036854775807),
+              ('overflow','b',1,1), ('escaped',repeat('😀',500),1,1);
+            INSERT INTO picking_stock
+              SELECT 'transfer', repeat('a',1500)||i,0,0 FROM generate_series(1,3) AS i;""")
+        assert send(base, "GET", "/report/overflow", 500)["code"] == "executionFailed"
+        # Exercise row, transfer and final web-encoded byte limits respectively.
+        # The transfer limit applies even if all groups would be hidden.
+        for target in ("/report/X/zero", "/report/transfer", "/report/escaped"):
+            assert send(base, "GET", target, 422) == {"code": "ReadResultTooLarge"}
         sql("ALTER TABLE picking_stock RENAME TO offline_stock")
-        assert send(base, "GET", path, 503)["code"] == "repositoryUnavailable"
+        for target in (path, "/report/X", "/report/X/zero"):
+            assert send(base, "GET", target, 503)["code"] == "repositoryUnavailable"
 
 
 def cardinality(args, tmp, url, sql):

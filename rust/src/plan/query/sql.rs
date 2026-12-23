@@ -11,6 +11,8 @@ use super::{
 use crate::plan::codec::placement::{Encoding, Statement, Table};
 mod aggregate;
 mod compose;
+#[cfg(feature = "databases")]
+pub(crate) mod ordered;
 pub(super) mod page;
 pub(in crate::plan) mod rooted;
 

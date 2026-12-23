@@ -1,5 +1,6 @@
 //! Bind public labels to slots once. A sorted display and any independent
 //! collection maps observe the same unmodified query result.
+pub(crate) mod grouped;
 use super::{
     Check, Kind, Row, Shape, Value,
     codec::{Selector, ViewPolicy},

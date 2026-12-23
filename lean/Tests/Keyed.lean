@@ -29,6 +29,47 @@ private def editable : Deployment :=
       (fun s => s.units) "units_milli" 1000 (writable? := some (fun s => s.units))]
   { base with infrastructure := { base.infrastructure with readTables? := some tables } }
 
+-- The list hides zero stock and takes one group. Neither decision may
+-- change the preceding sum, nor the result of reading a group directly.
+private def inventory := relation db fun p : Site => {
+  from s in Stock where s.location == p.location
+  select { location := s.location, sku := s.sku, units := s.units, visible := 1 <= s.units }
+}
+private def balances := windowSum inventory fun s => {
+  prior := s.units partitionBy [s.location] orderBy s.units desc s.sku asc
+}
+private def report := windowSum balances fun s => {
+  total := s.units partitionBy [s.location]
+}
+private def stockQuery := CatalogQuery.mk "stock/report" 1 location% report
+private def groups : GroupedView stockQuery := {
+  key := fun s => s.sku
+  descending := fun s => s.units
+  visible := fun s => s.visible
+  header := projection fun s => { sku := s.sku total := s.total }
+  collection := "items"
+  orderBy := fun s => s.location
+  columns := projection fun s => { prior := s.prior units := s.units }
+  take := 1
+}
+private def reportEndpoint : Endpoint :=
+  .grouped "stockReport" "/report/{id}" groups {maxRows := 4, maxBytes := 4096}
+
+-- Without the SKU tie-breaker two rows at the same level invalidate the
+-- entire read, including a detail lookup for an unrelated row.
+private def byLevel := windowSum inventory fun s => {
+  prior := s.units partitionBy [s.location] orderBy s.units desc
+}
+private def levels := windowSum byLevel fun s => {
+  total := s.units partitionBy [s.location]
+}
+private def levelQuery := CatalogQuery.mk "stock/levels" 1 location% levels
+private def levelGroups : GroupedView levelQuery := { groups with }
+private def levelEndpoint : Endpoint :=
+  .grouped "levels" "/levels/{id}" levelGroups {maxRows := 4, maxBytes := 4096}
+
+#guard ((correct editable [stockEndpoint, .grouped "bad" "/stock/{id}" groups
+  {maxRows := 4, maxBytes := 4096}]).assurance).isOk == false
 #guard ((correct (extend Remainder.deployment) [stockEndpoint]).assurance).isOk == false
 #guard ((correct editable [stockEndpoint, stockEndpoint]).assurance).isOk == false
 #guard ((correct editable [.correction "stockUnits" "/stock" Stock [fun s => s.sku, fun s => s.location]
@@ -45,4 +86,4 @@ private def editable : Deployment :=
   exportKeyed priorityOrders
   (workers Remainder.deployment).exportVerified
   exportKeyed (.rows "warehouse/by-status" 1 statuses)
-  (correct editable [stockEndpoint]).exportVerified
+  (correct editable [stockEndpoint, reportEndpoint, levelEndpoint]).exportVerified

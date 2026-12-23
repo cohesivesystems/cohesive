@@ -134,7 +134,7 @@ private def infraNames : List Name :=
    ``Cohesive.Infra.EntityExecution, ``Cohesive.Infra.ProcessExecution,
    ``Cohesive.Infra.AcceptAdmissionLoss, ``Cohesive.Infra.Admission,
    ``Cohesive.Storage.Freshness, ``Cohesive.Storage.Maintenance, ``Cohesive.Infra.PublicationPlan, ``Cohesive.Infra.MaterializedTable,
-   ``Cohesive.Portable.IR.Application.Correction, ``Cohesive.Infra.MaterializedGet, ``Cohesive.Infra.BackfillPlan, ``Cohesive.Infra.BatchRate, ``Cohesive.Infra.BatchState, ``Cohesive.Infra.BatchStatus,
+   ``Cohesive.Portable.IR.Application.GroupPolicy, ``Cohesive.Portable.IR.Application.Correction, ``Cohesive.Infra.MaterializedGet, ``Cohesive.Infra.BackfillPlan, ``Cohesive.Infra.BatchRate, ``Cohesive.Infra.BatchState, ``Cohesive.Infra.BatchStatus,
    ``KeyedResult, ``KeyedPlan, ``Cohesive.Infra.KeyedSpec, ``Cohesive.Infra.PagePublication, ``Cohesive.Storage.ChangeImage, ``Cohesive.Storage.ChangeColumn,
    ``Cohesive.Storage.UpdateProjection, ``Cohesive.Storage.Stream, ``Cohesive.Storage.StreamView, ``Cohesive.Infra.StreamStore,
    ``Cohesive.Infra.PageInbox, ``Cohesive.Infra.Outbox, ``Cohesive.Infra.SourceBinding,
@@ -649,7 +649,7 @@ private def infraModule : MetaM String := do
     "pub(crate) const REPEATABLE: &str = " ++ reprStr (toJson Cohesive.Realization.repeatable).compress ++ ";\n" ++
     String.intercalate "\n" common ++ "}\n" ++
     "#[cfg(feature = \"databases\")]\npub(crate) mod infra {\n" ++
-    "pub(crate) use super::Isolation;\nuse super::{Capability,Target,Shape,EnumSchema,Expr,Read,ComputationSpec,ViewPolicy,realization::{Offer,Feature}};\nuse serde::{Deserialize, Serialize};\n" ++
+    "pub(crate) use super::Isolation;\nuse super::{Capability,Target,Shape,EnumSchema,Expr,Read,ComputationSpec,ViewPolicy,Selector,realization::{Offer,Feature}};\nuse serde::{Deserialize, Serialize};\n" ++
     needs ++ "pub(crate) const ITEM_RULES: &str = " ++ reprStr (toJson Cohesive.Infra.itemRules).compress ++ ";\n" ++
     "pub(crate) const RETAINED_COMMANDS: &str = " ++ reprStr (toJson Cohesive.Infra.retainedCommands).compress ++ ";\n" ++
     "pub(crate) const RETAINED_VARIANT: &str = " ++ reprStr (toJson Cohesive.Infra.retainedVariant).compress ++ ";\n" ++

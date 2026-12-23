@@ -1114,6 +1114,27 @@ def Workflow.checkTransaction (w : Workflow input result) (method : IR.Applicati
   unless w.atomicIsolation?.isSome && w.body.compatible method success false do
     throw "expected a whole atomic workflow, read-only GET and explicit aborts for command failures"
 
+/-- Group a flat query into ordered records with one nested collection.
+The list applies visibility and take after computing all rows. Detail
+selects an individual group from the same computation before either filter. -/
+structure GroupedView (query : CatalogQuery db params row) where
+  /-- Group identifier and ascending ordinal tie breaker. -/
+  key : Path row text
+  /-- Highest rank comes first. -/
+  descending : Path row integer
+  /-- Whether the group is eligible for the list. -/
+  visible : Path row flag
+  /-- Invariant fields within a group. -/
+  header : RecordProjection row
+  /-- Name of the child array. -/
+  collection : String
+  /-- Unique child key within each group, ascending UTF-16 ordinal. -/
+  orderBy : Path row text
+  /-- Per-child output fields. -/
+  columns : RecordProjection row
+  /-- Maximum number of visible groups to return in the list. -/
+  take : Nat
+
 /-- A keyed integer resource. Each key occupies one trailing URL segment.
 The deployment must grant replacement of this exact logical field. -/
 structure IR.Application.Correction where
@@ -1137,6 +1158,9 @@ structure IR.Application.Correction where
 
 /-- Explicitly expose a typed definition through one protocol. -/
 inductive Endpoint where
+  /-- Paired list and detail over a deployment-local read. Detail appends the group ID. -/
+  | grouped {db : Catalog} {params row : Shape} {query : CatalogQuery db params row}
+      (name path : String) (view : GroupedView query) (limits : ViewLimits := {})
   /-- GET and PUT one integer on an existing row. Append one path segment per key.
   The binding is available only on a deployment with explicit replacement authority. -/
   | correction {s : Schema} (name base : String) (source : Entity s)

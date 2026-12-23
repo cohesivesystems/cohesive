@@ -254,3 +254,80 @@ including fixed equality fields and varying group keys. It retains the
 [whole-input checks](AGGREGATES.md) for both dialects. See the
 [worked plans](../lean/design/Storage.md#paging-joined-rows-and-totals)
 for the ASCII constraint and separate index recommendations.
+
+## Ordered relational computations
+
+The warehouse C# implementation in `cohesive-evals` builds claims with
+`RelationQuery` and then walks sorted tickets with a per-SKU dictionary.
+The C# [SQL window builder](../src/adapters/Cohesive.Adapters.Sql/SqlWindowExpressions.cs)
+keeps the ordering inside the window. The Lean query model makes the
+calculation explicit and preserves encounter order for later operators.
+
+```lean
+def totals := windowSum demand fun d => {
+  total := d.requested partitionBy [d.orderId]
+}
+
+def competition := windowSum claims fun c => {
+  prior := c.requested partitionBy [c.sku] orderBy c.priority desc c.orderId asc
+}
+```
+
+Both computations add one integer column to every input row. An empty
+partition key list means one global partition. Without an ordering the
+frame contains the whole partition. With an ordering it contains only
+strictly preceding rows, so the first prefix is zero. Keys must be distinct
+integer or text fields. Ties in a partition fail the query. Text follows
+UTF-16 ordinal order, including across the supplementary character boundary.
+[Lean](../lean/Cohesive/Relations/Plan.lean) enumerates peers directly.
+[Rust](src/plan/query/page.rs) sorts positions and accumulates in i128.
+Each published sum must fit i64.
+
+For allocation, combine repeated lines before checking completeness. Filter
+out invalid tickets before computing competition. A projected join with
+`otherwise` emits one left-only projection on a miss, for example zero stock.
+With fixed nonnegative stock and positive demands, the amount consumed by
+earlier tickets equals `min(stock, prior)`. Each grant is the smaller of the
+request and the remaining stock. Only then compute each order's granted total.
+
+### Grouped reads on PostgreSQL
+
+A Lean `GroupedView` binds a catalog query to a paired list and detail GET.
+The query must use one text parameter and the exact registered sources of
+a single PostgreSQL deployment. The [compiler](src/plan/query/sql/ordered.rs)
+supports flat scans, filters, projections, projected joins, grouping with
+keys, counts and sums, and both sum frames. It rejects other operators at
+admission. The deployment pins the additional query separately so adding
+the read preserves the application ledger identity.
+
+A single statement reads the ledger and the external tables under one snapshot.
+The strict frame uses `ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING`.
+PostgreSQL sums bigint inputs in numeric and checks narrowing. A separate
+duplicate check in the statement rejects ambiguous orders even if a later
+filter would hide the offending rows. Location equality preserves native
+index access and verifies ordinal equality. Ledger identities use the key
+column. Quantities reuse the same precise-or-scaled read as online migration.
+
+The [group projection](src/plan/view/grouped.rs) requires constant header,
+priority and visibility per key and unique child keys. The list selects
+visible groups by descending priority and ascending key, then applies
+`take`. Detail appends the key to the route and can return hidden or
+lower-ranked groups. Both read the complete result before selection.
+The row limit applies to the flat result and the byte limit to both
+the transferred JSON and the final web-encoded response. As with ordinary
+views, exceeding either budget returns 422 `ReadResultTooLarge`. The C#
+collection reader similarly treats exceeding a result limit as a domain
+error. Missing storage returns 503 `repositoryUnavailable`, while ambiguous
+ordering or invalid computation data returns 500 `executionFailed`. Both
+routes return 405 with `Allow: GET` for other methods.
+
+The SQL limit allows one extra row. Regardless of branch order, a duplicate
+marker either reaches the host or the host has already received too many rows
+to publish a result. These limits do not cap database work. SQL execution recomputes on demand.
+
+SQLite shares window rendering. The grouped executor currently requires
+PostgreSQL for exact accumulation, ordinal order and the ledger snapshot.
+Standalone normalized database placement rejects these new operators
+until the adapter can also preserve encounter order and semantic failures.
+See [differential fixtures](../lean/Tests/Queries.lean) and the
+[live read checks](examples/fulfillment/remainder.py).

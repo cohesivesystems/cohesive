@@ -142,13 +142,14 @@ fn collect(node: &Prepared, parameters: &[usize], slots: &mut [Option<Scan>]) ->
         Node::Filter(input, _) if matches!(**input, Node::Scan(_)) => {
             scan(node, parameters, slots).map(|_| ())
         }
-        Node::Page(input, _)
+        Node::SumOver(_, input, ..)
+        | Node::Page(input, _)
         | Node::Project(input, _)
         | Node::Group(input, ..)
         | Node::Filter(input, _) => collect(input, parameters, slots),
         // Do not push the join condition across the null-preserving edge.
         // Only the independent filters of the two inputs are eligible.
-        Node::LeftJoin(_, left, right, ..) => {
+        Node::Join(left, right, ..) | Node::LeftJoin(_, left, right, ..) => {
             collect(left, parameters, slots)?;
             collect(right, parameters, slots)
         }

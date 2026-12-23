@@ -13,7 +13,7 @@ pub(super) struct Rows {
 }
 type Cells = Vec<(Sql, Kind)>;
 impl Rows {
-    fn cells(&self, alias: &str) -> Cells {
+    pub(super) fn cells(&self, alias: &str) -> Cells {
         self.shape
             .0
             .iter()
@@ -25,8 +25,8 @@ impl Rows {
 
 /// Required nested records travel as JSON until a field is selected.
 pub(super) struct Env {
-    x: Cells,
-    y: Cells,
+    pub(super) x: Cells,
+    pub(super) y: Cells,
 }
 
 impl Env {
@@ -36,7 +36,7 @@ impl Env {
             y: args.cells("a"),
         }
     }
-    fn field(fields: &Cells, p: &Path) -> (Sql, Kind) {
+    pub(super) fn field(fields: &Cells, p: &Path) -> (Sql, Kind) {
         let (mut value, mut kind) = fields[p[0]].clone();
         for &slot in &p[1..] {
             let Kind::Object(shape) = kind else {
@@ -56,6 +56,36 @@ impl Env {
             Expr::Entity(p) => return Self::field(&self.x, p),
             Expr::Command(p) => return Self::field(&self.y, p),
             Expr::Lit(Value::Flag(v)) => Sql::Flag(*v),
+            Expr::Lit(Value::Integer(n)) => {
+                return (Number(*n).cast(Scalar::BigInt), Kind::Integer);
+            }
+            Expr::Lit(Value::Text(t)) => {
+                return (
+                    Sql::Text(t.clone()).cast(Scalar::Text).binary_text(),
+                    Kind::Text,
+                );
+            }
+            Expr::Add(a, b) | Expr::Sub(a, b) => {
+                let op = if matches!(e, Expr::Add(..)) {
+                    Op::Add
+                } else {
+                    Op::Sub
+                };
+                return (self.expr(a).0.binary(op, self.expr(b).0), Kind::Integer);
+            }
+            Expr::ScaleBy(a, k) => {
+                return (
+                    self.expr(a).0.binary(Op::Mul, Number(*k as i64)),
+                    Kind::Integer,
+                );
+            }
+            Expr::Choose(p, a, b) => {
+                let (v, k) = self.expr(a);
+                return (
+                    Sql::Case(vec![(self.expr(p).0, v)], Some(Box::new(self.expr(b).0))),
+                    k,
+                );
+            }
             Expr::Eq(a, b) => self.expr(a).0.eq(self.expr(b).0),
             Expr::Le(a, b) => self.expr(a).0.binary(Op::Le, self.expr(b).0),
             Expr::Both(a, b) => self.expr(a).0.and(self.expr(b).0),
@@ -63,7 +93,7 @@ impl Env {
         };
         (value, Kind::Flag)
     }
-    fn project(&self, cols: &Columns<Expr<Path>>) -> (Vec<Sql>, Shape) {
+    pub(super) fn project(&self, cols: &Columns<Expr<Path>>) -> (Vec<Sql>, Shape) {
         let (fields, shape) = cols
             .iter()
             .map(|(name, e)| {
@@ -77,7 +107,7 @@ impl Env {
 
 // The physical column namespace is positional. It cannot collide with
 // caller-supplied identifiers or output labels.
-fn project(query: Select, values: impl IntoIterator<Item = Sql>) -> Select {
+pub(super) fn project(query: Select, values: impl IntoIterator<Item = Sql>) -> Select {
     values
         .into_iter()
         .enumerate()
@@ -184,6 +214,11 @@ impl Builder<'_> {
         use Node::*;
         let input = format!("{path}.input");
         match n {
+            Join(..) | SumOver(..) => Err(reject(
+                RejectionCode::AggregateExpression,
+                path,
+                "requires a window-capable relational binding",
+            )),
             Page(..) => Err(placement::unsupported_page(path)),
             Scan(_) => Ok(self.scan(path, None, args)),
             Filter(x, p) if matches!(**x, Scan(_)) => Ok(self.scan(&input, Some(p), args)),

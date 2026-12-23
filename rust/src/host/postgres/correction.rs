@@ -4,9 +4,7 @@
 use super::{Application, Binding, PostgresApplication, Result, database, infra::Correction};
 use crate::{
     host::http,
-    plan::{
-        MAX_SAFE, application::overlaps, query::tables, runtime::ProblemCode, strict, valid_id,
-    },
+    plan::{MAX_SAFE, query::tables, runtime::ProblemCode, strict, valid_id},
 };
 use axum::{
     body::Bytes,
@@ -31,6 +29,7 @@ pub(super) struct Route {
 pub(super) fn link(
     app: &Application,
     binding: &Binding,
+    paths: &mut Vec<(String, String)>,
     specs: Option<Vec<Correction>>,
 ) -> Result<Vec<Route>> {
     if specs.as_ref().is_some_and(Vec::is_empty) {
@@ -42,10 +41,8 @@ pub(super) fn link(
         .as_deref()
         .unwrap_or_default();
     let mut routes = Vec::new();
-    let mut paths = Vec::new();
     for spec in specs.unwrap_or_default() {
         let path = format!("{}{}", spec.base, "/{id}".repeat(spec.keys.len()));
-        let conflicts = |other: &str| overlaps(other, &path, true);
         if !valid_id(&spec.name)
             || !valid_id(&spec.label)
             || !spec
@@ -55,27 +52,7 @@ pub(super) fn link(
             || spec.minimum > spec.maximum
             || spec.minimum.unsigned_abs() > MAX_SAFE
             || spec.maximum.unsigned_abs() > MAX_SAFE
-            || app
-                .routes
-                .iter()
-                .any(|r| r.name == spec.name || conflicts(&r.path))
-            || binding
-                .stream_gets
-                .iter()
-                .flatten()
-                .any(|r| r.name == spec.name)
-            || binding.controls.keys().any(|p| conflicts(p))
-            || binding
-                .infrastructure
-                .pages()
-                .any(|p| p.control.as_deref().is_some_and(conflicts))
-            || binding
-                .backfill
-                .iter()
-                .any(|b| b.paths.iter().any(|p| conflicts(p)))
-            || paths
-                .iter()
-                .any(|(n, p): &(String, String)| n == &spec.name || conflicts(p))
+            || binding.route_taken(app, paths, &spec.name, &path)
         {
             return Err(format!("{}: invalid or overlapping correction", spec.name));
         }

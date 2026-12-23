@@ -294,6 +294,11 @@ pub enum Expr {
     IsNotNull(Box<Expr>),
     /// First matching branch, with an optional fallback.
     Case(Vec<(Expr, Expr)>, Option<Box<Expr>>),
+    /// PostgreSQL comparison key matching the model's UTF-16 ordinal text order.
+    Utf16(Box<Expr>),
+    /// Exact partition sum, or a strict ROWS prefix with an explicit order.
+    /// The caller handles an empty prefix, result bounds and tied keys.
+    WindowSum(Box<Expr>, Vec<Expr>, Vec<Order>),
     /// Count all rows in a partition.
     PartitionCount(Box<Expr>),
     /// Number occurrences in an explicit order, optionally per partition.

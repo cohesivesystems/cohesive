@@ -166,7 +166,9 @@ fn normalize(model: &mut Value, results: &[(Target, EnumSchema)]) -> Check<BTree
     for query in array(model, "queries")? {
         let profile = Vec::<Capability>::deserialize(&query["requires"])
             .map_err(|e| format!("query capability profile: {e}"))?;
-        if profile != super::query::REQUIREMENTS && profile != super::query::profile(true) {
+        let plan = super::codec::Node::<Vec<String>, Target>::deserialize(&query["plan"])
+            .map_err(|e| format!("query plan: {e}"))?;
+        if profile != super::query::profile(&plan) {
             return Err("unsupported query capability profile".into());
         }
         tags.extend(profile);
