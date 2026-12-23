@@ -26,7 +26,7 @@ pub(crate) fn admit(
         .flatten()
         .any(|t| t.scaled.is_some());
     let needs = infra::page_needs((
-        spec.page_publication.is_some(),
+        spec.pages().next().is_some(),
         spec.incremental_pages.is_some(),
         scaled,
         online,
@@ -118,16 +118,39 @@ impl KeyedEvaluator {
         key: String,
         rows: serde_json::Value,
     ) -> Result<serde_json::Value, String> {
-        let q = &self.query;
-        if partition.is_empty() || key.is_empty() {
+        if !self.text_key() || partition.is_empty() || key.is_empty() {
             return Err("missing page identity".into());
         }
+        self.evaluate(partition, Self::arguments(key), rows)
+    }
+
+    /// Compute a replacement for a named scalar key or a composite key.
+    /// Key object order has no significance. The query owns the exact input schema.
+    /// # Errors
+    /// Rejects missing, extra or mistyped components and invalid or oversized snapshots.
+    pub fn project_key(
+        &self,
+        partition: &str,
+        key: serde_json::Value,
+        rows: serde_json::Value,
+    ) -> Result<serde_json::Value, String> {
+        let args = self.key_row(partition, key)?;
+        self.evaluate(partition, args, rows)
+    }
+
+    fn evaluate(
+        &self,
+        partition: &str,
+        args: crate::plan::Row,
+        rows: serde_json::Value,
+    ) -> Result<serde_json::Value, String> {
+        let q = &self.query;
         check_snapshot_size(&rows)?;
         let tables = q.snapshot_tables(
             partition,
             serde_json::from_value(rows).map_err(|e| e.to_string())?,
         )?;
-        let (body, max_bytes) = self.result(q.evaluate_rows(&Self::arguments(key), &tables)?)?;
+        let (body, max_bytes) = self.result(q.evaluate_rows(&args, &tables)?)?;
         // Legacy snapshot-only artifacts measured unescaped JSON. New
         // contracts use the same bound as publication and direct reads.
         let encoded = if self.identity().is_some() {

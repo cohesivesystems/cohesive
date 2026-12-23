@@ -35,4 +35,38 @@ def cutover (history : Deployment) : Deployment :=
       pagePublication? := some (publishPages "picks" Assignment (path% location)
         "search" "warehouse-pick-pages" "/warehouse-publications") } }
 
+-- Both computations share a physical assignment source. Query parameters
+-- determine the key types. The projected names can differ from column names.
+def byRank := relation db fun p : (shape { site : text, rank : integer }) => {
+  from a in Assignment where a.location == p.site && a.priority == p.rank
+  select { orderId := a.order_id }
+}
+
+def byPriority := relation db fun p : (shape { rank : integer }) => {
+  from a in Assignment where a.priority == p.rank
+  select { orderId := a.order_id, location := a.location }
+}
+
+def atSite := CatalogQuery.mk "warehouse/at-site" 1 location% byRank
+def atPriority := CatalogQuery.mk "warehouse/at-priority" 1 location% byPriority
+def siteOrders := KeyedMaterialization.rows "warehouse/site-orders" 1 atSite
+def priorityOrders := KeyedMaterialization.rows "warehouse/priority-orders" 1 atPriority
+
+def perSite := publishBy siteOrders Assignment
+  (projection fun a => { rank := a.priority site := a.location })
+  "search" "warehouse-site-orders"
+
+def perPriority := publishBy priorityOrders Assignment
+  (projection fun a => { rank := a.priority })
+  "search" "warehouse-priority-orders"
+
+def workers (base : Deployment) : Deployment :=
+  realize { base.application with
+      queries := atSite :: atPriority :: eligibleByLocation :: base.application.queries
+      apis := [] }
+    { base.infrastructure with
+      readTables? := some tables
+      keyedPublications? := some [perSite, perPriority, publishKeyed allEligible Assignment
+        (path% location) "search" "warehouse-eligible"] }
+
 end Picking

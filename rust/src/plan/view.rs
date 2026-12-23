@@ -80,6 +80,10 @@ impl View {
         if !matches!(params.0.as_slice(), [(_, Kind::Text)]) {
             return Err("view requires exactly one text parameter".into());
         }
+        Self::projector(root, policy)
+    }
+
+    pub(super) fn projector(root: &Shape, policy: ViewPolicy) -> Check<Self> {
         if policy.max_rows == 0 || policy.max_bytes == 0 || policy.columns.is_empty() {
             return Err("view requires columns and positive limits".into());
         }

@@ -1,9 +1,9 @@
 //! Exercise the actual Lean exports through the same verified envelope as a deployment.
 #![cfg(feature = "databases")]
 use cohesive_host::{
-    Application, KeyedEvaluator,
+    Application, KeyedEvaluator, PageCommit, PageSchedule, PageSnapshot, PageSource,
     PageSourceGuarantee::{self, *},
-    PostgresDeployment, package,
+    PageWriter, PostgresDeployment, package,
 };
 use serde_json::{Value, json};
 use std::process::Command;
@@ -43,9 +43,9 @@ fn deployment(v: &Value) -> Result<PostgresDeployment, String> {
     PostgresDeployment::load(package(&v.to_string())?.as_bytes())
 }
 
-#[test]
+#[tokio::test]
 #[ignore = "requires the Lean example library"]
-fn lean_keyed_materializations() -> Result<(), String> {
+async fn lean_keyed_materializations() -> Result<(), String> {
     let out = Command::new("lake")
         .current_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../lean"))
         .args(["env", "lean", "-DwarningAsError=true", "Tests/Keyed.lean"])
@@ -62,8 +62,20 @@ fn lean_keyed_materializations() -> Result<(), String> {
         .lines()
         .map(|s| serde_json::from_str(s).unwrap())
         .collect();
-    let [all, ranked, worker, served, legacy, cutover] = exports.as_slice() else {
-        panic!("expected six Lean artifacts")
+    let [
+        all,
+        ranked,
+        worker,
+        served,
+        legacy,
+        cutover,
+        composite,
+        scalar,
+        workers,
+        statuses,
+    ] = exports.as_slice()
+    else {
+        panic!("unexpected Lean export count")
     };
     for v in [all, ranked] {
         assert!(v.get("program").is_none() && v.get("endpoint").is_none());
@@ -107,6 +119,34 @@ fn lean_keyed_materializations() -> Result<(), String> {
         json!([])
     );
 
+    check_keys(composite, scalar, workers, &source)?;
+    let model = bind(statuses)?;
+    let key = json!({"held":false,"status":"Packed"});
+    let mut adapter = Snapshot {
+        pending: Some((key.clone(), source.clone())),
+        committed: None,
+    };
+    let progress = PageSchedule::one().publish(&model, &mut adapter).await?;
+    assert_eq!(progress.completed, 1);
+    let (receipt, body) = adapter.committed.unwrap();
+    assert_eq!(receipt, key);
+    assert_eq!(body.as_array().unwrap().len(), 51);
+    for key in [
+        json!({"held":0,"status":"Packed"}),
+        json!({"held":false,"status":"unknown"}),
+    ] {
+        let mut adapter = Snapshot {
+            pending: Some((key, source.clone())),
+            committed: None,
+        };
+        assert!(
+            PageSchedule::one()
+                .publish(&model, &mut adapter)
+                .await
+                .is_err()
+        );
+        assert!(adapter.committed.is_none());
+    }
     let bytes = package(&all.to_string())?;
     assert!(KeyedEvaluator::bind(bytes.as_bytes(), 2, SOURCE).is_err());
     assert!(KeyedEvaluator::bind(bytes.as_bytes(), 1, &[]).is_err());
@@ -132,4 +172,87 @@ fn lean_keyed_materializations() -> Result<(), String> {
         .remove("computation");
     assert!(deployment(&edited).is_err());
     Ok(())
+}
+
+fn check_keys(
+    composite: &Value,
+    scalar: &Value,
+    workers: &Value,
+    source: &Value,
+) -> Result<(), String> {
+    let set = deployment(workers)?;
+    let get = |id| set.bind_materialization(id, 1, SOURCE, false);
+    assert!(
+        set.bind_materialization("warehouse/site-orders", 2, SOURCE, false)
+            .is_err()
+    );
+    assert!(deployment(workers)?.bind_keyed(SOURCE, false).is_err());
+    let rows =
+        |evaluator: &KeyedEvaluator, key| evaluator.project_key("local", key, source.clone());
+    for plan in [bind(composite)?, get("warehouse/site-orders")?] {
+        assert_eq!(
+            rows(&plan, json!({"rank":4,"site":"X"}))?,
+            json!([{"orderId":"4"}])
+        );
+        assert_eq!(rows(&plan, json!({"site":"Y","rank":4}))?, json!([]));
+        assert!(plan.project("local", "X".into(), source.clone()).is_err());
+        for key in [
+            json!({"site":"X"}),
+            json!({"site":"X","rank":"4"}),
+            json!({"site":"X","rank":null}),
+            json!({"site":"X","rank":4,"other":1}),
+            json!({"site":"X","rank":u64::MAX}),
+        ] {
+            assert!(rows(&plan, key).is_err());
+        }
+    }
+    for plan in [bind(scalar)?, get("warehouse/priority-orders")?] {
+        assert_eq!(
+            rows(&plan, json!({"rank":4}))?,
+            json!([{"orderId":"4","location":"X"}])
+        );
+    }
+    for mutation in 0..6 {
+        let mut edited = workers.clone();
+        let plans = edited["infrastructure"]["keyedPublications"]
+            .as_array_mut()
+            .unwrap();
+        match mutation {
+            0 => plans.swap(0, 1),
+            1 => plans[1]["alias"] = plans[0]["alias"].clone(),
+            2 => plans[2]["keyFields"][0][1] = json!("priority"),
+            3 => plans[2]["keyFields"].as_array_mut().unwrap().reverse(),
+            4 => plans[2]["computation"]["query"]["revision"] = json!(3),
+            _ => plans.clear(),
+        }
+        assert!(
+            deployment(&edited).is_err(),
+            "mutation {mutation} was accepted"
+        );
+    }
+    Ok(())
+}
+
+struct Snapshot {
+    pending: Option<(Value, Value)>,
+    committed: Option<(Value, Value)>,
+}
+impl PageSource<Value> for Snapshot {
+    type Error = String;
+    type Writer<'a> = &'a mut Self;
+    async fn acquire(&mut self) -> Result<Option<PageSnapshot<Self::Writer<'_>, Value>>, String> {
+        Ok(self.pending.take().map(|(key, rows)| PageSnapshot {
+            key,
+            partition: "local".into(),
+            rows,
+            writer: self,
+        }))
+    }
+}
+impl PageWriter<Value> for &mut Snapshot {
+    type Error = String;
+    async fn commit(self, key: Value, body: Value) -> Result<PageCommit, String> {
+        self.committed = Some((key, body));
+        Ok(PageCommit::Applied)
+    }
 }

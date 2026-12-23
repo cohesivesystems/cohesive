@@ -518,6 +518,37 @@ fn advance(complete: Expr) -> Mutation {
 }
 
 /// Resolve a stored selector against this query's inputs, excluding synthetic fields.
+/// Check the full parameter-to-column projection against the registered source.
+/// Synthetic identity, implicit scope and online-converted units are not physical keys.
+pub(crate) fn validate_keys(q: &QueryPlan, plan: &PagePublication, table: &ReadTable) -> Check<()> {
+    let Some(fields) = &plan.key_fields else {
+        if !matches!(q.params.0.as_slice(), [(_, Kind::Text)])
+            || !stored_text(q, &plan.subject, &plan.column)
+        {
+            return Err("expected a stored text key on a publication query input".into());
+        }
+        return Ok(());
+    };
+    let source = q
+        .source_slots()
+        .find(|s| s.id == plan.subject.id && s.revision == plan.subject.revision)
+        .ok_or("missing enumeration source")?;
+    if plan.endpoint.is_some() || plan.column != "key" || fields.len() != q.params.0.len() {
+        return Err("invalid projected publication key".into());
+    }
+    for ((param, col), (name, kind)) in fields.iter().zip(&q.params.0) {
+        if param != name
+            || col == &source.identity
+            || col == &source.partition
+            || table.scaled.as_ref().is_some_and(|s| &s.field == col)
+            || source.fields.resolve(col)?.1 != *kind
+        {
+            return Err(format!("invalid stored key column {col} for {name}"));
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn stored_text(q: &QueryPlan, subject: &crate::plan::Target, column: &str) -> bool {
     q.source_slots().any(|s| {
         s.id == subject.id

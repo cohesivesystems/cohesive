@@ -5,9 +5,9 @@ use serde_json::Value;
 
 /// One consistent projection input with the exclusive right or revision
 /// needed to commit it. Dropping the writer must leave work pending.
-pub struct PageSnapshot<W> {
+pub struct PageSnapshot<W, K = String> {
     /// Stable page identity to replace, even if projection yields no rows.
-    pub key: String,
+    pub key: K,
     /// Source partition for the admitted query.
     pub partition: String,
     /// Complete input records for this key at the acquired revision.
@@ -27,30 +27,30 @@ pub enum PageCommit {
 
 /// Replace one complete page and retire only its observed work atomically.
 /// An unknown commit outcome is an error, never a conflict.
-pub trait PageWriter {
+pub trait PageWriter<K = String> {
     /// Adapter failure, including uncertain commit outcomes.
     type Error;
     /// Commit this replacement against the acquired source revision.
     fn commit(
         self,
-        key: String,
+        key: K,
         body: Value,
     ) -> impl Future<Output = Result<PageCommit, Self::Error>> + Send;
 }
 
 /// Acquire the next pending key and its input in a consistent source snapshot.
 /// The writer may borrow a transaction from the source until commit or drop.
-pub trait PageSource {
+pub trait PageSource<K = String> {
     /// Source error type that also accepts evaluation diagnostics.
     type Error: From<String>;
     /// Single-use commit handle for the lifetime of the acquired snapshot.
-    type Writer<'a>: PageWriter<Error = Self::Error> + Send
+    type Writer<'a>: PageWriter<K, Error = Self::Error> + Send
     where
         Self: 'a;
     /// Read the next complete snapshot, returning None when no work is pending.
     fn acquire(
         &mut self,
-    ) -> impl Future<Output = Result<Option<PageSnapshot<Self::Writer<'_>>>, Self::Error>> + Send;
+    ) -> impl Future<Output = Result<Option<PageSnapshot<Self::Writer<'_>, K>>, Self::Error>> + Send;
 }
 
 /// Per invocation limits. The conflict allowance is shared across all keys.
@@ -94,11 +94,13 @@ impl PageSchedule {
         }
     }
 
+    /// Use a String for a single text argument or a named object for typed keys.
+    /// The writer receives the original key, never a display or transport encoding.
     /// Evaluate every fresh snapshot with the admitted keyed computation. A failed
     /// evaluation drops the writer without acknowledging even an empty page.
     /// # Errors
     /// Stops on source, projection or commit errors, or exhausted retries.
-    pub async fn publish<S: PageSource>(
+    pub async fn publish<K: Into<Value> + Clone, S: PageSource<K>>(
         &self,
         model: &KeyedEvaluator,
         source: &mut S,
@@ -113,7 +115,10 @@ impl PageSchedule {
             else {
                 return Ok(None);
             };
-            let body = model.project(&partition, key.clone(), rows)?;
+            let body = match key.clone().into() {
+                Value::String(text) => model.project(&partition, text, rows)?,
+                args => model.project_key(&partition, args, rows)?,
+            };
             writer.commit(key, body).await.map(Some)
         })
         .await

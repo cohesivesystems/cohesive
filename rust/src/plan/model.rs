@@ -171,6 +171,13 @@ pub(super) fn expect(actual: Kind, expected: Kind) -> Check<()> {
     }
 }
 
+#[cfg(feature = "databases")]
+impl Target {
+    pub(crate) fn id(&self) -> &str {
+        &self.id
+    }
+}
+
 pub(super) fn check_target(target: &Target) -> Check<()> {
     if target.id.is_empty() || !(1..(1 << 53)).contains(&target.revision) {
         return Err(format!(

@@ -43,7 +43,7 @@ pub(super) struct Binding {
     pub(super) outbox: super::changes::Subscriptions,
     /// Prepared from the pinned declaration. Never infer an operation during a refresh.
     #[serde(skip)]
-    pub(super) keyed: Option<(usize, crate::KeyedEvaluator)>,
+    pub(super) keyed: Vec<(usize, crate::KeyedEvaluator)>,
     #[serde(rename = "pageImpact", skip_serializing_if = "Option::is_none")]
     pub(super) page_impact:
         Option<std::collections::BTreeMap<String, crate::plan::query::impact::Impact>>,
@@ -284,10 +284,31 @@ impl PostgresDeployment {
     ) -> Result<crate::KeyedEvaluator> {
         let spec = &self.binding.infrastructure;
         crate::host::pages::admit(spec, observed, online)?;
+        let mut evaluators = self.binding.keyed.into_iter();
+        let (_, evaluator) = evaluators.next().ok_or("no page publication")?;
+        if evaluators.next().is_some() {
+            return Err("multiple publications require bind_materialization".into());
+        }
+        Ok(evaluator)
+    }
+
+    /// Select an exact logical revision without consuming the other bindings.
+    /// # Errors
+    /// Rejects incomplete source evidence or an unknown materialization.
+    pub fn bind_materialization(
+        &self,
+        id: &str,
+        revision: u64,
+        observed: &[crate::PageSourceGuarantee],
+        online: bool,
+    ) -> Result<crate::KeyedEvaluator> {
+        crate::host::pages::admit(&self.binding.infrastructure, observed, online)?;
         self.binding
             .keyed
-            .map(|(_, evaluator)| evaluator)
-            .ok_or_else(|| "no page publication".into())
+            .iter()
+            .find(|(_, k)| k.identity() == Some((id, revision)))
+            .map(|(_, k)| k.clone())
+            .ok_or_else(|| format!("unknown materialization {id}@{revision}"))
     }
 
     /// Check the envelope, policies, linked catalog and supported execution profile.
@@ -331,9 +352,8 @@ impl PostgresDeployment {
         let program = crate::plan::package_raw(spec.program)?;
         let mut app = match spec
             .infrastructure
-            .page_publication
-            .as_ref()
-            .and_then(|p| p.computation.as_ref())
+            .pages()
+            .find_map(|p| p.computation.as_ref())
         {
             Some(plan) => Application::for_publication(program.as_bytes(), &plan.query)?,
             None => Application::load(program.as_bytes())?,
@@ -374,7 +394,7 @@ impl PostgresDeployment {
             controls: Default::default(),
             outbox: Default::default(),
             retained: Default::default(),
-            keyed: None,
+            keyed: Vec::new(),
             page_impact: None,
             entity_impact: None,
             publications: spec.publications,
@@ -463,7 +483,7 @@ impl PostgresDeployment {
         let infra = &binding.infrastructure;
         if binding.page_impact.is_some()
             && let Some(page) = &infra.page_publication
-            && let Some((operation, keyed)) = &binding.keyed
+            && let Some((operation, keyed)) = binding.keyed.first()
             && let Some(sql) = crate::plan::query::tables::page_statement(
                 &keyed.query,
                 infra.read_tables.as_deref().unwrap_or_default(),
@@ -594,18 +614,22 @@ impl PostgresDeployment {
                 .ok_or("missing Cosmos connection")?;
             targets.push((plan, port));
         }
-        let publication = self
-            .binding
-            .infrastructure
-            .page_publication
-            .as_ref()
-            .map(|plan| {
-                let port = ports
-                    .remove(plan.connection.as_str())
-                    .ok_or("missing Elasticsearch connection")?;
-                Ok::<_, String>(super::cutover::Publication::new(port, plan.clone()))
-            })
-            .transpose()?;
+        let mut publications = Vec::with_capacity(self.binding.keyed.len());
+        for (slot, plan) in self.binding.infrastructure.pages().enumerate() {
+            let port = *ports
+                .get(plan.connection.as_str())
+                .ok_or("missing Elasticsearch connection")?;
+            let scope = self
+                .binding
+                .infrastructure
+                .keyed_publications
+                .as_ref()
+                .map(|_| slot as i32);
+            publications.push(super::cutover::Publication::new(port, plan.clone(), scope));
+        }
+        for plan in self.binding.infrastructure.pages() {
+            ports.remove(plan.connection.as_str());
+        }
         if !ports.is_empty() {
             return Err("undeclared gateway connection".into());
         }
@@ -616,7 +640,7 @@ impl PostgresDeployment {
             self.sources,
             Some(self.binding),
         )?;
-        app.cutover = publication;
+        app.cutover = publications;
         app.projections = projections;
         for (plan, port) in targets {
             let remote = super::cosmos::Remote::new(plan, app.partition(), port);
@@ -689,7 +713,7 @@ impl Settings {
         if self.synchronous_commit != binding.commit()
             || ((binding.backfill.is_some()
                 || !binding.streams().is_empty()
-                || binding.infrastructure.page_publication.is_some()
+                || !binding.keyed.is_empty()
                 || !binding.publications.is_empty())
                 && !self.fsync)
         {

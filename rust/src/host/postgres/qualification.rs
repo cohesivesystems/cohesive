@@ -82,6 +82,7 @@ const TABLES: &str = "
         ('entities', ARRAY['root','route','key']), ('receipts', ARRAY['instance','step']),
         ('invocations', ARRAY['instance']), ('direct_routes', ARRAY['instance']),
         ('command_intents', ARRAY['instance','step']), ('deployment', ARRAY[]::text[]),
+        ('keyed_state', ARRAY['slot']), ('keyed_inputs', ARRAY['slot','key']),
         ('cohesive_sync_publications', ARRAY['name']))
     SELECT r.name, c.oid IS NOT NULL AND (cardinality(r.keys) = 0 OR EXISTS (
         SELECT FROM pg_catalog.pg_index i
@@ -179,6 +180,13 @@ impl PostgresApplication {
                 .iter()
                 .any(|(table, _, logged)| table == name && *logged)
         };
+        if self.cutover.iter().any(|p| p.scope.is_some())
+            && ["keyed_state", "keyed_inputs"]
+                .iter()
+                .any(|table| !keyed(table) || !logged(table))
+        {
+            return Err("invalid keyed state or input storage".into());
+        }
         // The participant's confirmed prefix must survive every crash that
         // its command receipts and workflow admissions survive.
         if self
