@@ -522,3 +522,37 @@ def planImports (app : Application) (imports : List Import) : Except String (Lis
   return plans.toList
 
 end Cohesive.Storage
+
+namespace Cohesive.ExpressionSyntax
+open Lean Elab Term Parser.Term
+open scoped Cohesive.ExpressionSyntax
+
+private def partitionComponent (row : Ident) (value : Term) : MacroM Term := do
+  match value with
+  | `($s:str) => `(Storage.Partition.fixed $s)
+  | `($field:ident) => `(Storage.Partition.field $(← boundPath row field))
+  | _ => Macro.throwErrorAt value "expected a text field or literal partition component"
+
+-- Partition labels document positions. Unlike a query's named parameters,
+-- component order is physical and must remain exactly as authored.
+private def partitionKey (row : Ident) (body : Term) : MacroM Term := do
+  let `({ $fields:structInstField,* }) := body | return ← partitionComponent row body
+  let mut names := #[]
+  let mut parts := #[]
+  for field in fields.getElems do
+    let `(Parser.Term.structInstField| $name:ident := $value:term) := field
+      | Macro.throwErrorAt field "expected a named partition component"
+    names := names.push name
+    parts := parts.push (← partitionComponent row value)
+  Schema.checkFieldNames names
+  let last :: rest := parts.toList.reverse | Macro.throwErrorAt body "empty partition key"
+  rest.foldlM (fun right left => `(Storage.Partition.pair $left $right)) last
+
+@[scoped term_elab Lean.Parser.Term.«fun»] private def elabPartition : TermElab := fun stx expected? => do
+  let some ty := expected? | throwUnsupportedSyntax
+  let ty ← if ty.isMVar then instantiateMVars ty else pure ty
+  unless ty.isAppOfArity ``Storage.Partition 1 do throwUnsupportedSyntax
+  let `(fun $row:ident => $body) := stx | throwErrorAt stx "expected a partition selector"
+  elabTermEnsuringType (← liftMacroM <| partitionKey row body) ty
+
+end Cohesive.ExpressionSyntax

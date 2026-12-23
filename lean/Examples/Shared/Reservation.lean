@@ -15,8 +15,8 @@ def Reservation := entitySchema "example/reservation" 4 {
   id : text, partition : text, orderId : text, sku : text, quantity : integer, released : flag
 } identifiedBy id partitionedBy partition
 
-def reservationOrder := Reservation.references (path% orderId) Order
-def reservationItem := Reservation.references (path% sku) InventoryItem
+def reservationOrder := Reservation.references (fun r => r.orderId) Order
+def reservationItem := Reservation.references (fun r => r.sku) InventoryItem
 
 def sample (partition : String) : Record Reservation.schema.shape :=
   row{ id := "r1", partition := partition, orderId := "o1", sku := "sku1", quantity := 2, released := false }

@@ -503,7 +503,26 @@ unchanged setting between scopes preserves artifact identity.
 
 ### How paths work
 
-`path%` resolves field names during Lean elaboration. A
+Use a named row and dot selection wherever the surrounding declaration supplies
+a row shape. Open `Cohesive.ExpressionSyntax` with `open scoped` for standalone
+selectors. Queries, views and projections already bind their rows, so use
+`row.field` directly inside them.
+
+```lean
+open scoped Cohesive.ExpressionSyntax
+
+def reservationOrder := Reservation.references (fun r => r.orderId) Order
+def orderIdPath : Path Reservation.schema.shape text := path% orderId
+example : orderIdPath = ((fun r => r.orderId) : Path Reservation.schema.shape text) := rfl
+```
+
+The selector looks like a function so the reader can see which row owns a
+field. Lean checks that receiver and resolves the segments against the schema.
+Only the typed selection survives. A selector cannot run arbitrary Lean code.
+Ordinary Lean functions still work in function positions. Keep `path%` for
+reusable paths or proofs where the type already makes the root clear.
+
+A
 [Path](Cohesive/Model/Core.lean) always selects one value. It can be
 read or written. A [Navigation](Cohesive/Model/Navigation.lean) composes
 these paths for reads that may fail, propagate absence or return a list.
@@ -514,7 +533,7 @@ collection. Writing the selector directly is also useful in proofs.
 open scoped Cohesive.ExpressionSyntax
 
 def available : Navigation details.output (.many (.nullable (.scalar .integer))) :=
-  path% reservations[*].stock?.available
+  fun order => order.reservations[*].stock?.available
 ```
 
 | Read expression | Meaning |
@@ -792,7 +811,7 @@ def Reservation := entitySchema "example/reservation" 4 {
   id : text, partition : text, orderId : text, sku : text, quantity : integer, released : flag
 } identifiedBy id partitionedBy partition
 
-def reservationItem := Reservation.references (path% sku) InventoryItem
+def reservationItem := Reservation.references (fun r => r.sku) InventoryItem
 
 def inventoryKey (row : Record Reservation.schema.shape) : EntityKey InventoryItem :=
   reservationItem.key row
@@ -990,9 +1009,9 @@ def journalInfra : Infrastructure := { localInfra with
   id := "fulfillment/durable"
   revision := 2
   placements := [
-    store InventoryItem (.postgres database) (partitionBy := .field (path% sku)),
+    store InventoryItem (.postgres database) (partitionBy := fun item => item.sku),
     store Reservation (.postgres database)
-      (partitionBy := .pair (.fixed "line") (.pair (.field (path% partition)) (.field (path% id))))]
+      (partitionBy := fun r => { kind := "line", scope := r.partition, id := r.id })]
   processes := .postgres database
   admission := { capacity := 1000 } }
 

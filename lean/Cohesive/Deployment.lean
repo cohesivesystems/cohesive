@@ -1,4 +1,5 @@
 import Cohesive.Relations.Keyed
+import Cohesive.Syntax.View
 import Cohesive.Protocol.Reaction
 import Cohesive.Publication
 import Cohesive.Backfill
@@ -251,6 +252,22 @@ def publishBy (computation : KeyedMaterialization) (entity : Entity s)
     (f.label, match path.steps, path.leaf with | [], [name] => name | _, _ => "")
   ⟨none, some computation, ⟨entity.id, entity.revision⟩, "key", some fields, items,
     connection, alias, control, maxKeys⟩
+
+section
+open Lean
+private def publishKeyword := Parser.nonReservedSymbol "publishKeyed" (includeIdent := true)
+
+/-- Record selectors project named query parameters. Even a one-field record
+keeps its typed document key. A bare field keeps the existing text ID.
+Forward the remaining arguments together so named overrides retain their defaults. -/
+scoped syntax:lead atomic(publishKeyword term:max term:max "(" "fun" ident "=>" "{")
+    viewEntry+ "}" ")" Parser.Term.argument+ : term
+
+macro_rules
+  | `(publishKeyed $m:term $entity:term (fun $row:ident => { $[$fields:viewEntry]* }) $args*) =>
+    `(publishBy $m $entity (projection fun $row => { $[$fields:viewEntry]* }) $args*)
+
+end
 
 /-- An existing PostgreSQL subscriber already translates source events to
 dirty page keys. Its trusted no-argument function enqueues work transactionally.
