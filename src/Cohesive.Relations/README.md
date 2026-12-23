@@ -942,3 +942,25 @@ Use immutable non-null keys, pure selectors and total orders consistent
 with equality. Each update visits the old and new keys, updating ordered
 competitors and transferring credits to promoted owners. Reads sort only
 output rows. Serialize access and rebuild after a publication failure.
+
+## Observe selected parents from a compiled latest report
+
+When a downstream index needs changes to individual winners, register
+once on LatestDifferentialExecution before the first edit or clock advance.
+
+```csharp
+run.ObserveSelected("catalog", (shop, listing, start) =>
+{
+    if (listing is null) index.Remove(shop);
+    else index.Replace(shop, listing, start);
+});
+```
+
+The report supplies the corrected winner after eligibility, post-selection
+and parent filters. The start is the original interval start. A hidden
+or lost owner sends null and zero. Accept repeated removals. The parent
+contains its complete collection before child filters and grouping.
+All corrections and clock changes flow through the same selection.
+Treat rows as immutable. Update consumer state synchronously without
+reentering the execution. Rebuild both after a callback failure.
+This is a runtime subscription. Reattach it after opening a serialized plan.

@@ -21,6 +21,60 @@ public sealed class LatestDifferentialTests
     }
 
     [Fact]
+    public void ObserveCorrectedParentsWithOriginalStartAndNoFallbackAfterParentFilter()
+    {
+        var run = new LatestDifferentialExecution<int, string, Offer, Item>(
+            DifferentialPlan.Deserialize(Plan().Serialize()));
+        var changes = new List<(int Owner, Offer? Row, long Start)>();
+        void Check(Offer expected)
+        {
+            var (owner, row, start) = changes[^1];
+            Assert.NotNull(row);
+            Assert.Equal(expected.Owner, owner);
+            Assert.Equal(expected.From, start);
+            Assert.Equal(expected.Items, row.Items);
+            Assert.Equal(expected, row with { Items = expected.Items });
+        }
+        var edits = run.Corrections<int, Offer>(Comparer<int>.Default, (_, edit) => edit);
+        run.ObserveSelected("approved", (key, row, start) => changes.Add((key, row, start)));
+        Assert.Throws<KeyNotFoundException>(() => run.ObserveSelected("missing", (_, _, _) => { }));
+        Assert.Throws<ArgumentNullException>(() => run.ObserveSelected("approved", null!));
+        Offer first = new(1, "a", -7, 20, true, true, []);
+        var next = first with { Id = "b", From = 2, Until = 10, Items = [new("held", true)] };
+        run.Replace(first);
+        run.Replace(next);
+        Assert.Throws<InvalidOperationException>(() => run.ObserveSelected("all", (_, _, _) => { }));
+        Assert.Single(changes);
+        Check(first);
+        run.AdvanceTo(3);
+        Check(next);
+        var revised = next with { Items = [new("corrected", false)] };
+        edits.Replace(1, "b", 1, revised, 3, 9);
+        Check(revised);
+        edits.Replace(1, "b", 0, next with { Visible = false }, 3, 5);
+        Assert.Equal((1, (Offer?)null, 0L), changes[^1]);
+        run.AdvanceTo(5);
+        Check(revised);
+        edits.Replace(1, "b", 3, next with { Approved = false }, 5, 8);
+        Check(first);
+        run.AdvanceTo(8);
+        Check(revised);
+        run.AdvanceTo(10);
+        Check(first);
+        run.Remove(1, "a");
+        Assert.Equal((1, (Offer?)null, 0L), changes[^1]);
+    }
+
+    [Fact]
+    public void FailedSelectedConsumerRequiresRebuild()
+    {
+        var run = new LatestDifferentialExecution<int, string, Offer, Item>(Plan());
+        run.ObserveSelected("approved", (_, _, _) => throw new ApplicationException());
+        Assert.Throws<ApplicationException>(() => run.Replace(new(1, "a", 0, 1, true, true, [])));
+        Assert.Throws<InvalidOperationException>(() => run.AdvanceTo(1));
+    }
+
+    [Fact]
     public void PortableRankingsShareSelectedInputsAcrossCorrectionsAndExpiry()
     {
         var q = new DifferentialQuery<Offer, Item>();
