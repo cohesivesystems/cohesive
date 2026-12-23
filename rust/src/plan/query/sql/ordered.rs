@@ -234,6 +234,9 @@ pub(crate) fn compile(
     compiler
         .errors
         .push(read(&rows).project("payload", Sql::JsonArray(fields(&rows).collect())));
+    // UNION ALL has no ordering guarantee. A marker is either observed, or
+    // max_rows + 1 data rows precede it and the host rejects the extra row.
+    // Never truncate to the budget itself or publish a partial response.
     let template = Select::derived(compiler.errors, "v")
         .column(col("v", "payload"))
         .limit(Number(budget as i64 + 1))

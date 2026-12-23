@@ -48,6 +48,29 @@ pub(super) fn check(app: &Application) -> Result<()> {
     Ok(())
 }
 
+// All catalog views enforce the response budget on the bytes actually sent.
+pub(super) fn view_reply(projected: Projected, max_bytes: u64, rev: &str) -> Response {
+    let too_large = || {
+        http::reply(
+            Status::UNPROCESSABLE_ENTITY,
+            json!({"code":"ReadResultTooLarge"}),
+            rev,
+        )
+    };
+    match projected {
+        Projected::Missing => http::not_found(rev),
+        Projected::TooLarge => too_large(),
+        Projected::Body(body) => {
+            let bytes = encoding::web(&body);
+            if bytes.len() as u64 > max_bytes {
+                too_large()
+            } else {
+                http::reply_bytes(Status::OK, bytes, rev)
+            }
+        }
+    }
+}
+
 impl PostgresApplication {
     /// Mount the application's declared HTTP routes as the fallback of an
     /// Axum service. Explicit host routes have priority. Verify the deployment
@@ -94,26 +117,7 @@ impl PostgresApplication {
                 .await?;
             view.project(rows)?
         };
-        let rev = &self.app.revision;
-        let too_large = || {
-            http::reply(
-                Status::UNPROCESSABLE_ENTITY,
-                json!({"code":"ReadResultTooLarge"}),
-                rev,
-            )
-        };
-        Ok(match projected {
-            Projected::Missing => http::not_found(rev),
-            Projected::TooLarge => too_large(),
-            Projected::Body(body) => {
-                let bytes = encoding::web(&body);
-                if bytes.len() as u64 > view.max_bytes {
-                    too_large()
-                } else {
-                    http::reply_bytes(Status::OK, bytes, rev)
-                }
-            }
-        })
+        Ok(view_reply(projected, view.max_bytes, &self.app.revision))
     }
 
     async fn dispatch_http(
@@ -253,11 +257,7 @@ async fn request(
                     return r;
                 }
                 if method != Method::GET {
-                    return http::reply(
-                        Status::METHOD_NOT_ALLOWED,
-                        Json::Null,
-                        &binding.fingerprint,
-                    );
+                    return http::method_not_allowed("GET", &binding.fingerprint);
                 }
                 match bytes {
                     Err(e) => return http::failure(http::body_problem(e), &binding.fingerprint),

@@ -3,9 +3,14 @@
 use super::{Application, Binding, PostgresApplication, Result, Row, infra::GroupPolicy};
 use crate::{
     host::http,
-    plan::{query::sql::ordered, runtime::ProblemCode, valid_id, view::grouped::Groups},
+    plan::{
+        query::sql::ordered,
+        runtime::ProblemCode,
+        valid_id,
+        view::{Projected, grouped::Groups},
+    },
 };
-use axum::{http::StatusCode as Status, response::Response};
+use axum::response::Response;
 use futures_util::TryStreamExt;
 use serde::Serialize;
 use serde_json::value::RawValue;
@@ -83,37 +88,51 @@ impl Route {
         ))
     }
 
+    // SQLSTATE class 22 includes checked arithmetic overflow. Decoding
+    // failures and data exceptions are independent of repository availability.
+    fn sql_failure(&self, error: sqlx::Error) -> ProblemCode {
+        let code = match &error {
+            sqlx::Error::ColumnDecode { .. } | sqlx::Error::Decode(_) => {
+                ProblemCode::ExecutionFailed
+            }
+            sqlx::Error::Database(db) if db.code().is_some_and(|c| c.starts_with("22")) => {
+                ProblemCode::ExecutionFailed
+            }
+            _ => ProblemCode::RepositoryUnavailable,
+        };
+        eprintln!(
+            "grouped read {} failed: {}",
+            self.policy.name,
+            super::database(error)
+        );
+        code
+    }
+
     async fn execute(
         &self,
         host: &PostgresApplication,
         (key, detail): (String, Option<String>),
-    ) -> Result<Option<Vec<u8>>> {
+    ) -> std::result::Result<Projected, ProblemCode> {
+        let invalid = |reason: &str| {
+            eprintln!("grouped read {} failed: {reason}", self.policy.name);
+            ProblemCode::ExecutionFailed
+        };
         let mut result = sqlx::query_scalar::<_, Option<Json<Box<RawValue>>>>(self.sql.clone())
             .bind(key)
             .fetch(&host.pool);
         let mut rows = Vec::<Row>::new();
         let mut remaining = self.policy.max_bytes;
-        while let Some(payload) = result.try_next().await.map_err(super::database)? {
-            let Json(raw) = payload.ok_or("non-unique window order")?;
-            remaining = remaining
-                .checked_sub(raw.get().len() as u64)
-                .ok_or("grouped read byte limit")?;
-            if rows.len() as u64 >= self.policy.max_rows {
-                return Err("grouped read row limit".into());
+        while let Some(payload) = result.try_next().await.map_err(|e| self.sql_failure(e))? {
+            let Json(raw) = payload.ok_or_else(|| invalid("non-unique window order"))?;
+            if rows.len() as u64 >= self.policy.max_rows || raw.get().len() as u64 > remaining {
+                return Ok(Projected::TooLarge);
             }
-            rows.push(serde_json::from_str(raw.get()).map_err(|e| e.to_string())?);
+            remaining -= raw.get().len() as u64;
+            rows.push(serde_json::from_str(raw.get()).map_err(|_| invalid("invalid result row"))?);
         }
-        let Some(body) = self
-            .groups
-            .project(&self.policy, &rows, detail.as_deref())?
-        else {
-            return Ok(None);
-        };
-        let bytes = serde_json::to_vec(&body).map_err(|e| e.to_string())?;
-        if bytes.len() as u64 > self.policy.max_bytes {
-            return Err("grouped response byte limit".into());
-        }
-        Ok(Some(bytes))
+        self.groups
+            .project(&self.policy, &rows, detail.as_deref())
+            .map_err(|e| invalid(&e))
     }
 
     pub(super) async fn respond(
@@ -123,12 +142,8 @@ impl Route {
         keys: (String, Option<String>),
     ) -> Response {
         match self.execute(host, keys).await {
-            Ok(Some(bytes)) => http::reply_bytes(Status::OK, bytes, rev),
-            Ok(None) => http::not_found(rev),
-            Err(reason) => {
-                eprintln!("grouped read {} failed: {reason}", self.policy.name);
-                http::failure(ProblemCode::ExecutionFailed, rev)
-            }
+            Ok(projected) => super::http::view_reply(projected, self.policy.max_bytes, rev),
+            Err(code) => http::failure(code, rev),
         }
     }
 }

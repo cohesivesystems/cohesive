@@ -68,7 +68,7 @@ impl Groups {
         policy: &GroupPolicy,
         rows: &[Row],
         detail: Option<&str>,
-    ) -> Check<Option<Json>> {
+    ) -> Check<Projected> {
         let mut sorted = Vec::with_capacity(rows.len());
         for row in rows {
             if row.len() != self.width {
@@ -113,9 +113,9 @@ impl Groups {
             output.push(Json::Object(header));
         }
         Ok(if detail.is_some() {
-            output.pop()
+            output.pop().map_or(Projected::Missing, Projected::Body)
         } else {
-            Some(Json::Array(output))
+            Projected::Body(Json::Array(output))
         })
     }
 }

@@ -314,8 +314,16 @@ visible groups by descending priority and ascending key, then applies
 `take`. Detail appends the key to the route and can return hidden or
 lower-ranked groups. Both read the complete result before selection.
 The row limit applies to the flat result and the byte limit to both
-the transferred JSON and the response. Exceeding either fails the read.
-These limits do not cap database work. SQL execution recomputes on demand.
+the transferred JSON and the final web-encoded response. As with ordinary
+views, exceeding either budget returns 422 `ReadResultTooLarge`. The C#
+collection reader similarly treats exceeding a result limit as a domain
+error. Missing storage returns 503 `repositoryUnavailable`, while ambiguous
+ordering or invalid computation data returns 500 `executionFailed`. Both
+routes return 405 with `Allow: GET` for other methods.
+
+The SQL limit allows one extra row. Regardless of branch order, a duplicate
+marker either reaches the host or the host has already received too many rows
+to publish a result. These limits do not cap database work. SQL execution recomputes on demand.
 
 SQLite shares window rendering. The grouped executor currently requires
 PostgreSQL for exact accumulation, ordinal order and the ledger snapshot.

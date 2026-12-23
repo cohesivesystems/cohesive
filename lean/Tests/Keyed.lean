@@ -55,6 +55,19 @@ private def groups : GroupedView stockQuery := {
 private def reportEndpoint : Endpoint :=
   .grouped "stockReport" "/report/{id}" groups {maxRows := 4, maxBytes := 4096}
 
+-- Without the SKU tie-breaker two rows at the same level invalidate the
+-- entire read, including a detail lookup for an unrelated row.
+private def byLevel := windowSum inventory fun s => {
+  prior := s.units partitionBy [s.location] orderBy s.units desc
+}
+private def levels := windowSum byLevel fun s => {
+  total := s.units partitionBy [s.location]
+}
+private def levelQuery := CatalogQuery.mk "stock/levels" 1 location% levels
+private def levelGroups : GroupedView levelQuery := { groups with }
+private def levelEndpoint : Endpoint :=
+  .grouped "levels" "/levels/{id}" levelGroups {maxRows := 4, maxBytes := 4096}
+
 #guard ((correct editable [stockEndpoint, .grouped "bad" "/stock/{id}" groups
   {maxRows := 4, maxBytes := 4096}]).assurance).isOk == false
 #guard ((correct (extend Remainder.deployment) [stockEndpoint]).assurance).isOk == false
@@ -73,4 +86,4 @@ private def reportEndpoint : Endpoint :=
   exportKeyed priorityOrders
   (workers Remainder.deployment).exportVerified
   exportKeyed (.rows "warehouse/by-status" 1 statuses)
-  (correct editable [stockEndpoint, reportEndpoint]).exportVerified
+  (correct editable [stockEndpoint, reportEndpoint, levelEndpoint]).exportVerified
