@@ -247,6 +247,27 @@ async fn request(
     bytes: std::result::Result<Bytes, BytesRejection>,
 ) -> Response {
     if let Some(binding) = &host.deployment {
+        for route in &binding.grouped_reads {
+            if let Some(keys) = route.keys(uri.path()) {
+                if let Err(r) = http::check_revision(&binding.fingerprint, &headers) {
+                    return r;
+                }
+                if method != Method::GET {
+                    return http::reply(
+                        Status::METHOD_NOT_ALLOWED,
+                        Json::Null,
+                        &binding.fingerprint,
+                    );
+                }
+                match bytes {
+                    Err(e) => return http::failure(http::body_problem(e), &binding.fingerprint),
+                    Ok(body) if !body.is_empty() => {
+                        return http::failure(ProblemCode::UnexpectedBody, &binding.fingerprint);
+                    }
+                    _ => return route.respond(&host, &binding.fingerprint, keys).await,
+                }
+            }
+        }
         for route in &binding.corrections {
             if let Some(keys) = route.keys(uri.path()) {
                 return route

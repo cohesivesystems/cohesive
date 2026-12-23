@@ -130,8 +130,41 @@ structure ViewPolicy where
   take? : Option Nat := none
   deriving BEq, Lean.ToJson
 
+/-- Linked selectors for two presentations of a single relational result. -/
+structure GroupPolicy where
+  /-- Public name. -/
+  name : String
+  /-- List path containing one invocation argument. -/
+  path : String
+  /-- Group identifier. -/
+  key : List String
+  /-- Leading descending order. -/
+  descending : List String
+  /-- List inclusion. -/
+  visible : List String
+  /-- Invariant group fields. -/
+  header : List (String × Selector)
+  /-- Child array name. -/
+  collection : String
+  /-- Child identifier. -/
+  orderBy : List String
+  /-- Child fields. -/
+  columns : List (String × Selector)
+  /-- Visible group limit. -/
+  take : Nat
+  /-- Acquisition budget. -/
+  maxRows : Nat
+  /-- Response budget. -/
+  maxBytes : Nat
+  deriving BEq, Lean.ToJson
+
+instance : BEq Query.Document where
+  beq x y := x.target == y.target && x.source == y.source && x.definition == y.definition
+
 /-- The protocol boundary. Private operations have no entry here. -/
 inductive Endpoint where
+  /-- Independent read with two result presentations. -/
+  | grouped (policy : GroupPolicy) (query : Query.Document)
   /-- Paired read and replacement on an external row. -/
   | correction (binding : Correction)
   /-- A point GET with an exact stored-result requirement. -/
@@ -153,6 +186,7 @@ inductive Endpoint where
 
 /-- Exact operation exposed by this endpoint. -/
 def Endpoint.target : Endpoint → Ref
+  | .grouped _ q => q.target
   | .correction c => c.subject
   | .streamGet _ _ m => m.target
   | .materialized _ _ m => m.projection.target

@@ -108,6 +108,24 @@ impl Prepared {
                     partition: e.fields.0[q.sources[*i].partition].0.clone(),
                 }
             }
+            SumOver(_, input, _, _, order) => {
+                child("input", input);
+                Demand::WindowSum {
+                    ordered: !order.is_empty(),
+                }
+            }
+            Join(left, right, p, cols, miss) => {
+                child("left", left);
+                child("right", right);
+                p.features(&mut demands);
+                for (_, e) in cols.iter().chain(miss.iter().flatten()) {
+                    e.features(&mut demands);
+                }
+                Demand::ProjectedJoin {
+                    fallback: miss.is_some(),
+                    requires: features(demands),
+                }
+            }
             Page(input, p) => {
                 child("input", input);
                 Demand::OrderedPage {

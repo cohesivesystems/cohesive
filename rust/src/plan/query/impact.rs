@@ -110,6 +110,16 @@ impl Analysis<'_> {
                 Node::Scan(i) => self.scan(*i, Some(predicate), args),
                 other => self.visit(other, args),
             },
+            Node::SumOver(_, input, ..) => {
+                let mut r = self.visit(input, args);
+                r.insert(0, Origin::Unknown);
+                r
+            }
+            Node::Join(left, right, _, cols, _) => {
+                self.visit(left, args);
+                self.visit(right, args);
+                vec![Origin::Unknown; cols.len()]
+            }
             Node::Page(input, _) => self.visit(input, args),
             Node::Project(input, columns) => {
                 let row = self.visit(input, args);

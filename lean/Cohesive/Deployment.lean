@@ -759,6 +759,8 @@ structure DeploymentSpec (M : Type) where
   streamGets? : Option (List MaterializedGet)
   /-- Keyed GET and PUT contracts admitted against exact table grants. -/
   corrections? : Option (List IR.Application.Correction)
+  /-- Deployment-local grouped responses with exact executable query documents. -/
+  groupedReads? : Option (List (IR.Application.GroupPolicy × M))
   /-- Private relational flow bindings. Omitted for existing deployments. -/
   flows? : Option (List FlowPlan)
   /-- Optional private receivers committed with participant progress. -/
@@ -949,10 +951,19 @@ private def Deployment.prepare (d : Deployment) : Except String (DeploymentSpec 
           if IR.Application.Segment.overlaps true parts (IR.Application.Segment.parse path) then
             throw "publication control overlaps backfill"
   let mut corrections := []
+  let mut groupedReads := []
+  let mut readIds := []
   if tables.any (·.writable?.isSome) || d.application.apis.any (fun api =>
-      api.endpoints.any (· matches .correction ..)) then
+      api.endpoints.any (fun e => (e matches .correction ..) || (e matches .grouped ..))) then
     let linked ← d.application.lowerChecking d.privateQueries
     for endpoint in linked.endpoints do
+      if let .grouped policy query := endpoint then
+        if readIds.contains query.target.id then throw "duplicate grouped query"
+        readIds := query.target.id :: readIds
+        for source in query.definition.sources do
+          unless linked.queries.any (·.definition.sources.contains source) do
+            throw s!"{policy.name}: no matching catalog source {source.id}"
+        groupedReads := (policy, ← query.toJsonModel) :: groupedReads
       if let .correction c := endpoint then
         unless tables.any (fun t => t.subject == c.subject && t.keys == c.keys &&
             t.writable? == some c.field) do
@@ -1098,6 +1109,7 @@ private def Deployment.prepare (d : Deployment) : Except String (DeploymentSpec 
   return ⟨profile, infra, ws, publications, gets.toList,
     if streamGets.isEmpty then none else some streamGets.reverse,
     if corrections.isEmpty then none else some corrections.reverse,
+    if groupedReads.isEmpty then none else some groupedReads.reverse,
     if flows.isEmpty then none else some flows, participant, .null⟩
 
 /-- Compile the static part of the assurance report independently of live observations. -/

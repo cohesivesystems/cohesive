@@ -250,7 +250,7 @@ impl<'a> Lookup<'a> {
                 (
                     driver,
                     cols,
-                    Some(Join {
+                    Some(self::Join {
                         right,
                         left_key,
                         label,

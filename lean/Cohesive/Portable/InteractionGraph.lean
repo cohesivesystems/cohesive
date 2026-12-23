@@ -283,9 +283,9 @@ private def workflow (doc : Process.Document) : Build Unit := do
 -- actual scans, preserving self-joins and nested observations as distinct sites.
 private def scans (query : Node) (site : Site) : Query.Node params result → Build Unit
   | .scan target => site.add query .reads (.definition .entity target)
-  | .page input _ | .filter input _ | .project input _ | .group input .. =>
+  | .sumOver _ input .. | .page input _ | .filter input _ | .project input _ | .group input .. =>
     scans query (site.atStep .input) input
-  | .leftJoin _ left right .. => do
+  | .join left right .. | .leftJoin _ left right .. => do
     scans query (site.atStep .left) left
     scans query (site.atStep .right) right
   | .bind name outer inner .. => do
@@ -562,7 +562,7 @@ def derive (app : IR.Application.Definition) (streams : List Storage.StreamView 
   let mut stored := []
   for endpoint in app.endpoints do
     match endpoint with
-    | .correction .. => pure ()
+    | .grouped .. | .correction .. => pure ()
     | .streamGet _ _ view => feeds := view :: feeds
     | .materialized _ _ view => stored := view :: stored
     | .http .. | .view .. | .transaction .. | .admission .. | .jsonLines .. => pure ()

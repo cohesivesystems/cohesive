@@ -215,6 +215,9 @@ scoped syntax ident "(" (cohesiveExpr)? ")" ("where" cohesiveExpr)? : catalogMea
 declare_syntax_cat catalogOutput
 /-- Project fields from each row. -/
 scoped syntax "select" projectionFields : catalogOutput
+/-- Project matching pairs. An explicit fallback can only see the left row. -/
+scoped syntax "join" ident catalogInput "on" cohesiveExpr "select" projectionFields
+  (&"otherwise" projectionFields)? : catalogOutput
 /-- Preserve unmatched left rows with an absent right projection. -/
 scoped syntax "leftJoin" ident catalogInput "on" cohesiveExpr joinOutput : catalogOutput
 /-- Reduce groups or the entire input and optionally filter the summaries. -/
@@ -411,6 +414,46 @@ scoped syntax:lead (name := pageTerm) atomic(pageKeyword term:max "fun") ident i
   let specType := mkApp (mkConst ``Catalog.Page) (mkApp2 (mkConst ``Catalog.PageKey) result params)
   mkAppM ``Catalog.Plan.page #[plan, ← elabTermEnsuringType spec specType]
 
+private def sumKeyword := Parser.nonReservedSymbol "windowSum" (includeIdent := true)
+
+/-- Append a partition total, or a strict prefix sum when ordered. A window
+does not reorder its input. The caller must specify a unique order per partition. -/
+scoped syntax:lead (name := sumTerm) atomic(sumKeyword term:max "fun") ident "=>" "{"
+  ident ":=" ident &"partitionBy" "[" ident,* "]" (&"orderBy" pageOrdering+)? "}" : term
+
+@[term_elab sumTerm] private def elabSum : TermElab := fun stx expected => do
+  let `(windowSum $input:term fun $row:ident => {
+      $name:ident := $value:ident partitionBy [$parts:ident,*] $[orderBy $entries:pageOrdering*]? }) := stx
+    | throwUnsupportedSyntax
+  let plan ← elabTerm input none
+  let some ty ← whnfUntil (← instantiateMVars (← inferType plan)) ``Catalog.Plan
+    | throwErrorAt input "expected a catalog plan"
+  let #[_, _, result] := ty.getAppArgs | throwUnsupportedSyntax
+  let mut seen := #[]
+  let mut keys : Array Term := #[]
+  let mut fields := parts.getElems.map fun p => (p, false)
+  for e in entries.getD #[] do
+    let `(pageOrdering| $field:ident $dir:pageDirection) := e
+      | throwErrorAt e "a sum has no cursor boundary"
+    fields := fields.push (field, ← match dir with
+      | `(pageDirection| desc) => pure true
+      | _ => pure false)
+  for (field, desc) in fields do
+    let path ← liftMacroM <| ExpressionSyntax.scopedPath row field
+    if seen.contains path.getId then throwErrorAt field "duplicate window key"
+    seen := seen.push path.getId
+    let (selector, kind) ← ExpressionSyntax.resolvePath path result
+    let ctor ← if ← isDefEq kind (mkConst ``integer) then `(Catalog.PageKey.number)
+      else if ← isDefEq kind (mkConst ``text) then `(Catalog.PageKey.string)
+      else throwErrorAt field "expected an integer or text window key"
+    let direction ← if desc then `(Catalog.Direction.desc) else `(Catalog.Direction.asc)
+    keys := keys.push (← `($ctor $selector $direction none))
+  let field ← liftMacroM <| ExpressionSyntax.scopedPath row value
+  let ks := keys.take parts.getElems.size
+  let os := keys.extract parts.getElems.size keys.size
+  elabTerm (← `(Catalog.Plan.sumOver $(quote (Schema.label name)) $input (path% $field)
+    [$ks,*] [$os,*])) expected
+
 /-- Grouped queries and derived tables. In a binding such as
 `with totals := scalar demand { sku := r.sku }`, later fields use `r.totals`. -/
 scoped syntax "relation" term:max "fun" ident ":" term:max "=>" "{"
@@ -437,6 +480,15 @@ macro_rules
       input ← `(Catalog.Plan.bind $(quote (Schema.label name)) $input $child
         $(← argumentsFor lower arguments) $observation)
     match output with
+    | `(catalogOutput| join $other:ident $rhs:catalogInput on $test:cohesiveExpr
+        select $fs:projectionFields $[otherwise $fallback:projectionFields]?) => do
+      distinctBinder other [row, param]
+      let right ← queryInput db params rhs
+      let onRow ← boundExpr row (some other) test
+      let miss ← match fallback with
+        | none => `(none)
+        | some columns => `(some $(← joinFields row none columns))
+      `(Catalog.Plan.join $input $right $onRow $(← joinFields row (some other) fs) $miss)
     | `(catalogOutput| leftJoin $other:ident $rhs:catalogInput on $test:cohesiveExpr $out:joinOutput) =>
       distinctBinder other [param]
       let (label, a, b) ← joinOutputTerms row other out

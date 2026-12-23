@@ -61,8 +61,12 @@ inductive Capability where
   | pagination
   /-- Point projections over an entity row. -/
   | «point-reads»
+  /-- Pair projections with an explicit missing-row policy. -/
+  | «projected-joins»
   /-- Reusable validation contracts. -/
   | refinements
+  /-- Ordered and partition-wide exact sums. -/
+  | «relational-windows»
   /-- Recover committed participants in reverse order on a declared abort. -/
   | «saga-compensation»
   /-- Cooperating commands hold authority from the subject read through receipt publication. -/
@@ -75,7 +79,9 @@ inductive Capability where
 
 /-- The ordered logical query profile shared by standalone and embedded queries. -/
 def Query.requirements (plan : Query.Node a r) : List Capability :=
-  [.«catalog-query», .«ordered-bags», .«checked-i64»] ++ (if plan.hasPage then [.pagination] else [])
+  [.«catalog-query», .«ordered-bags», .«checked-i64»] ++ (if plan.anyOperator (· matches .page ..) then [.pagination] else []) ++
+    (if plan.anyOperator (· matches .join ..) then [.«projected-joins»] else []) ++
+    (if plan.anyOperator (· matches .sumOver ..) then [.«relational-windows»] else [])
 
 /-- Storage requirement shared by the application manifest and resource witnesses. -/
 def repositoryCapability : Repository → Capability
@@ -118,7 +124,7 @@ def Application.Definition.requirements (d : Application.Definition) : List Capa
   for endpoint in d.endpoints do
     match endpoint with
     | .jsonLines .. => tags := tags.insert .«json-lines»
-    | .correction .. | .streamGet .. => tags := tags.insert .http
+    | .grouped .. | .correction .. | .streamGet .. => tags := tags.insert .http
     | .materialized .. => tags := (tags.insert .http).insert .«point-reads»
     | .view .. => tags := ((tags.insert .http).insert .«http-view»).insert .navigation
     | .transaction .. => tags := (tags.insert .http).insert .«http-transaction»

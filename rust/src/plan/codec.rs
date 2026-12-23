@@ -106,8 +106,12 @@ pub(crate) enum Capability {
     Pagination,
     #[serde(rename = "point-reads")]
     PointReads,
+    #[serde(rename = "projected-joins")]
+    ProjectedJoins,
     #[serde(rename = "refinements")]
     Refinements,
+    #[serde(rename = "relational-windows")]
+    RelationalWindows,
     #[serde(rename = "saga-compensation")]
     SagaCompensation,
     #[serde(rename = "serialized-commands")]
@@ -145,7 +149,9 @@ impl TryFrom<String> for Capability {
             "ordered-bags" => Ok(Self::OrderedBags),
             "pagination" => Ok(Self::Pagination),
             "point-reads" => Ok(Self::PointReads),
+            "projected-joins" => Ok(Self::ProjectedJoins),
             "refinements" => Ok(Self::Refinements),
+            "relational-windows" => Ok(Self::RelationalWindows),
             "saga-compensation" => Ok(Self::SagaCompensation),
             "serialized-commands" => Ok(Self::SerializedCommands),
             "transitions" => Ok(Self::Transitions),
@@ -583,6 +589,14 @@ pub(crate) enum Node<F, S> {
     Filter(Box<Self>, Expr<F>),
     #[serde(rename = "group")]
     Group(Box<Self>, Vec<(String, Expr<F>)>, Vec<(String, Measure<F>)>),
+    #[serde(rename = "join")]
+    Join(
+        Box<Self>,
+        Box<Self>,
+        Expr<F>,
+        Vec<(String, Expr<F>)>,
+        Option<Vec<(String, Expr<F>)>>,
+    ),
     #[serde(rename = "leftJoin")]
     LeftJoin(
         String,
@@ -598,6 +612,8 @@ pub(crate) enum Node<F, S> {
     Project(Box<Self>, Vec<(String, Expr<F>)>),
     #[serde(rename = "scan")]
     Scan(S),
+    #[serde(rename = "sumOver")]
+    SumOver(String, Box<Self>, F, Vec<PageColumn<F>>, Vec<PageColumn<F>>),
 }
 
 #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -3258,6 +3274,11 @@ pub(in crate::plan) mod placement {
         },
         #[serde(rename = "project")]
         Project { requires: Vec<Feature> },
+        #[serde(rename = "projectedJoin")]
+        ProjectedJoin {
+            fallback: bool,
+            requires: Vec<Feature>,
+        },
         #[serde(rename = "scalarOrCardinalityError")]
         ScalarOrCardinalityError { requires: Vec<Feature> },
         #[serde(rename = "scan")]
@@ -3267,6 +3288,8 @@ pub(in crate::plan) mod placement {
             schema: String,
             partition: String,
         },
+        #[serde(rename = "windowSum")]
+        WindowSum { ordered: bool },
     }
 
     #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -4241,6 +4264,8 @@ pub(crate) mod runtime {
         Empty(String),
         #[serde(rename = "invalidPage")]
         InvalidPage(String),
+        #[serde(rename = "invalidWindow")]
+        InvalidWindow(String),
         #[serde(rename = "overflow")]
         Overflow(String),
     }
@@ -4402,7 +4427,7 @@ pub(crate) mod realization {
 pub(crate) mod infra {
     pub(crate) use super::Isolation;
     use super::{
-        Capability, ComputationSpec, EnumSchema, Expr, Read, Shape, Target, ViewPolicy,
+        Capability, ComputationSpec, EnumSchema, Expr, Read, Selector, Shape, Target, ViewPolicy,
         realization::{Feature, Offer},
     };
     use serde::{Deserialize, Serialize};
@@ -4936,6 +4961,26 @@ pub(crate) mod infra {
 
     #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
     #[serde(deny_unknown_fields)]
+    pub(crate) struct GroupPolicy {
+        pub(crate) name: String,
+        pub(crate) path: String,
+        pub(crate) key: Vec<String>,
+        pub(crate) descending: Vec<String>,
+        pub(crate) visible: Vec<String>,
+        pub(crate) header: Vec<(String, Selector)>,
+        pub(crate) collection: String,
+        #[serde(rename = "orderBy")]
+        pub(crate) order_by: Vec<String>,
+        pub(crate) columns: Vec<(String, Selector)>,
+        pub(crate) take: u64,
+        #[serde(rename = "maxRows")]
+        pub(crate) max_rows: u64,
+        #[serde(rename = "maxBytes")]
+        pub(crate) max_bytes: u64,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
     pub(crate) struct Correction {
         pub(crate) name: String,
         pub(crate) base: String,
@@ -5442,6 +5487,13 @@ pub(crate) mod infra {
             deserialize_with = "crate::plan::model::present"
         )]
         pub(crate) corrections: Option<Vec<Correction>>,
+        #[serde(rename = "groupedReads")]
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::plan::model::present"
+        )]
+        pub(crate) grouped_reads: Option<Vec<(GroupPolicy, F)>>,
         #[serde(
             default,
             skip_serializing_if = "Option::is_none",

@@ -41,11 +41,15 @@ structure PageColumn (F : Type) where
   boundary? : Option F := none
   deriving BEq, Lean.ToJson
 
-/-- Replace typed field witnesses with their exact segments and check the window. -/
-def Page.resolve (page : Page (PageKey r a)) : Except String (Page (PageColumn (List String))) := do
-  let keys : List (PageColumn (List String)) := page.orderBy.map fun
+/-- Resolve the same typed order witnesses for pages and sums. -/
+def orderColumns (ks : List (PageKey r a)) : List (PageColumn (List String)) :=
+  ks.map fun
     | .number f d b => ⟨f.segments, d, b.map (·.segments)⟩
     | .string f d b => ⟨f.segments, d, b.map (·.segments)⟩
+
+/-- Replace typed field witnesses with their exact segments and check the window. -/
+def Page.resolve (page : Page (PageKey r a)) : Except String (Page (PageColumn (List String))) := do
+  let keys := orderColumns page.orderBy
   let fields := keys.map (·.field)
   if keys.isEmpty || fields.eraseDups != fields then throw "expected distinct page keys"
   if page.limit == 0 || page.limit >= 2^31 || page.offset >= 2^31 then throw "invalid page bounds"
@@ -60,7 +64,8 @@ private def ordinal (s : String) : List Nat :=
     let n := c.toNat
     if n >= 0xE000 && n < 0x10000 then 0x110000 + n else n
 
-private def compareKeys (x : Record r) (right : Record r ⊕ Record a) :
+/-- Compare one row with another row or an exclusive parameter boundary. -/
+def compareKeys (x : Record r) (right : Record r ⊕ Record a) :
     List (PageKey r a) → Ordering
   | [] => .eq
   | k :: ks =>

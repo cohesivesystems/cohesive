@@ -76,7 +76,7 @@ pub(crate) fn validate<'a>(
 }
 
 // Both keyed and snapshot reads observe the same logical value during backfill.
-fn read_column(t: &ReadTable, name: &str) -> Expr {
+pub(super) fn read_column(t: &ReadTable, name: &str) -> Expr {
     let whole = col("s", name);
     match &t.scaled {
         Some(scale) if scale.field == name => col("s", &scale.precise).coalesce(
