@@ -67,25 +67,33 @@ require a signing key. See [relational pagination](../lean/design/Storage.md#rel
 for ordered windows and placement limits. For live PostgreSQL data, see
 [ranked picking](../lean/design/Storage.md#read-a-ranked-page-from-live-tables).
 
-To compute a complete relation or ordered prefix per text key without an HTTP
+To compute a complete relation or ordered prefix per typed key without an HTTP
 route, use [keyed materializations](../lean/design/Storage.md#materialize-a-relation-per-key).
 With the databases feature, run `cohesive keyed Examples/Keyed.lean /tmp/open-lines.cohesive`
 from `lean/`. Use `KeyedEvaluator::bind` for a standalone artifact or
 `PostgresDeployment::bind_keyed` for a deployment. Both accept evidence from
 the snapshot provider. The existing `PageSchedule` can drive either evaluator.
+For a deployment with [several publications](../lean/design/Storage.md#typed-keys-and-multiple-publications),
+use `bind_materialization(id, revision, observed, online)` on the same deployment
+for each result. Call `project_key(partition, json!({"site":"X", "rank":7}), rows)`
+with the exact named arguments. A `PageSource<serde_json::Value>` and its
+`PageWriter` can pass that object through the shared scheduler. The default
+key type remains `String` for existing adapters.
+
 Run the adapter conformance test after `lake build` in `lean/` with
 `cargo test --locked --features databases --test keyed -- --ignored` in `rust/`.
 
 To repeat the [worker restart test](src/host/postgres/cutover.rs), use a
 fresh **disposable** PostgreSQL 17 database and Elasticsearch 9.0.3 instance.
-It creates tables and an index, writes a document, restarts without a router
-and moves the last order between keys. Set `KEYED_POSTGRES` to the database
+It creates tables and three indexes, restarts without a router, holds one
+publication lease across a move, checks independent progress and disables
+one capture trigger to verify restart refusal. Set `KEYED_POSTGRES` to the database
 URL and `KEYED_ELASTIC_PORT` to the loopback port. From `rust/` run
 
 ```sh
 export KEYED_WORKER="$(mktemp)"
 (cd ../lean && lake env lean Tests/Keyed.lean) |
-  jq -c 'select(.infrastructure.pagePublication.computation.target.id == "warehouse/all-eligible")' > "$KEYED_WORKER"
+  jq -c 'select(.infrastructure.keyedPublications != null)' > "$KEYED_WORKER"
 cargo test --locked --features databases --lib live_keyed_worker -- --ignored
 ```
 

@@ -125,7 +125,7 @@ mod tests;
 /// The embedding service controls the named methods exposed to callers.
 pub struct PostgresApplication {
     app: Application,
-    cutover: Option<cutover::Publication>,
+    cutover: Vec<cutover::Publication>,
     stream_workers: std::sync::OnceLock<Vec<Worker>>,
     backfill_worker: std::sync::OnceLock<Worker>,
     publication_worker: std::sync::OnceLock<Vec<Worker>>,
@@ -208,7 +208,7 @@ impl PostgresApplication {
         let commit = deployment.as_ref().map_or("on", Binding::commit);
         let pool = Self::postgres_pool(url, commit)?;
         Ok(Self {
-            cutover: None,
+            cutover: Vec::new(),
             stream_workers: Default::default(),
             backfill_worker: Default::default(),
             publication_worker: Default::default(),
@@ -260,6 +260,34 @@ impl PostgresApplication {
             }
             if let Some(plan) = &i.page_publication {
                 pin["pagePublication"] = json!(plan);
+            }
+            if let Some(plans) = &i.keyed_publications {
+                pin["keyedPublications"] = json!(plans);
+                pin["keyedSources"] = json!(
+                    binding
+                        .keyed
+                        .iter()
+                        .zip(plans)
+                        .map(|((_, evaluator), plan)| {
+                            let mut sources = std::collections::BTreeSet::new();
+                            for id in evaluator.query.source_ids() {
+                                let entry = match i
+                                    .read_tables
+                                    .iter()
+                                    .flatten()
+                                    .find(|t| t.subject.id() == id)
+                                {
+                                    Some(t) => {
+                                        ("public", t.table.as_str(), t.subject == plan.subject)
+                                    }
+                                    None => ("cohesive", "entities", false),
+                                };
+                                sources.insert(entry);
+                            }
+                            sources
+                        })
+                        .collect::<Vec<_>>()
+                );
             }
             // Preserve the original update trigger ordinals independently of
             // event subscriptions, which are captured by the receipt writer.
@@ -462,8 +490,13 @@ impl PostgresApplication {
         .execute(&mut *tx)
         .await
         .map_err(database)?;
-        if self.cutover.is_some() {
-            sqlx::raw_sql(include_str!("postgres/cutover.sql"))
+        if !self.cutover.is_empty() {
+            let install = if self.cutover[0].scope.is_some() {
+                include_str!("postgres/keyed.sql")
+            } else {
+                include_str!("postgres/cutover.sql")
+            };
+            sqlx::raw_sql(install)
                 .execute(&mut *tx)
                 .await
                 .map_err(database)?;

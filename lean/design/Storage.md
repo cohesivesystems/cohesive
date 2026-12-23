@@ -579,7 +579,7 @@ rows. Large repeated buckets can still exhaust it.
 ## Materialize a relation per key
 
 A [keyed materialization](../Cohesive/Relations/Keyed.lean) gives a query result
-its own identity and revision. For each text argument in the current partition,
+its own identity and revision. For each argument record in the current partition,
 replace the complete previous value. An empty array clears a retired key.
 The [picking example](../Examples/Cutover.lean) defines two different results
 over the same eligibility rule.
@@ -629,6 +629,73 @@ The control route defers initial activation until an operator requests it.
 The operator route and the GET are independent. Existing `publishPages` and
 `exportPage` artifacts resolve their route once at admission.
 
+### Typed keys and multiple publications
+
+The query parameter record is the key schema. Its fields can be text, signed
+integers, Booleans or declared enums. The partition comes separately from the
+deployment. In [Picking.workers](../Examples/Cutover.lean), location and priority
+identify a bucket of orders. Several assignments may have the same key.
+
+```lean
+def byRank := relation db fun p : (shape { site : text, rank : integer }) => {
+  from a in Assignment where a.location == p.site && a.priority == p.rank
+  select { orderId := a.order_id }
+}
+
+def atSite := CatalogQuery.mk "warehouse/at-site" 1 location% byRank
+def siteOrders := KeyedMaterialization.rows "warehouse/site-orders" 1 atSite
+
+def perSite := publishBy siteOrders Assignment
+  (projection fun a => { rank := a.priority site := a.location })
+  "search" "warehouse-site-orders"
+```
+
+The key projection supplies one stored column per parameter. The compiler
+matches labels by name and puts fields in query declaration order. It rejects
+omitted, extra or mistyped fields, implicit partition or synthetic identity
+fields, nested navigation and scaled columns. This is the enumeration domain.
+The query still defines which rows belong to a result.
+
+Register the query definitions once in the application. Use the following
+infrastructure field for one or more independently maintained results.
+
+```lean
+keyedPublications? := some [
+  perSite, perPriority,
+  publishKeyed allEligible Assignment (path% location) "search" "warehouse-eligible"]
+```
+
+The compiler sorts publications by logical ID and checks distinct IDs, aliases,
+controls and readers. Several publications can share a connection. The [current host limit](../Cohesive/Deployment.lean)
+is 32 publications per coordinator to bound dedicated PostgreSQL sessions and
+workers. Each publication owns a generation, advisory lock, retained keys,
+epoch, checkpoint and key budget. A slow publication can fall behind while
+the others advance. There is no atomic cutover across aliases. A shared
+source write can still contend with the final checkpoint fences.
+
+[PostgreSQL capture](../../rust/src/host/postgres/keyed.sql) enrolls baseline
+and new keys with one projection. Retained old keys allow empty replacements
+after moves, deletions and truncation. Committed changes to watched tables
+invalidate the publication's whole bounded key set. This includes the shared
+entity ledger when the catalog uses local entities. The existing selective
+single-text profile uses `pagePublication?` and `incrementalPages?`. Mixing
+that strategy with `keyedPublications?` fails admission. Selective tuple
+invalidation needs a proof covering every key component and both row images.
+
+Each key must fit PostgreSQL's B-tree index entry limit after encoding.
+Keep projected columns non-null and enforce their types in the writer schema.
+The retained key budget defaults to 64 per publication and can be raised to
+1,024. Exceeding it blocks that worker's progress until the deployment is
+repaired. Removing a live row does not remove its retained key.
+
+For `publishBy`, Elasticsearch stores the argument object in `key` and the
+complete array in `items` by default. The document ID is the lowercase SHA-256
+of the compact JSON object with sorted parameter names, using Rust's JSON
+encoding. Names and scalar types remain distinct. The original `publishKeyed`
+binding retains text IDs and can serve an ordered view over a GET. Projected
+keys support the worker and snapshot interfaces. There is no composite GET
+encoding yet.
+
 ### Relation to C# per-input materializations
 
 The [C# definition](../../src/Cohesive.Storage/Materialization/Authoring/PerInputMaterialization.cs)
@@ -640,8 +707,10 @@ changes can invalidate both old and new owners. Retained keys permit an
 empty replacement after the last member moves. A versioned write may be
 retried after a lost acknowledgement. The checkpoint fence still applies.
 
-C# allows generic input and result types. This profile supports one text
-parameter and one publication per coordinator. The current Elasticsearch
+C# allows generic input and result types. Its PostgreSQL adapter currently
+expects a text key and isolates control state in a schema per target. The
+Rust worker uses rows scoped by the pinned publication order, checks the
+retained owners and validates trigger arguments before restart. The Elasticsearch
 adapter stores an array per key and restricts ordered views to bounded, flat
 arrays. The key enrollment limit includes retired keys. The deployment pin
 still covers the program and physical binding, including optional routes.

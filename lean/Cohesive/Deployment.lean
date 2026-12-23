@@ -29,6 +29,9 @@ def partitionLimit : Nat := 8
 /-- Maximum retained polling identities per host, including completed operations. -/
 def admissionLimit : Nat := 100000
 
+/-- Bound the sessions and workers reserved by one keyed coordinator. -/
+def keyedPublicationLimit : Nat := 32
+
 /-- Commit acknowledgment requested from each PostgreSQL session. -/
 inductive Durability where
   /-- Require local WAL flush before acknowledging a commit. -/
@@ -208,9 +211,11 @@ structure PagePublication (K : Type := KeyedMaterialization) where
   computation? : Option K
   /-- Exact source contract enumerating the input keys. -/
   subject : IR.Ref
-  /-- Stored direct text field of that source. Also the document key label. -/
+  /-- Document key label. Also the stored column for a single text binding. -/
   column : String
-  /-- Label for the ordered collection in the published document. -/
+  /-- Parameter to stored column, in query parameter order after linking. -/
+  keyFields? : Option (List (String × String)) := none
+  /-- Label for the result array in the published document. -/
   items : String
   /-- Operator-supplied Elasticsearch loopback resource name. -/
   connection : String
@@ -225,7 +230,7 @@ structure PagePublication (K : Type := KeyedMaterialization) where
 /-- Tie key enumeration to a declared entity and a typed scalar selector. -/
 def publishPages (endpoint : String) (entity : Entity s) (key : Path s.shape text)
     (connection alias control : String) (items := "items") (maxKeys := 64) : PagePublication :=
-  ⟨some endpoint, none, ⟨entity.id, entity.revision⟩, key.directName.getD "", items,
+  ⟨some endpoint, none, ⟨entity.id, entity.revision⟩, key.directName.getD "", none, items,
     connection, alias, some control, maxKeys⟩
 
 /-- Store a complete result per source key. The optional endpoint must project
@@ -233,7 +238,18 @@ the exact registered query with the same fields, ordering, prefix and budgets. -
 def publishKeyed (computation : KeyedMaterialization) (entity : Entity s) (key : Path s.shape text)
     (connection alias : String) (items := "items") (maxKeys := 64)
     (serve : Option String := none) (control : Option String := none) : PagePublication :=
-  ⟨serve, some computation, ⟨entity.id, entity.revision⟩, key.directName.getD "", items,
+  ⟨serve, some computation, ⟨entity.id, entity.revision⟩, key.directName.getD "", none, items,
+    connection, alias, control, maxKeys⟩
+
+/-- Enumerate typed query arguments from direct columns of a stored source.
+The projection labels are parameter names. Declaration order is immaterial. -/
+def publishBy (computation : KeyedMaterialization) (entity : Entity s)
+    (key : RecordProjection s.shape) (connection alias : String)
+    (items := "items") (maxKeys := 64) (control : Option String := none) : PagePublication :=
+  let fields := key.fields.map fun f =>
+    let path := IR.Selector.lower f.source
+    (f.label, match path.steps, path.leaf with | [], [name] => name | _, _ => "")
+  ⟨none, some computation, ⟨entity.id, entity.revision⟩, "key", some fields, items,
     connection, alias, control, maxKeys⟩
 
 /-- An existing PostgreSQL subscriber already translates source events to
@@ -316,6 +332,8 @@ structure Infrastructure (P : Type := Storage.Binding) (I : Type := Storage.Impo
   backfill? : Option B := none
   /-- Optional online cutover of one bounded collection view to Elasticsearch. -/
   pagePublication? : Option (PagePublication K) := none
+  /-- Independently checkpointed publications, sorted by logical ID during lowering. -/
+  keyedPublications? : Option (List (PagePublication K)) := none
   /-- At most one external capture authority per source. -/
   outboxes? : Option (List (SourceBinding Outbox)) := none
   /-- Independently replayable occurrence collections. -/
@@ -726,8 +744,11 @@ structure DeploymentSpec (M : Type) where
 
 -- Private consumers let the normal linker check the exact query contract
 -- without inventing a public endpoint for a worker-only deployment.
+private def Deployment.publications (d : Deployment) :=
+  d.infrastructure.pagePublication?.toList ++ d.infrastructure.keyedPublications?.getD []
+
 private def Deployment.privateQueries (d : Deployment) : List Handler :=
-  match d.infrastructure.pagePublication?.bind (·.computation?) with
+  d.publications.flatMap fun p => match p.computation? with
   | some (.rows _ _ q _) => [.catalog q]
   | some (.ordered _ _ view _) => [.catalog view.query]
   | none => []
@@ -755,7 +776,20 @@ private def PagePublication.lower (p : PagePublication) (linked : IR.Application
   if let some policy := projection then
     unless policy.parent.isNone && policy.take?.isSome && policy.columns.all (·.2.steps.isEmpty) do
       throw "expected bounded flat array view"
-  return ({ p with computation? := plan.map Prod.fst }, query)
+  let params ← query.keyLayout
+  let keyFields? ← match p.keyFields? with
+    | none => do
+      unless params.length == 1 && params.all (·.2 == .text) do
+        throw "use publishBy for typed or composite keys"
+      pure none
+    | some fields => do
+      unless p.endpoint?.isNone && p.column == "key" && fields.length == params.length do
+        throw "expected one projected column per parameter and no text reader"
+      let ordered ← params.mapM fun (name, _) => do
+        let some (_, column) := fields.find? (·.1 == name) | throw s!"missing key parameter {name}"
+        return (name, column)
+      pure (some ordered)
+  return ({ p with computation? := plan.map Prod.fst, keyFields? }, query)
 
 /-- Project checked decisions into the existing host profile. Explicit and
 inherited coordinator placements share the same transaction and journal. -/
@@ -803,12 +837,18 @@ private def Deployment.prepare (d : Deployment) : Except String (DeploymentSpec 
     let p := inbox.config
     unless [p.poll, p.table, p.key].all validName && tables.any (·.subject == inbox.subject) do
       throw s!"{p.table}: invalid page inbox binding"
-  let mut pagePublication? := none
+  let grouped := d.infrastructure.keyedPublications?.isSome
+  if grouped && (d.infrastructure.pagePublication?.isSome || d.publications.isEmpty ||
+      d.publications.length > keyedPublicationLimit || d.publications.any (·.computation?.isNone)) then
+    throw s!"expected 1 to {keyedPublicationLimit} named publications without a singleton binding"
+  if !grouped && d.publications.any (·.keyFields?.isSome) then
+    throw "use keyedPublications for projected keys"
+  let mut lowered : Array (PagePublication IR.KeyedPlan) := #[]
   let mut streamGets := []
   if d.infrastructure.incrementalPages?.isSome && d.infrastructure.pagePublication?.isNone then
     throw "incremental refresh requires page publication"
   if d.infrastructure.streamStores?.isSome && views.isEmpty then throw "empty stream store list"
-  if d.infrastructure.pagePublication?.isSome || !stores.isEmpty ||
+  if !d.publications.isEmpty || !stores.isEmpty ||
       d.application.apis.any (fun api => api.endpoints.any (· matches .streamGet ..)) then
     let linked ← d.application.lowerChecking d.privateQueries
     unless d.infrastructure.coordinator?.any (·.durability == .synchronous) &&
@@ -836,7 +876,7 @@ private def Deployment.prepare (d : Deployment) : Except String (DeploymentSpec 
       if let .streamGet name path required := endpoint then
         unless views.any (·.view == required) do throw s!"{name}: missing matching stream store"
         streamGets := MaterializedGet.mk name path required.target :: streamGets
-    if let some p := d.infrastructure.pagePublication? then
+    for p in d.publications do
       unless d.infrastructure.resources.all (·.name != p.connection) &&
           Get.validPartition p.connection && Get.validPartition p.alias && p.alias == p.alias.toLower &&
           p.alias.utf8ByteSize <= 200 && p.alias.toList.head?.any Char.isAlphanum &&
@@ -846,7 +886,23 @@ private def Deployment.prepare (d : Deployment) : Except String (DeploymentSpec 
       if let some path := d.infrastructure.incrementalPages?.bind (·.control?) then
         paths := paths ++ [path ++ "/pause", path ++ "/resume"]
       let (publication, q) ← p.lower linked
-      pagePublication? := some publication
+      for prior in lowered do
+        if prior.alias == publication.alias ||
+           prior.computation?.map (·.target.id) == publication.computation?.map (·.target.id) ||
+           (prior.endpoint?.isSome && prior.endpoint? == publication.endpoint?) then
+          throw s!"duplicate materialization, alias or reader for {publication.alias}"
+      lowered := lowered.push publication
+      let some src := q.definition.sources.find? (·.id == p.subject.id)
+        | throw "missing enumeration source"
+      let .declared ref identity partition := src.subject | throw "expected stored publication source"
+      let (columns, _) ← (Wire.fields false src.schema.shape).run {}
+      let params ← q.keyLayout
+      let fields := (publication.keyFields?.getD []).map Prod.snd
+      for ((name, kind), col) in params.zip (if fields.isEmpty then [p.column] else fields) do
+        unless ref == p.subject && col != identity && col != partition &&
+            columns.contains (col, kind) && !(d.infrastructure.readTables?.getD []).any
+              (fun t => t.subject == ref && t.scaled?.any (·.field == col)) do
+          throw s!"{p.alias}: invalid stored key column {col} for {name}"
       for inbox in inboxes do
         unless q.definition.sources.any (fun source => match source.subject with
             | .declared target .. => target == inbox.subject
@@ -899,9 +955,6 @@ private def Deployment.prepare (d : Deployment) : Except String (DeploymentSpec 
                   !scale.precise.contains '\x00' && !fields.any (·.1 == scale.precise) &&
                   columns.any (fun (n,k) => n == scale.field && (k matches .integer)) do
                 throw s!"invalid scaled read for {s.id}"
-            if let some p := d.infrastructure.pagePublication? then
-              if p.subject == ref && !columns.any (fun (n, k) => n == p.column && (k matches .text)) then
-                throw "expected direct stored text publication key"
             for store in stores do
               let .updates stream := store.view.stream | continue
               if stream.subject == ref then
@@ -987,8 +1040,12 @@ private def Deployment.prepare (d : Deployment) : Except String (DeploymentSpec 
   -- batch requires one transaction for both references and writes.
   if imports.any (·.mode != .seed) && routes.any (fun (_, r) => r matches .cosmos _) then
     throw "insert, upsert and invoke require a single PostgreSQL authority"
+  let ordered := lowered.toList.mergeSort fun a b =>
+    (a.computation?.map (·.target.id)).getD "" ≤ (b.computation?.map (·.target.id)).getD ""
   let infra := { d.infrastructure with
-    placements, imports, backfill?, pagePublication?, materializations := materializations.toList }
+    pagePublication? := if grouped then none else ordered.head?
+    keyedPublications? := if grouped then some ordered else none
+    placements, imports, backfill?, materializations := materializations.toList }
   let participant ← d.participant?.mapM fun b => do
     let some primary := infra.coordinator? | throw "participant.wrongAuthority"
     unless primary.durability == .synchronous && routes.all (fun (_,r) => r matches .postgres _) do

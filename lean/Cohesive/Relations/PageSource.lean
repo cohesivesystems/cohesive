@@ -40,7 +40,7 @@ def pageRequirements (pages incremental scaled online : Bool) : List PageSourceG
 def Deployment.pageSourceNeeds (d : Deployment) (onlineConversion := false) :
     List PageSourceGuarantee :=
   let infra := d.infrastructure
-  pageRequirements infra.pagePublication?.isSome infra.incrementalPages?.isSome
+  pageRequirements (infra.pagePublication?.isSome || infra.keyedPublications?.isSome) infra.incrementalPages?.isSome
     ((infra.readTables?.getD []).any (·.scaled?.isSome)) onlineConversion
 
 /-- Diagnostic only. A declaration cannot attest to its own live database. -/

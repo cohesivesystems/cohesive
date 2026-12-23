@@ -8,7 +8,7 @@ use super::{
     Application, Binding, Json, PostgresApplication, Result, Worker, database, infra, json,
 };
 use crate::plan::publication::PagePublication;
-use crate::plan::{application::overlaps, query::tables::stored_text, valid_id};
+use crate::plan::{application::overlaps, query::tables::validate_keys, valid_id};
 use crate::{PageBatch, PageCommit, PageSchedule};
 use sqlx::{Connection, PgConnection};
 
@@ -20,15 +20,15 @@ use std::{
     time::Duration,
 };
 
-// Two-int advisory keys are disjoint from the bigint entity locks. This
-// database owns one publication. All page publishers and pause controls
-// must use the same gate, including across independent host processes.
+// Two-int advisory keys are disjoint from bigint entity locks. The original
+// singleton and pause controls share the base gate. Named publications use
+// separate gates derived from their pinned slots across processes.
 const PAGE_GATE: (i32, i32) = (i32::from_be_bytes(*b"COHE"), i32::from_be_bytes(*b"PAGE"));
 
-async fn claim_publisher(db: &mut PgConnection) -> Result<bool> {
+async fn claim_publisher(db: &mut PgConnection, gate: i32) -> Result<bool> {
     sqlx::query_scalar("SELECT pg_try_advisory_lock($1,$2)")
         .bind(PAGE_GATE.0)
-        .bind(PAGE_GATE.1)
+        .bind(gate)
         .fetch_one(db)
         .await
         .map_err(database)
@@ -58,6 +58,7 @@ pub(super) async fn begin_control(
 
 pub(super) struct Publication {
     pub(super) plan: PagePublication,
+    pub(super) scope: Option<i32>,
     port: u16,
     index: OnceLock<String>,
     active: AtomicBool,
@@ -67,62 +68,96 @@ pub(super) struct Publication {
 
 pub(super) fn validate(app: &Application, b: &mut Binding) -> Result<()> {
     let i = &b.infrastructure;
-    let Some(p) = &i.page_publication else {
-        return Ok(());
-    };
-    if !b.local_capture()
-        || i.resources
-            .iter()
-            .any(|r| matches!(r, infra::Resource::Projection(db) if db.connection == p.connection))
-        || !valid_id(&p.connection)
-        || b.primary.connection == p.connection
-        || !valid_id(&p.alias)
-        || !p.alias.as_bytes()[0].is_ascii_alphanumeric()
-        || p.alias.len() > 200
-        || p.alias.bytes().any(|c| c.is_ascii_uppercase())
-        || p.items.is_empty()
-        || p.items == p.column
-        || !(1..=1024).contains(&p.max_keys)
-    {
-        return Err("invalid page publication resource, labels or bound".into());
+    let grouped = i.keyed_publications.is_some();
+    if i.keyed_publications.as_ref().is_some_and(|list| {
+        !(1..=infra::KEYED_PUBLICATION_LIMIT).contains(&list.len())
+            || i.page_publication.is_some()
+            || i.incremental_pages.is_some()
+    }) {
+        return Err(
+            "invalid publication count or incompatible singleton or selective capture".into(),
+        );
     }
-    if p.control.is_none() && p.computation.is_none() {
-        return Err("legacy publication requires control".into());
-    }
-    if let Some(path) = &p.control
-        && (!path
-            .strip_prefix('/')
-            .is_some_and(|s| s.split('/').all(valid_id))
-            || app.routes.iter().any(|r| overlaps(&r.path, path, true))
-            || b.backfill
+    let mut prior = None;
+    let mut labels = std::collections::BTreeSet::new();
+    for p in i.pages() {
+        if grouped {
+            let id = p
+                .computation
                 .as_ref()
-                .is_some_and(|job| job.paths.iter().any(|r| overlaps(r, path, true))))
-    {
-        return Err("invalid or overlapping publication route".into());
-    }
-    let (operation, keyed) = crate::KeyedEvaluator::link(app, p)?;
-    let q = &keyed.query;
-    if !stored_text(q, &p.subject, &p.column)
-        || !i
+                .ok_or("missing named materialization")?
+                .target
+                .id();
+            if prior.is_some_and(|last| last >= id) {
+                return Err("expected distinct materializations in canonical order".into());
+            }
+            prior = Some(id);
+        } else if p.key_fields.is_some() {
+            return Err("projected keys require keyedPublications".into());
+        }
+        if !labels.insert(("alias", &p.alias))
+            || p.endpoint
+                .as_ref()
+                .is_some_and(|v| !labels.insert(("reader", v)))
+            || p.control
+                .as_ref()
+                .is_some_and(|v| !labels.insert(("control", v)))
+        {
+            return Err("duplicate publication alias, reader or control".into());
+        }
+        if !b.local_capture()
+            || i.resources.iter().any(
+                |r| matches!(r, infra::Resource::Projection(db) if db.connection == p.connection),
+            )
+            || !valid_id(&p.connection)
+            || b.primary.connection == p.connection
+            || !valid_id(&p.alias)
+            || !p.alias.as_bytes()[0].is_ascii_alphanumeric()
+            || p.alias.len() > 200
+            || p.alias.bytes().any(|c| c.is_ascii_uppercase())
+            || p.items.is_empty()
+            || p.items == p.column
+            || !(1..=1024).contains(&p.max_keys)
+        {
+            return Err("invalid page publication resource, labels or bound".into());
+        }
+        if p.control.is_none() && p.computation.is_none() {
+            return Err("legacy publication requires control".into());
+        }
+        if let Some(path) = &p.control
+            && (!path
+                .strip_prefix('/')
+                .is_some_and(|s| s.split('/').all(valid_id))
+                || app.routes.iter().any(|r| overlaps(&r.path, path, true))
+                || b.backfill
+                    .as_ref()
+                    .is_some_and(|job| job.paths.iter().any(|r| overlaps(r, path, true))))
+        {
+            return Err("invalid or overlapping publication route".into());
+        }
+        let (operation, keyed) = crate::KeyedEvaluator::link(app, p)?;
+        let q = &keyed.query;
+        let table = i
             .read_tables
             .iter()
             .flatten()
-            .any(|t| t.subject == p.subject)
-    {
-        return Err("expected a stored text key on a publication query input".into());
-    }
-    if let Some(pages) = &i.incremental_pages {
-        // The fallback impact map also covers unrelated read tables. Only a
-        // real input of this query may delegate its invalidation to an inbox.
-        for inbox in pages.inboxes.iter().flatten() {
-            if !q.has_source(&inbox.subject) {
-                return Err("page inbox requires a publication query input".into());
+            .find(|t| t.subject == p.subject)
+            .ok_or("missing publication source table")?;
+        validate_keys(q, p, table)?;
+        if let Some(pages) = &i.incremental_pages {
+            // The fallback impact map also covers unrelated read tables. Only a
+            // real input of this query may delegate its invalidation to an inbox.
+            for inbox in pages.inboxes.iter().flatten() {
+                if !q.has_source(&inbox.subject) {
+                    return Err("page inbox requires a publication query input".into());
+                }
             }
+            b.entity_impact =
+                Some(q.entity_impact(p, i.read_tables.as_deref().unwrap_or_default()));
+            b.page_impact = Some(q.page_impact(p, i.read_tables.as_deref().unwrap_or_default()));
         }
-        b.entity_impact = Some(q.entity_impact(p, i.read_tables.as_deref().unwrap_or_default()));
-        b.page_impact = Some(q.page_impact(p, i.read_tables.as_deref().unwrap_or_default()));
+        b.keyed.push((operation, keyed));
     }
-    b.keyed = Some((operation, keyed));
     Ok(())
 }
 
@@ -192,8 +227,9 @@ pub(super) fn capture_sql(app: &Application, binding: &Binding) -> Result<String
 }
 
 impl Publication {
-    pub(super) fn new(port: u16, plan: PagePublication) -> Self {
+    pub(super) fn new(port: u16, plan: PagePublication, scope: Option<i32>) -> Self {
         Self {
+            scope,
             port,
             index: OnceLock::new(),
             plan,
@@ -201,6 +237,14 @@ impl Publication {
             worker: OnceLock::new(),
             session: Default::default(),
         }
+    }
+
+    fn gate(&self) -> i32 {
+        PAGE_GATE.1 + self.scope.map_or(0, |slot| slot + 1)
+    }
+
+    fn slot(&self) -> usize {
+        self.scope.unwrap_or_default() as usize
     }
 
     fn index(&self) -> &str {
@@ -214,9 +258,10 @@ impl Publication {
     }
 
     pub(super) async fn begin(&self, host: &PostgresApplication) -> Result<()> {
-        sqlx::query(
-            "INSERT INTO cohesive.page_publication(singleton) VALUES(true) ON CONFLICT DO NOTHING",
-        )
+        match self.scope {
+            Some(slot) => sqlx::query("UPDATE cohesive.keyed_state SET published=0 WHERE slot=$1 AND published IS NULL").bind(slot),
+            None => sqlx::query("INSERT INTO cohesive.page_publication(singleton) VALUES(true) ON CONFLICT DO NOTHING"),
+        }
         .execute(&host.pool)
         .await
         .map_err(database)?;
@@ -226,10 +271,11 @@ impl Publication {
     /// Recover the reader before opening the listener. A missing index after
     /// activation is an error, never permission to serve the source again.
     pub(super) async fn start(&self, host: &Arc<PostgresApplication>) -> Result<()> {
-        let (active, generation): (bool, String) = sqlx::query_as(
-            "SELECT EXISTS(SELECT FROM cohesive.page_publication WHERE published>0),
-             generation::text FROM cohesive.page_epoch",
-        )
+        let (active, generation): (bool, String) = match self.scope {
+            Some(slot) => sqlx::query_as("SELECT COALESCE(published>0,false),generation::text FROM cohesive.keyed_state WHERE slot=$1").bind(slot),
+            None => sqlx::query_as("SELECT EXISTS(SELECT FROM cohesive.page_publication WHERE published>0),
+                generation::text FROM cohesive.page_epoch"),
+        }
         .fetch_one(&host.pool)
         .await
         .map_err(database)?;
@@ -250,10 +296,11 @@ impl Publication {
         }
         self.worker.get_or_init(|| {
             let weak = Arc::downgrade(host);
+            let slot = self.slot();
             Worker(tokio::spawn(async move {
                 while let Some(host) = weak.upgrade() {
-                    if let Err(reason) = Self::tick(host).await {
-                        eprintln!("page publication retry: {reason}");
+                    if let Err(reason) = Self::tick(host, slot).await {
+                        eprintln!("publication slot {slot} retry: {reason}");
                     }
                     tokio::time::sleep(Duration::from_millis(100)).await;
                 }
@@ -262,13 +309,13 @@ impl Publication {
         Ok(())
     }
 
-    async fn tick(host: Arc<PostgresApplication>) -> Result<()> {
+    async fn tick(host: Arc<PostgresApplication>, slot: usize) -> Result<()> {
         host.poll_inboxes().await?;
         PageSchedule::one()
             .run(move || {
                 let host = Arc::clone(&host);
                 async move {
-                    let publication = host.cutover.as_ref().ok_or("missing page publication")?;
+                    let publication = host.cutover.get(slot).ok_or("missing page publication")?;
                     // Keep this session out of the general pool. On cancellation or any
                     // failed attempt, drop the socket and its session lock together.
                     let mut slot = publication.session.lock().await;
@@ -303,13 +350,13 @@ impl Publication {
         }
         // Serialize publishers separately from writers. Each complete page
         // uses one catalog snapshot. A concurrent commit invalidates this pass.
-        let Some((published, epoch)) = sqlx::query_as::<_, (i64, i64)>(
-            "SELECT published,epoch FROM cohesive.page_publication p CROSS JOIN cohesive.page_epoch
-             FOR UPDATE OF p SKIP LOCKED",
-        )
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(database)?
+        let claim = match self.scope {
+            Some(slot) => sqlx::query_as::<_, (i64,i64)>("SELECT published,epoch FROM cohesive.keyed_state
+                WHERE slot=$1 AND published IS NOT NULL FOR UPDATE SKIP LOCKED").bind(slot),
+            None => sqlx::query_as("SELECT published,epoch FROM cohesive.page_publication p CROSS JOIN cohesive.page_epoch
+                FOR UPDATE OF p SKIP LOCKED"),
+        };
+        let Some((published, epoch)) = claim.fetch_optional(&mut *tx).await.map_err(database)?
         else {
             tx.commit().await.map_err(database)?;
             return Ok(None);
@@ -323,14 +370,20 @@ impl Publication {
         }
         // Hand off from the admission row to the session gate before
         // releasing either row lock. Never wait here against a pause.
-        if !claim_publisher(&mut tx).await? {
+        if !claim_publisher(&mut tx, self.gate()).await? {
             tx.commit().await.map_err(database)?;
             return Ok(None);
         }
         // Count even clean and retired keys against the deployment budget.
         // The initial publication and broad invalidations still visit all keys.
         let limit = self.plan.max_keys as i64 + 1;
-        let keys: Vec<(String, bool)> = if selective {
+        let keys: Vec<(String, bool)> = if let Some(slot) = self.scope {
+            sqlx::query_as(
+                "SELECT key,true FROM cohesive.keyed_inputs WHERE slot=$1 ORDER BY key LIMIT $2",
+            )
+            .bind(slot)
+            .bind(limit)
+        } else if selective {
             sqlx::query_as(
                 "SELECT key, $2::bigint=0 OR full_since>$2 OR dirty>$2 FROM cohesive.page_keys
                  CROSS JOIN cohesive.page_epoch ORDER BY key LIMIT $1",
@@ -347,7 +400,7 @@ impl Publication {
         let (operation, keyed) = host
             .deployment
             .as_ref()
-            .and_then(|b| b.keyed.as_ref())
+            .and_then(|b| b.keyed.get(self.slot()))
             .ok_or("missing keyed computation")?;
         let attempt: i64 = sqlx::query_scalar("SELECT nextval('cohesive.page_attempt')")
             .fetch_one(&mut *tx)
@@ -371,7 +424,15 @@ impl Publication {
                         .acquire_rows_in(
                             *operation,
                             &keyed.query,
-                            crate::KeyedEvaluator::arguments(key),
+                            if self.plan.key_fields.is_some() {
+                                keyed.key_row(
+                                    host.partition(),
+                                    serde_json::from_str(&key)
+                                        .map_err(|e| format!("invalid stored key: {e}"))?,
+                                )?
+                            } else {
+                                crate::KeyedEvaluator::arguments(key)
+                            },
                             Some(&mut *session),
                         )
                         .await?;
@@ -384,19 +445,33 @@ impl Publication {
                 |session| async move {
                     let mut tx = session.begin().await.map_err(database)?;
                     // Hold the closing fence through initial alias promotion and checkpoint.
-                    let now: i64 =
-                        sqlx::query_scalar("SELECT epoch FROM cohesive.page_epoch FOR UPDATE")
-                            .fetch_one(&mut *tx)
-                            .await
-                            .map_err(database)?;
+                    let now: i64 = match self.scope {
+                        Some(slot) => sqlx::query_scalar(
+                            "SELECT epoch FROM cohesive.keyed_state WHERE slot=$1 FOR UPDATE",
+                        )
+                        .bind(slot),
+                        None => {
+                            sqlx::query_scalar("SELECT epoch FROM cohesive.page_epoch FOR UPDATE")
+                        }
+                    }
+                    .fetch_one(&mut *tx)
+                    .await
+                    .map_err(database)?;
                     Ok((now == epoch).then_some(tx))
                 },
                 |mut tx| async move {
-                    sqlx::query("UPDATE cohesive.page_publication SET published=$1")
+                    match self.scope {
+                        Some(slot) => sqlx::query(
+                            "UPDATE cohesive.keyed_state SET published=$1 WHERE slot=$2",
+                        )
                         .bind(epoch)
-                        .execute(&mut *tx)
-                        .await
-                        .map_err(database)?;
+                        .bind(slot),
+                        None => sqlx::query("UPDATE cohesive.page_publication SET published=$1")
+                            .bind(epoch),
+                    }
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(database)?;
                     tx.commit().await.map_err(database)?;
                     self.active.store(true, Ordering::Release);
                     Ok(())
@@ -405,7 +480,7 @@ impl Publication {
             .await?;
         let released: bool = sqlx::query_scalar("SELECT pg_advisory_unlock($1,$2)")
             .bind(PAGE_GATE.0)
-            .bind(PAGE_GATE.1)
+            .bind(self.gate())
             .fetch_one(db)
             .await
             .map_err(database)?;
@@ -417,15 +492,33 @@ impl Publication {
 }
 
 impl PostgresApplication {
-    /// Start or resume keyed publication without mounting a router. Repeated
-    /// calls reuse this host's worker. Drop the host to release the worker.
+    /// Start or resume all keyed publications without mounting a router, including
+    /// those with explicit controls. Repeated calls reuse each worker. Drop the
+    /// host to release the workers. A retry may follow a partially successful start.
     /// # Errors
     /// Fails on absent publication, incompatible installation or storage failure.
     pub async fn start_keyed(self: &Arc<Self>) -> Result<()> {
-        let publication = self.cutover.as_ref().ok_or("missing keyed publication")?;
+        if self.cutover.is_empty() {
+            return Err("missing keyed publication".into());
+        }
         self.verify().await?;
-        publication.start(self).await?;
-        publication.begin(self).await
+        self.start_publications().await?;
+        for publication in &self.cutover {
+            if publication.plan.control.is_some() {
+                publication.begin(self).await?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) async fn start_publications(self: &Arc<Self>) -> Result<()> {
+        for publication in &self.cutover {
+            publication.start(self).await?;
+            if publication.plan.control.is_none() {
+                publication.begin(self).await?;
+            }
+        }
+        Ok(())
     }
 
     /// Refuse startup after a source table has been replaced without
@@ -434,9 +527,19 @@ impl PostgresApplication {
         &self,
         tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     ) -> Result<()> {
-        let Some(target) = &self.cutover else {
+        let Some(target) = self.cutover.first() else {
             return Ok(());
         };
+        if target.scope.is_some() {
+            let valid: bool = sqlx::query_scalar(include_str!("verify_keyed.sql"))
+                .fetch_one(&mut **tx)
+                .await
+                .map_err(database)?;
+            if !valid {
+                return Err("invalid keyed capture or retained owner".into());
+            }
+            return Ok(());
+        }
         let tables = self
             .deployment
             .as_ref()
@@ -566,7 +669,7 @@ async fn live_page_gate() {
         .fetch_one(&mut *admission)
         .await
         .unwrap();
-    assert!(claim_publisher(&mut admission).await.unwrap());
+    assert!(claim_publisher(&mut admission, PAGE_GATE.1).await.unwrap());
     admission.commit().await.unwrap();
 
     // During remote delivery the publisher is idle outside a transaction.
@@ -577,7 +680,7 @@ async fn live_page_gate() {
             .await
             .unwrap();
     assert!(idle);
-    assert!(!claim_publisher(&mut peer).await.unwrap());
+    assert!(!claim_publisher(&mut peer, PAGE_GATE.1).await.unwrap());
     // A delivery longer than the SQL timeout must not fail the control or
     // monopolize the single connection while the publisher has the gate.
     let options = super::postgres_options(&url)
@@ -606,9 +709,9 @@ async fn live_page_gate() {
         .await
         .unwrap()
         .unwrap();
-    assert!(!claim_publisher(&mut peer).await.unwrap());
+    assert!(!claim_publisher(&mut peer, PAGE_GATE.1).await.unwrap());
     pause.commit().await.unwrap();
-    assert!(claim_publisher(&mut peer).await.unwrap());
+    assert!(claim_publisher(&mut peer, PAGE_GATE.1).await.unwrap());
 }
 
 #[tokio::test]
@@ -635,8 +738,7 @@ async fn live_keyed_worker() -> Result<()> {
          INSERT INTO public.picking_stock VALUES ('X','sku',1),('Y','sku',1);"
     ).execute(&host.pool).await.map_err(database)?;
     host.initialize_json(br#"{"orders":[{"id":"a","status":"Packed","held":false,"remaining":1,"released":0,"cancelledQuantity":0}],"inventory":[],"reservations":[]}"#).await?;
-    async fn expect(host: &PostgresApplication, key: &str, expected: Json) -> Result<()> {
-        let sink = host.cutover.as_ref().unwrap();
+    async fn expect(sink: &Publication, key: &str, expected: Json) -> Result<()> {
         tokio::time::timeout(Duration::from_secs(20), async {
             loop {
                 if sink.active() && sink.read(key).await.as_ref() == Ok(&expected) {
@@ -650,7 +752,24 @@ async fn live_keyed_worker() -> Result<()> {
     }
     let rows = json!([{"orderId":"a","priority":7}]);
     host.start_keyed().await?;
-    expect(&host, "X", rows.clone()).await?;
+    expect(&host.cutover[0], "X", rows.clone()).await?;
+    let old = r#"{"rank":7,"site":"X"}"#;
+    let new = r#"{"site":"Y","rank":7}"#;
+    let key = r#"{"rank":7}"#;
+    let ticket = json!([{"orderId":"a"}]);
+    let mut lease = PgConnection::connect(&url).await.map_err(database)?;
+    if let [_, priority, site] = host.cutover.as_slice() {
+        expect(priority, key, json!([{"orderId":"a","location":"X"}])).await?;
+        expect(site, old, ticket.clone()).await?;
+        // Only the composite publication stalls. Other consumers must be
+        // able to checkpoint the move even while this lease is held.
+        sqlx::query("SELECT pg_advisory_lock($1,$2)")
+            .bind(PAGE_GATE.0)
+            .bind(site.gate())
+            .execute(&mut lease)
+            .await
+            .map_err(database)?;
+    }
     drop(host);
     let restarted = connect()?;
     sqlx::query("UPDATE public.picking_assignment SET location='Y'")
@@ -658,6 +777,21 @@ async fn live_keyed_worker() -> Result<()> {
         .await
         .map_err(database)?;
     restarted.start_keyed().await?;
-    expect(&restarted, "Y", rows).await?;
-    expect(&restarted, "X", json!([])).await
+    expect(&restarted.cutover[0], "Y", rows).await?;
+    expect(&restarted.cutover[0], "X", json!([])).await?;
+    if let [_, priority, site] = restarted.cutover.as_slice() {
+        expect(priority, key, json!([{"orderId":"a","location":"Y"}])).await?;
+        assert_eq!(site.read(old).await?, ticket);
+        drop(lease);
+        expect(site, new, ticket).await?;
+        expect(site, old, json!([])).await?;
+        sqlx::query(
+            "ALTER TABLE public.picking_assignment DISABLE TRIGGER cohesive_keyed_enroll_2",
+        )
+        .execute(&restarted.pool)
+        .await
+        .map_err(database)?;
+        assert!(restarted.verify().await.is_err());
+    }
+    Ok(())
 }

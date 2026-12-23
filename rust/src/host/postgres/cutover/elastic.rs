@@ -46,8 +46,22 @@ impl Publication {
         Err(format!("Elasticsearch index creation failed ({status})"))
     }
 
+    // Preserve the projected record in _source. Only the physical _id needs
+    // a bounded, path-safe representation. Legacy text IDs stay unchanged.
+    fn document_key(&self, key: &str) -> Result<(String, Json)> {
+        if self.plan.key_fields.is_some() {
+            let fields: std::collections::BTreeMap<String, Json> =
+                serde_json::from_str(key).map_err(|e| format!("invalid publication key: {e}"))?;
+            let compact = serde_json::to_string(&fields).map_err(|e| e.to_string())?;
+            Ok((crate::plan::fingerprint(&compact), json!(fields)))
+        } else {
+            check_key(key)?;
+            Ok((key.to_owned(), Json::String(key.to_owned())))
+        }
+    }
+
     pub(in crate::host::postgres) async fn read(&self, key: &str) -> Result<Json> {
-        check_key(key)?;
+        let (key, expected) = self.document_key(key)?;
         let path = format!("/{}/_doc/{key}", self.plan.alias);
         let (status, mut value) = self.send("GET", &path, None).await?;
         if value["_index"] == self.index() && value["_id"] == key {
@@ -55,7 +69,9 @@ impl Publication {
                 404 if value["found"] == false && value.get("error").is_none() => {
                     return Ok(json!([]));
                 }
-                200 if value["found"] == true && value["_source"][&self.plan.column] == key => {
+                200 if value["found"] == true
+                    && value["_source"][&self.plan.column] == expected =>
+                {
                     return value["_source"]
                         .get_mut(&self.plan.items)
                         .map(Json::take)
@@ -103,10 +119,10 @@ impl crate::PageDestination for Publication {
     async fn replace_batch(&self, pages: Vec<(String, Json)>, version: i64) -> Result<()> {
         let mut buffer = Vec::new();
         let mut keys = Vec::new();
-        for (key, items) in pages {
-            check_key(&key)?;
+        for (raw, items) in pages {
+            let (key, field) = self.document_key(&raw)?;
             let action = json!({"index":{"_id":key,"version":version,"version_type":"external"}});
-            let doc = json!({(&self.plan.column):key,(&self.plan.items):items});
+            let doc = json!({(&self.plan.column):field,(&self.plan.items):items});
             let line = format!("{action}\n{doc}\n");
             if !keys.is_empty() && (buffer.len() + line.len() > BULK_BYTES || keys.len() == 32) {
                 self.flush(std::mem::take(&mut buffer), &keys, version)
@@ -114,7 +130,7 @@ impl crate::PageDestination for Publication {
                 keys.clear();
             }
             if line.len() > BULK_BYTES {
-                self.replace(&key, doc[&self.plan.items].clone(), version)
+                self.replace(&raw, doc[&self.plan.items].clone(), version)
                     .await?;
             } else {
                 keys.push(key);
@@ -128,8 +144,8 @@ impl crate::PageDestination for Publication {
     }
 
     async fn replace(&self, key: &str, items: Json, version: i64) -> Result<()> {
-        check_key(key)?;
-        let body = json!({(&self.plan.column):key,(&self.plan.items):items});
+        let (key, field) = self.document_key(key)?;
+        let body = json!({(&self.plan.column):field,(&self.plan.items):items});
         let path = format!(
             "/{}/_doc/{key}?version_type=external&version={version}",
             self.index()

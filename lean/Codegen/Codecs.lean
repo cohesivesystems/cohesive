@@ -664,6 +664,7 @@ private def infraModule : MetaM String := do
     "pub(crate) const PAGE_PROFILE: &str = " ++ reprStr Cohesive.Infra.pageProfile ++ ";\n" ++
     "pub(crate) const SCALED_DEPLOYMENT: &str = " ++ reprStr Cohesive.Infra.scaledDeploymentProfile ++ ";\n" ++
     "pub(crate) const PARTITION_LIMIT: usize = " ++ toString Cohesive.Infra.partitionLimit ++ ";\n" ++
+    "pub(crate) const KEYED_PUBLICATION_LIMIT: usize = " ++ toString Cohesive.Infra.keyedPublicationLimit ++ ";\n" ++
     "pub(crate) const ADMISSION_LIMIT: u64 = " ++ toString Cohesive.Infra.admissionLimit ++ ";\n" ++
     "pub(crate) const PROFILE: &str = " ++ reprStr Cohesive.Infra.postgresProfile ++ ";\n" ++
     "pub(crate) const RULES: &str = " ++ reprStr (toJson Cohesive.Infra.postgres).compress ++ ";\n" ++

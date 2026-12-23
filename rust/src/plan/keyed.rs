@@ -30,11 +30,20 @@ enum Output {
 impl KeyedEvaluator {
     fn prepare(query: Arc<QueryPlan>, plan: &KeyedPlan) -> Check<Self> {
         check_target(&plan.target)?;
-        if plan.target.id.trim_ascii().is_empty() || query.target != plan.query {
+        if plan.target.id.trim_ascii().is_empty()
+            || plan.target.id.contains('\0')
+            || query.target != plan.query
+        {
             return Err("invalid materialization identity or query reference".into());
         }
-        if !matches!(query.params.0.as_slice(), [(_, Kind::Text)]) {
-            return Err("keyed computation requires exactly one text parameter".into());
+        if query.params.0.is_empty()
+            || !query
+                .params
+                .0
+                .iter()
+                .all(|(_, k)| matches!(k, Kind::Text | Kind::Flag | Kind::Integer | Kind::Enum(_)))
+        {
+            return Err("expected a nonempty key of scalar query parameters".into());
         }
         let output = match &plan.result {
             KeyedResult::Rows(0, _) | KeyedResult::Rows(_, 0) => {
@@ -44,11 +53,9 @@ impl KeyedEvaluator {
                 max_rows: *rows,
                 max_bytes: *bytes,
             },
-            KeyedResult::Ordered(policy) => Output::Ordered(Arc::new(View::prepare(
-                &query.params,
-                &query.result,
-                policy.clone(),
-            )?)),
+            KeyedResult::Ordered(policy) => {
+                Output::Ordered(Arc::new(View::projector(&query.result, policy.clone())?))
+            }
         };
         Ok(Self {
             query,
@@ -125,8 +132,20 @@ impl KeyedEvaluator {
         self.target.as_ref().map(|t| (t.id.as_str(), t.revision))
     }
 
+    pub(crate) fn text_key(&self) -> bool {
+        matches!(self.query.params.0.as_slice(), [(_, Kind::Text)])
+    }
+
     pub(crate) fn arguments(key: String) -> Row {
         vec![Value::Text(key)]
+    }
+
+    // The catalog argument decoder owns field names, enum membership and i64 bounds.
+    pub(crate) fn key_row(&self, partition: &str, key: Json) -> Check<Row> {
+        let Json::Object(fields) = key else {
+            return Err("expected named key arguments".into());
+        };
+        self.query.arguments(partition, fields)
     }
 
     /// Return the complete value and its byte budget. The destination

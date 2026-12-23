@@ -67,13 +67,7 @@ impl PostgresApplication {
                 .get_or_try_init(|| super::admission::Dispatcher::start(self))
                 .await?;
         }
-        if let Some(publication) = &self.cutover {
-            if publication.plan.control.is_some() {
-                publication.start(self).await?;
-            } else {
-                self.start_keyed().await?;
-            }
-        }
+        self.start_publications().await?;
         self.start_publication()?;
         self.start_backfill();
         self.start_streams();
@@ -85,8 +79,10 @@ impl PostgresApplication {
         let Action::Catalog(query) = &self.app.ops[operation].action else {
             return Err("expected catalog view".into());
         };
-        let projected = if let Some(target) = &self.cutover
-            && target.plan.endpoint.as_deref() == Some(route.name.as_str())
+        let projected = if let Some(target) = self
+            .cutover
+            .iter()
+            .find(|p| p.plan.endpoint.as_deref() == Some(route.name.as_str()))
             && target.active()
         {
             let body = target.read(&key).await?;
@@ -250,12 +246,12 @@ async fn request(
     headers: HeaderMap,
     bytes: std::result::Result<Bytes, BytesRejection>,
 ) -> Response {
+    let publication = host
+        .cutover
+        .iter()
+        .find(|p| p.plan.control.as_deref() == Some(uri.path()));
     if let Some(binding) = &host.deployment
-        && (binding.controls.contains_key(uri.path())
-            || host
-                .cutover
-                .as_ref()
-                .is_some_and(|p| p.plan.control.as_deref() == Some(uri.path())))
+        && (binding.controls.contains_key(uri.path()) || publication.is_some())
     {
         let rev = &binding.fingerprint;
         if let Err(response) = http::check_revision(rev, &headers) {
@@ -288,7 +284,7 @@ async fn request(
                     problem(ProblemCode::RepositoryUnavailable)
                 }
             },
-            Ok(_) if let Some(target) = &host.cutover => match method {
+            Ok(_) if let Some(target) = publication => match method {
                 Method::GET => (
                     Status::OK,
                     json!({"state": if target.active() {"Active"} else {"Building"}}),

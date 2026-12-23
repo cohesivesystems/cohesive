@@ -36,4 +36,17 @@ private def unrelated := CatalogQuery.mk "warehouse/eligible" 1 location% site
 #guard !(let d := worker Remainder.deployment
          { d with application := { d.application with queries := [unrelated] } } : Deployment).assurance.isOk
 
+private def acceptsSet (plans : List PagePublication) : Bool :=
+  let d := workers Remainder.deployment
+  { d with infrastructure := { d.infrastructure with keyedPublications? := some plans } }.assurance.isOk
+
+#guard (workers Remainder.deployment).assurance.isOk
+#guard acceptsSet [perPriority, perSite]
+#guard !acceptsSet []
+#guard !acceptsSet [perPriority, perPriority]
+#guard !acceptsSet [perSite, { perPriority with alias := perSite.alias }]
+#guard !acceptsSet [{ perSite with keyFields? := some [("site", "location")] }]
+#guard !acceptsSet [{ perPriority with keyFields? := some [("rank", "location")] }]
+#guard !acceptsSet [{ perPriority with keyFields? := some [("rank", "partition")] }]
+
 end Picking
