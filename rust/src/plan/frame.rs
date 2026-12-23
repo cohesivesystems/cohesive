@@ -11,13 +11,13 @@ use super::strict;
 #[cfg(all(test, feature = "host"))]
 mod tests;
 
+use super::Fingerprint;
 use super::{
     Artifact, Catalog, Check, fingerprint,
     model::{EnumSchema, Target, enum_catalog},
 };
 use serde::Deserialize;
 use serde_json::{Value, json, value::RawValue};
-use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 
 /// Deployment identity covers the complete frame or the legacy model.
@@ -239,10 +239,9 @@ fn normalize(model: &mut Value, results: &[(Target, EnumSchema)]) -> Check<BTree
 // codec. String keys sort by UTF-8 bytes. Integers never pass through f64.
 pub(super) fn semantic_hash(domain: &[u8], mut value: Value) -> Check<String> {
     value.sort_all_objects();
-    let mut hash = Sha256::new();
-    hash.update(domain);
-    hash.update(serde_json::to_vec(&value).map_err(|e| e.to_string())?);
-    Ok(format!("{:x}", hash.finalize()))
+    let mut hash = Fingerprint::new(domain);
+    hash.json(&value)?;
+    Ok(hash.finish())
 }
 
 #[derive(Clone, Copy)]
