@@ -73,7 +73,7 @@ public sealed partial class PostgresPersistenceRegistration
             static (options, source, policy, token) => options.AdmitAsync(source, policy, token), ct).ConfigureAwait(false);
         var repo = new PostgresEntityOutboxRepository(ResolveRepository(ValueContract.FromShape(rule.Entity.Shape)), storage!);
         var store = await PostgresCommandStore.OpenReadersAsync(db, schema, table, scope, rule.Initialization,
-            repo, storage!, ct).ConfigureAwait(false);
+            repo, storage!, ct, publicationOwner: this).ConfigureAwait(false);
         publications.Add(rule.Transition.DefinitionId, new(rule, scope, storage!, store));
     }
 

@@ -8,6 +8,7 @@ using Cohesive.Processes.Compilation;
 using Cohesive.Processes.Execution;
 using Cohesive.Processes.Runtime;
 using Cohesive.Storage.Processes;
+using Cohesive.Transitions.Authoring;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
@@ -77,14 +78,15 @@ public sealed class PostgresProcessMonitor<TInput, TResult>
     }
 
     internal async Task<bool> DriveAsync(CompiledProcessPlan plan, DurableProcessRequests requests,
-        string subject, long sequence, int ordinal, EmissionId emission, Func<ValueTask<TInput>> project, CancellationToken ct)
+        string subject, long sequence, int ordinal, EmissionId emission, Func<ValueTask<(bool Ready, TInput Input)>> project, CancellationToken ct)
     {
         var context = OperationContext.Create(cancellationToken: ct);
         var instance = new ProcessInstanceId(emission.Value);
         var start = (await store.LoadAsync(context, instance).ConfigureAwait(false))?.Checkpoint.Start;
         if (start is null)
         {
-            var input = await project().ConfigureAwait(false);
+            var (ready, input) = await project().ConfigureAwait(false);
+            if (!ready) return false;
             var now = DateTimeOffset.UtcNow;
             var control = new ProcessControlCommandContext(new(emission.Value), new(emission.Value), instance,
                 new("subscription", source.AuthorityScope, "subscription/" + authority), now, plan.Document.Metadata.Provenance);
@@ -125,6 +127,20 @@ public sealed class PostgresProcessMonitor<TInput, TResult>
 
 public static partial class PostgresEventSubscriptions
 {
+    sealed class AdmissionReader(PostgresCommandStore store) : IProcessInputReader
+    {
+        public Func<string, CancellationToken, Task<T?>> Required<T>(DomainEntity<T> entity) where T : class
+        {
+            var storage = store.PublicationOwner ?? throw new InvalidOperationException(
+                "Entity input requires a publication bound through the same persistence registration.");
+            var partition = store.AuthorityScope.Tenant ?? throw new InvalidOperationException(
+                "Entity input requires a partition-scoped publication.");
+            var repository = storage.Repository(entity);
+            return (id, ct) => repository.TryGetEntity(OperationContext.Create(cancellationToken: ct), id,
+                new(partitionKey: partition));
+        }
+    }
+
     /// <summary>Run a durable request Process per matching event, in order per subject.
     /// Resolve the keyed PostgresProcessMonitor by subscription name for retained progress.</summary>
     public static IServiceCollection AddPostgresDurableProcessSubscription<TEntity, TFact, TInput, TResult>(
@@ -148,9 +164,10 @@ public static partial class PostgresEventSubscriptions
         return services.AddSingleton<IHostedService>(provider =>
         {
             var monitor = provider.GetRequiredKeyedService<PostgresProcessMonitor<TInput, TResult>>(subscription.Name);
+            var restore = reaction.Bind(new AdmissionReader(monitor.Source));
             PostgresCommandStore.DeliveryRoute[] Restore(string snapshot)
             {
-                var project = reaction.Restore(snapshot);
+                var project = restore(snapshot);
                 return [new(null, async (entry, first, ct) =>
                 {
                     for (var i = first; i < entry.Commit.Envelopes.Length; i++)

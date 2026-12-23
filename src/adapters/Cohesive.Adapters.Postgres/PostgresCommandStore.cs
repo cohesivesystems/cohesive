@@ -11,6 +11,7 @@ public sealed partial class PostgresCommandStore
 {
     readonly NpgsqlDataSource database;
     internal NpgsqlDataSource Database => database;
+    internal PostgresPersistenceRegistration? PublicationOwner { get; private init; }
     internal string CursorTable => positions;
     internal PostgresSchemaInitialization SchemaMode => initialization;
     readonly string positions;
@@ -63,7 +64,8 @@ public sealed partial class PostgresCommandStore
 
     internal static async Task<PostgresCommandStore> OpenReadersAsync(NpgsqlDataSource database, string schema,
         string table, Cohesive.Execution.InteractionAuthorityScope scope, PostgresSchemaInitialization initialization,
-        PostgresEntityOutboxRepository repository, PostgresEntityOutboxStorage outbox, CancellationToken cancellationToken)
+        PostgresEntityOutboxRepository repository, PostgresEntityOutboxStorage outbox, CancellationToken cancellationToken,
+        PostgresPersistenceRegistration? publicationOwner = null)
     {
         var positions = new SqlQualifiedTable(schema, table + "_delivery").ToSql(PostgresSqlDialect.Instance);
         var subscribers = new SqlQualifiedTable(schema, table + "_subscribers").ToSql(PostgresSqlDialect.Instance);
@@ -85,6 +87,7 @@ public sealed partial class PostgresCommandStore
                 [new(["subscriber", "subject"], PostgresCatalogSchema.PrimaryKey)], RequireDeterministicText: true)]);
         await catalog.ValidateAsync(database, PostgresSchemaInitialization.ValidateOnly, cancellationToken).ConfigureAwait(false);
         var policies = new SqlQualifiedTable(schema, table + "_policies").ToSql(PostgresSqlDialect.Instance);
-        return new(database, positions, subscribers, outbox, policies, initialization, scope, repository);
+        return new(database, positions, subscribers, outbox, policies, initialization, scope, repository)
+        { PublicationOwner = publicationOwner };
     }
 }

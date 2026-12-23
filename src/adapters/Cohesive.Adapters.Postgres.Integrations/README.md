@@ -575,3 +575,44 @@ can replay. Resolve `PostgresProcessMonitor<TInput,TResult>` keyed by subscriber
 name and call `ReadAsync(context, subject)` behind application authorization.
 It exposes the original input, current pending request contract and terminal
 outcome. Project only safe fields to clients.
+
+### Shared JSON operations and required inputs
+
+In an `IntegrationModel`, declare a group when operations share a request,
+response mapping, lookup path and recovery policy. Use one protocol per
+operation in the Process and call `Bind()` after all declarations.
+
+```csharp
+var api = DurableJson<Adjustment, Reply, Adjustment>(
+    client, "receipts", (input, reply) => input with { Token = reply.Token },
+    refused: r => r.Token == "Denied", retainFor: TimeSpan.FromDays(1));
+Hold = api.Operation("hold", r => !string.IsNullOrWhiteSpace(r.Token));
+Commit = api.Operation("commit", r => r.Token == "Committed", path: "v2/commit");
+Undo = api.Operation("undo", r => r.Token == "Undone");
+Requests = api.Bind();
+```
+
+Refusal is checked first on submission and lookup. Unexpected replies cannot
+authorize success or compensation. Each operation retains its name as the
+provider key suffix, even with a path override. The shared profile uses
+`receipt` and `refused` as terminal identities. Set `failure` to preserve
+a different refusal name. Providers with other protocol shapes can still
+use explicit `Request` and `DurableProcessRequests.Bind` declarations.
+
+```csharp
+var reaction = changed.Subscribe("adjustment").StartDurable(
+    process, gateway.Requests, rates,
+    required: domain.Accounts, key: fact => fact.AccountId,
+    input: (_, fact, account, pinned) =>
+        new Adjustment(account.Id, fact.Amount, pinned[account.Region], ""));
+services.AddPostgresDurableProcessSubscription(reaction, _ => storage.Publications(changed));
+```
+
+The publication's exact persistence registration owns both mappings and
+supplies the partition. A standalone command store or unregistered entity
+fails at binding. A missing row leaves that subject pending. The key
+selector and projection must be pure. A read observes admission-time state
+and is not atomic with either publication or Process initialization. Put
+event-time values in the event itself. After a start commits, replacement
+workers never re-read the row. The application remains responsible for
+access policy and keeping projection semantics stable for pending events.
