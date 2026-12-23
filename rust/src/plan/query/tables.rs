@@ -3,7 +3,8 @@
 //! separate backfill grant can authorize writes to these tables.
 use super::{Check, Kind, QueryPlan, impact::Impact};
 use crate::plan::infra::BackfillPlan;
-use crate::plan::infra::{Component, PagePublication, Placement};
+use crate::plan::infra::{Component, Placement};
+use crate::plan::publication::PagePublication;
 use crate::plan::{application::Application, infra::ReadTable};
 use crate::sql::Expr::{ClockTimestamp, Count, Number};
 use crate::sql::{

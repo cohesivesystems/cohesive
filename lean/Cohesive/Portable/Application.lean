@@ -1039,6 +1039,8 @@ inductive LimitSource where
   | api (name : String)
   /-- Local override on the named endpoint. -/
   | endpoint (name : String)
+  /-- Independent per-key result budget. -/
+  | materialization (name : String)
   deriving Inhabited, Repr, BEq
 
 private def LimitSource.describe : LimitSource → String
@@ -1046,6 +1048,7 @@ private def LimitSource.describe : LimitSource → String
   | .application => "application"
   | .api name => s!"API '{name}'"
   | .endpoint name => s!"endpoint '{name}'"
+  | .materialization name => s!"materialization '{name}'"
 
 /-- An effective budget with authoring provenance, available before encoding. -/
 structure EffectiveLimit where

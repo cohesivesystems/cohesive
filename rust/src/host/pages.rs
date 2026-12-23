@@ -1,22 +1,10 @@
 //! Page evaluation accepts a single trusted adapter profile, never artifact-supplied evidence.
 pub(crate) mod coordinator;
 pub(crate) mod external;
-use crate::{
-    Application,
-    plan::{
-        application::{Action, HttpBinding},
-        infra,
-        view::{Projected, View},
-    },
-};
+use crate::plan::publication::Stores;
+use crate::{Application, KeyedEvaluator, plan::infra};
 use PageSourceGuarantee::*;
 pub use infra::PageSourceGuarantee;
-type Spec = infra::Infrastructure<
-    infra::Placement,
-    infra::ImportPlan,
-    infra::BackfillPlan,
-    infra::MaterializedTable,
->;
 pub(crate) const POSTGRES: &[PageSourceGuarantee] = &[
     ConsistentPage,
     CommittedCapture,
@@ -28,7 +16,7 @@ pub(crate) const POSTGRES: &[PageSourceGuarantee] = &[
 ];
 
 pub(crate) fn admit(
-    spec: &Spec,
+    spec: &Stores,
     observed: &[PageSourceGuarantee],
     online: bool,
 ) -> Result<(), String> {
@@ -56,58 +44,68 @@ fn check(
         Err(format!("missing page source guarantees: {needs:?}"))
     }
 }
-/// The declared ordered page over a complete, partitioned adapter snapshot.
-pub struct PageEvaluator {
-    query: std::sync::Arc<crate::QueryPlan>,
-    view: Box<View>,
-}
-impl PageEvaluator {
-    /// Bind a verified incremental page to a single trusted source.
-    /// The adapter supplies the configured physical unit factor and live observations.
+impl KeyedEvaluator {
+    /// Bind a keyed query or a legacy page artifact to one trusted source.
+    /// Validate the adapter's physical scale and live guarantees before reading data.
     /// # Errors
-    /// Rejects profile, factor, capability or route mismatches before accepting rows.
+    /// Rejects profile, factor, capability, query or projection mismatches.
     pub fn bind(
         bytes: &[u8],
         factor: u64,
         observed: &[PageSourceGuarantee],
     ) -> Result<Self, String> {
-        use crate::plan::{Artifact, package_raw, strict::Exact};
-        let (_, raw) = Artifact::verified_parts(bytes)?;
-        let Exact(value) = serde_json::from_str(raw).map_err(|e| e.to_string())?;
-        let spec: infra::PageSpec<&serde_json::value::RawValue> =
-            serde_json::from_str(raw).map_err(|e| e.to_string())?;
-        if spec.profile != infra::PAGE_PROFILE || value != serde_json::json!(spec) {
-            return Err("invalid page profile".into());
-        }
-        if factor != spec.unit_factor
-            || factor == 0
-            || i64::try_from(factor).is_err()
-            || (spec.online && factor == 1)
-        {
-            return Err("incompatible page unit factor".into());
-        }
-        check(
-            infra::page_needs((true, true, factor != 1, spec.online)).to_vec(),
-            observed,
-        )?;
-        let app = Application::load(package_raw(spec.program)?.as_bytes())?;
-        Self::from_application(app, &spec.endpoint)
+        Self::decode(bytes, Some((factor, observed)))
     }
 
-    pub(super) fn from_application(app: Application, endpoint: &str) -> Result<Self, String> {
-        // Resolve the HTTP reference once at the artifact boundary.
-        // Keep only the prepared query and projector for subsequent snapshots.
-        let route = app
-            .routes
-            .into_iter()
-            .find(|r| r.name == endpoint)
-            .ok_or("missing page endpoint")?;
-        match (route.binding, &app.ops[route.operation].action) {
-            (HttpBinding::View(view), Action::Catalog(query)) if view.publishable() => Ok(Self {
-                query: std::sync::Arc::clone(query),
-                view,
-            }),
-            _ => Err("expected a bounded ordered catalog view".into()),
+    /// Check an export before publishing it. A live source must still call
+    /// [Self::bind] with its own evidence before evaluation.
+    /// # Errors
+    /// Rejects invalid envelopes, scales, query references and projections.
+    pub fn validate(bytes: &[u8]) -> Result<(), String> {
+        Self::decode(bytes, None).map(drop)
+    }
+
+    fn decode(bytes: &[u8], source: Option<(u64, &[PageSourceGuarantee])>) -> Result<Self, String> {
+        use crate::plan::{Artifact, package_raw, strict::Exact};
+        use serde_json::value::RawValue;
+        let (_, raw) = Artifact::verified_parts(bytes)?;
+        let Exact(value) = serde_json::from_str(raw).map_err(|e| e.to_string())?;
+        let admit = |factor, online| {
+            if factor == 0 || i64::try_from(factor).is_err() || (online && factor == 1) {
+                return Err("incompatible page unit factor".into());
+            }
+            let Some((observed_factor, observed)) = source else {
+                return Ok(());
+            };
+            if observed_factor != factor {
+                return Err("incompatible page unit factor".into());
+            }
+            check(
+                infra::page_needs((true, true, factor != 1, online)).to_vec(),
+                observed,
+            )
+        };
+        match value["profile"].as_str() {
+            Some(infra::KEYED_PROFILE) => {
+                let spec: infra::KeyedSpec<&RawValue> =
+                    serde_json::from_str(raw).map_err(|e| e.to_string())?;
+                if value != serde_json::json!(spec) {
+                    return Err("invalid keyed profile".into());
+                }
+                admit(spec.unit_factor, spec.online)?;
+                Self::standalone(spec.query.get(), &spec.computation)
+            }
+            Some(infra::PAGE_PROFILE) => {
+                let spec: infra::PageSpec<&RawValue> =
+                    serde_json::from_str(raw).map_err(|e| e.to_string())?;
+                if value != serde_json::json!(spec) {
+                    return Err("invalid page profile".into());
+                }
+                admit(spec.unit_factor, spec.online)?;
+                let app = Application::load(package_raw(spec.program)?.as_bytes())?;
+                Ok(Self::reader(&app, &spec.endpoint)?.1)
+            }
+            _ => Err("invalid keyed computation profile".into()),
         }
     }
 
@@ -120,7 +118,7 @@ impl PageEvaluator {
         key: String,
         rows: serde_json::Value,
     ) -> Result<serde_json::Value, String> {
-        let (q, view) = (&self.query, &self.view);
+        let q = &self.query;
         if partition.is_empty() || key.is_empty() {
             return Err("missing page identity".into());
         }
@@ -129,12 +127,15 @@ impl PageEvaluator {
             partition,
             serde_json::from_value(rows).map_err(|e| e.to_string())?,
         )?;
-        let Projected::Body(body) =
-            view.project(q.evaluate_rows(&view.arguments(key), &tables)?)?
-        else {
-            return Err("invalid page".into());
+        let (body, max_bytes) = self.result(q.evaluate_rows(&Self::arguments(key), &tables)?)?;
+        // Legacy snapshot-only artifacts measured unescaped JSON. New
+        // contracts use the same bound as publication and direct reads.
+        let encoded = if self.identity().is_some() {
+            super::encoding::web(&body)
+        } else {
+            serde_json::to_vec(&body).map_err(|e| e.to_string())?
         };
-        if serde_json::to_vec(&body).map_err(|e| e.to_string())?.len() as u64 > view.max_bytes {
+        if encoded.len() as u64 > max_bytes {
             return Err("oversized page".into());
         }
         Ok(body)
@@ -190,12 +191,12 @@ fn page_binding_fails_before_loading_an_incompatible_program() {
     let raw = serde_json::value::to_raw_value(&model).unwrap();
     let envelope = crate::plan::package_raw(&raw).unwrap();
     let reason = |factor| {
-        PageEvaluator::bind(envelope.as_bytes(), factor, POSTGRES)
+        KeyedEvaluator::bind(envelope.as_bytes(), factor, POSTGRES)
             .err()
             .unwrap()
     };
     assert!(reason(1).contains("unit factor"));
     assert!(reason(1000).contains("WriterIntent"));
     let altered = envelope.replace("picks", "other");
-    assert!(PageEvaluator::bind(altered.as_bytes(), 1000, POSTGRES).is_err());
+    assert!(KeyedEvaluator::bind(altered.as_bytes(), 1000, POSTGRES).is_err());
 }

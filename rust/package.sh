@@ -22,6 +22,7 @@ export PATH="$out/release:$PATH"
         done ;;
       tenderservice) cohesive protocol "$entry" "$out/$name.cohesive" ;;
       demandclassifier|runningdemand|windoweddemand) cohesive computation "$entry" "$out/$name.cohesive" ;;
+      keyed) cohesive keyed "$entry" "$out/$name.cohesive" ;;
       freighthttp) lake env lean --run "$entry" > "$out/freight-http.json" ;;
       durablepacking) cohesive build "$entry" "$out/$name.cohesive" ;;
       durable*|stockreview|atomic|batched|byscopesku|bysku|import|invoke|mixed|mixedsaga|receivers|remainder|saga|scoped|serialized)

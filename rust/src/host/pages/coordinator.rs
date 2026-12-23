@@ -1,6 +1,6 @@
 //! Finite work on page checkpoints. The authoritative checkpoint is the
 //! provider's atomic commit, never the process-local counters below.
-use super::PageEvaluator;
+use crate::KeyedEvaluator;
 use serde_json::Value;
 
 /// One consistent projection input with the exclusive right or revision
@@ -94,13 +94,13 @@ impl PageSchedule {
         }
     }
 
-    /// Evaluate every fresh snapshot with the admitted application. A failed
+    /// Evaluate every fresh snapshot with the admitted keyed computation. A failed
     /// evaluation drops the writer without acknowledging even an empty page.
     /// # Errors
     /// Stops on source, projection or commit errors, or exhausted retries.
     pub async fn publish<S: PageSource>(
         &self,
-        model: &PageEvaluator,
+        model: &KeyedEvaluator,
         source: &mut S,
     ) -> Result<PageProgress, S::Error> {
         self.run(async || {

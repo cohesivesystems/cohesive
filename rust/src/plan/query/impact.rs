@@ -2,7 +2,8 @@
 //! Follow slot provenance through lexical arguments, never field spellings.
 //! The caller retains a bounded full refresh for every unproven source.
 use super::{Expr, Node, Prepared, QueryPlan, access::direct_equality, wire::Path};
-use crate::plan::infra::{PagePublication, ReadTable};
+use crate::plan::infra::ReadTable;
+use crate::plan::publication::PagePublication;
 use serde::Serialize;
 use std::collections::BTreeMap;
 

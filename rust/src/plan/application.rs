@@ -91,7 +91,7 @@ pub(crate) struct WorkflowHttp {
 pub(crate) enum HttpBinding {
     Direct,
     Workflow(Arc<WorkflowHttp>),
-    View(Box<super::view::View>),
+    View(Arc<super::view::View>),
     // The execution program retains its own digest. These routes are pinned
     // to the deployment that introduced the physical reader.
     Materialized { index: usize, revision: String },
@@ -300,7 +300,7 @@ impl Application {
     /// Rejects digest mismatches, unsupported capabilities, invalid state,
     /// unresolved references and incompatible endpoint bindings.
     pub fn load(bytes: &[u8]) -> Check<Self> {
-        Self::admit(frame::decode(bytes)?)
+        Self::admit(frame::decode(bytes)?, None)
     }
 
     /// A standalone host has no admission ledger or startup dispatcher.
@@ -329,7 +329,7 @@ impl Application {
     pub fn inspect(bytes: &[u8]) -> Check<Json> {
         let mut decoded = frame::decode(bytes)?;
         let manifest = decoded.manifest.take();
-        let app = Self::admit(decoded)?;
+        let app = Self::admit(decoded, None)?;
         Ok(serde_json::json!({
             "revision": app.revision,
             "manifest": manifest,
@@ -345,7 +345,7 @@ impl Application {
     pub fn preview_data(bytes: &[u8]) -> Check<Json> {
         let decoded = frame::decode(bytes)?;
         let raw = decoded.model;
-        let app = Self::admit(decoded)?;
+        let app = Self::admit(decoded, None)?;
         if !app.requires_preview() {
             return Err("expected a decision endpoint".into());
         }
@@ -367,13 +367,19 @@ impl Application {
         }))
     }
 
-    fn admit(decoded: frame::Decoded<'_>) -> Check<Self> {
+    /// Only a linked deployment can consume a private program without endpoints.
+    #[cfg(feature = "databases")]
+    pub(crate) fn for_publication(bytes: &[u8], query: &Target) -> Check<Self> {
+        Self::admit(frame::decode(bytes)?, Some(query))
+    }
+
+    fn admit(decoded: frame::Decoded<'_>, private_query: Option<&Target>) -> Check<Self> {
         let spec = catalog(decoded.model)?;
         check_target(&spec.application)?;
         let queries = spec.queries.unwrap_or_default();
         if !valid_id(&spec.partition)
             || (spec.entities.is_empty() && queries.is_empty())
-            || spec.endpoints.is_empty()
+            || (spec.endpoints.is_empty() && private_query.is_none())
         {
             return Err("application requires a partition, roots or queries, and endpoints".into());
         }
@@ -617,6 +623,13 @@ impl Application {
                 }
             }
         }
+        #[cfg(feature = "databases")]
+        if let Some(query) = private_query {
+            let operation = linker.resolve(query.clone())?;
+            if !matches!(linker.ops[operation].action, Action::Catalog(_)) {
+                return Err("publication requires a catalog query".into());
+            }
+        }
         let mut routes: Vec<Route> = Vec::new();
         let mut lines = BTreeMap::new();
         for endpoint in spec.endpoints {
@@ -686,7 +699,7 @@ impl Application {
                             path,
                             operation,
                             get: true,
-                            binding: HttpBinding::View(Box::new(view)),
+                            binding: HttpBinding::View(Arc::new(view)),
                             statuses: vec![],
                             projection: Projection::Standard,
                             fixed: None,

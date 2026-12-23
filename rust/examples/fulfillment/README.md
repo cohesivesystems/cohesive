@@ -114,7 +114,7 @@ directly would lose the distinction between absence and an empty order.
   grouping belongs in the relation.
 * The [reference response limits](https://github.com/cohesivesystems/cohesive-evals/blob/2859341b0836965113c317177d35351e05facae5/cross-layer/order-fulfillment/conditions/cohesive/src/Fulfillment.Application/ReadResults.cs)
   apply independently to each final response. More than 1,000 items or
-  1,000,000 bytes of [compact web JSON](../../src/host/postgres/http/encoding.rs)
+  1,000,000 bytes of [compact web JSON](../../src/host/encoding.rs)
   gives 422 `ReadResultTooLarge`. The row limit counts
   all emitted collection elements, including any additional `[*]` maps.
   These are materialized response limits.

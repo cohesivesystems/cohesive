@@ -86,7 +86,7 @@ pub(super) fn link(app: &Application, b: &mut Binding) -> Result<()> {
             .is_some_and(|s| s.split('/').all(valid_id))
             || i.page_publication
                 .as_ref()
-                .is_some_and(|p| path == p.control)
+                .is_some_and(|p| p.control.as_ref() == Some(&path))
             || app.routes.iter().any(|r| overlaps(&r.path, &path, true))
             || b.backfill
                 .as_ref()

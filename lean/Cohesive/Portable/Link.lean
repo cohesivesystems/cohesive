@@ -800,6 +800,19 @@ private def viewFields (name : String) (p : RecordProjection row) (reserved : Li
   (p.checkLabels reserved).mapError fun reason => s!"{name}: {reason}"
   return p.fields.map fun field => (field.label, IR.Selector.lower field.source)
 
+/-- Resolve selectors, output labels and budgets once for both stored and live results. -/
+def OrderedView.lowerPolicy {query : CatalogQuery db params root} (projection : OrderedView query)
+    (name : String) (limits : ViewLimits EffectiveLimit) : Except String IR.Application.ViewPolicy := do
+    if projection.columns.fields.isEmpty then throw s!"{name}: empty item projection"
+    let parent ← projection.parent.mapM fun (label, fields) => do
+      if label.isEmpty then throw s!"{name}: empty view collection label"
+      return (label, ← viewFields name fields [label])
+    if projection.take?.any (fun n => n == 0 || n > limits.maxRows.value) then
+      throw s!"{name}: page size must be positive and fit the view limit"
+    return ⟨projection.collection.segments, projection.orderBy.segments,
+      ← viewFields name projection.columns, parent, limits.maxRows.value, limits.maxBytes.value,
+      projection.descending?.map (·.segments), projection.take?⟩
+
 /-- Resolve API scopes once, in declaration order. Keep one application-wide
 route namespace. Only the effective numeric limits cross the wire. -/
 private def Application.scopedEndpoints (app : Application) :
@@ -851,15 +864,7 @@ private def binding (table : Symbols) (limits : ViewLimits EffectiveLimit) : End
     let op ← handlerOperation table (.catalog projection.query) ()
     unless Get.validPartition name && Get.validPath path && !path.contains "//" do
       throw s!"{name}: expected one view ID in '{path}'"
-    if projection.columns.fields.isEmpty then throw s!"{name}: empty item projection"
-    let parent ← projection.parent.mapM fun (label, fields) => do
-      if label.isEmpty then throw s!"{name}: empty view collection label"
-      return (label, ← viewFields name fields [label])
-    if projection.take?.any (fun n => n == 0 || n > limits.maxRows.value) then
-      throw s!"{name}: page size must be positive and fit the view limit"
-    return .view name path op.target ⟨projection.collection.segments, projection.orderBy.segments,
-      ← viewFields name projection.columns, parent, limits.maxRows.value, limits.maxBytes.value,
-      projection.descending?.map (·.segments), projection.take?⟩
+    return .view name path op.target (← projection.lowerPolicy name limits)
   | .transaction name method path process responses query => do
     process.checkTransaction method responses
     unless Get.validPartition name && Get.validPath path && !path.contains "//" do
@@ -970,7 +975,7 @@ def Application.lowerChecking (app : Application) (privateRefs : List Handler) :
     Except String IR.Application.Definition := do
   let entries ← app.scopedEndpoints
   if app.id.isEmpty || app.revision == 0 || app.revision >= 2^53 ||
-      (app.entities.isEmpty && app.queries.isEmpty) || entries.isEmpty then
+      (app.entities.isEmpty && app.queries.isEmpty) || (entries.isEmpty && privateRefs.isEmpty) then
     throw "expected a named, versioned application with entities or queries and endpoints"
   if app.entities.isEmpty && app.repository.receipts then
     throw "state and receipt publication requires an entity"

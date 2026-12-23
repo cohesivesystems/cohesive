@@ -1030,7 +1030,7 @@ pub(crate) struct AdmissionPolicy {
     pub(in crate::plan) results: Vec<(String, Option<String>)>,
 }
 
-#[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(try_from = "String")]
 pub(crate) enum Traversal {
     #[serde(rename = "each")]
@@ -1052,14 +1052,14 @@ impl TryFrom<String> for Traversal {
     }
 }
 
-#[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Selector {
     pub(in crate::plan) steps: Vec<(Traversal, Vec<String>)>,
     pub(in crate::plan) leaf: Vec<String>,
 }
 
-#[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ViewPolicy {
     pub(in crate::plan) collection: Vec<String>,
@@ -4397,7 +4397,7 @@ pub(crate) mod realization {
 pub(crate) mod infra {
     pub(crate) use super::Isolation;
     use super::{
-        Capability, ComputationSpec, EnumSchema, Expr, Read, Shape, Target,
+        Capability, ComputationSpec, EnumSchema, Expr, Read, Shape, Target, ViewPolicy,
         realization::{Feature, Offer},
     };
     use serde::{Deserialize, Serialize};
@@ -4516,6 +4516,7 @@ pub(crate) mod infra {
     pub(crate) const FLOW_BATCH_LIMIT: u64 = 1024;
     pub(crate) const FLOW_DELAY_LIMIT: u64 = 60000;
     pub(crate) const DEPLOYMENT: &str = "postgres-serial/15";
+    pub(crate) const KEYED_PROFILE: &str = "cohesive/keyed-materialization@1";
     pub(crate) const PAGE_PROFILE: &str = "cohesive/incremental-page@1";
     pub(crate) const SCALED_DEPLOYMENT: &str = "postgres-serial/15+scaled-read/1";
     pub(crate) const PARTITION_LIMIT: usize = 8;
@@ -4974,15 +4975,60 @@ pub(crate) mod infra {
     }
 
     #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+    pub(crate) enum KeyedResult {
+        #[serde(rename = "ordered")]
+        Ordered(ViewPolicy),
+        #[serde(rename = "rows")]
+        Rows(u64, u64),
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
     #[serde(deny_unknown_fields)]
-    pub(crate) struct PagePublication {
-        pub(crate) endpoint: String,
+    pub(crate) struct KeyedPlan {
+        pub(crate) target: Target,
+        pub(crate) query: Target,
+        pub(crate) result: KeyedResult,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(bound(deserialize = "F: Deserialize<'de>"))]
+    #[serde(deny_unknown_fields)]
+    pub(crate) struct KeyedSpec<F> {
+        pub(crate) profile: String,
+        pub(crate) computation: KeyedPlan,
+        #[serde(rename = "unitFactor")]
+        pub(crate) unit_factor: u64,
+        pub(crate) online: bool,
+        pub(crate) query: F,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(bound(deserialize = "F: Deserialize<'de>"))]
+    #[serde(deny_unknown_fields)]
+    pub(crate) struct PagePublication<F> {
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::plan::model::present"
+        )]
+        pub(crate) endpoint: Option<String>,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::plan::model::present"
+        )]
+        pub(crate) computation: Option<F>,
         pub(crate) subject: Target,
         pub(crate) column: String,
         pub(crate) items: String,
         pub(crate) connection: String,
         pub(crate) alias: String,
-        pub(crate) control: String,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::plan::model::present"
+        )]
+        pub(crate) control: Option<String>,
         #[serde(rename = "maxKeys")]
         pub(crate) max_keys: u64,
     }
@@ -5266,10 +5312,10 @@ pub(crate) mod infra {
 
     #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
     #[serde(bound(
-        deserialize = "F: Deserialize<'de>, S: Deserialize<'de>, L: Deserialize<'de>, T: Deserialize<'de>"
+        deserialize = "F: Deserialize<'de>, S: Deserialize<'de>, L: Deserialize<'de>, T: Deserialize<'de>, K: Deserialize<'de>"
     ))]
     #[serde(deny_unknown_fields)]
-    pub(crate) struct Infrastructure<F, S, L, T> {
+    pub(crate) struct Infrastructure<F, S, L, T, K> {
         pub(crate) id: String,
         pub(crate) revision: u64,
         pub(crate) resources: Vec<Resource>,
@@ -5294,7 +5340,7 @@ pub(crate) mod infra {
             skip_serializing_if = "Option::is_none",
             deserialize_with = "crate::plan::model::present"
         )]
-        pub(crate) page_publication: Option<PagePublication>,
+        pub(crate) page_publication: Option<PagePublication<K>>,
         #[serde(
             default,
             skip_serializing_if = "Option::is_none",
@@ -5339,7 +5385,7 @@ pub(crate) mod infra {
     pub(crate) struct DeploymentSpec<F> {
         pub(crate) profile: String,
         pub(crate) infrastructure:
-            Infrastructure<Placement, ImportPlan, BackfillPlan, MaterializedTable>,
+            Infrastructure<Placement, ImportPlan, BackfillPlan, MaterializedTable, KeyedPlan>,
         pub(crate) witnesses: Vec<Witness>,
         pub(crate) publications: Vec<PublicationPlan>,
         #[serde(rename = "materializedGets")]

@@ -216,6 +216,9 @@ enum Cli {
     /// Export a deployment with infrastructure bindings.
     #[cfg(feature = "databases")]
     Deployment(Export),
+    /// Export a standalone keyed materialization for snapshot adapters.
+    #[cfg(feature = "databases")]
+    Keyed(Export),
     /// Export a subscription, optionally choosing its declared placement.
     #[cfg(feature = "databases")]
     Subscription {
@@ -311,6 +314,8 @@ fn drive(command: Cli) -> Result<(), String> {
         Cli::MappingBackfill(out) => out.publish(&[], BackfillPlan::load)?,
         #[cfg(feature = "databases")]
         Cli::Deployment(out) => out.publish(&[], PostgresDeployment::load)?,
+        #[cfg(feature = "databases")]
+        Cli::Keyed(out) => out.publish(&[], cohesive_host::KeyedEvaluator::validate)?,
         #[cfg(feature = "databases")]
         Cli::Subscription { output, placement } => match placement {
             Some(name) => output.publish(&["subscription", &name], SubscriptionWorker::load)?,

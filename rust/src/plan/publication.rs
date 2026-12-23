@@ -29,7 +29,9 @@ pub(crate) struct Published {
     pub(crate) values: Vec<(String, &'static str)>,
 }
 
-type Stores = Infrastructure<Placement, ImportPlan, BackfillPlan, MaterializedTable>;
+pub(crate) type Stores =
+    Infrastructure<Placement, ImportPlan, BackfillPlan, MaterializedTable, super::infra::KeyedPlan>;
+pub(crate) type PagePublication = super::infra::PagePublication<super::infra::KeyedPlan>;
 
 impl Published {
     /// Match declarations, physical stores and GETs by exact reference. Route

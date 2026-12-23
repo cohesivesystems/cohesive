@@ -4,9 +4,7 @@ mod advice;
 
 use super::{Application, PostgresApplication, Result, database, infra, json, qualification};
 use crate::plan::{Artifact, realization::RemotePlan, strict::Exact};
-use infra::{
-    DeploymentSpec, Durability, EntityExecution, Gap, Infrastructure, Isolation, ProcessExecution,
-};
+use infra::{DeploymentSpec, Durability, EntityExecution, Gap, Isolation, ProcessExecution};
 use serde::Serialize;
 use serde_json::value::RawValue;
 use sqlx::{Postgres, Transaction};
@@ -22,12 +20,7 @@ fn participant_pin<S: serde::Serializer>(
 pub(super) struct Binding {
     profile: &'static str,
     pub(super) fingerprint: String,
-    pub(super) infrastructure: Infrastructure<
-        infra::Placement,
-        infra::ImportPlan,
-        infra::BackfillPlan,
-        infra::MaterializedTable,
-    >,
+    pub(super) infrastructure: crate::plan::publication::Stores,
     #[serde(rename = "streamGets", skip_serializing_if = "Option::is_none")]
     pub(super) stream_gets: Option<Vec<infra::MaterializedGet>>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -48,6 +41,9 @@ pub(super) struct Binding {
     /// Admitted producer → event IDs and revisions. Never supplied by the operator.
     #[serde(skip)]
     pub(super) outbox: super::changes::Subscriptions,
+    /// Prepared from the pinned declaration. Never infer an operation during a refresh.
+    #[serde(skip)]
+    pub(super) keyed: Option<(usize, crate::KeyedEvaluator)>,
     #[serde(rename = "pageImpact", skip_serializing_if = "Option::is_none")]
     pub(super) page_impact:
         Option<std::collections::BTreeMap<String, crate::plan::query::impact::Impact>>,
@@ -267,21 +263,31 @@ impl PostgresDeployment {
         self.bind_databases(primary, gateways, databases)
     }
 
-    /// Extract only the logical page for a trusted external snapshot provider.
+    /// Compatibility entry for the original page snapshot API.
     /// # Errors
-    /// Fails before evaluation if this adapter cannot support the requested plan.
+    /// Propagates the admission errors of [Self::bind_keyed].
     pub fn bind_page(
         self,
         observed: &[crate::PageSourceGuarantee],
         online: bool,
     ) -> Result<crate::PageEvaluator> {
+        self.bind_keyed(observed, online)
+    }
+
+    /// Extract the keyed computation for a trusted external snapshot provider.
+    /// # Errors
+    /// Fails before evaluation if this adapter cannot support the requested plan.
+    pub fn bind_keyed(
+        self,
+        observed: &[crate::PageSourceGuarantee],
+        online: bool,
+    ) -> Result<crate::KeyedEvaluator> {
         let spec = &self.binding.infrastructure;
         crate::host::pages::admit(spec, observed, online)?;
-        let publication = spec
-            .page_publication
-            .as_ref()
-            .ok_or("no page publication")?;
-        crate::PageEvaluator::from_application(self.app, &publication.endpoint)
+        self.binding
+            .keyed
+            .map(|(_, evaluator)| evaluator)
+            .ok_or_else(|| "no page publication".into())
     }
 
     /// Check the envelope, policies, linked catalog and supported execution profile.
@@ -323,7 +329,15 @@ impl PostgresDeployment {
             .ok_or_else(|| format!("deployment blocked {}", json!([Gap::InvalidCoordinator])))?
             .clone();
         let program = crate::plan::package_raw(spec.program)?;
-        let mut app = Application::load(program.as_bytes())?;
+        let mut app = match spec
+            .infrastructure
+            .page_publication
+            .as_ref()
+            .and_then(|p| p.computation.as_ref())
+        {
+            Some(plan) => Application::for_publication(program.as_bytes(), &plan.query)?,
+            None => Application::load(program.as_bytes())?,
+        };
         let readers = crate::plan::publication::Published::link(
             &mut app,
             &spec.infrastructure,
@@ -360,6 +374,7 @@ impl PostgresDeployment {
             controls: Default::default(),
             outbox: Default::default(),
             retained: Default::default(),
+            keyed: None,
             page_impact: None,
             entity_impact: None,
             publications: spec.publications,
@@ -448,10 +463,9 @@ impl PostgresDeployment {
         let infra = &binding.infrastructure;
         if binding.page_impact.is_some()
             && let Some(page) = &infra.page_publication
-            && let Some(route) = app.routes.iter().find(|r| r.name == page.endpoint)
-            && let crate::plan::application::Action::Catalog(q) = &app.ops[route.operation].action
+            && let Some((operation, keyed)) = &binding.keyed
             && let Some(sql) = crate::plan::query::tables::page_statement(
-                q,
+                &keyed.query,
                 infra.read_tables.as_deref().unwrap_or_default(),
                 page,
                 &infra.placements,
@@ -459,7 +473,7 @@ impl PostgresDeployment {
             )?
         {
             sources
-                .get_mut(&route.operation)
+                .get_mut(operation)
                 .ok_or("missing page source")?
                 .bind_page(sql);
         }
