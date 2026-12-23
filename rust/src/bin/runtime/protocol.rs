@@ -19,30 +19,55 @@ fn resource(alias: &str) -> Result<String, String> {
         .map_err(|_| format!("missing protocol resource {alias}"))
 }
 
+#[derive(clap::Subcommand)]
+pub(super) enum Participant {
+    /// Describe the local participant contract.
+    Explain,
+    /// Inspect the local inbox.
+    Inbox { id: String },
+    /// Stage a local message from stdin.
+    Stage { id: String },
+    /// Perform one exchange, optionally with an application binding.
+    Sync {
+        id: String,
+        application: Option<String>,
+    },
+    /// Repeat exchanges at a positive interval in milliseconds.
+    Follow {
+        id: String,
+        ms: std::num::NonZeroU32,
+        application: Option<String>,
+    },
+}
+
 pub(super) async fn participant(
     participant: cohesive_host::ProtocolParticipant,
-    args: &[String],
+    action: Participant,
 ) -> Result<Value, String> {
     let local = || resource(participant.resource());
-    match args {
-        [op] if op == "explain" => Ok(participant.explain()),
-        [op, id] if op == "inbox" => participant.inbox(&local()?, id).await,
-        [op, id] if op == "stage" => {
+    match action {
+        Participant::Explain => Ok(participant.explain()),
+        Participant::Inbox { id } => participant.inbox(&local()?, &id).await,
+        Participant::Stage { id } => {
             participant
                 .stage(
                     &local()?,
-                    id,
+                    &id,
                     &super::read_delivery(ProtocolRuntime::REQUEST_LIMIT)?,
                 )
                 .await
         }
-        [op, id, app @ ..] if op == "sync" && app.len() <= 1 =>
-            drive(participant, id, app.first(), None).await,
-        [op, id, ms, app @ ..] if op == "follow" && app.len() <= 1 => {
-            let delay = ms.parse::<std::num::NonZeroU32>().map_err(|_|"expected a positive poll interval in milliseconds")?;
-            drive(participant, id, app.first(), Some(std::time::Duration::from_millis(delay.get().into()))).await
+        Participant::Sync { id, application } => {
+            drive(participant, &id, application.as_deref(), None).await
         }
-        _ => Err("expected participant FILE explain|inbox ID|stage ID|sync ID [APPLICATION]|follow ID MS [APPLICATION]".into())
+        Participant::Follow {
+            id,
+            ms,
+            application,
+        } => {
+            let delay = std::time::Duration::from_millis(ms.get().into());
+            drive(participant, &id, application.as_deref(), Some(delay)).await
+        }
     }
 }
 
@@ -52,19 +77,13 @@ pub(super) async fn participant(
 async fn drive(
     participant: cohesive_host::ProtocolParticipant,
     id: &str,
-    application: Option<&String>,
+    application: Option<&str>,
     interval: Option<std::time::Duration>,
 ) -> Result<Value, String> {
     let name = format!("COHESIVE_CHANNEL_{}", participant.endpoint());
     let endpoint = env::var(&name).map_err(|_| format!("missing {name}"))?;
     let token = credential("COHESIVE_PROTOCOL_TOKEN")?;
-    let pg = application
-        .map(|path| {
-            super::database::connect(cohesive_host::PostgresDeployment::load(&super::read_file(
-                path,
-            )?)?)
-        })
-        .transpose()?;
+    let pg = application.map(super::database::open).transpose()?;
     let local = if pg.is_none() {
         Some(resource(participant.resource())?)
     } else {
@@ -107,34 +126,63 @@ fn credential(name: &str) -> Result<String, String> {
         .ok_or_else(|| format!("missing or invalid {name}"))
 }
 
+#[derive(clap::Subcommand)]
+pub(super) enum Authority {
+    /// Describe the protocol and its participants.
+    Explain,
+    /// Begin an instance at the given logical time in milliseconds.
+    Start { id: String, ms: u64 },
+    /// Inspect the current protocol instance.
+    Status { id: String },
+    /// Read the state visible to one role.
+    View { id: String, role: String },
+    /// Submit a role message from stdin.
+    Send { id: String, role: String },
+    /// Apply a timeout observation from stdin.
+    Timeout { id: String },
+    /// Inspect a local participant inbox.
+    Inbox { id: String, role: String },
+    /// Stage a request for the role.
+    Stage { id: String, role: String },
+    /// Read a staged request.
+    Request { id: String, role: String },
+    /// Confirm a reply from stdin.
+    Confirm { id: String, role: String },
+    /// Exchange a request at the given logical time.
+    Exchange { id: String, role: String, ms: u64 },
+    /// Serve one instance and role over loopback HTTP.
+    Listen { id: String, role: String, port: u16 },
+    /// Serve one or more grants, each given as ID ROLE TOKEN_ALIAS.
+    Serve {
+        port: u16,
+        #[arg(required=true, num_args=3.., value_name="GRANT")]
+        grants: Vec<String>,
+    },
+}
+
 pub(super) async fn run(
     runtime: ProtocolRuntime,
-    args: &[String],
+    action: Authority,
 ) -> Result<Option<Value>, String> {
-    const USAGE: &str = concat!(
-        "expected protocol FILE explain|start ID MS|status ID|view ID ROLE|send ID ROLE|timeout ID|",
-        "inbox ID ROLE|stage ID ROLE|request ID ROLE|confirm ID ROLE|exchange ID ROLE MS|listen ID ROLE PORT|serve PORT (ID ROLE TOKEN_ALIAS)..."
-    );
     let authority = || resource(runtime.resource());
     let local = |role: &str| resource(runtime.mailbox_resource(role)?);
-    let ms = |s: &str| s.parse::<u64>().map_err(|_| "expected milliseconds");
-    let value = match args {
-        [op] if op == "explain" => runtime.explain(),
-        [op, id, t] if op == "start" => runtime.start(&authority()?, id, ms(t)?).await?,
-        [op, id] if op == "status" => runtime.status(&authority()?, id).await?,
-        [op, id, role] if op == "view" => runtime.view(&authority()?, id, role).await?,
-        [op, id, role] if op == "send" => {
+    let value = match &action {
+        Authority::Explain => runtime.explain(),
+        Authority::Start { id, ms } => runtime.start(&authority()?, id, *ms).await?,
+        Authority::Status { id } => runtime.status(&authority()?, id).await?,
+        Authority::View { id, role } => runtime.view(&authority()?, id, role).await?,
+        Authority::Send { id, role } => {
             runtime
                 .send(&authority()?, id, role, &super::delivery()?)
                 .await?
         }
-        [op, id] if op == "timeout" => {
+        Authority::Timeout { id } => {
             runtime
                 .timeout(&authority()?, id, &super::delivery()?)
                 .await?
         }
-        [op, id, role] if op == "inbox" => runtime.inbox(&local(role)?, id, role).await?,
-        [op, id, role] if op == "stage" => {
+        Authority::Inbox { id, role } => runtime.inbox(&local(role)?, id, role).await?,
+        Authority::Stage { id, role } => {
             runtime
                 .stage(
                     &local(role)?,
@@ -144,8 +192,8 @@ pub(super) async fn run(
                 )
                 .await?
         }
-        [op, id, role] if op == "request" => runtime.request(&local(role)?, id, role).await?,
-        [op, id, role] if op == "confirm" => {
+        Authority::Request { id, role } => runtime.request(&local(role)?, id, role).await?,
+        Authority::Confirm { id, role } => {
             runtime
                 .confirm(
                     &local(role)?,
@@ -155,32 +203,38 @@ pub(super) async fn run(
                 )
                 .await?
         }
-        [op, id, role, t] if op == "exchange" => {
+        Authority::Exchange { id, role, ms } => {
             runtime
                 .exchange(
                     &authority()?,
                     id,
                     role,
-                    ms(t)?,
+                    *ms,
                     &super::read_delivery(ProtocolRuntime::REQUEST_LIMIT)?,
                 )
                 .await?
         }
-        [op, id, role, port] if op == "listen" => {
+        Authority::Listen { id, role, port } => {
             listen(
                 authority()?,
                 runtime,
-                port,
-                vec![(id, role, credential("COHESIVE_PROTOCOL_TOKEN")?)],
+                *port,
+                vec![(
+                    id.as_str(),
+                    role.as_str(),
+                    credential("COHESIVE_PROTOCOL_TOKEN")?,
+                )],
             )
             .await?;
             return Ok(None);
         }
-        [op, port, grants @ ..]
-            if op == "serve" && !grants.is_empty() && grants.len().is_multiple_of(3) =>
-        {
-            let mut scopes = Vec::new();
-            for [id, role, alias] in grants.as_chunks::<3>().0 {
+        Authority::Serve { port, grants } => {
+            let (grants, rest) = grants.as_chunks::<3>();
+            if !rest.is_empty() {
+                return Err("expected one or more ID ROLE TOKEN_ALIAS triples".into());
+            }
+            let mut scopes = Vec::with_capacity(grants.len());
+            for [id, role, alias] in grants {
                 if alias.is_empty()
                     || !alias
                         .bytes()
@@ -194,10 +248,9 @@ pub(super) async fn run(
                     credential(&format!("COHESIVE_PROTOCOL_TOKEN_{alias}"))?,
                 ));
             }
-            listen(authority()?, runtime, port, scopes).await?;
+            listen(authority()?, runtime, *port, scopes).await?;
             return Ok(None);
         }
-        _ => return Err(USAGE.into()),
     };
     Ok(Some(value))
 }
@@ -205,10 +258,9 @@ pub(super) async fn run(
 async fn listen(
     db: String,
     runtime: ProtocolRuntime,
-    port: &str,
+    port: u16,
     scopes: Vec<(&str, &str, String)>,
 ) -> Result<(), String> {
-    let port = port.parse::<u16>().map_err(|_| "expected port")?;
     let mut grants = std::collections::HashMap::new();
     for (id, role, token) in scopes {
         runtime.mailbox_resource(role)?;

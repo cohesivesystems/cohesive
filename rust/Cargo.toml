@@ -5,20 +5,22 @@ edition = "2024"
 publish = false
 
 [features]
-default = ["host"]
+default = ["cli"]
+cli = ["host", "dep:clap"]
 host = ["dep:hyper-util", "dep:http-body-util", "dep:axum", "dep:tokio", "dep:futures-util"]
 databases = ["host", "dep:sqlx", "dep:hmac", "dep:cursor-sha2"]
 mongodb = ["databases", "dep:mongodb"]
 
 [[bin]]
 name = "cohesive"
-required-features = ["host"]
+required-features = ["cli"]
 
 [[bin]]
 name = "cohesive-runtime"
-required-features = ["host"]
+required-features = ["cli"]
 
 [dependencies]
+clap = { version = "4", optional = true, default-features = false, features = ["std", "derive", "help", "usage", "error-context"] }
 http-body-util = { version = "0.1", optional = true }
 # BSON 2 enables serde_json/preserve_order globally and changes query fingerprints.
 mongodb = { version = "3", optional = true, default-features = false, features = ["compat-3-3-0", "rustls-tls", "bson-3"] }
