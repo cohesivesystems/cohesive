@@ -1864,7 +1864,13 @@ Direct fields use non-null bigint. A scaled field reads the precise bigint
 when present and otherwise multiplies the legacy integer by the factor.
 PUT updates just the precise column with a bound value and returns the
 database result in the same statement. A trigger rewriting the requested
-value causes rollback. Missing migration evidence prevents online admission.
+value, including a rewrite to NULL, causes rollback before the host replies.
+Missing migration evidence prevents online admission.
+
+An unreadable request body returns 400 and an oversized body returns 413.
+GET outside the declared range and PUT with a rewritten result return
+500 `correctionMismatch`. Check the stored data and database triggers before
+retrying. A failed database operation returns 503 `repositoryUnavailable`.
 
 The C# warehouse reference in `tasks/online-quantity/Quantities.cs` maps
 the same two operations using Npgsql. This profile keeps its existing-row
@@ -1878,3 +1884,5 @@ offer multi-field patches, upsert or a SQLite HTTP realization.
 [Lean admission examples](../Tests/Keyed.lean) and the
 [Rust conformance test](../../rust/tests/keyed.rs) exercise the same
 deployment bytes, including invalid authority and key edits.
+The [HTTP suite](../../rust/examples/fulfillment/remainder.py) checks actual
+row values and lock release from a second PostgreSQL session.

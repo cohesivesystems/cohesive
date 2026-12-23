@@ -3,7 +3,7 @@
 //! Scale conversion and legacy writer synchronization belong to the adapter.
 use super::{Application, Binding, PostgresApplication, Result, database, infra::Correction};
 use crate::{
-    host::{http, runtime::problem},
+    host::http,
     plan::{
         MAX_SAFE, application::overlaps, query::tables, runtime::ProblemCode, strict, valid_id,
     },
@@ -130,7 +130,11 @@ impl Route {
         host: &PostgresApplication,
         keys: Vec<String>,
         value: Option<i64>,
-    ) -> Result<Option<i64>> {
+    ) -> std::result::Result<Option<i64>, ProblemCode> {
+        let unavailable = |error| {
+            eprintln!("correction {} failed: {}", self.spec.name, database(error));
+            ProblemCode::RepositoryUnavailable
+        };
         let mut query = match value {
             Some(n) => sqlx::query_scalar(self.write.clone()).bind(n),
             None => sqlx::query_scalar(self.read.clone()),
@@ -139,17 +143,44 @@ impl Route {
             query = query.bind(key);
         }
         let Some(expected) = value else {
-            return query.fetch_optional(&host.pool).await.map_err(database);
+            return match query
+                .fetch_optional(&host.pool)
+                .await
+                .map_err(unavailable)?
+            {
+                None => Ok(None),
+                Some(Some(n)) if (self.spec.minimum..=self.spec.maximum).contains(&n) => {
+                    Ok(Some(n))
+                }
+                Some(_) => {
+                    eprintln!(
+                        "correction {}: stored value outside declared range",
+                        self.spec.name
+                    );
+                    Err(ProblemCode::CorrectionMismatch)
+                }
+            };
         };
-        // A trigger may change the value. Roll back on drift instead of
-        // reporting a failed replacement after committing a different one.
-        let mut tx = host.pool.begin().await.map_err(database)?;
-        let actual = query.fetch_optional(&mut *tx).await.map_err(database)?;
-        if actual.is_some_and(|n| n != expected) {
-            return Err("correction was rewritten by the database".into());
+        // A nullable precise column can be rewritten to NULL by a trigger.
+        // Only commit an exact match. Release the row lock before replying.
+        let mut tx = host.pool.begin().await.map_err(unavailable)?;
+        let result = query.fetch_optional(&mut *tx).await;
+        if matches!(result, Ok(Some(Some(n))) if n == expected) {
+            tx.commit().await.map_err(unavailable)?;
+            return Ok(Some(expected));
         }
-        tx.commit().await.map_err(database)?;
-        Ok(actual)
+        tx.rollback().await.map_err(unavailable)?;
+        match result {
+            Ok(None) => Ok(None),
+            Ok(Some(_)) => {
+                eprintln!(
+                    "correction {}: database rewrote replacement",
+                    self.spec.name
+                );
+                Err(ProblemCode::CorrectionMismatch)
+            }
+            Err(error) => Err(unavailable(error)),
+        }
     }
 
     pub(super) async fn respond(
@@ -158,21 +189,19 @@ impl Route {
         rev: &str,
         method: Method,
         headers: HeaderMap,
-        bytes: Option<Bytes>,
+        bytes: std::result::Result<Bytes, ProblemCode>,
         keys: Vec<String>,
     ) -> Response {
         if let Err(r) = http::check_revision(rev, &headers) {
             return r;
         }
-        let Some(body) = bytes else {
-            return http::reply(Status::PAYLOAD_TOO_LARGE, Value::Null, rev);
+        let body = match bytes {
+            Ok(bytes) => bytes,
+            Err(code) => return http::failure(code, rev),
         };
         let input = match method {
             Method::GET if body.is_empty() => None,
-            Method::GET => {
-                let (status, problem) = problem(ProblemCode::UnexpectedBody);
-                return http::reply(status, problem, rev);
-            }
+            Method::GET => return http::failure(ProblemCode::UnexpectedBody, rev),
             Method::PUT => {
                 if let Err((status, problem)) = super::http::json_media(&headers) {
                     return http::reply(status, problem, rev);
@@ -194,22 +223,9 @@ impl Route {
             }
         };
         match self.execute(host, keys, input).await {
-            Ok(Some(n)) if (self.spec.minimum..=self.spec.maximum).contains(&n) => {
-                http::reply(Status::OK, json!({(&self.spec.label): n}), rev)
-            }
+            Ok(Some(n)) => http::reply(Status::OK, json!({(&self.spec.label): n}), rev),
             Ok(None) => http::not_found(rev),
-            result => {
-                eprintln!(
-                    "correction {} failed: {}",
-                    self.spec.name,
-                    result
-                        .err()
-                        .as_deref()
-                        .unwrap_or("out-of-range stored integer")
-                );
-                let (status, problem) = problem(ProblemCode::RepositoryUnavailable);
-                http::reply(status, problem, rev)
-            }
+            Err(code) => http::failure(code, rev),
         }
     }
 }

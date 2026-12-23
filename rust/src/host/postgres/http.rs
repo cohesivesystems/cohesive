@@ -255,7 +255,7 @@ async fn request(
                         &binding.fingerprint,
                         method,
                         headers,
-                        bytes.ok(),
+                        bytes.map_err(http::body_problem),
                         keys,
                     )
                     .await;
@@ -391,8 +391,7 @@ async fn request(
     };
     let rev = route.revision(&host.app);
     let (status, body) = match bytes {
-        Err(e) if e.status() == Status::PAYLOAD_TOO_LARGE => problem(ProblemCode::BodyTooLarge),
-        Err(_) => problem(ProblemCode::UnreadableBody),
+        Err(e) => problem(http::body_problem(e)),
         Ok(bytes) if route.get && !bytes.is_empty() => problem(ProblemCode::UnexpectedBody),
         Ok(_) if let HttpBinding::View(view) = &route.binding => {
             match host.view_response(route, view, key).await {
