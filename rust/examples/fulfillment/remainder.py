@@ -376,6 +376,22 @@ def corrections(args, tmp, url, sql):
             response = conn.getresponse()
             assert response.status == 400 and json.loads(response.read())["code"] == "unreadableBody"
         assert send(base, "PUT", path, 413, "x" * (2 * 1024 * 1024))["code"] == "bodyTooLarge"
+        # PostgreSQL UTF-8 byte order places the private-use key first. Lean,
+        # C# and the database window use UTF-16 ordinal tie-breaking instead.
+        sql("""INSERT INTO picking_stock VALUES
+            ('X','😀',1,4000000000), ('X','',1,4000000000), ('X','zero',0,0)""")
+        total = 8000000375
+        assert send(base, "GET", "/report/X", 200) == [
+            dict(sku="😀", total=total, items=[dict(prior=0, units=4000000000)])]
+        for key, sku, prior, units in (("%EE%80%80", "", 4000000000, 4000000000),
+                                      ("a%2Fb", "a/b", 8000000000, 375),
+                                      ("zero", "zero", total, 0)):
+            assert send(base, "GET", "/report/X/" + key, 200) == dict(
+                sku=sku, total=total, items=[dict(prior=prior, units=units)])
+        send(base, "GET", "/report/X/absent", 404)
+        assert send(base, "GET", "/report/missing", 200) == []
+        sql("INSERT INTO picking_stock VALUES ('X','more',1,NULL)")
+        send(base, "GET", "/report/X/zero", 500)
         sql("ALTER TABLE picking_stock RENAME TO offline_stock")
         assert send(base, "GET", path, 503)["code"] == "repositoryUnavailable"
 

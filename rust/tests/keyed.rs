@@ -80,6 +80,17 @@ async fn lean_keyed_materializations() -> Result<(), String> {
     };
     deployment(corrections)?;
     for (key, invalid) in [
+        ("key", json!(["units"])),
+        ("take", json!(0)),
+        ("path", json!("/stock/{id}")),
+        ("name", json!("stockUnits")),
+        ("orderBy", json!(["visible"])),
+    ] {
+        let mut edited = corrections.clone();
+        edited["groupedReads"][0][0][key] = invalid;
+        assert!(deployment(&edited).is_err(), "accepted grouped {key}");
+    }
+    for (key, invalid) in [
         ("keys", json!(["sku", "location"])),
         ("field", json!("quantity")),
         ("maximum", json!(9_007_199_254_740_992i64)),

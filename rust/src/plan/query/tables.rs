@@ -75,6 +75,24 @@ pub(crate) fn validate<'a>(
     Ok(tables)
 }
 
+// The ledger route must match the placement for every occurrence of a scan.
+pub(super) fn ledger_route(placements: &[Placement], root: &str, scope: &str) -> Expr {
+    let components = placements
+        .iter()
+        .find(|p| p.root_id() == root)
+        .map_or(&[Component::Scope][..], |p| p.components.as_slice());
+    Expr::TextArray(
+        components
+            .iter()
+            .map(|part| match part {
+                Component::Identity => col("s", "key"),
+                Component::Fixed(x) => Expr::Text(x.clone()),
+                Component::Scope => Expr::Text(scope.to_owned()),
+            })
+            .collect(),
+    )
+}
+
 // Both keyed and snapshot reads observe the same logical value during backfill.
 pub(super) fn read_column(t: &ReadTable, name: &str) -> Expr {
     let whole = col("s", name);
@@ -88,6 +106,15 @@ pub(super) fn read_column(t: &ReadTable, name: &str) -> Expr {
     }
 }
 
+// Keep native index eligibility alongside exact ordinal equality. A case-insensitive
+// collation may admit candidates but can never decide the final match.
+pub(super) fn key_equals(column: Expr, parameter: Expr) -> Expr {
+    column
+        .clone()
+        .eq(parameter.clone())
+        .and(column.binary_text().eq(parameter))
+}
+
 /// Compile once after checking the logical column and ordered primary key.
 /// Fixed parameter slots prevent a column name from aliasing the value slot.
 pub(crate) fn correction(t: &ReadTable, name: &str) -> Check<(String, String)> {
@@ -96,12 +123,7 @@ pub(crate) fn correction(t: &ReadTable, name: &str) -> Check<(String, String)> {
         .keys
         .iter()
         .enumerate()
-        .map(|(slot, key)| {
-            let p = param(&slot.to_string());
-            col("s", key)
-                .eq(p.clone())
-                .and(col("s", key).binary_text().eq(p))
-        })
+        .map(|(slot, key)| key_equals(col("s", key), param(&slot.to_string())))
         .reduce(Expr::and)
         .ok_or("empty correction key")?;
     let read = Select::from(table.clone())
@@ -152,12 +174,7 @@ pub(crate) fn page_statement(
 type Restrictions<'a> = (&'a [Option<Impact>], &'a [Placement], &'a str);
 
 fn restrict(input: Select, route: &Impact, key: Expr) -> Select {
-    let location = |column: Expr| {
-        column
-            .clone()
-            .eq(param("page"))
-            .and(column.binary_text().eq(param("page")))
-    };
+    let location = |column: Expr| key_equals(column, param("page"));
     match route {
         Impact::Direct { .. } => input.filter(location(key)),
         Impact::Through {
@@ -224,21 +241,9 @@ fn snapshot(
                 if column != &e.identity {
                     return Ok(None);
                 }
-                let components = placements
-                    .iter()
-                    .find(|p| p.root_id() == e.id)
-                    .map_or(&[Component::Scope][..], |p| p.components.as_slice());
-                let route_expr = components
-                    .iter()
-                    .map(|part| match part {
-                        Component::Identity => col("s", "key"),
-                        Component::Fixed(x) => Expr::Text(x.clone()),
-                        Component::Scope => Expr::Text(scope.to_owned()),
-                    })
-                    .collect();
                 input = restrict(input, route, col("s", "key"))
                     .filter(col("s", "root").eq(Expr::Text(e.id.clone())))
-                    .filter(col("s", "route").eq(Expr::TextArray(route_expr)));
+                    .filter(col("s", "route").eq(ledger_route(placements, &e.id, scope)));
                 for name in ["root", "key", "route", "body", "ordinal"] {
                     input = input.column(col("s", name));
                 }

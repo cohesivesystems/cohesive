@@ -39,6 +39,9 @@ impl Groups {
             return Err("ambiguous grouped query identity".into());
         }
         let shape = &q.result;
+        for (_, kind) in &shape.0 {
+            kind.scalar()?;
+        }
         let field = |path: &Vec<String>, expected| {
             let (slot, kind) = path.clone().resolve(shape)?;
             if kind != expected {
@@ -124,7 +127,7 @@ fn fields(columns: &Columns, row: &Row) -> Check<Map<String, Json>> {
         .map(|(name, field)| {
             let v = field
                 .project(row, &mut 0, |v| {
-                    if matches!(v,Value::Integer(n) if n.unsigned_abs()>MAX_SAFE) {
+                    if matches!(v, Value::Integer(n) if n.unsigned_abs() > MAX_SAFE) {
                         return Err("outside exact JSON integer range".into());
                     }
                     serde_json::to_value(v).map_err(|e| e.to_string())

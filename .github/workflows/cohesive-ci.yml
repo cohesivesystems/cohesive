@@ -7,6 +7,7 @@ on:
       - 'codex/lean-*'
       - 'codex/portable-query-*'
       - 'codex/query-*'
+      - 'codex/relational-*'
       # PR filters match the base branch. Cover the application and workflow
       # stack without scheduling this job on unrelated adapter stacks.
       - 'codex/application-queries-*'

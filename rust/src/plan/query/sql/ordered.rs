@@ -8,7 +8,7 @@ use super::{
 use crate::plan::{
     application::Application,
     codec::{Direction, PageColumn},
-    infra::{Component, Placement, ReadTable},
+    infra::{Placement, ReadTable},
     query::wire::Measure,
 };
 use Sql::{Flag, Number, Text};
@@ -70,26 +70,21 @@ impl Compiler<'_> {
                 fields,
             )
         } else {
-            let route = self
-                .placements
-                .iter()
-                .find(|p| p.subject.id == e.id)
-                .map_or(&[Component::Scope][..], |p| p.components.as_slice());
-            let parts = route
-                .iter()
-                .map(|part| match part {
-                    Component::Fixed(s) => Text(s.clone()),
-                    Component::Scope => Text(self.scope.into()),
-                    Component::Identity => col("s", "key"),
-                })
-                .collect();
             let select = Select::from(Source::new("entities").in_schema("cohesive").alias("s"))
                 .filter(col("s", "root").eq(Text(e.id.clone())))
-                .filter(col("s", "route").eq(Sql::TextArray(parts)));
+                .filter(col("s", "route").eq(tables::ledger_route(
+                    self.placements,
+                    &e.id,
+                    self.scope,
+                )));
             let fields = shape
                 .0
                 .iter()
                 .map(|(name, k)| {
+                    // The ledger key is the indexed representation of the identity.
+                    if name == &e.identity && *k == Kind::Text {
+                        return col("s", "key");
+                    }
                     Sql::JsonMember(Box::new(col("s", "body")), name.clone(), scalar(k))
                 })
                 .collect();
@@ -108,7 +103,14 @@ impl Compiler<'_> {
             Scan(i) => self.scan(*i)?,
             Filter(x, p) => {
                 let x = self.lower(x)?;
-                let q = read(&x).filter(env(&x).expr(p).0);
+                let scope = env(&x);
+                let condition = match access::direct_equality(p) {
+                    Some((field, arg)) => {
+                        tables::key_equals(scope.x[field].0.clone(), scope.y[arg].0.clone())
+                    }
+                    None => scope.expr(p).0,
+                };
+                let q = read(&x).filter(condition);
                 self.emit(project(q, fields(&x)), x.shape.clone())
             }
             Project(x, cols) => {
