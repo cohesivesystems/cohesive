@@ -36,6 +36,11 @@ public sealed class LatestDifferentialTests
         Assert.Equal(("x", 1), Assert.Single(allocation.Awards()));
         run.AdvanceTo(5);
         Assert.Equal(("x", 2), Assert.Single(allocation.Awards()));
+        allocation.SetPolicy(2, AllocationPolicy<string>.Default.RequireAtLeast(2));
+        Assert.Equal(("x", 1), Assert.Single(allocation.Awards()));
+        Assert.Equal((2, 1), Assert.Single(allocation.Shortages()));
+        allocation.SetPolicy(2, AllocationPolicy<string>.Default);
+        Assert.Equal(("x", 2), Assert.Single(allocation.Awards()));
         run.AdvanceTo(10);
         Assert.Equal(("x", 1), Assert.Single(allocation.Awards()));
         Assert.Throws<InvalidOperationException>(() => branch.AllocateByKey(i => i.Pool, o => o.From));

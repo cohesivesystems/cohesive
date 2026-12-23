@@ -1005,3 +1005,28 @@ IDs and serialize operations. Edits revisit affected connected components,
 including losing claims. One connected graph can require a full pass.
 Snapshots sort only output rows. This execution-time operator keeps
 settings in memory. Restore them when rebuilding the execution.
+
+## Compose allocation policies
+
+Both standalone CapacityAllocation and the ICapacityAllocation returned by
+AllocateByKey support per-owner rules. For example, a shop needs at least
+two products and prefers specific models.
+
+```csharp
+var policy = AllocationPolicy<string>.Default
+    .Prefer(new[] { "camera", "lens" })
+    .RequireAtLeast(2);
+placement.SetPolicy("shop", policy);
+```
+
+Each method returns an immutable policy and replaces only its own rule.
+Prefer captures distinct keys in first-listed order. It never adds claims.
+Unlisted choices follow in ascending order. RequireAtLeast rejects a negative
+minimum with ArgumentOutOfRangeException. If fewer choices are available
+than required, even because of a demand ceiling, the owner takes nothing.
+Later owners can use every released slot. Shortages count unmet demand,
+independent of the minimum. Award snapshots retain key and owner ordering.
+
+SetPolicy replaces both rules immediately and survives owner removal.
+Pass AllocationPolicy<string>.Default to reset them. Restore policies
+alongside capacities and demand after reopening a compiled plan.
