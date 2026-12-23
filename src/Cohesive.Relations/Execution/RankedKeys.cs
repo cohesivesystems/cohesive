@@ -46,7 +46,7 @@ public sealed class RankedKeys<TOwner, TKey> : IRankedKeys<TOwner, TKey>
         });
     }
 
-    static IComparer<T> DefaultOrder<T>() => typeof(T) == typeof(string)
+    internal static IComparer<T> DefaultOrder<T>() => typeof(T) == typeof(string)
         ? (IComparer<T>)(object)StringComparer.Ordinal : Comparer<T>.Default;
 
     /// <summary>Capture a complete replacement. Empty input retracts this owner.</summary>

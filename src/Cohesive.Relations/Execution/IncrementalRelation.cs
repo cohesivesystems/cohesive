@@ -215,17 +215,33 @@ public sealed class IncrementalChildren<TOwner, T, TChild> where TOwner : notnul
         IComparer<TOwner>? ownerOrder = null, IComparer<TKey>? keyOrder = null, IComparer<long>? rankOrder = null)
         where TKey : notnull
     {
+        var index = new RankedKeys<TOwner, TKey>(lifetime, ownerOrder, keyOrder, rankOrder);
+        BindKeys(key, rank, index.Commit);
+        return index;
+    }
+
+    /// <summary>Allocate filtered child keys across competing owners with configurable
+    /// capacity and demand. Higher priority, lower parent rank, then lower owner wins.</summary>
+    public ICapacityAllocation<TOwner, TKey> AllocateByKey<TKey>(Func<TChild, TKey> key, Func<T, long> rank)
+        where TKey : notnull
+    {
+        var allocation = new CapacityAllocation<TOwner, TKey>(lifetime);
+        BindKeys(key, rank, allocation.Commit);
+        return allocation;
+    }
+
+    void BindKeys<TKey>(Func<TChild, TKey> key, Func<T, long> rank,
+        Action<TOwner, RankedKeys<TOwner, TKey>.Contribution?> commit) where TKey : notnull
+    {
         ArgumentNullException.ThrowIfNull(key);
         ArgumentNullException.ThrowIfNull(rank);
         lifetime.Configuring();
-        var index = new RankedKeys<TOwner, TKey>(lifetime, ownerOrder, keyOrder, rankOrder);
         bind(row =>
         {
             var children = rows(row);
             return RankedKeys<TOwner, TKey>.Capture(rank(row),
                 (include is null ? children : children.Where(include)).Select(key));
-        }, (owner, value) => index.Commit(owner, (RankedKeys<TOwner, TKey>.Contribution?)value));
-        return index;
+        }, (owner, value) => commit(owner, (RankedKeys<TOwner, TKey>.Contribution?)value));
     }
 
     /// <summary>Group by the child alone or by a composite of parent and child fields.</summary>

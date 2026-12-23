@@ -21,6 +21,27 @@ public sealed class LatestDifferentialTests
     }
 
     [Fact]
+    public void AllocationSharesFilteredChildrenAndCorrectedWinnerLifetime()
+    {
+        var run = new LatestDifferentialExecution<int, string, Offer, Item>(DifferentialPlan.Deserialize(Plan().Serialize()));
+        var branch = run.SelectedItems("approved");
+        var allocation = branch.AllocateByKey(i => i.Pool, o => o.From);
+        var edits = run.Corrections<int, Offer>(Comparer<int>.Default, (_, edit) => edit);
+        allocation.SetDemand(2, int.MaxValue, 1);
+        Offer first = new(1, "base", -5, 20, true, true, [new("x", false), new("y", true)]);
+        run.Replace(first);
+        run.Replace(first with { Owner = 2, From = 0, Until = 10 });
+        Assert.Equal(("x", 2), Assert.Single(allocation.Awards()));
+        edits.Replace(2, "base", 1, first with { Owner = 2, From = 0, Until = 10, Visible = false }, 0, 5);
+        Assert.Equal(("x", 1), Assert.Single(allocation.Awards()));
+        run.AdvanceTo(5);
+        Assert.Equal(("x", 2), Assert.Single(allocation.Awards()));
+        run.AdvanceTo(10);
+        Assert.Equal(("x", 1), Assert.Single(allocation.Awards()));
+        Assert.Throws<InvalidOperationException>(() => branch.AllocateByKey(i => i.Pool, o => o.From));
+    }
+
+    [Fact]
     public void ObserveCorrectedParentsWithOriginalStartAndNoFallbackAfterParentFilter()
     {
         var run = new LatestDifferentialExecution<int, string, Offer, Item>(
