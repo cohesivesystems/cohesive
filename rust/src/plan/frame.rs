@@ -207,6 +207,9 @@ fn normalize(model: &mut Value, results: &[(Target, EnumSchema)]) -> Check<BTree
         definition(body)?;
         dependencies(body, &mut tags)?;
     }
+    if model.get("service").is_some() {
+        tags.insert(Capability::ServiceOperations);
+    }
     for endpoint in array(model, "endpoints")? {
         // Match the same variants as the linker. A future transport must
         // declare its requirements before it can participate in a frame.

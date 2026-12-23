@@ -404,6 +404,14 @@ impl PostgresDeployment {
             Some(plan) => Application::for_publication(program.as_bytes(), &plan.query)?,
             None => Application::load(program.as_bytes())?,
         };
+        if app.service.is_some()
+            && (!spec.materialized_gets.is_empty()
+                || spec.stream_gets.is_some()
+                || spec.grouped_reads.is_some()
+                || spec.corrections.is_some())
+        {
+            return Err("deployment-only endpoints cannot extend an explicit service".into());
+        }
         let readers = crate::plan::publication::Published::link(
             &mut app,
             &spec.infrastructure,

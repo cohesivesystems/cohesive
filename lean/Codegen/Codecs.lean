@@ -43,7 +43,7 @@ private def names : List Name :=
    ``Wire.RootedBackfill, ``Wire.UpdateSpec,
    ``Wire.Relational.QuerySpec, ``Isolation, ``Concurrency, ``Process.WorkflowDurability, ``Repository, ``Application.SubjectCondition, ``Wire.SharedState, ``Wire.OperationSpec,
    ``Application.Method, ``Application.Status, ``Application.RequestBody, ``ErrorBody, ``Application.AdmissionPolicy,
-   ``Traversal, ``Selector, ``Application.ViewPolicy, ``Wire.Endpoint, ``Wire.ModuleSpec, ``Wire.ApplicationSpec, ``Wire.ApplicationPayload]
+   ``Traversal, ``Selector, ``Application.ViewPolicy, ``Application.ServiceCall, ``Application.ServiceDefinition, ``Wire.Endpoint, ``Wire.ModuleSpec, ``Wire.ApplicationSpec, ``Wire.ApplicationPayload]
 
 -- The native process reader shares the policy catalog with standalone
 -- schedules. The browser profile still excludes workflows entirely.
@@ -201,7 +201,7 @@ private def derives (n : Name) : String :=
   let extra :=
     if [``Capability, ``DefinitionKind, ``Schedule.Observation,
         ``Cohesive.Catalog.Direction, ``Wire.Placement.Guarantee, ``Wire.Placement.Feature].contains n then "Clone, Copy, PartialOrd, Ord, "
-    else if [``Wire.Runtime.PublicationGuarantee, ``Wire.Runtime.FeedGuarantee, ``Ref, ``DefinitionRef, ``DefinitionPin, ``Cohesive.Storage.IndexUse].contains n then "Clone, PartialOrd, Ord, "
+    else if [``Application.ServiceCall, ``Wire.Runtime.PublicationGuarantee, ``Wire.Runtime.FeedGuarantee, ``Ref, ``DefinitionRef, ``DefinitionPin, ``Cohesive.Storage.IndexUse].contains n then "Clone, PartialOrd, Ord, "
     else if [``Wire.Refinements, ``Wire.Validation, ``Wire.Runtime.Issues,
         ``Wire.Runtime.Observed, ``Wire.Journal.ParentStatus].contains n then "Default, "
     else if [``Cohesive.Infra.Check, ``Isolation, ``Repository, ``Wire.Runtime.ProblemCode, ``Wire.Runtime.InputCode,

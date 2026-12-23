@@ -69,6 +69,10 @@ def api : Application :=
   { durableService with
     revision := 20
     queries := durableService.queries ++ [CatalogQuery.Packed.pack nested]
+    service? := some {
+      id := "test/jobs"
+      revision := 1
+      operations := [.view "details" details, .admit "jobs" durableFulfill, .view "summary" nested] }
     defaults := { viewLimits := { maxBytes := 1000 } }
     apis := [
       { name := "jobs", endpoints := [

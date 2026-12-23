@@ -71,6 +71,8 @@ inductive Capability where
   | «saga-compensation»
   /-- Cooperating commands hold authority from the subject read through receipt publication. -/
   | «serialized-commands»
+  /-- Explicit service operation membership and checked result dependencies. -/
+  | «service-operations»
   /-- Entity state, command validation and transition execution. -/
   | transitions
   /-- Linked processes including private calls. -/
@@ -94,6 +96,7 @@ def repositoryCapability : Repository → Capability
 Each feature denotes the complete corresponding language fragment at revision 1. -/
 def Application.Definition.requirements (d : Application.Definition) : List Capability := Id.run do
   let mut tags : Std.TreeSet Capability := {}
+  if d.service?.isSome then tags := tags.insert .«service-operations»
   if !d.entities.isEmpty then
     tags := tags.insert .transitions
     tags := tags.insert (repositoryCapability d.repository)

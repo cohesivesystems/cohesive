@@ -2,6 +2,7 @@
 //! No workflow step dispatches through HTTP or looks up a mutable revision.
 #[cfg(feature = "host")]
 mod process;
+mod service;
 use super::{
     Check, Plan, Repository,
     codec::{ApplicationSpec, Endpoint, ErrorBody, RequestBody, SubjectCondition},
@@ -142,6 +143,10 @@ impl Route {
 /// A verified application catalog with resolved operations and HTTP projections.
 /// Native builds also support workflows and database queries.
 pub struct Application {
+    // Interface metadata is only retained for native inspection. Admission
+    // enforces it on every target before publishing any dispatch table.
+    #[cfg(feature = "host")]
+    pub(crate) service: Option<super::codec::ServiceDefinition>,
     #[cfg(feature = "host")]
     pub(crate) id: String,
     pub(crate) revision: String,
@@ -333,11 +338,15 @@ impl Application {
         let mut decoded = frame::decode(bytes)?;
         let manifest = decoded.manifest.take();
         let app = Self::admit(decoded, None)?;
-        Ok(serde_json::json!({
+        let mut document = serde_json::json!({
             "revision": app.revision,
             "manifest": manifest,
             "decisionEndpoints": app.requires_preview()
-        }))
+        });
+        if let Some(service) = app.service {
+            document["service"] = serde_json::json!(service);
+        }
+        Ok(document)
     }
 
     /// Project the sample page inputs only for a distributable decision
@@ -382,9 +391,12 @@ impl Application {
         let queries = spec.queries.unwrap_or_default();
         if !valid_id(&spec.partition)
             || (spec.entities.is_empty() && queries.is_empty())
-            || (spec.endpoints.is_empty() && private_query.is_none())
+            || (spec.endpoints.is_empty() && private_query.is_none() && spec.service.is_none())
         {
-            return Err("application requires a partition, roots or queries, and endpoints".into());
+            return Err(
+                "application requires a partition, roots or queries, and a service or endpoints"
+                    .into(),
+            );
         }
         // A journal owns the whole application. Never mix volatile and
         // replayed roots or admit this model to an in-memory serving path.
@@ -633,9 +645,15 @@ impl Application {
                 return Err("publication requires a catalog query".into());
             }
         }
+        // Preserve target, shape and policy diagnostics from the protocol linker.
+        // Only after those checks can a binding be compared to the service.
+        let mut offered = Vec::new();
         let mut routes: Vec<Route> = Vec::new();
         let mut lines = BTreeMap::new();
         for endpoint in spec.endpoints {
+            if spec.service.is_some() {
+                offered.push(endpoint.service_call());
+            }
             let (name, path, target, responses, projection, input, _errors) = match endpoint {
                 #[cfg(not(feature = "databases"))]
                 Endpoint::Transaction(..) => {
@@ -846,6 +864,9 @@ impl Application {
                 receipts,
             )?;
         }
+        if let Some(service) = &spec.service {
+            linker.check_service(service, &offered, &creates)?;
+        }
         #[cfg(feature = "databases")]
         for binding in routes.iter().filter_map(Route::admission) {
             if lines.contains_key(&binding.key) {
@@ -868,6 +889,8 @@ impl Application {
         }
         let app = Self {
             durable,
+            #[cfg(feature = "host")]
+            service: spec.service,
             #[cfg(feature = "host")]
             durable_workflows,
             #[cfg(feature = "host")]

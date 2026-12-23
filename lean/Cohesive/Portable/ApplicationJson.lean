@@ -54,6 +54,7 @@ private def encodeApplication (d : IR.Application.Definition) :
     entities := ← d.entities.mapM (moduleSpec d.repository)
     queries? := some (← d.queries.mapM IR.Query.Document.toWire)
     workflows := ← d.workflows.mapM IR.Process.Document.toWire
+    service? := d.service?
     endpoints := ← d.endpoints.mapM endpoint }
 
 /-- Inspect derived process bodies as JSON, including scheduler-only instructions.
