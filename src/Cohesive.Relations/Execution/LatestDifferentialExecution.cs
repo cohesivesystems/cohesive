@@ -61,6 +61,21 @@ public sealed class LatestDifferentialExecution<TOwner, TId, T, TItem> : IDiffer
     /// <summary>Read a declared cross-owner ranking by name and exact key type.</summary>
     public IRankedKeys<TOwner, TKey> Ranked<TKey>(string name) where TKey : notnull => rankings.Get<TKey>(name);
 
+    /// <summary>Observe a report's selected parent replacements with the original interval start.
+    /// Register before the first mutation. A removal supplies a null row and zero start.</summary>
+    /// <remarks>Runs synchronously after eligibility, corrections and parent filtering, before
+    /// child filtering or grouping. Treat rows as immutable and accept idempotent removals.
+    /// Do not reenter the execution. Rebuild it and consumers if publication fails.
+    /// Register again after opening a serialized plan.</remarks>
+    public void ObserveSelected(string report, Action<TOwner, T?, long> replace)
+    {
+        ArgumentNullException.ThrowIfNull(replace);
+        // Corrections preserve the base interval. Reuse the filtered branch, including
+        // its null retractions, without a second selection or an owner-to-start index.
+        SelectedRows(report).Observe((key, row) =>
+            replace(key, row, row is null ? 0 : interval.Bounds(row).From));
+    }
+
     /// <summary>Continue from a named report after winner selection and parent filtering.
     /// Register downstream operators before the first write. No second clock is created.</summary>
     public IncrementalRows<TOwner, T> SelectedRows(string report) => reports[report].SelectedRows;

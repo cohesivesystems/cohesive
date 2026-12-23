@@ -148,6 +148,12 @@ public sealed class IncrementalRows<TOwner, T> where TOwner : notnull where T : 
     internal IncrementalRows(RelationLifetime lifetime, Action<Func<T, object?>, Action<TOwner, object?>> bind)
         => (this.lifetime, this.bind) = (lifetime, bind);
 
+    internal void Observe(Action<TOwner, T?> replace)
+    {
+        lifetime.Configuring();
+        bind(static row => row, (key, value) => replace(key, (T?)value));
+    }
+
     /// <summary>Leaving the predicate retracts the previous row.</summary>
     public IncrementalRows<TOwner, T> Where(Expression<Func<T, bool>> predicate)
     {
