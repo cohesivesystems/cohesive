@@ -3579,6 +3579,8 @@ pub(crate) mod runtime {
     pub(crate) enum ProblemCode {
         #[serde(rename = "bodyTooLarge")]
         BodyTooLarge,
+        #[serde(rename = "correctionMismatch")]
+        CorrectionMismatch,
         #[serde(rename = "duplicateRevision")]
         DuplicateRevision,
         #[serde(rename = "executionFailed")]
@@ -3620,6 +3622,7 @@ pub(crate) mod runtime {
         fn try_from(token: String) -> Result<Self, String> {
             match token.as_str() {
                 "bodyTooLarge" => Ok(Self::BodyTooLarge),
+                "correctionMismatch" => Ok(Self::CorrectionMismatch),
                 "duplicateRevision" => Ok(Self::DuplicateRevision),
                 "executionFailed" => Ok(Self::ExecutionFailed),
                 "invalidInput" => Ok(Self::InvalidInput),
@@ -4301,6 +4304,7 @@ pub(crate) mod runtime {
                 Self::InvalidQueryArguments => 422,
                 Self::WorkflowBinding => 422,
                 Self::ExecutionFailed => 500,
+                Self::CorrectionMismatch => 500,
                 Self::RepositoryUnavailable => 503,
                 Self::QueryUnavailable => 503,
                 Self::MaterializationStale => 503,
@@ -4323,6 +4327,7 @@ pub(crate) mod runtime {
                 Self::InvalidQueryArguments => "invalid query arguments",
                 Self::WorkflowBinding => "invalid workflow binding",
                 Self::ExecutionFailed => "execution failed",
+                Self::CorrectionMismatch => "stored value violates the correction contract",
                 Self::RepositoryUnavailable => "repository unavailable",
                 Self::QueryUnavailable => "database query unavailable",
                 Self::MaterializationStale => "materialized result exceeds the freshness bound",
@@ -4706,6 +4711,12 @@ pub(crate) mod infra {
             deserialize_with = "crate::plan::model::present"
         )]
         pub(crate) scaled: Option<ScaledRead>,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::plan::model::present"
+        )]
+        pub(crate) writable: Option<String>,
     }
 
     #[doc = "Guarantees concern observable behavior across restart, not SQL features."]
@@ -4921,6 +4932,19 @@ pub(crate) mod infra {
         pub(crate) resource: String,
         pub(crate) table: String,
         pub(crate) columns: Vec<(String, String)>,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
+    pub(crate) struct Correction {
+        pub(crate) name: String,
+        pub(crate) base: String,
+        pub(crate) subject: Target,
+        pub(crate) keys: Vec<String>,
+        pub(crate) field: String,
+        pub(crate) label: String,
+        pub(crate) minimum: i64,
+        pub(crate) maximum: i64,
     }
 
     #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -5412,6 +5436,12 @@ pub(crate) mod infra {
             deserialize_with = "crate::plan::model::present"
         )]
         pub(crate) stream_gets: Option<Vec<MaterializedGet>>,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::plan::model::present"
+        )]
+        pub(crate) corrections: Option<Vec<Correction>>,
         #[serde(
             default,
             skip_serializing_if = "Option::is_none",

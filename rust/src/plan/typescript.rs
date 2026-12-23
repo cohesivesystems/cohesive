@@ -1,7 +1,7 @@
 //! Project the checked model into a pinned browser client.
 use super::{Body, Check, Expr, Kind, Plan, Shape, Value, transitions::Emission, validation};
 
-pub(super) const MAX_SAFE: u64 = (1 << 53) - 1;
+pub(crate) const MAX_SAFE: u64 = (1 << 53) - 1;
 
 // Deliberately conservative. Only unconditional conjunctions of literal bounds
 // constrain every admitted snapshot. A disjunction or a guard is insufficient.

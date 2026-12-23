@@ -132,6 +132,8 @@ structure ViewPolicy where
 
 /-- The protocol boundary. Private operations have no entry here. -/
 inductive Endpoint where
+  /-- Paired read and replacement on an external row. -/
+  | correction (binding : Correction)
   /-- A point GET with an exact stored-result requirement. -/
   | materialized (name path : String) (view : Materialization)
   /-- An ordered occurrence collection linked at deployment. -/
@@ -151,6 +153,7 @@ inductive Endpoint where
 
 /-- Exact operation exposed by this endpoint. -/
 def Endpoint.target : Endpoint → Ref
+  | .correction c => c.subject
   | .streamGet _ _ m => m.target
   | .materialized _ _ m => m.projection.target
   | .http route => route.operation.target

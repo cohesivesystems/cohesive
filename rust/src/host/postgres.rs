@@ -74,6 +74,7 @@ mod atomic;
 mod atomic_tests;
 mod backfill;
 mod catalog;
+mod correction;
 mod cosmos;
 mod cutover;
 mod deployment;

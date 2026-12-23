@@ -191,17 +191,23 @@ structure ReadTable where
   keys : List String
   /-- Optional precise read with checked fallback to the original column. -/
   scaled? : Option ScaledRead := none
+  /-- Explicit replacement grant for one logical integer column. -/
+  writable? : Option String := none
   deriving Lean.ToJson
 
-/-- Bind a read-only catalog source on the coordinator. Neither selector
+/-- Bind a catalog source on the coordinator. Read-only unless an exact field is granted. Neither selector
 is stored in the source table. Both are supplied by the adapter. -/
-def readTable (entity : Entity s) (table : String) (keys : List (Path s.shape text)) : ReadTable :=
-  ⟨⟨entity.id, entity.revision⟩, table, keys.map (fun k => k.directName.getD ""), none⟩
+def readTable (entity : Entity s) (table : String) (keys : List (Path s.shape text))
+    (writable? : Option (Path s.shape integer) := none) : ReadTable :=
+  ⟨⟨entity.id, entity.revision⟩, table, keys.map (fun k => k.directName.getD ""), none,
+    writable?.map (fun k => k.directName.getD "")⟩
 
-/-- One typed integral read during an online change of scale. -/
+/-- One typed integral read during an online change of scale. A replacement
+of this field writes the precise column and leaves rounding to the migration. -/
 def readScaled (entity : Entity s) (table : String) (keys : List (Path s.shape text))
-    (field : Path s.shape integer) (precise : String) (factor : Nat) : ReadTable :=
-  { readTable entity table keys with scaled? := some ⟨field.directName.getD "", precise, factor⟩ }
+    (field : Path s.shape integer) (precise : String) (factor : Nat)
+    (writable? : Option (Path s.shape integer) := none) : ReadTable :=
+  { readTable entity table keys writable? with scaled? := some ⟨field.directName.getD "", precise, factor⟩ }
 
 /-- Physical whole-result publication. The source enumerates keys. Serving the
 stored result through a compatible HTTP view is an independent opt-in. -/
@@ -751,6 +757,8 @@ structure DeploymentSpec (M : Type) where
   materializedGets : List MaterializedGet
   /-- Deployment-only collection GETs, keyed by stream identity. -/
   streamGets? : Option (List MaterializedGet)
+  /-- Keyed GET and PUT contracts admitted against exact table grants. -/
+  corrections? : Option (List IR.Application.Correction)
   /-- Private relational flow bindings. Omitted for existing deployments. -/
   flows? : Option (List FlowPlan)
   /-- Optional private receivers committed with participant progress. -/
@@ -940,6 +948,20 @@ private def Deployment.prepare (d : Deployment) : Except String (DeploymentSpec 
         for path in [b.path, b.path ++ "/pause", b.path ++ "/resume"] do
           if IR.Application.Segment.overlaps true parts (IR.Application.Segment.parse path) then
             throw "publication control overlaps backfill"
+  let mut corrections := []
+  if tables.any (·.writable?.isSome) || d.application.apis.any (fun api =>
+      api.endpoints.any (· matches .correction ..)) then
+    let linked ← d.application.lowerChecking d.privateQueries
+    for endpoint in linked.endpoints do
+      if let .correction c := endpoint then
+        unless tables.any (fun t => t.subject == c.subject && t.keys == c.keys &&
+            t.writable? == some c.field) do
+          throw s!"{c.name}: missing exact correction grant for {c.subject.id}.{c.field}"
+        corrections := c :: corrections
+    for t in tables do
+      if let some field := t.writable? then
+        unless corrections.any (fun c => c.subject == t.subject && c.field == field) do
+          throw s!"{t.table}: unused correction grant"
   if let some tables := d.infrastructure.readTables? then
     let linked ← d.application.lowerChecking d.privateQueries
     if let some b := backfill? then
@@ -966,6 +988,9 @@ private def Deployment.prepare (d : Deployment) : Except String (DeploymentSpec 
             if ref != t.subject || columns.length > 50 || columns.any (fun (name, _) =>
                 name.trimAscii.isEmpty || name.utf8ByteSize > 63 || name.contains '\x00') then
               throw s!"invalid read table revision or columns for {s.id}"
+            if let some field := t.writable? then
+              unless columns.any (fun (n,k) => n == field && (k matches .integer)) do
+                throw s!"{t.table}: expected stored integer correction field"
             if let some scale := t.scaled? then
               unless scale.factor > 0 && scale.factor <= 2147483647 &&
                   !scale.precise.trimAscii.isEmpty && scale.precise.utf8ByteSize <= 63 &&
@@ -1072,6 +1097,7 @@ private def Deployment.prepare (d : Deployment) : Except String (DeploymentSpec 
     then scaledDeploymentProfile else deploymentProfile
   return ⟨profile, infra, ws, publications, gets.toList,
     if streamGets.isEmpty then none else some streamGets.reverse,
+    if corrections.isEmpty then none else some corrections.reverse,
     if flows.isEmpty then none else some flows, participant, .null⟩
 
 /-- Compile the static part of the assurance report independently of live observations. -/

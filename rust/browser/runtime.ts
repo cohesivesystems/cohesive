@@ -25,6 +25,7 @@ export const problemStatus = Object.freeze({
   invalidQueryArguments: 422,
   workflowBinding: 422,
   executionFailed: 500,
+  correctionMismatch: 500,
   repositoryUnavailable: 503,
   queryUnavailable: 503,
   materializationStale: 503,

@@ -1826,3 +1826,63 @@ from the PostgreSQL coordinator. Declare it in the resource list and bind
 the same logical name in `store`. The compiler rejects transactional
 maintenance across databases. See [independent publication](../../rust/PUBLICATION.md#independent-postgresql-projection-database)
 for target enrollment, exact settlement and the read observation boundary.
+
+## Keyed corrections on external rows
+
+A correction exposes one logical integer on an existing row. The API owns
+the URL prefix, ordered text key, JSON label and inclusive range. The
+deployment must independently grant replacement of that column. A read
+table on its own remains read-only.
+
+```lean
+def scanners : Api := {
+  name := "scanners"
+  endpoints := [
+    .correction "stockUnits" "/v2/picking-stock" Stock
+      [fun s => s.location, fun s => s.sku] (fun s => s.units)
+      "milli" 0 2147483647000]
+}
+
+def stockTable := readScaled Stock "picking_stock"
+  [fun s => s.location, fun s => s.sku] (fun s => s.units)
+  "units_milli" 1000 (writable? := some (fun s => s.units))
+```
+
+Append one URL segment per key, in declaration order. GET and PUT on
+`/v2/picking-stock/W37/part` both return a single-member JSON object such
+as `{"milli":375}`. PUT accepts exactly that shape with an integer inside
+the declared interval. Invalid JSON, duplicate or extra fields and invalid
+values fail with 400 before executing SQL. Missing rows return 404. PUT
+requires a JSON media type. Bounds must fit the exact JavaScript integer
+range. The deployment fingerprint covers the paired endpoint, which
+reserves the path for both methods.
+
+The PostgreSQL adapter requires a catalog query using the exact source, a
+dedicated public table and a verified primary key of non-null text columns.
+Call `verify()` before serving and exclude concurrent schema changes.
+Direct fields use non-null bigint. A scaled field reads the precise bigint
+when present and otherwise multiplies the legacy integer by the factor.
+PUT updates just the precise column with a bound value and returns the
+database result in the same statement. A trigger rewriting the requested
+value, including a rewrite to NULL, causes rollback before the host replies.
+Missing migration evidence prevents online admission.
+
+An unreadable request body returns 400 and an oversized body returns 413.
+GET outside the declared range and PUT with a rewritten result return
+500 `correctionMismatch`. Check the stored data and database triggers before
+retrying. A failed database operation returns 503 `repositoryUnavailable`.
+
+The C# warehouse reference in `tasks/online-quantity/Quantities.cs` maps
+the same two operations using Npgsql. This profile keeps its existing-row
+semantics and uses the shared SQL renderer. Legacy scanner rounding and
+same-value write detection still require the migration's synchronization
+triggers. The last serialized replacement wins. External edits bypass
+entity transitions and workflow receipts. Use a transition for invariant
+checks, events or durable command deduplication. This profile does not
+offer multi-field patches, upsert or a SQLite HTTP realization.
+
+[Lean admission examples](../Tests/Keyed.lean) and the
+[Rust conformance test](../../rust/tests/keyed.rs) exercise the same
+deployment bytes, including invalid authority and key edits.
+The [HTTP suite](../../rust/examples/fulfillment/remainder.py) checks actual
+row values and lock release from a second PostgreSQL session.

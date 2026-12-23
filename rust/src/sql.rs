@@ -523,6 +523,8 @@ pub enum Mutation {
         table: Table,
         /// Assignments in statement order.
         set: Vec<(String, Expr)>,
+        /// Returned expressions in row order, empty for a count-only update.
+        returning: Vec<Expr>,
         /// Additional input relations.
         from: Vec<Table>,
         /// Mandatory restriction.

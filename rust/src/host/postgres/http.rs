@@ -194,7 +194,7 @@ impl PostgresApplication {
     }
 }
 
-fn json_media(headers: &HeaderMap) -> std::result::Result<(), Reply> {
+pub(super) fn json_media(headers: &HeaderMap) -> std::result::Result<(), Reply> {
     let mut values = headers.get_all(CONTENT_TYPE).iter();
     let media = values
         .next()
@@ -246,6 +246,22 @@ async fn request(
     headers: HeaderMap,
     bytes: std::result::Result<Bytes, BytesRejection>,
 ) -> Response {
+    if let Some(binding) = &host.deployment {
+        for route in &binding.corrections {
+            if let Some(keys) = route.keys(uri.path()) {
+                return route
+                    .respond(
+                        &host,
+                        &binding.fingerprint,
+                        method,
+                        headers,
+                        bytes.map_err(http::body_problem),
+                        keys,
+                    )
+                    .await;
+            }
+        }
+    }
     let publication = host
         .cutover
         .iter()
@@ -375,8 +391,7 @@ async fn request(
     };
     let rev = route.revision(&host.app);
     let (status, body) = match bytes {
-        Err(e) if e.status() == Status::PAYLOAD_TOO_LARGE => problem(ProblemCode::BodyTooLarge),
-        Err(_) => problem(ProblemCode::UnreadableBody),
+        Err(e) => problem(http::body_problem(e)),
         Ok(bytes) if route.get && !bytes.is_empty() => problem(ProblemCode::UnexpectedBody),
         Ok(_) if let HttpBinding::View(view) = &route.binding => {
             match host.view_response(route, view, key).await {

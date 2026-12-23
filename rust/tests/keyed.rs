@@ -73,10 +73,30 @@ async fn lean_keyed_materializations() -> Result<(), String> {
         scalar,
         workers,
         statuses,
+        corrections,
     ] = exports.as_slice()
     else {
         panic!("unexpected Lean export count")
     };
+    deployment(corrections)?;
+    for (key, invalid) in [
+        ("keys", json!(["sku", "location"])),
+        ("field", json!("quantity")),
+        ("maximum", json!(9_007_199_254_740_992i64)),
+        ("minimum", json!(2_147_483_647_001i64)),
+        ("base", json!("/locations/{id}")),
+        ("name", json!("picks")),
+    ] {
+        let mut edited = corrections.clone();
+        edited["corrections"][0][key] = invalid;
+        assert!(deployment(&edited).is_err(), "accepted {key}");
+    }
+    let mut ungranted = corrections.clone();
+    ungranted["infrastructure"]["readTables"][2]
+        .as_object_mut()
+        .unwrap()
+        .remove("writable");
+    assert!(deployment(&ungranted).is_err());
     for v in [all, ranked] {
         assert!(v.get("program").is_none() && v.get("endpoint").is_none());
     }

@@ -337,6 +337,49 @@ def independent(args, tmp, raw):
         print("Independent materialization passed capture, replay, concurrent catch-up, repair and origin checks")
 
 
+def corrections(args, tmp, url, sql):
+    """Run a Lean correction through HTTP and verify the committed row independently."""
+    models = subprocess.check_output(
+        ["lake", "env", "lean", "-DwarningAsError=true", "Tests/Keyed.lean"],
+        cwd=ROOT / "lean", text=True).splitlines()
+    raw, = (model for model in models if "corrections" in json.loads(model))
+    sql("""
+        CREATE TABLE picking_stock(location text, sku text, units integer NOT NULL,
+            units_milli bigint, PRIMARY KEY(location,sku));
+        INSERT INTO picking_stock VALUES ('X','a/b',2,NULL), ('Y','a/b',3,-1);
+        CREATE FUNCTION rewrite_units() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN
+            IF NEW.units_milli = 7 THEN NEW.units_milli := 8;
+            ELSIF NEW.units_milli = 9 THEN NEW.units_milli := NULL;
+            END IF;
+            RETURN NEW;
+        END $$;
+        CREATE TRIGGER rewrite BEFORE UPDATE ON picking_stock
+            FOR EACH ROW EXECUTE FUNCTION rewrite_units();
+    """)
+    with serve(args, tmp, url, fixture(), package(tmp, raw)) as base:
+        path = "/stock/X/a%2Fb"
+        assert send(base, "GET", path, 200) == {"milli": 2000}
+        assert send(base, "GET", "/stock/Y/a%2Fb", 500)["code"] == "correctionMismatch"
+        send(base, "PUT", "/stock/Z/a%2Fb", 404, {"milli": 1})
+        send(base, "PUT", path, 400, {"milli": -1})
+        assert send(base, "PUT", path, 200, {"milli": 375}) == {"milli": 375}
+        for value in (7, 9):
+            assert send(base, "PUT", path, 500, {"milli": value})["code"] == "correctionMismatch"
+            # An independent writer must be able to lock the original row immediately.
+            assert sql("SELECT units_milli FROM picking_stock WHERE location='X' FOR UPDATE NOWAIT") == "375"
+        assert send(base, "GET", path, 200) == {"milli": 375}
+        # A broken chunk fails during buffering, before JSON decoding.
+        with contextlib.closing(http.client.HTTPConnection(base.removeprefix("http://"), timeout=10)) as conn:
+            conn.request("PUT", path, b"invalid-chunk-size\r\n",
+                         {"Transfer-Encoding": "chunked", "Content-Type": "application/json"})
+            response = conn.getresponse()
+            assert response.status == 400 and json.loads(response.read())["code"] == "unreadableBody"
+        assert send(base, "PUT", path, 413, "x" * (2 * 1024 * 1024))["code"] == "bodyTooLarge"
+        sql("ALTER TABLE picking_stock RENAME TO offline_stock")
+        assert send(base, "GET", path, 503)["code"] == "repositoryUnavailable"
+
+
 def cardinality(args, tmp, url, sql):
     # The very same Lean definition runs under Workflow.runAtomic. A
     # provisional shipment exposes an accidental return in either error arm.
@@ -706,6 +749,8 @@ if __name__ == "__main__":
             exercise(args, tmp, url, sql)
         with temporary_postgres("postgres:17-alpine") as (url, sql):
             cardinality(args, tmp, url, sql)
+        with temporary_postgres("postgres:17-alpine") as (url, sql):
+            corrections(args, tmp, url, sql)
         with temporary_postgres("postgres:17-alpine") as (url, sql):
             policies, remote = publication(args, tmp, url, sql)
         independent(args, tmp, remote)

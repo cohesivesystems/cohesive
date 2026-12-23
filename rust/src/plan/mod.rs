@@ -55,6 +55,8 @@ pub(crate) mod schedule;
 pub(crate) mod strict;
 mod transitions;
 mod typescript;
+#[cfg(feature = "databases")]
+pub(crate) use typescript::MAX_SAFE;
 mod validation;
 #[cfg(feature = "databases")]
 pub(crate) mod view;
