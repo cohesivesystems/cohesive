@@ -964,3 +964,44 @@ All corrections and clock changes flow through the same selection.
 Treat rows as immutable. Update consumer state synchronously without
 reentering the execution. Rebuild both after a callback failure.
 This is a runtime subscription. Reattach it after opening a serialized plan.
+
+## Allocate limited capacity across owners
+
+Use CapacityAllocation instead of independent rankings when owners can
+choose alternatives and keys can accept multiple owners. For a compiled
+latest catalog, reuse the selected parent and filtered child rows before
+grouping. Register before writing and reattach after opening a serialized plan.
+
+```csharp
+ICapacityAllocation<string, string> placement = run.SelectedItems("catalog")
+    .AllocateByKey(product => product.Code, listing => listing.From);
+placement.SetCapacity("camera", 3);
+placement.SetDemand("shop", priority: 5, maximumUnits: 2);
+var assignments = placement.Awards();   // (Key, Owner), key then owner
+var missing = placement.Shortages();    // (Owner, Missing), positive only
+```
+
+For independent updates or a LatestWindow, use the standalone form with
+the same settings and snapshot methods.
+
+```csharp
+var placement = new CapacityAllocation<string, string>();
+window.SelectWithStart((shop, listing, start) =>
+{
+    if (listing is null) placement.Remove(shop);
+    else placement.Replace(shop, start,
+        listing.Products.Where(p => p.Visible).Select(p => p.Code));
+}, where: listing => listing.Published);
+```
+
+Owners choose in descending signed priority, ascending long rank, then
+ascending owner order. Each takes available distinct keys in ascending
+order up to its ceiling. Unserved choices count toward demand even when
+disabled. Demand is capped by the distinct choice count. Default settings
+are one slot per key, priority zero and unlimited demand. Negative capacity
+or demand throws ArgumentOutOfRangeException. Zero is valid. Settings
+survive removal. String ordering is ordinal. Use immutable comparable
+IDs and serialize operations. Edits revisit affected connected components,
+including losing claims. One connected graph can require a full pass.
+Snapshots sort only output rows. This execution-time operator keeps
+settings in memory. Restore them when rebuilding the execution.
