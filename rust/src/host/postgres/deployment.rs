@@ -277,16 +277,11 @@ impl PostgresDeployment {
     ) -> Result<crate::PageEvaluator> {
         let spec = &self.binding.infrastructure;
         crate::host::pages::admit(spec, observed, online)?;
-        let endpoint = spec
+        let publication = spec
             .page_publication
             .as_ref()
-            .ok_or("no page publication")?
-            .endpoint
-            .clone();
-        Ok(crate::PageEvaluator {
-            app: self.app,
-            endpoint,
-        })
+            .ok_or("no page publication")?;
+        crate::PageEvaluator::from_application(self.app, &publication.endpoint)
     }
 
     /// Check the envelope, policies, linked catalog and supported execution profile.
