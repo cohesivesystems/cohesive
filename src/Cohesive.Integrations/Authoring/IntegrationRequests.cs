@@ -278,6 +278,12 @@ public sealed class RequestHandle<TInput, TResult> : IntegrationRequest
 
     internal override (RequestContractReference Request, ImmutableArray<ExecutionDefinitionDocument> Documents) Lower()
     {
+        var protocol = Protocol();
+        return (protocol.Request, protocol.Documents);
+    }
+
+    internal RequestProtocol<TInput, RequestProtocolOutcome<TResult>> Protocol()
+    {
         var policy = singleAttemptPolicy ?? recovery?.Lower() ?? throw new InvalidOperationException($"Request '{Name}' needs an explicit recovery policy.");
         var protocol = InteractionContractAuthoring.CreateRequestProtocol<TInput, RequestProtocolOutcome<TResult>>(
             Owner.Identity("requests/" + Name), Owner.Revision, Owner.Schema<TInput>(), builder =>
@@ -287,6 +293,6 @@ public sealed class RequestHandle<TInput, TResult> : IntegrationRequest
                 return result;
             }, policy, Owner.Origin("requests/" + Name));
         if (!protocol.IsValid) throw new InvalidOperationException(string.Join("\n", protocol.Validation.Diagnostics.Select(d => d.Message)));
-        return (protocol.Request, protocol.Documents);
+        return protocol;
     }
 }

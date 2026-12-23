@@ -545,3 +545,33 @@ writing. Unhandled rejections or permanent errors stop the reader and leave
 progress pending for operator recovery. Keep external effects outside the
 atomic transaction, for example by binding request effects to the admitted
 entity. This binding does not drive long-running Process continuations.
+
+### Durable request reactions
+
+Use `Subscribe(name).StartDurable(process, requests, settings, project)` and
+`services.AddPostgresDurableProcessSubscription(reaction, sp => store)` for a
+sequence of recoverable external requests. Use the existing atomic subscription
+when the entire target is one local admission. Each durable reaction starts at
+the live boundary. Settings are retained as non-secret JSON per publication
+interval. The read-only projector may run more than once before admission.
+The winner's input is persisted before any external dispatch. The source
+cursor advances on semantic completion or failure, including a handled refusal.
+An unresolved operation keeps that subject pending.
+
+Bind each declared integration request with `DurableProcessRequests.Bind`,
+a lookup-capable JSON transport and an explicit refusal predicate. The resulting
+protocols and `requests.Bindings` feed ordinary `process.Scope` and `scope.Effect`.
+The provider must deduplicate by emission ID plus a hyphen and local request
+name, retain results across restarts, and report authoritative lookup misses.
+Use a separate provider key namespace for independent consumers. Keep provider
+bindings and key semantics stable across host replacements. A Process cannot
+reuse an operation on the same path. Only sequential, continue-attempt
+request graphs with choices, matches and terminal results are supported.
+
+The PostgreSQL store retains native checkpoints and a latest-admission index
+in `cohesive.subscription_process_heads`. Provision both using CreateIfMissing
+before switching to ValidateOnly. Keep checkpoint history while the source
+can replay. Resolve `PostgresProcessMonitor<TInput,TResult>` keyed by subscriber
+name and call `ReadAsync(context, subject)` behind application authorization.
+It exposes the original input, current pending request contract and terminal
+outcome. Project only safe fields to clients.

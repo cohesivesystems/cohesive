@@ -28,7 +28,7 @@ internal sealed partial class ReactionCommands
     }
 }
 
-public sealed class AtomicPublicationTests
+public sealed partial class AtomicPublicationTests
 {
     public record StockChanged(int Before, int After);
 

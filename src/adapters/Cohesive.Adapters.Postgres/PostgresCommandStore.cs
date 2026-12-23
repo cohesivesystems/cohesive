@@ -10,6 +10,9 @@ namespace Cohesive.Adapters.Postgres;
 public sealed partial class PostgresCommandStore
 {
     readonly NpgsqlDataSource database;
+    internal NpgsqlDataSource Database => database;
+    internal string CursorTable => positions;
+    internal PostgresSchemaInitialization SchemaMode => initialization;
     readonly string positions;
     readonly string subscribers;
     readonly string commits;
