@@ -1,4 +1,5 @@
 using System.Buffers.Binary;
+using System.Collections.Immutable;
 using System.Security.Cryptography;
 using System.Text.Json;
 using Cohesive.Execution;
@@ -57,26 +58,49 @@ public sealed partial class PostgresCommandStore
     }
 
     // Checkpoints cover whole commits. If the boundary splits one, retry only its eligible suffix.
-    readonly record struct Start(long Sequence, int Offset)
+    internal readonly record struct Start(long Sequence, int Offset)
     {
         public long Cursor => Offset == 0 ? Sequence : Sequence - 1;
         public int FirstEnvelope(long sequence) => sequence == Sequence ? Offset : 0;
     }
 
-    async Task<Start> ResolveStartAsync(Subscriber consumer, CancellationToken ct)
+    internal async Task<Start> ResolveStartAsync(
+        EmissionId? after, DomainEventContractReference? contract, CancellationToken ct)
     {
-        if (consumer.StartAfter is not { } id) return default;
+        if (after is not { } id) return default;
         var row = await Repository.ReadEmissionCommitAsync(id, ct).ConfigureAwait(false);
         RequireScope(row);
         var envelopes = row.Commit.Envelopes;
         for (var i = 0; i < envelopes.Length; i++)
         {
             if (envelopes[i].Context.EmissionId != id) continue;
-            if (envelopes[i] is not DomainEventEnvelope fact || fact.Contract != consumer.Contract)
+            if (envelopes[i] is not DomainEventEnvelope fact || fact.Contract != contract)
                 throw new InvalidOperationException("Subscription starting emission has a different event contract.");
             return i + 1 == envelopes.Length ? new(row.Sequence, 0) : new(row.Sequence, i + 1);
         }
         throw new InvalidOperationException("Subscription starting emission is missing from its indexed commit.");
+    }
+
+    // The append gate orders commits. Fix the inclusive end once, even if a page is short
+    // because of the byte limit. Release each page's database reader before yielding.
+    internal async IAsyncEnumerable<ImmutableArray<PostgresEntityOutboxEntry>> ReadPassAsync(
+        OperationContext context, long cursor, NpgsqlConnection? lease = null)
+    {
+        var sql = $"SELECT max(sequence) FROM {commits} WHERE entity_type=$1";
+        long end;
+        await using (var latest = lease is null ? database.CreateCommand(sql) : new NpgsqlCommand(sql, lease))
+        {
+            latest.Parameters.AddWithValue(Repository.EntityType);
+            end = await latest.ExecuteScalarAsync(context.CancellationToken).ConfigureAwait(false) as long? ?? 0L;
+        }
+        while (cursor < end)
+        {
+            var page = await Repository.ReadPageAsync(context, cursor, end).ConfigureAwait(false);
+            if (page.IsEmpty) throw new InvalidOperationException("Retained command history ended before the captured position.");
+            foreach (var row in page) RequireScope(row);
+            yield return page;
+            cursor = page[^1].Sequence;
+        }
     }
 
     async Task<PostgresSessionLease> BindAsync(Subscriber consumer, CancellationToken ct)
@@ -120,7 +144,7 @@ public sealed partial class PostgresCommandStore
         ArgumentNullException.ThrowIfNull(deliver);
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(parallelism);
         // Resolve against the append-only log before reserving the name or reporting readiness.
-        var start = await ResolveStartAsync(consumer, cancellationToken).ConfigureAwait(false);
+        var start = await ResolveStartAsync(consumer.StartAfter, consumer.Contract, cancellationToken).ConfigureAwait(false);
         await using var lease = await BindAsync(consumer, cancellationToken).ConfigureAwait(false);
         using var checkpoint = new SemaphoreSlim(1);
         async Task AdvanceAsync(string subject, long sequence, CancellationToken ct)
@@ -152,14 +176,8 @@ public sealed partial class PostgresCommandStore
         {
             long? retry = null;
             var blocked = new HashSet<string>(StringComparer.Ordinal);
-            // Bound this pass so continuous appends cannot starve retries on earlier subjects.
-            await using var latest = new NpgsqlCommand($"SELECT max(sequence) FROM {commits}", lease.Connection);
-            var end = await latest.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false) as long? ?? 0L;
-            while (cursor < end)
+            await foreach (var page in ReadPassAsync(context, cursor, lease.Connection).ConfigureAwait(false))
             {
-                var page = await Repository.ReadOutbox(context, cursor).ConfigureAwait(false);
-                if (page.IsEmpty) break;
-                foreach (var row in page) RequireScope(row);
                 var pending = page.GroupBy(row => row.Commit.Entity.Entity.EntityId.Value)
                     .Where(group => !blocked.Contains(group.Key)).ToArray();
                 var failed = new System.Collections.Concurrent.ConcurrentBag<string>();

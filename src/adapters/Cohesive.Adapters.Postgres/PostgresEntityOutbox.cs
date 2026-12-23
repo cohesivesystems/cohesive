@@ -100,6 +100,7 @@ public sealed class PostgresEntityOutboxRepository : IEntityOutboxRepository, IE
     readonly PostgresEntityRepository entities;
     readonly PostgresEntityOutboxStorage storage;
     readonly bool publishDirect;
+    const int DefaultPageSize = 100;
 
     /// <summary>Opt into durable publication of new direct receipt emissions in the same PostgreSQL transaction.
     /// Use a dedicated outbox per authority. Process-owned receipts continue to use their Process outbox.
@@ -178,8 +179,11 @@ public sealed class PostgresEntityOutboxRepository : IEntityOutboxRepository, IE
     /// <returns>Retained direct-transition commits for this entity type.</returns>
     /// <exception cref="ArgumentOutOfRangeException">Cursor/count is invalid.</exception>
     /// <exception cref="InvalidOperationException">Retained payload exceeds bounds or fails integrity checks.</exception>
-    public Task<ImmutableArray<PostgresEntityOutboxEntry>> ReadOutbox(OperationContext context, long afterSequence = 0, int maximumCommits = 100)
-        => entities.ReadOutbox(context, storage, afterSequence, maximumCommits);
+    public Task<ImmutableArray<PostgresEntityOutboxEntry>> ReadOutbox(OperationContext context, long afterSequence = 0, int maximumCommits = DefaultPageSize)
+        => entities.ReadOutbox(context, storage, afterSequence, maximumCommits, long.MaxValue);
+
+    internal Task<ImmutableArray<PostgresEntityOutboxEntry>> ReadPageAsync(OperationContext context, long after, long through)
+        => entities.ReadOutbox(context, storage, after, DefaultPageSize, through);
 }
 
 public sealed partial class PostgresEntityRepository
@@ -283,13 +287,16 @@ public sealed partial class PostgresEntityRepository
         _ = new EntityOutboxCommit(new(result.Entity.Entity), result.Envelopes);
         return result;
     }
-    internal async Task<ImmutableArray<PostgresEntityOutboxEntry>> ReadOutbox(OperationContext context, PostgresEntityOutboxStorage storage, long after, int maximum)
+    internal async Task<ImmutableArray<PostgresEntityOutboxEntry>> ReadOutbox(OperationContext context, PostgresEntityOutboxStorage storage, long after, int maximum, long through)
     {
         ArgumentNullException.ThrowIfNull(context);
         ArgumentOutOfRangeException.ThrowIfNegative(after);
         if (maximum is < 1 or > 1000) throw new ArgumentOutOfRangeException(nameof(maximum));
-        await using var command = runtime.DataSource.CreateCommand($"SELECT content,content_hash,format_version,sequence FROM {storage.Options.Commits} WHERE entity_type=$1 AND sequence>$2 ORDER BY sequence LIMIT $3");
-        Add(command, EntityType, after, maximum);
+        await using var command = runtime.DataSource.CreateCommand($"""
+            SELECT content,content_hash,format_version,sequence FROM {storage.Options.Commits}
+            WHERE entity_type=$1 AND sequence>$2 AND sequence<=$3 ORDER BY sequence LIMIT $4
+            """);
+        Add(command, EntityType, after, through, maximum);
         await using var reader = await command.ExecuteReaderAsync(System.Data.CommandBehavior.SequentialAccess, context.CancellationToken).ConfigureAwait(false);
         var result = ImmutableArray.CreateBuilder<PostgresEntityOutboxEntry>();
         long total = 0;
