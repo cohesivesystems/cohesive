@@ -5,109 +5,115 @@ use cohesive_host::Runtime;
 use std::env;
 use std::fs;
 
-/// Both the SDK and the standalone binary interpret the same verified deployment.
-/// Seed provisions fresh storage. Resync may add a publication to its exact source installation.
-pub(super) async fn deployment(args: &[String]) -> Result<bool, String> {
-    let Some(cmd) = args.first().map(String::as_str) else {
-        return Ok(false);
-    };
-    if !matches!(
-        cmd,
-        "seed"
-            | "import"
-            | "watermark"
-            | "resync"
-            | "recommend-indexes"
-            | "prepare-indexes"
-            | "inspect-infra"
-            | "serve"
-    ) {
-        return Ok(false);
+/// Shared commands for the SDK and standalone deployment host.
+#[cfg(feature = "databases")]
+#[derive(clap::Subcommand)]
+pub(super) enum Deployment {
+    /// Install and seed a fresh deployment (COHESIVE_SETUP=1).
+    Seed { deployment: String, file: String },
+    /// Apply the declared data import (COHESIVE_SETUP=1).
+    Import { deployment: String, file: String },
+    /// Advance a subscriber's event-time watermark.
+    Watermark {
+        deployment: String,
+        subscriber: String,
+        #[arg(allow_negative_numbers = true)]
+        milliseconds: i64,
+    },
+    /// Rebuild a publication on its pinned installation (COHESIVE_SETUP=1).
+    Resync { deployment: String },
+    /// Report index advice without opening a database.
+    RecommendIndexes {
+        deployment: String,
+        observations: Option<String>,
+    },
+    /// Install declared indexes (COHESIVE_SETUP=1).
+    PrepareIndexes { deployment: String },
+    /// Inspect realized resources and check their guarantees.
+    InspectInfra { deployment: String },
+    /// Verify the deployment and serve its HTTP API.
+    Serve { deployment: String },
+}
+
+#[cfg(feature = "databases")]
+pub(super) fn open(path: &str) -> Result<cohesive_host::PostgresApplication, String> {
+    connect(cohesive_host::PostgresDeployment::load(&read_file(path)?)?)
+}
+
+#[cfg(feature = "databases")]
+fn setup(command: &str, path: &str) -> Result<cohesive_host::PostgresApplication, String> {
+    if env::var("COHESIVE_SETUP").as_deref() != Ok("1") {
+        return Err(format!("{command} requires COHESIVE_SETUP=1"));
     }
-    #[cfg(not(feature = "databases"))]
-    return Err(format!("{cmd} requires the databases feature"));
-    #[cfg(feature = "databases")]
-    {
-        if let [_, path, subscriber, ms] = args
-            && cmd == "watermark"
-        {
-            let watermark = ms
-                .parse::<i64>()
-                .map_err(|_| "expected watermark in milliseconds")?;
-            let pg = connect(cohesive_host::PostgresDeployment::load(&read_file(path)?)?)?;
-            let evicted = pg.advance_watermark(subscriber, watermark).await?;
-            println!(
-                "{}",
-                serde_json::json!({"subscriber":subscriber,"watermarkMs":watermark,"evicted":evicted})
-            );
-            return Ok(true);
-        }
-        if cmd == "watermark" {
-            return Err("usage: watermark DEPLOYMENT SUBSCRIBER MILLISECONDS".into());
-        }
-        let advice = cmd == "recommend-indexes";
-        let writes = matches!(cmd, "seed" | "import");
-        let (path, document) = match args {
-            [_, path, file] if advice => (path, Some(file)),
-            [_, path, file] if writes => {
-                if env::var("COHESIVE_SETUP").as_deref() != Ok("1") {
-                    return Err(format!("{cmd} requires COHESIVE_SETUP=1"));
-                }
-                (path, Some(file))
-            }
-            [_, path] if !writes => (path, None),
-            _ => {
-                return Err(
-                    "usage: seed DEPLOYMENT FILE | import DEPLOYMENT FILE | recommend-indexes DEPLOYMENT [OBSERVATIONS] | resync DEPLOYMENT | prepare-indexes DEPLOYMENT | inspect-infra DEPLOYMENT | serve DEPLOYMENT"
-                        .into(),
+    open(path)
+}
+
+#[cfg(feature = "databases")]
+impl Deployment {
+    pub(super) async fn execute(self) -> Result<(), String> {
+        match self {
+            Self::Watermark {
+                deployment,
+                subscriber,
+                milliseconds,
+            } => {
+                let pg = open(&deployment)?;
+                let evicted = pg.advance_watermark(&subscriber, milliseconds).await?;
+                println!(
+                    "{}",
+                    serde_json::json!({"subscriber":subscriber,"watermarkMs":milliseconds,"evicted":evicted})
                 );
             }
-        };
-        let deployment = cohesive_host::PostgresDeployment::load(&read_file(path)?)?;
-        if advice {
-            let observations = document.map(|path| read_file(path)).transpose()?;
-            let report = deployment.recommend_indexes(observations.as_deref())?;
-            println!("{}", serde_json::json!(report));
-            return Ok(true);
+            Self::RecommendIndexes {
+                deployment,
+                observations,
+            } => {
+                let plan = cohesive_host::PostgresDeployment::load(&read_file(&deployment)?)?;
+                let data = observations.as_deref().map(read_file).transpose()?;
+                println!(
+                    "{}",
+                    serde_json::json!(plan.recommend_indexes(data.as_deref())?)
+                );
+            }
+            Self::Seed { deployment, file } => {
+                setup("seed", &deployment)?
+                    .initialize_json(&read_file(&file)?)
+                    .await?
+            }
+            Self::Import { deployment, file } => {
+                setup("import", &deployment)?
+                    .import_json(&read_file(&file)?)
+                    .await?
+            }
+            Self::Resync { deployment } => setup("resync", &deployment)?.resync().await?,
+            Self::PrepareIndexes { deployment } => {
+                setup("prepare-indexes", &deployment)?
+                    .prepare_indexes()
+                    .await?
+            }
+            Self::InspectInfra { deployment } => {
+                let report = open(&deployment)?.inspect_infra().await?;
+                println!("{}", serde_json::json!(report));
+                report.verify()?;
+            }
+            Self::Serve { deployment } => {
+                let pg = std::sync::Arc::new(open(&deployment)?);
+                pg.verify().await?;
+                let router = pg.http_router::<()>().await?;
+                let addr = env::var("COHESIVE_ADDR").unwrap_or_else(|_| "127.0.0.1:8080".into());
+                let listener = tokio::net::TcpListener::bind(addr)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                println!(
+                    "listening http://{}",
+                    listener.local_addr().map_err(|e| e.to_string())?
+                );
+                axum::serve(listener, router)
+                    .await
+                    .map_err(|e| e.to_string())?;
+            }
         }
-        let pg = std::sync::Arc::new(connect(deployment)?);
-        if let Some(file) = document {
-            let data = read_file(file)?;
-            if cmd == "seed" {
-                pg.initialize_json(&data).await?;
-            } else {
-                pg.import_json(&data).await?;
-            }
-        } else if cmd == "resync" {
-            if env::var("COHESIVE_SETUP").as_deref() != Ok("1") {
-                return Err("resync requires COHESIVE_SETUP=1".into());
-            }
-            pg.resync().await?;
-        } else if cmd == "prepare-indexes" {
-            if env::var("COHESIVE_SETUP").as_deref() != Ok("1") {
-                return Err("prepare-indexes requires COHESIVE_SETUP=1".into());
-            }
-            pg.prepare_indexes().await?;
-        } else if cmd == "inspect-infra" {
-            let report = pg.inspect_infra().await?;
-            println!("{}", serde_json::json!(report));
-            report.verify()?;
-        } else {
-            pg.verify().await?;
-            let router = pg.http_router::<()>().await?;
-            let addr = env::var("COHESIVE_ADDR").unwrap_or_else(|_| "127.0.0.1:8080".into());
-            let listener = tokio::net::TcpListener::bind(addr)
-                .await
-                .map_err(|e| e.to_string())?;
-            println!(
-                "listening http://{}",
-                listener.local_addr().map_err(|e| e.to_string())?
-            );
-            axum::serve(listener, router)
-                .await
-                .map_err(|e| e.to_string())?;
-        }
-        Ok(true)
+        Ok(())
     }
 }
 
@@ -156,6 +162,15 @@ pub(super) fn connect(
 
 pub(super) fn read_file(path: &str) -> Result<Vec<u8>, String> {
     fs::read(path).map_err(|e| format!("{path}: {e}"))
+}
+
+/// Query deployment and pins form a single optional argument pair.
+/// The library-only drivers have no command-line dependency.
+#[derive(clap::Args)]
+pub(super) struct QueryFiles {
+    #[cfg_attr(feature = "databases", arg(num_args = 2, action = clap::ArgAction::Set, value_names = ["DEPLOYMENT", "PINS"]))]
+    #[cfg_attr(not(feature = "databases"), arg(skip))]
+    pub(super) paths: Vec<String>,
 }
 
 pub(super) fn bind(runtime: Runtime, files: &[String]) -> Result<Runtime, String> {

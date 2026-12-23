@@ -5,27 +5,28 @@ edition = "2024"
 publish = false
 
 [features]
-default = ["host"]
+default = ["cli"]
+cli = ["host", "dep:clap"]
 host = ["dep:hyper-util", "dep:http-body-util", "dep:axum", "dep:tokio", "dep:futures-util"]
-databases = ["host", "dep:sqlx", "dep:hmac", "dep:cursor-sha2"]
+databases = ["host", "dep:sqlx", "dep:hmac"]
 mongodb = ["databases", "dep:mongodb"]
 
 [[bin]]
 name = "cohesive"
-required-features = ["host"]
+required-features = ["cli"]
 
 [[bin]]
 name = "cohesive-runtime"
-required-features = ["host"]
+required-features = ["cli"]
 
 [dependencies]
+clap = { version = "4", optional = true, default-features = false, features = ["std", "derive", "help", "usage", "error-context"] }
 http-body-util = { version = "0.1", optional = true }
 # BSON 2 enables serde_json/preserve_order globally and changes query fingerprints.
 mongodb = { version = "3", optional = true, default-features = false, features = ["compat-3-3-0", "rustls-tls", "bson-3"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["raw_value"] }
-sha2 = "0.10"
-cursor-sha2 = { package = "sha2", version = "0.11", default-features = false, optional = true }
+sha2 = { version = "0.11", default-features = false }
 hmac = { version = "0.13", optional = true }
 hyper-util = { version = "0.1.22", optional = true, default-features = false, features = ["client-legacy", "http1", "tokio"] }
 axum = { optional = true, version = "0.8", default-features = false, features = ["http1", "tokio"] }

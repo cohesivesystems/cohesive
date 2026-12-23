@@ -5,6 +5,8 @@ on the Lean semantics from #687. Start with the [examples](../lean/Examples/READ
 or [model roadmap](../lean/ROADMAP.md). The generic Rust host runs without .NET,
 Azure or application-specific Rust code. The [standalone G0 example](examples/fulfillment/)
 uses Lean-defined imports, HTTP routes and PostgreSQL process-step receipts.
+See the [Rust engineering notes](QUALITY.md) for build profiles, command
+handling and reproducible performance checks.
 To inspect or run a [pure row computation](../lean/design/Interactions.md#run-a-computation-without-a-channel)
 without a database, export it with `cohesive computation ENTRY FILE` and
 use `cohesive-runtime computation FILE explain` or pipe one row to

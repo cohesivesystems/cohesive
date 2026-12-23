@@ -6,7 +6,7 @@ use crate::{
     plan::{
         application::{Action, HttpBinding},
         infra,
-        view::Projected,
+        view::{Projected, View},
     },
 };
 use PageSourceGuarantee::*;
@@ -58,8 +58,8 @@ fn check(
 }
 /// The declared ordered page over a complete, partitioned adapter snapshot.
 pub struct PageEvaluator {
-    pub(crate) app: Application,
-    pub(crate) endpoint: String,
+    query: std::sync::Arc<crate::QueryPlan>,
+    view: Box<View>,
 }
 impl PageEvaluator {
     /// Bind a verified incremental page to a single trusted source.
@@ -91,20 +91,24 @@ impl PageEvaluator {
             observed,
         )?;
         let app = Application::load(package_raw(spec.program)?.as_bytes())?;
+        Self::from_application(app, &spec.endpoint)
+    }
+
+    pub(super) fn from_application(app: Application, endpoint: &str) -> Result<Self, String> {
+        // Resolve the HTTP reference once at the artifact boundary.
+        // Keep only the prepared query and projector for subsequent snapshots.
         let route = app
             .routes
-            .iter()
-            .find(|r| r.name == spec.endpoint)
+            .into_iter()
+            .find(|r| r.name == endpoint)
             .ok_or("missing page endpoint")?;
-        if !matches!(&route.binding,HttpBinding::View(v) if v.publishable())
-            || !matches!(&app.ops[route.operation].action, Action::Catalog(_))
-        {
-            return Err("expected a bounded ordered catalog view".into());
+        match (route.binding, &app.ops[route.operation].action) {
+            (HttpBinding::View(view), Action::Catalog(query)) if view.publishable() => Ok(Self {
+                query: std::sync::Arc::clone(query),
+                view,
+            }),
+            _ => Err("expected a bounded ordered catalog view".into()),
         }
-        Ok(Self {
-            app,
-            endpoint: spec.endpoint,
-        })
     }
 
     /// Resolve fields and apply the original query, projection, ordering and limit.
@@ -116,18 +120,7 @@ impl PageEvaluator {
         key: String,
         rows: serde_json::Value,
     ) -> Result<serde_json::Value, String> {
-        let route = self
-            .app
-            .routes
-            .iter()
-            .find(|r| r.name == self.endpoint)
-            .ok_or("missing page route")?;
-        let HttpBinding::View(view) = &route.binding else {
-            return Err("expected page view".into());
-        };
-        let Action::Catalog(q) = &self.app.ops[route.operation].action else {
-            return Err("expected page query".into());
-        };
+        let (q, view) = (&self.query, &self.view);
         if partition.is_empty() || key.is_empty() {
             return Err("missing page identity".into());
         }

@@ -341,17 +341,15 @@ impl Live {
     // Check the final entity projection as well as control flow. An
     // interpreter change could preserve the outcome but alter a slot.
     fn projection_digest(&self) -> Result<String, String> {
-        use sha2::{Digest, Sha256};
-        let mut digest = Sha256::new();
+        let mut digest = crate::plan::Fingerprint::default();
         for (root, repository) in self.stores.iter().enumerate() {
             let index = repository.0.read().map_err(|_| UNAVAILABLE)?;
             for (key, entry) in &index.rows {
                 let row = entry.read().map_err(|_| UNAVAILABLE)?;
-                serde_json::to_writer(&mut digest, &(root, key, &*row))
-                    .map_err(|e| e.to_string())?;
+                digest.json(&(root, key, &*row))?;
             }
         }
-        Ok(format!("{:x}", digest.finalize()))
+        Ok(digest.finish())
     }
 
     fn bind_start(&self, instance: &str, request: &Start) -> Result<Bound<'_>, String> {
