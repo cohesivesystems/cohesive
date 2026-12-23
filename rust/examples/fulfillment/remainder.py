@@ -357,7 +357,32 @@ def corrections(args, tmp, url, sql):
         CREATE TRIGGER rewrite BEFORE UPDATE ON picking_stock
             FOR EACH ROW EXECUTE FUNCTION rewrite_units();
     """)
-    with serve(args, tmp, url, fixture(), package(tmp, raw)) as base:
+    artifact = package(tmp, raw)
+    ddl = subprocess.check_output([args.host, "lookup-schema", artifact], text=True)
+    sql(ddl)
+    sql(ddl)
+    with serve(args, tmp, url, fixture(), artifact) as base:
+        item = "/inventory/widget"
+        with contextlib.closing(http.client.HTTPConnection(base.removeprefix("http://"), timeout=10)) as conn:
+            conn.request("GET", item, headers={"x-cohesive-revision": "stale"})
+            reply = conn.getresponse()
+            assert reply.status == 412 and reply.getheader("x-cohesive-revision") == artifact.name
+        original = dict(sku="widget", available=7)
+        assert send(base, "GET", item, 200) == original
+        sql("INSERT INTO order_limits VALUES ('missing',5),('Widget',3),('widget',100)")
+        send(base, "GET", "/inventory/missing", 404)
+        assert send(base, "GET", item, 200) == dict(original, maxPerOrder=100)
+        sql("DELETE FROM order_limits WHERE sku='widget'")
+        assert send(base, "GET", item, 200) == original
+        sql("ALTER TABLE order_limits DROP CONSTRAINT order_limits_ceiling_check;"
+            "INSERT INTO order_limits VALUES ('widget',0)")
+        assert send(base, "GET", item, 500)["code"] == "executionFailed"
+        sql("ALTER TABLE order_limits RENAME TO missing_limits")
+        assert send(base, "GET", item, 503)["code"] == "repositoryUnavailable"
+        sql("ALTER TABLE missing_limits RENAME TO order_limits")
+        sql("ALTER TABLE order_limits DROP CONSTRAINT order_limits_pkey;"
+            "UPDATE order_limits SET ceiling=1; INSERT INTO order_limits VALUES ('widget',2)")
+        assert send(base, "GET", item, 500)["code"] == "executionFailed"
         path = "/stock/X/a%2Fb"
         assert send(base, "GET", path, 200) == {"milli": 2000}
         assert send(base, "GET", "/stock/Y/a%2Fb", 500)["code"] == "correctionMismatch"
@@ -413,6 +438,11 @@ def corrections(args, tmp, url, sql):
         sql("ALTER TABLE picking_stock RENAME TO offline_stock")
         for target in (path, "/report/X", "/report/X/zero"):
             assert send(base, "GET", target, 503)["code"] == "repositoryUnavailable"
+
+    sql("ALTER TABLE offline_stock RENAME TO picking_stock")
+    refused = subprocess.run([args.host, "serve", artifact], text=True, capture_output=True, timeout=10,
+                             env=dict(os.environ, COHESIVE_ADDR="127.0.0.1:0", COHESIVE_RESOURCE_primary=url))
+    assert refused.returncode and "order_limits" in refused.stderr, refused.stderr
 
 
 def cardinality(args, tmp, url, sql):

@@ -158,6 +158,11 @@ impl PostgresApplication {
                 }
             }
         }
+        if let Some(binding) = &self.deployment {
+            for lookup in &binding.lookups {
+                lookup.verify(tx).await?;
+            }
+        }
         self.verify_backfill(tx).await?;
         self.verify_streams(tx).await?;
         self.verify_capture(tx).await?;

@@ -134,7 +134,7 @@ private def infraNames : List Name :=
    ``Cohesive.Infra.EntityExecution, ``Cohesive.Infra.ProcessExecution,
    ``Cohesive.Infra.AcceptAdmissionLoss, ``Cohesive.Infra.Admission,
    ``Cohesive.Storage.Freshness, ``Cohesive.Storage.Maintenance, ``Cohesive.Infra.PublicationPlan, ``Cohesive.Infra.MaterializedTable,
-   ``Cohesive.Portable.IR.Application.GroupPolicy, ``Cohesive.Portable.IR.Application.Correction, ``Cohesive.Infra.MaterializedGet, ``Cohesive.Infra.BackfillPlan, ``Cohesive.Infra.BatchRate, ``Cohesive.Infra.BatchState, ``Cohesive.Infra.BatchStatus,
+   ``Cohesive.Infra.LookupPlan, ``Cohesive.Portable.IR.Application.GroupPolicy, ``Cohesive.Portable.IR.Application.Correction, ``Cohesive.Infra.MaterializedGet, ``Cohesive.Infra.BackfillPlan, ``Cohesive.Infra.BatchRate, ``Cohesive.Infra.BatchState, ``Cohesive.Infra.BatchStatus,
    ``KeyedResult, ``KeyedPlan, ``Cohesive.Infra.KeyedSpec, ``Cohesive.Infra.PagePublication, ``Cohesive.Storage.ChangeImage, ``Cohesive.Storage.ChangeColumn,
    ``Cohesive.Storage.UpdateProjection, ``Cohesive.Storage.Stream, ``Cohesive.Storage.StreamView, ``Cohesive.Infra.StreamStore,
    ``Cohesive.Infra.PageInbox, ``Cohesive.Infra.Outbox, ``Cohesive.Infra.SourceBinding,
@@ -560,7 +560,7 @@ private def browserLayout : MetaM String := do
   return "type SlotKind = " ++ String.intercalate " | " arms ++ ";\n" ++
     "interface PreviewLayout {\n" ++ String.intercalate "\n" fields ++ "\n}\n"
 
--- Keep the shared browser runtime self-contained for direct SDK consumers.
+/-- Embed the shared browser contracts for direct SDK consumers. -/
 elab "browserContracts%" : term => do
   let cases ← liftMetaM problemCodes
   let layout ← liftMetaM browserLayout

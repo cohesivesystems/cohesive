@@ -57,6 +57,8 @@ pub(super) struct Binding {
     #[serde(rename = "groupedReads", skip_serializing_if = "Vec::is_empty")]
     pub(super) grouped_reads: Vec<super::grouped::Route>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(super) lookups: Vec<super::lookup::Lookup>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub(super) flows: Vec<infra::FlowPlan>,
     #[serde(
         skip_serializing_if = "Option::is_none",
@@ -258,6 +260,17 @@ impl PostgresDeployment {
         self.app
     }
 
+    /// Render idempotent DDL for the declared optional point lookup tables.
+    /// Apply with a migration role before verifying and serving the deployment.
+    /// Existing objects are checked at verification, never altered by this script.
+    pub fn lookup_schema_sql(&self) -> String {
+        self.binding
+            .lookups
+            .iter()
+            .map(|l| l.schema.as_str())
+            .collect()
+    }
+
     /// Render the incremental capture upgrade for the admitted deployment.
     /// Apply in a transaction against the matching pin while publication is stopped.
     /// # Errors
@@ -425,6 +438,7 @@ impl PostgresDeployment {
             readers,
             corrections: Vec::new(),
             grouped_reads: Vec::new(),
+            lookups: Vec::new(),
             stream_gets: spec.stream_gets,
             controls: Default::default(),
             outbox: Default::default(),
@@ -458,7 +472,7 @@ impl PostgresDeployment {
         super::changes::link(&app, &mut binding)?;
         super::cutover::validate(&app, &mut binding)?;
         binding.retained = super::retained::Plan::link(&binding)?;
-        let (app, rules) = qualification::bind(app)?;
+        let (mut app, rules) = qualification::bind(app)?;
         let (expected, remotes) =
             app.storage_plan(&binding.infrastructure, &binding.primary, &rules)?;
         if let Some(plan) = spec.participant {
@@ -515,6 +529,10 @@ impl PostgresDeployment {
             &remotes,
             binding.infrastructure.read_tables.as_deref(),
         )?;
+        if spec.lookups.is_some() && !remotes.is_empty() {
+            return Err("point lookups require one PostgreSQL authority".into());
+        }
+        binding.lookups = super::lookup::link(&mut app, &binding, spec.lookups)?;
         let mut paths = Vec::new();
         binding.corrections =
             super::correction::link(&app, &binding, &mut paths, spec.corrections)?;
