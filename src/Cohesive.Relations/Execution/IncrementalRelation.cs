@@ -23,6 +23,8 @@ public sealed class IncrementalRelation<TOwner, T> where TOwner : notnull where 
         Rows = new(lifetime, (capture, commit) => branches.Add((capture, commit)));
     }
 
+    internal RelationLifetime Lifetime => lifetime;
+
     /// <summary>Source of all output branches. Each grouping can serve several projections.</summary>
     public IncrementalRows<TOwner, T> Rows { get; }
 
@@ -105,9 +107,11 @@ internal sealed class RelationLifetime
     bool busy;
     bool started;
     internal bool Failed;
+    internal Action? CheckParent;
 
     internal void Configuring()
     {
+        CheckParent?.Invoke();
         if (started || busy)
             throw new InvalidOperationException("Declare all reports before starting the relation.");
     }
@@ -197,6 +201,25 @@ public sealed class IncrementalChildren<TOwner, T, TChild> where TOwner : notnul
         ArgumentNullException.ThrowIfNull(predicate);
         var test = predicate.Compile();
         return new(lifetime, bind, rows, include == null ? test : row => include(row) && test(row));
+    }
+
+    /// <summary>Rank distinct child keys across owners by parent rank, then owner.
+    /// Parent and item filters run before claiming keys. Defaults to ascending, ordinal for strings.</summary>
+    public IRankedKeys<TOwner, TKey> RankByKey<TKey>(Func<TChild, TKey> key, Func<T, long> rank,
+        IComparer<TOwner>? ownerOrder = null, IComparer<TKey>? keyOrder = null, IComparer<long>? rankOrder = null)
+        where TKey : notnull
+    {
+        ArgumentNullException.ThrowIfNull(key);
+        ArgumentNullException.ThrowIfNull(rank);
+        lifetime.Configuring();
+        var index = new RankedKeys<TOwner, TKey>(lifetime, ownerOrder, keyOrder, rankOrder);
+        bind(row =>
+        {
+            var children = rows(row);
+            return RankedKeys<TOwner, TKey>.Capture(rank(row),
+                (include is null ? children : children.Where(include)).Select(key));
+        }, (owner, value) => index.Commit(owner, (RankedKeys<TOwner, TKey>.Contribution?)value));
+        return index;
     }
 
     /// <summary>Group by the child alone or by a composite of parent and child fields.</summary>

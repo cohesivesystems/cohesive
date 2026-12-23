@@ -41,6 +41,7 @@ public sealed class LatestDifferentialExecution<TOwner, TId, T, TItem> : IDiffer
         {
             ArgumentNullException.ThrowIfNull(group);
             var branch = new DifferentialExecution<TOwner, T, TItem>(plan, schema, owner, group);
+            branch.Lifetime.CheckParent = winners.CheckRegistration;
             foreach (var report in group.Reports)
                 if (!reports.TryAdd(report.Name, branch))
                     throw new ArgumentException("Duplicate report name " + report.Name, nameof(plan));
@@ -54,6 +55,14 @@ public sealed class LatestDifferentialExecution<TOwner, TId, T, TItem> : IDiffer
             }, eligible);
         }
     }
+
+    /// <summary>Continue from a named report after winner selection and parent filtering.
+    /// Register downstream operators before the first write. No second clock is created.</summary>
+    public IncrementalRows<TOwner, T> SelectedRows(string report) => reports[report].SelectedRows;
+
+    /// <summary>Continue from the selected parent and its filtered children before grouping
+    /// or measure-specific filters. Register downstream operators before the first write.</summary>
+    public IncrementalChildren<TOwner, T, TItem> SelectedItems(string report) => reports[report].SelectedItems;
 
     /// <summary>Register effective corrections before writing. The pure merge must preserve
     /// owner, candidate id and base bounds. Each layer is ranked independently.</summary>

@@ -55,9 +55,22 @@ public sealed class LatestWindow<TGroup, TId, TValue>
         Func<TValue, bool>? where = null, Func<TValue, bool>? afterSelection = null)
     {
         ArgumentNullException.ThrowIfNull(replace);
-        if (started) throw new InvalidOperationException("Register selections before using the window.");
+        return SelectWithStart((group, value, _) => replace(group, value), where, afterSelection);
+    }
+
+    /// <summary>Publish the selected row with its original interval start, or null and zero on loss.</summary>
+    public LatestWindow<TGroup, TId, TValue> SelectWithStart(Action<TGroup, TValue?, long> replace,
+        Func<TValue, bool>? where = null, Func<TValue, bool>? afterSelection = null)
+    {
+        ArgumentNullException.ThrowIfNull(replace);
+        CheckRegistration();
         selections.Add(new(order, replace, where, afterSelection));
         return this;
+    }
+
+    internal void CheckRegistration()
+    {
+        if (started) throw new InvalidOperationException("Register selections before using the window.");
     }
 
     /// <summary>Attach an independently ranked correction layer before writing. Active layers
@@ -185,7 +198,7 @@ public sealed class LatestWindow<TGroup, TId, TValue>
         catch { failed = true; throw; }
     }
 
-    sealed class Selection(IComparer<Entry> comparer, Action<TGroup, TValue?> publish, Func<TValue, bool>? eligible,
+    sealed class Selection(IComparer<Entry> comparer, Action<TGroup, TValue?, long> publish, Func<TValue, bool>? eligible,
         Func<TValue, bool>? afterSelection)
     {
         readonly Dictionary<TGroup, SortedSet<Entry>> groups = [];
@@ -216,7 +229,7 @@ public sealed class LatestWindow<TGroup, TId, TValue>
                     if (winner != null && !afterSelection(winner.Value)) winner = null;
                     if (winner == null && (previous == null || !afterSelection(previous.Value))) continue;
                 }
-                publish(group, winner?.Value);
+                publish(group, winner?.Value, winner?.From ?? 0);
             }
             before.Clear();
         }

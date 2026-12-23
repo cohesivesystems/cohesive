@@ -19,6 +19,9 @@ public sealed class DifferentialExecution<TOwner, T, TItem> : IDifferentialRepor
     where TOwner : notnull where T : class where TItem : class
 {
     readonly IncrementalRelation<TOwner, T> live;
+    internal IncrementalRows<TOwner, T> SelectedRows { get; private set; } = null!;
+    internal IncrementalChildren<TOwner, T, TItem> SelectedItems { get; private set; } = null!;
+    internal RelationLifetime Lifetime => live.Lifetime;
     readonly Dictionary<string, IOutput> outputs = new();
 
     /// <summary>Validate bindings and compile every branch before accepting any source changes.</summary>
@@ -90,6 +93,13 @@ public sealed class DifferentialExecution<TOwner, T, TItem> : IDifferentialRepor
             var items = rows.SelectMany(select);
             if (group.ItemFilter != null)
                 items = items.Where(Expression.Lambda<Func<TItem, bool>>(Test(group.ItemFilter, item, child), item));
+
+            // Only a single-group winner branch exposes its pre-aggregation stream.
+            if (plan.LatestBy != null)
+            {
+                SelectedRows = rows;
+                SelectedItems = items;
+            }
 
             var fields = group.Keys.Select(k =>
             {
