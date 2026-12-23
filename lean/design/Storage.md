@@ -63,7 +63,7 @@ def mixed := realize service { localInfra with
   placements := [
     store Order (.postgres database),
     store InventoryItem stockAccount
-      (partitionBy := .field (path% partition))
+      (partitionBy := fun item => item.partition)
       (independent := independentReads),
     store Reservation (.postgres database)] }
 ```
@@ -97,13 +97,17 @@ scan operators, including correlated children. See the
 
 | Physical expression | Write input | Point input | Current host profile |
 | --- | --- | --- | --- |
-| `.field (path% partition)` on inventory | Logical scope | Logical scope | Supported |
+| `fun item => item.partition` on inventory | Logical scope | Logical scope | Supported |
 | `.fixed "local"` | Literal after scope check | Same literal | Only when equal to application scope |
-| `.field (path% sku)` on inventory | SKU | Entity ID | Supported |
-| `.field (path% sku)` on reservation | SKU | Missing | `pointNeedsField ["sku"]` |
-| `.pair (.field (path% partition)) (.field (path% id))` on reservation | Both components | Scope and ID | Supported |
+| `fun item => item.sku` on inventory | SKU | Entity ID | Supported |
+| `fun item => item.sku` on reservation | SKU | Missing | `pointNeedsField ["sku"]` |
+| `fun r => { scope := r.partition, id := r.id }` on reservation | Both components | Scope and ID | Supported |
 
 Only required text fields can be selected. Paths preserve segment boundaries.
+A partition record labels its components for readers. The labels must be
+distinct and are erased during lowering. The physical route uses the components
+in source order. For example, `fun r => { kind := "line", id := r.id }` puts
+the fixed text before the ID. Swapping the fields changes the route.
 Pairs keep an ordered list of components, so a provider can later define an
 unambiguous native encoding. `Partition.agree` proves that whenever a point
 plan exists, its interpretation agrees with writing any row at that logical
@@ -123,9 +127,9 @@ import Examples.Shared.MixedInfra
 
 open scoped Cohesive.ExpressionSyntax
 
-def bySku := Benchmark.partitioned "fulfillment/by-sku" (.field (path% sku))
+def bySku := Benchmark.partitioned "fulfillment/by-sku" (fun item => item.sku)
 def byScopeSku := Benchmark.partitioned "fulfillment/by-scope-sku"
-  (.pair (.field (path% partition)) (.field (path% sku)))
+  (fun item => { scope := item.partition, sku := item.sku })
 ```
 
 For SKU `X` in scope `local`, the first expression produces one component
@@ -175,7 +179,7 @@ scope route and indexes the reservation's order reference.
 ```lean
 placements := [
   store Reservation (.postgres Benchmark.database)
-    (indexes := [path% orderId])
+    (indexes := [fun r => r.orderId])
 ]
 ```
 
@@ -587,6 +591,13 @@ over the same eligibility rule.
 ```lean
 def eligibleByLocation := CatalogQuery.mk "warehouse/eligible" 1 location% eligible
 def allEligible := KeyedMaterialization.rows "warehouse/all-eligible" 1 eligibleByLocation
+def page := orderedView pickList fun root => {
+  from p in root.picks
+  orderBy p.priority desc p.orderId asc
+  take 50
+  select { orderId := p.orderId, priority := p.priority }
+}
+
 def ranked := KeyedMaterialization.ordered "warehouse/ranked" 1 page
 ```
 
@@ -613,7 +624,7 @@ For PostgreSQL publication, register the catalog query in the application and
 choose how to enumerate keys and where to publish in infrastructure.
 
 ```lean
-pagePublication? := some (publishKeyed allEligible Assignment (path% location)
+pagePublication? := some (publishKeyed allEligible Assignment (fun a => a.location)
   "search" "warehouse-eligible")
 incrementalPages? := some {}
 ```
@@ -645,10 +656,15 @@ def byRank := relation db fun p : (shape { site : text, rank : integer }) => {
 def atSite := CatalogQuery.mk "warehouse/at-site" 1 location% byRank
 def siteOrders := KeyedMaterialization.rows "warehouse/site-orders" 1 atSite
 
-def perSite := publishBy siteOrders Assignment
-  (projection fun a => { rank := a.priority site := a.location })
+def perSite := publishKeyed siteOrders Assignment
+  (fun a => { rank := a.priority, site := a.location })
   "search" "warehouse-site-orders"
 ```
+
+These examples use `open Cohesive.Infra Cohesive.Portable` and
+`open scoped Cohesive.ExpressionSyntax` for the selectors. The record form
+of `publishKeyed` lowers to `publishBy` with a typed projection. Use
+`publishBy` directly to supply an existing reusable projection.
 
 The key projection supplies one stored column per parameter. The compiler
 matches labels by name and puts fields in query declaration order. It rejects
@@ -662,7 +678,7 @@ infrastructure field for one or more independently maintained results.
 ```lean
 keyedPublications? := some [
   perSite, perPriority,
-  publishKeyed allEligible Assignment (path% location) "search" "warehouse-eligible"]
+  publishKeyed allEligible Assignment (fun a => a.location) "search" "warehouse-eligible"]
 ```
 
 The compiler sorts publications by logical ID and checks distinct IDs, aliases,
@@ -688,11 +704,12 @@ The retained key budget defaults to 64 per publication and can be raised to
 1,024. Exceeding it blocks that worker's progress until the deployment is
 repaired. Removing a live row does not remove its retained key.
 
-For `publishBy`, Elasticsearch stores the argument object in `key` and the
-complete array in `items` by default. The document ID is the lowercase SHA-256
+For a record selector, even with one field, Elasticsearch stores the
+argument object in `key` and the complete array in `items` by default.
+The document ID is the lowercase SHA-256
 of the compact JSON object with sorted parameter names, using Rust's JSON
-encoding. Names and scalar types remain distinct. The original `publishKeyed`
-binding retains text IDs and can serve an ordered view over a GET. Projected
+encoding. Names and scalar types remain distinct. A bare text field
+such as `fun a => a.location` retains text IDs and can serve an ordered view over a GET. Projected
 keys support the worker and snapshot interfaces. There is no composite GET
 encoding yet.
 
@@ -700,7 +717,10 @@ encoding yet.
 
 The [C# definition](../../src/Cohesive.Storage/Materialization/Authoring/PerInputMaterialization.cs)
 and [index binding](../../src/Cohesive.Storage/Materialization/Authoring/PerInputIndexBinding.cs)
-separate the query, baseline enumeration and destination. As in the
+separate the query, baseline enumeration and destination. C# checks a route
+expression for a direct member of its bound parameter. Lean checks the receiver
+and field type during elaboration, then checks that each field names a direct
+stored column when linking the publication. As in the
 [PostgreSQL index](../../src/adapters/Cohesive.Adapters.Postgres/PostgresPerInputIndex.cs)
 and [Elasticsearch pages](../../src/adapters/Cohesive.Adapters.Elastic/ElasticPerInputPages.cs),
 changes can invalidate both old and new owners. Retained keys permit an
@@ -722,7 +742,7 @@ even when the standalone computation is unchanged.
 [Picking](../Examples/Picking.lean) extends a deployment with one query, a GET
 view and three read-only bindings. Bindings name existing tables in the
 coordinator's `public` schema. For example, `readTable Stock "picking_stock"
-[path% location, path% sku]` derives the synthetic ID from a JSON tuple.
+[fun stock => stock.location, fun stock => stock.sku]` derives the synthetic ID from a JSON tuple.
 The stored text columns must form a unique, non-null key. The tables must
 be dedicated to the deployment's single logical scope. Grant the host access
 only to trusted sources. The binding neither provisions the writer's schema

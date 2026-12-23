@@ -20,19 +20,19 @@ def worker (base : Deployment) : Deployment :=
     { base.infrastructure with
       readTables? := some tables
       incrementalPages? := some {}
-      pagePublication? := some (publishKeyed allEligible Assignment (path% location)
+      pagePublication? := some (publishKeyed allEligible Assignment (fun a => a.location)
         "search" "warehouse-eligible") }
 
 def served (history : Deployment) : Deployment :=
   { history with infrastructure := { history.infrastructure with
-      pagePublication? := some (publishKeyed ranked Assignment (path% location)
+      pagePublication? := some (publishKeyed ranked Assignment (fun a => a.location)
         "search" "warehouse-pick-pages" (serve := some "picks")
         (control := some "/warehouse-publications")) } }
 
 -- Compatibility entry for existing benchmark models with their own query revisions.
 def cutover (history : Deployment) : Deployment :=
   { history with infrastructure := { history.infrastructure with
-      pagePublication? := some (publishPages "picks" Assignment (path% location)
+      pagePublication? := some (publishPages "picks" Assignment (fun a => a.location)
         "search" "warehouse-pick-pages" "/warehouse-publications") } }
 
 -- Both computations share a physical assignment source. Query parameters
@@ -52,12 +52,12 @@ def atPriority := CatalogQuery.mk "warehouse/at-priority" 1 location% byPriority
 def siteOrders := KeyedMaterialization.rows "warehouse/site-orders" 1 atSite
 def priorityOrders := KeyedMaterialization.rows "warehouse/priority-orders" 1 atPriority
 
-def perSite := publishBy siteOrders Assignment
-  (projection fun a => { rank := a.priority site := a.location })
+def perSite := publishKeyed siteOrders Assignment
+  (fun a => { rank := a.priority, site := a.location })
   "search" "warehouse-site-orders"
 
-def perPriority := publishBy priorityOrders Assignment
-  (projection fun a => { rank := a.priority })
+def perPriority := publishKeyed priorityOrders Assignment
+  (fun a => { rank := a.priority })
   "search" "warehouse-priority-orders"
 
 def workers (base : Deployment) : Deployment :=
@@ -67,6 +67,6 @@ def workers (base : Deployment) : Deployment :=
     { base.infrastructure with
       readTables? := some tables
       keyedPublications? := some [perSite, perPriority, publishKeyed allEligible Assignment
-        (path% location) "search" "warehouse-eligible"] }
+        (fun a => a.location) "search" "warehouse-eligible"] }
 
 end Picking
