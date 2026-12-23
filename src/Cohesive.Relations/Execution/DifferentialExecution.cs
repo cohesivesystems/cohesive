@@ -19,9 +19,13 @@ public sealed class DifferentialExecution<TOwner, T, TItem> : IDifferentialRepor
     where TOwner : notnull where T : class where TItem : class
 {
     readonly IncrementalRelation<TOwner, T> live;
+    /// <summary>Read a declared cross-owner ranking by name and exact key type.</summary>
+    public IRankedKeys<TOwner, TKey> Ranked<TKey>(string name) where TKey : notnull => rankings.Get<TKey>(name);
+
     internal IncrementalRows<TOwner, T> SelectedRows { get; private set; } = null!;
     internal IncrementalChildren<TOwner, T, TItem> SelectedItems { get; private set; } = null!;
     internal RelationLifetime Lifetime => live.Lifetime;
+    readonly RankingOutputs<TOwner, T, TItem> rankings;
     readonly Dictionary<string, IOutput> outputs = new();
 
     /// <summary>Validate bindings and compile every branch before accepting any source changes.</summary>
@@ -29,16 +33,18 @@ public sealed class DifferentialExecution<TOwner, T, TItem> : IDifferentialRepor
     {
         ArgumentNullException.ThrowIfNull(plan);
         var schema = new DifferentialQuery<T, TItem>();
-        if (plan.Version != 1 || plan.LatestBy != null || (!plan.Groups.IsDefault && plan.Groups.Any(g => g?.Eligible != null)))
-            throw Invalid("expected unranked version 1");
+        if (!plan.ConsistentVersion() || plan.LatestBy != null)
+            throw Invalid("expected a plan without latest selection");
         var window = Validate(plan, schema, out var identity);
+        rankings = new(plan);
         live = new(identity, window, initialTick);
         Bind(plan, schema, plan.Groups);
     }
 
     internal DifferentialExecution(DifferentialPlan plan, DifferentialQuery<T, TItem> schema,
-        Func<T, TOwner> identity, DifferentialGroup group)
+        Func<T, TOwner> identity, DifferentialGroup group, RankingOutputs<TOwner, T, TItem> rankings)
     {
+        this.rankings = rankings;
         // The shared winner index has already applied time and eligibility.
         live = new(identity, null, 0);
         Bind(plan, schema, [group]);
@@ -101,6 +107,7 @@ public sealed class DifferentialExecution<TOwner, T, TItem> : IDifferentialRepor
                 SelectedItems = items;
             }
 
+            rankings.Bind(group, items, schema);
             var fields = group.Keys.Select(k =>
             {
                 if (k?.Key is not FieldExpr f || !Enum.IsDefined(k.Direction) || !Enum.IsDefined(k.NullPlacement))

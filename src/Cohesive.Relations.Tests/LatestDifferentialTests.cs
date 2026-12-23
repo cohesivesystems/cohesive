@@ -21,6 +21,74 @@ public sealed class LatestDifferentialTests
     }
 
     [Fact]
+    public void PortableRankingsShareSelectedInputsAcrossCorrectionsAndExpiry()
+    {
+        var q = new DifferentialQuery<Offer, Item>();
+        var plan = Plan()
+            .WithRanking(q.RankByKey("first", "approved", x => x.Pool, x => x.From))
+            .WithRanking(q.RankByKey("last", "approved", x => x.Pool, x => x.From,
+                QuerySortDirection.Descending, QuerySortDirection.Descending))
+            .WithRanking(q.RankByKey("raw", "all", x => x.Pool, x => x.From));
+        var json = plan.Serialize();
+        var restored = DifferentialPlan.Deserialize(json);
+        Assert.Equal(3, restored.Version);
+        Assert.Equal(json, restored.Serialize());
+        Assert.Equal(["first", "last", "raw"], restored.Rankings.Select(r => r.Name));
+        var run = new LatestDifferentialExecution<int, string, Offer, Item>(restored);
+        var edits = run.Corrections<int, Offer>(Comparer<int>.Default, (_, edit) => edit);
+        Offer one = new(1, "base", long.MinValue, 50, true, true,
+            [new("x", false), new("x", false), new("hidden", true)]);
+        run.Replace(one);
+        run.Replace(one with { Owner = 2, Until = 80 });
+        run.Replace(one with { Owner = 3, From = 0 });
+        // Read for the first time after writes. No re-registration or replay is required.
+        var first = run.Ranked<string>("first");
+        var last = run.Ranked<string>("last");
+        Assert.Equal(("x", 1), Assert.Single(first.Winners()));
+        Assert.Equal(("x", 3), Assert.Single(last.Winners()));
+        Assert.Equal([(2, 1), (3, 1)], first.LossCounts());
+        Assert.Equal(2, run.Ranked<string>("raw").Winners().Count);
+        edits.Replace(1, "base", 7, one with { Visible = false }, 0, 5);
+        Assert.Equal(("x", 2), Assert.Single(first.Winners()));
+        run.AdvanceTo(5);
+        Assert.Equal(("x", 1), Assert.Single(first.Winners()));
+        run.Remove(3, "base");
+        Assert.Equal(("x", 2), Assert.Single(last.Winners()));
+        run.AdvanceTo(50);
+        Assert.Equal(("x", 2), Assert.Single(first.Winners()));
+        Assert.Empty(first.LossCounts());
+        run.AdvanceTo(80);
+        Assert.Empty(first.Winners());
+        Assert.Throws<ArgumentException>(() => run.Ranked<int>("first"));
+        Assert.Throws<KeyNotFoundException>(() => run.Ranked<string>("missing"));
+    }
+
+    [Fact]
+    public void RejectAmbiguousNamesBadBindingsAndVersionDowngrades()
+    {
+        var q = new DifferentialQuery<Offer, Item>();
+        var rank = q.RankByKey("one", "approved", x => x.Pool, x => x.From);
+        var original = Plan();
+        var plan = original.WithRanking(rank);
+        Assert.DoesNotContain("rankings", original.Serialize(), StringComparison.OrdinalIgnoreCase);
+        Assert.Throws<ArgumentException>(() => plan.WithRanking(rank));
+        Assert.Throws<ArgumentException>(() => original.WithRanking(rank with { Report = "missing" }));
+        Assert.Throws<ArgumentException>(() => original.WithRanking(rank with { Name = "all" }));
+        void Reject(DifferentialPlan bad) => Assert.Throws<ArgumentException>(
+            () => new LatestDifferentialExecution<int, string, Offer, Item>(bad));
+        Reject(plan with { Rankings = [rank with { Rank = q.Row(x => x.Owner) }] });
+        Reject(plan with { Rankings = [rank with { Key = q.Row(x => x.Id) }] });
+        Reject(plan with { Rankings = [rank with { Direction = (QuerySortDirection)99 }] });
+        Reject(plan with { Rankings = [rank with { TieBreak = (QuerySortDirection)99 }] });
+        Reject(plan with { Rankings = [] });
+        Reject(plan with { Version = 2 });
+        Assert.Throws<System.Text.Json.JsonException>(() =>
+            DifferentialPlan.Deserialize((plan with { Version = 2 }).Serialize()));
+        Assert.Throws<System.Text.Json.JsonException>(() =>
+            DifferentialPlan.Deserialize((original with { Version = 3 }).Serialize()));
+    }
+
+    [Fact]
     public void PersistedWinnersFilterBeforeRankingAndExpandAfterRanking()
     {
         var json = Plan().Serialize();

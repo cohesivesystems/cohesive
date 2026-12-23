@@ -860,6 +860,43 @@ are runtime state. Register them again when opening a serialized plan.
 
 ## Rank distinct child keys across selected owners
 
+### Portable rankings
+
+A catalog selects the latest published listing per shop. When two shops
+list the same product, its placement goes to the earliest selected start,
+then the lowest shop ID. Add the ranking to the source plan before export.
+Here q is the DifferentialQuery<Listing, Product> used to build a latest
+selection plan whose catalog report already filters unavailable items.
+
+```csharp
+var portable = plan.WithRanking(q.RankByKey(
+    "placement", "catalog", product => product.Code, listing => listing.From));
+var restored = DifferentialPlan.Deserialize(portable.Serialize());
+var run = new LatestDifferentialExecution<string, string, Listing, Product>(restored);
+var placement = run.Ranked<string>("placement");
+var owners = placement.Winners();
+var displaced = placement.LossCounts();
+```
+
+Inspect restored.Rankings to see each name, source report, child key,
+parent rank, rank direction and owner tie direction. Rankings share
+the selected report input before grouping, count filters and thresholds.
+Each owner contributes once per distinct key. A change to the winner
+updates the loss count of a promoted competitor even without an edit to
+that competitor. A descending tie direction also orders loss rows by
+descending owner. Key snapshots use ascending order.
+
+WithRanking returns a version 3 plan. Both plain DifferentialExecution
+and LatestDifferentialExecution bind these outputs at open, even if the
+caller first reads them after edits. Version 1 and 2 plans keep their wire
+format. Older readers reject version 3. Only the definition travels.
+Register application correction callbacks and replay state on a fresh
+execution. Portable rankings require a non-null scalar key, Int64 rank and
+built-in ordering. Use the execution-time operators below for custom
+comparers or arbitrary computed selectors.
+
+### Execution-time rankings
+
 Suppose a catalog selects the latest published listing per shop. Each
 visible product belongs to the shop with the earliest selected listing
 start, then the lowest shop ID. A shop can lose some products and keep

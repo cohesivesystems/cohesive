@@ -26,6 +26,12 @@ public sealed partial class DifferentialQuery<T, TItem> where T : class where TI
     public FieldExpr Item<V>(Expression<Func<TItem, V>> field) =>
         new(FieldPath.Capture(field, Child.MemberPathResolver!), Child.Id);
 
+    /// <summary>Bind an expanded key and source rank for a portable winner and loss-count output.</summary>
+    public DifferentialRanking RankByKey<TKey>(string name, string report, Expression<Func<TItem, TKey>> key,
+        Expression<Func<T, long>> rank, QuerySortDirection direction = QuerySortDirection.Ascending,
+        QuerySortDirection tieBreak = QuerySortDirection.Ascending) where TKey : notnull =>
+        new(name, report, Item(key), Row(rank), direction, tieBreak);
+
     /// <summary>Declare a collection cardinality predicate without treating Count as a stored property.</summary>
     public Expr AtLeast<V>(Expression<Func<T, IReadOnlyList<V>>> collection, int minimum) =>
         Expr.Ge(new AggregateExpr(AggregateOperator.Count, Row(collection), new ScalarTypeRef(ScalarTypeKind.Int64)),
