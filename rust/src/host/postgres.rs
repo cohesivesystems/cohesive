@@ -82,6 +82,7 @@ mod grouped;
 mod http;
 mod import;
 mod indexes;
+mod lookup;
 pub use deployment::PostgresDeployment;
 use deployment::{Binding, Settings};
 mod changes;

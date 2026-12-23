@@ -112,6 +112,11 @@ async fn drive(command: Cli, start: Instant) -> Result<(), String> {
     match command {
         Cli::Run(app) => load(app, start)?.serve(start).await?,
         Cli::Stdio(app) => load(app, start)?.stdio().await?,
+        #[cfg(feature = "databases")]
+        Cli::LookupSchema { file } => {
+            let deployment = cohesive_host::PostgresDeployment::load(&read_file(&file)?)?;
+            print!("{}", deployment.lookup_schema_sql());
+        }
         Cli::ExplainQueries { file, deployment } => {
             let runtime = Runtime::load(&read_file(&file)?)?;
             println!("{}", runtime.explain_queries(&read_file(&deployment)?)?);

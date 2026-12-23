@@ -4961,6 +4961,19 @@ pub(crate) mod infra {
 
     #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
     #[serde(deny_unknown_fields)]
+    pub(crate) struct LookupPlan {
+        pub(crate) endpoint: String,
+        pub(crate) query: Target,
+        pub(crate) table: String,
+        pub(crate) key: String,
+        pub(crate) field: String,
+        pub(crate) label: String,
+        pub(crate) minimum: i64,
+        pub(crate) maximum: i64,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
     pub(crate) struct GroupPolicy {
         pub(crate) name: String,
         pub(crate) path: String,
@@ -5494,6 +5507,12 @@ pub(crate) mod infra {
             deserialize_with = "crate::plan::model::present"
         )]
         pub(crate) grouped_reads: Option<Vec<(GroupPolicy, F)>>,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::plan::model::present"
+        )]
+        pub(crate) lookups: Option<Vec<LookupPlan>>,
         #[serde(
             default,
             skip_serializing_if = "Option::is_none",

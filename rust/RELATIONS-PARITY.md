@@ -331,3 +331,39 @@ Standalone normalized database placement rejects these new operators
 until the adapter can also preserve encounter order and semantic failures.
 See [differential fixtures](../lean/Tests/Queries.lean) and the
 [live read checks](examples/fulfillment/remainder.py).
+
+## Optional keyed members on a point GET
+
+The C# warehouse reads a projected inventory entity with an embedded order
+limit. The inherited Lean ledger has no such field. The allocation contract
+requires the response to omit the limit on legacy rows. A deployment can
+extend just the GET, leaving workflow reads and the existing row shape alone.
+
+```lean
+private def limits := shape { sku : text, max_per_order : integer }
+
+def withLimits (base : Deployment) : Deployment :=
+  { base with lookups := [
+      .integerField "stock" stockSummary "warehouse_limits" limits
+        (fun l => l.sku) (fun l => l.max_per_order) "maxPerOrder" 1 2147483647] }
+```
+
+The deployment digest pins this GET. The linker requires the actual point
+query and a fresh response label. The PostgreSQL interpreter supports one
+optional int32 member per GET and one dedicated table per binding. The
+table belongs exclusively to this deployment scope. Keys are local entity
+IDs. Shared multi-tenant tables and remote authorities are unsupported.
+
+Run `cohesive-runtime lookup-schema <deployment>` and apply the printed
+DDL with the migration role before verification. The command never connects
+or modifies existing tables. The host verifies the text primary key and
+required integer column, then checks the declared range at read time even
+on preexisting tables. There is no write grant or default value.
+
+The [SQL compiler](src/plan/query/tables.rs) uses one statement and the
+normal ledger route. As in the C# PostgreSQL and SQLite left joins, a
+missing right row preserves the left row. The [reader](src/host/postgres/lookup.rs)
+projects through the linked point query, omits the unmatched member and
+returns 404 for a missing entity even if a lookup exists. Invalid values
+and duplicate matches fail with 500. Storage outages return 503. This
+presentation adds no order acceptance or reservation policy.

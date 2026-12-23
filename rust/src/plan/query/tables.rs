@@ -115,6 +115,66 @@ pub(super) fn key_equals(column: Expr, parameter: Expr) -> Expr {
         .and(column.binary_text().eq(parameter))
 }
 
+/// Bind to a direct point GET only. Keep the query used by workflows and
+/// other presentations unchanged. Both comparisons share one parameter,
+/// so the two tables may have different native text collations.
+pub(crate) fn point_lookup(
+    app: &mut Application,
+    spec: &crate::plan::infra::LookupPlan,
+    index: usize,
+    revision: &str,
+) -> Check<String> {
+    use crate::plan::application::{Action, HttpBinding};
+    let route = app
+        .routes
+        .iter_mut()
+        .find(|r| r.name == spec.endpoint)
+        .ok_or("unknown lookup endpoint")?;
+    let op = &app.ops[route.operation];
+    let Action::Query(q) = &op.action else {
+        return Err("expected point read".into());
+    };
+    if !route.get
+        || !matches!(route.binding, HttpBinding::Direct)
+        || op.id != spec.query.id
+        || op.revision != spec.query.revision
+        || !crate::plan::valid_id(&spec.label)
+        || q.result.0.iter().any(|(name, _)| name == &spec.label)
+        || ![&spec.table, &spec.key, &spec.field]
+            .into_iter()
+            .all(|n| identifier(n))
+        || spec.key == spec.field
+        || spec.minimum > spec.maximum
+        || i32::try_from(spec.minimum).is_err()
+        || i32::try_from(spec.maximum).is_err()
+    {
+        return Err(format!("{}: invalid point lookup", spec.endpoint));
+    }
+    let (sql, slots) = Select::from(Table::new("entities").in_schema("cohesive").alias("e"))
+        .column(col("e", "body"))
+        .column(col("s", &spec.key))
+        .column(col("s", &spec.field))
+        .left_join(
+            Table::new(&spec.table).in_schema("public").alias("s"),
+            key_equals(col("s", &spec.key), param("id")),
+        )
+        .filter(key_equals(col("e", "key"), param("id")))
+        .filter(col("e", "root").eq(param("root")))
+        .filter(col("e", "route").eq(param("route")))
+        .limit(Number(2))
+        .compile(Dialect::Postgres)
+        .map_err(|e| e.to_string())?
+        .into_parts();
+    if slots != ["id", "root", "route"] {
+        return Err("unexpected lookup parameters".into());
+    }
+    route.binding = HttpBinding::Lookup {
+        index,
+        revision: revision.to_owned(),
+    };
+    Ok(sql)
+}
+
 /// Compile once after checking the logical column and ordered primary key.
 /// Fixed parameter slots prevent a column name from aliasing the value slot.
 pub(crate) fn correction(t: &ReadTable, name: &str) -> Check<(String, String)> {

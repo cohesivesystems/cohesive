@@ -454,6 +454,51 @@ structure FlowBinding where
 def bindFlow (flow : RelationalFlow) (channel : Resource) (execution : FlowExecution := {}) :
     FlowBinding := ⟨flow, channel, execution⟩
 
+/-- Add one optional integer to a public point GET. The lookup table is
+dedicated to this deployment scope and keyed by the entity's local ID.
+No lookup is performed for internal invocations of the same query. -/
+inductive PointLookup where
+  /-- Both selectors address direct fields of the same lookup row. -/
+  | integerField {s : Schema} {root : Entity s} (endpoint : String) (query : IR.PointRead root)
+      (table : String) (row : Shape) (key : Path row text) (field : Path row integer)
+      (label : String) (minimum maximum : Int)
+
+/-- Checked lookup binding. Absence omits the additional member. -/
+structure LookupPlan where
+  /-- Existing point GET. -/
+  endpoint : String
+  /-- Exact revision of its projection. -/
+  query : IR.Ref
+  /-- Scope-exclusive table in the coordinator's public schema. -/
+  table : String
+  /-- Text primary key. -/
+  key : String
+  /-- Non-null integer column. -/
+  field : String
+  /-- Additional response member. -/
+  label : String
+  /-- Inclusive lower bound on stored values. -/
+  minimum : Int
+  /-- Inclusive upper bound on stored values. -/
+  maximum : Int
+  deriving Lean.ToJson
+
+private def PointLookup.lower (app : IR.Application.Definition) :
+    PointLookup → Except String LookupPlan
+  | .integerField name query table _ key field label lo hi => do
+    let (q, _) ← query.definition.run {}
+    unless app.entities.any (·.state.queries.contains q) && app.endpoints.any (fun
+        | .http h => h.name == name && h.operation == .read q.target
+        | _ => false) do
+      throw s!"{name}: expected matching point GET for {query.id}"
+    let some k := key.directName | throw s!"{name}: expected direct lookup key"
+    let some f := field.directName | throw s!"{name}: expected direct lookup column"
+    unless [table, k, f].all (fun n => !n.trimAscii.isEmpty && n.utf8ByteSize ≤ 63 &&
+        !n.contains '\x00') && k != f && Get.validPartition label && !q.result.names.contains label &&
+        -2147483648 ≤ lo && lo ≤ hi && hi ≤ 2147483647 do
+      throw s!"{name}: invalid lookup table, field, label or int32 bounds"
+    return ⟨name, q.target, table, k, f, label, lo, hi⟩
+
 /-- A source-level binding. The application remains independently exportable. -/
 structure Deployment where
   /-- Domain definitions and demands. -/
@@ -464,10 +509,12 @@ structure Deployment where
   flows : List FlowBinding := []
   /-- Optional application-owned conversation inbox. -/
   participant? : Option Protocol.ParticipantBinding := none
+  /-- Optional public response members read at the same snapshot as the entity. -/
+  lookups : List PointLookup := []
 
 /-- Bind an application to an independently defined infrastructure declaration. -/
 def realize (app : Application) (infra : Infrastructure) (flows : List FlowBinding := []) :
-    Deployment := ⟨app, infra, flows, none⟩
+    Deployment := ⟨app, infra, flows, none, []⟩
 
 /-- The coordinator also owns workflow identities when every entity is remote. -/
 def Infrastructure.coordinator? (i : Infrastructure P I B M K) : Option Postgres :=
@@ -761,6 +808,8 @@ structure DeploymentSpec (M : Type) where
   corrections? : Option (List IR.Application.Correction)
   /-- Deployment-local grouped responses with exact executable query documents. -/
   groupedReads? : Option (List (IR.Application.GroupPolicy × M))
+  /-- Point projections joined to scope-local keyed values. -/
+  lookups? : Option (List LookupPlan)
   /-- Private relational flow bindings. Omitted for existing deployments. -/
   flows? : Option (List FlowPlan)
   /-- Optional private receivers committed with participant progress. -/
@@ -1022,6 +1071,17 @@ private def Deployment.prepare (d : Deployment) : Except String (DeploymentSpec 
       unless used do throw s!"unbound read table for {t.subject.id}"
       seen := t.subject.id :: seen
   let routes ← d.resolveStorage.mapError (fun e => s!"storage blocked {(Lean.toJson e).compress}")
+  let mut lookups := []
+  if !d.lookups.isEmpty then
+    unless routes.all (fun (_,r) => r matches .postgres _) do
+      throw "point lookups require one PostgreSQL authority"
+    let linked ← d.application.lowerChecking d.privateQueries
+    for source in d.lookups do
+      let plan ← source.lower linked
+      if tables.any (·.table == plan.table) || lookups.any (fun (other : LookupPlan) =>
+          other.table == plan.table || other.endpoint == plan.endpoint) then
+        throw s!"{plan.endpoint}: duplicate lookup endpoint or table {plan.table}"
+      lookups := plan :: lookups
   let ws ← (← obligations d.application).mapM fun need => do
     let some (_, resource) := routes.find? (fun (c, _) => c.subject == need.subject)
       | throw s!"{need.subject.id}: unresolved storage obligation"
@@ -1110,6 +1170,7 @@ private def Deployment.prepare (d : Deployment) : Except String (DeploymentSpec 
     if streamGets.isEmpty then none else some streamGets.reverse,
     if corrections.isEmpty then none else some corrections.reverse,
     if groupedReads.isEmpty then none else some groupedReads.reverse,
+    if lookups.isEmpty then none else some lookups.reverse,
     if flows.isEmpty then none else some flows, participant, .null⟩
 
 /-- Compile the static part of the assurance report independently of live observations. -/

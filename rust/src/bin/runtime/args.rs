@@ -10,6 +10,9 @@ pub(super) enum Cli {
     Run(Application),
     /// Serve the application's JSON Lines endpoints on stdin and stdout.
     Stdio(Application),
+    /// Print the PostgreSQL migration for optional point GET lookup tables.
+    #[cfg(feature = "databases")]
+    LookupSchema { file: String },
     /// Inspect the application's database query bindings.
     ExplainQueries { file: String, deployment: String },
     /// Evaluate a query on JSON Lines snapshots.

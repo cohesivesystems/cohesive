@@ -78,7 +78,27 @@ async fn lean_keyed_materializations() -> Result<(), String> {
     else {
         panic!("unexpected Lean export count")
     };
-    deployment(corrections)?;
+    let ddl = deployment(corrections)?.lookup_schema_sql();
+    assert!(ddl.contains(r#"public."order_limits" ("sku" text PRIMARY KEY"#));
+    assert!(ddl.contains("BETWEEN 1 AND 2147483647"));
+    for (key, invalid) in [
+        ("endpoint", json!("order")),
+        ("query", json!({"id":"inventory/summary","revision":2})),
+        ("key", json!("ceiling")),
+        ("label", json!("available")),
+        ("table", json!("picking_stock")),
+        ("minimum", json!(2147483648_i64)),
+        ("maximum", json!(0)),
+    ] {
+        let mut edited = corrections.clone();
+        edited["lookups"][0][key] = invalid;
+        assert!(deployment(&edited).is_err(), "accepted lookup {key}");
+    }
+    let mut duplicate = corrections.clone();
+    duplicate["lookups"] = json!([corrections["lookups"][0], corrections["lookups"][0]]);
+    assert!(deployment(&duplicate).is_err());
+    duplicate["lookups"] = json!([]);
+    assert!(deployment(&duplicate).is_err());
     for (key, invalid) in [
         ("key", json!(["units"])),
         ("take", json!(0)),

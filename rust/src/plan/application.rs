@@ -95,6 +95,7 @@ pub(crate) enum HttpBinding {
     // The execution program retains its own digest. These routes are pinned
     // to the deployment that introduced the physical reader.
     Materialized { index: usize, revision: String },
+    Lookup { index: usize, revision: String },
     Transaction { query: usize },
 }
 
@@ -129,7 +130,9 @@ pub(crate) struct Route {
 impl Route {
     pub(crate) fn revision<'a>(&'a self, app: &'a Application) -> &'a str {
         #[cfg(feature = "databases")]
-        if let HttpBinding::Materialized { revision, .. } = &self.binding {
+        if let HttpBinding::Materialized { revision, .. } | HttpBinding::Lookup { revision, .. } =
+            &self.binding
+        {
             return revision;
         }
         &app.revision

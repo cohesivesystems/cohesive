@@ -414,6 +414,10 @@ async fn request(
     let (status, body) = match bytes {
         Err(e) => problem(http::body_problem(e)),
         Ok(bytes) if route.get && !bytes.is_empty() => problem(ProblemCode::UnexpectedBody),
+        Ok(_) if let HttpBinding::Lookup { index, .. } = route.binding => {
+            let lookup = &host.deployment.as_ref().expect("linked lookup").lookups[index];
+            return lookup.respond(&host, route.operation, &key, rev).await;
+        }
         Ok(_) if let HttpBinding::View(view) = &route.binding => {
             match host.view_response(route, view, key).await {
                 Ok(response) => return response,

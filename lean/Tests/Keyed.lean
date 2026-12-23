@@ -75,6 +75,20 @@ private def levelEndpoint : Endpoint :=
 #guard ((correct editable [.correction "stockUnits" "/stock" Stock [fun s => s.sku, fun s => s.location]
   (fun s => s.units) "milli" 0 1]).assurance).isOk == false
 
+private def limits := shape { sku : text, ceiling : integer }
+
+private def supplement (name := "stock") (label := "maxPerOrder") (lo : Int := 1) : PointLookup :=
+  .integerField name stockSummary "order_limits" limits
+    (fun l => l.sku) (fun l => l.ceiling) label lo 2147483647
+
+private def withLimits (bindings : List PointLookup) : Deployment :=
+  { correct editable [stockEndpoint, reportEndpoint, levelEndpoint] with lookups := bindings }
+
+#guard (withLimits [supplement "order"]).assurance.isOk == false
+#guard (withLimits [supplement "stock" "available"]).assurance.isOk == false
+#guard (withLimits [supplement (lo := 2147483648)]).assurance.isOk == false
+#guard (withLimits [supplement "stock", supplement "stock"]).assurance.isOk == false
+
 #eval show IO Unit from do
   exportKeyed allEligible
   exportKeyed ranked
@@ -86,4 +100,4 @@ private def levelEndpoint : Endpoint :=
   exportKeyed priorityOrders
   (workers Remainder.deployment).exportVerified
   exportKeyed (.rows "warehouse/by-status" 1 statuses)
-  (correct editable [stockEndpoint, reportEndpoint, levelEndpoint]).exportVerified
+  (withLimits [supplement "stock"]).exportVerified
