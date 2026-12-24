@@ -2,7 +2,10 @@
 //! The original pending time is a conservative lower bound on commit time.
 //! Repeated writes cannot extend the window for serving an old result.
 use super::{Maintenance, Policy, PostgresApplication, Result, database, literal};
-use crate::host::postgres::Worker;
+use crate::host::{
+    execution::{self, Computation},
+    postgres::Worker,
+};
 use sqlx::{AssertSqlSafe, PgPool};
 use std::{sync::Arc, time::Duration};
 
@@ -27,7 +30,19 @@ pub(super) struct Batch {
 
 impl Batch {
     async fn advance(&self, pool: &PgPool) -> Result<bool> {
-        let mut tx = pool.begin().await.map_err(database)?;
+        let (_, advanced) = execution::execute(pool, self).await?;
+        Ok(advanced.is_some())
+    }
+}
+
+impl Computation<PgPool> for Batch {
+    type Output = ();
+
+    async fn compute(
+        &self,
+        _: &mut (),
+        tx: &mut sqlx::Transaction<'static, sqlx::Postgres>,
+    ) -> Result<Option<()>> {
         // Delete as a transactional claim. Other workers skip locked keys.
         // Concurrent writers must re-enqueue after commit or restore the
         // earliest time on rollback. Never advance a cursor past a slow writer.
@@ -38,20 +53,20 @@ impl Batch {
              ) RETURNING key",
         )
         .bind(&self.target)
-        .fetch_all(&mut *tx)
+        .fetch_all(&mut **tx)
         .await
         .map_err(database)?;
-        if !keys.is_empty() {
-            for statement in [&self.upsert, &self.remove] {
-                sqlx::query(AssertSqlSafe(statement.as_str()))
-                    .bind(&keys)
-                    .execute(&mut *tx)
-                    .await
-                    .map_err(database)?;
-            }
+        if keys.is_empty() {
+            return Ok(None);
         }
-        tx.commit().await.map_err(database)?;
-        Ok(!keys.is_empty())
+        for statement in [&self.upsert, &self.remove] {
+            sqlx::query(AssertSqlSafe(statement.as_str()))
+                .bind(&keys)
+                .execute(&mut **tx)
+                .await
+                .map_err(database)?;
+        }
+        Ok(Some(()))
     }
 }
 

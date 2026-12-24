@@ -448,6 +448,14 @@ def check_schedule(directory):
     model["machine"]["states"][0][1][0][1] = model["machine"]["initial"]
     write_model(alternate, model)
     resume("probe", artifact=alternate, error="invalid schedule edges")
+    # A local journal cannot enforce database lease and retry contracts.
+    run(CLI, "schedule", EXAMPLES / "Scheduled" / "Effects.lean", alternate)
+    handlers = run(CLI, "effect-types", "typescript", alternate).stdout
+    assert 'readonly "dueAt": bigint' in handlers and '"shipping/cancellation"' in handlers
+    worker = run(CLI, "effect-types", "rust", alternate).stdout
+    assert "pub field_due_at: i64" in worker and "shipping/receipt" in worker
+    resume("effects", "begin", start, pin=None, artifact=alternate, error="require PostgreSQL")
+    assert not (directory / "effects.journal").exists()
     print(f"{len(fixtures)} Lean schedules matched restart, duplicate, cancellation and deadline checks")
 
 

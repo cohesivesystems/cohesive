@@ -87,7 +87,7 @@ reads the published value from this table. Without pending work, removing
 a target row gives 404 until repair or
 another source write, even while a direct read can still return the row.
 
-Re-export deployments for `postgres-serial/13`. An existing unmaterialized
+Re-export deployments for `postgres-serial/15`. An existing unmaterialized
 source with the exact base pin can install the declared set in one step.
 Changing an installed set, including the maintenance policy,
 requires an explicit migration or a fresh store.
@@ -284,3 +284,409 @@ views, source and worker failure, stale presence and absence, clock anomalies,
 multi-batch catch-up, key moves, competing hosts, restart, repair and drift.
 The independent case also forces target failure, lost settlement, a concurrent
 write during delivery and interrupted installation on two PostgreSQL servers.
+
+## Online publication of an ordered page
+
+[Picking.cutover](../lean/Examples/Cutover.lean) keeps the ranked query, its
+GET view and the historical importer intact. Its deployment adds
+
+```lean
+pagePublication? := some (publishPages "picks" Assignment (path% location)
+  "search" "warehouse-pick-pages" "/warehouse-publications")
+```
+
+Each distinct assignment location supplies one input to the existing
+ordered view. The document has a `location` key and an `items` array.
+The GET continues to return just that array. Admission checks the endpoint,
+the stored text key and the control path. A bounded flat array of text,
+signed 32-bit integers and flags is supported. The operator asserts that
+the input set is complete and every other key yields an empty array.
+Retired keys stay enrolled so moving the last assignment refreshes both
+locations. Keys must fit the host's ASCII identifier alphabet and 512 bytes.
+The default lifetime limit is 64 keys. Exceeding it stops progress and
+logs an error. Size the deployment before use.
+
+Use one synchronous PostgreSQL authority, one serving process and one
+exclusively owned Elasticsearch alias. Supply `COHESIVE_RESOURCE_search`
+as a loopback port and the coordinator as usual. The conformance adapter
+uses pooled in-process HTTP/1 with no proxy or redirects. The pool may
+reconnect if a stale socket returns an unwritten request. A lost reply
+remains unconfirmed. Each request has a 1.2 second deadline including
+reconnection and a 4 MiB response limit.
+The coordinator retains at most 32 projected pages at once and honors
+smaller destination limits. Elasticsearch sends up to 32 replacements
+per bulk request with at most 1 MiB of encoded NDJSON. A larger individual
+page uses a separate versioned PUT under the original page limit.
+Bulk success requires matching ordered item acknowledgments for every
+generation, ID and version with no failed shards. A partial or ambiguous
+outcome can leave visible writes but cannot advance progress. Replay
+uses a fresh higher external version. This profile has no credentials or TLS. Use an
+isolated test cluster. The generation stores documents for realtime GET by
+ID, with field indexing disabled. Full-text queries are outside this profile.
+
+Create the external source tables before seeding. For an existing installation,
+stop writers and hosts, check the previous storage pin, install the new pin
+and apply [cutover.sql](src/host/postgres/cutover.sql) in the offline migration.
+This requires trigger privileges on every declared source. Writers need access
+to the epoch and enrollment tables. The host verifies the triggers before
+serving. Keep the schema stable and triggers enabled. POST the control with
+an empty body to start or resume (202). GET reports Building until activation,
+then Active. The service must reach PostgreSQL at startup. After activation
+each request reads through the alias even during a source outage. A missing
+document gives an empty array. A lost index or malformed response fails the read.
+
+### Capture and recovery
+
+The C# benchmark repair uses a PostgreSQL dirty queue and
+`ElasticPerInputDocuments`. This implementation shares the whole-document
+contract, alias promotion and replay of unconfirmed writes. It uses one
+transactional change counter for all participating tables. This also covers
+indirect changes such as a line moving between orders. Zero-row polls leave
+the counter alone. Truncation explicitly invalidates the set.
+
+A worker uses one dedicated PostgreSQL session per running page publisher.
+Use a direct connection or a session-preserving proxy. Transaction pooling
+cannot carry the session advisory lock across requests. Stop publishers
+using the previous row-lock protocol before starting the new workers.
+
+Admission checks the pause and publication rows, takes the database-wide
+page advisory lock and commits before sending any document. This keeps
+bulk HTTP calls outside a SQL transaction. Each page reads one committed
+catalog snapshot. A second publisher skips the pass while the first owns
+the lock. A failed or cancelled attempt drops the session, releasing the lock.
+A final transaction checks the epoch under a row lock. A changed counter
+causes another pass. The initial alias promotion still holds this final lock
+until the checkpoint commits so writers cannot invalidate the staged
+generation between validation and activation. An acknowledged
+alias swap can be rediscovered after a lost local commit. A separate
+PostgreSQL sequence supplies increasing external versions to fence late
+requests. Only the committed checkpoint enables the new reader. There is
+no distributed transaction or exactly-once delivery guarantee.
+
+This trades per-key impact analysis for extra writes, a shared counter and
+a need for a quiet interval during activation. Active pages converge
+independently. A sustained write stream, source outage or unavailable target
+can delay progress indefinitely. The benchmark's two-second deadline is an
+observed case, not a guaranteed bound. Treat loss of the generation or a
+rollback of the version sequence as an operator recovery event. Only first
+publication is supported. Rolling generation replacement and retirement
+require a separate policy.
+
+### Streams and occurrence materialization
+
+[Picking.reassignments](../lean/Examples/Reassignment.lean) observes updates
+to a single declared catalog source. The [Lean definition and reference
+interpreter](../lean/Cohesive/Storage/Streams.lean) select required text
+fields from each image. Image names are lexical. The portable plan carries
+the exact stream and source revisions, the changed field and the ordered
+output labels with their image selectors.
+
+```lean
+def reassignments := changes "warehouse/reassignments" 1 Line fun before after => {
+  where before.order_id != after.order_id
+  select {
+    lineId := after.id,
+    previousOrderId := before.order_id,
+    orderId := after.order_id
+  }
+}
+
+def reviews := materialize reassignments {
+  identity := .occurrence
+  maintenance := .asynchronous .eventual
+}
+```
+
+A GET such as `.get "listReviews" "/fulfillment-reviews" reviews` belongs
+to an API. A deployment can retain several streams without exposing any
+GETs or running a page publisher. Each stream store has its own optional
+POST control prefix. A deployment uses one synchronous PostgreSQL coordinator.
+Update streams require an external read table with a catalog schema. The current fragment
+supports an inequality on one direct text field, text projections, and
+asynchronous eventual delivery. The field `id` is reserved for the string
+occurrence ID. The full collection is returned in numeric occurrence order.
+
+The [adapter](src/host/postgres/changes.rs) captures the projected payload
+and pending occurrence in the source transaction. Inserts, deletes,
+same-value updates and rolled back updates produce no events. A reversal
+followed by the original change produces three events. As in the C# repair,
+delivery commits membership and dequeue together in batches of 64. Replay
+queues all retained IDs, including while paused. GET joins the delivery
+receipts to the captured payloads. IDs can have gaps and the ordering
+assumes a serial writer. A global sequence cannot establish concurrent
+commit order. Stored history has no retention limit.
+
+Stream workers lock a control row through commit. Page pause and resume
+try to take the publication gate in a short transaction. While a publisher
+owns it, the host releases its connection and retries every 25 ms. A full
+pass can exceed the 15-second SQL statement timeout. No overall wait bound
+is promised. The successful transaction holds the gate until the control
+row commits. POST `/pause` and `/resume` return 200 after commit. A pause
+survives restart and cannot recall a request already sent to Elasticsearch.
+Only occurrence stores expose POST `/replay` (202).
+
+### Named publications and transactional outbox
+
+A row update can tell us that available stock fell. An explicit publication
+can tell us that a reservation succeeded. Both are `Storage.Stream` values.
+[Atomic fulfillment](../lean/Examples/Atomic.lean) subscribes only to the
+named fact from [takeStock](../lean/Examples/Shared/StockEvents.lean).
+
+```lean
+def reservationHistory := materialize (events StockReserved from takeStock) {
+  identity := .occurrence
+  maintenance := .asynchronous .eventual
+}
+
+def atomicDeployment := realize atomicService { localInfra with
+  streamStores? := some [{ view := reservationHistory }] }
+```
+
+Use `events StockReserved` for all matching commands. A producer restriction
+checks membership in the signature. Lean also checks the entire event shape
+against the linked application. Rust resolves exact event and producer
+revisions against the admitted named outputs. Anonymous emissions cannot
+satisfy a subscription. Each stream identity has one source definition per deployment. Several
+subscriptions can consume it independently. Multiple GETs on one subscription
+read the same delivered history.
+For example, adding `.get "history" "/reservations" reservationHistory` to an
+API exposes rows like this, keeping event fields separate from occurrence IDs.
+
+```json
+{"id":"7","type":"fulfillment/stock-reserved","revision":1,"payload":{"sku":"A","quantity":3}}
+```
+
+The PostgreSQL outbox is the retained `stream_events` table plus
+`stream_pending`. The [receipt writer](src/host/postgres/concurrency.rs)
+batches the selected emissions after winning the state fence and receipt
+insert. Each occurrence keeps its instance, step and original one-based
+emission position, including gaps for unsubscribed events. Two equal payloads
+remain separate. A receipt retry returns its original decision. An outbox
+failure rolls back the state and receipt. A rejected decision publishes
+nothing. A later abort in the same workflow transaction also discards the
+reservation fact. Compensation in a subsequent transaction leaves previously
+committed facts intact. Unsubscribed commands incur no additional SQL.
+
+A stream GET returns one ordered JSON array from a single PostgreSQL
+statement. The host buffers about 64 KiB plus one event at a time and
+streams larger histories on demand. The read holds a pool connection and
+a statement snapshot while streaming. Slow readers can occupy connections,
+and the work per full read grows with retained history. Replay preserves
+receipts. An occurrence ID orders the observed set but cannot serve as a
+commit watermark because older IDs can commit later.
+
+A failure before headers returns `repositoryUnavailable`. A later failure
+aborts the body. Consumers must discard incomplete arrays and retry the
+whole read. The 20,000-row limit for in-memory projection inputs does
+not apply to stream receipts.
+
+The same worker, pending set, replay, GET and controls apply to both sources.
+The pending set tolerates late commits without advancing a global sequence
+cursor. Delivery to the local occurrence collection is idempotent. There is
+no broker relay, external exactly-once guarantee, event-sourced reconstruction,
+or backfill of historical decisions. Only subscribed publications from the
+pinned PostgreSQL writer are retained. Direct SQL updates use image streams.
+
+The C# [receipt adapter](../src/adapters/Cohesive.Adapters.Postgres/PostgresTransitionReceipts.cs)
+and [entity outbox](../src/adapters/Cohesive.Adapters.Postgres/PostgresEntityOutbox.cs)
+also commit publication with state and receipts. C# protects a sequence
+cursor with a writer gate and supports separate process handoff. Here the
+local transaction owns publication even in a workflow. The PostgreSQL
+prototype has no configurable outbox byte budget. The C# [Cosmos adapter](../src/adapters/Cohesive.Adapters.Cosmos/CosmosEntityOutboxRepository.cs)
+requires a partition-local batch. A distributed deployment needs its own
+atomic capture and recovery evidence before it can advertise this capability.
+
+### Existing outboxes and independent subscribers
+
+A warehouse may already publish every change of a picking line. In that
+case the infrastructure binds the line entity to a retained PostgreSQL
+feed. The [application](../lean/Examples/Reassignment.lean) keeps the
+same `changes` projection and GET whether updates come from a local
+trigger or this external producer.
+
+```lean
+def warehouseFeed := postgres.outbox Line {
+  table := "warehouse_line_events"
+  identity := "event_id"
+  before := "previous_line"
+  after := "current_line"
+}
+
+def archive := reviews.subscribe "warehouse/archive" 1
+
+def storage := { published.infrastructure with
+  outboxes? := some [warehouseFeed]
+  streamStores? := some [
+    { view := reviews, control? := some "/reviews" },
+    { view := archive, control? := some "/archive" }] }
+```
+
+The unnamed subscription inherits the stream identity. A named subscription
+has its own exact target, control row, progress and delivered membership.
+HTTP routes belong to the application. A stream can have subscribers with
+no public GET. The warehouse owns capture and indefinite retention. Its
+log must be a logged public table with a positive, immutable bigint primary
+key and nullable JSONB before and after images. Event IDs may have gaps.
+No row observer is installed for this stream. Use the serial writer
+contract for commit ordering. The host assumes complete immutable images,
+stable identifiers, and exclusive schema administration during operation.
+
+The [reader](src/host/postgres/retained.rs) examines up to 64 unseen rows
+in ID order. It applies the same SQL projector as local capture. Inserts,
+deletes and unchanged keys advance only the subscriber's seen set. Bad
+update fields abort the batch. The checkpoint, selected facts and delivered
+membership commit together. Rollback keeps the facts eligible for retry.
+Replay clears only that subscriber's seen set under the pause barrier. The
+GET remains available and retains the producer's ID. This uses more space
+and may scan old rows when idle. It tolerates concurrent commits below an
+already delivered ID. The C# native outbox instead gates cursor allocation
+through commit. An external writer supplies no such gate. The Cosmos
+partition-local protocol also cannot supply this PostgreSQL contract.
+
+### Inherited page inboxes
+
+An index may already have a subscriber that computes dirty page keys.
+Bind that subscriber directly to the query input it covers.
+
+```lean
+def indexSubscriber := postgres.inbox {
+  poll := "index_warehouse_line_events"
+  table := "pick_dirty"
+  key := "location"
+}
+
+def indexed := { published.infrastructure with
+  incrementalPages? := some {
+    inboxes? := some [indexSubscriber Line]
+    control? := some "/warehouse-consumers/search" } }
+```
+
+The index can run before reviews are installed. It needs no outbox
+declaration. Conversely, reviews can read the log without a queue,
+page publication or search connection. Combining the two preserves
+the same inbox pin and receipts. Each binding replaces only its own
+kind of local capture for the exact source revision. An outbox must
+serve an update stream. A page inbox must cover a publication input.
+Read tables, logs and queues must be physically distinct.
+
+The C# PostgreSQL outbox separates reading from acknowledgement. The
+Cosmos event inbox scopes deduplication to the consumer. Here the existing
+index function owns deduplication and the queue contains page keys,
+so this adapter cannot accept arbitrary event messages.
+
+The inherited warehouse supplies a trusted invoker-rights
+zero-argument PostgreSQL function returning void and a dedicated single-key
+text queue. Only trusted administrators should select this routine or
+have schema creation privileges in public. It runs with the host role and
+transaction-local search path. The function owns the existing receipts and
+computes affected page keys at source time. The host drains keys into the
+durable page epoch in that transaction before contacting Elasticsearch.
+This preserves search progress independently of reviews. The compiler
+retains trigger-based impact for other tables and the truncate fence.
+The publisher assumes every affected key is already enrolled by the page
+owner. The live adapter verifies schema and routine signatures, not the
+producer's completeness or the routine's semantics.
+
+The former nested `retainedUpdates … pages?` artifact is incompatible.
+Re-export from Lean and compare the old and new pins offline. Move each
+queue to `pageInboxes`, retaining the same subject, routine, table and key.
+Keep `outboxes` only for stream readers and check that identity, before
+and after still name the same columns. Never reset receipts or re-seed
+the live database to change these pins.
+
+On upgrade run `changes.sql` offline even for prior unnamed subscriptions.
+It preserves pending entries and membership while adding subscriber keys.
+The caller of a local capture trigger needs SELECT on the deployment pin
+to resolve fan-out. Establish an inherited page inbox via `impact.sql`
+before admitting a new review subscriber. The handoff retires only the
+SDK's own redundant row invalidation trigger. Adding reviews to that
+prepared deployment needs only the new pin and `changes.sql`. Preserve
+the source log, producer trigger, index function, queue and receipts.
+A new external subscriber reads all retained history. For new local
+subscriptions request replay explicitly to enroll prior occurrences.
+
+### Compiler-derived page impact
+
+Set `incrementalPages? := some {}` to compile the inverse paths separately
+from streams. The optional control prefix enables pause and resume.
+The [physical compiler](src/plan/query/impact.rs) reads the admitted query
+tree, following direct parameter equalities, projections and correlated
+bindings. Inspect `pageImpact` in the storage qualification or deployment
+pin. Each external table has one route.
+
+| Route | Evidence and action |
+| --- | --- |
+| direct | A mandatory leading equality binds a stored column to the page argument. Dirty both image values. |
+| through | A page-filtered owner supplies its single stored key through mandatory equalities. Look up both child images through that owner. |
+| all | An unproven or inconsistent owner scan, repeated non-owner scan, unknown origin or unsupported dependency retains the bounded full refresh. |
+
+For picking, stock and assignment edits invalidate both image locations.
+Each occurrence of the assignment source must prove the same page binding.
+PostgreSQL runs the AFTER trigger `cohesive_enroll` before
+`cohesive_invalidate` by name. Keep that ordering so a first assignment
+can dirty its newly enrolled key. Retain old keys to publish empty pages.
+The line order flows through the order filter to the assignment key.
+A quantity edit can change eligibility without moving the line. The separate `entityImpact` pin routes each ledger root by its declared
+identity. A root outside the query has no page effect. A contributing
+root without an identity proof uses the broad watermark, as does
+truncation. The PostgreSQL adapter maps the logical selector to each
+image's physical key after choosing the root. It serializes the lookup
+with owner changes before reading the inverse relationship. The worker still
+needs a quiet interval to commit.
+
+### Source capabilities and precision
+
+See [source requirements](../lean/design/PageSources.md) for the portable
+contract and where the PostgreSQL interpreter discharges it.
+`readScaled` binds an integral field to a precise nullable bigint with
+a widened whole-value fallback. It selects the generated
+`postgres-serial/15+scaled-read/1` profile. Unscaled declarations retain
+the original profile. The runtime checks the keys, both physical types
+and the storage pin. The source owner installs and tests writer
+synchronization and conversion separately. This is a read mapping,
+not authorization to issue writes.
+
+### Page-local PostgreSQL reads
+
+The [snapshot compiler](src/plan/query/tables.rs) uses the same proven
+bindings to restrict inputs before evaluating the existing query. This
+requires a proof for **every** source, including the ledger. A ledger
+lookup must constrain its identity and includes the configured partition
+components. A through lookup joins on the owner's single stored key.
+Source keys must be unique as declared. All branches share one statement
+snapshot, retain key or ordinal ordering and use the same 20,000-row
+guard. The limit applies across the candidate rows for one page, before
+ranking. Without a complete proof the original snapshot limit still
+applies to the entire query input.
+
+Index the owner by page, child references under binary collation and
+the ledger by root, route and key. A bounded result alone does not
+guarantee a bounded physical scan. The provider still chooses its plan.
+
+C# PostgreSQL WatchThrough requires immutable parents. Here the correlated
+argument chain proves the child lookup, while a separate proof on every
+owner occurrence permits direct invalidation on mutable owner writes.
+Existing installations must compare `pageImpact` and migrate the pin and
+triggers offline before starting the new runtime.
+
+A latest-image feed cannot supply both sides of a move. A Cosmos full
+fidelity reader or logical replication would need independent delivery
+and checkpoint qualification before use.
+
+### Installation
+
+Fresh seed installs the selected scripts. For an offline upgrade from
+the original cutover, stop writers and hosts, compare the old and new
+pins and preserve the existing generation, alias, counters and ledgers.
+Install [impact.sql](src/host/postgres/impact.sql) for `pageImpact` and
+[changes.sql](src/host/postgres/changes.sql) for `changeStreams`, `externalStreams` or `eventStreams` after
+pinning. Each installation is repeatable against the same pin. Writers
+need access to the captured columns, the parent lookup, page counters
+and keys, and insert and sequence privileges for retained events and
+pending IDs. Startup checks the trigger bindings against the pin.
+
+The qualification starts from the two-store cutover checkpoint. The
+superseded experimental Reassignment pin and its review tables have no
+automatic conversion. Treat stream redefinition, removal or reordering
+as a separate offline migration. Never reuse old receipts with a new
+projection by changing the pin alone.

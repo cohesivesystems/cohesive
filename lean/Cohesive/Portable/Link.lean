@@ -1,4 +1,5 @@
 import Cohesive.Portable.ApplicationIR
+import Cohesive.Portable.Lower
 import Cohesive.Portable.QueryLower
 
 /-!
@@ -85,9 +86,17 @@ private structure ContractUse where
   children : List Symbol := []
   keys : List String := []
   outcomes : List String := []
+  completions : List (Option (IR.Ref × Wire.Layout)) := []
   targets : List String := []
   forks : List (String × List String × IR.Process.WorkLimits) := []
   joins : Nat := 0
+  tickets : List String := []
+  sends : List String := []
+  awaitsTurn : Bool := false
+  replies : Bool := false
+  receives : Bool := false
+  cancellationRoots : List String := []
+  parallelWork : Bool := false
 
 private abbrev FlowM := StateT ContractUse (Except String)
 
@@ -122,7 +131,76 @@ private def arguments : {s : Shape} → Expr input .nil (object s) →
     return ((name, arg) :: args, Prod.mk <$> value <*> rest)
   | _, _ => throw "expected named workflow arguments"
 
+-- Keep public response fields disjoint from the synthetic collection count.
+private def checkReply : Nat → Wire.Layout → Except String Unit
+  | 0, _ => throw "reply nesting limit exceeded"
+  | fuel + 1, fields => do
+    let names := fields.map Prod.fst
+    unless !names.isEmpty && names.all Get.validPartition && names.eraseDups.length == names.length do
+      throw "invalid reply record fields"
+    for (_, kind) in fields do
+      match kind with
+      | .object child | .collection child => checkReply fuel child
+      | .integer | .text | .flag => pure ()
+      | _ => throw "unsupported request reply field"
+
+private def checkTerm (field : F → FlowM Unit) : {k : Scalar} → IR.Expression F k → FlowM Unit
+  | .integer, .lit n => ofExcept (IR.checkInteger n)
+  | .enumeration _, _ => throw "workflow enum expressions require catalog support"
+  | _, .lit _ => pure ()
+  | _, .field p => field p
+  | _, .eq a b | _, .le a b | _, .both a b | _, .add a b | _, .sub a b => do
+    checkTerm field a
+    checkTerm field b
+  | _, .scaleBy a factor => do
+    ofExcept (IR.checkScaleFactor factor)
+    checkTerm field a
+  | _, .choose test a b => do
+    checkTerm field test
+    checkTerm field a
+    checkTerm field b
+
+-- Element selectors have only the current row in scope. The host checks
+-- every field against the pinned layout, even for an empty collection.
+private def checkExpression (e : IR.Expression IR.Process.BoundField k) : FlowM Unit :=
+  checkTerm (fun p => do
+    if p.binding == "input" then
+      let [key] := p.fields | throw "expected direct workflow input"
+      modify fun s => {s with keys := key :: s.keys}
+    else unless Get.validPartition p.binding do throw "invalid result binding"
+    let checkPath := fun (path : List String) => do
+      unless !path.isEmpty && path.all Get.validPartition do throw "invalid row selector"
+    if let some (op, predicate) := p.rows then
+      if let some test := predicate then checkTerm checkPath test.term
+      match op with
+      | .count => pure ()
+      | .elementAt n path =>
+        if n >= IR.Process.replyRows then throw "index exceeds reply row bound"
+        checkPath path
+      | .sum t | .minimum t | .maximum t => checkTerm checkPath t.term
+      | .any t | .all t => checkTerm checkPath t.term) e
+
+-- Match arguments by name, then emit them in the callee's declaration order.
+private def boundArguments (args : IR.Process.Arguments) : Shape → FlowM IR.Process.Arguments
+  | .nil => pure []
+  | .field name (.scalar expected) tail => do
+    let some arg := args.lookup name | throw s!"missing bound argument '{name}'"
+    match arg with
+    | .computed (k := actual) e =>
+      unless expected == actual do throw s!"incompatible argument '{name}'"
+      checkExpression e
+    | .bound path =>
+      unless Get.validPartition path.binding && path.binding != "input" do
+        throw "expected a continuation binding"
+    | _ => throw "expected a bound expression"
+    return (name, arg) :: (← boundArguments args tail)
+  | .field name _ _ => throw s!"expected a scalar command argument '{name}'"
+
 private def task (symbols : Symbols) : Workflow.Task input → FlowM IR.Process.Task
+  | .forward (cmd := cmd) op key args => do
+    let target ← ofExcept (commandSymbol op >>= resolve symbols)
+    unless args.length == cmd.shape.names.length do throw "invalid bound command fields"
+    return .invokeTransition target (← inputField key) (← boundArguments args cmd.shape)
   | .someRows q args => do
     let target ← ofExcept (catalogSymbol q >>= resolve symbols)
     return .someRows target (← arguments args).1
@@ -173,7 +251,141 @@ private def definition (input : Schema) (result : EnumSchema) (entry : IR.Proces
   -- An accepted invocation must have a restart policy. A separately authored
   -- restartAttempt remains visible for targets that can honor it.
   let policy := if durability == .required && recovery == .ephemeral then .continueAttempt else recovery
-  return ⟨← input.lower, result, entry, blocks, isolation, durability, policy, finalizer⟩
+  return ⟨← input.lower, result, entry, blocks, isolation, durability, policy, finalizer, none⟩
+
+-- Derive the output contract from the linked producer. A script cannot
+-- assign a different schema to the selected field.
+private def projectionSchema (field : String) : Workflow.Task input → Except String IR.Ref
+  | .read q .. => column q.result
+  | .invoke .. =>
+    match field with
+    | "applied" => pure ⟨"scalar/flag", 1⟩
+    | "outcome" => pure ⟨"scalar/text", 1⟩
+    | _ => throw "unknown command result field"
+  | _ => throw "expected point read or transition"
+where
+  column : Shape → Except String IR.Ref
+    | .nil => throw "unknown point result field"
+    | .field name kind tail =>
+      if name != field then column tail else
+        match kind with
+        | .scalar .flag => pure ⟨"scalar/flag", 1⟩
+        | .scalar .integer => pure ⟨"scalar/integer", 1⟩
+        | .scalar .text => pure ⟨"scalar/text", 1⟩
+        | _ => throw "unsupported task result type"
+
+private def checkResultProjection (layout : Wire.Layout) (args : List (String × IR.Process.PolicyValue)) : FlowM Unit := do
+  for ((_, kind), (_, field)) in layout.zip args do
+    let some (.expr (k := k) term) := field.computed? | do
+      unless field.binding != "input" && !field.fields.isEmpty &&
+          (kind matches .object _ | .collection _) do throw "expected a structured binding"
+      continue
+    unless field.binding == "input" && field.fields.isEmpty do throw "ambiguous result expression"
+    checkExpression term
+    unless (match k, kind with
+      | .integer, .integer | .flag, .flag | .text, .text => true
+      | _, _ => false) do throw "child result type mismatch"
+
+private def linkEffect (input : Shape) (scope : Scope) (spec : IR.Process.Effect) :
+    FlowM (IR.Process.Flow result) := do
+  if scope.context != .request then throw "row actions cannot suspend"
+  if let .reply .. := spec then modify fun s => {s with replies := true}
+  if let .awaitMatch clauses _ := spec then
+    for clause in clauses do
+      let checkOperand (p : IR.Process.PolicyValue) (expected : Scalar) : FlowM Unit := do
+        if let some (.expr (k := k) e) := p.computed? then
+          unless p.binding == "input" && p.fields.isEmpty && k == expected do
+            throw "invalid await expression or result type"
+          checkExpression e
+      match clause.source with
+      | .timer due => checkOperand due .integer
+      | .signal _ _ (some g) | .inbound _ _ (some g) .. => checkOperand g .flag
+      | _ => pure ()
+      if let .inbound _ fields _ ticket responses := clause.source then
+        if (← get).tickets.contains ticket then throw "duplicate obligation producer"
+        modify fun s => {s with tickets := ticket :: s.tickets}
+        ofExcept (checkReply IR.Process.replyDepth fields)
+        for response in responses do ofExcept (checkReply IR.Process.replyDepth response.payload)
+      if (clause.source matches .signal .. | .interaction _ _ none _) then
+        modify fun s => {s with receives := true}
+      if let .signal _ fields _ := clause.source then
+        ofExcept (checkReply IR.Process.replyDepth fields)
+  if let .completeRecord response source args := spec then
+    let outcome ← ofExcept (EnumSchema.decode result response.outcome)
+    ofExcept (checkReply IR.Process.replyDepth response.payload)
+    if source.isNone then
+      checkResultProjection response.payload args
+    modify fun s => {s with
+      outcomes := outcome.id :: s.outcomes,
+      completions := some (response.contract, response.payload) :: s.completions}
+  if let .forkOwned _ _ jobs .. := spec then
+    for ⟨_, args⟩ in jobs do
+      for (_, .expr term) in args do checkExpression term
+  if let .invokeOwned _ _ _ _ args .. := spec then
+    for (_, .expr term) in args do checkExpression term
+  if let .exchange _ _ fields args _ _ branches := spec then
+    let roots := branches.filterMap (fun b => b.onCancellation.map (·.target))
+    modify fun s => {s with cancellationRoots := roots ++ s.cancellationRoots}
+    ofExcept (checkReply IR.Process.replyDepth fields)
+    for (_, .expr term) in args do checkExpression term
+    for branch in branches do
+      if let some layout := branch.reply? then ofExcept (checkReply IR.Process.replyDepth layout)
+  if let .request _ _ _ _ branches := spec then
+    for branch in branches do
+      if let some fields := branch.reply? then
+        ofExcept (checkReply IR.Process.replyDepth fields)
+  if let .repeatAcrossActivation policy .. := spec then
+    let operands := [policy.continueWhen, policy.progress] ++
+      policy.state.toList.flatMap (fun state => [state.initial, state.next])
+    for v in operands do
+      if let some (.expr e) := v.computed? then
+        unless v.binding == "input" && v.fields.isEmpty do throw "ambiguous recurrence operand"
+        checkExpression e
+  let edges ← ofExcept spec.edges
+  for path in spec.inputs do
+    if path.binding.trimAscii.isEmpty || path.fields.any (·.trimAscii.isEmpty) then
+      throw "invalid process value path"
+    if path.binding == "input" then
+      match path.fields with
+      | [] => modify fun s => {s with keys := input.names ++ s.keys}
+      | [field] => modify fun s => {s with keys := field :: s.keys}
+      | _ => throw "nested process input is unsupported"
+  modify fun s => {s with targets := edges.map (·.target) ++ s.targets}
+  match spec with
+  | .fork branches limits label =>
+    modify fun s => {s with forks := (label, branches.map (·.id), limits) :: s.forks}
+  | .join .. => modify fun s => {s with joins := s.joins + 1}
+  | _ => pure ()
+  return .effect spec.canonical
+
+private def checkArguments (params : Schema) (args : List (String × IR.Process.Computation)) : FlowM Unit := do
+  let fields ← ofExcept (Wire.nestedFields params.shape |>.run {} |>.map Prod.fst)
+  unless fields.map Prod.fst == args.map Prod.fst do throw "child input fields mismatch"
+  for ((_, kind), (_, .expr (k := k) _)) in fields.zip args do
+    unless (match k, kind with
+      | .integer, .integer | .flag, .flag | .text, .text => true
+      | _, _ => false) do throw "child argument type mismatch"
+
+-- Use the same definition and terminal-contract check for invocations,
+-- homogeneous forks and each individual member of a projected fork.
+private def linkOwned (params : Schema) (out : EnumSchema) (target : IR.Ref)
+    (durability : IR.Process.WorkflowDurability) (expectedResult : Option (IR.Ref × Wire.Layout))
+    (entry : FlowM (IR.Process.Flow out)) (labels : List String)
+    (block : Fin labels.length → FlowM (IR.Process.Flow out)) : FlowM Unit := do
+    let (child, uses) ← ofExcept (entry.run {})
+    unless uses.children.isEmpty do throw "nested owned child"
+    let mut completions := uses.completions
+    let mut blocks := #[]
+    for i in List.finRange labels.length do
+      let (body, usage) ← ofExcept ((block i).run {})
+      unless usage.children.isEmpty do throw "nested owned child"
+      completions := usage.completions ++ completions
+      blocks := blocks.push (labels[i], body)
+    unless completions.all (· == expectedResult) && (expectedResult.isNone || !completions.isEmpty) do
+      throw "child completion disagrees with invocation result"
+    let model ← ofExcept (definition params out child blocks.toList durability .ephemeral none)
+    let expected : Symbol := ⟨target, .workflow model⟩
+    modify fun s => {s with children := expected :: s.children}
 
 private def flow (symbols : Symbols) (scope : Scope) :
     Workflow.Body input result → FlowM (IR.Process.Flow result)
@@ -237,18 +449,53 @@ private def flow (symbols : Symbols) (scope : Scope) :
       throw "advance outside iteration or transaction"
     return .advance
   | .done outcome => do
-    modify fun use => { use with outcomes := outcome.id :: use.outcomes }
+    modify fun use => { use with outcomes := outcome.id :: use.outcomes, completions := none :: use.completions }
     return .done outcome
   | .fail outcome => do
     modify fun use => { use with outcomes := outcome.id :: use.outcomes }
     return .fail outcome
+  | .sendExchange target sender receiver fields args next reply => do
+    unless scope.context == .request do throw "participant.invalidSendScope"
+    unless args.length == fields.names.length do throw "participant.invalidArguments"
+    let layout ← ofExcept (lowerWorkflowInput fields)
+    modify fun s => {s with targets := next.target :: s.targets}
+    let expectation ← match reply, next.output with
+      | none, none => do
+        modify fun s => {s with sends := next.target :: s.sends}
+        pure none
+      | some (ref, peer, owner, row, missed), some binding => do
+        unless binding.schema == ref && binding.name != "input" && Get.validPartition binding.name &&
+            sender == owner && receiver == peer do throw "participant.invalidReplyPort"
+        modify fun s => {s with awaitsTurn := true, outcomes := missed.id :: s.outcomes}
+        let port : IR.Process.ExchangePort := ⟨ref, peer, owner, ← ofExcept (lowerWorkflowInput row)⟩
+        pure (some (port, missed))
+      | _, _ => throw "participant.invalidReplyPort"
+    return .sendExchange ⟨target, sender, receiver, layout⟩ (← boundArguments args fields) next expectation
+  | .performInto action field name target missing => do
+    unless scope.context == .request do throw "binding requires a serial continuation"
+    unless Get.validPartition name && name != "input" do throw "invalid result binding"
+    let linked ← task symbols action
+    let schema ← match field, linked with
+      | some column, _ => ofExcept (projectionSchema column action)
+      | none, .evaluateRelation producer .. => do
+        if let .read q .. := action then ofExcept (checkWorkflowInput q.result)
+        pure producer
+      | none, .invokeTransition producer .. => pure producer
+      | _, _ => throw "expected point read or transition"
+    modify fun s => {s with targets := target :: s.targets, outcomes := missing.id :: s.outcomes, completions := none :: s.completions}
+    return .performInto linked field ⟨target, some ⟨name, schema⟩⟩ missing
   | .perform action yes no => do
     return .perform (← task symbols action) (← flow symbols scope yes) (← flow symbols scope no)
+  | .boundChoice test yes no => do
+    unless scope.context == .request do throw "bound condition requires a serial continuation"
+    checkExpression test
+    return .boundChoice test (← flow symbols scope yes) (← flow symbols scope no)
   | .choice test yes no => do
     return .choice (← predicate test) (← flow symbols scope yes) (← flow symbols scope no)
   | .matchText key pattern yes no => do
     return .matchText (← inputField key) pattern (← flow symbols scope yes) (← flow symbols scope no)
   | .parallel branches limits policy yes no => do
+    modify fun s => {s with parallelWork := true}
     if scope.context == .parallelRow then throw "nested parallel work is unsupported"
     ofExcept (policy.check (branches.map (·.id)) limits)
     if let some edge := policy.onCancellation then
@@ -260,27 +507,125 @@ private def flow (symbols : Symbols) (scope : Scope) :
         throw s!"invalid fork branch '{branch.id}'"
       linked := linked.push ⟨branch.id, branch.capacity, ← branch.tasks.mapM (task symbols)⟩
     return .fork linked.toList limits policy (← flow symbols scope yes) (← flow symbols scope no)
-  | .effect spec => do
-    if scope.context != .request then throw "row actions cannot suspend"
-    let edges ← ofExcept spec.edges
-    for path in spec.inputs do
-      if path.binding.trimAscii.isEmpty || path.fields.any (·.trimAscii.isEmpty) then
-        throw "invalid process value path"
-      if path.binding == "input" then
-        match path.fields with
-        | [] => modify fun s => {s with keys := input.names ++ s.keys}
-        | [field] => modify fun s => {s with keys := field :: s.keys}
-        | _ => throw "nested process input is unsupported"
-    modify fun s => {s with targets := edges.map (·.target) ++ s.targets}
-    match spec with
-    | .fork branches limits label =>
-      modify fun s => {s with forks := (label, branches.map (·.id), limits) :: s.forks}
-    | .join .. => modify fun s => {s with joins := s.joins + 1}
-    | _ => pure ()
-    return .effect spec.canonical
+  | .scopedWork (n := n) group params out entry labels block name ok refused review withdraw => do
+    if let some (.expr test, _) := withdraw then checkExpression test
+    for i in List.finRange n do
+      let g := group i
+      for job in g.jobs do
+        checkArguments (params i) job.arguments
+        for (_, .expr term) in job.arguments do checkExpression term
+      linkOwned (params i) (out i) g.process .required none (flow symbols {} (entry i))
+        (labels i) (fun j => flow symbols {} (block i j))
+    linkEffect input scope (.compensationScope name (List.ofFn group) ok refused review withdraw)
+  | .projectedWork (n := n) job params out entry labels block mode ms ok bad => do
+    let some layout := ok.reply? | throw "missing projection layout"
+    ofExcept (checkReply IR.Process.replyDepth layout)
+    for i in List.finRange n do
+      let branch := job i
+      checkArguments (params i) branch.job.arguments
+      for (_, .expr term) in branch.job.arguments do checkExpression term
+      checkResultProjection layout branch.projection
+      linkOwned (params i) (out i) branch.process .required
+        (some (branch.source.schema, branch.payload)) (flow symbols {} (entry i))
+        (labels i) (fun j => flow symbols {} (block i j))
+    linkEffect input scope (.forkProjected (List.ofFn job) mode ms ok bad)
+  | .ownedWork (params := params) (out := out) entry labels block instruction => do
+    let (target, durability) ← match instruction with
+      | .forEachPartition work .. => pure (work.child.process,
+          if labels.isEmpty then IR.Process.WorkflowDurability.optional else .required)
+      | .forkOwned process _ jobs .. => do
+        for job in jobs do checkArguments params job.arguments
+        pure (process, .required)
+      | .invokeOwned process _ _ _ args .. => do
+        checkArguments params args
+        pure (process, .required)
+      | _ => throw "expected owned child instruction"
+    let mut expectedResult := none
+    if let .forkOwned _ _ _ _ _ done _ := instruction then
+      if let some layout := done.reply? then
+        let some binding := done.next.output | throw "missing winner binding"
+        expectedResult := some (binding.schema, layout)
+    if let .invokeOwned _ _ mapping _ _ _ routes := instruction then
+      let some done := routes.find? (·.caseId == mapping.completed) | throw "missing completion"
+      if let some layout := done.reply? then
+        let some binding := done.next.output | throw "missing result binding"
+        expectedResult := some (binding.schema, layout)
+    linkOwned params out target durability expectedResult (flow symbols {} entry)
+      labels (fun i => flow symbols {} (block i))
+    linkEffect input scope instruction
+  | .effect (.compensationScope ..) | .effect (.forkProjected ..) | .effect (.forkOwned ..) | .effect (.invokeOwned ..) => throw "child invocation requires a linked child definition"
+  | .effect spec => linkEffect input scope spec
 
 private def workflowSymbol (doc : IR.Process.Document) : Symbol :=
   ⟨doc.target, .workflow doc.definition⟩
+
+private abbrev Debts := List (String × List IR.Process.Response)
+
+-- Each alternative owns its obligations independently. A missing task result
+-- can exit immediately, so a live obligation cannot cross that edge.
+private def replyEdges (live : Debts) :
+    IR.Process.Flow r → Except String (List (String × Debts))
+  | .done _ | .fail _ | .advance => do
+    unless live.isEmpty do throw "exit with undischarged reply obligation"
+    return []
+  | .choice _ yes no | .boundChoice _ yes no | .matchText _ _ yes no
+  | .perform _ yes no => do
+    return (← replyEdges live yes) ++ (← replyEdges live no)
+  | .fork _ _ _ yes no => do
+    unless live.isEmpty do throw "cannot fork a reply obligation"
+    return (← replyEdges live yes) ++ (← replyEdges live no)
+  | .sendExchange _ _ next _ => do
+    unless live.isEmpty do throw "protocol send with outstanding reply obligation"
+    return [(next.target, live)]
+  | .performInto _ _ next _ => do
+    unless live.isEmpty do throw "missing result can exit before reply"
+    return [(next.target, live)]
+  | .effect (.awaitMatch clauses _) => clauses.mapM fun c =>
+    match c.source with
+    | .inbound _ _ _ ticket responses => pure (c.next.target, (ticket, responses) :: live)
+    | _ => pure (c.next.target, live)
+  | .effect (.reply contract ticket payload next) => do
+    let some choices := live.lookup ticket | throw "unavailable or discharged reply obligation"
+    unless choices.any (·.contract == contract) && payload.fields.isEmpty && next.output.isNone do
+      throw "unexpected reply contract or projection"
+    return [(next.target, live.filter (·.1 != ticket))]
+  | .effect e => do
+    unless live.isEmpty || (e matches .timer ..) || (e matches .durableCut ..) do
+      throw "external work cannot take ownership of a pending reply"
+    return (← e.edges).map fun k => (k.target, live)
+  | _ => throw "expected finite serial reply flow"
+
+private def checkReplies (entry : IR.Process.Flow r) (blocks : List (String × IR.Process.Flow r)) :
+    Except String Unit := do
+  let mut pending ← replyEdges [] entry
+  let mut seen : Std.TreeSet String := {}
+  for _ in [:blocks.length] do
+    let (label, live) :: rest := pending | break
+    if seen.contains label then throw "cyclic or shared reply continuation"
+    seen := seen.insert label
+    let some block := blocks.lookup label | throw "unknown reply continuation"
+    pending := (← replyEdges live block) ++ rest
+  unless pending.isEmpty && seen.size == blocks.length do throw "invalid reply flow"
+
+-- A durable receiver also exposes its immutable text keys to participant
+-- correlation. A binding is separately linked and need not exist locally.
+private def correlationKeys : Shape → List String
+  | .nil => []
+  | .field name (.scalar .text) tail => name :: correlationKeys tail
+  | .field _ _ tail => correlationKeys tail
+
+-- The normal edge of a corrective request cannot be reached while cancelling.
+-- Its recovery edges are separate roots and must satisfy the same restrictions.
+private def checkRecovery (blocks : List (String × IR.Process.Flow r)) :
+    IR.Process.Flow r → Except String Unit
+  | .done _ | .fail _ => pure ()
+  | .choice _ yes no | .boundChoice _ yes no | .matchText _ _ yes no => do
+    checkRecovery blocks yes
+    checkRecovery blocks no
+  | .effect (.exchange _ _ _ _ _ expired branches) => do
+    unless branches.all (·.onCancellation.isSome) do throw "correction needs cancellation coverage"
+    let some (.fail _) := blocks.lookup expired.target | throw "corrective timeout must abort"
+  | _ => throw "expected a cancellation decision, correction or exit"
 
 private def lowerWorkflow (symbols : Symbols) :
     Workflow.Packed → Except String (IR.Process.Document × List Symbol)
@@ -324,13 +669,39 @@ private def lowerWorkflow (symbols : Symbols) :
     unless joins.isEmpty do throw s!"{w.id}: join without fork"
     if let some f := w.finalizer then
       let _ ← (IR.Process.Effect.cancellationFinalizer f).edges
+    let externallyUsed := if use.receives && w.durability == .required then correlationKeys input.shape else []
     unless input.shape.names.eraseDups == input.shape.names && input.shape.names.all Get.validPartition &&
-        (input.shape.names.mergeSort == use.keys.eraseDups.mergeSort) do
+        (input.shape.names.mergeSort == (use.keys ++ externallyUsed).eraseDups.mergeSort) do
       throw s!"{w.id}: invalid workflow inputs"
     unless (result.cases.map Prod.fst).mergeSort == use.outcomes.eraseDups.mergeSort do
       throw s!"{w.id}: every workflow result case must occur in the body"
+    for target in use.sends do
+      unless blocks.any (fun (label, block) => label == target && (block matches .done _)) do
+        throw "participant.expectedReturn"
+    if (use.awaitsTurn || !use.sends.isEmpty) && (w.durability != .required || w.recovery == .restartAttempt ||
+        w.atomicIsolation?.isSome) then throw "participant.requiresJournal"
+    if let first :: rest := use.completions then
+      unless rest.all (· == first) do throw "inconsistent workflow completion contracts"
+      if first.isSome && (w.durability != .required || w.recovery == .restartAttempt) then
+        throw "record results require a durable continue-attempt child"
+    if !use.cancellationRoots.isEmpty && (w.finalizer.isSome || w.durability != .required ||
+        w.recovery == .restartAttempt || w.atomicIsolation?.isSome || !use.children.isEmpty ||
+        use.parallelWork || !use.forks.isEmpty) then
+      throw "receipt cancellation requires a serial durable process without children or a finalizer"
+    for root in use.cancellationRoots do
+      let some recovery := blocks.toList.lookup root | throw "missing cancellation route"
+      checkRecovery blocks.toList recovery
+    if use.replies || !use.tickets.isEmpty || !use.cancellationRoots.isEmpty then
+      checkReplies entry blocks.toList
     let body ← definition input result entry blocks.toList w.durability w.recovery w.finalizer w.atomicIsolation?
-    return (⟨⟨w.id, w.revision⟩, w.source, body⟩, use.children)
+    if let some timeout := w.finalizerTimeoutMs? then
+      let some child := w.finalizer | throw "missing cancellation finalizer"
+      unless w.durability == .required && w.recovery != .restartAttempt &&
+          child.cancellation == .propagate && timeout > 0 && timeout ≤ IR.Process.maxFinalizerMs do
+        throw s!"expected durable cancellation with a deadline from 1 to {IR.Process.maxFinalizerMs} ms"
+    else if w.finalizer.isSome && w.durability == .required then
+      throw "durable cancellation finalizer requires a deadline"
+    return (⟨⟨w.id, w.revision⟩, w.source, {body with finalizerTimeoutMs := w.finalizerTimeoutMs?}⟩, use.children)
 
 /-- Verify an exact typed dependency independently of declaration order. -/
 private def checkChildren (symbols : Symbols) (children : List Symbol) : Except String Unit := do
@@ -366,6 +737,55 @@ private def handlerOperation (table : Symbols) (handler : Handler) (options : α
     | .command .. => .command target options
     | .create _ => .create target
     | .workflow _ => .workflow target
+
+-- Compare the full typed declarations through the same linker used for
+-- private workflow calls. Service membership never expands the symbol table.
+private def serviceOperation (table : Symbols) : Service.Operation →
+    Except String (String × IR.Application.ServiceCall)
+  | .invoke id handler => do
+    return (id, .invoke (← handlerOperation table handler ()).target)
+  | .decision id op => do
+    return (id, .decision (← resolve table (← commandSymbol op)))
+  | .action op => do
+    if op.command.createIfAbsent.isSome then throw s!"{op.id}: expected a present subject"
+    return (op.id, .action (← resolve table (← commandSymbol op.command))
+      (← resolve table (← querySymbol op.query)))
+  | .transaction op => do
+    unless op.process.atomicIsolation?.isSome do throw s!"{op.id}: expected a whole atomic workflow"
+    let w ← handlerOperation table (.mutation (.workflow (.pack op.process))) ()
+    return (op.id, .transaction w.target (← resolve table (← catalogSymbol op.query)))
+  | .view id q => do
+    return (id, .view (← resolve table (← catalogSymbol q)))
+  | .admit id w => do
+    return (id, .admit (← handlerOperation table (.mutation (.workflow (.pack w))) ()).target)
+
+private def linkService (table : Symbols) (service : Service) :
+    Except String IR.Application.ServiceDefinition := do
+  unless !service.id.trimAscii.isEmpty && 0 < service.revision && service.revision < 2^53 &&
+      !service.operations.isEmpty do throw "expected a named versioned service with operations"
+  let mut members := ({} : Std.TreeMap String IR.Application.ServiceCall)
+  for op in service.operations do
+    let (id, call) ← serviceOperation table op
+    if !Get.validPartition id || members.contains id then
+      throw s!"{service.id}: invalid or duplicate service member '{id}'"
+    members := members.insert id call
+  return ⟨⟨service.id, service.revision⟩, members.toList⟩
+
+-- A bound operation must have exactly the declared invocation and result.
+-- The original HTTP helpers can still be used when the match is unique.
+private def checkMember (service? : Option IR.Application.ServiceDefinition)
+    (index : Std.TreeMap IR.Application.ServiceCall String)
+    (entry : Endpoint) (endpoint : IR.Application.Endpoint) : Except String Unit := do
+  let expected := match entry with
+    | .action _ _ _ _ _ _ _ id | .transaction _ _ _ _ _ _ id => id
+    | _ => none
+  let some service := service? | do
+    if let some id := expected then throw s!"{id}: missing service declaration"
+    return
+  let some call := endpoint.serviceCall
+    | throw "deployment-only bindings require a separate application in the service profile"
+  unless index[call]?.any (fun id => expected.all (· == id)) do
+    throw s!"{service.target.id}: undeclared service operation for '{endpoint.target.id}'"
 
 /-- Check ambiguity before solver calls. An ID segment can overlap a
 literal only if that literal is a valid entity key. -/
@@ -429,6 +849,19 @@ private def viewFields (name : String) (p : RecordProjection row) (reserved : Li
   (p.checkLabels reserved).mapError fun reason => s!"{name}: {reason}"
   return p.fields.map fun field => (field.label, IR.Selector.lower field.source)
 
+/-- Resolve selectors, output labels and budgets once for both stored and live results. -/
+def OrderedView.lowerPolicy {query : CatalogQuery db params root} (projection : OrderedView query)
+    (name : String) (limits : ViewLimits EffectiveLimit) : Except String IR.Application.ViewPolicy := do
+    if projection.columns.fields.isEmpty then throw s!"{name}: empty item projection"
+    let parent ← projection.parent.mapM fun (label, fields) => do
+      if label.isEmpty then throw s!"{name}: empty view collection label"
+      return (label, ← viewFields name fields [label])
+    if projection.take?.any (fun n => n == 0 || n > limits.maxRows.value) then
+      throw s!"{name}: page size must be positive and fit the view limit"
+    return ⟨projection.collection.segments, projection.orderBy.segments,
+      ← viewFields name projection.columns, parent, limits.maxRows.value, limits.maxBytes.value,
+      projection.descending?.map (·.segments), projection.take?⟩
+
 /-- Resolve API scopes once, in declaration order. Keep one application-wide
 route namespace. Only the effective numeric limits cross the wire. -/
 private def Application.scopedEndpoints (app : Application) :
@@ -443,7 +876,7 @@ private def Application.scopedEndpoints (app : Application) :
     let inherited ← base.overlay api.defaults.viewLimits (.api api.name)
     for endpoint in api.endpoints do
       let effective ← match endpoint with
-        | .view name _ _ limits => inherited.overlay limits (.endpoint name)
+        | .grouped name _ _ limits | .view name _ _ limits => inherited.overlay limits (.endpoint name)
         | _ => pure inherited
       entries := entries.push (endpoint, effective)
   return entries
@@ -455,7 +888,9 @@ def Application.explainViewLimits (app : Application) (name : String) :
     Except String (ViewLimits EffectiveLimit) := do
   let mut found := none
   for (endpoint, limits) in ← app.scopedEndpoints do
-    if let .view key .. := endpoint then
+    if let some key := (match endpoint with
+      | .grouped key .. | .view key .. => some key
+      | _ => none) then
       if key == name then
         if found.isSome then throw s!"ambiguous view '{name}'"
         found := some limits
@@ -463,6 +898,33 @@ def Application.explainViewLimits (app : Application) (name : String) :
   return limits
 
 private def binding (table : Symbols) (limits : ViewLimits EffectiveLimit) : Endpoint → Except String IR.Application.Endpoint
+  | .grouped (query := query) name path view _ => do
+    unless Get.validPartition name && Get.validPath path && !path.contains "//" &&
+        !path.endsWith "/" && !view.collection.isEmpty && !view.columns.fields.isEmpty &&
+        !view.header.fields.isEmpty && view.take > 0 && view.take <= limits.maxRows.value do
+      throw s!"{name}: invalid grouped view or bounds"
+    let doc ← query.lower
+    unless doc.definition.params matches .field _ (.scalar .text) .nil do
+      throw s!"{name}: expected one text parameter"
+    if table.contains doc.target.id then throw s!"{name}: ambiguous query identity"
+    return .grouped ⟨name, path, view.key.segments, view.descending.segments, view.visible.segments,
+      ← viewFields name view.header [view.collection], view.collection, view.orderBy.segments,
+      ← viewFields name view.columns, view.take, limits.maxRows.value, limits.maxBytes.value⟩ doc
+  | .correction name base source keys field label minimum maximum => do
+    let names := keys.map fun k => k.directName.getD ""
+    unless Get.validPartition name && base.startsWith "/" &&
+        ((base.splitOn "/").drop 1).all Get.validPartition && Get.validPartition label &&
+        !names.isEmpty && !names.contains "" && names.eraseDups == names &&
+        minimum >= -9007199254740991 && minimum <= maximum && maximum <= 9007199254740991 do
+      throw s!"{name}: invalid correction route, keys or integer range"
+    let some column := field.directName | throw s!"{name}: expected direct integer field"
+    return .correction ⟨name, base, ⟨source.id, source.revision⟩, names, column, label, minimum, maximum⟩
+  | .streamGet name path view => do
+    unless Get.validPartition name && path.startsWith "/" &&
+        ((path.splitOn "/").drop 1).all Get.validPartition do
+      throw s!"{name}: expected static stream collection path"
+    if table.contains view.target.id then throw s!"{name}: ambiguous stream identity"
+    return .streamGet name path view
   | .materialized name path stored => do
     unless Get.validPartition name && Get.validPath path && !path.contains "//" && !path.endsWith "/" do
       throw s!"{name}: expected one materialized ID in '{path}'"
@@ -474,16 +936,8 @@ private def binding (table : Symbols) (limits : ViewLimits EffectiveLimit) : End
     let op ← handlerOperation table (.catalog projection.query) ()
     unless Get.validPartition name && Get.validPath path && !path.contains "//" do
       throw s!"{name}: expected one view ID in '{path}'"
-    if projection.columns.fields.isEmpty then throw s!"{name}: empty item projection"
-    let parent ← projection.parent.mapM fun (label, fields) => do
-      if label.isEmpty then throw s!"{name}: empty view collection label"
-      return (label, ← viewFields name fields [label])
-    if projection.take?.any (fun n => n == 0 || n > limits.maxRows.value) then
-      throw s!"{name}: page size must be positive and fit the view limit"
-    return .view name path op.target ⟨projection.collection.segments, projection.orderBy.segments,
-      ← viewFields name projection.columns, parent, limits.maxRows.value, limits.maxBytes.value,
-      projection.descending?.map (·.segments), projection.take?⟩
-  | .transaction name method path process responses query => do
+    return .view name path op.target (← projection.lowerPolicy name limits)
+  | .transaction name method path process responses query _ => do
     process.checkTransaction method responses
     unless Get.validPartition name && Get.validPath path && !path.contains "//" do
       throw s!"{name}: expected one transaction ID in '{path}'"
@@ -522,7 +976,7 @@ private def binding (table : Symbols) (limits : ViewLimits EffectiveLimit) : End
     let codes ← closedStatuses op.id responses
     checkProjection sym codes
     http name path (.command target ⟨.projected projection, codes⟩)
-  | .action (cmd := cmd) name path op input responses query errors => do
+  | .action (cmd := cmd) name path op input responses query errors _ => do
     let sym ← commandSymbol op
     let target ← resolve table sym
     if op.createIfAbsent.isSome then throw s!"{name}: an HTTP action requires a present subject"
@@ -543,31 +997,48 @@ private def binding (table : Symbols) (limits : ViewLimits EffectiveLimit) : End
     let op ← handlerOperation table handler options
     http name path op
 
-/-- All concrete route templates, including generated poll endpoints. -/
+/-- Route footprints for collision detection, including generated poll endpoints.
+A correction reserves its GET path for both GET and PUT. -/
 def IR.Application.Endpoint.routes (endpoint : IR.Application.Endpoint) : List (String × IR.Application.Method × String × List IR.Application.Segment) := match endpoint with
+      | .grouped p _ =>
+        let detail := p.path ++ "/{id}"
+        [(p.name, .get, p.path, IR.Application.Segment.parse p.path),
+         (p.name ++ "-detail", .get, detail, IR.Application.Segment.parse detail)]
+      | .correction c =>
+        let path := c.base ++ String.join (c.keys.map fun _ => "/{id}")
+        [(c.name, .get, path, IR.Application.Segment.parse path)]
       | .http route => [(route.name, route.method, route.path, route.segments)]
       | .transaction name method path .. => [(name, method, path, IR.Application.Segment.parse path)]
-      | .materialized name path .. | .view name path .. => [(name, .get, path, IR.Application.Segment.parse path)]
+      | .streamGet name path .. | .materialized name path .. | .view name path .. => [(name, .get, path, IR.Application.Segment.parse path)]
       | .admission name path _ policy =>
         [(name, .post, path, IR.Application.Segment.parse path),
          (policy.pollName, .get, policy.pollPath, IR.Application.Segment.parse policy.pollPath)]
       | .jsonLines .. => []
 
 private def bindings (opaqueKeys : Bool) (table : Symbols)
+    (service? : Option IR.Application.ServiceDefinition)
     (entries : Array (Endpoint × ViewLimits EffectiveLimit)) :
     Except String (Array IR.Application.Endpoint) := do
-  let mut routes : List (String × IR.Application.Method × List IR.Application.Segment) := []
+  let mut index := ({} : Std.TreeMap IR.Application.ServiceCall String)
+  if let some service := service? then
+    for (id, call) in service.operations do
+      if let some other := index[call]? then
+        throw s!"{service.target.id}: ambiguous service operations '{other}' and '{id}'"
+      index := index.insert call id
+  let mut routes : List (String × IR.Application.Method × List IR.Application.Segment × Bool) := []
   let mut methods : Std.TreeSet String := {}
   let mut result := #[]
   for (entry, limits) in entries do
     let endpoint ← binding table limits entry
+    checkMember service? index entry endpoint
+    let reserved := endpoint matches .correction ..
     for (name, verb, path, parts) in endpoint.routes do
-      if routes.any (fun (other, method, segments) => other == name ||
-          (method == verb && IR.Application.Segment.overlaps opaqueKeys segments parts)) then
+      if routes.any (fun (other, method, segments, paired) => other == name ||
+          ((reserved || paired || method == verb) && IR.Application.Segment.overlaps opaqueKeys segments parts)) then
         throw s!"duplicate name or ambiguous route '{name}' at '{path}'"
-      routes := (name, verb, parts) :: routes
+      routes := (name, verb, parts, reserved) :: routes
     match endpoint with
-    | .http .. | .materialized .. | .view .. | .transaction .. | .admission .. => pure ()
+    | .grouped .. | .correction .. | .http .. | .streamGet .. | .materialized .. | .view .. | .transaction .. | .admission .. => pure ()
     | .jsonLines method _ =>
       if methods.contains method then throw s!"duplicate JSON Lines method '{method}'"
       methods := methods.insert method
@@ -587,13 +1058,14 @@ private def mergeEnums (catalog localEnums : Std.TreeMap String EnumSchema) :
   let (_, merged) ← (localEnums.toList.forM fun (_, e) => IR.useEnum e).run catalog
   return merged
 
-/-- Resolve and validate the complete application without invoking a solver,
-encoding the result or starting a host. Only explicitly bound targets are public. -/
-def Application.lower (app : Application) : Except String IR.Application.Definition := do
+/-- Also check private references against the exact same symbol table as
+public handlers. Checking a dependency does not expose a new endpoint. -/
+def Application.lowerChecking (app : Application) (privateRefs : List Handler) :
+    Except String IR.Application.Definition := do
   let entries ← app.scopedEndpoints
   if app.id.isEmpty || app.revision == 0 || app.revision >= 2^53 ||
-      (app.entities.isEmpty && app.queries.isEmpty) || entries.isEmpty then
-    throw "expected a named, versioned application with entities or queries and endpoints"
+      (app.entities.isEmpty && app.queries.isEmpty) || (entries.isEmpty && privateRefs.isEmpty && app.service?.isNone) then
+    throw "expected a named, versioned application with entities or queries and a service or endpoints"
   if app.entities.isEmpty && app.repository.receipts then
     throw "state and receipt publication requires an entity"
   let mut result := ({} : Symbols)
@@ -658,18 +1130,25 @@ def Application.lower (app : Application) : Except String IR.Application.Definit
     result ← register result (workflowSymbol doc)
     workflows := workflows.push doc
   checkChildren result dependencies
+  for ref in privateRefs do discard (handlerOperation result ref ())
   if !app.repository.receipts && entries.any (·.1 matches .transaction ..) then
     throw "HTTP transactions require a receipt repository"
   if !app.repository.receipts && entries.any (·.1 matches .asyncWorkflow ..) then
     throw "workflow HTTP admission requires a receipt repository"
-  if !app.repository.receipts && entries.any (·.1 matches .materialized ..) then
+  if !app.repository.receipts && entries.any (fun e => (e.1 matches .materialized ..) || (e.1 matches .streamGet ..)) then
     throw "materialized reads require a receipt repository"
   if !app.repository.receipts && entries.any (·.1 matches .view ..) then
     throw "HTTP views require a receipt repository"
   if !app.repository.receipts && entries.any (·.1 matches .action ..) then
     throw "HTTP actions require a receipt repository"
+  let service? ← app.service?.mapM (linkService result)
   return ⟨⟨app.id, app.revision⟩, app.partition, app.repository, entities, queries, workflows,
-    ← bindings app.repository.receipts result entries⟩
+    ← bindings app.repository.receipts result service? entries, service?⟩
+
+/-- Resolve and validate the complete application without invoking a solver,
+encoding the result or starting a host. Only explicitly bound targets are public. -/
+def Application.lower (app : Application) : Except String IR.Application.Definition :=
+  app.lowerChecking []
 
 /-- Check exact declarations, seeds, initializers, workflow contracts and
 route conflicts without a solver. Export additionally verifies transitions.

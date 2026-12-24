@@ -1,4 +1,4 @@
-//! Compact web JSON escaping used by bounded HTTP views. Measure and send
+//! Compact web JSON escaping for keyed publications and live views. Measure and send
 //! the same bytes, including surrogate pairs and HTML-sensitive characters.
 use serde_json::Value as Json;
 use std::fmt::Write;

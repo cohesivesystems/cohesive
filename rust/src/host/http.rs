@@ -33,6 +33,15 @@ pub(super) async fn serve(router: Router, started: Instant) -> Result<(), String
         .map_err(|e| e.to_string())
 }
 
+/// Keep transport failures distinct from syntax errors in a fully read body.
+pub(super) fn body_problem(error: axum::extract::rejection::BytesRejection) -> ProblemCode {
+    if error.status() == StatusCode::PAYLOAD_TOO_LARGE {
+        ProblemCode::BodyTooLarge
+    } else {
+        ProblemCode::UnreadableBody
+    }
+}
+
 pub(super) fn reply(code: StatusCode, body: impl Serialize, revision: &str) -> Response {
     reply_bytes(
         code,
@@ -41,7 +50,11 @@ pub(super) fn reply(code: StatusCode, body: impl Serialize, revision: &str) -> R
     )
 }
 
-pub(super) fn reply_bytes(code: StatusCode, bytes: Vec<u8>, revision: &str) -> Response {
+pub(super) fn reply_bytes(
+    code: StatusCode,
+    bytes: impl Into<axum::body::Body>,
+    revision: &str,
+) -> Response {
     (
         code,
         [
@@ -49,14 +62,14 @@ pub(super) fn reply_bytes(code: StatusCode, bytes: Vec<u8>, revision: &str) -> R
             (REVISION_HEADER, revision),
             ("cache-control", "no-store"),
         ],
-        bytes,
+        bytes.into(),
     )
         .into_response()
 }
 
 // Split before decoding. An escaped separator belongs to the opaque key,
 // never to route syntax. The development profile uses ASCII keys throughout.
-fn opaque_segment(raw: &str) -> Option<String> {
+pub(super) fn opaque_segment(raw: &str) -> Option<String> {
     let value = decode(raw)?;
     (super::storage::opaque(&value) && !matches!(value.as_str(), "." | "..")).then_some(value)
 }
@@ -115,7 +128,7 @@ pub(super) fn empty(status: StatusCode, revision: &str) -> Response {
         .into_response()
 }
 
-fn failure(code: ProblemCode, rev: &str) -> Response {
+pub(super) fn failure(code: ProblemCode, rev: &str) -> Response {
     let (status, body) = problem(code);
     reply(status, body, rev)
 }
@@ -179,4 +192,29 @@ pub(super) fn method_not_allowed(allow: &'static str, rev: &str) -> Response {
         .headers_mut()
         .insert("allow", allow.parse().unwrap());
     response
+}
+
+#[tokio::test]
+async fn body_failures_preserve_the_transport_status() {
+    use axum::{
+        body::{Body, Bytes},
+        extract::{FromRequest, Request},
+    };
+    use futures_util::stream;
+    let broken = Body::from_stream(stream::once(async {
+        Err::<Bytes, _>(std::io::Error::from(std::io::ErrorKind::UnexpectedEof))
+    }));
+    for (body, code) in [
+        (broken, ProblemCode::UnreadableBody),
+        (
+            Body::from(vec![0; 2 * 1024 * 1024 + 1]),
+            ProblemCode::BodyTooLarge,
+        ),
+    ] {
+        let rejection = Bytes::from_request(Request::new(body), &())
+            .await
+            .unwrap_err();
+        assert_eq!(rejection.status().as_u16(), code.status());
+        assert_eq!(body_problem(rejection), code);
+    }
 }

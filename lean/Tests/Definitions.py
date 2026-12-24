@@ -27,8 +27,9 @@ def catalog(pins):
 def test(directory):
     source, artifact = directory / "Service.lean", directory / "service.cohesive"
     # The temporary source lives outside the Examples library. Build the
-    # two shared imports explicitly so this suite can also run on its own.
-    run("lake", "build", "Examples.Shared.Order", "Examples.Shared.InventoryItem")
+    # shared imports explicitly so this suite can also run on its own.
+    run("lake", "build", "Examples.Shared.Order", "Examples.Shared.InventoryItem",
+        "Examples.Proofs.Cancellation")
     shared = Path("Examples/Shared/Store.lean").read_text()
     store = Path("Examples/Store.lean").read_text().replace("import Examples.Shared.Store", shared)
 
@@ -90,7 +91,7 @@ def test(directory):
     }
 
     all_pins = list(original["definitions"])
-    for example in ["Events", "OrderQueries", "DurablePacking"]:
+    for example in ["Events", "OrderQueries", "DurablePacking", "CancellablePacking"]:
         run(CLI, "build", "--framed", f"Examples/{example}.lean", artifact)
         report, _ = check(artifact)
         pins = report["manifest"]["definitions"]
@@ -113,6 +114,10 @@ def test(directory):
             parent = entries["workflow", "fulfillment/confirm-packing"]
             child = entries["workflow", "fulfillment/confirm-reservation"]
             assert child["reference"] in parent["dependencies"]
+            if example == "CancellablePacking":
+                undo = entries["workflow", "fulfillment/release-reservation"]
+                assert undo["reference"] in parent["dependencies"]
+                assert entries["transition", "fulfillment/unpack"]["reference"] in undo["dependencies"]
             assert entries["transition", "fulfillment/pack-line"]["reference"] in child["dependencies"]
             assert entries["transition", "fulfillment/pack-line"]["reference"] not in parent["dependencies"]
 

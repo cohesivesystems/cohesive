@@ -6,7 +6,9 @@ use futures_util::TryStreamExt;
 use mongodb::{
     Client, Collection,
     bson::{Bson, Document, doc},
-    options::Collation,
+    options::{
+        ClientOptions, Collation, ReadConcern, ReadPreference, SelectionCriteria, WriteConcern,
+    },
 };
 use serde_json::{Map, Value as Json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -146,23 +148,42 @@ impl Reader<'_> {
 impl DocumentLookup {
     // Admit only lossless scalar BSON representations. The shared mapping
     // checks their exact declared kinds before projection.
-    fn decode(&self, mut doc: Document) -> Result<Json> {
-        let mut row = Map::new();
-        for (logical, physical) in &self.fields {
-            let value = match doc.remove(physical) {
-                Some(Bson::String(v)) => Json::String(v),
-                Some(Bson::Int32(v)) => v.into(),
-                Some(Bson::Int64(v)) => v.into(),
-                Some(Bson::Boolean(v)) => v.into(),
-                _ => {
-                    return Err(format!(
-                        "{}: malformed or missing BSON field {logical}",
-                        self.request.input
-                    ));
-                }
-            };
-            row.insert(logical.clone(), value);
-        }
-        Ok(Json::Object(row))
+    fn decode(&self, doc: Document) -> Result<Json> {
+        decode_fields(&self.request.input, &self.fields, doc)
     }
+}
+
+pub(super) fn decode_fields(
+    input: &str,
+    fields: &[(String, String)],
+    mut doc: Document,
+) -> Result<Json> {
+    let mut row = Map::new();
+    for (logical, physical) in fields {
+        let value = match doc.remove(physical) {
+            Some(Bson::String(v)) => Json::String(v),
+            Some(Bson::Int32(v)) => v.into(),
+            Some(Bson::Int64(v)) => v.into(),
+            Some(Bson::Boolean(v)) => v.into(),
+            _ => {
+                return Err(format!(
+                    "{}: malformed or missing BSON field {logical}",
+                    input
+                ));
+            }
+        };
+        row.insert(logical.clone(), value);
+    }
+    Ok(Json::Object(row))
+}
+
+// Both initial acquisition and CDC must observe majority-committed state.
+pub(super) async fn majority_client(url: &str) -> Result<Client> {
+    let mut options = ClientOptions::parse(url)
+        .await
+        .map_err(|_| "invalid MongoDB resource")?;
+    options.write_concern = Some(WriteConcern::majority());
+    options.read_concern = Some(ReadConcern::majority());
+    options.selection_criteria = Some(SelectionCriteria::ReadPreference(ReadPreference::Primary));
+    Client::with_options(options).map_err(|_| "invalid MongoDB resource".into())
 }

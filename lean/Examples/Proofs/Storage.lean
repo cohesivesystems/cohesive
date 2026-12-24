@@ -15,6 +15,13 @@ private def bySku : Storage.Partition Reservation.schema.shape := .field (path% 
 private def byKey : Storage.Partition Reservation.schema.shape :=
   .pair (.field (path% partition)) (.field (path% id))
 
+example : ((fun r => r.sku) : Storage.Partition Reservation.schema.shape) = bySku := rfl
+example : ((fun r => { scope := r.partition, id := r.id }) :
+    Storage.Partition Reservation.schema.shape) = byKey := rfl
+example : ((fun r => { kind := "line", scope := r.partition, id := r.id }) :
+    Storage.Partition Reservation.schema.shape) = .pair (.fixed "line") byKey := rfl
+example : reservationItem = Reservation.references (path% sku) InventoryItem := rfl
+
 -- A known SKU suffices on writes. The reservation ID alone cannot recover it.
 #guard (bySku.write "local" Reservation (sample "local")).toOption == some ["sku1"]
 #guard failure (bySku.point "local" reservationKey) == some (.pointNeedsField ["sku"])
@@ -30,6 +37,12 @@ private def literal : Storage.Partition Reservation.schema.shape := .fixed "loca
 #guard failure (Storage.Partition.resolve Reservation none (.fixed "")) == some .emptyComponent
 
 example : True := by
+  fail_if_success
+    let _ := store Reservation stockAccount (partitionBy := fun r => r.quantity)
+  fail_if_success
+    let _ := store Reservation stockAccount (partitionBy := fun r => { x := r.id, x := r.sku })
+  fail_if_success
+    let _ := store Reservation stockAccount (partitionBy := fun r => { x := other.sku })
   fail_if_success
     let _ := store Reservation stockAccount (partitionBy := .field (path% quantity))
   fail_if_success

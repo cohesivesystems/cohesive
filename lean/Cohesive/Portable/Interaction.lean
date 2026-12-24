@@ -87,12 +87,12 @@ def suspend (contract : RequestContract) (id : String) (rev : Nat) (source : Str
         action := ⟨[(.lit false, .lit refused)], .ret (.lit refused)⟩ }, .lit ()⟩
   ⟨start, payload, .inlineReply, success, failure⟩
 
--- These projections use the same checked IR as event payloads. Arithmetic
--- belongs inside verified commands until projection overflow is proved too.
-private def projection {fields : Shape} (expr : Expr a b (object fields)) :
+/-- Shared portable projection for request routes and event receivers. Arithmetic
+belongs inside verified commands until projection overflow is proved too. -/
+def projection {fields : Shape} (expr : Expr a b (object fields)) :
     IR.Lower (List (String × Wire.Expr String)) := do
   if (Arithmetic.expression expr).isSome then
-    throw "request mappings require arithmetic in a verified command"
+    throw "interaction mappings require arithmetic in a verified command"
   return Wire.columns (← IR.Transition.recordFields expr)
 
 /-- Lower the advertised operation independently of its client or provider. -/
@@ -107,8 +107,8 @@ where
     let errors ← Wire.fields false r.errors
     return ⟨⟨r.id, r.revision⟩, input, output, errors, (← get).toList.map Prod.snd⟩
 
-private def link (plan : Interaction root cmd result publishes r) (program : Lean.Json) :
-    IR.Lower (Wire.InteractionSpec Lean.Json) := do
+private def link (plan : Interaction root cmd result publishes r) (program : α) :
+    IR.Lower (Wire.InteractionSpec α) := do
   let contract ← liftM (schema r)
   let payload ← projection plan.payload
   let success ← projection plan.success.arguments
@@ -116,20 +116,34 @@ private def link (plan : Interaction root cmd result publishes r) (program : Lea
   return ⟨Wire.requestProfile, contract, plan.settlement,
     payload, success, failure, program⟩
 
-/-- Compile the three verified commands and their immutable bindings together.
-The local profile owns one seeded entity. It offers no recovery across restarts. -/
-def verified (plan : Interaction root cmd result publishes r) (partition : String)
+/-- Shared private command catalog for linking, inspection and verified export. -/
+private def program (plan : Interaction root cmd result publishes r) (partition : String)
     (invariant : Expr s.shape .nil flag) (seed : Record s.shape)
-    (partitionValid : Get.validPartition partition = true := by decide) : IO Lean.Json := do
+    (partitionValid : Get.validPartition partition = true := by decide) : Application :=
   let ok := plan.success.handler
   let failed := plan.failure.handler
-  let app : Application := {
+  {
     id := plan.start.id, revision := plan.start.revision, partition, partitionValid
     repository := .atomicEntity
     entities := [{ «schema» := s, root := .declared root, invariant, seeds := [seed]
                    transitions := [.pack plan.start, .pack ok, .pack failed] }]
     apis := [{ endpoints := [.jsonLines Wire.startMethod plan.start, .jsonLines Wire.successMethod ok,
                   .jsonLines Wire.failureMethod failed] }] }
+
+/-- Inspect the same request mappings and command links without running a solver. -/
+def lower (plan : Interaction root cmd result publishes r) (partition : String)
+    (invariant : Expr s.shape .nil flag) (seed : Record s.shape)
+    (partitionValid : Get.validPartition partition = true := by decide) :
+    Except String (Wire.InteractionSpec IR.Application.Definition) := do
+  let app ← (plan.program partition invariant seed partitionValid).lower
+  return (← (link plan app).run {}).1
+
+/-- Compile the three verified commands and their immutable bindings together.
+The local profile owns one seeded entity. It offers no recovery across restarts. -/
+def verified (plan : Interaction root cmd result publishes r) (partition : String)
+    (invariant : Expr s.shape .nil flag) (seed : Record s.shape)
+    (partitionValid : Get.validPartition partition = true := by decide) : IO Lean.Json := do
+  let app := plan.program partition invariant seed partitionValid
   let program ← app.verifiedPayload
   let (spec, _) ← IO.ofExcept ((link plan program).run {})
   return Lean.toJson spec

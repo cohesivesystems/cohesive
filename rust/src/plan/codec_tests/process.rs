@@ -37,7 +37,7 @@ fn round_trip_workflows_and_schedule() {
         panic!("missing shipping finalizer")
     };
     assert_eq!(child, spec.cleanup);
-    // A shipping request must go through the scheduler.
+    // The parallel shipping join still requires its dedicated scheduler.
     assert!(serde_json::from_value::<Process<Flow>>(data["shipping"][1].clone()).is_err());
     let bytes = crate::plan::package(&data["schedule"].to_string()).unwrap();
     crate::plan::schedule::Schedule::load(bytes.as_bytes()).unwrap();
@@ -54,24 +54,38 @@ fn optional_catalog_preserves_omission_and_rejects_null() {
 }
 
 #[test]
-fn only_local_waits_cross_the_effect_boundary() {
+fn flow_accepts_only_child_waits_and_supported_serial_instructions() {
     let data = vectors();
     let mut tags = BTreeSet::new();
     for wire in data["effects"].as_array().unwrap() {
         let effect: Effect = round_trip(wire);
         let tag = wire.as_object().unwrap().keys().next().unwrap();
         tags.insert(tag);
-        let local = matches!(
+        let executable = matches!(
             effect,
-            Effect::DurableCut { .. } | Effect::Timer { .. } | Effect::AwaitMatch { .. }
+            Effect::RepeatAcrossActivation(_)
+                | Effect::ForEachPartition { .. }
+                | Effect::CompleteRecord { .. }
+                | Effect::CompensationScope { .. }
+                | Effect::ForkProjected { .. }
+                | Effect::ForkOwned { .. }
+                | Effect::InvokeOwned { .. }
+                | Effect::DurableCut { .. }
+                | Effect::Timer { .. }
+                | Effect::AwaitMatch { .. }
+                | Effect::Request { .. }
+                | Effect::Exchange { .. }
+                | Effect::EmitEvent { .. }
+                | Effect::SendSignal { .. }
+                | Effect::Reply { .. }
         );
         assert_eq!(
             serde_json::from_value::<Flow>(wire.clone()).is_ok(),
-            local,
+            executable,
             "{tag}"
         );
     }
-    assert_eq!(tags.len(), 15);
+    assert_eq!(tags.len(), 21);
 }
 
 #[test]
@@ -94,6 +108,38 @@ fn dependency_walk_distinguishes_calls_from_payloads() {
     parent["entry"]["fetch"][2]["minimum"] =
         json!({"lit":{"invokeProcess":[{"id":"not-a-call","revision":1}]}});
     assert_eq!(workflow_dependencies(parent).unwrap(), expected);
+}
+
+#[test]
+fn partition_dependency_is_the_pinned_child() {
+    let data = vectors();
+    let partition = data["effects"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|v| v.get("forEachPartition").is_some())
+        .unwrap();
+    let child: Target = round_trip(&partition["forEachPartition"]["work"]["child"]["process"]);
+    let body = json!({"entry":partition,"continuations":[]});
+    assert_eq!(
+        workflow_dependencies(&body).unwrap(),
+        BTreeSet::from([(DefinitionKind::Workflow, child)])
+    );
+}
+
+#[test]
+fn external_finalizer_is_not_a_local_workflow_dependency() {
+    let data = vectors();
+    let cleanup = data["effects"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|v| v.get("cancellationFinalizer").is_some())
+        .unwrap();
+    let mut body = json!({"entry":{"return":"Done"},"continuations":[],"finalizer":cleanup});
+    assert_eq!(workflow_dependencies(&body).unwrap().len(), 1);
+    body["finalizerTimeoutMs"] = json!(60000);
+    assert!(workflow_dependencies(&body).unwrap().is_empty());
 }
 
 #[test]

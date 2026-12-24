@@ -5,6 +5,9 @@ writer can read the SKU from the row. To fetch that row by reservation ID,
 the repository would need the row before it knew where to look. Changing
 the database cannot supply that missing input.
 
+For splitting, joining and moving versioned extents between stores, see [offline migrations](Migrations.md).
+The source keeps write authority throughout candidate verification.
+
 [Storage](../Cohesive/Storage.lean) separates three questions.
 
 1. **Which row?** The exact entity declaration supplies its schema, logical
@@ -60,7 +63,7 @@ def mixed := realize service { localInfra with
   placements := [
     store Order (.postgres database),
     store InventoryItem stockAccount
-      (partitionBy := .field (path% partition))
+      (partitionBy := fun item => item.partition)
       (independent := independentReads),
     store Reservation (.postgres database)] }
 ```
@@ -94,13 +97,17 @@ scan operators, including correlated children. See the
 
 | Physical expression | Write input | Point input | Current host profile |
 | --- | --- | --- | --- |
-| `.field (path% partition)` on inventory | Logical scope | Logical scope | Supported |
+| `fun item => item.partition` on inventory | Logical scope | Logical scope | Supported |
 | `.fixed "local"` | Literal after scope check | Same literal | Only when equal to application scope |
-| `.field (path% sku)` on inventory | SKU | Entity ID | Supported |
-| `.field (path% sku)` on reservation | SKU | Missing | `pointNeedsField ["sku"]` |
-| `.pair (.field (path% partition)) (.field (path% id))` on reservation | Both components | Scope and ID | Supported |
+| `fun item => item.sku` on inventory | SKU | Entity ID | Supported |
+| `fun item => item.sku` on reservation | SKU | Missing | `pointNeedsField ["sku"]` |
+| `fun r => { scope := r.partition, id := r.id }` on reservation | Both components | Scope and ID | Supported |
 
 Only required text fields can be selected. Paths preserve segment boundaries.
+A partition record labels its components for readers. The labels must be
+distinct and are erased during lowering. The physical route uses the components
+in source order. For example, `fun r => { kind := "line", id := r.id }` puts
+the fixed text before the ID. Swapping the fields changes the route.
 Pairs keep an ordered list of components, so a provider can later define an
 unambiguous native encoding. `Partition.agree` proves that whenever a point
 plan exists, its interpretation agrees with writing any row at that logical
@@ -120,9 +127,9 @@ import Examples.Shared.MixedInfra
 
 open scoped Cohesive.ExpressionSyntax
 
-def bySku := Benchmark.partitioned "fulfillment/by-sku" (.field (path% sku))
+def bySku := Benchmark.partitioned "fulfillment/by-sku" (fun item => item.sku)
 def byScopeSku := Benchmark.partitioned "fulfillment/by-scope-sku"
-  (.pair (.field (path% partition)) (.field (path% sku)))
+  (fun item => { scope := item.partition, sku := item.sku })
 ```
 
 For SKU `X` in scope `local`, the first expression produces one component
@@ -135,7 +142,7 @@ row check, lock identity and storage pin even for an identity-only route.
 A separate full decision route can carry a path partition. This model
 does not authenticate callers.
 
-The `postgres-serial/13` deployment carries the ordered components on each
+The `postgres-serial/15` deployment carries the ordered components on each
 explicit placement. A default coordinator scope route can be omitted.
 The [generated codec](../Codegen/Codecs.lean) projects the same closed
 component type and arity limit into Rust. The [host](../../rust/src/plan/realization.rs)
@@ -172,7 +179,7 @@ scope route and indexes the reservation's order reference.
 ```lean
 placements := [
   store Reservation (.postgres Benchmark.database)
-    (indexes := [path% orderId])
+    (indexes := [fun r => r.orderId])
 ]
 ```
 
@@ -225,8 +232,12 @@ contracts. The [PostgreSQL compiler](../../rust/src/host/postgres/deployment/adv
 groups the [prepared acquisition predicates](../../rust/src/host/postgres/catalog.rs)
 by exact owner and field. Each must pass storage admission for a direct
 secondary text field. The same correlated equality proof drives execution.
-Scope fields, declared paths, full snapshots and mixed-authority reads
-are excluded. A local query can still qualify in a mixed deployment.
+Each input of a local left join can retain its own leading equality filter.
+For example, `fulfillment/details` looks up reservations by order ID even
+when it scans all inventory. The join condition alone supplies no index
+candidate. Moving inventory to Cosmos makes this a mixed-authority snapshot,
+so only independent local queries can still justify the reservation index.
+Scope fields and declared paths are excluded.
 An argument containing NUL falls back to a snapshot at execution time.
 The report covers linked queries regardless of invocation frequency.
 PostgreSQL may still choose a sequential scan.
@@ -482,7 +493,7 @@ limit. Optional input records, nested lists, collection-valued results
 and partially observed extents remain outside this profile. Stored entity
 fields stay scalar.
 
-Rebuild deployment artifacts for `postgres-serial/13` so each mapping
+Rebuild deployment artifacts for `postgres-serial/15` so each mapping
 carries an explicit write mode. Existing `seedFrom` and `seedWith`
 declarations remain seed operations.
 
@@ -561,20 +572,192 @@ is a ceiling with a small burst, not a throughput guarantee. Persistent errors
 retry after 500 ms and can delay other batches. Pause the offending job before
 repair. There is no cancellation or dead-letter policy in this profile.
 
-The first full history page exposed repeated correlated scans in the local
-interpreter. Like the [C# equality join](../../src/Cohesive.Relations/Execution/RelationQueryInMemoryInterpreter.cs),
-the [Rust evaluator](../../rust/src/plan/query/eval.rs) uses only a leading direct
-equality to skip candidates. Repeated probes share ordered buckets within a
-single immutable snapshot. Every matching row still runs the complete predicate.
-The existing work limit charges scans, index construction, probes and matching
-rows. Large repeated buckets can still exhaust it.
+### Repeated correlated reads
+
+The [C# interpreter](../../src/Cohesive.Relations/Execution/RelationQueryInMemoryInterpreter.cs)
+indexes an eligible leading join equality and tests the full predicate on
+the resulting candidates. Its [scan comparison](../../src/Cohesive.Relations.Tests/RelationQueryInMemoryInterpreterTests.cs)
+checks reversed operands, duplicate matches and row order.
+
+The [Rust evaluator](../../rust/src/plan/query/eval.rs) applies the same
+rule to correlated filters on a direct scan. It scans on the first visit.
+On a repeat within the same snapshot it indexes up to two consecutive
+leading equalities between scalar columns and argument slots. For example,
+`stock.location == location && stock.sku == sku` lets the evaluator visit
+only that SKU's rows at the location. The index borrows values from the
+snapshot and preserves source order and duplicates. Every candidate still
+runs the complete predicate.
+
+An intervening computation ends the usable prefix. Looking past a checked
+addition to a more selective equality could hide an overflow. Source
+acquisition and change routing still use just the first equality. This
+optimization leaves the database read set and publication triggers intact.
+The work budget charges the original scan, index construction, each probe
+and every candidate. Large matching buckets can still exhaust it.
+
+## Materialize a relation per key
+
+A [keyed materialization](../Cohesive/Relations/Keyed.lean) gives a query result
+its own identity and revision. For each argument record in the current partition,
+replace the complete previous value. An empty array clears a retired key.
+The [picking example](../Examples/Cutover.lean) defines two different results
+over the same eligibility rule.
+
+```lean
+def eligibleByLocation := CatalogQuery.mk "warehouse/eligible" 1 location% eligible
+def allEligible := KeyedMaterialization.rows "warehouse/all-eligible" 1 eligibleByLocation
+def page := orderedView pickList fun root => {
+  from p in root.picks
+  orderBy p.priority desc p.orderId asc
+  take 50
+  select { orderId := p.orderId, priority := p.priority }
+}
+
+def ranked := KeyedMaterialization.ordered "warehouse/ranked" 1 page
+```
+
+- `rows` keeps every result row, including duplicates. It makes no new
+  ordering promise. Exceeding a row or byte budget fails the replacement.
+- `ordered` uses the query captured by an `OrderedView`. In
+  [Picking.page](../Examples/Picking.lean), descending priority and ascending
+  order ID decide which 50 entries survive. The prefix is part of this result.
+  An ordered projection requires one root, so the query creates a root even
+  for an unknown location. Missing roots and oversized results fail.
+- Both use the shared limit defaults and count compact web JSON bytes before
+  publication. Only successful results can advance the checkpoint.
+
+For an independent snapshot adapter, `Cohesive.Infra.exportKeyed ranked`
+emits `cohesive/keyed-materialization@1` with the exact query document, result
+policy and scale settings. There is no application, endpoint or storage address
+in this artifact. The [CLI example](../Examples/Keyed.lean) builds with
+`cohesive keyed Examples/Keyed.lean /tmp/open-lines.cohesive` from `lean/`
+using the databases feature. The adapter supplies its own capability evidence
+to [KeyedEvaluator::bind](../../rust/src/host/pages.rs). It must provide a
+complete scoped snapshot within 20,000 rows, including unused sources.
+
+For PostgreSQL publication, register the catalog query in the application and
+choose how to enumerate keys and where to publish in infrastructure.
+
+```lean
+pagePublication? := some (publishKeyed allEligible Assignment (fun a => a.location)
+  "search" "warehouse-eligible")
+incrementalPages? := some {}
+```
+
+[Picking.worker](../Examples/Cutover.lean) has no API routes. Initialize a fresh
+installation with the writer tables present, then call
+`Arc<PostgresApplication>::start_keyed` on the connected host. It verifies
+storage and starts or resumes the worker without opening an HTTP listener.
+Keep the host alive. For a served projection, `Picking.served` supplies
+`(serve := some "picks")` and `(control := some "/warehouse-publications")`.
+An optional GET must match the query, ordered projection, prefix and budgets.
+The control route defers initial activation until an operator requests it.
+The operator route and the GET are independent. Existing `publishPages` and
+`exportPage` artifacts resolve their route once at admission.
+
+### Typed keys and multiple publications
+
+The query parameter record is the key schema. Its fields can be text, signed
+integers, Booleans or declared enums. The partition comes separately from the
+deployment. In [Picking.workers](../Examples/Cutover.lean), location and priority
+identify a bucket of orders. Several assignments may have the same key.
+
+```lean
+def byRank := relation db fun p : (shape { site : text, rank : integer }) => {
+  from a in Assignment where a.location == p.site && a.priority == p.rank
+  select { orderId := a.order_id }
+}
+
+def atSite := CatalogQuery.mk "warehouse/at-site" 1 location% byRank
+def siteOrders := KeyedMaterialization.rows "warehouse/site-orders" 1 atSite
+
+def perSite := publishKeyed siteOrders Assignment
+  (fun a => { rank := a.priority, site := a.location })
+  "search" "warehouse-site-orders"
+```
+
+These examples use `open Cohesive.Infra Cohesive.Portable` and
+`open scoped Cohesive.ExpressionSyntax` for the selectors. The record form
+of `publishKeyed` lowers to `publishBy` with a typed projection. Use
+`publishBy` directly to supply an existing reusable projection.
+
+The key projection supplies one stored column per parameter. The compiler
+matches labels by name and puts fields in query declaration order. It rejects
+omitted, extra or mistyped fields, implicit partition or synthetic identity
+fields, nested navigation and scaled columns. This is the enumeration domain.
+The query still defines which rows belong to a result.
+
+Register the query definitions once in the application. Use the following
+infrastructure field for one or more independently maintained results.
+
+```lean
+keyedPublications? := some [
+  perSite, perPriority,
+  publishKeyed allEligible Assignment (fun a => a.location) "search" "warehouse-eligible"]
+```
+
+The compiler sorts publications by logical ID and checks distinct IDs, aliases,
+controls and readers. Several publications can share a connection. The [current host limit](../Cohesive/Deployment.lean)
+is 32 publications per coordinator to bound dedicated PostgreSQL sessions and
+workers. Each publication owns a generation, advisory lock, retained keys,
+epoch, checkpoint and key budget. A slow publication can fall behind while
+the others advance. There is no atomic cutover across aliases. A shared
+source write can still contend with the final checkpoint fences.
+
+[PostgreSQL capture](../../rust/src/host/postgres/keyed.sql) enrolls baseline
+and new keys with one projection. Retained old keys allow empty replacements
+after moves, deletions and truncation. Committed changes to watched tables
+invalidate the publication's whole bounded key set. This includes the shared
+entity ledger when the catalog uses local entities. The existing selective
+single-text profile uses `pagePublication?` and `incrementalPages?`. Mixing
+that strategy with `keyedPublications?` fails admission. Selective tuple
+invalidation needs a proof covering every key component and both row images.
+
+Each key must fit PostgreSQL's B-tree index entry limit after encoding.
+Keep projected columns non-null and enforce their types in the writer schema.
+The retained key budget defaults to 64 per publication and can be raised to
+1,024. Exceeding it blocks that worker's progress until the deployment is
+repaired. Removing a live row does not remove its retained key.
+
+For a record selector, even with one field, Elasticsearch stores the
+argument object in `key` and the complete array in `items` by default.
+The document ID is the lowercase SHA-256
+of the compact JSON object with sorted parameter names, using Rust's JSON
+encoding. Names and scalar types remain distinct. A bare text field
+such as `fun a => a.location` retains text IDs and can serve an ordered view over a GET. Projected
+keys support the worker and snapshot interfaces. There is no composite GET
+encoding yet.
+
+### Relation to C# per-input materializations
+
+The [C# definition](../../src/Cohesive.Storage/Materialization/Authoring/PerInputMaterialization.cs)
+and [index binding](../../src/Cohesive.Storage/Materialization/Authoring/PerInputIndexBinding.cs)
+separate the query, baseline enumeration and destination. C# checks a route
+expression for a direct member of its bound parameter. Lean checks the receiver
+and field type during elaboration, then checks that each field names a direct
+stored column when linking the publication. As in the
+[PostgreSQL index](../../src/adapters/Cohesive.Adapters.Postgres/PostgresPerInputIndex.cs)
+and [Elasticsearch pages](../../src/adapters/Cohesive.Adapters.Elastic/ElasticPerInputPages.cs),
+changes can invalidate both old and new owners. Retained keys permit an
+empty replacement after the last member moves. A versioned write may be
+retried after a lost acknowledgement. The checkpoint fence still applies.
+
+C# allows generic input and result types. Its PostgreSQL adapter currently
+expects a text key and isolates control state in a schema per target. The
+Rust worker uses rows scoped by the pinned publication order, checks the
+retained owners and validates trigger arguments before restart. The Elasticsearch
+adapter stores an array per key and restricts ordered views to bounded, flat
+arrays. The key enrollment limit includes retired keys. The deployment pin
+still covers the program and physical binding, including optional routes.
+Changing the serving configuration can therefore require a new installation
+even when the standalone computation is unchanged.
 
 ## Read a ranked page from live tables
 
 [Picking](../Examples/Picking.lean) extends a deployment with one query, a GET
 view and three read-only bindings. Bindings name existing tables in the
 coordinator's `public` schema. For example, `readTable Stock "picking_stock"
-[path% location, path% sku]` derives the synthetic ID from a JSON tuple.
+[fun stock => stock.location, fun stock => stock.sku]` derives the synthetic ID from a JSON tuple.
 The stored text columns must form a unique, non-null key. The tables must
 be dedicated to the deployment's single logical scope. Grant the host access
 only to trusted sources. The binding neither provisions the writer's schema
@@ -1643,3 +1826,63 @@ from the PostgreSQL coordinator. Declare it in the resource list and bind
 the same logical name in `store`. The compiler rejects transactional
 maintenance across databases. See [independent publication](../../rust/PUBLICATION.md#independent-postgresql-projection-database)
 for target enrollment, exact settlement and the read observation boundary.
+
+## Keyed corrections on external rows
+
+A correction exposes one logical integer on an existing row. The API owns
+the URL prefix, ordered text key, JSON label and inclusive range. The
+deployment must independently grant replacement of that column. A read
+table on its own remains read-only.
+
+```lean
+def scanners : Api := {
+  name := "scanners"
+  endpoints := [
+    .correction "stockUnits" "/v2/picking-stock" Stock
+      [fun s => s.location, fun s => s.sku] (fun s => s.units)
+      "milli" 0 2147483647000]
+}
+
+def stockTable := readScaled Stock "picking_stock"
+  [fun s => s.location, fun s => s.sku] (fun s => s.units)
+  "units_milli" 1000 (writable? := some (fun s => s.units))
+```
+
+Append one URL segment per key, in declaration order. GET and PUT on
+`/v2/picking-stock/W37/part` both return a single-member JSON object such
+as `{"milli":375}`. PUT accepts exactly that shape with an integer inside
+the declared interval. Invalid JSON, duplicate or extra fields and invalid
+values fail with 400 before executing SQL. Missing rows return 404. PUT
+requires a JSON media type. Bounds must fit the exact JavaScript integer
+range. The deployment fingerprint covers the paired endpoint, which
+reserves the path for both methods.
+
+The PostgreSQL adapter requires a catalog query using the exact source, a
+dedicated public table and a verified primary key of non-null text columns.
+Call `verify()` before serving and exclude concurrent schema changes.
+Direct fields use non-null bigint. A scaled field reads the precise bigint
+when present and otherwise multiplies the legacy integer by the factor.
+PUT updates just the precise column with a bound value and returns the
+database result in the same statement. A trigger rewriting the requested
+value, including a rewrite to NULL, causes rollback before the host replies.
+Missing migration evidence prevents online admission.
+
+An unreadable request body returns 400 and an oversized body returns 413.
+GET outside the declared range and PUT with a rewritten result return
+500 `correctionMismatch`. Check the stored data and database triggers before
+retrying. A failed database operation returns 503 `repositoryUnavailable`.
+
+The C# warehouse reference in `tasks/online-quantity/Quantities.cs` maps
+the same two operations using Npgsql. This profile keeps its existing-row
+semantics and uses the shared SQL renderer. Legacy scanner rounding and
+same-value write detection still require the migration's synchronization
+triggers. The last serialized replacement wins. External edits bypass
+entity transitions and workflow receipts. Use a transition for invariant
+checks, events or durable command deduplication. This profile does not
+offer multi-field patches, upsert or a SQLite HTTP realization.
+
+[Lean admission examples](../Tests/Keyed.lean) and the
+[Rust conformance test](../../rust/tests/keyed.rs) exercise the same
+deployment bytes, including invalid authority and key edits.
+The [HTTP suite](../../rust/examples/fulfillment/remainder.py) checks actual
+row values and lock release from a second PostgreSQL session.

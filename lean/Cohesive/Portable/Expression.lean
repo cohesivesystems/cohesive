@@ -24,16 +24,23 @@ inductive Expression (F : Type) : Scalar → Type where
   | both (a b : Expression F .flag) : Expression F .flag
   /-- Evaluate only the selected scalar alternative. -/
   | choose (p : Expression F .flag) (a b : Expression F k) : Expression F k
+  /-- Checked unit conversion by a positive constant. -/
+  | scaleBy (a : Expression F .integer) (factor : Nat) : Expression F .integer
   /-- Exact addition, subject to the target's overflow obligations. -/
   | add (a b : Expression F .integer) : Expression F .integer
   /-- Exact subtraction with the same intermediate range obligations. -/
   | sub (a b : Expression F .integer) : Expression F .integer
+
+/-- A conversion factor must be positive and representable by the runtime. -/
+def checkScaleFactor (n : Nat) : Except String Unit := do
+  unless 0 < n && n ≤ 9223372036854775807 do throw "invalid scale factor"
 
 private def same [BEq F] : {k : Scalar} → Expression F k → Expression F k → Bool
   | k, .lit a, .lit b => k.equal a b
   | _, .field a, .field b => a == b
   | _, .eq (k := k) a b, .eq (k := l) c d =>
     if h : l = k then same a (h ▸ c) && same b (h ▸ d) else false
+  | _, .scaleBy a m, .scaleBy b n => m == n && same a b
   | _, .le a b, .le c d | _, .both a b, .both c d
   | _, .add a b, .add c d | _, .sub a b, .sub c d => same a c && same b d
   | _, .choose p a b, .choose q c d => same p q && same a c && same b d
@@ -85,6 +92,9 @@ def Expression.lower [Monad m] [MonadExceptOf String m]
   | _, .both a b => do return .both (← lower left right useEnum a) (← lower left right useEnum b)
   | _, .choose p a b => do
     return .choose (← lower left right useEnum p) (← lower left right useEnum a) (← lower left right useEnum b)
+  | _, .scaleBy a n => do
+    ofExcept (checkScaleFactor n)
+    return .scaleBy (← lower left right useEnum a) n
   | _, .add a b => do return .add (← lower left right useEnum a) (← lower left right useEnum b)
   | _, .sub a b => do return .sub (← lower left right useEnum a) (← lower left right useEnum b)
   | _, .get p e => do return .field (← projectedPath left right e p)

@@ -664,6 +664,8 @@ def mongo_failure(host, plan, standalone):
                             "resident_recovery", "--", "--ignored"], cwd=ROOT / "rust", check=True,
                            env=dict(os.environ, ROOTED_TEST_SQL=url, ROOTED_TEST_DIRECTORY=directory,
                                     ROOTED_TEST_ARTIFACT=str(plan)), timeout=600)
+            import migration
+            migration.exercise(host, url, sql, directory, lambda js: docker(*shell, js))
         finally:
             docker("rm", "-f", cid)
 
@@ -699,7 +701,7 @@ def changes(host, plan):
         assert result.returncode and not result.stdout, raw
 
 
-def nested(host, package, mongo):
+def nested(host, package, mongo, postgres):
     """Compare optional lookups to Lean and reject forged acquisition plans before I/O."""
     result = subprocess.check_output(
         ["lake", "env", "lean", "-DwarningAsError=true", "--run", "Tests/Nested.lean"],
@@ -709,6 +711,8 @@ def nested(host, package, mongo):
     standalone, *own = driver.splitlines()
     assert len(vectors) == 10 and len(own) == 8
     changes(host, package(raw))
+    import synchronization
+    synchronization.exercise(host, package, package(raw), postgres)
     if mongo:
         mongo_failure(host, package(raw), package(standalone))
         print("MongoDB missing source, move rollback, retry, standalone and collected reads passed")
@@ -747,6 +751,14 @@ def nested(host, package, mongo):
         assert run.returncode and reason in run.stderr, run
 
 
+def package_model(tmp, model):
+    """Recompute the digest so forged bindings actually reach admission."""
+    digest = hashlib.sha256(model).hexdigest()
+    path = tmp / digest
+    path.write_bytes(b'{"sha256":"' + digest.encode() + b'","model":' + model + b'}')
+    return path
+
+
 def exercise(host, tmp, postgres, mongo):
     """Check physical boundaries, exact selection, admission and joint transfer limits."""
     raw = subprocess.check_output(
@@ -754,15 +766,11 @@ def exercise(host, tmp, postgres, mongo):
         cwd=ROOT / "lean").strip()
 
     def package(model):
-        """Recompute the digest so forged bindings actually reach admission."""
-        digest = hashlib.sha256(model).hexdigest()
-        path = tmp / digest
-        path.write_bytes(b'{"sha256":"' + digest.encode() + b'","model":' + model + b'}')
-        return path
+        return package_model(tmp, model)
 
     relational(host, package)
     lookup_paths(host, package)
-    nested(host, package, mongo)
+    nested(host, package, mongo, postgres)
     if postgres:
         backfill(host, package)
         print("PostgreSQL rooted backfill and publication passed")

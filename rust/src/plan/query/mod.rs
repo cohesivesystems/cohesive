@@ -2,11 +2,13 @@
 //! the artifact envelope, source selectors, enum catalog and expression engine.
 mod access;
 #[cfg(feature = "databases")]
+pub(crate) mod impact;
+#[cfg(feature = "databases")]
 mod lookup;
 #[cfg(feature = "databases")]
 pub(crate) mod tables;
 #[cfg(feature = "databases")]
-pub(crate) use lookup::TextLookup;
+pub(crate) use lookup::{LedgerRead, TextLookup};
 mod adapter;
 mod aggregate;
 mod batch;
@@ -42,10 +44,16 @@ pub(super) const REQUIREMENTS: [Capability; 3] = [
     Capability::CheckedI64,
 ];
 
-pub(super) fn profile(paged: bool) -> Vec<Capability> {
+pub(super) fn profile<F, S>(plan: &Node<F, S>) -> Vec<Capability> {
     let mut capabilities = REQUIREMENTS.to_vec();
-    if paged {
+    if plan.any_operator(|n| matches!(n, Node::Page(..))) {
         capabilities.push(Capability::Pagination);
+    }
+    if plan.any_operator(|n| matches!(n, Node::Join(..))) {
+        capabilities.push(Capability::ProjectedJoins);
+    }
+    if plan.any_operator(|n| matches!(n, Node::SumOver(..))) {
+        capabilities.push(Capability::RelationalWindows);
     }
     capabilities
 }
@@ -109,7 +117,7 @@ impl QueryPlan {
 
     fn prepare(spec: QuerySpec, revision: String) -> Check<Self> {
         check_target(&spec.query)?;
-        if spec.source.is_empty() || spec.requires != profile(spec.plan.paged()) {
+        if spec.source.is_empty() || spec.requires != profile(&spec.plan) {
             return Err("missing query source or unsupported capability profile".into());
         }
         let enums = enum_catalog(spec.enums)?;
@@ -177,14 +185,21 @@ impl QueryPlan {
     }
 
     fn snapshot(&self, partition: &str, request: &[u8]) -> Check<(Row, Vec<Vec<Row>>)> {
-        let mut input: Snapshot<Object, BTreeMap<String, Vec<Object>>> =
+        let input: Snapshot<Object, BTreeMap<String, Vec<Object>>> =
             strict::request_object(request).map_err(|e| format!("query input: {e}"))?;
         let args = self.arguments(partition, input.args)?;
+        Ok((args, self.snapshot_tables(partition, input.rows)?))
+    }
+
+    pub(crate) fn snapshot_tables(
+        &self,
+        partition: &str,
+        mut rows_by_source: BTreeMap<String, Vec<Object>>,
+    ) -> Check<Vec<Vec<Row>>> {
         let mut tables = Vec::with_capacity(self.sources.len());
         for source in &self.sources {
             let entity = &source.entity;
-            let rows = input
-                .rows
+            let rows = rows_by_source
                 .remove(&entity.id)
                 .ok_or_else(|| format!("missing source '{}'", entity.id))?;
             let mut table = Vec::new();
@@ -199,10 +214,10 @@ impl QueryPlan {
             }
             tables.push(table);
         }
-        if let Some(id) = input.rows.keys().next() {
+        if let Some(id) = rows_by_source.keys().next() {
             return Err(format!("unknown source '{id}'"));
         }
-        Ok((args, tables))
+        Ok(tables)
     }
 
     // A repository snapshot uses the same typed evaluator as a JSON fixture.
@@ -210,6 +225,13 @@ impl QueryPlan {
     #[cfg(feature = "databases")]
     pub(crate) fn source_ids(&self) -> impl ExactSizeIterator<Item = &str> {
         self.sources.iter().map(|s| s.entity.id.as_str())
+    }
+
+    /// Test the exact input contract independently of the fallback impact map.
+    #[cfg(feature = "databases")]
+    pub(crate) fn has_source(&self, subject: &crate::plan::Target) -> bool {
+        self.source_slots()
+            .any(|s| s.id == subject.id && s.revision == subject.revision)
     }
 
     #[cfg(feature = "databases")]

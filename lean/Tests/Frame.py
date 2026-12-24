@@ -103,7 +103,7 @@ def test(directory):
     run(CLI, "inspect", path, error="unsupported verification")
     # Change only the workflow lifetime. Keep the same target revision here to
     # prove that the requirement itself affects its semantic fingerprint.
-    run("lake", "build", "Examples.Benchmark")
+    run("lake", "build", "Examples.Benchmark", "Examples.Shared.DurablePacking")
     def fulfillment(demand):
         source.write_text("import Examples.Benchmark\nopen Benchmark\n"
                           f"def main : IO Unit := (serviceFor 3 {{ fulfill with durability := .{demand} }}).exportVerified\n")

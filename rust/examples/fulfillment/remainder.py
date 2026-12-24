@@ -12,7 +12,7 @@ import tempfile
 import threading
 import time
 
-from check import ROOT, send, serve, temporary_postgres
+from check import ROOT, qualify, send, serve, temporary_postgres
 
 
 def fixture():
@@ -41,9 +41,12 @@ def package(tmp, raw):
 
 def publication(args, tmp, url, sql):
     """Exercise installed publication, writer failures, moves and operator recovery."""
-    raw, bounded, eventual, remote = subprocess.check_output(
+    raw, bounded, eventual, search, remote = subprocess.check_output(
         ["lake", "env", "lean", "-DwarningAsError=true", "Tests/Publication.lean"],
         cwd=ROOT / "lean", text=True).splitlines()
+    # Projection resources are asynchronous sinks. Capture still has one source authority.
+    subprocess.run([args.host, "recommend-indexes", package(tmp, search)],
+                   env={}, check=True, stdout=subprocess.DEVNULL)
     artifact = package(tmp, raw)
     env = dict(os.environ, COHESIVE_RESOURCE_primary=url, COHESIVE_SETUP="1")
 
@@ -334,6 +337,131 @@ def independent(args, tmp, raw):
         print("Independent materialization passed capture, replay, concurrent catch-up, repair and origin checks")
 
 
+def service_operations(args, tmp, url, sql):
+    """Check the declared shipping interface against a real entity commit and two atomic reads."""
+    raw = subprocess.check_output(["lake", "env", "lean", "-DwarningAsError=true", "Tests/Services.lean"],
+                                  cwd=ROOT / "lean", text=True).strip()
+    artifact = package(tmp, raw)
+    with serve(args, tmp, url, fixture(), artifact) as base:
+        # Registered application dependencies remain unreachable through this service.
+        send(base, "GET", "/inventory/widget", 404)
+        send(base, "GET", "/orders/legacy", 404)
+        order = "/orders/legacy"
+        assert send(base, "POST", order + "/ship", 200, dict(quantity=1))["remaining"] == 1
+        expected = dict(id="legacy", status="Cancelled", shipped=2, cancelled=1, outstanding=0)
+        assert send(base, "POST", order + "/cancel-remainder", 200) == expected
+        assert send(base, "GET", order + "/reservation-balance", 200) == expected
+        assert sql("SELECT body->>'available' FROM cohesive.entities WHERE key='widget'") == "8"
+
+
+def corrections(args, tmp, url, sql):
+    """Run a Lean correction through HTTP and verify the committed row independently."""
+    models = subprocess.check_output(
+        ["lake", "env", "lean", "-DwarningAsError=true", "Tests/Keyed.lean"],
+        cwd=ROOT / "lean", text=True).splitlines()
+    raw, = (model for model in models if "corrections" in json.loads(model))
+    sql("""
+        CREATE TABLE picking_stock(location text, sku text, units integer NOT NULL,
+            units_milli bigint, PRIMARY KEY(location,sku));
+        INSERT INTO picking_stock VALUES ('X','a/b',2,NULL), ('Y','a/b',3,-1);
+        CREATE FUNCTION rewrite_units() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN
+            IF NEW.units_milli = 7 THEN NEW.units_milli := 8;
+            ELSIF NEW.units_milli = 9 THEN NEW.units_milli := NULL;
+            END IF;
+            RETURN NEW;
+        END $$;
+        CREATE TRIGGER rewrite BEFORE UPDATE ON picking_stock
+            FOR EACH ROW EXECUTE FUNCTION rewrite_units();
+    """)
+    artifact = package(tmp, raw)
+    ddl = subprocess.check_output([args.host, "lookup-schema", artifact], text=True)
+    sql(ddl)
+    sql(ddl)
+    with serve(args, tmp, url, fixture(), artifact) as base:
+        item = "/inventory/widget"
+        with contextlib.closing(http.client.HTTPConnection(base.removeprefix("http://"), timeout=10)) as conn:
+            conn.request("GET", item, headers={"x-cohesive-revision": "stale"})
+            reply = conn.getresponse()
+            assert reply.status == 412 and reply.getheader("x-cohesive-revision") == artifact.name
+        original = dict(sku="widget", available=7)
+        assert send(base, "GET", item, 200) == original
+        sql("INSERT INTO order_limits VALUES ('missing',5),('Widget',3),('widget',100)")
+        send(base, "GET", "/inventory/missing", 404)
+        assert send(base, "GET", item, 200) == dict(original, maxPerOrder=100)
+        sql("DELETE FROM order_limits WHERE sku='widget'")
+        assert send(base, "GET", item, 200) == original
+        sql("ALTER TABLE order_limits DROP CONSTRAINT order_limits_ceiling_check;"
+            "INSERT INTO order_limits VALUES ('widget',0)")
+        assert send(base, "GET", item, 500)["code"] == "executionFailed"
+        sql("ALTER TABLE order_limits RENAME TO missing_limits")
+        assert send(base, "GET", item, 503)["code"] == "repositoryUnavailable"
+        sql("ALTER TABLE missing_limits RENAME TO order_limits")
+        sql("ALTER TABLE order_limits DROP CONSTRAINT order_limits_pkey;"
+            "UPDATE order_limits SET ceiling=1; INSERT INTO order_limits VALUES ('widget',2)")
+        assert send(base, "GET", item, 500)["code"] == "executionFailed"
+        path = "/stock/X/a%2Fb"
+        assert send(base, "GET", path, 200) == {"milli": 2000}
+        assert send(base, "GET", "/stock/Y/a%2Fb", 500)["code"] == "correctionMismatch"
+        send(base, "PUT", "/stock/Z/a%2Fb", 404, {"milli": 1})
+        send(base, "PUT", path, 400, {"milli": -1})
+        assert send(base, "PUT", path, 200, {"milli": 375}) == {"milli": 375}
+        for value in (7, 9):
+            assert send(base, "PUT", path, 500, {"milli": value})["code"] == "correctionMismatch"
+            # An independent writer must be able to lock the original row immediately.
+            assert sql("SELECT units_milli FROM picking_stock WHERE location='X' FOR UPDATE NOWAIT") == "375"
+        assert send(base, "GET", path, 200) == {"milli": 375}
+        # A broken chunk fails during buffering, before JSON decoding.
+        with contextlib.closing(http.client.HTTPConnection(base.removeprefix("http://"), timeout=10)) as conn:
+            conn.request("PUT", path, b"invalid-chunk-size\r\n",
+                         {"Transfer-Encoding": "chunked", "Content-Type": "application/json"})
+            response = conn.getresponse()
+            assert response.status == 400 and json.loads(response.read())["code"] == "unreadableBody"
+        assert send(base, "PUT", path, 413, "x" * (2 * 1024 * 1024))["code"] == "bodyTooLarge"
+        # PostgreSQL UTF-8 byte order places the private-use key first. Lean,
+        # C# and the database window use UTF-16 ordinal tie-breaking instead.
+        sql("""INSERT INTO picking_stock VALUES
+            ('X','😀',1,4000000000), ('X','',1,4000000000), ('X','zero',0,0)""")
+        total = 8000000375
+        assert send(base, "GET", "/report/X", 200) == [
+            dict(sku="😀", total=total, items=[dict(prior=0, units=4000000000)])]
+        for key, sku, prior, units in (("%EE%80%80", "", 4000000000, 4000000000),
+                                      ("a%2Fb", "a/b", 8000000000, 375),
+                                      ("zero", "zero", total, 0)):
+            assert send(base, "GET", "/report/X/" + key, 200) == dict(
+                sku=sku, total=total, items=[dict(prior=prior, units=units)])
+        send(base, "GET", "/report/X/absent", 404)
+        assert send(base, "GET", "/report/missing", 200) == []
+        for target in ("/report/X", "/report/X/zero"):
+            with contextlib.closing(http.client.HTTPConnection(base.removeprefix("http://"), timeout=10)) as conn:
+                conn.request("POST", target)
+                response = conn.getresponse()
+                assert response.status == 405 and response.getheader("Allow") == "GET"
+                assert json.loads(response.read())["code"] == "methodNotAllowed"
+
+        # Four rows fit exactly. A fifth UNION ALL row marks a tie in the
+        # level-only ordering, even for a detail outside the tied pair.
+        assert send(base, "GET", "/levels/X/zero", 500)["code"] == "executionFailed"
+        sql("""INSERT INTO picking_stock VALUES
+              ('X','more',1,NULL), ('overflow','a',1,9223372036854775807),
+              ('overflow','b',1,1), ('escaped',repeat('😀',500),1,1);
+            INSERT INTO picking_stock
+              SELECT 'transfer', repeat('a',1500)||i,0,0 FROM generate_series(1,3) AS i;""")
+        assert send(base, "GET", "/report/overflow", 500)["code"] == "executionFailed"
+        # Exercise row, transfer and final web-encoded byte limits respectively.
+        # The transfer limit applies even if all groups would be hidden.
+        for target in ("/report/X/zero", "/report/transfer", "/report/escaped"):
+            assert send(base, "GET", target, 422) == {"code": "ReadResultTooLarge"}
+        sql("ALTER TABLE picking_stock RENAME TO offline_stock")
+        for target in (path, "/report/X", "/report/X/zero"):
+            assert send(base, "GET", target, 503)["code"] == "repositoryUnavailable"
+
+    sql("ALTER TABLE offline_stock RENAME TO picking_stock")
+    refused = subprocess.run([args.host, "serve", artifact], text=True, capture_output=True, timeout=10,
+                             env=dict(os.environ, COHESIVE_ADDR="127.0.0.1:0", COHESIVE_RESOURCE_primary=url))
+    assert refused.returncode and "order_limits" in refused.stderr, refused.stderr
+
+
 def cardinality(args, tmp, url, sql):
     # The very same Lean definition runs under Workflow.runAtomic. A
     # provisional shipment exposes an accidental return in either error arm.
@@ -408,6 +536,68 @@ def picking(args, tmp):
         assert result.returncode and reason in result.stderr, result.stderr
 
 
+def owner_lookup(sql):
+    """Inspect the actual nested trigger plans and reject collation-only matches."""
+    trigger = (ROOT / "rust/src/host/postgres/transition.sql").read_text()
+    # A point edit takes the scalar-array branch. Keep reltuples unknown
+    # so the second edit takes the join branch, with enough rows to make a
+    # parameterized index lookup cheaper than scanning the entire index.
+    script = """
+        BEGIN;
+        CREATE SCHEMA cohesive;
+        CREATE TABLE cohesive.page_keys(key text COLLATE "C" PRIMARY KEY, dirty bigint DEFAULT 0);
+        CREATE FUNCTION cohesive.page_change() RETURNS bigint LANGUAGE sql AS 'SELECT 1::bigint';
+        CREATE COLLATION english (provider=icu, locale='en-US');
+        CREATE COLLATION insensitive (provider=icu, locale='und-u-ks-level2', deterministic=false);
+        CREATE TABLE parent (id text COLLATE {parent_collation} PRIMARY KEY, page text)
+            WITH (autovacuum_enabled=false);
+        INSERT INTO parent VALUES ('A','upper'),('b','second'),('c','third'),
+            (repeat('X',80),'long-upper'),(repeat('y',80),'long-exact');
+        INSERT INTO parent SELECT i::text,i::text FROM generate_series(1,4096) i;
+        INSERT INTO cohesive.page_keys(key) SELECT page FROM parent;
+        CREATE TABLE child (owner text);
+    """ + trigger + """
+        CREATE TRIGGER invalidate AFTER INSERT ON child REFERENCING NEW TABLE AS new_rows
+        FOR EACH STATEMENT EXECUTE FUNCTION cohesive.invalidate_page_set(
+            '{"strategy":"through","parent":"parent","page":"page","key":"id","column":"owner"}');
+        LOAD 'auto_explain';
+        SET LOCAL enable_seqscan = off;
+        SET LOCAL enable_hashjoin = off;
+        SET LOCAL enable_mergejoin = off;
+        SET LOCAL jit = off;
+        SET LOCAL auto_explain.log_level = notice;
+        SET LOCAL auto_explain.log_nested_statements = on;
+        SET LOCAL auto_explain.log_min_duration = 0;
+        INSERT INTO child VALUES ('a');
+        SELECT count(*) FROM cohesive.page_keys WHERE dirty<>0;
+        INSERT INTO child VALUES ('a'), ('b');
+        SELECT key FROM cohesive.page_keys WHERE dirty<>0;
+        UPDATE cohesive.page_keys SET dirty=0;
+        INSERT INTO child VALUES (repeat('x',80)),(repeat('y',80));
+        SELECT key FROM cohesive.page_keys WHERE dirty<>0;
+        -- Exercise hashing separately from the index-eligibility check.
+        SET LOCAL auto_explain.log_min_duration = -1;
+        SET LOCAL enable_seqscan = on;
+        SET LOCAL enable_hashjoin = on;
+        SET LOCAL enable_nestloop = off;
+        UPDATE cohesive.page_keys SET dirty=0;
+        INSERT INTO child VALUES (repeat('x',80)),(repeat('y',80));
+        SELECT key FROM cohesive.page_keys WHERE dirty<>0;
+        -- Exceed the distinct-key budget using only short keys.
+        INSERT INTO child SELECT i::text FROM generate_series(1,131073) i;
+        SELECT count(*) FROM cohesive.page_keys WHERE dirty<>0;
+        ROLLBACK;
+    """
+    for collation in ('"default"', "english", "insensitive"):
+        result, plans = sql(script.replace("{parent_collation}", collation), notices=True)
+        assert result.splitlines() == ["0", "second", "long-exact", "long-exact", "4097"], result
+        owners = [s for s in plans.split("Query Text:") if "SELECT p.page FROM public.parent p" in s]
+        assert len(owners) == 3, plans
+        assert "ANY(" in owners[0] and "unnest(" in owners[1] and "GROUP BY keys.k" in owners[2], owners
+        for plan in owners:
+            assert "parent_pkey" in plan and "Index Cond: (id =" in plan, plan
+
+
 def advice(args, tmp):
     """Exercise real Lean declarations before a database or resource URL exists."""
     raw, local, split, expected = subprocess.check_output(
@@ -429,19 +619,12 @@ def advice(args, tmp):
         return json.loads(result.stdout)
 
     actual = report(baseline)
-    candidate = json.loads(expected)
+    [candidate], local_paths, split_paths = json.loads(expected)
     assert actual == dict(deployment=baseline.name, resource="primary", recommendations=[candidate])
     assert report(baseline, host=args.host.with_name("cohesive")) == actual
     assert report(args.artifact)["recommendations"] == []
-    # Only the correlated lookup moves off PostgreSQL. The identity, scope,
-    # unsupported join and mixed-source snapshot all stay out of the report.
-    order, stock = report(package(tmp, local))["recommendations"]
-    assert order["field"] == "orderId"
-    assert stock["field"] == "sku" and stock["subject"] == candidate["subject"]
-    [usage] = stock["textEqualityQueries"]
-    assert usage["query"] == dict(id="test/stock", revision=3)
-    assert usage["source"].startswith("IndexAdvice.lean:")
-    assert report(package(tmp, split))["recommendations"] == [order]
+    assert report(package(tmp, local))["recommendations"] == local_paths
+    assert report(package(tmp, split))["recommendations"] == split_paths
 
     sample = dict(deployment=baseline.name, resource="primary", evidence="synthetic/write-heavy",
                   field=candidate["field"], subject=candidate["subject"],
@@ -643,9 +826,15 @@ if __name__ == "__main__":
         advice(args, tmp)
         picking(args, tmp)
         with temporary_postgres("postgres:17-alpine") as (url, sql):
+            owner_lookup(sql)
+            qualify("live_page_gate", url, args.artifact)
             exercise(args, tmp, url, sql)
         with temporary_postgres("postgres:17-alpine") as (url, sql):
             cardinality(args, tmp, url, sql)
+        with temporary_postgres("postgres:17-alpine") as (url, sql):
+            service_operations(args, tmp, url, sql)
+        with temporary_postgres("postgres:17-alpine") as (url, sql):
+            corrections(args, tmp, url, sql)
         with temporary_postgres("postgres:17-alpine") as (url, sql):
             policies, remote = publication(args, tmp, url, sql)
         independent(args, tmp, remote)

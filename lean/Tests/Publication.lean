@@ -1,4 +1,5 @@
 import Examples.Remainder
+import Examples.Cutover
 
 /-! One ordinary query exposed directly and through transactional maintenance. -/
 namespace PublicationTests
@@ -141,8 +142,19 @@ def separate (mode : Maintenance) (db := reporting) : Deployment :=
   { d with infrastructure := { d.infrastructure with
     resources := d.infrastructure.resources ++ [.projection db] } }
 
+-- Capture still has one authority when the asynchronous view is stored elsewhere.
+private def withSearch (db : Postgres) :=
+  Picking.cutover (Picking.extend (separate (.asynchronous .eventual) db))
+#eval (withSearch reporting).exportVerified
+#guard !(withSearch { reporting with connection := "search" }).assurance.isOk
+
 #guard !(separate .transactional).assurance.isOk
 #guard !(separate (.asynchronous .eventual) { reporting with durability := .asynchronous }).assurance.isOk
 #guard (separate (.asynchronous .eventual)).assurance.isOk
 #eval (separate (.asynchronous (.bounded 3000))).exportVerified
+#guard (deferred .eventual).executionPlans.toOption.any fun plans =>
+  plans.map (·.delivery) == [[.acquire, .compute, .commit]]
+#guard (separate (.asynchronous .eventual)).executionPlans.toOption.any fun plans =>
+  plans.map (·.delivery) == [[.acquire, .compute, .commit, .acknowledge]]
+#guard (separate .transactional).executionPlans.toOption.isNone
 end PublicationTests
