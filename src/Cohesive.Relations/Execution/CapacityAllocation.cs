@@ -21,6 +21,9 @@ public interface ICapacityAllocation<TOwner, TKey> where TOwner : notnull where 
     /// first claimed member in preference order. Every member must be claimed and eligible.
     /// Other keys remain independent. Empty clears all groups.</summary>
     void SetAtomicProposals(TOwner owner, IEnumerable<IEnumerable<TKey>> proposals);
+    /// <summary>Replace selection independently of preference, minimum and standing groups.
+    /// Reset to AllocationStrategy.Default to use the latest SetAtomicProposals settings.</summary>
+    void SetStrategy(TOwner owner, AllocationStrategy<TKey> strategy);
     /// <summary>One row per award in key then owner order.</summary>
     IReadOnlyList<(TKey Key, TOwner Owner)> Awards();
     /// <summary>Positive unmet demand in owner order.</summary>
@@ -44,7 +47,8 @@ public sealed class CapacityAllocation<TOwner, TKey> : ICapacityAllocation<TOwne
     readonly Dictionary<TKey, HashSet<TKey>> resources = [];
     readonly Dictionary<TKey, HashSet<TKey>> consumers = [];
     readonly Dictionary<TKey, int> limits = [];
-    readonly Dictionary<TOwner, Dictionary<TKey, HashSet<TKey>>> groups = [];
+    readonly Dictionary<TOwner, Dictionary<TKey, AllocationStrategy<TKey>.Choice>> groups = [];
+    readonly Dictionary<TOwner, AllocationStrategy<TKey>> strategies = [];
     readonly Dictionary<TOwner, List<TKey>> awarded = [];
     readonly Dictionary<TOwner, int> missing = [];
     static readonly IComparer<TOwner> Owners = RankedKeys<TOwner, TKey>.DefaultOrder<TOwner>();
@@ -121,16 +125,28 @@ public sealed class CapacityAllocation<TOwner, TKey> : ICapacityAllocation<TOwne
         ArgumentNullException.ThrowIfNull(owner);
         ArgumentNullException.ThrowIfNull(proposals);
         using var edit = lifetime.Read();
-        Dictionary<TKey, HashSet<TKey>> byMember = [];
+        Dictionary<TKey, AllocationStrategy<TKey>.Choice> byMember = [];
         foreach (var proposal in proposals)
         {
             var members = Capture(proposal);
+            var choice = new AllocationStrategy<TKey>.Choice([members.ToArray()], false);
             foreach (var key in members)
-                if (!byMember.TryAdd(key, members))
+                if (!byMember.TryAdd(key, choice))
                     throw new ArgumentException("Atomic proposals must be disjoint.", nameof(proposals));
         }
         if (byMember.Count == 0) groups.Remove(owner);
         else groups[owner] = byMember;
+        if (claims.ContainsKey(owner)) Rebalance([owner]);
+    }
+
+    /// <inheritdoc/>
+    public void SetStrategy(TOwner owner, AllocationStrategy<TKey> strategy)
+    {
+        ArgumentNullException.ThrowIfNull(owner);
+        ArgumentNullException.ThrowIfNull(strategy);
+        using var edit = lifetime.Read();
+        if (strategy == AllocationStrategy<TKey>.Default) strategies.Remove(owner);
+        else strategies[owner] = strategy;
         if (claims.ContainsKey(owner)) Rebalance([owner]);
     }
 
@@ -278,30 +294,65 @@ public sealed class CapacityAllocation<TOwner, TKey> : ICapacityAllocation<TOwne
         Dictionary<TKey, int> used, Dictionary<TKey, int> occupied)
     {
         List<TKey> taken = [];
-        var proposals = groups.GetValueOrDefault(owner);
-        HashSet<HashSet<TKey>>? attempted = proposals == null ? null : [];
-        foreach (var key in keys)
+        var strategy = strategies.GetValueOrDefault(owner, AllocationStrategy<TKey>.Default);
+        HashSet<TKey>? reservedKeys = null;
+        bool accepted;
+        if (strategy.Select is { } select)
         {
-            if (taken.Count == need) break;
-            if (proposals == null || !proposals.TryGetValue(key, out var members))
-            {
-                TryTake(key);
-                continue;
-            }
-            if (!attempted!.Add(members) || members.Count > need - taken.Count) continue;
-            int checkpoint = taken.Count;
-            foreach (var member in members)
-                if (!competitors.TryGetValue(member, out var peers) || !peers.Contains(owner) || !TryTake(member))
-                {
-                    Rollback(checkpoint);
-                    break;
-                }
+            reservedKeys = [];
+            var turn = new AllocationTurn<TKey>(keys, need, taken, TryBatch);
+            try { accepted = select(turn); }
+            finally { turn.Close(); }
         }
-        if (taken.Count < Policy(owner).Minimum) Rollback(0);
+        else
+        {
+            var choices = strategy.Choices.Count == 0 ? groups.GetValueOrDefault(owner) : strategy.Choices;
+            HashSet<AllocationStrategy<TKey>.Choice>? attempted = choices == null ? null : [];
+            int required = strategy.RequiredCount;
+            foreach (var key in keys)
+            {
+                if (taken.Count == need) break;
+                if (choices == null || !choices.TryGetValue(key, out var choice))
+                {
+                    TryTake(key);
+                    continue;
+                }
+                if (!attempted!.Add(choice)) continue;
+                foreach (var option in choice.Options)
+                    if (TryBatch(option))
+                    {
+                        if (choice.Required) required--;
+                        break;
+                    }
+            }
+            accepted = required == 0;
+        }
+        if (!accepted || taken.Count < Policy(owner).Minimum ||
+            (strategy.Accept != null && !strategy.Accept(taken.AsReadOnly())))
+            Rollback(0);
         return taken;
 
-        // Distinct claims and disjoint proposals defer key counts until owner acceptance.
-        // Shared slots must be reserved immediately, even between two members of one proposal.
+        // Only a declared claim connects this owner to other competitors. Never
+        // let a callback create a dependency the component traversal cannot see.
+        bool TryBatch(TKey[] batch)
+        {
+            if (batch.Length == 0 || batch.Length > need - taken.Count) return false;
+            int checkpoint = taken.Count;
+            try
+            {
+                foreach (var member in batch)
+                    if (member is null || !competitors.TryGetValue(member, out var peers) ||
+                        !peers.Contains(owner) || reservedKeys?.Contains(member) == true || !TryTake(member))
+                        return false;
+                reservedKeys?.UnionWith(batch);
+                return true;
+            }
+            finally
+            {
+                if (taken.Count != checkpoint + batch.Length) Rollback(checkpoint);
+            }
+        }
+
         bool TryTake(TKey key)
         {
             if (blocked.Contains((owner, key)) || used.GetValueOrDefault(key) >= capacity.GetValueOrDefault(key, 1))
