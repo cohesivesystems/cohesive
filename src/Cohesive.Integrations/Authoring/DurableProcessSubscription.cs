@@ -38,6 +38,32 @@ public sealed class DurableProcessSubscription<TEntity, TFact, TInput, TResult>
         RequiredEntity = requiredEntity;
     }
 
+    /// <summary>When present, the publisher must reserve exclusive admission per subject until
+    /// the Process completes with this exact result. A failed or cancelled instance never releases it.</summary>
+    public ObservationValue? ExclusiveReleaseResult { get; private init; }
+
+    /// <summary>Require transactional admission of the selected event before publication.
+    /// The exclusivity key is the source subject within this subscription and partition.</summary>
+    /// <param name="releaseOn">The one successful result permitting another occurrence.</param>
+    /// <returns>A new declaration. Bind it on both the publisher and the durable reader.</returns>
+    public DurableProcessSubscription<TEntity, TFact, TInput, TResult> RequireExclusiveAdmission(TResult releaseOn)
+    {
+        ArgumentNullException.ThrowIfNull(releaseOn);
+        if (ExclusiveReleaseResult.HasValue)
+            throw new InvalidOperationException("Exclusive admission is already declared.");
+        return new(this) { ExclusiveReleaseResult = ObservationValue.FromObject(releaseOn) };
+    }
+
+    DurableProcessSubscription(DurableProcessSubscription<TEntity, TFact, TInput, TResult> source)
+    {
+        Source = source.Source;
+        Plan = source.Plan;
+        Requests = source.Requests;
+        Snapshot = source.Snapshot;
+        Bind = source.Bind;
+        RequiredEntity = source.RequiredEntity;
+    }
+
     /// <summary>The exact event and optional predicate.</summary>
     public EntityEventSubscription<TEntity, TFact> Source { get; }
     /// <summary>The validated Process to resume across worker replacement.</summary>

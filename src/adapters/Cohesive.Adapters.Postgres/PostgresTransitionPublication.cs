@@ -10,9 +10,20 @@ using Npgsql;
 
 namespace Cohesive.Adapters.Postgres;
 
+// Only the publication binding can enlist an admission. Ordinary subscribers cannot veto a write.
+internal interface IRequiredPublication
+{
+    ValueTask<bool> AdmitAsync(NpgsqlTransaction transaction, string subject, DomainEventEnvelope envelope, CancellationToken ct);
+}
+
+public sealed partial class PostgresCommandStore
+{
+    internal IRequiredPublication? RequiredPublication { get; set; }
+}
+
 internal sealed record ChangePublication(object Declaration, EntityDefinition Entity, string Partition, PostgresSchemaInitialization Initialization,
     ExecutionDefinitionReference Transition, FieldPath Field, DomainEventContractReference Contract,
-    Func<TransitionDecision, ObservationValue, ObservationValue, PortableValue?> Project);
+    Func<TransitionDecision, ObservationValue, ObservationValue, PortableValue?> Project, Func<IRequiredPublication>? Admission);
 
 public sealed partial class PostgresPersistenceBindings
 {
@@ -36,6 +47,12 @@ public sealed partial class PostgresPersistenceBindings
         DomainEntity<TEntity> entity, TransitionChange<TEntity, TInput, TOutcome, TFact> change,
         string partition, PostgresSchemaInitialization initialization = PostgresSchemaInitialization.ValidateOnly)
         where TEntity : notnull where TFact : notnull
+        => PublishCore(entity, change, partition, initialization, null);
+
+    internal PostgresPersistenceBindings PublishCore<TEntity, TInput, TOutcome, TFact>(
+        DomainEntity<TEntity> entity, TransitionChange<TEntity, TInput, TOutcome, TFact> change,
+        string partition, PostgresSchemaInitialization initialization, Func<IRequiredPublication>? admission)
+        where TEntity : notnull where TFact : notnull
     {
         ArgumentNullException.ThrowIfNull(change);
         ArgumentException.ThrowIfNullOrWhiteSpace(partition);
@@ -46,8 +63,12 @@ public sealed partial class PostgresPersistenceBindings
             if (mapping.Table.SchemaName is null || change.Event.EntityId != entity.Definition.Shape.Id)
                 throw new ArgumentException("Change publication needs a schema-qualified mapping for the event owner.", nameof(entity));
             var reference = change.Transition.Reference;
+            if (publications.Values.Any(p => (p.Admission is not null || admission is not null)
+                    && p.Entity.Shape.Id == entity.Definition.Shape.Id && p.Partition == partition
+                    && p.Contract == change.Event.Contract.Reference))
+                throw new ArgumentException("Exclusive admission requires one publisher of this event per partition.", nameof(change));
             publications.Add(reference.DefinitionId, new(change, entity.Definition, partition, initialization, reference,
-                change.Field, change.Event.Contract.Reference, change.ProjectPayload));
+                change.Field, change.Event.Contract.Reference, change.ProjectPayload, admission));
             return this;
         });
     }
@@ -74,6 +95,7 @@ public sealed partial class PostgresPersistenceRegistration
         var repo = new PostgresEntityOutboxRepository(ResolveRepository(ValueContract.FromShape(rule.Entity.Shape)), storage!);
         var store = await PostgresCommandStore.OpenReadersAsync(db, schema, table, scope, rule.Initialization,
             repo, storage!, ct, publicationOwner: this).ConfigureAwait(false);
+        store.RequiredPublication = rule.Admission?.Invoke();
         publications.Add(rule.Transition.DefinitionId, new(rule, scope, storage!, store));
     }
 
@@ -112,12 +134,12 @@ public sealed partial class PostgresPersistenceRegistration
     {
         List<(PostgresEntityOutboxOptions Log, PostgresEntityRepository Repository, EntityCommitResult Result)>? events;
 
-        internal void Stage(Publication publication, PostgresEntityRepository repository, TransitionDecision decision,
-            EntitySnapshot before, EntitySnapshot saved, ExecutionProvenance provenance)
+        internal async ValueTask<bool> StageAsync(Publication publication, PostgresEntityRepository repository, TransitionDecision decision,
+            EntitySnapshot before, EntitySnapshot saved, ExecutionProvenance provenance, CancellationToken ct)
         {
             var rule = publication.Rule;
             var payload = rule.Project(decision, before.Entity.Observation.Value, saved.Entity.Observation.Value);
-            if (payload is null) return;
+            if (payload is null) return true;
 
             var entity = saved.Entity;
             var subject = new InteractionEntityReference(new(repository.EntityType), entity.EntityId);
@@ -131,7 +153,11 @@ public sealed partial class PostgresPersistenceRegistration
                     new(decision.Evidence.Activation.Value), null, publication.Scope, new(key), null,
                     new(InteractionDurabilityDemand.Durable, InteractionVisibilityDemand.AfterOriginCommit), provenance),
                 rule.Contract, payload);
+            if (publication.Store.RequiredPublication is { } admission &&
+                !await admission.AdmitAsync(transaction, entity.EntityId.Value, envelope, ct).ConfigureAwait(false))
+                return false;
             (events ??= []).Add((publication.Storage.Options, repository, new(saved, [envelope])));
+            return true;
         }
 
         async ValueTask PublishAndCommit(CancellationToken ct)

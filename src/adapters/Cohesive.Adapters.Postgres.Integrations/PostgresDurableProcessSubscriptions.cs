@@ -45,15 +45,18 @@ public sealed class PostgresProcessMonitor<TInput, TResult>
     readonly PostgresCommandStore source;
     internal PostgresCommandStore Source => source;
     readonly string authority;
+    internal string Authority => authority;
+    readonly ObservationValue? releaseOn;
     readonly PostgresProcessDurableStore store;
     readonly CompiledProcessPlan plan;
     readonly DurableProcessRequests requests;
     readonly string owner = Guid.NewGuid().ToString("N");
 
     internal PostgresProcessMonitor(PostgresCommandStore source, PostgresCommandStore.Subscriber binding,
-        CompiledProcessPlan plan, DurableProcessRequests requests)
+        CompiledProcessPlan plan, DurableProcessRequests requests, ObservationValue? releaseOn = null)
     {
         this.source = source;
+        this.releaseOn = releaseOn;
         this.plan = plan;
         this.requests = requests;
         authority = JsonSerializer.Serialize(new[] { source.CursorTable, binding.Name, source.BindingFingerprint(binding) });
@@ -79,6 +82,17 @@ public sealed class PostgresProcessMonitor<TInput, TResult>
                 "SELECT authority,subject,sequence,ordinal,emission FROM cohesive.subscription_process_heads LIMIT 0");
             await check.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
             await store.ListInstancesAsync(OperationContext.Create(cancellationToken: ct), null, 1).ConfigureAwait(false);
+        }
+        if (releaseOn.HasValue)
+        {
+            await using var claims = source.Database.CreateCommand(source.SchemaMode == PostgresSchemaInitialization.CreateIfMissing
+                ? """
+                  CREATE TABLE IF NOT EXISTS cohesive.subscription_process_claims (
+                      authority text NOT NULL, subject text NOT NULL, emission text NOT NULL,
+                      PRIMARY KEY(authority, subject))
+                  """
+                : "SELECT authority,subject,emission FROM cohesive.subscription_process_claims LIMIT 0");
+            await claims.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
         }
     }
 
@@ -196,7 +210,20 @@ public sealed class PostgresProcessMonitor<TInput, TResult>
         head.Parameters.AddWithValue(emission.Value);
         await head.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
         var run = await runtime.RunRequestsAsync(context, plan, start).ConfigureAwait(false);
-        return run.Snapshot?.Checkpoint.Continuation.Terminal.Kind is
+        var terminal = run.Snapshot?.Checkpoint.Continuation.Terminal;
+        if (releaseOn is { } expected && terminal?.Kind == ExecutionTerminalOutcomeKind.Completed &&
+            terminal.Detail?.Value?.Value is { } result && result.Equals(expected))
+        {
+            // Retry this exact cleanup before acknowledging. Late recovery cannot unlock a successor.
+            await using var release = source.Database.CreateCommand("""
+                DELETE FROM cohesive.subscription_process_claims WHERE authority=$1 AND subject=$2 AND emission=$3
+                """);
+            release.Parameters.AddWithValue(authority);
+            release.Parameters.AddWithValue(subject);
+            release.Parameters.AddWithValue(emission.Value);
+            await release.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+        }
+        return terminal?.Kind is
             ExecutionTerminalOutcomeKind.Completed or ExecutionTerminalOutcomeKind.Failed or ExecutionTerminalOutcomeKind.Cancelled;
     }
 
@@ -238,12 +265,18 @@ public static partial class PostgresEventSubscriptions
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(parallelism);
         var subscription = reaction.Source;
         Register(services, subscription.Name);
-        var binding = Binding(subscription, "durable-process/v1:" + JsonSerializer.Serialize(reaction.Plan.DefinitionReference));
+        var delivery = "durable-process/v1:" + JsonSerializer.Serialize(reaction.Plan.DefinitionReference);
+        if (reaction.ExclusiveReleaseResult is { } expected)
+            delivery += "/exclusive-per-subject/v1:" + JsonSerializer.Serialize(expected.Deserialize<TResult>());
+        var binding = Binding(subscription, delivery);
         services.AddKeyedSingleton<PostgresProcessMonitor<TInput, TResult>>(subscription.Name, (provider, _) =>
         {
             var store = source(provider);
             Validate(store, subscription);
-            return new(store, binding, reaction.Plan, reaction.Requests);
+            if (reaction.ExclusiveReleaseResult.HasValue &&
+                !ReferenceEquals((store.RequiredPublication as ExclusiveAdmission)?.Declaration, reaction))
+                throw new InvalidOperationException("Exclusive admission requires the same reaction on the publishing transition.");
+            return new(store, binding, reaction.Plan, reaction.Requests, reaction.ExclusiveReleaseResult);
         });
         return services.AddSingleton<IHostedService>(provider =>
         {
@@ -270,7 +303,13 @@ public static partial class PostgresEventSubscriptions
                 async (bound, ct) =>
                 {
                     await monitor.PrepareAsync(ct).ConfigureAwait(false);
-                    await monitor.Source.RunPolicyAsync(binding, reaction.Snapshot, Restore, ct, parallelism, bound).ConfigureAwait(false);
+                    await monitor.Source.RunPolicyAsync(binding, reaction.Snapshot, Restore, ct, parallelism, () =>
+                    {
+                        if (reaction.ExclusiveReleaseResult.HasValue &&
+                            monitor.Source.RequiredPublication is ExclusiveAdmission admission)
+                            admission.Enable(monitor.Authority);
+                        bound();
+                    }).ConfigureAwait(false);
                 }, "durable Process");
         });
     }

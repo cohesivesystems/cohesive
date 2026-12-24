@@ -626,3 +626,46 @@ checks the observed request under the worker lease. A later step cannot be cance
 by the earlier request. The worker settles the outstanding outcome, unwinds confirmed
 receipts and acknowledges a cancelled terminal. Keep the original event ID on retry.
 A changed Process definition requires a distinct deployment or a drained migration.
+
+### Reserve the subject at publication
+
+A monitor can still report the previous success between a new source commit
+and the reader's first durable start. For a move that must exclude another
+move during this interval, use the same declaration on both sides.
+
+```csharp
+var transfer = moves.Subscribe("stock-transfer")
+    .StartDurable(process, gateway.Requests, routes, project)
+    .RequireExclusiveAdmission(releaseOn: "Transferred");
+
+bindings.PublishChanges(orders, moves, "local", required: transfer,
+    eligible: move => routes.CanServe(move.Destination));
+services.AddPostgresDurableProcessSubscription(transfer, _ => storage.Publications(moves));
+var assign = storage.PrepareAtomic(moves.Transition, edit => edit.Id,
+    new("shop", "local"), authorize, TimeSpan.FromSeconds(5));
+```
+
+The last line derives a regular Process through `ServiceMutation.Apply`.
+The PostgreSQL binding locks and authorizes the mapped subject. A change
+passing the event filter checks the optional local eligibility predicate,
+then inserts its emission ID under the subscription authority and publishing
+subject. The claim, source write and outbox entry commit together.
+`IsAdmissionRejected` means the entire command rolled back. A missing row
+sets `IsSubjectMissing`. Owner-only edits that emit nothing need no claim.
+
+The committed outbox entry is the durable intent. Process initialization,
+any declared input read and provider calls still happen asynchronously.
+The eligibility callback is host code. Keep it pure and consistent with
+the configured route snapshot. Use event fields for values needed at
+publication time. The worker releases only the matching emission after
+durable completion with the configured value, before acknowledging the
+event. Failure, cancellation and other outcomes retain the claim for
+explicit intervention. Recovery can repeat a release safely.
+
+This profile supports one required reaction on a single publishing
+transition per event and partition. Initialize its reader before accepting
+writes. The release value participates in the consumer binding fingerprint.
+Start with a new subscription before the first event. To upgrade an existing
+consumer, quiesce writers, drain or reconcile outstanding work and provision
+a new subscription identity. There is no automatic import of old claims.
+All publishers must use the same registration. Raw writes bypass this policy.

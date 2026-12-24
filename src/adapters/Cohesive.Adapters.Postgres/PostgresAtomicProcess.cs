@@ -355,15 +355,18 @@ public sealed partial class PostgresPersistenceRegistration
                         else
                         {
                             var saved = await repository.WriteLocalRow(context, tx, write).ConfigureAwait(false);
-                            if (publication is not null && decision.Kind == TransitionDecisionKind.Applied)
-                                session.Stage(publication, repository, decision, locked!, saved, plan.Document.Metadata.Provenance);
+                            if (publication is not null && decision.Kind == TransitionDecisionKind.Applied &&
+                                !await session.StageAsync(publication, repository, decision, locked!, saved,
+                                    plan.Document.Metadata.Provenance, context.CancellationToken).ConfigureAwait(false))
+                                return ProcessOperationResult.Failed(new(ProcessExecutionDiagnosticCodes.AtomicAdmissionRejected,
+                                    DiagnosticSeverity.Error, "Required publication admission was denied.", invocation.Node.Value));
                         }
                     }
                 }
                 return ProjectAtomicTransition(decision, creation is not null, invocation.ReturnRejection, invocation.Node.Value);
 
                 ProcessOperationResult Missing() =>
-                    ProcessOperationResult.Failed(new("processes.atomic.subjectMissing", DiagnosticSeverity.Error,
+                    ProcessOperationResult.Failed(new(ProcessExecutionDiagnosticCodes.AtomicSubjectMissing, DiagnosticSeverity.Error,
                         "The subject does not exist in the admitted partition.", invocation.Node.Value));
             }
         }
