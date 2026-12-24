@@ -13,7 +13,7 @@ const FULL: &str = "SELECT root,key,route,body FROM cohesive.entities WHERE root
 pub(super) struct Catalog {
     roots: Vec<usize>,
     external: Option<SqlStr>,
-    page: Option<SqlStr>,
+    keyed: Option<SqlStr>,
     selective: Option<(SqlStr, Vec<LedgerRead>)>,
 }
 
@@ -24,6 +24,7 @@ impl Catalog {
         app: &super::Application,
         remotes: &[crate::plan::realization::RemotePlan],
         tables: &[super::infra::ReadTable],
+        placements: &[super::infra::Placement],
     ) -> Result<Self> {
         let external = crate::plan::query::tables::statement(q, tables)?
             .map(|sql| AssertSqlSafe(Arc::<str>::from(sql)).into_sql_str());
@@ -39,15 +40,18 @@ impl Catalog {
             return Ok(Self {
                 roots,
                 external,
-                page: None,
+                keyed: None,
                 selective: None,
             });
         }
         if external.is_some() {
+            let keyed =
+                crate::plan::query::tables::keyed_statement(q, tables, placements, &app.partition)?
+                    .map(|sql| AssertSqlSafe(Arc::<str>::from(sql)).into_sql_str());
             return Ok(Self {
                 roots,
                 external,
-                page: None,
+                keyed,
                 selective: None,
             });
         }
@@ -70,13 +74,9 @@ impl Catalog {
         Ok(Self {
             roots,
             external,
-            page: None,
+            keyed: None,
             selective,
         })
-    }
-
-    pub(super) fn bind_page(&mut self, sql: String) {
-        self.page = Some(AssertSqlSafe(Arc::<str>::from(sql)).into_sql_str());
     }
 
     /// Only predicates in the prepared SQL can benefit from a secondary index.
@@ -134,11 +134,10 @@ impl PostgresApplication {
     ) -> Result<Vec<Row>> {
         let catalog = &self.sources[&i];
         let roots = &catalog.roots;
-        let names: Vec<_> = roots
+        let names = roots
             .iter()
             .map(|&r| self.app.root(r).entity.as_str())
-            .filter(|id| !self.remotes.contains_key(*id))
-            .collect();
+            .filter(|id| !self.remotes.contains_key(*id));
         let mut tables = (0..q.source_ids().len())
             .map(|_| Vec::new())
             .collect::<Vec<_>>();
@@ -149,12 +148,11 @@ impl PostgresApplication {
                 .filter_map(LedgerRead::lookup)
                 .all(|k| k.argument(&args).is_some_and(|v| !v.contains('\0')))
         });
-        let page = catalog
-            .page
+        let keyed = catalog
+            .keyed
             .as_ref()
-            .zip(TextLookup::page_key(&args))
-            .filter(|(_, key)| !key.contains('\0'));
-        let sql = if let Some((sql, _)) = page {
+            .zip(TextLookup::single_argument(&args));
+        let sql = if let Some((sql, _)) = keyed {
             sql.clone()
         } else {
             selected.map_or_else(
@@ -169,11 +167,11 @@ impl PostgresApplication {
         };
         let mut query = sqlx::query_as::<_, (String, String, Vec<String>, Json)>(sql);
         let limit = SNAPSHOT_ROWS as i64 + 1;
-        if let Some((_, key)) = page {
+        if let Some((_, key)) = keyed {
             query = query.bind(key).bind(limit);
         } else if let Some((_, keys)) = selected {
             query = query.bind(limit);
-            for (&root, lookup) in names.iter().zip(keys) {
+            for (root, lookup) in names.zip(keys) {
                 let Some(lookup) = lookup.lookup() else {
                     continue;
                 };
@@ -184,7 +182,7 @@ impl PostgresApplication {
                 };
             }
         } else {
-            query = query.bind(&names).bind(limit);
+            query = query.bind(names.collect::<Vec<_>>()).bind(limit);
         }
         let mut stream = match conn {
             Some(c) => query.fetch(c),

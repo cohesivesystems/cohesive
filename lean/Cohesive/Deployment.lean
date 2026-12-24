@@ -869,7 +869,10 @@ private def PagePublication.lower (p : PagePublication) (linked : IR.Application
 
 /-- Project checked decisions into the existing host profile. Explicit and
 inherited coordinator placements share the same transaction and journal. -/
-private def Deployment.prepare (d : Deployment) : Except String (DeploymentSpec Lean.Json) := do
+private def Deployment.prepare (d : Deployment)
+    (program : Thunk (Except String IR.Application.Definition) :=
+      Thunk.mk fun _ => d.application.lowerChecking d.privateQueries) :
+    Except String (DeploymentSpec Lean.Json) := do
   unless d.diagnostics.isEmpty do throw s!"deployment blocked {(Lean.toJson d.diagnostics).compress}"
   let backfill? ← d.infrastructure.backfill?.mapM Backfill.lower
   if let some b := backfill? then
@@ -883,6 +886,9 @@ private def Deployment.prepare (d : Deployment) : Except String (DeploymentSpec 
       destinations := t.table :: destinations
   let feeds := d.infrastructure.outboxes?.getD []
   let tables := d.infrastructure.readTables?.getD []
+  for t in tables do
+    if d.application.entities.any (fun m => m.root.id == t.subject.id) then
+      throw s!"{t.subject.id}: readTable '{t.table}' conflicts with Application.entities. Keep the source in the query catalog and readTables? only. Remove its entity module and seed import."
   let flows ← d.prepareFlows
   let views := d.infrastructure.streamStores?.getD []
   let stores := views ++ flows.map fun f => ({ view := {
@@ -926,7 +932,7 @@ private def Deployment.prepare (d : Deployment) : Except String (DeploymentSpec 
   if d.infrastructure.streamStores?.isSome && views.isEmpty then throw "empty stream store list"
   if !d.publications.isEmpty || !stores.isEmpty ||
       d.application.apis.any (fun api => api.endpoints.any (· matches .streamGet ..)) then
-    let linked ← d.application.lowerChecking d.privateQueries
+    let linked ← program.get
     unless d.infrastructure.coordinator?.any (·.durability == .synchronous) &&
         !d.infrastructure.resources.any (· matches .cosmos _) do
       throw "capture requires one synchronous coordinator"
@@ -1004,7 +1010,7 @@ private def Deployment.prepare (d : Deployment) : Except String (DeploymentSpec 
   let mut readIds := []
   if tables.any (·.writable?.isSome) || d.application.apis.any (fun api =>
       api.endpoints.any (fun e => (e matches .correction ..) || (e matches .grouped ..))) then
-    let linked ← d.application.lowerChecking d.privateQueries
+    let linked ← program.get
     for endpoint in linked.endpoints do
       if let .grouped policy query := endpoint then
         if readIds.contains query.target.id then throw "duplicate grouped query"
@@ -1023,7 +1029,7 @@ private def Deployment.prepare (d : Deployment) : Except String (DeploymentSpec 
         unless corrections.any (fun c => c.subject == t.subject && c.field == field) do
           throw s!"{t.table}: unused correction grant"
   if let some tables := d.infrastructure.readTables? then
-    let linked ← d.application.lowerChecking d.privateQueries
+    let linked ← program.get
     if let some b := backfill? then
       for endpoint in linked.endpoints do
         for (_, _, _, parts) in endpoint.routes do
@@ -1035,7 +1041,7 @@ private def Deployment.prepare (d : Deployment) : Except String (DeploymentSpec 
     for t in tables do
       if t.table.trimAscii.isEmpty || t.table.utf8ByteSize > 63 || t.table.contains '\x00' ||
          t.keys.isEmpty || t.keys.contains "" || t.keys.eraseDups != t.keys ||
-         seen.contains t.subject.id || d.application.entities.any (fun m => m.root.id == t.subject.id) then
+         seen.contains t.subject.id then
         throw s!"invalid or duplicate read table for {t.subject.id}"
       let mut used := false
       for q in linked.queries do
@@ -1068,14 +1074,14 @@ private def Deployment.prepare (d : Deployment) : Except String (DeploymentSpec 
               unless columns.any (fun (n, k) => n == key && (k matches .text)) do
                 throw s!"expected direct stored text key {s.id}.{key}"
             used := true
-      unless used do throw s!"unbound read table for {t.subject.id}"
+      unless used do throw s!"unbound read table for {t.subject.id}. Include the schema in the catalog of a query registered in Application.queries."
       seen := t.subject.id :: seen
   let routes ← d.resolveStorage.mapError (fun e => s!"storage blocked {(Lean.toJson e).compress}")
   let mut lookups := []
   if !d.lookups.isEmpty then
     unless routes.all (fun (_,r) => r matches .postgres _) do
       throw "point lookups require one PostgreSQL authority"
-    let linked ← d.application.lowerChecking d.privateQueries
+    let linked ← program.get
     for source in d.lookups do
       let plan ← source.lower linked
       if tables.any (·.table == plan.table) || lookups.any (fun (other : LookupPlan) =>
@@ -1092,7 +1098,7 @@ private def Deployment.prepare (d : Deployment) : Except String (DeploymentSpec 
   -- Keep entity-only assurance independent of endpoint and workflow lowering.
   if !d.infrastructure.materializations.isEmpty ||
       d.application.apis.any (fun api => api.endpoints.any (· matches .materialized ..)) then
-    let linked ← d.application.lowerChecking d.privateQueries
+    let linked ← program.get
     for binding in d.infrastructure.materializations do
       let (m, table) ← (binding.lower linked).mapError fun e => s!"{binding.source}: {e}"
       let .declared subject .. := m.projection.owner.subject | throw "expected local source"
@@ -1173,6 +1179,19 @@ private def Deployment.prepare (d : Deployment) : Except String (DeploymentSpec 
     if lookups.isEmpty then none else some lookups.reverse,
     if flows.isEmpty then none else some flows, participant, .null⟩
 
+-- Some assurance checks need only the storage model. Force the shared
+-- application definition here even for deployments without external inputs.
+private def Deployment.linked (d : Deployment) : Except String IR.Application.Definition := do
+  let program := Thunk.mk fun _ => d.application.lowerChecking d.privateQueries
+  let _ ← d.prepare program
+  program.get
+
+/-- Check application links, workflow guards, read tables and import bindings
+in the editor with `#eval IO.ofExcept deployment.checkLinks`. No solver, export
+or database is involved. Verified export still checks transition obligations. -/
+def Deployment.checkLinks (d : Deployment) : Except String Unit :=
+  d.linked.map fun _ => ()
+
 /-- Compile the static part of the assurance report independently of live observations. -/
 def Deployment.assurance (d : Deployment) : Except String (List Witness) :=
   d.prepare.map (·.witnesses)
@@ -1204,10 +1223,10 @@ def Deployment.executionPlans (d : Deployment) : Except String (List Channel.Exe
 Only semantic views enter the graph. Tables, queues and poll routines stay
 in the deployment plan. No live connection or solver is needed. -/
 def Deployment.interactions (d : Deployment) : Except String InteractionGraph := do
-  let _ ← d.prepare
+  let linked ← d.linked
   let streams := (d.infrastructure.streamStores?.getD []).map (·.view)
   let views ← d.infrastructure.materializations.mapM fun store => IR.Materialization.lower store.model
-  InteractionGraph.derive (← d.application.lowerChecking d.privateQueries) streams views (d.flows.map (·.flow.site))
+  InteractionGraph.derive linked streams views (d.flows.map (·.flow.site))
 
 /-- Conditional storage satisfaction. The exact witnesses must cover all obligations
 in order and their runtime checks and residual premises must hold. This makes no

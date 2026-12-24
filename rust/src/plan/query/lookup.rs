@@ -33,12 +33,11 @@ pub(crate) struct TextLookup {
 }
 
 impl TextLookup {
-    pub(crate) fn page_key(args: &Row) -> Option<&str> {
-        Self {
-            field: None,
-            parameter: 0,
+    pub(crate) fn single_argument(args: &Row) -> Option<&str> {
+        match args.as_slice() {
+            [Value::Text(key)] if !key.contains('\0') => Some(key),
+            _ => None,
         }
-        .argument(args)
     }
 
     pub fn argument<'a>(&self, args: &'a Row) -> Option<&'a str> {
