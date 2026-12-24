@@ -118,4 +118,76 @@ public sealed class CapacityAllocationTests
             Assert.Equal(missing.Order(), run.Shortages());
         }
     }
+
+    [Fact]
+    public void AtomicProposalsUseFirstPreferenceAndPreserveNeed()
+    {
+        var run = new CapacityAllocation<string, string>();
+        string[] pair = ["a", "z", "a"];
+        run.SetAtomicProposals("A", [pair, ["c", "d"]]);
+        pair[0] = "x";
+        run.SetDemand("A", 1, 3);
+        run.SetPolicy("A", AllocationPolicy<string>.Default.Prefer(["z", "c", "b"]));
+        run.Replace("A", 0, ["a", "b", "c", "d", "z"]);
+        Assert.Equal([("a", "A"), ("b", "A"), ("z", "A")], run.Awards());
+        run.SetEligible("A", "a", false);
+        Assert.Equal([("b", "A"), ("c", "A"), ("d", "A")], run.Awards());
+        run.Remove("A");
+        run.Replace("A", 0, ["a", "b", "c", "z"]);
+        Assert.Equal(("b", "A"), Assert.Single(run.Awards()));
+        Assert.Equal(("A", 2), Assert.Single(run.Shortages()));
+        Assert.Throws<ArgumentException>(() => run.SetAtomicProposals("A", [["a"], ["a", "z"]]));
+        run.SetEligible("A", "a", true);
+        Assert.Equal([("a", "A"), ("b", "A"), ("z", "A")], run.Awards());
+        run.SetAtomicProposals("A", []);
+        Assert.Equal([("b", "A"), ("c", "A"), ("z", "A")], run.Awards());
+    }
+
+    [Fact]
+    public void FailedProposalsAndMinimumReleaseEveryResource()
+    {
+        var run = new CapacityAllocation<int, int>();
+        run.SetResources(1, [1, 1, 2]);
+        run.SetResources(2, [1]);
+        run.SetResources(3, [1, 2]);
+        run.SetResourceCapacity(1, 1);
+        run.SetResourceCapacity(2, 1);
+        run.SetAtomicProposals(1, [[1, 2]]);
+        run.Replace(1, 0, [1, 2, 3]);
+        run.Replace(2, 1, [3]);
+        Assert.Equal((3, 1), Assert.Single(run.Awards()));
+        run.SetPolicy(1, AllocationPolicy<int>.Default.RequireAtLeast(2));
+        Assert.Equal((3, 2), Assert.Single(run.Awards()));
+        run.SetResourceCapacity(1, 2);
+        Assert.Equal([(1, 1), (2, 1)], run.Awards());
+        Assert.Throws<ArgumentOutOfRangeException>(() => run.SetResourceCapacity(1, -1));
+        run.SetResourceCapacity(2, 0);
+        Assert.Empty(run.Awards());
+    }
+
+    [Fact]
+    public void MovingAResourceBridgeRepairsBothSidesAndWithdrawalFreesSlots()
+    {
+        var run = new CapacityAllocation<string, string>();
+        run.SetResourceCapacity("old", 1);
+        run.SetResourceCapacity("new", 1);
+        string[] links = ["old"];
+        run.SetResources("x", links);
+        links[0] = "new";
+        run.SetResources("y", ["old"]);
+        run.SetResources("z", ["new"]);
+        run.Replace("A", 0, ["x"]);
+        run.Replace("B", 1, ["y"]);
+        run.Replace("C", 2, ["z"]);
+        var saved = run.Awards();
+        run.SetResources("x", ["new"]);
+        Assert.Equal([("x", "A"), ("y", "B")], run.Awards());
+        Assert.Equal([("x", "A"), ("z", "C")], saved);
+        Assert.Throws<ArgumentNullException>(() => run.SetResources("x", ["old", null!]));
+        run.Remove("A");
+        Assert.Equal([("y", "B"), ("z", "C")], run.Awards());
+        run.Replace("A", 0, ["x"]);
+        run.SetResources("x", []);
+        Assert.Equal(3, run.Awards().Count);
+    }
 }

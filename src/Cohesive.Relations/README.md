@@ -1030,3 +1030,34 @@ independent of the minimum. Award snapshots retain key and owner ordering.
 SetPolicy replaces both rules immediately and survives owner removal.
 Pass AllocationPolicy<string>.Default to reset them. Restore policies
 alongside capacities and demand after reopening a compiled plan.
+
+## Shared resources and atomic proposals
+
+Both CapacityAllocation and the ICapacityAllocation returned by AllocateByKey
+support these settings independently of SetPolicy, SetDemand and SetCapacity.
+
+```csharp
+placement.SetEligible("shop", "drone", false);
+placement.SetResources("camera", ["technician", "studio"]);
+placement.SetResources("lens", ["technician"]);
+placement.SetResourceCapacity("technician", 2);
+placement.SetAtomicProposals("shop", [["camera", "lens"]]);
+```
+
+Eligibility defaults to true. Blocking an owner/key pair affects awards only,
+never the number of claims used for demand. Each key award uses one key
+slot plus one slot of each distinct resource. Resource IDs use the key type
+in a separate namespace. Limits default to unlimited. Negative limits throw
+ArgumentOutOfRangeException before mutation.
+
+Each owner can have several disjoint proposals. Each proposal is a distinct
+set tried once at the first claimed member in preference order. All members
+must be claimed, eligible and fit remaining demand and capacities together.
+Failure skips the whole set and allows later alternatives. Other keys are
+singleton attempts. The owner minimum applies last and releases all slots
+on rejection. Overlapping proposals throw ArgumentException.
+
+SetResources and SetAtomicProposals snapshot and replace their lists.
+Pass [] to clear. Settings survive withdrawal. Updates reallocate connected
+claims, including competitors on both sides of a resource move. Restore
+settings when rebuilding an execution.
