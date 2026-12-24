@@ -522,6 +522,19 @@ def Infrastructure.coordinator? (i : Infrastructure P I B M K) : Option Postgres
   | [p] => some p
   | _ => none
 
+-- A PostgreSQL transaction advisory lock establishes a snapshot before
+-- waiting. Keep the first conflicting demand for the diagnostic, without
+-- adding source metadata to the portable Gap contract.
+private def Deployment.fixedSnapshot? (d : Deployment) : Option (String × IR.Isolation) := do
+  for .pack w in d.application.workflows do
+    if let some level := w.isolations.find? (· != .readCommitted) then
+      return (s!"{w.source} {w.id}@{w.revision}", level)
+  for m in d.infrastructure.imports do
+    if let some scope := m.scope? then
+      if scope.isolation != .readCommitted then
+        return (s!"import '{m.collection}'", scope.isolation)
+  none
+
 /-- Collect independent mismatches before solver work. Linking, serial workflow
 admission and live deployment checks are additional gates. -/
 def Deployment.diagnostics (d : Deployment) : List Gap :=
@@ -538,18 +551,12 @@ def Deployment.diagnostics (d : Deployment) : List Gap :=
   let recoverable := needsFlush && (split == (i.processes matches .postgresReceiptJournal _)) &&
     i.admission.acceptLoss?.isNone &&
     i.coordinator?.any (fun p => some p.connection == journal && p.durability == .synchronous)
-  -- Acquiring a transaction advisory lock already establishes the snapshot
-  -- under repeatable read and serializable isolation. This profile cannot
-  -- then guarantee a fresh observation after waiting for the prior writer.
-  let fixedSnapshot := (d.application.workflows.any fun
-    | .pack w => w.isolations.any (· != .readCommitted)) ||
-    i.imports.any (fun m => m.scope?.any (·.isolation != .readCommitted))
   let checks : List (Gap × Bool) := [
     (.invalidIdentity, i.id.trimAscii.isEmpty || i.revision == 0 || i.revision >= 2^53),
     (.invalidCoordinator, i.coordinator?.isNone),
     (.invalidVersion, i.coordinator?.any fun p => p.version == 0 || p.version >= 2^53),
     (.unsupportedIsolation, i.coordinator?.any fun p => p.isolation != .readCommitted),
-    (.snapshotBeforeSubjectLock, fixedSnapshot && d.application.entities.any (·.concurrency == .serialized)),
+    (.snapshotBeforeSubjectLock, d.fixedSnapshot?.isSome && d.application.entities.any (·.concurrency == .serialized)),
     (.receiptsRequired, !d.application.repository.receipts),
     (.durabilityConflict, needsFlush && i.coordinator?.any (·.durability != .synchronous)),
     (.serializedCommandsUnavailable, i.entities != .keyedTransactions &&
@@ -873,7 +880,13 @@ private def Deployment.prepare (d : Deployment)
     (program : Thunk (Except String IR.Application.Definition) :=
       Thunk.mk fun _ => d.application.lowerChecking d.privateQueries) :
     Except String (DeploymentSpec Lean.Json) := do
-  unless d.diagnostics.isEmpty do throw s!"deployment blocked {(Lean.toJson d.diagnostics).compress}"
+  let gaps := d.diagnostics
+  unless gaps.isEmpty do
+    let summary := s!"deployment blocked {(Lean.toJson gaps).compress}"
+    if gaps.contains .snapshotBeforeSubjectLock then
+      if let some (owner, level) := d.fixedSnapshot? then
+        throw s!"{summary} {owner} requests {(Lean.toJson level).compress}. A serialized entity needs a fresh read after its subject lock. Use .readCommitted if it meets the transaction requirements, or revise the concurrency strategy."
+    throw summary
   let backfill? ← d.infrastructure.backfill?.mapM Backfill.lower
   if let some b := backfill? then
     unless d.infrastructure.coordinator?.any (·.durability == .synchronous) do
@@ -1141,9 +1154,10 @@ private def Deployment.prepare (d : Deployment)
       else some (Placement.mk c.subject c.resource parts c.independent
         (if c.indexes.isEmpty then none else some c.indexes))
   if d.application.workflows.any (fun | .pack w => !w.isolations.isEmpty) then
-    if !(d.infrastructure.processes matches .hostLocal) &&
-        d.application.workflows.any (fun | .pack w => w.atomicIsolation?.isSome) then
-      throw "whole-attempt atomic workflows require host-local admission"
+    unless d.infrastructure.processes matches .hostLocal do
+      for .pack w in d.application.workflows do
+        if w.atomicIsolation?.isSome then
+          throw s!"{w.source} {w.id}@{w.revision} [workflow.admission] Whole-attempt atomic workflows require host-local admission. Use lexical atomic blocks for journaled execution."
     let items := routes.filterMap fun (choice, r) =>
       if r matches .cosmos _ then some choice.subject else none
     unless items.isEmpty do
