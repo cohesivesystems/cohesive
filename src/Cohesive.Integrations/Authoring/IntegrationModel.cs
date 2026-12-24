@@ -50,6 +50,30 @@ public abstract class IntegrationModel<TSelection> : IExecutionDocumentSource wh
         return new(Context, name);
     }
 
+    /// <summary>Share keyed submission, lookup and receipt decoding across durable JSON operations.</summary>
+    /// <typeparam name="TInput">Immutable provider request.</typeparam>
+    /// <typeparam name="TResponse">Wire response for submission and lookup.</typeparam>
+    /// <typeparam name="TReceipt">Typed receipt consumed by the Process.</typeparam>
+    /// <param name="client">Borrowed provider client with its base address configured.</param>
+    /// <param name="lookupPrefix">Relative authoritative lookup route.</param>
+    /// <param name="receipt">Deterministically combine the original input and wire reply.</param>
+    /// <param name="refused">Recognize a definitive negative receipt, never an ambiguous reply.</param>
+    /// <param name="retainFor">Required duration of retained evidence.</param>
+    /// <param name="lease">Optional request claim lease, default 30 seconds.</param>
+    /// <param name="failure">Shared terminal refusal identity in the request contracts.</param>
+    /// <returns>An operation group. Finish all declarations before binding.</returns>
+    /// <exception cref="ArgumentException">Missing client, invalid path, delegate or duration.</exception>
+    protected DurableJsonRequests<TInput, TResponse, TReceipt> DurableJson<TInput, TResponse, TReceipt>(
+        HttpClient client, string lookupPrefix, Func<TInput, TResponse, TReceipt> receipt,
+        Func<TReceipt, bool> refused, TimeSpan retainFor, TimeSpan? lease = null, string failure = "refused")
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(failure);
+        return new(client, lookupPrefix, receipt, refused, retainFor, lease, name =>
+            Request<TInput>(name).Result<TReceipt>("receipt").Failure<string>(failure)
+                .Recovery(Recovery(name + "-key").StableRequestIdentity().ReconcileAmbiguousOutcomes()
+                    .ReusePriorDisposition().RetainEvidenceFor(retainFor)));
+    }
+
     /// <summary>Declares reusable response recovery policy.</summary>
     /// <param name="name">Stable local source identity.</param>
     /// <returns>A policy builder requiring explicit retry, reconciliation, duplicate and retention choices.</returns>

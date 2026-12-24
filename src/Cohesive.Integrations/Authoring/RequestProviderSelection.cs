@@ -5,7 +5,7 @@ namespace Cohesive.Integrations.Authoring;
 /// <summary>One permitted destination in admission priority order.</summary>
 /// <param name="Provider">Provider name in the request catalog.</param>
 /// <param name="Capabilities">Service names offered by this account, compared ordinally.</param>
-/// <param name="Connection">Exact account, required when the provider has several.</param>
+/// <param name="Connection">Exact account. Required offline or when the catalog has several accounts for this provider.</param>
 public sealed record RequestProviderOffer(string Provider, IEnumerable<string> Capabilities, string? Connection = null);
 
 /// <summary>Eligibility evidence for one permitted destination, without credentials or keys.</summary>
@@ -43,6 +43,17 @@ public sealed record RequestProviderDecision(RequestDestination? Destination, Im
 public sealed class RequestProviderSelection
 {
     readonly ImmutableArray<(RequestDestination Destination, ImmutableArray<string> Capabilities)> offers;
+
+    /// <summary>Freeze exact offers without binding a transport or resolving account defaults.</summary>
+    /// <param name="permitted">Offers in admission order, each with an explicit connection. Empty denies all.</param>
+    /// <remarks>This validates the policy only. Use the bound provider catalog for live account validation.</remarks>
+    /// <exception cref="ArgumentNullException">The sequence, an offer or its capabilities are null.</exception>
+    /// <exception cref="ArgumentException">Invalid services or names, missing connection or duplicate account.</exception>
+    public RequestProviderSelection(IEnumerable<RequestProviderOffer> permitted)
+        : this(permitted, static (provider, connection) => new RequestDestination(provider,
+            connection ?? throw new ArgumentException("An offline offer needs an explicit connection.", nameof(permitted))))
+    {
+    }
 
     internal RequestProviderSelection(IEnumerable<RequestProviderOffer> permitted, Func<string,string?,RequestDestination> resolve)
     {

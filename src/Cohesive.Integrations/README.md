@@ -1116,7 +1116,7 @@ access, evaluate revocation or choose a fallback after a timeout.
 ### Select by required services
 
 Build one policy per trusted permission scope. Offer order defines the default
-and fallbacks. Each offer must resolve to a distinct bound account. An empty
+and fallbacks. For live admission each offer must resolve to a distinct bound account. An empty
 list denies all. The host supplies only authorized accounts and remains
 responsible for access checks.
 
@@ -1137,6 +1137,84 @@ wins, otherwise the first qualifying account wins. Inspect
 network calls. If the destination is null, refuse a **new** admission.
 Resolve an existing intent before acting on a refusal. Recovery always uses
 the original pinned identity, even after a change to the policy.
+
+### Preview routing and subscriber eligibility
+
+For a preview without a provider catalog, supply the exact connection
+on each offer. Both forms of selection use the same eligibility rules.
+The standalone policy cannot verify a live binding, authorize an account
+or determine current availability. At admission use the bound catalog.
+
+```csharp
+RequestProviderOffer[] offers = [
+    new("North", ["sealed"], "primary"),
+    new("South", ["sealed", "chilled"], "backup")
+];
+var preview = new RequestProviderSelection(offers);
+var choice = preview.Choose(["sealed", "chilled"], preferred: "North");
+// South qualifies. North lacks chilled handling.
+```
+
+Use a bound scalar in a subscription when configuration supplies its
+value. The SDK lowers it once as a literal, so the same value and field
+produce the same fingerprint as a literal equality in `Where`. Omit the
+filter for an unrestricted field.
+
+```csharp
+var local = publish.Subscribe("regional", routed)
+    .WhereEquals(fact => fact.Site, configuredSite);
+var forecast = OfflineTransition.Prepare(publish.Transition);
+var proposed = forecast.Execute(before, input, new("preview"));
+var wouldMatch = proposed.Decision.Emissions.Any(local.Matches);
+```
+
+Call `Matches` on each staged emission from the subscription's source
+entity. It shares event revision, fingerprint, payload and predicate
+checks with `TryRead`. No message identity, envelope or transport is
+needed. Check grants separately. A matching proposal says nothing about
+commit, subscriber position, retries or receipt of a delivery.
+
+### Preview and publish the same field change
+
+Declare the watched field and event on the transition. The expression
+reads the original and final values, including any normalization.
+
+```csharp
+var move = assign.WhenChanged(
+    order => order.Site, orders.Event<SiteChanged>(),
+    (before, after) => new SiteChanged(before.Site, after.Site));
+var regional = move.Subscribe("regional").WhereEquals(e => e.To, configuredSite);
+var (result, change) = move.Execute(order, edit, new("review"));
+var wouldMatch = regional.MatchesPreview(change);
+```
+
+An owner-only edit can succeed while `change` is null. Rejections and
+edits that normalize to the original site also produce no proposal.
+The caller still checks authorization and the business outcome.
+Offline evaluation never assigns an emission ID or writes a cursor.
+
+For PostgreSQL, register the change after mapping the entity, then call
+`BindAsync`. The default validates existing tables. Use
+`PostgresSchemaInitialization.CreateIfMissing` to provision a new log.
+
+```csharp
+storage.PublishChanges(orders, move, tenant);
+```
+
+Use `await process.Transition(move.Transition, edit.Id, edit)` in the
+sequential atomic Process. Each accepted step that changes the field
+stages one event. A later failure rolls back every write and event.
+After commit, `persistence.Publications(move)` exposes the command store
+for history and subscription readers, including the same regional filter.
+Delivery requires a separately configured consumer.
+
+Register one change per transition with one authority and partition per
+binding. This targets updates of existing rows through that Process binding.
+Raw writes and unrelated transitions bypass the rule. The projection does
+not change the underlying transition identity. Keep the preview-only
+`OfflineTransition.Prepare(assign).WhenChanged(...)` form for experiments
+that never need publication. For an existing emitting command, inspect
+its staged emissions directly.
 
 ### Fall back only after an irrevocable refusal
 

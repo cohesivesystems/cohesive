@@ -71,6 +71,8 @@ public sealed partial class PostgresPersistenceBindings
                 Tables[pair.Key].Entity, Tables[pair.Key].Mapping, pair.Value, audits.GetValueOrDefault(pair.Key)));
             await registration.InstallAsync(readers, repairs, streams, cancellationToken).ConfigureAwait(false);
         }
+        foreach (var publication in publications.Values)
+            await registration.InstallPublication(publication, cancellationToken).ConfigureAwait(false);
         return registration;
     }
 }

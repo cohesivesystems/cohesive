@@ -14,6 +14,7 @@ public sealed class IdempotentJsonRequest<TInput,TResult>
 {
     internal System.Collections.Immutable.ImmutableArray<ExecutionDefinitionDocument> Protocol { get; init; }
     internal string? Refusal { get; init; }
+    internal bool SupportsLookup => lookupPrefix != null;
     internal bool SupportsDecisionLookup => lookupPrefix != null && readFailure != null;
 
     readonly HttpClient client;

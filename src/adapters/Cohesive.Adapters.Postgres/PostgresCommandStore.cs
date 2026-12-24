@@ -6,21 +6,39 @@ using Npgsql;
 
 namespace Cohesive.Adapters.Postgres;
 
-/// <summary>One flat entity, dedicated receipt partition and dedicated direct outbox on a borrowed data source.</summary>
+/// <summary>One entity and its dedicated subscription outbox on a borrowed data source.</summary>
 public sealed partial class PostgresCommandStore
 {
     readonly NpgsqlDataSource database;
+    internal NpgsqlDataSource Database => database;
+    internal PostgresPersistenceRegistration? PublicationOwner { get; private init; }
+    internal string CursorTable => positions;
+    internal PostgresSchemaInitialization SchemaMode => initialization;
     readonly string positions;
     readonly string subscribers;
     readonly string commits;
+    readonly PostgresEntityOutboxStorage outbox;
+    readonly string policies;
+    readonly PostgresSchemaInitialization initialization;
     readonly Cohesive.Execution.InteractionAuthorityScope scope;
-    /// <summary>Direct receipt commits and their ordered, atomic event log.</summary>
+    internal Cohesive.Execution.InteractionAuthorityScope AuthorityScope => scope;
+    /// <summary>Committed entity snapshots and their ordered, atomic event log.</summary>
     public PostgresEntityOutboxRepository Repository { get; }
 
-    PostgresCommandStore(NpgsqlDataSource database, string positions, string subscribers, string commits,
+    PostgresCommandStore(NpgsqlDataSource database, string positions, string subscribers, PostgresEntityOutboxStorage outbox,
+        string policies, PostgresSchemaInitialization initialization,
         Cohesive.Execution.InteractionAuthorityScope scope, PostgresEntityOutboxRepository repository)
-        => (this.database, this.positions, this.subscribers, this.commits, this.scope, Repository) =
-            (database, positions, subscribers, commits, scope, repository);
+    {
+        this.database = database;
+        this.positions = positions;
+        this.subscribers = subscribers;
+        this.outbox = outbox;
+        commits = outbox.Options.Commits;
+        this.policies = policies;
+        this.initialization = initialization;
+        this.scope = scope;
+        Repository = repository;
+    }
 
     /// <summary>Prepare defaults for Id and Tenant fields with snake-case columns. Schema creation is opt-in.
     /// Use an exclusive table prefix per authority and partition. Existing receipts are not backfilled.</summary>
@@ -30,8 +48,6 @@ public sealed partial class PostgresCommandStore
         string schema = "public", PostgresEntityRepositoryMapping? mapping = null,
         CancellationToken cancellationToken = default) where TEntity : notnull
     {
-        var positions = new SqlQualifiedTable(schema, table + "_delivery").ToSql(PostgresSqlDialect.Instance);
-        var subscribers = new SqlQualifiedTable(schema, table + "_subscribers").ToSql(PostgresSqlDialect.Instance);
         var defaults = new PostgresEntityMappingConvention(JsonNamingPolicy.SnakeCaseLower, "Id", "Tenant");
         var bindings = PostgresPersistenceBindings.Define(new(table), b => b
             .Entity(entity, mapping ?? defaults.For(entity, schema, table).Build())
@@ -41,6 +57,18 @@ public sealed partial class PostgresCommandStore
         var prepared = await bindings.PrepareAsync(services, database, authority, cancellationToken).ConfigureAwait(false);
         var repository = (PostgresEntityRepository)prepared.Persistence.Repository(
             ValueContract.FromShape(entity.Definition.Shape), prepared.Receipts);
+        return await OpenReadersAsync(database, schema, table, new(authority, partition), initialization,
+            PostgresEntityOutboxRepository.ForDirectCommands(repository, prepared.Outbox!), prepared.Outbox!,
+            cancellationToken).ConfigureAwait(false);
+    }
+
+    internal static async Task<PostgresCommandStore> OpenReadersAsync(NpgsqlDataSource database, string schema,
+        string table, Cohesive.Execution.InteractionAuthorityScope scope, PostgresSchemaInitialization initialization,
+        PostgresEntityOutboxRepository repository, PostgresEntityOutboxStorage outbox, CancellationToken cancellationToken,
+        PostgresPersistenceRegistration? publicationOwner = null)
+    {
+        var positions = new SqlQualifiedTable(schema, table + "_delivery").ToSql(PostgresSqlDialect.Instance);
+        var subscribers = new SqlQualifiedTable(schema, table + "_subscribers").ToSql(PostgresSqlDialect.Instance);
         if (initialization == PostgresSchemaInitialization.CreateIfMissing)
         {
             await using var create = database.CreateCommand($"""
@@ -58,7 +86,8 @@ public sealed partial class PostgresCommandStore
             new(positions, [new("subscriber", "text", true), new("subject", "text", true), new("through", "bigint", true)],
                 [new(["subscriber", "subject"], PostgresCatalogSchema.PrimaryKey)], RequireDeterministicText: true)]);
         await catalog.ValidateAsync(database, PostgresSchemaInitialization.ValidateOnly, cancellationToken).ConfigureAwait(false);
-        return new(database, positions, subscribers, prepared.Outbox!.Options.Commits, new(authority, partition),
-            PostgresEntityOutboxRepository.ForDirectCommands(repository, prepared.Outbox));
+        var policies = new SqlQualifiedTable(schema, table + "_policies").ToSql(PostgresSqlDialect.Instance);
+        return new(database, positions, subscribers, outbox, policies, initialization, scope, repository)
+        { PublicationOwner = publicationOwner };
     }
 }

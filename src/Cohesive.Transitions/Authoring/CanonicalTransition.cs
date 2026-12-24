@@ -4,6 +4,7 @@ using Cohesive.Execution;
 using Cohesive.Model.Serialization;
 using Cohesive.Transitions.Compilation;
 using Cohesive.Transitions.IR;
+using Cohesive.Transitions.Execution;
 
 namespace Cohesive.Transitions.Authoring;
 
@@ -97,12 +98,30 @@ public sealed class Transition<TEntity, TInput, TOutcome> : IExecutionDefinition
     internal Transition(
         ExecutionDefinitionDocument document,
         DocumentValidationResult validation,
-        DerivedEntityEvent? derivedEvent = null)
+        ShapeId entityId, DerivedEntityEvent? derivedEvent = null)
     {
+        EntityId = entityId;
         DerivedEvent = derivedEvent;
         Document = Guard.RequireNotNull(document);
         Validation = Guard.RequireNotNull(validation);
     }
+
+    internal ShapeId EntityId { get; }
+
+    /// <summary>Declare one net field change for offline preview and transactional publication.</summary>
+    /// <typeparam name="TValue">Watched field type.</typeparam>
+    /// <typeparam name="TFact">Record-shaped event payload.</typeparam>
+    /// <param name="field">Field compared between original and final state.</param>
+    /// <param name="fact">Exact event on this entity.</param>
+    /// <param name="payload">Portable expression over before and after observations.</param>
+    /// <returns>A prepared declaration. Live publication requires binding it to a transactional sink.</returns>
+    /// <exception cref="ArgumentException">The transition, owner, field or payload is invalid.</exception>
+    /// <exception cref="NotSupportedException">The transition creates a new subject.</exception>
+    /// <exception cref="Cohesive.Authoring.ExpressionAuthoringException">An expression is not portable.</exception>
+    public TransitionChange<TEntity, TInput, TOutcome, TFact> WhenChanged<TValue, TFact>(
+        Expression<Func<TEntity, TValue>> field, EntityEvent<TEntity, TFact> fact,
+        Expression<Func<TEntity, TEntity, TFact>> payload) where TFact : notnull =>
+        new(this, field, fact, payload);
 
     /// <summary>Generated payload contract and reducer when this transition declares a business fact.</summary>
     public DerivedEntityEvent? DerivedEvent { get; }
@@ -296,6 +315,6 @@ public static class TransitionAuthoring
             sourceMap: sourceMap);
         var validation = TransitionDefinitionDocuments.ValidateAuthored(initial, definition);
         var document = initial.WithRetainedDiagnostics(validation.Diagnostics);
-        return new(document, validation, derived);
+        return new(document, validation, entityShape.Id, derived);
     }
 }
