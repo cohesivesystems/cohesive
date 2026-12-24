@@ -1,4 +1,4 @@
-//! Selective page invalidation is an inverse query over necessary equalities.
+//! Catalog acquisition and inverse page invalidation share necessary equalities.
 //! Follow slot provenance through lexical arguments, never field spellings.
 //! The caller retains a bounded full refresh for every unproven source.
 use super::{Expr, Node, Prepared, QueryPlan, access::leading_equalities, wire::Path};
@@ -32,14 +32,18 @@ impl Impact {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Origin {
-    Page,
-    Parent,
+#[derive(Clone, Copy)]
+enum Origin<'a> {
+    Argument,
+    Parent {
+        table: &'a str,
+        key: &'a str,
+        page: &'a str,
+    },
     Unknown,
 }
 
-fn origin(expr: &Expr<Path>, row: &[Origin], args: &[Origin]) -> Origin {
+fn origin<'a>(expr: &Expr<Path>, row: &[Origin<'a>], args: &[Origin<'a>]) -> Origin<'a> {
     match expr {
         Expr::Command(p) if p.len() == 1 => args[p[0]],
         Expr::Entity(p) if p.len() == 1 => row[p[0]],
@@ -49,14 +53,20 @@ fn origin(expr: &Expr<Path>, row: &[Origin], args: &[Origin]) -> Origin {
 
 struct Analysis<'a> {
     query: &'a QueryPlan,
-    page: &'a PagePublication,
-    parent: &'a ReadTable,
-    // Each occurrence must prove the same restriction. All is absorbing.
+    // Invalidation depends on one enrolled owner. Acquisition can follow
+    // any directly constrained external relation with a unique text key.
+    owners: &'a [ReadTable],
+    publication: Option<&'a PagePublication>,
     scans: Vec<Option<Impact>>,
 }
 
-impl Analysis<'_> {
-    fn scan(&mut self, slot: usize, test: Option<&Expr<Path>>, args: &[Origin]) -> Vec<Origin> {
+impl<'a> Analysis<'a> {
+    fn scan(
+        &mut self,
+        slot: usize,
+        test: Option<&Expr<Path>>,
+        args: &[Origin<'a>],
+    ) -> Vec<Origin<'a>> {
         let entity = &self.query.sources[slot].entity;
         let mut row = vec![Origin::Unknown; entity.fields.0.len()];
         let previous = self.scans[slot].replace(Impact::All);
@@ -65,45 +75,50 @@ impl Analysis<'_> {
         };
         let column = &entity.fields.0[field].0;
         row[field] = args[param];
-        if entity.id == self.page.subject.id {
-            // The enrollment trigger runs before invalidation. Both images
-            // of an owner edit cover newly populated and retired locations.
-            if column == &self.page.column
-                && args[param] == Origin::Page
-                && previous
-                    .as_ref()
-                    .is_none_or(|r| matches!(r, Impact::Direct { column: c } if c == column))
-            {
-                self.scans[slot] = Some(Impact::Direct {
+        if column == &entity.partition {
+            return row;
+        }
+        let owner = self.owners.iter().find(|t| t.subject.id == entity.id);
+        if owner.is_some()
+            && let Some(p) = self.publication
+            && (column != &p.column || !matches!(args[param], Origin::Argument))
+        {
+            return row;
+        }
+        let route = match args[param] {
+            Origin::Argument => {
+                if let Some(t) = owner
+                    && let [key] = t.keys.as_slice()
+                    && let Ok((index, _)) = entity.fields.resolve(key)
+                    && index != field
+                {
+                    row[index] = Origin::Parent {
+                        table: &t.table,
+                        key,
+                        page: column,
+                    };
+                }
+                Impact::Direct {
                     column: column.clone(),
-                });
+                }
             }
-            if column == &self.page.column
-                && args[param] == Origin::Page
-                && let [key] = self.parent.keys.as_slice()
-                && let Ok((index, _)) = entity.fields.resolve(key)
-                && index != field
-            {
-                row[index] = Origin::Parent;
-            }
-        } else if previous.is_none() && column != &entity.partition {
-            self.scans[slot] = Some(match args[param] {
-                Origin::Page => Impact::Direct {
-                    column: column.clone(),
-                },
-                Origin::Parent => Impact::Through {
-                    column: column.clone(),
-                    parent: self.parent.table.clone(),
-                    key: self.parent.keys[0].clone(),
-                    page: self.page.column.clone(),
-                },
-                Origin::Unknown => Impact::All,
-            });
+            Origin::Parent { table, key, page } => Impact::Through {
+                column: column.clone(),
+                parent: table.to_owned(),
+                key: key.to_owned(),
+                page: page.to_owned(),
+            },
+            Origin::Unknown => Impact::All,
+        };
+        // All is absorbing. Restricting a shared source for only one use
+        // would silently drop rows needed by another branch.
+        if previous.is_none_or(|old| old == route) {
+            self.scans[slot] = Some(route);
         }
         row
     }
 
-    fn visit(&mut self, node: &Prepared, args: &[Origin]) -> Vec<Origin> {
+    fn visit(&mut self, node: &Prepared, args: &[Origin<'a>]) -> Vec<Origin<'a>> {
         match node {
             Node::Scan(i) => self.scan(*i, None, args),
             Node::Filter(input, predicate) => match &**input {
@@ -149,21 +164,25 @@ impl Analysis<'_> {
 }
 
 impl QueryPlan {
-    pub(super) fn page_scans(
+    pub(super) fn keyed_scans(
         &self,
-        p: &PagePublication,
-        parent: &ReadTable,
+        owners: &[ReadTable],
+        publication: Option<&PagePublication>,
     ) -> Vec<Option<Impact>> {
         let mut analysis = Analysis {
             query: self,
-            page: p,
-            parent,
+            owners,
+            publication,
             scans: vec![None; self.sources.len()],
         };
-        if self.params.0.len() == 1 {
-            analysis.visit(&self.plan, &[Origin::Page]);
+        if matches!(self.params.0.as_slice(), [(_, super::Kind::Text)]) {
+            analysis.visit(&self.plan, &[Origin::Argument]);
         }
         analysis.scans
+    }
+
+    fn page_scans(&self, p: &PagePublication, parent: &ReadTable) -> Vec<Option<Impact>> {
+        self.keyed_scans(std::slice::from_ref(parent), Some(p))
     }
 
     /// Identity is the logical selector. Adapters resolve it to their own
@@ -334,6 +353,11 @@ mod tests {
                 vec![("site".into(), Expr::Command(vec![0]))],
                 Mode::Exists,
             );
+            let routes = q.keyed_scans(&tables, None);
+            assert_eq!(
+                matches!(routes[owner], Some(Impact::Direct { .. })),
+                first == second
+            );
             assert_eq!(
                 matches!(
                     q.page_impact(&page, &tables)["owners"],
@@ -346,9 +370,9 @@ mod tests {
 
     #[test]
     fn bounded_snapshot_requires_a_proof_for_every_source() {
-        let (mut q, page, tables) = fixture(Expr::Entity(vec![2]), false);
+        let (mut q, _, tables) = fixture(Expr::Entity(vec![2]), false);
         let compile = |q: &QueryPlan| {
-            super::super::tables::page_statement(q, &tables, &page, &[], "local").unwrap()
+            super::super::tables::keyed_statement(q, &tables, &[], "local").unwrap()
         };
         // Two unused inputs have no proof. Do not drop them from the snapshot.
         assert!(compile(&q).is_none());
@@ -363,6 +387,21 @@ mod tests {
         **owner = Node::Scan(1);
         let sql = compile(&q).unwrap();
         assert!(sql.contains("JOIN") && sql.contains("ORDER BY") && sql.contains("LIMIT"));
+        // The owner view is read once, including when a child precedes it
+        // in catalog order. Native equality and the exact recheck share $1.
+        assert_eq!(sql.matches(r#""public"."owners""#).count(), 1);
+        assert!(sql.contains("AS MATERIALIZED") && sql.contains("LIMIT $2"));
+        assert!(sql.contains(r#"s."sku" = $1"#) && sql.contains(r#"o."sku" COLLATE "C" = $1"#));
+        q.params.0.push(("second".into(), Kind::Text));
+        assert!(compile(&q).is_none());
+        q.params.0.pop();
+        let mut composite = tables.clone();
+        composite[0].keys.push("sku".into());
+        assert!(
+            super::super::tables::keyed_statement(&q, &composite, &[], "local")
+                .unwrap()
+                .is_none()
+        );
         let Node::Bind(_, _, _, _, bindings, _) = &mut q.plan else {
             panic!()
         };

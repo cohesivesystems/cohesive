@@ -154,7 +154,7 @@ impl PostgresApplication {
         if app.has_serialized_roots() {
             return Err("serialized commands require a keyed transaction deployment".into());
         }
-        let sources = Self::sources(&app, &[], None)?;
+        let sources = Self::sources(&app, &[], None, &[])?;
         Self::connect(url, app, rules, sources, None)
     }
 
@@ -162,6 +162,7 @@ impl PostgresApplication {
         app: &Application,
         remotes: &[crate::plan::realization::RemotePlan],
         tables: Option<&[infra::ReadTable]>,
+        placements: &[infra::Placement],
     ) -> Result<Sources> {
         let tables = crate::plan::query::tables::validate(app, tables)?;
         for op in &app.ops {
@@ -182,6 +183,7 @@ impl PostgresApplication {
                         app,
                         remotes,
                         tables,
+                        placements,
                     )?,
                 ))
             })

@@ -532,10 +532,11 @@ impl PostgresDeployment {
         if expected != binding.witnesses {
             return Err("deployment storage witness mismatch".into());
         }
-        let mut sources = PostgresApplication::sources(
+        let sources = PostgresApplication::sources(
             &app,
             &remotes,
             binding.infrastructure.read_tables.as_deref(),
+            &binding.infrastructure.placements,
         )?;
         if spec.lookups.is_some() && !remotes.is_empty() {
             return Err("point lookups require one PostgreSQL authority".into());
@@ -549,23 +550,6 @@ impl PostgresDeployment {
         }
         binding.grouped_reads =
             super::grouped::link(&app, &binding, &mut paths, spec.grouped_reads)?;
-        let infra = &binding.infrastructure;
-        if binding.page_impact.is_some()
-            && let Some(page) = &infra.page_publication
-            && let Some((operation, keyed)) = binding.keyed.first()
-            && let Some(sql) = crate::plan::query::tables::page_statement(
-                &keyed.query,
-                infra.read_tables.as_deref().unwrap_or_default(),
-                page,
-                &infra.placements,
-                &app.partition,
-            )?
-        {
-            sources
-                .get_mut(operation)
-                .ok_or("missing page source")?
-                .bind_page(sql);
-        }
         Ok(Self {
             binding,
             app,

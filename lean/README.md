@@ -16,6 +16,13 @@ From this directory with Lean 4.36.0, use `lake build Cohesive` for the SDK,
 and the C# bridge executable. The SDK uses the bundled standard library.
 Export and solver tests also need Z3 on PATH.
 
+For a quick check while editing an application and its deployment, use
+`#eval IO.ofExcept deployment.checkLinks` in a test module. This checks
+workflow guards, source bindings and seed coverage without Z3, a database
+or a running host. Keep verified export as the final check. Try
+`lake build Examples.Proofs.Picking` for a [small executable example](Examples/Proofs/Picking.lean)
+and [how to register read-only sources and rank grouped results](design/Storage.md#read-a-ranked-page-from-live-tables).
+
 | Import | What it includes |
 | --- | --- |
 | `Cohesive` | Complete reusable Lean library, including relations and processes |
@@ -234,8 +241,13 @@ for examples of inspecting and comparing these values.
 [Scalar expressions](Cohesive/Portable/Expression.lean) are shared by
 transitions, query expressions and workflow choices. Their field types
 reflect the available bindings. Input checks can select only command fields,
-and an invariant can select only observation fields. Workflow arithmetic
-still requires overflow evidence and is rejected by the local profile.
+and an invariant can select only observation fields. Ordinary workflow
+guards reject arithmetic without overflow evidence. For example, prefer
+`require 2 <= input.quantity else .conflict` over subtracting one in the
+guard. For derived quantities, [compute a checked column in the relation](Examples/Remainder.lean)
+and compare the fetched field directly. For a state change, pass the
+operands to a [verified transition](Examples/Benchmark.lean) so the solver
+can use its guards and invariant to check intermediate results.
 A point `query` (under `open scoped Cohesive.Entity`) infers its output
 shape from named scalar expressions over `entity`. For example,
 `select { id := entity.id, units := if entity.held then entity.released else entity.remaining }`

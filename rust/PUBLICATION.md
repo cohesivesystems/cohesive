@@ -648,8 +648,12 @@ not authorization to issue writes.
 
 ### Page-local PostgreSQL reads
 
-The [snapshot compiler](src/plan/query/tables.rs) uses the same proven
-bindings to restrict inputs before evaluating the existing query. This
+The [snapshot compiler](src/plan/query/tables.rs) derives restrictions
+from the catalog query independently of publication. Ordinary reads,
+transactional reads and publication use the same acquisition plan. Only
+invalidation needs the declared enrollment source. With one text argument,
+the compiler can share a filtered external owner across multiple lookups
+using one materialized CTE. This
 requires a proof for **every** source, including the ledger. A ledger
 lookup must constrain its identity and includes the configured partition
 components. A through lookup joins on the owner's single stored key.

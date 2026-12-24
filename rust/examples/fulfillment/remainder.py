@@ -534,6 +534,44 @@ def picking(args, tmp):
         path = package(tmp, json.dumps(model, separators=(",", ":")))
         result = subprocess.run([args.host, "recommend-indexes", path], env={}, capture_output=True)
         assert result.returncode and reason in result.stderr, result.stderr
+    return package(tmp, raw)
+
+
+def bounded_picking(args, tmp, url, sql, artifact):
+    """Exercise a plain HTTP view over ledger and external rows without publication."""
+    sql("""
+        CREATE TABLE picking_assignment(order_id text PRIMARY KEY, location text, priority integer);
+        CREATE TABLE picking_line(id text PRIMARY KEY, order_id text, sku text, quantity integer);
+        CREATE TABLE picking_stock(location text, sku text, units integer, PRIMARY KEY(location,sku));
+        INSERT INTO picking_assignment VALUES ('a','X',7);
+        INSERT INTO picking_line VALUES ('first','a','part',1),('second','a','part',1);
+        INSERT INTO picking_stock VALUES ('X','part',2);
+    """)
+    order = dict(id="a", status="Packed", held=False, remaining=2, released=0, cancelledQuantity=0)
+    seed = dict(orders=[order], inventory=[], reservations=[])
+    path = "/locations/X/pick-list"
+    with serve(args, tmp, url, seed, artifact) as base:
+        expected = [dict(orderId="a", priority=7)]
+        assert send(base, "GET", path, 200) == expected
+        # Five contributing rows. Cross the old limit with unrelated orders.
+        sql("""
+            INSERT INTO cohesive.entities(root,key,route,body)
+            SELECT root,'other-'||i,route,jsonb_set(body,'{id}',to_jsonb('other-'||i))
+            FROM cohesive.entities CROSS JOIN generate_series(1,19996) i WHERE key='a';
+            ANALYZE cohesive.entities;
+        """)
+        assert send(base, "GET", path, 200) == expected
+        assert send(base, "GET", "/locations/Y/pick-list", 200) == []
+        sql("UPDATE picking_stock SET units=1")
+        assert send(base, "GET", path, 200) == []
+        # The final take 50 cannot truncate a required input or hide overflow.
+        sql("""
+            INSERT INTO picking_assignment
+            SELECT 'missing-'||i,'X',0 FROM generate_series(1,19996) i;
+            ANALYZE picking_assignment;
+        """)
+        assert send(base, "GET", path, 500) == {"code": "ExecutionFailed"}
+        assert send(base, "GET", "/locations/Y/pick-list", 200) == []
 
 
 def owner_lookup(sql):
@@ -824,7 +862,9 @@ if __name__ == "__main__":
         subprocess.run([args.bin.resolve() / "cohesive", "deployment", "Examples/Remainder.lean",
                         args.artifact], cwd=ROOT / "lean", check=True)
         advice(args, tmp)
-        picking(args, tmp)
+        ranked = picking(args, tmp)
+        with temporary_postgres("postgres:17-alpine") as (url, sql):
+            bounded_picking(args, tmp, url, sql, ranked)
         with temporary_postgres("postgres:17-alpine") as (url, sql):
             owner_lookup(sql)
             qualify("live_page_gate", url, args.artifact)

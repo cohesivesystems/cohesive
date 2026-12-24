@@ -488,15 +488,16 @@ def planImports (app : Application) (imports : List Import) : Except String (Lis
   if imports.any (fun i => i.mode matches .invoke _) &&
       imports.any (fun i => !(i.mode matches .invoke _)) then
     throw "cannot mix invoke with whole-row writes"
-  if fresh && imports.length != app.entities.length then throw "expected one import per entity"
   let mut plans : Array ImportPlan := #[]
   let mut layouts : Std.TreeMap String Shape := {}
   let mut enums : Std.TreeMap String EnumSchema := {}
   for m in app.entities do
     let .declared entity refs := m.root | throw "expected declared import root"
     let matchesRoot := imports.filter (·.entity.id == entity.id)
-    if matchesRoot.isEmpty && !fresh then continue
-    let [i] := matchesRoot | throw s!"{entity.id}: missing or duplicate import"
+    if matchesRoot.isEmpty then
+      if !fresh then continue
+      throw s!"{entity.id}: missing seed import. Each application entity needs a seed. External read-only sources belong in catalog and readTable, outside Application.entities."
+    let [i] := matchesRoot | throw s!"{entity.id}: duplicate import"
     -- Target contracts come from the application. An installed target
     -- can be absent from this document but never from the linked model.
     for ref in refs do
