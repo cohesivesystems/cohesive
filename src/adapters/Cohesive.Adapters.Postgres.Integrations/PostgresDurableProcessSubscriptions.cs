@@ -18,7 +18,26 @@ namespace Cohesive.Adapters.Postgres.Integrations;
 
 /// <summary>Latest admitted reaction for a subject, projected from the native checkpoint.</summary>
 public sealed record ProcessReactionStatus<TInput, TResult>(EmissionId Emission, TInput Input,
-    RequestContractReference? Pending, ExecutionTerminalOutcomeKind Terminal, TResult? Result);
+    RequestContractReference? Pending, ExecutionTerminalOutcomeKind Terminal, TResult? Result)
+{
+    /// <summary>True while cancellation is settling a request or reversing a confirmed receipt.</summary>
+    public bool Cancelling { get; init; }
+}
+
+/// <summary>Outcome of an authorized request to withdraw the current reaction.</summary>
+public enum ReactionCancellation
+{
+    /// <summary>No admitted event for this subject.</summary>
+    Missing,
+    /// <summary>The event or request differs, or the cancellation window closed.</summary>
+    Conflict,
+    /// <summary>Cancellation is durably requested but has not settled.</summary>
+    Pending,
+    /// <summary>The cancelled terminal is durable.</summary>
+    Cancelled,
+    /// <summary>Concurrent activity prevented confirmation. Retry the same event.</summary>
+    Retry
+}
 
 /// <summary>Read Process progress by subject without driving requests or moving the subscription cursor.</summary>
 public sealed class PostgresProcessMonitor<TInput, TResult>
@@ -27,11 +46,16 @@ public sealed class PostgresProcessMonitor<TInput, TResult>
     internal PostgresCommandStore Source => source;
     readonly string authority;
     readonly PostgresProcessDurableStore store;
+    readonly CompiledProcessPlan plan;
+    readonly DurableProcessRequests requests;
     readonly string owner = Guid.NewGuid().ToString("N");
 
-    internal PostgresProcessMonitor(PostgresCommandStore source, PostgresCommandStore.Subscriber binding)
+    internal PostgresProcessMonitor(PostgresCommandStore source, PostgresCommandStore.Subscriber binding,
+        CompiledProcessPlan plan, DurableProcessRequests requests)
     {
         this.source = source;
+        this.plan = plan;
+        this.requests = requests;
         authority = JsonSerializer.Serialize(new[] { source.CursorTable, binding.Name, source.BindingFingerprint(binding) });
         store = new(source.Database, new(authority));
     }
@@ -61,23 +85,84 @@ public sealed class PostgresProcessMonitor<TInput, TResult>
     /// <summary>Read the most recent admitted event. Returns null before the first admission.</summary>
     public async Task<ProcessReactionStatus<TInput, TResult>?> ReadAsync(OperationContext context, string subject)
     {
+        var id = await HeadAsync(context, subject).ConfigureAwait(false);
+        if (id is null) return null;
+        var checkpoint = await CheckpointAsync(context, id).ConfigureAwait(false);
+        var terminal = checkpoint.Continuation.Terminal;
+        var pending = checkpoint.DurableOperations.LastOrDefault(o => o.Status != DurableOperationStatus.Dispositioned);
+        var input = checkpoint.Start.Request.Input?.Value ?? throw new InvalidOperationException("Missing Process input.");
+        return new(new(id), input.Deserialize<TInput>()!, pending?.Request.Contract, terminal.Kind,
+            terminal.Detail?.Value?.Value is { } value ? value.Deserialize<TResult>() : default)
+        { Cancelling = checkpoint.Control.Mode == ProcessControlMode.Cancelling };
+    }
+
+    async Task<string?> HeadAsync(OperationContext context, string subject)
+    {
         ArgumentNullException.ThrowIfNull(context);
         ArgumentException.ThrowIfNullOrWhiteSpace(subject);
         await using var query = source.Database.CreateCommand(
             "SELECT emission FROM cohesive.subscription_process_heads WHERE authority=$1 AND subject=$2");
         query.Parameters.AddWithValue(authority);
         query.Parameters.AddWithValue(subject);
-        if (await query.ExecuteScalarAsync(context.CancellationToken).ConfigureAwait(false) is not string id) return null;
-        var checkpoint = (await store.LoadAsync(context, new(id)).ConfigureAwait(false))?.Checkpoint
-            ?? throw new InvalidOperationException("Missing subscription Process checkpoint.");
-        var terminal = checkpoint.Continuation.Terminal;
-        var pending = checkpoint.DurableOperations.LastOrDefault(o => o.Status != DurableOperationStatus.Dispositioned);
-        var input = checkpoint.Start.Request.Input?.Value ?? throw new InvalidOperationException("Missing Process input.");
-        return new(new(id), input.Deserialize<TInput>()!, pending?.Request.Contract, terminal.Kind,
-            terminal.Detail?.Value?.Value is { } value ? value.Deserialize<TResult>() : default);
+        return await query.ExecuteScalarAsync(context.CancellationToken).ConfigureAwait(false) as string;
     }
 
-    internal async Task<bool> DriveAsync(CompiledProcessPlan plan, DurableProcessRequests requests,
+    async Task<ProcessDurableCheckpoint> CheckpointAsync(OperationContext context, string id) =>
+        (await store.LoadAsync(context, new(id)).ConfigureAwait(false))?.Checkpoint
+        ?? throw new InvalidOperationException("Missing subscription Process checkpoint.");
+
+    /// <summary>Withdraw the current event only at the specified compensable request.
+    /// The host authorizes the actor first. Recovery continues in the subscription worker.</summary>
+    /// <param name="context">Physical operation and cancellation context.</param>
+    /// <param name="subject">Entity identity within this subscription partition.</param>
+    /// <param name="eventId">Exact publication identity observed by the operator.</param>
+    /// <param name="pending">The sole request at which withdrawal is allowed.</param>
+    /// <param name="actor">Authenticated operator identity.</param>
+    /// <param name="evidence">Reference to the authorizing policy decision.</param>
+    /// <returns>Whether the requested withdrawal is confirmed, refused, missing or uncertain.</returns>
+    public async Task<ReactionCancellation> CancelIfPendingAsync(OperationContext context, string subject,
+        string eventId, RequestContractReference pending, string actor, string evidence)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(eventId);
+        ArgumentException.ThrowIfNullOrWhiteSpace(actor);
+        ArgumentException.ThrowIfNullOrWhiteSpace(evidence);
+        ArgumentNullException.ThrowIfNull(pending);
+        var current = await HeadAsync(context, subject).ConfigureAwait(false);
+        if (current is null) return ReactionCancellation.Missing;
+        if (current != eventId) return ReactionCancellation.Conflict;
+        var instance = new ProcessInstanceId(eventId);
+        var checkpoint = await CheckpointAsync(context, eventId).ConfigureAwait(false);
+        if (checkpoint.Control.Mode == ProcessControlMode.Cancelled) return ReactionCancellation.Cancelled;
+        if (checkpoint.Control.Mode == ProcessControlMode.Cancelling) return ReactionCancellation.Pending;
+        if (checkpoint.Continuation.OutstandingRequests is not [var wait] || wait.Contract != pending ||
+            plan.GetNode(wait.Node) is not Cohesive.Processes.IR.RequestProcessNode request ||
+            !request.Outcomes.All(o => o.OnCancellation is not null))
+            return ReactionCancellation.Conflict;
+
+        var key = "cancel/" + eventId;
+        var provenance = plan.Document.Metadata.Provenance;
+        var command = new CancelProcessCommand(ProcessControlCommand.CurrentSchemaVersion,
+            new(new(key), new(key), instance, new(actor, source.AuthorityScope, evidence), context.UtcNow, provenance),
+            new(checkpoint.ContinuationIdentity, checkpoint.Control.Revision), new("subscription.cancel"));
+        var activation = new ProcessActivationContext(source.AuthorityScope, new(eventId),
+            new(InteractionDurabilityDemand.Durable, InteractionVisibilityDemand.AfterOriginCommit), provenance);
+        var decision = await Runtime(new(eventId)).CancelIfPendingAsync(context, plan, command, activation, wait)
+            .ConfigureAwait(false);
+        if (decision.Disposition is not (ProcessDurableRuntimeDisposition.Applied or ProcessDurableRuntimeDisposition.Replayed))
+            return ReactionCancellation.Retry;
+        return decision.Snapshot?.Checkpoint.Control.Mode switch
+        {
+            ProcessControlMode.Cancelling => ReactionCancellation.Pending,
+            ProcessControlMode.Cancelled => ReactionCancellation.Cancelled,
+            _ => ReactionCancellation.Retry
+        };
+    }
+
+    ProcessDurableRuntime Runtime(EmissionId emission) =>
+        new(store, RequestOnly.Instance, new(owner, TimeSpan.FromSeconds(2)),
+            requests.Bindings, operationAdapterResolver: requests.Adapters(emission));
+
+    internal async Task<bool> DriveAsync(
         string subject, long sequence, int ordinal, EmissionId emission, Func<ValueTask<(bool Ready, TInput Input)>> project, CancellationToken ct)
     {
         var context = OperationContext.Create(cancellationToken: ct);
@@ -93,8 +178,7 @@ public sealed class PostgresProcessMonitor<TInput, TResult>
             start = new(new(ProcessStartRequest.CurrentSchemaVersion, plan.DefinitionReference, control,
                 new(instance, new("attempt/1")), PortableValue.Concrete(plan.Definition.Input, ObservationValue.FromObject(input!))), now);
         }
-        var runtime = new ProcessDurableRuntime(store, RequestOnly.Instance, new(owner, TimeSpan.FromSeconds(2)),
-            requests.Bindings, operationAdapterResolver: requests.Adapters(emission));
+        var runtime = Runtime(emission);
         var initialized = await runtime.InitializeAsync(context, plan, start).ConfigureAwait(false);
         if (initialized.Disposition is not (ProcessDurableRuntimeDisposition.Applied or ProcessDurableRuntimeDisposition.Replayed))
             return false; // A competing admission may have won. Reload its exact start on redelivery.
@@ -113,7 +197,7 @@ public sealed class PostgresProcessMonitor<TInput, TResult>
         await head.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
         var run = await runtime.RunRequestsAsync(context, plan, start).ConfigureAwait(false);
         return run.Snapshot?.Checkpoint.Continuation.Terminal.Kind is
-            ExecutionTerminalOutcomeKind.Completed or ExecutionTerminalOutcomeKind.Failed;
+            ExecutionTerminalOutcomeKind.Completed or ExecutionTerminalOutcomeKind.Failed or ExecutionTerminalOutcomeKind.Cancelled;
     }
 
     sealed class RequestOnly : IProcessReferenceHost
@@ -159,7 +243,7 @@ public static partial class PostgresEventSubscriptions
         {
             var store = source(provider);
             Validate(store, subscription);
-            return new(store, binding);
+            return new(store, binding, reaction.Plan, reaction.Requests);
         });
         return services.AddSingleton<IHostedService>(provider =>
         {
@@ -175,7 +259,7 @@ public static partial class PostgresEventSubscriptions
                         var envelope = entry.Commit.Envelopes[i];
                         if (!subscription.TryRead(envelope, out var fact)) continue;
                         var id = envelope.Context.EmissionId;
-                        if (!await monitor.DriveAsync(reaction.Plan, reaction.Requests,
+                        if (!await monitor.DriveAsync(
                             entry.Commit.Entity.Entity.EntityId.Value, entry.Sequence, i, id,
                             () => project(id, fact, ct), ct).ConfigureAwait(false)) return false;
                     }

@@ -616,3 +616,13 @@ and is not atomic with either publication or Process initialization. Put
 event-time values in the event itself. After a start commits, replacement
 workers never re-read the row. The application remains responsible for
 access policy and keeping projection semantics stable for pending events.
+
+### Withdraw a pending reaction
+
+After authorizing the caller, use the keyed monitor's
+`CancelIfPendingAsync(context, subject, eventId, reserve.Request, actor, policyEvidence)`.
+The subscription checks the current subject and exact emission. The native runtime
+checks the observed request under the worker lease. A later step cannot be cancelled
+by the earlier request. The worker settles the outstanding outcome, unwinds confirmed
+receipts and acknowledges a cancelled terminal. Keep the original event ID on retry.
+A changed Process definition requires a distinct deployment or a drained migration.

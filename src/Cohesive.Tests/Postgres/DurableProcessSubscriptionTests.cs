@@ -55,9 +55,10 @@ internal sealed partial class React(Reactions actions) : ProcessModel<string, st
 {
     protected override async ProcessTask<string> Execute(ProcessContext process, string input)
     {
-        var scope = process.Scope("change", actions.Requests.Bindings, "manual").CompensateOnFailure();
+        var scope = process.Scope("change", actions.Requests.Bindings, "manual").CompensateOnFailure()
+            .CompensateOnCancellation("cancelled");
         var ticket = await scope.Effect(actions.Hold, input, compensate: actions.Undo, onRefused: "declined", id: new("hold"));
-        await scope.Effect(actions.Finish, ticket, onRefused: "compensated", id: new("finish"));
+        await scope.Finish(actions.Finish, ticket, onRefused: "compensated", id: new("finish"));
         return "done";
     }
 }
@@ -160,7 +161,11 @@ public sealed partial class AtomicPublicationTests
     public Task DurableProcessSubscriptionWaitsForSamePartitionThenReusesPersistedInput() =>
         VerifyReplacement(requiredEntity: true);
 
-    async Task VerifyReplacement(bool requiredEntity)
+    [PostgresRelationQueryCompilerTests.NativePostgresFact]
+    public Task DurableProcessSubscriptionWithdrawsOnlyTheObservedRequest() =>
+        VerifyReplacement(requiredEntity: false, withdraw: true);
+
+    async Task VerifyReplacement(bool requiredEntity, bool withdraw = false)
     {
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30));
         var ct = timeout.Token;
@@ -199,6 +204,7 @@ public sealed partial class AtomicPublicationTests
                 var error = Assert.Throws<InvalidOperationException>(() => host.GetRequiredService<IHostedService>());
                 Assert.Contains("exact entity", error.Message);
             }
+            var contracts = new Reactions(client);
             var projections = 0;
             var missed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
             var reads = 0;
@@ -245,7 +251,21 @@ public sealed partial class AtomicPublicationTests
                     await Sql($"INSERT INTO {schema}.orders VALUES ('target-3','local',true,0)");
                 }
                 await endpoint.Held.Task.WaitAsync(ct);
-                Assert.NotNull((await monitor.ReadAsync(context, "sku"))!.Pending);
+                var pending = (await monitor.ReadAsync(context, "sku"))!;
+                Assert.NotNull(pending.Pending);
+                if (withdraw)
+                {
+                    var id = pending.Emission.Value;
+                    Task<ReactionCancellation> Cancel(string subject, string emission, ActionProtocol step) =>
+                        monitor.CancelIfPendingAsync(context, subject, emission, step.Request, "alice", "console");
+                    Assert.Equal(ReactionCancellation.Missing, await Cancel("other", id, contracts.Hold));
+                    Assert.Equal(ReactionCancellation.Conflict, await Cancel("sku", "stale", contracts.Hold));
+                    Assert.Equal(ReactionCancellation.Conflict, await Cancel("sku", id, contracts.Finish));
+                    Assert.False((await monitor.ReadAsync(context, "sku"))!.Cancelling);
+                    Assert.Equal(ReactionCancellation.Pending, await Cancel("sku", id, contracts.Hold));
+                    Assert.True((await monitor.ReadAsync(context, "sku"))!.Cancelling);
+                    Assert.Equal(ReactionCancellation.Pending, await Cancel("sku", id, contracts.Hold));
+                }
             });
             if (requiredEntity)
                 await Sql($"DELETE FROM {schema}.orders WHERE id='target-3' AND tenant='local'");
@@ -259,6 +279,16 @@ public sealed partial class AtomicPublicationTests
                     status = await monitor.ReadAsync(context, "sku");
                 }
                 Assert.Equal("old", status.Input);
+                if (withdraw)
+                {
+                    Assert.Equal(ExecutionTerminalOutcomeKind.Cancelled, status.Terminal);
+                    Assert.False(status.Cancelling);
+                    var id = status.Emission.Value;
+                    Assert.Equal(ReactionCancellation.Cancelled, await monitor.CancelIfPendingAsync(
+                        context, "sku", id, contracts.Hold.Request, "alice", "console"));
+                    Assert.Equal([(id + "-hold", "old"), (id + "-undo", "ticket")], endpoint.Calls);
+                    return;
+                }
                 Assert.Equal("compensated", status.Result);
                 Assert.Equal(1, projections);
                 Assert.Equal(initialReads, reads);
