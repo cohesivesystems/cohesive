@@ -1061,3 +1061,52 @@ SetResources and SetAtomicProposals snapshot and replace their lists.
 Pass [] to clear. Settings survive withdrawal. Updates reallocate connected
 claims, including competitors on both sides of a resource move. Restore
 settings when rebuilding an execution.
+
+## Composing allocation strategies
+
+SetStrategy works on both CapacityAllocation and the ICapacityAllocation
+returned by AllocateByKey. It is independent of SetPolicy (order and minimum),
+demand, eligibility and shared resources.
+
+```csharp
+var strategy = AllocationStrategy<string>.Default
+    .FirstFeasible([["camera", "lens"], ["compact"]], required: true)
+    .FirstFeasible([["tripod"], ["stand"]])
+    .Require(keys => keys.Count <= 4);
+placement.SetStrategy("shop", strategy);
+```
+
+Each FirstFeasible captures an ordered list of nonempty sets. Members
+can overlap within one choice. At the first claimed member of the union
+in preference order, try sets in supplied order until one fits. Skip
+remaining members of that union. Separate choices must have disjoint
+domains. Unmentioned claims are tried individually. Required choices
+must succeed even if never reached. An empty outer list adds no rule.
+Require adds a final predicate. All predicates and the minimum must pass
+or all tentative awards are released. There is no backtracking.
+
+Explicit choices or a custom selector supersede standing SetAtomicProposals.
+The standing groups can still be updated. SetStrategy(owner,
+AllocationStrategy<string>.Default) restores the latest standing groups.
+Settings survive owner withdrawal. Restore them when rebuilding.
+
+For other policies, supply a deterministic synchronous C# function.
+
+```csharp
+placement.SetStrategy("shop", AllocationStrategy<string>.Custom(turn =>
+{
+    if (!turn.TryTake("camera", "lens")) return turn.TryTake("compact");
+    if (turn.Taken.Count < turn.Need) turn.TryTake("tripod");
+    return true;
+}));
+```
+
+The callback replaces selection. It can use turn.Keys in preference order
+and call TryTake with a key or array. Each attempt is atomic. Empty attempts,
+unclaimed, ineligible, previously awarded or unavailable keys and exceeding
+Need fail without consuming slots. Duplicates within an attempt count once.
+Returning false releases this owner's entire turn. The SDK still enforces
+minimums, resource accounting and connected-component reassignment.
+Use only the current turn and immutable captures. Replace the strategy
+when external inputs change. Do not retain the turn or reenter execution.
+A thrown callback invalidates the execution and requires a rebuild.
