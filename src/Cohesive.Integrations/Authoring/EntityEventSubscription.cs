@@ -23,6 +23,9 @@ public sealed class EntityEventSubscription<TEntity, TFact> where TEntity : notn
         new(ExprSemanticsCatalog.Default.Capabilities), "subscription.reference/v1");
     readonly ValueContract payload;
 
+    /// <summary>Logical feed when this subscription comes from a named change channel.</summary>
+    public string? Channel { get; internal init; }
+
     internal EntityEventSubscription(string name, EntityEvent<TEntity, TFact> fact)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(name);
@@ -36,6 +39,7 @@ public sealed class EntityEventSubscription<TEntity, TFact> where TEntity : notn
     EntityEventSubscription(EntityEventSubscription<TEntity, TFact> source)
     {
         Name = source.Name;
+        Channel = source.Channel;
         EntityId = source.EntityId;
         Contract = source.Contract;
         decode = source.decode;
@@ -200,7 +204,7 @@ public static class EntityEventSubscriptions
         where TEntity : notnull where TFact : notnull
     {
         ArgumentNullException.ThrowIfNull(preview);
-        return new(name, preview.Event);
+        return new(name, preview.Event) { Channel = (preview as EventChannel<TEntity, TInput, TOutcome, TFact>)?.Name };
     }
 
     /// <summary>Subscribe to the exact event across commands and future producer revisions on this entity.</summary>

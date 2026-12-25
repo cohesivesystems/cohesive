@@ -26,9 +26,9 @@ public sealed class WebhookPolicy<TEntity, TFact> where TEntity : notnull where 
     {
         ArgumentNullException.ThrowIfNull(fact);
         ArgumentNullException.ThrowIfNull(targets);
-        Source = new(name, fact);
         this.fact = fact;
         var routes = targets.ToArray();
+        Source = new(name, fact) { Channel = routes.FirstOrDefault().Subscription?.Channel };
         var names = new HashSet<string>(StringComparer.Ordinal);
         foreach (var (subscription, destination) in routes)
         {
@@ -36,7 +36,7 @@ public sealed class WebhookPolicy<TEntity, TFact> where TEntity : notnull where 
             WebhookDelivery.ValidateDestination(destination);
             if (destination.Query.Length != 0)
                 throw new ArgumentException("Retained webhook destinations must omit query strings.", nameof(targets));
-            if (subscription.EntityId != Source.EntityId || subscription.Contract != Source.Contract ||
+            if (subscription.Channel != Source.Channel || subscription.EntityId != Source.EntityId || subscription.Contract != Source.Contract ||
                 subscription.StartAfter is not null || !names.Add(subscription.Name))
                 throw new ArgumentException("A policy needs distinct live recipients of the declared event.", nameof(targets));
         }

@@ -5,6 +5,7 @@ on:
       - 'eng/examples/load-search/**'
       - 'src/Cohesive/**'
       - 'src/Cohesive.Relations/**'
+      - 'src/Cohesive.Storage/Materialization/**'
       - 'src/Cohesive.Tests/**'
       - 'src/Cohesive.Relations.Tests/**'
       - 'src/adapters/Cohesive.Adapters.Postgres/**'

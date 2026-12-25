@@ -14,6 +14,12 @@ public static class ProcessExecutionDiagnosticCodes
     /// <summary>An atomic command aborted on an unhandled transition refusal.</summary>
     public const string AtomicTransitionRejected = "processes.atomic.transitionRejected";
 
+    /// <summary>A required reaction could not be admitted in the originating transaction.</summary>
+    public const string AtomicAdmissionRejected = "processes.atomic.admissionRejected";
+
+    /// <summary>No subject exists in the admitted partition.</summary>
+    public const string AtomicSubjectMissing = "processes.atomic.subjectMissing";
+
     /// <summary>An atomic read requiring one row observed zero or multiple rows.</summary>
     public const string AtomicCardinalityMismatch = "processes.atomic.cardinalityMismatch";
 

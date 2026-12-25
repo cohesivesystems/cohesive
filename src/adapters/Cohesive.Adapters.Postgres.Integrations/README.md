@@ -220,6 +220,36 @@ any network attempt. Keep the checkpoint intact during repair. Stop older
 workers before switching versions. Legacy null checkpoints resume at the
 first account and require all earlier refusals to remain available.
 
+### Checkpointing provider prices
+
+For a mix of quoted and ordinary deliveries, use
+`routes.Bind(effect, fallback, quotes, accepted, exhausted, noOffer)`.
+Use `PinForQuotes` at admission for work requiring price comparison.
+Declare the observation contract alongside the existing request.
+Set the delivery request timeout above the shared quote window.
+The same fenced progress column stores the chosen offers and any subsequent
+refusals. No extra table or worker is needed. Keep retained provider bindings
+available across upgrades. Protect stored prices like other business data.
+
+### Durable provider limits
+
+Create a `PostgresProviderSpendLedger` with the primary data source and await
+`ledger.MigrateAsync(ct)` before starting delivery. Pass it to
+[ProviderAdmission](../../Cohesive.Integrations/README.md#bound-priced-delivery-by-account).
+The ledger serializes new charges against one current balance per resource.
+It retains one debit per resource and wire key across periods and restarts.
+No connection is held during provider I/O. A refusal credits only its own
+period and can be replayed. Keep the debit table private and retain rows for
+the entire retry horizon. There is no automatic pruning.
+
+Quota and spend are shared through PostgreSQL. Concurrency is per admission
+instance. If running several hosts, divide the concurrency budget among them
+or use a single active host. This does not bound server work after a disconnect.
+Deferred claims use the existing retry schedule. Set MaximumRetryDelay to a
+bounded value at least as large as RetryAfter when prompt refill matters.
+A stale clock cannot reopen an old period. An incompatible policy or changed
+price raises an error and can park the affected delivery.
+
 ### Delivery preflight
 
 Use `RequireAll` inside `DeliverFrom` when one worker owns every request in an integration.
@@ -616,3 +646,85 @@ and is not atomic with either publication or Process initialization. Put
 event-time values in the event itself. After a start commits, replacement
 workers never re-read the row. The application remains responsible for
 access policy and keeping projection semantics stable for pending events.
+
+### Withdraw a pending reaction
+
+After authorizing the caller, use the keyed monitor's
+`CancelIfPendingAsync(context, subject, eventId, reserve.Request, actor, policyEvidence)`.
+The subscription checks the current subject and exact emission. The native runtime
+checks the observed request under the worker lease. A later step cannot be cancelled
+by the earlier request. The worker settles the outstanding outcome, unwinds confirmed
+receipts and acknowledges a cancelled terminal. Keep the original event ID on retry.
+A changed Process definition requires a distinct deployment or a drained migration.
+
+### Reserve the subject at publication
+
+A monitor can still report the previous success between a new source commit
+and the reader's first durable start. For a move that must exclude another
+move during this interval, use the same declaration on both sides.
+
+```csharp
+var policy = Reaction.Exclusive(routes,
+    (Move move, Route r) => move.Account == r.Account && move.To == r.Destination,
+    releaseOn: "Transferred");
+var transfer = moves.Subscribe("stock-transfer").StartDurable(process, gateway.Requests,
+    admission: policy, input: (id, move, route) => new Transfer(move.OrderId, route.Provider));
+
+bindings.PublishChanges(orders, moves, "local", required: transfer);
+services.AddPostgresDurableProcessSubscription(transfer, _ => storage.Publications(moves));
+var assign = storage.PrepareAtomic(moves.Transition, edit => edit.Id,
+    new("shop", "local"), authorize, TimeSpan.FromSeconds(5));
+```
+
+The last line derives a regular Process through `ServiceMutation.Apply`.
+The PostgreSQL binding locks and authorizes the mapped subject. A change
+passing the event filter must match a route. The adapter then inserts
+its emission ID under the subscription authority and publishing
+subject. The claim, source write and outbox entry commit together.
+`IsAdmissionRejected` means the entire command rolled back. A missing row
+sets `IsSubjectMissing`. Owner-only edits that emit nothing need no claim.
+
+The committed outbox entry is the durable intent. Process initialization,
+any declared input read and provider calls still happen asynchronously.
+The worker resolves the event against the retained route table for its
+publication interval. The binding pins the symbolic join and release result.
+Changing route data creates a new edition. Quiesce the old publishers before
+rotating settings. A different join requires migration. Use event fields
+for values needed at publication time. The worker releases only the matching
+emission after
+durable completion with the configured value, before acknowledging the
+event. Failure, cancellation and other outcomes retain the claim for
+explicit intervention. Recovery can repeat a release safely.
+
+This profile supports one required reaction on a single publishing
+transition per event and partition. Initialize its reader before accepting
+writes. The release value participates in the consumer binding fingerprint.
+Start with a new subscription before the first event. To upgrade an existing
+consumer, quiesce writers, drain or reconcile outstanding work and provision
+a new subscription identity. There is no automatic import of old claims.
+All publishers must use the same registration. Raw writes bypass this policy.
+
+### Select one provider for a required reaction
+
+Use a named channel from the final transition and a finite provider catalog.
+The same policy explains a proposed event and compiles the admission table.
+
+```csharp
+var moves = assignment.Channel<SiteChanged>("site-changes");
+var routing = new ProviderRouting<SiteChanged>(e => e.Account, e => e.To,
+    profiles: [new("buyer", ["cold"], "express")],
+    pools: [new("east", [new("standard", ["cold"], "stock"), new("express", [], "stock")])]);
+var transfer = moves.Subscribe("stock-transfer").StartDurable(process, gateway.Requests,
+    admission: routing.Exclusive(releaseOn: "Transferred"),
+    input: (id, move, route) => new Transfer(move.OrderId, route.Provider));
+bindings.UsePostgresOutbox(orders, moves, "local", required: transfer);
+services.AddPostgresDurableProcessSubscription(transfer, _ => storage.Publications(moves));
+```
+
+For a buyer moving east, `routing.Choose(proposal.Fact)` reports that
+express lacks cold service. The first eligible account in pool order wins
+unless an eligible preferred provider exists. Missing keys or no winner
+deny the transfer. Compilation visits every profile and pool pair once
+and retains the winners. Use explicit sparse `Reaction.Exclusive` rows for
+large sparse catalogs. Neither form retries a different account after an
+uncertain request. The retained winner includes the connection name.

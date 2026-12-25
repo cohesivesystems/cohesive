@@ -15,6 +15,9 @@ public abstract record ProviderFallbackStep<T>
 {
     private ProviderFallbackStep() { }
 
+    /// <summary>Capacity is unavailable. Retain the existing checkpoint and retry later.</summary>
+    public sealed record Deferred : ProviderFallbackStep<T>;
+
     /// <summary>A validated refusal selected another Request node.</summary>
     /// <param name="Checkpoint">Opaque durable state for this exact key, graph and ordered destinations.</param>
     public sealed record Continue(string Checkpoint) : ProviderFallbackStep<T>;
@@ -95,14 +98,24 @@ public sealed class RequestProviderFallback<TInput,TResult,TFailure>
     /// <exception cref="JsonException">A reply is invalid or fails the refusal test.</exception>
     /// <exception cref="HttpRequestException">An unresolved response or transport failure requires retry.</exception>
     /// <exception cref="OperationCanceledException">This attempt was cancelled.</exception>
-    public async Task<ProviderFallbackStep<ProviderDecision<RoutedReceipt<TResult>,TFailure>>> AdvanceAsync(
+    public Task<ProviderFallbackStep<ProviderDecision<RoutedReceipt<TResult>,TFailure>>> AdvanceAsync(
         string identity, TInput input, string? checkpoint, CancellationToken cancellationToken = default)
+        => AdvanceCoreAsync(identity, input, checkpoint, null, null, cancellationToken);
+
+    internal async Task<ProviderFallbackStep<ProviderDecision<RoutedReceipt<TResult>,TFailure>>> AdvanceCoreAsync(
+        string identity, TInput input, string? checkpoint, ProviderAdmission? admission,
+        IReadOnlyDictionary<RequestDestination,long>? prices, CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
         var (accounts, key) = Parse(identity);
         var plan = process.Prepare(accounts);
         var position = process.Resume(plan, identity, checkpoint);
-        var pinned = plan.Destinations[position.Current.Id].Pin(key);
+        var destination = plan.Destinations[position.Current.Id];
+        var pinned = destination.Pin(key);
+        using var attempt = admission == null ? null : await admission.EnterAsync(
+            destination, key, prices![destination], cancellationToken).ConfigureAwait(false);
+        if (admission != null && attempt == null)
+            return new ProviderFallbackStep<ProviderDecision<RoutedReceipt<TResult>,TFailure>>.Deferred();
         var decision = await providers.ExecuteAsync(pinned, input, cancellationToken).ConfigureAwait(false);
         if (decision is ProviderDecision<TResult,TFailure>.Accepted success)
         {
@@ -113,6 +126,7 @@ public sealed class RequestProviderFallback<TInput,TResult,TFailure>
         if (decision is not ProviderDecision<TResult,TFailure>.Rejected refusal ||
             !confirmsNonAcceptance(key, refusal.Reason))
             throw new JsonException("Expected an irrevocable refusal of the submitted key.");
+        if (attempt != null) await attempt.RefuseAsync(cancellationToken).ConfigureAwait(false);
         var next = process.Settle(position, identity, accepted: false);
         return next is null
             ? new ProviderFallbackStep<ProviderDecision<RoutedReceipt<TResult>,TFailure>>.Complete(
@@ -120,7 +134,7 @@ public sealed class RequestProviderFallback<TInput,TResult,TFailure>
             : new ProviderFallbackStep<ProviderDecision<RoutedReceipt<TResult>,TFailure>>.Continue(next);
     }
 
-    static (RequestDestination[] Accounts, string Key) Parse(string identity)
+    internal static (RequestDestination[] Accounts, string Key) Parse(string identity)
     {
         ArgumentNullException.ThrowIfNull(identity);
         if (identity.StartsWith("route1:", StringComparison.Ordinal))

@@ -773,6 +773,31 @@ need direct control of the graph. The earlier `{ input ShapeName returns
 ResultName ... }` form still expands to a typed workflow with the binder
 `input`. Both forms produce the same portable control flow.
 
+### Check a workflow while editing
+
+Declare the workflow type before writing the body. Lean uses the input
+schema to resolve selectors like `order.orderId` and the result enum to
+check exits. When a binder is mistyped, the error keeps its original name,
+for example `[workflow.field] In 'line.quantity', field 'quantity' has type integer, expected text`.
+
+Check the transaction rules directly, then check links against the
+application or its deployment. These checks need neither Z3 nor a database.
+
+```lean
+import Examples.Remainder
+
+#eval IO.ofExcept Remainder.cancelRemainder.checkScopes
+#eval IO.ofExcept Remainder.deployment.checkLinks
+```
+
+For tools, `workflow.validateScopes` returns `Except Workflow.ScopeDiagnostic Unit`.
+Use `span?` to highlight the failing statement and `source` to navigate to
+the workflow declaration. The range uses one-based lines and columns with
+an exclusive end. Declaration-wide rules leave `span?` empty.
+The [transaction guide](design/Transactions.md#diagnosing-a-workflow) explains
+branch paths, validation order and the difference between a scope error
+and an infrastructure mismatch.
+
 ### Inspect process capabilities
 
 Use `#eval store.checkLinks` for fast feedback without Z3. To inspect a

@@ -176,6 +176,7 @@ public sealed class PostgresQueryReader<TInput, TResult> : IRelationQueryReader<
         PostgresQueryRowsReader Rows, PostgresNestedProjection<TResult>? Projection,
         PostgresArrayProjection<TResult>? ArrayProjection);
 
+    internal PostgresPersistenceRegistration Registration => prepared.Registration;
     readonly Prepared prepared;
     readonly bool requireCompiled;
     PostgresQueryRowsReader rows => prepared.Rows;

@@ -13,8 +13,8 @@ namespace Cohesive.Adapters.Postgres;
 public sealed record PerInputIndexStatus(int Active, int? Building, long Completed, int PagesPerSecond);
 
 /// <summary>Hosts a per-input publication with a PostgreSQL transactional change feed and a generation-aware target.
-/// Configure each source as watched or fixed for this workload. Capture uses direct keys or a relation-derived inner join to a fixed parent in the writer transaction.</summary>
-public sealed class PostgresPerInputIndex<TResult> : BackgroundService
+/// Configure each source as watched or fixed for this workload. Capture supports direct keys, inferred fixed joins and explicit mutable lookups.</summary>
+public sealed partial class PostgresPerInputIndex<TResult> : BackgroundService
 {
     readonly NpgsqlDataSource db;
     readonly PerInputIndexBinding<string, TResult> binding;
@@ -48,7 +48,7 @@ public sealed class PostgresPerInputIndex<TResult> : BackgroundService
         if (this.idleInterval <= TimeSpan.Zero) throw new ArgumentOutOfRangeException(nameof(idleInterval));
         // One exclusive namespace per physical target in this database. Definition drift is checked inside it.
         var hash = SHA256.HashData(Encoding.UTF8.GetBytes(binding.Target.Id.Value));
-        schema = "cpi_" + Convert.ToHexStringLower(hash.AsSpan(0, 16));
+        schema = PostgresPublicationInspection.Schema(hash);
         lease = System.Buffers.Binary.BinaryPrimitives.ReadInt64BigEndian(hash);
     }
 
@@ -86,7 +86,8 @@ public sealed class PostgresPerInputIndex<TResult> : BackgroundService
         string column = keyColumn ?? JsonNamingPolicy.SnakeCaseLower.ConvertName(member);
         var dialect = PostgresSqlDialect.Instance;
         var physical = table.ToSql(dialect);
-        Register<TSource>(new(physical, new SqlQualifiedTable(column).ToSql(dialect)));
+        Register<TSource>(new(physical, QuoteColumn(column)));
+        directColumns.Add(binding.Source<TSource>().ToString(), column);
         return this;
     }
 
@@ -118,7 +119,7 @@ public sealed class PostgresPerInputIndex<TResult> : BackgroundService
     void Register<TSource>(Feed? feed) where TSource : class
     {
         if (configured) throw new InvalidOperationException("The running publication's source bindings are frozen.");
-        if (feed != null && sources.Values.Any(s => s?.Table == feed.Table))
+        if (feed != null && Registered(feed.Table))
             throw new ArgumentException("Each physical change table must be bound once.");
         if (!sources.TryAdd(binding.Source<TSource>().ToString(), feed))
             throw new ArgumentException($"Duplicate source policy for {typeof(TSource)}.");
@@ -138,24 +139,29 @@ public sealed class PostgresPerInputIndex<TResult> : BackgroundService
     /// <summary>Idempotently install capture, validate retained configuration and finish first publication unless on demand.</summary>
     public async Task InitializeAsync(CancellationToken ct = default)
     {
-        if (sources.Count != binding.SourceCount || sources.Values.All(s => s is null))
+        if (sources.Count != binding.SourceCount || (mapped.Count == 0 && sources.Values.All(s => s is null)))
             throw new InvalidOperationException("Bind every query source as watched or fixed, with at least one watched source.");
-        foreach (var source in sources.Values)
-            if (source?.Lookup is { } parent && sources[parent.Shape] != null)
-                throw new InvalidOperationException("A joined capture requires a fixed lookup parent.");
         configured = true;
-        var config = JsonSerializer.Serialize(new { id = binding.Id.Value, binding.Fingerprint,
-            sources = sources.Select(x => new { shape = x.Key, table = x.Value?.Table, column = x.Value?.Column }) });
-        if (sources.Values.Any(s => s?.Lookup != null))
-            config = JsonSerializer.Serialize(new { directConfiguration = config, joinedSources = sources.Values.Where(s => s?.Lookup != null) });
-        if (OnDemand)
-            config = JsonSerializer.Serialize(new { definition = config, onDemand = true });
         await using (var conn = await db.OpenConnectionAsync(ct))
         await using (var tx = await conn.BeginTransactionAsync(ct))
         {
             await using var admission = new NpgsqlCommand("SELECT pg_advisory_xact_lock($1)", conn, tx);
             admission.Parameters.AddWithValue(lease);
             await admission.ExecuteNonQueryAsync(ct);
+            var definitions = mapped.Count == 0 ? null : await ResolveMapped(tx, ct);
+            foreach (var source in sources.Values)
+                if (source?.Lookup is { } parent && sources[parent.Shape] != null)
+                    throw new InvalidOperationException("A joined capture requires a fixed lookup parent.");
+            var config = JsonSerializer.Serialize(new { id = binding.Id.Value, binding.Fingerprint,
+                sources = sources.Select(x => new { shape = x.Key, table = x.Value?.Table, column = x.Value?.Column }) });
+            if (sources.Values.Any(s => s?.Lookup != null))
+                config = JsonSerializer.Serialize(new { directConfiguration = config, joinedSources = sources.Values.Where(s => s?.Lookup != null) });
+            if (mutable.Count != 0)
+                config = JsonSerializer.Serialize(new { definition = config, mutable });
+            if (OnDemand)
+                config = JsonSerializer.Serialize(new { definition = config, onDemand = true });
+            if (definitions != null)
+                config = JsonSerializer.Serialize(new { definition = config, mapped, definitions });
             await using var ddl = new NpgsqlCommand($"""
                 CREATE SCHEMA IF NOT EXISTS {schema};
                 CREATE TABLE IF NOT EXISTS {schema}.control (
@@ -171,9 +177,37 @@ public sealed class PostgresPerInputIndex<TResult> : BackgroundService
             var pinned = await inspect.ExecuteScalarAsync(ct) as string;
             if (pinned != null && pinned != config)
                 throw new InvalidOperationException("Retained index definition or physical source bindings differ.");
+            if (publishObserved is not null)
+            {
+                await using var extend = new NpgsqlCommand($"""
+                    DO $upgrade$
+                    BEGIN
+                        -- Even ADD COLUMN IF NOT EXISTS needs ACCESS EXCLUSIVE on the trigger queue.
+                        IF (SELECT count(*) FROM pg_catalog.pg_attribute
+                            WHERE attrelid='{schema}.dirty'::regclass AND NOT attisdropped
+                              AND attname IN ('failed_source','failures')) < 2 THEN
+                            ALTER TABLE {schema}.dirty ADD COLUMN IF NOT EXISTS failed_source text,
+                                ADD COLUMN IF NOT EXISTS failures integer NOT NULL DEFAULT 0;
+                        END IF;
+                    END $upgrade$;
+                    """, conn, tx);
+                await extend.ExecuteNonQueryAsync(ct);
+            }
             var sequence = 0;
-            foreach (var feed in sources.Values.OfType<Feed>())
-                await InstallTrigger(conn, tx, feed, sequence++, createTriggers: pinned == null, ct);
+            var lookup = 0;
+            foreach (var (shape, feed) in sources)
+            {
+                if (feed == null) continue;
+                if (!mutable.TryGetValue(shape, out var route))
+                {
+                    await InstallTrigger(conn, tx, shape, feed, sequence++, pinned == null, ct);
+                    continue;
+                }
+                await InstallMutable(conn, tx, route, lookup, pinned == null, ct);
+                foreach (var table in route.Tables)
+                    await InstallTrigger(conn, tx, shape, feed with { Table = table }, sequence++, pinned == null, ct, lookup);
+                lookup++;
+            }
             if (pinned == null)
             {
                 await using var insert = new NpgsqlCommand($"""
@@ -185,6 +219,7 @@ public sealed class PostgresPerInputIndex<TResult> : BackgroundService
                 await insert.ExecuteNonQueryAsync(ct);
                 if (!OnDemand) await StartGeneration(conn, 1, ct);
             }
+            await InstallContext(tx, lookup, ct);
             await tx.CommitAsync(ct);
         }
         initialized = true;
@@ -192,7 +227,7 @@ public sealed class PostgresPerInputIndex<TResult> : BackgroundService
         while ((await StatusAsync(ct)).Active == 0) await RunOnceAsync(ct);
     }
 
-    async Task InstallTrigger(NpgsqlConnection conn, NpgsqlTransaction tx, Feed feed, int number, bool createTriggers, CancellationToken ct)
+    async Task InstallTrigger(NpgsqlConnection conn, NpgsqlTransaction tx, string shape, Feed feed, int number, bool createTriggers, CancellationToken ct, int? lookup = null)
     {
         var (table, column, parent) = feed;
         string Keys(string image) => parent == null
@@ -203,11 +238,16 @@ public sealed class PostgresPerInputIndex<TResult> : BackgroundService
         await using var check = new NpgsqlCommand($"{allKeys} LIMIT 0", conn, tx);
         await using (var reader = await check.ExecuteReaderAsync(ct))
             if (reader.GetFieldType(0) != typeof(string)) throw new ArgumentException("A watched index key must be a text column.");
-        string Enqueue(string keys) => $"INSERT INTO {schema}.dirty SELECT DISTINCT page COLLATE \"C\",statement_timestamp() FROM ({keys}) k "
+        var extra = contextPrefix == null ? "" : ",captured";
+        string Enqueue(string keys) => lookup.HasValue
+            ? $"INSERT INTO {schema}.pending_{lookup}(key{ExtraColumn}) SELECT DISTINCT page COLLATE \"C\"{extra} FROM ({keys}) k"
+            : $"INSERT INTO {schema}.dirty(key,queued{ExtraColumn}) SELECT DISTINCT page COLLATE \"C\",statement_timestamp(){extra} FROM ({keys}) k "
             + (parent == null ? "" : "WHERE page IS NOT NULL ")
-            + "ORDER BY 1 ON CONFLICT (key) DO UPDATE SET key=excluded.key";
+            + $"ORDER BY 1 ON CONFLICT (key) DO UPDATE SET {MergeEdit}";
         var body = $"""
+            {(contextPrefix == null ? "" : "DECLARE captured jsonb; trace_id text; version_id text; edit_started timestamptz;")}
             BEGIN
+                {CaptureEdit(shape)}
                 IF TG_OP = 'TRUNCATE' THEN
                     {Enqueue(allKeys)};
                 ELSIF TG_OP = 'UPDATE' THEN
@@ -239,6 +279,8 @@ public sealed class PostgresPerInputIndex<TResult> : BackgroundService
             {enrollment}
             """, conn, tx);
         await cmd.ExecuteNonQueryAsync(ct);
+        if (mutable.Count != 0)
+            await VerifyCapture(conn, tx, table, number, ct);
     }
 
     async Task StartGeneration(NpgsqlConnection conn, int generation, CancellationToken ct)
@@ -311,7 +353,7 @@ public sealed class PostgresPerInputIndex<TResult> : BackgroundService
             }
             catch (Exception error) when (!ct.IsCancellationRequested && retryWhen?.Invoke(error) == true)
             {
-                // The failed step rolled back its claims. Retry against the same durable generation.
+                // The failed step retained its work. Retry against the same durable generation.
                 await Task.Delay(retryDelay, ct);
             }
         }
@@ -322,6 +364,16 @@ public sealed class PostgresPerInputIndex<TResult> : BackgroundService
     public async Task<bool> RunOnceAsync(CancellationToken ct = default)
     {
         await using var conn = await db.OpenConnectionAsync(ct);
+        var step = await RunStepAsync(conn, baselineOnly: false, ct);
+        // A busy live queue must still give the rebuild its turn. Recheck the generation,
+        // rate and pause state under the control lock after committing the receipt.
+        if (step.BaselineDue)
+            await RunStepAsync(conn, baselineOnly: true, ct);
+        return step.Worked;
+    }
+
+    async Task<(bool Worked, bool BaselineDue)> RunStepAsync(NpgsqlConnection conn, bool baselineOnly, CancellationToken ct)
+    {
         await using var tx = await conn.BeginTransactionAsync(ct);
         await using var state = new NpgsqlCommand($"SELECT active,building,active=0 OR (rate>0 AND due<=clock_timestamp()),promoting,preparing FROM {schema}.control FOR UPDATE", conn, tx);
         int active;
@@ -336,26 +388,40 @@ public sealed class PostgresPerInputIndex<TResult> : BackgroundService
             promoting = r.GetBoolean(3);
             preparing = r.GetBoolean(4);
         }
-        if (active == 0 && building is null) return false;
+        if (active == 0 && building is null) return default;
+        if (baselineOnly && (preparing || !due || building is null)) return default;
         if (preparing)
         {
             await StartGeneration(conn, building ?? throw new InvalidOperationException("Missing generation to prepare."), ct);
             await Execute($"UPDATE {schema}.control SET preparing=false");
             await tx.CommitAsync(ct);
-            return true;
+            return (true, false);
         }
 
         // Lock a dirty row before reading the source. Concurrent writers must re-enqueue after deletion.
         // The trigger upsert also takes a row lock, so a writer cannot slip an uncommitted change past the claim.
-        var live = await Claim("dirty", "queued,key");
+        var resolved = !baselineOnly && mutable.Count > 0 && await ResolveMutable(conn, tx, ct);
+        var observe = !baselineOnly && active != 0 ? publishObserved : null;
+        var observed = observe is null ? null : await LockObserved(tx, ct);
+        var live = baselineOnly ? null : observe is null ? await Claim("dirty", "queued,key") : observed?.Key;
         if (live is not null)
         {
             using var permit = await admission.AcquireAsync(resource, MaterializationIndexSyncWorkloadKind.Realtime, limits, ct);
-            var result = await binding.Reader.ReadAsync(live, ct);
-            if (active != 0) await binding.Target.ReplaceAsync(Generation(active), live, result, ct);
-            if (building.HasValue) await binding.Target.ReplaceAsync(Generation(building.Value), live, result, ct);
+            if (observe is not null)
+                await observe(tx, observed!, Generation(active), building, ct);
+            else
+            {
+                var result = await binding.Reader.ReadAsync(live, ct);
+                if (active != 0) await binding.Target.ReplaceAsync(Generation(active), live, result, ct);
+                if (building.HasValue) await binding.Target.ReplaceAsync(Generation(building.Value), live, result, ct);
+            }
         }
-        var worked = live is not null;
+        if (observe is not null && live is not null)
+        {
+            await tx.CommitAsync(ct);
+            return (true, building.HasValue && due);
+        }
+        var worked = resolved || live is not null;
         if (building is int next && due)
         {
             if (await Claim("baseline", "key") is string key)
@@ -365,12 +431,14 @@ public sealed class PostgresPerInputIndex<TResult> : BackgroundService
                 await binding.Target.ReplaceAsync(Generation(next), key, result, ct);
                 await Execute($"UPDATE {schema}.control SET completed=completed+1,due=clock_timestamp()+interval '1 second'/greatest(rate,1)");
             }
-            else if (live is null)
+            else if (!worked && !baselineOnly)
             {
                 // Prevent source commits between the final queue check and alias exchange. One lock order for all publications.
-                var tables = sources.Values.OfType<Feed>().Select(f => f.Table).Order(StringComparer.Ordinal);
+                var tables = WatchedTables();
                 await Execute($"LOCK TABLE {string.Join(",", tables)} IN SHARE MODE");
-                await using var pending = new NpgsqlCommand($"SELECT EXISTS(SELECT FROM {schema}.dirty)", conn, tx);
+                var lookups = string.Concat(Enumerable.Range(0, mutable.Count)
+                    .Select(i => $" OR EXISTS(SELECT FROM {schema}.pending_{i})"));
+                await using var pending = new NpgsqlCommand($"SELECT EXISTS(SELECT FROM {schema}.dirty){lookups}", conn, tx);
                 if (await pending.ExecuteScalarAsync(ct) is false)
                 {
                     if (!promoting)
@@ -388,7 +456,7 @@ public sealed class PostgresPerInputIndex<TResult> : BackgroundService
             worked = true;
         }
         await tx.CommitAsync(ct);
-        return worked;
+        return (worked, false);
 
         async Task<string?> Claim(string table, string order)
         {

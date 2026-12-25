@@ -1180,9 +1180,10 @@ Declare the watched field and event on the transition. The expression
 reads the original and final values, including any normalization.
 
 ```csharp
-var move = assign.WhenChanged(
+var assignment = assign.EmitWhenChanged(
     order => order.Site, orders.Event<SiteChanged>(),
     (before, after) => new SiteChanged(before.Site, after.Site));
+var move = assignment.Channel<SiteChanged>("site-changes");
 var regional = move.Subscribe("regional").WhereEquals(e => e.To, configuredSite);
 var (result, change) = move.Execute(order, edit, new("review"));
 var wouldMatch = regional.MatchesPreview(change);
@@ -1198,22 +1199,31 @@ For PostgreSQL, register the change after mapping the entity, then call
 `PostgresSchemaInitialization.CreateIfMissing` to provision a new log.
 
 ```csharp
-storage.PublishChanges(orders, move, tenant);
+storage.UsePostgresOutbox(orders, move, tenant);
 ```
 
-Use `await process.Transition(move.Transition, edit.Id, edit)` in the
+Use `await process.Transition(assignment, edit.Id, edit)` in the
 sequential atomic Process. Each accepted step that changes the field
 stages one event. A later failure rolls back every write and event.
 After commit, `persistence.Publications(move)` exposes the command store
 for history and subscription readers, including the same regional filter.
 Delivery requires a separately configured consumer.
 
-Register one change per transition with one authority and partition per
-binding. This targets updates of existing rows through that Process binding.
-Raw writes and unrelated transitions bypass the rule. The projection does
-not change the underlying transition identity. Keep the preview-only
-`OfflineTransition.Prepare(assign).WhenChanged(...)` form for experiments
-that never need publication. For an existing emitting command, inspect
+Chain `EmitWhenChanged` once per event identity. The returned transition
+retains its CLR type. The event contract, field and projection participate
+in its canonical fingerprint. Select each feed on the final transition.
+Supply the event ID when two facts share a payload type. Each named feed
+has a dedicated retained log with independent per-subject subscriber
+progress. Keep channel names stable. Changing a name, including moving
+from an unnamed log, creates a separate history and requires an explicit
+cutover if the old log contains work.
+
+Prepare a sequential atomic Process on existing rows with all feeds
+bound to the same authority and partition. Raw writes and unrelated
+transitions bypass the rule. The older `assign.WhenChanged(...)` form
+attaches one external projection to an unchanged transition reference
+and retains its original unnamed log through `PublishChanges`.
+For an existing emitting command, inspect
 its staged emissions directly.
 
 ### Fall back only after an irrevocable refusal
@@ -1270,6 +1280,68 @@ and path of refused nodes. It does not authenticate operator edits or persist
 the original response bodies. A crash before saving a refusal still requires
 the refusing account to replay it. The convenience `ExecuteAsync` keeps
 progress only for the lifetime of the call and starts over on each retry.
+
+### Compare read-only offers before reserving
+
+Use a separate single-attempt observation contract for providers that can
+price the same request without committing it. Bind each exact account.
+The application defines comparable units and checks response correlation.
+
+```csharp
+var quotes = new ProviderQuoteRound<Intent, Estimate>(
+    TimeSpan.FromMilliseconds(650),
+    (input, offer) => offer.Id == input.Id && offer.Cents > 0 ? offer.Cents : null,
+    (providers.Select("a"), estimate.BindSingleAttemptJson(clientA, "quotes")),
+    (providers.Select("b"), estimate.BindSingleAttemptJson(clientB, "quotes")));
+var identity = decision.PinForQuotes(key);
+var step = await quotes.AdvanceAsync(fallback, identity, input, checkpoint,
+    accepted: Receipt, exhausted: Declined, noOffer: NoOffers, cancellationToken: ct);
+```
+
+Persist the identity at admission. Commit each Continue checkpoint under the
+delivery fence before advancing. A round may be repeated after interruption
+before the first checkpoint. Only use side-effect-free offers. The window
+covers concurrent observations together. A timeout, transport error, invalid
+JSON or null price discards that offer. Caller cancellation abandons the round.
+Use asynchronous bindings that return promptly and honor cancellation.
+
+Selection sorts by ascending price, breaking ties by pinned eligibility order.
+An empty round yields noOffer. Otherwise only the first ranked provider receives
+a keyed request. The existing Process advances to another valid offer only on
+a confirmed refusal. Recovery retains prices and progress, including the
+original account versions. Pre-existing unquoted plans bypass observation.
+
+### Bound priced delivery by account
+
+Attach limits to the quote binding before binding it to the existing fallback Process.
+
+```csharp
+var limits = new ProviderAdmission(ledger, CurrentBillingPeriod,
+    (accounts.Select("A"), "supplier-a", new ProviderAllowance(quota: 2, concurrency: 1, spend: 100)),
+    (accounts.Select("B"), "supplier-b", new ProviderAllowance(quota: 6, concurrency: 2, spend: 60)));
+routes.Bind(reserve, fallback, quotes.WithLimits(limits), Accepted, Declined, NoOffer);
+```
+
+A third distinct key at A waits even if the first two orders cost only 10
+each. B can serve two orders at 30 before it runs out of spend. Never
+substitute another account solely because a limit was reached.
+
+Use one shared admission instance per host. Its local slots cover lookup
+through submission and disposal on any exit, including cancellation. Share
+a stable external resource and key namespace across connection aliases.
+The ledger atomically charges each distinct resource/key once, before I/O.
+Only verified permanent non-acceptance credits the original price. Quota
+remains consumed. A timeout can leave a charge with no provider response.
+Keep the same key, period history, price units and retained provider decisions
+through the full replay horizon. A crash before recording a refusal can
+require another lookup of the refused key.
+
+The host supplies a positive monotone billing period. Zero defers work.
+Positive prices must fit a fresh allowance. Direct callers must keep the
+current checkpoint and retry later on `ProviderFallbackStep<T>.Deferred`.
+Only priced reservation attempts participate. Ordinary plans, estimates and
+compensations remain independent. Keep all workers on the same configuration
+and do not remove limits from an active deployment.
 
 ## Entity request effects
 
@@ -1457,3 +1529,31 @@ dispatch before they access storage. Later retries leave that boundary
 unchanged. The instant determines ages. To reproduce past coverage,
 retain the matching dispatch, progress and issue evidence. Authorize
 access before resolving a manifest.
+
+### Require a route before publishing a change
+
+Use a reaction when an event implies mandatory work. For example, a change
+of destination must have a carrier, and a second change must wait until
+the first transfer succeeds.
+
+```csharp
+var policy = Reaction.Exclusive(routes,
+    (Move e, Route r) => e.Account == r.Account && e.To == r.Destination,
+    releaseOn: "Transferred");
+var transfer = changes.Subscribe("transfer").StartDurable(process, gateway.Requests,
+    admission: policy, required: orders, key: e => e.OrderId,
+    input: (id, e, order, route) => new Transfer(e.OrderId, route.Provider, order.Units));
+```
+
+The same policy can serve several subscriptions. Each retains its own claims.
+The symbolic join accepts conjunctions of field equalities. Use immutable,
+non-secret JSON records and unique non-null route keys. A subscription filter
+skips work. A selected event with no route rejects the entire source transaction.
+The optional required row is read at first durable start. Recovery reuses the
+committed input. Use the overload without a row when the fact is sufficient.
+
+`policy.TryResolve(fact, out var route)` previews routing without consulting
+claims. Use `RequireExclusiveAdmission` on a regular durable subscription
+when all selected facts are eligible. The
+[PostgreSQL binding](../adapters/Cohesive.Adapters.Postgres.Integrations/README.md#reserve-the-subject-at-publication)
+must register the same subscription for publication and activation.

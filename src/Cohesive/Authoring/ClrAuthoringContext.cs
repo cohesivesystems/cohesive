@@ -209,6 +209,9 @@ public sealed class ClrAuthoringContext
     /// The type cannot be inferred as a root shape, or its graph already has an incompatible registration.
     /// </exception>
     public ClrAuthoringShape<T> Shape<T>(string role = ShapeRoles.ValueObject) where T : notnull
+        => Shape<T>(role, result: false);
+
+    internal ClrAuthoringShape<T> Shape<T>(string role, bool result) where T : notnull
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(role);
         var convention = GetConventionShapeId(typeof(T));
@@ -231,7 +234,7 @@ public sealed class ClrAuthoringContext
                 convention.GraphId,
                 explicitShapeId: null,
                 role,
-                ConventionPrecedence);
+                ConventionPrecedence, result);
             return new(this, registration);
         }
     }
@@ -500,7 +503,7 @@ public sealed class ClrAuthoringContext
         GraphId graphId,
         ShapeId? explicitShapeId,
         string role,
-        int precedence)
+        int precedence, bool isResult = false)
     {
         var normalized = UnwrapNullable(clrType);
         if (importedGraphs.ContainsKey(graphId))
@@ -530,7 +533,7 @@ public sealed class ClrAuthoringContext
             return registrations[new(normalized, existingRoot.QualifiedId)];
         }
 
-        var root = new InferredRoot(normalized, role, explicitShapeId);
+        var root = new InferredRoot(normalized, role, explicitShapeId, isResult);
         graph.Roots.Add(normalized, root);
         graph.Invalidate();
         try
@@ -1534,6 +1537,7 @@ public sealed class ClrAuthoringContext
                      static root => ClrShapeIdentityConvention.GetTypeId(root.ClrType).Value,
                      StringComparer.Ordinal))
         {
+            if (root.IsResult) builder.InferResultProperties(root.ClrType);
             builder.AddShape(root.ClrType, root.Role);
         }
 
@@ -1846,8 +1850,9 @@ public sealed class ClrAuthoringContext
         public void Invalidate() => Build = null;
     }
 
-    internal sealed class InferredRoot(Type clrType, string role, ShapeId? explicitShapeId)
+    internal sealed class InferredRoot(Type clrType, string role, ShapeId? explicitShapeId, bool isResult)
     {
+        public bool IsResult { get; } = isResult;
         public Type ClrType { get; } = clrType;
         public string Role { get; } = role;
         public ShapeId? ExplicitShapeId { get; } = explicitShapeId;

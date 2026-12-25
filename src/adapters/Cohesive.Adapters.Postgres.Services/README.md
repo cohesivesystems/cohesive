@@ -156,3 +156,69 @@ aborts the transaction. Preserve other faults and cancellation separately.
 `Execution` contains protected evidence for diagnostics. Result decoding
 happens after commit, so decoding errors do not imply rollback.
 Use the lower-level binding when supplying your own continuation or attribution.
+
+## Host a staged import
+
+Use `PostgresStagedImport<T>` to apply a complete immutable batch already in PostgreSQL. Each source
+has a dedicated cursor table, a single trusted tenant and one worker. A batch has a nonempty text
+`batch_id` and unique integer `ordinal` values. Gaps and negative ordinals are valid. Keep source rows
+available and unchanged, including during pause and recovery. Do not reuse a batch identity.
+A composite primary key on the two source columns supports ordered selection.
+
+Make the input implement `IStagedRow` with a `StagedPosition Position` property. Keep the cursor
+transition in the same generated process as the domain changes. For example, in a partial command model
+with two declared creation transitions:
+
+```csharp
+readonly Transition<StagedImportCursor, StagedPosition, bool> Advance = StagedImportCursor.Advance;
+
+void Declare()
+{
+    Process.Atomic<Ticket, bool>("ImportTicket", async (process, row) =>
+    {
+        var accepted = await process.TryTransition(Advance, row.Position.BatchId, row.Position);
+        if (!accepted) return false;
+        await process.Transition(Assign, row.OrderId, row);
+        await process.Transition(AddLine, row.OrderId, row);
+        return true;
+    }, id: "warehouse/import-ticket");
+}
+```
+
+Register `StagedImportCursor.Map(b, "picking_import_jobs")` alongside the two entities in the
+same PostgreSQL bindings. Bind the prepared storage and generated command once:
+
+```csharp
+// Using Cohesive.Adapters.Postgres.Services and Cohesive.Adapters.AspNet.Services
+builder.Services.AddStagedImport(db => new PostgresStagedImport<Ticket>(
+    BindStorage(db), commands.ImportTicket, new("warehouse", "local"), authorize,
+    source: new("public", "picking_history"), maximumRate: 128));
+var app = builder.Build();
+app.MapImport<Ticket>("/picking-imports/{batch}").RequireAuthorization("warehouse");
+```
+
+Register one singleton NpgsqlDataSource and one import per input type. The positional record
+`Ticket(StagedPosition Position, string OrderId)` receives the selected position and `order_id`.
+Use one public constructor with one StagedPosition. Other parameters map to non-null snake_case
+columns with matching Npgsql CLR types. Startup checks names and types. Null values fail on read.
+For conversions, nullable fields or alternate names pass the explicit reader and timeout instead.
+The default command timeout is five seconds.
+
+The route group exposes GET status, PUT with `{"rowsPerSecond": 16}` and POST to `/pause` and
+`/resume`. Missing jobs return 404 and out-of-range rates return 400. Apply a policy covering the
+selected batch. Non-HTTP hosts can resolve `IStagedImport<Ticket>` from Cohesive.Api.Execution.Services.
+
+Startup creates the cursor table if missing. Provision the domain schema and grant access before
+starting. The host prepares the command with resource authorization and checks for the shared Advance
+dependency. The author must put it first, return false on rejection without effects, and let any later
+refusal abort the transaction. Dependency checks cannot prove control flow or payload correctness.
+Use a dedicated, trusted binding. Authorize requests in the application before calling
+`StartOrUpdateAsync`, `StatusAsync` or `SetPausedAsync`. A rate change preserves pause and completion.
+Pause locks the cursor so earlier commits settle before acknowledgment and a stale selection cannot
+advance a paused batch. Restart reads the durable rate and cursor. The timer is local, with no catch-up
+burst or distributed rate guarantee. Running batches are processed in batch key order.
+
+An exception stops the worker and propagates to the host. Recover by restarting against the same
+database. A lost commit response requires no second ledger because reselection observes committed
+progress. This assumes all business writes participate in the same transaction. External acquisition,
+coverage receipts, separate-store progress and settlement remain under Cohesive.Integrations.

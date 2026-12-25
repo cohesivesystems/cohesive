@@ -53,7 +53,7 @@ public sealed partial class PostgresPersistenceRegistration
         if (!tables.TryGetValue(entity.Definition.StateShape.QualifiedId, out var attachment)
             || !ReferenceEquals(attachment.Entity, entity.Definition))
             throw new ArgumentException("The entity must belong to this persistence registration.", nameof(entity));
-        if (PublicationFor(transition.Reference) is not null)
+        if (PublicationFor(transition) is not null)
             throw new NotSupportedException("Execute this publishing transition through its atomic Process.");
         var history = HistoryFor(entity.Definition.StateShape.QualifiedId);
         var plan = PrepareLocalPlan(entity.Definition, transition, allowReceiptRegistration,

@@ -84,6 +84,7 @@ private def createSymbol {root : Entity s} (c : IR.Create root) : Except String 
 -- canonical. Scope and endpoint names never enter the task definitions.
 private structure ContractUse where
   owner : String
+  declaration : String := ""
   children : List Symbol := []
   keys : List String := []
   outcomes : List String := []
@@ -216,9 +217,16 @@ private def task (symbols : Symbols) : Workflow.Task input → FlowM IR.Process.
       unless (op.input.violations row).isEmpty do throw s!"{op.id}: invalid workflow command"
     return .invokeTransition target (← inputField key) args
 
+-- Wrap only the local check. A child failure must never acquire the
+-- location of every ancestor on the way back to the declaration.
+private def atStatement (sites : Workflow.SourceMap) (check : FlowM α) : FlowM α := fun use =>
+  (check.run use).mapError fun reason =>
+    let source := (sites.span?.map toString).getD use.declaration
+    if source.isEmpty then reason else s!"{source} ({use.owner}): {reason}"
+
 private def predicate (test : Expr input .nil flag) : FlowM (IR.Process.Test .flag) := do
   if (Arithmetic.expression test).isSome then
-    throw s!"{(← get).owner}: workflow arithmetic requires overflow evidence in a guard. Compare fields directly, compute a checked value in the fetched relation, or move the calculation into a verified transition."
+    throw "workflow arithmetic requires overflow evidence in a guard. Compare fields directly, compute a checked value in the fetched relation, or move the calculation into a verified transition."
   IR.Expression.lower (fun p => inputField p) (fun _ => throw "unsupported workflow expression")
     (fun _ => throw "workflow enum predicate requires catalog support") test
 
@@ -389,56 +397,57 @@ private def linkOwned (params : Schema) (out : EnumSchema) (target : IR.Ref)
     let expected : Symbol := ⟨target, .workflow model⟩
     modify fun s => {s with children := expected :: s.children}
 
-private def flow (symbols : Symbols) (scope : Scope) :
+private def flow (symbols : Symbols) (scope : Scope) (sites : Workflow.SourceMap) :
     Workflow.Body input result → FlowM (IR.Process.Flow result)
   | .saga level body undoLevel undo next => do
     unless scope.context == .request do throw "saga inside a transaction or row"
     let tx : Scope := {context := .transaction}
-    return .saga level (← flow symbols tx body) undoLevel (← flow symbols tx undo)
-      (← flow symbols scope next)
+    return .saga level (← flow symbols tx (sites.child 0) body) undoLevel (← flow symbols tx (sites.child 1) undo)
+      (← flow symbols scope (sites.child 2) next)
   | .atomic level body next => do
     unless scope.context == .request do throw "nested or row transactions are unsupported"
-    return .atomic level (← flow symbols {context := .transaction} body) (← flow symbols scope next)
+    return .atomic level (← flow symbols {context := .transaction} (sites.child 0) body)
+      (← flow symbols scope (sites.child 1) next)
   | .rollback reason handler => do
     unless scope.context == .transaction do throw "rollback handler outside an atomic block"
     modify fun use => {use with outcomes := reason.id :: use.outcomes}
-    return .rollback reason (← flow symbols {} handler)
+    return .rollback reason (← flow symbols {} (sites.child 0) handler)
   | .fetch name q args next => do
     if scope.context != .request || !Get.validPartition name || (scope.bags.map Prod.fst).contains name then
       throw s!"invalid query binding '{name}'"
-    let target ← ofExcept (catalogSymbol q >>= resolve symbols)
-    let (values, _) ← arguments args
-    let tail ← flow symbols {scope with bags := (name, target) :: scope.bags} next
+    let target ← atStatement sites <| ofExcept (catalogSymbol q >>= resolve symbols)
+    let (values, _) ← atStatement sites (arguments args)
+    let tail ← flow symbols {scope with bags := (name, target) :: scope.bags} (sites.child 0) next
     return .fetch name target values tail
   | .nonempty name q empty next => do
-    checkResult symbols scope name q
+    atStatement sites (checkResult symbols scope name q)
     modify fun s => {s with outcomes := empty.id :: s.outcomes}
-    return .nonempty name empty (← flow symbols scope next)
+    return .nonempty name empty (← flow symbols scope (sites.child 0) next)
   | .one name q empty multiple next => do
-    checkResult symbols scope name q
+    atStatement sites (checkResult symbols scope name q)
     -- Only the success input includes the row. Every arm must terminate
     -- locally and cannot introduce a second capture or transaction.
     let localScope : Scope := {context := .singleton}
-    return .one name (← flow symbols localScope empty) (← flow symbols localScope multiple)
-      (← flow symbols localScope next)
+    return .one name (← flow symbols localScope (sites.child 0) empty) (← flow symbols localScope (sites.child 1) multiple)
+      (← flow symbols localScope (sites.child 2) next)
   | .forEach name q policy action next => do
-    checkResult symbols scope name q
+    atStatement sites (checkResult symbols scope name q)
     let policy ← ofExcept policy.lower
     let context := match policy, action with
       | .partitioned .., .invokeProcess .. => Context.partitionChild
       | .sequential, _ => .iteration
       | _, _ => .parallelRow
-    let body ← flow symbols {context} action
-    return .forEach name policy body (← flow symbols scope next)
+    let body ← flow symbols {context} (sites.child 0) action
+    return .forEach name policy body (← flow symbols scope (sites.child 1) next)
   | .invokeProcess (params := params) (out := out) ref entry labels block args accepted rejected next => do
     unless scope.context == .partitionChild && (next matches .advance) do
       throw "require child must be the only statement in a partitioned parallel for"
     -- Compare the full referenced definition after all workflow declarations
     -- have been collected. Its private fields never enter the parent's scope.
-    let (child, uses) ← ofExcept ((flow symbols {} entry).run {owner := ref.id})
+    let (child, uses) ← ofExcept ((flow symbols {} .empty entry).run {owner := ref.id})
     unless uses.children.isEmpty do throw "nested child workflows are unsupported"
     let continuations ← (List.finRange labels.length).mapM fun i => do
-      let (body, usage) ← ofExcept ((flow symbols {} (block i)).run {owner := ref.id})
+      let (body, usage) ← ofExcept ((flow symbols {} .empty (block i)).run {owner := ref.id})
       unless usage.children.isEmpty do throw "nested child workflows are unsupported"
       pure (labels[i], body)
     let blocks := continuations.mergeSort (fun a b => a.1 ≤ b.1)
@@ -476,7 +485,7 @@ private def flow (symbols : Symbols) (scope : Scope) :
   | .performInto action field name target missing => do
     unless scope.context == .request do throw "binding requires a serial continuation"
     unless Get.validPartition name && name != "input" do throw "invalid result binding"
-    let linked ← task symbols action
+    let linked ← atStatement sites (task symbols action)
     let schema ← match field, linked with
       | some column, _ => ofExcept (projectionSchema column action)
       | none, .evaluateRelation producer .. => do
@@ -487,15 +496,19 @@ private def flow (symbols : Symbols) (scope : Scope) :
     modify fun s => {s with targets := target :: s.targets, outcomes := missing.id :: s.outcomes, completions := none :: s.completions}
     return .performInto linked field ⟨target, some ⟨name, schema⟩⟩ missing
   | .perform action yes no => do
-    return .perform (← task symbols action) (← flow symbols scope yes) (← flow symbols scope no)
+    return .perform (← atStatement sites (task symbols action)) (← flow symbols scope (sites.child 0) yes)
+      (← flow symbols scope (sites.child 1) no)
   | .boundChoice test yes no => do
     unless scope.context == .request do throw "bound condition requires a serial continuation"
-    checkExpression test
-    return .boundChoice test (← flow symbols scope yes) (← flow symbols scope no)
+    atStatement sites (checkExpression test)
+    return .boundChoice test (← flow symbols scope (sites.child 0) yes)
+      (← flow symbols scope (sites.child 1) no)
   | .choice test yes no => do
-    return .choice (← predicate test) (← flow symbols scope yes) (← flow symbols scope no)
+    return .choice (← atStatement sites (predicate test)) (← flow symbols scope (sites.child 0) yes)
+      (← flow symbols scope (sites.child 1) no)
   | .matchText key pattern yes no => do
-    return .matchText (← inputField key) pattern (← flow symbols scope yes) (← flow symbols scope no)
+    return .matchText (← inputField key) pattern (← flow symbols scope (sites.child 0) yes)
+      (← flow symbols scope (sites.child 1) no)
   | .parallel branches limits policy yes no => do
     modify fun s => {s with parallelWork := true}
     if scope.context == .parallelRow then throw "nested parallel work is unsupported"
@@ -507,8 +520,9 @@ private def flow (symbols : Symbols) (scope : Scope) :
       if !Get.validPartition branch.id || branch.tasks.isEmpty ||
           branch.capacity.any (fun c => !(limits.capacityDomains.map Prod.fst).contains c) then
         throw s!"invalid fork branch '{branch.id}'"
-      linked := linked.push ⟨branch.id, branch.capacity, ← branch.tasks.mapM (task symbols)⟩
-    return .fork linked.toList limits policy (← flow symbols scope yes) (← flow symbols scope no)
+      linked := linked.push ⟨branch.id, branch.capacity, ← atStatement sites (branch.tasks.mapM (task symbols))⟩
+    return .fork linked.toList limits policy (← flow symbols scope (sites.child 0) yes)
+      (← flow symbols scope (sites.child 1) no)
   | .scopedWork (n := n) group params out entry labels block name ok refused review withdraw => do
     if let some (.expr test, _) := withdraw then checkExpression test
     for i in List.finRange n do
@@ -516,8 +530,8 @@ private def flow (symbols : Symbols) (scope : Scope) :
       for job in g.jobs do
         checkArguments (params i) job.arguments
         for (_, .expr term) in job.arguments do checkExpression term
-      linkOwned (params i) (out i) g.process .required none (flow symbols {} (entry i))
-        (labels i) (fun j => flow symbols {} (block i j))
+      linkOwned (params i) (out i) g.process .required none (flow symbols {} .empty (entry i))
+        (labels i) (fun j => flow symbols {} .empty (block i j))
     linkEffect input scope (.compensationScope name (List.ofFn group) ok refused review withdraw)
   | .projectedWork (n := n) job params out entry labels block mode ms ok bad => do
     let some layout := ok.reply? | throw "missing projection layout"
@@ -528,8 +542,8 @@ private def flow (symbols : Symbols) (scope : Scope) :
       for (_, .expr term) in branch.job.arguments do checkExpression term
       checkResultProjection layout branch.projection
       linkOwned (params i) (out i) branch.process .required
-        (some (branch.source.schema, branch.payload)) (flow symbols {} (entry i))
-        (labels i) (fun j => flow symbols {} (block i j))
+        (some (branch.source.schema, branch.payload)) (flow symbols {} .empty (entry i))
+        (labels i) (fun j => flow symbols {} .empty (block i j))
     linkEffect input scope (.forkProjected (List.ofFn job) mode ms ok bad)
   | .ownedWork (params := params) (out := out) entry labels block instruction => do
     let (target, durability) ← match instruction with
@@ -552,8 +566,8 @@ private def flow (symbols : Symbols) (scope : Scope) :
       if let some layout := done.reply? then
         let some binding := done.next.output | throw "missing result binding"
         expectedResult := some (binding.schema, layout)
-    linkOwned params out target durability expectedResult (flow symbols {} entry)
-      labels (fun i => flow symbols {} (block i))
+    linkOwned params out target durability expectedResult (flow symbols {} .empty entry)
+      labels (fun i => flow symbols {} .empty (block i))
     linkEffect input scope instruction
   | .effect (.compensationScope ..) | .effect (.forkProjected ..) | .effect (.forkOwned ..) | .effect (.invokeOwned ..) => throw "child invocation requires a linked child definition"
   | .effect spec => linkEffect input scope spec
@@ -629,6 +643,20 @@ private def checkRecovery (blocks : List (String × IR.Process.Flow r)) :
     let some (.fail _) := blocks.lookup expired.target | throw "corrective timeout must abort"
   | _ => throw "expected a cancellation decision, correction or exit"
 
+-- Preserve the exact coverage checks, but report the difference in declaration
+-- order. Successful linking does not build a diagnostic or a second symbol table.
+private def checkCoverage (w : Workflow input result) (kind : String)
+    (declared observed : List String) : Except String Unit := do
+  let used := observed.eraseDups
+  if declared.mergeSort == used.mergeSort then return
+  let missing := declared.filter (!used.contains ·)
+  let extra := used.filter (!declared.contains ·)
+  let reason := if missing.isEmpty && extra.isEmpty then "duplicate declarations"
+    else String.intercalate ", " <|
+      (if missing.isEmpty then [] else [s!"unused {missing}"]) ++
+      (if extra.isEmpty then [] else [s!"undeclared {extra}"])
+  throw s!"{w.source} {w.id}@{w.revision} [workflow.{kind}] {kind} mismatch, {reason}"
+
 private def lowerWorkflow (symbols : Symbols) :
     Workflow.Packed → Except String (IR.Process.Document × List Symbol)
   | .pack (input := input) (result := result) w => do
@@ -636,13 +664,14 @@ private def lowerWorkflow (symbols : Symbols) :
     let labels := w.continuations.map Prod.fst
     unless labels.all Get.validPartition && labels.eraseDups.length == labels.length do
       throw s!"{w.id}: invalid or duplicate continuation"
-    let (entry, initial) ← (flow symbols {} w.body).run {owner := s!"{w.source} ({w.id}@{w.revision})"}
+    let (entry, initial) ← (flow symbols {} w.sites w.body).run
+      {owner := s!"{w.id}@{w.revision}", declaration := w.source}
     let mut use := initial
     let mut graph : Std.TreeMap String (List String) := {}
     let mut joins : Std.TreeMap String IR.Process.JoinPolicy := {}
     let mut blocks : Array (String × IR.Process.Flow result) := #[]
     for (label, b) in w.continuations.mergeSort (fun a b => a.1 ≤ b.1) do
-      let (block, state) ← (flow symbols {} b).run {use with targets := []}
+      let (block, state) ← (flow symbols {} (w.continuationSites.getD label .empty) b).run {use with targets := []}
       graph := graph.insert label state.targets
       if let .effect (.join policy _) := block then joins := joins.insert label policy
       use := {state with targets := state.targets ++ use.targets}
@@ -672,11 +701,10 @@ private def lowerWorkflow (symbols : Symbols) :
     if let some f := w.finalizer then
       let _ ← (IR.Process.Effect.cancellationFinalizer f).edges
     let externallyUsed := if use.receives && w.durability == .required then correlationKeys input.shape else []
-    unless input.shape.names.eraseDups == input.shape.names && input.shape.names.all Get.validPartition &&
-        (input.shape.names.mergeSort == (use.keys ++ externallyUsed).eraseDups.mergeSort) do
-      throw s!"{w.id}: invalid workflow inputs"
-    unless (result.cases.map Prod.fst).mergeSort == use.outcomes.eraseDups.mergeSort do
-      throw s!"{w.id}: every workflow result case must occur in the body"
+    if let some field := input.shape.names.find? (!Get.validPartition ·) then
+      throw s!"{w.source} {w.id}@{w.revision} [workflow.inputs] Invalid input name '{field}'"
+    checkCoverage w "inputs" input.shape.names (use.keys ++ externallyUsed)
+    checkCoverage w "outcomes" (result.cases.map Prod.fst) use.outcomes
     for target in use.sends do
       unless blocks.any (fun (label, block) => label == target && (block matches .done _)) do
         throw "participant.expectedReturn"

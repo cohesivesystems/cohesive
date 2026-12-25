@@ -22,6 +22,11 @@ public sealed class ProcessAttribute(string id, string revision,
 
     /// <summary>When specified, require one transaction at this isolation level for the entire generated Process.</summary>
     public ProcessIsolation AtomicIsolation { get; set; }
+
+    /// <summary>Opt into ordered foreach over a single input array in an atomic Boolean process.</summary>
+    /// <remarks>Declare 1–16 items. Larger inputs fail with false before any transition. Zero leaves
+    /// loops empty and still runs the surrounding transitions. Omit this property to disable loops.</remarks>
+    public int MaxForEachItems { get; set; }
 }
 
 /// <summary>Instance-owned syntax-only process with one generated, cached canonical definition.</summary>

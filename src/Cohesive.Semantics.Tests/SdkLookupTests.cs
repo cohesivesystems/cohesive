@@ -42,6 +42,11 @@ public sealed class SdkLookupTests : IDisposable
         Export("1.0.0", processes: true);
         var tools = Tools();
         var abort = tools.Lookup("Abort").Result;
+        var batch = tools.LookupMany(["Abort", "TryTransition", "Transition"]).Result;
+        // The service hint can vary by symbol. The batch must preserve each single lookup.
+        Assert.Equal(2, batch.Guidance.Length);
+        Assert.All(batch.Symbols, page =>
+            Assert.Equal(tools.Lookup(page.Symbol).Result.Guidance, batch.Guidance[page.GuidanceIndex!.Value]));
         Assert.Equal("TransitionRejection.Abort", Assert.Single(abort.Items).Signature);
         Assert.Equal(1, abort.Total);
         var concept = tools.Lookup("AbortAtomic").Result;
@@ -56,6 +61,25 @@ public sealed class SdkLookupTests : IDisposable
     }
 
     DevelopmentTools Tools() => new(new SemanticWorkspace(root, Bundle), new("example", "guide"));
+
+    [Fact]
+    public void BatchPreservesSnapshotSignaturesAndMissingSymbols()
+    {
+        Export("1.0.0");
+        var tools = Tools();
+        var single = tools.Lookup("SemanticWorkspace", limit: 10);
+        var batch = tools.LookupMany(["SemanticWorkspace", "SemanticWorkspace.Describe", "MissingSymbol"], single.SnapshotId);
+        Assert.Equal(single.SnapshotId, batch.SnapshotId);
+        var first = batch.Result.Symbols[0];
+        Assert.Equal(single.Result.Total, first.Total);
+        Assert.Equal(single.Result.NextOffset, first.NextOffset);
+        Assert.Equal(single.Result.Items.Select(i => i.Signature), first.Groups.SelectMany(g => g.Signatures));
+        Assert.NotEmpty(batch.Result.Symbols[1].Groups);
+        Assert.Empty(batch.Result.Symbols[2].Groups);
+        Assert.Throws<McpException>(() => tools.LookupMany(["X", "X"]));
+        Assert.Throws<McpException>(() => tools.LookupMany([]));
+        Assert.Throws<McpException>(() => tools.LookupMany(["SemanticWorkspace"], "stale"));
+    }
 
     const string Manifest = "dependency-manifest.json";
 
@@ -113,7 +137,11 @@ public sealed class SdkLookupTests : IDisposable
     {
         Export("1.0.0");
         var tools = Tools();
-        var page = tools.Lookup("SemanticWorkspace.Describe");
+        var compact = tools.Lookup("SemanticWorkspace.Describe").Result;
+        Assert.Null(Assert.Single(compact.Items).Summary);
+        Assert.Empty(compact.Related);
+        var page = tools.Lookup("SemanticWorkspace.Describe", detailed: true);
+        Assert.Equal(page.Result.Items.Single().Signature, compact.Items.Single().Signature);
         var item = Assert.Single(page.Result.Items);
         Assert.Equal("1.0.0", item.Version);
         Assert.False(item.Optional);
@@ -133,19 +161,19 @@ public sealed class SdkLookupTests : IDisposable
     {
         Export("1.0.0");
         var tools = Tools();
-        var result = tools.Lookup("SemanticWorkspace.Describe", limit: 1).Result;
+        var result = tools.Lookup("SemanticWorkspace.Describe", limit: 1, detailed: true).Result;
         Assert.Equal(1, result.Total);
         Assert.Single(result.Items);
         Assert.Null(result.NextOffset);
         var sibling = Assert.Single(result.Related);
         Assert.Contains("SemanticWorkspace.DescribeInventory(", sibling.Signature);
         Assert.Equal("1.0.0", sibling.Version);
-        Assert.Contains("SemanticWorkspace.Describe(", tools.Lookup("DescribeInventory").Result.Related.Single().Signature);
+        Assert.Contains("SemanticWorkspace.Describe(", tools.Lookup("DescribeInventory", detailed: true).Result.Related.Single().Signature);
         Assert.Empty(tools.Lookup("SemanticWorkspace.Describe", offset: 1).Result.Related);
         Assert.Empty(tools.Lookup("SemanticWorkspace.Descri").Result.Related);
         Assert.Empty(tools.Lookup("SemanticWorkspace").Result.Related);
         Export("2.0.0");
-        Assert.Equal("2.0.0", tools.Lookup("SemanticWorkspace.Describe").Result.Related.Single().Version);
+        Assert.Equal("2.0.0", tools.Lookup("SemanticWorkspace.Describe", detailed: true).Result.Related.Single().Version);
     }
 
     [Fact]

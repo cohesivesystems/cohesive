@@ -57,6 +57,10 @@ Each transaction records its final visible state per subject, including writes t
 
 Use stable identities and logical deletion. The trigger rejects row deletion and key moves. Prohibit truncation and trigger bypass operationally. The timeline is a display projection. Use the separate repository history attachment for state reconstruction.
 
+## Build a paged document view
+
+Start with the [PostgresRootedView quickstart](https://github.com/cohesivesystems/cohesive/blob/main/eng/examples/rooted-view/PostgresRootedView.cs), also included at `docs/PostgresRootedView.cs` in the NuGet package. It maps playlists to ordered tracks and batches an optional creator lookup. Use `Rooted<T>` to define the projection and `PostgresRootedView.For<T>` to bind its sources. After initialization and backfill, read the published documents with `GetAsync` and deliver committed changes with `ApplyAsync`.
+
 ## Instance composition
 
 `PostgresPersistenceBindings.Define(databaseId, configure)` accepts inline or extracted configuration through the existing native builder and freezes the result. `bindings.Entity(entity, mapping => mapping.Table(...).Identity(...).Partition(...))` removes the need for a parallel mapping-property catalog. `Mapping(entity)` exposes a declared immutable mapping and rejects a foreign entity authority. Runtime `Bind` still attaches a caller-owned Npgsql data source and shares the frozen mappings.
@@ -1443,6 +1447,33 @@ collations, foreign keys, checks and schema initialization in the storage declar
 Declare `TransitionReceipts` there, then share `registration.ForServices(await bindings.PrepareReceiptsAsync(database))`
 across typed repository lookups. The registration retains the host's explicit authority.
 
+### Check create mappings on an existing database
+
+An inherited `orders` table can have a global primary key on `order_id` while the atomic insert
+requires `ON CONFLICT (tenant, order_id)`. Use the existing conventions with canonical field names
+and override just the exception.
+
+```csharp
+var rows = new PostgresEntityMappingConvention(JsonNamingPolicy.SnakeCaseLower, "Id", "Tenant");
+bindings.Entity(orders, rows.For(orders, "public", "orders").Identity(x => x.Id, "order_id").Build());
+bindings.Entity(lines, rows.For(lines, "public", "lines").Build());
+
+// After migrations, on a command from registration.PrepareAtomic(...)
+await command.ValidateCreateMappingsAsync(cancellationToken);
+```
+
+Preparation remains offline. Staged imports run this check at startup before creating the job table.
+Other hosts opt in after their migrations. Only creation transitions contribute tables. The catalog
+check covers mapped column types, required inputs and the exact conflict columns. Key order and
+included columns may differ. A partial, expression or deferred key cannot supply the required
+immediate uniqueness. A matching deferred key also conflicts with a valid immediate one.
+
+On `postgres.schema.keyMismatch`, inspect the table and conflict columns in the diagnostic.
+Review a scoped unique index with the schema owner. The SDK never substitutes an ID-only conflict
+target or installs an index. A global primary key can still reject another tenant's duplicate ID.
+The check describes one catalog snapshot. Permissions, other constraints, triggers and later schema
+changes can still reject writes.
+
 ### Publish a per-input index on request
 
 By default the hosted worker finishes the first generation before startup returns. For a service
@@ -1471,8 +1502,357 @@ its physical version. This is at-least-once delivery.
 
 Serve from the source until StatusAsync reports a nonzero Active. Applications that support reads
 during source outages should retain the active routing decision or read the published alias directly.
-A fixed parent is still required for WatchThrough. A changing assignment table needs its own
-invalidation strategy.
+
+Use `WatchThrough` for a proven equality with a fixed parent. For a changing owner behind a
+view, first watch the physical owner directly. Explicitly name each table whose changes can
+affect the page through the same owner key, including dependencies of other views.
+
+```csharp
+index.Watch<Ticket>(new("public", "picking_assignment"))
+    .Watch<Stock>(new("public", "picking_stock"))
+    .WatchThroughMutable<Line, Ticket>(new("public", "picking_line"), "order_id", "order_id",
+        new SqlQualifiedTable("public", "cohesive_orders"));
+```
+
+Here the ticket query reads a join of orders and assignments. Both line and order writes
+can change a location page. The writer appends old and new order IDs to the publication's
+PostgreSQL queue in the same transaction. Each worker step resolves up to 256 entries per
+route against committed assignments, promotes distinct locations to the ordinary dirty queue
+and acknowledges the input records in the same transaction. A missing assignment has no
+current page. Its later insert queues the new location directly. Moves queue both locations.
+Promotion locks every declared writer and checks both queues. Queue size can grow while
+publication is idle or the target is unavailable. Monitor the pending tables as well as dirty keys.
+
+This is an explicit physical dependency contract. The application must cover every use and
+prove the same one-hop equality suffices for all declared tables. The SDK checks non-null
+deterministic text columns, a unique parent key, distinct tables and a directly watched owner.
+Composite keys, nullable routes and additional lookup hops are outside this contract. Keep
+capture triggers enabled and the publisher's read scope complete. Reattach checks the retained
+configuration and triggers. Changing the binding or losing capture requires a fresh publication
+and baseline. A trigger check cannot detect historical gaps after a trigger is re-enabled.
+
+### Infer capture from the prepared PostgreSQL reader
+
+When the index and its PostgreSQL query reader use the same data source, reuse the reader's
+frozen `ReadTable` declarations. `WatchMappedThrough` registers both the owner and its child.
+
+```csharp
+index.WatchMapped<Stock>()
+    .WatchMappedThrough<Line, Ticket>(line => line.OrderId, parentKeyColumn: "order_id");
+```
+
+Here the ticket view exposes `Id` from `order_id`. The physical override names the assignment key.
+A repeated line source needs the explicit selector. For a single proven inner join on the mapped
+identity, `WatchMappedThrough<Line, Ticket>()` can infer the selector too. The existing direct page
+route supplies the location field.
+
+Startup locks the mapped relations, reads PostgreSQL rewrite dependencies and validates the writers
+before installing triggers. The direct view must have one writer. One parent writer must reference
+both the page and identity columns. Other writers behind the parent view and every child writer
+must reference the mapped foreign key. The SDK checks physical names and types. The caller remains
+responsible for value-preserving projections and the assertion that every use routes through this
+equality. Catalog dependencies alone cannot prove query semantics.
+
+Use ordinary tables or one layer of views. Nested views, inheritance, partitioned writers, row
+security on writers, catalog-visible function dependencies and ambiguous paths require review.
+For incompatible mappings, supply explicit physical watches and establish coverage independently.
+Configuration includes the resolved feeds, mappings and view definition fingerprints. Changing
+a retained definition or switching from explicit watches requires a fresh baseline. Keep view
+definitions stable while publication runs.
+
+### Retiring source-backed generations
+
+`UseSourceLookups(separateDocuments: true)` places documents in
+`cohesive_root_source_documents` when every traversal uses source lookups.
+The generation foreign key still cascades on retirement and abort. PostgreSQL
+can delete the generation's documents without probing the dependency table
+for each root. Any stored traversal keeps the whole view on the standard
+tables with the existing document and dependency foreign keys.
+
+A newly registered source-only generation inserts its first scan pages
+directly. Registration must return the proposed generation ID. A resumed
+scan, replay or live update can revisit a root and still uses an upsert.
+Page writes and checkpoint advancement commit together. A duplicate on a
+fresh scan fails the page and leaves the previous checkpoint intact.
+
+The parameterless call retains existing storage. To switch, run
+`InitializeAsync` on the new binding to install the additional table, then
+`BackfillAsync`. Keep serving the published revision until cutover and rebind
+readers and writers on publication. The first switch still retires the old
+table's rows. Switching back also requires a rebuild.
+
+### Bind physical sources once
+
+Use one `Input<T>` per physical type. The same registrations work for direct
+traversals and for inputs consumed by filters or composite joins. For example,
+if a stop belongs to an order and refers to a site stored in MongoDB, write
+
+```csharp
+var view = PostgresRootedView.ForIndexedSources<Order>(sql, "orders", roots: 50)
+    .Input<Stop>("stops")
+    .Input<Site>("sites", db.Lookup)
+    .Open("routes", relation, d => d.Id, operators);
+```
+
+Import `Cohesive.Adapters.MongoDB` for `db.Lookup`. At Open the root identity
+selects the paging column. A forward traversal uses the target identity and an
+inverse traversal uses the child owner reference. SQL pairs use both columns
+from the relation. External providers receive the collection name and the
+inferred string selector once, then receive bounded requests. Filtered inputs
+and composite key lookups require SQL. A direct table remains eligible for
+batching and indexed reverse queries, including in a mixed plan.
+
+Keep `d => d.Id` for the output document key. Manual `Compose` needs the
+explicit root selector because it binds before Open.
+
+Use `Input<T>("name")` for SQL and `Input<T>("name", provider)` for external reads.
+`Table` and `Bind` register in the same per-type registry. Adding a filter or
+composite join to a relation does not require replacing existing registrations.
+At Open, a single-key table selector must agree with the relation. For a pair,
+the relation supplies both lookup columns and supersedes the single selector.
+
+A derived `Bind` callback uses the unique traversal ID for persisted dependencies.
+Use a named `Input` when the physical source has no unique traversal, such as
+an intermediate source in a manual graph. Named providers and inferred callbacks
+have separate dependency identities. Rebuild when switching between them.
+External readers still require one key and cannot apply SQL exclusions.
+
+### Delivering one change stream to several views
+
+Use the `Cohesive.Relations.Execution.IMaterializedView<TDocument>` interface when the
+stream includes types the view does not consume. For example, a product change can
+update order search while a shipping-only view ignores it without opening a transaction.
+
+```csharp
+IMaterializedView<OrderDocument> search = PostgresRootedView
+    .ForIndexedSources<Order>(sql, "orders", roots: 50)
+    .Input<Product>("products")
+    .Open("orders", relation, d => d.Id, operators);
+await search.InitializeAsync(ct);
+await search.BackfillAsync(ct);
+await search.ApplyAsync(previousProduct, currentProduct, ct);
+var order = await search.GetAsync(orderId, ct);
+```
+
+Dispatch uses the generic physical type. Pass typed images, including the old image
+of a move. Cancellation still applies to unrelated changes. Both concrete and interface writers return zero for unrelated changes.
+Use HandlesChange<T>() to enforce strict routing in a caller. The concrete writer also supports batches and operator APIs.
+Use one session at a time per connection. The caller owns connections and data sources.
+
+`ForIndexedSources` opts into grouped dependency storage and indexed reverse lookups.
+Use it only with a compatible grouped schema, indexed source keys and reliable change
+delivery. Migrate existing flat stores offline and rebuild before switching writers.
+Defaults are 100 rows per source, four concurrent reads and a dependency budget
+of 32 times the larger of the root and source limits. Override these with
+`sourceRows`, `concurrentReads` and `dependencies`. Use `For` for other layouts or
+custom execution limits. The separate `Cohesive.Adapters.MongoDB` package provides
+bounded string ID lookups for external sources.
+
+### Composing inputs on a rooted page
+
+Use a normal table binding for a single edge. Use `Compose` when the keys for one
+read depend on several other rows or more than one path reaches the same table.
+For example, this page reads the primary and additional units together. The
+relation projects `UnitLabel` children keyed by assignment ID.
+
+```csharp
+var tables = PostgresRootedView.For<Order>(sql, "orders", r => r.Id, limits);
+var plan = tables.Compose("unit-labels-v1");
+var links = plan.Table<Assignment>("assignments", a => a.OrderId, exclude: a => a.Cancelled);
+var units = plan.Table<Unit>("units", u => u.Id);
+plan.Read(async page =>
+{
+    var assignments = await page.Children(links, r => [r.Id]);
+    var byId = await page.Lookup(units, r =>
+        assignments[r.Id].Select(a => a.UnitId).Append(r.PrimaryUnitId));
+    page.Bind(page.Roots.SelectMany(r => assignments[r.Id].Select(a =>
+        new UnitLabel(a.Id, r.Id, byId.GetValueOrDefault(a.UnitId)?.Name))));
+    page.Bind(page.Roots.Select(r =>
+        new PrimaryLabel(r.Id, r.PrimaryUnitId is { } key ? byId.GetValueOrDefault(key)?.Name : null)));
+});
+var view = tables.Open("orders", relation, d => d.Id, operators);
+```
+
+Declare one physical input per change type. For an external provider use
+`plan.External<T>(stableName, key, read)` and honor the supplied take including
+the overflow probe. For a pair use `plan.Pairs<T>("labels", t => t.AccountId, t => t.SiteId)`
+and request exact tuples. Passing no tuples for an owner expresses a condition.
+SQL filters the exclusion flag before the limit. The same predicate filters
+each change image, so cancellation still reaches the old owner.
+
+Await each registered input exactly once per page, in dependency order.
+Request all distinct paths together. Empty sets skip I/O. The SDK keeps an
+owner for each requested key, even on a miss, and replaces those memberships
+in the document transaction. For nested children request the intermediate
+IDs under their current root. Reparenting the intermediate then moves the
+dependencies on the next refresh. Deliver the original physical changes via
+`ApplyAsync` or `ApplyBatchAsync`. No hand-authored reverse queries are needed.
+
+Use immutable records and keep the page function local to its invocation.
+The SDK enforces source bounds per physical input and per supplied traversal.
+Allow for both physical and traversal keys in the dependency budget.
+Composed inputs use stored dependencies alongside ordinary source lookups.
+Change the composition version for changes in application logic or external
+provider semantics. Same-revision rebuilds replay live changes. Quiesce
+deliveries for a cross-revision rebuild with composition, then rebind and
+retry after cutover. Arbitrary application selectors cannot be translated
+between revisions. Older writers must also be stopped for this transition.
+
+### Sharing a target across rooted paths
+
+Follow each relationship from its parent binding. You can revisit a binding
+after declaring siblings. Each traversal appends to the same rooted plan.
+The original overloads that take an explicit parent remain available.
+
+```csharp
+var primary = loads.Optional<Equipment>(l => l.EquipmentId);
+var links = loads.Children<EquipmentAssignment>(a => a.LoadId);
+var assigned = links.Optional<Equipment>(a => a.EquipmentId);
+tables.Table<Equipment>("equipment").Table<EquipmentAssignment>("equipment_assignments");
+```
+
+At Open the relation supplies the target identity and inverse owner column.
+The page waits for both key sets and reads their union once under one source
+row limit. Each path sees only its own matches. A missing ID still creates
+a dependency. Even with UseSourceLookups, shared targets retain stored
+memberships so a change refreshes every owner once. This requires one
+physical source per type and acyclic lookup order after grouping.
+Repeated inverse paths and multiple stores for one type are unsupported.
+
+### Children of children and composite lookups
+
+An inverse path can feed a second collection on the same document. For example,
+`shipments.Children<Note>(n => n.ShipmentId)` requests notes by
+shipment ID. Each note stays grouped under the load. Empty shipments retain a
+membership for a future insert. Bind both tables with `Table<T>(name)`.
+
+A composite lookup joins a row. The projection independently selects its
+fields and specifies what to use when an optional value is absent.
+
+```csharp
+var buyer = loads.Optional<Customer>(l => l.CustomerId);
+var stops = loads.Children<Stop>(s => s.LoadId).Where(s => !s.Cancelled);
+var sites = stops.Optional<Facility>(s => s.FacilityId);
+var aliases = loads.Optional<Alias>()
+    .On(buyer, c => c.Id, a => a.CustomerId)
+    .On(sites, f => f.Id, a => a.FacilityId)
+    .For(stops, s => s.Id);
+// Inside the child projection
+child.Field(i => i.FacilityName, aliases, sites, (a, f) => a.Name ?? f.Name);
+```
+
+Register these four physical sources with `Input<T>`. Open derives bounded
+reads and change routes from the typed relation. The two On clauses select
+direct string fields on the root and child respectively, or on an optional
+target one hop from each. Missing components skip the pair. For identifies
+the child occurrence, so two stops can project the same alias, including its
+original ID. Duplicate target pairs fail the page. The first present value
+wins even when empty, false or zero. For example, a numeric projection can
+use `(rate, line) => rate.Amount ?? line.Amount`.
+
+Where takes a Boolean SQL child property or its negation and also works
+without a composite lookup. It filters before the limit and applies to both
+change images. Use distinct physical types and one filter per source. The
+typed relation carries the acquisition operations. The exported projection
+contains the fallback expression and expects admitted, correlated inputs.
+Do not combine these operations with Compose or Derive. Pause changes across
+incompatible revisions as for derived inputs.
+
+### Deriving a read plan from rooted relationships
+
+Declare typed paths once in Cohesive.Relations. In this example an order has a
+preferred product and many lines. Each line also references a product. The
+result relation consumes Preferred and LineLabel as ordinary traversal inputs.
+
+```csharp
+var graph = new RootedInputs<Order>("products-v1");
+var products = graph.One<Product>(p => p.Id);
+var lines = graph.Many<Line>(l => l.OrderId, exclude: l => l.Voided);
+graph.Supply(graph.Root.Optional(products, r => r.ProductId,
+    (r, p) => new Preferred(r.Id, p?.Name)));
+graph.Supply(graph.Root.Children(lines, r => r.Id, (_, line) => line)
+    .Optional(products, line => line.ProductId,
+        (line, p) => new LineLabel(line.Id, line.OrderId, p?.Name)));
+
+var view = tables.Input<Product>("products").Input<Line>("lines")
+    .Derive(graph).Open("orders", relation, d => d.Id, operators);
+```
+
+Calling `graph.Plan()` freezes the paths and shows Lines before Products even
+though the preferred product was declared first. All paths to Products share
+one lookup. A repeated product still produces a label for each line. To read
+an exact pair declare `graph.Pair<Label>(a => a.BuyerId, a => a.SiteId)` and
+pass a tuple selector to Optional. A null component skips that edge. Supply a
+source directly to expose its fetched rows independently of path multiplicity.
+
+Register physical providers with Input before or after Derive. Derive fixes
+the paths and Open checks provider coverage, traversal outputs and row
+identities. Each projected row needs a string Id or a declared string
+identity. For LineLabel above use the line ID, even if the output collection
+also selects a separate business key. Registering Product alone supplies
+neither Preferred nor LineLabel.
+
+With manual composition, a single product read can cover both paths while
+a forward traversal needs only the preferred products. Use the dictionary
+keyed by product ID to scope that traversal.
+
+```csharp
+var items = await page.Children(lines, order => [order.Id]);
+var all = await page.Lookup(products, order =>
+    items[order.Id].Select(line => line.ProductId).Append(order.ProductId));
+page.BindLookup(all);
+page.Bind(items.SelectMany(group => group.Select(line =>
+    new LineLabel(line.Id, line.OrderId, all.GetValueOrDefault(line.ProductId)?.Name))));
+```
+
+This variant assumes the preferred traversal consumes Product directly.
+BindLookup snapshots the dictionary and exposes only requested identities.
+The physical reader still rejects unrequested keys. Every requested product,
+including missing line products, remains a dependency. Ordinary Bind expects
+exact traversal rows and rejects extra rows.
+
+Use one source per physical CLR type. Each source and each expanded path is
+bounded by SourceRows. Cycles requiring another read of the same source fail
+at plan construction. Steps run serially on the page session. Use Input with
+a reader for single-key external sources. HandlesChange reports the bound
+physical sources, including the root, so narrower views can skip unrelated
+deliveries. Composed rebuild and version rules above apply. Selectors are
+local CLR functions, so change the version for selector edits even when
+the read topology stays the same. The inspectable schedule describes
+acquisition and does not serialize those functions into the portable query IR.
+
+### Observe active publication
+
+Call `ObservePublication<T>(readSource, enqueue)` before initialization on each publisher for the target.
+See `cohesive snippet ObservePublication` or the compiled [venue example](../../Cohesive.Tests/Postgres/VenueCapture.cs).
+The source transaction records one pending edit for the input with a unique immutable ID and UTC start time.
+For that example the application owns these tables.
+
+```sql
+CREATE TABLE venue_edit (venue text PRIMARY KEY, id text NOT NULL, started_at timestamptz NOT NULL, origin text NOT NULL);
+CREATE TABLE venue_outbox (venue text, id text, origin text, lag_ms double precision, retries integer, PRIMARY KEY (venue,id));
+```
+
+The worker locks the dirty key, then reads the context and page once on a second connection in the same
+read-only repeatable-read snapshot. Leave pool capacity for both connections. Return null for ordinary edits.
+Coalescing is per input. The application chooses which edit is represented, for example the latest pending version.
+A newer source ID resets the failure count. Use a fresh ID even when a writer repeats the same value.
+Store IDs suitable for database diagnostics and keep sensitive trace metadata in the context.
+
+Only active realtime replacements produce receipts. A baseline or shadow copy cannot produce a second one.
+Retries count committed failures of the active replacement classified transient by `PublishOnDemand`.
+The worker retains the dirty key with the ID and count and releases locks before sleeping. Failed reads,
+transport-internal retries, process loss before recording failure and outbox retries are outside that count.
+Lag uses wall clocks, so clock skew can produce a negative interval.
+
+The enqueue callback borrows the claim transaction after target acknowledgement. Write an idempotent
+outbox record and consume only the matching edit. Avoid locking a pending edit before updating the watched
+row in a competing writer. Consistent lock ordering prevents a writer and the worker blocking each other.
+A failed callback rolls back local writes and the claim. The external replacement can replay.
+During a rebuild the worker commits the observed replacement and receipt before claiming an
+unrelated baseline key. A baseline failure retries that key independently.
+Dispatch exports separately after commit. Configure every worker consistently before enabling telemetry.
+Unobserved workers remain compatible with the two added dirty columns but cannot emit receipts.
 
 ### Check a migrated database
 
@@ -1501,6 +1881,61 @@ Omitting the grant fails binding. A denied invocation aborts the transaction.
 The query uses the existing transaction and enforces its declared row and
 byte limits. ReadCommitted gives a snapshot per statement. Use PointRead to
 lock mutable inputs before deciding a write, or select stronger isolation.
+
+### Tag an API write
+
+Pass one traceparent and one opaque source version to
+`PublicationTag.FromHeaders("venue", traceparent, version, "api", startedAt)`.
+Invalid or absent context yields a null tag. Pass the result to
+`PublicationContext.ExecuteTaggedAsync` and bind parameters on the supplied command.
+Use `SetAsync` when the caller already owns the transaction. A valid unsampled edit
+still produces a receipt. Check `receipt.Source.Context.IsSampled()` before exporting
+trace fields. This publication profile accepts version 00 with flags 00 or 01 and
+nonzero lowercase hexadecimal identifiers. If an external writer sets a malformed or
+infinite `started_at`, capture uses the statement timestamp. See `cohesive snippet ExecuteTaggedAsync`.
+
+In an isolated test database use `Cohesive.Adapters.Postgres.Testing.PublicationScanMeter.StartAsync(db)`
+after setup. Stop the host and close its connections before awaiting `meter.ReadAsync()`.
+The result includes sequential rows and index entries across all user tables, including
+other sessions. Statistics can lag. Reset or lost counters invalidate the measurement.
+
+When inspecting a publication, `CaptureColumns` lists tables with a single capture column.
+`SharedCaptureColumns` lists all distinct columns for tables watched through multiple keys.
+A key explanation requires a unique route. Identical routes count once.
+
+### Send JSON after an active page replacement
+
+Register one PublicationOutbox instance per stable queue and trusted collector address.
+Host it before the index. Call InitializeAsync during explicit migrations, including
+when the endpoint is absent. With a configured endpoint, StartAsync also ensures storage.
+The database role needs DDL permission in public for setup.
+
+```csharp
+services.AddSingleton(sp => new PublicationOutbox(
+    sp.GetRequiredService<NpgsqlDataSource>(), "venues", collectorUrl,
+    sp.GetRequiredService<ILogger<PublicationOutbox>>()));
+services.AddHostedService(sp => sp.GetRequiredService<PublicationOutbox>());
+
+// In index setup, after CaptureContext, using the injected singleton
+index.ObservePublication("venue", "terminal", (tx, receipt, ct) =>
+    outbox.StageAsync(tx, new { receipt.Source.Id, receipt.Input, receipt.Retries }, ct));
+```
+
+The application chooses the payload. StageAsync serializes it once with web JSON defaults.
+A rollback removes the pending send. A missing endpoint skips new deliveries and leaves old
+records queued. Each worker commits a 30-second lease and releases the database connection
+before a two-second POST. A crashed worker's lease expires automatically. Only the current
+lease can acknowledge the row. HTTP 204 deletes it. HTTP 4xx responses except 408, 425
+and 429 park the record for operator review. After fixing the rejection, requeue that ID
+with `UPDATE public.cohesive_delivery_venues SET due=clock_timestamp(), failures=0 WHERE id=$1 AND due='infinity'`.
+Other responses and transport failures retry with backoff from 100 ms to 51.2 seconds.
+Database errors during dispatch back off up to 30 seconds. Startup still requires a usable
+queue. Monitor parked records and queue growth. Delivery is at least once and can reorder. Include
+a stable event identity when the recipient needs deduplication after ambiguous success.
+
+For a test budget and per-relation diagnostics from the same sample, use
+`var rows = await meter.ReadByTableAsync();` and `rows.Sum(row => row.Total)`.
+The meter returns only changed tables with schema, name, sequential and index counts.
 
 ### Authoritative change and business events
 

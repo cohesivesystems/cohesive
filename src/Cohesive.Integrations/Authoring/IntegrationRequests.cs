@@ -161,6 +161,28 @@ public sealed class RequestHandle<TInput, TResult> : IntegrationRequest
         return request;
     }
 
+    /// <summary>Bind a side-effect-free, time-sensitive observation such as a quote to one JSON POST.</summary>
+    /// <param name="client">Provider client configured without retries or redirects.</param>
+    /// <param name="path">Relative POST path.</param>
+    /// <param name="json">Optional wire serialization settings.</param>
+    /// <returns>One typed observation per invocation. Only HTTP 200 carries a result.</returns>
+    /// <exception cref="ArgumentException">Invalid client or relative path.</exception>
+    /// <exception cref="InvalidOperationException">The declaration does not support a single attempt.</exception>
+    public SingleAttemptRequest<TInput,TResult> BindSingleAttemptJson(HttpClient client, string path,
+        JsonSerializerOptions? json = null)
+    {
+        ArgumentNullException.ThrowIfNull(client);
+        if (client.BaseAddress is null) throw new ArgumentException("Supply the provider base address.", nameof(client));
+        var relative = ProviderJsonPath.RequireRelative(path);
+        return BindSingleAttempt(async (input, ct) =>
+        {
+            using var response = await client.PostAsJsonAsync(relative, input, json, ct).ConfigureAwait(false);
+            if (response.StatusCode != HttpStatusCode.OK)
+                throw new HttpRequestException("Unexpected observation status.", null, response.StatusCode);
+            return await Read<TResult>(response, json, ct).ConfigureAwait(false);
+        });
+    }
+
     internal RequestContractReference ForEntityEffect(bool decision = false)
     {
         if (failures.Count != (decision ? 1 : 0))

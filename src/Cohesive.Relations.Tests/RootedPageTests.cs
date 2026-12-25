@@ -29,6 +29,36 @@ public sealed class RootedPageTests
             .BuildRelation(new("Route"));
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task ReadersReceiveIndependentOrdinalKeysWithoutReorderingRoots(bool retain)
+    {
+        Load[] roots = [new("Ω"), new("a"), new("Z")];
+        var requests = new List<IReadOnlyList<string>>();
+        var sources = new RootedPageSources()
+            .Bind<Stop>((keys, _) =>
+            {
+                requests.Add(keys);
+                return Task.FromResult<Stop[]>([
+                    new("1", "Ω", "a"), new("2", "a", "Ω"),
+                    new("3", "Z", "a"), new("4", "Z", "Z")]);
+            })
+            .Bind<Facility>((keys, _) =>
+            {
+                requests.Add(keys);
+                return Task.FromResult<Facility[]>([]);
+            });
+
+        var page = await Routes().ReadPageAsync(roots, sources, new RootedPageLimits(3, 4, 7), _ => retain, default);
+
+        Assert.Equal(2, requests.Count);
+        Assert.NotSame(requests[0], requests[1]);
+        Assert.All(requests, keys => Assert.Equal(["Z", "a", "Ω"], keys));
+        Assert.Equal(["Ω", "a", "Z"], roots.Select(root => root.Id));
+        Assert.Equal(["Z", "a", "Ω"], page.Rows.Select(row => row.Id));
+    }
+
     [Fact]
     public void ChangeKeysFollowLookupDirectionAndDeduplicateUnchangedOwners()
     {
@@ -68,6 +98,32 @@ public sealed class RootedPageTests
         Assert.Contains(new("c", routes.TraversalInput<Stop>(), "c"), page.Dependencies);
         Assert.Contains(new("a", routes.TraversalInput<Facility>(), "missing"), page.Dependencies);
         Assert.Equal(["a", "b"], page.Dependencies.Where(d => d.Key == "f").Select(d => d.Root).Order());
+    }
+
+    [Fact]
+    public async Task LargePagesRetainDistinctRootsAndSharedMissingTargets()
+    {
+        var routes = Routes();
+        var roots = Enumerable.Range(0, 257).Select(i => new Load($"r{i:D3}")).ToArray();
+        var sources = new RootedPageSources()
+            .Bind<Stop>((keys, _) =>
+            {
+                Assert.Equal(roots.Select(r => r.Id), keys);
+                return Task.FromResult(keys.Select(id => new Stop("s" + id, id, "shared")).ToArray());
+            })
+            .Bind<Facility>((keys, _) =>
+            {
+                Assert.Equal(["shared"], keys);
+                return Task.FromResult<Facility[]>([]);
+            });
+        var limits = new RootedPageLimits(roots.Length, roots.Length, 2 * roots.Length);
+        var page = await routes.ReadPageAsync(roots, sources, limits);
+        Assert.Equal(roots.Length, page.Rows.Count);
+        Assert.All(page.Rows, row => Assert.Null(Assert.Single(row.Stops).Name));
+        Assert.Equal(roots.Select(r => r.Id),
+            page.Dependencies.Where(d => d.Key == "shared").Select(d => d.Root).Order(StringComparer.Ordinal));
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            routes.ReadPageAsync(roots, sources, limits with { Dependencies = limits.Dependencies - 1 }));
     }
 
     [Fact]

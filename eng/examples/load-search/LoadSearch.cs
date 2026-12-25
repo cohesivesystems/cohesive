@@ -1,3 +1,4 @@
+using Cohesive.Adapters.MongoDB;
 using System.Linq.Expressions;
 using Cohesive.Adapters.Postgres;
 using Cohesive.Relations.Authoring;
@@ -20,11 +21,10 @@ public static class LoadSearch
     public static PostgresRootedView<Load, Route> Bind(NpgsqlConnection sql, IMongoCollection<Facility> facilities,
         string name = "load-search", int pageSize = 2, NpgsqlDataSource? operatorDataSource = null,
         Expression<Func<Facility, string?>>? facilityName = null)
-        => PostgresRootedView.For<Load>(sql, "loads", l => l.Id,
+        => PostgresRootedView.For<Load>(sql, "loads",
                 new(Roots: pageSize, SourceRows: 100, Dependencies: 300))
-            .Table<Stop>("stops", s => s.LoadId)
-            .Bind<Facility>(async (ids, take, ct) =>
-                (await facilities.Find(f => ids.Contains(f.Id)).Limit(take).ToListAsync(ct)).ToArray())
+            .Table<Stop>("stops")
+            .Bind(facilities.ById())
             .Open(name, Routes(facilityName ?? (f => f.Name)), r => r.Id, operatorDataSource, storageSchema: StorageSchema);
 
     static RootedRelation<Route> Routes(Expression<Func<Facility, string?>> facilityName)

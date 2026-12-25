@@ -112,3 +112,61 @@ public sealed class Balances : QueryModel
     public RelationQuery<string, Account[]> ById { get; }
 }
 ```
+
+## Relation writes
+
+Use the [same relation plan](../../Cohesive.Transitions/relation-writes.md)
+on every host. Run `PostgresRelationWriter<Booking, Booking, bool>.InstallAsync(db)`
+once during deployment. The versioned table in public stores JSONB observations.
+Use a distinct, stable scope per independent store.
+
+```csharp
+var writer = new PostgresRelationWriter<Booking, Booking, bool>("hotel-7", plan, empty);
+await using var connection = await db.OpenConnectionAsync(ct);
+await using var tx = await connection.BeginTransactionAsync(ct);
+await writer.PutAsync(tx, Rooms, "R", new Room("R", true), ct);
+var decision = await writer.ExecuteAsync(tx, "book", "A", request, invocation, ct);
+// Persist any receipts and accepted effects in this same transaction.
+await tx.CommitAsync(ct);
+```
+
+Use READ COMMITTED. Each operation takes a shared scope lock compatible
+with other keyed writers and conflicting with the older exclusive scope gate.
+It locks the row identity before reading, including when creating a row.
+The writer derives further advisory locks from the frozen plan.
+
+- A replacement protects the old and new values of every indexed field
+  used by any command on this source. Moving a booking from R to S protects
+  both rooms until commit or rollback.
+- A lookup takes a shared lock on the probe key. Two bookings can read the
+  same fact concurrently. A change to that fact must wait. An exclusion
+  that writes the same key takes the stronger exclusive lock directly,
+  even for a first claim with no matching row.
+- A scan takes an exclusive source lock. All mutations take at least a
+  shared lock on the source they change, so a scan cannot miss a concurrent
+  insert. Scope, row, source and bucket locks last until transaction end.
+
+One operation orders its source and bucket locks before checking predicates
+in fresh statements. Keep transactions short. Multiple operations in one
+transaction can acquire locks in a different order or require upgrades.
+Retry the entire transaction on a PostgreSQL deadlock (40P01). Hash
+collisions can add contention. Every host must use the same plan and
+participate in this protocol. Quiesce writers before changing the rules.
+External SQL writes bypass the invariants.
+
+Put the equality first when it is safe to do so. For example,
+`a.Room == b.Room && a.Active && b.Active` selects a room bucket.
+Writing `a.Active && b.Active && a.Room == b.Room` scans the source
+because the compiler preserves short-circuit evaluation and errors.
+Inspect `rule.Correlation.Equality` to see whether a key was derived.
+Null and non-string probes still scan.
+
+A leading string equality produces a parameterized JSONB containment probe
+eligible for the GIN index. The indexed JSON path includes scope and
+source ahead of each payload field, so the same room in another hotel
+gets a different index key. Run InstallAsync during a maintenance window
+to build the scoped index and retire the original payload-only index. The interpreter checks the complete predicate
+including any interval conditions. Other predicates can scan the set.
+Use JSONB-compatible rows and the same schema and rules throughout a scope.
+The adapter does not migrate snapshots, deduplicate commands or deliver events.
+Roll back after errors. Treat an accepted result as provisional until commit.

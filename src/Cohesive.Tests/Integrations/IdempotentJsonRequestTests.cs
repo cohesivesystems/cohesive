@@ -70,6 +70,179 @@ public sealed class IdempotentJsonRequestTests
         }
     }
 
+    sealed class Charges : IProviderSpendLedger
+    {
+        public bool Full;
+        public readonly List<(string Resource, long Price)> Holds = [];
+        public readonly List<string> Credits = [];
+
+        public ValueTask<bool> TryHoldAsync(string resource, string key, long price, long period,
+            ProviderAllowance allowance, CancellationToken ct)
+        {
+            Holds.Add((resource, price));
+            return ValueTask.FromResult(!Full);
+        }
+
+        public ValueTask RefuseAsync(string resource, string key, CancellationToken ct)
+        {
+            Credits.Add(resource);
+            return ValueTask.CompletedTask;
+        }
+    }
+
+    [Fact]
+    public async Task SharedSlotsAreLocalToTheResourceAndReleasedOnCancellation()
+    {
+        using var f = new Accounts();
+        var a = f.Providers.Select("a");
+        var b = f.Providers.Select("b");
+        var c = f.Providers.Select("c");
+        var policy = new ProviderAllowance(2, 1, 20);
+        var ledger = new Charges();
+        var gates = new ProviderAdmission(ledger, () => 1, (a, "shared", policy), (b, "shared", policy), (c, "other", policy));
+        Assert.Throws<ArgumentException>(() => new ProviderAdmission(ledger, () => 1,
+            (a, "shared", policy), (b, "shared", new(2, 2, 20))));
+        using (var first = await gates.EnterAsync(a, "first", 1, default))
+        {
+            Assert.NotNull(first);
+            Assert.Null(await gates.EnterAsync(b, "another", 1, default));
+            using var other = await gates.EnterAsync(c, "independent", 1, default);
+            Assert.NotNull(other);
+            Assert.Equal(2, ledger.Holds.Count);
+        }
+        using var stop = new CancellationTokenSource();
+        stop.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(async () =>
+            await gates.EnterAsync(b, "cancelled", 1, stop.Token));
+        using var retry = await gates.EnterAsync(b, "another", 1, default);
+        Assert.NotNull(retry);
+    }
+
+    [Fact]
+    public async Task DeferralAndAmbiguityKeepTheWinnerAndOnlyProvenRefusalCreditsSpend()
+    {
+        using var f = new Accounts();
+        var a = f.Providers.Select("a");
+        var b = f.Providers.Select("b");
+        var ledger = new Charges();
+        var period = 0;
+        var quote = new Partner(false).Reserve.SingleAttempt(TimeSpan.FromSeconds(2));
+        var round = new ProviderQuoteRound<Intent,Receipt>(TimeSpan.FromSeconds(1), (_, reply) => int.Parse(reply.Reference),
+            (a, quote.BindSingleAttempt((_, _) => Task.FromResult(new Receipt("10")))),
+            (b, quote.BindSingleAttempt((_, _) => Task.FromResult(new Receipt("15")))));
+        Assert.Throws<ArgumentException>(() => round.WithLimits(new(ledger, () => period, (a, "first", new(1, 1, 20)))));
+        var limited = round.WithLimits(new(ledger, () => period, (a, "first", new(1, 1, 20)), (b, "second", new(1, 1, 20))));
+        Task<ProviderFallbackStep<string>> Step(string? progress) =>
+            limited.AdvanceAsync(f.Fallback, "quote1:" + f.Plan, new("x"), progress, ok => ok.Identity, _ => "no", () => "none");
+        var choice = Assert.IsType<ProviderFallbackStep<string>.Continue>(await Step(null));
+        Assert.IsType<ProviderFallbackStep<string>.Deferred>(await Step(choice.Checkpoint));
+        Assert.Empty(ledger.Holds);
+        period++;
+        ledger.Full = true;
+        Assert.IsType<ProviderFallbackStep<string>.Deferred>(await Step(choice.Checkpoint));
+        Assert.Empty(f.Calls);
+        ledger.Full = false;
+        f.Replies.Enqueue(() => throw new HttpRequestException());
+        await Assert.ThrowsAsync<HttpRequestException>(() => Step(choice.Checkpoint));
+        f.Refuse("wrong");
+        await Assert.ThrowsAsync<System.Text.Json.JsonException>(() => Step(choice.Checkpoint));
+        Assert.Empty(ledger.Credits);
+        f.Refuse();
+        var next = Assert.IsType<ProviderFallbackStep<string>.Continue>(await Step(choice.Checkpoint));
+        Assert.Equal(["first"], ledger.Credits);
+        f.Replies.Enqueue(() => new(HttpStatusCode.OK) { Content = JsonContent.Create(new Receipt("ok")) });
+        Assert.IsType<ProviderFallbackStep<string>.Complete>(await Step(next.Checkpoint));
+        Assert.Equal(["a/GET", "a/GET", "a/GET", "b/GET"], f.Calls);
+        Assert.All(ledger.Holds.Take(4), charge => Assert.Equal(("first", 10L), charge));
+        Assert.Equal(("second", 15L), ledger.Holds.Last());
+    }
+
+    [Fact]
+    public async Task CompareAllEligibleAccountsAndResumeAfterARefusalWithoutRequoting()
+    {
+        using var fixture = new Accounts();
+        var providers = fixture.Providers;
+        var identity = providers.Selection([new("a", ["cold"]), new("b", ["cold"]), new("c", [])])
+            .Choose(["cold"], "b").PinForQuotes("wire:key");
+        var quote = new Partner(false).Reserve.SingleAttempt(TimeSpan.FromMinutes(1));
+        var low = new TaskCompletionSource<Receipt>();
+        var high = new TaskCompletionSource<Receipt>();
+        var calls = new List<string>();
+        SingleAttemptRequest<Intent, Receipt> Bind(string account, Task<Receipt> reply) =>
+            quote.BindSingleAttempt((_, _) => { calls.Add(account); return reply; });
+        var round = new ProviderQuoteRound<Intent, Receipt>(TimeSpan.FromSeconds(3),
+            (_, response) => int.Parse(response.Reference),
+            (providers.Select("a"), Bind("a", low.Task)), (providers.Select("b"), Bind("b", high.Task)));
+        Task<ProviderFallbackStep<string>> Step(string? checkpoint, string? plan = null) =>
+            round.AdvanceAsync(fixture.Fallback, plan ?? identity, new("x"), checkpoint,
+                win => win.Identity, _ => "exhausted", () => "empty");
+        var pending = Step(null);
+        Assert.Equal(["b", "a"], calls);
+        high.SetResult(new("12"));
+        Assert.False(pending.IsCompleted);
+        low.SetResult(new("7"));
+        var selection = Assert.IsType<ProviderFallbackStep<string>.Continue>(await pending);
+        Assert.Empty(fixture.Calls);
+        await Assert.ThrowsAsync<InvalidOperationException>(() => Step(selection.Checkpoint, identity + "-other"));
+        await Assert.ThrowsAsync<InvalidOperationException>(() => Step("{}"));
+        Assert.Empty(fixture.Calls);
+        fixture.Refuse();
+        var progress = Assert.IsType<ProviderFallbackStep<string>.Continue>(await Step(selection.Checkpoint));
+        fixture.Replies.Enqueue(() => throw new HttpRequestException());
+        await Assert.ThrowsAsync<HttpRequestException>(() => Step(progress.Checkpoint));
+        fixture.Replies.Enqueue(() => new(HttpStatusCode.OK) { Content = JsonContent.Create(new Receipt("yes")) });
+        var winner = Assert.IsType<ProviderFallbackStep<string>.Complete>(await Step(progress.Checkpoint));
+        Assert.Equal("route1:b:2:wire:key", winner.Decision);
+        Assert.Equal(["a/GET", "b/GET", "b/GET"], fixture.Calls);
+        Assert.Equal(["b", "a"], calls);
+    }
+
+    [Fact]
+    public async Task TiesUseFrozenPreferenceAndLegacyDeliveriesBypassTheQuoteRound()
+    {
+        using var f = new Accounts();
+        var quote = new Partner(false).Reserve.SingleAttempt(TimeSpan.FromMinutes(1));
+        var calls = 0;
+        var same = quote.BindSingleAttempt((_, _) => { calls++; return Task.FromResult(new Receipt("tie")); });
+        var round = new ProviderQuoteRound<Intent, Receipt>(TimeSpan.FromSeconds(1), (_, _) => 12,
+            (f.Providers.Select("a"), same), (f.Providers.Select("b"), same));
+        Task<ProviderFallbackStep<string>> Step(string plan, string? checkpoint = null) =>
+            round.AdvanceAsync(f.Fallback, plan, new("x"), checkpoint, win => win.Identity, _ => "no", () => "none");
+        var plan = "quote1:" + f.Plan;
+        await Assert.ThrowsAnyAsync<ArgumentException>(() => Step(plan.Replace("wire:key", "..")));
+        Assert.Equal(0, calls);
+        var saved = Assert.IsType<ProviderFallbackStep<string>.Continue>(await Step(plan));
+        for (int i = 0; i < 2; i++)
+            f.Replies.Enqueue(() => new(HttpStatusCode.OK) { Content = JsonContent.Create(new Receipt("yes")) });
+        await Step(plan, saved.Checkpoint);
+        await Step(f.Plan);
+        Assert.Equal(2, calls);
+        Assert.Equal(["b/GET", "b/GET"], f.Calls);
+    }
+
+    [Fact]
+    public async Task UnknownAndSlowOffersCannotHoldTheRoundOrHideCallerCancellation()
+    {
+        using var f = new Accounts();
+        var quote = new Partner(false).Reserve.SingleAttempt(TimeSpan.FromMinutes(1));
+        var never = new TaskCompletionSource<Receipt>();
+        var a = f.Providers.Select("a");
+        var b = f.Providers.Select("b");
+        var round = new ProviderQuoteRound<Intent, Receipt>(TimeSpan.FromMilliseconds(50), (_, _) => 1,
+            (a, quote.BindSingleAttempt((_, _) => never.Task)),
+            (b, quote.BindSingleAttempt((_, _) => throw new HttpRequestException())));
+        Task<ProviderFallbackStep<string>> Step(CancellationToken ct) =>
+            round.AdvanceAsync(f.Fallback, "quote1:" + f.Plan, new("x"), null,
+                win => win.Identity, _ => "no", () => "none", ct);
+        var empty = Assert.IsType<ProviderFallbackStep<string>.Complete>(await Step(default).WaitAsync(TimeSpan.FromSeconds(2)));
+        Assert.Equal("none", empty.Decision);
+        using var stop = new CancellationTokenSource();
+        var pending = Step(stop.Token);
+        stop.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => pending);
+        Assert.Empty(f.Calls);
+    }
+
     [Fact]
     public async Task ResumeValidatesEveryEdgeAndSkipsPreviouslyRefusedAccounts()
     {

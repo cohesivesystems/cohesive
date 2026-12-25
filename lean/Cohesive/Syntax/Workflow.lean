@@ -11,6 +11,19 @@ elab "location%" : term => do
   let file := System.FilePath.mk (← getFileName)
   return mkStrLit s!"{file.fileName.get!}:{pos.line}:{pos.column + 1}"
 
+/-- Expanded under the original statement reference, before do-notation
+introduces synthetic binders or moves the rest of a singleton selection. -/
+elab "statementSpan%" : term => do
+  let ref ← getRef
+  let map ← getFileMap
+  let some start := ref.getPos? | throwError "missing workflow statement start"
+  let some stop := ref.getTailPos? | throwError "missing workflow statement end"
+  let a := map.toPosition start
+  let b := map.toPosition stop
+  let file := System.FilePath.mk (← getFileName)
+  return mkAppN (mkConst ``Workflow.Span.mk) #[mkStrLit file.fileName.get!,
+    mkNatLit a.line, mkNatLit (a.column + 1), mkNatLit b.line, mkNatLit (b.column + 1)]
+
 end Cohesive.Portable
 
 namespace Cohesive.WorkflowSyntax
@@ -54,11 +67,23 @@ scoped syntax workflowGroup "else" workflowElse workflowBody : workflowBody
 /-- A typed scheduler instruction, referencing labeled continuations. -/
 scoped syntax "effect" term:max : workflowBody
 
+/-- Internal expansion of a workflow selector. Keep the full dotted name for
+diagnostics while checking the suffix with the ordinary path elaborator. -/
+scoped syntax (name := workflowPath) "workflowPath% " ident ident : term
+@[term_elab workflowPath] private def elabWorkflowPath : Elab.Term.TermElab := fun stx expected? => do
+  let `(workflowPath% $id:ident $path:ident) := stx | Elab.throwUnsupportedSyntax
+  try
+    Elab.Term.withoutErrToSorry <| Elab.Term.elabTermEnsuringType (← `(path% $path)) expected?
+  catch
+    | .error _ msg =>
+      throwErrorAt id "[workflow.field] In '{id.getId.eraseMacroScopes}', {msg}"
+    | ex => throw ex
+
 -- Lean resolves the receiver, including aliases and helper parameters.
 -- The existing path elaborator checks each field against that input shape.
 private def key (id : Ident) : MacroM Term := withRef id do
   let (receiver, p) ← ExpressionSyntax.splitField id "expected a workflow input field"
-  `(($receiver).field (path% $p))
+  `(($receiver).field (workflowPath% $id $p))
 
 private def expression (e : TSyntax `cohesiveExpr) : MacroM Term :=
   ExpressionSyntax.lowerWith (fun id => do `(Expr.left $(← key id))) e
@@ -71,7 +96,7 @@ macro_rules
   | `(inputExpr% ($e:cohesiveExpr)) => expression e
   | `(policyField% $id:ident) => do
     let (owner, path) ← ExpressionSyntax.splitField id "expected a workflow input field"
-    `(($owner).policyField (path% $path))
+    `(($owner).policyField (workflowPath% $id $path))
 
 /-- Count rows in a recorded collection. -/
 scoped syntax "rowsOf(" ident ")" : cohesiveExpr
@@ -105,7 +130,7 @@ scoped syntax:25 cohesiveExpr:25 " |> " ident
 private def collectionSource (id : Ident) : MacroM Term := do
   if id.getId.eraseMacroScopes.isAtomic then return id
   let (ref, path) ← ExpressionSyntax.splitField id "expected a recorded collection"
-  `(($ref).collection (path% $path))
+  `(($ref).collection (workflowPath% $id $path))
 
 /-- Name a symbolic collection in an ordinary Lean let binding. -/
 scoped syntax "collection% " ident : term
@@ -122,7 +147,7 @@ private partial def boundExpression (e : TSyntax `cohesiveExpr) (current : Optio
   let go := fun expr => boundExpression expr current
   let reduce := fun (id binder : Ident) (body : TSyntax `cohesiveExpr) (op : Term) => do
     let (ref, path) ← ExpressionSyntax.splitField id "expected a recorded collection"
-    `(($ref).reduceRows (path% $path) $op (fun $binder => $(← go body)))
+    `(($ref).reduceRows (workflowPath% $id $path) $op (fun $binder => $(← go body)))
   match e with
   | `(cohesiveExpr| $lhs:cohesiveExpr |> $stage:ident $[($[fun $binder:ident =>]? $body:cohesiveExpr)]?) => do
     go (← `(cohesiveExpr| $lhs:cohesiveExpr |>.$stage:ident $[($[fun $binder:ident =>]? $body:cohesiveExpr)]?))
@@ -180,7 +205,7 @@ private partial def boundExpression (e : TSyntax `cohesiveExpr) (current : Optio
     if id.getId.eraseMacroScopes.isAtomic then
       return ← `(IR.Expression.field (F := IR.Process.BoundField) {binding := $(quote (Schema.label id))})
     let (ref, path) ← ExpressionSyntax.splitField id "expected a result or input field"
-    `(($ref).select (path% $path))
+    `(($ref).select (workflowPath% $id $path))
   | `(cohesiveExpr| $v:str) => `(IR.Expression.lit (k := .text) $v)
   | `(cohesiveExpr| $v:num) => `(IR.Expression.lit (k := .integer) $v)
   | `(cohesiveExpr| - $v:num) => `(IR.Expression.lit (k := .integer) (-$v))
@@ -263,33 +288,61 @@ private def group (g : TSyntax `workflowGroup) : MacroM (Term × Term × Term) :
       return (← `([$branches,*]), ← `(⟨$(quote count), $(quote count), $width, 1, []⟩), policy)
   | _ => Macro.throwUnsupported
 
+-- Expand graph syntax and its source map together, in body operand order.
+private def graphStep (term : Term) (children : Array Term := #[]) : MacroM (Term × Term) := do
+  return (term, ← `(Workflow.SourceMap.node (some statementSpan%) [$children,*]))
+
 mutual
-  private partial def fallback (b : TSyntax `workflowElse) : MacroM Term := do
+  private partial def fallback (b : TSyntax `workflowElse) : MacroM (Term × Term) := withRef b do
     match b with
-    | `(workflowElse| return .$id:ident) => `(Workflow.Body.done $(← terminal id))
+    | `(workflowElse| return .$id:ident) => graphStep (← `(Workflow.Body.done $(← terminal id)))
     | `(workflowElse| { $inner:workflowBody }) => body inner
     | _ => Macro.throwUnsupported
 
-  private partial def body (b : TSyntax `workflowBody) : MacroM Term := withRef b do
+  private partial def body (b : TSyntax `workflowBody) : MacroM (Term × Term) := withRef b do
     match b with
-    | `(workflowBody| return .$id:ident) => `(Workflow.Body.done $(← terminal id))
-    | `(workflowBody| fail .$id:ident) => `(Workflow.Body.fail $(← terminal id))
+    | `(workflowBody| return .$id:ident) => graphStep (← `(Workflow.Body.done $(← terminal id)))
+    | `(workflowBody| fail .$id:ident) => graphStep (← `(Workflow.Body.fail $(← terminal id)))
     | `(workflowBody| require exists $q:ident ($k:ident) else .$id:ident $yes:workflowBody) =>
-      `(Workflow.Body.perform (.read $q $(← key k) none) $(← body yes) (.done $(← terminal id)))
+      let (a, left) ← body yes
+      graphStep (← `(Workflow.Body.perform (.read $q $(← key k) none) $a (.done $(← terminal id)))) #[left]
     | `(workflowBody| $t:workflowTask else $no:workflowElse $yes:workflowBody) =>
-      `(Workflow.Body.perform $(← task t) $(← body yes) $(← fallback no))
+      let (a, left) ← body yes
+      let (c, right) ← fallback no
+      graphStep (← `(Workflow.Body.perform $(← task t) $a $c)) #[left, right]
     | `(workflowBody| if $p:cohesiveExpr then { $yes:workflowBody } else { $no:workflowBody }) =>
-      `(Workflow.Body.choice $(← expression p) $(← body yes) $(← body no))
+      let (a, left) ← body yes
+      let (c, right) ← body no
+      graphStep (← `(Workflow.Body.choice $(← expression p) $a $c)) #[left, right]
     | `(workflowBody| match $k:ident with $v:str => { $yes:workflowBody } else { $no:workflowBody }) =>
-      `(Workflow.Body.matchText $(← key k) $v $(← body yes) $(← body no))
+      let (a, left) ← body yes
+      let (c, right) ← body no
+      graphStep (← `(Workflow.Body.matchText $(← key k) $v $a $c)) #[left, right]
     | `(workflowBody| $g:workflowGroup else $no:workflowElse $yes:workflowBody) => do
       let (branches, limits, policy) ← group g
-      `(Workflow.Body.parallel $branches $limits $policy $(← body yes) $(← fallback no))
-    | `(workflowBody| effect $spec:term) => `(Workflow.Body.effect $spec)
+      let (a, left) ← body yes
+      let (c, right) ← fallback no
+      graphStep (← `(Workflow.Body.parallel $branches $limits $policy $a $c)) #[left, right]
+    | `(workflowBody| effect $spec:term) => graphStep (← `(Workflow.Body.effect $spec))
     | _ => Macro.throwUnsupported
 end
 
 open Lean.Parser.Term
+
+/-- Internal expansion shared by script and graph workflows. Check the expected
+signature before issuing field or enum errors from an untyped body. -/
+scoped syntax (name := workflowSignature) "workflowSignature% " term:max : term
+@[term_elab workflowSignature] private def elabSignature : Elab.Term.TermElab := fun stx expected? => do
+  let `(workflowSignature% $body) := stx | Elab.throwUnsupportedSyntax
+  let some expected ← Elab.Term.tryPostponeIfHasMVars? expected? | do
+    -- A typed helper in the body may itself supply the missing contract.
+    -- Retain successful inference, but avoid cascading field and enum errors.
+    try
+      return ← Elab.Term.withoutErrToSorry <| Elab.Term.elabTermEnsuringType body expected?
+    catch
+      | .error .. => throwError "[workflow.signature] Declare the input and result with ': Workflow Input Outcome' or use the inline 'input ... returns ...' form."
+      | ex => throw ex
+  Elab.Term.elabTermEnsuringType body expected
 
 /-- A typed workflow with explicit control flow and optional resumption labels. -/
 scoped syntax "workflow" str num "fun" funBinder "=>" "{" workflowBody
@@ -299,10 +352,12 @@ macro_rules
       $[resume $names:ident { $blocks:workflowBody }]* }) => do
     Schema.checkFieldNames names
     let labels := names.map fun n => quote (Schema.label n)
-    let handlers ← blocks.mapM body
-    `(Workflow.bindInput fun $arg:funBinder =>
-      { id := $id, revision := $revision, source := location%, body := $(← body entry),
-        continuations := [$[($labels, $handlers)],*] })
+    let (handlers, ranges) := (← blocks.mapM body).unzip
+    let (first, sites) ← body entry
+    `(workflowSignature% (Workflow.bindInput fun $arg:funBinder =>
+      { id := $id, revision := $revision, source := location%, body := $first, sites := $sites,
+        continuations := [$[($labels, $handlers)],*],
+        continuationSites := Std.TreeMap.ofList [$[($labels, $ranges)],*] (compare : String → String → Ordering) }))
 
 /-- Suspend until a direct integer field in the workflow input. -/
 scoped syntax:lead "sleepUntil" ident : term
@@ -399,16 +454,6 @@ scoped syntax:lead workflowGroup "else" "." ident : term
 /-- Named scheduled branches, each an ordinary Lean program returning Unit. -/
 scoped syntax:lead "parallel" &"all" "{" (ident ":=" term),+ "}" : term
 
--- Extend Lean's loop only for fetched workflow rows. Ordinary collections
--- still use Lean's ForIn, even inside the same authoring script.
-@[scoped doElem_elab Lean.Parser.Term.doFor]
-private def elabRowsFor : Lean.Elab.Do.DoElab := fun stx cont => do
-  let `(doElem| for $x:ident in $rows:ident do $body:doSeq) := stx | Elab.throwUnsupportedSyntax
-  let some decl := (← getLCtx).findFromUserName? rows.getId | Elab.throwUnsupportedSyntax
-  unless (← Meta.whnf decl.type).isAppOf ``Workflow.Rows do Elab.throwUnsupportedSyntax
-  let action ← `(doElem| Workflow.Rows.iterate $rows .sequential fun $x => do $body:doSeq)
-  Lean.Elab.Do.elabDoElem action cont
-
 -- A singleton adds a typed field to the symbolic input. Wrap the remaining
 -- statements in the matching row scope, preserving their lexical binders.
 private partial def script (seq : TSyntax ``doSeq) : MacroM Term := do
@@ -450,12 +495,26 @@ private partial def script (seq : TSyntax ``doSeq) : MacroM Term := do
           if items.isEmpty then Macro.throwErrorAt elem "expected a continuation after require one"
           let rest := items.toArray
           items := []
-          withRef elem `(doElem| Workflow.Rows.requireOne $rows $zero $many fun $x => do $rest:doSeqItem*)
-        else pure elem
+          withRef elem `(doElem| Workflow.Script.located statementSpan%
+            (Workflow.Rows.requireOne $rows $zero $many fun $x => do $rest:doSeqItem*))
+        else withRef elem `(doElem| let $x ← Workflow.Script.located statementSpan% $rhs)
+      | `(doElem| $action:term) => withRef elem `(doElem| Workflow.Script.located statementSpan% $action)
       | _ => pure elem
     items := (← `(doSeqItem| $item:doElem)) :: items
   let body := items.toArray
   `(do $body:doSeqItem*)
+
+-- Extend Lean's loop only for fetched workflow rows. Ordinary collections
+-- still use Lean's ForIn, even inside the same authoring script.
+@[scoped doElem_elab Lean.Parser.Term.doFor]
+private def elabRowsFor : Lean.Elab.Do.DoElab := fun stx cont => do
+  let `(doElem| for $x:ident in $rows:ident do $body:doSeq) := stx | Elab.throwUnsupportedSyntax
+  let some decl := (← getLCtx).findFromUserName? rows.getId | Elab.throwUnsupportedSyntax
+  unless (← Meta.whnf decl.type).isAppOf ``Workflow.Rows do Elab.throwUnsupportedSyntax
+  let steps ← Elab.liftMacroM <| script body
+  let action ← withRef stx `(doElem| Workflow.Script.located statementSpan%
+    (Workflow.Rows.iterate $rows .sequential fun $x => $steps))
+  Lean.Elab.Do.elabDoElem action cont
 
 private def projectedPayload (args : TSyntax `projectionFields) (result := false) : MacroM Term := do
     let `(projectionFields| { $[$names:ident := $values:cohesiveExpr],* }) := args
@@ -467,7 +526,7 @@ private def projectedPayload (args : TSyntax `projectionFields) (result := false
         if let `(cohesiveExpr| $id:ident) := e then
           unless id.getId.eraseMacroScopes.isAtomic do
             let (ref, path) ← ExpressionSyntax.splitField id "expected a result or input field"
-            return ← `(($ref).resultField (path% $path))
+            return ← `(($ref).resultField (workflowPath% $id $path))
         return ← `(({computed? := some (.expr $(← boundExpression e))} : IR.Process.PolicyValue))
       `(IR.Process.Computation.expr $(← boundExpression e))
     `([$[($fields, $terms)],*])
@@ -788,24 +847,25 @@ private def sagaScript (seq : TSyntax ``doSeq) : MacroM Term := do
     | `(doElem| return .$out:ident) => `(doSeqItem| return $(← terminal out))
     | `(doElem| abort .$out:ident) => `(doSeqItem| Workflow.Script.abort $(← terminal out))
     | _ => Macro.throwErrorAt last "end a saga with return or abort"
-  let mut pending : Option (Option Term × TSyntax ``doSeq) := none
+  let mut pending : Option (Option Term × TSyntax ``doSeq × Syntax) := none
   let mut steps : List (TSyntax ``doSeqItem) := []
   let mut paired := false
   for elem in rest do
     match elem with
     | `(doElem| compensate $[atomic $level:term]? do $undo:doSeq) =>
       if pending.isSome then Macro.throwErrorAt elem "duplicate compensation"
-      pending := some (level, undo)
+      pending := some (level, undo, elem)
     | `(doElem| atomic $level:term do $body:doSeq $[else $name:ident => do $handler:doSeq]?) =>
       if handler.isSome || name.isSome then Macro.throwErrorAt elem "use a compensation in a saga"
       let step ← match pending with
-        | some (override?, undo) =>
+        | some (override?, undo, endStep) =>
           paired := true
           let isolation := override?.getD level
-          `(doSeqItem| Workflow.Script.compensate $level (do $body:doSeq) $isolation (do $undo:doSeq))
+          withRef (mkNullNode #[elem, endStep]) `(doSeqItem| Workflow.Script.located statementSpan%
+            (Workflow.Script.compensate $level $(← script body) $isolation $(← script undo)))
         | none =>
           unless steps.isEmpty do Macro.throwErrorAt elem "only the last block may omit compensation"
-          `(doSeqItem| Workflow.Script.transaction $level (do $body:doSeq))
+          withRef elem `(doSeqItem| Workflow.Script.located statementSpan% (Workflow.Script.transaction $level $(← script body)))
       pending := none
       steps := step :: steps
     | _ => Macro.throwErrorAt elem "expected an atomic block or compensation"
@@ -822,9 +882,9 @@ macro_rules
     Macro.throwError "compensate must follow an atomic block in a saga"
   | `(atomic $level:term do $steps:doSeq $[else $reason:ident => do $handler:doSeq]?) => do
     if let (some name, some recovery) := (reason, handler) then
-      `(Workflow.Script.transaction $level (do $steps:doSeq) (some fun $name => $(← script recovery)))
+      `(Workflow.Script.transaction $level $(← script steps) (some fun $name => $(← script recovery)))
     else
-      `(Workflow.Script.transaction $level (do $steps:doSeq))
+      `(Workflow.Script.transaction $level $(← script steps))
   | `(fetch $q:ident $args:projectionFields) => do
     let arg ← expression (← `(cohesiveExpr| $args:projectionFields))
     `(Workflow.Script.fetch $q $arg)
@@ -913,7 +973,7 @@ macro_rules
         unless receiver.getId == x.getId do
           Macro.throwErrorAt id s!"partition by must select a field of '{x.getId}'"
         withRef id `(Workflow.Iteration.partitioned $n (path% $column))
-    `(Workflow.Rows.iterate $rows $policy fun $x => do $body:doSeq)
+    `(Workflow.Rows.iterate $rows $policy fun $x => $(← script body))
   | `($g:workflowGroup else .$outcome:ident) => do
     let (branches, limits, policy) ← group g
     `(Workflow.Script.requireGroup $branches $limits $policy $(← terminal outcome))
@@ -928,8 +988,8 @@ a symbolic input in an ordinary Lean script returning a declared case. -/
 scoped syntax "workflow" term:max num "fun" funBinder "=>" "do" doSeq : term
 macro_rules
   | `(workflow $id:term $revision:num fun $arg:funBinder => do $seq:doSeq) => do
-    `(Workflow.bindInput fun $arg:funBinder =>
-      Workflow.Script.workflowOf $id $revision location% $(← script seq))
+    `(workflowSignature% (Workflow.bindInput fun $arg:funBinder =>
+      Workflow.Script.workflowOf $id $revision location% $(← script seq)))
 
 /-- Inline contracts abbreviate the same typed declaration with binder `input`. -/
 scoped syntax "workflow" str num "{" hygieneInfo &"input" term:max &"returns" term:max "do" doSeq "}" : term

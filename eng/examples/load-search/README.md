@@ -2,6 +2,16 @@
 
 Run `bash eng/examples/load-search/run.sh` with .NET 10 and Docker Compose. It starts disposable PostgreSQL 16 and a single-member MongoDB 8 replica set on loopback, runs [the checks](Program.cs) and removes both services. Append `--adapter-tests` to include the PostgreSQL table-feed and recovery tests that CI runs before the example. [LoadSearch.cs](LoadSearch.cs) declares the typed relation. [FacilitySync.cs](FacilitySync.cs) subscribes to committed MongoDB changes.
 
+## Compiled subscription
+
+After the original consumers stop, the [live test](Program.cs) hands their slots
+to a fresh partition and binds a [MongoDB feed](../../../src/adapters/Cohesive.Adapters.MongoDB/README.md).
+The subscription commits the refreshed routes and the facility position together.
+Rejecting the checkpoint rolls back the refresh. Reopening from saved progress
+then applies the rename and a late insert. [MongoFeedChecks](MongoFeedChecks.cs)
+also exercises a partial batch and collection replacement. The original loop
+below remains the hosted scheduling reference during the transition.
+
 ## Follow all three sources
 
 On a fresh deployment, create the schema, tables, publications, slots and MongoDB collection as in [Program.cs](Program.cs). Enable pre- and post-images on the collection. Use a stable position key and a dedicated unpooled data source for backfill. The example has one view partition per storage schema.
@@ -84,7 +94,7 @@ This is an example integration with eventual convergence. The MongoDB replica se
 
 A backfill reads each root page in one ordered query. The cursor comes from the configured key column in the same result as the mapped rows. The reader closes before related lookups start. An incremental refresh still fetches roots by ID so a missing root can remove a stale document. Source tables and external providers can change between reads. Keep delivering changes during a build for replay at cutover.
 
-`PostgresRootedView.For<T>` maps a flat record with one public constructor. Each constructor parameter must match a property of the same type. Physical columns follow the snake_case CLR property name. Use a unique, C-collated text key for roots. `Table<T>` takes the lookup property (the owner key on an inverse edge) and fetches up to one row beyond the source budget. A custom reader must honor the supplied take value. The built-in page check rejects overflow. The typed builder sends ready table lookups together in one Npgsql batch on a single session, consuming each bounded result in order. An empty key set skips that statement. A lookup whose keys depend on another result waits for admission. With the default `ConcurrentReads: 1`, custom readers run sequentially. A higher value allows ready `Bind` readers to overlap one another and the table batch, which counts as one provider. Only enable this when callbacks use independent resources and never access the view connection. For example, set `ConcurrentReads: 4` to overlap three independent MongoDB reads with one SQL batch.
+`PostgresRootedView.For<T>` maps a flat record with one public constructor. Each constructor parameter must match a property of the same type. Physical columns follow the snake_case CLR property name. Use a unique, C-collated text key for roots. At open, the relation supplies the root key and each `Table<T>` lookup property, including the owner key on an inverse edge. The reader fetches up to one row beyond the source budget. Use `facilities.ById()` for a configured MongoDB collection or `db.ById<Facility>("facilities")` for database defaults. A custom reader must honor the supplied take value. The built-in page check rejects overflow. The typed builder sends ready table lookups together in one Npgsql batch on a single session, consuming each bounded result in order. An empty key set skips that statement. A lookup whose keys depend on another result waits for admission. With the default `ConcurrentReads: 1`, custom readers run sequentially. A higher value allows ready `Bind` readers to overlap one another and the table batch, which counts as one provider. Only enable this when callbacks use independent resources and never access the view connection. For example, set `ConcurrentReads: 4` to overlap three independent MongoDB reads with one SQL batch.
 
 `Rooted<T>` tracks the current rowset. `Children` and `Optional` add left traversals with inferred relationship identities. `Project` always groups by the original root key. To sort a collection, use `child.OrderBy(i => i.Sequence)` in its mapping with a mapped Int32 or Int64 property. Equal ranks keep ordinal child identity order. Each collection can have its own order. Changing the order changes the canonical assembly and requires rebuilding the stored revision.
 

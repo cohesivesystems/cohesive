@@ -18,6 +18,15 @@ public sealed class DiscoveryCommandTests
     }
 
     [Fact]
+    public async Task DisabledCloneInspectionReturnsAnMcpError()
+    {
+        if (DatabasePerformance.Enabled) return;
+        var tools = new DevelopmentTools(new SemanticWorkspace(Path.GetTempPath(), "absent.json"), new("host", "guide"));
+        var error = await Assert.ThrowsAsync<ModelContextProtocol.McpException>(() => tools.Cloning());
+        Assert.Contains("disabled", error.Message);
+    }
+
+    [Fact]
     public async Task PreflightSkipsDependentsButStillChecksIndependentBindings()
     {
         var plan = new ApplicationPreflight();
@@ -142,6 +151,8 @@ public sealed class DiscoveryCommandTests
                 Assert.Equal(snippet, cli.Output);
                 Assert.StartsWith(entry.Card, snippet);
                 Assert.InRange(snippet.Length, 1, 1500);
+                if (name == "ElasticPublicationFixture")
+                    Assert.Contains("dotnet new cohesive-publication-test", snippet);
                 var parts = snippet.Split("```");
                 Assert.Equal(3, parts.Length);
                 Assert.StartsWith("csharp\n", parts[1]);
@@ -185,6 +196,18 @@ public sealed class DiscoveryCommandTests
     [InlineData("handle a rejected transition", "atomic-service")]
     [InlineData("return a collection with a GET endpoint", "atomic-service")]
     [InlineData("Process.Atomic", "atomic-post")]
+    [InlineData("Elasticsearch publication cutover", "typed-capture")]
+    [InlineData("mutable view dependencies", "typed-capture")]
+    [InlineData("publication telemetry lag retries", "typed-capture")]
+    [InlineData("PublicationOutbox", "typed-capture")]
+    [InlineData("ReadByTableAsync", "typed-capture")]
+    [InlineData("PublicationScanMeter", "typed-capture")]
+    [InlineData("TryParseTraceparent", "typed-capture")]
+    [InlineData("WaitUntilReadyAsync", "typed-capture")]
+    [InlineData("ExecuteTaggedAsync", "typed-capture")]
+    [InlineData("CaptureContext", "typed-capture")]
+    [InlineData("ElasticPublicationFixture", "typed-capture")]
+    [InlineData("WatchMappedThrough", "typed-capture")]
     [InlineData("MapAtomicPost", "atomic-post")]
     [InlineData("transactional entity creation", "atomic-service")]
     [InlineData("existing ASP.NET host", "atomic-service")]
@@ -283,7 +306,7 @@ public sealed class DiscoveryCommandTests
                 $$"""{"dependencies":{"net10":{"{{name}}":{"resolved":"1.0.0","contentHash":"{{hash}}" } } } }""")
         };
         var lookup = new SdkLookup();
-        return (symbol, offset) => lookup.Find("test", inputs.Keys, path => inputs[path], symbol, offset, 1);
+        return (symbol, offset) => lookup.Find("test", inputs.Keys, path => inputs[path], symbol, offset, 1, detailed: true);
     }
 
     [Theory]

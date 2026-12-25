@@ -12,6 +12,7 @@ internal sealed class LoadSearchSync
     internal const int TransactionLimit = 64;
     readonly NpgsqlDataSource database;
     readonly IMongoCollection<Facility> facilities;
+    internal PostgresSync<Load> Loads => loads;
     readonly PostgresSync<Load> loads;
     internal PostgresSync<Stop> Stops { get; }
     int following;

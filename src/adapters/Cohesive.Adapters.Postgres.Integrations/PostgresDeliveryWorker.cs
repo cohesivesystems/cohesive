@@ -243,6 +243,7 @@ public sealed class PostgresDeliveryWorker : BackgroundService, IStartupReadines
             if (item.Invalid != null) throw new InvalidOperationException("Invalid entity snapshot.", item.Invalid);
             var result = await item.Route.Deliver(item.Snapshot!, item.Key, item.Checkpoint, ct).ConfigureAwait(false);
             if (result.Recorded) return Outcome.Recorded;
+            if (result.Deferred) return Outcome.Deferred;
             if (result.Checkpoint is { } checkpoint)
             {
                 await using var command = database.CreateCommand(advance);

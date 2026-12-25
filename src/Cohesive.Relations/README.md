@@ -1,5 +1,22 @@
 # Cohesive.Relations
 
+## SDK capability index
+
+- Join related rows with `Optional`, `Children` and `On`.
+- Select effective versions and expiration boundaries with `AsOf`.
+- Filter and order nested collections with `Where`, `Select` and `OrderBy`.
+- Map records and DTOs with `Project` and `BuildRelation`.
+- Maintain grouped counts over replacements with `IncrementalGroups`, `CountDistinct`, `CountWhere`, `CountOwners` and `CountDistinctByOwnerThreshold`. Share membership across levels with `Values(...).CountByMinimumOwners(2, 3, 4)`. Scope a measure to matching rows with `Where(...)`. Filter all measures before grouping with `where:`. Group with owner metadata via `WithContext` and order composite keys via `GroupOrder.By` and `ThenBy`.
+- Preview sample data and trace changes with `RootedSamples`, `PreviewAsync` and `AffectedRoots`.
+- Bind PostgreSQL sources and custom readers with `PostgresRootedView` and `Input`.
+- Maintain a published view with `BackfillAsync`, `ApplyAsync` and `GetAsync`.
+
+See the [rooted view examples](rooted-view.md) for relationship and maintenance
+patterns. [Incremental grouped counts](rooted-view.md#incremental-grouped-counts-over-published-rows)
+run in memory over rows supplied by the caller. PostgreSQL bindings require
+the PostgreSQL adapter. For execution placement and provider support, see
+the [target capability reference](docs/CAPABILITIES.md).
+
 [Order nested children and move them between roots](rooted-view.md)
 
 [Discover and export typed queries](query-export.md)
@@ -499,3 +516,634 @@ individually unique. For offline execution, bind the writer rows with
 The offline key encoding accepts integer and text components and rejects
 duplicate tuples. Operations that require scalar observation-identity
 evidence still require a scalar identity mapping.
+
+### Active intervals for incremental groups
+
+Use one logical clock to feed one or several measures. For example, count
+booked vehicles by depot as reservations start and expire.
+
+```csharp
+var groups = new IncrementalGroups<string, string, string>(depot => depot);
+var vehicles = groups.CountOwners();
+var bookings = new IncrementalWindow<string, string[]>(groups.Replace);
+bookings.Replace("truck-7", ["north"], from: 10, until: 20);
+bookings.AdvanceTo(10);
+var counts = groups.Snapshot((depot, g) => (depot, g[vehicles]));
+bookings.AdvanceTo(20); // north disappears without another source write
+```
+
+Each owner has one interval, inclusive at the start and exclusive at the
+end. Replace supersedes it immediately. Null cancels regardless of bounds.
+The clock starts at zero unless initialTick is supplied. It cannot rewind.
+Only membership at the requested tick matters, so jumping over an entire
+interval emits nothing. Owner equality must be stable.
+
+Omit the capture callback to detach input when replacing an owner. For
+example, a caller can reuse the depot array before tick 10 without
+changing which depot receives the vehicle. The SDK compiles a copier
+once per value type from inferred CLR result shape metadata. It copies
+stored properties recursively, skips computed getters at every depth and preserves
+nulls. The consumer receives its own mutable snapshot.
+
+Supported inputs include scalar leaves, one-dimensional arrays, List,
+IList and IReadOnlyList, and ordinary DTOs with automatic properties
+and a matching public constructor or public setters. The copier handles
+trees of values. It does not preserve reference identity or private
+state. Unsupported shapes, cycles in the declared types and polymorphic
+rows require an explicit capture callback. Use `capture: row => row` only
+for immutable values. A failed copy leaves the previous interval intact.
+
+Use a single serial consumer. The window holds one sorted boundary per
+owner and retains captured values only until activation. Edits and due
+boundaries cost logarithmic time plus capture and consumer work. Reads
+use the aggregate directly. Callbacks must not reenter. If a consumer
+throws, discard both window and aggregate because external mutations
+cannot be undone. The window is in memory and provides no durable replay.
+
+### Select among overlapping intervals
+
+For each store, show the newest active promotion to staff. Shoppers
+see the newest approved promotion. Both feeds share one captured row
+and one clock. The callbacks receive null when no offer qualifies.
+
+```csharp
+var staff = new Dictionary<int, Offer?>();
+var shop = new Dictionary<int, Offer?>();
+var offers = new LatestWindow<int, string, Offer>(StringComparer.Ordinal)
+    .Select((store, offer) => staff[store] = offer)
+    .Select((store, offer) => shop[store] = offer, where: o => o.Approved);
+offers.Replace(7, "spring", new Offer("sale", true), 0, 20);
+offers.Replace(7, "flash", new Offer("preview", false), 5, 10);
+offers.AdvanceTo(5);  // staff see preview, shoppers see sale
+offers.AdvanceTo(10); // both see sale
+
+sealed record Offer(string Label, bool Approved);
+```
+
+The group and id together identify a replaceable interval. Pass null
+to cancel it. Each selection filters active rows before choosing the
+greatest start tick, breaking ties by lowest id under the supplied
+total order. Use stable keys and an order consistent with id equality.
+A correction can reveal an earlier winner. Advancing the clock emits
+only the final winner per changed group and selection. An edit replacing
+the winning row counts as a change even if its fields compare equal.
+
+Register selections before use. Each maintains a sorted set per active
+group. Updates touch only changed or due rows and their group indexes.
+Use pure predicates and treat shared snapshots as read-only. Supply
+a custom capture for unsupported types. As with IncrementalWindow,
+serialize calls and rebuild all consumers after callback failure.
+
+### Derive membership from a relation clock
+
+A source row can declare its own validity interval. Given a record
+`Booking(long From, long Until, string Depot)`, describe active bookings
+once and compile the filter for incremental execution.
+
+```csharp
+var query = RelationQuery.Expression();
+var now = query.Clock("dispatch");
+var active = query.Source<Booking>()
+    .Where(b => b.From <= now.Value && now.Value < b.Until);
+var plan = active.CompileWindow(now);
+
+var depots = new IncrementalGroups<string, Booking, string>(b => b.Depot);
+var vehicles = depots.CountOwners();
+var live = plan.Open<string>(
+    (id, booking) => depots.Replace(id, booking is null ? null : [booking]));
+live.Replace("truck-7", new Booking(10, 20, "north"));
+live.AdvanceTo(10);
+var report = depots.Snapshot((depot, counts) => (depot, counts[vehicles]));
+live.AdvanceTo(20);
+```
+
+The clock is a required signed 64-bit query parameter. A point query
+binds its value through `now.Parameter`. The window compiler interprets
+the same canonical filter as a point-in-interval match, exposed on
+`plan.Match`. Each Open creates independent clock state. The durable
+query carries the parameter and predicate. Monotonic advancement is
+a property of this in-memory execution mode.
+
+The compiler accepts a single direct source, two direct long properties
+and one clock with inclusive start and exclusive end. Operand reversal
+and conjunct order are immaterial. A different clock, an additional
+filter or unsupported bound fails at compilation. Replace reads the two
+bounds when ingesting a row. Pass null to remove it. The same snapshot,
+error and single-consumer rules as IncrementalWindow apply.
+
+### Differentiate a grouped report
+
+A clock-filtered source can drive several reports. Declare the key of
+the replaceable source row and the aggregate expressions. For example,
+assume Booking has Id, From, Until, Confirmed, Depot and an array of
+Items with Sku and Damaged fields.
+
+```csharp
+var query = RelationQuery.Expression();
+var clock = query.Clock();
+var bookings = query.Source<Booking>()
+    .Where(b => b.From <= clock.Value && clock.Value < b.Until)
+    .Differentiate(clock, b => b.Id);
+var available = bookings.Rows
+    .Where(b => b.Confirmed)
+    .SelectMany(b => b.Items)
+    .Where(i => !i.Damaged)
+    .GroupBy((b, i) => b.Depot);
+var coverage = available.Select((depot, g) => new
+{
+    Depot = depot,
+    Bookings = g.CountOwners(),
+    Skus = g.CountDistinct(i => i.Sku),
+    Shared = g.CountShared(i => i.Sku)
+}, 2, 3);
+
+bookings.Replace(booking);
+bookings.AdvanceTo(10);
+var sharedByTwo = coverage.Snapshot(2);
+bookings.Remove(booking.Id);
+```
+
+For an unclocked source use query.Source&lt;Booking&gt;().Differentiate(b => b.Id).
+Rows.Select projects a required reference and Rows.GroupBy groups single
+rows directly. SelectMany accepts a list per owner. Reuse the grouping
+for multiple Select calls. Count counts rows, CountWhere counts matches
+within each group, and CountOwners counts each owner once. CountDistinct
+and CountShared skip null values. A shared value needs the requested
+number of distinct owners, regardless of duplicates within each owner.
+
+The clock filter uses the canonical interval plan. The rest of this
+in-memory pipeline compiles typed CLR expressions, including the aggregate
+projection, into owner contributions and counter reads. An edit evaluates
+the old and new membership via the retained contribution and a fresh
+capture. Only the edited owner's new children are enumerated. Clock
+changes consume captured contributions without rerunning selectors.
+Snapshots sort and project groups. Report declarations close on first use.
+
+Use pure, total selectors with immutable keys and selected values.
+Capture runs on ingestion even for a future activation. A failure during
+capture preserves the previous state across reports. A failure during
+publication requires rebuilding the entire instance. This serial operator
+does not persist plans or state and does not differentiate arbitrary joins,
+nested collections or user-defined aggregate functions.
+
+### Save a differentiated report definition
+
+For owner replacements with one child collection, use the versioned
+`DifferentialPlan` in `Cohesive.Relations.IR`. The serialized document
+contains the source, owner, optional logical clock and filter, expansion,
+branch predicates, ordered group keys, named counts and supported minima.
+For example, a depot needs to know how many SKUs are shared by two or
+three confirmed bookings at a given tick.
+
+```csharp
+var q = new DifferentialQuery<Booking, Line>();
+var plan = q.Define(b => b.Id, b => b.Items, [
+    new([new(q.Row(b => b.Depot))], [
+        new("coverage", [new("shared", CountDomain.Shared, q.Item(i => i.Sku))], [2, 3])
+    ], q.Row(b => b.Confirmed), Expr.Not(q.Item(i => i.Damaged)))
+], clock => b => b.From <= clock.Value && clock.Value < b.Until);
+
+var saved = plan.Serialize();
+var live = new DifferentialExecution<string, Booking, Line>(DifferentialPlan.Deserialize(saved));
+var report = live.Report<(string Depot, int Shared)>("coverage");
+live.Replace(booking);
+live.AdvanceTo(10);
+var sharedByTwo = report.Snapshot(2);
+```
+
+Use standard relation JSON and matching CLR shapes at the receiver.
+Deserialization checks the wire version. Opening binds fields, checks
+the graph and compiles all reports before accepting edits. The constructor
+of each result takes the key columns followed by the counts in declaration
+order. Opening registers reductions even if a consumer binds after the
+first edit. Bind each result type once to compile its constructor against
+the typed key and maintained counts. Single keys retain their scalar type.
+Composite keys use nested value pairs. Snapshots construct the requested
+result directly without allocating intermediate column arrays per group.
+Snapshot order follows the key vector, with
+ordinal string comparison and explicit null placement.
+
+This execution profile accepts required property paths, string, Int32,
+Int64, Boolean and Guid identities and keys (including null string groups),
+Boolean fields, negation, conjunction, null equality and minimum list
+cardinality. Row and distinct-value counts can carry an item predicate,
+including shared-value counts. Owner counts use the entire eligible group.
+Use a branch filter to exclude contributions from every measure. The
+document carries the definition only. Restore the current owner rows and
+clock separately. The interpreter is serial and in memory. It does not
+translate arbitrary CLR callbacks, joins or custom aggregates.
+
+Canonical reports share one sorted array of live bucket references per
+grouping. Counts can change without changing that order. Creating or
+removing any group drops the array, even if a replacement immediately
+recreates the same key. The next read sorts again. Each snapshot still
+returns fresh results. Caller-supplied comparers are evaluated on each
+read because their behavior can change independently of the data.
+
+For up to eight input children, owner-aware measures check earlier
+captured values in the same group and column. Larger inputs use a
+temporary hash set to bound the work on high fan-out owners.
+
+### Differentiate overlapping candidates
+
+Suppose each store has several offers. The public report counts products
+from the latest approved offer for each store. A hidden winner contributes
+nothing, even if an older offer is visible.
+
+```csharp
+var q = new DifferentialQuery<Offer, Product>();
+var plan = q.DefineLatest(o => o.Store, o => o.Id, o => o.Products,
+[
+    new([new(q.Item(p => p.Category))],
+        [new("public", [new("stores", CountDomain.Owners)], [])],
+        ParentFilter: q.Row(o => o.Visible))
+        { Eligible = q.Row(o => o.Approved) }
+], clock => o => o.From <= clock.Value && clock.Value < o.Until);
+
+var live = new LatestDifferentialExecution<int, string, Offer, Product>(
+    DifferentialPlan.Deserialize(plan.Serialize()));
+var report = live.Report<(string Category, int Stores)>("public");
+live.Replace(new Offer(7, "A", 0, 12, true, true, [new("fruit")]));
+live.Replace(new Offer(7, "B", 5, 10, true, false, [new("tea")]));
+live.AdvanceTo(5);
+var hidden = report.Snapshot(); // empty
+live.Remove(7, "B");
+var restored = report.Snapshot(); // ("fruit", 1)
+
+sealed record Product(string Category);
+sealed record Offer(int Store, string Id, long From, long Until,
+    bool Approved, bool Visible, Product[] Products);
+```
+
+The version 2 plan records the candidate id and tie direction in LatestBy.
+A replacement addresses the pair (owner, candidate id). Use non-null scalar
+keys. Moving an identity requires removing the old pair. The clock filter
+defines active rows. Each group applies Eligible, takes the greatest start
+per owner and breaks ties by candidate id (ascending by default, ordinal
+for strings). ParentFilter, expansion, ItemFilter and counts follow selection.
+Omitting Eligible admits every active row. Share a group across reports
+that use the same ranking and filters.
+
+One LatestWindow captures rows and maintains the ordered indexes. The
+existing differential grouping compiler receives winner changes only.
+Use snapshot-compatible DTOs and total selectors. A caller must discard
+the execution after a callback failure. The plan round-trips without
+carrying clock state, scheduled rows or aggregates. Existing version 1
+plans keep their previous wire format and execution entry point.
+
+### Share report definitions across source policies
+
+Define a fragment over the business row. Use its plan directly for current
+rows or bind the same definition to a nested property on a timed source.
+
+```csharp
+var stores = new DifferentialQuery<Store, Product>();
+var count = new DifferentialCount("stores", CountDomain.Owners);
+var coverage = stores.Fragment(s => s.Id, s => s.Products,
+[
+    new([new(stores.Item(p => p.Category))],
+        [new("preview", [count], []), new("public", [count], [])])
+]);
+
+var offers = new DifferentialQuery<Promotion, Product>();
+var scheduled = offers.Define(coverage, o => o.Store,
+    clock => o => o.From <= clock.Value && clock.Value < o.Until);
+var latest = offers.DefineLatest(coverage, o => o.Store, o => o.Id,
+    clock => o => o.From <= clock.Value && clock.Value < o.Until,
+    eligible: new Dictionary<string, Expression<Func<Promotion, bool>>> { ["public"] = o => o.Approved });
+
+var current = new DifferentialExecution<int, Store, Product>(coverage.Plan);
+var timed = new DifferentialExecution<int, Promotion, Product>(scheduled);
+var ranked = new LatestDifferentialExecution<int, string, Promotion, Product>(latest);
+static IncrementalReport<(string Category, int Stores)> Public(IDifferentialReports reports)
+    => reports.Report<(string, int)>("public");
+
+sealed record Store(int Id, Product[] Products);
+sealed record Product(string Category);
+sealed record Promotion(string Id, Store Store, long From, long Until, bool Approved);
+```
+
+Binding prefixes the owner, collection and parent fields with the source
+path. Item fields stay relative to the expanded item. Eligibility applies
+to the outer row before selection. Supply typed predicates over the outer
+row using System.Linq.Expressions. To test a nested flag, select its path
+explicitly, for example `o => o.Store.Published` if Store declares Published.
+Fragment creation requires unique ordinal report names. Binding rejects
+unsupported predicates such as constants before opening the execution. Unspecified
+reports admit every candidate and unknown names are rejected. The compiler
+separates reports with different eligibility into independent groups.
+Each resulting plan is ordinary v1 or v2 IR and can be serialized on its
+own. The fragment has no clock or runtime state.
+
+### Filter winners and apply effective corrections
+
+Use `eligible` to remove candidates **before** selection. Use
+`afterSelection` to hide a winner without falling back. Both dictionaries
+take outer-row predicates by report name. The compiler combines the
+second predicate with the fragment's parent filter and splits groups
+where policies differ. Both filters survive version 2 plan serialization.
+
+For example, the public report below ranks approved promotions. A
+temporarily hidden promotion still wins but contributes no products.
+The preview report has no such restrictions. Reuse the Store, Product
+and coverage fragment from the previous example.
+
+```csharp
+var query = new DifferentialQuery<Listing, Product>();
+var plan = query.DefineLatest(coverage, x => x.Store, x => x.Id,
+    clock => x => x.From <= clock.Value && clock.Value < x.Until,
+    eligible: new Dictionary<string, Expression<Func<Listing, bool>>>
+        { ["public"] = x => x.Approved },
+    afterSelection: new Dictionary<string, Expression<Func<Listing, bool>>>
+        { ["public"] = x => !x.Hidden });
+var run = new LatestDifferentialExecution<int, string, Listing, Product>(plan);
+var edits = run.Corrections<string, Review>(StringComparer.Ordinal,
+    (basis, edit) => basis with { Approved = edit.Approved, Hidden = edit.Hidden });
+edits.Replace(7, "sale", "audit", new Review(true, true), 3, 6);
+run.Replace(new Listing("sale", new Store(7, [new Product("fruit")]), 0, 10, true, false));
+run.AdvanceTo(4);
+edits.Remove(7, "sale", "audit");
+
+sealed record Listing(string Id, Store Store, long From, long Until, bool Approved, bool Hidden);
+sealed record Review(bool Approved, bool Hidden);
+```
+
+Imperative windows expose the same correction API. Each selection has
+its own candidate and winner predicates.
+
+```csharp
+var window = new LatestWindow<int, string, Listing>(StringComparer.Ordinal)
+    .Select((store, winner) => Console.WriteLine(winner?.Id),
+        where: x => x.Approved, afterSelection: x => !x.Hidden);
+var edits = window.Corrections<string, Review>(StringComparer.Ordinal,
+    (basis, edit) => basis with { Approved = edit.Approved, Hidden = edit.Hidden });
+```
+
+Register layers before the first write or advance. Within each layer,
+`Replace(group, candidateId, revisionId, edit, from, until)` addresses one
+revision. Use null or Remove to retract it. Active revisions use half-open
+intervals. Latest start wins, then lowest revision by the supplied comparer.
+Revisions can precede the base and survive its removal. Only an active
+base contributes. Advance the parent clock alone. A jump resolves all
+layers before publishing at most one visible change per group and selection.
+
+Each layer merges its winning edit in registration order, starting from
+the original captured base. The result enters selection at the original
+rank. Differential merges must preserve the owner, candidate id and
+interval. Use pure total functions over immutable snapshots. Default
+capture copies supported DTOs, or pass a custom capture. Discard the
+execution after merge or consumer failure. Corrections and merge delegates
+are runtime state. Register them again when opening a serialized plan.
+
+## Rank distinct child keys across selected owners
+
+### Portable rankings
+
+A catalog selects the latest published listing per shop. When two shops
+list the same product, its placement goes to the earliest selected start,
+then the lowest shop ID. Add the ranking to the source plan before export.
+Here q is the DifferentialQuery<Listing, Product> used to build a latest
+selection plan whose catalog report already filters unavailable items.
+
+```csharp
+var portable = plan.WithRanking(q.RankByKey(
+    "placement", "catalog", product => product.Code, listing => listing.From));
+var restored = DifferentialPlan.Deserialize(portable.Serialize());
+var run = new LatestDifferentialExecution<string, string, Listing, Product>(restored);
+var placement = run.Ranked<string>("placement");
+var owners = placement.Winners();
+var displaced = placement.LossCounts();
+```
+
+Inspect restored.Rankings to see each name, source report, child key,
+parent rank, rank direction and owner tie direction. Rankings share
+the selected report input before grouping, count filters and thresholds.
+Each owner contributes once per distinct key. A change to the winner
+updates the loss count of a promoted competitor even without an edit to
+that competitor. A descending tie direction also orders loss rows by
+descending owner. Key snapshots use ascending order.
+
+WithRanking returns a version 3 plan. Both plain DifferentialExecution
+and LatestDifferentialExecution bind these outputs at open, even if the
+caller first reads them after edits. Version 1 and 2 plans keep their wire
+format. Older readers reject version 3. Only the definition travels.
+Register application correction callbacks and replay state on a fresh
+execution. Portable rankings require a non-null scalar key, Int64 rank and
+built-in ordering. Use the execution-time operators below for custom
+comparers or arbitrary computed selectors.
+
+### Execution-time rankings
+
+Suppose a catalog selects the latest published listing per shop. Each
+visible product belongs to the shop with the earliest selected listing
+start, then the lowest shop ID. A shop can lose some products and keep
+others. Continue a named DefineLatest branch before the first write.
+
+```csharp
+// run is LatestDifferentialExecution<string, string, Listing, Product>.
+// Listing.From is the original start. Product.Code is a string.
+IRankedKeys<string, string> placement = run.SelectedItems("catalog")
+    .RankByKey(product => product.Code, listing => listing.From);
+
+// After replacements, correction edits or a clock advance:
+var owners = placement.Winners();       // (Key, Owner), ordered by key
+var displaced = placement.LossCounts(); // (Owner, Count), positive counts only
+```
+
+SelectedItems reuses the named report's eligibility, selected parent,
+post-selection and parent filters, collection expansion and item filter.
+It runs before grouping, measure filters and thresholds. SelectedRows
+returns the same filtered parents for a different SelectMany projection.
+These downstream operators are registered at execution time. Reattach
+them after opening a serialized plan. Neither path needs another clock.
+
+For a LatestWindow use SelectWithStart to receive the selected value and
+original start after corrections, including null on loss. Attach it to
+the existing window before writes, alongside other selections.
+
+```csharp
+var placement = new RankedKeys<string, string>();
+window.SelectWithStart((shop, listing, start) =>
+{
+    if (listing == null) placement.Remove(shop);
+    else placement.Replace(shop, start,
+        listing.Products.Where(p => p.Visible).Select(p => p.Code));
+}, where: listing => listing.Published);
+```
+
+RankedKeys.Replace takes the owner's complete current key set. Empty
+input retracts all claims. Repetitions count once per owner. Lowest long
+rank wins, then lowest owner. Optional rankOrder, ownerOrder and keyOrder
+comparers control priority and output ordering. Strings default to ordinal.
+Use immutable non-null keys, pure selectors and total orders consistent
+with equality. Each update visits the old and new keys, updating ordered
+competitors and transferring credits to promoted owners. Reads sort only
+output rows. Serialize access and rebuild after a publication failure.
+
+## Observe selected parents from a compiled latest report
+
+When a downstream index needs changes to individual winners, register
+once on LatestDifferentialExecution before the first edit or clock advance.
+
+```csharp
+run.ObserveSelected("catalog", (shop, listing, start) =>
+{
+    if (listing is null) index.Remove(shop);
+    else index.Replace(shop, listing, start);
+});
+```
+
+The report supplies the corrected winner after eligibility, post-selection
+and parent filters. The start is the original interval start. A hidden
+or lost owner sends null and zero. Accept repeated removals. The parent
+contains its complete collection before child filters and grouping.
+All corrections and clock changes flow through the same selection.
+Treat rows as immutable. Update consumer state synchronously without
+reentering the execution. Rebuild both after a callback failure.
+This is a runtime subscription. Reattach it after opening a serialized plan.
+
+## Allocate limited capacity across owners
+
+Use CapacityAllocation instead of independent rankings when owners can
+choose alternatives and keys can accept multiple owners. For a compiled
+latest catalog, reuse the selected parent and filtered child rows before
+grouping. Register before writing and reattach after opening a serialized plan.
+
+```csharp
+ICapacityAllocation<string, string> placement = run.SelectedItems("catalog")
+    .AllocateByKey(product => product.Code, listing => listing.From);
+placement.SetCapacity("camera", 3);
+placement.SetDemand("shop", priority: 5, maximumUnits: 2);
+var assignments = placement.Awards();   // (Key, Owner), key then owner
+var missing = placement.Shortages();    // (Owner, Missing), positive only
+```
+
+For independent updates or a LatestWindow, use the standalone form with
+the same settings and snapshot methods.
+
+```csharp
+var placement = new CapacityAllocation<string, string>();
+window.SelectWithStart((shop, listing, start) =>
+{
+    if (listing is null) placement.Remove(shop);
+    else placement.Replace(shop, start,
+        listing.Products.Where(p => p.Visible).Select(p => p.Code));
+}, where: listing => listing.Published);
+```
+
+Owners choose in descending signed priority, ascending long rank, then
+ascending owner order. Each takes available distinct keys in ascending
+order up to its ceiling. Unserved choices count toward demand even when
+disabled. Demand is capped by the distinct choice count. Default settings
+are one slot per key, priority zero and unlimited demand. Negative capacity
+or demand throws ArgumentOutOfRangeException. Zero is valid. Settings
+survive removal. String ordering is ordinal. Use immutable comparable
+IDs and serialize operations. Edits revisit affected connected components,
+including losing claims. One connected graph can require a full pass.
+Snapshots sort only output rows. This execution-time operator keeps
+settings in memory. Restore them when rebuilding the execution.
+
+## Compose allocation policies
+
+Both standalone CapacityAllocation and the ICapacityAllocation returned by
+AllocateByKey support per-owner rules. For example, a shop needs at least
+two products and prefers specific models.
+
+```csharp
+var policy = AllocationPolicy<string>.Default
+    .Prefer(new[] { "camera", "lens" })
+    .RequireAtLeast(2);
+placement.SetPolicy("shop", policy);
+```
+
+Each method returns an immutable policy and replaces only its own rule.
+Prefer captures distinct keys in first-listed order. It never adds claims.
+Unlisted choices follow in ascending order. RequireAtLeast rejects a negative
+minimum with ArgumentOutOfRangeException. If fewer choices are available
+than required, even because of a demand ceiling, the owner takes nothing.
+Later owners can use every released slot. Shortages count unmet demand,
+independent of the minimum. Award snapshots retain key and owner ordering.
+
+SetPolicy replaces both rules immediately and survives owner removal.
+Pass AllocationPolicy<string>.Default to reset them. Restore policies
+alongside capacities and demand after reopening a compiled plan.
+
+## Shared resources and atomic proposals
+
+Both CapacityAllocation and the ICapacityAllocation returned by AllocateByKey
+support these settings independently of SetPolicy, SetDemand and SetCapacity.
+
+```csharp
+placement.SetEligible("shop", "drone", false);
+placement.SetResources("camera", ["technician", "studio"]);
+placement.SetResources("lens", ["technician"]);
+placement.SetResourceCapacity("technician", 2);
+placement.SetAtomicProposals("shop", [["camera", "lens"]]);
+```
+
+Eligibility defaults to true. Blocking an owner/key pair affects awards only,
+never the number of claims used for demand. Each key award uses one key
+slot plus one slot of each distinct resource. Resource IDs use the key type
+in a separate namespace. Limits default to unlimited. Negative limits throw
+ArgumentOutOfRangeException before mutation.
+
+Each owner can have several disjoint proposals. Each proposal is a distinct
+set tried once at the first claimed member in preference order. All members
+must be claimed, eligible and fit remaining demand and capacities together.
+Failure skips the whole set and allows later alternatives. Other keys are
+singleton attempts. The owner minimum applies last and releases all slots
+on rejection. Overlapping proposals throw ArgumentException.
+
+SetResources and SetAtomicProposals snapshot and replace their lists.
+Pass [] to clear. Settings survive withdrawal. Updates reallocate connected
+claims, including competitors on both sides of a resource move. Restore
+settings when rebuilding an execution.
+
+## Composing allocation strategies
+
+SetStrategy works on both CapacityAllocation and the ICapacityAllocation
+returned by AllocateByKey. It is independent of SetPolicy (order and minimum),
+demand, eligibility and shared resources.
+
+```csharp
+var strategy = AllocationStrategy<string>.Default
+    .FirstFeasible([["camera", "lens"], ["compact"]], required: true)
+    .FirstFeasible([["tripod"], ["stand"]])
+    .Require(keys => keys.Count <= 4);
+placement.SetStrategy("shop", strategy);
+```
+
+Each FirstFeasible captures an ordered list of nonempty sets. Members
+can overlap within one choice. At the first claimed member of the union
+in preference order, try sets in supplied order until one fits. Skip
+remaining members of that union. Separate choices must have disjoint
+domains. Unmentioned claims are tried individually. Required choices
+must succeed even if never reached. An empty outer list adds no rule.
+Require adds a final predicate. All predicates and the minimum must pass
+or all tentative awards are released. There is no backtracking.
+
+Explicit choices or a custom selector supersede standing SetAtomicProposals.
+The standing groups can still be updated. SetStrategy(owner,
+AllocationStrategy<string>.Default) restores the latest standing groups.
+Settings survive owner withdrawal. Restore them when rebuilding.
+
+For other policies, supply a deterministic synchronous C# function.
+
+```csharp
+placement.SetStrategy("shop", AllocationStrategy<string>.Custom(turn =>
+{
+    if (!turn.TryTake("camera", "lens")) return turn.TryTake("compact");
+    if (turn.Taken.Count < turn.Need) turn.TryTake("tripod");
+    return true;
+}));
+```
+
+The callback replaces selection. It can use turn.Keys in preference order
+and call TryTake with a key or array. Each attempt is atomic. Empty attempts,
+unclaimed, ineligible, previously awarded or unavailable keys and exceeding
+Need fail without consuming slots. Duplicates within an attempt count once.
+Returning false releases this owner's entire turn. The SDK still enforces
+minimums, resource accounting and connected-component reassignment.
+Use only the current turn and immutable captures. Replace the strategy
+when external inputs change. Do not retain the turn or reenter execution.
+A thrown callback invalidates the execution and requires a rebuild.

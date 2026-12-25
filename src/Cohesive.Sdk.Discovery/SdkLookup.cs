@@ -9,13 +9,19 @@ using Microsoft.CodeAnalysis.CSharp;
 
 namespace Cohesive.Sdk.Discovery;
 
-internal sealed record SdkMember(string Package, string Version, string Namespace, string Signature, string? Summary, bool Optional);
+internal sealed record SdkMember(string Package, string Version, string Namespace, string Signature,
+    [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    string? Summary, bool Optional);
 internal sealed record SdkSearch(ImmutableArray<SdkMember> Items, int Total, int? NextOffset, int IndexedPackages,
     ImmutableArray<SdkMember> Related,
     [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
     string? Guidance);
 
 // Metadata only. Never probe the global cache, resolve caller paths or run code from the workspace.
+internal sealed record SignatureGroup(string Package, string Version, string Namespace, bool Optional, string[] Signatures);
+internal sealed record SymbolPage(string Symbol, int Total, int? NextOffset, int? GuidanceIndex, SignatureGroup[] Groups);
+internal sealed record SignatureBatch(SymbolPage[] Symbols, string[] Guidance);
+
 internal sealed class SdkLookup
 {
     internal const int MaxLimit = 10;
@@ -56,7 +62,7 @@ internal sealed class SdkLookup
 
     // The workspace serializes access. Retain just the last verified input revision.
     internal SdkSearch Find(string revision, IEnumerable<string> paths, Func<string, byte[]> open,
-        string symbol, int offset, int limit)
+        string symbol, int offset, int limit, bool detailed = false)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(symbol);
         if (symbol.Length > MaxSymbolLength || symbol.Split('.').Any(part => !SyntaxFacts.IsValidIdentifier(part)))
@@ -75,10 +81,37 @@ internal sealed class SdkLookup
             .ThenBy(m => m.Member switch { INamedTypeSymbol => 0, IMethodSymbol => 1, _ => 2 })
             .ToArray();
         var page = matches.Skip(offset).Take(limit).ToArray();
-        return new([.. page.Select(Describe)], matches.Length,
+        return new([.. page.Select(hit => Describe(hit, detailed))], matches.Length,
             offset < matches.Length - page.Length ? offset + page.Length : null, current.Libraries.Count,
-            [.. Related(page, name).Select(Describe)],
+            detailed ? [.. Related(page, name).Select(hit => Describe(hit, true))] : [],
             offset == 0 ? Guidance(current, owner, name, page) : null);
+    }
+
+    internal SignatureBatch FindMany(string revision, IEnumerable<string> paths, Func<string, byte[]> open,
+        string[] symbols, int offset)
+    {
+        if (symbols is not { Length: >= 1 and <= 8 } || symbols.Distinct(StringComparer.Ordinal).Count() != symbols.Length)
+            throw new ArgumentException("Choose one to eight distinct symbols.");
+        var guidance = new List<string>();
+        var pages = new List<SymbolPage>();
+        foreach (var symbol in symbols)
+        {
+            var page = Find(revision, paths, open, symbol, offset, MaxLimit);
+            int? index = null;
+            if (page.Guidance is { } text)
+            {
+                if (!guidance.Contains(text)) guidance.Add(text);
+                index = guidance.IndexOf(text);
+            }
+            var groups = page.Items.GroupBy(i => (i.Package, i.Version, i.Namespace, i.Optional))
+                .Select(g => new SignatureGroup(g.Key.Package, g.Key.Version, g.Key.Namespace, g.Key.Optional,
+                    [.. g.Select(i => i.Signature)]));
+            pages.Add(new(symbol, page.Total, page.NextOffset, index, [.. groups]));
+        }
+        var result = new SignatureBatch([.. pages], [.. guidance]);
+        if (JsonSerializer.SerializeToUtf8Bytes(result, JsonSerializerOptions.Web).Length > 65536)
+            throw new ArgumentException("Batch exceeds 64 KiB. Request fewer symbols or use lookup.");
+        return result;
     }
 
     static readonly Lazy<string> Rollback = new(() =>
@@ -94,6 +127,32 @@ internal sealed class SdkLookup
         if (page.Any(hit => hit.Library.Pin.Id == "Cohesive.Transitions" &&
             hit.Member is IMethodSymbol { Name: "Source", ContainingType.Name: "DomainModelDsl" }))
             return source;
+        if (page.Any(hit => hit.Library.Pin.Id == "Cohesive.Adapters.Postgres" &&
+            (hit.Member.ContainingType?.Name == "PublicationOutbox" || hit.Member.Name == "PublicationOutbox")))
+            return "See cohesive learn typed-capture for at-least-once JSON export. " +
+                SdkCatalog.FindExample("PublicationOutbox").Code;
+        if (page.Any(hit => hit.Library.Pin.Id == "Cohesive.Adapters.Postgres" &&
+            hit.Member.Name is "ExecuteTaggedAsync" or "PublicationTag" or "FromHeaders" or "TryParseTraceparent" or "IsSampled"))
+            return "See cohesive learn typed-capture and snippet CaptureContext for source enrollment. " +
+                SdkCatalog.FindExample("ExecuteTaggedAsync").Code;
+        if (page.Any(hit => (hit.Library.Pin.Id, hit.Member.Name) is
+            ("Cohesive.Adapters.Postgres", "PublicationScanMeter" or "ReadByTableAsync")
+            or ("Cohesive.Adapters.Elastic", "WaitUntilReadyAsync" or "WaitForDeliveryAsync" or "AssertExportRetries" or "AssertDelivery" or "ElasticPublicationFixture")))
+            return SdkCatalog.PublicationTemplate + "\nAdjust the project path relative to the generated directory and replace the sample sender. See cohesive snippet ElasticPublicationFixture or cohesive learn typed-capture.";
+        if (page.Any(hit => (hit.Library.Pin.Id, hit.Member.Name) is
+            ("Cohesive.Adapters.Postgres", "CaptureContext" or "PublicationContext" or "ObservePublication" or "PublishOnDemand" or "PublicationEdit" or "PublicationReceipt")
+            or ("Cohesive.Adapters.Elastic", "ElasticPerInputDocuments")
+            or ("Cohesive.Storage", "PrepareIndex")))
+            return "ObservePublication reads edit context with the page and stages a receipt with lag and retries. " +
+                "Use CaptureContext for transaction settings. Test with ElasticPublicationFixture. See cohesive learn typed-capture. " +
+                SdkCatalog.FindExample("CaptureContext").Code;
+        if (page.Any(hit => hit.Library.Pin.Id == "Cohesive.Adapters.Postgres" &&
+            (hit.Member.Name == "PostgresPerInputIndex" || hit.Member.ContainingType?.Name == "PostgresPerInputIndex")))
+            return "See cohesive learn typed-capture or MCP learn(topic: typed-capture, full: true). " +
+                "WatchMapped binds a direct page key. WatchMappedThrough binds both the child and its mutable owner. " +
+                "Use the same PostgreSQL reader and data source. For telemetry see snippets CaptureContext and ElasticPublicationFixture. " +
+                SdkCatalog.FindExample(name.Equals("WatchMapped", StringComparison.OrdinalIgnoreCase)
+                    ? "WatchMapped" : "WatchMappedThrough").Code;
         const string post = "Run cohesive learn atomic-post for a compact Process.Atomic example with " +
             "ProcessQuery.Match, PrepareAtomic and MapAtomicPost. " + source;
         if (page.Any(hit => (hit.Library.Pin.Id, hit.Member.Name) is
@@ -167,11 +226,11 @@ internal sealed class SdkLookup
         _ => false
     };
 
-    static SdkMember Describe((Library Library, ISymbol Member) match)
+    static SdkMember Describe((Library Library, ISymbol Member) match, bool detailed)
     {
         var (library, member) = match;
         return new(library.Pin.Id, library.Pin.Version, member.ContainingNamespace.ToDisplayString(),
-            member.ToDisplayString(Signature), Summary(library.Docs, member.GetDocumentationCommentId()), library.Pin.Optional);
+            member.ToDisplayString(Signature), detailed ? Summary(library.Docs, member.GetDocumentationCommentId()) : null, library.Pin.Optional);
     }
 
     // Suggest sibling methods only for exact method hits. Whole-type pages already list their members.

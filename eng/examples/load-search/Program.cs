@@ -1,3 +1,5 @@
+using Cohesive.Adapters.MongoDB;
+using Cohesive.Storage.Materialization;
 using System.Security.Cryptography;
 using Npgsql.Replication;
 using Cohesive.Adapters.Postgres;
@@ -119,6 +121,9 @@ await using (var replay = new FacilitySync(sql, facilities, operators).FollowAsy
 foreach (var id in new[] { "a", "b", "c" })
     Check((await view.GetAsync(id, ct))!.Stops.Single().Name == "Renamed");
 await facilities.InsertOneAsync(new("missing", "New"), cancellationToken: ct);
+var lookup = facilities.Database.ById<Facility>(facilities.CollectionNamespace.CollectionName);
+Check((await lookup(["f", "missing"], 1, ct)).Length == 1);
+Check((await lookup(["f", "missing"], 2, ct)).Length == 2);
 
 // Pull individual receipts to isolate each recovery boundary.
 // Stream faults surface directly at the read that requested the change.
@@ -333,7 +338,44 @@ await using (var bulk = recovered.FollowSqlAsync(f => f.DisplayName, ct).GetAsyn
 Check(await StopPositionAsync() != priorStopPosition);
 Check((await resumedDisplay.GetAsync("e", ct))!.Stops.Count == LoadSearchSync.TransactionLimit + 2);
 
-Console.WriteLine("Passed periodic cross-store cancellation and resume, bulk transaction recovery, single-consumer enforcement, PostgreSQL replay and feedback recovery, revision cutover, missing binding recovery, rollback, resume, automatic facility capture, checkpoint replay, shared rename, missing insert, unrelated change, move, deletes and rebuild parity.");
+// The previous consumers have stopped. Hand the two slots to a new partition before its first scan.
+var target = LoadSearch.Bind(sql, facilities, "compiled", operatorDataSource: operators);
+var facilityFeed = await MongoChangeFeed<Facility>.OpenAsync(facilities, f => f.Id, positionKey, ct);
+RootedSubscription Subscribe(MongoChangeFeed<Facility> feed) => target.Subscribe(target.Synchronize()
+    .From<Load>(new("loads"), recovered.Loads.Source, maximumItems: 32, maximumBytes: 1_000_000)
+    .From<Stop>(new("stops"), recovered.Stops.Source, maximumItems: 32, maximumBytes: 1_000_000)
+    .From<Facility>(new("facilities"), feed, maximumItems: 16, maximumBytes: 1_000_000));
+
+var worker = Subscribe(facilityFeed);
+await worker.ProvisionAsync(ct);
+await target.BackfillAsync(ct);
+Check((await target.GetAsync("periodic", ct))!.Stops.Single().Name is not null);
+await facilities.UpdateOneAsync(f => f.Id == "sign", Builders<Facility>.Update.Set(f => f.Name, "Platform 4"),
+    cancellationToken: ct);
+await new NpgsqlCommand($"""
+    alter table {LoadSearch.StorageSchema}.cohesive_root_checkpoints
+    add constraint reject_stream check (feed <> 'facilities') not valid
+    """, sql).ExecuteNonQueryAsync(ct);
+try
+{
+    await worker.PollAsync(ct);
+    throw new InvalidOperationException("Expected a rejected stream checkpoint.");
+}
+catch (PostgresException e) when (e.ConstraintName == "reject_stream") { }
+Check((await target.GetAsync("periodic", ct))!.Stops.Single().Name != "Platform 4");
+await new NpgsqlCommand($"alter table {LoadSearch.StorageSchema}.cohesive_root_checkpoints drop constraint reject_stream", sql)
+    .ExecuteNonQueryAsync(ct);
+var reopened = Subscribe(await MongoChangeFeed<Facility>.OpenAsync(facilities, f => f.Id, positionKey, ct));
+Check(await reopened.PollAsync(ct) == 1);
+Check((await target.GetAsync("periodic", ct))!.Stops.Single().Name == "Platform 4");
+Check(await reopened.PollAsync(ct) == 0);
+await facilities.InsertOneAsync(new("f", "Late"), cancellationToken: ct);
+Check(await reopened.PollAsync(ct) == 2);
+Check((await target.GetAsync("e", ct))!.Stops.Any(s => s.Name == "Late"));
+
+await MongoFeedChecks.RunAsync(facilities, facilityFeed, positionKey, ct);
+
+Console.WriteLine("Passed compiled three-feed replay, MongoDB page boundaries and collection replacement, periodic cross-store cancellation and resume, bulk transaction recovery, single-consumer enforcement, PostgreSQL replay and feedback recovery, revision cutover, missing binding recovery, rollback, resume, automatic facility capture, checkpoint replay, shared rename, missing insert, unrelated change, move, deletes and rebuild parity.");
 
 static async Task<long> NextFacilityAsync(IAsyncEnumerator<(long Loads, long Stops, long? Facilities)> periodic)
 {

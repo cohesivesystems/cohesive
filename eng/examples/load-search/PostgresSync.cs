@@ -15,6 +15,7 @@ internal sealed class PostgresSync<T> where T : class
     static readonly TimeSpan IdleCheckpointInterval = TimeSpan.FromMinutes(1);
     const int PageBytes = 1_000_000;
     const string Checkpoints = LoadSearch.StorageSchema + ".sql_positions";
+    internal Feed Source => feed;
     readonly Feed feed;
     readonly string table;
     readonly Func<RelationQuerySourceReadObservation, T> decode;
