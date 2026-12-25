@@ -50,42 +50,66 @@ def members (label : String) (branches : List ScheduledBranch)
 
 /-- An addressed signal after payload validation. No broadcast delivery. -/
 structure Delivery where
+  /-- Workflow attempt that registered this wait. -/
   attempt : String
+  /-- Stable branch identity within the scope. -/
   branch : String
+  /-- Continuation label of the exact wait occurrence. -/
   label : String
+  /-- Pinned signal contract and revision. -/
   contract : Ref
+  /-- Identity reused on retries of this signal. -/
   emission : String
+  /-- Validated signal value used by the guard and duplicate check. -/
   payload : Lean.Json := .null
   deriving Lean.ToJson, Lean.FromJson, BEq
 
 /-- The durable outcome of a directed delivery, reused on an exact retry. -/
 inductive Receipt where
+  /-- The signal selected the continuation of its wait. -/
   | consumed
+  /-- Another candidate or an interrupt won the round. -/
   | superseded
   deriving Lean.ToJson, Lean.FromJson, BEq
 
 /-- A validated terminal observation for a propagated invocation. The pinned
 invocation label determines the child, contract and exhaustive outcome table. -/
 structure ChildExit where
+  /-- Parent attempt that owns the invocation. -/
   attempt : String
+  /-- Invocation occurrence within the pinned parent document. -/
   label : String
+  /-- Case identifier from the child outcome mapping. -/
   outcome : String
   deriving Lean.ToJson, Lean.FromJson, BEq
 
 /-- Sibling cancellation and wait winners survive JSON checkpoint recovery. -/
 structure State where
+  /-- Workflow identity and revision that define the scope. -/
   target : Ref
+  /-- Exact workflow attempt to which deliveries and child observations belong. -/
   attempt : String
+  /-- Reciprocal join that declares the branch roles. -/
   join : String
+  /-- Absolute deadlines captured from immutable inputs at entry. -/
   deadlines : List (String × Int)
+  /-- Input flags available to signal guards. -/
   flags : List (String × Bool) := []
+  /-- Branch identities paired with their current continuation labels. -/
   live : List (String × String)
+  /-- Selected body or interrupt, retained while accepted work drains. -/
   winner : Option String := none
+  /-- Evidence and decision for each admitted emission, including superseded signals. -/
   receipts : List (Delivery × Receipt) := []
+  /-- Time of the last recorded advance, used to reject a regressing clock. -/
   observed : Option Int := none
+  /-- Child outcomes already used to advance their parent branches. -/
   childExits : List ChildExit := []
+  /-- Owned invocation labels awaiting cancellation by the host. A request alone cannot prove closure. -/
   cancellationRequests : List String := []
+  /-- Whether parent cancellation closed the active scope. -/
   cancelled : Bool := false
+  /-- Winning branch and clause identities in resolution order. -/
   trace : List (String × String) := []
   deriving Lean.ToJson, Lean.FromJson, BEq
 

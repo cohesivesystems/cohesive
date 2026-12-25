@@ -54,7 +54,9 @@ structure WorkLimits where
 
 /-- A subscription either takes ownership of the exit or runs alongside the body. -/
 inductive HandlerMode where
+  /-- A winning subscription closes sibling work before its continuation runs. -/
   | interrupting
+  /-- Additional work runs alongside the body and cannot win the scope. -/
   | nonInterrupting
   deriving Lean.ToJson, BEq
 
@@ -426,7 +428,7 @@ structure AwaitCandidate where
   /-- Stable delivery identity, absent for a timer. -/
   emission : Option String
 
--- The C# reference uses ordinal UTF-16 ordering even for non-BMP identifiers.
+/-- Return UTF-16 code units for the same ordinal tie-breaks as the C# reference, including non-BMP identifiers. -/
 def ordinalUnits (s : String) : List Nat := s.toList.flatMap fun c =>
   let n := c.toNat
   if n < 65536 then [n] else
