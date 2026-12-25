@@ -85,6 +85,7 @@ public sealed partial class PostgresRootedView<TRoot, TDocument> where TRoot : c
     readonly long buildLock;
     readonly long writeLock;
     readonly string view;
+    readonly string relationRevision;
     readonly string revision;
     /// <summary>Compiled fingerprint used to select a binding after cutover.</summary>
     public string Revision => revision;
@@ -140,7 +141,8 @@ public sealed partial class PostgresRootedView<TRoot, TDocument> where TRoot : c
         var hash = SHA256.HashData(Encoding.UTF8.GetBytes($"cohesive/rooted/{store}/{view}"));
         buildLock = BinaryPrimitives.ReadInt64LittleEndian(hash);
         writeLock = BinaryPrimitives.ReadInt64LittleEndian(hash.AsSpan(8));
-        revision = RelationQueryCompiledPlanReferenceFingerprinter.Compute(plan).Value;
+        relationRevision = RelationQueryCompiledPlanReferenceFingerprinter.Compute(plan).Value;
+        revision = relationRevision;
         var inputs = relation.Plan.InputContract;
         DependencyFingerprint = Convert.ToHexStringLower(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(new
         {
@@ -240,6 +242,13 @@ public sealed partial class PostgresRootedView<TRoot, TDocument> where TRoot : c
             throw new InvalidOperationException($"Unsupported rooted view schema version {version}.");
         if (GroupDependenciesByRoot && version is not 4)
             await InstallGroupedDependencies(ct);
+        await using var checkpoints = Command($"""
+            create table if not exists {store}.cohesive_root_checkpoints (
+                name text not null, feed text not null, dependencies text not null,
+                domain text not null, revision text not null, checkpoint_id text not null,
+                checkpoint text not null, primary key(name, feed))
+            """);
+        await checkpoints.ExecuteNonQueryAsync(ct);
         await transaction.CommitAsync(ct);
     }
 
@@ -522,6 +531,16 @@ public sealed partial class PostgresRootedView<TRoot, TDocument> where TRoot : c
             var input = relation.TraversalInput<T>();
             edge = relation.Plan.InputContract.Traversals.Single(t => t.Input.Id == input);
         }
+        var publication = await LockPublicationAsync(transaction, edge, ct, delivery);
+        if (edge is not null && delivery is not null && before is not null && after is not null && keys.Length == 1)
+            delivery.Edit = relation.AdmitEdit(relation.ChangeRoute<T>(), before, after);
+        return await ApplyKeysAsync(publication, edge, keys, owner => relation.LookupKeys(before, after, owner), ct, delivery);
+    }
+
+    // The transaction holds the gate across every delivery in this page.
+    async Task<(Guid Generation, Guid? Building, LookupRoute? Candidate)> LockPublicationAsync(
+        NpgsqlTransaction transaction, RelationQueryTraversalInputContract? edge, CancellationToken ct, OrderedDelivery? delivery = null)
+    {
         // Keep separate READ COMMITTED statements so a queued writer takes its
         // generation snapshot after the lock is granted, even in a single batch.
         await using var current = new NpgsqlBatch(sql, transaction);
@@ -561,10 +580,18 @@ public sealed partial class PostgresRootedView<TRoot, TDocument> where TRoot : c
                     : JsonSerializer.Deserialize<LookupRoute>(reader.GetString(4))
                         ?? throw new InvalidOperationException("Invalid build lookup metadata.");
         }
+        return (generation, building, candidateRoute);
+    }
+
+    async Task<long> ApplyKeysAsync((Guid Generation, Guid? Building, LookupRoute? Candidate) publication,
+        RelationQueryTraversalInputContract? edge, string[] keys, Func<FieldPath?, string[]> replayKeys, CancellationToken ct,
+        OrderedDelivery? delivery = null)
+    {
+        var (generation, building, candidateRoute) = publication;
         if (building is Guid target && candidateRoute != null)
         {
             var pendingKeys = edge != null && candidateRoute != LookupRoute.From(edge)
-                ? relation.LookupKeys(before, after, candidateRoute.Owner)
+                ? replayKeys(candidateRoute.Owner)
                 : keys;
             await using var log = Command($"""
                 insert into {store}.cohesive_root_pending(scope, route, lookup)
@@ -582,8 +609,6 @@ public sealed partial class PostgresRootedView<TRoot, TDocument> where TRoot : c
         }
         else
         {
-            if (delivery is not null && before is not null && after is not null && keys.Length == 1)
-                delivery.Edit = relation.AdmitEdit(relation.ChangeRoute<T>(), before, after);
             count = await Refresh(generation, edge.Input.Id.Value, keys, WriteMode.Atomic, ct, delivery);
         }
         return count;

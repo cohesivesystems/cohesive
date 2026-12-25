@@ -19,7 +19,7 @@ public sealed class PostgresLogicalReplicationIntegrationTests
     static readonly PostgresRelationQuerySourcePolicy TableReads = new(
         maximumBatchKeys: 7, maximumRowsPerRead: 23, maximumPageItems: 11, maximumPageBytes: 4096);
 
-    static void MapItem(PostgresRelationQueryTableBindingBuilder<LogicalItem> table)
+    static PostgresRelationQueryColumnOptions IdentityOptions()
     {
         var ordering = new PostgresRelationQueryTextSemantics(
             collation: "C",
@@ -28,11 +28,16 @@ public sealed class PostgresLogicalReplicationIntegrationTests
             orderingDomain: new(
                 validatedConstraintName: "ck_logical_items_id_ascii",
                 authority: "tests/postgres/logical-replication/v1"));
-        var identityOptions = new PostgresRelationQueryColumnOptions(
+        return new PostgresRelationQueryColumnOptions(
             scalarType: PostgresRelationQueryScalarType.Text,
             textSemantics: ordering,
             ordering: PostgresRelationQueryOrderingCapability.Exact
                 | PostgresRelationQueryOrderingCapability.StableUnique);
+    }
+
+    static void MapItem(PostgresRelationQueryTableBindingBuilder<LogicalItem> table)
+    {
+        var identityOptions = IdentityOptions();
         table.Column(item => item.Id, "load_id", identityOptions)
             .Column(item => item.Name, "load_name")
             .Identity(item => item.Id, "load_id", identityOptions);
@@ -88,9 +93,10 @@ public sealed class PostgresLogicalReplicationIntegrationTests
                 .Compile();
             var plan = Assert.IsType<RootedSynchronizationPlan>(compiled.Artifact);
             var input = Assert.Single(plan.Inputs);
-            var limits = input.Decisions.Single(d => d.Requirement.Capability == MaterializationCapabilityKind.SourceChangeDelivery)
-                .Requirement.OperatingLimits;
-
+            var bindings = new Dictionary<MaterializationChangeFeedId, MaterializationPartitionSourceBinding>
+            {
+                [input.Feed] = new(source.Scope.Input, source.Scope, source)
+            };
             await using var sql = await database.OpenConnectionAsync(ct);
             await using var operators = NpgsqlDataSource.Create(new NpgsqlConnectionStringBuilder(connection)
                 { Pooling = false, Enlist = false }.ConnectionString);
@@ -102,25 +108,148 @@ public sealed class PostgresLogicalReplicationIntegrationTests
                 }, row => row.Id, new(Roots: 10, SourceRows: 10, Dependencies: 10), schema, operatorDataSource: operators);
             Assert.Equal(view.Revision, plan.Revision.Value);
             await view.InitializeAsync(ct);
-            var start = await source.CaptureCurrentPositionAsync(OperationContext.Create(cancellationToken: ct), source.Scope);
+            var subscription = view.Subscribe(plan, bindings);
+            await Assert.ThrowsAsync<InvalidOperationException>(() => subscription.PollAsync(ct));
+            await subscription.ProvisionAsync(ct);
             await view.BackfillAsync(ct);
+            var start = await source.CaptureCurrentPositionAsync(OperationContext.Create(cancellationToken: ct), source.Scope);
             await InsertItemAsync(database, schema, table, "item-a", "Alpha", ct);
-            var pages = await ReadThroughCatchUpAsync(source, start,
-                checked((int)limits.Single(l => l.Kind == MaterializationLimitKind.ChangeItems).Maximum),
-                limits.Single(l => l.Kind == MaterializationLimitKind.ReadBytes).Maximum, ct);
+            var pages = await ReadThroughCatchUpAsync(source, start, ct);
             var change = Assert.Single(pages.SelectMany(page => page.Deliveries)).Change;
             Assert.Equal("item-a", change.SubjectIdentity);
-            var image = new LogicalItem { Id = change.SubjectIdentity, Name = ReadName(change.After) };
-            Assert.Equal("Alpha", image.Name);
+            Assert.Equal("Alpha", ReadName(change.After));
             Assert.Equal(input.Route, relation.ChangeRoute<LogicalItem>());
-            Assert.Null(await view.GetAsync(image.Id, ct));
-            Assert.Equal(1, await view.ApplyAsync(null, image, ct));
-            Assert.Equal(image.Name, (await view.GetAsync(image.Id, ct))!.Name);
+            await subscription.ProvisionAsync(ct);
+            Assert.Null(await view.GetAsync("item-a", ct));
+
+            // A failed checkpoint must roll back even the completed document refresh.
+            var checkpoints = $"{QuoteIdentifier(schema)}.cohesive_root_checkpoints";
+            await using (var reject = database.CreateCommand(
+                $"alter table {checkpoints} add constraint fail_progress check (false) not valid"))
+                await reject.ExecuteNonQueryAsync(ct);
+            var rejected = await Assert.ThrowsAsync<PostgresException>(() => subscription.PollAsync(ct));
+            Assert.Equal("fail_progress", rejected.ConstraintName);
+            Assert.Null(await view.GetAsync("item-a", ct));
+            await using (var allow = database.CreateCommand($"alter table {checkpoints} drop constraint fail_progress"))
+                await allow.ExecuteNonQueryAsync(ct);
+            var resumed = view.Subscribe(plan, bindings);
+            Assert.Equal(1, await resumed.PollAsync(ct));
+            Assert.Equal("Alpha", (await view.GetAsync("item-a", ct))!.Name);
+            Assert.Equal(0, await resumed.PollAsync(ct));
+
+            await using (var lose = database.CreateCommand($"delete from {checkpoints}"))
+                await lose.ExecuteNonQueryAsync(ct);
+            await Assert.ThrowsAsync<InvalidOperationException>(() => resumed.PollAsync(ct));
+            await Assert.ThrowsAsync<InvalidOperationException>(() => resumed.ProvisionAsync(ct));
         }
         finally
         {
             using var cleanup = new CancellationTokenSource(TimeSpan.FromSeconds(15));
             await CleanupAsync(database, schema, publication, slot, cleanup.Token);
+        }
+    }
+
+    sealed record Load(string Id, string Name);
+    sealed record Stop(string Id, string Owner);
+    sealed record StopSummary(string Id);
+    sealed record Document(string Id, string Label, IReadOnlyList<StopSummary> Stops);
+
+    [PostgresLogicalReplicationFact]
+    public async Task LocalPostgres_CreateTableAsync_MovesOwnersAndResumesAfterCutover()
+    {
+        var connection = Environment.GetEnvironmentVariable(ConnectionStringEnvironmentVariable)!;
+        await using var database = NpgsqlDataSource.Create(connection);
+        await using var operators = NpgsqlDataSource.Create(new NpgsqlConnectionStringBuilder(connection)
+            { Pooling = false, Enlist = false }.ConnectionString);
+        await using var sql = await database.OpenConnectionAsync();
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(60));
+        var ct = timeout.Token;
+        var suffix = Guid.NewGuid().ToString("N");
+        var loads = $"loads_{suffix}";
+        var stops = $"stops_{suffix}";
+        const string table = "logical_items";
+        const PostgresLogicalReplicationReplicaIdentityKind full = PostgresLogicalReplicationReplicaIdentityKind.Full;
+        var runtime = new PostgresNpgsqlRuntimeBinding(new("test/database"), database,
+            "tests/postgres/logical-replication/v1", () => new LogicalReplicationConnection(connection));
+        PostgresLogicalReplicationBinding Slot(string name) =>
+            new(name, name, suffix, new(full), PostgresLogicalReplicationBeforeImageRequirement.Required);
+        try
+        {
+            await ProvisionAsync(database, loads, table, loads, loads, full, ct);
+            await ProvisionAsync(database, stops, table, stops, stops, full, ct);
+            var roots = await PostgresLogicalReplicationMaterializationChangeSource.CreateTableAsync<Load>(
+                runtime, Slot(loads), loads, table, item => item.Id,
+                t => t.Column(item => item.Id, "load_id", IdentityOptions())
+                    .Column(item => item.Name, "load_name").Identity(item => item.Id, "load_id", IdentityOptions()),
+                PositionAuthenticationKey,
+                TableReads, CreateLogicalReplicationPolicy(), ct);
+            var children = await PostgresLogicalReplicationMaterializationChangeSource.CreateTableAsync<Stop>(
+                runtime, Slot(stops), stops, table, stop => stop.Id,
+                t => t.Column(stop => stop.Id, "load_id", IdentityOptions())
+                    .Column(stop => stop.Owner, "load_name").Identity(stop => stop.Id, "load_id", IdentityOptions()),
+                PositionAuthenticationKey, TableReads, CreateLogicalReplicationPolicy(), ct);
+            // Adapt the replication fixture's physical columns to the typed table convention.
+            await using (var aliases = database.CreateCommand($"""
+                create view {QuoteIdentifier(loads)}.loads as
+                    select load_id as id, load_name as name from {QuoteIdentifier(loads)}.{table};
+                create view {QuoteIdentifier(loads)}.stops as
+                    select load_id as id, load_name as owner from {QuoteIdentifier(stops)}.{table};
+                """))
+                await aliases.ExecuteNonQueryAsync(ct);
+            (PostgresRootedView<Load, Document> View, RootedSubscription Worker) Bind(
+                System.Linq.Expressions.Expression<Func<Load, string>> label, bool sourceLookup)
+            {
+                var root = RelationQuery.Expression().Rooted<Load>(l => l.Id);
+                var stop = root.Children<Stop>(s => s.Owner);
+                var relation = root.Project<Document>().Identity(d => d.Id)
+                    .Field(d => d.Label, root.Root, label)
+                    .Collection(d => d.Stops, stop, s => s.Id, i => i.Id, _ => { })
+                    .BuildRelation(new("routes"));
+                var tables = PostgresRootedView.For<Load>(sql, "loads", l => l.Id,
+                    new(Roots: 10, SourceRows: 10, Dependencies: 10), loads)
+                    .GroupDependenciesByRoot().Table<Stop>("stops", s => s.Owner);
+                if (sourceLookup) tables.UseSourceLookups();
+                var view = tables.Open("routes", relation, d => d.Id, operators);
+                var plan = Materialization.Synchronize(new("routes"), relation)
+                    .From<Load>(new("loads"), roots.Descriptor, 2, 4096)
+                    .From<Stop>(new("stops"), children.Descriptor, 2, 4096).Compile().Artifact!;
+                Assert.Equal(sourceLookup, view.Revision != plan.Revision.Value);
+                return (view, view.Subscribe(plan, new Dictionary<MaterializationChangeFeedId, MaterializationPartitionSourceBinding>
+                {
+                    [new("loads")] = new(roots.Scope.Input, roots.Scope, roots),
+                    [new("stops")] = new(children.Scope.Input, children.Scope, children)
+                }));
+            }
+
+            var first = Bind(l => l.Name, sourceLookup: false);
+            await first.View.InitializeAsync(ct);
+            await first.Worker.ProvisionAsync(ct);
+            await first.View.BackfillAsync(ct);
+            await InsertItemAsync(database, loads, table, "a", "Alpha", ct);
+            await InsertItemAsync(database, loads, table, "b", "Beta", ct);
+            Assert.Equal(1, await first.Worker.PollAsync(ct));
+            Assert.Equal(1, await first.Worker.PollAsync(ct));
+            await InsertItemAsync(database, stops, table, "s", "a", ct);
+            Assert.Equal(1, await first.Worker.PollAsync(ct));
+            Assert.Single((await first.View.GetAsync("a", ct))!.Stops);
+
+            var second = Bind(l => l.Id, sourceLookup: true);
+            Assert.Equal(first.View.DependencyFingerprint, second.View.DependencyFingerprint);
+            await second.View.BackfillAsync(ct);
+            await using (var move = database.CreateCommand(
+                $"update {QuoteIdentifier(stops)}.{table} set load_name='b' where load_id='s'"))
+                await move.ExecuteNonQueryAsync(ct);
+            await Assert.ThrowsAsync<RootedViewRevisionChangedException>(() => first.Worker.PollAsync(ct));
+            Assert.Equal(2, await second.Worker.PollAsync(ct));
+            Assert.Empty((await second.View.GetAsync("a", ct))!.Stops);
+            Assert.Equal("s", Assert.Single((await second.View.GetAsync("b", ct))!.Stops).Id);
+            Assert.Equal("b", (await second.View.GetAsync("b", ct))!.Label);
+        }
+        finally
+        {
+            using var cleanup = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+            await CleanupAsync(database, stops, stops, stops, cleanup.Token);
+            await CleanupAsync(database, loads, loads, loads, cleanup.Token);
         }
     }
 
@@ -536,16 +665,10 @@ public sealed class PostgresLogicalReplicationIntegrationTests
         }
     }
 
-    static Task<IReadOnlyList<MaterializationChangePage>> ReadThroughCatchUpAsync(
-        PostgresLogicalReplicationMaterializationChangeSource source,
-        MaterializationSourcePosition afterPosition,
-        CancellationToken cancellationToken) =>
-        ReadThroughCatchUpAsync(source, afterPosition, maximumDeliveries: 1, maximumBytes: 1_000_000, cancellationToken);
-
     static async Task<IReadOnlyList<MaterializationChangePage>> ReadThroughCatchUpAsync(
         PostgresLogicalReplicationMaterializationChangeSource source,
         MaterializationSourcePosition afterPosition,
-        int maximumDeliveries, long maximumBytes, CancellationToken cancellationToken)
+        CancellationToken cancellationToken)
     {
         List<MaterializationChangePage> pages = [];
         for (var pageNumber = 0; pageNumber < 8; pageNumber++)
@@ -558,8 +681,8 @@ public sealed class PostgresLogicalReplicationIntegrationTests
                     new(
                         scope: source.Scope,
                         afterPosition: afterPosition,
-                        maximumDeliveries: maximumDeliveries,
-                        maximumBytes: maximumBytes));
+                        maximumDeliveries: 1,
+                        maximumBytes: 1_000_000));
             }
             catch (PostgresLogicalReplicationException exception)
             {

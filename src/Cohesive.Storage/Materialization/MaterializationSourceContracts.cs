@@ -1032,6 +1032,13 @@ public sealed record MaterializationSourceSettlementResult
 /// <summary>Optional source port for explicit acknowledgement after durable application checkpointing.</summary>
 public interface IMaterializationSettlingSource : IMaterializationChangeSource
 {
+    /// <summary>Derives a stable acknowledgement identity for a durable rooted checkpoint.</summary>
+    /// <param name="checkpoint">Globally unique, write-once checkpoint identity.</param>
+    /// <param name="position">Exact position covered by the checkpoint.</param>
+    /// <returns>A replayable identity. Providers with additional position fences override this convention.</returns>
+    MaterializationSettlementId GetSettlementId(MaterializationCheckpointId checkpoint, MaterializationSourcePosition position) =>
+        new($"rooted-settlement/v1/{MaterializationStableIdentity.Digest(checkpoint.Value)}");
+
     /// <summary>Acknowledges one raw source position without persisting application progress.</summary>
     /// <param name="context">Operation context carrying time, identity, tracing, and cancellation.</param>
     /// <param name="request">Checkpoint-attributed source acknowledgement request.</param>

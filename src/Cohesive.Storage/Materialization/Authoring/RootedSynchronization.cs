@@ -19,7 +19,17 @@ namespace Cohesive.Storage.Materialization;
 /// <param name="Decisions">Matched delivery bounds and guarantees, including explicit settlement when advertised.</param>
 public sealed record RootedSynchronizationInput(RootedChangeRoute Route, MaterializationChangeFeedId Feed,
     RelationQuerySourceInstanceId Source, RelationQueryExecutionDomainId Domain,
-    MaterializationCapabilityProfileId Profile, ImmutableArray<MaterializationCapabilityDecision> Decisions);
+    MaterializationCapabilityProfileId Profile, ImmutableArray<MaterializationCapabilityDecision> Decisions)
+{
+    internal static MaterializationCapabilityMatch Match(RelationQueryInputId input,
+        MaterializationCapabilityRequirement delivery, MaterializationCapabilityProfile profile) =>
+        MaterializationCapabilityMatcher.Match(
+            profile.Evidence.Any(e => e.Capability == MaterializationCapabilityKind.SourceSettlement
+                && e.Guarantees.Contains(MaterializationGuaranteeKind.ExplicitSettlement))
+                ? [delivery, new(new($"{input.Value}/settlement"), MaterializationCapabilityKind.SourceSettlement,
+                    [MaterializationGuaranteeKind.ExplicitSettlement])]
+                : [delivery], profile);
+}
 
 /// <summary>Portable, immutable change acquisition plan for one exact rooted relation revision.</summary>
 public sealed class RootedSynchronizationPlan
@@ -103,12 +113,7 @@ public sealed class RootedSynchronizationBuilder<TResult> where TResult : class
              MaterializationGuaranteeKind.AtLeastOnceDelivery, MaterializationGuaranteeKind.CompleteMutationDelivery,
              MaterializationGuaranteeKind.BeforeImage],
             [new(MaterializationLimitKind.ChangeItems, maximumItems), new(MaterializationLimitKind.ReadBytes, maximumBytes)]);
-        var match = MaterializationCapabilityMatcher.Match(
-            profile.Evidence.Any(e => e.Capability == MaterializationCapabilityKind.SourceSettlement
-                && e.Guarantees.Contains(MaterializationGuaranteeKind.ExplicitSettlement))
-                ? [delivery, new(new($"{route.Input.Value}/settlement"), MaterializationCapabilityKind.SourceSettlement,
-                    [MaterializationGuaranteeKind.ExplicitSettlement])]
-                : [delivery], profile);
+        var match = RootedSynchronizationInput.Match(route.Input, delivery, profile);
         inputs.Add(route.Input, (new(route, feed, source.Source, source.ExecutionDomain, profile.Id, match.Decisions), match.Validation));
         return this;
     }
