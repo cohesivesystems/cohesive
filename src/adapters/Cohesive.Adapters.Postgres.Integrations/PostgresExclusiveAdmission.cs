@@ -31,11 +31,14 @@ public static partial class PostgresEventSubscriptions
         if (required.ExclusiveReleaseResult is null || required.Source.Contract != change.Event.Contract.Reference ||
             required.Source.EntityId != change.Event.EntityId)
             throw new ArgumentException("The required reaction must declare exclusive admission for this event.", nameof(required));
+        if (required.RouteMatch is not null && eligible is not null)
+            throw new ArgumentException("A routed reaction already declares eligibility.", nameof(eligible));
+        var allows = required.AllowsRoute ?? eligible;
         return storage.PublishCore(entity, change, partition, initialization, () =>
             new ExclusiveAdmission(required, envelope =>
             {
                 if (!required.Source.TryRead(envelope, out var fact)) return null;
-                return eligible?.Invoke(fact) ?? true;
+                return allows?.Invoke(fact) ?? true;
             }));
     }
 

@@ -1,6 +1,8 @@
 using System.Text.Json;
 using Cohesive.Execution;
 using Cohesive.Model;
+using Cohesive.Model.Serialization;
+using System.Security.Cryptography;
 using Cohesive.Transitions.Authoring;
 using Cohesive.Processes.Authoring;
 using Cohesive.Processes.Compilation;
@@ -64,6 +66,22 @@ public sealed class DurableProcessSubscription<TEntity, TFact, TInput, TResult>
         RequiredEntity = source.RequiredEntity;
     }
 
+    /// <summary>Required route join. A missing match denies a selected publication.</summary>
+    public Expr? RouteMatch { get; private init; }
+    internal Func<TFact, bool>? AllowsRoute { get; private init; }
+    internal string? RouteFingerprint { get; private init; }
+
+    internal DurableProcessSubscription<TEntity, TFact, TInput, TResult> WithRoutes<TRoute>(
+        ReactionAdmission<TFact, TRoute, TResult> admission) where TRoute : notnull =>
+        new(this)
+        {
+            ExclusiveReleaseResult = admission.ReleaseOn,
+            RouteMatch = admission.Match,
+            AllowsRoute = admission.Allows,
+            RouteFingerprint = Convert.ToHexStringLower(SHA256.HashData(
+                CanonicalJsonWriter.GetCanonicalSequenceBytes(JsonSerializer.SerializeToElement(admission.Match))))
+        };
+
     /// <summary>The exact event and optional predicate.</summary>
     public EntityEventSubscription<TEntity, TFact> Source { get; }
     /// <summary>The validated Process to resume across worker replacement.</summary>
@@ -121,21 +139,83 @@ public static class DurableProcessSubscriptions
         where TEntity : notnull where TFact : notnull where TSettings : notnull where TRow : class
     {
         ArgumentNullException.ThrowIfNull(settings);
+        ArgumentNullException.ThrowIfNull(input);
+        return WithRow(source, target, requests, JsonSerializer.Serialize(settings), required, key, json =>
+        {
+            var pinned = Restore<TSettings>(json);
+            return (id, fact, row) => input(id, fact, row, pinned);
+        });
+    }
+
+    /// <summary>Require publication-time routing and project the retained route into a durable Process.</summary>
+    /// <param name="source">Live event selection.</param>
+    /// <param name="target">Process to activate.</param>
+    /// <param name="requests">Recoverable request bindings.</param>
+    /// <param name="admission">Exclusive policy shared with the publisher.</param>
+    /// <param name="input">Pure input projection using the route selected from the publication edition.</param>
+    /// <returns>A reaction requiring publisher support for exclusive claims.</returns>
+    /// <exception cref="ArgumentException">A required declaration is missing or incompatible.</exception>
+    public static DurableProcessSubscription<TEntity, TFact, TInput, TResult> StartDurable<TEntity, TFact, TInput, TResult, TRoute>(
+        this EntityEventSubscription<TEntity, TFact> source, ProcessModel<TInput, TResult> target,
+        DurableProcessRequests requests, ReactionAdmission<TFact, TRoute, TResult> admission,
+        Func<EmissionId, TFact, TRoute, TInput> input)
+        where TEntity : notnull where TFact : notnull where TRoute : notnull
+    {
+        ArgumentNullException.ThrowIfNull(admission);
+        ArgumentNullException.ThrowIfNull(input);
+        return new DurableProcessSubscription<TEntity, TFact, TInput, TResult>(
+            source, target, requests, admission.Snapshot, _ => json =>
+            {
+                var resolve = admission.Restore(json);
+                return (id, fact, _) => ValueTask.FromResult((true, input(id, fact, resolve(fact))));
+            }).WithRoutes(admission);
+    }
+
+    /// <summary>Combine a retained route with a required entity read at the first durable start.</summary>
+    /// <param name="source">Live event selection.</param>
+    /// <param name="target">Process to activate.</param>
+    /// <param name="requests">Recoverable request bindings.</param>
+    /// <param name="admission">Exclusive policy shared with the publisher.</param>
+    /// <param name="required">Entity in the publishing partition. A missing row leaves the event pending.</param>
+    /// <param name="key">Identifier derived from the event.</param>
+    /// <param name="input">Pure projection from the event, current row and retained route.</param>
+    /// <returns>A reaction requiring publisher support for exclusive claims.</returns>
+    /// <exception cref="ArgumentException">A required declaration is missing or incompatible.</exception>
+    public static DurableProcessSubscription<TEntity, TFact, TInput, TResult> StartDurable<TEntity, TFact, TInput, TResult, TRoute, TRow>(
+        this EntityEventSubscription<TEntity, TFact> source, ProcessModel<TInput, TResult> target,
+        DurableProcessRequests requests, ReactionAdmission<TFact, TRoute, TResult> admission,
+        DomainEntity<TRow> required, Func<TFact, string> key, Func<EmissionId, TFact, TRow, TRoute, TInput> input)
+        where TEntity : notnull where TFact : notnull where TRoute : notnull where TRow : class
+    {
+        ArgumentNullException.ThrowIfNull(admission);
+        ArgumentNullException.ThrowIfNull(input);
+        return WithRow(source, target, requests, admission.Snapshot, required, key, json =>
+        {
+            var resolve = admission.Restore(json);
+            return (id, fact, row) => input(id, fact, row, resolve(fact));
+        }).WithRoutes(admission);
+    }
+
+    static DurableProcessSubscription<TEntity, TFact, TInput, TResult> WithRow<TEntity, TFact, TInput, TResult, TRow>(
+        EntityEventSubscription<TEntity, TFact> source, ProcessModel<TInput, TResult> target,
+        DurableProcessRequests requests, string snapshot, DomainEntity<TRow> required, Func<TFact, string> key,
+        Func<string, Func<EmissionId, TFact, TRow, TInput>> restore)
+        where TEntity : notnull where TFact : notnull where TRow : class
+    {
         ArgumentNullException.ThrowIfNull(required);
         ArgumentNullException.ThrowIfNull(key);
-        ArgumentNullException.ThrowIfNull(input);
-        return new(source, target, requests, JsonSerializer.Serialize(settings), reader =>
+        return new(source, target, requests, snapshot, reader =>
         {
             var read = reader.Required(required);
             return json =>
             {
-                var pinned = Restore<TSettings>(json);
+                var project = restore(json);
                 return async (id, fact, ct) =>
                 {
                     var rowId = key(fact);
                     ArgumentException.ThrowIfNullOrWhiteSpace(rowId);
                     var row = await read(rowId, ct).ConfigureAwait(false);
-                    return row is null ? (false, default!) : (true, input(id, fact, row, pinned));
+                    return row is null ? (false, default!) : (true, project(id, fact, row));
                 };
             };
         }, required.Definition.StateShape.QualifiedId);

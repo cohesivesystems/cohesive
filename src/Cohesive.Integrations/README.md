@@ -1457,3 +1457,31 @@ dispatch before they access storage. Later retries leave that boundary
 unchanged. The instant determines ages. To reproduce past coverage,
 retain the matching dispatch, progress and issue evidence. Authorize
 access before resolving a manifest.
+
+### Require a route before publishing a change
+
+Use a reaction when an event implies mandatory work. For example, a change
+of destination must have a carrier, and a second change must wait until
+the first transfer succeeds.
+
+```csharp
+var policy = Reaction.Exclusive(routes,
+    (Move e, Route r) => e.Account == r.Account && e.To == r.Destination,
+    releaseOn: "Transferred");
+var transfer = changes.Subscribe("transfer").StartDurable(process, gateway.Requests,
+    admission: policy, required: orders, key: e => e.OrderId,
+    input: (id, e, order, route) => new Transfer(e.OrderId, route.Provider, order.Units));
+```
+
+The same policy can serve several subscriptions. Each retains its own claims.
+The symbolic join accepts conjunctions of field equalities. Use immutable,
+non-secret JSON records and unique non-null route keys. A subscription filter
+skips work. A selected event with no route rejects the entire source transaction.
+The optional required row is read at first durable start. Recovery reuses the
+committed input. Use the overload without a row when the fact is sufficient.
+
+`policy.TryResolve(fact, out var route)` previews routing without consulting
+claims. Use `RequireExclusiveAdmission` on a regular durable subscription
+when all selected facts are eligible. The
+[PostgreSQL binding](../adapters/Cohesive.Adapters.Postgres.Integrations/README.md#reserve-the-subject-at-publication)
+must register the same subscription for publication and activation.

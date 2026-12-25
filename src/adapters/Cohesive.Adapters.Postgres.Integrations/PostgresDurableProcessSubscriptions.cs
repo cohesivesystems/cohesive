@@ -268,6 +268,8 @@ public static partial class PostgresEventSubscriptions
         var delivery = "durable-process/v1:" + JsonSerializer.Serialize(reaction.Plan.DefinitionReference);
         if (reaction.ExclusiveReleaseResult is { } expected)
             delivery += "/exclusive-per-subject/v1:" + JsonSerializer.Serialize(expected.Deserialize<TResult>());
+        if (reaction.RouteFingerprint is { } join)
+            delivery += "/required-route/v1:" + join;
         var binding = Binding(subscription, delivery);
         services.AddKeyedSingleton<PostgresProcessMonitor<TInput, TResult>>(subscription.Name, (provider, _) =>
         {

@@ -634,12 +634,13 @@ and the reader's first durable start. For a move that must exclude another
 move during this interval, use the same declaration on both sides.
 
 ```csharp
-var transfer = moves.Subscribe("stock-transfer")
-    .StartDurable(process, gateway.Requests, routes, project)
-    .RequireExclusiveAdmission(releaseOn: "Transferred");
+var policy = Reaction.Exclusive(routes,
+    (Move move, Route r) => move.Account == r.Account && move.To == r.Destination,
+    releaseOn: "Transferred");
+var transfer = moves.Subscribe("stock-transfer").StartDurable(process, gateway.Requests,
+    admission: policy, input: (id, move, route) => new Transfer(move.OrderId, route.Provider));
 
-bindings.PublishChanges(orders, moves, "local", required: transfer,
-    eligible: move => routes.CanServe(move.Destination));
+bindings.PublishChanges(orders, moves, "local", required: transfer);
 services.AddPostgresDurableProcessSubscription(transfer, _ => storage.Publications(moves));
 var assign = storage.PrepareAtomic(moves.Transition, edit => edit.Id,
     new("shop", "local"), authorize, TimeSpan.FromSeconds(5));
@@ -647,17 +648,20 @@ var assign = storage.PrepareAtomic(moves.Transition, edit => edit.Id,
 
 The last line derives a regular Process through `ServiceMutation.Apply`.
 The PostgreSQL binding locks and authorizes the mapped subject. A change
-passing the event filter checks the optional local eligibility predicate,
-then inserts its emission ID under the subscription authority and publishing
+passing the event filter must match a route. The adapter then inserts
+its emission ID under the subscription authority and publishing
 subject. The claim, source write and outbox entry commit together.
 `IsAdmissionRejected` means the entire command rolled back. A missing row
 sets `IsSubjectMissing`. Owner-only edits that emit nothing need no claim.
 
 The committed outbox entry is the durable intent. Process initialization,
 any declared input read and provider calls still happen asynchronously.
-The eligibility callback is host code. Keep it pure and consistent with
-the configured route snapshot. Use event fields for values needed at
-publication time. The worker releases only the matching emission after
+The worker resolves the event against the retained route table for its
+publication interval. The binding pins the symbolic join and release result.
+Changing route data creates a new edition. Quiesce the old publishers before
+rotating settings. A different join requires migration. Use event fields
+for values needed at publication time. The worker releases only the matching
+emission after
 durable completion with the configured value, before acknowledging the
 event. Failure, cancellation and other outcomes retain the claim for
 explicit intervention. Recovery can repeat a release safely.

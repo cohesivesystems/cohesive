@@ -63,7 +63,11 @@ public sealed partial class AtomicPublicationTests
     [PostgresRelationQueryCompilerTests.NativePostgresFact]
     public Task ExclusiveAdmissionRetainsUnmatchedTerminal() => ExerciseAdmission(false, releaseOn: "other");
 
-    static async Task ExerciseAdmission(bool superseded, string releaseOn = "done")
+    [PostgresRelationQueryCompilerTests.NativePostgresFact]
+    public Task ReactionRollsBackMissingRouteAndReleasesOnlyMatchingSuccess() =>
+        ExerciseAdmission(false, routed: true);
+
+    static async Task ExerciseAdmission(bool superseded, string releaseOn = "done", bool routed = false)
     {
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30));
         var ct = timeout.Token;
@@ -89,13 +93,18 @@ public sealed partial class AtomicPublicationTests
             var change = Stocks.Transition<Stock, bool>(new("shop/change"), new("1"),
                 t => t.Set(s => s.Units, (_, input) => input.Units).Return(true))
                 .WhenChanged(s => s.Units, Change.Event, (a, b) => new StockChanged(a.Units, b.Units));
-            var reaction = change.Subscribe("workflow").StartDurable(new React(actions), actions.Requests,
-                "route", (_, _, setting, _) => ValueTask.FromResult(setting)).RequireExclusiveAdmission(releaseOn);
+            var source = change.Subscribe("workflow");
+            var reaction = routed
+                ? source.StartDurable(new React(actions), actions.Requests,
+                    admission: Routes(new Dispatch(4, 3, "route"), new Dispatch(3, 2, "next")),
+                    input: (_, _, route) => route.Address)
+                : source.StartDurable(new React(actions), actions.Requests,
+                    "route", (_, _, setting, _) => ValueTask.FromResult(setting)).RequireExclusiveAdmission(releaseOn);
             var storage = await PostgresPersistenceBindings.Define(new("shop"), b =>
             {
                 b.Entity(Stocks, PostgresEntityRepositoryMapping.For(Stocks).Table(schema, "stock")
                     .Identity(s => s.Id, "id").Partition(s => s.Tenant, "tenant").Column(s => s.Units, "units").Build());
-                b.PublishChanges(Stocks, change, "local", reaction, fact => fact.After > 0,
+                b.PublishChanges(Stocks, change, "local", reaction, routed ? null : fact => fact.After > 0,
                     PostgresSchemaInitialization.CreateIfMissing);
             }).BindAsync(db, "shop");
             var store = storage.Publications(change);
